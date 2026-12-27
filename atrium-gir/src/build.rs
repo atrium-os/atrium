@@ -214,6 +214,121 @@ fn map_ty(t: &spv::Type) -> Result<Ty, BuildError> {
     })
 }
 
+/// Check the exits a loop was given against its edges: every edge out of
+/// `body` goes to `exit` or to one of `extra`, and no block is named twice
+/// or lies in the body. An exit missed here would be drawn into the loop.
+fn check_exits(succ: &HashMap<B, Vec<B>>, header: B, body: &BTreeSet<B>, exit: Option<B>, extra: &[B]) -> Result<(), BuildError> {
+    let named: Vec<B> = exit.iter().copied().chain(extra.iter().copied()).collect();
+    let set: BTreeSet<B> = named.iter().copied().collect();
+    if set.len() != named.len() || named.iter().any(|b| body.contains(b)) || (exit.is_none() && !extra.is_empty()) {
+        return malformed(format!("loop at {header:?}: exits {named:?} are not distinct blocks outside it"));
+    }
+    for b in body {
+        for s in succ.get(b).map(|v| v.as_slice()).unwrap_or(&[]) {
+            if !body.contains(s) && !set.contains(s) {
+                return malformed(format!("loop at {header:?}: {b:?} leaves to {s:?}, not one of its exits {named:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check where the targets of a dispatch (a loop's exits, or a branch's or
+/// switch's arms) meet again, by walking the CFG itself, not the
+/// post-dominator tables `join` came from. Each target's code up to `join`
+/// is translated as a region of its own, so no two may reach the same block
+/// before it, except one in `shared` (the blocks that may be translated
+/// twice). With a `join`, every path from a target in `must` reaches it
+/// before leaving the enclosing loop (`around`: its header and body) or
+/// ending the function; the others may leave. A wrong answer here is a
+/// miscompile, so it is an error, never a guess.
+fn check_meeting(
+    succ: &HashMap<B, Vec<B>>,
+    targets: &[B],
+    must: &[B],
+    join: Option<B>,
+    around: Option<(B, &BTreeSet<B>)>,
+    shared: &HashSet<B>,
+) -> Result<(), BuildError> {
+    let mut owner: HashMap<B, B> = HashMap::new();
+    for &t in targets {
+        let mut seen: HashSet<B> = HashSet::from([t]);
+        let mut work = vec![t];
+        while let Some(b) = work.pop() {
+            if Some(b) == join {
+                continue;
+            }
+            let leaves = around.is_some_and(|(h, body)| b == h || !body.contains(&b));
+            let next = succ.get(&b).map(|v| v.as_slice()).unwrap_or(&[]);
+            if leaves || next.is_empty() {
+                if let Some(j) = join.filter(|_| must.contains(&t)) {
+                    return malformed(format!("{t:?} can leave at {b:?} without reaching {j:?}, where it is said to meet the others"));
+                }
+                if leaves {
+                    continue;
+                }
+            }
+            if !shared.contains(&b) {
+                if let Some(o) = owner.insert(b, t).filter(|o| *o != t) {
+                    return malformed(format!("{o:?} and {t:?} both reach {b:?}, before the block where they are said to meet ({join:?})"));
+                }
+            }
+            for s in next {
+                if seen.insert(*s) {
+                    work.push(*s);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The targets that meet, and where: `chains` holds each target with its
+/// post-dominators inside the region, nearest first (a target outside it
+/// has none). Two targets meet when their chains share a block. `None` when
+/// no two do. Two groups that meet apart have no single block to go on at:
+/// refused.
+fn staying(chains: &[(B, Vec<B>)]) -> Result<Option<(Vec<B>, B)>, BuildError> {
+    // Chains are paths up one tree, so those that share a block share the
+    // last one too.
+    let mut groups: BTreeMap<B, Vec<usize>> = BTreeMap::new();
+    for (i, (_, c)) in chains.iter().enumerate() {
+        if let Some(root) = c.last() {
+            groups.entry(*root).or_default().push(i);
+        }
+    }
+    groups.retain(|_, g| g.len() > 1);
+    if groups.len() > 1 {
+        let at: Vec<B> = groups.keys().copied().collect();
+        return unsup(format!("a branch whose arms meet in {} separate groups, at {at:?}", at.len()));
+    }
+    let Some(g) = groups.into_values().next() else { return Ok(None) };
+    let meet = chains[g[0]].1.iter().copied().find(|x| g.iter().all(|&i| chains[i].1.contains(x)));
+    match meet {
+        Some(m) => Ok(Some((g.iter().map(|&i| chains[i].0).collect(), m))),
+        None => malformed("arms that share their last post-dominator share no block"),
+    }
+}
+
+/// Whether control can run off the end of `r` (no `Return`, `Break`,
+/// `Continue` or the like on some path).
+fn falls_through(r: &[Node]) -> bool {
+    !r.iter().any(|n| match n {
+        Node::Inst(i) => i.op.is_terminator(),
+        Node::If { then, els, .. } => !falls_through(then) && !falls_through(els),
+        Node::Loop { body, .. } => !breaks(body),
+    })
+}
+
+/// Whether `r`, a loop's body, holds a `Break` of that loop.
+fn breaks(r: &[Node]) -> bool {
+    r.iter().any(|n| match n {
+        Node::Inst(i) => matches!(i.op, Op::Break(_)),
+        Node::If { then, els, .. } => breaks(then) || breaks(els),
+        Node::Loop { .. } => false,
+    })
+}
+
 impl<'a> Builder<'a> {
     // ── CFG analysis ────────────────────────────────────────────
 
@@ -353,6 +468,7 @@ impl<'a> Builder<'a> {
                 info.sel = Some(self.out.privates.len() as u32 - 1);
             }
             info.extra = rest;
+            check_exits(&self.succ, info.header, &info.body, info.exit, &info.extra)?;
         }
         Ok(())
     }
@@ -435,23 +551,21 @@ impl<'a> Builder<'a> {
 
     /// Where the targets of a branch that has no post-dominator (one of
     /// them leaves: a `return`, a `break`, a loop exit) meet again: the
-    /// common post-dominator of the targets that meet some other target
-    /// (by sharing a block of their post-dominator chains). A target that
-    /// leaves at once is left out; its region stops there too, if it gets
-    /// there. `None` when fewer than two targets meet.
-    fn merge_of_staying(&self, targets: &[B], lp: Option<&LoopInfo>) -> Option<B> {
+    /// common post-dominator, inside `lp`, of the targets that meet some
+    /// other target there ([`staying`]). Blocks outside `lp` don't count:
+    /// two arms that leave to the same exit do not stay. A target that
+    /// leaves is left out; its region stops there too, if it gets there.
+    /// `None` when no two targets meet. The answer is checked against the
+    /// CFG ([`check_meeting`]).
+    fn merge_of_staying(&self, targets: &[B], lp: Option<&LoopInfo>) -> Result<Option<B>, BuildError> {
         let mut ts: Vec<B> = targets.to_vec();
         ts.sort();
         ts.dedup();
-        let chains: Vec<Vec<B>> = ts.iter().map(|t| self.pdom_chain(*t, lp)).collect();
-        let staying: Vec<B> = (0..ts.len())
-            .filter(|&i| (0..ts.len()).any(|j| j != i && chains[i].iter().any(|x| chains[j].contains(x))))
-            .map(|i| ts[i])
-            .collect();
-        if staying.len() < 2 {
-            return None;
-        }
-        self.common_pdom(&staying, lp)
+        let inside = |x: &B| lp.map_or(true, |l| *x != l.header && l.body.contains(x));
+        let chains: Vec<(B, Vec<B>)> = ts.iter().map(|t| (*t, self.pdom_chain(*t, lp).into_iter().filter(inside).collect())).collect();
+        let Some((stay, m)) = staying(&chains)? else { return Ok(None) };
+        check_meeting(&self.succ, &ts, &stay, Some(m), lp.map(|l| (l.header, &l.body)), &self.dup_ok)?;
+        Ok(Some(m))
     }
 
     /// `b` and its post-dominators inside `lp`, nearest first.
@@ -2814,6 +2928,8 @@ impl<'a> Builder<'a> {
     // ── Structurisation ─────────────────────────────────────────
 
     fn block_body(&mut self, r: &mut Region, b: B) -> Result<(), BuildError> {
+        // One set for the whole function: this is what catches a merge that
+        // `merge_of_staying` did not find.
         if !self.translated.insert(b) && !self.dup_ok.contains(&b) {
             return unsup(format!("block {b:?} reached on two structured paths (unstructured control flow)"));
         }
@@ -2904,10 +3020,14 @@ impl<'a> Builder<'a> {
                         // the paths meet again.
                         let targets: Vec<B> = std::iter::once(e).chain(inner.extra.iter().copied()).collect();
                         let join = self.common_pdom(&targets, lp);
+                        check_meeting(&self.succ, &targets, &targets, join, lp.map(|l| (l.header, &l.body)), &self.dup_ok)?;
                         let z = self.konst(0, Ty::I32);
                         let which = self.emit(&mut r, Ty::I32, Op::Load(Space::Private(sel), z));
                         let cases: Vec<(i64, B)> = inner.extra.iter().enumerate().map(|(k, b)| (k as i64 + 1, *b)).collect();
                         let tree = self.switch_chain(which, &cases, e, join, lp)?;
+                        if join.is_none() && falls_through(&tree) {
+                            return malformed(format!("loop at {:?}: an exit's code runs off its end with no block to go on at", inner.header));
+                        }
                         r.extend(tree);
                         match join {
                             Some(b) => {
@@ -2949,7 +3069,10 @@ impl<'a> Builder<'a> {
                 Some(spv::Op::Branch(t)) => cur = t,
                 Some(spv::Op::BranchCond { cond, t_block, f_block }) => {
                     let c = self.val(&cond)?;
-                    let m = self.merge_of(cur, lp).or_else(|| self.merge_of_staying(&[t_block, f_block], lp));
+                    let m = match self.merge_of(cur, lp) {
+                        Some(b) => Some(b),
+                        None => self.merge_of_staying(&[t_block, f_block], lp)?,
+                    };
                     let then = self.region(t_block, m, lp, false)?;
                     let els = self.region(f_block, m, lp, false)?;
                     r.push(Node::If { cond: c, then, els, results: vec![] });
@@ -2962,7 +3085,10 @@ impl<'a> Builder<'a> {
                     let sel = self.val(&selector)?;
                     let mut targets: Vec<B> = cases.iter().map(|(_, t)| *t).collect();
                     targets.push(default);
-                    let m = self.merge_of(cur, lp).or_else(|| self.merge_of_staying(&targets, lp));
+                    let m = match self.merge_of(cur, lp) {
+                        Some(b) => Some(b),
+                        None => self.merge_of_staying(&targets, lp)?,
+                    };
                     let tree = self.switch_chain(sel, &cases, default, m, lp)?;
                     r.extend(tree);
                     match m {
@@ -3247,4 +3373,95 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
 /// on the frontend crate, so they are repeated here).
 mod block_offsets {
     pub const POINT_SIZE: u32 = 16;
+}
+
+#[cfg(test)]
+mod exit_checks {
+    use super::*;
+
+    fn graph(edges: &[(u32, &[u32])]) -> HashMap<B, Vec<B>> {
+        edges.iter().map(|(b, s)| (spv::BlockId(*b), s.iter().map(|x| spv::BlockId(*x)).collect())).collect()
+    }
+
+    fn ids(v: &[u32]) -> Vec<B> {
+        v.iter().map(|b| spv::BlockId(*b)).collect()
+    }
+
+    /// 1 is a loop's header, 2 its body; it leaves to 3 (its merge) and 4
+    /// (a `return`); both go on to 5, which returns.
+    fn two_exits() -> HashMap<B, Vec<B>> {
+        graph(&[(1, &[2, 3]), (2, &[1, 4]), (3, &[5]), (4, &[5]), (5, &[])])
+    }
+
+    #[test]
+    fn exits_must_be_all_the_blocks_a_loop_leaves_to() {
+        let (g, body) = (two_exits(), ids(&[1, 2]).into_iter().collect::<BTreeSet<B>>());
+        let (h, m, r) = (spv::BlockId(1), spv::BlockId(3), spv::BlockId(4));
+        assert!(check_exits(&g, h, &body, Some(m), &[r]).is_ok());
+        assert!(check_exits(&g, h, &body, Some(m), &[]).is_err(), "the return's exit is missing");
+        assert!(check_exits(&g, h, &body, Some(m), &[r, m]).is_err(), "named twice");
+        assert!(check_exits(&g, h, &body, Some(spv::BlockId(2)), &[m, r]).is_err(), "inside the loop");
+    }
+
+    #[test]
+    fn exits_must_meet_where_the_builder_says() {
+        let (g, t, none) = (two_exits(), ids(&[3, 4]), HashSet::new());
+        assert!(check_meeting(&g, &t, &t, Some(spv::BlockId(5)), None, &none).is_ok());
+        // 4 goes to 5 without passing 3.
+        assert!(check_meeting(&g, &t, &t, Some(spv::BlockId(3)), None, &none).is_err(), "a join one exit misses");
+        assert!(check_meeting(&g, &t, &t, None, None, &none).is_err(), "they meet at 5");
+        // Apart to the end: no join, and none may be claimed.
+        let apart = graph(&[(3, &[5]), (4, &[6]), (5, &[]), (6, &[])]);
+        assert!(check_meeting(&apart, &t, &t, None, None, &none).is_ok());
+        assert!(check_meeting(&apart, &t, &t, Some(spv::BlockId(5)), None, &none).is_err());
+        // Inside a loop around both (header 0): 4 leaves it, 3 goes round.
+        let nested = graph(&[(0, &[3]), (3, &[0]), (4, &[7]), (7, &[])]);
+        let body: BTreeSet<B> = ids(&[0, 3]).into_iter().collect();
+        let around = Some((spv::BlockId(0), &body));
+        assert!(check_meeting(&nested, &t, &t, None, around, &none).is_ok());
+        assert!(check_meeting(&nested, &t, &t, Some(spv::BlockId(0)), around, &none).is_err());
+    }
+
+    /// A switch at 1 in a loop (header 0): 2 and 3 both leave to 9, outside
+    /// it; 4 and 5 meet at 6, which goes round.
+    #[test]
+    fn arms_that_leave_to_one_exit_do_not_stay() {
+        let g = graph(&[(0, &[1]), (1, &[2, 3, 4, 5]), (2, &[9]), (3, &[9]), (4, &[6]), (5, &[6]), (6, &[0]), (9, &[])]);
+        let body: BTreeSet<B> = ids(&[0, 1, 2, 3, 4, 5, 6]).into_iter().collect();
+        let chain = |b: u32, c: &[u32]| (spv::BlockId(b), ids(c));
+        let (stay, m) = staying(&[chain(2, &[2]), chain(3, &[3]), chain(4, &[4, 6]), chain(5, &[5, 6])]).unwrap().unwrap();
+        assert_eq!((stay.clone(), m), (ids(&[4, 5]), spv::BlockId(6)));
+        let around = Some((spv::BlockId(0), &body));
+        assert!(check_meeting(&g, &ids(&[2, 3, 4, 5]), &stay, Some(m), around, &HashSet::new()).is_ok());
+        // Nobody meets, and one arm outside the loop altogether.
+        assert_eq!(staying(&[chain(2, &[2]), chain(3, &[3]), chain(9, &[])]).unwrap(), None);
+    }
+
+    /// 1 switches to 2, 3 (meeting at 6) and 4, 5 (meeting at 7).
+    #[test]
+    fn two_groups_that_meet_apart_are_refused() {
+        let chain = |b: u32, c: &[u32]| (spv::BlockId(b), ids(c));
+        assert!(staying(&[chain(2, &[2, 6]), chain(3, &[3, 6]), chain(4, &[4, 7]), chain(5, &[5, 7])]).is_err());
+        // Were 6 taken for all four, 7 would be reached from two regions.
+        let g = graph(&[(2, &[6]), (3, &[6]), (4, &[7]), (5, &[7]), (6, &[]), (7, &[])]);
+        let t = ids(&[2, 3, 4, 5]);
+        assert!(check_meeting(&g, &t, &ids(&[2, 3]), Some(spv::BlockId(6)), None, &HashSet::new()).is_err());
+        // The same inside a loop (header 0), where 6 and 7 go round.
+        let g = graph(&[(0, &[2, 3, 4, 5]), (2, &[6]), (3, &[6]), (4, &[7]), (5, &[7]), (6, &[0]), (7, &[0])]);
+        let body: BTreeSet<B> = ids(&[0, 2, 3, 4, 5, 6, 7]).into_iter().collect();
+        assert!(check_meeting(&g, &t, &ids(&[2, 3]), Some(spv::BlockId(6)), Some((spv::BlockId(0), &body)), &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn code_that_runs_off_its_end_is_seen() {
+        let i = |op| Node::Inst(Inst { result: None, op });
+        let arms = |then, els| Node::If { cond: ValueId(0), then, els, results: vec![] };
+        let endless = |body| Node::Loop { inits: vec![], params: vec![], body, results: vec![] };
+        assert!(falls_through(&[]));
+        assert!(!falls_through(&[i(Op::Return)]));
+        assert!(falls_through(&[arms(vec![i(Op::Return)], vec![])]));
+        assert!(!falls_through(&[arms(vec![i(Op::Return)], vec![i(Op::Break(vec![]))])]));
+        assert!(falls_through(&[endless(vec![i(Op::Break(vec![]))])]));
+        assert!(!falls_through(&[endless(vec![i(Op::Return)])]));
+    }
 }

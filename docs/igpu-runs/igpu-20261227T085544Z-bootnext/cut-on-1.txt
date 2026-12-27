@@ -1,0 +1,24 @@
+
+running 3 tests
+test a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them ... adapter: atrium-vk-icd (amd:4150)
+a batch of blocks, cut out: seen 68 px disagree, 0 off outlines; lit 2154 of 921551 differ, 6 without the sun, 60135 unlike it opaque; the wall behind in 834624 px
+a batch of blocks, cut out: the rule counts 51399 px with the cut left out and 2880 with an object nearer
+a batch of blocks, blended, with a texture: seen 9 px disagree, 0 off outlines; lit 10 of 921591 differ, 8 without the sun, 111076 unlike it opaque; the wall behind in 921600 px
+a batch of blocks, blended, with none: seen 9 px disagree, 0 off outlines; lit 14 of 921591 differ, 8 without the sun, 128560 unlike it opaque; the wall behind in 921600 px
+two bent arms, cut out: seen 12 px disagree, 0 off outlines; lit 193 of 921590 differ, 0 without the sun, 28293 unlike it opaque; the wall behind in 710629 px
+two bent arms, cut out: the rule counts 25448 px with the cut left out and 27312 with an object nearer
+two bent arms, blended, with a texture: seen 0 px disagree, 0 off outlines; lit 1 of 921600 differ, 1 without the sun, 45029 unlike it opaque; the wall behind in 749517 px
+two bent arms, blended, with none: seen 0 px disagree, 0 off outlines; lit 2 of 921600 differ, 1 without the sun, 50002 unlike it opaque; the wall behind in 749517 px
+ok
+test cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them ... alpha: seen 66 of 921600 px disagree, 0 off outlines; fence 40900 px of 81796 whole, pane 0, bubble 0, absent ball 0, present ball 6437; lit 106 of 921534 differ, 175081 unlike every alpha unread; through the fence's holes 19664 px lit, 27 wrong; with the sun from a side the holes light 4705 px of its shadow, 28 wrong; blended 98501 px, 2 wrong, 19535 under both; the absent ball would shade 12769 px, 11 of them wrong; swapped 0 apart; shown worst 1
+ok
+test spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them ... spot shadows, finishes under the sun: turned: 758 differ, 65843 from before; widened: 967 differ, 36043 from before; reaching further: 969 differ, 1005 from before
+spot shadows, finishes under the sun: 794 of 921530 px differ, 62263 unlike the scene lit through everything; with a spot moved 758; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes, cut out and blended: turned: 1230 differ, 76216 from before; widened: 1643 differ, 41969 from before; reaching further: 1650 differ, 1667 from before
+spot shadows, finishes, cut out and blended: 1329 of 921534 px differ, 57254 unlike the scene lit through everything; with a spot moved 1258; map passes (3, 0) then (3, 3) then (4, 5)
+spot shadows, finishes without the sun: turned: 899 differ, 98804 from before; widened: 1142 differ, 73099 from before; reaching further: 1145 differ, 5392 from before
+spot shadows, finishes without the sun: 843 of 921530 px differ, 84558 unlike the scene lit through everything; with a spot moved 870; map passes (3, 0) then (3, 2) then (4, 3)
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 50.74s
+

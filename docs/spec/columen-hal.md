@@ -786,7 +786,7 @@ has a row or stops the boot.
 | Q-8 | KVM, VMware and Hyper-V say the counter's rate in hypervisor leaf 0x4000_0010 (EAX, in kHz), where the highest hypervisor leaf (0x4000_0000 EAX) reaches it. | Taken before measuring, where the processor says it runs under a hypervisor: exact, and no 100 ms of boot. The measurement stays for the rest, and is still made once under a hypervisor on a test image to compare (one part in a thousand, else the boot says they differ). | host; the Ubuntu run under KVM |
 | Q-9 | CPUID leaf 0x16 (MHz, as printed on the box) may be off by as much as 1 %. | Not used, as before (never a guess). | host (already) |
 | Q-10 | The counter is only good for time where it is invariant (CPUID 0x8000_0007 EDX bit 8); under a hypervisor that bit may be absent though the counter is steady. | Invariance is on the required list already; a smoke image waives it. Under KVM the flag must be passed (`+invtsc`), which the run recipes do. No model list. | host, smoke (already) |
-| Q-11 | Counters of different processors may be out of step (firmware that writes the counter, or `TSC_ADJUST`). FreeBSD compares them across processors and demotes the counter. | Columen's waits read one processor's counter at both ends, so a step between processors cannot shorten or lengthen a wait. The kernel's one time is the highest count any core has told it, so a core whose counter is behind ends its waits late by the step, never early, and a core that is ahead pushes the time on for all (review finding C-T-14). Not built: reading `TSC_ADJUST`, and a comparison of a started processor's counter with the boot processor's at its arrival that says the step in every boot. | not built |
+| Q-11 | Counters of different processors may be out of step (firmware that writes the counter, or `TSC_ADJUST`). FreeBSD compares them across processors and demotes the counter. | Columen's waits read one processor's counter at both ends, so a step between processors cannot shorten or lengthen a wait. The kernel's one time is the highest count any core has told it, and each core's timer is set against its own counter: a core whose counter is ahead ends its waits early in real time by the step and pushes the time on for the others; one that is behind ends them late (review finding C-T-14). A started processor sets its counter beside the boot processor's at its arrival (§10zj), says the result in every boot, and is left out where the step is more than a 65536th of a second. `TSC_ADJUST` is not read: what the counter says is compared, whoever set it. | built; tested with a Vaahana processor whose counter is offset |
 | Q-12 | The legacy interval timer (8254) is missing or dead on newer machines; FreeBSD no longer trusts it for calibration. | Never used. The power management timer by port, the hypervisor's leaf, or CPUID 0x15; else no rate, no further processors, said. HPET is the next source to add if a machine has none of those (hardware-reduced ACPI). | host (already) |
 
 **Processors that differ, and errata.** `amd64/amd64/initcpu.c`,
@@ -2716,7 +2716,10 @@ segment registers, `LTR`, `LIDT`), `Core::run_on` (go on on another stack),
 **The image.** `_start` boots, then goes on on the boot core's own stack
 (`on_own_stack`); `columen_trap` is the function the entry code calls. Two more
 smoke builds end in a fault made on purpose (`--smoke-undefined`,
-`--smoke-overflow`).
+`--smoke-overflow`). Later two more of the second kind: a started core's
+call stack (`--smoke-overflow-other`), and the stack the debug exception has
+for itself, which the kernel reaches by raising that exception from its own
+code (`--smoke-overflow-own`).
 
 **What ran.** `sh scripts/columen-smoke.sh`, now three boots and 28 checks: the
 stacks of 3 cores and the tables are made and loaded, the boot core runs on its own
@@ -3834,7 +3837,7 @@ now: only cores that run programs post records, and one core does).
 
 Not built yet: C-H4-12, a left-out processor is not in the boot information (it
 is sealed before the others start; the root task will ask the kernel which cores
-run); `TSC_ADJUST` and `SPEC_CTRL` are compared when something sets them (Q-11,
+run); `SPEC_CTRL` is compared when something sets it; the time counters are compared since §10zj (Q-11,
 C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
 
 ### 10u. As built (H4, part 4, second batch: the review of the stop, 2026-12-22)
@@ -4785,6 +4788,97 @@ Kernel spec §4.3a, core spec §4j.
   message register as `IRQHandler.Ack` does. Nothing in the hardware layer
   changed. Host test: within
   `a_server_left_without_time_finishes_on_its_reserve`. No boot case.
+
+### 10zj. As built (a started processor's time counter beside the boot processor's, 2026-12-26)
+
+- Review finding C-T-14. `columen_kernel::others::Apart`: the started
+  processor reads its counter, the boot processor (which waits for it in
+  `start_others` and does nothing else) reads its own and answers through
+  three words of the processor's `Wake`, and the started processor reads its
+  own again; until the exchanges place the difference within half the bound
+  or show a step past it, 64 times at most (`STEP_EXCHANGES`), and the line
+  says how many it took. In step, the boot processor's
+  count lies between the two readings. Each exchange bounds the difference
+  from both sides, the exchanges together by the narrowest: the step is what
+  no delay explains, with its direction; exchanges that contradict each other
+  (a counter written in between) are a step too.
+- Past a 65536th of a second (`STEP_PART`, 15 µs) the processor is left out
+  with `Left::Counter(step)`, told to the first program as
+  `columen_abi::boot::left::UNLIKE`. A processor that runs says
+  `columen: processor N's time counter is in step with the boot processor's,
+  as far as M counts say` (M is the most the exchanges allow the two to
+  differ by), or that it is out of step by so many counts at least and which
+  way, and by how many at most.
+- All that the exchanges allow must lie within the bound (C-T-16): where the
+  boot processor's answers were so slow that a step past the bound may be
+  there unseen, or no exchange was answered in 2^24 looks, the processor is
+  left out with `Left::Unsure` (how far out of step it may be). Not being
+  able to tell is not being in step.
+- The time counter is read in its place among the instructions around it
+  (C-T-15): `columen_arch_x86_64::Core::time` is `LFENCE`, `RDTSC`, `LFENCE`,
+  for every reading the kernel makes. Without it the processor may read the
+  counter before the load of the answer has finished.
+- Whether `LFENCE` orders is asked (`columen_kernel::fence`, by the boot
+  processor and by each that arrives). Intel says of its processors that it
+  always does, and they are taken at that. On an AMD or Hygon processor it is
+  a setting: CPUID 0x8000_0021 EAX bit 2 says it always orders; where that is
+  not said, bit 1 of the register 0xc001_1029 is written and read back, but
+  only on a processor that has the register (family 10h on) and runs under no
+  hypervisor. A hypervisor may answer the write with a fault, and the kernel
+  has no access to a register that survives one (owed with the first use
+  that needs it). Where the register is not written or does not hold, and on
+  a processor of any other maker, that core reads its counter by `RDTSCP`
+  and `LFENCE`, which is in order whatever `LFENCE` does
+  (`Core::order_by_rdtscp`, a word of the core's own state: the image has no
+  writable data), and the boot says that the kernel's other fences rest on
+  nothing checked. The boot says which of the four it was. Checked by
+  `the_fences_are_made_to_order_where_that_is_a_setting` and by the smoke
+  run, which boots the software machine as an AMD processor that says so,
+  one under a hypervisor that does not, and one on its own whose register
+  holds and one whose does not (Vaahana's `--cpu vendor=amd`,
+  `-lfence-serializing`, `-hypervisor`, `-de-cfg-lfence`), and under KVM
+  takes the processor's word away, where the kernel must go the other way.
+- After the arrival (`Kernel::went_back`): every count the kernel is told
+  is read by a core that holds its lock, so none lies below an earlier one
+  where the counters are in step. The kernel keeps by how much at most one
+  did, and the image stops the machine when that is more than twice the
+  bound (two cores each within the bound of the boot processor's may differ
+  by two), at the end of the entry that saw it and where an idle core looks
+  at its queue: which core is out of step cannot be told from one count, so
+  none is left out. A smoke image has the first started core write its
+  counter back by a hundredth of a second (`--smoke-back`), and the machine
+  stops with the line; every other boot says 0 counts.
+  That stop is after the fact: a core whose counter steps forward would
+  fire its deadlines early until another core enters the kernel after it.
+- A write of a core's counter after the arrival (C-T-17): where the
+  processor has the register for the counter's adjustment
+  (`IA32_TSC_ADJUST`), the core keeps what it held at its start
+  (`Machine::watch_counter`) and reads it before it tells the kernel the
+  time, at every entry from a program and where an idle core wakes
+  (`Machine::counter_stands`). A write of the counter or of the register
+  changes it; the kernel is then told no time, and the machine stops, said
+  by that core, before a wait can end early. No tick is needed for it
+  (kernel spec §8). The boot says whether the register is watched. Not
+  seen this way: a hypervisor that moves a virtual processor's counter, a
+  processor without the register, a counter that drifts; the stop above
+  stays for those. Smoke images `--smoke-forward` and
+  `--smoke-forward-adjust`.
+- No offset is kept per core and none applied: a core within the bound is
+  taken as in step, and the kernel's deadlines are then wrong by the bound at
+  most on such a core, which the ABI says (`COUNTER_STEP_PART`). The bound is far below what the boot's other waits
+  resolve and far above what an exchange takes on a real processor (tens of
+  counts); under an emulator an exchange took about a microsecond.
+- Checked: host test
+  `a_processor_whose_time_counter_is_out_of_step_is_seen_and_left_out`; the
+  smoke run boots the plain image on a machine whose third processor's
+  counter is 2,000,000 counts ahead, and again as far behind (Vaahana's
+  `--tsc-offset`): the processor says the step within what an exchange took
+  (`Counter(ffffffffffe17d8c)` and `Counter(1e82c5)` on the software
+  machine), is left out, and nothing else fails. Before this check that
+  machine failed four tests of deadlines with the counter ahead and none
+  with it behind (the Vaahana thread's run at 08de14f7). The smoke image that
+  shows a left-out processor now plants a shift of a hundredth of a second
+  in that processor's readings in place of a made-up reason.
 
 ## 11. How it is checked
 

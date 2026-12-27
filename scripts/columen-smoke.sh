@@ -27,12 +27,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
 . "$ROOT/scripts/lib/columen-toolchain.sh"
 columen_toolchain || gate_abort "the pinned toolchain cannot be used"
-gate_begin columen-smoke 221
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
     if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=soft; fi
 fi
+# The boots that ask whether the fences order: four on the software
+# machine, which can be an AMD processor of each kind, one under KVM,
+# which is the processor it runs on.
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 255; else gate_begin columen-smoke 249; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -94,13 +97,19 @@ boot() {
     mkdir -p "$RUN/esp/EFI/BOOT"
     cp "$1" "$RUN/esp/EFI/BOOT/BOOTX64.EFI"
     code=0
+    # Under KVM the host's clocks are kept beside the serial log
+    # (Vaahana's --clock-trace): the guest's timers are fired from
+    # the host's clock and its counter is the processor's, and a
+    # timer that comes early is read against the two.
+    clock=""
+    if [ "$ACCEL" = kvm ]; then clock="--clock-trace $2.clock"; fi
     # The loader as the one file of the boot volume; the exit port
     # as QEMU has it; a reset ends the run; Vaahana's own timeout
     # ends a run that hangs with 124, as `timeout` does.
     # shellcheck disable=SC2086
     timeout 180 "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
         --pci --smp "$CORES" --mem "${MEMORY_MB}M" --serial stdio --esp "$1" \
-        --exit-port --no-reboot --timeout 150 --cpu="$CPU" ${EXTRA:-} \
+        --exit-port --no-reboot --timeout 150 --cpu="$CPU" $clock ${EXTRA:-} \
         < /dev/null > "$RUN/serial.raw" 2>&1 || code=$?
     # The firmware colours its lines; the kernel does not.
     tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"
@@ -216,7 +225,17 @@ for n in 1 2; do
     check "processor $n arrived, was made like the boot processor and runs" 1 \
         "$(has "^columen: processor $n runs, number 0x$n at its interrupt controller$RANGES\$")"
 done
+# Each started processor set its time counter beside the boot
+# processor's and found them in step (review finding C-T-14).
+check "every started processor's time counter is in step with the boot processor's" 2 \
+    "$(has "^columen: processor [12]'s time counter is in step with the boot processor's, as far as [0-9]* counts say after [0-9]* exchanges\$")"
 check "every processor runs" 1 "$(has "^columen: $CORES of $CORES processors run; ")"
+check "the boot said that the fences the time counter is read between order" 1 \
+    "$(has '^columen: the time counter is read between two fences, which \(order on this processor as on all of its maker.s\|the processor says always order\)$')"
+# And none was seen to fall behind another afterwards: every count the
+# kernel is told is read under its lock.
+check "no core's time counter was seen behind another's afterwards" 1,0 \
+    "$(has "^columen: TEST no core's time counter was seen behind another's by more than [0-9]* counts\$"),$(has "time counter was [0-9]* counts behind")"
 check "no processor was left out" 0 "$(has 'is left out\|did not answer\|is not started')"
 # The lines of a processor that starts are whole: it writes under
 # the kernel's lock while the core that started it waits.
@@ -551,6 +570,65 @@ check "the fault was at the unmapped page below the stack" 1 \
     "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec000[01][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
 check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, a stack that runs over')" = 1 ] && has 'TEST FAILED\|columen: idle' || echo missing)"
 
+# The same on a started core (owed from the review of the stacks): its
+# call stack ends at a page that is not mapped too, in its own pages
+# of the kernel's region, and the double fault is taken on a stack of
+# that core's own. The core says so itself and stops the machine.
+OVERFLOW_OTHER="$(sh "$ROOT/scripts/columen-image.sh" --smoke-overflow-other)" || gate_abort "the images did not build"
+boot "$OVERFLOW_OTHER" "$LOG.overflow-other"
+check "a started core's stack that runs over: the run ended through the exit port, stopped" 35 "$code"
+check "core 1 said it stops the machine, for a double fault" 1,1 \
+    "$(has '^columen: the machine is stopped by core 1$'),$(has '^columen: STOP kernel fault: vector 8 (double fault), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+check "the fault was at the unmapped page below that core's stack, not the boot core's" 1,0 \
+    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec002[01][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec0020[0-9a-f][0-9a-f][0-9a-f] '),$(has ' address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
+check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, a started core.s stack that runs over')" = 1 ] && has 'TEST FAILED' || echo missing)"
+
+# The same on a stack an exception has for itself (owed from the
+# review of the stacks): this image raises the debug exception from
+# the kernel and has its entry run the stack over. That stack is the
+# highest of the boot core's four, and the page below it is not
+# mapped either; the double fault is taken on another of the four.
+OVERFLOW_OWN="$(sh "$ROOT/scripts/columen-image.sh" --smoke-overflow-own)" || gate_abort "the images did not build"
+boot "$OVERFLOW_OWN" "$LOG.overflow-own"
+check "an exception's own stack that runs over: the run ended through the exit port, stopped" 35 "$code"
+check "the kernel said it was a double fault" 1 \
+    "$(has '^columen: STOP kernel fault: vector 8 (double fault), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+check "the fault was at the unmapped page below the debug exception's stack, not the call stack's" 1,0 \
+    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec000[ef][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec000e[0-9a-f][0-9a-f][0-9a-f] '),$(has ' address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
+check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, an exception.s own stack that runs over')" = 1 ] && has 'TEST FAILED\|columen: idle' || echo missing)"
+
+# A time counter that falls out of step after the processors started
+# (review finding C-T-14): this image has the first started core set
+# its own counter back by a hundredth of a second once it runs. The
+# next count it tells the kernel lies below one told before, and the
+# core that sees it stops the machine. Needs a machine that honours
+# a write of the counter (Vaahana from PR 174 on).
+BACK="$(sh "$ROOT/scripts/columen-image.sh" --smoke-back)" || gate_abort "the images did not build"
+boot "$BACK" "$LOG.back"
+check "a counter set back after the start: the run ended through the exit port, stopped" 35 "$code"
+check "the core that saw it said so and stopped the machine, once" 1,1 \
+    "$(has "^columen: STOP a core's time counter was behind another's by more than the processors' counters may differ"),$(has '^columen: STOP')"
+check "every processor had started in step before it" 1,0 \
+    "$(has "^columen: $CORES of $CORES processors run; "),$(has 'is left out')"
+
+# A time counter set forward on one core (review finding C-T-17) fires
+# that core's deadlines early, and another core sees it only when it
+# enters after it. Each core watches the register that holds what was
+# added to its counter, and asks it before it tells the kernel the
+# time. Two images have the first started core set its counter forward
+# by a hundredth of a second, one by a write of the counter and one by
+# a write of that register: the core itself must stop the machine at
+# its next entry, and not for a count seen behind.
+for forward in forward forward-adjust; do
+    FORWARD="$(sh "$ROOT/scripts/columen-image.sh" --smoke-$forward)" || gate_abort "the images did not build"
+    boot "$FORWARD" "$LOG.$forward"
+    check "a counter set forward after the start ($forward): the run ended through the exit port, stopped" 35 "$code"
+    check "the core whose counter it was said so and stopped the machine, once" 1,1,1 \
+        "$(has "^columen: STOP a processor's time counter was written after it started, on core 1$"),$(has '^columen: STOP'),$(has '^columen: the machine is stopped by core 1$')"
+    check "it watched the register, and every processor had started in step" 1,1,0 \
+        "$(has '^columen: a write of the time counter is watched for, by the register for its adjustment$'),$(has "^columen: $CORES of $CORES processors run; "),$(has 'is left out\|has no register for')"
+done
+
 # A fault before the kernel has made its own tables is taken through
 # the image's first ones: said, with the stack it was taken on (the
 # loader's, no core's), and the machine stops.
@@ -611,13 +689,60 @@ LEFT="$(sh "$ROOT/scripts/columen-image.sh" --smoke-left)" || gate_abort "the im
 boot "$LEFT" "$LOG.left"
 check "a processor that is left out: the run ended through the exit port, booted" 33 "$code"
 check "it said why, and the boot core counted without it" 1 \
-    "$( [ "$(has '^columen: processor 2 is left out: Some(Err(OtherRegisters(0)))$')" = 1 ] \
+    "$( [ "$(has '^columen: processor 2 is left out: Some(Err(Counter(ffffffff[0-9a-f]\{8\})))$')" = 1 ] \
         && has "^columen: $((CORES - 1)) of $CORES processors run; " || echo 0)"
 check "the first program was told which processor does not run, and why" 1 \
-    "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 8$' || echo 0)"
+    "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 6$' || echo 0)"
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
         && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away; core 1 answered [1-9]' || echo 0)"
+
+# A processor whose time counter is truly out of step (review finding
+# C-T-14): the machine has the third processor's counter 2000000
+# counts ahead of the others', and then as far behind (not more: a
+# counter set back by more than it has counted reads as one near its
+# end, which is left out too, but says nothing of the size). The image is
+# the plain one, with nothing planted. The processor finds the step,
+# with its direction and its size (at least half of it: the exchanges
+# stop at the first that shows a step past the bound, and what that
+# one took is not counted to the step), says
+# so and is left out; the others run and nothing else fails but the
+# test that counts the processors.
+for step in '+2000000:ffffffffffe[0-9a-f]\{5\}' '-2000000:1[0-9a-f]\{5\}'; do
+    EXTRA="--tsc-offset 2:${step%%:*}" boot "$LOADER" "$LOG.step${step%%2*}"
+    check "a time counter out of step by ${step%%:*}: the run ended through the exit port, booted" 33 "$code"
+    check "the processor found the step, said it and was left out" 1,1 \
+        "$(has "^columen: processor 2 is left out: Some(Err(Counter(${step#*:})))\$"),$(has "^columen: $((CORES - 1)) of $CORES processors run; ")"
+    check "the first program was told, and nothing else of it failed" 1,1,1 \
+        "$(has '^COLUMEN-TEST processors-run FAILED$'),$(has '^COLUMEN-TEST   saw 3 2 6$'),$(has 'FAILED')"
+done
+
+# Whether the fences the time counter is read between order (review
+# finding C-T-15). On an AMD processor that is a setting: one that
+# says they always order is believed; one that does not, on its own,
+# has the register written and read back, and where the write does
+# not hold reads its counter the other way; under a hypervisor, which
+# may refuse the write with a fault, the register is left alone and
+# the counter read the other way. The software machine is each of
+# the four in turn; under KVM the processor's word is taken away and
+# the kernel must go the other way. Everything else passes on each.
+fenced() {
+    kept="$CPU"
+    CPU="$CPU,$1"
+    boot "$LOADER" "$LOG.fence$2"
+    CPU="$kept"
+    check "fences, $1: the run ended through the exit port, booted" 33 "$code"
+    check "the boot said how the time counter is read, and nothing failed" 1,0 \
+        "$(has "^columen: the time counter is read $3"),$(has 'FAILED\|is left out')"
+}
+if [ "$ACCEL" = soft ]; then
+    fenced 'vendor=amd' .says 'between two fences, which the processor says always order$'
+    fenced 'vendor=amd,-lfence-serializing' .hosted 'by the instruction that waits for what came before it: '
+    fenced 'vendor=amd,-lfence-serializing,-hypervisor' .set 'between two fences, which were set to order: '
+    fenced 'vendor=amd,-lfence-serializing,-hypervisor,-de-cfg-lfence' .other 'by the instruction that waits for what came before it: '
+else
+    fenced '-lfence-serializing' .other 'by the instruction that waits for what came before it: '
+fi
 
 # A processor without a timer that is set by a count of the time
 # counter (review finding C-T-7): this image takes the processor to

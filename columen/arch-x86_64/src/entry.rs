@@ -673,6 +673,19 @@ impl Core {
             asm!("ud2", options(nomem, nostack));
         }
     }
+
+    /// Raise the debug exception from where the kernel is. For a
+    /// smoke image, which shows where a stack of an exception's own
+    /// ends.
+    #[cfg(feature = "test")]
+    pub fn debug_trap(&mut self) {
+        // SAFETY: the instruction (INT1) is defined to raise the
+        // debug exception as a trap and do nothing else; the entry
+        // the exception goes to is the kernel's own.
+        unsafe {
+            asm!(".byte 0xf1", options(nomem));
+        }
+    }
 }
 
 /// The frame type, for the image's `columen_trap`.

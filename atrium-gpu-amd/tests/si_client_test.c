@@ -145,6 +145,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -4510,6 +4511,20 @@ copy_listed(void)
 
 /* QUEUE_SUBMIT of `n` copy requests, signalling `so` to `value` (so < 0:
  * nothing). 0 or the errno. `bytes` != 0 overrides blob_size. */
+/* A counter of the rdna2 node (dev.atrium_gpu_amd_rdna2.0.<name>), or ~0u. */
+static u_int
+rdna2_u32(const char *name)
+{
+	char n[96];
+	u_int v;
+	size_t len = sizeof(v);
+
+	snprintf(n, sizeof(n), "dev.atrium_gpu_amd_rdna2.0.%s", name);
+	if (sysctlbyname(n, &v, &len, NULL, 0) != 0)
+		return (~0u);
+	return (v);
+}
+
 static int
 copy_submit(int q, const struct atrium_gpu_copy_op *ops, u_int n,
     uint64_t bytes, int so, uint64_t value)
@@ -4556,6 +4571,292 @@ copy_fill_wait(int q, uint64_t va, uint32_t v, int so, uint64_t *value)
 	if ((r = copy_submit(q, &o, 1, 0, so, ++*value)) != 0)
 		return (r);
 	return (so_wait_val(so, *value, 2000));
+}
+
+/* A minted client of jail `jail` serving `uid`, with room for big copies. */
+static int
+copy_mint(int ctl, int32_t jail, uint32_t uid)
+{
+	struct atrium_gpu_client_open co;
+
+	memset(&co, 0, sizeof(co));
+	co.struct_size = sizeof(co);
+	co.flags = ATRIUM_GPU_CLIENT_OWNER_UID;
+	co.jail_id = jail;
+	co.owner_uid = uid;
+	co.quota.system_bytes = 768ull << 20;
+	co.quota.max_queues = 4;
+	co.out_device_fd = -1;
+	return (ioerr(ctl, ATRIUM_GPU_IOC_CLIENT_OPEN, &co) == 0 ?
+	    co.out_device_fd : -(int)errno);
+}
+
+#define	CB_BIG		(128ull << 20)	/* one copy request */
+#define	CB_SUBS		8		/* 8 x 128 MiB: a queue's 1 GiB in flight */
+#define	CB_QUEUES	3
+
+/*
+ * Two apps, A and B, each a minted client (its own jail and uid). B's copy
+ * work waits on the shared engine behind A's, and B exits. moving=0
+ * (9d, inject SDMA_HANG): A's copy hangs the engine; B's close leaves the
+ * reset to A's own hang check. moving=1 (9e, inject SETTLE_SHORT: a 10 ms
+ * cap): A's work is still moving when B's close reaches the cap, and the
+ * reset is charged to the owner of the ring head, A. Either way: one charge,
+ * to A's uid; none to B (B mints again; A, banned, does not); nothing reset
+ * uncharged. 9e first times A's copies, and checks that the engine's most
+ * (16 queues x 1 GiB) drains in under the 30 s cap at that rate.
+ */
+static char cbw[160];
+#define	CBW(w)	(snprintf(cbw, sizeof(cbw), "%s: %s", t, (w)), cbw)
+
+/* Keeps the shader cores busy (9e's second rate): job `a`, again and again. */
+static volatile int cb_busy_stop;
+static int cb_busy_runs;
+
+static void *
+cb_busy(void *arg)
+{
+	struct job *j = arg;
+	int took;
+
+	while (!cb_busy_stop && job_submit(j, j->out_va) == 0 &&
+	    job_wait(j, 5000, &took) == 0)
+		cb_busy_runs++;
+	return (NULL);
+}
+
+static double
+cb_rate(int q, int so, uint64_t *v, uint64_t sva, uint64_t dva, int *err)
+{
+	struct atrium_gpu_copy_op o = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva,
+	    CB_BIG, 0);
+	struct timeval t0, t1;
+	int k, r = 0, ms;
+
+	gettimeofday(&t0, NULL);
+	for (k = 0; k < CB_SUBS && r == 0; k++)
+		r = copy_submit(q, &o, 1, 0, so, ++*v);
+	if (r == 0)
+		r = so_wait_val(so, *v, 30000);
+	gettimeofday(&t1, NULL);
+	ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 +
+	    (t1.tv_usec - t0.tv_usec) / 1000);
+	*err = r;
+	return (r == 0 && ms > 0 ? (double)(CB_SUBS * (CB_BIG >> 20)) * 1000 /
+	    ms : 0);
+}
+
+/*
+ * mode 0: 9d (inject SDMA_HANG), B behind A's hung copy; 1: 9e (inject
+ * SETTLE_SHORT), B behind A's moving copies, the head's owner charged;
+ * 2: 9f (inject SETTLE_NOHEAD), as 9e but the head never counts as stuck:
+ * one uncharged reset, nobody charged; 3: 9g (SETTLE_SHORT), no B: A closes
+ * its own queues with the work moving, and its own snapshot charges it.
+ */
+static void
+copy_blame_case(int mode, struct job *busy)
+{
+	static const char *const names[] = { "9d copy behind",
+	    "9e copy moving", "9f copy moving, head changing",
+	    "9g copy own close" };
+	const char *t = names[mode];
+	int moving = mode != 0, charged = mode != 2;
+	struct atrium_gpu_copy_op o;
+	struct timeval t0, t1;
+	/* Fresh per run and per mode: a charge bans the jail and the uid. */
+	uint32_t uA = 70000u + (uint32_t)getpid() % 5000u * 8u +
+	    (uint32_t)mode * 2u, uB = uA + 1;
+	int32_t jA = 3000 + getpid() % 5000 * 8 + mode * 2, jB = jA + 1;
+	u_int c0, u0;
+	uint64_t sva = 0, dva = 0, bva = 0, v = 0;
+	int ctl, mA, mB, save = fd, vm = -1, sbo = -1, dbo = -1, so = -1;
+	int q[CB_QUEUES] = { -1, -1, -1 }, nq = moving ? CB_QUEUES : 1;
+	int p1[2], p2[2], cr = EIO, st, r = 0, i, k, ms;
+	double mbs = 0;
+	pid_t pid;
+
+	ctl = open("/dev/atrium-gpu0ctl", O_RDWR);
+	mA = ctl < 0 ? -1 : copy_mint(ctl, jA, uA);
+	mB = ctl < 0 ? -1 : copy_mint(ctl, jB, uB);
+	if (ctl < 0 || mA < 0 || mB < 0) {
+		check(0, "9d/9e: two minted clients", "ctl %d, A %d, B %d", ctl,
+		    mA, mB);
+		goto out;
+	}
+	fd = mA;
+	vm = vm_create();
+	sbo = vm < 0 ? -1 : bo_alloc(CB_BIG, 0);
+	dbo = sbo < 0 ? -1 : bo_alloc(CB_BIG, 0);
+	if (dbo < 0 || vm_bind(vm, sbo, 0, &sva) != 0 ||
+	    vm_bind(vm, dbo, 0, &dva) != 0) {
+		check(0, "9d/9e: A's VM and two 128 MiB BOs", "%s",
+		    strerror(errno));
+		goto out;
+	}
+	for (i = 0; i < nq; i++)
+		q[i] = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+	so = syncobj();
+	if (q[nq - 1] < 0 || so < 0) {
+		check(0, "9d/9e: A's copy queues", "%s", strerror(errno));
+		goto out;
+	}
+	if (moving) {
+		/* The rate: one queue's 1 GiB, 8 x 128 MiB. */
+		mbs = cb_rate(q[0], so, &v, sva, dva, &r);
+		ms = mbs > 0 ? (int)(1024 * 1000 / mbs) : 0;
+		printf("INFO: %s: 1 GiB copied in %d ms (%.0f MiB/s); the "
+		    "engine's most, 16 GiB, would take %.1f s\n", t, ms, mbs,
+		    mbs > 0 ? 16384 / mbs : 0);
+		check(r == 0 && mbs > 0 && 16384 / mbs < 30, "9e copy moving: "
+		    "the engine's most in flight (16 GiB) drains under the "
+		    "30 s settle cap", "%s, %.0f MiB/s", r == 0 ? "ok" :
+		    strerror(r), mbs);
+		/* Under the 10 ms cap B must find A still moving. */
+		check(ms * CB_QUEUES >= 50, CBW("A's queued work outlasts the "
+		    "cap 5 times over"), "%d ms a queue", ms);
+		if (mode == 1 && busy != NULL && busy->q >= 0) {
+			pthread_t th;
+			double mb2;
+			int r2;
+
+			cb_busy_stop = 0;
+			cb_busy_runs = 0;
+			if (pthread_create(&th, NULL, cb_busy, busy) == 0) {
+				mb2 = cb_rate(q[0], so, &v, sva, dva, &r2);
+				cb_busy_stop = 1;
+				(void)pthread_join(th, NULL);
+				printf("INFO: %s: with another client's compute "
+				    "job running (%d runs meanwhile): %.0f "
+				    "MiB/s (%s); 16 GiB would take %.1f s\n", t,
+				    cb_busy_runs, mb2, r2 == 0 ? "ok" :
+				    strerror(r2), mb2 > 0 ? 16384 / mb2 : 0);
+			}
+		}
+	}
+	if (mode == 3) {
+		c0 = rdna2_u32("copy_charges");
+		u0 = rdna2_u32("copy_uncharged");
+		o = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CB_BIG, 0);
+		for (i = 0; i < nq && r == 0; i++)
+			for (k = 0; k < CB_SUBS && r == 0; k++)
+				r = copy_submit(q[i], &o, 1, 0, -1, 0);
+		for (i = 0; i < nq; i++) {
+			close(q[i]);
+			q[i] = -1;
+		}
+		check(r == 0 && rdna2_u32("copy_charges") == c0 + 1 &&
+		    rdna2_u32("copy_charge_uid") == uA, CBW("A's own close at "
+		    "the cap, holding the head, is charged to A"), "%s; charges "
+		    "%u -> %u, uid %u (A %u)", strerror(r), c0,
+		    rdna2_u32("copy_charges"), rdna2_u32("copy_charge_uid"), uA);
+		check(rdna2_u32("copy_uncharged") == u0, CBW("no uncharged "
+		    "reset"), "%u -> %u", u0, rdna2_u32("copy_uncharged"));
+		goto out;
+	}
+	if (pipe(p1) != 0 || pipe(p2) != 0)
+		goto out;
+	pid = fork();
+	if (pid == 0) {
+		int bvm, bbo, bq, go;
+
+		fd = mB;
+		close(p1[0]);
+		close(p2[1]);
+		bvm = vm_create();
+		bbo = bvm < 0 ? -1 : bo_alloc(4096, 0);
+		bq = bbo < 0 || vm_bind(bvm, bbo, 0, &bva) != 0 ? -1 :
+		    queue_create2(bvm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		cr = bq < 0 ? 1000 + errno : 0;
+		(void)write(p1[1], &cr, sizeof(cr));
+		if (read(p2[0], &go, sizeof(go)) == sizeof(go) && cr == 0) {
+			o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, bva, 4096, 0x42u);
+			cr = copy_submit(bq, &o, 1, 0, -1, 0);
+		}
+		(void)write(p1[1], &cr, sizeof(cr));
+		_exit(0);	/* its close, with that work queued, is the test */
+	}
+	close(p1[1]);
+	close(p2[0]);
+	if (pid < 0 || read(p1[0], &cr, sizeof(cr)) != sizeof(cr) || cr != 0) {
+		check(0, "9d/9e: B's VM and copy queue", "B: %d", cr);
+		close(p2[1]);
+		close(p1[0]);
+		if (pid > 0)
+			(void)waitpid(pid, &st, 0);
+		goto out;
+	}
+	c0 = rdna2_u32("copy_charges");
+	u0 = rdna2_u32("copy_uncharged");
+	v = 0;
+	close(so);
+	so = syncobj();
+	if (moving) {
+		o = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CB_BIG, 0);
+		for (i = 0; i < nq && r == 0; i++)
+			for (k = 0; k < CB_SUBS && r == 0; k++)
+				r = copy_submit(q[i], &o, 1, 0,
+				    i == nq - 1 && k == CB_SUBS - 1 ? so : -1,
+				    i == nq - 1 && k == CB_SUBS - 1 ? ++v : 0);
+	} else {
+		o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva, 4096,
+		    0x4a4e4721u);	/* RDNA2_INJECT_SDMA_MARK */
+		r = copy_submit(q[0], &o, 1, 0, so, ++v);
+	}
+	gettimeofday(&t0, NULL);
+	k = 1;
+	(void)write(p2[1], &k, sizeof(k));
+	close(p2[1]);
+	if (read(p1[0], &cr, sizeof(cr)) != sizeof(cr))
+		cr = EIO;
+	close(p1[0]);
+	(void)waitpid(pid, &st, 0);
+	gettimeofday(&t1, NULL);
+	ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 +
+	    (t1.tv_usec - t0.tv_usec) / 1000);
+	check(r == 0 && cr == 0, CBW("A's work submitted, B's queued behind it"), "A %s, B %d", strerror(r), cr);
+	r = so_wait_val(so, v, 30000);
+	check(r == EIO, CBW("A's work fails with EIO (the engine reset)"),
+	    "%s", r == 0 ? "signalled" : strerror(r));
+	check(ms < 30000, CBW("B's exit ended before the settle cap"),
+	    "%d ms", ms);
+	check(rdna2_u32("copy_charges") == c0 + (charged ? 1 : 0) &&
+	    (!charged || rdna2_u32("copy_charge_uid") == uA), charged ?
+	    CBW("one charge, to A") : CBW("no charge"), "charges %u -> %u, last uid %u (A %u, B %u)", c0,
+	    rdna2_u32("copy_charges"), rdna2_u32("copy_charge_uid"), uA, uB);
+	check(rdna2_u32("copy_uncharged") == u0 + (charged ? 0 : 1), charged ?
+	    CBW("no uncharged reset") : CBW("one uncharged reset"),
+	    "%u -> %u", u0, rdna2_u32("copy_uncharged"));
+	k = copy_mint(ctl, jB, uB);
+	check(k >= 0, CBW("B is not banned (it mints again)"), "%s",
+	    k >= 0 ? "ok" : strerror(-k));
+	if (k >= 0)
+		close(k);
+	k = copy_mint(ctl, jA + 100000, uA);
+	check(charged ? k == -EBUSY : k >= 0, charged ?
+	    CBW("A is banned (its uid cannot mint)") :
+	    CBW("A is not banned (it mints again)"), "%s",
+	    k >= 0 ? "minted" : strerror(-k));
+	if (k >= 0)
+		close(k);
+out:
+	for (i = 0; i < CB_QUEUES; i++)
+		if (q[i] >= 0)
+			close(q[i]);
+	if (so >= 0)
+		close(so);
+	if (dbo >= 0)
+		close(dbo);
+	if (sbo >= 0)
+		close(sbo);
+	if (vm >= 0)
+		close(vm);
+	fd = save;
+	if (mA >= 0)
+		close(mA);
+	if (mB >= 0)
+		close(mB);
+	if (ctl >= 0)
+		close(ctl);
 }
 
 static void
@@ -4715,47 +5016,116 @@ copy_queue(struct job *a)
 	/* The compute queue beside it. */
 	run_clean(a, "9c copy: a compute queue runs on beside copy work");
 
-	/* A copy into a read-only binding faults: EIO, queue lost. */
+	/*
+	 * A copy names bound memory only (fe/vm.rs copy_claim): into a
+	 * read-only binding, from an unmapped VA, or into the window where
+	 * nothing is bound, it is refused at submit with EINVAL, and the queue
+	 * runs on. (Such an access would fault, and a faulting access goes to
+	 * the hubs' fault-default page, which every VM shares.)
+	 */
 	memset(page, 0, sizeof(page));
 	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, rva, 4096, 0);
 	r = copy_submit(q, ops, 1, 0, so, ++value);
 	if (r == 0)
-		r = so_wait_val(so, value, 5000);
-	check(r == EIO, "9c copy: a copy into a read-only binding fails "
-	    "with EIO", "%s", r == 0 ? "signalled" : strerror(r));
+		(void)so_wait_val(so, value, 5000);
+	else
+		value--;
+	check(r == EINVAL, "9c copy: a copy into a read-only binding is "
+	    "refused with EINVAL", "%s", r == 0 ? "accepted" : strerror(r));
 	n = bo_xfer_at(rbo, page, sizeof(page), 0);
 	for (k = 0, bad = 0; n == 0 && k < 1024; k++)
 		bad += page[k] != 0;
 	check(n == 0 && bad == 0, "9c copy: the read-only BO is unchanged",
 	    "%d words changed", bad);
-	r = copy_submit(q, ops, 1, 0, -1, 0);
-	check(r == EIO, "9c copy: the lost copy queue refuses new work",
-	    "%s", r == 0 ? "accepted" : strerror(r));
-	/* A failed syncobj stays failed: a fresh one from here. */
-	close(so);
-	so = syncobj();
-	value = 0;
-
-	/* A new copy queue on the same VM; then a fault from unmapped VA. */
-	q2 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
-	n = q2 < 0 ? errno : 0;
-	r = q2 < 0 ? 0 : copy_fill_wait(q2, dva, 0x2222u, so, &value);
-	check(n == 0 && r == 0, "9c copy: a new copy queue on the faulted "
-	    "VM runs", "create %s, fill %s", n == 0 ? "ok" : "failed",
-	    r == 0 ? "ok" : strerror(r));
 	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva + (1ull << 30), dva, 8192,
 	    0);
-	r = q2 < 0 ? EBADF : copy_submit(q2, ops, 1, 0, so, ++value);
+	r = copy_submit(q, ops, 1, 0, -1, 0);
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva + (1ull << 30), 4096, 1);
+	n = copy_submit(q, ops, 1, 0, -1, 0);
+	check(r == EINVAL && n == EINVAL, "9c copy: a copy from, and a fill "
+	    "into, VA where nothing is bound are refused with EINVAL", "%s, %s",
+	    r == 0 ? "accepted" : strerror(r), n == 0 ? "accepted" :
+	    strerror(n));
+	r = copy_fill_wait(q, dva, 0x2222u, so, &value);
+	check(r == 0, "9c copy: the queue runs on after the refusals", "%s",
+	    strerror(r));
+	/* A client may not unbind what a pending copy uses: EBUSY. */
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CQ_BIG, 0);
+	for (k = 0, n = 0; k < 8 && n == 0; k++)
+		n = copy_submit(q, ops, 1, 0, so, ++value);
+	if (n != 0)
+		value--;
+	r = vm_unbind(vm, dbo, 0);
 	n = r;
-	if (r == 0)
-		r = so_wait_val(so, value, 5000);
-	check(n == 0 && r == EIO, "9c copy: a copy from unmapped VA is "
-	    "accepted, then fails with EIO", "submit %s, then %s",
-	    n == 0 ? "ok" : "refused", r == 0 ? "signalled" : strerror(r));
+	(void)so_wait_val(so, value, 5000);
+	check(r != 0 && n == EBUSY, "9c copy: unbinding a BO a pending copy "
+	    "writes is refused with EBUSY", "%s", r == 0 ? "unbound (the "
+	    "copies may have landed first: rerun)" : strerror(n));
+	if (r == 0 && vm_bind(vm, dbo, 0, &dva) != 0)
+		check(0, "9c copy: rebind", "%s", strerror(errno));
+	q2 = -1;
 	close(so);
 	so = syncobj();
 	value = 0;
 
+	/*
+	 * With inject 0x10000 (SI_COPY_UNCHECKED=1: copies not checked
+	 * against the bindings) a copy can fault again: the fault stays in
+	 * its VM. A copy into the read-only binding fails with EIO and loses
+	 * its queue, the BO is unchanged, and another VM's copy queue runs.
+	 */
+	if (getenv("SI_COPY_UNCHECKED") != NULL) {
+		int vm2, q5, bo2, r2, so2 = syncobj();
+		uint64_t va2, v2 = 0;
+
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, rva, 4096, 0);
+		r = q4 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		r = q4 < 0 ? errno : copy_submit(q4, ops, 1, 0, so, ++value);
+		if (r == 0)
+			r = so_wait_val(so, value, 5000);
+		check(r == EIO, "9c copy unchecked: a copy into a read-only "
+		    "binding faults, EIO", "%s", r == 0 ? "signalled" :
+		    strerror(r));
+		n = bo_xfer_at(rbo, page, sizeof(page), 0);
+		for (k = 0, bad = 0; n == 0 && k < 1024; k++)
+			bad += page[k] != 0;
+		check(n == 0 && bad == 0, "9c copy unchecked: the read-only BO "
+		    "is unchanged", "%d words changed", bad);
+		r = q4 < 0 ? EBADF : copy_submit(q4, ops, 1, 0, -1, 0);
+		check(r == EIO, "9c copy unchecked: the faulted queue is lost",
+		    "%s", r == 0 ? "accepted" : strerror(r));
+		vm2 = vm_create();
+		q5 = vm2 < 0 ? -1 : queue_create2(vm2,
+		    ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		bo2 = bo_alloc(4096, 0);
+		r2 = q5 < 0 || bo2 < 0 || vm_bind(vm2, bo2, 0, &va2) != 0 ? EIO :
+		    copy_fill_wait(q5, va2, 0x7777u, so2, &v2);
+		check(r2 == 0, "9c copy unchecked: another VM's copy queue runs "
+		    "after the fault", "%s", strerror(r2));
+		if (q4 >= 0)
+			close(q4);
+		q4 = -1;
+		if (q5 >= 0)
+			close(q5);
+		if (bo2 >= 0)
+			close(bo2);
+		if (vm2 >= 0)
+			close(vm2);
+		if (so2 >= 0)
+			close(so2);
+		close(so);
+		so = syncobj();
+		value = 0;
+	}
+	if (getenv("SI_COPY_BEHIND") != NULL && *getenv("SI_COPY_BEHIND") == '1')
+		copy_blame_case(0, NULL);
+	/* SI_COPY_MOVING=1 (9e then 9g), =2 (9f): see copy_blame_case. */
+	if (getenv("SI_COPY_MOVING") != NULL && *getenv("SI_COPY_MOVING") == '1') {
+		copy_blame_case(1, a);
+		copy_blame_case(3, NULL);
+	}
+	if (getenv("SI_COPY_MOVING") != NULL && *getenv("SI_COPY_MOVING") == '2')
+		copy_blame_case(2, NULL);
 	/* Close a queue with 9 MiB in flight, then copy on a new one. */
 	q3 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
 	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CQ_BIG, 0);

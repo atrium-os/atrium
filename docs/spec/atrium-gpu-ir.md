@@ -117,6 +117,19 @@ faster form).
    leaves, as a `return` case in a `switch`) reconverges where the arms that
    stay meet (`merge_of_staying`). Tests: `atrium-gir/tests/loop_return.rs`
    (results per lane, lanes leaving by different exits in one wave).
+   The builder checks its own answer against the CFG and refuses the shader
+   (`Malformed`) rather than guess: every edge out of a loop goes to one of
+   its named exits, every path from every exit reaches the block where they
+   are said to meet, and with no such block no exit's code runs off its end.
+   A branch or switch with no post-dominator is checked the same way: arms
+   that leave the loop, even to one and the same exit, don't count as
+   staying; every arm that stays must reach the block where they meet; no
+   block before it is reached from two arms. Arms that meet in two separate
+   groups are refused.
+   The backstop for a merge `merge_of_staying` misses is `block_body`: it
+   refuses any block emitted twice in the function unless it is in `dup_ok`.
+   Its `translated` set must stay one set for the whole function, never one
+   per region, or a missed merge would compile wrong instead of failing.
 4. **Structurisation check.** If the CFG does not fit the region tree, fail
    loudly with the SPIR-V offset. No structuriser rewrites in V1: Slang's
    output is structured.

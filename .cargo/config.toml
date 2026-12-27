@@ -6,6 +6,9 @@
 # as a cross target, so we drive the linker ourselves.
 #
 # - Scrt1.o provides _start + `environ` + __progname (needed by libc).
+#   Only a program may have it: `linker` below is scripts/cross-link/rust-lld, a
+#   wrapper that drops Scrt1.o from a -shared link, or the library would get a
+#   private `environ` that nothing sets (scripts/cross-link-vm-check.sh).
 # - crti.o / crtn.o bracket the .init / .fini sections.
 # - crtbeginS.o / crtendS.o register C++ static dtors etc. (S = shared/PIE).
 # - --dynamic-linker is FreeBSD's rtld, NOT Linux's /lib/ld-linux-*.
@@ -17,7 +20,7 @@
 build-dir = "{cargo-cache-home}/atrium-build"
 
 [target.aarch64-unknown-freebsd]
-linker = "rust-lld"
+linker = "scripts/cross-link/rust-lld"
 rustflags = [
     "-C", "link-arg=--sysroot=/Users/girivs/src/bsd/sysroot",
     "-C", "link-arg=-L/Users/girivs/src/bsd/sysroot/lib",
@@ -42,7 +45,7 @@ build-std = ["std", "panic_abort"]
 # separate tree pulled from an amd64 guest. In the cloud, cloud-vm.sh's
 # CROSS_RUSTFLAGS (ARCH=amd64) replaces these Mac paths.
 [target.x86_64-unknown-freebsd]
-linker = "rust-lld"
+linker = "scripts/cross-link/rust-lld"
 rustflags = [
     "-C", "link-arg=--sysroot=/Users/girivs/src/bsd/sysroot-amd64",
     "-C", "link-arg=-L/Users/girivs/src/bsd/sysroot-amd64/lib",

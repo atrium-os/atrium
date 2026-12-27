@@ -5500,7 +5500,7 @@ Review of 2de36fe (no High). Asked for and built:
     now prints such lines. Open until it comes again or a cause is
     found.
     **C-F-4 (the reviewer's name for it, Medium; the kernel's own,
-    fixed, not reviewed).** Caught by a loop of smoke runs with
+    fixed; accepted by the reviewer at aa28c3cc).** Caught by a loop of smoke runs with
     every log kept: 3 of 18. Always the image for a machine without
     a timer set by the time counter (`once`), and always
     `processors-run`: a started processor left out with
@@ -5569,7 +5569,7 @@ Review of 2de36fe (no High). Asked for and built:
     while the host's clock is slewed (or the host has given up the
     counter as its clock source, which it had not). The host's
     time service is to be read on the next run on the box.
-    **C-T-13 (the reviewer's, Low; fixed, not reviewed).** The
+    **C-T-13 (the reviewer's, Low; fixed; closed by the reviewer).** The
     wait of one measurement had no upper bound: on a host where a
     reading takes 20 µs it was a third of a second, twelve times
     and for each processor, and at a millisecond minutes, silently.
@@ -5586,30 +5586,244 @@ Review of 2de36fe (no High). Asked for and built:
     `a_measurement_of_a_timer_waits_a_tenth_of_a_second_at_most`
     (fails with the bound planted away: the wait is five times
     that).
-    **C-T-14 (the reviewer's, Medium if true; answered: not the
-    cause of the early timers; a comparison of counters is owed).**
-    The question: deadlines are in one kernel time, each core's
-    timer is set against its own counter, and deadlines move
-    between cores; do counters that are out of step make a timer
-    early? No, as built. The kernel's time is the highest count
-    any core has told it (`Kernel::advance` takes the maximum),
-    and the interrupt path reads the firing core's own counter and
-    tells the kernel before `expire` judges "early". A timer set
-    by a count of the counter fires when that core's counter has
-    reached the count, so the time `expire` sees is at least the
-    count whatever the other cores' counters say. A core that is
-    behind ends a wait late by the step; a core that is ahead
-    pushes the time on for all. An early interrupt in that mode
-    is therefore the machine's: the timer fired before the core's
-    counter reached what was written. What is true in the
-    finding: nothing measures the step, and the hardware spec's
-    row Q-11 said `TSC_ADJUST` was read and said, which was never
-    built; the row is corrected. Owed: a comparison at a started
-    processor's arrival (the boot processor's count, the started
-    one's, the boot processor's again: a count that goes back is
-    a step of at least that much), printed in every boot, and a
-    bound past which the processor is left out; it needs a run
-    under KVM and, to test it, a Vaahana processor with an offset.
+    **C-T-14 (the reviewer's, Medium; built; closed by the reviewer at 113d6663).**
+    Deadlines are in one kernel time, each core's timer is set
+    against its own counter, and deadlines move between cores. My
+    first answer was that counters out of step make a timer late
+    and never early, because the kernel's time is the highest
+    count any core told it and `expire` judges after the firing
+    core told its own. The reviewer: true in kernel time and not
+    in real time. A core whose counter is ahead by s fires a
+    deadline s early in real time and the early check is silent,
+    since the check reads the same counter; and it pushes the time
+    on for every other core by s at once. Medium, both ways.
+    Built: at its arrival a started processor sets its counter
+    beside the boot processor's (hardware spec §10zj,
+    `others::Apart`: its reading, the boot processor's, its
+    reading again, sixteen times), says the result in every boot,
+    and is left out past a 65536th of a second
+    (`Left::Counter`). No offset is kept and applied (the
+    reviewer's other way, and its second point, an early check
+    corrected by the offset): past the bound there is no such
+    core, within it the error is the bound at most, and the
+    exchanges say how small a step they would have missed. Tests:
+    `a_processor_whose_time_counter_is_out_of_step_is_seen_and_left_out`;
+    the smoke run, on a Vaahana machine with the third
+    processor's counter 2,000,000 counts ahead and then behind
+    (its `--tsc-offset`, made for this by the Vaahana thread, PR
+    173): the step is said with its direction, within an
+    exchange's length, the processor is left out and nothing else
+    fails; in every other boot both started processors say they
+    are in step as far as about a thousand counts say (a
+    microsecond on the software machine). The Vaahana thread ran
+    08de14f7, without the check, on that machine: four deadline
+    tests failed with the counter 50 ms ahead, none with it
+    behind. A step that appears after the arrival: see below.
+    **Under KVM (2026-12-27, three boots at 1208cd23 on the box,
+    Vaahana 26c5684, load 1.2 to 1.8, no other guest): 232 of 232
+    each.** Every started processor in step with the boot
+    processor's counter as far as 220 to 1,232 counts say (50 to
+    280 ns at 4.4e9 a second), after one exchange, two at most.
+    The machine's offset of 2,000,000 counts on the third
+    processor, by KVM's own per-processor offset (its first run
+    anywhere): `Counter(ffffffffffe17d38)` and `Counter(1e834c)`,
+    the same in all three within a few hundred counts, the
+    processor left out, nothing else failed. The fences: "the
+    processor says always order" on this Zen processor; with the
+    word taken away, read by `RDTSCP`, as under any hypervisor.
+    No core's counter seen behind another's (0 counts). No timer
+    interrupt before its count in any image (0 of 0), and the
+    count-down timer's rate 61,011,699 to 61,012,821 (0.002%).
+    The lock: 60,456 to 78,144 counts for an entry that zeroed a
+    whole step, 117,304 to 174,944 for one that zeroed nothing,
+    638,132 to 662,772 the longest (the 4 KiB `Retype`, as
+    before): the two fences a reading now costs do not show.
+    Logs `~/atrium-vm/columen-h4/committed-1208cd23/`.
+    **The early timers of 26 December, what the host says.** Its
+    clock is kept by `systemd-timesyncd` against one server with
+    a delay of 288 ms and a jitter of 85 ms, offset 36 ms at the
+    time of reading; no entry of the time service and no kernel
+    line on clocks between 20:30Z and 21:30Z that day. Nothing
+    there shows a step or a slew at 20:50Z, and nothing rules one
+    out: a slew of that service is not logged. Still open, not
+    reproduced in nine boots since.
+    **C-T-15 (the reviewer's, Medium; built; closed by the reviewer).**
+    `RDTSC` is not ordered with the loads and stores around it:
+    the reading after an exchange could be made before the load
+    of the answer finished, and the bounds came out too narrow.
+    Built: every reading of the counter is `LFENCE`, `RDTSC`,
+    `LFENCE` (`Core::time`), the measurement of the count-down
+    timer included. No host test can show a fence: the control is
+    the instruction itself, and the exchanges' own account (the
+    software machine's exchanges still allow about a thousand
+    counts, as before). The reviewer's Low on it, built: on an
+    AMD or Hygon processor the boot asks whether `LFENCE` orders
+    (CPUID 0x8000_0021 EAX bit 2), sets the register that makes
+    it (0xc001_1029 bit 1) where that is not said and reads it
+    back, and where the write does not hold reads the counter by
+    `RDTSCP`; it says which. Each path runs once in the smoke run
+    on Vaahana's machine options made for it, and the pure
+    function has its host test. My first build kept the choice in
+    a global word; the smoke run's check that the kernel's image
+    has no writable segment caught it, and it is a word of each
+    core's own state now.
+    Two Lows of the reviewer on that, built: only an Intel
+    processor is taken at its maker's word, and one of a maker
+    the kernel does not know reads by `RDTSCP` (before, every
+    maker but AMD and Hygon passed as ordering); and the register
+    is not written under a hypervisor, which may refuse it with a
+    fault that would stop the boot, nor on a processor before
+    family 10h, which has none. The reviewer asked for an access
+    that survives the fault; the kernel has none, and I chose not
+    to write where a fault can come over building one for this
+    single use. It costs nothing in safety (the other way is in
+    order on any processor) and a few cycles a reading there.
+    The exchanges are adaptive (the reviewer's answer to my
+    question): they go on until they place the difference within
+    half the bound or show a step past it, 64 at most, and the
+    line says how many (2 or 3 on the software machine).
+    **C-T-16 (the reviewer's, Medium; built; closed by the reviewer).** An
+    exchange that could not tell passed as in step: `step()` is
+    nought whenever nought lies between the two bounds, however
+    wide. Built: `Apart::in_step` wants all that the exchanges
+    allow within the bound (`may_be`), and a processor that fails
+    that, or was never answered, is left out with `Left::Unsure`.
+    The test's slow answers (a step of 3,000 under answers of
+    5,000, a bound of 4,000) are refused; the boot's line says
+    what the exchanges allow.
+    **A step after the arrival (the reviewer's, Low; half
+    built).** Every count the kernel is told is read under its
+    lock, so one below an earlier one proves a core behind
+    another. `Kernel::advance` keeps the most (`went_back`;
+    lockstep test
+    `a_count_below_an_earlier_one_is_kept_account_of`); a test
+    image says it and fails past twice the bound; the smoke run
+    checks the line (0 in every boot). Built since (the gate for
+    the first image that is not a test image): any image stops
+    the machine when a count lay below an earlier one by more
+    than twice the bound, at the end of the entry that saw it or
+    where an idle core looks at its queue; the smoke image
+    `--smoke-back` has a started core write its counter back by a
+    hundredth of a second and the machine stops, said by that
+    core (Vaahana honours the write from its PR 174 on, made for
+    this). Reviewed at 1cf9cc77 (2026-12-27): accepted; twice
+    the bound is the least that does not stop a healthy machine.
+    **C-T-17 (Low, the reviewer's; built 2026-12-27; reviewed at
+    51851340 and closed as Low with the hole named below; the
+    stop's turn at the serial line and the overflow of an
+    exception's own stack were accepted with it).** The stop above comes after the fact. A core
+    whose counter steps *forward* fires its own deadlines early
+    and runs what they wake, and nothing sees it until another
+    core enters the kernel after it; on a machine whose other
+    cores sleep that can be long. (A core set back is harmless
+    until it enters and seen when it does.) The reviewer's first
+    cure was an entry every 10 ms; the kernel has no tick by an
+    accepted decision (kernel spec §8), and the cure built needs
+    none, with the reviewer's agreement: each core keeps what
+    the register for its counter's adjustment (`IA32_TSC_ADJUST`,
+    where CPUID leaf 7 says it is there) held when the core
+    started, and reads it before it tells the kernel the time:
+    in `call::entered`, which every entry from a program goes
+    through, and where an idle core wakes (`Machine::
+    counter_stands`). A write of the counter moves the register
+    and a write of the register moves the counter, so both show.
+    A change breaks the machine (`Broken::CounterMoved`): the
+    kernel is not told the new time, no deadline is looked at,
+    and the machine stops with "a processor's time counter was
+    written after it started", said by the core whose counter it
+    was. The boot says whether the register is watched, and a
+    started core without it says so. Checks: hal test
+    `a_time_counter_that_was_written_is_seen_where_its_
+    adjustment_is_watched`; two smoke images
+    (`--smoke-forward`, `--smoke-forward-adjust`) have the first
+    started core set its counter forward by a hundredth of a
+    second by either write, and the machine stops at that core's
+    next entry with that line and no other. `--smoke-back` now
+    has its core take the register as it is after the write, so
+    that it still shows the check between cores. What stays
+    open, Low: a hypervisor that moves a virtual processor's
+    counter (nothing shows in the guest), a processor without
+    the register, and a counter that drifts; for those the stop
+    between cores is the backstop, after the fact. Not shown: an
+    early expiry counted as none (the smoke images stop before
+    any summary; the stop's own line is the evidence). The
+    reviewer's two checks: a timer interrupt that arrives while a
+    program runs comes through `call::entered` like every entry
+    from a program (`Entry::Interrupt`), so the register is read
+    first; and the second reading of the time within an
+    interrupt's entry (`interrupted`) does reach
+    `Kernel::advance`, so it has the look in front of it too
+    (built after the review). Owed: what the read costs an entry
+    under KVM, measured with and without it.
+    Under KVM (three runs at e66c3d2e, the box's Ryzen 9 9900X,
+    which has the register, as its guests do): the machine
+    stopped in all six boots of the two images, said by core 1
+    with that line. Two checks of each run missed all the same:
+    the core that stops the machine wrote without the serial
+    line's turn, the boot core was writing the first program's
+    lines at that moment, and the two came out mixed byte by
+    byte (the software machine never showed it; `--smoke-back`
+    stops at the same place and passed nine boots by luck).
+    Built for it (mine, Low, not reviewed): the core that claims
+    the stop takes the turn before its first line and keeps it
+    (`said_first`); it waits for the turn as long as a line does
+    and no longer, so a core that died with the turn still holds
+    nothing up.
+    With it (three runs at b982a19a, load 2 to 3): 249 of 249
+    each; in all twelve logs of images that stop, the line that
+    says who stops the machine and the line that says why are
+    whole, each on a line of its own. The overflow of the debug
+    exception's own stack was a double fault at
+    0xfffffffec000ef48 in all six KVM boots of the two rounds.
+    Under KVM (three boots at 34c12a05, Vaahana aea4980, load
+    under 1.5): the counter set back stopped the machine in all
+    three, said by core 1. Two runs 239 of 239; the third missed
+    one check, and the check was wrong: with the counter of the
+    third processor 2,000,000 ahead, the kernel said
+    `Counter(ffffffffffe407c4)`, 1,833,020 at least, and left the
+    processor out, where the smoke's pattern wanted a number
+    within 65,536 of 2,000,000. The exchanges stop at the first
+    one that shows a step past the bound, and that one had taken
+    167,000 counts (38 µs: the host took the processor away in
+    it). "At least" is what the kernel says and it was true. The
+    pattern now takes any step of that direction between
+    1,048,576 and 2,097,151 counts. The host's clocks are kept
+    beside every serial log now (Vaahana's `--clock-trace`, its
+    first run): in the main boot the host's clock ran 11 parts in
+    a million against the unslewed one, steadily, no step.
+    **The stack of a started core (owed Low from the review of
+    the stacks; built; reviewed at 1cf9cc77 and closed).** `--smoke-overflow-other`:
+    the first started core runs its stack over. A double fault on
+    that core's own stack for it, at an address in the page below
+    that core's call stack (0xfffffffec0020...), not the boot
+    core's; core 1 says it stops the machine.
+    **The same on a stack an exception has for itself (owed from
+    the same review; built 2026-12-27, not reviewed).**
+    `--smoke-overflow-own`: the kernel raises the debug exception
+    from its own code (`INT1`, one more `unsafe` line in the
+    architecture crate, test builds only) and the entry runs the
+    stack over. The double fault names an address in the page
+    below the debug exception's stack (0xfffffffec000e...; that
+    stack is the highest of the four, so the page below it is the
+    one above the machine check's), and is taken on its own
+    stack. Shown for the debug exception's stack only, on the
+    boot core only: the three others have the same shape by the
+    same loop (`columen-kernel` `own.rs`), and a stack overrun
+    inside the double fault's own entry is a reset, which nothing
+    can say.
+    The bound is in the ABI (`COUNTER_STEP_PART`).
+    **The row that claimed what was not built (Low, the kernel's
+    own slip, found by the reviewer's question; fixed).** The
+    hardware spec's row Q-11 said a started processor's
+    `TSC_ADJUST` "is read and said if it is not the boot
+    processor's". No code ever read it; the row was written with
+    the design and never set against the build. Corrected with
+    C-T-14. The check that would have caught it: the as-built
+    sections are compared with the code by the ABI test only for
+    names in backticks that are in the ABI; a quirk row's
+    "handled" column is prose. Each row of the quirks table now
+    owes a test name or the words "not built" when it is next
+    touched.
   - **The hint that says "ask now", and C-IPC-7 (the reviewer's, on
     the design note; built so that it cannot arise; not reviewed).**
     Kernel spec §6.2d: word 252 of a server's message buffer is one

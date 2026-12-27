@@ -299,6 +299,9 @@ struct rdna2_softc {
 	struct mtx		sdma_mtx;	/* the SDMA0 ring */
 	bool			sdma_wedged;	/* halted: copy work fails */
 	u_int			sdma_resets;	/* engine resets after a hang */
+	u_int			copy_charges;	/* of those, charged to an app */
+	uint32_t		copy_charge_uid; /* the last one's uid */
+	u_int			copy_uncharged;	/* resets at a close, uncharged */
 	struct rdna2_cq_track	*cq_live[16];	/* by window slot, sdma_mtx */
 	bool			copy_on;	/* copy queues offered */
 	uint32_t		cq_slots;	/* kernel IB windows in use */
@@ -367,8 +370,20 @@ struct rdna2_softc {
 /* The cleaner's pages are mapped the old way: at the first clean, with no
  * GART flush after (the negative control for rdna2_clean_prepare). */
 #define RDNA2_INJECT_CLEAN_LATE	0x4000
+/* (0x8000: rdna2-dummy-page's.) Copy requests are not checked against the
+ * VM's bindings (fe/vm.rs copy_claim): a client's copy can fault again, so
+ * si_client_test checks the fault stays inside its VM. */
+#define RDNA2_INJECT_COPY_UNCHECKED 0x10000
+/* A settle wait's cap is 10 ms, not RDNA2_FE_SETTLE_MS, and the ring head
+ * counts as stuck at once (RDNA2_FE_HEAD_MS 0): si_client_test 9e and 9g
+ * reach the cap behind copy work that is still moving, and it is charged
+ * to the head's owner. */
+#define RDNA2_INJECT_SETTLE_SHORT 0x20000
+/* As SETTLE_SHORT, but the head never counts as stuck: si_client_test 9f,
+ * the cap reached while the head keeps changing (reset uncharged). */
+#define RDNA2_INJECT_SETTLE_NOHEAD 0x40000
 /* sysctl dummy_plant works (EPERM without this bit, set at attach): the
- * handover check's positive control. (0x10000 to 0x40000: rdna2-copy-bound's.) */
+ * handover check's positive control. */
 #define RDNA2_INJECT_DUMMY_PLANT 0x80000
 /* Failed cleans (driver faults) in a window after which none is tried. */
 #define RDNA2_CLEAN_FAULTS_MAX	3
@@ -529,6 +544,8 @@ bool	rdna2_sdma_quiesce(struct rdna2_softc *sc);
 void	rdna2_sdma_restore(struct rdna2_softc *sc, bool was_on);
 int	rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on);	/* hq_mtx */
 bool	rdna2_sdma_done(uint32_t seq);
+uint32_t	rdna2_sdma_rptr(struct rdna2_softc *sc);
+uint32_t	rdna2_sdma_next(void);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
 bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);
 void	rdna2_sdma_wedge(struct rdna2_softc *sc);

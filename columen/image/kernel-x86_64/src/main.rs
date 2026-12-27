@@ -36,7 +36,7 @@ use columen_kernel::others::{self, Expect};
 use columen_kernel::trap::{self, trap, Entry, Places, Told, Trapped};
 use columen_kernel::{Booted, Facts, Platform};
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// One core's hardware as the kernel proper drives it.
 type Hw = columen_hal::x86_64::Machine<Core>;
@@ -152,6 +152,9 @@ impl Platform for Machine {
     }
     fn time(&self) -> u64 {
         self.core.time()
+    }
+    fn order_otherwise(&mut self) {
+        self.core.order_by_rdtscp();
     }
     #[cfg(feature = "smoke")]
     fn waived(&self) -> &'static [columen_hal::features::Feature] {
@@ -337,6 +340,13 @@ struct Wake {
     /// Why it is left out, if it is, as the boot information says
     /// it (`columen_abi::boot::left`), written before it says so.
     why: AtomicU32,
+    /// The exchange of time counters (`others::Apart`): the started
+    /// processor counts `asks` up, the core that started it writes
+    /// its own count into `theirs` and then the same number into
+    /// `answers`.
+    asks: AtomicU32,
+    answers: AtomicU32,
+    theirs: AtomicU64,
     /// Its number, as the firmware lists the processors, and its
     /// number at its interrupt controller.
     number: u32,
@@ -357,6 +367,33 @@ struct Wake {
     /// The pages for its own state.
     own: u64,
 }
+
+/// What a core says that stops the machine for a time counter out
+/// of step.
+/// Why the machine stops when a core finds its time counter written
+/// since it started (review finding C-T-17).
+const MOVED: &str = "a processor's time counter was written after it started";
+
+const BEHIND: &str =
+    "a core's time counter was behind another's by more than the processors' counters may differ";
+
+/// Whether a core's time counter was seen behind another's by more
+/// than two cores in step with the boot processor's can differ:
+/// every count the kernel is told is read under its lock, so on a
+/// machine whose counters are in step none lies below an earlier
+/// one. A counter that fell out of step after the processors
+/// started (review finding C-T-14) ends waits early or late, and
+/// which core it is cannot be told from here: the machine stops.
+fn out_of_step<M: columen_core::Mem>(facts: &Facts, kernel: &columen_core::Kernel<M>) -> bool {
+    let most = facts.time.map_or(u64::MAX, |(hz, _)| {
+        (hz / others::STEP_PART).saturating_mul(2)
+    });
+    kernel.went_back() > most
+}
+
+/// How often a started processor looks for the answer of one
+/// exchange of time counters before it gives the comparison up.
+const STEP_LOOKS: u32 = 1 << 24;
 
 /// What [`Wake::said`] holds.
 mod said {
@@ -405,8 +442,22 @@ fn claim_stop(serial: &mut Serial<Io>, core: Option<u32>) {
 
 /// The first line of a core that stops the machine, before it tells
 /// the others and says why: if it hangs in either, this much was
-/// said. It may fall into a line another core was writing.
+/// said.
+///
+/// The core takes the serial line's turn first and never gives it
+/// back, so that a core that is not yet told does not write into
+/// what this one says. It waits for the turn as long as a line does
+/// and no longer: a core that died with the turn holds nothing up,
+/// and the line then may fall into another.
 fn said_first(serial: &mut Serial<Io>, core: Option<u32>) {
+    if let Some(core) = core {
+        let mut looks = 0u32;
+        let _ = stopping().speak(core, || {
+            core::hint::spin_loop();
+            looks = looks.saturating_add(1);
+            looks < columen_hal::uart::TURN_LOOKS
+        });
+    }
     serial.text("\ncolumen: the machine is stopped by core ");
     match core {
         Some(core) => serial.decimal(u64::from(core)),
@@ -552,6 +603,9 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                 Wake {
                     said: AtomicU32::new(0),
                     why: AtomicU32::new(0),
+                    asks: AtomicU32::new(0),
+                    answers: AtomicU32::new(0),
+                    theirs: AtomicU64::new(0),
                     number,
                     id,
                     direct: local.hw.cpu().direct(),
@@ -628,6 +682,13 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                         }
                         _ => {}
                     }
+                    // It asks what this core's time counter says,
+                    // to set its own beside it.
+                    let asked = wake.asks.load(Ordering::Acquire);
+                    if asked != wake.answers.load(Ordering::Relaxed) {
+                        wake.theirs.store(local.hw.cpu().time(), Ordering::Release);
+                        wake.answers.store(asked, Ordering::Release);
+                    }
                     if !wait.goes_on(local.hw.cpu().time()) {
                         claim_stop(serial, Some(local.number));
                         serial.text("columen: STOP processor ");
@@ -678,6 +739,17 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
     );
 }
 
+/// Has the core watch the register for its time counter's
+/// adjustment, where the processor says it has one (CPUID leaf 7,
+/// EBX bit 1): a write of the counter is then seen by the core
+/// itself at its next entry (review finding C-T-17).
+fn watch(hw: &mut Hw) {
+    let [_, has, ..] = hw.cpu().cpuid(7, 0);
+    if has & (1 << 1) != 0 {
+        hw.watch_counter();
+    }
+}
+
 /// A started core's own state, made in its own pages.
 ///
 /// Not part of [`arrived`]: what is built here on the way to those
@@ -703,7 +775,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
         once: facts.once,
     };
     let memory = core.memory();
-    Hw::new(core, &setup).and_then(|hw| {
+    Hw::new(core, &setup).and_then(|mut hw| {
+        watch(&mut hw);
         // SAFETY: the pages are the rest of this core's own of the
         // ones the boot took for the image: free memory given to
         // nothing else, and no other core is told of them.
@@ -786,14 +859,48 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             },
         )
     });
-    // A smoke image leaves the third processor out whatever it is,
-    // to show what becomes of one: it says so, is reset, and the
-    // first program is told.
+    // A smoke image has the third processor read its time counter
+    // a hundredth of a second ahead of what it says, to show what
+    // becomes of a processor that is out of step, and of one that
+    // is left out: it says so, is reset, and the first program is
+    // told.
     #[cfg(feature = "smoke-left")]
-    let arrived = if wake.number == 2 {
-        arrived.map(|_| Err(others::Left::OtherRegisters(0)))
+    let shift = if wake.number == 2 {
+        facts.time.map_or(1 << 24, |(hz, _)| hz / 100)
     } else {
-        arrived
+        0
+    };
+    #[cfg(not(feature = "smoke-left"))]
+    let shift = 0u64;
+    // Its time counter beside the boot processor's, which waits for
+    // this one and answers: out of step by more than a 65536th of
+    // a second it is left out (review finding C-T-14).
+    let mut apart = others::Apart::new();
+    let arrived = match arrived {
+        Some(Ok(arrived)) => {
+            let bound = facts
+                .time
+                .map_or(u64::MAX, |(hz, _)| hz / others::STEP_PART);
+            'exchanges: for ask in 1..=others::STEP_EXCHANGES {
+                let before = machine.core.time().wrapping_add(shift);
+                wake.asks.store(ask, Ordering::Release);
+                let mut looks = 0u32;
+                while wake.answers.load(Ordering::Acquire) != ask {
+                    looks = looks.saturating_add(1);
+                    if looks > STEP_LOOKS {
+                        break 'exchanges;
+                    }
+                    core::hint::spin_loop();
+                }
+                let theirs = wake.theirs.load(Ordering::Acquire);
+                apart.exchange(before, theirs, machine.core.time().wrapping_add(shift));
+                if apart.enough(bound) {
+                    break;
+                }
+            }
+            Some(apart.in_step(bound).map(|()| arrived))
+        }
+        other => other,
     };
     let mut serial = Serial::resume(machine.core.io(), COM1);
     // The line is this processor's while it starts: the core that
@@ -844,6 +951,31 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                 .and_then(|_| k.is_idle(local.number))
                 .and_then(|idle| idle.then_some(()).ok_or(columen_core::Fault::BadAddress(0)));
             if started.is_ok() {
+                serial.text("columen: processor ");
+                serial.decimal(u64::from(local.number));
+                let step = apart.step();
+                if step == 0 {
+                    serial.text("'s time counter is in step with the boot processor's, as far as ");
+                    serial.decimal(apart.may_be());
+                    serial.text(" counts say after ");
+                    serial.decimal(u64::from(apart.made()));
+                    serial.text(" exchanges\n");
+                } else {
+                    serial.text("'s time counter is out of step: the boot processor's is ");
+                    serial.text(if step > 0 { "ahead" } else { "behind" });
+                    serial.text(" by ");
+                    serial.decimal(step.unsigned_abs());
+                    serial.text(" counts at least, and by ");
+                    serial.decimal(apart.may_be());
+                    serial.text(" at most, after ");
+                    serial.decimal(u64::from(apart.made()));
+                    serial.text(" exchanges\n");
+                }
+                if !local.hw.counter_watched() {
+                    serial.text("columen: processor ");
+                    serial.decimal(u64::from(local.number));
+                    serial.text(" has no register for its time counter's adjustment: a write of its counter is not watched for\n");
+                }
                 serial.text("columen: processor ");
                 serial.decimal(u64::from(local.number));
                 serial.text(" runs, number ");
@@ -911,6 +1043,64 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
         }
         stopped(local.hw.cpu_mut(), serial)
     }
+    // A smoke image has the first started core run its stack over
+    // as soon as it runs: a started core's stack ends at a page that
+    // is not mapped as the boot core's does, and its double fault
+    // has a stack of its own.
+    #[cfg(feature = "smoke-overflow-other")]
+    if local.number == 1 {
+        serial.text("columen: TEST next, a started core's stack that runs over\n");
+        let depth = sink(0);
+        serial.text("columen: TEST FAILED the stack had no end, ");
+        serial.decimal(depth);
+        serial.text("\n");
+    }
+    // A smoke image has the first started core set its time counter
+    // back by a hundredth of a second as soon as it runs: the next
+    // count it tells the kernel lies below one told before, and the
+    // machine must stop.
+    #[cfg(feature = "smoke-back")]
+    if local.number == 1 {
+        let back = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
+        let now = local.hw.cpu().time();
+        columen_hal::features::control::Registers::set_msr(
+            local.hw.cpu_mut(),
+            0x10,
+            now.saturating_sub(back),
+        );
+        // The write shows in the register this core watches, and
+        // the core would see it itself. This image is for the other
+        // check, the one a core makes of another's count, so the
+        // core takes the register as it is now.
+        if local.hw.counter_watched() {
+            local.hw.watch_counter();
+        }
+    }
+    // Two smoke images have it set forward by as much, one through
+    // the counter and one through the register for its adjustment:
+    // the core must see it at its next entry, before it tells the
+    // kernel a time that ends waits early, and stop the machine.
+    #[cfg(feature = "smoke-forward")]
+    if local.number == 1 {
+        let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
+        let now = local.hw.cpu().time();
+        columen_hal::features::control::Registers::set_msr(
+            local.hw.cpu_mut(),
+            0x10,
+            now.saturating_add(on),
+        );
+    }
+    #[cfg(feature = "smoke-forward-adjust")]
+    if local.number == 1 {
+        use columen_hal::features::control::Registers;
+        let on = local.facts.time.map_or(1 << 24, |(hz, _)| hz / 100);
+        let had = Registers::msr(local.hw.cpu(), columen_hal::x86_64::COUNTER_ADJUST);
+        Registers::set_msr(
+            local.hw.cpu_mut(),
+            columen_hal::x86_64::COUNTER_ADJUST,
+            had.wrapping_add(on),
+        );
+    }
     // A smoke image has the last processor of three take the
     // kernel's lock and keep it: the boot core, which comes for it
     // next, gives up after its wait and says who had it.
@@ -950,7 +1140,15 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 // Whether it fired is asked before the time is read:
                 // one that fires between the two is not early.
                 let fired = local.hw.timer_fired();
-                let now = local.hw.time();
+                // A counter that was written is not the time: the
+                // kernel is told nothing new, so no wait ends by
+                // it, and the machine stops below.
+                let moved = !local.hw.counter_stands();
+                let now = if moved {
+                    shared.booted.kernel.now()
+                } else {
+                    local.hw.time()
+                };
                 shared.booted.kernel.advance(now);
                 let timed = if fired {
                     let ended = shared.booted.kernel.expire(local.number, &mut local.hw);
@@ -1019,8 +1217,10 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                     }
                     _ => None,
                 };
+                let behind = out_of_step(&local.facts, &shared.booted.kernel);
                 drop(shared);
                 match frame {
+                    Some(Ok(_)) if behind || moved => {}
                     Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
                         #[cfg(feature = "test")]
                         {
@@ -1041,6 +1241,8 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 }
                 again = matches!(next, Ok(Next::Looks));
                 match (next, local.hw.broken()) {
+                    _ if moved => Some(MOVED),
+                    _ if behind => Some(BEHIND),
                     (Ok(_), None) => None,
                     (Err(_), _) => Some("the kernel found its own memory wrong"),
                     (_, Some(_)) => Some("the machine did what it must not"),
@@ -1312,6 +1514,16 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         spin(&mut serial)
     };
     let mut hw = hw;
+    watch(&mut hw);
+    let _ = writeln!(
+        serial,
+        "columen: {}",
+        if hw.counter_watched() {
+            "a write of the time counter is watched for, by the register for its adjustment"
+        } else {
+            "the processor has no register for its time counter's adjustment: a write of the counter is seen only by another core, after the fact"
+        }
+    );
     let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
     let patience = Patience::new(
         match booted.told.time_hz {
@@ -1493,6 +1705,18 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
         let _ = writeln!(serial, "columen: TEST next, a stack that runs over");
         let depth = sink(0);
         let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
+    }
+    // A smoke image raises the debug exception from the kernel and
+    // has its entry run the stack over: the exception has a stack
+    // of its own, and that ends at a page that is not mapped too.
+    #[cfg(feature = "smoke-overflow-own")]
+    {
+        let _ = writeln!(
+            serial,
+            "columen: TEST next, an exception's own stack that runs over"
+        );
+        local.hw.cpu_mut().debug_trap();
+        let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
     }
     first_program(local, &mut serial);
     idle(local, &mut serial)
@@ -1799,8 +2023,14 @@ fn user(
             pending,
         );
     }
+    if local.hw.broken() == Some(columen_hal::x86_64::Broken::CounterMoved) {
+        return Err(MOVED);
+    }
     if local.hw.broken().is_some() {
         return Err("the machine did what it must not");
+    }
+    if out_of_step(&local.facts, &shared.booted.kernel) {
+        return Err(BEHIND);
     }
     // Another core asked, and this one answered from where its
     // program ran.
@@ -1814,6 +2044,7 @@ fn user(
     }
     match went {
         Err(_) => return Err("the kernel found its own memory wrong"),
+        Ok(Went::Moved) => return Err(MOVED),
         Ok(Went::Unbuilt(what)) => return Err(what),
         Ok(Went::Waiting(_)) => return Err("a call that waits and was not waited for"),
         Ok(Went::Idle) => gone(local, shared, serial),
@@ -1839,6 +2070,7 @@ fn user(
                     }
                     Ok(told) => match told.went {
                         Went::Unbuilt(what) => return Err(what),
+                        Went::Moved => return Err(MOVED),
                         Went::Idle => gone(local, shared, serial),
                         _ => {}
                     },
@@ -1995,6 +2227,15 @@ fn finish(local: &mut Local) -> ! {
             counts
         })
     };
+    // By how much a core's time counter was seen behind another's
+    // since they started: every count is read under the kernel's
+    // lock, so none lies below an earlier one on a machine whose
+    // counters are in step.
+    #[cfg(feature = "test")]
+    let back = local
+        .lock()
+        .ok()
+        .map(|shared| shared.booted.kernel.went_back());
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
@@ -2093,6 +2334,25 @@ fn finish(local: &mut Local) -> ! {
             }
             serial.text(" no more\n");
         }
+        if let Some(back) = back {
+            let most = local
+                .facts
+                .time
+                .map_or(u64::MAX, |(hz, _)| hz / others::STEP_PART * 2);
+            if back > most {
+                serial.text("columen: TEST FAILED a core's time counter was ");
+                serial.decimal(back);
+                serial.text(
+                    " counts behind another's, more than twice the bound of a started processor\n",
+                );
+            } else {
+                serial.text(
+                    "columen: TEST no core's time counter was seen behind another's by more than ",
+                );
+                serial.decimal(back);
+                serial.text(" counts\n");
+            }
+        }
         if let Some((early, by, far, late)) = early {
             // How late the kernel ended a wait or a budget at most:
             // what a core in the kernel, a core with its interrupts
@@ -2159,7 +2419,11 @@ fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
 
 /// Calls itself until the stack is used up. A smoke image shows with
 /// it that below the stack is a page that is not mapped.
-#[cfg(feature = "smoke-overflow")]
+#[cfg(any(
+    feature = "smoke-overflow",
+    feature = "smoke-overflow-other",
+    feature = "smoke-overflow-own"
+))]
 #[inline(never)]
 fn sink(depth: u64) -> u64 {
     let mut room = [depth; 64];
@@ -2180,6 +2444,10 @@ fn sink(depth: u64) -> u64 {
 // function runs.
 #[unsafe(no_mangle)]
 extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
+    #[cfg(feature = "smoke-overflow-own")]
+    if frame.vector == u64::from(vector::DEBUG) {
+        let _ = sink(0);
+    }
     // SAFETY: only the entry code calls this function (its name is
     // used nowhere else), and the value is dropped when it returns.
     let mut entered = unsafe { Entered::take() };
