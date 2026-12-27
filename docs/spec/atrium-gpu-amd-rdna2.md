@@ -2268,7 +2268,7 @@ A depth-only pass whose pixel shader discards (Ludus's `cut.frag`) had
 and kill does not work. Such a draw now gets 32_R there and in
 `SX_PS_DOWNCONVERT`, over a COLOR_32 FLOAT MRT0, with `CB_SHADER_MASK` 0
 and the CB off, and the shader ends in a NULL export carrying the valid
-mask, as radv's. GFX12 already did this. It is the likely cause of Ludus's
+mask, as radv's. GFX12 already did this. The missing export was the cause of Ludus's
 failing cut-out shadow tests: in igpu-20261227T085544Z-bootnext all 34
 reference tests pass with it on, and with it off the three cut-out ones fail
 in 3 of 3 runs, two with igpu-42's own counts. With it off the discard does
