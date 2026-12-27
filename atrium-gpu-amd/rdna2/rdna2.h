@@ -29,8 +29,14 @@
 
 #include "rdna2_fe.h"
 
+/*
+ * MEC1's pipes, and the most queues a pipe any GC in rdna2_hq_queues' table
+ * has. gfx10.3 has 4, not gfx10.1's 8: with pipe 0 queue 4 the HQD would not
+ * drain, and pipe 3 queue 7 never took ACTIVE (runs igpu-20261225T080932Z and
+ * igpu-20261227T154730Z-turns).
+ */
 #define RDNA2_HQ_PIPES	4
-#define RDNA2_HQ_QUEUES	8
+#define RDNA2_HQ_QUEUES	4
 /* The graphics queue's slot, after MEC1's (rdna2_hq.c). */
 #define RDNA2_HQ_GFX_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES)
 #define RDNA2_HQ_SLOTS		(RDNA2_HQ_GFX_SLOT + 1)
@@ -341,6 +347,8 @@ struct rdna2_softc {
 	uint32_t		sdma_seen;	/* fence at the last trap seen */
 	bool			hub_wedged;	/* a flush timed out: EIO after */
 	uint32_t		hq_bad;		/* fe slots whose HQD is stuck */
+	u_int			slot_check;	/* 0 passed, else the slot */
+#define RDNA2_SLOT_CHECK_NONE	255		/* not run, or no table entry */
 	struct timeval		ih_fault_last;
 	int			ih_fault_pps;
 	u_int			ih_fault_quiet;	/* fault lines not printed */
@@ -447,7 +455,9 @@ struct rdna2_softc {
 /* Nobody is charged for a stuck or a killed queue: the
  * negative control for si_leftover stuckclose and killcharge. */
 #define RDNA2_INJECT_NO_CHARGE	0x4000000
-/* 0x8000000 to 0x20000000: branches rdna2-kill-teardown, rdna2-resetq-probe. */
+/* 0x10000000 and 0x20000000: branches rdna2-resetq-probe, rdna2-kill-teardown. */
+/* The attach's slot check fails at its last slot: no client node. */
+#define RDNA2_INJECT_SLOT_FAIL	0x8000000
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
@@ -651,6 +661,8 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
+u_int	rdna2_hq_queues(const struct rdna2_softc *sc);
+int	rdna2_hq_slots_check(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq,
 	    struct rdna2_hq *vq);
