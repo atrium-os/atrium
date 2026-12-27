@@ -78,6 +78,8 @@ struct OwnedDraw {
     /// Textured rect fast path: `Some(binding)` when the FS is a pure
     /// texture blit + a single texture is bound (see DrawTriangle).
     fs_texblit: Option<u32>,
+    /// The FS can `discard` (`Tier2Registry::fs_discards`).
+    fs_discards: bool,
     _tex_descs: Vec<atrium_spv_runtime::TexDesc>,
     _sampler_descs: Vec<atrium_spv_runtime::SamplerDesc>,
     _mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>,
@@ -105,6 +107,7 @@ impl OwnedDraw {
             fs_const_color: self.fs_const_color,
             fs_blend_lut: self.fs_blend_lut.as_deref(),
             fs_texblit: self.fs_texblit,
+            fs_discards: self.fs_discards,
             ..Default::default()
         }
     }
@@ -2848,6 +2851,7 @@ impl Tier2Backend {
             .get(&pipeline_raw).copied().unwrap_or(1);
         let fs_writes_depth = self.pipeline_fs_writes_depth.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false);
+        let fs_discards = self.registry.fs_discards(fs_shader_id);
 
         // P1b.2: tex_descs / sampler_descs / mip_desc_arrays (the
         // heaps the raw pointers in uniforms_buf reference) are now
@@ -3064,6 +3068,7 @@ impl Tier2Backend {
                 instance_index,
                 primitive_id: t as u32,
                 fs_writes_depth,
+                fs_discards,
                 swap_rb,
                 color_slots: fs_color_slots,
                 provoking_vertex: pv,
@@ -3094,7 +3099,7 @@ impl Tier2Backend {
             let draw_idx = batch_draws.len() as u32;
             for s in &mut all_setups { s.draw_idx = draw_idx; }
             // Const-fill fast path: evaluate a pixel-invariant FS once now.
-            let fs_const_color = if self.registry.fs_pixel_invariant(fs_shader_id) {
+            let fs_const_color = if !fs_discards && self.registry.fs_pixel_invariant(fs_shader_id) {
                 Some(eval_const_fs(fs_main, &uniforms_buf, &state.push_constants))
             } else { None };
             // Build the per-channel blend LUT once for this draw (const FS +
@@ -3118,6 +3123,7 @@ impl Tier2Backend {
             // axis-aligned textured quads into rect setups carrying UV bounds;
             // the rasterizer inlines the sample (no per-pixel fs_main FFI).
             let fs_texblit = if fs_const_color.is_none()
+                && !fs_discards
                 && sample_count == 1
                 && state.extra_color_targets.is_empty()
                 && state.bound_textures.len() == 1
@@ -3131,6 +3137,7 @@ impl Tier2Backend {
                 Some(binding)
             } else { None };
             batch_draws.push(OwnedDraw {
+                fs_discards,
                 uniforms: uniforms_buf,
                 push_constants: state.push_constants.clone(),
                 blend_state: raster.blend,
@@ -4520,6 +4527,7 @@ impl Tier2Backend {
             .get(&pipeline_raw).copied().unwrap_or(1);
         let fs_writes_depth = self.pipeline_fs_writes_depth.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false);
+        let fs_discards = self.registry.fs_discards(fs_shader_id);
 
         let dt_viewport = state.viewport.map(|v| Viewport {
             x: v.x, y: v.y, width: v.width, height: v.height,
@@ -4657,6 +4665,7 @@ impl Tier2Backend {
                 instance_index,
                 primitive_id: prim_idx as u32,
                 fs_writes_depth,
+                fs_discards,
                 swap_rb,
                 color_slots: fs_color_slots,
                 provoking_vertex: pv,
@@ -4681,7 +4690,7 @@ impl Tier2Backend {
         if let Some(fs_main) = fs_main_opt {
             let draw_idx = batch_draws.len() as u32;
             for s in &mut all_setups { s.draw_idx = draw_idx; }
-            let fs_const_color = if self.registry.fs_pixel_invariant(fs_shader_id) {
+            let fs_const_color = if !fs_discards && self.registry.fs_pixel_invariant(fs_shader_id) {
                 Some(eval_const_fs(fs_main, &uniforms_buf, &state.push_constants))
             } else { None };
             let fs_blend_lut = fs_const_color.filter(|_| raster.blend.enable)
@@ -4695,6 +4704,7 @@ impl Tier2Backend {
                 merge_rect_setups(&mut all_setups);
             }
             batch_draws.push(OwnedDraw {
+                fs_discards,
                 uniforms: uniforms_buf,
                 push_constants: state.push_constants.clone(),
                 blend_state: raster.blend,
