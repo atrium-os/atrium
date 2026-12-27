@@ -1,6 +1,6 @@
 //! How long the longest steps of the memory manager, the loader and
 //! the scheduler take, as their caller sees it: what their reserves
-//! are set from (docs/spec/columen-scheduler.md §14). Run in place of
+//! are set from (docs/spec/columen-scheduler.md §15). Run in place of
 //! the tour by a root task that is built to measure; nothing here is
 //! right or wrong.
 

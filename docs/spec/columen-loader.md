@@ -305,7 +305,8 @@ hashes. A window at another free address is no fault, and passes.
 longest `Step` took 17.4, 18.2 and 18.4 million counts in three boots (18 ms). That is more than the memory manager's
 budget of 1 million, so an aborted step would have gone on over some twenty of its periods, with
 every other asker waiting. The loader has its own now: 2^25 counts (34 million) in 2^28, the
-same eighth of a core, and one step fits in it at once. It is to be set again from a real processor.
+same eighth of a core, and one step fits in it at once. Set again from a real
+processor on 2026-12-27: 2 ms in 16 (columen-scheduler.md §15).
 
 ## 9. The review of this note
 

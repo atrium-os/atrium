@@ -724,13 +724,14 @@ fn dry<G: Gate>(
     const TURNS: u32 = 25;
     /// How often an account's end is asked for at most.
     const ASKED: u32 = 100;
-    /// The period meanwhile, eight of its own.
-    const LONG: u64 = RESERVE.1 << 3;
     let k = root.k;
     let sched = root.cell(MANAGER).ok_or(Error::NoSlot)?.sched;
-    let reserve = |period| root.give_time(sched, (RESERVE.0, period));
+    let (budget, usual) = root.counts(RESERVE);
+    // The period meanwhile, eight of its own.
+    let long = usual.saturating_mul(8);
+    let reserve = |period| root.give_time(sched, (budget, period));
     let before = it.opener.state(&k, soon()).map_err(no)?;
-    reserve(LONG)?;
+    reserve(long)?;
     let mut longest = 0u64;
     let mut ended = 0u32;
     for _ in 0..TURNS {
@@ -747,15 +748,15 @@ fn dry<G: Gate>(
             }
         }
     }
-    reserve(RESERVE.1)?;
+    reserve(usual)?;
     Line::new()
         .text("root longest wait")
         .hex(longest)
         .text(" of")
-        .hex(LONG)
+        .hex(long)
         .say(k.gate);
     let after = it.opener.state(&k, soon()).map_err(no)?;
-    let waited = longest > LONG / 4 && longest < LONG.saturating_mul(3);
+    let waited = longest > long / 4 && longest < long.saturating_mul(3);
     Ok(waited && ended == TURNS && after == before)
 }
 
