@@ -1849,7 +1849,7 @@ pub struct PhysicalCameraParams {
 }
 
 /// Trusted scene resolved from the same candidate as the published frame.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub surfaces: Vec<(MeshParams, PhysicalSurfaceParams)>,
     /// Placements of [`Geometry`]. Not part of the captured scene file: the

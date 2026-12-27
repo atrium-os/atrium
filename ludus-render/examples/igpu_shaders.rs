@@ -31,11 +31,18 @@ fn compiled(bytes: &[u8]) -> Result<Option<(usize, u32)>, String> {
 fn shaders() -> Vec<(String, Vec<u8>)> {
     let dir = std::env::var("LUDUS_SHADERS").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/shaders").into());
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(&dir).expect("the shader directory") {
-        let path = entry.expect("an entry").path();
-        if path.extension().is_some_and(|e| e == "spv") {
-            let name = path.file_name().expect("a name").to_string_lossy().into_owned();
-            found.push((name, std::fs::read(&path).expect("a shader")));
+    // And those of a probe, where `PROBE=1 shaders/build.sh` left them.
+    for part in std::iter::once(String::new()).chain((1..ludus_render::PROBES.len()).map(|n| format!("probe/{n}/"))) {
+        let dir = std::path::Path::new(&dir).join(&part);
+        if !part.is_empty() && !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir).expect("the shader directory") {
+            let path = entry.expect("an entry").path();
+            if path.extension().is_some_and(|e| e == "spv") {
+                let name = path.file_name().expect("a name").to_string_lossy();
+                found.push((format!("{part}{name}"), std::fs::read(&path).expect("a shader")));
+            }
         }
     }
     found.sort();

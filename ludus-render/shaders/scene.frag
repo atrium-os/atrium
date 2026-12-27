@@ -1,4 +1,7 @@
 #version 450
+// For a measurement alone (`Renderer::probe`), build.sh compiles this
+// stage again with one part left out: LEFT_OUT is that part's number in
+// `PROBES`. Undefined, as in every stage a game is drawn with, none is.
 layout(push_constant) uniform Draw {
     mat4 clip_from_mesh;
     vec4 rel0;
@@ -137,6 +140,9 @@ vec3 lit_by(vec3 base, float metallic, float roughness, vec3 n, vec3 v, vec3 l) 
     if (!(nl > 0.0 && nv > 0.0)) {
         return vec3(0.0);
     }
+#if LEFT_OUT == 4
+    return base * (nl / PI);
+#endif
     vec3 h = v + l;
     float len = length(h);
     if (!(len > 1e-6)) {
@@ -160,6 +166,9 @@ vec3 lit_by(vec3 base, float metallic, float roughness, vec3 n, vec3 v, vec3 l) 
 }
 // `Matter::under_sky`: radiance to `v` under an even sky of one.
 vec3 under_sky(vec3 base, float metallic, float roughness, vec3 n, vec3 v) {
+#if LEFT_OUT == 4
+    return base;
+#endif
     float nv = clamp(dot(n, v), 0.0, 1.0);
     float r = clamp(roughness, 0.045, 1.0);
     vec4 q = r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
@@ -222,6 +231,9 @@ bool reached(int which, float range, vec3 facing) {
 }
 // The same for the light of that number, if it casts shadows.
 bool unhidden(int number, vec3 facing) {
+#if LEFT_OUT == 3
+    return true;
+#endif
     float range = lamps.rows[3 * number].w;
     for (int which = 0; which < 4; ++which) {
         float held = which == 0 ? lamps.shadowed.x : which == 1 ? lamps.shadowed.y : which == 2 ? lamps.shadowed.z : lamps.shadowed.w;
@@ -235,6 +247,9 @@ bool unhidden(int number, vec3 facing) {
 // second's word, and over the second's last stretch the third's, which
 // fades in its turn to the sun's plain light.
 float sun_beyond(vec3 facing) {
+#if LEFT_OUT == 1
+    return 1.0;
+#endif
     if (f.cells.w < 0.5) {
         return 1.0;
     }
@@ -262,7 +277,10 @@ vec3 lamplight(vec3 n, vec3 facing, vec3 base, float metallic, float roughness, 
 vec3 lamplight(vec3 n, vec3 facing) {
 #endif
     vec3 sum = vec3(0.0);
-    if (!(f.cells.z > 0.0) || (int(f.forward.w) & 2) != 0) {
+#if LEFT_OUT == 2
+    return sum;
+#endif
+    if (!(f.cells.z > 0.0)) {
         return sum;
     }
     float depth = dot(rel, f.forward.xyz);
@@ -282,7 +300,7 @@ vec3 lamplight(vec3 n, vec3 facing) {
             int number = int(k == 0 ? four.x : k == 1 ? four.y : k == 2 ? four.z : four.w);
             vec3 arriving;
             vec3 to;
-            if (lamp(number, arriving, to) && dot(facing, to) > 0.0 && ((int(f.forward.w) & 4) != 0 || unhidden(number, facing))) {
+            if (lamp(number, arriving, to) && dot(facing, to) > 0.0 && unhidden(number, facing)) {
 #ifdef FINISH
                 sum += lit_by(base, metallic, roughness, n, to_eye, to) * arriving;
 #else
@@ -292,13 +310,6 @@ vec3 lamplight(vec3 n, vec3 facing) {
         }
     }
     return sum;
-}
-#endif
-#ifndef SURFACE
-// For a measurement only (`Renderer::probe`): bits that leave a part of
-// this stage out, zero in any frame drawn to be looked at.
-bool left_out(int bit) {
-    return (int(f.forward.w) & bit) != 0;
 }
 #endif
 layout(location = 0) out vec4 colour;
@@ -316,6 +327,9 @@ layout(location = 1) out vec4 shown;
 // changes are (no image is longer than 4,096 texels), and the sampler
 // holds it to the levels the image has.
 vec4 levelled(sampler2D image, vec2 st, vec2 sx, vec2 sy) {
+#if LEFT_OUT == 5
+    return vec4(0.5, 0.5, 1.0, 1.0);
+#endif
     vec2 size = vec2(textureSize(image, 0));
     float texels = max(length(sx * size), length(sy * size));
     float level = 0.0;
@@ -327,13 +341,11 @@ vec4 levelled(sampler2D image, vec2 st, vec2 sx, vec2 sy) {
 
 #endif
 void main() {
-#ifndef SURFACE
-    if (left_out(64)) {
-        colour = vec4(d.reflectance, 1.0);
-        visibility = uvec2(d.id, 0u);
-        shown = vec4(d.reflectance, 1.0);
-        return;
-    }
+#if LEFT_OUT == 7
+    colour = vec4(d.reflectance, 1.0);
+    visibility = uvec2(d.id, 0u);
+    shown = vec4(d.reflectance, 1.0);
+    return;
 #endif
     // The triangle's own normal, turned to face the eye: surfaces have two
     // sides.
@@ -362,13 +374,11 @@ void main() {
     if (f.sun_direction.w > 0.0 && cosine > 0.0 && dot(facing, f.sun_direction.xyz) > 0.0) {
 #endif
         vec4 s = f.shadow_from_rel * vec4(rel + facing * f.shadow_bias.x, 1.0);
+#if LEFT_OUT == 1
         float nearest = 1.0;
-#ifndef SURFACE
-        if (!left_out(1))
+#else
+        float nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
 #endif
-        {
-            nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
-        }
         // A map fitted near the eye reaches only so far: over the last of
         // that distance its shadows fade out (z: one over the fade's
         // length, w: where it begins; zeros for a map of everything).
@@ -378,7 +388,7 @@ void main() {
         // reads the first alone.
         float beyond = 1.0;
 #ifndef SURFACE
-        if (faded > 0.0 && !left_out(1)) {
+        if (faded > 0.0) {
             beyond = sun_beyond(facing);
         }
 #endif
@@ -421,18 +431,18 @@ void main() {
     }
 #endif
     vec4 based = vec4(1.0);
-    if (m.named.w > 0.0 && !left_out(16)) {
+    if (m.named.w > 0.0) {
         based = levelled(base, st, sx, sy);
     }
     vec3 colour_here = reflectance * based.rgb;
     float there = m.sheer.x * based.a;
     vec4 measured = vec4(1.0);
-    if (m.named.x > 0.0 && !left_out(16)) {
+    if (m.named.x > 0.0) {
         measured = levelled(measures, st, sx, sy);
     }
     float metallic = m.numbers.x * measured.b;
     float roughness = m.numbers.y * measured.g;
-    if (m.emissive.w > 0.0 && !left_out(16)) {
+    if (m.emissive.w > 0.0) {
         // The triangle's directions of growing u and growing v, from how
         // position and coordinates change across the screen: the pair
         // that explains both changes (`mapped_normal` in the reference).
@@ -464,24 +474,19 @@ void main() {
         }
     }
     float open = 1.0;
-    if (m.named.y > 0.0 && !left_out(16)) {
+    if (m.named.y > 0.0) {
         open = 1.0 + m.numbers.w * (levelled(opening, st, sx, sy).r - 1.0);
     }
     vec3 glowing = m.emissive.rgb;
-    if (m.named.z > 0.0 && !left_out(16)) {
+    if (m.named.z > 0.0) {
         glowing *= levelled(glow, st, sx, sy).rgb;
     }
 #endif
     vec3 to_eye = -normalize(rel);
-    vec3 sent;
-    if (left_out(8)) {
-        sent = colour_here * (f.environment.rgb * open + f.sun_irradiance.rgb * (max(dot(n, f.sun_direction.xyz), 0.0) * sunlit));
-    } else {
-        sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
-        // The frame's sun is already divided by pi, for the plain surface.
-        sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
-        sent += lamplight(n, facing, colour_here, metallic, roughness, to_eye);
-    }
+    vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
+    // The frame's sun is already divided by pi, for the plain surface.
+    sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
+    sent += lamplight(n, facing, colour_here, metallic, roughness, to_eye);
     sent += glowing;
 #ifdef SHEER
     // A blended surface: its colour times how much of it is there, for
@@ -498,11 +503,10 @@ void main() {
     colour = lit;
     visibility = uvec2(id, floatBitsToUint(length(rel)));
     vec3 c = clamp(lit.rgb, 0.0, 1.0);
+#if LEFT_OUT == 6
+    shown = vec4(c, 1.0);
+    return;
+#endif
     vec3 curve = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
     shown = vec4(mix(12.92 * c, curve, step(vec3(0.0031308), c)), 1.0);
-#ifndef SURFACE
-    if (left_out(32)) {
-        shown = vec4(c, 1.0);
-    }
-#endif
 }

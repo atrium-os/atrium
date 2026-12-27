@@ -9,12 +9,19 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 28
+gate_begin ludus-m1 29
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
-sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile (is glslang installed?)"
+# The probe's test needs the stages a measurement is made with; no other
+# build has them, and nothing but the jailed gate's switch may give a
+# worker's bundle the file that starts a probe.
+PROBE=1 sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile (is glslang installed?)"
 ok "shaders compiled"
+check "only the jailed gate, asked to, makes a worker probe" \
+    "scripts/ludus-jail-gate.sh:1 build:off" \
+    "$(cd "$root" && grep -c '>"[^"]*scene-probe"' scripts/ludus*.sh scripts/cloud-vm.sh | grep -v ':0$' | tr '\n' ' ')build:$(
+        sed -n 's/^\[ "${PROBE:-\([01]\)}" = 1 \] || exit 0$/\1/p' "$root/ludus-render/shaders/build.sh" | sed 's/0/off/; s/1/on/')"
 
 (cd "$root/fresco-3d" && cargo test --locked --release 2>&1) >"$log" || {
     grep -E 'FAILED|panicked|^error' "$log" | head -20

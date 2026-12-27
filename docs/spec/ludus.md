@@ -3170,34 +3170,52 @@ picture as it was, which the reference tests hold it to.
 - **A probe, to find where the time goes.** The iGPU has no profiler:
   a boot can time a pass and nothing finer (the driver side's word).
   So a renderer told to probe (`Renderer::probe`, `PROBES`) draws runs
-  of twenty frames with one part of its stages left out in each run,
-  by bits in the frame's constants that are zero in any frame drawn to
-  be looked at, and keeps the scene pass's time for each: the whole
-  stage; without the sun's shadow maps; without the lights; without
-  the spots' shadow maps; with plain diffuse in place of a finish's
-  formula; without a finish's textures; without the encoding of the
-  shown colour; and with nothing but one colour written. The
-  differences from the whole are what each part costs, taken in one
-  play, a few frames apart, so the host's other work falls on all
-  alike. The first four frames of a run are not timed. In a gate,
-  `LUDUS_SCENE_PROBE=1` (with the big play and
-  `LUDUS_READBACK_COMPARE=2`) puts the big play's extent in the
-  worker bundle's `scene-probe`; only a worker of that extent probes,
-  so the gate's other plays and their pictures are as ever, and the
-  worker prints a `probe-us` line for each part. The pictures of a
-  probing play are wrong on purpose. The test
-  `a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does`
-  holds the whole run's frame to the usual frame bit for bit and each
-  other to changing at least 500 pixels of a scene that has that part.
-  The branches cost a few scalar instructions a wave (the driver
-  side's reading of the compiled stage); they stay in the stages until
-  the measuring is done and are then to be taken out or kept on
-  Shankar's word.
+  of twenty frames, each run with the next of eight sets of fragment
+  stages, and keeps every scene pass's time: the whole stage; without
+  the sun's shadow maps; without the lights; without the spots' shadow
+  maps; with plain diffuse in place of a finish's formula; without a
+  finish's textures; without the encoding of the shown colour; and
+  with nothing but one colour written. The differences from the whole
+  are what each part costs. The formula is worked for the sun, the sky
+  and every light, so its figure is read beside the lights'.
+  - *The game pays nothing for it.* A part is left out when the stage
+    is compiled (`LEFT_OUT` in `scene.frag`), not by a branch: the
+    whole arm is the shipping stages themselves, all 27 of them byte
+    for byte what they were before there was a probe, so there is no
+    overhead to measure. The others are made by `PROBE=1
+    shaders/build.sh` alone, into `shaders/probe/1` to `7`; any other
+    build removes them, and a worker told to probe without them ends.
+  - *One still view.* The first scene drawn once the probe begins (the
+    151st in a worker) is the one drawn from then on, whatever the game
+    sends, so every arm shades the same pixels.
+  - *Settling is measured.* The worker prints all twenty times of every
+    run (`probe-run N ARM us ...`), and `scripts/ludus-probe-report.py`
+    finds from which frame on a run is typically within 3% of its
+    settled time, leaves out what comes before, and refuses fewer than
+    three whole runs of any arm.
+  - *Only a gate's switch starts it.* `LUDUS_SCENE_PROBE=1` (with the
+    big play and `LUDUS_READBACK_COMPARE=2`) puts the stages and the
+    big play's extent, as `scene-probe`, in the worker's bundle, and
+    the play lasts 1,800 steps in place of 600. Only a worker of that
+    extent probes, so the gate's other plays are as ever. The M1 check
+    holds that no other script writes that file. A probing play's
+    pictures are wrong on purpose.
+  - The test
+    `a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does`
+    holds the whole arm's frames to the usual frame bit for bit, before
+    and after every other arm, each other arm to changing at least 500
+    pixels of a scene that has that part, and the view to standing
+    still while the scene it is given moves.
 - `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
   fragment shader's machine code size and registers a pixel for the
   iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no
   texture 3,574 and 124, with textures 5,499 and 126. Size is not time,
-  but 124 registers a pixel is worth the driver side's eye.
+  but 124 registers a pixel is worth the driver side's eye. With a part
+  left out, the finish with textures comes to: no lights 3,535 words and
+  86 registers; no spots' shadow maps 4,669 and 94; no formula 4,487 and
+  116; no encoding 5,235 and 116; no sun maps 4,981 and 124; no textures
+  4,384 and 124. All 111 stages, the probe's 84 among them, are taken by
+  the iGPU's compiler.
 
 ## 10. Where it will not work
 

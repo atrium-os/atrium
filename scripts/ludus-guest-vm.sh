@@ -31,7 +31,11 @@ S=$SYSROOT
 cross="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S/usr/lib -C link-arg=--dynamic-linker=/libexec/ld-elf.so.1 -C link-arg=$S/usr/lib/Scrt1.o -C link-arg=$S/usr/lib/crti.o -C link-arg=$S/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$S/usr/lib/crtendS.o -C link-arg=$S/usr/lib/crtn.o"
 
 # Host side: shaders, the two guest programs, and the cooked yard.
-sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile"
+# With the stages of a probe only for a run that measures by them
+# (LUDUS_SCENE_PROBE=1) or runs the renderer's tests, one of which does.
+probe_stages=0
+[ "${LUDUS_SCENE_PROBE:-0}" != 1 ] && [ "${LUDUS_FIXTURES:-0}" != 1 ] || probe_stages=1
+PROBE=$probe_stages sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile"
 for crate in ludus-render ludus-yard; do
     (cd "$root/$crate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
         >"$evidence/build-$crate.log" 2>&1 || gate_abort "$crate did not cross-build (see $evidence/build-$crate.log)"
@@ -55,6 +59,7 @@ python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --fig
     gate_abort "the yard with its waver, fountain and toon ball did not cook: $(tail -3 "$evidence/cook-figure.log")"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
 cp "$root"/ludus-render/shaders/*.spv "$stage/kit/shaders/"
+[ "$probe_stages" = 0 ] || cp -R "$root/ludus-render/shaders/probe" "$stage/kit/shaders/probe"
 : >"$stage/kit/still.input"
 printf '60 press right\n150 release right\n' >"$stage/kit/pushed.input"
 ok "shaders, guest programs and the cooked yard built on the host"

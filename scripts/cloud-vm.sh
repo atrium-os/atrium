@@ -434,10 +434,11 @@ PY
             export LUDUS_GUEST_PKGS
             # On the iGPU every shader goes through its executor's
             # compiler. One it refuses is found here, on the host,
-            # before a guest is booted (ludus-render/examples/igpu_shaders.rs).
+            # before a guest is booted (ludus-render/examples/igpu_shaders.rs),
+            # those a probe draws with among them.
             if [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
                 tree=$(cd "$(dirname "$0")/.." && pwd)
-                sh "$tree/ludus-render/shaders/build.sh" || die "the renderer's shaders did not compile"
+                PROBE=1 sh "$tree/ludus-render/shaders/build.sh" || die "the renderer's shaders did not compile"
                 (cd "$tree/ludus-render" && nice -n 19 cargo run --locked --release --example igpu_shaders) ||
                     die "the iGPU's compiler refuses a shader of the renderer; not booting"
             fi ;;
