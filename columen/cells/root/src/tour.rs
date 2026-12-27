@@ -1312,7 +1312,9 @@ fn giving<G: Gate>(
     // It takes all it is given, and no more, before the change and
     // after it.
     // The least of three: a machine that has something else to do
-    // meanwhile only adds to it.
+    // meanwhile only adds to it. The upper limits are wide for that.
+    // Open (review finding C-SC-5): what the kernel charged is not
+    // asked for here, as it has no `SchedContext.Consumed` yet.
     let part = |k: &Kernel<'_, Noted<G>>| {
         let once = || away(k, milli.saturating_mul(200), milli / 2);
         once().min(once()).min(once())

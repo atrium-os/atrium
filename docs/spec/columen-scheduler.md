@@ -331,6 +331,30 @@ hypervisor; and how often a reserve ran dry is to be counted, for which the sche
 admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long
 and ends over several periods; the boot checks pass there.
 
+`two-cut-callers-wait-a-period` wants one good try of up to eight, since the length of a call varies in the software
+machine: it finds only faults that show every time. Two were planted, a reserve that is not refilled for 64 periods and
+one that holds four calls; both were found, an unchanged copy passed. **Under KVM it is to come out at a single try.**
+
+**A part measured from outside is more than the part charged (review finding C-SC-5).** One boot of six showed 324 of
+1000 where 250 are given. A throwaway kernel that says what it charges, nine boots, three at a time:
+
+| Of 1000, 250 given | Seen from outside | Charged | Of that within the budget |
+|---|---|---|---|
+| Most windows, 5 ms of 20 | 260 to 266 | 251 to 257 | 247 to 249 |
+| The largest | 323 | 274 | 249 |
+| Most windows, a quarter of a 4 194 304 count period | 290 to 304 | 252 to 267 | 234 to 242 |
+| No cell with a time at all | up to 63 | 0 | 0 |
+
+- The outliers are the machine's: single gaps of up to 9 ms, and the last row has them with no cell to run. The boot
+  with the 324 was not seen again, so for that one this is the likely cause, not a shown one.
+- About 10 of 1000 at 20 ms, and some 35 at the short period, are charged to nobody: the way in and out of the kernel
+  and the interrupts, which it leaves out on purpose, and the asking thread's own calls.
+- **Open, the kernel's:** what a thread runs past its budget is charged and then forgotten; the next period begins with a
+  whole budget. In the software machine that is some 5 of 1000 at 20 ms and 15 to 25 at the short period. How much a
+  cell can gain by it on purpose, with a long call begun just before its budget ends, is not measured.
+
+The boot checks keep 340 as their upper limit until `SchedContext.Consumed` lets them ask for what was charged.
+
 **What stands out:** `State` does next to nothing, and the call and its answer take 51 microseconds. A few would be
 expected. Where they go is not known yet: it can be the kernel's test build, the change of address space with its
 barrier, or the hypervisor. It is a floor under every call to a server, and to be found before §8's loads
