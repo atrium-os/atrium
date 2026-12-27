@@ -375,3 +375,25 @@ Further points, all taken:
   `columen-abi` and the boot information's free range, not only never index 0.
 - **K3.** `SAY` behind the feature `test-kernel`, with a compile-time assertion that
   no build without the feature holds the trap number, so it cannot ship.
+
+## 9. Order of the slices (Shankar, 2026-12-27)
+
+Shankar asked whether the memory manager should come first, so the root task never
+holds its job for a while. It does, as far as it can. The runtime crate and the root
+task must exist before any other cell, and in slice 2 the root task holds only what
+the design always gives it (the boot memory and the control capabilities) and starts
+nothing but its own second thread. The borrowed jobs of §4.1 would only have begun
+with slice 3. So the order is:
+
+1. `columen-rt`.
+2. The root task.
+3. **The memory manager, in a first small form**: it receives nearly all untyped
+   memory from the root task, gives each cell its allowance as child untyped objects
+   and its frames, and takes them back when a cell ends. No paging on fault, no
+   overcommit, compression or swap yet (system §4.3 to §4.5 come later, on the same
+   interface).
+4. The loader cell, which gets its memory from the memory manager.
+5. The first service cells.
+
+The root task then never hands memory to an ordinary cell itself, and §4.1's
+"for now" shrinks to starting the memory manager and the loader.
