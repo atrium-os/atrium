@@ -1742,8 +1742,12 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
         }
         let _ = writeln!(
             serial,
-            "columen: TEST a look at the time counter's adjustment took {least} counts at least, {} on average; two readings lie {bare} apart",
+            "columen: TEST a look at the time counter's adjustment took {least} counts at least, {} on average",
             sum / LOOKS
+        );
+        let _ = writeln!(
+            serial,
+            "columen: TEST two readings of the time counter lie {bare} counts apart at least"
         );
     }
     #[cfg(feature = "smoke-undefined")]

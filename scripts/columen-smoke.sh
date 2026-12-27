@@ -280,7 +280,7 @@ check "a register that is not there was refused and gone on from" 1 "$(has '^COL
 # What a look at the register for the counter's adjustment costs an
 # entry is said, for the logs (a number under KVM is the hypervisor's).
 check "the cost of a look at the counter's adjustment was measured" 1 \
-    "$(has '^columen: TEST a look at the time counter.s adjustment took [0-9]* counts at least, [0-9]* on average; two readings lie [0-9]* apart$')"
+    "$(has '^columen: TEST a look at the time counter.s adjustment took [0-9]* counts at least, [0-9]* on average$')"
 # The ways in (step H3 c): the call entry is set.
 check "the call entry is set and the other two ways in are closed" 1 \
     "$(has '^columen: calls enter at 0xffffffff8[0-9a-f]*; 32-bit calls and SYSENTER are closed$')"
