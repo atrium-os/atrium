@@ -579,6 +579,13 @@ impl Extended for Machine {
 impl Platform for Machine {
     type Words = Memory;
     type Raw = Wires;
+    fn msr_if_there(&self, number: u32) -> Option<u64> {
+        Some(control::Registers::msr(self, number))
+    }
+    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+        control::Registers::set_msr(self, which.number(), value);
+        true
+    }
     fn words(&self) -> Memory {
         self.memory.clone()
     }
@@ -9614,8 +9621,8 @@ fn a_processor_whose_time_counter_is_out_of_step_is_seen_and_left_out() {
 /// Whether the fences order is asked of a processor on which that
 /// is a setting, and only of such a one: its register is written
 /// where the processor does not say they do, and read back; where
-/// the write does not hold the counter is read another way (review
-/// finding C-T-15).
+/// the write does not hold, or the processor refuses the register,
+/// the counter is read another way (review finding C-T-15).
 #[test]
 fn the_fences_are_made_to_order_where_that_is_a_setting() {
     use columen_kernel::{fence, Fence, DE_CFG_LFENCE};
@@ -9624,18 +9631,32 @@ fn the_fences_are_made_to_order_where_that_is_a_setting() {
         let word = |at: usize| u32::from_le_bytes(name[at..at + 4].try_into().unwrap());
         [0xd, word(0), word(8), word(4)]
     };
-    // (vendor, the leaf's word, whether the register holds) and
-    // what was made of it, with the writes.
-    // A processor of family 17h on its own, and what it is under a
-    // hypervisor or as one of family 0fh.
-    let (bare, hosted, old) = ([0x0080_0f00, 0], [0x0080_0f00, 1 << 31], [0x0000_0f00, 0]);
-    let run = |vendor: &[u8; 12], says: Option<u32>, holds: bool, [family, ecx]: [u32; 2]| {
-        let register = Cell::new(0x40u64);
+    /// What the register does when asked.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Register {
+        /// It takes the bit.
+        Holds,
+        /// It takes the write and keeps what it held.
+        Keeps,
+        /// It has the bit already.
+        Has,
+        /// The processor refuses the read.
+        NoRead,
+        /// The processor refuses the write.
+        NoWrite,
+    }
+    use Register::{Has, Holds, Keeps, NoRead, NoWrite};
+    // (vendor, the leaf's word, the register) and what was made of
+    // it, with the reads and the writes that were tried.
+    let run = |vendor: &[u8; 12], says: Option<u32>, how: Register| {
+        let register = Cell::new(if how == Has { 0x42u64 } else { 0x40 });
+        let reads = Cell::new(0u32);
         let writes = Cell::new(Vec::new());
-        let how = fence(
+        let made = fence(
             |leaf, _| match leaf {
                 0 => name(vendor),
-                1 => [family, 0, ecx, 0],
+                // Under a hypervisor: that changes nothing.
+                1 => [0x0080_0f00, 0, 1 << 31, 0],
                 0x8000_0000 => [
                     if says.is_some() {
                         0x8000_0021
@@ -9649,65 +9670,62 @@ fn the_fences_are_made_to_order_where_that_is_a_setting() {
                 0x8000_0021 => [says.unwrap_or(u32::MAX), 0, 0, 0],
                 _ => [0; 4],
             },
-            || register.get(),
+            || {
+                reads.set(reads.get() + 1);
+                (how != NoRead).then(|| register.get())
+            },
             |value| {
                 let mut all = writes.take();
                 all.push(value);
                 writes.set(all);
-                if holds {
+                if how == Holds {
                     register.set(value);
                 }
+                how != NoWrite
             },
         );
-        (how, writes.take())
+        (made, reads.get(), writes.take())
     };
     // Intel's: its maker says so, and nothing is read or written,
     // whatever the leaf would say.
     assert_eq!(
-        run(b"GenuineIntel", None, false, bare),
-        (Fence::Always, vec![])
+        run(b"GenuineIntel", None, NoRead),
+        (Fence::Always, 0, vec![])
     );
     assert_eq!(
-        run(b"GenuineIntel", Some(0), true, hosted),
-        (Fence::Always, vec![])
+        run(b"GenuineIntel", Some(0), Holds),
+        (Fence::Always, 0, vec![])
     );
     // A maker the kernel does not know: the other way, and nothing
-    // written, though the processor would say so and hold it.
+    // asked, though the processor would say so and hold it.
     for vendor in [
         b"CentaurHauls",
         b"  Shanghai  ",
         b"\0\0\0\0\0\0\0\0\0\0\0\0",
     ] {
-        assert_eq!(
-            run(vendor, Some(1 << 2), true, bare),
-            (Fence::Other, vec![])
-        );
+        assert_eq!(run(vendor, Some(1 << 2), Holds), (Fence::Other, 0, vec![]));
     }
     for vendor in [b"AuthenticAMD", b"HygonGenuine"] {
-        // It says so: nothing is written, hosted or not.
-        assert_eq!(run(vendor, Some(1 << 2), true, bare), (Fence::Says, vec![]));
-        assert_eq!(
-            run(vendor, Some(1 << 2), true, hosted),
-            (Fence::Says, vec![])
-        );
+        // It says so: nothing is asked of the register.
+        assert_eq!(run(vendor, Some(1 << 2), NoRead), (Fence::Says, 0, vec![]));
         // It does not, by the leaf or for want of the leaf: the bit
-        // is written beside what the register held.
+        // is written beside what the register held, and read back.
         let set = vec![0x40 | DE_CFG_LFENCE];
         assert_eq!(
-            run(vendor, Some(!(1 << 2)), true, bare),
-            (Fence::Set, set.clone())
+            run(vendor, Some(!(1 << 2)), Holds),
+            (Fence::Set, 2, set.clone())
         );
-        assert_eq!(run(vendor, None, true, bare), (Fence::Set, set.clone()));
-        // And the write does not hold.
-        assert_eq!(
-            run(vendor, Some(0), false, bare),
-            (Fence::Other, set.clone())
-        );
-        // Under a hypervisor, which may refuse the write with a
-        // fault, and on a processor without the register, nothing
-        // is written.
-        assert_eq!(run(vendor, Some(0), true, hosted), (Fence::Other, vec![]));
-        assert_eq!(run(vendor, None, true, old), (Fence::Other, vec![]));
+        assert_eq!(run(vendor, None, Holds), (Fence::Set, 2, set.clone()));
+        // The bit is there already: nothing is written.
+        assert_eq!(run(vendor, None, Has), (Fence::Set, 1, vec![]));
+        // The write does not hold.
+        assert_eq!(run(vendor, Some(0), Keeps), (Fence::Other, 2, set.clone()));
+        // The processor refuses the read (it has no such register,
+        // or a hypervisor does not give it): nothing is written.
+        assert_eq!(run(vendor, None, NoRead), (Fence::Other, 1, vec![]));
+        // It refuses the write: that is tried once and not read
+        // back.
+        assert_eq!(run(vendor, None, NoWrite), (Fence::Other, 1, set.clone()));
     }
 }
 

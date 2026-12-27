@@ -229,6 +229,7 @@ fn finished(
     dir: V,
     env: V,
     sun: Option<&crate::SunParams>,
+    lamps: &[(V, V)],
     read: &Read<'_>,
 ) -> V {
     let base = match &placed.texture {
@@ -253,6 +254,10 @@ fn finished(
     let mut colour = scale(mul(matter.under_sky(n, to_eye), env), open);
     if let Some(sun) = sun {
         colour = add(colour, mul(matter.lit(n, to_eye, sun.direction), sun.irradiance));
+    }
+    // Each light of the surface's cell: what arrives, and the way to it.
+    for (arriving, to_light) in lamps {
+        colour = add(colour, mul(matter.lit(n, to_eye, *to_light), *arriving));
     }
     let glow = finish.emissive_texture.as_ref().map_or(finish.emissive, |t| {
         let [r, g, b, _] = read.at(t, false, uv);
@@ -390,7 +395,56 @@ impl Accel {
         index
     }
 
+    #[cfg(test)]
     fn nearest(&self, o: V, d: V) -> Option<(&Triangle, f32)> {
+        self.nearest_where(o, d, &|_, _| true)
+    }
+
+    /// Every hit of the ray nearer than `within`, in no order: the
+    /// triangle's place among the triangles, the triangle, the distance.
+    fn each(&self, o: V, d: V, within: f32, visit: &mut dyn FnMut(usize, &Triangle, f32)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv: V = d.map(|x| 1.0 / x);
+        let mut stack = [0u32; 64];
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let node = &self.nodes[stack[top] as usize];
+            let (mut near, mut far) = (0.0f32, within);
+            for i in 0..3 {
+                let (a, b) = ((node.lo[i] - o[i]) * inv[i], (node.hi[i] - o[i]) * inv[i]);
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+            }
+            if near > far {
+                continue;
+            }
+            if node.count == 0 {
+                let here = stack[top];
+                if top + 2 > stack.len() {
+                    return;
+                }
+                stack[top] = node.first;
+                stack[top + 1] = here + 1;
+                top += 2;
+                continue;
+            }
+            let (first, count) = (node.first as usize, node.count as usize);
+            for &t in &self.order[first..first + count] {
+                let t = t as usize;
+                if let Some(distance) = hit_distance(&self.tris[t], o, d) {
+                    if distance < within {
+                        visit(t, &self.tris[t], distance);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The nearest hit among those `accept` lets stand.
+    fn nearest_where(&self, o: V, d: V, accept: &dyn Fn(&Triangle, f32) -> bool) -> Option<(&Triangle, f32)> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -428,13 +482,53 @@ impl Accel {
             for &t in &self.order[first..first + count] {
                 let t = t as usize;
                 if let Some(distance) = hit_distance(&self.tris[t], o, d) {
-                    if closer((distance, t), best) {
+                    if closer((distance, t), best) && accept(&self.tris[t], distance) {
                         best = Some((distance, t));
                     }
                 }
             }
         }
         best.map(|(distance, t)| (&self.tris[t], distance))
+    }
+}
+
+/// How a triangle's placement reads its alpha.
+fn alpha_of(snapshot: &Snapshot, tri: &Triangle) -> crate::Alpha {
+    placed(snapshot, tri).and_then(|placed| placed.finish.as_ref()).map_or(crate::Alpha::Opaque, |finish| finish.alpha)
+}
+
+/// How much of a finish's surface is there at `p` on `tri`, by the image
+/// alone: the finish's alpha times its base colour texture's.
+fn opacity(snapshot: &Snapshot, tri: &Triangle, p: V) -> f32 {
+    let Some(placed) = placed(snapshot, tri) else { return 1. };
+    let Some(finish) = &placed.finish else { return 1. };
+    match &placed.texture {
+        Some(texture) => finish.opacity * texture.sample_plain(coordinates(tri, p))[3],
+        None => finish.opacity,
+    }
+}
+
+/// The scene's triangles that can be someone's nearest surface and cast
+/// a shadow (`solid`: all but the blended ones, a cut-out one where it
+/// is there), and the blended ones.
+struct Seen<'a> {
+    snapshot: &'a Snapshot,
+    solid: Accel,
+    sheer: Accel,
+}
+
+impl<'a> Seen<'a> {
+    fn new(snapshot: &'a Snapshot) -> Result<Self, &'static str> {
+        let (sheer, solid): (Vec<_>, Vec<_>) =
+            triangles(snapshot)?.into_iter().partition(|tri| alpha_of(snapshot, tri) == crate::Alpha::Blended);
+        Ok(Self { snapshot, solid: Accel::new(solid), sheer: Accel::new(sheer) })
+    }
+
+    fn nearest(&self, o: V, d: V) -> Option<(&Triangle, f32)> {
+        self.solid.nearest_where(o, d, &|tri, t| match alpha_of(self.snapshot, tri) {
+            crate::Alpha::Cut(cutoff) => opacity(self.snapshot, tri, add(o, scale(d, t))) >= cutoff,
+            _ => true,
+        })
     }
 }
 fn sample(mut x: u32) -> f32 {
@@ -473,7 +567,7 @@ pub const MAX_EXTENT: usize = 4096;
 /// on a triangle facing `facing`, before the surface's reflectance:
 /// irradiance by the cosine over pi, or nothing in shadow, or where the
 /// sun is behind the triangle or behind `n`.
-fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
+fn sunlight(accel: &Seen<'_>, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
     let cos = dot(n, sun.direction);
     if cos <= 0. || !sun_reaches(accel, sun, o, facing) {
         return [0.; 3];
@@ -483,7 +577,7 @@ fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V, facing: V) -> V {
 
 /// Whether the sun's light arrives at `o` on a triangle facing `facing`:
 /// the sun is in front of the triangle and nothing stands in the way.
-fn sun_reaches(accel: &Accel, sun: &crate::SunParams, o: V, facing: V) -> bool {
+fn sun_reaches(accel: &Seen<'_>, sun: &crate::SunParams, o: V, facing: V) -> bool {
     dot(facing, sun.direction) > 0. && accel.nearest(o, sun.direction).is_none()
 }
 
@@ -545,11 +639,13 @@ fn shaded(
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
-    let accel = Accel::new(triangles(snapshot)?);
+    let accel = Seen::new(snapshot)?;
+    let ranks = ranks(snapshot);
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let (right, up, forward) = crate::facing(c);
     let levels = std::cell::RefCell::new(std::collections::HashMap::new());
+    let cells = crate::clusters(snapshot);
     let sprays: Vec<_> =
         snapshot.emitters.iter().zip(crate::sprayed(snapshot.emitters.iter().map(|e| &e.params), c)).collect();
     Ok((0..width * height)
@@ -561,9 +657,10 @@ fn shaded(
                 scale(c.vertical, v),
             ));
             let hit = accel.nearest(c.origin, dir);
-            let mut colour = match hit {
-                None => env,
-                Some((tri, t)) => {
+            // What a triangle sends to the eye from where the ray meets
+            // it, and for a finish how much of it is there.
+            let sent = |tri: &Triangle, t: f32| -> (V, f32) {
+                {
                     let facing = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
                     let at = add(c.origin, scale(dir, t));
                     let o = add(at, scale(facing, 0.0002));
@@ -572,9 +669,36 @@ fn shaded(
                     if let Some(sun) = &snapshot.sun {
                         light = add(light, sunlight(&accel, sun, o, n, facing));
                     }
+                    // The lights of the cell the point is seen in, where
+                    // they are before the side of the triangle the eye
+                    // sees: what arrives, and the way to each. A spot that
+                    // casts shadows reaches the point only with nothing
+                    // solid between them.
+                    let lamps: Vec<(V, V)> = crate::cell_of(c, at)
+                        .and_then(|cell| cells.cells.get(cell))
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&number| snapshot.lights.get(usize::from(number)))
+                        .map(|lamp| (lamp, lamp.reaching(at)))
+                        .filter(|(_, (arriving, to_light))| dot(facing, *to_light) > 0. && arriving.iter().any(|x| *x > 0.))
+                        .filter(|(lamp, (_, to_light))| {
+                            lamp.shadow == 0 || {
+                                let away = sub(lamp.position, o);
+                                let far = dot(away, away).sqrt();
+                                accel.nearest(o, *to_light).is_none_or(|(_, t)| t >= far)
+                            }
+                        })
+                        .map(|(_, reached)| reached)
+                        .collect();
+                    // A game's own surface stage is given the environment's
+                    // light and the sun's, and not these.
+                    let staged = placed(snapshot, tri).is_some_and(|placed| placed.stage.is_some());
+                    for (arriving, to_light) in lamps.iter().filter(|_| !staged) {
+                        light = add(light, scale(*arriving, dot(n, *to_light).max(0.) / std::f32::consts::PI));
+                    }
                     let (base, uv) = base_at(snapshot, tri, at);
                     let placement = placed(snapshot, tri);
-                    match placement.and_then(|placed| placed.stage.as_ref()) {
+                    let colour = match placement.and_then(|placed| placed.stage.as_ref()) {
                         Some(staged) => surface(staged, &SurfaceInputs { base, normal: n, uv, light }),
                         None => match placement.and_then(|placed| placed.finish.as_ref().map(|finish| (placed, finish))) {
                             Some((placed, finish)) => {
@@ -597,13 +721,33 @@ fn shaded(
                                 } else {
                                     Read { levels: &levels, across: [0.; 2], down: [0.; 2] }
                                 };
-                                finished(tri, placed, finish, tri.r, n, uv, dir, env, sun, &read)
+                                let there = match &placed.texture {
+                                    Some(texture) => finish.opacity * read.at(texture, true, uv)[3],
+                                    None => finish.opacity,
+                                };
+                                return (finished(tri, placed, finish, tri.r, n, uv, dir, env, sun, &lamps, &read), there);
                             }
                             None => mul(base, light),
                         },
-                    }
+                    };
+                    (colour, 1.)
                 }
             };
+            let mut colour = hit.map_or(env, |(tri, t)| sent(tri, t).0);
+            // The blended surfaces in front of that, each object's in the
+            // order a frame draws them and each triangle's as it lies in
+            // its mesh: the colour times how much is there, over the rest.
+            let mut sheer = Vec::new();
+            accel.sheer.each(c.origin, dir, hit.map_or(f32::INFINITY, |(_, t)| t), &mut |place, tri, t| {
+                if let Some(rank) = ranks.get(tri.placement as usize).copied().flatten() {
+                    sheer.push((rank, place, t));
+                }
+            });
+            sheer.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            for (_, place, t) in sheer {
+                let (lit, there) = sent(&accel.sheer.tris[place], t);
+                colour = add(scale(lit, there), scale(colour, 1. - there));
+            }
             // A particle's square lies across the eye's line of sight;
             // the ray meets its plane where it has gone as far forward as
             // the particle's centre is.
@@ -635,6 +779,19 @@ fn shaded(
             [colour[0], colour[1], colour[2], 1.]
         })
         .collect())
+}
+
+/// For each placement, where its object comes among the blended ones a
+/// frame draws ([`crate::blended_objects`]); `None` for a placement that
+/// is not blended or is left out.
+fn ranks(snapshot: &Snapshot) -> Vec<Option<usize>> {
+    let mut ranks = vec![None; snapshot.surfaces.len() + snapshot.geometry.len()];
+    for (rank, (first, count)) in crate::blended_objects(snapshot).order.into_iter().enumerate() {
+        for slot in ranks.iter_mut().skip(snapshot.surfaces.len() + first).take(count) {
+            *slot = Some(rank);
+        }
+    }
+    ranks
 }
 
 /// Every triangle of the scene in world space.
@@ -725,7 +882,7 @@ pub fn primary_at(
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
-    let accel = Accel::new(triangles(snapshot)?);
+    let accel = Seen::new(snapshot)?;
     let c = &snapshot.camera;
     Ok((0..width * height)
         .map(|pixel| {
@@ -753,7 +910,9 @@ pub fn frame_at(
     if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
         return Err("invalid");
     }
-    let accel = Accel::new(triangles(snapshot)?);
+    // A cut-out surface is traced where it is there; a blended one is
+    // not traced at all.
+    let accel = Seen::new(snapshot)?;
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let mut image = Vec::with_capacity(width * height);
@@ -890,6 +1049,7 @@ mod tests {
             )],
             geometry: Vec::new(),
             emitters: Vec::new(),
+            lights: Vec::new(),
             camera: PhysicalCameraParams {
                 origin: [0., 0., 2.],
                 lower_left: [-1., -1., 1.],
@@ -925,6 +1085,328 @@ mod tests {
             },
             texture: None,
         }
+    }
+
+    /// A pane a metre in front of the quad's plane, two wide and two
+    /// high about the middle of the picture, with this finish and this
+    /// texture, its colour `tint` under the environment alone.
+    fn pane(z: f32, tint: [f32; 3], texture: Option<std::sync::Arc<crate::Texture>>, finish: crate::Finish) -> crate::GeometrySurface {
+        crate::GeometrySurface {
+            geometry: std::sync::Arc::new(crate::Geometry {
+                declared: crate::GeometryParams { vertices: 4, triangles: 2, streams: crate::HAS_UVS },
+                asset: None,
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+                normals: Vec::new(),
+                uvs: vec![[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+                skin: Vec::new(),
+                joints: 0,
+            }),
+            surface: PhysicalSurfaceParams { mesh: 0, reflectance: tint },
+            world_from_mesh: Some([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., z]]),
+            texture,
+            batch: None,
+            pose: None,
+            stage: None,
+            finish: Some(finish),
+        }
+    }
+
+    fn lamp(position: [f32; 3], watts: f32, range: f32) -> crate::LightParams {
+        crate::LightParams { position, power: [watts; 3], range, spot: 0, direction: [0.; 3], cone: [0.; 2], shadow: 0 }
+    }
+
+    #[test]
+    fn a_lights_strength_falls_by_distance_its_window_and_its_cone() {
+        use std::f32::consts::PI;
+        // 4 pi watts: one watt a steradian. Two metres off with a range
+        // of four: a quarter by distance, times (1 - (1/2)^4)^2.
+        let point = lamp([0., 0., 0.], 4. * PI, 4.);
+        let (arriving, to_light) = point.reaching([0., 0., -2.]);
+        assert!((arriving[0] - 0.87890625 / 4.).abs() < 1e-6, "{arriving:?}");
+        assert_eq!(to_light, [0., 0., 1.]);
+        assert_eq!((point.window(0.), point.window(4.), point.window(5.)), (1., 0., 0.));
+        // Nothing at the range, beyond it, or at the light itself.
+        for at in [[0., 0., -4.], [0., 3., -4.], [0., 0., 0.]] {
+            assert_eq!(point.reaching(at).0, [0.; 3], "{at:?}");
+        }
+        // A spot down -z: whole inside 0.2 radians of its axis, nothing
+        // beyond 0.4, and at 0.3 the square of the cosine's place.
+        let spot = crate::LightParams { spot: 1, direction: [0., 0., -1.], cone: [0.2, 0.4], ..point.clone() };
+        let toward = |angle: f32| [2. * angle.sin(), 0., -2. * angle.cos()];
+        let whole = point.reaching([0., 0., -2.]).0[0];
+        assert!((spot.reaching(toward(0.1)).0[0] - whole).abs() < 1e-6);
+        assert_eq!(spot.reaching(toward(0.45)).0, [0.; 3]);
+        assert_eq!(spot.reaching([0., 0., 2.]).0, [0.; 3]);
+        let place = (0.3f32.cos() - 0.4f32.cos()) / (0.2f32.cos() - 0.4f32.cos());
+        assert!((spot.reaching(toward(0.3)).0[0] - whole * place * place).abs() < 1e-5);
+        // A cone of one angle is a sharp edge.
+        let sharp = crate::LightParams { cone: [0.3, 0.3], ..spot };
+        assert!((sharp.reaching(toward(0.29)).0[0] - whole).abs() < 1e-6);
+        assert_eq!(sharp.reaching(toward(0.31)).0, [0.; 3]);
+    }
+
+    #[test]
+    fn the_most_lights_each_reaching_every_cell_are_sorted_to_full_cells() {
+        // The most work a scene can ask of the sorting: every light in
+        // every cell, and each cell choosing its thirty-two.
+        let mut scene = quad_scene();
+        scene.lights = (0..crate::MAX_LIGHTS).map(|i| lamp([0., 0., 3. + i as f32 * 0.01], 1. + (i % 7) as f32, crate::MAX_LIGHT_RANGE)).collect();
+        let began = std::time::Instant::now();
+        let cells = crate::clusters(&scene);
+        println!("256 lights over every cell: sorted in {} us", began.elapsed().as_micros());
+        assert_eq!(cells.cells.len(), 16 * 9 * 24);
+        assert!(cells.cells.iter().all(|cell| cell.len() == crate::MAX_CELL_LIGHTS));
+        assert_eq!(cells.left_out, (crate::MAX_LIGHTS - crate::MAX_CELL_LIGHTS) * cells.cells.len());
+    }
+
+    #[test]
+    fn every_light_is_in_each_cell_it_lights_and_a_crowded_cell_keeps_its_strongest() {
+        // Sixty-four lights about the view, small and large, some behind
+        // the eye and some about it.
+        let mut scene = quad_scene();
+        let spread = |key: u32, low: f32, high: f32| low + (high - low) * sample(key);
+        scene.lights = (0..64u32)
+            .map(|i| lamp([spread(i * 3, -12., 12.), spread(i * 3 + 1, -8., 8.), spread(i * 3 + 2, -40., 6.)], 100., spread(i + 900, 0.3, 9.)))
+            .collect();
+        let cells = crate::clusters(&scene);
+        assert_eq!((cells.cells.len(), cells.left_out), (16 * 9 * 24, 0));
+        // Points all over what the camera sees and a little beyond its
+        // edges, from very near to far: wherever a light reaches one, the
+        // point's cell has that light.
+        let c = &scene.camera;
+        let (mut lit, mut points) = (0, 0);
+        for i in 0..60_000u32 {
+            let (u, v) = (spread(i * 5, -0.05, 1.05), spread(i * 5 + 1, -0.05, 1.05));
+            let depth = 0.05 * (1000f32).powf(sample(i * 5 + 2));
+            let through: [f32; 3] = std::array::from_fn(|k| c.lower_left[k] + c.horizontal[k] * u + c.vertical[k] * v - c.origin[k]);
+            let at: [f32; 3] = std::array::from_fn(|k| c.origin[k] + through[k] * depth);
+            let cell = crate::cell_of(c, at).unwrap();
+            points += 1;
+            for (number, light) in scene.lights.iter().enumerate() {
+                if light.reaching(at).0[0] > 0. {
+                    lit += 1;
+                    assert!(cells.cells[cell].contains(&(number as u8)), "light {number} reaches {at:?} and is not in cell {cell}");
+                }
+            }
+        }
+        assert!(lit > 5_000, "{lit} of {points} points lit");
+        // And a light is not simply everywhere.
+        let entries: usize = cells.cells.iter().map(Vec::len).sum();
+        assert!(entries * 4 < 64 * cells.cells.len(), "{entries} entries");
+        // Behind the eye there is no cell.
+        assert_eq!(crate::cell_of(c, [0., 0., 3.]), None);
+        // The slices: equal steps of the depth's logarithm from a tenth
+        // of a metre to a thousand, six to each tenfold.
+        assert_eq!([0.01, 0.1, 0.14, 0.15, 1.0, 99.0, 101.0, 999.0, 5000.0].map(crate::cell_slice), [0, 0, 0, 1, 6, 17, 18, 23, 23]);
+        assert_eq!(crate::cell_slice(f32::NAN), 0);
+
+        // Forty lights in one place, each stronger than the one before:
+        // a cell they share keeps the thirty-two strongest; of equals,
+        // the first thirty-two.
+        let at = [-1., 0., 0.];
+        let cell = crate::cell_of(c, at).unwrap();
+        scene.lights = (0..40).map(|i| lamp([-1., 0., 0.5], 1. + i as f32, 1.)).collect();
+        let crowded = crate::clusters(&scene);
+        assert_eq!(crowded.cells[cell], (8..40).collect::<Vec<u8>>());
+        assert!(crowded.left_out >= 8 && crowded.left_out % 8 == 0, "{}", crowded.left_out);
+        scene.lights = (0..40).map(|_| lamp([-1., 0., 0.5], 5., 1.)).collect();
+        assert_eq!(crate::clusters(&scene).cells[cell], (0..32).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn a_quad_is_lit_by_the_lights_before_it_as_worked_by_hand() {
+        use std::f32::consts::PI;
+        const SIDE: usize = 300;
+        // The quad is the plane z = 0 left of x = 0, seen from z = 2
+        // through a picture two metres wide one metre off: the point
+        // (x, y, 0) is at (x / 2, y / 2) of the picture.
+        let at = |image: &[[f32; 4]], x: f32, y: f32| {
+            let (column, line) = (((x / 2. + 1.) * 0.5 * SIDE as f32) as usize, ((1. - y / 2.) * 0.5 * SIDE as f32) as usize);
+            image[line * SIDE + column][0]
+        };
+        let shade = |lights: Vec<crate::LightParams>| shaded_at(&Snapshot { lights, ..quad_scene() }, SIDE, SIDE).unwrap();
+        let close = |got: f32, want: f32, what: &str| assert!((got - want).abs() < 4e-3 * want, "{what}: {got}, not {want}");
+        // One watt a steradian a metre before the quad: under it the
+        // quad receives the window's (1 - 1/256)^2 watts a square metre
+        // and sends on half of that over pi, beside half the sky's one.
+        let window = (1.0f32 - 1. / 256.).powi(2);
+        let image = shade(vec![lamp([-1., 0., 1.], 4. * PI, 4.)]);
+        close(at(&image, -1., 0.), 0.5 * (1. + window / PI), "under the lamp");
+        // A metre to the side: twice the distance squared, the light
+        // arriving at 45 degrees.
+        let aside = (1.0f32 - 4. / 256.).powi(2) / 2. * 0.5f32.sqrt();
+        close(at(&image, -1., 1.), 0.5 * (1. + aside / PI), "a metre aside");
+        // Behind the quad it lights nothing the eye sees; out of range
+        // nothing at all.
+        close(at(&shade(vec![lamp([-1., 0., -1.], 4. * PI, 4.)]), -1., 0.), 0.5, "from behind");
+        close(at(&shade(vec![lamp([-1., 0., 1.], 4. * PI, 0.9)]), -1., 0.), 0.5, "out of range");
+        // Two lights add.
+        let two = shade(vec![lamp([-1., 0., 1.], 4. * PI, 4.), lamp([-1., 0., 1.], 8. * PI, 4.)]);
+        close(at(&two, -1., 0.), 0.5 * (1. + 3. * window / PI), "two lamps");
+        // A spot straight at the quad lights its cone and nothing beside.
+        let spot = crate::LightParams { spot: 1, direction: [0., 0., -1.], cone: [0.2, 0.4], ..lamp([-1., 0., 1.], 4. * PI, 4.) };
+        let image = shade(vec![spot]);
+        close(at(&image, -1., 0.), 0.5 * (1. + window / PI), "in the spot");
+        close(at(&image, -1., 0.6), 0.5, "beside the spot");
+        // A finish under the lamp: what its formula sends on of what
+        // arrives, beside the sky's part.
+        let matter = crate::shade::Matter { base: [0.5; 3], metallic: 0.0, roughness: 0.5 };
+        let mut scene = quad_scene();
+        scene.surfaces.clear();
+        scene.geometry = vec![pane(0., [0.5; 3], None, crate::Finish::of(0.0, 0.5))];
+        scene.lights = vec![lamp([-0.5, 0., 1.], 4. * PI, 4.)];
+        let image = shaded_at(&scene, SIDE, SIDE).unwrap();
+        let (n, to_eye) = ([0., 0., 1.], unit([0.5, 0., 2.]));
+        let want = matter.under_sky(n, to_eye)[0] + matter.lit(n, to_eye, [0., 0., 1.])[0] * window;
+        close(at(&image, -0.5, 0.), want, "a finish under the lamp");
+    }
+
+    #[test]
+    fn blended_objects_are_ordered_from_the_farthest_a_batch_as_one_and_no_more_than_the_most() {
+        let sheer = crate::Finish { opacity: 0.5, alpha: crate::Alpha::Blended, ..crate::Finish::of(0.0, 1.0) };
+        let at = |z: f32, finish: &crate::Finish| pane(z, [1.; 3], None, finish.clone());
+        let row = |z: f32, row: u32| crate::GeometrySurface {
+            batch: Some(crate::InBatch { node: 5, row, base: [1.; 3], tint: [255; 4] }),
+            ..at(z, &sheer)
+        };
+        // The eye is at z = 2 looking down -z. An opaque pane and a
+        // cut-out are no blended objects; two panes at one distance go
+        // by their place in the scene; a batch is one object, as far as
+        // the middle of its rows.
+        let mut scene = quad_scene();
+        scene.surfaces.clear();
+        scene.geometry = vec![
+            at(0.5, &sheer),
+            at(-3.0, &crate::Finish::of(0.0, 1.0)),
+            at(-1.0, &sheer),
+            at(-2.0, &crate::Finish { alpha: crate::Alpha::Cut(0.5), ..sheer.clone() }),
+            row(-4.0, 0),
+            row(0.0, 1),
+            row(-0.5, 2),
+            at(-1.0, &sheer),
+            at(-5.0, &sheer),
+        ];
+        let objects = crate::blended_objects(&scene);
+        // Distances: pane 8 is 7 away; the batch's middle is at z = -2,
+        // 4 away; panes 2 and 7 are 3 away; pane 0 is a metre and a half.
+        assert_eq!((objects.order, objects.left_out), (vec![(8, 1), (4, 3), (2, 1), (7, 1), (0, 1)], 0));
+        // More than a frame draws: the farthest are left out and counted.
+        scene.geometry = (0..crate::MAX_BLENDED + 3).map(|i| at(-(i as f32) * 0.01, &sheer)).collect();
+        let objects = crate::blended_objects(&scene);
+        assert_eq!((objects.order.len(), objects.left_out), (crate::MAX_BLENDED, 3));
+        assert_eq!((objects.order[0], objects.order[crate::MAX_BLENDED - 1]), ((crate::MAX_BLENDED - 1, 1), (0, 1)));
+    }
+
+    #[test]
+    fn a_cut_out_surface_is_absent_where_its_alpha_is_low_and_a_blended_one_joins_what_is_behind() {
+        // Chalk that sends back its colour under a white sky: no metal,
+        // rough, so a pane's colour under the environment alone is its
+        // tint times what `under_sky` gives, the same for every pane.
+        let chalk = |alpha: crate::Alpha, opacity: f32| crate::Finish { opacity, alpha, ..crate::Finish::of(0.0, 1.0) };
+        // Left half there, right half not: four texels, white, so that
+        // a quarter and three quarters of the way across lie between two
+        // texels that agree.
+        let halves = std::sync::Arc::new(crate::Texture {
+            width: 4,
+            height: 1,
+            rgba: vec![255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0],
+            asset: [0; 32],
+        });
+        let (w, h) = (64, 64);
+        // Pixels: a pane at z = 1, two wide, fills the picture seen from
+        // z = 2; column 16 reads its left texels and column 47 its right.
+        // The quad lies behind the left half only.
+        let (left, right) = (32 * w + 16, 32 * w + 47);
+
+        let mut scene = quad_scene();
+        scene.sun = Some(crate::SunParams { direction: [0., 0., 1.], irradiance: [1.; 3] });
+        let alone = shaded_at(&scene, w, h).unwrap();
+        scene.geometry.push(pane(1.0, [0.9, 0.1, 0.1], Some(halves.clone()), chalk(crate::Alpha::Cut(0.5), 1.0)));
+        let seen = primary_at(&scene, w, h).unwrap();
+        let lit = shaded_at(&scene, w, h).unwrap();
+        // Where the pane is there it is the nearest surface, and the quad
+        // behind it is in its shadow; where it is cut away the quad is
+        // seen and the sun reaches it as if no pane were there.
+        assert!(matches!(seen[left], Some((1, t)) if (t - 1.0).abs() < 0.2), "{:?}", seen[left]);
+        assert!(matches!(seen[right], None), "{:?}", seen[right]);
+        assert_eq!(lit[right], alone[right]);
+        assert!(lit[left][0] > 2.0 * lit[left][1], "the pane's red: {:?}", lit[left]);
+        // A cutoff the alpha never reaches cuts the whole pane away: the
+        // quad is seen and sunlit as if no pane were there.
+        scene.geometry[0].finish = Some(chalk(crate::Alpha::Cut(1.0), 0.9));
+        assert_eq!(shaded_at(&scene, w, h).unwrap(), alone);
+        assert!(primary_at(&scene, w, h).unwrap().iter().all(|s| !matches!(s, Some((1, _)))));
+        // The path tracer cuts it alike.
+        let traced = frame_at(&scene, w, h).unwrap();
+        let bare = frame_at(&quad_scene_with_sun(), w, h).unwrap();
+        assert_eq!(traced, bare);
+
+        // Blended: half there. No one's nearest surface; its colour
+        // times a half over the colour behind times a half. The right
+        // half, with the texture's alpha of nothing, changes nothing.
+        let mut scene = quad_scene();
+        let alone = shaded_at(&scene, w, h).unwrap();
+        scene.geometry.push(pane(1.0, [0.9, 0.1, 0.1], Some(halves.clone()), chalk(crate::Alpha::Opaque, 1.0)));
+        let solid = shaded_at(&scene, w, h).unwrap();
+        scene.geometry[0].finish = Some(chalk(crate::Alpha::Blended, 0.5));
+        let seen = primary_at(&scene, w, h).unwrap();
+        let lit = shaded_at(&scene, w, h).unwrap();
+        assert_eq!(seen[left], primary_at(&quad_scene(), w, h).unwrap()[left]);
+        for k in 0..3 {
+            assert!((lit[left][k] - (0.5 * solid[left][k] + 0.5 * alone[left][k])).abs() < 1e-6, "{:?}", lit[left]);
+        }
+        assert_eq!(lit[right], alone[right]);
+
+        // Two blended panes: the farther object first whatever their
+        // order in the scene, so the nearer one's colour is on top.
+        let near = pane(1.5, [0.1, 0.1, 0.9], None, chalk(crate::Alpha::Blended, 0.5));
+        let far = pane(1.0, [0.9, 0.1, 0.1], None, chalk(crate::Alpha::Blended, 0.5));
+        let colour = |tint: [f32; 3]| {
+            let mut one = quad_scene();
+            one.geometry.push(pane(1.0, tint, None, chalk(crate::Alpha::Opaque, 1.0)));
+            shaded_at(&one, w, h).unwrap()[left]
+        };
+        let (red, blue) = (colour([0.9, 0.1, 0.1]), colour([0.1, 0.1, 0.9]));
+        for panes in [[near.clone(), far.clone()], [far.clone(), near.clone()]] {
+            let mut both = quad_scene();
+            both.geometry.extend(panes);
+            let lit = shaded_at(&both, w, h).unwrap()[left];
+            for k in 0..3 {
+                let want = 0.5 * blue[k] + 0.5 * (0.5 * red[k] + 0.5 * alone[left][k]);
+                assert!((lit[k] - want).abs() < 1e-6, "{lit:?}");
+            }
+        }
+        // A blended pane behind an opaque surface is not seen, and one
+        // casts no shadow.
+        let mut hidden = quad_scene();
+        hidden.geometry.push(pane(-1.0, [0.9, 0.1, 0.1], None, chalk(crate::Alpha::Blended, 0.5)));
+        assert_eq!(shaded_at(&hidden, w, h).unwrap()[left], alone[left]);
+        let mut sunny = quad_scene_with_sun();
+        let unshadowed = shaded_at(&sunny, w, h).unwrap();
+        sunny.geometry.push(pane(1.0, [0.9, 0.1, 0.1], None, chalk(crate::Alpha::Blended, 0.0)));
+        assert_eq!(shaded_at(&sunny, w, h).unwrap(), unshadowed);
+
+        // The order a frame draws them in: farthest first, equal
+        // distances by place, and of too many the farthest left out.
+        let mut many = quad_scene();
+        many.geometry.push(pane(1.5, [0.5; 3], None, chalk(crate::Alpha::Blended, 0.5)));
+        many.geometry.push(pane(0.5, [0.5; 3], None, chalk(crate::Alpha::Opaque, 1.0)));
+        many.geometry.push(pane(-3.0, [0.5; 3], None, chalk(crate::Alpha::Blended, 0.5)));
+        many.geometry.push(pane(1.5, [0.5; 3], None, chalk(crate::Alpha::Blended, 0.5)));
+        let objects = crate::blended_objects(&many);
+        assert_eq!((objects.order.as_slice(), objects.left_out), (&[(2, 1), (0, 1), (3, 1)][..], 0));
+        let one = many.geometry[0].clone();
+        many.geometry.extend(std::iter::repeat(one).take(crate::MAX_BLENDED));
+        let objects = crate::blended_objects(&many);
+        assert_eq!((objects.order.len(), objects.left_out), (crate::MAX_BLENDED, 3));
+        assert!(!objects.order.contains(&(2, 1)), "the farthest was kept");
+    }
+
+    fn quad_scene_with_sun() -> Snapshot {
+        let mut scene = quad_scene();
+        scene.sun = Some(crate::SunParams { direction: [0., 0., 1.], irradiance: [1.; 3] });
+        scene
     }
 
     #[test]
@@ -993,6 +1475,58 @@ mod tests {
         }
         assert_eq!(frame_at(&scene, 0, 8), Err("invalid"));
         assert_eq!(frame_at(&scene, 8, MAX_EXTENT + 1), Err("invalid"));
+    }
+
+    #[test]
+    fn a_spot_that_casts_shadows_is_kept_from_what_a_panel_hides_and_one_that_casts_none_is_not() {
+        const SIDE: usize = 200;
+        // A spot a metre and a half over the quad at (-1, 0), shining
+        // down, and a panel 0.6 m square a metre under it: from the
+        // light the panel hides the quad out to 0.45 m either way.
+        let spot = |shadow: u32| crate::LightParams {
+            spot: 1,
+            direction: [0., 0., -1.],
+            cone: [0.5, 0.6],
+            shadow,
+            ..lamp([-1., 0., 1.5], 60., 4.)
+        };
+        let panelled = |lights: Vec<crate::LightParams>| {
+            let mut scene = quad_scene();
+            scene.surfaces.push((
+                MeshParams {
+                    positions: vec![[-1.3, -0.3, 0.5], [-0.7, -0.3, 0.5], [-0.7, 0.3, 0.5], [-1.3, 0.3, 0.5]],
+                    triangles: vec![[0, 1, 2], [0, 2, 3]],
+                },
+                PhysicalSurfaceParams { mesh: 2, reflectance: [0.5; 3] },
+            ));
+            scene.lights = lights;
+            scene
+        };
+        let scene = panelled(Vec::new());
+        let shade = |shadow: u32| shaded_at(&panelled(vec![spot(shadow)]), SIDE, SIDE).unwrap();
+        let (through, kept) = (shade(0), shade(1));
+        let seen = primary_at(&scene, SIDE, SIDE).unwrap();
+        let (mut hidden, mut open, mut lit) = (0, 0, 0);
+        for (pixel, _) in seen.iter().enumerate().filter(|(_, s)| matches!(s, Some((0, _)))) {
+            // The quad's point (x, y, 0) is at (x / 2, y / 2) of the picture.
+            let x = 4. * ((pixel % SIDE) as f32 + 0.5) / SIDE as f32 - 2.;
+            let y = 2. - 4. * ((pixel / SIDE) as f32 + 0.5) / SIDE as f32;
+            let reach = (x + 1.).abs().max(y.abs());
+            if reach < 0.44 {
+                hidden += 1;
+                // The environment alone, and the light where it casts none.
+                assert_eq!(kept[pixel][0], 0.5, "({x}, {y})");
+                assert!(through[pixel][0] > 0.6, "({x}, {y}): {:?}", through[pixel]);
+            } else if reach > 0.46 {
+                open += 1;
+                assert_eq!(kept[pixel], through[pixel], "({x}, {y})");
+                lit += usize::from(kept[pixel][0] > 0.6);
+            }
+        }
+        assert!(hidden > 100 && open > 5_000 && lit > 500, "{hidden} hidden, {open} open, {lit} lit");
+        // The panel's own top faces the light with nothing between.
+        let top: Vec<_> = seen.iter().enumerate().filter(|(_, s)| matches!(s, Some((1, _)))).map(|(pixel, _)| pixel).collect();
+        assert!(top.len() > 100 && top.iter().all(|&pixel| kept[pixel] == through[pixel] && kept[pixel][0] > 0.6));
     }
 
     #[test]

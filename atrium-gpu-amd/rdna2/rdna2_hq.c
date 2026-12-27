@@ -824,9 +824,11 @@ rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 	while (!rdna2_hq_done(q, seq)) {
 		if (ticks - end >= 0)
 			return (ETIMEDOUT);
-		if (sc->msi)
-			tsleep(__DEVOLATILE(void *, &sc->ih_irqs), 0,
-			    "rdna2hq", MAX(1, hz / 100));
+		if (sc->msi) {
+			if (tsleep(__DEVOLATILE(void *, &sc->ih_irqs), 0,
+			    "rdna2hq", MAX(1, hz / 100)) == EWOULDBLOCK)
+				sc->hq_wait_timeouts++;
+		}
 		else {
 			pause("rdna2hq", MAX(1, hz / 100));
 			(void)rdna2_ih_drain(sc, "hq poll");

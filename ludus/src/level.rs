@@ -65,6 +65,8 @@ impl Level {
                         occlusion_strength: finish.occlusion_strength,
                         emissive: finish.emissive,
                         emissive_texture: named(finish.emissive_texture)?,
+                        opacity: finish.opacity,
+                        alpha: finish.alpha,
                     };
                     scene.finish(material.base_colour, texture, &finish)?
                 }
@@ -97,6 +99,9 @@ impl Level {
         scene.set_environment(&Environment { radiance: index.environment })?;
         if let Some(sun) = &index.sun {
             scene.set_sun(&Sun { direction: sun.direction, irradiance: sun.irradiance })?;
+        }
+        for light in &index.lights {
+            scene.light(light)?;
         }
         if let Some(camera) = &index.camera {
             let view = View {

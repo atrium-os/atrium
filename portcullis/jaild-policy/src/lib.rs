@@ -32,6 +32,8 @@ pub enum PolicyError {
     InvalidBuildJails { rule: &'static str, detail: String },
     #[error("sysfil profile {0:?}: a profile's name may not start with \"need:\"")]
     SysfilProfileName(String),
+    #[error("[class_commit_percent] {0:?}: no sysfil profile has that name")]
+    CommitClassUnknown(String),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -121,6 +123,46 @@ pub struct Policy {
     /// with no row here is refused.
     #[serde(default)]
     pub sysfil_class_limits: BTreeMap<String, ClassLimits>,
+    /// `[class_commit_percent]`: for a system call class, the share of a
+    /// jail's memory limit its commit limit is, in place of the machine's
+    /// `[resource_control] commit_percent`. It only says how much: with no
+    /// `commit_percent` on the machine no jail gets a commit limit, whatever
+    /// is here. Classes differ in how much they reserve beyond what they use
+    /// (peregrinus.md §10.14).
+    #[serde(default)]
+    pub class_commit_percent: BTreeMap<String, u32>,
+}
+
+impl Policy {
+    /// The commit limit in MiB of a jail of system call class `class` whose
+    /// memory limit is `memoryuse_mb`. `None` when the machine sets no
+    /// `commit_percent`. A class row in `[class_commit_percent]` can only
+    /// lower the share: the smaller of it and the machine's applies, since a
+    /// manifest may name some classes without consent and must not gain
+    /// commit by doing so. A jail with no class takes the machine's value.
+    /// A share out of range is an error, never "no limit".
+    pub fn commit_limit_mb(&self, class: Option<&str>, memoryuse_mb: u64) -> Result<Option<u64>, String> {
+        let Some(machine) = self.resource_control.commit_percent else { return Ok(None) };
+        let by_machine = commit_mb(machine, memoryuse_mb, "[resource_control] commit_percent")?;
+        match class.and_then(|c| self.class_commit_percent.get(c).map(|p| (c, *p))) {
+            Some((c, p)) => {
+                let by_class = commit_mb(p, memoryuse_mb, &format!("[class_commit_percent] {c}"))?;
+                Ok(Some(by_class.min(by_machine)))
+            }
+            None => Ok(Some(by_machine)),
+        }
+    }
+}
+
+/// `percent` of `memoryuse_mb`, refused when the share is out of range or the
+/// product, or the limit in bytes (what the kernel stores), would pass u64.
+fn commit_mb(percent: u32, memoryuse_mb: u64, what: &str) -> Result<u64, String> {
+    if !(COMMIT_PERCENT_MIN..=COMMIT_PERCENT_MAX).contains(&percent) {
+        return Err(format!("{what} = {percent} is outside {COMMIT_PERCENT_MIN}..={COMMIT_PERCENT_MAX}"));
+    }
+    memoryuse_mb.checked_mul(u64::from(percent)).map(|v| v / 100)
+        .filter(|mb| mb.checked_mul(1024 * 1024).is_some())
+        .ok_or_else(|| format!("memory limit {memoryuse_mb} MiB is too large for a commit limit"))
 }
 
 /// The ceilings of a class that may fork. The jail's own memory limit comes
@@ -1162,21 +1204,14 @@ pub const COMMIT_PERCENT_MIN: u32 = 100;
 pub const COMMIT_PERCENT_MAX: u32 = 1000;
 
 impl ResourceControl {
-    /// The commit limit in MiB for a jail whose memory limit is `memoryuse_mb`,
-    /// or `None` when the policy sets none. An out-of-range percentage is an
-    /// error, never "no limit".
+    /// The commit limit in MiB at the machine's own share, for a jail whose
+    /// memory limit is `memoryuse_mb`; `None` when the policy sets none.
+    /// [`Policy::commit_limit_mb`] is the one jaild uses: it knows the classes.
     pub fn commit_limit_mb(&self, memoryuse_mb: u64) -> Result<Option<u64>, String> {
-        let Some(p) = self.commit_percent else { return Ok(None) };
-        if !(COMMIT_PERCENT_MIN..=COMMIT_PERCENT_MAX).contains(&p) {
-            return Err(format!(
-                "[resource_control] commit_percent {p} outside {COMMIT_PERCENT_MIN}..={COMMIT_PERCENT_MAX}"));
+        match self.commit_percent {
+            None => Ok(None),
+            Some(p) => commit_mb(p, memoryuse_mb, "[resource_control] commit_percent").map(Some),
         }
-        // Refused, not wrapped: neither the product nor the limit in bytes (what the
-        // kernel stores) may overflow.
-        memoryuse_mb.checked_mul(u64::from(p)).map(|v| v / 100)
-            .filter(|mb| mb.checked_mul(1024 * 1024).is_some())
-            .map(Some)
-            .ok_or_else(|| format!("memory limit {memoryuse_mb} MiB is too large for a commit limit"))
     }
 }
 
@@ -1672,6 +1707,13 @@ impl Policy {
         if let Some(name) = policy.sysfil.profiles.keys().find(|n| n.starts_with("need:")) {
             return Err(PolicyError::SysfilProfileName(name.clone()));
         }
+        // A row for a class nobody can ask for is a typo that would leave
+        // the intended class on the machine's value.
+        if let Some(name) = policy.class_commit_percent.keys()
+            .find(|n| !policy.sysfil.profiles.contains_key(n.as_str()))
+        {
+            return Err(PolicyError::CommitClassUnknown(name.clone()));
+        }
         if policy.schema_version != SCHEMA_VERSION {
             return Err(PolicyError::SchemaVersion {
                 found: policy.schema_version,
@@ -1977,6 +2019,56 @@ mod tests {
         let rc = ResourceControl { commit_percent: Some(100), ..Default::default() };
         assert!(rc.commit_limit_mb(u64::MAX).is_err());
         assert_eq!(rc.commit_limit_mb((u64::MAX >> 20) - 1), Ok(Some((u64::MAX >> 20) - 1)));
+    }
+
+    /// A class's share stands in for the machine's, only on a machine that
+    /// has one; a share out of range is refused wherever it is written.
+    #[test]
+    fn commit_limit_by_class() {
+        let crate_dir = env!("CARGO_MANIFEST_DIR");
+        let sample = std::path::Path::new(crate_dir)
+            .parent().unwrap().parent().unwrap()
+            .join("etc/jaild.policy.toml");
+        let mut p = Policy::load(&sample).unwrap();
+        // The shipped policy names the Windows classes and turns nothing on.
+        assert_eq!(p.class_commit_percent.get("windows"), Some(&100));
+        assert_eq!(p.class_commit_percent.get("windows-spawn"), Some(&100));
+        assert!(p.class_commit_percent.values().all(|v| (COMMIT_PERCENT_MIN..=COMMIT_PERCENT_MAX).contains(v)));
+        assert_eq!(p.resource_control.commit_percent, None);
+        assert_eq!(p.commit_limit_mb(Some("windows-spawn"), 256), Ok(None), "off on the machine = off");
+        p.resource_control.commit_percent = Some(200);
+        assert_eq!(p.commit_limit_mb(Some("windows-spawn"), 256), Ok(Some(256)));
+        assert_eq!(p.commit_limit_mb(Some("app"), 256), Ok(Some(512)), "a class with no row takes the machine's");
+        assert_eq!(p.commit_limit_mb(None, 256), Ok(Some(512)));
+        // A class row only lowers: naming a class never buys more commit.
+        p.resource_control.commit_percent = Some(150);
+        p.class_commit_percent.insert("app".into(), 300);
+        assert_eq!(p.commit_limit_mb(Some("app"), 256), Ok(Some(384)));
+        p.resource_control.commit_percent = Some(200);
+        p.class_commit_percent.insert("app".into(), 99);
+        assert!(p.commit_limit_mb(Some("app"), 256).is_err());
+        assert_eq!(p.commit_limit_mb(Some("windows"), 256), Ok(Some(256)), "another class's bad row is its own");
+        p.resource_control.commit_percent = Some(5000);
+        assert!(p.commit_limit_mb(Some("windows"), 256).is_err(), "a bad machine value is refused for every class");
+    }
+
+    /// A row whose name is no sysfil profile refuses the whole policy.
+    #[test]
+    fn commit_class_row_must_name_a_profile() {
+        let crate_dir = env!("CARGO_MANIFEST_DIR");
+        let sample = std::path::Path::new(crate_dir)
+            .parent().unwrap().parent().unwrap()
+            .join("etc/jaild.policy.toml");
+        let text = std::fs::read_to_string(&sample).unwrap();
+        let row = "windows-spawn = 100\n";
+        assert_eq!(text.matches(row).count(), 1);
+        let dir = std::env::temp_dir().join(format!("jaild-policy-commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("policy.toml");
+        std::fs::write(&bad, text.replace(row, "windows-spawn = 100\nwindow = 100\n")).unwrap();
+        let got = Policy::load(&bad);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(matches!(got, Err(PolicyError::CommitClassUnknown(ref n)) if n == "window"), "{got:?}");
     }
 
     /// When present, the flags parse.

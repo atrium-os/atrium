@@ -137,6 +137,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 environment: environment(),
                 sun: None,
                 emitters: Vec::new(),
+                lights: Vec::new(),
             },
         ),
         (
@@ -154,6 +155,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 environment: environment(),
                 sun: None,
                 emitters: Vec::new(),
+                lights: Vec::new(),
             },
         ),
         (
@@ -165,6 +167,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 environment: environment(),
                 sun: None,
                 emitters: Vec::new(),
+                lights: Vec::new(),
             },
         ),
     ]
@@ -317,6 +320,7 @@ fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.9, 0.6, 0.3])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -394,6 +398,7 @@ fn take(s: &Snapshot) -> Snapshot {
         environment: s.environment.clone(),
         sun: s.sun.clone(),
         emitters: s.emitters.clone(),
+        lights: s.lights.clone(),
     }
 }
 
@@ -415,8 +420,10 @@ fn disagreements(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
 
 /// The disagreements that are not a matter of which side of an outline a
 /// pixel's centre fell: a pixel that sees an object the reference sees in
-/// none of the eight pixels around it either, or the same object at
-/// another depth. A correct rasteriser has none, whatever its edge rule.
+/// none of the eight pixels around it either, or the same object at a
+/// depth the reference sees it at in none of them, give or take that
+/// face's change of depth over a pixel there. A correct rasteriser has
+/// none, whatever its edge rule.
 /// A fault that moves an object by one pixel is not counted here: the
 /// count of all disagreements and the tolerance asserted on it see that.
 fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
@@ -425,17 +432,34 @@ fn off_outlines(frame: &Frame, reference: &[Option<(u32, f32)>]) -> usize {
     for (at, pair) in frame.visibility.iter().zip(reference).enumerate() {
         let seen = match pair {
             (None, None) => continue,
-            (Some((a, da)), Some((b, db))) if a == b => {
-                if (da - db).abs() > 1e-3 * db.max(1.0) {
-                    count += 1;
-                }
-                continue;
-            }
-            (seen, _) => seen.map(|(id, _)| id),
+            (Some((a, da)), Some((b, db))) if a == b && (da - db).abs() <= 1e-3 * db.max(1.0) => continue,
+            (seen, reference) => (*seen, seen.map(|s| s.0) == reference.map(|r| r.0)),
+        };
+        // Beside an outline the pixel sees what the reference sees in a
+        // pixel around it. An outline is also where one object is seen
+        // at two depths, as through a hole cut in its own front: there
+        // the depth must be a neighbour's too.
+        let (seen, same_object) = seen;
+        let id_at = |x: i64, y: i64| -> Option<Option<(u32, f32)>> {
+            ((0..wide).contains(&x) && (0..high).contains(&y)).then(|| reference[(y * wide + x) as usize])
+        };
+        let around = |x: i64, y: i64| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| (x + dx, y + dy)));
+        // How much the reference's depth of one face changes from a
+        // pixel to the next, about the pixel (nx, ny): a face seen
+        // aslant is not at its neighbour's depth, but within that.
+        let slope = |nx: i64, ny: i64, id: u32, depth: f32| {
+            around(nx, ny)
+                .filter_map(|(mx, my)| id_at(mx, my).flatten())
+                .filter(|(other, further)| *other == id && (further - depth).abs() < 0.05 * depth)
+                .fold(0.0f32, |most, (_, further)| most.max((further - depth).abs()))
         };
         let (x, y) = (at as i64 % wide, at as i64 / wide);
-        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).any(|(nx, ny)| {
-            (0..wide).contains(&nx) && (0..high).contains(&ny) && reference[(ny * wide + nx) as usize].map(|(id, _)| id) == seen
+        let near = around(x, y).any(|(nx, ny)| match (seen, id_at(nx, ny)) {
+            (None, Some(None)) => true,
+            (Some((a, da)), Some(Some((b, db)))) => {
+                a == b && (!same_object || (da - db).abs() <= 1e-3 * db.max(1.0) + 1.5 * slope(nx, ny, b, db))
+            }
+            _ => false,
         });
         if !near {
             count += 1;
@@ -810,22 +834,111 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
     }
     assert!(renderer.shadow_passes().1 > kept, "the map was drawn again for each hair's breadth");
 
-    // Shadows reach only so far. With six metres, the wall seven metres
-    // off is past them: lit evenly, as its brightest part was before.
+    // Past the first map's reach the sun's further maps take over. With
+    // six metres the wall seven metres off is in the second, which
+    // reaches to eighteen: coarser, and still the reference's shadows.
     renderer.set_shadow_distance(Some(6.0));
-    let short = renderer.render(&snapshot).unwrap();
+    let passes = renderer.shadow_passes().0;
+    let second = renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.shadow_passes().0 - passes, 3, "three maps of the sun were drawn");
     let wall = 5;
-    let on_the_wall = |frame: &Frame| -> Vec<[f32; 4]> {
-        (0..frame.colour.len())
-            .filter(|&i| short.visibility[i].is_some_and(|(id, far)| id == wall && far >= 6.0))
-            .map(|i| frame.colour[i])
-            .collect()
+    let past = |reach: f32, frame: &Frame| -> Vec<usize> {
+        (0..frame.colour.len()).filter(|&i| frame.visibility[i].is_some_and(|(id, far)| id == wall && far >= reach) && seen[i].is_some_and(|(id, _)| id == wall)).collect()
     };
+    let far = past(6.0, &second);
+    assert!(far.len() > WIDTH * HEIGHT / 4);
+    let off = |frame: &Frame, i: usize| (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max) > LIGHT_ERROR * scale;
+    let (wrong_far, shadowed) = (far.iter().filter(|&&i| off(&second, i)).count(), far.iter().filter(|&&i| reference[i] != without[i]).count());
+    println!("the wall past six metres, by the second map: {wrong_far} of {} px differ, {shadowed} of them in a shadow", far.len());
+    assert!(shadowed > 2000, "nothing on the wall past the first map is in shadow: {shadowed}");
+    assert!(wrong_far as f64 <= LIGHT_TOLERATED * far.len() as f64, "{wrong_far} of {} pixels differ past the first map", far.len());
+
+    // Shadows reach only so far: ten times the shadow distance. With
+    // half a metre the wall is past the last map: lit evenly, as its
+    // brightest part was before.
+    renderer.set_shadow_distance(Some(0.5));
+    let short = renderer.render(&snapshot).unwrap();
+    let on_the_wall = |frame: &Frame| -> Vec<[f32; 4]> { past(6.0, &short).into_iter().map(|i| frame.colour[i]).collect() };
     let (far, before) = (on_the_wall(&short), on_the_wall(&frame));
     assert!(far.len() > WIDTH * HEIGHT / 4);
     let brightest = before.iter().map(|c| c[0]).fold(0.0, f32::max);
     assert!(before.iter().any(|c| c[0] < 0.9 * brightest), "nothing on the wall was in shadow to begin with");
     assert!(far.iter().all(|c| (c[0] - brightest).abs() <= 1e-3 * brightest), "a shadow past its reach");
+}
+
+/// A floor four hundred metres long with boards standing on it near, at
+/// forty metres and at a hundred and twenty: each is shadowed by the map
+/// of the sun that holds it, and where one map hands over to the next.
+#[test]
+fn boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps() {
+    let _alone = common::alone();
+    let (_, mut snapshot) = scenes().remove(1);
+    // The sun low on the right: shadows lie across the floor to the left.
+    snapshot.sun = Some(sun([0.8, 0.6, 0.05]));
+    snapshot.geometry.truncate(0);
+    // The floor, four metres under the eye's height, from the eye away.
+    snapshot.geometry.push(placed(&grid(8, |_, _| 0.0), 0.5, Some([[60., 0., 0., 0.], [0., 0., 1., -4.], [0., -200., 0., -196.]])));
+    for (number, away) in [6.0f32, 14.0, 19.0, 30.0, 40.0, 57.0, 80.0, 120.0, 170.0].into_iter().enumerate() {
+        // Taller the further off, right of the middle, edge on to the eye
+        // and broadside to the sun.
+        let size = 0.8 + away / 8.0;
+        let aside = 0.4 + away / 10.0 + (number % 2) as f32 * away / 30.0;
+        snapshot.geometry.push(placed(&grid(2, |_, _| 0.0), 0.5, Some([[0., 0., 1., aside], [0., size, 0., size - 4.], [0.5 * size, 0., 0., 4. - away]])));
+    }
+    let mut renderer = renderer();
+    let frame = renderer.render(&snapshot).unwrap();
+    let passes = renderer.shadow_passes();
+    // With the first map alone, as before the further ones: past its
+    // reach nothing is shadowed.
+    renderer.set_shadow_distance(Some(2.0));
+    let short = renderer.render(&snapshot).unwrap();
+    drop(renderer);
+    let reference = shaded_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    // The reference of the floor with no board on it: what a shadow changes.
+    let mut flat = take(&snapshot);
+    flat.geometry.truncate(1);
+    let unshadowed = shaded_at(&flat, WIDTH, HEIGHT).unwrap();
+    // And the reference with the sun a few degrees round: where shadows
+    // would lie if a map were drawn or read by a matrix a little wrong.
+    let mut skewed = take(&snapshot);
+    skewed.sun = Some(sun([0.8, 0.6, 0.12]));
+    let skewed = shaded_at(&skewed, WIDTH, HEIGHT).unwrap();
+    let mut askew = [0usize; 4];
+    let sun = snapshot.sun.as_ref().unwrap();
+    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let reach = ludus_render::SHADOW_DISTANCE as f32;
+    // By distance from the eye: within the first map, the second, the
+    // third, and past them all.
+    let ends = [0.0, reach, 3.0 * reach, 10.0 * reach, f32::MAX];
+    let mut bands = [[0usize; 4]; 4];
+    for i in 0..reference.len() {
+        let (Some(here), Some(there)) = (frame.visibility[i], seen[i]) else { continue };
+        if here.0 != there.0 || there.0 != 0 {
+            continue;
+        }
+        let band = (0..4).find(|&b| here.1 < ends[b + 1]).unwrap();
+        let off = |frame: &Frame| (0..3).map(|c| (frame.colour[i][c] - reference[i][c]).abs()).fold(0.0, f32::max) > LIGHT_ERROR * scale;
+        bands[band][0] += 1;
+        bands[band][1] += usize::from(reference[i] != unshadowed[i]);
+        bands[band][2] += usize::from(off(&frame));
+        bands[band][3] += usize::from(off(&short));
+        askew[band] += usize::from((0..3).map(|c| (frame.colour[i][c] - skewed[i][c]).abs()).fold(0.0, f32::max) > LIGHT_ERROR * scale);
+    }
+    common::say(&format!(
+        "a long floor, by map (px, in a board's shadow, differ, differ with two metres of shadow): {bands:?}; differ from a sun a few degrees round: {askew:?}; map passes {passes:?}"
+    ));
+    assert_eq!(passes.0, 3, "three maps of the sun");
+    for (band, [seen, shadowed, wrong, short]) in bands.iter().enumerate().take(3) {
+        assert!(*shadowed > 250, "map {band}: only {shadowed} pixels of the floor are in a board's shadow");
+        // The same allowance for every map: a wider one would pass
+        // shadows a few degrees out of place in the furthest.
+        let allowed = LIGHT_TOLERATED * *seen as f64 + 50.0;
+        assert!(*wrong as f64 <= allowed, "map {band}: {wrong} of {seen} pixels differ");
+        // The wider allowance still tells shadows a little out of place.
+        assert!(askew[band] as f64 > 3.0 * allowed, "map {band}: shadows a few degrees round would pass: {} against {allowed}", askew[band]);
+        assert!(band == 0 || *short > 4 * *wrong + 100, "map {band}: its shadows are there with two metres of shadow too: {short}");
+    }
 }
 
 /// The same scene with every mesh given normals: at each vertex, the way
@@ -977,6 +1090,7 @@ fn crowd(side: u32) -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.3, 1.0])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -1263,6 +1377,7 @@ fn arms(arm: &Arc<Geometry>, wall: &Arc<Geometry>, joints: [Rows; 3]) -> Snapsho
         environment: PhysicalEnvironmentParams { radiance: [0.9, 0.8, 0.7] },
         sun: Some(sun([0.5, 0.7, 0.6])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -1401,6 +1516,7 @@ fn fountain(age: f32, texture: &Arc<Texture>) -> Snapshot {
         camera: camera(),
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.5, 0.7, 0.6])),
+        lights: Vec::new(),
         emitters: vec![
             Emitter { node: 40, params: water, texture: None },
             Emitter { node: 41, params: smoke, texture: Some(texture.clone()) },
@@ -1589,6 +1705,7 @@ fn toon_ball(own: [f32; 16]) -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.5, 0.7, 0.6])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -1650,6 +1767,21 @@ fn a_ball_drawn_by_a_games_toon_stage_is_seen_as_the_stage_written_again() {
     let (ball, wrong, levels) = differing(&frame, &other);
     assert!((5..=6).contains(&levels) && wrong as f64 <= 0.002 * ball as f64, "{levels} levels, {wrong} of {ball} differ");
     assert!(differing(&frame, &snapshot).1 > ball / 4, "other numbers made no difference");
+
+    // A lamp before the ball: a stage is given the environment's light
+    // and the sun's, so the ball is as it was, in the frame and in the
+    // reference; the wall behind, the system's own surface, is lit.
+    let mut lamped = take(&other);
+    lamped.lights = vec![lamp([0.2, 0.0, 1.8], [400.; 3], 4.0)];
+    let lit = renderer.render(&lamped).unwrap();
+    let (ball, wrong, _) = differing(&lit, &lamped);
+    let same = (0..lit.colour.len())
+        .filter(|&i| lit.visibility[i].map(|s| s.0) == Some(1))
+        .all(|i| lit.colour[i] == frame.colour[i]);
+    let brighter = wall.iter().filter(|&&i| lit.colour[i][1] > frame.colour[i][1] + 0.05).count();
+    common::say(&format!("toon ball under a lamp: {wrong} of {ball} px differ; the wall brighter in {brighter} px"));
+    assert!(wrong as f64 <= 0.002 * ball as f64 && same, "{wrong} of {ball} differ; the ball unchanged: {same}");
+    assert!(brighter > 20_000, "the lamp lit {brighter} px of the wall");
 }
 
 /// A ball with texture coordinates (u round it, v from its top down) and
@@ -1680,17 +1812,7 @@ fn drawn(side: u32, texel: impl Fn(f32, f32) -> [f32; 3]) -> Arc<Texture> {
 
 /// The numbers of a finish with no textures.
 fn finish(metallic: f32, roughness: f32) -> fresco_3d::Finish {
-    fresco_3d::Finish {
-        metallic,
-        roughness,
-        metallic_roughness: None,
-        normal: None,
-        normal_scale: 1.0,
-        occlusion: None,
-        occlusion_strength: 1.0,
-        emissive: [0.0; 3],
-        emissive_texture: None,
-    }
+    fresco_3d::Finish::of(metallic, roughness)
 }
 
 /// A wall and a floor with every texture a finish has, and balls of
@@ -1750,6 +1872,7 @@ fn finished_scene() -> Snapshot {
         environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
         sun: Some(sun([0.6, 0.7, 0.5])),
         emitters: Vec::new(),
+        lights: Vec::new(),
     }
 }
 
@@ -1996,6 +2119,65 @@ fn a_finishs_textures_far_off_are_read_at_their_smaller_levels_as_the_reference_
 }
 
 #[test]
+fn a_finish_that_names_no_texture_is_drawn_as_one_whose_textures_are_all_white() {
+    let _alone = common::alone();
+    // The fixture's surfaces with their numbers and no texture at all,
+    // and the same with a white texel in every place: one picture.
+    let mut bare = finished_scene();
+    for placed in &mut bare.geometry {
+        placed.texture = None;
+        if let Some(finish) = &mut placed.finish {
+            finish.metallic_roughness = None;
+            finish.normal = None;
+            finish.occlusion = None;
+            finish.emissive_texture = None;
+            finish.metallic = 0.7;
+            finish.roughness = 0.35;
+            finish.emissive = [0.1, 0.05, 0.0];
+        }
+    }
+    let white = Arc::new(Texture { width: 1, height: 1, rgba: vec![255; 4], asset: [0; 32] });
+    let mut whites = take(&bare);
+    for placed in &mut whites.geometry {
+        placed.texture = Some(white.clone());
+        if let Some(finish) = &mut placed.finish {
+            finish.metallic_roughness = Some(white.clone());
+            finish.occlusion = Some(white.clone());
+            finish.emissive_texture = Some(white.clone());
+        }
+    }
+    let mut renderer = renderer();
+    let frame = renderer.render(&bare).unwrap();
+    drop(renderer);
+    let mut renderer = self::renderer();
+    let textured = renderer.render(&whites).unwrap();
+    drop(renderer);
+    // The bare one sent no texel; the other its white ones, in each
+    // reading they have.
+    assert!(textured.uploaded_bytes >= frame.uploaded_bytes + 8, "{} and {}", textured.uploaded_bytes, frame.uploaded_bytes);
+    let (compared, wrong) = finish_lighting(&frame, &bare, &bare);
+    let (_, wrong_textured) = finish_lighting(&textured, &whites, &whites);
+    let sun = bare.sun.as_ref().unwrap();
+    let scale = (0..3).map(|c| bare.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let apart = (0..frame.colour.len())
+        .filter(|&i| frame.visibility[i].is_some() && frame.visibility[i].map(|s| s.0) == textured.visibility[i].map(|s| s.0))
+        .filter(|&i| (0..3).any(|c| (frame.colour[i][c] - textured.colour[i][c]).abs() > LIGHT_ERROR * (scale + textured.colour[i][c].abs())))
+        .count();
+    // And the plain material's picture is another.
+    let mut plain = take(&bare);
+    plain.geometry.iter_mut().for_each(|placed| placed.finish = None);
+    let unlike = finish_lighting(&frame, &bare, &plain).1;
+    common::say(&format!(
+        "a finish with no texture: {compared} px compared, {wrong} differ; with white textures {wrong_textured} differ; the two frames {apart} apart; {unlike} unlike the plain material's"
+    ));
+    assert!(compared > WIDTH * HEIGHT / 4, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    assert!(wrong_textured as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong_textured} of {compared} pixels differ with white textures");
+    assert!(apart as f64 <= LIGHT_TOLERATED * compared as f64, "{apart} of {compared} pixels apart");
+    assert!(unlike as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "the finish went unnoticed");
+}
+
+#[test]
 fn a_texture_whose_levels_are_not_its_halves_is_refused() {
     let _alone = common::alone();
     let mut renderer = renderer();
@@ -2053,5 +2235,664 @@ fn a_batch_and_a_skinned_mesh_with_a_finish_are_lit_as_the_reference_lights_them
         assert!(compared > WIDTH * HEIGHT / 4, "{name}: {compared} compared");
         assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
         assert!(unlike as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "{name}: the finish went unnoticed");
+    }
+}
+
+/// The finish fixture with surfaces whose alpha is read in front of it:
+/// a fence with holes cut by its texture's alpha, a pane of glass whose
+/// texture says how much of it is there, a bubble with no texture
+/// behind the pane, and two small cut-out balls with no texture, the
+/// first with less there than its cutoff and the second with more.
+/// Returns the scene and where those five are among its placements.
+fn sheer_scene() -> (Snapshot, usize) {
+    let mut scene = finished_scene();
+    let first = scene.geometry.len();
+    let (card, globe) = (card(), globe(16, 24));
+    let texels = |alpha: &dyn Fn(u32, u32) -> u8| {
+        let mut rgba = Vec::new();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                rgba.extend([200 - 2 * x as u8, 120 + y as u8, 90, alpha(x, y)]);
+            }
+        }
+        Arc::new(Texture { width: 64, height: 64, rgba, asset: [0; 32] })
+    };
+    let holes = texels(&|x, y| if (x / 16 + y / 16) % 2 == 0 { 0 } else { 255 });
+    let fading = texels(&|x, _| 40 + 3 * x as u8);
+    let place = |geometry: &Arc<Geometry>, rows: [[f32; 4]; 3], reflectance: [f32; 3], texture: Option<&Arc<Texture>>, opacity: f32, alpha: fresco_3d::Alpha, metallic: f32, roughness: f32| GeometrySurface {
+        geometry: geometry.clone(),
+        surface: PhysicalSurfaceParams { mesh: 0, reflectance },
+        world_from_mesh: Some(rows),
+        texture: texture.cloned(),
+        batch: None,
+        pose: None,
+        stage: None,
+        finish: Some(fresco_3d::Finish { opacity, alpha, ..finish(metallic, roughness) }),
+    };
+    let at = |x: f32, y: f32, z: f32, w: f32, h: f32| [[w, 0., 0., x], [0., h, 0., y], [0., 0., w, z]];
+    use fresco_3d::Alpha;
+    scene.geometry.extend([
+        place(&card, at(-0.9, 0.05, 1.2, 0.5, 0.5), [0.9, 0.9, 0.9], Some(&holes), 1.0, Alpha::Cut(0.5), 0.0, 0.8),
+        place(&card, at(0.7, 0.1, 1.4, 0.6, 0.45), [0.6, 0.9, 1.0], Some(&fading), 0.8, Alpha::Blended, 0.0, 0.2),
+        place(&globe, at(0.45, 0.0, 1.0, 0.3, 0.3), [1.0, 0.8, 0.9], None, 0.4, Alpha::Blended, 1.0, 0.3),
+        place(&globe, at(-0.2, 0.6, 1.3, 0.2, 0.2), [0.9, 0.2, 0.2], None, 0.3, Alpha::Cut(0.5), 0.0, 0.5),
+        place(&globe, at(0.0, -0.55, 1.3, 0.15, 0.15), [0.2, 0.9, 0.2], None, 0.8, Alpha::Cut(0.5), 0.0, 0.5),
+    ]);
+    (scene, first)
+}
+
+/// Of all a frame's pixels where it and the reference see the same
+/// placement or both see none, how many differ in colour from the
+/// reference's picture of `reference` (`finish_lighting`'s measure, with
+/// the pixels of the environment, which a blended surface may be before).
+fn sheer_lighting(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> (usize, usize) {
+    let lit = shaded_at(reference, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let sun = snapshot.sun.as_ref().map_or([0.0; 3], |sun| sun.irradiance);
+    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let (mut compared, mut wrong) = (0, 0);
+    for i in 0..lit.len() {
+        if seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) {
+            continue;
+        }
+        compared += 1;
+        if (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > LIGHT_ERROR * (scale + lit[i][c].abs())) {
+            wrong += 1;
+        }
+    }
+    (compared, wrong)
+}
+
+/// Where and which way a frame's light is off the reference's, for a
+/// failure's message: how many pixels are brighter (a shadow missing)
+/// and darker (a shadow too many), the box they lie in, and the objects
+/// they are seen on most.
+fn how_wrong(frame: &Frame, snapshot: &Snapshot, reference: &Snapshot) -> String {
+    let lit = shaded_at(reference, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let sun = snapshot.sun.as_ref().map_or([0.0; 3], |sun| sun.irradiance);
+    let scale = (0..3).map(|c| snapshot.environment.radiance[c] + sun[c] / std::f32::consts::PI).fold(0.0, f32::max);
+    let (mut brighter, mut darker) = (0, 0);
+    let (mut low, mut high) = ([usize::MAX; 2], [0usize; 2]);
+    let mut on: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for i in 0..lit.len() {
+        let object = seen[i].map(|s| s.0);
+        if object != frame.visibility[i].map(|s| s.0) {
+            continue;
+        }
+        let off = (0..3).map(|c| (frame.colour[i][c] - lit[i][c], LIGHT_ERROR * (scale + lit[i][c].abs())));
+        let Some((most, _)) = off.filter(|(d, limit)| d.abs() > *limit).max_by(|a, b| a.0.abs().total_cmp(&b.0.abs())) else {
+            continue;
+        };
+        if most > 0.0 {
+            brighter += 1;
+        } else {
+            darker += 1;
+        }
+        let at = [i % WIDTH, i / WIDTH];
+        for k in 0..2 {
+            low[k] = low[k].min(at[k]);
+            high[k] = high[k].max(at[k]);
+        }
+        *on.entry(object.unwrap_or(u32::MAX)).or_default() += 1;
+    }
+    let mut most: Vec<(usize, u32)> = on.into_iter().map(|(object, count)| (count, object)).collect();
+    most.sort_unstable_by(|a, b| b.cmp(a));
+    most.truncate(4);
+    format!("{brighter} px brighter than the reference and {darker} darker, in x {}..={} y {}..={}, most on (pixels, object) {most:?}", low[0], high[0], low[1], high[1])
+}
+
+/// A sun from the side of the cut-out fixture's fence, towards the light.
+const SIDE_SUN: [f32; 3] = [-0.8, 0.5, -0.33];
+
+#[test]
+fn cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them() {
+    let _alone = common::alone();
+    use fresco_3d::Alpha;
+    let (scene, first) = sheer_scene();
+    let number = |k: usize| u32::try_from(first + k).unwrap();
+    let mut renderer = renderer();
+    let frame = renderer.render(&scene).unwrap();
+    // The two blended objects the other way round in the scene: the
+    // frame orders them by distance, so the picture is the same.
+    let mut swapped = take(&scene);
+    swapped.geometry.swap(first + 1, first + 2);
+    let other = renderer.render(&swapped).unwrap();
+    // As shown: the blended surfaces are in the bytes shown.
+    let mut expected = Vec::new();
+    ludus_render::display::encode(&frame.colour, &mut expected).unwrap();
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    let shown = renderer.render(&scene).unwrap();
+    drop(renderer);
+
+    // What is seen: the fence only where it is there, the pane and the
+    // bubble nowhere, the ball with too little of it nowhere and the
+    // other as any surface.
+    let seen = primary_at(&scene, WIDTH, HEIGHT).unwrap();
+    let wrong_seen = disagreements(&frame, &seen);
+    let stray = off_outlines(&frame, &seen);
+    let count = |k: usize| frame.visibility.iter().filter(|s| s.map(|s| s.0) == Some(number(k))).count();
+    let (fence, pane, bubble, absent, present) = (count(0), count(1), count(2), count(3), count(4));
+    let fence_whole = {
+        let mut whole = take(&scene);
+        whole.geometry[first].finish.as_mut().unwrap().alpha = Alpha::Opaque;
+        primary_at(&whole, WIDTH, HEIGHT).unwrap().iter().filter(|s| s.map(|s| s.0) == Some(number(0))).count()
+    };
+    // How it is lit, against the reference and against three scenes
+    // that are not this one: every alpha unread, the fence whole (its
+    // shadow too), and the blended two gone.
+    let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+    let changed = |change: &dyn Fn(&mut Snapshot)| {
+        let mut other = take(&scene);
+        change(&mut other);
+        other
+    };
+    let opaque = changed(&|s| s.geometry.iter_mut().skip(first).for_each(|p| p.finish.as_mut().unwrap().alpha = Alpha::Opaque));
+    let whole = changed(&|s| s.geometry[first].finish.as_mut().unwrap().alpha = Alpha::Opaque);
+    let gone = changed(&|s| {
+        s.geometry.remove(first + 2);
+        s.geometry.remove(first + 1);
+    });
+    let unlike_opaque = sheer_lighting(&frame, &scene, &opaque).1;
+    // The ball with too little of it there casts no shadow: the pixels
+    // of other placements that its shadow would darken if it were there.
+    let lit_there = shaded_at(&changed(&|s| s.geometry[first + 3].finish.as_mut().unwrap().opacity = 0.8), WIDTH, HEIGHT).unwrap();
+    // The fence's shadow: pixels of other placements that its holes light.
+    let lit_whole = shaded_at(&whole, WIDTH, HEIGHT).unwrap();
+    let lit = shaded_at(&scene, WIDTH, HEIGHT).unwrap();
+    let scale = 1.0f32;
+    let through = (0..lit.len())
+        .filter(|&i| seen[i].is_some_and(|s| s.0 < number(0)) && frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+        .filter(|&i| (0..3).any(|c| (lit[i][c] - lit_whole[i][c]).abs() > 0.1 * scale))
+        .collect::<Vec<_>>();
+    let through_wrong =
+        through.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05 * scale)).count();
+    // The same with the sun from a side, so that the fence's shadow
+    // falls beside it and in view: the pixels that see the same surface
+    // whether the fence is whole or not, and are lit only because of
+    // its holes. A shadow cast by the whole fence darkens every one.
+    let (holes_shade, holes_shade_wrong) = {
+        let turn = |s: &mut Snapshot| {
+            let length = SIDE_SUN.iter().map(|x| x * x).sum::<f32>().sqrt();
+            s.sun.as_mut().unwrap().direction = SIDE_SUN.map(|x| x / length);
+        };
+        let (aside, aside_whole) = (changed(&turn), {
+            let mut whole = take(&whole);
+            turn(&mut whole);
+            whole
+        });
+        let mut renderer = self::renderer();
+        let frame = renderer.render(&aside).unwrap();
+        drop(renderer);
+        let (seen, seen_whole) = (primary_at(&aside, WIDTH, HEIGHT).unwrap(), primary_at(&aside_whole, WIDTH, HEIGHT).unwrap());
+        let (lit, lit_whole) = (shaded_at(&aside, WIDTH, HEIGHT).unwrap(), shaded_at(&aside_whole, WIDTH, HEIGHT).unwrap());
+        let only: Vec<usize> = (0..lit.len())
+            .filter(|&i| seen[i].is_some() && seen_whole[i].map(|s| s.0) == seen[i].map(|s| s.0) && frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+            .filter(|&i| (0..3).any(|c| lit[i][c] - lit_whole[i][c] > 0.1 * scale))
+            .collect();
+        let wrong = only.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05 * scale)).count();
+        (only.len(), wrong)
+    };
+    let shade: Vec<usize> = (0..lit.len())
+        .filter(|&i| seen[i].is_some() && frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+        .filter(|&i| (0..3).any(|c| (lit[i][c] - lit_there[i][c]).abs() > 0.1))
+        .collect();
+    let shade_wrong = shade.iter().filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > 0.05)).count();
+    // The blended two: pixels they change, and those where both do.
+    let lit_gone = shaded_at(&gone, WIDTH, HEIGHT).unwrap();
+    let blended: Vec<usize> =
+        (0..lit.len()).filter(|&i| (0..3).any(|c| (lit[i][c] - lit_gone[i][c]).abs() > 0.02)).collect();
+    let blended_wrong = blended
+        .iter()
+        .filter(|&&i| frame.visibility[i].map(|s| s.0) == seen[i].map(|s| s.0))
+        .filter(|&&i| (0..3).any(|c| (frame.colour[i][c] - lit[i][c]).abs() > LIGHT_ERROR * (1.0 + lit[i][c].abs())))
+        .count();
+    let only_pane = shaded_at(&changed(&|s| drop(s.geometry.remove(first + 2))), WIDTH, HEIGHT).unwrap();
+    let only_bubble = shaded_at(&changed(&|s| drop(s.geometry.remove(first + 1))), WIDTH, HEIGHT).unwrap();
+    let differs = |a: &[[f32; 4]], b: &[[f32; 4]], i: usize| (0..3).any(|c| (a[i][c] - b[i][c]).abs() > 0.02);
+    let both = blended.iter().filter(|&&i| differs(&lit, &only_pane, i) && differs(&lit, &only_bubble, i)).count();
+    // The swapped scene's frame against this one's.
+    let apart = (0..frame.colour.len())
+        .filter(|&i| (0..3).any(|c| (frame.colour[i][c] - other.colour[i][c]).abs() > 1e-4 * (1.0 + frame.colour[i][c].abs())))
+        .count();
+    let worst = shown.shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    common::say(&format!(
+        "alpha: seen {wrong_seen} of {} px disagree, {stray} off outlines; fence {fence} px of {fence_whole} whole, pane {pane}, bubble {bubble}, absent ball {absent}, present ball {present}; lit {wrong} of {compared} differ, {unlike_opaque} unlike every alpha unread; through the fence's holes {} px lit, {through_wrong} wrong; with the sun from a side the holes light {} px of its shadow, {holes_shade_wrong} wrong; blended {} px, {blended_wrong} wrong, {both} under both; the absent ball would shade {} px, {shade_wrong} of them wrong; swapped {apart} apart; shown worst {worst}",
+        seen.len(),
+        through.len(),
+        holes_shade,
+        blended.len(),
+        shade.len()
+    ));
+    assert!(shade.len() > 1_000, "the absent ball's shadow would fall on {} px", shade.len());
+    assert!(shade_wrong * 50 <= shade.len(), "{shade_wrong} of {} px are shaded by a ball that is not there", shade.len());
+    assert!(wrong_seen as f64 <= TOLERATED * seen.len() as f64, "{wrong_seen} pixels see another surface");
+    assert_eq!(stray, 0, "pixels off any outline see another surface");
+    assert!(fence > fence_whole / 3 && fence < 2 * fence_whole / 3, "the fence: {fence} of {fence_whole}");
+    assert_eq!((pane, bubble, absent), (0, 0, 0), "a blended or absent surface was seen");
+    assert!(present > 500, "the cut-out ball that is there: {present} px");
+    assert!(compared > WIDTH * HEIGHT * 9 / 10, "{compared} compared");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+    assert!(unlike_opaque > 20_000, "alpha went unnoticed: {unlike_opaque}");
+    assert!(through.len() > 2_000, "the fence's holes light {} px", through.len());
+    assert!(through_wrong * 50 <= through.len(), "{through_wrong} of {} px through the holes", through.len());
+    assert!(holes_shade > 2_000, "the fence's holes light {holes_shade} px of its shadow with the sun from a side");
+    assert!(holes_shade_wrong * 50 <= holes_shade, "{holes_shade_wrong} of {holes_shade} px lit through the holes are not, with the sun from a side");
+    assert!(blended.len() > 30_000 && both > 2_000, "blended {} px, {both} under both", blended.len());
+    assert!(blended_wrong * 100 <= blended.len(), "{blended_wrong} of {} blended px", blended.len());
+    assert!(apart * 1000 <= frame.colour.len(), "{apart} px apart with the blended two swapped in the scene");
+    assert!(worst <= 1, "shown bytes differ from the encoded colour by {worst}");
+}
+
+/// The same scene with texture coordinates on every mesh, from where
+/// each vertex is in its mesh.
+fn mapped(snapshot: &Snapshot) -> Snapshot {
+    let mut made = std::collections::HashMap::new();
+    let mut out = take(snapshot);
+    for placed in &mut out.geometry {
+        let key = Arc::as_ptr(&placed.geometry) as usize;
+        let source = placed.geometry.clone();
+        placed.geometry = made
+            .entry(key)
+            .or_insert_with(|| {
+                let uvs = source.positions.iter().map(|p| [p[0] * 0.9 + 0.5, (p[1] + 0.5 * p[2]) * 0.9 + 0.5]).collect();
+                let mut declared = source.declared.clone();
+                declared.streams |= fresco_3d::HAS_UVS;
+                Arc::new(Geometry { declared, uvs, ..(*source).clone() })
+            })
+            .clone();
+    }
+    out
+}
+
+#[test]
+fn a_batch_and_a_skinned_mesh_cut_out_or_blended_are_drawn_as_the_reference_draws_them() {
+    let _alone = common::alone();
+    use fresco_3d::Alpha;
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let fore = turn(0.9, 0., false);
+    let mut rgba = Vec::new();
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            rgba.extend([255, 230, 200, if (x / 8 + y / 8) % 2 == 0 { 40 } else { 230 }]);
+        }
+    }
+    let holes = Arc::new(Texture { width: 32, height: 32, rgba, asset: [0; 32] });
+    let cases = [
+        ("a batch of blocks", crowd(6)),
+        ("two bent arms", arms(&arm, &wall, [REST, fore, after(&fore, &turn(-0.6, 0.8, true))])),
+    ];
+    for (name, plain) in cases {
+        let plain = mapped(&rounded(&plain));
+        let modes = [
+            ("cut out", Some(&holes), 1.0, Alpha::Cut(0.5)),
+            ("blended, with a texture", Some(&holes), 0.9, Alpha::Blended),
+            ("blended, with none", None, 0.5, Alpha::Blended),
+        ];
+        for (mode, texture, opacity, alpha) in modes {
+            let dressed = |alpha: Alpha| {
+                let mut scene = take(&plain);
+                // Everything but the wall behind.
+                for placed in scene.geometry.iter_mut().skip(1) {
+                    placed.texture = texture.cloned();
+                    placed.finish = Some(fresco_3d::Finish { opacity, alpha, ..finish(0.2, 0.5) });
+                }
+                scene
+            };
+            let scene = dressed(alpha);
+            let mut renderer = renderer();
+            let frame = renderer.render(&scene).unwrap();
+            drop(renderer);
+            let seen = primary_at(&scene, WIDTH, HEIGHT).unwrap();
+            let (wrong_seen, stray) = (disagreements(&frame, &seen), off_outlines(&frame, &seen));
+            let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+            let unlike = sheer_lighting(&frame, &scene, &dressed(Alpha::Opaque)).1;
+            let behind = frame.visibility.iter().filter(|s| s.map(|s| s.0) == Some(0)).count();
+            // Without the sun there is no shadow map to read: what
+            // differs then is the cut itself and the lighting, and the
+            // rest of what differs above is the shadows' edges.
+            let mut unlit = take(&scene);
+            unlit.sun = None;
+            let mut renderer = self::renderer();
+            let dim = renderer.render(&unlit).unwrap();
+            drop(renderer);
+            let (_, wrong_unlit) = sheer_lighting(&dim, &unlit, &unlit);
+            common::say(&format!(
+                "{name}, {mode}: seen {wrong_seen} px disagree, {stray} off outlines; lit {wrong} of {compared} differ, {wrong_unlit} without the sun, {unlike} unlike it opaque; the wall behind in {behind} px"
+            ));
+            assert!(wrong_unlit as f64 <= 0.1 * LIGHT_TOLERATED * compared as f64, "{name}, {mode}: {wrong_unlit} pixels differ without the sun");
+            assert!(wrong_seen as f64 <= 2.0 * TOLERATED * seen.len() as f64, "{name}, {mode}: {wrong_seen} pixels see another surface");
+            assert_eq!(stray, 0, "{name}, {mode}: pixels off any outline see another surface");
+            if mode == "cut out" {
+                // The outline rule still tells a fault: the same frame
+                // against the scene with nothing cut away, and with one
+                // object, the one seen in the most pixels after the
+                // first, a twentieth nearer than it is.
+                let mut counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+                for (id, _) in frame.visibility.iter().flatten() {
+                    *counts.entry(*id).or_default() += 1;
+                }
+                let mut ranked: Vec<(usize, u32)> = counts.into_iter().map(|(id, count)| (count, id)).collect();
+                ranked.sort_unstable_by(|a, b| b.cmp(a));
+                let victim = ranked.get(1).map_or(u32::MAX, |(_, id)| *id);
+                let uncut = off_outlines(&frame, &primary_at(&dressed(Alpha::Opaque), WIDTH, HEIGHT).unwrap());
+                let nearer = Frame {
+                    visibility: frame.visibility.iter().map(|s| s.map(|(id, depth)| (id, if id == victim { depth * 0.95 } else { depth }))).collect(),
+                    colour: Vec::new(),
+                    shown: Vec::new(),
+                    uploaded_bytes: 0,
+                    lights_left_out: 0,
+                    blended_left_out: 0,
+                };
+                let pushed = off_outlines(&nearer, &seen);
+                common::say(&format!("{name}, {mode}: the rule counts {uncut} px with the cut left out and {pushed} with an object nearer"));
+                assert!(uncut > 1_000 && pushed > 100, "{name}: the outline rule misses faults: {uncut} and {pushed}");
+            }
+            assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}, {mode}: {compared} compared");
+            assert!(
+                wrong as f64 <= LIGHT_TOLERATED * compared as f64,
+                "{name}, {mode}: {wrong} of {compared} pixels differ: {}",
+                how_wrong(&frame, &scene, &scene)
+            );
+            assert!(unlike > 5_000, "{name}, {mode}: alpha went unnoticed: {unlike}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coordinates_or_refused() {
+    let _alone = common::alone();
+    use ludus_render::device::{Blend, PipelineDesc};
+    let files = ludus_render::ShaderFiles::read(&common::shaders()).unwrap();
+    let shaders = files.shaders();
+    let (vertex, fragment) = (shaders.alpha[6], shaders.alpha[9]);
+    let mut renderer = renderer();
+    let device = renderer.device_mut();
+    let good = PipelineDesc {
+        vertex,
+        fragment: Some(fragment),
+        vertex_stride: 32,
+        normal_offset: None,
+        uv_offset: Some(12),
+        draw_constants: 80,
+        rows: false,
+        skin: None,
+        blend: None,
+        own: false,
+        finish: false,
+        cut: true,
+        show: false,
+    };
+    let refused = |device: &mut dyn Device, desc: &PipelineDesc<'_>| match device.create_pipeline(desc) {
+        Err(ludus_render::device::Error::Invalid(why)) => why,
+        other => panic!("{:?}", other.map(|_| ())),
+    };
+    let shape = "a cut-out's shadow pipeline has a fragment stage and texture coordinates";
+    assert_eq!(refused(device, &PipelineDesc { fragment: None, ..good }), shape);
+    assert_eq!(refused(device, &PipelineDesc { uv_offset: None, ..good }), shape);
+    let kind = "a shadow pipeline neither blends nor shows";
+    assert_eq!(refused(device, &PipelineDesc { blend: Some(Blend::Over), ..good }), kind);
+    assert_eq!(refused(device, &PipelineDesc { show: true, ..good }), kind);
+    assert_eq!(refused(device, &PipelineDesc { own: true, ..good }), kind);
+    assert_eq!(refused(device, &PipelineDesc { finish: true, ..good }), kind);
+    device.create_pipeline(&good).unwrap();
+}
+
+fn lamp(position: [f32; 3], power: [f32; 3], range: f32) -> fresco_3d::LightParams {
+    fresco_3d::LightParams { position, power, range, spot: 0, direction: [0.; 3], cone: [0.; 2], shadow: 0 }
+}
+
+fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone: [f32; 2]) -> fresco_3d::LightParams {
+    let long = towards.iter().map(|x| x * x).sum::<f32>().sqrt();
+    fresco_3d::LightParams { spot: 1, direction: towards.map(|x| x / long), cone, ..lamp(position, power, range) }
+}
+
+#[test]
+fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them() {
+    let _alone = common::alone();
+    // Two spots over the fixture from either side, wide enough to hold
+    // its balls, and a lamp that casts nothing.
+    let lights = |shadow: u32| {
+        vec![
+            fresco_3d::LightParams { shadow, ..spot([-1.6, 1.4, 1.8], [1.1, -1.1, -1.4], [260., 220., 160.], 9.0, [0.5, 0.8]) },
+            lamp([0.0, -0.2, 1.2], [20., 15., 10.], 3.0),
+            fresco_3d::LightParams { shadow, ..spot([1.5, 0.6, 1.6], [-1.0, -0.6, -1.2], [90., 140., 220.], 8.0, [0.3, 0.6]) },
+        ]
+    };
+    let (sheer, _) = sheer_scene();
+    let mut dim = finished_scene();
+    dim.sun = None;
+    let cases = [("finishes under the sun", finished_scene()), ("finishes, cut out and blended", sheer), ("finishes without the sun", dim)];
+    for (name, dark) in cases {
+        let mut scene = take(&dark);
+        scene.lights = lights(1);
+        let mut through = take(&dark);
+        through.lights = lights(0);
+        let mut renderer = renderer();
+        let frame = renderer.render(&scene).unwrap();
+        let passes = renderer.shadow_passes();
+        // The same frame again draws no map; a spot moved draws its own
+        // and leaves the other's.
+        let again = renderer.render(&scene).unwrap();
+        let kept = renderer.shadow_passes();
+        let mut moved = take(&scene);
+        moved.lights[2].position[0] -= 0.4;
+        let after = renderer.render(&moved).unwrap();
+        let redrawn = renderer.shadow_passes();
+        // A spot that only turns, or only widens, or only reaches
+        // further, has its map drawn again: each of its draws carries
+        // the map's own matrix.
+        let mut changes = Vec::new();
+        let mut last = take(&moved);
+        for change in ["turned", "widened", "reaching further"] {
+            let mut next = take(&last);
+            let spot = &mut next.lights[0];
+            match change {
+                "turned" => {
+                    let towards = [spot.direction[0] + 0.25, spot.direction[1], spot.direction[2]];
+                    let long = towards.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    spot.direction = towards.map(|x| x / long);
+                }
+                "widened" => spot.cone = [0.5, 0.95],
+                _ => spot.range = 12.0,
+            }
+            let before = renderer.shadow_passes().0;
+            let frame = renderer.render(&next).unwrap();
+            let drawn = renderer.shadow_passes().0 - before;
+            let (_, wrong) = sheer_lighting(&frame, &next, &next);
+            // Against the scene as it was: the shadow is where it now falls.
+            let stale = sheer_lighting(&frame, &next, &last).1;
+            changes.push(format!("{change}: {wrong} differ, {stale} from before"));
+            assert_eq!(drawn, 1, "{name}: a spot {change} draws its map again");
+            assert!(
+                wrong as f64 <= LIGHT_TOLERATED * (WIDTH * HEIGHT) as f64,
+                "{name}, {change}: {wrong} pixels differ: {}",
+                how_wrong(&frame, &next, &next)
+            );
+            assert!(change == "reaching further" || stale > 10 * wrong.max(500), "{name}: a spot {change} kept its old shadow: {stale}");
+            last = next;
+        }
+        common::say(&format!("spot shadows, {name}: {}", changes.join("; ")));
+        drop(renderer);
+        let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+        // The shadows are there: the frame is not the scene lit through
+        // everything, and what differs from the reference is far less.
+        let hidden = sheer_lighting(&frame, &scene, &through).1;
+        let (_, wrong_after) = sheer_lighting(&after, &moved, &moved);
+        common::say(&format!(
+            "spot shadows, {name}: {wrong} of {compared} px differ, {hidden} unlike the scene lit through everything; with a spot moved {wrong_after}; map passes {passes:?} then {kept:?} then {redrawn:?}"
+        ));
+        assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(wrong_after as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong_after} pixels differ with a spot moved");
+        assert!(hidden > 10 * wrong.max(1_000), "{name}: the shadows went unnoticed: {hidden}");
+        assert_eq!(again.uploaded_bytes, 0, "{name}");
+        let suns = u64::from(scene.sun.is_some());
+        assert_eq!((kept.0, kept.1 - passes.1), (passes.0, 2 + suns), "{name}: a frame like the last drew a map");
+        assert_eq!(redrawn.0 - kept.0, 1, "{name}: one spot moved, one map drawn");
+    }
+}
+
+#[test]
+fn a_small_lamp_is_lit_where_it_is_after_the_view_steps_aside_and_draws_back() {
+    let _alone = common::alone();
+    // A lamp that reaches few cells of the view: cells kept from the
+    // view before would light it in the wrong part of the picture.
+    let (_, plain) = scenes().remove(1);
+    let mut scene = rounded(&plain);
+    scene.lights = vec![lamp([-1.3, -0.4, 0.9], [20., 40., 160.], 0.9)];
+    let mut renderer = renderer();
+    let mut views = vec![take(&scene)];
+    for (aside, back) in [(0.45, 0.0), (0.45, 1.5), (-0.3, 3.0)] {
+        let mut next = take(&scene);
+        let c = &scene.camera;
+        // Away from the picture's middle, along the view.
+        let middle: [f32; 3] = std::array::from_fn(|k| c.lower_left[k] + (c.horizontal[k] + c.vertical[k]) / 2.0 - c.origin[k]);
+        let long = middle.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for k in 0..3 {
+            let step = c.horizontal[k] * aside - middle[k] / long * back;
+            next.camera.origin[k] += step;
+            next.camera.lower_left[k] += step;
+        }
+        views.push(next);
+    }
+    let cells: Vec<_> = views.iter().map(|view| fresco_3d::clusters(view).cells).collect();
+    assert!(cells.windows(2).all(|pair| pair[0] != pair[1]), "each view sorts the lamp into other cells");
+    for (number, view) in views.iter().enumerate() {
+        let frame = renderer.render(view).unwrap();
+        let (compared, wrong) = sheer_lighting(&frame, view, view);
+        let unlit = sheer_lighting(&frame, view, &Snapshot { lights: Vec::new(), ..take(view) }).1;
+        common::say(&format!("a small lamp, view {number}: {wrong} of {compared} px differ, {unlit} lit by it"));
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "view {number}: {wrong} of {compared} pixels differ");
+        assert!(unlit > 1_000, "view {number}: the lamp lights {unlit} pixels");
+    }
+    drop(renderer);
+}
+
+#[test]
+fn point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them() {
+    let _alone = common::alone();
+    // A warm lamp among the balls, a blue one low on the left, a spot
+    // on the wall with a soft edge and one on the floor with a sharp one.
+    let lights = vec![
+        lamp([0.0, -0.2, 1.2], [60., 45., 30.], 3.0),
+        lamp([-1.3, -0.4, 0.9], [5., 10., 40.], 1.5),
+        spot([0.9, 0.9, 0.8], [-0.2, -0.3, -1.0], [80., 80., 70.], 6.0, [0.15, 0.3]),
+        spot([-0.5, 0.9, 0.6], [0.1, -1.0, -0.2], [30., 60., 30.], 4.0, [0.35, 0.35]),
+    ];
+    let (_, plain) = scenes().remove(1);
+    let (sheer, _) = sheer_scene();
+    let mut dim = sheer_scene().0;
+    dim.sun = None;
+    let cases = [
+        ("plain surfaces", rounded(&plain)),
+        ("finishes under the sun", finished_scene()),
+        ("finishes, cut out and blended", sheer),
+        ("the same without the sun", dim),
+    ];
+    for (name, dark) in cases {
+        let mut scene = take(&dark);
+        scene.lights = lights.clone();
+        let mut renderer = renderer();
+        let frame = renderer.render(&scene).unwrap();
+        // The same frame again holds its cells' texture: nothing is sent.
+        let again = renderer.render(&scene).unwrap();
+        // The cells are kept only for the view and the lights they were
+        // sorted from: the same renderer draws the scene from a step to
+        // the side, and then with its first light across the room.
+        let mut stepped = take(&scene);
+        for k in 0..3 {
+            let side = stepped.camera.horizontal[k] * 0.35;
+            stepped.camera.origin[k] += side;
+            stepped.camera.lower_left[k] += side;
+        }
+        let from_the_side = renderer.render(&stepped).unwrap();
+        let mut carried = take(&stepped);
+        carried.lights[0].position[1] += 1.0;
+        let with_it_carried = renderer.render(&carried).unwrap();
+        drop(renderer);
+        for (what, frame, drawn, before) in [("from a step to the side", &from_the_side, &stepped, &scene), ("with a light carried", &with_it_carried, &carried, &stepped)] {
+            let (compared, wrong) = sheer_lighting(frame, drawn, drawn);
+            // Against the lights of the frame before: the carried light
+            // is seen where it now is.
+            let stale = sheer_lighting(frame, drawn, &Snapshot { lights: before.lights.clone(), ..take(drawn) }).1;
+            common::say(&format!("lights, {name}, {what}: {wrong} of {compared} px differ, {stale} from the lights before"));
+            assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}, {what}: {wrong} of {compared} pixels differ");
+            assert!(stale == wrong || stale > 2_000, "{name}, {what}: {stale} pixels tell the lights moved");
+            assert_eq!(frame.lights_left_out, 0, "{name}, {what}");
+        }
+        let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
+        let unlike = sheer_lighting(&frame, &scene, &dark).1;
+        // Each light alone is noticed: the frame against the reference
+        // of the scene without it.
+        let missed: Vec<usize> = (0..lights.len())
+            .map(|gone| {
+                let mut other = take(&scene);
+                other.lights.remove(gone);
+                sheer_lighting(&frame, &scene, &other).1
+            })
+            .collect();
+        common::say(&format!(
+            "lights, {name}: {wrong} of {compared} px differ; {unlike} unlike the scene unlit; without each light {missed:?}; a second frame sent {} bytes",
+            again.uploaded_bytes
+        ));
+        assert!(compared > WIDTH * HEIGHT / 4, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(unlike > 100_000, "{name}: the lights went unnoticed: {unlike}");
+        // The spots are aimed at the finish fixture's wall and floor,
+        // which the plain scene lacks.
+        let aimed = if name == "plain surfaces" { 2 } else { lights.len() };
+        assert!(missed.iter().take(aimed).all(|&px| px > 2_000), "{name}: a light went unnoticed: {missed:?}");
+        assert_eq!(again.uploaded_bytes, 0, "{name}: a frame like the last sent bytes");
+    }
+}
+
+#[test]
+fn a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it() {
+    let _alone = common::alone();
+    // Two hundred and fifty-six small lamps over a batch of blocks and
+    // its wall, in three colours; then forty in one place, more than a
+    // cell holds.
+    let mut scene = rounded(&crowd(6));
+    // The batch's blocks have a finish; the wall behind is plain.
+    for placed in scene.geometry.iter_mut().skip(1) {
+        placed.finish = Some(finish(0.3, 0.5));
+    }
+    let mut many = take(&scene);
+    many.lights = (0..256u32)
+        .map(|i| {
+            let (x, y) = ((i % 16) as f32, (i / 16) as f32);
+            let power = [[3., 1., 1.], [1., 3., 1.], [1., 1., 3.]][(i % 3) as usize];
+            lamp([-1.5 + 0.2 * x, -1.5 + 0.2 * y, 0.45 + 0.9 * ((i * 7 % 5) as f32 / 4.0)], power, 0.6)
+        })
+        .collect();
+    let mut crowded = take(&scene);
+    crowded.lights = (0..40u32).map(|i| lamp([0.2, 0.1, 1.9], [0.5 + i as f32; 3], 2.5)).collect();
+    for (name, lit, least) in [("256 lamps", many, 0usize), ("40 lamps in one place", crowded, 1)] {
+        let cells = fresco_3d::clusters(&lit);
+        let fullest = cells.cells.iter().map(Vec::len).max().unwrap();
+        let mut renderer = renderer();
+        let began = Instant::now();
+        let frame = renderer.render(&lit).unwrap();
+        // What the picture lacks is on the frame, for the game to ask.
+        assert_eq!(frame.lights_left_out, fresco_3d::clusters(&lit).left_out as u64, "{name}");
+        let took = began.elapsed();
+        drop(renderer);
+        let (compared, wrong) = sheer_lighting(&frame, &lit, &lit);
+        let unlike = sheer_lighting(&frame, &lit, &scene).1;
+        // The crowded cells' cut is the reference's: the frame is not
+        // the picture of every lamp lighting every pixel in its range.
+        let mut strongest = take(&lit);
+        strongest.lights.truncate(8);
+        let fewer = sheer_lighting(&frame, &lit, &strongest).1;
+        common::say(&format!(
+            "lights, {name}: {wrong} of {compared} px differ; {unlike} unlike the scene unlit, {fewer} unlike its first eight lamps alone; fullest cell {fullest}, {} left out; first frame {} ms",
+            cells.left_out,
+            took.as_millis()
+        ));
+        assert!(compared > WIDTH * HEIGHT * 9 / 10, "{name}: {compared} compared");
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
+        assert!(unlike > 100_000 && fewer > 50_000, "{name}: {unlike} unlike unlit, {fewer} unlike eight lamps");
+        assert!(cells.left_out >= least && (least == 0 || fullest == fresco_3d::MAX_CELL_LIGHTS), "{name}: fullest {fullest}, {} left out", cells.left_out);
     }
 }

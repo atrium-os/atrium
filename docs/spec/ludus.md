@@ -487,7 +487,8 @@ Textures, materials and models:
   is 8-byte magic `LUDUSTEX`, `u32` format (1), width, height, texel format
   (1: four bytes a texel, sRGB-encoded red, green and blue, then alpha), then
   the texels, rows top to bottom, nothing after. Sides up to 4096.
-  `cook_texture` writes it. Alpha is carried and not used.
+  `cook_texture` writes it. Alpha is read by a finish whose alpha mode
+  says so (§9.25) and by nothing else.
 - **Material, node op 0x1012**: a base colour in zero to one and a texture
   node id, or zero for none.
 - **Model, node op 0x1013**: a geometry node, a material node and a world
@@ -2390,7 +2391,8 @@ than it receives makes light there.
 - **D13, how many lights reach a pixel.** (a) *Recommended:* clustered
   lights: the worker sorts the scene's lights into a coarse grid of the
   view each frame on the CPU (16 by 9 by 24 cells, at most 32 lights a
-  cell, cells and lists in two small buffers), and a pixel looks only
+  cell, cells and lists in two small buffers; as built the lists are a
+  small texture, §9.26, which replaces this), and a pixel looks only
   at its cell. It is what §5.2 planned, costs the same for a batch of
   10,000 as for one model, and is bounded whatever the scene says.
   (b) A list of up to eight lights per drawn object, chosen on the CPU:
@@ -2701,9 +2703,384 @@ renderer, the cooker, the game API and texture levels.
   known; step 7's closing run measures it in three boots, and an
   opaque finish with no textures could take a shorter shader if the
   formula is the cost.
+- **A finish with no texture** (after the run above, for its frame
+  time) is drawn by fragment stages of its own
+  (`scene.finish.bare.frag.spv` and its batch form, 16 shader files in
+  all) that read no texture and work out no level: each of the five
+  would have read white. The picture is the same: the fixture's
+  surfaces without textures and with a white texel in every place are
+  0 pixels apart on llvmpipe, 65 of 322,536 off the reference either
+  way. Not yet timed on the iGPU.
 - **Not held to the formula:** the path tracer (`frame_at`, the picture
   of a worker without a device) traces a finish as the plain surface of
   its base colour.
+
+### 9.25 M5.1, step 3 as built: alpha modes
+
+Built 2026-12-26 on the branch; not yet reviewed, run on the CPU
+backend or on the iGPU.
+
+- **The record.** `FinishParams` gains `alpha` (how much of the surface
+  is there, 0 to 1), `alpha_mode` (`ALPHA_OPAQUE` 0, `ALPHA_CUT` 1,
+  `ALPHA_BLENDED` 2) and `alpha_cutoff` (0 to 1); anything else is
+  refused at the record. How much of a surface is there at a point is
+  that alpha times its base colour texture's alpha there. A plain
+  `MATERIAL` has no alpha, and an opaque finish reads none: its
+  texture's alpha changes nothing, as glTF says.
+- **Cut-out.** The surface is absent where its alpha is under the
+  cutoff: not seen (the visibility pass shows what is behind), not lit,
+  and no shadow cast from there. The test reads the image itself, never
+  a smaller level, in both passes, so a surface and its shadow are cut
+  alike at any distance; where it is there it is lit as an opaque
+  finish, its colour read by its footprint as before. On a device the
+  scene pass draws it with the finish stage built with `CUT` (a
+  `discard`), after the opaque surfaces; the shadow pass draws it with
+  a pipeline that has a fragment stage (`PipelineDesc::cut`,
+  `shaders/cut.frag`: the same test, from the base texture and two
+  numbers in the draw's constants). A cut-out with no texture has one
+  alpha: it is drawn as an opaque finish or, under its cutoff, not at
+  all.
+- **Blended.** The surface's colour, lit as a finish, times how much of
+  it is there, over what is behind it times the rest. It is nobody's
+  nearest surface (visibility never names it), casts no shadow, hides
+  nothing and is hidden by nearer opaque and cut-out surfaces. Its
+  alpha for the mix is read by its footprint with its colour.
+  **Order** (`fresco_3d::blended_objects`, the one rule for the
+  reference and the device): objects from the farthest, an object being
+  a model placement or all the rows of a batch; the distance is from
+  the eye to the centre of the mesh's box where the placement puts it
+  (a pose is not looked at), for a batch to the centre of the box about
+  its rows' centres; equal distances go by placement number. Within an
+  object nothing is sorted: rows in row order, triangles in the mesh's
+  order, back faces and front faces alike. At most `MAX_BLENDED`
+  (4,096) objects a frame; of more, the farthest are left out, the
+  renderer says so when the count changes. Blended surfaces are drawn
+  after the cut-outs and before the particles, with depth tested and
+  not written, by finish pipelines that blend (`Blend::Over`, stage
+  built with `SHEER`, which hands on its colour times its alpha); a
+  frame they were blended into is shown by the show pass, as one with
+  particles is. A device that cannot sample its colour target cannot
+  show such a frame, and the renderer refuses the scene by that name
+  (`Unsupported`, "showing a frame with blended surfaces") at its first
+  frame with one: a surface is never left out of what a person sees. (A
+  check's readback needs no show pass and draws them.) The shadow map
+  is still fitted round blended objects' boxes though they cast
+  nothing: resolution spent, nothing wrong.
+- **What this is not.** Two blended objects that pass through each
+  other, or a blended mesh whose own triangles overlap on screen out of
+  mesh order, are mixed in draw order, not by depth: sorted
+  transparency by object is what §9.22 accepted, and order-independent
+  transparency stays out (§9.14). Particles are drawn after every
+  blended surface, wherever they are. A blended surface is not in the
+  path tracer's picture; a cut-out is cut there too.
+- **The index and the cooker.** The scene index carries alpha in a
+  section of its own after the finishes (flag 16: a count, then for
+  each finish that says anything of alpha its material, alpha, mode and
+  cutoff, 16 bytes); a finish that is all there and opaque is written
+  as before, so every index cooked before reads unchanged, and an alpha
+  that names no finish, names one twice or says nothing is refused. The
+  cooker reads glTF's `alphaMode` (`OPAQUE`, `MASK`, `BLEND`),
+  `alphaCutoff` (a half where the file gives none) and the base colour
+  factor's alpha; the cook's report no longer says transparency is
+  drawn opaque. A game sets `ludus_scene::Finish::{opacity, alpha}`.
+- **Device contract.** `PipelineDesc::cut` (above), refused without a
+  fragment stage or texture coordinates, or with a blend, a show, own
+  numbers or a finish; a finish's pipeline may blend. The kept shadow
+  map's key names each draw's pipeline with its texture and constants. The finish's own numbers carry alpha and cutoff in their
+  third vector. Twenty-six shader files (`ShaderFiles`), ten of them
+  for alpha (`Shaders::alpha`).
+- **As run (llvmpipe, 1280x720).** `reference`'s
+  `cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_as_the_reference_draws_them`
+  (the finish fixture with a fence cut by its texture, a pane of glass
+  with a fading texture, a bubble with none behind it, and two cut-out
+  balls without textures): 66 of 921,600 pixels see another surface,
+  none off an outline; the fence is seen in 40,900 of the 81,796 pixels
+  it would cover whole; 177 of 921,534 pixels differ in colour, 175,066
+  from the scene with every alpha unread; of 19,664 pixels the fence's
+  holes let the sun reach, 28 are wrong; of 98,501 pixels the blended
+  two change, 24 are wrong, 19,535 of them under both; the blended two
+  swapped in the scene give the same frame; the shown bytes are the
+  colour encoded; the ball with too little of it there would shade
+  12,769 pixels and 12 of them are off. A batch and a skinned mesh, cut out, blended with a
+  texture and blended with none: at most 9 pixels see another surface;
+  2 to 190 of 921,600 differ in colour, and 2,138 for the batch cut
+  out. Those are its shadows' edges, many and small, along the map's
+  texels: with the sun off the same six scenes differ in 0, 9, 9, 0, 1
+  and 1 pixels, which the test asserts. M1 24/24, M2 20/20.
+
+### 9.26 M5.1, step 4 as built: point lights and spots
+
+On the branch; not yet read by the reviewer, nor run on our driver's CPU
+backend or the iGPU. Lights cast no shadow until step 5.
+
+- **The record.** `LIGHT` (0x101b), `fresco_3d::LightParams`: a place,
+  power in watts a colour channel (to 1e9), a range (to 10 km), and for
+  a spot the way it points and its cone's two angles (the outer at most
+  a quarter turn). A scene holds at most 256 (`MAX_LIGHTS`): a cell
+  names a light by one byte. One more refuses the commit ("capacity"),
+  as a number out of range does.
+- **The formula** (`LightParams::reaching`). A surface facing the light
+  at distance `d` receives `power / (4 pi d^2)` a channel, times the
+  window `clamp(1 - (d / range)^4, 0, 1)^2` (nothing at the range or
+  beyond), times for a spot the square of where the angle from its axis
+  lies between the outer cosine (0) and the inner (1). A spot is a point
+  light masked by its cone, as in glTF: narrowing it does not brighten
+  it. A plain surface adds `E cos / pi` of its colour, a finish adds
+  `Matter::lit` times `E`, and only for a light before the triangle's
+  facing side.
+- **The cells** (D13; `fresco_3d::clusters`, one rule for the reference
+  and the device). The view is cut 16 by 9 by 24, the slices equal steps
+  of the depth's logarithm from 0.1 m to 1 km. A light is in every cell
+  of the box of cells its sphere of reach is seen in (conservative: a
+  test places 60,000 points and finds each light that reaches one in
+  that point's cell). A cell with more than 32 keeps the 32 strongest at
+  its centre (summed power over squared distance; of equals, the
+  earlier), so a big lamp never loses its place to a small one. The
+  rest are counted: the worker says the count when it changes, a
+  frame carries it (`Frame::lights_left_out`) and a game asks for it
+  (`Scene::stats`, with the blended objects left out beside it). The
+  most work, 256 lights each over all 3,456 cells, sorts in 9.1 to
+  9.9 ms (three runs, a cloud core); a scene's usual lights cost
+  microseconds, and the renderer keeps the cells while the camera and
+  the lights are as they were, so only a frame that moves one of them
+  sorts.
+- **The device.** A scene pass names its lights (`Pass::lights`): a
+  table in a uniform block (three `vec4` a light, 12,288 bytes, set 0
+  binding 2) and the cells' lists. **Departure from §9.22's "two small
+  buffers":** the lists are a plain RGBA8 texture, 9 texels by 3,456
+  rows (a count, then 32 numbers), at set 0 binding 3 and read at the
+  nearest texel: the lists are 114 KB and our driver caps a uniform
+  block at 16,384 bytes. The texture is made again only when its bytes
+  change (a still camera and still lights send nothing); a texture
+  written in place is owed. `scene.frag` finds the pixel's cell from its
+  place on the picture and its depth along the view, and adds each of
+  the cell's lights, eight groups of four with an early end.
+- **A game's own surface stage is not lit by lights** (reference and
+  device alike): stage admission (§9.20) allows no loop and no new
+  binding. It is lit by the sun and the environment as before.
+- **Files and the game.** The index's `FLAG_LIGHTS` (32) section holds
+  1 to 256 lights of 52 bytes, each held to the record's limits and a
+  spot's direction to length one; a file's numbers are at most 1e6, so
+  a cooked light's power is: the cooker holds a stronger one to 1e6 W
+  and says so in its report, so what it writes always loads. The cooker
+  reads `KHR_lights_punctual`
+  point lights and spots: candela over 683 times 4 pi is our watts; a
+  light with no range ends where it would give a facing surface
+  0.002 W/m² (0.5 to 200 m), noted in the report; lights past 256 are
+  left out by name. `Scene::light` and `Scene::set_light`
+  (`ludus_scene::Light`, `Lamp`); a level's lights are set at load.
+- **As run (llvmpipe, 1280x720).**
+  `point_lights_and_spots_light_plain_and_finished_surfaces_as_the_reference_lights_them`
+  (two point lights and two spots): plain surfaces differ in 2 of
+  921,600 pixels; finishes under the sun in 1,730, with cut-out and
+  blended surfaces 1,752, without the sun 2,428 (0.26%, limit 0.5%).
+  Those are the two placements with a normal texture: a highlight's edge
+  moves with the texture's filtering; the others agree.
+  `a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it`:
+  256 lamps over a batch differ in 304 of 921,587 pixels (fullest cell
+  32, 3,070 left out); forty in one place, 304. A toon ball under a
+  lamp is the stage's picture (1 of 78,896 pixels) while the wall
+  behind it is brighter in 182,115.
+
+### 9.27 M5.1, step 5 as built: spots that cast shadows
+
+On the branch; not yet read by the reviewer, nor run on our driver's CPU
+backend or the iGPU.
+
+- **The record.** `LightParams::shadow`: 1 for a spot whose light
+  reaches a surface only with nothing solid between them. Only a spot,
+  with a cone of at most 1.2 radians from its axis (`MAX_SHADOW_CONE`:
+  its whole cone goes into one square map), and at most four a scene
+  (`MAX_SHADOWED`); a fifth refuses the commit ("capacity"). A point
+  light casts none.
+- **The reference.** A ray from the lit point, stepped 0.2 mm off its
+  surface as for the sun, to the light: anything solid nearer than the
+  light hides it. A cut-out hides where it is there, a blended surface
+  nowhere, as under the sun.
+- **The device.** **Departure from §9.22's "in the shadow atlas":** each
+  such spot has a depth target of its own, 1,024 texels square
+  (`SPOT_SHADOW_SIDE`), made when first needed: a pass draws to a whole
+  target, and the sun's atlas comes with step 6. The spot's map is a
+  perspective view along its axis, to 1.05 times its outer angle and a
+  little more, from 5 cm to its range; the scene's shadow pipelines draw
+  it unchanged (plain, rows, skin, and the cut-out ones). A map is drawn
+  again only when the draws it would hold are not the ones it holds, as
+  the sun's. A scene pass samples the four at set 0 bindings 4 to 7
+  (`Lights::shadows`); the light table ends with each map's matrix from
+  eye-relative space, the number of its light and the width of its
+  texel a metre along the axis (12,576 bytes in all). `scene.frag`
+  steps the point a texel and a half of the map off its surface, turns
+  the sampled depth back into metres along the axis and compares with
+  as much again of bias. One sample, no filtering: a shadow's edge is a
+  texel's stair, as the sun's is.
+  A lookup that falls outside the map counts as lit: that is safe only
+  because the cone's limit keeps the whole cone inside the map (a wider
+  spot is refused, not drawn). Nothing nearer the spot than 5 cm along
+  its axis is in its map, so a caster right at the lamp, such as its
+  own fitting, casts nothing. Every draw into a map carries the map's
+  matrix, so a spot that moves, turns, widens or reaches further has
+  its map drawn again; the map's side is fixed.
+- **Files and the game.** A light in the index is 56 bytes, the last
+  four its shadow flag; a file with a fifth shadowed spot, or the flag
+  on anything but a narrow enough spot, is refused. The cooker takes
+  `{"ludus": {"shadow": true}}` in a spot's node extras (glTF has no
+  such field); a fifth is cooked casting none and named in the report;
+  a wide spot or a light that is no spot with the flag is refused.
+  `ludus_scene::Light::shadow`.
+- **As run (llvmpipe, 1280x720).**
+  `spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them`
+  (two spots that cast and a lamp that does not, over the finish
+  fixture): under the sun 1,128 of 921,530 pixels differ, with cut-out
+  and blended surfaces 1,463, without the sun 1,510 (0.16%, limit
+  0.5%), where 57,451 to 85,291 differ from the scene lit through
+  everything. The same frame again draws no map; one spot moved draws
+  one.
+
+### 9.28 M5.1, step 6 as built: the sun's further maps
+
+On the branch; not yet read by the reviewer, nor run on our driver's CPU
+backend or the iGPU.
+
+- **Three maps of the sun** (D14). The first is the map of §9.12,
+  fitted to what the eye sees within the shadow distance (20 m). While
+  a map fades out short of everything placed, the renderer fits one
+  more the same way to what the eye sees three times, then ten times
+  that far (`FAR_MAPS`): to 60 m and to 200 m. A level small enough for
+  one map has one, as before, and `set_shadow_distance(None)` still
+  puts everything in one.
+- **Departure from D14's "one 4096 atlas of 2048 squares":** each map is
+  a depth target of its own, of the renderer's shadow side, for the
+  reason §9.27 gives; the two further ones are made when first needed
+  and sampled at set 0 bindings 8 and 9 (`Pass::far_shadows`). Each is
+  drawn again only when its draws change, and its window moves by whole
+  texels, as the first's.
+- **The hand-over.** Over the last tenth of a map's reach (its fade,
+  as before) a pixel's sunlight goes from that map's word to the next
+  map's, and the last fades to the sun's plain light: shadows end at
+  ten times the shadow distance. The frame block grows to 320 bytes
+  (two more matrices and their bias numbers; `MAX_FRAME_CONSTANTS` is
+  512).
+- **A game's own surface stage reads the first map alone**: its
+  interface (§9.20) has one shadow map. Past the shadow distance it is
+  in the sun's plain light, as it was.
+- **Cost, not yet measured on a GPU:** a frame in which things move
+  draws up to three sun maps where it drew one. The closing run's
+  frame times say what that is on the iGPU.
+- **As run (llvmpipe, 1280x720).**
+  `boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps`
+  (a floor 400 m long, nine boards from 6 m to 170 m off): of the
+  floor's pixels within the first map 97 of 213,523 differ from the
+  reference, within the second 126 of 158,284, within the third 138 of
+  44,511 (0.31%), where the boards' shadows are 21,159, 14,779 and
+  3,756 pixels; with a shadow distance of 2 m every shadow past the
+  maps is missing, which the test asserts. Every map is held to the
+  same half a percent: against the reference with the sun a few
+  degrees round (shadows where a slightly wrong map matrix would put
+  them) 5,185, 3,341 and 1,077 pixels differ, which the test asserts
+  is over three times what it allows. (A wider allowance for the
+  further maps, as first written, would nearly have passed that in the
+  third.) Still to measure: what three sun passes cost in a frame that
+  moves, three runs, on the iGPU (step 7).
+  `a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye`:
+  with 6 m of shadow distance the wall 7 m off is in the second map,
+  1,303 of 638,339 pixels differ, 63,455 of them in a shadow; with half
+  a metre it is past the last and evenly lit.
+
+### 9.29 M5.1, step 7: the closing run, as prepared
+
+Not yet run: it needs the iGPU.
+
+- **The yard relit.** `make-yard.py --lit` adds a polished steel orb, a
+  warm 300 W lamp over the ramp and a cool 500 W spot straight down
+  over the fountain that casts shadows. The yard prints `lights` and
+  `shadowed`; its host test (`the_lit_yard_has_its_lamp_…`, in the M2
+  gate, 22 items) holds that lights standing still cost a step no byte.
+- **In the jailed iGPU gate.** `LUDUS_BIG_LIT=1` beside
+  `LUDUS_BIG_FIGURE=1` lights the big play's yard and adds one counted
+  check (the lamp and the shadowed spot in the level, every frame
+  shown): 61 in the guest where there were 60. Without it the big play
+  is M5's, so its frame time stays comparable with M5's 24.9 ms.
+- **No network in a guest run.** A boot on 27 December tested nothing:
+  the guest could not resolve names and so could not install its
+  software Vulkan. `scripts/ludus-guest-pkgs.py fetch DIR` now keeps
+  those packages on the host (43 files, each checked against FreeBSD's
+  index, then listed with SHA-256 sums); `cloud-vm.sh test ludus*`
+  refuses to boot unless `LUDUS_GUEST_PKGS` names a set whose every sum
+  is right (or says `network`), and the guest adds them from the files
+  alone. The guest half is not yet run.
+- **Steps 3 to 6 on the iGPU: refused by its compiler (igpu-41, 27
+  December, 496cfc62, 10 of 13 and 37 of 60).** Network and packages
+  were fine. Every scene fragment shader was refused at pipeline
+  creation, so nothing drew and nothing of these steps is measured
+  there. Two limits of the executor's compiler, both the compiler's to
+  lift and neither worked round in the shader:
+  a `return` from inside a loop in a called function (GIR: "block
+  reached on two structured paths"; `unhidden` in `scene.frag`, step 5),
+  and an array read by a computed index where it starts past the 12-bit
+  offset range of its uniform block (gfx1036: "GLOBAL_LOAD_B128 offset
+  12288"; the spot maps' transforms after the light rows, step 5).
+  Reproducers: `ludus-render/examples/igpu-repro/`. Nothing else is
+  refused once those two are out of the way (tried on a scratch copy).
+- **Steps 3 to 7 on the iGPU, with the compiler fixed (igpu-42, 27
+  December, f44d9d71 with `gir-loop-return`, module 58d04f00): 12 of 13
+  and 60 of 61.** All 27 shaders compile and run. The reference
+  program passes 32 of its 34 tests there (blend, rows, skin 2 of 2):
+  lights, spots that cast shadows, the sun's further maps and
+  single-mesh cut-outs and blends all agree with the reference. The lit
+  yard's big play ran with its lamp and its shadowed spot, every frame
+  shown; median frame 40.4 ms (draw 28.8, show 11.5), one run, lit, so
+  not comparable with M5's 24.9 ms. Two cases fail, both cut-outs
+  under a shadow map, both passing on llvmpipe and the CPU backend:
+  a batch of cut-out blocks under the sun (seen right, 6 px off
+  without the sun, 17,233 of 921,551 off with it: the batch's cut
+  shadow), and the cut-out finishes after their spot turns and its map
+  is drawn again (14,088 px). Cause not yet known; the failing
+  assertions now say which way and where the light is off.
+
+- **The cut-out test that missed it, tightened.** igpu-42's two failures
+  were cut-outs casting whole shadows (a shadow shader that never
+  discards gives the same counts on llvmpipe), yet the single-mesh test
+  `cut_out_and_blended_surfaces_are_seen_lit_and_shadowed_…` passed with
+  such a shader: its fence's shadow falls behind the fence, out of view.
+  The test now also draws the scene with the sun from a side and counts
+  the pixels that see the same surface whether the fence is whole or
+  not and are lit only through its holes: 4,705, of which 27 are wrong
+  on llvmpipe and 4,703 with the shader that never discards, against 2%
+  allowed. For the comparison of a driver fix on and off,
+  `LUDUS_ONLY_TESTS=a,b LUDUS_ONLY_RUNS=3 LUDUS_ONLY_EXPECT=pass|fail`
+  (with `LUDUS_FIXTURES=1`) runs only the named reference tests, that
+  many times, through `examples/fixture_only.rs` as the jailed app's
+  entry, and `LUDUS_NO_KILL_EXPORT=1` puts the file `no-kill-export` in
+  the executor's bundle for the arm that must fail; the gate then also
+  checks the executor's own line for which arm it ran. Written and
+  tried on llvmpipe outside a jail (3 runs, 6 passes counted); not run
+  in a guest.
+
+- **Steps 3 to 7 whole on the iGPU (igpu-43, 27 Dec, 09:50 to 10:05
+  UTC, `794f058e` = main with the driver's kill-export fix `41fca9790`,
+  module `58d04f00`).** 13 host checks and 61 in the guest, none failed:
+  the reference tests 34 of 34 (the three cut-out ones among them, which
+  the driver side's own boot showed fail without that fix and pass with
+  it, three times each way), blend, rows and skin 2 of 2 each. The lit
+  big play at 1920x1080 with 500 crates: lights 2, shadowed 1, 473
+  frames, frame median 42.5 ms (draw 29.9, show 13.1; p10 40.0, p90
+  45.2); by the worker's own parts, the scene pass 23.5 ms and a shadow
+  pass 0.97 ms (p90 1.6), 1,027 passes in 473 frames, so a little over
+  two a frame and about 2 ms a frame for all shadows; copy 2.2 ms, read
+  0.9 ms. One run, so not yet a measurement: step 7's closing boots
+  repeat it and add the unlit play. That module lacks the driver's
+  later handover wipe and address-range limit; the run says nothing of
+  those.
+- **A refused shader no longer reaches a boot.**
+  `ludus-render/examples/igpu_shaders.rs` puts every shader through that
+  compiler on the host (front end, GIR, passes, and the gfx1036 back
+  end for fragment shaders; necessary, not sufficient), and
+  `cloud-vm.sh test ludus-igpu` runs it before it boots a guest. Today
+  it says 27 shaders, 12 refused.
+- **To run, in three boots:** the fixtures stage once (the reference
+  program's 34 tests on the iGPU), and the 1080p big play with and
+  without `LUDUS_BIG_LIT`, three frame-time medians each; M4's game at
+  1080p the same way is still owed (§9.21).
 
 ## 10. Where it will not work
 

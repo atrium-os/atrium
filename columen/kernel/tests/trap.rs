@@ -61,6 +61,10 @@ fn frame(vector: u64, cs: u16) -> Frame {
 const PLACES: Places = Places {
     restore: 0xffff_ffff_8000_2222,
     refused: 0xffff_ffff_8000_2230,
+    registers: [
+        (0xffff_ffff_8000_2242, 0xffff_ffff_8000_2270),
+        (0xffff_ffff_8000_2262, 0xffff_ffff_8000_2270),
+    ],
     call: 0xffff_ffff_8000_3000,
     call_32: 0xffff_ffff_8000_3040,
     idle: 0xffff_ffff_8000_4002,
@@ -482,7 +486,60 @@ fn stopping_says_why_and_every_register() {
     assert!(lines[1].starts_with("columen:   cs 0x23 ss 0x10 rflags 0x342 "));
 }
 
-/// The one fault the kernel goes on from: a general protection
+/// A register the processor refuses: a general protection fault in
+/// kernel mode at the read or the write that may be refused. The
+/// instruction pointer goes to where the access says "refused",
+/// nothing is said and nothing else changes. Any other vector there,
+/// the same vector one byte off or at the address gone on to, stop.
+#[test]
+fn a_refused_register_goes_on_where_the_access_says_so() {
+    for (at_it, refused) in PLACES.registers {
+        let mut f = at(13, at_it, KERNEL_CODE);
+        let mut log = String::new();
+        assert_eq!(
+            trap(
+                &mut f,
+                Told::default(),
+                PLACES,
+                good,
+                Some(0),
+                &mut log,
+                true
+            ),
+            Trapped::Return
+        );
+        assert_eq!(f, at(13, refused, KERNEL_CODE));
+        assert_eq!(log, "");
+        let stops = (0..=255u64)
+            .filter(|v| *v != 13)
+            .map(|v| (v, at_it, KERNEL_CODE))
+            .chain([
+                (13, at_it + 1, KERNEL_CODE),
+                (13, at_it - 1, KERNEL_CODE),
+                (13, refused, KERNEL_CODE),
+                (13, at_it, KERNEL_DATA),
+            ]);
+        for (vector, rip, cs) in stops {
+            let mut f = at(vector, rip, cs);
+            let mut log = String::new();
+            assert_eq!(
+                trap(
+                    &mut f,
+                    Told::default(),
+                    PLACES,
+                    good,
+                    Some(0),
+                    &mut log,
+                    true
+                ),
+                Trapped::Stop,
+                "{vector} {rip:x} {cs:x}"
+            );
+        }
+    }
+}
+
+/// One of the faults the kernel goes on from: a general protection
 /// fault in kernel mode at the instruction that loads extended
 /// registers. The instruction pointer goes to where the load says
 /// "refused" and nothing else changes. Any other vector there, the

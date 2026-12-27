@@ -69,7 +69,9 @@ pub const ROW_BYTES: u32 = 52;
 pub const MAX_DRAW_CONSTANTS: usize = 128;
 
 /// The largest block of per-pass constants every backend takes.
-pub const MAX_FRAME_CONSTANTS: usize = 256;
+pub const MAX_FRAME_CONSTANTS: usize = 512;
+/// The most bytes of a scene pass's table of lights.
+pub const MAX_LIGHT_TABLE: usize = 12288 + MAX_SPOT_SHADOWS * 64 + 32;
 
 /// A pipeline that draws indexed triangles of three-float positions, from
 /// both sides.
@@ -135,9 +137,15 @@ pub struct PipelineDesc<'a> {
     /// set 1: bindings 1 to 3 as plain numbers, a byte over 255 (measures,
     /// a normal, occlusion), and binding 4 decoded from sRGB like binding
     /// 0; each white where the group names none. Every draw with this
-    /// pipeline names an own buffer. It may take rows or a skin; it is no
-    /// surface stage's, blends nothing and shows nothing.
+    /// pipeline names an own buffer. It may take rows or a skin and may
+    /// blend; it is no surface stage's and shows nothing.
     pub finish: bool,
+    /// A shadow pipeline that leaves out where a cut-out surface is
+    /// absent: it has a fragment stage, which samples the draw's texture
+    /// at set 1, binding 0 and reads the draw's constants, and depth is
+    /// written where that stage does not discard. It takes texture
+    /// coordinates, may take rows or a skin, and is nothing else.
+    pub cut: bool,
 }
 
 /// How a blending pipeline's colour joins the colour already drawn.
@@ -191,7 +199,7 @@ pub struct Pass<'a> {
     /// Colour where a scene pass draws nothing. Visibility is zero there.
     pub clear: [f32; 4],
     /// At most [`MAX_FRAME_CONSTANTS`] bytes for a scene pass's uniform
-    /// block; a shadow pass takes none.
+    /// block, the rest of which reads as zeros; a shadow pass takes none.
     pub frame_constants: &'a [u8],
     pub draws: &'a [Draw],
     /// After a scene pass's draws, write the shown colour again from the
@@ -199,7 +207,33 @@ pub struct Pass<'a> {
     /// scene pass with a blending draw needs it for what
     /// [`Readback::Shown`] reads to be the frame; `None` for a shadow pass.
     pub show: Option<&'a Draw>,
+    /// What a scene pass's stages read of the scene's lights; `None` for
+    /// a shadow pass and for a scene without lights, whose stages must
+    /// then be told so in the frame constants and read neither.
+    pub lights: Option<Lights<'a>>,
+    /// The sun's maps of what is further from the eye than `shadow`
+    /// holds, sampled as depth at set 0 bindings 8 and 9; each must have
+    /// been drawn into. `None` reads `shadow`, and so for a shadow pass.
+    pub far_shadows: [Option<TargetId>; 2],
 }
+
+/// A scene pass's lights, for its stages at set 0.
+#[derive(Clone, Copy)]
+pub struct Lights<'a> {
+    /// At most [`MAX_LIGHT_TABLE`] bytes for the uniform block at binding
+    /// 2, `vec4[768]`.
+    pub table: &'a [u8],
+    /// A texture made by [`Device::create_texture_plain`], sampled at
+    /// binding 3 unfiltered, its bytes as plain numbers over 255.
+    pub cells: TextureId,
+    /// The shadow targets of the spots that cast shadows, sampled as
+    /// depth at bindings 4 to 7; each must have been drawn into. A
+    /// place with `None` reads the pass's own shadow target.
+    pub shadows: [Option<TargetId>; MAX_SPOT_SHADOWS],
+}
+
+/// The most shadow targets a scene pass samples beside its own.
+pub const MAX_SPOT_SHADOWS: usize = 4;
 
 pub trait Device {
     /// The adapter, for evidence. A number means nothing without it.

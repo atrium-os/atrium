@@ -1536,6 +1536,30 @@ windows-spawn = 2
 # section across a deploy), so it is not set here. Its keys:
 #   allow_reap = true      jaild may signal a jail's processes for the memory governor
 #   allow_rctl = true      jaild may move a jail's memoryuse limit (SetRctl)
-#   commit_percent = 100   a jail made with a memory limit also gets swapuse:deny at this
-#                          share of it (100..=1000): memory is refused at the limit instead
-#                          of the program being killed up to a second after passing it
+#   commit_percent = 200   a jail made with a memory limit also gets swapuse:deny at this
+#                          share of it (100..=1000): memory is refused there instead of
+#                          the program being killed up to a second after passing its limit.
+#                          Classes named in [class_commit_percent] use their own share
+#                          when it is smaller. A native program reserves about 1.6
+#                          times what it touches, and one that forks needs its private
+#                          memory twice, so a value under about 200 refuses native
+#                          apps below their limit (peregrinus.md §10.14).
+
+# ---------------------------------------------------------------
+# The share of its memory limit a jail's commit limit is, by system call
+# class, where it is smaller than the machine's [resource_control]
+# commit_percent. It says how much, not whether: on a machine that sets no
+# commit_percent no jail gets a commit limit. A row can only lower the
+# share (the smaller of the two applies), because a manifest can name some
+# classes without consent; a row must name a sysfil profile or the policy
+# does not load. A jail with no class takes the machine's value. A row for
+# a native class must leave room for the 1.6 times a native program
+# reserves. A Windows program reserves
+# little beyond what it uses (about 45 MiB a process), so the limit itself
+# is its commit limit; a native program reserves about 1.6 times what it
+# touches and takes the machine's value (peregrinus.md §10.14,
+# scripts/commit-limit-vm-check.sh).
+# ---------------------------------------------------------------
+[class_commit_percent]
+windows       = 100
+windows-spawn = 100

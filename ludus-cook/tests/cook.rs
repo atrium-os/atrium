@@ -191,7 +191,6 @@ fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
     assert_eq!(
         report.notes,
         [
-            "material shiny: transparency is not drawn yet; it is drawn opaque",
             "single-sided materials are drawn on both sides",
         ]
     );
@@ -220,6 +219,133 @@ fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
     assert!(why.contains("shorter than the scene says"), "{why}");
 }
 
+#[test]
+fn point_lights_and_spots_cook_to_watts_a_range_and_a_cone_and_no_more_than_a_scene_holds() {
+    use std::f32::consts::PI;
+    let dir = Dir::new("lights");
+    let lit = |name: &str, edit: &dyn Fn(&mut Value)| {
+        let at = dir.0.join(name);
+        cook(
+            &triangle(&at, |doc| {
+                doc["extensionsUsed"] = json!(["KHR_lights_punctual"]);
+                edit(doc);
+            }),
+            &at.join("out"),
+            &Options::default(),
+        )
+    };
+    let report = lit("three", &|doc| {
+        doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+            {"type": "point", "color": [1.0, 0.5, 0.25], "intensity": 683.0, "range": 6.0},
+            {"type": "spot", "intensity": 1366.0,
+             "spot": {"innerConeAngle": 0.2, "outerConeAngle": 0.6}},
+            {"type": "point", "intensity": 54.35},
+        ]}});
+        doc["scenes"][0]["nodes"] = json!([0, 1, 2, 3]);
+        doc["nodes"].as_array_mut().unwrap().extend([
+            json!({"name": "bulb", "translation": [1, 2, 3], "extensions": {"KHR_lights_punctual": {"light": 0}}}),
+            // Turned a quarter about x: its -z, the way it shines, is up.
+            json!({"name": "torch", "translation": [0, 1, 0], "rotation": [0.70710678, 0, 0, 0.70710678],
+                   "scale": [2, 2, 2], "extensions": {"KHR_lights_punctual": {"light": 1}}}),
+            json!({"name": "ember", "extensions": {"KHR_lights_punctual": {"light": 2}}}),
+        ]);
+    })
+    .unwrap();
+    let lights = &report.index.lights;
+    assert_eq!(lights.len(), 3);
+    // 683 candela is one watt a steradian: 4 pi watts all round.
+    assert_eq!((lights[0].position, lights[0].range, lights[0].spot), ([1.0, 2.0, 3.0], 6.0, 0));
+    assert!(close(&lights[0].power, &[4.0 * PI, 2.0 * PI, PI]), "{:?}", lights[0].power);
+    assert_eq!((lights[0].direction, lights[0].cone), ([0.0; 3], [0.0; 2]));
+    // A spot's candela are not spread over its cone, and it has no range:
+    // it ends where 2 W/sr give 0.002 W/m², at the square root of 1,000.
+    assert_eq!((lights[1].position, lights[1].spot, lights[1].cone), ([0.0, 1.0, 0.0], 1, [0.2, 0.6]));
+    assert!(close(&lights[1].power, &[8.0 * PI; 3]), "{:?}", lights[1].power);
+    assert!(close(&lights[1].direction, &[0.0, 1.0, 0.0]), "{:?}", lights[1].direction);
+    assert!((lights[1].range - 1000f32.sqrt()).abs() < 1e-3, "{}", lights[1].range);
+    // A fainter light ends nearer.
+    assert!(((lights[2].range) - (54.35f32 / 683.0 / 0.002).sqrt()).abs() < 1e-3, "{}", lights[2].range);
+    assert_eq!(
+        report.notes,
+        ["torch: this light gives no range; it reaches 31.6 m", "ember: this light gives no range; it reaches 6.3 m"]
+    );
+    assert!(lights.iter().all(fresco_3d::LightParams::valid));
+    assert_eq!(Index::decode(&report.index.encode().unwrap()).unwrap().lights, *lights);
+
+    // Strengths beyond the record's are held to it, and a cone wider than
+    // a quarter turn is a quarter turn.
+    let report = lit("held", &|doc| {
+        doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+            {"type": "spot", "intensity": 1e12, "range": 1e9,
+             "spot": {"innerConeAngle": 0.0, "outerConeAngle": 1.5707963}},
+        ]}});
+        doc["nodes"][0]["extensions"] = json!({"KHR_lights_punctual": {"light": 0}});
+    })
+    .unwrap();
+    assert_eq!(report.notes, ["tri: this light is stronger than a scene file holds; it is cooked at 1000000 W"]);
+    let held = &report.index.lights[0];
+    assert_eq!((held.power, held.range), ([ludus_scene::index::MAX_NUMBER; 3], fresco_3d::MAX_LIGHT_RANGE));
+    assert!(held.valid() && held.cone[1] <= std::f32::consts::FRAC_PI_2, "{held:?}");
+
+    // A watt over what a file holds is held too and said, and the game
+    // it cooks to opens; at the most itself nothing is said.
+    let watts = |watts: f32| {
+        let name = format!("at-{watts}");
+        let report = lit(&name, &|doc| {
+            doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+                {"type": "point", "intensity": f64::from(watts) * 683.0 / (4.0 * std::f64::consts::PI), "range": 5.0},
+            ]}});
+            doc["nodes"][0]["extensions"] = json!({"KHR_lights_punctual": {"light": 0}});
+        })
+        .unwrap();
+        let read = Index::decode(&std::fs::read(dir.0.join(&name).join("out/scene.ludus")).unwrap()).unwrap();
+        assert_eq!(read.lights, report.index.lights);
+        (read.lights[0].power[0], report.notes.len())
+    };
+    let (kept, notes) = watts(999_000.0);
+    assert!((kept - 999_000.0).abs() < 10.0 && notes == 0, "{kept} {notes}");
+    assert_eq!(watts(1_000_001.5), (1e6, 1));
+
+    // A spot named in its node's extras casts shadows: four of a scene,
+    // the fifth by name none; a wide one and a light that is no spot
+    // are refused.
+    let casting = |lights: Value, count: usize| {
+        lit(&format!("casting-{count}-{}", lights.to_string().len()), &|doc| {
+            doc["extensions"] = json!({"KHR_lights_punctual": {"lights": lights}});
+            let nodes: Vec<Value> = (0..count)
+                .map(|n| json!({"name": format!("s{n}"), "translation": [n, 2, 0], "extras": {"ludus": {"shadow": true}},
+                                "extensions": {"KHR_lights_punctual": {"light": 0}}}))
+                .collect();
+            doc["scenes"][0]["nodes"] = json!((0..=nodes.len()).collect::<Vec<_>>());
+            doc["nodes"].as_array_mut().unwrap().extend(nodes);
+        })
+    };
+    let narrow = json!([{"type": "spot", "intensity": 100.0, "range": 4.0, "spot": {"outerConeAngle": 0.7}}]);
+    let report = casting(narrow, 5).unwrap();
+    assert_eq!(report.index.lights.iter().map(|light| light.shadow).collect::<Vec<_>>(), [1, 1, 1, 1, 0]);
+    assert_eq!(report.notes, ["s4: a scene holds 4 spots that cast shadows; this one casts none"]);
+    let why = casting(json!([{"type": "spot", "intensity": 100.0, "range": 4.0, "spot": {"outerConeAngle": 1.3}}]), 1).unwrap_err().to_string();
+    assert!(why.contains("a cone of at most 1.2 radians"), "{why}");
+    let why = casting(json!([{"type": "point", "intensity": 100.0, "range": 4.0}]), 1).unwrap_err().to_string();
+    assert!(why.contains("only a spot light casts shadows"), "{why}");
+    let why = lit("half-a-body", &|doc| doc["nodes"][0]["extras"] = json!({"ludus": {"body": "fixed"}})).unwrap_err().to_string();
+    assert!(why.contains("a body and a shape together"), "{why}");
+
+    // One light more than a scene holds is left out by name.
+    let report = lit("many", &|doc| {
+        doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [{"type": "point", "intensity": 100.0, "range": 2.0}]}});
+        let nodes: Vec<Value> = (0..=fresco_3d::MAX_LIGHTS)
+            .map(|n| json!({"translation": [n, 0, 0], "extensions": {"KHR_lights_punctual": {"light": 0}}}))
+            .collect();
+        doc["scenes"][0]["nodes"] = json!((0..=nodes.len()).collect::<Vec<_>>());
+        doc["nodes"].as_array_mut().unwrap().extend(nodes);
+    })
+    .unwrap();
+    assert_eq!(report.index.lights.len(), fresco_3d::MAX_LIGHTS);
+    assert_eq!(report.notes.len(), 1);
+    assert!(report.notes[0].ends_with("a scene holds 256 lights; this light is left out"), "{:?}", report.notes);
+}
+
 /// One opaque white texel, as a PNG.
 const TEXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -244,6 +370,8 @@ fn every_material_cooks_to_its_finish_by_gltfs_defaults_and_within_range() {
         occlusion_strength: 1.0,
         emissive: [0.0; 3],
         emissive_texture: None,
+        opacity: 1.0,
+        alpha: ludus_scene::index::Alpha::Opaque,
     };
     // The helper's material says only that it is no metal.
     let report = attempt(&|_| {}).unwrap();
@@ -259,6 +387,30 @@ fn every_material_cooks_to_its_finish_by_gltfs_defaults_and_within_range() {
     })
     .unwrap();
     assert_eq!(report.index.finishes, [Finish { metallic: 0.5, roughness: 0.25, emissive: [1.0, 0.25, 0.0], ..plain }]);
+
+    // How its alpha is read: glTF's three modes, the cutoff a half
+    // where the file gives none, and an opaque material's alpha not read
+    // at all.
+    use ludus_scene::index::Alpha;
+    let mut alpha = |mode: Value, factor: f32| {
+        let mut material = json!({"doubleSided": true, "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, factor]}});
+        for (key, value) in mode.as_object().unwrap() {
+            material[key] = value.clone();
+        }
+        let report = attempt(&|doc| doc["materials"][0] = material.clone()).unwrap();
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        let finish = report.index.finishes[0];
+        // The alpha survives the index's own bytes.
+        let again = ludus_scene::index::Index::decode(&report.index.encode().unwrap()).unwrap();
+        assert_eq!(again.finishes, report.index.finishes);
+        (finish.opacity, finish.alpha)
+    };
+    assert_eq!(alpha(json!({}), 0.25), (1.0, Alpha::Opaque));
+    assert_eq!(alpha(json!({"alphaMode": "OPAQUE"}), 0.25), (1.0, Alpha::Opaque));
+    assert_eq!(alpha(json!({"alphaMode": "BLEND"}), 0.25), (0.25, Alpha::Blended));
+    assert_eq!(alpha(json!({"alphaMode": "MASK"}), 0.75), (0.75, Alpha::Cut(0.5)));
+    assert_eq!(alpha(json!({"alphaMode": "MASK", "alphaCutoff": 0.9}), 1.0), (1.0, Alpha::Cut(0.9)));
+    assert_eq!(alpha(json!({"alphaMode": "MASK", "alphaCutoff": 7.0}), 1.0), (1.0, Alpha::Cut(1.0)));
 
     // Every texture of a finish, each the file's one image: cooked once.
     let textured = |doc: &mut Value| {

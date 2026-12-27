@@ -151,6 +151,7 @@ impl Rig {
                     blend: None,
                     own: false,
                     finish: false,
+                    cut: false,
                     show: false,
                 })
                 .unwrap()
@@ -183,7 +184,7 @@ impl Rig {
 
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> Picture {
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None, lights: None, far_shadows: [None; 2] })
             .unwrap();
         self.device
             .render(&Pass {
@@ -193,6 +194,8 @@ impl Rig {
                 frame_constants: &frame_constants(),
                 draws: scene,
                 show: None,
+                lights: None,
+                far_shadows: [None; 2],
             })
             .unwrap();
         let ids = self.device.read_visibility().unwrap().iter().map(|v| v[0]).collect();
@@ -342,6 +345,8 @@ fn joints_are_refused_where_they_do_not_fit() {
             frame_constants: &[],
             draws: &[draw],
             show: None,
+            lights: None,
+            far_shadows: [None; 2],
         })
     };
     let (skins, strip) = (Some(rig.shadow_skin), rig.strip);
@@ -368,6 +373,7 @@ fn joints_are_refused_where_they_do_not_fit() {
         blend: None,
         own: false,
         finish: false,
+        cut: false,
         show: false,
     };
     assert!(rig.device.create_pipeline(&desc(true, Some(32))).is_err());

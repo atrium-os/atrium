@@ -377,6 +377,31 @@ pub const MAX_SCENE_STAGES: usize = 16;
 /// a batch and a skinned model may name one where they would name a
 /// [`MATERIAL`], which stays the plain scattering surface it was.
 pub const FINISH: u32 = 0x101a;
+/// A point light or a spot: [`LightParams`]. A scene has at most
+/// [`MAX_LIGHTS`]; a surface is lit by those of its cell of the view
+/// ([`clusters`]).
+pub const LIGHT: u32 = 0x101b;
+/// Lights one scene may hold.
+pub const MAX_LIGHTS: usize = 256;
+/// The farthest a light may reach, in metres.
+pub const MAX_LIGHT_RANGE: f32 = 1e4;
+/// The most a light may emit, in watts a colour channel.
+pub const MAX_LIGHT_POWER: f32 = 1e9;
+/// The most lights one cell of the view is lit by.
+pub const MAX_CELL_LIGHTS: usize = 32;
+/// The most spots of a scene that cast shadows.
+pub const MAX_SHADOWED: usize = 4;
+/// The widest cone, from its axis in radians, of a spot that casts
+/// shadows: its whole cone is drawn into one square map.
+pub const MAX_SHADOW_CONE: f32 = 1.2;
+/// The cells of the view lights are sorted into: across, down, and in
+/// depth.
+pub const CELLS: [usize; 3] = [16, 9, 24];
+/// The depth, along the way the camera looks, where the first slice of
+/// cells ends its reach towards the eye and where the last begins to
+/// hold everything beyond: slices between are equal steps of the depth's
+/// logarithm.
+pub const CELL_DEPTHS: [f32; 2] = [0.1, 1000.0];
 /// The most a finish's normal texture may be scaled by, either way.
 pub const MAX_NORMAL_SCALE: f32 = 16.0;
 pub const GEOMETRY_ASSET: u32 = 0x100f;
@@ -869,6 +894,38 @@ pub struct FinishParams {
     /// colour.
     pub emissive: [f32; 3],
     pub emissive_texture: u32,
+    /// How much of the surface is there, 0..=1; times the alpha of the
+    /// base colour texture. Read as [`FinishParams::alpha_mode`] says.
+    pub alpha: f32,
+    /// [`ALPHA_OPAQUE`], [`ALPHA_CUT`] or [`ALPHA_BLENDED`].
+    pub alpha_mode: u32,
+    /// For [`ALPHA_CUT`]: the surface is there where its alpha is no
+    /// less than this, 0..=1.
+    pub alpha_cutoff: f32,
+}
+
+/// The surface is all there: its alpha is not read.
+pub const ALPHA_OPAQUE: u32 = 0;
+/// The surface is there, whole, where its alpha reaches the cutoff, and
+/// absent elsewhere: not seen, not lit, and casting no shadow. The test
+/// reads the base colour texture's alpha from the image alone, whatever
+/// its footprint, so that every pass of every renderer cuts alike.
+pub const ALPHA_CUT: u32 = 1;
+/// The surface's colour times its alpha joins what is behind it times
+/// the rest. It is no one's nearest surface, casts no shadow, and hides
+/// nothing; see [`blended_objects`] for the order.
+pub const ALPHA_BLENDED: u32 = 2;
+/// The most blended objects a frame draws; of more, the farthest are
+/// left out.
+pub const MAX_BLENDED: usize = 4096;
+
+/// A resolved finish's [`FinishParams::alpha_mode`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Alpha {
+    Opaque,
+    /// The cutoff.
+    Cut(f32),
+    Blended,
 }
 
 impl FinishParams {
@@ -880,6 +937,9 @@ impl FinishParams {
             && self.normal_scale.abs() <= MAX_NORMAL_SCALE
             && unit(&self.occlusion_strength)
             && self.emissive.iter().all(|v| (0.0..=1e6).contains(v))
+            && unit(&self.alpha)
+            && self.alpha_mode <= ALPHA_BLENDED
+            && unit(&self.alpha_cutoff)
     }
 }
 
@@ -897,6 +957,87 @@ pub struct Finish {
     pub occlusion_strength: f32,
     pub emissive: [f32; 3],
     pub emissive_texture: Option<Arc<Texture>>,
+    /// The record's alpha: times the base colour texture's.
+    pub opacity: f32,
+    pub alpha: Alpha,
+}
+
+impl Finish {
+    /// A finish of these two numbers and nothing else: no texture, no
+    /// glow, all there.
+    pub fn of(metallic: f32, roughness: f32) -> Self {
+        Self {
+            metallic,
+            roughness,
+            metallic_roughness: None,
+            normal: None,
+            normal_scale: 1.0,
+            occlusion: None,
+            occlusion_strength: 1.0,
+            emissive: [0.0; 3],
+            emissive_texture: None,
+            opacity: 1.0,
+            alpha: Alpha::Opaque,
+        }
+    }
+}
+
+/// The blended objects of a scene in the order a frame draws them,
+/// farthest first: each a run of geometry placements (`first`, `count`),
+/// one for a model and every row for a batch. An object's distance is
+/// from the eye to the centre of its mesh's box where the placement puts
+/// it (a pose is not looked at), and for a batch to the centre of the box
+/// about its rows' centres; equal distances go by placement number. Of
+/// more than [`MAX_BLENDED`] the farthest are left out and counted.
+/// Within an object nothing is sorted: rows in row order, triangles in
+/// the mesh's order.
+pub struct BlendedObjects {
+    pub order: Vec<(usize, usize)>,
+    pub left_out: usize,
+}
+
+pub fn blended_objects(snapshot: &Snapshot) -> BlendedObjects {
+    let centre = |placed: &GeometrySurface| -> [f32; 3] {
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in &placed.geometry.positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let [x, y, z]: [f32; 3] = std::array::from_fn(|k| if lo[k] <= hi[k] { (lo[k] + hi[k]) * 0.5 } else { 0.0 });
+        match &placed.world_from_mesh {
+            Some(rows) => rows.map(|[a, b, c, d]| a * x + b * y + c * z + d),
+            None => [x, y, z],
+        }
+    };
+    let mut objects: Vec<(f32, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while let Some(placed) = snapshot.geometry.get(i) {
+        let mut count = 1;
+        if let Some(batch) = &placed.batch {
+            while snapshot.geometry.get(i + count).and_then(|next| next.batch.as_ref()).is_some_and(|next| next.node == batch.node) {
+                count += 1;
+            }
+        }
+        if placed.finish.as_ref().is_some_and(|finish| finish.alpha == Alpha::Blended) {
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for row in snapshot.geometry.iter().skip(i).take(count) {
+                let c = centre(row);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(c[k]);
+                    hi[k] = hi[k].max(c[k]);
+                }
+            }
+            let squared: f32 = (0..3).map(|k| ((lo[k] + hi[k]) * 0.5 - snapshot.camera.origin[k]).powi(2)).sum();
+            // A distance that is no number sorts as the farthest.
+            objects.push((if squared.is_nan() { f32::INFINITY } else { squared }, i, count));
+        }
+        i += count;
+    }
+    objects.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let left_out = objects.len().saturating_sub(MAX_BLENDED);
+    BlendedObjects { order: objects.into_iter().skip(left_out).map(|(_, first, count)| (first, count)).collect(), left_out }
 }
 
 /// Name a cooked surface stage in the title's asset store by its SHA-256,
@@ -1435,6 +1576,260 @@ pub struct SunParams {
     /// What it delivers to a surface facing it, per colour channel.
     pub irradiance: [f32; 3],
 }
+/// A light at a place, sending the same power every way (a point light)
+/// or only into a cone (a spot). It casts no shadow.
+///
+/// A surface facing the light at distance `d` receives, per colour
+/// channel, `power / (4 pi d^2)` watts a square metre, times
+/// [`LightParams::window`] of the distance, times for a spot
+/// [`LightParams::cone_at`] of the angle from its axis. A spot sends in
+/// its cone what a point light of the same power sends there: narrowing
+/// the cone does not brighten it (glTF's convention).
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct LightParams {
+    /// Where it is, in metres; each part within a million.
+    pub position: [f32; 3],
+    /// Radiant power in watts a colour channel, 0 to [`MAX_LIGHT_POWER`].
+    pub power: [f32; 3],
+    /// Nothing is lit at this distance or beyond; over 0, at most
+    /// [`MAX_LIGHT_RANGE`].
+    pub range: f32,
+    /// 0 for a point light, 1 for a spot.
+    pub spot: u32,
+    /// The way a spot points. Any length from a thousandth to a thousand;
+    /// the resolved scene holds it at length one. Zeros for a point light.
+    pub direction: [f32; 3],
+    /// A spot's cone, as angles from its axis in radians: full strength
+    /// within the first, none beyond the second, which is over 0 and at
+    /// most a quarter turn; the first is no more than the second. Zeros
+    /// for a point light.
+    pub cone: [f32; 2],
+    /// 1 for a spot that casts shadows: its light reaches a surface only
+    /// where nothing solid is between them. Such a spot's cone is at
+    /// most [`MAX_SHADOW_CONE`] from its axis, and a scene holds at most
+    /// [`MAX_SHADOWED`]. 0 for a light that shines through everything.
+    pub shadow: u32,
+}
+impl LightParams {
+    fn length(&self) -> f32 {
+        self.direction.iter().map(|x| x * x).sum::<f32>().sqrt()
+    }
+    /// Whether every number is one the record takes.
+    pub fn valid(&self) -> bool {
+        let placed = self.position.iter().all(|x| x.abs() <= 1e6)
+            && self.power.iter().all(|x| (0.0..=MAX_LIGHT_POWER).contains(x))
+            && self.range > 0.0
+            && self.range <= MAX_LIGHT_RANGE;
+        placed
+            && match self.shadow {
+                0 => true,
+                1 => self.spot == 1 && self.cone[1] <= MAX_SHADOW_CONE,
+                _ => false,
+            }
+            && match self.spot {
+                0 => self.direction == [0.0; 3] && self.cone == [0.0; 2],
+                1 => {
+                    self.direction.iter().all(|x| x.abs() <= 1e3)
+                        && (1e-3..=1e3).contains(&self.length())
+                        && self.cone[0] >= 0.0
+                        && self.cone[0] <= self.cone[1]
+                        && self.cone[1] > 0.0
+                        && self.cone[1] <= std::f32::consts::FRAC_PI_2
+                }
+                _ => false,
+            }
+    }
+    /// How much of the light's strength is left at `distance`: glTF's
+    /// window, one near the light, falling smoothly to nothing at the
+    /// range and nothing beyond it.
+    pub fn window(&self, distance: f32) -> f32 {
+        let part = distance / self.range;
+        let left = (1.0 - part * part * part * part).clamp(0.0, 1.0);
+        if distance < self.range { left * left } else { 0.0 }
+    }
+    /// How much of a spot's strength goes the way whose cosine with its
+    /// axis is `cosine`: all within the inner angle, none beyond the
+    /// outer, between them the square of the cosine's place between the
+    /// two angles' cosines. One for a point light.
+    pub fn cone_at(&self, cosine: f32) -> f32 {
+        if self.spot == 0 {
+            return 1.0;
+        }
+        let (inner, outer) = (self.cone[0].cos(), self.cone[1].cos());
+        if cosine <= outer {
+            return 0.0;
+        }
+        if cosine >= inner {
+            return 1.0;
+        }
+        let place = (cosine - outer) / (inner - outer);
+        place * place
+    }
+    /// What a surface at `at` facing the light receives of it, in watts a
+    /// square metre a colour channel, and the way from there to the light
+    /// at length one. Nothing at the light's own place.
+    pub fn reaching(&self, at: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let to: [f32; 3] = std::array::from_fn(|k| self.position[k] - at[k]);
+        let squared: f32 = to.iter().map(|x| x * x).sum();
+        let distance = squared.sqrt();
+        if !(distance > 0.0 && distance < self.range) {
+            return ([0.0; 3], [0.0, 0.0, 1.0]);
+        }
+        let to = to.map(|x| x / distance);
+        let along: f32 = -(0..3).map(|k| to[k] * self.direction[k]).sum::<f32>();
+        let share = self.window(distance) * self.cone_at(along) / (4.0 * std::f32::consts::PI * squared);
+        (self.power.map(|p| p * share), to)
+    }
+}
+
+/// The lights each cell of the view is lit by.
+pub struct Clusters {
+    /// For each cell, across then down then in depth
+    /// (`x + CELLS[0] * (y + CELLS[1] * slice)`), the numbers of its
+    /// lights in the scene's order, at most [`MAX_CELL_LIGHTS`].
+    pub cells: Vec<Vec<u8>>,
+    /// Lights left out of cells that had more: counted once a cell.
+    pub left_out: usize,
+}
+
+/// The slice of cells a point lies in whose depth, along the way the
+/// camera looks, is `depth` metres.
+pub fn cell_slice(depth: f32) -> usize {
+    let [near, far] = CELL_DEPTHS;
+    let slices = CELLS[2] as f32;
+    let place = slices * (depth / near).ln() / (far / near).ln();
+    // No number, or nearer than the first slice: the first.
+    if place >= 0.0 { (place as usize).min(CELLS[2] - 1) } else { 0 }
+}
+
+/// Sort a scene's lights into the cells of its view: the one rule for
+/// the reference and for a device. A light is in every cell its reach (a
+/// ball of its range) may touch, found from the ball's outline in the
+/// picture and its span in depth, and perhaps in a few it does not, which
+/// changes no picture since it lights nothing past its range. A cell
+/// with more than [`MAX_CELL_LIGHTS`] keeps the strongest at its centre
+/// (power over distance squared, the three channels summed, nothing for
+/// a light whose range ends short of the centre), equal ones by their
+/// number, and the rest are counted.
+pub fn clusters(snapshot: &Snapshot) -> Clusters {
+    let [across, down, slices] = CELLS;
+    let camera = &snapshot.camera;
+    let (right, up, forward) = facing(camera);
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let from_eye = |p: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| p[k] - camera.origin[k]) };
+    // The picture's plane: its depth, and where its edges are along
+    // `right` and `up`, each for one metre of depth.
+    let corner = from_eye(camera.lower_left);
+    let plane = dot(corner, forward);
+    let (width, height) = (dot(camera.horizontal, right), dot(camera.vertical, up));
+    let (left, bottom) = (dot(corner, right) / plane, dot(corner, up) / plane);
+    let (wide, high) = (width / plane, height / plane);
+    // The span of cells along one axis a ball may be seen in: its centre
+    // `c` along the axis and `z` in depth, both from the eye; cells
+    // `count` over slopes from `low` for `size`. `flip` counts from the
+    // far edge (the picture's rows run down).
+    let span = |c: f32, z: f32, r: f32, low: f32, size: f32, count: usize, flip: bool| -> (usize, usize) {
+        let all = (0, count - 1);
+        let long = (c * c + z * z).sqrt();
+        if !(long > r) {
+            return all;
+        }
+        let (middle, half) = (c.atan2(z), (r / long).asin());
+        let quarter = std::f32::consts::FRAC_PI_2 * 0.999;
+        let (a, b) = (middle - half, middle + half);
+        if b <= -quarter || a >= quarter {
+            // Wholly beside or behind the eye along this axis: the
+            // depth span says whether it is seen at all.
+            return if a >= quarter { (count - 1, count - 1) } else { (0, 0) };
+        }
+        let cell = |angle: f32, default: usize| -> usize {
+            if angle <= -quarter || angle >= quarter {
+                return default;
+            }
+            let place = (angle.tan() - low) / size * count as f32;
+            if place >= 0.0 { (place as usize).min(count - 1) } else { 0 }
+        };
+        let (first, last) = (cell(a, 0), cell(b, count - 1));
+        if flip { (count - 1 - last, count - 1 - first) } else { (first, last) }
+    };
+    let mut cells: Vec<Vec<u8>> = vec![Vec::new(); across * down * slices];
+    for (number, light) in snapshot.lights.iter().enumerate().take(MAX_LIGHTS) {
+        let c = from_eye(light.position);
+        let (x, y, z) = (dot(c, right), dot(c, up), dot(c, forward));
+        let r = light.range;
+        if !(z + r > 0.0) {
+            continue;
+        }
+        let (x0, x1) = span(x, z, r, left, wide, across, false);
+        let (y0, y1) = span(y, z, r, bottom, high, down, true);
+        let (s0, s1) = (cell_slice(z - r), cell_slice(z + r));
+        for slice in s0..=s1 {
+            for row in y0..=y1 {
+                let first = across * (row + down * slice);
+                for list in &mut cells[first + x0..=first + x1] {
+                    // At most a scene's lights: each number once.
+                    list.push(number as u8);
+                }
+            }
+        }
+    }
+    // A crowded cell keeps the strongest at its centre.
+    let mut left_out = 0;
+    let [near, far] = CELL_DEPTHS;
+    let mut ranked: Vec<(f32, u8)> = Vec::with_capacity(MAX_LIGHTS);
+    for (cell, list) in cells.iter_mut().enumerate() {
+        if list.len() <= MAX_CELL_LIGHTS {
+            continue;
+        }
+        let (column, row, slice) = (cell % across, cell / across % down, cell / (across * down));
+        // The middle of the slice's depths, by their logarithm.
+        let depth = near * (far / near).powf((slice as f32 + 0.5) / slices as f32);
+        let (u, v) = ((column as f32 + 0.5) / across as f32, 1.0 - (row as f32 + 0.5) / down as f32);
+        let centre: [f32; 3] = std::array::from_fn(|k| {
+            camera.origin[k] + depth * (forward[k] + right[k] * (left + wide * u) + up[k] * (bottom + high * v))
+        });
+        let strength = |number: usize| -> f32 {
+            let light = &snapshot.lights[number];
+            let squared: f32 = (0..3).map(|k| (light.position[k] - centre[k]).powi(2)).sum();
+            if squared.sqrt() >= light.range {
+                return 0.0;
+            }
+            let strength = light.power.iter().sum::<f32>() / squared;
+            if strength.is_nan() { 0.0 } else { strength }
+        };
+        ranked.clear();
+        ranked.extend(list.iter().map(|&number| (strength(usize::from(number)), number)));
+        // The order is total (strength, then number), so the strongest
+        // thirty-two are the same set however they are found.
+        ranked.select_nth_unstable_by(MAX_CELL_LIGHTS - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        left_out += ranked.len() - MAX_CELL_LIGHTS;
+        list.clear();
+        list.extend(ranked[..MAX_CELL_LIGHTS].iter().map(|&(_, number)| number));
+        list.sort_unstable();
+    }
+    Clusters { cells, left_out }
+}
+
+/// The cell of the view the point `at` is seen in, for [`Clusters::cells`];
+/// `None` behind the eye. A point off the picture's edge is in the
+/// nearest cell.
+pub fn cell_of(camera: &PhysicalCameraParams, at: [f32; 3]) -> Option<usize> {
+    let [across, down, _] = CELLS;
+    let (right, up, forward) = facing(camera);
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let p: [f32; 3] = std::array::from_fn(|k| at[k] - camera.origin[k]);
+    let corner: [f32; 3] = std::array::from_fn(|k| camera.lower_left[k] - camera.origin[k]);
+    let depth = dot(p, forward);
+    if !(depth > 0.0) {
+        return None;
+    }
+    let plane = dot(corner, forward);
+    let u = (dot(p, right) / depth * plane - dot(corner, right)) / dot(camera.horizontal, right);
+    let v = (dot(p, up) / depth * plane - dot(corner, up)) / dot(camera.vertical, up);
+    let place = |x: f32, count: usize| if x >= 0.0 { ((x * count as f32) as usize).min(count - 1) } else { 0 };
+    Some(place(u, across) + across * (place(1.0 - v, down) + down * cell_slice(depth)))
+}
+
 impl SunParams {
     fn length(&self) -> f32 {
         self.direction.iter().map(|x| x * x).sum::<f32>().sqrt()
@@ -1471,6 +1866,11 @@ pub struct Snapshot {
     /// scene file: the captured graph carries them.
     #[serde(skip)]
     pub emitters: Vec<Emitter>,
+    /// The point lights and spots, in the order of their node ids, a
+    /// spot's direction at length one. Not part of the captured scene
+    /// file: the captured graph carries them.
+    #[serde(skip)]
+    pub lights: Vec<LightParams>,
 }
 
 /// An emitter of a resolved scene.
@@ -1487,6 +1887,7 @@ impl Snapshot {
         let (mut camera, mut environment) = (None, None);
         let mut sun = None;
         let mut emitters = Vec::new();
+        let mut lights = Vec::new();
         let mut particles = 0u32;
         let mut surfaces = Vec::new();
         let mut geometry = Vec::new();
@@ -1522,6 +1923,12 @@ impl Snapshot {
                         occlusion_strength: m.occlusion_strength,
                         emissive: m.emissive,
                         emissive_texture: textured(m.emissive_texture)?,
+                        opacity: m.alpha,
+                        alpha: match m.alpha_mode {
+                            ALPHA_CUT => Alpha::Cut(m.alpha_cutoff),
+                            ALPHA_BLENDED => Alpha::Blended,
+                            _ => Alpha::Opaque,
+                        },
                     };
                     (m.base_colour, m.base_colour_texture, None, Some(finish))
                 }
@@ -1659,6 +2066,18 @@ impl Snapshot {
                     }
                     continue;
                 }
+                Node::Light(given) => {
+                    let shadowed = lights.iter().filter(|light: &&LightParams| light.shadow == 1).count();
+                    if lights.len() >= MAX_LIGHTS || (given.shadow == 1 && shadowed >= MAX_SHADOWED) {
+                        return Err("capacity");
+                    }
+                    let length = given.length();
+                    lights.push(LightParams {
+                        direction: if given.spot == 1 { given.direction.map(|x| x / length) } else { [0.0; 3] },
+                        ..given.clone()
+                    });
+                    continue;
+                }
                 Node::Sun(given) => {
                     let length = given.length();
                     let unit = SunParams {
@@ -1716,6 +2135,7 @@ impl Snapshot {
             environment: environment.ok_or("invalid")?,
             sun,
             emitters,
+            lights,
         })
     }
 }
@@ -1797,6 +2217,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         environment,
         sun: None,
         emitters: Vec::new(),
+        lights: Vec::new(),
     })
 }
 
@@ -1860,6 +2281,7 @@ enum Node {
     Colour(ColourParams),
     Environment(PhysicalEnvironmentParams),
     Sun(SunParams),
+    Light(LightParams),
     Texture(Arc<Texture>),
     Material(MaterialParams),
     Finish(FinishParams),
@@ -1994,6 +2416,13 @@ impl Node {
                 }
                 Self::Emitter(e)
             }
+            LIGHT => {
+                let light: LightParams = decode_exact(&p.params)?;
+                if !light.valid() {
+                    return Err("invalid");
+                }
+                Self::Light(light)
+            }
             SUN => {
                 let sun: SunParams = decode_exact(&p.params)?;
                 if !sun.valid() {
@@ -2029,6 +2458,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             Node::Camera(c) => (CAMERA, fresco_protocol::encode(c)),
             Node::Environment(e) => (ENVIRONMENT, fresco_protocol::encode(e)),
             Node::Sun(sun) => (SUN, fresco_protocol::encode(sun)),
+            Node::Light(light) => (LIGHT, fresco_protocol::encode(light)),
             Node::Texture(t) => {
                 (TEXTURE_ASSET, fresco_protocol::encode(&TextureAssetParams { hash: t.asset }))
             }
@@ -3482,6 +3912,97 @@ mod geometry_tests {
     }
 
     #[test]
+    fn a_scene_takes_lights_within_their_limits_and_holds_a_spots_direction_at_length_one() {
+        let mut s = Session::new(1 << 17).unwrap();
+        view(&mut s);
+        let point = LightParams { position: [1., 2., 3.], power: [10., 20., 30.], range: 5., spot: 0, direction: [0.; 3], cone: [0.; 2], shadow: 0 };
+        let spot = LightParams { spot: 1, direction: [0., -3., 4.], cone: [0.2, 0.5], ..point.clone() };
+        // Lights are held in the order of their nodes.
+        set(&mut s, 61, LIGHT, spot.clone()).unwrap();
+        set(&mut s, 60, LIGHT, point.clone()).unwrap();
+        s.commit(0, |_, snapshot, _, _| {
+            assert_eq!(snapshot.lights.len(), 2);
+            assert_eq!(snapshot.lights[0], point);
+            assert_eq!(snapshot.lights[1], LightParams { direction: [0., -0.6, 0.8], ..spot.clone() });
+            Ok(())
+        })
+        .unwrap();
+        let quarter = std::f32::consts::FRAC_PI_2;
+        for bad in [
+            LightParams { position: [2e6, 0., 0.], ..point.clone() },
+            LightParams { position: [f32::NAN, 0., 0.], ..point.clone() },
+            LightParams { power: [-1., 0., 0.], ..point.clone() },
+            LightParams { power: [f32::INFINITY; 3], ..point.clone() },
+            LightParams { power: [2e9, 0., 0.], ..point.clone() },
+            LightParams { range: 0., ..point.clone() },
+            LightParams { range: f32::NAN, ..point.clone() },
+            LightParams { range: 2e4, ..point.clone() },
+            LightParams { spot: 2, ..point.clone() },
+            // A point light says nothing of a direction or a cone.
+            LightParams { direction: [0., 0., 1.], ..point.clone() },
+            LightParams { cone: [0., 0.3], ..point.clone() },
+            LightParams { direction: [0.; 3], ..spot.clone() },
+            LightParams { direction: [0., 0., 1e4], ..spot.clone() },
+            LightParams { direction: [f32::NAN, 0., 1.], ..spot.clone() },
+            LightParams { cone: [0.6, 0.5], ..spot.clone() },
+            LightParams { cone: [0., 0.], ..spot.clone() },
+            LightParams { cone: [-0.1, 0.5], ..spot.clone() },
+            LightParams { cone: [0.2, quarter + 0.01], ..spot.clone() },
+            LightParams { cone: [f32::NAN, 0.5], ..spot.clone() },
+            LightParams { cone: [0.2, f32::NAN], ..spot.clone() },
+            // Only a spot casts shadows, and one no wider than its map.
+            LightParams { shadow: 1, ..point.clone() },
+            LightParams { shadow: 2, ..spot.clone() },
+            LightParams { shadow: 1, cone: [0.2, MAX_SHADOW_CONE + 0.01], ..spot.clone() },
+        ] {
+            assert_eq!(set(&mut s, 62, LIGHT, bad.clone()), Err("invalid"), "{bad:?}");
+            assert_eq!(s.commit(1, |_, _, _, _| panic!("a bad light drawn")), Err("invalid"));
+        }
+        // The widest cone is a quarter turn; and a scene holds so many
+        // lights and no more.
+        set(&mut s, 62, LIGHT, LightParams { cone: [quarter, quarter], ..spot.clone() }).unwrap();
+        for id in 63..60 + MAX_LIGHTS as u32 {
+            set(&mut s, id, LIGHT, point.clone()).unwrap();
+        }
+        assert_eq!(s.commit(1, |_, snapshot, _, _| {
+            assert_eq!(snapshot.lights.len(), MAX_LIGHTS);
+            Ok(())
+        }), Ok(2));
+        set(&mut s, 60 + MAX_LIGHTS as u32, LIGHT, point).unwrap();
+        assert_eq!(s.commit(2, |_, _, _, _| panic!("too many lights drawn")), Err("capacity"));
+    }
+
+    #[test]
+    fn a_scene_takes_four_spots_that_cast_shadows_and_no_fifth() {
+        let mut s = Session::new(1 << 14).unwrap();
+        view(&mut s);
+        let spot = LightParams {
+            position: [1., 2., 3.],
+            power: [10., 20., 30.],
+            range: 5.,
+            spot: 1,
+            direction: [0., -1., 0.],
+            cone: [0.2, MAX_SHADOW_CONE],
+            shadow: 1,
+        };
+        for id in 0..MAX_SHADOWED as u32 {
+            set(&mut s, 60 + id, LIGHT, spot.clone()).unwrap();
+        }
+        // Spots that cast none are not counted.
+        set(&mut s, 70, LIGHT, LightParams { shadow: 0, ..spot.clone() }).unwrap();
+        assert_eq!(
+            s.commit(0, |_, snapshot, _, _| {
+                assert_eq!(snapshot.lights.iter().filter(|light| light.shadow == 1).count(), MAX_SHADOWED);
+                assert_eq!(snapshot.lights.len(), MAX_SHADOWED + 1);
+                Ok(())
+            }),
+            Ok(1)
+        );
+        set(&mut s, 71, LIGHT, spot).unwrap();
+        assert_eq!(s.commit(1, |_, _, _, _| panic!("a fifth shadow drawn")), Err("capacity"));
+    }
+
+    #[test]
     fn a_scene_takes_one_valid_sun_and_holds_its_direction_at_length_one() {
         let mut s = Session::new(4096).unwrap();
         view(&mut s);
@@ -4178,6 +4699,9 @@ mod geometry_tests {
             occlusion_strength: 1.0,
             emissive: [0.0; 3],
             emissive_texture: 0,
+            alpha: 1.0,
+            alpha_mode: ALPHA_OPAQUE,
+            alpha_cutoff: 0.5,
         };
         set(&mut s, 6, MODEL, ModelParams { geometry: 1, material: 7, world_from_mesh: place }).unwrap();
 
@@ -4322,6 +4846,10 @@ mod geometry_tests {
             FinishParams { occlusion_strength: 2.0, ..plain.clone() },
             FinishParams { emissive: [f32::INFINITY, 0.0, 0.0], ..plain.clone() },
             FinishParams { base_colour: [1.5, 0.0, 0.0], ..plain.clone() },
+            FinishParams { alpha: 1.5, ..plain.clone() },
+            FinishParams { alpha: f32::NAN, ..plain.clone() },
+            FinishParams { alpha_mode: 3, ..plain.clone() },
+            FinishParams { alpha_cutoff: -0.1, ..plain.clone() },
         ] {
             assert_eq!(set(&mut s, 8, FINISH, bad), Err("invalid"));
         }

@@ -5674,10 +5674,87 @@ Review of 2de36fe (no High). Asked for and built:
     is not written under a hypervisor, which may refuse it with a
     fault that would stop the boot, nor on a processor before
     family 10h, which has none. The reviewer asked for an access
-    that survives the fault; the kernel has none, and I chose not
+    that survives the fault; the kernel had none, and I chose not
     to write where a fault can come over building one for this
-    single use. It costs nothing in safety (the other way is in
-    order on any processor) and a few cycles a reading there.
+    single use.
+    **That access, built (2026-12-27, not reviewed).** Two more
+    instructions whose general protection fault the kernel goes
+    on from, beside the load of extended registers: a `RDMSR` and
+    a `WRMSR` in assembly routines of their own
+    (`columen_register_read`, `columen_register_write`; the
+    architecture crate's `Core::msr_if_there` and
+    `set_msr_if_taken`), each known to the trap code by its
+    address (`trap::Places::registers`) and sent on to one place
+    where the routine answers "refused"; a refused read stores
+    nothing. The trap code looks for them before it asks which
+    core's stack the entry is on, and only for the kernel's code
+    segment, so the boot core may ask once its own tables are
+    loaded and before it is on its own stack; the boot's question
+    about the fences moved to after that load for it. `fence` now
+    asks the register on any AMD or Hygon processor that does not
+    say its fences order, under a hypervisor too: a refused read
+    or write, or a write that does not hold, is the other way of
+    reading. Checks: host tests
+    `a_refused_register_goes_on_where_the_access_says_so` (every
+    other vector there, a byte off, the place gone on to and
+    another segment all stop) and the fences' test with a
+    register that refuses the read or the write; every test
+    image reads and writes a register no processor has
+    (0x8000_0000) and reads one every processor has, and says
+    `COLUMEN-TEST refused-register ok` (smoke: 257 checks on the
+    software machine, 251 under KVM, with the line that says what
+    a look at the counter's adjustment costs, C-T-17). Weak points: the write
+    routine writes whatever it is given, so its callers answer
+    for the register as `set_msr`'s do; a hypervisor that
+    ignores unknown registers instead of refusing them would
+    fail the test line, not the kernel.
+    Under KVM (three runs at f6c618e3, Vaahana aea4980, load 0.4
+    to 2.1): the register no processor has was refused and gone
+    on from in all 54 boots that ask. With the processor's word
+    for its fences taken away (`-lfence-serializing`) the kernel
+    now asks the register under the hypervisor, KVM took the
+    bit, and the boot said "set to order" where it said "the
+    other way" before; the smoke run expected the old line and
+    missed that one check (250 of 251 each); it takes either
+    line under KVM now.
+    **What the look at the counter's adjustment costs (C-T-17,
+    measured as the reviewer asked; open).** In the same runs,
+    1,024 looks in each of 54 boots: 7,920 to 8,272 counts at
+    the least and 8,026 to 8,375 on average, where two readings
+    of the counter lie 44 apart. At the box's 4.4 thousand
+    million counts a second that is 1.8 µs for every entry from
+    a program and every wake of an idle core, and twice that for
+    an interrupt's entry: the read leaves the guest. (On the
+    software machine 353 to 445; no number from a processor
+    itself yet.) Under a hypervisor nothing but the guest's own
+    ring 0 writes that register, so the look buys little there
+    and costs most. The reviewer's answer, built (not
+    reviewed): where the processor says it is hosted the
+    register is not watched, and the boot says "not watched
+    for: hosted"; the two images that set the counter forward
+    watch all the same, so the smoke run still shows the core's
+    own stop on both machines, and they carry the line with the
+    cost. C-T-17 stays closed. Under Vaahana with KVM at
+    da78119a: 251 of 251 three times, the boot saying "not
+    watched for: hosted", the forward images stopping with a
+    look at 7,964 to 8,140 counts.
+    **C-K-3 (Low, the reviewer's; built, not reviewed).** The
+    write that is gone on from took any register's number and
+    any value: a wrong number in a later change (the entry of
+    `SYSCALL`, EFER) would have been a quiet way into the
+    kernel's own entries. It takes one of a closed list now
+    (`columen_hal::features::Refusable`: the fences' setting,
+    and for a test image a register no processor has, which is
+    there only with the feature test images build with); a write
+    of any other register through it does not compile. The read
+    still takes a number: a read changes nothing. The reviewer's
+    two other points: only vector 13 at exactly those two
+    addresses is gone on from (the host test tries every other
+    vector there, and an interrupt nothing holds back that lands
+    there goes its usual way); and a hypervisor that answers for
+    the register no processor has is said by the test line
+    ("not refused") and fails nothing, since that refusal is no
+    rule of the architecture.
     The exchanges are adaptive (the reviewer's answer to my
     question): they go on until they place the difference within
     half the bound or show a step past it, 64 at most, and the

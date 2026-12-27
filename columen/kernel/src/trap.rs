@@ -65,6 +65,10 @@ pub struct Places {
     pub restore: u64,
     /// Where that load reports that the processor refused.
     pub refused: u64,
+    /// The read and the write of a register the processor may
+    /// refuse, each with where it reports that: the two other
+    /// instructions whose fault the kernel goes on from.
+    pub registers: [(u64, u64); 2],
     /// The first instruction of the entry of `SYSCALL`.
     pub call: u64,
     /// The first instruction of the entry of `SYSCALL` from 32-bit
@@ -191,6 +195,17 @@ pub fn trap(
             Trapped::Halt
         }
     };
+    // A register the processor refused, at one of the two
+    // instructions that ask for one it may refuse: the kernel goes
+    // on where the access says so. Nothing of the core's state is
+    // looked at for it, so the boot core may ask before it is on a
+    // stack of its own.
+    if frame.cs == u64::from(KERNEL_CODE) && frame.vector == GENERAL_PROTECTION {
+        if let Some((_, refused)) = places.registers.iter().find(|(at, _)| *at == frame.rip) {
+            frame.rip = *refused;
+            return Trapped::Return;
+        }
+    }
     // The entry code found the core from the stack it runs on. A
     // stack that is no core's is no state to go on from, whoever
     // made the entry.

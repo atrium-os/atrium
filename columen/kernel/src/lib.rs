@@ -126,6 +126,23 @@ pub trait Platform: Extended {
     /// order ([`Fence::Other`]). Every core finds that out for
     /// itself.
     fn order_otherwise(&mut self) {}
+    /// What a model-specific register holds, or `None` where the
+    /// processor refuses the read (it has none, or a hypervisor
+    /// does not let it be read): a fault the kernel goes on from
+    /// ([`trap::Places::registers`]). Asked only once the kernel's
+    /// interrupt table is loaded.
+    /// A platform that cannot go on from the fault says `None`
+    /// to everything, which is the default.
+    fn msr_if_there(&self, number: u32) -> Option<u64> {
+        let _ = number;
+        None
+    }
+    /// Write one of the registers the kernel may write and be
+    /// refused, or `false` where the processor refuses the write.
+    fn set_msr_if_taken(&mut self, which: features::Refusable, value: u64) -> bool {
+        let _ = (which, value);
+        false
+    }
     /// Whether the boot sets one page aside for the image's own
     /// tests. Never in the kernel proper.
     fn spare(&self) -> bool {
@@ -227,8 +244,8 @@ pub const DE_CFG_LFENCE: u64 = 1 << 1;
 /// Every processor does this for itself.
 pub fn fence(
     cpuid: impl Fn(u32, u32) -> [u32; 4],
-    read: impl Fn() -> u64,
-    mut write: impl FnMut(u64),
+    read: impl Fn() -> Option<u64>,
+    mut write: impl FnMut(u64) -> bool,
 ) -> Fence {
     let [_, b, c, d] = cpuid(0, 0);
     let named = |name: &[u8; 12]| {
@@ -253,15 +270,17 @@ pub fn fence(
     {
         return Fence::Says;
     }
-    let [family, _, hosted, _] = cpuid(1, 0);
-    // The register is there from family 10h on: the base family is
-    // all ones and the extended one is not nought.
-    let has_register = family >> 8 & 0xf == 0xf && family >> 20 & 0xff != 0;
-    if hosted & 1 << 31 != 0 || !has_register {
+    // The register is there from family 10h on, and a hypervisor
+    // may refuse it on any: the read and the write are ones the
+    // kernel goes on from when the processor refuses them
+    // ([`Platform::msr_if_there`]).
+    let Some(held) = read() else {
         return Fence::Other;
+    };
+    if held & DE_CFG_LFENCE != 0 {
+        return Fence::Set;
     }
-    write(read() | DE_CFG_LFENCE);
-    if read() & DE_CFG_LFENCE != 0 {
+    if write(held | DE_CFG_LFENCE) && read().is_some_and(|now| now & DE_CFG_LFENCE != 0) {
         Fence::Set
     } else {
         Fence::Other
@@ -274,8 +293,11 @@ pub fn fenced<P: Platform>(p: &mut P) -> Fence {
     let cell = core::cell::RefCell::new(&mut *p);
     let how = fence(
         |leaf, subleaf| cell.borrow().cpuid(leaf, subleaf),
-        || cell.borrow().msr(DE_CFG),
-        |value| cell.borrow_mut().set_msr(DE_CFG, value),
+        || cell.borrow().msr_if_there(DE_CFG),
+        |value| {
+            cell.borrow_mut()
+                .set_msr_if_taken(features::Refusable::FenceSetting, value)
+        },
     );
     if how == Fence::Other {
         p.order_otherwise();
@@ -802,13 +824,6 @@ pub fn boot<P: Platform>(
         .iter()
         .any(|f| f == features::Feature::TscDeadline);
     let missing = all_missing.without(p.waived()).without(&features::UNASKED);
-    let fences = match fenced(p) {
-        Fence::Always => "between two fences, which order on this processor as on all of its maker's",
-        Fence::Says => "between two fences, which the processor says always order",
-        Fence::Set => "between two fences, which were set to order: the processor did not say they do",
-        Fence::Other => "by the instruction that waits for what came before it: nothing says that this processor's fences order and they were not set to, and the kernel's other fences rest on nothing checked",
-    };
-    say!("columen: the time counter is read {fences}");
     let barrier = !all_missing.iter().any(|f| f == features::Feature::Barrier);
     for f in all_missing.iter().filter(|f| p.waived().contains(f)) {
         say!(
@@ -1335,6 +1350,17 @@ pub fn boot<P: Platform>(
         _ => None,
     };
     p.load_tables(made.segments, paging::INTERRUPT_TABLE);
+    // Whether the fences the time counter is read between order.
+    // Asked here and not with the processor's other features: the
+    // register that makes them may be refused, and that is a fault
+    // the kernel goes on from only with its own tables loaded.
+    let fences = match crate::fenced(p) {
+        Fence::Always => "between two fences, which order on this processor as on all of its maker's",
+        Fence::Says => "between two fences, which the processor says always order",
+        Fence::Set => "between two fences, which were set to order: the processor did not say they do",
+        Fence::Other => "by the instruction that waits for what came before it: nothing says that this processor's fences order and they were not set to, and the kernel's other fences rest on nothing checked",
+    };
+    say!("columen: the time counter is read {fences}");
     // The one way in that is not an exception or interrupt, and the
     // two that are closed.
     let calls = p.calls();

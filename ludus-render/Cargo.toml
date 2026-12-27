@@ -18,3 +18,7 @@ limen           = { path = "../limen" }
 
 [dev-dependencies]
 serde = "1"
+# The iGPU executor's shader compiler, for examples/igpu_shaders.rs alone.
+atrium-spv-frontend = { path = "../atrium-spv-frontend" }
+atrium-gir = { path = "../atrium-gir" }
+atrium-rdna4-compiler = { path = "../atrium-rdna4-compiler" }

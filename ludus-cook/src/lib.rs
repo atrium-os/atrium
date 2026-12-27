@@ -32,6 +32,9 @@ use ludus_scene::index::{
 /// The largest scene file, buffer or image the cooker will read.
 const MAX_INPUT_BYTES: u64 = 1 << 30;
 const LUMENS_PER_WATT: f32 = 683.0;
+/// What a light with no range of its own gives a surface facing it where
+/// its reach is made to end, in watts a square metre.
+const LIGHT_FLOOR: f32 = 0.002;
 const MAX_DEPTH: usize = 64;
 
 #[derive(Debug)]
@@ -82,14 +85,20 @@ pub struct Report {
 }
 
 /// `{"ludus": {"body": "fixed" | "dynamic", "shape": "box" | "ball"}}` in a
-/// node's `extras`.
+/// node's `extras` gives its mesh a body, the two together; and
+/// `{"ludus": {"shadow": true}}` makes its spot light cast shadows.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Extras {
-    ludus: Option<Physics>,
+    ludus: Option<NodeExtras>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NodeExtras {
+    body: Option<String>,
+    shape: Option<String>,
+    shadow: Option<bool>,
+}
 struct Physics {
     body: String,
     shape: String,
@@ -434,10 +443,21 @@ impl Cook<'_> {
             occlusion_strength: occlusion_strength.clamp(0.0, 1.0),
             emissive: emissive.map(|x| x.clamp(0.0, 1.0)),
             emissive_texture,
+            // glTF: an opaque material's alpha is not read at all.
+            opacity: match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => 1.0,
+                _ if a.is_finite() => a.clamp(0.0, 1.0),
+                _ => return refuse(format!("{which}: its alpha is not a finite number")),
+            },
+            alpha: match material.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => ludus_scene::index::Alpha::Opaque,
+                gltf::material::AlphaMode::Blend => ludus_scene::index::Alpha::Blended,
+                gltf::material::AlphaMode::Mask => match material.alpha_cutoff().unwrap_or(0.5) {
+                    cutoff if cutoff.is_finite() => ludus_scene::index::Alpha::Cut(cutoff.clamp(0.0, 1.0)),
+                    _ => return refuse(format!("{which}: its alpha cutoff is not a finite number")),
+                },
+            },
         };
-        if a != 1.0 || material.alpha_mode() != gltf::material::AlphaMode::Opaque {
-            self.note(format!("{which}: transparency is not drawn yet; it is drawn opaque"));
-        }
         if !material.double_sided() {
             self.note("single-sided materials are drawn on both sides".into());
         }
@@ -814,12 +834,21 @@ impl Cook<'_> {
         let size = world.to_cols_array().iter().fold(1.0f32, |m, x| m.max(x.abs()));
         let sheared = !world.is_finite() || !rebuilt.abs_diff_eq(world, 1e-4 * size);
 
-        let physics = match node.extras() {
+        let extras = match node.extras() {
             Some(raw) => serde_json::from_str::<Extras>(raw.get())
                 .map_err(|e| Error(format!("{which}: extras: {e}")))?
                 .ludus,
             None => None,
         };
+        let casts = extras.as_ref().and_then(|extras| extras.shadow) == Some(true);
+        let physics = match extras.map(|extras| (extras.body, extras.shape)) {
+            Some((Some(body), Some(shape))) => Some(Physics { body, shape }),
+            Some((None, None)) | None => None,
+            Some(_) => return refuse(format!("{which}: extras: a body is a body and a shape together")),
+        };
+        if casts && !node.light().is_some_and(|light| matches!(light.kind(), Kind::Spot { .. })) {
+            return refuse(format!("{which}: only a spot light casts shadows"));
+        }
 
         if let Some(mesh) = node.mesh() {
             // A mesh with a skin is placed by its joints alone: glTF has its
@@ -922,8 +951,74 @@ impl Cook<'_> {
                     direction: (rotation.normalize() * Vec3::Z).normalize().into(),
                     irradiance: [r * watts, g * watts, b * watts],
                 });
-            } else {
+            } else if matches!(light.kind(), Kind::Directional) {
                 self.note(format!("{which}: Ludus draws one directional light; this light is left out"));
+            } else if self.index.lights.len() >= fresco_3d::MAX_LIGHTS {
+                self.note(format!("{which}: a scene holds {} lights; this light is left out", fresco_3d::MAX_LIGHTS));
+            } else {
+                // glTF gives a point light's and a spot's strength in
+                // candela: lumens a steradian, whatever the spot's cone.
+                // Ours is the power of a light as strong every way.
+                let watts = light.intensity() / LUMENS_PER_WATT * 4.0 * std::f32::consts::PI;
+                // The index holds no number over MAX_NUMBER, below the record's own limit.
+                let most = ludus_scene::index::MAX_NUMBER;
+                let asked = light.color().map(|c| c * watts);
+                if asked.iter().any(|x| !x.is_finite()) {
+                    return refuse(format!("{which}: its light's strength is not a number"));
+                }
+                if asked.iter().any(|x| *x > most) {
+                    self.note(format!("{which}: this light is stronger than a scene file holds; it is cooked at {most} W"));
+                }
+                let power = asked.map(|x| x.clamp(0.0, most));
+                // A light with no range reaches, in glTF, for ever: ours
+                // ends where the brightest channel would give a surface
+                // facing it LIGHT_FLOOR watts a square metre.
+                let range = match light.range() {
+                    Some(range) => range,
+                    None => {
+                        let strongest = power.iter().fold(0.0f32, |a, b| a.max(*b)) / (4.0 * std::f32::consts::PI);
+                        let range = (strongest / LIGHT_FLOOR).sqrt().clamp(0.5, 200.0);
+                        self.note(format!("{which}: this light gives no range; it reaches {range:.1} m"));
+                        range
+                    }
+                };
+                let (spot, direction, cone) = match light.kind() {
+                    Kind::Spot { inner_cone_angle, outer_cone_angle } => {
+                        let outer = outer_cone_angle.clamp(1e-3, std::f32::consts::FRAC_PI_2);
+                        // A glTF light shines along its own -z.
+                        (1, (rotation.normalize() * -Vec3::Z).normalize().into(), [inner_cone_angle.clamp(0.0, outer), outer])
+                    }
+                    _ => (0, [0.0; 3], [0.0; 2]),
+                };
+                // A scene holds so many spots that cast shadows; one
+                // more shines through everything, and is named.
+                let held = self.index.lights.iter().filter(|light| light.shadow == 1).count();
+                let shadow = match casts {
+                    true if cone[1] > fresco_3d::MAX_SHADOW_CONE => {
+                        return refuse(format!(
+                            "{which}: a spot that casts shadows has a cone of at most {} radians from its axis",
+                            fresco_3d::MAX_SHADOW_CONE
+                        ));
+                    }
+                    true if held >= fresco_3d::MAX_SHADOWED => {
+                        self.note(format!("{which}: a scene holds {} spots that cast shadows; this one casts none", fresco_3d::MAX_SHADOWED));
+                        0
+                    }
+                    casts => u32::from(casts),
+                };
+                let cooked = fresco_3d::LightParams {
+                    position: translation.into(),
+                    power,
+                    range: range.clamp(1e-3, fresco_3d::MAX_LIGHT_RANGE),
+                    spot,
+                    direction,
+                    cone,
+                    shadow,
+                };
+                if !cooked.valid() {
+                    return refuse(format!("{which}: its light is out of range"));
+                }
+                self.index.lights.push(cooked);
             }
         }
         for child in node.children() {
@@ -985,6 +1080,7 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
             clips: Vec::new(),
             looks: Vec::new(),
             finishes: Vec::new(),
+            lights: Vec::new(),
             models: Vec::new(),
         },
         geometries: BTreeMap::new(),

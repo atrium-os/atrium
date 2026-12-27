@@ -156,6 +156,12 @@ impl Platform for Machine {
     fn order_otherwise(&mut self) {
         self.core.order_by_rdtscp();
     }
+    fn msr_if_there(&self, number: u32) -> Option<u64> {
+        self.core.msr_if_there(number)
+    }
+    fn set_msr_if_taken(&mut self, which: columen_hal::features::Refusable, value: u64) -> bool {
+        self.core.set_msr_if_taken(which, value)
+    }
     #[cfg(feature = "smoke")]
     fn waived(&self) -> &'static [columen_hal::features::Feature] {
         &columen_hal::features::SMOKE_WAIVED
@@ -743,11 +749,37 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
 /// adjustment, where the processor says it has one (CPUID leaf 7,
 /// EBX bit 1): a write of the counter is then seen by the core
 /// itself at its next entry (review finding C-T-17).
-fn watch(hw: &mut Hw) {
+///
+/// Not under a hypervisor: there nothing but the guest's own kernel
+/// writes that register, and a read of it leaves the guest (1.8 µs
+/// an entry under KVM). The smoke images that write the counter
+/// forward watch all the same, to show the stop.
+fn watch(hw: &mut Hw) -> Watch {
     let [_, has, ..] = hw.cpu().cpuid(7, 0);
-    if has & (1 << 1) != 0 {
+    let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let forced = cfg!(any(
+        feature = "smoke-forward",
+        feature = "smoke-forward-adjust"
+    ));
+    if has & (1 << 1) == 0 {
+        Watch::NoRegister
+    } else if hosted && !forced {
+        Watch::Hosted
+    } else {
         hw.watch_counter();
+        Watch::Watched
     }
+}
+
+/// Whether a core watches the register for its counter's adjustment
+/// ([`watch`]), and why not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    Watched,
+    /// The processor says it runs under a hypervisor.
+    Hosted,
+    /// The processor has no such register.
+    NoRegister,
 }
 
 /// A started core's own state, made in its own pages.
@@ -776,7 +808,7 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
     };
     let memory = core.memory();
     Hw::new(core, &setup).and_then(|mut hw| {
-        watch(&mut hw);
+        let _ = watch(&mut hw);
         // SAFETY: the pages are the rest of this core's own of the
         // ones the boot took for the image: free memory given to
         // nothing else, and no other core is told of them.
@@ -971,7 +1003,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     serial.decimal(u64::from(apart.made()));
                     serial.text(" exchanges\n");
                 }
-                if !local.hw.counter_watched() {
+                let [_, has, ..] = local.hw.cpu().cpuid(7, 0);
+                if has & (1 << 1) == 0 {
                     serial.text("columen: processor ");
                     serial.decimal(u64::from(local.number));
                     serial.text(" has no register for its time counter's adjustment: a write of its counter is not watched for\n");
@@ -1514,14 +1547,16 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         spin(&mut serial)
     };
     let mut hw = hw;
-    watch(&mut hw);
     let _ = writeln!(
         serial,
         "columen: {}",
-        if hw.counter_watched() {
-            "a write of the time counter is watched for, by the register for its adjustment"
-        } else {
-            "the processor has no register for its time counter's adjustment: a write of the counter is seen only by another core, after the fact"
+        match watch(&mut hw) {
+            Watch::Watched =>
+                "a write of the time counter is watched for, by the register for its adjustment",
+            Watch::Hosted =>
+                "a write of the time counter is not watched for: hosted, where only this kernel writes it",
+            Watch::NoRegister =>
+                "a write of the time counter is not watched for: the processor has no register for it",
         }
     );
     let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
@@ -1693,6 +1728,61 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
             "FAILED"
         };
         let _ = writeln!(serial, "COLUMEN-TEST refused-state {result}");
+    }
+    // A register no processor has: the read and the write are
+    // refused, and the kernel goes on from both.
+    #[cfg(feature = "test")]
+    {
+        use columen_hal::features::Refusable;
+        let read = local.hw.cpu().msr_if_there(Refusable::Absent.number());
+        let wrote = local.hw.cpu_mut().set_msr_if_taken(Refusable::Absent, 0);
+        let there = local
+            .hw
+            .cpu()
+            .msr_if_there(columen_hal::features::control::EFER);
+        // That a processor refuses a register it does not have is
+        // the rule; that no hypervisor answers for this number is
+        // not: one that does is said, and fails nothing.
+        let result = match (read, wrote, there) {
+            (None, false, Some(_)) => "ok",
+            (Some(_), true, Some(_)) => {
+                "not refused (the hypervisor takes a register no processor has)"
+            }
+            _ => "FAILED",
+        };
+        let _ = writeln!(serial, "COLUMEN-TEST refused-register {result}");
+    }
+    // What the look at the register for the counter's adjustment
+    // costs an entry (review finding C-T-17): under a hypervisor a
+    // read of that register may leave the guest. Two readings of
+    // the counter with nothing between them are the measure's own
+    // cost.
+    #[cfg(feature = "test")]
+    if local.hw.counter_watched() {
+        const LOOKS: u64 = 1024;
+        let (mut least, mut sum, mut bare) = (u64::MAX, 0u64, u64::MAX);
+        for _ in 0..LOOKS {
+            let from = local.hw.cpu().time();
+            let between = local.hw.cpu().time();
+            let stands = local.hw.counter_stands();
+            let to = local.hw.cpu().time();
+            let took = to.wrapping_sub(between);
+            least = least.min(took);
+            sum = sum.saturating_add(took);
+            bare = bare.min(between.wrapping_sub(from));
+            if !stands {
+                break;
+            }
+        }
+        let _ = writeln!(
+            serial,
+            "columen: TEST a look at the time counter's adjustment took {least} counts at least, {} on average",
+            sum / LOOKS
+        );
+        let _ = writeln!(
+            serial,
+            "columen: TEST two readings of the time counter lie {bare} counts apart at least"
+        );
     }
     #[cfg(feature = "smoke-undefined")]
     {
@@ -2462,10 +2552,12 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         address: entered.fault_address(),
     };
     let restore = entered.recoverable();
+    let [read, write] = entered.refusable();
     let calls = entered.calls();
     let places = Places {
         restore: restore.at,
         refused: restore.failed,
+        registers: [(read.at, read.failed), (write.at, write.failed)],
         call: calls.call,
         call_32: calls.call_32,
         idle: start::idled(),
