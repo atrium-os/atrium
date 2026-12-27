@@ -1649,6 +1649,20 @@ mod tests {
         assert_eq!(regs(true, &[plain.clone()])[&r::SPI_SHADER_COL_FORMAT], 0, "no discard");
         let z = GraphicsPipelineState { ps_writes_depth: true, ..kill.clone() };
         assert_eq!(regs(true, &[z])[&r::SPI_SHADER_COL_FORMAT], 0, "MRTZ carries the mask");
-        assert_eq!(regs(true, &[kill, plain])[&r::SPI_SHADER_COL_FORMAT], 0, "not left for the next pipeline");
+        // Each pipeline writes the pair itself, so none is left for the next.
+        let after = regs(true, &[kill.clone(), plain.clone()]);
+        assert_eq!(after[&r::SPI_SHADER_COL_FORMAT], 0, "not left for the next pipeline");
+        assert_eq!(after[&r::SX_PS_DOWNCONVERT], 0);
+        assert_eq!(after[&r::CB_SHADER_MASK] | after[&r::CB_TARGET_MASK], 0);
+        assert_eq!(after[&r::CB_COLOR_CONTROL] >> 4 & 7, 0, "CB_DISABLE");
+        assert_eq!(after[&r::DB_SHADER_CONTROL] >> 6 & 1, 0);
+        // CB_COLOR0_INFO stays for the pass (the CB is off); every pass
+        // begin writes its own, with a colour target or without.
+        for (colours, want) in [(vec![], 0), (pass(8, 8).color_attachments, cb_color_info10(ColorFormat::Rgba8Unorm))] {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            b.begin_render_pass(&RenderPassDesc { color_attachments: colours, ..pass(8, 8) }).unwrap();
+            assert_eq!(decode(&b.g.0.dw).0.get(&r::CB_COLOR0_INFO), Some(&want));
+        }
     }
 }
