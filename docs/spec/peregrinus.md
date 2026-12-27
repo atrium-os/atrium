@@ -1085,7 +1085,8 @@ Two things it showed:
 
 ### 10.18 HTTPS for programs that leave it to Windows (design, 2026-12-27; not built)
 
-Status: proposal, asked for by Shankar 2026-12-27. Nothing here is built until it is accepted.
+Status: proposal, asked for by Shankar 2026-12-27, reviewed the same day (the reviewer's
+points are in the text). Nothing here is built until Shankar accepts it.
 
 **The gap.** Windows programs get TLS in one of three ways: they bring a library of their own
 (OpenSSL, NSS), they call Windows' TLS package (Schannel, through SSPI), or they call a Windows
@@ -1112,14 +1113,18 @@ ignores a root the machine has removed).
 The machine's: `/etc/ssl/cert.pem`, which `certctl` makes and TLS.md names as the one system
 store. An app jail doesn't have that file today; each native bundle ships a copy of its own.
 
-Proposed: portcullisd asks jaild for a read-only mount of `/etc/ssl` in every app jail with
-`network = "full"`, unless the signed bundle has an `etc/ssl` of its own. This is not for
-Windows alone: it is the "one system root store" step of TLS.md (gap 4) for all apps. The path
-is already on jaild's mount list, the files are public, and no manifest or consent changes.
+Proposed: every app jail with `network = "full"` gets that one file mounted read-only at
+`/etc/ssl/cert.pem`, unless the signed bundle has an `etc/ssl` of its own. It comes with the
+network and is not a capability: the file is public, so there is nothing to consent to. This is
+not for Windows alone: it is the "one system root store" step of TLS.md (gap 4) for all apps.
 
 - A mount and not a copy in the overlay, so that a root the machine removes is gone at the
   app's next start, and nothing the app can write is read as the machine's trust.
-- If the file is missing, empty or unreadable, every verification fails. No fallback list.
+- `cert.pem` may be a link (a package can provide it). The resolved file is what gets mounted;
+  it must be a regular file that only root can write, and jaild's mount list decides which
+  resolved places are allowed.
+- The engine caps the file's size and the number of roots before it parses. If it is missing,
+  empty, unreadable or over the cap, every verification fails. No fallback list.
 - A program can trust more for itself (its own CA file, a store in memory). That widens its
   own trust only. `CertAddCertificateContextToStore` on the machine's stores is refused.
 
@@ -1130,18 +1135,24 @@ is already on jaild's mount list, the files are public, and no manifest or conse
 | `AcquireCredentialsHandle` for Schannel, client side | Works with `SCH_CREDENTIALS` and the older `SCHANNEL_CRED`. TLS 1.2 and 1.3 only. A program that allows only older versions, or only ciphers rustls lacks, is refused |
 | `InitializeSecurityContext`, `EncryptMessage`, `DecryptMessage`, `QueryContextAttributes`, shutdown | The full client flow with ALPN and server name. Records may arrive in any split |
 | Server certificate, automatic checking (Schannel's default) | Chain, dates, purpose and host name are checked inside the handshake, by rustls-webpki against the machine's roots. A failure ends the handshake with Windows' code for it |
-| Server certificate, manual checking (the program asked to do it) | The handshake completes, as on Windows, and the program must check. Its calls (`CertGetCertificateChain`, `CertVerifyCertificateChainPolicy`) keep failing until step 2 makes them real |
+| Server certificate, manual checking (the program asked to do it) | Refused in step 1, when the program asks for its credentials (`SEC_E_UNSUPPORTED_FUNCTION`), so no handshake completes unchecked. Step 2 allows it, once the calls such a program checks with are real. Until then .NET's HTTPS, `curl --cacert` and `curl -k` don't work |
 | Server side, client certificates, Kerberos, NTLM | Refused, as today. Client keys belong in Arca and need a design of their own |
 
 Two choices that differ from Windows:
 
 - **No host name given, automatic checking: refused.** Windows then checks the chain and not
   the name.
-- **Revocation is not checked.** Atrium has no revocation service yet (TLS.md gap 1), for any
-  app. Windows fails when a program asks for the check and it can't be done; curl asks for it by
-  default, so doing the same would refuse every site. Step 1 therefore goes on and logs one line
-  per process. In step 2 the chain calls say "revocation status unknown", which is the truth,
-  and the program decides. When Atrium gets a revocation source, both use it.
+- **Revocation is not looked up, even for a program that insists.** Atrium has no revocation
+  service yet (TLS.md gap 1), for any app, so nothing can answer. Windows fails when a program
+  asks for the check without allowing it to be skipped and it can't be done. The reviewer
+  suggested refusing such programs, or saying why not. Why not: that is how curl asks by
+  default (its "best effort" mode is an option one has to turn on), so refusing would refuse
+  every site to a plain `curl https://...`. Step 1 goes on and logs one line per process. In
+  step 2 the chain calls say "revocation status unknown", which is the truth, and the program
+  decides. When Atrium gets a revocation source, both use it.
+- **A stapled answer counts.** If the server itself sends an OCSP answer that marks its
+  certificate revoked, the handshake is refused. The answer is read under a size limit, and is
+  used only to refuse, never as a reason to accept.
 
 #### Rules for the code
 
@@ -1157,7 +1168,9 @@ Two choices that differ from Windows:
 - rustls may owe a small message of its own (a key update). `SecPkgContext_StreamSizes`
   reserves room for it in the trailer, so `EncryptMessage` never writes past what it announced.
 - No key log, no early data, no session tickets on disk. No path answers "verified" without a
-  verification: an unimplemented certificate call fails.
+  verification. A certificate call that isn't implemented fails, and also writes a failing
+  result (`CERT_E_UNTRUSTEDROOT`) into the caller's status structure: many programs clear
+  `dwError` first and look only there, so a failure that leaves it alone would read as "fine".
 - rustls 0.23.49 or later (0.23.46 fixed four advisories) and rustls-webpki 0.103.17 or later,
   behind an engine feature. `scripts/licence-audit.py` must pass on the runtime crate.
 
@@ -1179,7 +1192,17 @@ Two choices that differ from Windows:
 - The stream arriving one byte at a time and several records in one read; a changed byte in a
   record; an oversized record; a cut without `close_notify`; a key update from the server;
   random buffer lists and stale handles. The record cutter is fuzzed.
-- With the trust store absent or empty, a site with a good certificate is refused.
+- With the trust store absent, empty or over the size cap, a site with a good certificate is
+  refused. With `cert.pem` a link, the jail sees the resolved file.
+- Names: the server name is sent; an address against a certificate for a name and the reverse;
+  `*.a.b` fits neither `a.b` nor `x.y.a.b`; name constraints hold. A program that turns the
+  name check off gets that, for itself only, and it is logged.
+- Weak chains: SHA-1 signatures, RSA of 1024 bits and a chain over the depth limit are refused.
+- The server asks to renegotiate, asks for a client certificate, or cuts the connection in the
+  middle of the handshake: each ends in a clean error. So does a context used after
+  `DeleteSecurityContext`.
+- Manual checking is refused, and every certificate call that fails leaves a failing status in
+  a structure the test cleared first. A stapled "revoked" is refused.
 - In the jail, the curl check gains HTTPS: a page byte for byte from a server whose root the
   guest trusts, and a refusal once that root is taken out. A real public site is one more check,
   shown but not counted, since it depends on the network.
