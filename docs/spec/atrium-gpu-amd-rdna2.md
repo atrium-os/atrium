@@ -362,8 +362,8 @@ queue stays busy until the mode-2 reset at detach. A per-queue reset is
 fault never lands, so without it nothing writes GL2 back, and the CPU can
 check VM A's stores (NC pages) while they are still in GL2. That is the
 likely cause of the two failed checks out of five in
-igpu-20261227T094046Z-deadrace, where VM A had no fence; not yet run with
-one. Every client IB has a write-back behind it. Six runs in one guest
+igpu-20261227T094046Z-deadrace, where VM A had no fence; with one it
+passed 40 of 40 (igpu-20261227T105637Z-cpcheck). Every client IB has a write-back behind it. Six runs in one guest
 alternated clean and fault runs, each
 followed by a reset, and all six passed.
 Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
@@ -1185,7 +1185,9 @@ and lets the CP run on to its end (200 ms), and only then unmaps with
 `UNMAP_QUEUES` preempt. If the ring stays stuck or the preempt fails, a
 reset unmap takes the queue off and its owner owes a GPU reset: an
 inactive HQD does not say that the CP can run the next queue (next29,
-27 Dec: the queue after a hung one lost its first job, 6 of 6). Reset after a fault kills the waves, then
+27 Dec: the queue after a hung one lost its first job, 6 of 6). With this
+stop another account's first job ran 2 to 3 ms after the close, 3 of 3
+(igpu-20261227T122521Z-gfxclose); the stuck-ring path was not exercised. Reset after a fault kills the waves, then
 unmaps and remaps. A queue that will not stop or reset sets `gq_bad`, and
 `rdna2_recover_needed` then asks for a GPU reset. When the 9b check
 passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in
