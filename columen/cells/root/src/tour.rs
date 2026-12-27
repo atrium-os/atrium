@@ -1,0 +1,562 @@
+//! Every call the runtime offers, made once by a real trap, and what
+//! came of it: that a call goes into the kernel as the kernel reads
+//! it is not to be seen on a host (review R3).
+//!
+//! Only a test image's kernel can say what it finds, so this is only
+//! in a build for one.
+
+use crate::grants::remove;
+use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS};
+use crate::{Event, Root};
+use columen_abi::boot::{Function, Object};
+use columen_abi::{
+    Access, Error as Status, Fault, Method, Rights, SlotAddr, Transfer, Trap, FOREVER, NO_WAIT,
+};
+use columen_rt::arch::x86_64::counter;
+use columen_rt::cap::{
+    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Notification, PageTable, Reply, Sched,
+    Space as SpaceKind, Thread, Untyped, OFFERED,
+};
+use columen_rt::ipc::{self, Message};
+use columen_rt::log::Line;
+use columen_rt::memory::{Space, Untypeds};
+use columen_rt::slots::Slots;
+use columen_rt::{Error, Gate, Registers};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// A gate that notes which methods and traps the kernel said yes to.
+pub struct Noted<G: Gate> {
+    gate: G,
+    methods: [AtomicBool; OFFERED.len()],
+    traps: [AtomicBool; TRAPS],
+}
+
+/// How many traps there are.
+const TRAPS: usize = 7;
+
+impl<G: Gate> Noted<G> {
+    /// Over the real one.
+    #[must_use]
+    pub const fn over(gate: G) -> Noted<G> {
+        Noted {
+            gate,
+            methods: [const { AtomicBool::new(false) }; OFFERED.len()],
+            traps: [const { AtomicBool::new(false) }; TRAPS],
+        }
+    }
+
+    /// This trap was made and succeeded.
+    fn note(&self, trap: u64) {
+        if let Some(seen) = usize::try_from(trap).ok().and_then(|t| self.traps.get(t)) {
+            seen.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The first method that was never done, by its number, and the
+    /// first trap.
+    fn missing(&self) -> (Option<u16>, Option<usize>) {
+        let not = |b: &AtomicBool| !b.load(Ordering::Relaxed);
+        let method = OFFERED.iter().zip(&self.methods).find(|(_, b)| not(b));
+        (
+            method.map(|(m, _)| m.raw()),
+            self.traps.iter().position(not),
+        )
+    }
+}
+
+impl<G: Gate> Gate for Noted<G> {
+    fn enter(&self, r: &mut Registers) {
+        let (trap, info) = (r.trap, r.info);
+        self.gate.enter(r);
+        // The kernel's marks on a served receive are above the
+        // status.
+        if r.trap & 0xffff_ffff != 0 {
+            return;
+        }
+        self.note(trap);
+        if trap != Trap::Call.raw() {
+            return;
+        }
+        let done = OFFERED
+            .iter()
+            .position(|m| u64::from(m.raw()) == info & 0xffff);
+        if let Some(seen) = done.and_then(|n| self.methods.get(n)) {
+            seen.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How each check went, said as it is made.
+struct Said<'g, G: Gate> {
+    gate: &'g G,
+    failed: u64,
+}
+
+impl<G: Gate> Said<'_, G> {
+    fn check(&mut self, name: &str, good: bool) {
+        let line = Line::new().text("root ").text(name);
+        if good {
+            line.text(" ok").say(self.gate);
+        } else {
+            self.failed = self.failed.saturating_add(1);
+            line.text(" FAILED").say(self.gate);
+        }
+    }
+
+    /// A step that is to succeed; the reason it did not is said on a
+    /// line before.
+    fn done<T>(&mut self, name: &str, result: Result<T, Error>) -> Option<T> {
+        if let Err(e) = &result {
+            self.why(e);
+        }
+        self.check(name, result.is_ok());
+        result.ok()
+    }
+
+    fn why(&self, e: &Error) {
+        let (word, number) = match e {
+            Error::Kernel(e) => ("kernel", u64::from(e.raw())),
+            Error::Spent(e) => ("spent", u64::from(e.raw())),
+            Error::Unknown(n) => ("unknown", *n),
+            Error::BadAnswer(n) => ("answer", *n),
+            Error::NoSlot => ("no-slot", 0),
+            Error::NoBuffer => ("no-buffer", 0),
+            Error::TooLong => ("too-long", 0),
+            _ => ("other", 0),
+        };
+        Line::new()
+            .text("root why ")
+            .text(word)
+            .hex(number)
+            .say(self.gate);
+    }
+}
+
+fn refused<T>(result: &Result<T, Error>, with: Status) -> bool {
+    matches!(result, Err(Error::Kernel(e)) if *e == with)
+}
+
+/// The number the tour's own memory is in the ledger under.
+const TOUR: u64 = 3;
+/// Its memory, as a power of two of bytes.
+const TOUR_BITS: u8 = 20;
+/// Where it maps, far from everything else, in a last table of its
+/// own.
+const TOUR_AT: u64 = 0x7000_0000;
+
+/// Make every check. How many failed.
+pub fn run<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    objects: &[Option<Object>],
+    device: Option<Function>,
+) -> u64 {
+    let gate = root.k.gate;
+    let mut said = Said { gate, failed: 0 };
+    let seed = root.seed.words();
+    said.check("seed", seed.iter().all(|w| *w != 0));
+    // What the second thread is to touch: a word of the root task's
+    // static data, and in a second life the random words the kernel
+    // drew for it, which are on its stack.
+    let data = u64::try_from((&raw const ALONE).addr()).unwrap_or(0);
+    exchange(root, &mut said, objects, data);
+    let seed = u64::try_from(root.seed.words().as_ptr().addr()).unwrap_or(0);
+    let ended = once_more(root, objects, seed);
+    said.check("seed-is-its-own", ended == Ok(true));
+    if let Err(e) = tour(root, &mut said, device) {
+        said.why(&e);
+        said.check("tour", false);
+    }
+    // Everything the tour made was made from its own memory.
+    let k = root.k;
+    let back = root.grants.take_back(&k, TOUR);
+    said.check("tour-taken-back", back == Ok(1));
+    if device.is_some() {
+        let (method, trap) = gate.missing();
+        if let Some(method) = method {
+            let name = Method::from_raw(method).map_or("?", Method::name);
+            Line::new().text("root not-made ").text(name).say(gate);
+        }
+        said.check("every-method", method.is_none());
+        said.check("every-trap", trap.is_none());
+    }
+    said.failed
+}
+
+/// The second thread's call, its answer, its fault and its end.
+fn exchange<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    objects: &[Option<Object>],
+    touched: u64,
+) {
+    if said
+        .done("second-started", second::start(root, objects))
+        .is_none()
+    {
+        return;
+    }
+    // Two seconds from now: a second thread that never comes is said
+    // to have failed and does not hang the run.
+    let clock = root.clock;
+    let soon = || clock.and_then(|c| c.after(counter(), 2_000_000_000));
+    said.check("clock", soon().is_some());
+    let soon = || soon().unwrap_or(FOREVER);
+    let sent = root.next(None, soon());
+    let held = root.reply.meeting(&root.k);
+    let came = matches!(sent, Ok(Event::Called(m)) if m.badge == NUMBER && m.label == HERE && m.words == 0);
+    if came {
+        // Made at the second thread's gate and not at this one.
+        root.k.gate.note(Trap::Send.raw());
+    }
+    said.check("second-sent", came && held == Ok(0));
+    let mut answer = [0u64; ANSWERED];
+    let mut whole = false;
+    if let Some(Event::Called(call)) = said.done("second-heard", root.next(None, soon())) {
+        whole = call.badge == NUMBER && call.label == SUM && usize::from(call.words) == WORDS;
+        for (n, word) in answer.iter_mut().enumerate().take(WORDS) {
+            *word = call.word(&root.k, n).unwrap_or(0);
+        }
+        whole = whole && answer == [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+        let holds = root.reply.meeting(&root.k);
+        said.check("second-held", holds.is_ok_and(|n| n != 0));
+    }
+    said.check("second-called", whole);
+    let sum = answer.iter().fold(0u64, |a, b| a.wrapping_add(*b));
+    if let Some(first) = answer.first_mut() {
+        *first = sum;
+    }
+    if let Some(last) = answer.last_mut() {
+        *last = touched;
+    }
+    let message = Message {
+        label: SUM,
+        words: &answer,
+        caps: &[],
+    };
+    let k = root.k;
+    let asked = root.next(Some(&message), soon());
+    let late = matches!(asked, Ok(Event::Called(m)) if m.badge == NUMBER && m.label == LATE);
+    said.check("second-asked", late && gone(root, soon()));
+    // Its caller has gone, and calls again at once: what the late
+    // answer was to hand over nobody has (review finding C-RT-5).
+    let had = root.grants.of(NUMBER).count();
+    let given = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ);
+    let gift = given.map(|g| [(g.slot(), Transfer::Copy(Rights::READ))]);
+    let there = root.grants.of(NUMBER).count();
+    let gift = gift.unwrap_or([(SlotAddr::root(0), Transfer::Give)]);
+    let message = Message {
+        label: LATE,
+        words: &[],
+        caps: &gift,
+    };
+    let asked = root.next(Some(&message), soon());
+    let asked = matches!(asked, Ok(Event::Called(m)) if m.badge == NUMBER && m.label == GIFT);
+    said.check(
+        "late-gift-is-not-given",
+        asked
+            && there == had.wrapping_add(1)
+            && root.unsettled == 0
+            && root.grants.of(NUMBER).count() == had,
+    );
+    // Its answer hands over a grant, and the second thread takes
+    // nothing: the ledger is to say afterwards that it has nothing
+    // more than before, and the grant's slot is to be free.
+    let had = root.grants.of(NUMBER).count();
+    let given = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ);
+    let gift = given.map(|g| [(g.slot(), Transfer::Copy(Rights::READ))]);
+    let there = root.grants.of(NUMBER).count();
+    let gift = gift.unwrap_or([(SlotAddr::root(0), Transfer::Give)]);
+    let message = Message {
+        label: GIFT,
+        words: &[],
+        caps: &gift,
+    };
+    let event = said.done("second-faulted", root.next(Some(&message), soon()));
+    let slot = gift.first().map(|g| g.0);
+    let again = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ);
+    said.check(
+        "gift-not-taken-is-not-given",
+        there == had.wrapping_add(1)
+            && root.unsettled == 0
+            && again.is_ok_and(|g| Some(g.slot()) == slot)
+            && root.grants.of(NUMBER).count() == there,
+    );
+    let expected = matches!(event, Some(Event::Stopped(report))
+        if report.badge == NUMBER
+            && report.fault == Some(Fault::Page)
+            && report.address == touched
+            && report.count == 1);
+    said.check("second-fault-is-its-own", expected);
+    if let Some(cell) = root.cell(NUMBER).copied() {
+        let faults = cell.thread.read_faults(&k);
+        said.check(
+            "second-faults-read",
+            faults == Ok((1, Some(SlotAddr::root(1)))),
+        );
+        // Its time was taken: there is nothing left to take.
+        said.check(
+            "second-has-no-time",
+            refused(&cell.sched.unbind(&k), Status::NotMapped),
+        );
+        let had = root.grants.of(NUMBER).count();
+        let taken = root.take_down(NUMBER);
+        said.check(
+            "second-taken-down",
+            had > 4 && taken == Ok(had) && root.grants.of(NUMBER).count() == 0,
+        );
+        // Its thread went with its memory, and the slot of its parts
+        // is empty.
+        let left = cell.thread.suspend(&k);
+        said.check(
+            "second-is-gone",
+            refused(&left, Status::EmptySlot) || refused(&left, Status::InvalidSlot),
+        );
+    }
+    // The endpoint itself is untouched: only the grant was taken.
+    let quiet = root.next(None, NO_WAIT);
+    said.check(
+        "endpoint-still-there",
+        refused(&quiet, Status::NotReady) || refused(&quiet, Status::TimedOut),
+    );
+    let lost = root.reply.lost(&k);
+    said.check("nobody-lost", lost.is_ok());
+}
+
+/// Wait until the caller that is held has gone, or until `deadline`:
+/// whether it has.
+fn gone<G: Gate>(root: &Root<'_, G>, deadline: u64) -> bool {
+    while counter() < deadline {
+        if root.reply.meeting(&root.k) == Ok(0) {
+            return true;
+        }
+        ipc::yield_now(&root.k);
+    }
+    false
+}
+
+/// The second thread once more, with nothing said on the way: whether
+/// it ends by touching `touched`.
+fn once_more<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    objects: &[Option<Object>],
+    touched: u64,
+) -> Result<bool, Error> {
+    let clock = root.clock;
+    let soon = || {
+        clock
+            .and_then(|c| c.after(counter(), 2_000_000_000))
+            .unwrap_or(FOREVER)
+    };
+    second::start(root, objects)?;
+    root.next(None, soon())?;
+    root.next(None, soon())?;
+    let words = [45, 2, 3, 4, 5, 6, 7, 8, 9, touched];
+    let sum = Message {
+        label: SUM,
+        words: &words,
+        caps: &[],
+    };
+    root.next(Some(&sum), soon())?;
+    if !gone(root, soon()) {
+        return Ok(false);
+    }
+    root.next(Some(&Message::empty(LATE)), soon())?;
+    let k = root.k;
+    let grant = root.grants.give(&k, NUMBER, root.endpoint, Rights::READ)?;
+    let gift = [(grant.slot(), Transfer::Copy(Rights::READ))];
+    let gift = Message {
+        label: GIFT,
+        words: &[],
+        caps: &gift,
+    };
+    let event = root.next(Some(&gift), soon())?;
+    root.take_down(NUMBER)?;
+    Ok(matches!(event, Event::Stopped(r) if r.fault == Some(Fault::Page) && r.address == touched))
+}
+
+/// The rest of what is offered, on objects made for it.
+fn tour<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    device: Option<Function>,
+) -> Result<(), Error> {
+    let k = root.k;
+    let own = root.own;
+    let block: Cap<Untyped> = root.grants.give_memory(&k, TOUR, &root.memory, TOUR_BITS)?;
+    let memory = Untypeds::of(block, TOUR_BITS);
+    let (parts, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let bench: Cap<CNode> = memory.make_at(&k, at, 6)?;
+    let mut slots: Slots = Slots::of_cnode(parts, 6).ok_or(Error::NoSlot)?;
+
+    // Memory: written, then sealed; nothing writes it again.
+    let frame: Cap<Frame> = memory.make(&k, &mut slots, 12)?;
+    root.space
+        .map(&k, &memory, &mut slots, frame, TOUR_AT, Access::Write, None)?;
+    said.done("frame-unmap", frame.unmap(&k));
+    said.done("frame-seal", frame.seal(&k));
+    let written = frame.map(&k, root.space.cap(), TOUR_AT, Access::Write, None);
+    said.check("sealed-is-not-written", refused(&written, Status::Sealed));
+
+    // A table with nothing below it comes out, and then a mapping
+    // there has no table.
+    let mut other: Space = Space::new(memory.make(&k, &mut slots, 0)?);
+    let space: Cap<SpaceKind> = other.cap();
+    let top: Cap<PageTable> = memory.make(&k, &mut slots, 0)?;
+    space.map_table(&k, top, 0, 1)?;
+    said.done("table-unmap", remove(&k, || top.unmap(&k)));
+    let lacks = frame.map(&k, space, TOUR_AT, Access::Read, None);
+    said.check("no-table-no-map", refused(&lacks, Status::NotConfigured));
+    said.done(
+        "map-with-tables",
+        other.map(&k, &memory, &mut slots, frame, TOUR_AT, Access::Read, None),
+    );
+
+    // Capabilities: a copy without the owner's right, one with it,
+    // one with a badge, one moved; and what is derived ends with a
+    // revoke of what it came from.
+    let bell: Cap<Notification> = memory.make(&k, &mut slots, 0)?;
+    let spare = |slots: &mut Slots| slots.take().ok_or(Error::NoSlot);
+    let (owner, owner_at) = spare(&mut slots)?;
+    let (badged, badged_at) = spare(&mut slots)?;
+    let (moved, moved_at) = spare(&mut slots)?;
+    let (plain, plain_at) = spare(&mut slots)?;
+    said.done(
+        "copy-owner",
+        bench.copy_owner(&k, bell.slot(), owner, Rights::ALL),
+    );
+    said.done("mint", bench.mint(&k, owner_at, badged, Rights::WRITE, 5));
+    said.done("move", bench.move_in(&k, badged_at, moved));
+    said.done("copy", bench.copy(&k, bell.slot(), plain, Rights::ALL));
+    let through: Cap<Notification> = Cap::at(moved_at);
+    said.done("signal", ipc::signal(&k, through));
+    said.check("wait", ipc::wait(&k, bell, NO_WAIT) == Ok(5));
+    said.check(
+        "wait-is-over",
+        refused(&ipc::wait(&k, bell, NO_WAIT), Status::NotReady),
+    );
+    said.check(
+        "a-copy-owns-nothing",
+        refused(&bench.revoke(&k, plain), Status::NoRights),
+    );
+    said.done("revoke", remove(&k, || bench.revoke(&k, owner)));
+    said.check(
+        "revoked",
+        refused(&ipc::signal(&k, through), Status::EmptySlot)
+            && ipc::signal(&k, Cap::at(owner_at)) == Ok(()),
+    );
+    said.done("delete", remove(&k, || bench.delete(&k, plain)));
+    said.check(
+        "deleted",
+        refused(
+            &ipc::wait(&k, Cap::at(plain_at), NO_WAIT),
+            Status::EmptySlot,
+        ),
+    );
+
+    // Messages with nobody there.
+    let endpoint: Cap<Endpoint> = memory.make(&k, &mut slots, 0)?;
+    said.check(
+        "send-to-nobody",
+        refused(
+            &ipc::send(&k, endpoint, &Message::empty(1)),
+            Status::NotReady,
+        ),
+    );
+    let reply: Cap<Reply> = memory.make(&k, &mut slots, 0)?;
+    said.check(
+        "reply-holds-nobody",
+        reply.meeting(&k) == Ok(0) && reply.lost(&k) == Ok(0),
+    );
+    ipc::yield_now(&k);
+
+    // A thread that never runs.
+    let thread: Cap<Thread> = memory.make(&k, &mut slots, 0)?;
+    let reserve: Cap<Sched> = memory.make(&k, &mut slots, 0)?;
+    let cnode: Cap<CNode> = memory.make(&k, &mut slots, 1)?;
+    said.done("thread-space", thread.set_space(&k, space));
+    said.done("thread-root", thread.set_root(&k, cnode));
+    let one = Some(SlotAddr::root(1));
+    said.done("thread-listens", thread.bind_notification(&k, one));
+    said.done("thread-reserve", thread.set_reserve(&k, reserve));
+    let mut image = [0u64; columen_rt::buffer::IMAGE];
+    for (n, word) in image.iter_mut().enumerate().take(16) {
+        *word = u64::try_from(n).unwrap_or(0).wrapping_add(0x100);
+    }
+    said.done("thread-registers", thread.write_registers(&k, &image));
+    // Wipe the buffer, so that what is read is what the kernel wrote.
+    if let Some(buffer) = k.buffer {
+        buffer.put_image(&[0; columen_rt::buffer::IMAGE])?;
+    }
+    let read = thread.read_registers(&k);
+    said.check(
+        "thread-registers-read",
+        read.is_ok_and(|r| r.get(..16) == image.get(..16)),
+    );
+    said.check(
+        "thread-had-no-fault",
+        thread.read_faults(&k) == Ok((0, None)),
+    );
+
+    let (_, bound_at) = spare(&mut slots)?;
+    said.done("grant-bind", own.exec.bind(&k, space, bound_at));
+    said.done(
+        "interrupt-time",
+        own.sched_control.interrupt_time(&k, own.core),
+    );
+
+    if let Some(group) = device.and_then(|d| d.group) {
+        devices(root, said, (block, &memory, &mut slots), (group, bell))?;
+    }
+    Ok(())
+}
+
+/// Domains, devices and interrupts, as far as they go without
+/// driving a device: that is a driver's test.
+fn devices<G: Gate>(
+    root: &Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    (block, memory, slots): (Cap<Untyped>, &Untypeds, &mut Slots),
+    (group, bell): (u16, Cap<Notification>),
+) -> Result<(), Error> {
+    let k = root.k;
+    let own = root.own;
+    let mut spare = || slots.take().map(|(_, at)| at).ok_or(Error::NoSlot);
+    let (domain_at, device_at, handler_at) = (spare()?, spare()?, spare()?);
+    let Some(domain): Option<Cap<DmaDomain>> = said.done(
+        "domain-made",
+        remove_or(&k, || own.iommu.make_domain(&k, block, domain_at)),
+    ) else {
+        return Ok(());
+    };
+    let Some(device) = said.done(
+        "device-issued",
+        own.iommu.issue_device(&k, group, device_at),
+    ) else {
+        return Ok(());
+    };
+    let table: Cap<PageTable> = memory.make(&k, slots, 0)?;
+    said.done("domain-table", domain.map_table(&k, table, 0, 1));
+    said.done("device-attached", domain.attach(&k, device));
+    said.done("device-detached", remove(&k, || domain.detach(&k, device)));
+    let what = Handler {
+        memory: block,
+        device,
+        first: 0,
+        count: 1,
+        core: own.core,
+    };
+    let handler = remove_or(&k, || own.irq.issue_handler(&k, what, handler_at));
+    if let Some(handler) = said.done("handler-issued", handler) {
+        said.done("handler-bell", handler.set_notification(&k, bell));
+        said.done("handler-ack", handler.ack(&k));
+    }
+    Ok(())
+}
+
+/// Make a call again while the kernel asks for it.
+fn remove_or<T, G: Gate>(
+    k: &columen_rt::cap::Kernel<'_, G>,
+    call: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    columen_rt::again(columen_rt::memory::BUSY_TRIES, call, || ipc::yield_now(k))
+}

@@ -1,0 +1,2 @@
+ARM A (4 queues a pipe, rdna2-mec-queues): PASS, 8 of 8 checks ran, 0 failed
+ARM B (turns, rdna2-turns): FAIL, 28 of 28 checks ran, 3 failed

@@ -1,0 +1,150 @@
+#!/bin/sh
+# Boot Columen with its root task (columen/cells/root) in Vaahana's
+# software machine and hold what it says against what it must say.
+#
+# Usage: sh scripts/columen-cells-smoke.sh
+#   VAAHANA_BIN, VAAHANA_UEFI_X86   the emulator and its firmware
+#                          (else found by scripts/lib/vaahana-env.sh)
+#   COLUMEN_ACCEL=kvm      under KVM (default: soft)
+#   COLUMEN_CELLS_DIR      where it builds (default /tmp/columen-cells)
+#   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
+#                          root task from, for a planted fault; it
+#                          stands where its paths to ../abi hold
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (60; it
+#                          takes about five)
+#   COLUMEN_CELLS_LOG      where the serial port's lines go
+#
+# The kernel and the loader are the tree's, unchanged: a test image's
+# kernel, the only one with a way for a program to say a line, and
+# the loader built once more around it with the root task in place of
+# the kernel's own test program. Not part of the regular Atrium build.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/gate.sh"
+. "$ROOT/scripts/lib/vaahana-env.sh"
+. "$ROOT/scripts/lib/columen-toolchain.sh"
+
+# What the root task must say, each once, in this order: every line
+# is a check of its own (columen/cells/root/src/tour.rs).
+WANTED="begun seed
+second-started clock second-sent second-heard second-held second-called second-asked late-gift-is-not-given second-faulted
+gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-has-no-time
+second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
+frame-unmap frame-seal sealed-is-not-written table-unmap
+no-table-no-map map-with-tables copy-owner mint move copy signal wait
+wait-is-over a-copy-owns-nothing revoke revoked delete deleted
+send-to-nobody reply-holds-nobody thread-space thread-root
+thread-listens thread-reserve thread-registers thread-registers-read
+thread-had-no-fault grant-bind interrupt-time domain-made
+device-issued domain-table device-attached device-detached
+handler-issued handler-bell handler-ack tour-taken-back every-method
+every-trap"
+COUNT=$(printf '%s\n' $WANTED | wc -l)
+gate_begin columen-cells-smoke $((COUNT + 9))
+
+ACCEL="${COLUMEN_ACCEL:-soft}"
+case "$ACCEL" in
+    kvm | soft) ;;
+    *) gate_abort "COLUMEN_ACCEL is kvm or soft, not $ACCEL" ;;
+esac
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
+[ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
+VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}" \
+    || gate_abort "no vaahana-uefi-x86.fd found (VAAHANA_UEFI_X86, VAAHANA_UEFI_DIR)"
+[ -f "$VAAHANA_UEFI_X86" ] || gate_abort "no firmware at $VAAHANA_UEFI_X86"
+
+# A build directory of its own: the kernel's scripts have theirs and
+# hold one run at a time to it.
+export CARGO_TARGET_DIR="${COLUMEN_CELLS_DIR:-${TMPDIR:-/tmp}/columen-cells}"
+SOURCE="${COLUMEN_CELLS_SOURCE:-$ROOT/columen/cells}"
+LOG="${COLUMEN_CELLS_LOG:-${TMPDIR:-/tmp}/columen-cells-smoke.log}"
+mkdir -p "$CARGO_TARGET_DIR"
+LOCK="$CARGO_TARGET_DIR.lock"
+mkdir "$LOCK" 2>/dev/null || gate_abort "another run holds $LOCK (remove it if none runs)"
+RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-cells-smoke.XXXXXX")"
+trap 'rm -rf "$RUN"; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+
+COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test > /dev/null 2> "$RUN/image.log" \
+    || { cat "$RUN/image.log" >&2; gate_abort "the kernel's test image did not build"; }
+KERNEL="$CARGO_TARGET_DIR/columen-kernel-test.inside"
+[ -f "$KERNEL" ] || gate_abort "no kernel at $KERNEL"
+
+cd "$RUN"
+columen_toolchain || gate_abort "no toolchain"
+root_task() { # features, where to
+    # shellcheck disable=SC2086
+    RUSTFLAGS="-D warnings -C relocation-model=static" \
+        cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+        -p columen-root-task --target x86_64-unknown-none $1 >&2 \
+        || gate_abort "the root task did not build ($1)"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-root-task" "$2"
+}
+root_task "" "$RUN/ordinary"
+root_task "--features test-kernel" "$RUN/test"
+
+# The trap instruction is in the trap page and nowhere in a program;
+# the test kernel's trap number is in no root task to run.
+calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
+says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
+check "the root task has no trap instruction of its own" 0,0 "$(calls "$RUN/ordinary"),$(calls "$RUN/test")"
+check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
+check "no part of it is both written and run" 0 \
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+
+loader() { # root task, where to
+    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \
+        cargo build --quiet --release --manifest-path "$ROOT/columen/image/Cargo.toml" \
+        -p columen-image-boot-x86_64 --target x86_64-unknown-uefi >&2 \
+        || gate_abort "the loader did not build"
+    cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/columen-boot.efi" "$2"
+}
+loader "$RUN/ordinary" "$RUN/ordinary.efi"
+loader "$RUN/test" "$RUN/test.efi"
+# The loader's build wrote down what it took in.
+held=0
+for pair in "$KERNEL $RUN/test.efi" "$RUN/test $RUN/test.efi" "$KERNEL $RUN/ordinary.efi" "$RUN/ordinary $RUN/ordinary.efi"; do
+    sum=$(sha256sum "${pair% *}" | cut -d' ' -f1)
+    [ "${#sum}" = 64 ] && grep -a -q "$sum" "${pair#* }" && held=$((held + 1))
+done
+check "each loader holds this kernel and its root task" 4 "$held"
+
+# Boot a loader for so many seconds at most; the serial port's lines
+# go to a file, the way the run ended beside it.
+boot() { # loader, seconds, lines
+    code=0
+    timeout $(($2 + 10)) "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
+        --pci --smp 3 --mem 768M --serial stdio --esp "$1" --exit-port --no-reboot \
+        --timeout "$2" --cpu=max,-la57 --amd-iommu=pins --edu dma_mask=0xffffffff \
+        < /dev/null > "$3.raw" 2>&1 || code=$?
+    tr -d '\r' < "$3.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$3"
+    echo "$code" > "$3.code"
+}
+boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log" &
+OTHER=$!
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+wait "$OTHER"
+code=$(cat "$RUN/test.log.code")
+cp "$RUN/test.log" "$LOG"
+cp "$RUN/ordinary.log" "$LOG.ordinary"
+grep -a '^COLUMEN-TEST root' "$LOG" || true
+
+check "the run ended through the exit port, the root task gone from its core" 33 "$code"
+for name in $WANTED; do
+    check "$name" 1 "$(grep -a -c "^COLUMEN-TEST root $name ok\$" "$LOG" || true)"
+done
+# Nothing it said failed, nothing was said that is not in the list,
+# and what was said came in the list's order.
+check "nothing failed" "0,1" \
+    "$(grep -a -c '^COLUMEN-TEST root .* FAILED' "$LOG" || true),$(grep -a -c '^COLUMEN-TEST root failed 0$' "$LOG" || true)"
+printf '%s\n' $WANTED > "$RUN/wanted"
+sed -n 's/^COLUMEN-TEST root \([a-z-]*\) ok$/\1/p' "$LOG" > "$RUN/said"
+if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no others"; else bad "the lines are not the list's: $(diff "$RUN/wanted" "$RUN/said" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
+# The root task to run starts nothing yet and waits. It has no way to
+# say so: were it to give up, its fault would stop the machine, and
+# were it to leave its core, the run would end through the exit port.
+trouble='^columen.*\(STOP\|PANIC\|is stopped by\|left the core\)'
+check "the root task to run, with nobody to serve, waits" 124,1,0 \
+    "$(cat "$RUN/ordinary.log.code"),$(grep -a -c '^columen: leaving for the first program' "$LOG.ordinary" || true),$(grep -a -c "$trouble" "$LOG.ordinary" || true)"
+gate_end
