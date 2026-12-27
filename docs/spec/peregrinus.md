@@ -987,6 +987,42 @@ Found and not changed:
 - frescod's headless picture can lag a second or two behind a burst of keys: the check
   waits 5 s before the picture of the typed text.
 
+### 10.16 The network for a Windows app (first step as built 2026-12-27)
+
+A Windows class says how a program runs, not what it reaches. A manifest that names
+`windows` or `windows-spawn` and has a `network` capability other than `none` used to get
+the named class alone, which has no socket families, so no Windows app could use the
+network. Now:
+
+- `etc/jaild.policy.toml` has `windows-networked` and `windows-spawn-networked`: the
+  Windows class plus the `networked` class, with `need:network`
+  ([jail-sysfil.md §5.4](jail-sysfil.md)). `windows-spawn-networked` has the same
+  ceilings row as `windows-spawn`.
+- A manifest does not name them. `portcullis_jail::sysfil_class` picks the variant when
+  the manifest names a Windows class and has the network capability; the person is asked
+  for the network as for any app, and for "start other programs" as before. jaild gives
+  the variant only to a jail that has a network, whoever asks.
+- `peregrinus-pack app --network none|loopback|full` writes the capability.
+- What it adds to the class, said plainly: `networked` carries `pdfork` and `setsid`
+  (for the fetchers' libcasper), so `windows-networked` can make a process with `pdfork`
+  though plain `windows` cannot fork. Every `networked` app already can; narrowing that
+  is a question for the `networked` class, not this one.
+
+Checked in the cloud amd64 guest (`scripts/peregrinus-spawn-vm-check.sh`, now 24
+checks; `WINSOCK` = Vaahana's `tests/windows/winsock.exe`): with `network = "loopback"`
+the Windows Sockets test passes 60 of 60 inside the jail (TCP and UDP over the jail's own
+loopback, name lookups, select, events); the same program without the capability gets no
+socket (33 checks fail, the kernel logs `denied family inet`). jaild's tests cover the
+refusal of the class for a jail without a network.
+
+One engine fault came out: on FreeBSD a datagram socket's pending error (a port
+unreachable) fired FD_READ without its error code, because FreeBSD's poll reports that
+as readable, not POLLERR. Fixed in Vaahana (`claude/winsock-udp-error-freebsd`).
+
+Not done yet: `network = "full"` (a routed jail reaching outside the machine) has not
+been run with a Windows program; a real networked Windows app; DNS from inside the jail
+beyond what the sockets test looks up.
+
 ## 11. If Columen replaces FreeBSD
 
 Asked by Shankar 2026-12-26: scope now what changes if Columen

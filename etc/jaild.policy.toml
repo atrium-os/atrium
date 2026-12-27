@@ -1455,6 +1455,17 @@ syscalls = ["systrap", "shm_unlink"]
 include  = ["windows", "need:memory_limit"]
 syscalls = ["fork", "vfork", "rfork", "wait4", "wait6"]
 
+# The two Windows classes for an app that was granted the network: the
+# class plus the network's calls. A manifest does not name these; portcullisd
+# picks one when the manifest names a Windows class and has a network
+# capability other than none, and jaild gives it only to a jail that has a
+# network (need:network), so the calls come with the grant.
+[sysfil.profiles.windows-networked]
+include  = ["windows", "networked", "need:network"]
+
+[sysfil.profiles.windows-spawn-networked]
+include  = ["windows-spawn", "networked", "need:network"]
+
 # The shell and what it runs. rfork: posix_spawn(3) is rfork(RFSPAWN)
 # (cc runs its compiler and linker that way; M0 gate).
 [sysfil.profiles.terminal]
@@ -1507,6 +1518,10 @@ ioctls = [
 # with the need and no row here is refused.
 # ---------------------------------------------------------------
 [sysfil_class_limits.windows-spawn]
+memory_max_mb = 4096
+maxproc       = 64
+
+[sysfil_class_limits.windows-spawn-networked]
 memory_max_mb = 4096
 maxproc       = 64
 
@@ -1563,3 +1578,5 @@ windows-spawn = 2
 [class_commit_percent]
 windows       = 100
 windows-spawn = 100
+windows-networked       = 100
+windows-spawn-networked = 100

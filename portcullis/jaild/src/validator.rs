@@ -103,6 +103,27 @@ pub fn fork_ceilings(
     }
 }
 
+/// A class with `need:network` is given only to a jail that has a network
+/// (routed or loopback): the network's calls come with the grant, not with
+/// the class's name.
+pub fn needs_network(req: &CreateJailRequest, policy: &Policy, name: &str) -> Result<(), JaildError> {
+    let needs = policy.sysfil.needs(name).map_err(|detail| {
+        JaildError::PolicyViolation { rule: "sysfil.profile", detail }
+    })?;
+    if !needs.contains(&jaild_policy::SysfilNeed::Network) {
+        return Ok(());
+    }
+    match req.network {
+        crate::protocol::NetworkConfig::Disable | crate::protocol::NetworkConfig::Isolated => {
+            Err(JaildError::PolicyViolation {
+                rule: "sysfil.network",
+                detail: format!("the {name} class is for a jail with a network, and this one has none"),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The jail's system call filter, resolved from its class
 /// (jail-sysfil.md §5.3). `Ok(None)` = the request asks for no filter.
 pub fn resolve_sysfil(
@@ -114,6 +135,7 @@ pub fn resolve_sysfil(
     });
     if let Some(name) = &req.syscall_profile {
         fork_ceilings(req, policy, name)?;
+        needs_network(req, policy, name)?;
     }
     match &req.syscall_profile {
         /* An app under the debugger also gets what lldb-server does: the
@@ -1918,6 +1940,38 @@ mod tests {
         }
         r.syscall_profile = Some("renderer".into());
         assert_eq!(fork_ceilings(&r, &p, "renderer").unwrap(), None);
+    }
+
+    /// A class with `need:network` is refused for a jail without a network,
+    /// whoever asks for it, and given with one.
+    #[test]
+    fn a_networked_windows_class_needs_a_jail_with_a_network() {
+        let p = load_sample_policy();
+        let mut r = instance_req("app-org-atrium-navigator-worker--1",
+            "/usr/local/share/atrium/apps/org.atrium.navigator-worker",
+            "/bin/navigator-worker", true);
+        let rule = |r: &CreateJailRequest| match resolve_sysfil(r, &p) {
+            Err(JaildError::PolicyViolation { rule, .. }) => rule,
+            Ok(_) => "ok",
+            Err(_) => "other",
+        };
+        r.syscall_profile = Some("windows-networked".into());
+        for none in [crate::protocol::NetworkConfig::Disable, crate::protocol::NetworkConfig::Isolated] {
+            r.network = none;
+            assert_eq!(rule(&r), "sysfil.network");
+        }
+        r.network = crate::protocol::NetworkConfig::Loopback;
+        assert_eq!(rule(&r), "ok");
+        // The plain class has no such condition.
+        r.syscall_profile = Some("windows".into());
+        r.network = crate::protocol::NetworkConfig::Isolated;
+        assert_eq!(rule(&r), "ok");
+        // The variant that may fork keeps its memory condition as well.
+        r.syscall_profile = Some("windows-spawn-networked".into());
+        r.network = crate::protocol::NetworkConfig::Loopback;
+        assert_eq!(rule(&r), "sysfil.memory_limit");
+        r.rctl = Some(crate::protocol::RctlLimits { memoryuse_mb: Some(512), ..Default::default() });
+        assert_eq!(rule(&r), "ok");
     }
 
     /// ★ On a kernel without sysfil the filter is dropped (the jail would

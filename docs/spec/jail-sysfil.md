@@ -284,6 +284,12 @@ and sets the jail's `maxproc` from the same row. A class with the need and no ro
 refused. portcullisd makes the limit from the manifest's `[resources] memory` for any
 class with the need; the rule follows the policy, never a class name.
 
+`need:network` is for a class that adds the network's calls to a class a manifest may
+name for itself (`windows-networked`, `windows-spawn-networked`,
+[peregrinus.md §10.16](peregrinus.md)). jaild gives such a class only to a jail whose
+request has a network (loopback or routed), so the calls come with the app's network
+grant and cannot be had by naming the class.
+
 ## 6. Upstream
 
 The kernel patch is written to be offered to FreeBSD as it is:
