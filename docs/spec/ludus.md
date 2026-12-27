@@ -3256,8 +3256,43 @@ picture as it was, which the reference tests hold it to.
   leaving the encoding out: its block does not hold the number.
 - Registers a pixel on the iGPU after both: a finish with textures 112
   (126 before), without 100 (124), a plain surface 84 (108); fewer
-  registers let it shade more pixels at once. None of these cuts is timed on
-  the iGPU yet.
+  registers let it shade more pixels at once.
+- **Timed on the iGPU** (27 December 2026, `bcabfc8e`, all three cuts;
+  the play, module, host and command of §9.30; evidence `igpu-50` to
+  `igpu-54`). Every boot passed every check, and in igpu-50 all 36
+  reference tests ran on the iGPU, the first time cuts two and three
+  drew there. Milliseconds, medians of about 475 frames:
+
+  | Boot | Yard | Frame (p10, p90) | Draw | Show | Scene pass | Shadow pass, passes |
+  |---|---|---|---|---|---|---|
+  | igpu-50 | lit | 36.2 (33.9, 45.3) | 23.5 | 12.9 | 17.0 | 1.03, 1,036 |
+  | igpu-51 | lit | 34.7 (33.0, 36.3) | 22.4 | 12.7 | 16.2 | 0.97, 1,030 |
+  | igpu-52 | lit | 34.7 (33.0, 37.3) | 22.5 | 12.8 | 16.2 | 0.96, 1,045 |
+  | igpu-53 | unlit | 30.2 (28.4, 32.4) | 18.0 | 12.6 | 12.1 | 1.63, 552 |
+  | igpu-54 | unlit | 30.6 (28.4, 34.6) | 18.0 | 12.7 | 12.1 | 1.63, 553 |
+
+  Lit, a frame went from 42.5 to 34.7 ms and the scene pass from 23.5
+  to 16.2; unlit, from 34.1 to 30.4 and from 16.0 to 12.1. The lights
+  now add about 4 ms a frame where they added 8. What each cut gave is
+  not told apart: they were timed together, as what a player gets.
+- **What the timing lacks.** The unlit arm has two runs, not three:
+  igpu-55 was not booted, since the host's load stayed above 1.0. That
+  was another job, a compile test of at most about one core, which ran
+  beside igpu-51 to igpu-54 as well (the load was at most 1.0 before
+  each boot, so by §9.30's rule they count). Such company makes a frame
+  slower, not faster; runs of one kind agree to 0.3 ms. The big play
+  saves no picture: that a lit frame is right rests on the reference
+  tests, not on this play. The module is not main's driver.
+- **One frame got worse.** The longest frame of a play is 718 to 739 ms
+  where it was 543 to 563 (igpu-44, igpu-46 to 48), all of it in the
+  draw. That is most likely the first frame shown, which now makes the
+  pipelines that keep one target beside those that keep three; which
+  frame it was is not recorded. Owed: make pipelines while a level
+  loads, not in a frame, which would take off the older half second too.
+- **Where the time is now.** Of 30.4 ms unlit: the scene pass 12.1, the
+  shadow passes about 1.9, and showing the frame 12.6, which no shader
+  touches. M5's 24.9 ms is not reached; the largest piece left is the
+  hand-over to the compositor (§9.30, "Showing a frame").
 - `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
   fragment shader's machine code size and registers a pixel for the
   iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no
