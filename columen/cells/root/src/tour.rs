@@ -660,6 +660,28 @@ fn memory<G: Gate>(
     let after = opener.state(&k, soon()).map_err(no)?;
     said.check("accounts-come-and-go", fine == 300 && after == whole);
 
+    // Every chunk there is into one account, which has each that was
+    // received and no other: the manager is never wrong about what
+    // became of an answer.
+    let account = opener.open(&k, all, way, soon()).map_err(no)?;
+    let mut had = 0u64;
+    let mut end = Ok(21);
+    while end == Ok(21) && had <= all {
+        end = patiently(&k, || opener.allow(&k, account, chunk, soon()));
+        if end.is_ok() {
+            had = had.saturating_add(1);
+            root.own.root.delete(&k, chunk_slot)?;
+        }
+    }
+    let full = opener.state(&k, soon()).map_err(no)?;
+    // A step a chunk, each with a deadline of its own.
+    let ended = (0..all.saturating_mul(100)).any(|_| opener.close(&k, account, soon()) == Ok(0));
+    let after = opener.state(&k, soon()).map_err(no)?;
+    said.check(
+        "every-chunk-can-be-had",
+        had == all && end == Err(No::Limit) && full.free == 0 && ended && after == whole,
+    );
+
     taken_from(root, said, &it, way, soon)?;
     let after = opener.state(&k, soon()).map_err(no)?;
     said.check("all-is-back", after == whole);

@@ -329,12 +329,16 @@ impl Nobody {
 /// There is no trap that only answers, and what became of the answer
 /// of a `ReplyRecv` comes with whatever its receive ends with, which
 /// may be long after. So this receives, without waiting, at
-/// [`Nobody`]. That always ends in `NotReady`, and beside it the
-/// kernel says how the answer went.
+/// [`Nobody`]. That always ends in an error, and beside it the kernel
+/// says how the answer went. The error itself says nothing of the
+/// answer: it is `NotReady`, or `NotConfigured` for a server that ran
+/// on its caller's time and has none of its own left when the answer
+/// has given that back.
 ///
 /// # Errors
 /// [`Error::TooLong`] or [`Error::NoBuffer`], before any trap; the
 /// kernel's, for an answer it refused. The caller is still held.
+/// [`Error::Unknown`] for a mark this crate does not know;
 /// [`Error::BadAnswer`] if something was heard, which cannot be.
 pub fn hand_over<G: Gate>(
     k: &Kernel<'_, G>,
@@ -343,17 +347,14 @@ pub fn hand_over<G: Gate>(
     answer: &Message<'_>,
 ) -> Result<HandedOver, Error> {
     let served = reply_recv(k, reply, nobody.0, answer, columen_abi::NO_WAIT)?;
-    let quiet = Error::Kernel(columen_abi::Error::NotReady);
     match served.heard {
         Ok(_) => Err(Error::BadAnswer(0)),
-        // The one way that receive can end. Any other is no answer to
-        // the question asked here, whatever is beside it.
-        Err(e) if e != quiet => Err(e),
+        Err(e @ Error::Unknown(_)) => Err(e),
         Err(_) if served.caps_kept => Ok(HandedOver::Kept),
         Err(_) if served.replied => Ok(HandedOver::Whole),
         Err(_) if served.answer_lost => Ok(HandedOver::Nobody),
-        // It says what became of every answer.
-        Err(_) => Err(Error::BadAnswer(1)),
+        // The answer was not given.
+        Err(e) => Err(e),
     }
 }
 
