@@ -84,6 +84,15 @@ struct rdna2_cq_track {
 	uint32_t	dead_lo, dead_hi;
 };
 
+/*
+ * Events (rdna2_kill_note) in which an account's hung queues were killed
+ * that are free a minute. Kills within RDNA2_KILL_EVENT of an event's first
+ * are that event: less than a graphics queue's close gives its work
+ * (GQ_CLOSE_MS), so two of those are never one.
+ */
+#define RDNA2_KILL_FREE		3
+#define RDNA2_KILL_EVENT	(900 * SBT_1MS)
+
 struct rdna2_softc {
 	device_t		dev;
 	struct resource		*regs;		/* BAR5, the register file */
@@ -445,14 +454,6 @@ struct rdna2_softc {
 #define RDNA2_GQCLOSE_RESETQ	0x08	/* RESET_QUEUES was sent */
 #define RDNA2_GQCLOSE_RESETQ_OK	0x10	/* and took the queue off */
 #define RDNA2_GQCLOSE_OWED	0x20	/* a GPU reset is owed */
-/*
- * Events (rdna2_kill_note) in which an account's hung queues were killed
- * that are free a minute. Kills within RDNA2_KILL_EVENT of an event's first
- * are that event: less than a graphics queue's close gives its work
- * (GQ_CLOSE_MS), so two of those are never one.
- */
-#define RDNA2_KILL_FREE		3
-#define RDNA2_KILL_EVENT	(900 * SBT_1MS)
 /*
  * sysctl hq_dead_check: what the hq self-test read (rdna2_hq_test), for
  * si_leftover deadcheck. 0x1f with RAN: as it must be.
