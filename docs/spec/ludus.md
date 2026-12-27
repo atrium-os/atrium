@@ -3345,6 +3345,14 @@ path a game falls back to where a surface cannot be shared.
   replacing a slot's texels cannot change another slot that was set from
   the same blob. A build that records (`fenestra-record`) sends every
   shared frame the old way, so a recording holds all of them.
+- **Slot numbers are one client's.** Below the frontend a texture is known
+  by its slot number alone, without a window. The shipped `frescod` gives
+  each client connection a renderer, and so a frontend, of its own
+  ([fresco-f4-split.md](fresco-f4-split.md)), so one client's numbers never
+  meet another's. They do meet between clients drawn in `frescod` itself:
+  every client in the development modes a shipped `frescod` refuses, and
+  those on the window manager's own socket. Two windows of one client share
+  its numbers.
 - **Only the newest waits.** A whole texture drops the updates of its slot
   not yet drawn, and `FRESCOD_FRAME_STATS` counts them (`passed-over`).
   Setting a texture now drops them too: before, an update sent before a

@@ -1167,16 +1167,20 @@ impl EnvelopeFrontend {
     /// Resolve `msg.flags` into a target window_id and verify the
     /// current client owns it. Returns `(window_id, owner)` on success.
     fn check_routable(&self, msg: &Message) -> Result<u32, DispatchError> {
-        let win_id = msg.flags as u32;  /* 0 = screen / default */
+        self.check_window(msg.flags as u32, self.current_client)
+    }
+
+    /// Whether `client` may draw in this window (0 = screen / default).
+    fn check_window(&self, win_id: u32, client: u8) -> Result<u32, DispatchError> {
         if win_id == 0 {
             /* Window 0 is the implicit "screen" window — always
              * dispatchable without ownership check. */
             return Ok(0);
         }
         let comp = self.compositor.lock().unwrap();
-        let win = comp.windows.get(&(win_id as u16))
+        let win = u16::try_from(win_id).ok().and_then(|id| comp.windows.get(&id))
             .ok_or(DispatchError::UnknownWindow)?;
-        if win.owner != self.current_client as u32 {
+        if win.owner != client as u32 {
             return Err(DispatchError::NotOwner);
         }
         Ok(win_id)
@@ -1307,11 +1311,11 @@ impl EnvelopeFrontend {
     /// update, so nothing is hashed or kept, and an update of the slot not
     /// yet drawn is dropped: however fast a client sends whole textures, at
     /// most one of them waits for each slot. `Err` gives the bytes back
-    /// where no such texture is bound.
+    /// where no such texture is bound, or the window is not the client's.
     pub fn update_whole_slot(
         &mut self, win_id: u32, slot_id: u32, client_id: u8, desc: TextureDesc, bytes: Vec<u8>,
     ) -> Result<(), Vec<u8>> {
-        let bound = self.per_window.get(&win_id).is_some_and(|s| {
+        let bound = self.check_window(win_id, client_id).is_ok() && self.per_window.get(&win_id).is_some_and(|s| {
             s.slot_table.contains_key(&slot_id)
                 && s.slot_writers.get(&slot_id) == Some(&client_id)
                 && s.slot_kinds.get(&slot_id) == Some(&desc)
@@ -2678,6 +2682,16 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(waiting, [(6, 1, 1, vec![1; 4]), (5, 4, 2, whole(9))]);
+        // A window that is gone, or another client's, though a binding of
+        // this client's were still on record there.
+        let state = f.per_window.get(&0).unwrap();
+        let (table, writers, kinds) = (state.slot_table.clone(), state.slot_writers.clone(), state.slot_kinds.clone());
+        let theirs = u32::from(f.compositor.lock().unwrap().create(2, (8, 8)));
+        for id in [theirs, 99] {
+            let s = f.ensure_window_state(id);
+            (s.slot_table, s.slot_writers, s.slot_kinds) = (table.clone(), writers.clone(), kinds.clone());
+            assert_eq!(f.update_whole_slot(id, 5, 1, desc, whole(2)), Err(whole(2)), "window {id}");
+        }
         // A texture set after an update is not drawn under it.
         f.update_whole_slot(0, 5, 1, desc, whole(4)).unwrap();
         let set = SlotSetPayload { slot_id: 5, hash: [0xCD; 32], kind: SlotKind::Texture(desc) };
