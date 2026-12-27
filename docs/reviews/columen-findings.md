@@ -5598,9 +5598,30 @@ Review of 2de36fe (no High). Asked for and built:
     (made on a CNode capability with indices, `Revoke` among them,
     which the first plant needs), `Retype`, `Map` and the methods
     with numbers; `SetRoot`, whose walk never asks for the trap
-    code's own count of steps; and arguments that are wrong on
-    purpose (a slot not there, the wrong kind, a right missing),
-    with the answer the method's row and the model's lookup give. One boot's longest
+    code's own count of steps; and a right that is missing, which
+    no walk world has (every capability there carries all).
+    **Second part built (2026-12-27, not reviewed): traps wrong on
+    purpose.** In the same walks, before about three calls in
+    ten, the thread that is to call first makes a `Call` trap
+    with any address, a label (mostly a method of the kind of
+    object found there, else any method or any number), a count
+    of words (mostly the one the method takes) and any words
+    (`probe` in the lockstep, drawing from a generator of its
+    own). What it must be refused for is worked out from the
+    model's lookup and the ABI's table of arguments in the order
+    of the kernel's specification §6.1.2, and compared with the
+    trap's status; one with nothing wrong is not made. It goes
+    as a step of the walk (the model is given a call that is
+    refused), so the core's timer and a thread stopped before
+    its trap are the model's too, and the whole state is
+    compared after it. One walk makes about 320 of them and
+    asserts three errors by name: a lookup that fails
+    (`WrongKind`), `BadMethod` and `BadArgument`. Planted: the
+    kind of the object checked after the message is read (found
+    by seven walks), and capabilities in a method's message no
+    longer refused (found by one). Not reached by these worlds:
+    an empty slot (none is empty there), `Unsupported`, and a
+    right missing. One boot's longest
     was 0.78 ms in the test image's own trap that prints a line
     (`SAY`), which no kernel to run has. Logs
     `~/atrium-vm/columen-h4/committed-29d602f5/` on the box.
