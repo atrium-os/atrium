@@ -18,6 +18,7 @@ extern crate std;
 use super::*;
 use columen_abi::boot::{Contents, Header, Info, Memory};
 use columen_abi::{MessageInfo, Method, Trap};
+use columen_rt::record::{self, Given, Places, Record};
 use columen_rt::Registers;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -658,6 +659,8 @@ struct Client {
 
 struct Bench<'a> {
     gate: &'a Small,
+    /// The slots of the root CNode it began with.
+    free: u32,
     manager: Manager<'a, Small>,
     clients: Vec<Client>,
     next_slot: u32,
@@ -724,6 +727,64 @@ impl Stage {
         );
         let bench = Bench {
             gate,
+            free: manager.slots.free(),
+            manager,
+            clients: Vec::new(),
+            next_slot: 1,
+            came: BTreeMap::new(),
+        };
+        (bench, beyond)
+    }
+
+    /// As the program begins it: from a start record, with what
+    /// [`Needs`] says and no more.
+    fn begun(&mut self) -> (Bench<'_>, u64) {
+        const OWN: u32 = 3;
+        const FIRST: u32 = 5;
+        let gate = &self.gate;
+        let needs = Needs::of(self.blocks.iter().copied());
+        gate.hang(place(ROOT, 2), ROOT, 0, false, None);
+        gate.put(OWN, ObjectType::Untyped, needs.own_bits, 1 << 40);
+        gate.put(4, ObjectType::Endpoint, 0, 0);
+        let mut given = vec![
+            (Given::Memory, OWN, u64::from(needs.own_bits)),
+            (Given::Serves, 4, 0),
+        ];
+        let mut base = 0u64;
+        for (slot, bits) in (FIRST..).zip(&self.blocks) {
+            base = base.next_multiple_of(1 << bits);
+            gate.put(slot, ObjectType::Untyped, *bits, base);
+            given.push((Given::Block, slot, u64::from(*bits)));
+            base += 1 << bits;
+        }
+        let free = FIRST + self.blocks.len() as u32;
+        given.push((Given::Free, free, 1 << needs.slot_bits));
+        let places = Places {
+            trap_page: 0x4000,
+            buffer: 0x6000,
+            stack: 0x8000,
+            stack_end: 0xc000,
+        };
+        let page = record::write(&places, &given).unwrap();
+        let words: Vec<u64> = page
+            .chunks(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        let record = Record::read(&words).unwrap();
+        let (manager, _, beyond) = Manager::begin(
+            Kernel::new(gate),
+            Cap::at(SlotAddr::root(2)),
+            Cap::at(SlotAddr::root(4)),
+            &Untypeds::of_record(&record, Given::Memory).unwrap(),
+            Slots::of_record(&record).unwrap(),
+            &Untypeds::of_record(&record, Given::Block).unwrap(),
+            &mut self.rows,
+            &mut self.accounts,
+        )
+        .unwrap();
+        let bench = Bench {
+            gate,
+            free: manager.slots.free(),
             manager,
             clients: Vec::new(),
             next_slot: 1,
@@ -740,7 +801,11 @@ impl Bench<'_> {
             label,
             count: words.len() as u8,
             word: words.first().copied().unwrap_or(0),
-            took: self.gate.caps.borrow().contains_key(&place(ROOT, LANDING)),
+            took: self
+                .gate
+                .caps
+                .borrow()
+                .contains_key(&place(ROOT, self.manager.own.landing)),
         };
         let answer = self.manager.handle(&request);
         self.count((label, answer.label));
@@ -759,8 +824,13 @@ impl Bench<'_> {
         let id = self.gate.fresh(space);
         let own = self.slot();
         self.gate.hang(own, id, 0, true, None);
-        self.gate
-            .hang(place(ROOT, LANDING), id, 0, false, Some(own));
+        self.gate.hang(
+            place(ROOT, self.manager.own.landing),
+            id,
+            0,
+            false,
+            Some(own),
+        );
         id
     }
 
@@ -793,7 +863,11 @@ impl Bench<'_> {
     fn gift(&mut self, answer: &Answer, taken: bool) -> Option<Place> {
         let mut to = None;
         if taken {
-            let held = self.gate.cap(place(ROOT, HELD_CNODE)).unwrap().object;
+            let held = self
+                .gate
+                .cap(place(ROOT, self.manager.own.held.slot().index()))
+                .unwrap()
+                .object;
             let slot = self.slot();
             self.gate.moved(place(held, HANDOUT), slot).unwrap();
             if let Some(Gift::Account(_)) = answer.gift {
@@ -949,7 +1023,7 @@ impl Bench<'_> {
         assert_eq!(seen.len() + of(Kind::Lost), made);
         assert_eq!(m.all as usize, count - of(Kind::Lost));
         // A slot of the root CNode for each page chunk.
-        let free = END_FREE - FIRST_FREE - of(Kind::Pages) as u32;
+        let free = self.free - of(Kind::Pages) as u32;
         assert_eq!(m.slots.free(), free);
         // No two frames share memory: the kernel would not let them,
         // so this is a check of the one here.
@@ -1236,6 +1310,59 @@ fn whatever_is_asked_the_books_are_right() {
             came.get(&what)
         );
     }
+}
+
+/// The room of each CNode it begins with, against what goes in.
+#[test]
+fn what_it_is_to_be_given_is_enough() {
+    let many = [30; MOST_GIVEN - 5];
+    let most = [35, 24];
+    for (blocks, chunks) in [
+        (&[22][..], 1),
+        (&[24, 22], 8),
+        (&[29], 255),
+        (&[29, 22], 256),
+        (&[30, 26], 511 + 31),
+        (&[34], 8191),
+        (&[34, 22], 8192),
+        (&many, MOST_CHUNKS),
+        (&most, MOST_CHUNKS),
+    ] {
+        let needs = Needs::of(blocks.iter().copied());
+        let mut stage = Stage::new(1, blocks, chunks);
+        let (mut b, beyond) = stage.begun();
+        let all = usize::try_from(b.manager.state().all).unwrap();
+        assert_eq!(all, chunks, "{blocks:?}");
+        assert_eq!(beyond > 0, chunks == MOST_CHUNKS, "{blocks:?}");
+        let room = |cap: Cap<CNode>| {
+            let at = place(ROOT, cap.slot().index());
+            let object = b.gate.cap(at).unwrap().object;
+            1usize << b.gate.objects.borrow()[&object].bits
+        };
+        // Slot nought is no slot, and each chunk has one.
+        assert!(room(b.manager.own.chunks) > all);
+        assert_eq!(room(b.manager.own.held), 1 << HELD_BITS);
+        // Every chunk can have its CNode's slot in the root CNode, at
+        // once, beside what was given and what was made.
+        let mut slots = 0;
+        while b.manager.slots.take().is_some() {
+            slots += 1;
+        }
+        assert!(slots >= all, "{blocks:?}: {slots} slots for {all}");
+        assert!(1 << needs.slot_bits <= columen_abi::MAX_CNODE_SLOTS);
+    }
+}
+
+/// It serves with what it began with, whatever is asked.
+#[test]
+fn begun_from_a_record_it_serves() {
+    let mut stage = Stage::new(7, &[24, 23], 64);
+    let (mut b, beyond) = stage.begun();
+    assert_eq!((b.manager.state().all, beyond), (10, 0));
+    let c = b.open(MASTER, 2, true).unwrap();
+    assert_eq!(b.give_space(c).label, DONE);
+    assert_eq!(b.get(c, 256).label, DONE);
+    b.check();
 }
 
 #[test]

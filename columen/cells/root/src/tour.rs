@@ -506,6 +506,13 @@ fn memory<G: Gate>(
     said: &mut Said<'_, Noted<G>>,
 ) -> Result<(), Error> {
     let k = root.k;
+    // Each block's 2 MiB pieces, less the one the kernel's headers
+    // are in.
+    let blocks = root.rest.iter().flat_map(|rest| rest.0.blocks());
+    let there: u64 = blocks
+        .map(|(_, bits)| 1u64.checked_shl(u32::from(bits)).unwrap_or(0) >> 21)
+        .map(|pieces| pieces.saturating_sub(1))
+        .sum();
     let started = root.start_memory_manager();
     let Some(it) = said.done("memory-started", started) else {
         return Ok(());
@@ -519,6 +526,14 @@ fn memory<G: Gate>(
     let opener = it.opener;
     let whole = opener.state(&k, soon()).map_err(no)?;
     let all = whole.all;
+    Line::new()
+        .text("root memory chunks")
+        .hex(all)
+        .text(" beyond")
+        .hex(it.beyond)
+        .text(" left")
+        .hex(u64::try_from(it.left_out).unwrap_or(u64::MAX))
+        .say(k.gate);
     said.check(
         "memory-state",
         whole
@@ -530,7 +545,8 @@ fn memory<G: Gate>(
                 lost: 0,
                 stuck: 0,
             }
-            && all > 16
+            && all == there
+            && all >= 4
             && (it.beyond, it.left_out) == (0, 0),
     );
     let (way_slot, way) = root.slots.take().ok_or(Error::NoSlot)?;
@@ -628,9 +644,10 @@ fn memory<G: Gate>(
     );
     root.slots.give_back(frame.index());
 
-    // Each has a page of the root task's address space.
+    // More than it has rows for, each with a page of the root task's
+    // address space.
     let mut fine = 0u32;
-    for _ in 0..1000 {
+    for _ in 0..300 {
         let one = (|| {
             let account = opener.open(&k, 1, way, soon())?;
             opener.space(&k, account, space, soon())?;
@@ -640,7 +657,7 @@ fn memory<G: Gate>(
         fine = fine.saturating_add(u32::from(one.is_ok()));
     }
     let after = opener.state(&k, soon()).map_err(no)?;
-    said.check("a-thousand-accounts", fine == 1000 && after == whole);
+    said.check("accounts-come-and-go", fine == 300 && after == whole);
 
     taken_from(root, said, &it, way, soon)?;
     let after = opener.state(&k, soon()).map_err(no)?;

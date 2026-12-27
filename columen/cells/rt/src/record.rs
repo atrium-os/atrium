@@ -17,12 +17,12 @@ const VERSION: u64 = 1;
 /// number of entries, and one that is nought.
 const HEAD: usize = 8;
 /// The most capabilities a record names.
-pub const MOST_GIVEN: usize = 28;
+pub const MOST_GIVEN: usize = 60;
 /// The words of the longest record.
-pub const MOST_WORDS: usize = 64;
+pub const MOST_WORDS: usize = 128;
 const _: () = assert!(HEAD + 2 * MOST_GIVEN == MOST_WORDS);
 /// The bytes of the longest record: what is written of the page.
-pub const MOST_BYTES: usize = 512;
+pub const MOST_BYTES: usize = 1024;
 const _: () = assert!(8 * MOST_WORDS == MOST_BYTES);
 
 /// What a capability a cell was started with is for.

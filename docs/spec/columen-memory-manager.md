@@ -135,7 +135,7 @@ blocks, an endpoint, time, its CNode, and its own start record.
 
 **Its own bookkeeping** is a table with a fixed-size row for each chunk there can be,
 sized at its start from the blocks it was given, from its own memory. It has no heap.
-There can be at most 16,383 page chunks (one slot of its root CNode each), 32 GiB; more
+There can be at most 16,287 page chunks (one slot of its root CNode each), 32 GiB; more
 is said at the start and not left out silently.
 
 **If it faults, the machine stops.** It is in the critical set (system §9.3). The root
@@ -380,5 +380,69 @@ What it found, and what holding the small kernel against the real one's source f
 So the small kernel is only as good as its reading of the real one: the boot checks of
 step 3 ask the same things there.
 
-**Not here yet:** the program around it, its reserve and its start (step 3). A cell's own
-objects in an allowance chunk are its own affair, and no test here has a real one.
+A cell's own objects in an allowance chunk are its own affair, and no test here has a real
+one.
+
+## 12. Step 3 as built: the memory manager runs
+
+2026-12-27. `columen-memory` is a program, linked into the root task as the probe is, and
+`Root::start_memory_manager` starts it before anything else. Both root tasks do, the one
+to run and the test's.
+
+**What it is given**, by its start record: its own CNode (read and write, no owner's
+right), a piece of memory for its own objects, the endpoint it serves with every right,
+every block the root task does not keep, and which slots are empty. `Needs::of` says from
+the blocks how large its CNode and its own memory are, and both sides use it. The record
+now holds 60 entries (it was 28): with 6 GiB the firmware leaves 24 blocks, and one was
+left out. What is left out or has no row is said in `Memory`, and the boot check wants
+both to be nought. A chunk's slot, plus 96 for everything else, makes 16,287 chunks the
+most, a little under 32 GiB.
+
+**It has no time but a reserve.** It runs on the time of whoever calls it. Until it is
+ready the reserve is half of a core, afterwards an eighth, for what is left over when a
+caller's time ends in the middle of its request.
+
+**Its first call is to the root task**: ready, with the chunks it has. The root task waits
+five seconds at most and answers. From then on the root task's calls to it have a
+deadline, because the root task is also who hears of its faults. When it stops,
+`Root::serve` ends with an error, and the root task's own end stops the machine.
+
+**M5, what the root task keeps.** The memory manager's image is about 60 KiB and its
+tables 1.3 MiB. With 30 GiB the cell takes 8 MiB and its own objects 4, which is as much as it may be:
+the start computes both and refuses, before it makes anything, if they are more than three
+quarters of the 16 MiB.
+
+**Its clients** use `columen_memory::client`: `Opener` and `Account`, with every call's
+deadline given by the caller. `Later` is asked again 10,000 times at most, with a yield
+between. `No` says which of the refusals it was, or that the call itself failed.
+
+**Checked on a boot** (18 checks, 94 in all): the chunks are those of the blocks; a limit
+beyond them; no pages without an address space; the same chunk nought again after it was
+written and let go; the limit met; letting go twice; an object made in an allowance chunk;
+17 malformed calls from both kinds of caller, and two the kernel refuses; an account nobody
+took; closing ends the way in, the chunk and what was made of it; 300 accounts, more than
+there are rows, leave everything free. Then a cell of its own gets pages and uses them, its
+account is closed while it runs, and its next touch is its own page fault. The same passes
+with 128 MiB, 768 MiB, 6 GiB and 30 GiB.
+
+§6 asks for a thousand accounts. The test on the host has them; the boot has 300, since
+each takes tens of milliseconds in the software machine.
+
+19 planted faults, 7 for the tests on the host and 12 on a boot: all found, and the
+unchanged copies pass. One of them, a block not given, was not found at first. The check
+that counts the chunks from the blocks came from that.
+
+A program with nothing in `.data` had its `.bss` begin in the middle of a page, which the
+build refused. The layout file sets the page now and not the section.
+
+**Not checked:** that the machine stops when the memory manager does (read, not run), and
+any time under KVM.
+
+**Later, when something needs it** (Shankar asked about memory speed, 2026-12-27):
+
+- *Channels.* The memory controller spreads neighbouring addresses over the channels by
+  itself, so a chunk uses all of them. Nothing to do here.
+- *Pages of 2 MiB*, for fewer walks of the tables. `Get` ends at 1 MiB, and M6 has why a
+  2 MiB frame does not fit in a chunk.
+- *Machines whose memory belongs to different processors.* An account would prefer blocks
+  near the core its cell runs on. The boot information does not say which those are yet.

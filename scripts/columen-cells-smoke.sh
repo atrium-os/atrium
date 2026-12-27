@@ -33,7 +33,7 @@ gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-ha
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
 memory-started memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
 pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
-account-closed a-thousand-accounts cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
+account-closed accounts-come-and-go cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
 frame-unmap frame-seal sealed-is-not-written table-unmap
@@ -127,7 +127,7 @@ check "each loader holds this kernel and its root task" 4 "$held"
 boot() { # loader, seconds, lines
     code=0
     timeout $(($2 + 10)) "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
-        --pci --smp 3 --mem 768M --serial stdio --esp "$1" --exit-port --no-reboot \
+        --pci --smp 3 --mem "${COLUMEN_CELLS_MEM:-768M}" --serial stdio --esp "$1" --exit-port --no-reboot \
         --timeout "$2" --cpu=max,-la57 --amd-iommu=pins --edu dma_mask=0xffffffff \
         < /dev/null > "$3.raw" 2>&1 || code=$?
     tr -d '\r' < "$3.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$3"

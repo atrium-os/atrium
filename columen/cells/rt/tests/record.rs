@@ -7,7 +7,9 @@
 )]
 
 use columen_abi::SlotAddr;
+use columen_rt::memory::Untypeds;
 use columen_rt::record::{write, Given, Places, Record, MOST_GIVEN, MOST_WORDS};
+use columen_rt::slots::Slots;
 
 const PLACES: Places = Places {
     trap_page: 0x4000,
@@ -41,6 +43,38 @@ fn a_record_is_read_as_it_was_written() {
     let page = words(&write(&PLACES, &most).unwrap());
     let record = Record::read(&page).unwrap();
     assert_eq!(record.given(Given::Parent), Some((SlotAddr::root(1), 5)));
+}
+
+#[test]
+fn everything_of_a_kind_is_found() {
+    let given = [
+        (Given::Block, 9, 24),
+        (Given::Parent, 1, 7),
+        (Given::Block, 5, 21),
+        (Given::Free, 30, 64),
+    ];
+    let page = words(&write(&PLACES, &given).unwrap());
+    let record = Record::read(&page).unwrap();
+    let blocks: Vec<_> = record.all(Given::Block).collect();
+    assert_eq!(blocks, [(SlotAddr::root(9), 24), (SlotAddr::root(5), 21)]);
+    assert_eq!(record.all(Given::Account).count(), 0);
+
+    // Smallest first, whatever the record's order; none is nothing.
+    let sorted: Untypeds<2> = Untypeds::of_record(&record, Given::Block).unwrap();
+    let sorted: Vec<_> = sorted
+        .blocks()
+        .map(|(c, b)| (c.slot().index(), b))
+        .collect();
+    assert_eq!(sorted, [(5, 21), (9, 24)]);
+    assert!(Untypeds::<1>::of_record(&record, Given::Block).is_none());
+    assert!(Untypeds::<1>::of_record(&record, Given::Memory).is_none());
+
+    let mut slots: Slots = Slots::of_record(&record).unwrap();
+    let mut all = Vec::new();
+    while let Some((slot, _)) = slots.take() {
+        all.push(slot);
+    }
+    assert_eq!(all, (30..64).collect::<Vec<u32>>());
 }
 
 #[test]
@@ -82,7 +116,7 @@ fn what_is_no_record_is_not_written_and_not_read() {
         (2, 0),
         (3, 1),
         (4, 0xd000),
-        (6, 29),
+        (6, u64::try_from(MOST_GIVEN).unwrap() + 1),
         (6, u64::MAX),
         (7, 1),
     ] {

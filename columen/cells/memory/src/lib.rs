@@ -36,6 +36,7 @@ use columen_rt::cap::{
 };
 use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Nobody};
 use columen_rt::memory::{frame_bits, Untypeds, MOST_BLOCKS};
+use columen_rt::record::MOST_GIVEN;
 use columen_rt::slots::Slots;
 use columen_rt::{again, retype_tries, Error, Gate};
 
@@ -43,11 +44,13 @@ use columen_rt::{again, retype_tries, Error, Gate};
 pub const CHUNK_BITS: u8 = 21;
 /// The most chunks there can be: the slots of a CNode of
 /// `2^`[`CHUNKS_BITS`], but the kernel's own and [`FEW`], since a
-/// chunk of pages takes one of the root CNode too. 32 GiB.
-pub const MOST_CHUNKS: usize = 16351;
+/// chunk of pages takes one of the root CNode too. 32 GiB, less 194 MiB.
+pub const MOST_CHUNKS: usize = 16287;
 /// The slots of the root CNode that are not for chunks: the kernel's
-/// own, what a manager is started with and what it makes of it.
-const FEW: usize = 32;
+/// own, what a manager is started with, with [`MOST_GIVEN`] entries in
+/// its start record, and what it makes of it.
+const FEW: usize = 96;
+const _: () = assert!(FEW >= MOST_GIVEN + 32);
 /// The slots of the CNode `chunks`, as a power of two.
 pub const CHUNKS_BITS: u8 = 14;
 const _: () = assert!(MOST_CHUNKS + 1 + FEW == 1 << CHUNKS_BITS);
