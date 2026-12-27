@@ -3306,6 +3306,51 @@ picture as it was, which the reference tests hold it to.
   4,384 and 124. All 111 stages, the probe's 84 among them, are taken by
   the iGPU's compiler.
 
+### 9.32 Showing a frame through shared memory (design, not built)
+
+Of 30.4 ms a frame unlit at 1080p on the iGPU, 12.6 go to handing it to
+the compositor: 1.1 copying the 8.3 MB twice in the worker, 5.2 writing
+them down the socket, 4.9 waiting for the compositor to have taken them.
+The end of this road is the shared GPU surface
+([igpu-frame-readback.md](../design/igpu-frame-readback.md), Option A),
+where no pixel crosses the processor. It needs work in the executor, the
+driver's client library and `frescod`, and `frescod` drawing on the same
+GPU. This step needs none of that, helps on every device, and is the
+path a game falls back to where a surface cannot be shared.
+
+- **What exists.** `OP_SLOT_SET_SHM` takes a sealed memory object by
+  descriptor, and `EV_SLOT_RELEASED` gives it back; Peregrinus uses both.
+  `frescod` checks its size and seals, maps it for reading, copies it
+  out word by word and unmaps it before it trusts a byte, so a client
+  that goes on writing spoils its own picture alone. It then hashes the
+  copy and keeps it as a new blob, which a frame that changes every time
+  gains nothing from.
+- **The worker** makes two sealed objects of a frame's size and maps
+  each once. A frame is written straight from the device's read into the
+  one that is free, and its number, not its bytes, goes down the socket.
+  It draws the next frame at once: it waits only when both are with the
+  compositor, at most `WAIT`, as now, and then gives the window up.
+  Never more than two frames are on their way, so a slow compositor
+  still slows the worker and never piles frames up.
+- **`frescod`** gets one new case: a shared object for a slot that this
+  window already has bound with the same size and format is a region
+  update of the whole texture, by the path `OP_SLOT_UPDATE_REGION` takes,
+  with no hash and no blob. Every check stays, and a slot that is not
+  bound so goes the old way.
+- **What a jailed worker may do** does not change: `shm_open2` is in the
+  base system-call class and descriptors already cross this connection.
+- **If the compositor refuses** the first shared frame, the worker shows
+  frames as it does today, and says so once in its log.
+- **Expected.** The socket write and one copy go, and the wait overlaps
+  the next frame: up to 10 of the 12.6 ms, less what `frescod` and the
+  worker then contend for. To be measured, not promised.
+- **To hold it to:** the picture through shared memory equals the one
+  through the socket, byte for byte; a frame is never written into an
+  object the compositor has not released; a release for a frame never
+  sent, or sent twice, ends the display; an object with the wrong size
+  or without its seals is refused; a compositor that never answers ends
+  the display within `WAIT`; and the guest gate's plays pass as they are.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
