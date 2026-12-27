@@ -29,8 +29,14 @@
 
 #include "rdna2_fe.h"
 
+/*
+ * MEC1's pipes, and the most queues a pipe any GC in rdna2_hq_queues' table
+ * has. gfx10.3 has 4, not gfx10.1's 8: with pipe 0 queue 4 the HQD would not
+ * drain, and pipe 3 queue 7 never took ACTIVE (runs igpu-20261225T080932Z and
+ * igpu-20261227T154730Z-turns).
+ */
 #define RDNA2_HQ_PIPES	4
-#define RDNA2_HQ_QUEUES	8
+#define RDNA2_HQ_QUEUES	4
 /* The graphics queue's slot, after MEC1's (rdna2_hq.c). */
 #define RDNA2_HQ_GFX_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES)
 #define RDNA2_HQ_SLOTS		(RDNA2_HQ_GFX_SLOT + 1)
@@ -651,6 +657,8 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
+u_int	rdna2_hq_queues(const struct rdna2_softc *sc);
+int	rdna2_hq_slots_check(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq,
 	    struct rdna2_hq *vq);
