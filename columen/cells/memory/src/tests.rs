@@ -989,7 +989,10 @@ fn step(b: &mut Bench<'_>, most: usize) {
     let going = b.manager.accounts.iter();
     let going = going.filter(|a| a.going != NONE).map(|a| a.number);
     for number in going.collect::<Vec<u64>>() {
-        let of = b.clients.iter().position(|c| c.number == number);
+        let of = b
+            .clients
+            .iter()
+            .position(|c| c.number == number && !c.closing);
         let Some(c) = of.filter(|_| g.random(3) == 0) else {
             continue;
         };

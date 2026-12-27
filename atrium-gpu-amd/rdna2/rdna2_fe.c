@@ -1028,10 +1028,10 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
 	}
 	mtx_lock(&sc->hq_mtx);
 	/* A slot whose HQD would not stop (hq_bad) waits for the reset. */
-	for (slot = 1; slot < RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES; slot++)
+	for (slot = 1; slot < RDNA2_HQ_PIPES * rdna2_hq_queues(sc); slot++)
 		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0)
 			break;
-	if (slot == RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES) {
+	if (slot == RDNA2_HQ_PIPES * rdna2_hq_queues(sc)) {
 		mtx_unlock(&sc->hq_mtx);
 		fe_q_release(sc, q);
 		free(q, M_RDNA2FE);
@@ -1877,7 +1877,8 @@ rdna2_fe_start(struct rdna2_softc *sc)
 
 	if (!sc->gmc_on)
 		return (ENXIO);
-	if ((err = rdna2_vm_init(sc)) != 0)
+	if ((err = rdna2_hq_slots_check(sc)) != 0 ||
+	    (err = rdna2_vm_init(sc)) != 0)
 		return (err);
 	/*
 	 * The cleaner's pages, before any client can open the node. If they

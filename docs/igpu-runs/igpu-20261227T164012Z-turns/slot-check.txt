@@ -1,0 +1,17 @@
+atrium_gpu_amd_rdna20: hq: slot check: pipe 1 queue 0 PQ_BASE 0x2400; queue 4 reads 0x2400
+atrium_gpu_amd_rdna20: hq: slot check: pipe 2 queue 0 PQ_BASE 0x2800; queue 4 reads 0x2800
+atrium_gpu_amd_rdna20: hq: slot check: pipe 3 queue 0 PQ_BASE 0x2c00; queue 4 reads 0x2c00
+atrium_gpu_amd_rdna20: hq: slot check: pipe 0 queue 1 PQ_BASE 0x2100; queue 5 reads 0x2100
+atrium_gpu_amd_rdna20: hq: slot check: pipe 1 queue 1 PQ_BASE 0x2500; queue 5 reads 0x2500
+atrium_gpu_amd_rdna20: hq: slot check: pipe 2 queue 1 PQ_BASE 0x2900; queue 5 reads 0x2900
+atrium_gpu_amd_rdna20: hq: slot check: pipe 3 queue 1 PQ_BASE 0x2d00; queue 5 reads 0x2d00
+atrium_gpu_amd_rdna20: hq: slot check: pipe 0 queue 2 PQ_BASE 0x2200; queue 6 reads 0x2200
+atrium_gpu_amd_rdna20: hq: slot check: pipe 1 queue 2 PQ_BASE 0x2600; queue 6 reads 0x2600
+atrium_gpu_amd_rdna20: hq: slot check: pipe 2 queue 2 PQ_BASE 0x2a00; queue 6 reads 0x2a00
+atrium_gpu_amd_rdna20: hq: slot check: pipe 3 queue 2 PQ_BASE 0x2e00; queue 6 reads 0x2e00
+atrium_gpu_amd_rdna20: hq: slot check: pipe 0 queue 3 PQ_BASE 0x2300; queue 7 reads 0x2300
+atrium_gpu_amd_rdna20: hq: slot check: pipe 1 queue 3 PQ_BASE 0x2700; queue 7 reads 0x2700
+atrium_gpu_amd_rdna20: hq: slot check: pipe 2 queue 3 PQ_BASE 0x2b00; queue 7 reads 0x2b00
+atrium_gpu_amd_rdna20: hq: slot check: pipe 3 queue 3 PQ_BASE 0x2f00; queue 7 reads 0x2f00
+atrium_gpu_amd_rdna20: hq: slot check: 15 compute slots took a queue; queue k + 4 reads as queue k on 15 of them
+atrium_gpu_amd_rdna20: hq: slot check: pipe 1 queue 0 PQ_BASE 0x2400; queue 4 reads 0x2400

@@ -184,13 +184,19 @@ check "the jail ran with the filter enforcing (sysfil.mode 2)" 1 "$(got "grep -c
 
 # Open Documents with a double click, press F7 (Create Folder): its dialog is a second window.
 inject "MOVE 60 153" "BTN 1 1" "BTN 1 0" "BTN 1 1" "BTN 1 0"; sleep 3
-key 0x40; shot dialog 3
+# The picture can be caught while the window is still being drawn again (an emulated guest
+# takes seconds over it), so each picture below is taken again, a bounded number of times,
+# until it shows what is waited for.
+dialog_up() { [ "$(atleast "$(pixels dialog 0 0 384 120 240 240 240 4)" 20000) $(atleast "$(pixels dialog 12 12 70 12 0 0 0)" 20)" = "1 1" ]; }
+key 0x40; n=0; while shot dialog 3; ! dialog_up && [ $n -lt 5 ]; do n=$((n+1)); done
 check "a double click opens Documents and F7 brings up the Create Folder dialog" "1 1" \
     "$(atleast "$(pixels dialog 0 0 384 120 240 240 240 4)" 20000) $(atleast "$(pixels dialog 12 12 70 12 0 0 0)" 20)"
 # Type a name after the one it offers and accept: the new folder is selected in the list.
 click 300 42; sleep 1
 key 0x10; key 0x04; key 0x07; key 0x08; sleep 1    # m a d e
-key 0x28; shot made 3
+made_shown() { [ "$(atleast "$(pixels made 22 126 128 14 0 120 215)" 500)" = 1 ]; }
+key 0x28; n=0; while shot made 3; ! made_shown && [ $n -lt 5 ]; do n=$((n+1)); done
+echo "    the new folder was on the picture after $(( (n + 1) * 3 )) s or so (emulated guest; not a product number)"
 check "typing a name and Enter makes the folder and selects it in the list" 1 "$(atleast "$(pixels made 22 126 128 14 0 120 215)" 500)"
 N="New Foldermade"
 # (Earlier runs of this check left the same name in their own apps' data: those are not "elsewhere".)

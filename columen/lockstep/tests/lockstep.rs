@@ -19919,3 +19919,572 @@ fn ran_together(floor: u64) {
     println!("steps after which two cores or more ran threads: {two} of {steps}");
     assert!(two * 1000 > steps * floor, "{two} of {steps}");
 }
+
+/// Memory lent and taken back: every object made from `chunk` goes
+/// with one revoke of it, whatever outside still names one, and the
+/// range is whole at once: half of it and half of the rest can be
+/// handed out. `spare` are two empty slots.
+fn taken_back(w: &mut World, chunk: SlotRef, bits: u8, spare: [SlotRef; 2]) {
+    let mut rounds = 0;
+    while w.apply(&Op::Revoke(chunk, 3)) == Ok(false) {
+        rounds += 1;
+        assert!(rounds < 200, "the revoke does not end");
+    }
+    for (into, less) in spare.into_iter().zip([1, 2]) {
+        let part = Op::Retype {
+            untyped: chunk,
+            kind: Kind::Untyped,
+            bits: bits - less,
+            dsts: vec![into],
+        };
+        assert_eq!(w.apply(&part), Ok(true), "the range is not whole");
+    }
+    assert_eq!(w.apply(&Op::Revoke(chunk, 100)), Ok(true));
+}
+
+/// One object of the kind, from the memory in the slot.
+fn made_from(w: &mut World, untyped: SlotRef, kind: Kind, dst: SlotRef) {
+    let op = Op::Retype {
+        untyped,
+        kind,
+        bits: 0,
+        dsts: vec![dst],
+    };
+    assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+}
+
+/// Where an object's header is, and when it was made.
+fn place_and_birth(w: &World, at: SlotRef) -> (u64, u64) {
+    let id = object(w, at);
+    (
+        w.headers[&id.0].at().raw(),
+        w.model.obj_view(id).unwrap().born,
+    )
+}
+
+/// How big the lent range of the tests below is.
+const LENT_BITS: u8 = 14;
+
+/// What outside a lent range names an object in it, for everything a
+/// thread, an endpoint or a Reply object can name (kernel spec
+/// §3.4b): each link is made, the range is taken back with one
+/// revoke, the link is gone, and an object of the same kind made in
+/// the same place is not what the old link led to.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn no_thread_keeps_a_name_into_memory_that_was_taken_back() {
+    // Three threads outside, `a` and `c` with what they are made of,
+    // `b` their root; the lent range in `c5`, and what is made from
+    // it in `b5`, where the threads can name it.
+    let world = || {
+        let (mut w, a, b, c) = wait_world();
+        let chunk = slot(c, 5);
+        let op = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Untyped,
+            bits: LENT_BITS,
+            dsts: vec![chunk],
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+        (w, a, b, c, chunk)
+    };
+    let direct = |index| A { via: None, index };
+    let end = |w: &mut World, b, c| taken_back(w, slot(c, 5), LENT_BITS, [slot(b, 5), slot(c, 6)]);
+    let recv = |t, ep, reply| Op::Recv(t, direct(ep), direct(reply), vec![], Accept::ANY, 9);
+    let call = |t, ep| Op::Call(t, direct(ep), vec![], vec![], Accept::ANY, 9);
+
+    // An endpoint: a caller and a receiver that wait there.
+    for calls in [true, false] {
+        let (mut w, a, b, c, chunk) = world();
+        let (ep, t) = (slot(b, 5), object(&w, slot(a, 0)));
+        made_from(&mut w, chunk, Kind::Endpoint, ep);
+        let was = place_and_birth(&w, ep);
+        let op = if calls { call(t, 5) } else { recv(t, 5, 1) };
+        w.apply(&op).unwrap();
+        assert!(w.model.wait_of(t).is_some());
+        end(&mut w, b, c);
+        assert_eq!(w.model.wait_of(t), None);
+        made_from(&mut w, chunk, Kind::Endpoint, ep);
+        let now = place_and_birth(&w, ep);
+        assert!(was.0 == now.0 && was.1 != now.1);
+        // Nobody waits at the new one.
+        let other = object(&w, slot(a, 1));
+        assert_eq!(w.apply(&Op::SendNow(ep, vec![], 9)), Err("NotReady"));
+        w.apply(&recv(other, 5, 1)).unwrap();
+        assert!(matches!(
+            w.model.wait_of(other),
+            Some(Wait::Receiving { .. })
+        ));
+    }
+
+    // A Reply object that holds a caller: the call ends. One that a
+    // receiver named when it began to wait: no caller is given to it.
+    {
+        let (mut w, a, b, c, chunk) = world();
+        let (server, client) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+        made_from(&mut w, chunk, Kind::Reply, slot(b, 5));
+        let was = place_and_birth(&w, slot(b, 5));
+        w.apply(&recv(server, 0, 5)).unwrap();
+        w.apply(&call(client, 0)).unwrap();
+        assert!(matches!(
+            w.model.wait_of(client),
+            Some(Wait::Answering { .. })
+        ));
+        end(&mut w, b, c);
+        assert_eq!(w.model.wait_of(client), None);
+        made_from(&mut w, chunk, Kind::Reply, slot(b, 5));
+        assert_eq!(was.0, place_and_birth(&w, slot(b, 5)).0);
+        assert_eq!(w.model.held_by(object(&w, slot(b, 5))), None);
+        assert_eq!(
+            w.apply(&Op::Reply(slot(b, 5), vec![])),
+            Err("ReplyUsed"),
+            "an answer went to a caller of the Reply object before"
+        );
+    }
+    {
+        let (mut w, a, b, c, chunk) = world();
+        let (server, client) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+        made_from(&mut w, chunk, Kind::Reply, slot(b, 5));
+        w.apply(&recv(server, 0, 5)).unwrap();
+        end(&mut w, b, c);
+        // Whether or not the receiver waits on, it takes no caller
+        // with the object that is gone.
+        w.apply(&call(client, 0)).unwrap();
+        assert!(matches!(
+            w.model.wait_of(client),
+            Some(Wait::Calling { .. })
+        ));
+    }
+
+    // A notification: a thread that waits at it, and one that
+    // listens to it by an address, which names what is in the slot
+    // and nothing when it is empty.
+    {
+        let (mut w, a, b, c, chunk) = world();
+        let (bell, t) = (slot(b, 5), object(&w, slot(a, 0)));
+        made_from(&mut w, chunk, Kind::Notification, bell);
+        w.apply(&Op::Wait(t, direct(5), true)).unwrap();
+        assert!(w.model.wait_of(t).is_some());
+        end(&mut w, b, c);
+        assert_eq!(w.model.wait_of(t), None);
+        made_from(&mut w, chunk, Kind::Notification, bell);
+        // The answer is whether the signal woke a waiter.
+        assert_eq!(w.apply(&Op::Signal(bell)), Ok(false));
+        assert_eq!(w.model.bits_of(object(&w, bell)), 1, "a waiter took it");
+    }
+
+    // Time: bound to a thread, kept as its reserve, and lent on by a
+    // caller to a server that has none.
+    {
+        let (mut w, a, b, c, chunk) = world();
+        let (time, thread) = (slot(b, 5), slot(a, 0));
+        let t = object(&w, thread);
+        made_from(&mut w, chunk, Kind::SchedContext, time);
+        assert_eq!(w.apply(&Op::UnbindSched(slot(a, 2))), Ok(true));
+        assert_eq!(w.apply(&Op::BindSched(thread, time)), Ok(true));
+        end(&mut w, b, c);
+        assert_eq!(w.model.sched_of(t), None);
+        made_from(&mut w, chunk, Kind::SchedContext, time);
+        assert_eq!(w.model.sched_of(t), None);
+        assert_eq!(w.apply(&Op::BindSched(thread, slot(a, 2))), Ok(true));
+    }
+    {
+        let (mut w, a, b, c, chunk) = world();
+        let (time, thread) = (slot(b, 5), slot(a, 0));
+        let t = object(&w, thread);
+        made_from(&mut w, chunk, Kind::SchedContext, time);
+        let control = S::sched_control_slot();
+        assert_eq!(w.apply(&Op::Configure(control, time, true)), Ok(true));
+        assert_eq!(w.apply(&Op::SetReserve(thread, Some(time))), Ok(true));
+        assert!(w.model.reserve_of(t).is_some());
+        end(&mut w, b, c);
+        assert_eq!(w.model.reserve_of(t), None);
+        made_from(&mut w, chunk, Kind::SchedContext, time);
+        assert_eq!(w.model.reserve_of(t), None);
+        assert_eq!(w.apply(&Op::SetReserve(thread, Some(time))), Ok(true));
+    }
+    {
+        let (mut w, a, b, c, chunk) = world();
+        let time = slot(b, 5);
+        let (server, client) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+        made_from(&mut w, chunk, Kind::SchedContext, time);
+        let control = S::sched_control_slot();
+        assert_eq!(w.apply(&Op::Configure(control, time, true)), Ok(true));
+        assert_eq!(w.apply(&Op::UnbindSched(slot(a, 3))), Ok(true));
+        assert_eq!(w.apply(&Op::BindSched(slot(a, 1), time)), Ok(true));
+        w.apply(&recv(server, 0, 1)).unwrap();
+        assert_eq!(w.apply(&Op::UnbindSched(slot(a, 2))), Ok(true));
+        w.apply(&call(client, 0)).unwrap();
+        assert_eq!(w.model.sched_of(server), Some(object(&w, time)));
+        end(&mut w, b, c);
+        // The call ends, and neither has the time.
+        assert_eq!(w.model.wait_of(client), None);
+        assert_eq!(w.model.sched_of(server), None);
+        assert_eq!(w.model.sched_of(client), None);
+        assert_eq!(w.model.lent_through(object(&w, slot(b, 1))), None);
+    }
+
+    // What a thread runs in, looks its addresses up in, and has its
+    // long messages in.
+    for kind in [Kind::AddressSpace, Kind::CNode, Kind::Frame] {
+        let (mut w, a, b, c, chunk) = world();
+        let (it, thread) = (slot(b, 5), slot(a, 0));
+        let t = object(&w, thread);
+        made_from(&mut w, chunk, kind, it);
+        let was = place_and_birth(&w, it);
+        let has = |w: &World| match kind {
+            Kind::AddressSpace => w.model.thread_space(t),
+            Kind::CNode => w.model.thread_root(t),
+            _ => w.model.thread_buffer(t),
+        };
+        let set = match kind {
+            Kind::AddressSpace => Op::SetSpace(thread, it),
+            Kind::CNode => Op::SetRoot(thread, it, 100),
+            _ => Op::SetBuffer(thread, it),
+        };
+        assert_eq!(w.apply(&set), Ok(true));
+        assert_eq!(has(&w), Some(object(&w, it)));
+        end(&mut w, b, c);
+        assert_eq!(has(&w), None, "{kind:?}");
+        // Without a root it runs on and names nothing.
+        if kind == Kind::CNode {
+            assert_eq!(w.apply(&call(t, 0)), Err("NotConfigured"));
+        }
+        made_from(&mut w, chunk, kind, it);
+        let now = place_and_birth(&w, it);
+        assert!(was.0 == now.0 && was.1 != now.1);
+        assert_eq!(has(&w), None, "{kind:?}");
+        // Without a space it is stopped when a core would run it.
+        if kind == Kind::AddressSpace {
+            w.apply(&Op::Fault(t)).unwrap();
+            assert!(!w.model.can_run(t));
+        }
+    }
+
+    // And a thread that was in the range itself: held by a Reply
+    // object outside, or waiting at an endpoint outside, on time from
+    // outside.
+    for held in [true, false] {
+        let (mut w, a, b, c, chunk) = world();
+        let (inside, server) = (slot(b, 5), object(&w, slot(a, 0)));
+        made_from(&mut w, chunk, Kind::Thread, inside);
+        let t = object(&w, inside);
+        assert_eq!(w.apply(&Op::UnbindSched(slot(a, 3))), Ok(true));
+        for op in [
+            Op::SetSpace(inside, slot(a, 4)),
+            Op::SetRoot(inside, slot(a, 5), 100),
+            Op::BindSched(inside, slot(a, 3)),
+            Op::Resume(inside),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        if held {
+            w.apply(&recv(server, 0, 1)).unwrap();
+        }
+        w.apply(&call(t, 0)).unwrap();
+        let reply = object(&w, slot(b, 1));
+        assert_eq!(w.model.held_by(reply).is_some(), held);
+        end(&mut w, b, c);
+        assert_eq!(w.model.held_by(reply), None);
+        // The receiver finds nobody, with the same Reply object.
+        w.apply(&recv(server, 0, 1)).unwrap();
+        assert!(matches!(
+            w.model.wait_of(server),
+            Some(Wait::Receiving { .. })
+        ));
+        // Its time is free again.
+        assert_eq!(w.apply(&Op::BindSched(slot(a, 1), slot(a, 3))), Ok(true));
+    }
+}
+
+/// The same for what names memory: tickets and bound capabilities,
+/// mappings by processors and by devices, tables installed from
+/// outside or from the range, a domain with a device behind it, and
+/// the page of trap stubs.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn no_mapping_or_grant_keeps_a_name_into_memory_that_was_taken_back() {
+    // The range in `fourth4`, what is made from it in `fourth5` and
+    // `fourth6`.
+    let world = || {
+        let (mut w, second, third, fourth) = dma_world();
+        let chunk = slot(fourth, 4);
+        let op = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Untyped,
+            bits: LENT_BITS,
+            dsts: vec![chunk],
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+        (w, second, third, chunk, slot(fourth, 5), slot(fourth, 6))
+    };
+    let end = |w: &mut World, chunk, x, y| taken_back(w, chunk, LENT_BITS, [x, y]);
+    let grant = S::exec_grant_slot();
+
+    // A frame: a ticket for it that lies outside, and its mapping run
+    // through that ticket.
+    {
+        let (mut w, second, third, chunk, frame, spare) = world();
+        let (ticket, space) = (slot(third, 4), root(2));
+        let leaf = object(&w, slot(second, 3));
+        made_from(&mut w, chunk, Kind::Frame, frame);
+        let was = place_and_birth(&w, frame);
+        let run = Op::Map(frame, space, leaf, Access::Exec, Some(ticket));
+        for op in [
+            Op::Seal(frame),
+            Op::Endorse(frame, grant, ticket),
+            run.clone(),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        assert_eq!(w.running(), 1);
+        end(&mut w, chunk, frame, spare);
+        assert_eq!(w.running(), 0);
+        assert!(w.model.slot_view(ticket).unwrap().cap.is_some());
+        made_from(&mut w, chunk, Kind::Frame, frame);
+        let now = place_and_birth(&w, frame);
+        assert!(was.0 == now.0 && was.1 != now.1);
+        assert_eq!(w.apply(&Op::Seal(frame)), Ok(true));
+        assert_eq!(w.apply(&run), Err("NoRights"), "the old ticket ran it");
+    }
+
+    // An address space: a capability bound to it that lies outside.
+    {
+        let (mut w, second, third, chunk, space, spare) = world();
+        let bound = slot(third, 4);
+        made_from(&mut w, chunk, Kind::AddressSpace, space);
+        let was = place_and_birth(&w, space);
+        assert_eq!(w.apply(&Op::Bind(grant, space, bound)), Ok(true));
+        end(&mut w, chunk, space, spare);
+        made_from(&mut w, chunk, Kind::AddressSpace, space);
+        let now = place_and_birth(&w, space);
+        assert!(was.0 == now.0 && was.1 != now.1);
+        // The outside tables come out of their space and go into this
+        // one, so that only the capability can be what is wrong.
+        for index in (0..4).rev() {
+            assert_eq!(w.apply(&Op::UnmapTable(slot(second, index))), Ok(true));
+        }
+        let chain = [
+            TableAt::Top,
+            TableAt::Lower,
+            TableAt::Under(object(&w, slot(second, 1))),
+            TableAt::Under(object(&w, slot(second, 2))),
+        ];
+        for (i, place) in chain.into_iter().enumerate() {
+            let op = Op::MapTable(slot(second, i as u16), space, place);
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        let leaf = object(&w, slot(second, 3));
+        let run = |by| Op::Map(slot(second, 5), space, leaf, Access::Exec, Some(by));
+        assert_eq!(w.apply(&run(bound)), Err("NoRights"));
+        let again = slot(third, 5);
+        assert_eq!(w.apply(&Op::Bind(grant, space, again)), Ok(true));
+        assert_eq!(w.apply(&run(again)), Ok(true));
+    }
+
+    // A frame mapped for a processor or for a device, in tables that
+    // stay.
+    for dma in [false, true] {
+        let (mut w, second, third, chunk, frame, spare) = world();
+        let (into, leaf) = if dma {
+            (slot(third, 2), slot(chunk.cnode, 3))
+        } else {
+            (root(2), slot(second, 3))
+        };
+        let leaf = object(&w, leaf);
+        made_from(&mut w, chunk, Kind::Frame, frame);
+        let map = Op::Map(frame, into, leaf, Access::Write, None);
+        assert_eq!(w.apply(&map), Ok(true));
+        end(&mut w, chunk, frame, spare);
+        assert!(w.mappings().is_empty());
+        // The place in the table is free: a frame from outside.
+        let map = Op::Map(slot(second, 5), into, leaf, Access::Write, None);
+        assert_eq!(w.apply(&map), Ok(true));
+    }
+
+    // A table of the range in a space outside, with a frame from
+    // outside mapped in it.
+    {
+        let (mut w, second, _, chunk, table, spare) = world();
+        let (space, above) = (root(2), object(&w, slot(second, 2)));
+        let own = slot(second, 3);
+        assert_eq!(w.apply(&Op::UnmapTable(own)), Ok(true));
+        made_from(&mut w, chunk, Kind::PageTable, table);
+        let put = Op::MapTable(table, space, TableAt::Under(above));
+        assert_eq!(w.apply(&put), Ok(true));
+        let (leaf, frame) = (object(&w, table), slot(second, 5));
+        let map = Op::Map(frame, space, leaf, Access::Write, None);
+        assert_eq!(w.apply(&map), Ok(true));
+        end(&mut w, chunk, table, spare);
+        // The place takes another table, and the frame is mapped
+        // there as if it had been nowhere.
+        let put = Op::MapTable(own, space, TableAt::Under(above));
+        assert_eq!(w.apply(&put), Ok(true));
+        let leaf = object(&w, own);
+        w.apply(&Op::Unmap(frame)).ok();
+        let map = Op::Map(frame, space, leaf, Access::Write, None);
+        assert_eq!(w.apply(&map), Ok(true));
+    }
+
+    // A domain with a device behind it.
+    {
+        let (mut w, _, third, chunk, domain, spare) = world();
+        let device = slot(third, 6);
+        let v = object(&w, device);
+        assert_eq!(w.apply(&Op::Detach(slot(third, 2), device)), Ok(true));
+        let make = Op::MakeDomain(chunk, S::iommu_control_slot(), domain);
+        assert_eq!(w.apply(&make), Ok(true));
+        assert_eq!(w.apply(&Op::Attach(domain, device)), Ok(true));
+        end(&mut w, chunk, domain, spare);
+        assert_eq!(w.model.attached_to(v), None);
+        assert_eq!(w.apply(&make), Ok(true));
+        assert_eq!(w.model.attached_to(v), None);
+        assert_eq!(w.model.devices_of(object(&w, domain)), Some(0));
+        assert_eq!(w.apply(&Op::Attach(domain, device)), Ok(true));
+    }
+
+    // The page of trap stubs of a space outside: the space keeps the
+    // name for ever, and it is the name of a frame that is no more.
+    // No other frame is registered or mapped there, not one in the
+    // same place either.
+    {
+        let (mut w, second, third, chunk, stubs, spare) = world();
+        let (ticket, space) = (slot(third, 4), root(2));
+        let leaf = object(&w, slot(second, 3));
+        let ready = [
+            Op::Seal(stubs),
+            Op::Endorse(stubs, grant, ticket),
+            Op::Map(stubs, space, leaf, Access::Exec, Some(ticket)),
+        ];
+        made_from(&mut w, chunk, Kind::Frame, stubs);
+        for op in &ready {
+            assert_eq!(w.apply(op), Ok(true), "{op:?}");
+        }
+        let register = Op::SetTrapPage(space, stubs, false);
+        assert_eq!(w.apply(&register), Ok(true));
+        end(&mut w, chunk, stubs, spare);
+        made_from(&mut w, chunk, Kind::Frame, stubs);
+        assert_eq!(w.apply(&Op::Delete(ticket, 9)), Ok(true));
+        assert_eq!(w.apply(&ready[0]), Ok(true));
+        assert_eq!(w.apply(&ready[1]), Ok(true));
+        assert_eq!(w.apply(&ready[2]), Err("MappingConflict"));
+    }
+}
+
+/// And for interrupts: a notification of the range that a handler
+/// outside signals (the handler ends with it), and a handler made from the range for a device
+/// outside.
+#[test]
+fn no_interrupt_reaches_memory_that_was_taken_back() {
+    for handler_inside in [false, true] {
+        let (mut w, first, second) = irq_world();
+        let (device, bell, handler) = (slot(first, 0), slot(first, 1), slot(first, 2));
+        let (chunk, made) = (slot(second, 0), slot(second, 1));
+        let done = |w: &mut World, op: Op| {
+            let r = w.apply(&op);
+            assert_eq!(r, Ok(true), "{op:?}");
+        };
+        let lend = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Untyped,
+            bits: LENT_BITS,
+            dsts: vec![chunk],
+        };
+        done(&mut w, lend);
+        let control = w.model.irq_control_slot().unwrap();
+        let issue = |untyped, dst| Op::IssueHandler {
+            control,
+            untyped,
+            device,
+            span: (0, 1),
+            core: 1,
+            dst,
+        };
+        done(&mut w, Op::Delete(handler, 100));
+        if handler_inside {
+            done(&mut w, issue(chunk, made));
+            done(&mut w, Op::SetNotification(made, bell));
+        } else {
+            done(&mut w, issue(S::BOOT_UNTYPED_SLOT, handler));
+            made_from(&mut w, chunk, Kind::Notification, made);
+            done(&mut w, Op::SetNotification(handler, made));
+        }
+        taken_back(&mut w, chunk, LENT_BITS, [slot(second, 1), slot(second, 2)]);
+        if handler_inside {
+            // The entry and its vector are free: nothing arrives, and
+            // the next handler has them.
+            assert!(!w.fire(0, 0));
+            assert_eq!(w.model.bits_of(object(&w, bell)), 0);
+            done(&mut w, issue(chunk, made));
+        } else {
+            // The handler is bound to nothing, for good: a
+            // notification in the same place hears nothing, the old
+            // handler takes no other, and the entry is free.
+            made_from(&mut w, chunk, Kind::Notification, made);
+            assert!(!w.fire(0, 0));
+            assert_eq!(w.model.bits_of(object(&w, made)), 0);
+            let set = Op::SetNotification(handler, bell);
+            assert_eq!(w.apply(&set), Err("NotMapped"));
+            done(&mut w, issue(S::BOOT_UNTYPED_SLOT, slot(second, 2)));
+        }
+    }
+}
+
+/// Among cores the revoke does not return before every core and the
+/// IOMMU have forgotten what it took. Until then the range answers
+/// `Busy` to whoever would make something in it, and then it is whole,
+/// with nothing asked of a thread: cores answer an interrupt, the
+/// IOMMU a command.
+#[test]
+fn a_range_taken_back_among_cores_is_busy_until_all_have_answered_and_then_whole() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (chunk, cpu, dma) = (slot(fourth, 4), slot(fourth, 5), slot(fourth, 6));
+    let lend = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Untyped,
+        bits: LENT_BITS,
+        dsts: vec![chunk],
+    };
+    assert_eq!(by(&mut w, 0, lend), JoinOutcome::Done);
+    let make = |kind, bits, dst| Op::Retype {
+        untyped: chunk,
+        kind,
+        bits,
+        dsts: vec![dst],
+    };
+    for dst in [cpu, dma] {
+        assert_eq!(by(&mut w, 0, make(Kind::Frame, 0, dst)), JoinOutcome::Done);
+    }
+    let leaves = [slot(second, 3), slot(fourth, 3)].map(|at| object(&w, at));
+    for (frame, into, leaf) in [(cpu, root(2), leaves[0]), (dma, slot(third, 2), leaves[1])] {
+        let map = Op::Map(frame, into, leaf, Access::Write, None);
+        assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    }
+    assert!(w.device_touch(dma));
+    let whole = make(Kind::Untyped, LENT_BITS - 1, cpu);
+    let mut finished = false;
+    for _ in 0..20 {
+        match by(&mut w, 0, Op::Revoke(chunk, 100)) {
+            JoinOutcome::Done => finished = true,
+            JoinOutcome::Waiting => {
+                assert_eq!(by(&mut w, 1, whole.clone()), JoinOutcome::Busy);
+                assert!(w.serve(1));
+                assert!(w.serve(2));
+                // The cores have answered and the IOMMU has not.
+                if w.retire(0) == Some(JoinOutcome::Waiting) {
+                    assert_eq!(by(&mut w, 1, whole.clone()), JoinOutcome::Busy);
+                    assert!(w.iommu_serve());
+                    finished = w.retire(0) == Some(JoinOutcome::Done);
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the revoke does not end");
+    assert_eq!(by(&mut w, 1, whole), JoinOutcome::Done);
+    let rest = make(Kind::Untyped, LENT_BITS - 2, dma);
+    assert_eq!(by(&mut w, 1, rest), JoinOutcome::Done);
+}

@@ -360,7 +360,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 int
 rdna2_clean_handover(struct rdna2_softc *sc)
 {
-	const u_int n = RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES;
+	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
 	struct rdna2_hq *cq;
 	u_int slot;
 	int err;

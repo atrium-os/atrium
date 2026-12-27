@@ -6893,6 +6893,31 @@ Review of 2de36fe (no High). Asked for and built:
   set.
 
 
+## Memory taken back, and the cells' workspace in the gate (2026-12-27, not reviewed)
+
+- **C-MM-1 (Medium, from the memory manager's note), the kernel's side:**
+  which names lead into memory that was revoked. The list is kernel spec
+  §3.4b, made by reading each link and then by test: 23 cases in four lockstep
+  tests, each of which makes the link, revokes the range, checks that all of it
+  can be handed out again and makes the same kind in the same place. No link
+  survives. Planted, one at a time: the birth stamp not compared for a ticket,
+  a bound grant and a trap page; the caller of a dying Reply object, the waiter
+  of a dying notification, the handler that loses its notification, a reserve
+  and lent time left as they were; a record retired without the IOMMU's answer.
+  Nine of nine found. Three things the design above the kernel has to know: a
+  trap page or a handler's notification must not come from memory that is lent,
+  and a dead ticket is its holder's to delete.
+- **The gate covers `columen/cells`** (`columen-rt` and the root task, on main
+  since 1916702): format, lints, docs, tests, the three lints on unsafe code,
+  and a count of its own in `columen/TRUSTED.md`, apart from the kernel's.
+- **C-IPC-8 (Low, the reviewer's, open):** the status of a `ReplyRecv` says
+  whether its answer was delivered (`REPLIED`) only beside an error of its
+  receive, so a server whose receive succeeds cannot tell an answer that went
+  from one whose caller had left. The runtime works around it with a receive
+  that always fails. To build: the outcome of the reply half whatever the
+  receive does, carried through the wait like `CAPS_KEPT`.
+
+
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)
 
 The phones-and-tablets study proposed device classes and two weaker tiers

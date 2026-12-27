@@ -16,7 +16,7 @@ fn usage() {
     eprintln!(
         "Usage:\n  \
          peregrinus-pack runtime --lib <libperegrinus.so.1> --out <dir> [--arch aarch64|amd64] [--version 0.1.0] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]\n  \
-         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--native-lane] [--system-fonts] [--arg <entry argument>]... [--start-programs <memory limit, MiB>] [--archive <out.insula>] [--sign <key.pem>]"
+         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--native-lane] [--system-fonts] [--arg <entry argument>]... [--network none|loopback|full] [--start-programs <memory limit, MiB>] [--archive <out.insula>] [--sign <key.pem>]"
     );
 }
 
@@ -140,6 +140,14 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
                 let v = it.next().ok_or("--start-programs requires a memory limit in MiB")?;
                 extras.start_programs_mb =
                     Some(v.parse().map_err(|_| format!("--start-programs {v:?}: not a number of MiB"))?);
+            }
+            "--network" => {
+                extras.network = match it.next().map(String::as_str) {
+                    Some("none") => peregrinus_pack::Network::None,
+                    Some("loopback") => peregrinus_pack::Network::Loopback,
+                    Some("full") => peregrinus_pack::Network::Full,
+                    other => return Err(format!("--network {other:?}: none, loopback or full").into()),
+                }
             }
             "--out" => out_dir = it.next().map(PathBuf::from),
             "--archive" => archive_out = it.next().map(PathBuf::from),

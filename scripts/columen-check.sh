@@ -30,6 +30,10 @@ done
 
 MANIFEST="$ROOT/columen/Cargo.toml"
 [ -f "$MANIFEST" ] || gate_abort "no columen workspace at $MANIFEST"
+# What runs above the kernel is a workspace of its own, held to the
+# same checks here and to its own smoke run (scripts/columen-cells-smoke.sh).
+CELLS="$ROOT/columen/cells/Cargo.toml"
+[ -f "$CELLS" ] || gate_abort "no cells workspace at $CELLS"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/columen-check.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 export CARGO_TARGET_DIR="${COLUMEN_TARGET_DIR:-${TMPDIR:-/tmp}/columen-target}"
@@ -75,10 +79,25 @@ run() {
     fi
 }
 
-run "format" cargo fmt --manifest-path "$MANIFEST" --all -- --check
-run "lints as errors" cargo clippy --manifest-path "$MANIFEST" --workspace --all-targets -- -D warnings
-run "docs build without warnings" env RUSTDOCFLAGS="-D warnings" \
-    cargo doc --manifest-path "$MANIFEST" --workspace --no-deps
+# The same command on the kernel's workspace and on the cells'. (No
+# `cargo fmt --all` there: it would format the ABI crate twice.)
+both() {
+    for workspace in "$MANIFEST" "$CELLS"; do
+        "$@" --manifest-path "$workspace" || return 1
+    done
+}
+formats() {
+    cargo fmt --manifest-path "$MANIFEST" --all -- --check || return 1
+    cargo fmt --manifest-path "$CELLS" -- --check
+}
+lints() {
+    for workspace in "$MANIFEST" "$CELLS"; do
+        cargo clippy --manifest-path "$workspace" --workspace --all-targets -- -D warnings || return 1
+    done
+}
+run "format" formats
+run "lints as errors" lints
+run "docs build without warnings" both env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 if [ "$LONG" = 1 ]; then
     COLUMEN_FUZZ_STEPS=${COLUMEN_FUZZ_STEPS:-100000}
@@ -97,6 +116,7 @@ tests_but_cores() {
         [ "$target" = cores ] && continue
         cargo test --manifest-path "$MANIFEST" -p columen-model --test "$target" || return 1
     done
+    cargo test --manifest-path "$CELLS" --workspace || return 1
 }
 run "tests" tests_but_cores
 cp "$WORK/out.log" "$WORK/all.log"
@@ -111,7 +131,7 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 902 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 932 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
     bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 655 exist}"
@@ -122,13 +142,16 @@ fi
 # crate, the two images and the first program), which must instead
 # refuse an unsafe block
 # without its reason and one that does two things.
+# The cells' two are the same, and are no part of the kernel's trusted
+# base: a wrong line there harms the cell it runs in.
+CELLS_UNSAFE="cells/root cells/rt"
 UNSAFE_CRATES="arch-x86_64 image/boot-x86_64 image/kernel-x86_64 image/root-x86_64"
 : >"$WORK/lint.log"
 for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
     crate=${toml#"$ROOT/columen/"}
     crate=${crate%/Cargo.toml}
-    case "$crate" in Cargo.toml | image) continue ;; esac
-    case " $UNSAFE_CRATES " in
+    case "$crate" in Cargo.toml | image | cells) continue ;; esac
+    case " $UNSAFE_CRATES $CELLS_UNSAFE " in
         *" $crate "*)
             for lint in 'undocumented_unsafe_blocks = "deny"' 'multiple_unsafe_ops_per_block = "deny"' 'unsafe_op_in_unsafe_fn = "deny"'; do
                 grep -q "^$lint" "$toml" || echo "$crate: lacks $lint" >>"$WORK/lint.log"
@@ -145,7 +168,7 @@ if [ -s "$WORK/lint.log" ]; then
     cat "$WORK/lint.log"
     bad "a crate is outside the safety lints"
 else
-    ok "every crate takes the safety lints; the four with unsafe code refuse an unsafe block without its reason"
+    ok "every crate takes the safety lints; the four of the kernel and the two of the cells with unsafe code refuse an unsafe block without its reason"
 fi
 
 # columen-core: the kernel has no memory of its own after boot (kernel
@@ -247,13 +270,21 @@ for crate in $UNSAFE_CRATES; do
     total=$((total + found))
     [ "${ledger:-missing}" = "$found" ] || echo "columen/$crate: ledger ${ledger:-missing}, found $found" >>"$WORK/unsafe.log"
 done
+kernels=$total
+# Of a cell crate the whole directory is counted, its tests with it.
+for crate in $CELLS_UNSAFE; do
+    ledger=$(sed -n "s|^\*\*Unsafe in \`columen/$crate\`: \([0-9][0-9]*\)\*\*.*|\1|p" "$ROOT/columen/TRUSTED.md" | head -1)
+    found=$(unsafe_in "$ROOT/columen/$crate")
+    total=$((total + found))
+    [ "${ledger:-missing}" = "$found" ] || echo "columen/$crate: ledger ${ledger:-missing}, found $found" >>"$WORK/unsafe.log"
+done
 everywhere=$(unsafe_in "$ROOT/columen")
 planted=$(printf 'unsafe { x }\n// unsafe in a comment\n#[unsafe(no_mangle)]\n' >"$WORK/planted.rs"; unsafe_in "$WORK/planted.rs")
 if [ ! -s "$WORK/unsafe.log" ] && [ "$everywhere" = "$total" ] && [ "$total" -gt 0 ] && [ "$planted" = 2 ]; then
-    ok "unsafe code matches columen/TRUSTED.md ($total lines in four crates, none elsewhere)"
+    ok "unsafe code matches columen/TRUSTED.md ($kernels lines in the kernel's four crates, $((total - kernels)) in the cells' two, none elsewhere)"
 else
     [ ! -f "$WORK/unsafe.log" ] || cat "$WORK/unsafe.log"
-    bad "unsafe code differs from columen/TRUSTED.md (in the four crates $total, in all of columen $everywhere, planted $planted of 2)"
+    bad "unsafe code differs from columen/TRUSTED.md (in the named crates $total, in all of columen $everywhere, planted $planted of 2)"
 fi
 
 # Proof assumptions are counted against the ledger, so one cannot slip in.

@@ -179,6 +179,9 @@ static inline void
 grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue,
     u_int vmid)
 {
+	/* A queue the MEC does not have may select one that is in use. */
+	KASSERT(pipe < RDNA2_HQ_PIPES && queue < RDNA2_HQ_QUEUES,
+	    ("rdna2: select of pipe %u queue %u", pipe, queue));
 	gc_w(sc, GRBM_GFX_CNTL, (pipe & 3) | ((me & 3) << 2) |
 	    ((vmid & 0xf) << 4) | ((queue & 7) << 8));
 }

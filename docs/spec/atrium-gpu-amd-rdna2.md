@@ -433,6 +433,19 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   has none, or with the VM, which outlives every queue and binding.
 - **Queues** (`fe/queue.rs`): `QUEUE_CREATE` on a VM fd takes a free MEC1
   slot (5b; slot k is pipe k mod 4, queue k / 4) and gives a queue fd.
+  There are 15: gfx10.3's MEC1 has 4 pipes of 4 queues, and slot 0 is the
+  KIQ's. The driver took it for 8 a pipe until 2026-12-27, so a 16th queue
+  failed and cost a GPU reset charged to no one; now it gets `EBUSY`. The
+  number comes from a table by GC version (`rdna2_hq_queues`). At attach each
+  slot must take a queue (`rdna2_hq_slots_check`), or the client node is not
+  made (inject 0x8000000 fails the last one); root's sysctl
+  `slot_check` reads 0 if all did, else the first slot that failed. Test: `si_leftover slots`.
+  Selecting queue k + 4 reads queue k's registers, on all 15 slots (run
+  igpu-20261227T164012Z-turns), so a queue number past the table's can reach a
+  live queue. That fits the first failure seen, "pipe 0 queue 4 would not
+  drain before programming" (igpu-20261225T080932Z): pipe 0 queue 0 is the
+  KIQ's. It does not explain why pipe 3 queue 7 never read ACTIVE while pipe 3
+  queue 3 was idle (igpu-20261227T154730Z).
   Compute family, priority 0, kernel mode only (`USER_MODE` is
   `EOPNOTSUPP`: no MES). `QUEUE_SUBMIT` runs one IB under the VM's VMID,
   then a fence, with up to 16 out-syncobj points; in-dependencies are
@@ -1429,7 +1442,7 @@ field it asks takes the lower of the two); a jail's mints must name one
 nothing is charged, so a jail id handed out again starts clean (FreeBSD
 hands jail ids out in increasing order, so a reuse within the minute a ban
 lasts needs the id space to wrap). Over a limit the call fails `EDQUOT`.
-With a zero quota the limits are 1 GiB of BO pages, 8 of the 32 queue slots,
+With a zero quota the limits are 1 GiB of BO pages, 8 queues,
 4 of the 15 VMIDs and 4096 objects. A broker may ask other limits in
 `CLIENT_OPEN`'s quota: `system_bytes` + `vram_bytes` (one pool on the APU),
 `max_queues` (at most 32), `max_vms` (at most 15) and `max_syncobjs`, which

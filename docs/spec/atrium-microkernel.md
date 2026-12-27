@@ -610,6 +610,53 @@ width is tied to the largest call at compile time and a pair that does not
 fit is refused where it is stored; a written test resets memory with clean
 standing over 400 times; the proof.
 
+### 3.4b Taking memory back: what still names an object that is gone
+
+As built, 2026-12-27 (asked by the memory manager's design, review finding
+C-MM-1). A holder of an untyped capability lends the range, ends everything made
+from it with one `Revoke` of that capability, and lends it again. Every
+capability to an object of the range descends from the revoked one, so none is
+left. This section is about what is **not** such a capability and names an object
+of the range from outside. One rule covers all of it: **a link that is not a
+capability is cut when the last capability to its object goes, or it carries the
+object's birth stamp and is compared where it is used.** A stamp is a count that
+never repeats, so an object made later in the same place is not the one named.
+
+| What names it | What happens when the object goes |
+|---|---|
+| A ticket names a frame; a bound grant names an address space | Stamp, compared at `Map`: `NoRights`. The dead ticket stays in its slot, good for nothing; its holder deletes it. A mapping that is run goes with the frame's capability |
+| The trap page of an address space names a frame | Stamp, compared at `Map`. The registration is for the life of the space: no other frame is ever mapped in its place, so **the space can make no call again**. Trap pages do not come from memory that is lent and taken back while the space lives |
+| A thread's address space, root CNode, message buffer | The thread holds a child capability in a slot of its own, which the revoke empties. Without a space the thread is stopped when a core would run it; without a root it runs on and its calls answer `NotConfigured`; losing either ends its wait (`Cancelled`). Without a buffer it runs on |
+| A thread that waits at an endpoint or a notification | The wait ends (`PeerGone`) |
+| A Reply object that holds a caller | The call ends (`PeerGone`). A receiver that named the Reply object when it began to wait is given no caller with it: the name is looked up again at the meeting |
+| A caller in the range that an outside Reply object holds, or that waits at an outside endpoint | It is taken off; the Reply object is free |
+| A SchedContext bound to a thread, or its reserve | Both sides are cleared: the thread has none |
+| A SchedContext lent over calls | Called back first: the first lender's call ends (`Cancelled`), and neither it nor the server has the time |
+| A thread's fault endpoint and bound notification | Not links to an object: slot addresses, looked up at each use. Whatever is in the slot then is meant, so whoever refills the slot decides who hears |
+| An interrupt handler's notification, and its device | Child capabilities in the handler's own slots. **Without either the handler is bound to nothing, for good**; its entry and vector are free. A notification that a long-lived handler signals does not come from memory that is lent |
+| A mapping of a frame, by a processor or a device | Goes with the capability it was made through |
+| A page table installed in an outside space | Comes out of it; what was mapped through it is mapped no more |
+| A DMA domain with a device behind it | The device is attached to nothing and blocked |
+| A thread of other memory whose root CNode is of the range | Its zombie is set aside in its own memory (§3.3) and holds nothing of the range |
+
+**When the range is whole.** `Revoke` answers done only when every core and the
+IOMMU have answered the record of what it took. After that one thing can keep a
+piece of the range: the record of a call that another core has not finished.
+`Retype` answers `Busy` then, not `NoMemory`. It ends without the help of any
+cell: a core that runs a program is interrupted and answers in the kernel, and
+the IOMMU answers a command. The kernel has no answer to hardware that never
+answers: the call that waits does not end, and where no other core runs the
+machine stops.
+
+Tests (model and kernel side by side, `columen/lockstep/tests/lockstep.rs`):
+`no_thread_keeps_a_name_into_memory_that_was_taken_back`,
+`no_mapping_or_grant_…`, `no_interrupt_reaches_memory_…`,
+`a_range_taken_back_among_cores_is_busy_until_all_have_answered_and_then_whole`.
+Each makes the link, takes the range back, checks that all of it can be handed
+out, and makes an object of the same kind in the same place. The two slot
+addresses are in the random walks of faults and of bound receivers. The set-aside
+zombie is in `columen/model/tests/park.rs`.
+
 ### 3.5 Executable memory
 
 - **There is one ExecGrant object**, made at boot. Every right to make memory

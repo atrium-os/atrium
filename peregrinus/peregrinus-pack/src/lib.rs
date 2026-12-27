@@ -223,11 +223,22 @@ pub struct Extras {
     /// memory limit. The value is that limit in MiB, written as `[resources] memory`
     /// (peregrinus.md §10.14). Native lane only.
     pub start_programs_mb: Option<u32>,
+    /// The `network` capability the manifest asks for (the person is asked as for any app).
+    pub network: Network,
+}
+
+/// A bundle's `network` capability (portcullis.md): none, the jail's own loopback, or out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Network {
+    #[default]
+    None,
+    Loopback,
+    Full,
 }
 
 impl Default for Extras {
     fn default() -> Self {
-        Extras { link: RuntimeLink::Shared, system_fonts: false, start_programs_mb: None }
+        Extras { link: RuntimeLink::Shared, system_fonts: false, start_programs_mb: None, network: Network::None }
     }
 }
 
@@ -306,6 +317,11 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
     } else {
         String::new()
     };
+    let network_line = match extras.network {
+        Network::None => "",
+        Network::Loopback => "network = \"loopback\"\n",
+        Network::Full => "network = \"full\"\n",
+    };
     let resources_section = match extras.start_programs_mb {
         Some(mb) => format!("\n[resources]\nmemory = \"{mb}M\"\n"),
         None => String::new(),
@@ -319,6 +335,7 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
          \n\
          [capabilities]\n\
          syscalls = \"{class}\"\n\
+         {network_line}\
          {graphics_line}\
          {fonts_section}\
          {resources_section}\
