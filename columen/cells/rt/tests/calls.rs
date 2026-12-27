@@ -640,6 +640,16 @@ fn a_receive_is_a_message_bits_a_fault_or_an_error() {
     let got = hear();
     assert_eq!(got.heard, Err(Error::Unknown(1 << 34)));
     assert!(!got.replied && !got.caps_kept);
+    // Beside a mark that is unknown, the gift is still said.
+    let odd = Recorder::answering(vec![answer(
+        (1 << 34) | CAPS_KEPT | REPLIED,
+        0,
+        header,
+        [0; 6],
+    )]);
+    let got = ipc::recv(&Kernel::new(&odd), Cap::at(s(1)), Cap::at(s(2)), FOREVER);
+    assert!(matches!(got.heard, Err(Error::Unknown(_))));
+    assert!(got.caps_kept && !got.replied);
     assert!(matches!(hear().heard, Err(Error::BadAnswer(_))));
 }
 

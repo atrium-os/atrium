@@ -142,6 +142,9 @@ fn incoming(r: &Registers) -> Result<Incoming, Error> {
 
 fn heard(r: &Registers) -> Result<Heard, Error> {
     if r.info & NOTIFIED != 0 {
+        // `columen_abi::NOTIFIED`: "there are no words", no label and
+        // no capability, so the header is the mark alone; the bits
+        // are where a badge would be.
         if r.info != NOTIFIED {
             return Err(Error::BadAnswer(r.info));
         }
@@ -177,7 +180,9 @@ fn served(r: &Registers) -> Served {
             Err(Error::Unknown(r.trap))
         },
         replied: known && marks & REPLIED != 0,
-        caps_kept: known && marks & CAPS_KEPT != 0,
+        // Said even beside a mark this crate does not know: a server
+        // that stops there still learns its slots hold the gift.
+        caps_kept: marks & CAPS_KEPT != 0,
     }
 }
 

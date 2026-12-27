@@ -87,9 +87,10 @@ pub fn stop() -> ! {
 ///
 /// # Safety
 /// `address` is a multiple of 8 at which one frame of 4 KiB is mapped
-/// to be read and written for as long as the value is used, and that
+/// to be read and written **for the rest of the program**, and that
 /// frame is the buffer of the thread that uses the value and of no
-/// other thread.
+/// other thread. A cell that moves or unmaps its buffer must not have
+/// made this value for it: the lifetime is the program's.
 #[must_use]
 pub unsafe fn buffer_at(address: usize) -> Buffer<'static> {
     // SAFETY: by the function's contract 512 words are mapped there,
@@ -105,7 +106,7 @@ pub unsafe fn buffer_at(address: usize) -> Buffer<'static> {
 ///
 /// # Safety
 /// `address` is a multiple of 8 at which the kernel's rate page is
-/// mapped to be read for as long as the value is used.
+/// mapped to be read for the rest of the program.
 #[must_use]
 pub unsafe fn clock_at(address: usize) -> Clock<'static> {
     // SAFETY: by the function's contract the page's first words are
@@ -121,8 +122,9 @@ pub unsafe fn clock_at(address: usize) -> Clock<'static> {
 ///
 /// # Safety
 /// `address` is a multiple of 8 at which `count` words are mapped to
-/// be read for as long as the slice is used, in frames that are
-/// sealed or that nothing has mapped for writing.
+/// be read for the rest of the program, in frames that are sealed or
+/// that nothing has mapped for writing: a start record's frame is
+/// one its loader has already unmapped from itself.
 #[must_use]
 pub unsafe fn words_at(address: usize, count: usize) -> &'static [u64] {
     // SAFETY: by the function's contract.
