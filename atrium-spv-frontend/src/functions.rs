@@ -726,6 +726,7 @@ fn translate_inst(
                     .ok_or_else(|| FrontendError::Unsupported(format!(
                         "struct Store into untracked pointer id {ptr_id}"
                     )))?;
+                check_aggregate_leaves(pointee_id, types, constants)?;
                 if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
                     let target = PointerTarget::Indexed(&buf);
                     store_composite_ssa_fields(
@@ -987,6 +988,7 @@ fn translate_inst(
                     )?;
                 }
             } else {
+                check_aggregate_leaves(pointee_id, types, constants)?;
                 let fields = if let Some(buf) = idx_state.indexed_buf_ptrs.get(&src_id).cloned() {
                     load_indexed_struct_ssa(
                         pointee_id,
@@ -3272,6 +3274,9 @@ fn translate_inst(
                     )))?;
                 i += 2;
                 if is_composite {
+                    // TODO: a loop's struct Phi. The value from the back edge
+                    // is not translated yet; it needs its leaves' ids set
+                    // aside when the Phi is.
                     let agg = struct_ssa.get(&val_id).cloned().ok_or_else(|| FrontendError::Unsupported(format!(
                         "struct Phi value {val_id} is not defined before the Phi",
                     )))?;
@@ -4197,6 +4202,7 @@ fn translate_inst(
                                 "whole-struct Load on builtin block variable unsupported".into(),
                             ));
                         }
+                        check_aggregate_leaves(result_type_id, types, constants)?;
                         if need_acquire_fence {
                             insts.push(Inst {
                                 op: Op::MemoryBarrier,
@@ -10928,19 +10934,24 @@ fn local_type_size(
     constants: &ConstantContext,
     type_id: Word,
 ) -> Option<u32> {
-    let mut visiting = Vec::new();
-    local_type_size_inner(types, constants, type_id, &mut visiting, 0)
+    let mut sizes = HashMap::new();
+    local_type_size_inner(types, constants, type_id, &mut sizes, 0)
 }
 
 fn local_type_size_inner(
     types: &TypeContext,
     constants: &ConstantContext,
     type_id: Word,
-    visiting: &mut Vec<Word>,
+    sizes: &mut HashMap<Word, Option<u32>>,
     depth: u32,
 ) -> Option<u32> {
-    if depth >= MAX_LOCAL_TYPE_DEPTH || visiting.contains(&type_id) {
+    if depth >= MAX_LOCAL_TYPE_DEPTH {
         return None;
+    }
+    // Each type is walked once: nested structs that name their member type
+    // twice would otherwise take 2^depth steps.
+    if let Some(&known) = sizes.get(&type_id) {
+        return known;
     }
     if let Ok(t) = types.get(type_id) {
         use atrium_spv_ir::Type;
@@ -10961,7 +10972,8 @@ fn local_type_size_inner(
             }
         }
     }
-    visiting.push(type_id);
+    // Until it is known: a type that contains itself has no size.
+    sizes.insert(type_id, None);
     let res = (|| {
         let raw = types.get_raw(type_id).ok()?;
         match raw.class.opcode {
@@ -10979,13 +10991,13 @@ fn local_type_size_inner(
                         atrium_spv_ir::Op::ConstInt { value, .. }) => u32::try_from(*value).ok()?,
                     _ => return None,
                 };
-                local_type_size_inner(types, constants, elem, visiting, depth + 1)?.checked_mul(len)
+                local_type_size_inner(types, constants, elem, sizes, depth + 1)?.checked_mul(len)
             }
             SpvOp::TypeStruct => {
                 let mut total = 0u32;
                 for op in &raw.operands {
                     let Operand::IdRef(id) = op else { return None };
-                    let member_sz = local_type_size_inner(types, constants, *id, visiting, depth + 1)?;
+                    let member_sz = local_type_size_inner(types, constants, *id, sizes, depth + 1)?;
                     let align = member_sz.clamp(1, 16).next_power_of_two();
                     total = total.checked_next_multiple_of(align)?.checked_add(member_sz)?;
                 }
@@ -10994,8 +11006,75 @@ fn local_type_size_inner(
             _ => None,
         }
     })();
-    visiting.pop();
+    sizes.insert(type_id, res);
     res
+}
+
+/// Refuses a type whose value has more than [`MAX_AGGREGATE_LEAF_STORES`]
+/// leaves. Called before one is loaded or stored a leaf at a time: the count is
+/// the product of the nested lengths, so a few types can ask for billions.
+fn check_aggregate_leaves(
+    type_id: Word,
+    types: &TypeContext,
+    constants: &ConstantContext,
+) -> Result<(), FrontendError> {
+    aggregate_leaves(type_id, types, constants, &mut HashMap::new(), 0).map(|_| ())
+}
+
+/// Leaves of a value of `type_id`, at most [`MAX_AGGREGATE_LEAF_STORES`]. An
+/// aggregate without any counts as one: it is still walked.
+fn aggregate_leaves(
+    type_id: Word,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    counts: &mut HashMap<Word, usize>,
+    depth: u32,
+) -> Result<usize, FrontendError> {
+    if types.get(type_id).is_ok() {
+        return Ok(1);
+    }
+    if let Some(&known) = counts.get(&type_id) {
+        return Ok(known);
+    }
+    if depth >= MAX_LOCAL_TYPE_DEPTH {
+        return Err(FrontendError::Unsupported("aggregate type nesting depth exceeded".into()));
+    }
+    let too_many = || FrontendError::Unsupported(format!(
+        "aggregate type {type_id} has more than {MAX_AGGREGATE_LEAF_STORES} leaves"
+    ));
+    let raw = types.get_raw(type_id)?;
+    let count = match (raw.class.opcode, raw.operands.as_slice()) {
+        (SpvOp::TypeArray, [Operand::IdRef(elem), Operand::IdRef(len_id), ..]) => {
+            let len = match constants.get(*len_id).map(|c| &c.kind) {
+                Some(ConstantKind::Scalar(Op::ConstInt { value, .. })) => usize::try_from(*value).ok(),
+                _ => None,
+            }.ok_or_else(|| FrontendError::Unsupported(format!(
+                "array type {type_id} length is not a constant"
+            )))?;
+            aggregate_leaves(*elem, types, constants, counts, depth + 1)?
+                .checked_mul(len)
+                .ok_or_else(too_many)?
+        }
+        (SpvOp::TypeStruct, members) => {
+            let mut sum = 0usize;
+            for member in members {
+                let Operand::IdRef(id) = member else { continue };
+                sum = sum
+                    .checked_add(aggregate_leaves(*id, types, constants, counts, depth + 1)?)
+                    .filter(|&n| n <= MAX_AGGREGATE_LEAF_STORES)
+                    .ok_or_else(too_many)?;
+            }
+            sum
+        }
+        (other, _) => return Err(FrontendError::Unsupported(format!(
+            "value of type {type_id} ({other:?}) can't be split into members"
+        ))),
+    }.max(1);
+    if count > MAX_AGGREGATE_LEAF_STORES {
+        return Err(too_many());
+    }
+    counts.insert(type_id, count);
+    Ok(count)
 }
 
 #[allow(clippy::too_many_arguments)]

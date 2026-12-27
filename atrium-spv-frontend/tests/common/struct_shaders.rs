@@ -140,3 +140,77 @@ pub fn copies_nested_struct(pad: u32) -> Vec<u8> {
     b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
     bytes(b)
 }
+
+/// How [`big_values`] uses its value.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub enum Use {
+    Store,
+    Load,
+    CopyMemory,
+}
+
+/// `lengths` are those of an array nest of float, outermost last: a value of
+/// it is stored, loaded or copied whole, between two local variables.
+#[allow(dead_code)]
+pub fn big_values(lengths: &[u32], how: Use) -> Vec<u8> {
+    let mut b = start();
+    let void = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let u32_t = b.type_int(32, 0);
+    let main_t = b.type_function(void, []);
+    let mut value = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let mut nest = vec![f32_t];
+    for &len in lengths {
+        let n = b.constant_bit32(u32_t, len);
+        let elem = *nest.last().unwrap();
+        nest.push(b.type_array(elem, n));
+    }
+    let whole = *nest.last().unwrap();
+    // Workgroup memory: a function's own is too small for the largest.
+    let ptr = b.type_pointer(None, StorageClass::Workgroup, whole);
+    let x = b.variable(ptr, None, StorageClass::Workgroup, None);
+    let y = b.variable(ptr, None, StorageClass::Workgroup, None);
+    let main = b.begin_function(void, None, FunctionControl::NONE, main_t).unwrap();
+    b.begin_block(None).unwrap();
+    match how {
+        Use::Store => {
+            for (k, &len) in lengths.iter().enumerate() {
+                value = b.composite_construct(nest[k + 1], None, vec![value; len as usize]).unwrap();
+            }
+            b.store(x, value, None, []).unwrap();
+        }
+        Use::Load => {
+            b.load(whole, None, x, None, []).unwrap();
+        }
+        Use::CopyMemory => b.copy_memory(y, x, None, None, []).unwrap(),
+    }
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+    b.execution_mode(main, ExecutionMode::LocalSize, [1, 1, 1]);
+    bytes(b)
+}
+
+/// A local variable of a struct whose two members are structs whose two
+/// members are ..., `depth` deep around nothing.
+#[allow(dead_code)]
+pub fn doubling_struct(depth: u32) -> Vec<u8> {
+    let mut b = start();
+    let void = b.type_void();
+    let main_t = b.type_function(void, []);
+    let mut t = b.type_struct([]);
+    for _ in 0..depth {
+        t = b.type_struct([t, t]);
+    }
+    let ptr = b.type_pointer(None, StorageClass::Function, t);
+    let main = b.begin_function(void, None, FunctionControl::NONE, main_t).unwrap();
+    b.begin_block(None).unwrap();
+    let x = b.variable(ptr, None, StorageClass::Function, None);
+    b.load(t, None, x, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+    b.execution_mode(main, ExecutionMode::LocalSize, [1, 1, 1]);
+    bytes(b)
+}
