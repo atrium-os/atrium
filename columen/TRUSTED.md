@@ -95,8 +95,9 @@ What runs above the kernel is not part of what is trusted here: a wrong line in 
 harms the cell it runs in. It is counted all the same, by the same rule, over the
 whole directory of the crate, tests included:
 
-**Unsafe in `columen/cells/rt`: 32** lines (2 of them in its tests).
-**Unsafe in `columen/cells/root`: 2** lines.
+**Unsafe in `columen/cells/rt`: 51** lines (2 of them in its tests).
+**Unsafe in `columen/cells/root`: 8** lines.
+**Unsafe in `columen/cells/probe`: 2** lines.
 
 Of the architecture crate's, eight came with more processors (step H4; two of them are `Io::halt`, for a core that stops where it has only the ports, and `Io::read_word`, which reads the power management timer's count): `lock.rs`
 shares a value between cores (`unsafe impl Sync`) and makes a reference to it from

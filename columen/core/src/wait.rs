@@ -180,6 +180,24 @@ pub enum Answered {
     /// let go with the reason as its answer; the capabilities are
     /// where they were.
     WithoutCapabilities,
+    /// There was no caller: its call had ended. Never what
+    /// [`Kernel::reply`] answers, which refuses such an answer with
+    /// `ReplyUsed`; it is what a `ReplyRecv` makes of that refusal
+    /// (review findings C-L-6, C-IPC-8).
+    Nobody,
+}
+
+impl Answered {
+    /// What a status word says of an answer that went so, beside how
+    /// the receive after it ended.
+    #[must_use]
+    pub const fn marks(self) -> u64 {
+        match self {
+            Answered::Whole => columen_abi::REPLIED,
+            Answered::WithoutCapabilities => columen_abi::REPLIED | columen_abi::CAPS_KEPT,
+            Answered::Nobody => columen_abi::ANSWER_LOST,
+        }
+    }
 }
 
 type Items = [Option<(SlotName, Give)>; MAX_MESSAGE_CAPS];
@@ -626,26 +644,25 @@ impl<M: Mem> Kernel<M> {
         Ok(thread::HEARD.get(self.thread_load(t, thread::FAULTS)?) != 0)
     }
 
-    /// Whether the thread has yet to be told that the answer of its
-    /// last `ReplyRecv` went without what it carried.
-    ///
-    /// # Errors
-    /// `NoMemory`.
-    pub fn kept_of(&self, t: Header) -> Result<bool, Fault> {
-        t.kept(&self.mem)
-    }
-
-    /// The answer the thread just made went without what it carried
-    /// ([`Answered::WithoutCapabilities`]) and its receive follows:
-    /// the thread is told with how that receive ends, by the
-    /// hardware layer, when the core hands it the answer. `false`
-    /// takes it back, for a receive that was refused at once, whose
-    /// refusal the caller of this says it beside.
+    /// How the answer of the thread's last `ReplyRecv` went, where it
+    /// has yet to be told: `Whole` is nothing to tell.
     ///
     /// # Errors
     /// `Corrupt` if `t` is not a thread; `NoMemory`.
-    pub fn say_kept(&mut self, t: Header, kept: bool) -> Result<(), Fault> {
-        t.set_kept(&mut self.mem, kept)
+    pub fn untold_of(&self, t: Header) -> Result<Answered, Fault> {
+        t.untold(&self.mem)
+    }
+
+    /// The answer the thread just made went as `answered` says and
+    /// its receive follows: the thread is told with how that receive
+    /// ends, by the hardware layer, when the core hands it the
+    /// answer. `Whole` takes it back, for a receive that was refused
+    /// at once, whose refusal the caller of this says it beside.
+    ///
+    /// # Errors
+    /// `Corrupt` if `t` is not a thread; `NoMemory`.
+    pub fn tell_later(&mut self, t: Header, answered: Answered) -> Result<(), Fault> {
+        t.set_untold(&mut self.mem, answered)
     }
 
     fn set_heard(&mut self, t: Header, heard: bool) -> Result<(), Fault> {

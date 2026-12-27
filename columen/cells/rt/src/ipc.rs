@@ -9,7 +9,8 @@ use crate::memory::Untypeds;
 use crate::slots::Slots;
 use crate::{judged, Error, Gate, Registers};
 use columen_abi::{
-    fault, Fault, MessageInfo, SlotAddr, Transfer, Trap, CAPS_KEPT, FAULT_REPORT, NOTIFIED, REPLIED,
+    fault, Fault, MessageInfo, SlotAddr, Transfer, Trap, ANSWER_LOST, CAPS_KEPT, FAULT_REPORT,
+    NOTIFIED, REPLIED,
 };
 
 /// A message to send.
@@ -115,23 +116,26 @@ pub struct Served {
     pub heard: Result<Heard, Error>,
     /// With an error: the answer of this `ReplyRecv` was delivered
     /// and the Reply object is free, so the trap is not to be made
-    /// again as it was; go on with `Recv`. An error without this came
-    /// with no answer delivered. **Without an error it says nothing**:
-    /// a receive that succeeds looks the same whether the answer
-    /// before it was delivered or its caller had gone. Who has to
-    /// know uses [`hand_over`].
+    /// again as it was; go on with `Recv`. Without an error the kernel
+    /// says only what did not go whole: with neither this nor
+    /// `answer_lost` the answer was delivered whole.
     pub replied: bool,
     /// The caller of the answer just given could not take it as sent
     /// and was let go with the reason; every capability the answer
     /// named is still the server's. Look at this before handling what
     /// was heard.
     pub caps_kept: bool,
+    /// The answer just given found nobody: its caller had gone, and
+    /// every capability it named is still the server's. Said with an
+    /// error and without one, as `caps_kept` is.
+    pub answer_lost: bool,
 }
 
-/// The low half of a status word is the status; the kernel's two
+/// The low half of a status word is the status; the kernel's
 /// marks are above it.
 const STATUS: u64 = 0xffff_ffff;
-const _: () = assert!(REPLIED & STATUS == 0 && CAPS_KEPT & STATUS == 0);
+const MARKS: u64 = REPLIED | CAPS_KEPT | ANSWER_LOST;
+const _: () = assert!(MARKS & STATUS == 0);
 
 fn load<G: Gate>(k: &Kernel<'_, G>, r: &mut Registers, message: &Message<'_>) -> Result<(), Error> {
     let words = u8::try_from(message.words.len()).map_err(|_| Error::TooLong)?;
@@ -194,7 +198,7 @@ fn heard(r: &Registers) -> Result<Heard, Error> {
 
 fn served(r: &Registers) -> Served {
     let marks = r.trap & !STATUS;
-    let known = marks & !(REPLIED | CAPS_KEPT) == 0;
+    let known = marks & !MARKS == 0;
     Served {
         heard: if known {
             judged(r.trap & STATUS).and_then(|()| heard(r))
@@ -205,6 +209,7 @@ fn served(r: &Registers) -> Served {
         // Said even beside a mark this crate does not know: a server
         // that stops there still learns its slots hold the gift.
         caps_kept: marks & CAPS_KEPT != 0,
+        answer_lost: marks & ANSWER_LOST != 0,
     }
 }
 
@@ -321,11 +326,11 @@ impl Nobody {
 /// became of the answer: for one that hands over a capability, after
 /// which the server has to know whether it did.
 ///
-/// There is no trap that only answers, and a `ReplyRecv` whose
-/// receive half succeeds does not tell a delivered answer from one
-/// whose caller had gone. So this receives, without waiting, at
-/// [`Nobody`]. That always ends in `NotReady`, and beside an error the
-/// kernel says whether the answer was delivered.
+/// There is no trap that only answers, and what became of the answer
+/// of a `ReplyRecv` comes with whatever its receive ends with, which
+/// may be long after. So this receives, without waiting, at
+/// [`Nobody`]. That always ends in `NotReady`, and beside it the
+/// kernel says how the answer went.
 ///
 /// # Errors
 /// [`Error::TooLong`] or [`Error::NoBuffer`], before any trap; the
@@ -346,7 +351,9 @@ pub fn hand_over<G: Gate>(
         Err(e) if e != quiet => Err(e),
         Err(_) if served.caps_kept => Ok(HandedOver::Kept),
         Err(_) if served.replied => Ok(HandedOver::Whole),
-        Err(_) => Ok(HandedOver::Nobody),
+        Err(_) if served.answer_lost => Ok(HandedOver::Nobody),
+        // It says what became of every answer.
+        Err(_) => Err(Error::BadAnswer(1)),
     }
 }
 

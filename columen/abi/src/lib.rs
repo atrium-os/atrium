@@ -47,23 +47,13 @@ pub const MAX_TRANSFER_CAPS: u8 = 3;
 
 const _: () = assert!(REGISTER_WORDS <= MAX_MESSAGE_WORDS);
 
-/// The result word of an answer (`ReplyRecv`, and the reply half
-/// alone) that was delivered without its capabilities: the caller
-/// could not take them as it was then (its slots gone, full or out of
-/// reach, or not what it accepts), was let go with that error, and the
-/// capabilities are where the server had them. A success, not an
-/// error: the Reply object is free and the server goes on to its next
-/// receive (review finding C-K4-1). An answer delivered whole is 0.
-pub const ANSWERED_WITHOUT_CAPS: u64 = 1;
-
 /// Set in the status word of a `ReplyRecv` that ends with an error
 /// (or `Preempted`) in its receive half: the answer was delivered
 /// and the Reply object is free, so the trap is not to be made again
-/// as it was; the server goes on with `Recv`. An error without it
-/// came with no answer delivered: it is the reply half's and nothing
-/// has changed, or the answer found nobody (the caller's call had
-/// ended), which is no error of the server's, and it is the receive
-/// half's. Either way the same trap may be made again.
+/// as it was; the server goes on with `Recv`. An error with
+/// [`ANSWER_LOST`] in its place is the receive half's too, after an
+/// answer that found nobody. An error with neither is the reply
+/// half's, and nothing has changed.
 pub const REPLIED: u64 = 1 << 32;
 
 /// Set by the kernel alone, always beside [`REPLIED`], in a status
@@ -79,6 +69,19 @@ pub const REPLIED: u64 = 1 << 32;
 /// of a receive that ended at once (review finding C-IPC-5). A
 /// server looks at this bit before it handles what it received.
 pub const CAPS_KEPT: u64 = 1 << 33;
+
+/// Set by the kernel alone, never beside [`REPLIED`], in a status
+/// word a server has after a `ReplyRecv` whose answer found nobody:
+/// the Reply object is one, and holds no caller, because the call had
+/// ended (a deadline, a cancelled wait, a thread that is gone) or was
+/// answered before. The Reply object is free, and every capability
+/// the answer named is still in the server's slot. That is no error of
+/// the server's: the receive half is made all the same (review finding
+/// C-L-6), and this bit comes as [`CAPS_KEPT`] does, once, with
+/// whatever that receive answers the server with (review finding
+/// C-IPC-8). So a status with neither bit and no error says that the
+/// answer before it was delivered whole.
+pub const ANSWER_LOST: u64 = 1 << 34;
 
 /// Set in the header of a message that reports a thread's fault
 /// (spec §4.3a), by the kernel alone: a header with it is refused from
