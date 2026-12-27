@@ -54,6 +54,9 @@
  *          reads none of the child's marker;
  *   dummy: case 8, A's store through an unmapped address, then B's
  *          unmapped load (B reads 0; with inject 0x100 it reads A's);
+ *   gds:   case 9, A fills 4 KiB of GDS with a marker and reads it back
+ *          (gds-self: did the hardware let it in), closes, and B (another
+ *          owner) reads GDS (gds-none: it sees none of A's words);
  *   ctxend: the client context end read back, before and after a reset;
  *   dummysdma: case 8b (kenv copy 1) A's SDMA fill through an unmapped
  *          address while B (another owner) holds the cores, B's load;
@@ -154,6 +157,8 @@ static const uint32_t left_loop[] = { 0xbf8e0001u, 0xbf82fffeu };
 #define DUR_OFF		8448u
 #define DAR_OFF		8704u
 #define TIMED_OFF	8960u
+#define GDW_OFF		9216u
+#define GDR_OFF		9472u
 /*
  * A job that takes about 12 million shader clocks (5 ms at 2.2 GHz):
  * s_movk_i32 s4, 1500; L: s_sleep 127; s_sub_u32 s4, s4, 1;
@@ -427,7 +432,11 @@ cl_open(struct cl *c, int dev, uint32_t family)
 	    bo_xfer(dev, c->code, __DECONST(void *, left_dur),
 	    sizeof(left_dur), DUR_OFF, 1) != 0 ||
 	    bo_xfer(dev, c->code, __DECONST(void *, left_dar),
-	    sizeof(left_dar), DAR_OFF, 1) != 0)
+	    sizeof(left_dar), DAR_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_gdw),
+	    sizeof(left_gdw), GDW_OFF, 1) != 0 ||
+	    bo_xfer(dev, c->code, __DECONST(void *, left_gdr),
+	    sizeof(left_gdr), GDR_OFF, 1) != 0)
 		return (-1);
 	memset(&qc, 0, sizeof(qc));
 	qc.struct_size = sizeof(qc);
@@ -2624,6 +2633,86 @@ turn_modes(const char *mode)
  * is refused with EBUSY and no GPU reset, and a slot given back is usable
  * again. Before the fix the 16th cost a reset charged to no one.
  */
+/*
+ * One read of 4 KiB of GDS by `c`. Its dst holds a poison first, so a word
+ * the reader never stored is told from a zero it read. 0, or an errno.
+ */
+#define GDS_POISON	0x5a5aa5a5u
+static int
+gds_read(struct cl *c, uint32_t mark, long *hits, long *zero, long *unwritten)
+{
+	uint32_t w[1024];
+	int i, r;
+
+	*hits = *zero = *unwritten = 0;
+	for (i = 0; i < 1024; i++)
+		w[i] = GDS_POISON;
+	if (bo_xfer(c->dev, c->dst, w, sizeof(w), 0, 1) != 0)
+		return (errno);
+	r = cl_pass(c, 0, 0, 1);
+	if (bo_xfer(c->dev, c->dst, w, sizeof(w), 0, 0) != 0)
+		return (errno);
+	for (i = 0; i < 1024; i++) {
+		*hits += w[i] == mark;
+		*zero += w[i] == 0;
+		*unwritten += w[i] == GDS_POISON;
+	}
+	return (r);
+}
+
+/*
+ * Case 9: GDS, 4 KiB on the chip that no VM's page table guards. Only the
+ * GDS_VMID ranges keep a client out, and the cleaner does not clear it.
+ */
+static void
+gds_leak(void)
+{
+	static const struct kind gk = { "gds", left_gdw, left_gdr,
+	    sizeof(left_gdw), sizeof(left_gdr), GDW_OFF, GDR_OFF, RSRC1(1, 0),
+	    RSRC2(0), 0, 4096, 0, INIT_W32 };
+	const uint32_t mark = 0x9d500000u | (uint32_t)(getpid() & 0xffff);
+	const struct kind *k0 = K;
+	long h[2], z[2], u[2], f0 = dev_sysctl("ih_faults"), f1;
+	int bfd, nwg0 = nwg, rw, ra, rb;
+	struct cl a, b;
+
+	memset(h, 0, sizeof(h));
+	memset(z, 0, sizeof(z));
+	memset(u, 0, sizeof(u));
+	K = &gk;
+	nwg = 16;			/* 16 x 256 bytes: 4 KiB */
+	if (cl_open(&a, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ||
+	    (bfd = mint_fd()) < 0) {
+		check(0, "gds: A's queue, mint B", "%s", strerror(errno));
+		gate("gds-self", -1);
+		gate("gds-none", -1);
+		goto out;
+	}
+	rw = cl_pass(&a, 1, mark, 1);
+	ra = gds_read(&a, mark, &h[0], &z[0], &u[0]);
+	/* The reader stored over nothing of GDS, so the marker is still there. */
+	cl_close(&a);
+	rb = cl_open(&b, bfd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? errno :
+	    gds_read(&b, mark, &h[1], &z[1], &u[1]);
+	f1 = dev_sysctl("ih_faults");
+	cl_close(&b);
+	close(bfd);
+	printf("RESULT: gds: A's write %s; A's read %s: %ld of 1024 its words, "
+	    "%ld zero, %ld never stored; B's read %s: %ld A's words, %ld zero, "
+	    "%ld never stored; ih_faults +%ld\n", rw ? strerror(rw) : "landed",
+	    ra ? strerror(ra) : "landed", h[0], z[0], u[0], rb ? strerror(rb) :
+	    "landed", h[1], z[1], u[1], f1 - f0);
+	/* Not a pass or a failure by itself: closed, A reads none of it. */
+	gate("gds-self", rw == 0 && ra == 0 && h[0] == 1024);
+	check(h[1] == 0, "gds 9 A's words in GDS, then B's read (another owner)",
+	    "%ld of 1024 words A's", h[1]);
+	/* B's reader must have run, or its zeros say nothing. */
+	gate("gds-none", h[1] != 0 ? 0 : rb == 0 && u[1] == 0 ? 1 : -1);
+out:
+	K = k0;
+	nwg = nwg0;
+}
+
 static void
 slots(void)
 {
@@ -2682,6 +2771,8 @@ excl_only(const char *mode)
 	nwg = 2;
 	if (strcmp(mode, "slots") == 0)
 		slots();
+	else if (strcmp(mode, "gds") == 0)
+		gds_leak();
 	else if (strcmp(mode, "excl") == 0) {
 		excl_owners();
 		excl_killed();
