@@ -5747,6 +5747,20 @@ Review of 2de36fe (no High). Asked for and built:
     any summary; the stop's own line is the evidence), and the
     second reading of the time within one interrupt's entry
     (`interrupted`) is not preceded by a look at the register.
+    Under KVM (three runs at e66c3d2e, the box's Ryzen 9 9900X,
+    which has the register, as its guests do): the machine
+    stopped in all six boots of the two images, said by core 1
+    with that line. Two checks of each run missed all the same:
+    the core that stops the machine wrote without the serial
+    line's turn, the boot core was writing the first program's
+    lines at that moment, and the two came out mixed byte by
+    byte (the software machine never showed it; `--smoke-back`
+    stops at the same place and passed nine boots by luck).
+    Built for it (mine, Low, not reviewed): the core that claims
+    the stop takes the turn before its first line and keeps it
+    (`said_first`); it waits for the turn as long as a line does
+    and no longer, so a core that died with the turn still holds
+    nothing up.
     Under KVM (three boots at 34c12a05, Vaahana aea4980, load
     under 1.5): the counter set back stopped the machine in all
     three, said by core 1. Two runs 239 of 239; the third missed
