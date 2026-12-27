@@ -59,6 +59,8 @@ hq_gart(const struct rdna2_hq *q, u_int page)
 static volatile uint32_t *
 hq_wb(const struct rdna2_hq *q)
 {
+	KASSERT(q->page[HQ_WB] != NULL, ("rdna2: a queue's fence page read "
+	    "after its pages were given back"));
 	return (q->page[HQ_WB]);
 }
 
@@ -775,7 +777,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 bool
 rdna2_hq_done(struct rdna2_hq *q, uint32_t seq)
 {
-	return ((int32_t)(rdna2_hq_fence(q) - seq) >= 0);
+	return ((int32_t)(rdna2_hq_landed(q) - seq) >= 0);
 }
 
 /*
@@ -783,7 +785,7 @@ rdna2_hq_done(struct rdna2_hq *q, uint32_t seq)
  * the GPU writes the word.
  */
 uint32_t
-rdna2_hq_fence(const struct rdna2_hq *q)
+rdna2_hq_landed(const struct rdna2_hq *q)
 {
 	if (q->ended)
 		return (q->end_fence);
@@ -940,7 +942,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_lock(&sc->hq_mtx);
 	if (q->gfx) {
 		if ((err = gq_unmap(sc, q, 0)) != 0) {
-			fence = rdna2_hq_fence(q);	/* before the kill */
+			fence = rdna2_hq_landed(q);	/* before the kill */
 			killed = true;
 			sq_kill_vmid(sc, q->vmid);
 			err = gq_unmap(sc, q, 1);
@@ -951,7 +953,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
-		fence = rdna2_hq_fence(q);	/* before the kill */
+		fence = rdna2_hq_landed(q);	/* before the kill */
 		killed = true;
 		(void)rdna2_rlc_safe_mode(sc, true);
 		grbm_select(sc, 0, 0, 0, 0);
@@ -960,7 +962,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
 			atomic_store_rel_32(&hq_wb(q)[WB_FENCE / 4], q->seq);
 		if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
-			fence = rdna2_hq_fence(q);
+			fence = rdna2_hq_landed(q);
 		err = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 		(void)rdna2_rlc_safe_mode(sc, false);
 		device_printf(sc->dev, "hq: pipe %u queue %u stop: drain timed "
@@ -980,7 +982,7 @@ out:
 	if (sc->hq_live[q->slot] == q)
 		sc->hq_live[q->slot] = NULL;
 	q->live = false;
-	rdna2_hq_end(q, q, killed ? fence : rdna2_hq_fence(q));
+	rdna2_hq_end(q, q, killed ? fence : rdna2_hq_landed(q));
 	mtx_unlock(&sc->hq_mtx);
 }
 
