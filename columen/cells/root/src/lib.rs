@@ -1,0 +1,317 @@
+//! The root task (design: `docs/spec/columen-cells.md` §4): the
+//! first program, and the root of authority. It takes what the
+//! kernel hands it, keeps the ledger of what it gave to whom, and is
+//! told of the faults of every thread it started.
+//!
+//! The program is `src/main.rs`; what it is made of is here, where a
+//! host can test it.
+#![no_std]
+
+pub mod grants;
+#[cfg(feature = "test-kernel")]
+pub mod second;
+#[cfg(feature = "test-kernel")]
+pub mod tour;
+
+use columen_abi::boot::What;
+use columen_abi::FOREVER;
+use columen_rt::arch::x86_64::Seed;
+use columen_rt::cap::{
+    CNode, Cap, Endpoint, ExecGrant, IommuControl, IrqControl, Kernel, Reply, Sched, SchedControl,
+    Space as SpaceKind, Thread,
+};
+use columen_rt::clock::Clock;
+use columen_rt::ipc::{self, Heard, Incoming, Message, Report, Served};
+use columen_rt::memory::{Space, Untypeds, BUSY_TRIES, MOST_BLOCKS};
+use columen_rt::slots::Slots;
+use columen_rt::start::{own_buffer, Boot};
+use columen_rt::{again, Error, Gate};
+use grants::{Grants, GRANT_SLOT_BITS};
+
+// Another crate of a build must not turn the test kernel's trap on
+// unseen: what the runtime was built for is what this was built for.
+const _: () = assert!(columen_rt::TEST_KERNEL == cfg!(feature = "test-kernel"));
+
+/// Where the root task maps its message buffer: above everything the
+/// kernel maps for it (`columen_kernel::first` ends below), which the
+/// kernel would refuse to map over.
+pub const BUFFER_AT: u64 = 0x5000_0000;
+
+/// The most cells the root task looks after. It starts the few
+/// everything else is started by, not every cell of a system.
+pub const MOST_CELLS: usize = 16;
+
+/// The label of the answer to a call the root task does not serve.
+pub const NOT_SERVED: u16 = 0xffff;
+
+/// A cell the root task started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Cell {
+    /// Its number: the badge its calls and its faults come with.
+    pub number: u64,
+    /// Its thread.
+    pub thread: Cap<Thread>,
+    /// The time it runs on.
+    pub sched: Cap<Sched>,
+    /// The slot, in the root task's own CNode, of the CNode with the
+    /// capabilities to what the cell is made of. It is made from the
+    /// cell's memory and ends with it.
+    pub parts: u32,
+    /// The slot, likewise, of the cell's own CNode: a CNode is
+    /// written to only through a capability in the root CNode.
+    pub cnode: u32,
+    /// The fault it was stopped for.
+    pub stopped: Option<Report>,
+}
+
+/// What the root task was woken for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// A call, or a message that wants no answer. The next
+    /// [`Root::next`] is to bring the answer.
+    Called(Incoming),
+    /// A cell's fault. It is stopped and has no time.
+    Stopped(Report),
+    /// A fault with a number no cell has.
+    Stranger(Report),
+}
+
+/// The root task's own capabilities, as the kernel put them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Own {
+    /// Its CNode, which every slot address begins at.
+    pub root: Cap<CNode>,
+    /// Its thread.
+    pub thread: Cap<Thread>,
+    /// The right to give time.
+    pub sched_control: Cap<SchedControl>,
+    /// The right to vouch for code.
+    pub exec: Cap<ExecGrant>,
+    /// The right to put devices behind domains.
+    pub iommu: Cap<IommuControl>,
+    /// The right to give interrupts.
+    pub irq: Cap<IrqControl>,
+    /// The core it runs on.
+    pub core: u32,
+}
+
+/// The root task.
+pub struct Root<'a, G: Gate> {
+    /// The way into the kernel, with the message buffer.
+    pub k: Kernel<'a, G>,
+    /// What the kernel gave it.
+    pub own: Own,
+    /// The slots of its CNode with nothing in them.
+    pub slots: Slots,
+    /// Its memory.
+    pub memory: Untypeds<MOST_BLOCKS>,
+    /// Its address space.
+    pub space: Space,
+    /// What it gave.
+    pub grants: Grants,
+    /// Where every cell's faults and calls arrive.
+    pub endpoint: Cap<Endpoint>,
+    /// Who is being served.
+    pub reply: Cap<Reply>,
+    /// The words the kernel drew for it, for whoever comes to need
+    /// them: nobody does yet.
+    pub seed: Seed,
+    /// The time, if the kernel knows the counter's rate.
+    pub clock: Option<Clock<'static>>,
+    cells: [Option<Cell>; MOST_CELLS],
+}
+
+impl<'a, G: Gate> Root<'a, G> {
+    /// Take over what the kernel handed the program: the random
+    /// words, a message buffer, a CNode for grants, an endpoint for
+    /// faults.
+    ///
+    /// # Errors
+    /// `EmptySlot` if the boot information lacks something it always
+    /// has, or gives no memory or no slots; the kernel's.
+    pub fn begin(mut boot: Boot, gate: &'a G) -> Result<Root<'a, G>, Error> {
+        let lacking = Error::Kernel(columen_abi::Error::EmptySlot);
+        let slot = |what| boot.slot(what).ok_or(lacking);
+        let own = Own {
+            root: Cap::at(slot(What::Root)?),
+            thread: Cap::at(slot(What::Thread)?),
+            sched_control: Cap::at(slot(What::SchedControl)?),
+            exec: Cap::at(slot(What::ExecGrant)?),
+            iommu: Cap::at(slot(What::IommuControl)?),
+            irq: Cap::at(slot(What::IrqControl)?),
+            core: boot.info().header().boot_core,
+        };
+        let space: Cap<SpaceKind> = Cap::at(slot(What::Space)?);
+        let mut slots = Slots::of_boot(boot.info()).ok_or(lacking)?;
+        let memory = Untypeds::of_boot(boot.info()).ok_or(lacking)?;
+        let mut space = Space::new(space);
+
+        let k = Kernel::new(gate);
+        let seed = boot.seed(&k)?;
+        let buffer = own_buffer(&k, &memory, &mut slots, &mut space, own.thread, BUFFER_AT)?;
+        let k = k.with(buffer);
+
+        let (index, at) = slots.take().ok_or(Error::NoSlot)?;
+        memory.make_at::<CNode, G>(&k, at, GRANT_SLOT_BITS)?;
+        let grants = Grants::over(index).ok_or(Error::NoSlot)?;
+        let endpoint = memory.make(&k, &mut slots, 0)?;
+        let reply = memory.make(&k, &mut slots, 0)?;
+        Ok(Root {
+            k,
+            own,
+            slots,
+            memory,
+            space,
+            grants,
+            endpoint,
+            reply,
+            seed,
+            clock: boot.clock(),
+            cells: [None; MOST_CELLS],
+        })
+    }
+
+    /// Answer the last caller with `answer`, if there was one, and
+    /// wait until the time counter reaches `deadline` for a call or a
+    /// fault. A cell that faulted is stopped and its time taken off
+    /// it before this returns: stop and say is all the policy there
+    /// is here, and starting it again is the supervisor's.
+    ///
+    /// # Errors
+    /// The kernel's. The answer is not to be given again: it was
+    /// taken, or its caller has gone.
+    pub fn next(&mut self, answer: Option<&Message<'_>>, deadline: u64) -> Result<Event, Error> {
+        let served: Served = match answer {
+            Some(answer) => ipc::reply_recv(&self.k, self.reply, self.endpoint, answer, deadline)?,
+            None => ipc::recv(&self.k, self.endpoint, self.reply, deadline),
+        };
+        match served.heard? {
+            Heard::Message(message) => Ok(Event::Called(message)),
+            Heard::Fault(report) => self.fault(report),
+            // The root task's thread is bound to no notification.
+            Heard::Notified(bits) => Err(Error::BadAnswer(bits)),
+        }
+    }
+
+    /// Stop the cell that faulted.
+    fn fault(&mut self, report: Report) -> Result<Event, Error> {
+        let k = self.k;
+        let Some(cell) = self
+            .cells
+            .iter_mut()
+            .flatten()
+            .find(|c| c.number == report.badge)
+        else {
+            return Ok(Event::Stranger(report));
+        };
+        cell.stopped = Some(report);
+        stop(&k, cell)?;
+        Ok(Event::Stopped(report))
+    }
+
+    /// Look after a cell from now on.
+    ///
+    /// # Errors
+    /// [`Error::NoSlot`] if there are as many as there can be, or one
+    /// has the number.
+    pub fn look_after(&mut self, cell: Cell) -> Result<(), Error> {
+        if self.cell(cell.number).is_some() {
+            return Err(Error::NoSlot);
+        }
+        let place = self
+            .cells
+            .iter_mut()
+            .find(|c| c.is_none())
+            .ok_or(Error::NoSlot)?;
+        *place = Some(cell);
+        Ok(())
+    }
+
+    /// The cell with this number.
+    #[must_use]
+    pub fn cell(&self, number: u64) -> Option<&Cell> {
+        self.cells.iter().flatten().find(|c| c.number == number)
+    }
+
+    /// Take a cell down: it stops, everything it was given is taken
+    /// back, and what it was made of goes with its memory. How many
+    /// grants it had.
+    ///
+    /// # Errors
+    /// `EmptySlot` if there is no such cell; the kernel's. The cell
+    /// is looked after still, and this can be called again.
+    pub fn take_down(&mut self, number: u64) -> Result<usize, Error> {
+        let k = self.k;
+        let place = self
+            .cells
+            .iter_mut()
+            .find(|c| c.is_some_and(|c| c.number == number))
+            .ok_or(Error::Kernel(columen_abi::Error::EmptySlot))?;
+        if let Some(cell) = place.as_ref() {
+            // A second try may find the cell's parts gone already.
+            match stop(&k, cell) {
+                Err(Error::Kernel(e)) if gone(e) => {}
+                other => other?,
+            }
+        }
+        let taken = self.grants.take_back(&k, number)?;
+        if let Some(cell) = place.take() {
+            self.slots.give_back(cell.parts);
+            self.slots.give_back(cell.cnode);
+        }
+        Ok(taken)
+    }
+
+    /// Serve for ever: what the program does when it has started what
+    /// it starts. Back only with an error that stays.
+    pub fn serve(&mut self) -> Error {
+        // No service of the root task's is designed yet, so every
+        // call has the same answer.
+        let no = Message::empty(NOT_SERVED);
+        let mut answer = None;
+        let mut failed = 0u32;
+        loop {
+            match self.next(answer, FOREVER) {
+                Ok(Event::Called(_)) => {
+                    answer = Some(&no);
+                    failed = 0;
+                }
+                Ok(Event::Stopped(_) | Event::Stranger(_)) => {
+                    answer = None;
+                    failed = 0;
+                }
+                // One caller's trouble is over at the next receive;
+                // an error that comes each time is the root task's
+                // own.
+                Err(e) => {
+                    answer = None;
+                    failed = failed.saturating_add(1);
+                    if failed >= BUSY_TRIES {
+                        return e;
+                    }
+                    ipc::yield_now(&self.k);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the error says the thing is no longer there.
+fn gone(e: columen_abi::Error) -> bool {
+    matches!(
+        e,
+        columen_abi::Error::EmptySlot | columen_abi::Error::InvalidSlot
+    )
+}
+
+/// Suspend the cell's thread and take its time off it: a thread that
+/// is only suspended would keep the time pinned.
+fn stop<G: Gate>(k: &Kernel<'_, G>, cell: &Cell) -> Result<(), Error> {
+    again(BUSY_TRIES, || cell.thread.suspend(k), || ipc::yield_now(k))?;
+    let unbound = again(BUSY_TRIES, || cell.sched.unbind(k), || ipc::yield_now(k));
+    match unbound {
+        // It is bound to no thread: it was taken off before.
+        Err(Error::Kernel(columen_abi::Error::NotMapped)) => Ok(()),
+        other => other,
+    }
+}

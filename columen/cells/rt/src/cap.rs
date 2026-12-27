@@ -201,13 +201,21 @@ impl<K> Cap<K> {
 
 /// How the kernel is reached for a call: the gate, and the thread's
 /// message buffer if it has one.
-#[derive(Clone, Copy)]
 pub struct Kernel<'a, G: Gate> {
     /// The gate.
     pub gate: &'a G,
     /// The thread's message buffer.
     pub buffer: Option<Buffer<'a>>,
 }
+
+// Not derived: that would ask the gate itself to be copied, of which
+// this holds only a reference.
+impl<G: Gate> Clone for Kernel<'_, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<G: Gate> Copy for Kernel<'_, G> {}
 
 impl<'a, G: Gate> Kernel<'a, G> {
     /// Through `gate`, with no message buffer.
@@ -234,8 +242,13 @@ impl<'a, G: Gate> Kernel<'a, G> {
     }
 
     fn word(&self, on: SlotAddr, method: Method, args: &[Arg]) -> Result<u64, Error> {
-        self.call(on, method, args)
-            .map(|a| a.words.first().copied().unwrap_or(0))
+        let answer = self.call(on, method, args)?;
+        // The kernel says how many words it answered with: a method
+        // that answers with one and did not is no answer of nought.
+        MessageInfo::from_raw(answer.info)
+            .filter(|info| info.words() == 1)
+            .ok_or(Error::BadAnswer(answer.info))?;
+        Ok(answer.words[0])
     }
 }
 
@@ -523,12 +536,21 @@ impl Cap<Thread> {
         k.done(self.slot, Method::ThreadWriteRegisters, &[])
     }
 
-    /// `Thread.ReadFaults`: what the kernel answers, as it came.
+    /// `Thread.ReadFaults`, through the caller's message buffer: how
+    /// many faults the thread has had, and the address, in its own
+    /// root CNode, they are reported through, if it has one.
     ///
     /// # Errors
-    /// The kernel's.
-    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Answer, Error> {
-        k.call(self.slot, Method::ThreadReadFaults, &[])
+    /// [`Error::NoBuffer`] without a buffer, before any trap; the
+    /// kernel's.
+    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<(u64, Option<SlotAddr>), Error> {
+        let buffer = k.buffer.ok_or(Error::NoBuffer)?;
+        k.done(self.slot, Method::ThreadReadFaults, &[])?;
+        let at = buffer.word(1);
+        Ok((
+            buffer.word(0),
+            (at != NO_SLOT).then(|| SlotAddr::from_raw(at)),
+        ))
     }
 }
 
@@ -603,6 +625,11 @@ impl Cap<Reply> {
     }
 }
 
+/// The slot a method changes is named by its index in the CNode the
+/// method is made on, and the kernel finds that CNode by the index of
+/// its capability in the caller's root CNode: made through a
+/// capability that is itself in a second CNode, each of these is
+/// `InvalidSlot`.
 impl Cap<CNode> {
     /// `CNode.Copy` of the capability in `from` into this CNode's
     /// slot `index`, with at most `rights`, never the owner's.

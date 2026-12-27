@@ -39,7 +39,9 @@ impl Gate for Recorder {
             Registers {
                 trap: 0,
                 capability: 0,
-                info: 0,
+                // One word: what a method that answers with a word
+                // answers with.
+                info: MessageInfo::new(0, 1, 0).unwrap().raw(),
                 second: 0,
                 timeout: 0,
                 words: [0; 6],
@@ -234,7 +236,11 @@ fn every_wrapper_writes_what_the_table_says() {
     for (n, word) in image.iter().enumerate() {
         assert_eq!(words[n].load(Ordering::Relaxed), *word);
     }
-    t.read_faults(&k).unwrap();
+    words[0].store(3, Ordering::Relaxed);
+    words[1].store(s(4).raw(), Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Ok((3, Some(s(4)))));
+    words[1].store(NO_SLOT, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Ok((3, None)));
     check(&gate, Method::ThreadReadFaults, &[]);
 
     let sc: Cap<cap::Sched> = Cap::at(on);
@@ -384,6 +390,7 @@ fn words_beyond_the_registers_need_the_buffer() {
     let t: Cap<cap::Thread> = Cap::at(s(1));
     assert_eq!(t.read_registers(&k), Err(Error::NoBuffer));
     assert_eq!(t.write_registers(&k, &[0; 20]), Err(Error::NoBuffer));
+    assert_eq!(t.read_faults(&k), Err(Error::NoBuffer));
     assert_eq!(gate.count(), 1);
 }
 
@@ -462,6 +469,21 @@ fn a_call_is_made_again_only_as_often_as_its_bound() {
     assert_eq!(retype_tries(21), 32 + columen_rt::RETYPE_MARGIN);
     assert_eq!(retype_tries(12), 1 + columen_rt::RETYPE_MARGIN);
     assert_eq!(columen_abi::ZERO_STEP, 1 << 16);
+}
+
+/// A method that answers with a word is believed only when the kernel
+/// says it answered with one.
+#[test]
+fn an_answer_without_its_word_is_not_nought() {
+    let one = MessageInfo::new(0, 1, 0).unwrap().raw();
+    let gate = Recorder::answering(vec![
+        answer(0, 0, one, [77, 0, 0, 0, 0, 0]),
+        answer(0, 0, 0, [77, 0, 0, 0, 0, 0]),
+    ]);
+    let k = Kernel::new(&gate);
+    let reply: Cap<cap::Reply> = Cap::at(s(1));
+    assert_eq!(reply.meeting(&k), Ok(77));
+    assert_eq!(reply.meeting(&k), Err(Error::BadAnswer(0)));
 }
 
 /// The registers of each message trap are those the ABI assigns.
@@ -718,4 +740,78 @@ fn the_buffer_keeps_to_its_places() {
         buffer.take_into(&[s(8); 4], Taking::new(3, true, false, kinds).unwrap()),
         Err(Error::TooLong)
     );
+}
+
+/// A word of a message is found by its number wherever it came, and
+/// one the message does not have is not made up.
+#[test]
+fn a_message_word_is_found_by_its_number() {
+    let words = fresh();
+    let gate = Recorder::answering(vec![
+        answer(
+            0,
+            7,
+            MessageInfo::new(3, 8, 0).unwrap().raw(),
+            [10, 11, 12, 13, 14, 15],
+        ),
+        answer(
+            0,
+            7,
+            MessageInfo::new(3, 2, 0).unwrap().raw(),
+            [10, 11, 12, 13, 14, 15],
+        ),
+    ]);
+    let bare = Kernel::new(&gate);
+    let buffer = Buffer::over(&words);
+    buffer.put_words(&[16, 17, 18]).unwrap();
+    let k = bare.with(buffer);
+    let one = |k| ipc::recv(k, Cap::at(s(1)), Cap::at(s(2)), 0).heard;
+    let Ok(Heard::Message(m)) = one(&k) else {
+        panic!("no message")
+    };
+    let found: Vec<_> = (0..9).map(|n| m.word(&k, n)).collect();
+    assert_eq!(found[..8], [10, 11, 12, 13, 14, 15, 16, 17].map(Some));
+    assert_eq!(found[8], None);
+    assert_eq!(m.word(&bare, 5), Some(15));
+    assert_eq!(m.word(&bare, 6), None);
+    let Ok(Heard::Message(short)) = one(&k) else {
+        panic!("no message")
+    };
+    assert_eq!(short.word(&k, 1), Some(11));
+    assert_eq!(short.word(&k, 2), None);
+}
+
+/// A thread begins as a function that was called: the stack where a
+/// return address would be, the two words where arguments are.
+#[test]
+fn a_thread_begins_as_a_called_function() {
+    use columen_rt::start::Begin;
+    let begin = Begin {
+        entry: 0x1234,
+        stack_end: 0x8000,
+        with: [5, 6],
+    };
+    let image = begin.registers().unwrap();
+    let place = |r: columen_abi::x86_64::Register| usize::from(r.raw());
+    use columen_abi::x86_64::Register;
+    for (n, word) in image.iter().enumerate() {
+        let want = match n {
+            n if n == place(Register::Rsp) => 0x7ff8,
+            n if n == place(Register::Rdi) => 5,
+            n if n == place(Register::Rsi) => 6,
+            16 => 0x1234,
+            _ => 0,
+        };
+        assert_eq!(*word, want, "{n}");
+    }
+    for bad in [0x8008, 0x8001, 0] {
+        assert_eq!(
+            Begin {
+                stack_end: bad,
+                ..begin
+            }
+            .registers(),
+            None
+        );
+    }
 }

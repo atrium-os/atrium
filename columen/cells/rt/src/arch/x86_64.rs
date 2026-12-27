@@ -3,6 +3,7 @@
 use crate::buffer::{self, Buffer};
 use crate::clock::{self, Clock};
 use crate::{Gate, Registers};
+use columen_abi::boot::{Info, HEADER_WORDS};
 use core::arch::asm;
 use core::sync::atomic::AtomicU64;
 
@@ -131,4 +132,80 @@ pub unsafe fn words_at(address: usize, count: usize) -> &'static [u64] {
     unsafe {
         core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u64>(address), count)
     }
+}
+
+/// The boot information at `at`, or nothing if it is none of this
+/// version.
+///
+/// # Safety
+/// `at` is the address the kernel handed the program's entry: boot
+/// information it mapped there, sealed, for the rest of the program.
+#[must_use]
+pub(crate) unsafe fn information(at: u64) -> Option<Info<'static>> {
+    let at = usize::try_from(at).ok()?;
+    // SAFETY: the information is at least its header.
+    let head = unsafe { words_at(at, usize::from(HEADER_WORDS)) };
+    let count = Info::length(head)?;
+    // SAFETY: the header says how many words there are, and the
+    // kernel mapped them all.
+    let all = unsafe { words_at(at, count) };
+    Info::read(all).ok()
+}
+
+/// Random words, overwritten when they are let go.
+pub struct Seed([u64; SEED_WORDS]);
+
+/// How many random words the kernel gives the root task.
+pub const SEED_WORDS: usize = 4;
+
+impl Seed {
+    /// The words.
+    #[must_use]
+    pub const fn words(&self) -> &[u64; SEED_WORDS] {
+        &self.0
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        // SAFETY: a store to the value's own words. It is volatile so
+        // that it is made although nothing reads them again.
+        unsafe { core::ptr::write_volatile(&raw mut self.0, [0; SEED_WORDS]) };
+    }
+}
+
+/// Take the random words out of the page at `at` and overwrite the
+/// page.
+///
+/// # Safety
+/// `at` is a multiple of 8 at which one page is mapped to be read and
+/// written, and nothing else uses it.
+#[must_use]
+pub(crate) unsafe fn take_seed(at: usize) -> Seed {
+    // SAFETY: by the contract, a page of aligned words that nothing
+    // else uses.
+    let page = unsafe { &mut *core::ptr::with_exposed_provenance_mut::<[u64; 512]>(at) };
+    let mut seed = Seed([0; SEED_WORDS]);
+    for (to, from) in seed.0.iter_mut().zip(page.iter()) {
+        *to = *from;
+    }
+    for word in page {
+        // SAFETY: a store to a word that is borrowed here. Volatile,
+        // so that it is made although the page is not read again.
+        unsafe { core::ptr::write_volatile(word, 0) };
+    }
+    seed
+}
+
+/// What a thread of a program begins in: a function that is given two
+/// words and does not return.
+pub type Entry = extern "sysv64" fn(u64, u64) -> !;
+
+/// The address of a thread's first instruction.
+#[must_use]
+#[allow(clippy::as_conversions)]
+pub fn address_of(entry: Entry) -> u64 {
+    // A function's address is no conversion any trait makes. No
+    // `unsafe`: it is a number until a thread's registers get it.
+    u64::try_from((entry as *const ()).addr()).unwrap_or(0)
 }

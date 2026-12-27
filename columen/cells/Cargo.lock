@@ -7,6 +7,14 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
+name = "columen-root-task"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
+
+[[package]]
 name = "columen-rt"
 version = "0.0.1"
 dependencies = [

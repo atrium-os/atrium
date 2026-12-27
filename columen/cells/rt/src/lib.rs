@@ -21,7 +21,16 @@ pub mod buffer;
 pub mod cap;
 pub mod clock;
 pub mod ipc;
+#[cfg(feature = "test-kernel")]
+pub mod log;
+pub mod memory;
 pub mod slots;
+pub mod start;
+
+/// Whether this build can say lines through a test image's kernel
+/// (module `log`). A program holds it against its own feature when it is
+/// built, so that no other crate of a build turns it on unseen.
+pub const TEST_KERNEL: bool = cfg!(feature = "test-kernel");
 
 use columen_abi::Trap;
 
@@ -101,6 +110,8 @@ pub enum Error {
     /// as its bound allows and the kernel still said to make it again,
     /// with this.
     Spent(columen_abi::Error),
+    /// No free slot to put a capability in. Nothing was sent.
+    NoSlot,
     /// The kernel's answer has a header no kernel writes.
     BadAnswer(u64),
 }

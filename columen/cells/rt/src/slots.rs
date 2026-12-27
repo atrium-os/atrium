@@ -4,41 +4,70 @@
 //! truth: a slot this says is free and the kernel says is occupied is
 //! the kernel's `OccupiedSlot`, passed on.
 
+use columen_abi::boot::Info;
 use columen_abi::{SlotAddr, MAX_CNODE_SLOTS, NO_INDEX, PARK_INDEX};
 
-/// Words of the bitmap: a bit for each slot the largest CNode has.
-const WORDS: usize = 256;
-const _: () = assert!(MAX_CNODE_SLOTS == 1 << 14 && WORDS * 64 == 1 << 14 && PARK_INDEX == 0);
+/// Words of the bitmap unless a cell says otherwise: a bit for each
+/// of 512 slots, which is what the root CNode of the first cell has.
+/// One for the largest CNode there can be takes 256.
+pub const WORDS: usize = 8;
+const _: () = assert!(PARK_INDEX == 0);
 
-/// The free slots of one CNode, between two indices.
-pub struct Slots {
+/// The free slots of one CNode, between two indices, the last below
+/// `64 * N`.
+pub struct Slots<const N: usize = WORDS> {
     /// Where the CNode's own capability is in the root CNode, or none
     /// for the root CNode itself.
     cnode: Option<u32>,
     first: u32,
     end: u32,
     /// A set bit is a slot handed out.
-    used: [u64; WORDS],
+    used: [u64; N],
     /// No index below this is free.
     low: u32,
 }
 
-impl Slots {
-    /// The slots from `first` up to, not including, `end` of the CNode
-    /// whose capability is at `cnode` in the root CNode (`None`: the
-    /// root CNode), all free. Nothing if the range is empty, reaches
-    /// beyond what a CNode has, or holds the kernel's own slot
-    /// ([`PARK_INDEX`]); `cnode` cannot be [`NO_INDEX`].
+impl<const N: usize> Slots<N> {
+    /// The slots of the root task's own CNode that the kernel says
+    /// are empty. Nothing if what it says is no range of slots,
+    /// or one beyond what this can account for: no slot is left out
+    /// unsaid.
     #[must_use]
-    pub fn new(cnode: Option<u32>, first: u32, end: u32) -> Option<Slots> {
-        if first >= end || end > MAX_CNODE_SLOTS || first == PARK_INDEX || cnode == Some(NO_INDEX) {
+    pub fn of_boot(info: &Info<'_>) -> Option<Slots<N>> {
+        let header = info.header();
+        let slots = 1u32.checked_shl(u32::from(header.root_slot_bits))?;
+        if header.free_end > slots {
+            return None;
+        }
+        Slots::new(None, header.free_first, header.free_end)
+    }
+
+    /// The slots of a CNode just made with `2^bits` slots, whose
+    /// capability is at `cnode` in the root CNode: all of them but
+    /// the kernel's own.
+    #[must_use]
+    pub fn of_cnode(cnode: u32, bits: u8) -> Option<Slots<N>> {
+        let end = 1u32.checked_shl(u32::from(bits))?;
+        Slots::new(Some(cnode), PARK_INDEX.saturating_add(1), end)
+    }
+
+    /// The slots from `first` up to, not including, `end`, all free.
+    /// Private: a range is what the kernel said or what a CNode was
+    /// made with, never a number a caller has.
+    fn new(cnode: Option<u32>, first: u32, end: u32) -> Option<Slots<N>> {
+        if first >= end
+            || end > MAX_CNODE_SLOTS
+            || usize::try_from(end).ok()?.div_ceil(64) > N
+            || first == PARK_INDEX
+            || cnode == Some(NO_INDEX)
+        {
             return None;
         }
         Some(Slots {
             cnode,
             first,
             end,
-            used: [0; WORDS],
+            used: [0; N],
             low: first,
         })
     }
@@ -60,7 +89,7 @@ impl Slots {
     /// and its address. Nothing when none is left.
     pub fn take(&mut self) -> Option<(u32, SlotAddr)> {
         for index in self.low..self.end {
-            let (word, bit) = Slots::place(index)?;
+            let (word, bit) = Self::place(index)?;
             let used = self.used.get_mut(word)?;
             if *used & bit == 0 {
                 *used |= bit;
@@ -79,7 +108,7 @@ impl Slots {
         if index < self.first || index >= self.end {
             return false;
         }
-        let Some((word, bit)) = Slots::place(index) else {
+        let Some((word, bit)) = Self::place(index) else {
             return false;
         };
         let Some(used) = self.used.get_mut(word) else {

@@ -420,7 +420,7 @@ The root task then never hands memory to an ordinary cell itself, and §4.1's
 - **K7.** `columen_abi::rate::Rate::read` is the protocol; the runtime gives it a
   loader of atomic words and copies nothing.
 
-## 11. Slice 1 as built, first part (2026-12-27; not reviewed)
+## 11. Slice 1 as built, first part (2026-12-27; reviewed, nothing High)
 
 `columen/cells/rt`, crate `columen-rt`: 14 tests, 10 lines of `unsafe`, all in
 `src/arch/x86_64.rs`.
@@ -454,7 +454,86 @@ Differences from §3, and what is not built yet:
   slice 2), and the kernel's reader as a host gate once the harness is a module.
 
 Planted faults: 32, each a change to one line of the runtime, each run against the
-tests, 32 found (a register pair swapped in the `asm!`, the table check dropped, a
-label, `NO_SLOT`, the access bits, `ReplyRecv`'s two capabilities, a deadline not
-passed, each mark of a receive, each bound of the buffer, slot 0, a slot twice, a
-deadline rounded down, the offset left out).
+tests. **Correction (2026-12-27, later):** this section first said that 32 of 32 were
+found. That run proved nothing: the copies it planted faults in lacked the workspace's
+root, so cargo refused every one and each refusal was counted as a fault found. Run
+again with a copy that has nothing planted and must pass, and with only a failing test
+counted as found: 31 of 32. The one missed was a deadline rounded down, because the
+test's nanosecond was a whole number of counts; the test now uses a rate where it is
+not, and 32 of 32 are found.
+
+## 12. The rest of slice 1, and slice 2, as built (2026-12-27; not reviewed)
+
+### 12.1 The runtime
+
+| module | what |
+|---|---|
+| `memory.rs` | `Untypeds`: objects out of the smallest block that has room; whether it has is asked of the kernel and not counted here. `Space::map`: a mapping with the tables it lacks, asked likewise (`NotConfigured`, `AlreadyMapped`); a table made and not needed is kept for the next |
+| `start.rs` | `Boot` (boot information, trap page, the seed taken once, overwritten and its capability deleted, the clock), `root_entry!`, `own_buffer`, `given` and `Begin` for a thread begun by another |
+| `log.rs` | a line through `SAY`, only with the feature `test-kernel`. The root task holds `columen_rt::TEST_KERNEL` against its own feature when it is compiled, so no other crate of a build turns it on unseen; the smoke script looks for the trap number in both programs |
+| `ipc.rs` | `Incoming::word(n)`: a message's word by its number, in a register or in the buffer. Mixing the two up was the first mistake made with the crate |
+| `cap.rs` | `read_faults` reads its two words from the message buffer, where the kernel puts them; a method that answers with a word is believed only if the kernel says it answered with one |
+| `slots.rs` | a range comes from the boot information or from the CNode's own size and no longer from a caller's numbers |
+
+`Slots` and `Untypeds` have room for as much as their type says (512 slots and one
+block unless said otherwise) and refuse more. The first boot ran the root task's
+64 KiB stack over: `Slots` had room for the largest CNode there can be, 2 KiB each, and
+was moved by value.
+
+### 12.2 The root task
+
+`columen/cells/root`. `Root::begin` does §4.2's steps; `Root::next` answers the last
+caller and waits for a call or a fault; a cell that faults is suspended and its time
+unbound; `Root::take_down` ends one. `grants.rs` is the ledger of §4.3 with C-RT-3's
+intermediate copies: a CNode of its own holds one capability for each grant, a row
+says what it is (a copy, memory of the cell's alone, a ticket), and a cell's end
+revokes and deletes its rows and no others, its memory last.
+
+Everything a cell is made of comes from its one block of memory: its address space,
+tables, thread, time, CNode, stack, buffer, and the CNode the root task keeps its
+capabilities to them in. So one `Revoke` of the block is the end of all of it.
+
+Built for a kernel to run, the root task starts nothing yet: it begins and waits.
+With `test-kernel` it starts the second thread and makes the tour of §12.3.
+
+- **The second thread is in an address space of its own**, as §10 (K4) allows, and not
+  in the root task's as §4.2's last sentence had it. It runs the root task's code
+  through tickets of its own and has none of its data: its fault is a read of a word
+  of the root task's, and the address in the report is that word's.
+- **A CNode is written only through a capability in the root CNode.** The kernel names
+  the slot a CNode method changes by the invoked capability's index in the caller's
+  root CNode, so a method made on a CNode capability kept in a second CNode is
+  `InvalidSlot`. A cell's own CNode therefore takes a slot of the root CNode. The
+  loader and the memory manager have to plan their root slots with this.
+
+### 12.3 How it is checked
+
+- Host tests: 24 (`rt` 21, `root` 3). Lines with `unsafe`, declarations and blocks:
+  27 in `rt/src` and one attribute, 1 in `root/src`, 2 in `rt/tests`.
+- `sh scripts/columen-cells-smoke.sh`: 65 checks in about 20 seconds under Vaahana's
+  software machine with an IOMMU and three processors, on the tree's own `--test`
+  kernel with the loader built once more around it. Nothing in `columen/image` is
+  changed. 56 of the checks are lines the root task says, which must come once each,
+  in order, and no others.
+- **R3 is met: every method the runtime offers and every trap is made by a real trap
+  and answered with success.** The gate the root task uses in this build notes which
+  were, and the run fails with the name of one that was not. Devices go as far as
+  attach, detach, a handler and its `Ack`; no device is driven.
+- The root task as it would run is booted too: it neither stops nor leaves its core.
+  It cannot say more than that.
+- Planted faults, each run with an unchanged copy beside it that must pass: 23 more in
+  the host tests, 23 found; 18 that need the boot, 18 found, each by the check meant
+  for it. Two of the host tests were made stronger for this (a CNode smaller than the
+  account; slots given back after a cell's end).
+
+### 12.4 Open
+
+- **A start that fails half way** leaves what it made in the ledger, where `take_back`
+  finds it, but the two root slots it took are not given back: nothing looks after a
+  cell that never was. To be done with the loader, which starts cells for others.
+- **Memory given back is not free again in the root task's block.** The kernel lets a
+  block begin again only when nothing made from it is left. That accounting is the
+  memory manager's.
+- `Thread.SetPriority` and the time-out endpoint are not laid out in the ABI, so
+  neither is offered.
+- Not run under KVM.

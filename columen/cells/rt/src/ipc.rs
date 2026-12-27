@@ -52,6 +52,23 @@ pub struct Incoming {
     pub first: [u64; 6],
 }
 
+impl Incoming {
+    /// The message's word `n`, counted from its first, wherever it
+    /// came: in a register, or in `k`'s message buffer, where the
+    /// next message sent or received writes over it. Nothing beyond
+    /// the last.
+    #[must_use]
+    pub fn word<G: Gate>(&self, k: &Kernel<'_, G>, n: usize) -> Option<u64> {
+        if n >= usize::from(self.words) {
+            return None;
+        }
+        match n.checked_sub(self.first.len()) {
+            None => self.first.get(n).copied(),
+            Some(beyond) => k.buffer.map(|b| b.word(beyond)),
+        }
+    }
+}
+
 /// A thread's fault, as its handler hears of it (kernel spec §4.3a).
 /// The thread waits as a caller does; whatever ends its wait, it runs
 /// the instruction again.
