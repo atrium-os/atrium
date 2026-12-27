@@ -391,7 +391,7 @@ with slice 3. So the order is:
    memory from the root task, gives each cell its allowance as child untyped objects
    and its frames, and takes them back when a cell ends. No paging on fault, no
    overcommit, compression or swap yet (system §4.3 to §4.5 come later, on the same
-   interface).
+   interface). Design note: [columen-memory-manager.md](columen-memory-manager.md).
 4. The loader cell, which gets its memory from the memory manager.
 5. The first service cells.
 
