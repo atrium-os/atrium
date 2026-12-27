@@ -248,6 +248,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	bool hang = (sc->inject & RDNA2_INJECT_CLEAN_HANG) != 0 &&
 	    sc->clean_hangs < RDNA2_CLEAN_HANGS;
 	sbintime_t t0 = getsbinuptime();
+	u_int to0 = sc->hq_wait_timeouts;
 	u_int ms;
 	volatile uint32_t *cnt;
 	uint64_t gva;
@@ -335,9 +336,14 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 		    CLEAN_WAVES_A, cnt[1], CLEAN_WAVES_B);
 		return (EIO);
 	}
-	ms = (u_int)((getsbinuptime() - t0) / SBT_1MS);
+	t0 = getsbinuptime() - t0;
+	ms = (u_int)(t0 / SBT_1MS);
 	if (ms > sc->clean_ms_max)
 		sc->clean_ms_max = ms;
+	sc->clean_us_last = (u_int)(t0 / SBT_1US);
+	if (sc->clean_us_last > sc->clean_us_max)
+		sc->clean_us_max = sc->clean_us_last;
+	sc->clean_wait_timeouts = sc->hq_wait_timeouts - to0;
 	sc->cleans++;
 	return (0);
 }

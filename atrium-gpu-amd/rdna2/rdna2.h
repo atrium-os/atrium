@@ -172,6 +172,14 @@ struct rdna2_softc {
 	bool			clean_reset;
 	bool			recover_driver;
 	u_int			clean_ms_max;	/* the slowest clean that landed */
+	/* The same in µs, and the last one: clean_ms_max's whole ms hide it. */
+	u_int			clean_us_max, clean_us_last;
+	/*
+	 * rdna2_hq_wait sleeps that ended by their timeout, not the fence's
+	 * interrupt (a clean whose wait counts these was paced by the
+	 * timeout), and those of the last clean.
+	 */
+	u_int			hq_wait_timeouts, clean_wait_timeouts;
 	u_int			dummy_dirty;	/* handovers that found it non-zero */
 	uint64_t		canary_mc[2];	/* the aperture probe's pages */
 	uint64_t		ap_lo, ap_hi;	/* its read-back, at the last write */
