@@ -5708,18 +5708,45 @@ Review of 2de36fe (no High). Asked for and built:
     core (Vaahana honours the write from its PR 174 on, made for
     this). Reviewed at 1cf9cc77 (2026-12-27): accepted; twice
     the bound is the least that does not stop a healthy machine.
-    **C-T-17 (Low, the reviewer's; open, written down).** The
-    stop comes after the fact. A core whose counter steps
-    *forward* fires its own deadlines early and runs what they
-    wake, and nothing sees it until another core enters the
-    kernel after it; on a machine whose other cores sleep that
-    can be long. A core set back is harmless until it enters
-    (late deadlines) and seen when it does. The reviewer's cure
-    is an entry on some core every 10 ms or so while more than
-    one core runs, which bounds what escapes to that stretch. It
-    is not built: the kernel has no tick by an accepted decision
-    (kernel spec §8), so the cure is Shankar's to choose. The
-    hardware layer's spec says the stop is after the fact.
+    **C-T-17 (Low, the reviewer's; built 2026-12-27, not
+    reviewed).** The stop above comes after the fact. A core
+    whose counter steps *forward* fires its own deadlines early
+    and runs what they wake, and nothing sees it until another
+    core enters the kernel after it; on a machine whose other
+    cores sleep that can be long. (A core set back is harmless
+    until it enters and seen when it does.) The reviewer's first
+    cure was an entry every 10 ms; the kernel has no tick by an
+    accepted decision (kernel spec §8), and the cure built needs
+    none, with the reviewer's agreement: each core keeps what
+    the register for its counter's adjustment (`IA32_TSC_ADJUST`,
+    where CPUID leaf 7 says it is there) held when the core
+    started, and reads it before it tells the kernel the time:
+    in `call::entered`, which every entry from a program goes
+    through, and where an idle core wakes (`Machine::
+    counter_stands`). A write of the counter moves the register
+    and a write of the register moves the counter, so both show.
+    A change breaks the machine (`Broken::CounterMoved`): the
+    kernel is not told the new time, no deadline is looked at,
+    and the machine stops with "a processor's time counter was
+    written after it started", said by the core whose counter it
+    was. The boot says whether the register is watched, and a
+    started core without it says so. Checks: hal test
+    `a_time_counter_that_was_written_is_seen_where_its_
+    adjustment_is_watched`; two smoke images
+    (`--smoke-forward`, `--smoke-forward-adjust`) have the first
+    started core set its counter forward by a hundredth of a
+    second by either write, and the machine stops at that core's
+    next entry with that line and no other. `--smoke-back` now
+    has its core take the register as it is after the write, so
+    that it still shows the check between cores. What stays
+    open, Low: a hypervisor that moves a virtual processor's
+    counter (nothing shows in the guest), a processor without
+    the register, and a counter that drifts; for those the stop
+    between cores is the backstop, after the fact. Not shown: an
+    early expiry counted as none (the smoke images stop before
+    any summary; the stop's own line is the evidence), and the
+    second reading of the time within one interrupt's entry
+    (`interrupted`) is not preceded by a look at the register.
     Under KVM (three boots at 34c12a05, Vaahana aea4980, load
     under 1.5): the counter set back stopped the machine in all
     three, said by core 1. Two runs 239 of 239; the third missed

@@ -555,6 +555,11 @@ pub fn jumped<W: Words, C: columen_hal::x86_64::Cpu>(
     hw: &mut columen_hal::x86_64::Machine<C>,
     last: u64,
 ) -> Result<u64, columen_core::Stop> {
+    // The counter began again, and what is added to it with it: the
+    // core watches the register from what it holds now.
+    if hw.counter_watched() {
+        hw.watch_counter();
+    }
     let (had, has) = (booted.kernel.now().max(last), hw.time());
     booted.kernel.advance(had);
     if has >= had {
