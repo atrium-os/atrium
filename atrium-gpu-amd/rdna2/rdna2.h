@@ -454,6 +454,8 @@ struct rdna2_softc {
  * negative control for si_leftover stuckclose and killcharge. */
 #define RDNA2_INJECT_NO_CHARGE	0x4000000
 /* 0x8000000 to 0x20000000: branches rdna2-kill-teardown, rdna2-resetq-probe. */
+/* The attach's slot check fails at its last slot: no client node. */
+#define RDNA2_INJECT_SLOT_FAIL	0x10000000
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
