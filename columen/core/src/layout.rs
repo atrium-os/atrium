@@ -458,11 +458,12 @@ pub(crate) mod thread {
     /// And whether its last receive was answered at once by that
     /// notification's bits (review finding C-N-3).
     pub(crate) const HEARD: Field = flag(60);
-    /// And whether the answer of its last `ReplyRecv` went without
-    /// what it carried and the thread has yet to be told: said with
-    /// how its receive ends, and not kept after (review finding
-    /// C-IPC-5).
-    pub(crate) const KEPT: Field = flag(59);
+    /// And how the answer of its last `ReplyRecv` went, where the
+    /// thread has yet to be told: 0 for nothing to tell, 1 for
+    /// without what it carried, 2 for to nobody. Said with how its
+    /// receive ends, and not kept after (review findings C-IPC-5,
+    /// C-IPC-8).
+    pub(crate) const UNTOLD: Field = Field::new(58, 2);
     pub(crate) const BOUND_AT: u64 = 102;
     /// The notification it listens to while it waits to receive at
     /// an endpoint, by header (0 for none): that notification names

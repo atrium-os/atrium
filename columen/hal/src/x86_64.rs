@@ -31,7 +31,7 @@ use crate::descriptors::Frame;
 use crate::iommu;
 use crate::registers::{self, Registers};
 use columen_core::{
-    GroupSet, Hardware, Header, Mem, Phys, MAX_CORES, MOST_GROUPS, THREAD_EXTENDED,
+    Answered, GroupSet, Hardware, Header, Mem, Phys, MAX_CORES, MOST_GROUPS, THREAD_EXTENDED,
 };
 
 /// How deep a DMA domain's tables are: its top table is always the
@@ -1026,11 +1026,12 @@ impl<C: Cpu> Hardware for Machine<C> {
             Err(error) => (u64::from(error.raw()), 0),
         };
         // An answer the thread made before this receive went without
-        // what it carried: said here, beside how the receive ended
-        // (kernel spec §6.1.2, review finding C-IPC-5).
-        let status = match thread.kept(mem) {
-            Ok(false) => status,
-            Ok(true) => status | columen_abi::REPLIED | columen_abi::CAPS_KEPT,
+        // what it carried, or to nobody: said here, beside how the
+        // receive ended (kernel spec §6.1.2, review findings C-IPC-5,
+        // C-IPC-8).
+        let status = match thread.untold(mem) {
+            Ok(Answered::Whole) => status,
+            Ok(answered) => status | answered.marks(),
             Err(_) => {
                 self.fail(Broken::BadObject);
                 return;
@@ -1857,18 +1858,26 @@ mod tests {
         want.general[7] = 9;
         assert_eq!(now, want);
         assert_eq!(m.broken(), None);
-        // An answer the thread made went without what it carried
-        // and it has yet to be told: said beside the status of
-        // whatever it is handed, an error too, and not once the
-        // flag is clear (review finding C-IPC-5).
-        let kept = columen_abi::REPLIED | columen_abi::CAPS_KEPT;
+        // An answer the thread made went without what it carried,
+        // or to nobody, and it has yet to be told: said beside the
+        // status of whatever it is handed, an error too, and not
+        // once there is nothing to tell (review findings C-IPC-5,
+        // C-IPC-8).
         let status = |m: &mut Machine<Recorder>| m.registers_mut().unwrap().general[0];
-        k.say_kept(any, true).unwrap();
-        m.deliver(k.mem(), 0, any, Ok(9));
-        assert_eq!(status(&mut m), kept);
-        m.deliver(k.mem(), 0, any, Err(columen_abi::Error::Cancelled));
-        assert_eq!(status(&mut m), kept | cancelled);
-        k.say_kept(any, false).unwrap();
+        for (answered, marks) in [
+            (
+                Answered::WithoutCapabilities,
+                columen_abi::REPLIED | columen_abi::CAPS_KEPT,
+            ),
+            (Answered::Nobody, columen_abi::ANSWER_LOST),
+        ] {
+            k.tell_later(any, answered).unwrap();
+            m.deliver(k.mem(), 0, any, Ok(9));
+            assert_eq!(status(&mut m), marks);
+            m.deliver(k.mem(), 0, any, Err(columen_abi::Error::Cancelled));
+            assert_eq!(status(&mut m), marks | cancelled);
+        }
+        k.tell_later(any, Answered::Whole).unwrap();
         m.deliver(k.mem(), 0, any, Err(columen_abi::Error::Cancelled));
         assert_eq!(status(&mut m), cancelled);
         assert_eq!((took(&mut m), m.broken()), (vec![], None));

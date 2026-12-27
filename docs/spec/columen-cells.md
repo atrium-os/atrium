@@ -122,8 +122,8 @@ idea of the ABI. Two cross-checks instead:
   margin, since each `Preempted` has zeroed one step.
 - A receive's answer is a type, not a status word to pick apart: `Message { badge,
   label, words, caps }`, `Notified(bits)`, `Fault(report)` are told apart by the bits
-  the kernel alone sets (`NOTIFIED`, `FAULT_REPORT`), and `REPLIED` and `CAPS_KEPT`
-  come back as fields of the result a server must look at before it handles what it
+  the kernel alone sets (`NOTIFIED`, `FAULT_REPORT`), and `REPLIED`, `CAPS_KEPT`
+  and `ANSWER_LOST` come back as fields of the result a server must look at before it handles what it
   received (the ABI's rule for `CAPS_KEPT`).
 
 ### 3.4 The message buffer is shared memory

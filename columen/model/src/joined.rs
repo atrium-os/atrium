@@ -104,6 +104,7 @@
 use crate::ipc::{Accept, Give};
 use crate::irq::MOST_CORES;
 use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, ABOVE};
+use crate::wait::Answered;
 use crate::{Reach, SlotAddr};
 
 /// Translations a core can hold.
@@ -3087,16 +3088,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     Err(e) => return Ok(JoinOutcome::Refused(e)),
                 };
                 let answer = KernelCall::Reply { reply, item, long };
-                // How the answer goes, asked of a copy: whole, or
-                // without what it carries.
+                // How the answer goes, asked of a copy: whole,
+                // without what it carries, or to nobody.
                 let server = self.running(core);
                 let from = if long { server } else { None };
                 let carried = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
-                let kept = self
+                let answered = match self
                     .caps
                     .clone()
                     .reply_from(from, reply, carried.as_slice())
-                    == Ok(crate::wait::Answered::WithoutCapabilities);
+                {
+                    Err(Error::ReplyUsed) => Answered::Nobody,
+                    other => other.unwrap_or(Answered::Whole),
+                };
                 let first = self.call_as_made(core, answer)?;
                 let went = matches!(first, JoinOutcome::Done | JoinOutcome::Waiting);
                 if !went && first != JoinOutcome::Refused(Error::ReplyUsed) {
@@ -3104,13 +3108,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
                 // A caller that could not take the answer as sent was
                 // let go with the reason. The receive is made all the
-                // same, and the server is told with how it ends: with
-                // the answer it is handed, or, of a receive that is
-                // refused or preempted here, in the trap's status,
-                // which this model does not carry (C-IPC-4, C-IPC-5).
-                let kept = (went && kept).then_some(server).flatten();
-                if let Some(server) = kept {
-                    let said = self.caps.say_kept(server, true);
+                // same, as after an answer that found nobody, and the
+                // server is told with how it ends: with the answer it
+                // is handed, or, of a receive that is refused or
+                // preempted here, in the trap's status, which this
+                // model does not carry (C-IPC-4, C-IPC-5, C-IPC-8).
+                let tells = server.filter(|_| answered != Answered::Whole);
+                if let Some(server) = tells {
+                    let said = self.caps.tell_later(server, answered);
                     said.map_err(|_| JoinError::Internal)?;
                 }
                 let receive = KernelCall::RecvUntil {
@@ -3126,9 +3131,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // record, if there is one, is the answer's, and says
                 // how the whole call ended.
                 let second = self.call_as_made(core, receive)?;
-                if let Some(server) = kept {
+                if let Some(server) = tells {
                     if !matches!(second, JoinOutcome::Done | JoinOutcome::Waiting) {
-                        let said = self.caps.say_kept(server, false);
+                        let said = self.caps.tell_later(server, Answered::Whole);
                         said.map_err(|_| JoinError::Internal)?;
                     }
                 }
