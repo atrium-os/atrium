@@ -86,7 +86,7 @@ these crates an unsafe block without a `SAFETY:` comment, or one that does two u
 things, does not build (`clippy::undocumented_unsafe_blocks`,
 `multiple_unsafe_ops_per_block`).
 
-**Unsafe in `columen/arch-x86_64`: 86** lines.
+**Unsafe in `columen/arch-x86_64`: 87** lines.
 **Unsafe in `columen/image/boot-x86_64`: 26** lines.
 **Unsafe in `columen/image/kernel-x86_64`: 16** lines.
 **Unsafe in `columen/image/root-x86_64`: 20** lines (15 of them only in the test program).
