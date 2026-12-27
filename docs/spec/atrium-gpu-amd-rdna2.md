@@ -2260,6 +2260,18 @@ does not see. Two arms for a later run, both with reuse on:
 `loader_graphics_instance_rows` with `INSTANCE_ROWS_LUDUS=1` is the test.
 It includes the grid pass, and `INSTANCE_ROWS_TIME=n` prints GPU times.
 
+#### A discard with nothing to export (2026-12-27, not yet run on a GPU)
+
+A depth-only pass whose pixel shader discards (Ludus's `cut.frag`) had
+`SPI_SHADER_COL_FORMAT` 0, so no export memory. radv
+(`radv_needs_null_export_workaround`) says the hardware then ignores EXEC,
+and kill does not work. Such a draw now gets 32_R there and in
+`SX_PS_DOWNCONVERT`, over a COLOR_32 FLOAT MRT0, with `CB_SHADER_MASK` 0
+and the CB off, and the shader ends in a NULL export carrying the valid
+mask, as radv's. GFX12 already did this. It is the likely cause of Ludus's
+two failing cut-out shadow tests (igpu-42), unproven until a boot passes
+them with it on and fails them with it off.
+
 #### Diagnostic switches (gfx1036 executor)
 
 All off by default. Each one is an environment variable of the unjailed
@@ -2274,6 +2286,7 @@ executor.
 | `ATRIUM_RDNA2_LATE_Z=1` | Late Z: `DB_SHADER_CONTROL.Z_ORDER` 0 |
 | `ATRIUM_RDNA2_HTILE=0` | No HTILE on depth targets |
 | `ATRIUM_RDNA2_BINNING=0` | No primitive binning |
+| `ATRIUM_RDNA2_KILL_EXPORT=0` | No export memory for a depth-only draw whose pixel shader discards, so its discards are ignored (negative control). For a jailed executor: the file `no-kill-export` at its bundle's root. The executor says once on stderr which arm runs |
 | `ATRIUM_RDNA2_TILED_COLOR=0` | Linear colour targets |
 | `ATRIUM_RDNA2_FP16_EXPORT=0` | 32-bit colour exports |
 | Module `hw.atrium_rdna2.inject` 0x80 | Client pages mapped MTYPE UC (root only) |

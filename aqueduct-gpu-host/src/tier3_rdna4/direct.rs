@@ -760,9 +760,22 @@ fn attachment_holds_extent(size: (u32, u32), extent: (u32, u32)) -> bool {
     size.0 >= extent.0 && size.1 >= extent.1
 }
 
+/// A gfx1036 switch that is on unless a test turns it off: `0` or `1` in
+/// the environment decides; with anything else it is off only where the
+/// executor's bundle holds the marker file.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn on_unless_asked(value: Option<&str>, marker: bool) -> bool {
+    match value {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !marker,
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
+        on_unless_asked,
         checked_mapped_read, checked_mapped_write, compute_layered_stencil_layout,
         compute_multiview_preclear_span, rp_preclear_layer_range, stencil_layer_offset,
         validate_view_index_against_layers,
@@ -1148,6 +1161,24 @@ mod hw {
         *ENABLED.get_or_init(|| !std::env::var("ATRIUM_RDNA2_BINNING").is_ok_and(|v| v == "0"))
     }
 
+    /// gfx1036 gives a depth-only draw whose pixel shader discards export
+    /// memory (`set_gfx10_kill_export`), on by default. Off is a test's
+    /// negative control only: `ATRIUM_RDNA2_KILL_EXPORT=0`, or, for a jailed
+    /// executor, which gets no environment, the file `no-kill-export` at its
+    /// bundle's root (beside `bin/`). Said once on stderr, so a run shows
+    /// which arm it measured.
+    fn rdna2_kill_export_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let marker = std::env::current_exe().ok()
+                .and_then(|exe| Some(exe.parent()?.parent()?.join("no-kill-export")))
+                .is_some_and(|mark| mark.is_file());
+            let on = on_unless_asked(std::env::var("ATRIUM_RDNA2_KILL_EXPORT").ok().as_deref(), marker);
+            eprintln!("rdna2 kill export: {}", if on { "on" } else { "OFF (test only)" });
+            on
+        })
+    }
+
     /// gfx1036 depth-test diagnostics, off by default:
     /// `ATRIUM_RDNA2_DB_OVERRIDE=<u32>` is every pass's `DB_RENDER_OVERRIDE`
     /// (0x2a forces HiZ and HiS off), `ATRIUM_RDNA2_LATE_Z=1` makes every
@@ -1189,6 +1220,7 @@ mod hw {
         if target::is_gfx10() {
             let (over, late) = rdna2_db_tests();
             b.set_gfx10_db_tests(over, late);
+            b.set_gfx10_kill_export(rdna2_kill_export_enabled());
             let (eoi, reuse_off, vs_w32) = rdna2_ge_tests();
             b.set_gfx10_ge_tests(eoi, reuse_off, vs_w32);
         }
@@ -13860,6 +13892,16 @@ mod tests {
     use super::*;
     use aqueduct_gpu::frame::FrameBuilder;
     use atrium_gir::Stage;
+
+    /// On by default; only `0` or the marker turns it off.
+    #[test]
+    fn a_gfx1036_test_switch_is_off_only_when_asked() {
+        assert!(on_unless_asked(None, false));
+        assert!(on_unless_asked(Some(""), false));
+        assert!(on_unless_asked(Some("1"), true));
+        assert!(!on_unless_asked(Some("0"), false));
+        assert!(!on_unless_asked(None, true));
+    }
 
     #[test]
     fn parses_valid_and_rejects_malformed_descriptors() {

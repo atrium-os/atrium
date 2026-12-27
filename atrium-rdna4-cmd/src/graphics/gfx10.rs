@@ -64,6 +64,16 @@ impl RenderPassBuilder {
         self
     }
 
+    /// On (the default), a pixel shader that discards and exports neither
+    /// colour nor depth has `SPI_SHADER_COL_FORMAT` 32_R, so export memory
+    /// is allocated: without it the hardware ignores EXEC, and the discarded
+    /// pixels still write depth (radv_needs_null_export_workaround). Off is
+    /// a test's negative control only.
+    pub fn set_gfx10_kill_export(&mut self, on: bool) -> &mut Self {
+        self.gfx10_kill_export = on;
+        self
+    }
+
     /// A diagnostic for the depth tests: `db_render_override` goes in
     /// `DB_RENDER_OVERRIDE` of every pass (0, the default, leaves the
     /// hierarchical tests to the DB; 0x2a forces HiZ and HiS off), and
@@ -694,6 +704,14 @@ impl RenderPassBuilder {
                 }
             };
             spi_col_fmt |= spi << (4 * i);
+        }
+        // A discard with nothing exported (`set_gfx10_kill_export`): MRT0 is
+        // 32_R to the SPI and the SX, over a COLOR_32 FLOAT MRT0 as radv
+        // sets it. CB_SHADER_MASK stays 0 and the CB off: no colour lands.
+        if self.gfx10_kill_export && s.ps_uses_kill && !s.ps_writes_depth && spi_col_fmt == 0 {
+            spi_col_fmt = 1;
+            sx_downconvert = 1;
+            self.g.reg(r::CB_COLOR0_INFO, 4 << 2 | 7 << 8);
         }
         self.g.regs(r::SX_MRT0_BLEND_OPT, &sx_blend_opt);
         self.g.reg(r::SX_BLEND_OPT_CONTROL, sx_blend_opt_control);
@@ -1597,5 +1615,40 @@ mod tests {
         assert_eq!(blend_factor10(BlendFactor::SrcAlphaSaturate), 10);
         assert_eq!(blend_factor10(BlendFactor::ConstantColor), 13);
         assert_eq!(blend_factor10(BlendFactor::OneMinusConstantAlpha), 20);
+    }
+
+    /// A depth-only draw whose pixel shader discards has export memory
+    /// (else EXEC is ignored and the discarded pixels write depth); one
+    /// that does not discard, one that exports depth, and one with the
+    /// switch off have none, and a later pipeline takes it away again.
+    #[test]
+    fn gfx10_depth_only_discard_has_export_memory() {
+        let mut d = pass(8, 8);
+        d.color_attachments = vec![];
+        d.depth_stencil = Some(DepthStencilAttachment { z_read_va: 0x40_0000, z_write_va: 0x40_0000, width: 8, height: 8, ..DepthStencilAttachment::default() });
+        let regs = |on: bool, pipes: &[GraphicsPipelineState]| {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true).set_gfx10_kill_export(on);
+            b.begin_render_pass(&d).unwrap();
+            for p in pipes {
+                b.set_pipeline(p).unwrap();
+            }
+            b.end_render_pass().unwrap();
+            decode(&b.into_dwords().unwrap()).0
+        };
+        let plain = GraphicsPipelineState { blend_attachments: vec![], ..pipeline() };
+        let kill = GraphicsPipelineState { ps_uses_kill: true, ..plain.clone() };
+        let k = regs(true, &[kill.clone()]);
+        assert_eq!(k[&r::SPI_SHADER_COL_FORMAT], 1, "32_R");
+        assert_eq!(k[&r::SX_PS_DOWNCONVERT], 1);
+        assert_eq!(k[&r::CB_SHADER_MASK], 0);
+        assert_eq!(k[&r::CB_TARGET_MASK], 0);
+        assert_eq!(k[&r::CB_COLOR_CONTROL] >> 4 & 7, 0, "CB_DISABLE");
+        assert_eq!(k[&r::DB_SHADER_CONTROL] >> 6 & 1, 1, "KILL_ENABLE");
+        assert_eq!(regs(false, &[kill.clone()])[&r::SPI_SHADER_COL_FORMAT], 0, "the control");
+        assert_eq!(regs(true, &[plain.clone()])[&r::SPI_SHADER_COL_FORMAT], 0, "no discard");
+        let z = GraphicsPipelineState { ps_writes_depth: true, ..kill.clone() };
+        assert_eq!(regs(true, &[z])[&r::SPI_SHADER_COL_FORMAT], 0, "MRTZ carries the mask");
+        assert_eq!(regs(true, &[kill, plain])[&r::SPI_SHADER_COL_FORMAT], 0, "not left for the next pipeline");
     }
 }
