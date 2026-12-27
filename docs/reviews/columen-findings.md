@@ -5761,6 +5761,12 @@ Review of 2de36fe (no High). Asked for and built:
     (`said_first`); it waits for the turn as long as a line does
     and no longer, so a core that died with the turn still holds
     nothing up.
+    With it (three runs at b982a19a, load 2 to 3): 249 of 249
+    each; in all twelve logs of images that stop, the line that
+    says who stops the machine and the line that says why are
+    whole, each on a line of its own. The overflow of the debug
+    exception's own stack was a double fault at
+    0xfffffffec000ef48 in all six KVM boots of the two rounds.
     Under KVM (three boots at 34c12a05, Vaahana aea4980, load
     under 1.5): the counter set back stopped the machine in all
     three, said by core 1. Two runs 239 of 239; the third missed
