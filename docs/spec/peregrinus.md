@@ -868,6 +868,15 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
     whole run goes. This has to be understood in the kernel, or fixed there, before
     `commit_percent` is set on any machine (probe: `scripts/commit-limit/unmap-credit.c`;
     not yet a gate).
+    Cause, from `vm_map_entry_delete` (`sys/vm/vm_map.c`, stock FreeBSD): adjacent
+    anonymous mappings coalesce into one object that carries the swap charge, and the
+    charge is given back only when the object's tail is unmapped or the object dies.
+    A candidate kernel patch: for an object with one mapping, credit any removed range.
+    Not started (Shankar's call). Not yet tested, and possibly worse: an allocator that
+    keeps its address space and frees with `madvise` rather than `munmap` (jemalloc with
+    retain) would never be credited for freed heap even with that patch, so `swapuse`
+    would bound the most a program ever reserved, not what it uses. Test with a native
+    program that grows, frees and grows again before deciding anything.
 - **A child nobody waits for stayed in the process table.** The File Manager starts
   `7zG.exe` and closes its handles at once; the engine then had no way to wait for it, and
   each ended child stayed a zombie until the File Manager quit, counting against `maxproc`:
