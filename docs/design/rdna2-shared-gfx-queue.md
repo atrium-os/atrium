@@ -337,8 +337,12 @@ exist, and the review. Each boot needs Shankar's yes.
 
 ## 9. Two accounts at once: taking turns on every queue (proposal, rewritten 2026-12-27)
 
-For review; nothing of it is built. Where it differs from §2 to §5 and §7,
-this section holds. "Account" is a jail's account, or the client node's.
+Reviewed 2026-12-27 and sound as a first step; its answers are folded in
+(9.7). Nothing of it is built. Where it differs from §2 to §5 and §7,
+this section holds. An **owner** is whom the cleaner separates: a jail and
+its uid, or the client node's opener. An **account** is whom turns are shared
+among: the app's uid (each app has its own for each person), or the owner
+where a mint named no uid.
 
 **Today** one account owns the shader cores (`excl`): a second account's
 queue waits up to 3 s for the first's last queue to stop, then gets
@@ -362,15 +366,42 @@ the client's to set (from the register's meaning, not measured).
   (§8). A submit joins its account's list, in order of arrival, and the
   driver writes one job, waits for its fence, then picks the next account
   with work, round robin. An account alone with work waiting keeps going
-  with no clean. Jobs already written when the second account arrives finish
+  with no clean.
+- **Round robin is by account, not by client, VM or jail.** Two clients of
+  one uid share one place in the round, so opening more clients buys no more
+  turns. If they are in different jails they are two owners, and the cleaner
+  still runs between them. Jobs already written when the second account arrives finish
   first.
 - **Cost of that rule:** an app's own compute and graphics no longer overlap,
   and the GPU idles between a job's fence and the next write. Neither is
   measured. If it matters, a turn can take several jobs later, but only with
   a time limit, because the wait for a turn is what bounds everyone else.
+- **The turn's limit: 250 ms, only while another account waits** (100 ms
+  while the compositor does). It runs from the later of two moments: the
+  holder's work last moved on, or the other's job began to wait. Past it the
+  job is killed and counts as a hang. An app alone has no limit but the 4 s
+  hang check. Both numbers are kenvs, and the check runs on the 100 ms tick,
+  so a kill comes up to 100 ms late. The work an account wrote while it was
+  alone gets this limit for each job once somebody waits, and 4 s in all.
+- **So long compute must be split when sharing.** A dispatch of 300 ms that
+  works alone is killed beside another app. That is a choice for Shankar when
+  `turns` is to go on by default; the ICD and the porting notes must say it.
 - **Bounds:** the list is the queue's existing 32 pending submits (`EAGAIN`
-  past it). With N accounts, a job waits at most N-1 jobs, each ended by the
-  hang check at 4 s plus the kill's 200 ms.
+  past it). With N accounts a job waits at most N-1 turns, each of at most
+  the limit, the tick, and the kill's 200 ms.
+- **The compositor goes next after every app's turn** if it has work, so at
+  most every second turn is its own and it can't starve the apps. Its own
+  jobs have the same 250 ms limit.
+- **Who is the compositor: whoever opened the client node.** The kernel sets
+  a client's kind, never the client: `NODE` for work through
+  `/dev/atrium-gpuN`, which attach insists is 0600 root:wheel and only the
+  compositor's jail is shown, and `MINTED` for every descriptor the broker
+  hands out. An app only ever holds a minted one, has no call to change its
+  kind, and `CLIENT_OPEN` refuses flags it does not know. Root's own tools
+  through the node count as the compositor too; they are trusted already. If
+  frescod later gets a minted descriptor, the mark becomes a `CLIENT_OPEN`
+  flag, which only the control node's owner (the broker) can call, set from
+  the broker's own configuration and never from an app's manifest.
 - **No deadlock from dependencies:** a submit waits for its in-dependencies
   before it joins the list, so a waiting job never holds the turn. An IB that
   itself waits on memory another account must write cannot be satisfied in
@@ -392,11 +423,12 @@ wait without a bound.
 
 ### 9.2 What must change in the driver
 
-- **Two numbers per queue.** Today `q->seq` is both the last number given out
-  and the last one written, and dead ranges, kill marks and the wait after a
-  wave kill all go up to it. With a list they must use the last number
-  *written*. Otherwise a reset or a kill marks as lost jobs that never
-  started, and the wait after a kill waits for a fence nobody will write.
+- **`q->seq` stays the last number written; listed jobs have the numbers after
+  it.** Today the last number given out and the last written are the same,
+  and dead ranges, kill marks and the wait after a wave kill all go up to it.
+  They must keep meaning *written*. Otherwise a reset or a kill marks as lost
+  jobs that never started, and the wait after a kill waits for a fence nobody
+  will write.
 - **The virtual graphics queue gets its own fence.** Its jobs carry the
   shared ring's numbers today, and a listed job has none yet. So each job
   ends with two `RELEASE_MEM`s: one to its own queue's fence word, with that
@@ -406,8 +438,10 @@ wait without a bound.
   for its turn would be killed as hung.
 - **A listed job counts as busy for its VM**, as one in a ring does, so
   memory it uses is not freed under it.
-- **The cleaner's queue is made at attach and kept** (again after a GPU
-  reset). Today each handover makes and stops one. It keeps one MEC slot.
+- **The cleaner's queue is made once and kept** (a GPU reset programs it
+  again like any other). Today each handover makes and stops one, on a slot
+  that is free because no client queue is live. With turns the slots may all
+  be taken, so one is set aside for it.
 
 ### 9.3 What a handover costs
 
@@ -434,10 +468,11 @@ fully, make 120n handovers a second. In one 16.7 ms frame that is 2n cleans:
   app with 30 ms jobs, a 60 Hz game misses frames whatever the clean costs.
   Only preemption (§4) changes that.
 - **The compositor takes turns too**, because frescod composites on compute.
-  Round robin puts one job of every waiting app before it. The plan is that
-  it goes next, but at most every second turn, so it can't starve the apps.
-  What marks an account as the compositor must come from the control node's
-  owner, never from the client. That is step (d), not in (b) or (c).
+  It waits for at most one app's job and a clean (9.1), so an app with 30 ms
+  jobs still costs it a frame at 60 Hz.
+- **Turns are a timing side channel.** An app can tell from its own waits when
+  others use the GPU, and roughly for how long. That is inherent in sharing
+  one GPU in time, and accepted. It tells nothing of what they draw.
 
 ### 9.4 When the account holding the turn goes wrong
 
@@ -446,18 +481,21 @@ hardware can lose them. They wait.
 
 | What the holder does | What happens to it | What the others see |
 |---|---|---|
-| **Hang** | at 4 s its VM's waves are killed; the job and that VM's other written work read `EIO`; the queue is lost; no GPU reset (igpu-20261227T143511Z-gfxhang) | a wait of up to 4.2 s, then a clean and their turn |
+| **Hang** | past the turn's limit (at 4 s when nobody waits) its VM's waves are killed; the job and that VM's other written work read `EIO`; the queue is lost; no GPU reset (igpu-20261227T143511Z-gfxhang) | a wait of up to 0.55 s (250 ms, the tick, the kill), then a clean and their turn |
 | **VM fault** | the same after about 12 ms | a wait of milliseconds |
 | **Its work won't end after the kill** | a GPU reset, charged to it; banned for 60 s | a wait for the reset (about 0.3 s); their jobs are written after it. Today such work would fail with `EIO` |
 | **Exit or close mid-job** | the job has 1 s, then the kill; its listed jobs are cancelled at once | a wait of up to 1.2 s |
 | **Banned while it has jobs listed** | they fail with `EIO`; none is written | nothing |
 
-**A hostile app can still take time.** Three hung kills a minute are free and
-the fourth bans it, so one account can stall the others for about 17 s before
-a 60 s ban. Reviewer: is that acceptable while turns are off by default, or
-should a hang that others were waiting behind be charged at once? I would
-charge it at once: an honest app loses its device on a hang anyway, and the
-others did lose something, their time.
+**A hang that others waited behind is charged at once**: the app is banned for
+60 s, not given one of the three free kills a minute. A kill at the turn's
+limit is always one of these. A hang with nobody waiting, a VM fault and a
+close mid-job still count as free ones first.
+
+**The compositor needs a fallback, in frescod**: when its job is killed or
+fails with `EIO`, or a GPU reset is running (about 0.3 s), it shows the last
+frame again, and goes over to its CPU path if its queue can't be made again.
+Without it one hung app still freezes the screen for as long as a reset takes.
 
 ### 9.5 Owed before sharing goes on
 
@@ -475,37 +513,53 @@ Turns remove the cause of several of these. Each still gets its test, because
 | 6 | **The shared dummy page** | under turns one account runs at a time, and it is zeroed at every handover. Draws were never measured as writers | case 8c, a faulting draw as the writer, B reads zeros. Control: the zeroing off |
 | 7 | **VMIDs and queue slots run out.** There are 15 client VMIDs, and one account may hold 4 VMs and 8 queues, so four accounts can shut out a fifth | not a leak, and it exists today; an account beyond the limit gets an error, not a wait | the refusal is clean, and a slot freed is usable at once. A fairer limit is a later choice |
 
+Also needed before `turns` goes on, from the review:
+
+| # | Item | Test, and its control |
+|---|---|---|
+| 8 | **The turn's limit** (9.1) | A's endless job with B waiting is killed within 0.6 s, charged at once, and B's job lands; the same job alone runs to the 4 s check. Control: a limit of 4 s, B waits that long |
+| 9 | **The compositor next, after every app's turn, with the short limit** (9.1) | two apps and a node client all with work: every second turn is the node's. A minted client asking for it is refused. Behind A's endless job the node waits under 0.45 s |
+| 10 | **frescod's fallback** (9.4) | a GPU reset and a killed job under a running frescod: the last frame stays up, then new ones come |
+| 11 | **Round robin by account** (9.1) | two clients of uid A and one of uid B, all always with work: B gets half the turns, not a third |
+| 12 | **The limit written down for app authors**, and Shankar's choice of its value | the ICD's notes say to split long compute |
+
 ### 9.6 Steps and boots
 
 Each step is a branch the reviewer clears before it is built, and each boot
 needs Shankar's yes. Every timing is 3 runs an arm.
 
 - **(b) Turns on compute queues**, with the graphics queue still one owner's,
-  though its jobs take turns as well. Includes all of 9.2 except the virtual
-  queue's fence. **Boot 1:**
+  though its jobs take turns as well. It lands and boots alone, first. It
+  includes all of 9.2 except the virtual queue's fence, and the limit, the
+  compositor's place and round robin by account. **Boot 1:**
   - Two accounts alternate for at least 1000 handovers: B reads only zeros
     from LDS and registers, and every result is right. Control: the cleaner
     off, B reads A's marker.
   - The driver checks at every write that no other account's work is unlanded
     (`turn_overlap` stays 0). Control: an inject makes it count.
-  - Every row of 9.4 on compute, with B's jobs landing. Item 2.
+  - Every row of 9.4 on compute, with B's jobs landing. Items 2, 8, 9 and 11.
   - A job that waits longer than 4 s for its turn is not killed. Control: the
     clock started at submit.
-  - Times: the whole handover, the cleaner's queue kept against made each
-    time, and one account alone with `turns` on and off.
+  - Times: the whole handover, and one account alone with `turns` on and off.
   - The existing `si_leftover` and si-client-test cases pass with it off and
     on.
 - **(c) Virtual graphics queues and the switch sequence. Boot 2:** three
   accounts draw interleaved triangles, 50 submits each, every one exact and
   in order; 9.4 on graphics; items 1, 1b and 3 to 7.
-- **(d) Ludus beside a second app, and the compositor's place. Boot 3:** two
+- **(d) Ludus beside a second app, and frescod's fallback. Boot 3:** two
   drawers through Vulkan, both exact, with frame times alone and together;
   the `loader_*` sweep; Ludus's jailed gate; then frescod's compositing time
-  beside a game with and without its priority.
+  beside a game, and item 10.
 
 Three boots if each passes the first time. After boot 3 Shankar gets the
 numbers and decides whether `turns` goes on by default.
 
-**For the reviewer to settle:** one job a turn (9.1); charging a hang that
-others waited behind at once (9.4); and whether (b) is worth landing alone,
-or should wait and boot together with (c).
+### 9.7 Settled in review (2026-12-27)
+
+- One job a turn to start with. Later a turn could be every job an account had
+  ready when it began, within the limit. Measure first.
+- A hang that others waited behind is charged at once.
+- The compute step lands alone, behind the bit, with its own boot.
+- **Shankar's to choose when `turns` is to go on by default:** the turn's
+  limit, since it kills slow jobs that work, and whether such a kill should
+  ban the app at once.
