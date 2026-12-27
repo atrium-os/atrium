@@ -1,0 +1,459 @@
+modules: cbe0309bc9d5182e2d731e37e6b584a2 ; kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+===== 1. two queues of one VM
+-- ks1
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx PASS
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ksc1
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-cs-cs FAIL
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-gfx-cs FAIL
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, DONE)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, DONE)
+GATE sib-hang FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kss1
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 3 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx PASS
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kssc1
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-cs-cs FAIL
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-gfx-cs FAIL
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, DONE)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, DONE)
+GATE sib-hang FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ks2
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 0 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx PASS
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ksc2
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-cs-cs FAIL
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-gfx-cs FAIL
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, DONE)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, DONE)
+GATE sib-hang FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kss2
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 3 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx PASS
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kssc2
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-cs-cs FAIL
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-gfx-cs FAIL
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, DONE)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, DONE)
+GATE sib-hang FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ks3
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx PASS
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ksc3
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-cs-cs FAIL
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-gfx-cs FAIL
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, DONE)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, DONE)
+GATE sib-hang FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kss3
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 23 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx PASS
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kssc3
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-cs-cs FAIL
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, DONE)
+GATE sib-gfx-cs FAIL
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, DONE)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads DONE 0 ms after; the job before it done; its next job done
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, DONE)
+GATE sib-hang FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+gate ok: 1 the other queue's killed job reads EIO, an earlier one done, the next runs: 4 cases, 3 of 3
+gate ok: 1 control: marking nothing, the killed job reads DONE in all 4 cases, 3 of 3
+gate ok: 1 the same with the shared graphics ring (gfx_share 1), 3 of 3
+gate ok: 1 its control reads DONE, 3 of 3
+===== 2. dead ranges, 3 rounds
+-- new1 (inject 0)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11f, want 0x11f: the first hang failed, the work between done, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- race1 (inject 0x400000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11f, want 0x11f: the first hang failed, the work between done, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 1 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 3 after
+-- late1 (inject 0xC00000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x10a, want 0x10a: the first hang DONE, the work between done, the second hang DONE; at a stop the work before done, the hang DONE)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 1 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 3 after
+-- widen1 (inject 0x100000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11d, want 0x11d: the first hang failed, the work between FAILED, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- none1 (inject 0x200000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11a, want 0x11a: the first hang DONE, the work between done, the second hang DONE; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- new2 (inject 0)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11f, want 0x11f: the first hang failed, the work between done, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- race2 (inject 0x400000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11f, want 0x11f: the first hang failed, the work between done, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 1 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 3 after
+-- late2 (inject 0xC00000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x10a, want 0x10a: the first hang DONE, the work between done, the second hang DONE; at a stop the work before done, the hang DONE)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 1 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 3 after
+-- widen2 (inject 0x100000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11d, want 0x11d: the first hang failed, the work between FAILED, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- none2 (inject 0x200000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11a, want 0x11a: the first hang DONE, the work between done, the second hang DONE; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- new3 (inject 0)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11f, want 0x11f: the first hang failed, the work between done, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- race3 (inject 0x400000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11f, want 0x11f: the first hang failed, the work between done, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 1 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 3 after
+-- late3 (inject 0xC00000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x10a, want 0x10a: the first hang DONE, the work between done, the second hang DONE; at a stop the work before done, the hang DONE)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 1 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 3 after
+-- widen3 (inject 0x100000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11d, want 0x11d: the first hang failed, the work between FAILED, the second hang failed; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work reads failed (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+-- none3 (inject 0x200000)
+PASS: lds-cu deadcheck: what the hq self-test read (0x11a, want 0x11a: the first hang DONE, the work between done, the second hang DONE; at a stop the work before done, the hang not done)
+GATE deadcheck PASS
+atrium_gpu_amd_rdna20: hq: dead ranges: B's hung work READS DONE (seq 1; fence 0 before the wave kill, 0 after)
+atrium_gpu_amd_rdna20: hq: dead ranges: the second hang seq 3; fence 2 before the wave kill, 2 after
+gate ok: 2 no inject: hangs failed, the work between done, a stop's hang not done, 3 of 3
+gate ok: 2 the race forced (0x400000): the same, 3 of 3
+gate ok: 2 the forced fence moved in each race and late run: 6 of 6
+gate ok: 2 the old order (0xC00000): every hang reads DONE, 3 of 3
+gate ok: 2 control 0x100000: the work between reads FAILED, 3 of 3
+gate ok: 2 control 0x200000: both reset hangs read DONE, 3 of 3
+===== 3. clients
+-- hc1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- hcs1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ho1
+PASS: lds-cu hangclose: another account after a stuck graphics queue closed (B's first job ok after 2 ms (want < 2000), its second queue's ok after 2 ms; gpu_resets 0 -> 0)
+RESULT: hangother: A's close took 1001 ms; B's first job had run 2 ms after it returned, 1003 ms after it began
+GATE hang-other PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- rf1
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+PASS: lds-cu ringfail: B's job, dropped behind it, fails (Input/output error)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- rfc1
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+FAIL: lds-cu ringfail: B's job, dropped behind it, fails (DONE)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- bl1
+PASS: lds-cu excl blame: the stuck shared ring was reset (gpu_resets 0 -> 1; A Input/output error, B Input/output error)
+PASS: lds-cu excl blame: closing A and B after the reset resets nothing more (work the reset dropped is finished) (gpu_resets 1 -> 1)
+PASS: lds-cu excl blame: charged to A, whose job stuck the ring, not B behind it (A's next queue Device busy, B's made; want EBUSY and made)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kc1
+PASS: lds-cu killcharge: three hung closes each are free (gfx: closes ok; hang_kills 0 -> 6, kill_charges 0 -> 0; next jobs ok, ok)
+GATE kill-free-gfx PASS
+PASS: lds-cu killcharge: the fourth is charged to its account (gfx: close ok, 11338 ms after the first; kill_charges 0 -> 1, uid 60001 (want 60001); its next mint: Device busy)
+GATE kill-charge-gfx PASS
+PASS: lds-cu killcharge: the other account is not charged (gfx: its next job ok; gpu_resets 0 -> 0)
+GATE kill-other-gfx PASS
+PASS: lds-cu killcharge: three hung closes each are free (cs: closes ok; hang_kills 7 -> 13, kill_charges 1 -> 1; next jobs ok, ok)
+GATE kill-free-cs PASS
+PASS: lds-cu killcharge: the fourth is charged to its account (cs: close ok, 5079 ms after the first; kill_charges 1 -> 2, uid 60011 (want 60011); its next mint: Device busy)
+GATE kill-charge-cs PASS
+PASS: lds-cu killcharge: the other account is not charged (cs: its next job ok; gpu_resets 0 -> 0)
+GATE kill-other-cs PASS
+PASS: lds-cu killcharge: an exit with many hung queues is not charged (cs: 4 queues ok; hang_kills 14 -> 15, kill_charges 2 -> 2; its next job ok)
+GATE kill-exit-cs PASS
+PASS: lds-cu killcharge: a queue the hang check killed counts once (cs: setup ok, its job Input/output error; hang_kills 15 -> 16)
+GATE kill-hung-cs PASS
+PASS: lds-cu killcharge: hung queues opened up front and closed one by one are charged at the fourth (cs: setup ok, submit ok; charged at close 4; hang_kills 16 -> 20, kill_charges 2 -> 3, uid 60015)
+GATE kill-front-cs PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- hc2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- hcs2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ho2
+PASS: lds-cu hangclose: another account after a stuck graphics queue closed (B's first job ok after 2 ms (want < 2000), its second queue's ok after 3 ms; gpu_resets 0 -> 0)
+RESULT: hangother: A's close took 1002 ms; B's first job had run 2 ms after it returned, 1004 ms after it began
+GATE hang-other PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- rf2
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+PASS: lds-cu ringfail: B's job, dropped behind it, fails (Input/output error)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- rfc2
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+FAIL: lds-cu ringfail: B's job, dropped behind it, fails (DONE)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- bl2
+PASS: lds-cu excl blame: the stuck shared ring was reset (gpu_resets 0 -> 1; A Input/output error, B Input/output error)
+PASS: lds-cu excl blame: closing A and B after the reset resets nothing more (work the reset dropped is finished) (gpu_resets 1 -> 1)
+PASS: lds-cu excl blame: charged to A, whose job stuck the ring, not B behind it (A's next queue Device busy, B's made; want EBUSY and made)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kc2
+PASS: lds-cu killcharge: three hung closes each are free (gfx: closes ok; hang_kills 0 -> 6, kill_charges 0 -> 0; next jobs ok, ok)
+GATE kill-free-gfx PASS
+PASS: lds-cu killcharge: the fourth is charged to its account (gfx: close ok, 11315 ms after the first; kill_charges 0 -> 1, uid 60001 (want 60001); its next mint: Device busy)
+GATE kill-charge-gfx PASS
+PASS: lds-cu killcharge: the other account is not charged (gfx: its next job ok; gpu_resets 0 -> 0)
+GATE kill-other-gfx PASS
+PASS: lds-cu killcharge: three hung closes each are free (cs: closes ok; hang_kills 7 -> 13, kill_charges 1 -> 1; next jobs ok, ok)
+GATE kill-free-cs PASS
+PASS: lds-cu killcharge: the fourth is charged to its account (cs: close ok, 5081 ms after the first; kill_charges 1 -> 2, uid 60011 (want 60011); its next mint: Device busy)
+GATE kill-charge-cs PASS
+PASS: lds-cu killcharge: the other account is not charged (cs: its next job ok; gpu_resets 0 -> 0)
+GATE kill-other-cs PASS
+PASS: lds-cu killcharge: an exit with many hung queues is not charged (cs: 4 queues ok; hang_kills 14 -> 15, kill_charges 2 -> 2; its next job ok)
+GATE kill-exit-cs PASS
+PASS: lds-cu killcharge: a queue the hang check killed counts once (cs: setup ok, its job Input/output error; hang_kills 15 -> 16)
+GATE kill-hung-cs PASS
+PASS: lds-cu killcharge: hung queues opened up front and closed one by one are charged at the fourth (cs: setup ok, submit ok; charged at close 4; hang_kills 16 -> 20, kill_charges 2 -> 3, uid 60015)
+GATE kill-front-cs PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- hc3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- hcs3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- ho3
+PASS: lds-cu hangclose: another account after a stuck graphics queue closed (B's first job ok after 3 ms (want < 2000), its second queue's ok after 3 ms; gpu_resets 0 -> 0)
+RESULT: hangother: A's close took 1001 ms; B's first job had run 3 ms after it returned, 1004 ms after it began
+GATE hang-other PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- rf3
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+PASS: lds-cu ringfail: B's job, dropped behind it, fails (Input/output error)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- rfc3
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+FAIL: lds-cu ringfail: B's job, dropped behind it, fails (DONE)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- bl3
+PASS: lds-cu excl blame: the stuck shared ring was reset (gpu_resets 0 -> 1; A Input/output error, B Input/output error)
+PASS: lds-cu excl blame: closing A and B after the reset resets nothing more (work the reset dropped is finished) (gpu_resets 1 -> 1)
+PASS: lds-cu excl blame: charged to A, whose job stuck the ring, not B behind it (A's next queue Device busy, B's made; want EBUSY and made)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+-- kc3
+PASS: lds-cu killcharge: three hung closes each are free (gfx: closes ok; hang_kills 0 -> 6, kill_charges 0 -> 0; next jobs ok, ok)
+GATE kill-free-gfx PASS
+PASS: lds-cu killcharge: the fourth is charged to its account (gfx: close ok, 11309 ms after the first; kill_charges 0 -> 1, uid 60001 (want 60001); its next mint: Device busy)
+GATE kill-charge-gfx PASS
+PASS: lds-cu killcharge: the other account is not charged (gfx: its next job ok; gpu_resets 0 -> 0)
+GATE kill-other-gfx PASS
+PASS: lds-cu killcharge: three hung closes each are free (cs: closes ok; hang_kills 7 -> 13, kill_charges 1 -> 1; next jobs ok, ok)
+GATE kill-free-cs PASS
+PASS: lds-cu killcharge: the fourth is charged to its account (cs: close ok, 5059 ms after the first; kill_charges 1 -> 2, uid 60011 (want 60011); its next mint: Device busy)
+GATE kill-charge-cs PASS
+PASS: lds-cu killcharge: the other account is not charged (cs: its next job ok; gpu_resets 0 -> 0)
+GATE kill-other-cs PASS
+PASS: lds-cu killcharge: an exit with many hung queues is not charged (cs: 4 queues ok; hang_kills 14 -> 15, kill_charges 2 -> 2; its next job ok)
+GATE kill-exit-cs PASS
+PASS: lds-cu killcharge: a queue the hang check killed counts once (cs: setup ok, its job Input/output error; hang_kills 15 -> 16)
+GATE kill-hung-cs PASS
+PASS: lds-cu killcharge: hung queues opened up front and closed one by one are charged at the fourth (cs: setup ok, submit ok; charged at close 4; hang_kills 16 -> 20, kill_charges 2 -> 3, uid 60015)
+GATE kill-front-cs PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+gate ok: 3 hangclose, gfx_share 0: 3 of 3
+gate ok: 3 hangclose, gfx_share 1 (the ring's last client): 3 of 3
+gate ok: 3 another account after a stuck queue: its job runs within 2 s, not charged, 3 of 3
+gate ok: 3 ringfail: the dropped work reads EIO after the GPU reset, 3 of 3
+gate ok: 3 its control (0xc02008): the dropped work reads DONE, 3 of 3
+gate ok: 3 blame: the reset is still charged to A, not B, 3 of 3
+gate ok: 3 killcharge: 3 of 3
+gate ok: all 33 client runs finished
+gate ok: no client run was refused by its guard
+gate ok: every module was the one named
+gate ok: witness: no reversal, assert or panic
+gate: 21 of 21 checks ran, 0 failed
+sib.sh done

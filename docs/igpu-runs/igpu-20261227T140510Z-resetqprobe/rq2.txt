@@ -1,0 +1,30 @@
+RESULT: resetq: PREEMPT, an idle compute queue: sent yes, the KIQ's fence landed, the queue stayed active; its job: done; gpu_resets 0 -> 0
+GATE resetq-cs-preempt ACTIVE
+PASS: lds-cu resetq: the probe was sent, its job ends as it should, and another account's queue runs (PREEMPT, an idle compute queue: setup ok, probe 0x3, job done, next ok, gpu_resets 0 -> 0)
+GATE resetq-cs-preempt-after PASS
+RESULT: resetq: RESET, an idle compute queue: sent yes, the KIQ's fence landed, the queue stayed active; its job: done; gpu_resets 0 -> 0
+GATE resetq-cs-reset ACTIVE
+PASS: lds-cu resetq: the probe was sent, its job ends as it should, and another account's queue runs (RESET, an idle compute queue: setup ok, probe 0x3, job done, next ok, gpu_resets 0 -> 0)
+GATE resetq-cs-reset-after PASS
+RESULT: resetq: RESET, an idle graphics queue: sent yes, the KIQ's fence landed, the queue stayed active; its job: done; gpu_resets 0 -> 0
+GATE resetq-gfx-reset ACTIVE
+PASS: lds-cu resetq: the probe was sent, its job ends as it should, and another account's queue runs (RESET, an idle graphics queue: setup ok, probe 0x3, job done, next ok, gpu_resets 0 -> 0)
+GATE resetq-gfx-reset-after PASS
+RESULT: resetq: RESET, a compute queue with a job running: sent yes, the KIQ's fence landed, the queue stayed active; its job: Input/output error; gpu_resets 0 -> 0
+GATE resetq-cs-hung ACTIVE
+PASS: lds-cu resetq: the probe was sent, its job ends as it should, and another account's queue runs (RESET, a compute queue with a job running: setup ok, probe 0x3, job Input/output error, next ok, gpu_resets 0 -> 0)
+GATE resetq-cs-hung-after PASS
+RESULT: resetq: RESET, a graphics queue with a job running: sent yes, the KIQ's fence landed, the queue stayed active; its job: Input/output error; gpu_resets 0 -> 1
+GATE resetq-gfx-hung ACTIVE
+PASS: lds-cu resetq: the probe was sent, its job ends as it should, and another account's queue runs (RESET, a graphics queue with a job running: setup ok, probe 0x3, job Input/output error, next ok, gpu_resets 0 -> 1)
+GATE resetq-gfx-hung-after PASS
+si_leftover resetq: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.gq_close: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 1
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 1
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 60039
+dev.atrium_gpu_amd_rdna2.0.resetq_probe: 209715

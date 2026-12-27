@@ -961,7 +961,7 @@ endless job, B's behind it, the ring's reset failing (inject 0x2000) with the
 fence pushed past both (0x400000): B's work must read `EIO`. With 0x800000 as
 well B's reads done.
 
-**The VM's other queues** (branch `rdna2-kill-siblings`, not built yet). A
+**The VM's other queues** (run igpu-20261227T140435Z-killsib: without the marks the killed job read done every time). A
 wave kill hits every wave of the VMID, so another queue of the same VM has its
 running work killed too, and its fence still lands. Before each kill
 `hq_kill_mark` reads the fence of every live queue of that VMID and records
@@ -976,6 +976,12 @@ up once the front end is past them. Work that finished between two kills stays
 done; only past four unretired ranges do the two oldest merge.
 `si_leftover killsib` checks it; with inject 0x40000000
 nothing is marked, the control.
+
+**RESET_QUEUES does nothing on this chip's graphics queue**, idle or hung: the
+KIQ lands its fence and the HQD stays active (18 of 18, runs
+igpu-20261227T132838Z-killcharge and igpu-20261227T140510Z-resetqprobe), while
+PREEMPT with the same fields works on an idle one. Every graphics queue whose
+work cannot be ended by the wave kill therefore ends in a GPU reset.
 
 **Before `gfx_share` goes on**, two tests must exist: the merge past four
 ranges, and another account's jobs interleaved on the shared ring during a
