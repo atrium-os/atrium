@@ -63,3 +63,7 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
 ]
+
+[[package]]
+name = "columen-sha256"
+version = "0.0.1"
