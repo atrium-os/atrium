@@ -1,0 +1,3 @@
+atrium_gpu_amd_rdna20: turns: on, 250 ms a job while others wait, 100 ms while the compositor does
+atrium_gpu_amd_rdna20: recover: a hung queue killed with others waiting behind it
+atrium_gpu_amd_rdna20: recover: one hung kill, charged to jail 0 (ban tag -1) uid 60170: no queue or mint for 60 s

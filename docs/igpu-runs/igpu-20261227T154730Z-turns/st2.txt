@@ -1,0 +1,25 @@
+PASS: lds-cu stuckclose: the close took the forced path (gq_close 0x23, want 0x23)
+GATE close-path PASS
+PASS: lds-cu stuckclose: one GPU reset (gpu_resets 0 -> 1)
+GATE close-reset PASS
+PASS: lds-cu stuckclose: charged to A alone (reset_charges 0 -> 1, kill_charges 0 -> 0, uid 60001; A's next queue: Device busy, its next mint: Device busy)
+GATE close-charge PASS
+PASS: lds-cu stuckclose: B's two queues run their jobs (ok, ok)
+GATE close-other PASS
+PASS: lds-cu stuckclose: A's killed job never reads done (Operation canceled)
+GATE close-work PASS
+RESULT: stuckclose: from A's close: it returned after 1001 ms, the GPU reset was done after 1306 ms, B's first job after 1311 ms
+si_leftover stuckclose: PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 1
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 60001
+dev.atrium_gpu_amd_rdna2.0.turn_handovers: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_last: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overruns: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0

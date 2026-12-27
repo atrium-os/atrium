@@ -397,6 +397,51 @@ rdna2_clean_handover(struct rdna2_softc *sc)
 	return (err);
 }
 
+/*
+ * The same with turns on (rdna2_turn.c), where client queues are live and may
+ * hold every other slot: a queue of its own in RDNA2_CLEAN_SLOT, made at the
+ * first handover and kept. A GPU reset programs it again like any other. After
+ * a clean that failed it is stopped, and made again at the next. From the
+ * service task only.
+ */
+int
+rdna2_clean_turn(struct rdna2_softc *sc)
+{
+	int err;
+
+	if (sc->clean_q != NULL && !sc->clean_q->live)
+		rdna2_clean_turn_free(sc);	/* lost to a GPU reset */
+	if (sc->clean_q == NULL) {
+		sc->clean_q = malloc(sizeof(*sc->clean_q), M_DEVBUF,
+		    M_WAITOK | M_ZERO);
+		err = rdna2_hq_create(sc, sc->clean_q, RDNA2_CLEAN_SLOT %
+		    RDNA2_HQ_PIPES, RDNA2_CLEAN_SLOT / RDNA2_HQ_PIPES);
+		if (err != 0) {
+			device_printf(sc->dev, "clean: the cleaner's queue was "
+			    "not made (%d)\n", err);
+			rdna2_clean_turn_free(sc);
+			return (err);
+		}
+	}
+	err = rdna2_clean_run(sc, sc->clean_q);
+	if (err != 0)
+		rdna2_clean_turn_free(sc);
+	if ((sc->inject & RDNA2_INJECT_NO_CLEAN) == 0)
+		clean_dummy_check(sc);
+	return (err);
+}
+
+void
+rdna2_clean_turn_free(struct rdna2_softc *sc)
+{
+	if (sc->clean_q == NULL)
+		return;
+	rdna2_hq_stop(sc, sc->clean_q);	/* no-op when it is not live */
+	rdna2_hq_free(sc->clean_q);
+	free(sc->clean_q, M_DEVBUF);
+	sc->clean_q = NULL;
+}
+
 void
 rdna2_clean_free(struct rdna2_softc *sc)
 {
