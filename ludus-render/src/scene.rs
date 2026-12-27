@@ -876,7 +876,14 @@ fn scene_stages<D: Device>(device: &mut D, shaders: &Shaders<'_>) -> Result<Stag
 }
 
 /// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
-fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunView], extent: (u32, u32)) -> Vec<u8> {
+/// `shown_after`: a show pass follows, and encodes the finished colour.
+fn frame_constants(
+    snapshot: &Snapshot,
+    view: Option<&SunView>,
+    further: &[SunView],
+    extent: (u32, u32),
+    shown_after: bool,
+) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
     let mut out = Vec::with_capacity(320);
     let vec4 = |out: &mut Vec<u8>, v: [f32; 4]| {
@@ -907,7 +914,7 @@ fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunVi
     // The way the camera looks, and the cells of the view a pixel: what
     // a stage finds its cell's lights by.
     let (_, _, [x, y, z]) = fresco_3d::facing(&snapshot.camera);
-    vec4(&mut out, [x, y, z, 0.]);
+    vec4(&mut out, [x, y, z, if shown_after { 1. } else { 0. }]);
     let [across, down, _] = fresco_3d::CELLS;
     let lights = snapshot.lights.len().min(fresco_3d::MAX_LIGHTS);
     let further = if view.is_some() && snapshot.sun.is_some() { &further[..further.len().min(FAR_MAPS.len())] } else { &[] };
@@ -2205,7 +2212,7 @@ impl<D: Device> Renderer<D> {
                 pipeline: self.pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
-                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent()),
+                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent(), show.is_some()),
                 draws: &draws,
                 show: show.as_ref(),
                 lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),

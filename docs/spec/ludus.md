@@ -3212,6 +3212,45 @@ picture as it was, which the reference tests hold it to.
     and after every other arm (two rounds, there and back), each other arm to changing at least 500
     pixels of a scene that has that part, and the view to standing
     still while the scene it is given moves.
+- **What the probe found** (igpu-49, 2026-12-27, `ff54b00a`, 13 host and
+  57 guest checks; the lit yard at 1080p, eight runs of each part, the
+  runs of a part within 0.15 ms of each other, no settling; module
+  58d04f00, which is not main's driver). The scene pass, 22.8 ms:
+
+  | Left out | Costs |
+  |---|---|
+  | the lights (a lamp and a spot) | 8.5 ms |
+  | of that, the spot's shadow map | 3.0 ms |
+  | everything but one colour written | 17.1 ms, so 5.7 ms remain |
+  | the finish's formula, for every light, the sun and the sky | 3.7 ms |
+  | the sun's shadow maps | 1.5 ms |
+  | the encoding of the shown colour | 1.5 ms |
+  | a finish's textures | 0.9 ms |
+
+- **A light that sends nothing is passed over first.** A pixel outside
+  a spot's cone, or turned from a light, still looked the spot's shadow
+  map up and worked the whole formula, to add zero. It is now asked
+  first whether anything arrives, then whether the surface faces it, and
+  last whether something hides it. The cells' table is read as packed
+  bytes, its first texel the count and three numbers, so a cell of up to
+  three lights is one read where it was two. Each light is added
+  straight into the pixel's sum.
+- **A frame that is only shown keeps one target of three.** The pass
+  cleared and wrote the colour (16 bytes a pixel), the visibility (8)
+  and the shown colour (4), and a shown frame reads one of them: the
+  shown colour, or the colour where a show pass follows for something
+  blended. The other two are now neither cleared, written nor stored
+  (`Kept` in `vulkan.rs`: two more render passes that differ in what
+  they load and store alone, and pipelines with the other targets
+  masked, each made when first drawn with). And where a show pass
+  follows, the scene's stages leave the encoding to it (the fourth
+  number of the frame's `forward`). A check still keeps all three.
+  `every_kind_of_surface_is_shown_as_a_check_draws_it` holds each kind
+  of surface to the frame a check draws, within a rounding step.
+- Registers a pixel on the iGPU after both: a finish with textures 112
+  (126 before), without 100 (124), a plain surface 84 (108); fewer
+  registers let it shade more pixels at once. None of these cuts is timed on
+  the iGPU yet.
 - `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
   fragment shader's machine code size and registers a pixel for the
   iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no

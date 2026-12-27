@@ -633,6 +633,49 @@ fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
     assert!(again.shown.is_empty());
 }
 
+/// A frame only shown keeps one of a scene pass's targets, the shown
+/// colour or, for the show pass, the colour: whatever kinds of surface
+/// are in it and whichever was drawn before it, it is the frame a check
+/// draws, encoded.
+#[test]
+fn every_kind_of_surface_is_shown_as_a_check_draws_it() {
+    let _alone = common::alone();
+    use ludus_render::device::Readback;
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let fore = turn(0.9, 0., false);
+    let steel = |mut scene: Snapshot| {
+        for placed in scene.geometry.iter_mut().skip(1) {
+            placed.finish = Some(finish(1.0, 0.4));
+        }
+        scene
+    };
+    let arms = || arms(&arm, &wall, [REST, fore, after(&fore, &turn(-0.6, 0.8, true))]);
+    let cases = [
+        ("finishes", finished_scene()),
+        ("finishes, cut out and blended", sheer_scene().0),
+        ("a batch", crowd(6)),
+        ("a batch with a finish", steel(crowd(6))),
+        ("bent arms", arms()),
+        ("bent arms with a finish", steel(arms())),
+        ("a stage of a game's own", toon_ball([3.0, 1.2, 0., 0., 0.15, 0.1, 0.3, 0., 0., 0., 0., 0., 0., 0., 0., 0.])),
+    ];
+    let mut renderer = renderer();
+    let mut before: Vec<u8> = Vec::new();
+    // Twice over: the second time each follows a frame of the other sort.
+    for (name, scene) in cases.iter().chain(&cases) {
+        renderer.set_readback(Readback::Shown);
+        let shown = renderer.render(scene).unwrap().shown;
+        renderer.set_readback(Readback::Check);
+        let mut expected = Vec::new();
+        ludus_render::display::encode(&renderer.render(scene).unwrap().colour, &mut expected).unwrap();
+        assert_eq!(shown.len(), expected.len());
+        let worst = shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(1), "{name}: shown bytes differ from the encoded colour by {worst:?}");
+        assert_ne!(shown, before, "{name}: the frame before it");
+        before = shown;
+    }
+}
+
 /// A measurement submits the copies apart from their pass; the frame read
 /// is the same frame, and every part of every frame is counted.
 #[test]

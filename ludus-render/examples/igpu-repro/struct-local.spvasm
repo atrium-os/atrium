@@ -1,1544 +1,1545 @@
-; A local struct filled member by member and passed to functions: the front end says
-; "expected OpTypeStruct for 7, got TypeVector". spirv-as --target-env vulkan1.0 makes the shader.
+; A local struct filled member by member and passed to functions. The front end says
+; "expected OpTypeStruct for 7, got TypeVector", for these ids and not for all, so
+; spirv-as --preserve-numeric-ids --target-env vulkan1.0 makes the shader.
 ; SPIR-V
 ; Version: 1.0
 ; Generator: Khronos Glslang Reference Front End; 11
 ; Bound: 1220
 ; Schema: 0
-               OpCapability Shader
-          %1 = OpExtInstImport "GLSL.std.450"
-               OpMemoryModel Logical GLSL450
-               OpEntryPoint Fragment %main "main" %rel %gl_FragCoord %lit_0 %tint %instance %colour %visibility %shown %st
-               OpExecutionMode %main OriginUpperLeft
-               OpDecorate %_arr_v4float_uint_768 ArrayStride 16
-               OpDecorate %_arr_mat4v4float_uint_4 ArrayStride 64
-               OpDecorate %Lamps Block
-               OpMemberDecorate %Lamps 0 Offset 0
-               OpMemberDecorate %Lamps 1 ColMajor
-               OpMemberDecorate %Lamps 1 MatrixStride 16
-               OpMemberDecorate %Lamps 1 Offset 12288
-               OpMemberDecorate %Lamps 2 Offset 12544
-               OpMemberDecorate %Lamps 3 Offset 12560
-               OpDecorate %lamps Binding 2
-               OpDecorate %lamps DescriptorSet 0
-               OpDecorate %rel Location 0
-               OpDecorate %map0 Binding 4
-               OpDecorate %map0 DescriptorSet 0
-               OpDecorate %map1 Binding 5
-               OpDecorate %map1 DescriptorSet 0
-               OpDecorate %map2 Binding 6
-               OpDecorate %map2 DescriptorSet 0
-               OpDecorate %map3 Binding 7
-               OpDecorate %map3 DescriptorSet 0
-               OpDecorate %Frame Block
-               OpMemberDecorate %Frame 0 ColMajor
-               OpMemberDecorate %Frame 0 MatrixStride 16
-               OpMemberDecorate %Frame 0 Offset 0
-               OpMemberDecorate %Frame 1 Offset 64
-               OpMemberDecorate %Frame 2 Offset 80
-               OpMemberDecorate %Frame 3 Offset 96
-               OpMemberDecorate %Frame 4 Offset 112
-               OpMemberDecorate %Frame 5 Offset 128
-               OpMemberDecorate %Frame 6 Offset 144
-               OpMemberDecorate %Frame 7 ColMajor
-               OpMemberDecorate %Frame 7 MatrixStride 16
-               OpMemberDecorate %Frame 7 Offset 160
-               OpMemberDecorate %Frame 8 ColMajor
-               OpMemberDecorate %Frame 8 MatrixStride 16
-               OpMemberDecorate %Frame 8 Offset 224
-               OpMemberDecorate %Frame 9 Offset 288
-               OpMemberDecorate %Frame 10 Offset 304
-               OpDecorate %f Binding 0
-               OpDecorate %f DescriptorSet 0
-               OpDecorate %shadow1 Binding 8
-               OpDecorate %shadow1 DescriptorSet 0
-               OpDecorate %shadow2 Binding 9
-               OpDecorate %shadow2 DescriptorSet 0
-               OpDecorate %gl_FragCoord BuiltIn FragCoord
-               OpDecorate %sorted Binding 3
-               OpDecorate %sorted DescriptorSet 0
-               OpDecorate %lit_0 Location 4
-               OpDecorate %shadow Binding 1
-               OpDecorate %shadow DescriptorSet 0
-               OpDecorate %Draw Block
-               OpMemberDecorate %Draw 0 ColMajor
-               OpMemberDecorate %Draw 0 MatrixStride 16
-               OpMemberDecorate %Draw 0 Offset 0
-               OpMemberDecorate %Draw 1 Offset 64
-               OpMemberDecorate %Draw 2 Offset 80
-               OpMemberDecorate %Draw 3 Offset 96
-               OpMemberDecorate %Draw 4 Offset 112
-               OpMemberDecorate %Draw 5 Offset 124
-               OpDecorate %tint Flat
-               OpDecorate %tint Location 2
-               OpDecorate %instance Flat
-               OpDecorate %instance Location 3
-               OpDecorate %Finish Block
-               OpMemberDecorate %Finish 0 Offset 0
-               OpMemberDecorate %Finish 1 Offset 16
-               OpMemberDecorate %Finish 2 Offset 32
-               OpMemberDecorate %Finish 3 Offset 48
-               OpDecorate %m_0 Binding 0
-               OpDecorate %m_0 DescriptorSet 3
-               OpDecorate %colour Location 0
-               OpDecorate %visibility Location 2
-               OpDecorate %shown Location 1
-               OpDecorate %base_0 Binding 0
-               OpDecorate %base_0 DescriptorSet 1
-               OpDecorate %st Location 1
-               OpDecorate %measures Binding 1
-               OpDecorate %measures DescriptorSet 1
-               OpDecorate %bumps Binding 2
-               OpDecorate %bumps DescriptorSet 1
-               OpDecorate %opening Binding 3
-               OpDecorate %opening DescriptorSet 1
-               OpDecorate %glow Binding 4
-               OpDecorate %glow DescriptorSet 1
-       %void = OpTypeVoid
-          %3 = OpTypeFunction %void
-      %float = OpTypeFloat 32
-    %v3float = OpTypeVector %float 3
-     %Matter = OpTypeStruct %v3float %v3float %float %float %float %v3float %v3float
-%_ptr_Function_Matter = OpTypePointer Function %Matter
-%_ptr_Function_v3float = OpTypePointer Function %v3float
-%_ptr_Function_float = OpTypePointer Function %float
-         %12 = OpTypeFunction %v3float %_ptr_Function_Matter %_ptr_Function_v3float %_ptr_Function_float
-         %18 = OpTypeFunction %v3float %_ptr_Function_v3float %_ptr_Function_float %_ptr_Function_float %_ptr_Function_v3float %_ptr_Function_v3float
-        %int = OpTypeInt 32 1
-%_ptr_Function_int = OpTypePointer Function %int
-       %bool = OpTypeBool
-         %29 = OpTypeFunction %bool %_ptr_Function_int %_ptr_Function_v3float %_ptr_Function_v3float
-         %35 = OpTypeFunction %bool %_ptr_Function_int %_ptr_Function_float %_ptr_Function_v3float
-         %41 = OpTypeFunction %bool %_ptr_Function_int %_ptr_Function_v3float
-         %46 = OpTypeFunction %float %_ptr_Function_v3float
-         %50 = OpTypeFunction %v3float %_ptr_Function_Matter %_ptr_Function_v3float
-      %int_0 = OpConstant %int 0
-      %int_1 = OpConstant %int 1
-      %int_2 = OpConstant %int 2
-      %int_3 = OpConstant %int 3
-%float_9_99999997en07 = OpConstant %float 9.99999997e-07
-    %float_0 = OpConstant %float 0
-         %85 = OpConstantComposite %v3float %float_0 %float_0 %float_0
-    %float_1 = OpConstant %float 1
-%float_3_14159274 = OpConstant %float 3.14159274
-  %float_0_5 = OpConstant %float 0.5
-      %int_4 = OpConstant %int 4
-      %int_5 = OpConstant %int 5
-        %154 = OpConstantComposite %v3float %float_1 %float_1 %float_1
-      %int_6 = OpConstant %int 6
-%float_0_0450000018 = OpConstant %float 0.0450000018
-    %v4float = OpTypeVector %float 4
-%_ptr_Function_v4float = OpTypePointer Function %v4float
-   %float_n1 = OpConstant %float -1
-%float_n0_0274999999 = OpConstant %float -0.0274999999
-%float_n0_572000027 = OpConstant %float -0.572000027
-%float_0_0219999999 = OpConstant %float 0.0219999999
-        %196 = OpConstantComposite %v4float %float_n1 %float_n0_0274999999 %float_n0_572000027 %float_0_0219999999
-%float_0_0425000004 = OpConstant %float 0.0425000004
-%float_1_03999996 = OpConstant %float 1.03999996
-%float_n0_0399999991 = OpConstant %float -0.0399999991
-        %201 = OpConstantComposite %v4float %float_1 %float_0_0425000004 %float_1_03999996 %float_n0_0399999991
-       %uint = OpTypeInt 32 0
-     %uint_0 = OpConstant %uint 0
-%float_n9_27999973 = OpConstant %float -9.27999973
-     %uint_1 = OpConstant %uint 1
-%float_n1_03999996 = OpConstant %float -1.03999996
-     %uint_2 = OpConstant %uint 2
-     %uint_3 = OpConstant %uint 3
-%float_0_0399999991 = OpConstant %float 0.0399999991
-        %239 = OpConstantComposite %v3float %float_0_0399999991 %float_0_0399999991 %float_0_0399999991
-   %uint_768 = OpConstant %uint 768
-%_arr_v4float_uint_768 = OpTypeArray %v4float %uint_768
-%mat4v4float = OpTypeMatrix %v4float 4
-     %uint_4 = OpConstant %uint 4
-%_arr_mat4v4float_uint_4 = OpTypeArray %mat4v4float %uint_4
-      %Lamps = OpTypeStruct %_arr_v4float_uint_768 %_arr_mat4v4float_uint_4 %v4float %v4float
-%_ptr_Uniform_Lamps = OpTypePointer Uniform %Lamps
-      %lamps = OpVariable %_ptr_Uniform_Lamps Uniform
-%_ptr_Uniform_v4float = OpTypePointer Uniform %v4float
-%_ptr_Input_v3float = OpTypePointer Input %v3float
-        %rel = OpVariable %_ptr_Input_v3float Input
-      %false = OpConstantFalse %bool
-       %true = OpConstantTrue %bool
-%_ptr_Function_mat4v4float = OpTypePointer Function %mat4v4float
-%_ptr_Uniform_mat4v4float = OpTypePointer Uniform %mat4v4float
-%_ptr_Uniform_float = OpTypePointer Uniform %float
-  %float_1_5 = OpConstant %float 1.5
-%float_0_0500000007 = OpConstant %float 0.0500000007
-    %v2float = OpTypeVector %float 2
-%_ptr_Function_v2float = OpTypePointer Function %v2float
-        %464 = OpConstantComposite %v2float %float_0 %float_0
-     %v2bool = OpTypeVector %bool 2
-        %472 = OpConstantComposite %v2float %float_1 %float_1
-        %485 = OpTypeImage %float 2D 0 0 0 1 Unknown
-        %486 = OpTypeSampledImage %485
-%_ptr_UniformConstant_486 = OpTypePointer UniformConstant %486
-       %map0 = OpVariable %_ptr_UniformConstant_486 UniformConstant
-       %map1 = OpVariable %_ptr_UniformConstant_486 UniformConstant
-       %map2 = OpVariable %_ptr_UniformConstant_486 UniformConstant
-       %map3 = OpVariable %_ptr_UniformConstant_486 UniformConstant
-%float_0_00200000009 = OpConstant %float 0.00200000009
-     %v4bool = OpTypeVector %bool 4
-%_ptr_Function_v4bool = OpTypePointer Function %v4bool
-%_ptr_Function_bool = OpTypePointer Function %bool
-      %Frame = OpTypeStruct %mat4v4float %v4float %v4float %v4float %v4float %v4float %v4float %mat4v4float %mat4v4float %v4float %v4float
-%_ptr_Uniform_Frame = OpTypePointer Uniform %Frame
-          %f = OpVariable %_ptr_Uniform_Frame Uniform
-      %int_7 = OpConstant %int 7
-      %int_9 = OpConstant %int 9
-    %shadow1 = OpVariable %_ptr_UniformConstant_486 UniformConstant
-      %int_8 = OpConstant %int 8
-     %int_10 = OpConstant %int 10
-    %shadow2 = OpVariable %_ptr_UniformConstant_486 UniformConstant
-   %float_24 = OpConstant %float 24
-%float_0_100000001 = OpConstant %float 0.100000001
-%float_9_2103405 = OpConstant %float 9.2103405
-   %float_23 = OpConstant %float 23
-%_ptr_Input_v4float = OpTypePointer Input %v4float
-%gl_FragCoord = OpVariable %_ptr_Input_v4float Input
-   %float_15 = OpConstant %float 15
-    %float_8 = OpConstant %float 8
-        %748 = OpConstantComposite %v2float %float_15 %float_8
-   %float_16 = OpConstant %float 16
-    %float_9 = OpConstant %float 9
- %float_3456 = OpConstant %float 3456
-     %sorted = OpVariable %_ptr_UniformConstant_486 UniformConstant
-%float_0_055555556 = OpConstant %float 0.055555556
-  %float_255 = OpConstant %float 255
-     %int_32 = OpConstant %int 32
-      %lit_0 = OpVariable %_ptr_Input_v3float Input
-    %float_2 = OpConstant %float 2
-     %shadow = OpVariable %_ptr_UniformConstant_486 UniformConstant
-       %Draw = OpTypeStruct %mat4v4float %v4float %v4float %v4float %v3float %uint
-%_ptr_PushConstant_Draw = OpTypePointer PushConstant %Draw
-          %d = OpVariable %_ptr_PushConstant_Draw PushConstant
-%_ptr_PushConstant_v3float = OpTypePointer PushConstant %v3float
-%_ptr_Function_uint = OpTypePointer Function %uint
-%_ptr_PushConstant_uint = OpTypePointer PushConstant %uint
-       %tint = OpVariable %_ptr_Input_v3float Input
-%_ptr_Input_uint = OpTypePointer Input %uint
-   %instance = OpVariable %_ptr_Input_uint Input
-     %Finish = OpTypeStruct %v4float %v4float %v4float %v4float
-%_ptr_Uniform_Finish = OpTypePointer Uniform %Finish
-        %m_0 = OpVariable %_ptr_Uniform_Finish Uniform
-%_ptr_Output_v4float = OpTypePointer Output %v4float
-     %colour = OpVariable %_ptr_Output_v4float Output
-     %v2uint = OpTypeVector %uint 2
-%_ptr_Output_v2uint = OpTypePointer Output %v2uint
- %visibility = OpVariable %_ptr_Output_v2uint Output
-%float_1_05499995 = OpConstant %float 1.05499995
-       %1190 = OpConstantComposite %v3float %float_9_99999997en07 %float_9_99999997en07 %float_9_99999997en07
-%float_0_416666657 = OpConstant %float 0.416666657
-       %1193 = OpConstantComposite %v3float %float_0_416666657 %float_0_416666657 %float_0_416666657
-%float_0_0549999997 = OpConstant %float 0.0549999997
-      %shown = OpVariable %_ptr_Output_v4float Output
-%float_12_9200001 = OpConstant %float 12.9200001
-%float_0_00313080009 = OpConstant %float 0.00313080009
-       %1205 = OpConstantComposite %v3float %float_0_00313080009 %float_0_00313080009 %float_0_00313080009
-     %base_0 = OpVariable %_ptr_UniformConstant_486 UniformConstant
-%_ptr_Input_v2float = OpTypePointer Input %v2float
-         %st = OpVariable %_ptr_Input_v2float Input
-   %measures = OpVariable %_ptr_UniformConstant_486 UniformConstant
-      %bumps = OpVariable %_ptr_UniformConstant_486 UniformConstant
-    %opening = OpVariable %_ptr_UniformConstant_486 UniformConstant
-       %glow = OpVariable %_ptr_UniformConstant_486 UniformConstant
-       %main = OpFunction %void None %3
-          %5 = OpLabel
-   %facing_4 = OpVariable %_ptr_Function_v3float Function
-      %len_0 = OpVariable %_ptr_Function_float Function
-        %n_2 = OpVariable %_ptr_Function_v3float Function
-      %light = OpVariable %_ptr_Function_v3float Function
-     %cosine = OpVariable %_ptr_Function_float Function
-     %sunlit = OpVariable %_ptr_Function_float Function
-        %s_3 = OpVariable %_ptr_Function_v4float Function
-  %nearest_0 = OpVariable %_ptr_Function_float Function
-    %faded_0 = OpVariable %_ptr_Function_float Function
-   %beyond_0 = OpVariable %_ptr_Function_float Function
-   %param_10 = OpVariable %_ptr_Function_v3float Function
- %lit_by_sun = OpVariable %_ptr_Function_float Function
-%reflectance = OpVariable %_ptr_Function_v3float Function
-         %id = OpVariable %_ptr_Function_uint Function
-%colour_here = OpVariable %_ptr_Function_v3float Function
- %metallic_0 = OpVariable %_ptr_Function_float Function
-%roughness_0 = OpVariable %_ptr_Function_float Function
-       %open = OpVariable %_ptr_Function_float Function
-    %glowing = OpVariable %_ptr_Function_v3float Function
-      %there = OpVariable %_ptr_Function_float Function
-     %to_eye = OpVariable %_ptr_Function_v3float Function
-       %sent = OpVariable %_ptr_Function_v3float Function
-   %param_11 = OpVariable %_ptr_Function_v3float Function
-   %param_12 = OpVariable %_ptr_Function_float Function
-   %param_13 = OpVariable %_ptr_Function_float Function
-   %param_14 = OpVariable %_ptr_Function_v3float Function
-   %param_15 = OpVariable %_ptr_Function_v3float Function
-       %here = OpVariable %_ptr_Function_Matter Function
-      %alpha = OpVariable %_ptr_Function_float Function
-       %nl_1 = OpVariable %_ptr_Function_float Function
-   %param_16 = OpVariable %_ptr_Function_Matter Function
-   %param_17 = OpVariable %_ptr_Function_v3float Function
-   %param_18 = OpVariable %_ptr_Function_float Function
-   %param_19 = OpVariable %_ptr_Function_Matter Function
-   %param_20 = OpVariable %_ptr_Function_v3float Function
-      %lit_1 = OpVariable %_ptr_Function_v4float Function
-          %c = OpVariable %_ptr_Function_v3float Function
-      %curve = OpVariable %_ptr_Function_v3float Function
-        %892 = OpLoad %v3float %rel
-        %893 = OpDPdx %v3float %892
-        %894 = OpLoad %v3float %rel
-        %895 = OpDPdy %v3float %894
-        %896 = OpExtInst %v3float %1 Cross %893 %895
-        %897 = OpExtInst %v3float %1 Normalize %896
-               OpStore %facing_4 %897
-        %898 = OpLoad %v3float %facing_4
-        %899 = OpLoad %v3float %rel
-        %900 = OpDot %float %898 %899
-        %901 = OpFOrdGreaterThan %bool %900 %float_0
-               OpSelectionMerge %903 None
-               OpBranchConditional %901 %902 %903
-        %902 = OpLabel
-        %904 = OpLoad %v3float %facing_4
-        %905 = OpFNegate %v3float %904
-               OpStore %facing_4 %905
-               OpBranch %903
-        %903 = OpLabel
-        %908 = OpLoad %v3float %lit_0
-        %909 = OpExtInst %float %1 Length %908
-               OpStore %len_0 %909
-        %911 = OpLoad %v3float %facing_4
-               OpStore %n_2 %911
-        %912 = OpLoad %float %len_0
-        %913 = OpFOrdGreaterThan %bool %912 %float_0_5
-        %914 = OpLoad %float %len_0
-        %916 = OpFOrdLessThan %bool %914 %float_2
-        %917 = OpLogicalAnd %bool %913 %916
-               OpSelectionMerge %919 None
-               OpBranchConditional %917 %918 %919
-        %918 = OpLabel
-        %920 = OpLoad %v3float %lit_0
-        %921 = OpLoad %float %len_0
-        %922 = OpCompositeConstruct %v3float %921 %921 %921
-        %923 = OpFDiv %v3float %920 %922
-               OpStore %n_2 %923
-        %924 = OpLoad %v3float %n_2
-        %925 = OpLoad %v3float %facing_4
-        %926 = OpDot %float %924 %925
-        %927 = OpFOrdLessThan %bool %926 %float_0
-               OpSelectionMerge %929 None
-               OpBranchConditional %927 %928 %929
-        %928 = OpLabel
-        %930 = OpLoad %v3float %n_2
-        %931 = OpFNegate %v3float %930
-               OpStore %n_2 %931
-               OpBranch %929
-        %929 = OpLabel
-               OpBranch %919
-        %919 = OpLabel
-        %933 = OpAccessChain %_ptr_Uniform_v4float %f %int_1
-        %934 = OpLoad %v4float %933
-        %935 = OpVectorShuffle %v3float %934 %934 0 1 2
-               OpStore %light %935
-        %937 = OpLoad %v3float %n_2
-        %938 = OpAccessChain %_ptr_Uniform_v4float %f %int_2
-        %939 = OpLoad %v4float %938
-        %940 = OpVectorShuffle %v3float %939 %939 0 1 2
-        %941 = OpDot %float %937 %940
-               OpStore %cosine %941
-               OpStore %sunlit %float_0
-        %943 = OpAccessChain %_ptr_Uniform_float %f %int_2 %uint_3
-        %944 = OpLoad %float %943
-        %945 = OpFOrdGreaterThan %bool %944 %float_0
-               OpSelectionMerge %947 None
-               OpBranchConditional %945 %946 %947
-        %946 = OpLabel
-        %948 = OpLoad %v3float %facing_4
-        %949 = OpAccessChain %_ptr_Uniform_v4float %f %int_2
-        %950 = OpLoad %v4float %949
-        %951 = OpVectorShuffle %v3float %950 %950 0 1 2
-        %952 = OpDot %float %948 %951
-        %953 = OpFOrdGreaterThan %bool %952 %float_0
-               OpBranch %947
-        %947 = OpLabel
-        %954 = OpPhi %bool %945 %919 %953 %946
-               OpSelectionMerge %956 None
-               OpBranchConditional %954 %955 %956
-        %955 = OpLabel
-        %958 = OpAccessChain %_ptr_Uniform_mat4v4float %f %int_0
-        %959 = OpLoad %mat4v4float %958
-        %960 = OpLoad %v3float %rel
-        %961 = OpLoad %v3float %facing_4
-        %962 = OpAccessChain %_ptr_Uniform_float %f %int_4 %uint_0
-        %963 = OpLoad %float %962
-        %964 = OpVectorTimesScalar %v3float %961 %963
-        %965 = OpFAdd %v3float %960 %964
-        %966 = OpCompositeExtract %float %965 0
-        %967 = OpCompositeExtract %float %965 1
-        %968 = OpCompositeExtract %float %965 2
-        %969 = OpCompositeConstruct %v4float %966 %967 %968 %float_1
-        %970 = OpMatrixTimesVector %v4float %959 %969
-               OpStore %s_3 %970
-        %973 = OpLoad %486 %shadow
-        %974 = OpLoad %v4float %s_3
-        %975 = OpVectorShuffle %v2float %974 %974 0 1
-        %976 = OpVectorTimesScalar %v2float %975 %float_0_5
-        %977 = OpCompositeConstruct %v2float %float_0_5 %float_0_5
-        %978 = OpFAdd %v2float %976 %977
-        %979 = OpImageSampleExplicitLod %v4float %973 %978 Lod %float_0
-        %980 = OpCompositeExtract %float %979 0
-               OpStore %nearest_0 %980
-        %982 = OpLoad %v3float %rel
-        %983 = OpExtInst %float %1 Length %982
-        %984 = OpAccessChain %_ptr_Uniform_float %f %int_4 %uint_3
-        %985 = OpLoad %float %984
-        %986 = OpFSub %float %983 %985
-        %987 = OpAccessChain %_ptr_Uniform_float %f %int_4 %uint_2
-        %988 = OpLoad %float %987
-        %989 = OpFMul %float %986 %988
-        %990 = OpExtInst %float %1 FClamp %989 %float_0 %float_1
-               OpStore %faded_0 %990
-               OpStore %beyond_0 %float_1
-        %992 = OpLoad %float %faded_0
-        %993 = OpFOrdGreaterThan %bool %992 %float_0
-               OpSelectionMerge %995 None
-               OpBranchConditional %993 %994 %995
-        %994 = OpLabel
-        %997 = OpLoad %v3float %facing_4
-               OpStore %param_10 %997
-        %998 = OpFunctionCall %float %sun_beyond_vf3_ %param_10
-               OpStore %beyond_0 %998
-               OpBranch %995
-        %995 = OpLabel
-       %1000 = OpAccessChain %_ptr_Function_float %s_3 %uint_2
-       %1001 = OpLoad %float %1000
-       %1002 = OpAccessChain %_ptr_Uniform_float %f %int_4 %uint_1
-       %1003 = OpLoad %float %1002
-       %1004 = OpFSub %float %1001 %1003
-       %1005 = OpLoad %float %nearest_0
-       %1006 = OpFOrdLessThanEqual %bool %1004 %1005
-       %1007 = OpSelect %float %1006 %float_1 %float_0
-       %1008 = OpLoad %float %beyond_0
-       %1009 = OpLoad %float %faded_0
-       %1010 = OpExtInst %float %1 FMix %1007 %1008 %1009
-               OpStore %lit_by_sun %1010
-       %1011 = OpLoad %float %lit_by_sun
-               OpStore %sunlit %1011
-               OpBranch %956
-        %956 = OpLabel
-       %1017 = OpAccessChain %_ptr_PushConstant_v3float %d %int_4
-       %1018 = OpLoad %v3float %1017
-               OpStore %reflectance %1018
-       %1022 = OpAccessChain %_ptr_PushConstant_uint %d %int_5
-       %1023 = OpLoad %uint %1022
-               OpStore %id %1023
-       %1025 = OpLoad %v3float %tint
-       %1026 = OpLoad %v3float %reflectance
-       %1027 = OpFMul %v3float %1026 %1025
-               OpStore %reflectance %1027
-       %1030 = OpLoad %uint %instance
-       %1031 = OpLoad %uint %id
-       %1032 = OpIAdd %uint %1031 %1030
-               OpStore %id %1032
-       %1034 = OpLoad %v3float %reflectance
-               OpStore %colour_here %1034
-       %1039 = OpAccessChain %_ptr_Uniform_float %m_0 %int_0 %uint_0
-       %1040 = OpLoad %float %1039
-               OpStore %metallic_0 %1040
-       %1042 = OpAccessChain %_ptr_Uniform_float %m_0 %int_0 %uint_1
-       %1043 = OpLoad %float %1042
-               OpStore %roughness_0 %1043
-               OpStore %open %float_1
-       %1046 = OpAccessChain %_ptr_Uniform_v4float %m_0 %int_1
-       %1047 = OpLoad %v4float %1046
-       %1048 = OpVectorShuffle %v3float %1047 %1047 0 1 2
-               OpStore %glowing %1048
-       %1050 = OpAccessChain %_ptr_Uniform_float %m_0 %int_2 %uint_0
-       %1051 = OpLoad %float %1050
-               OpStore %there %1051
-       %1053 = OpLoad %v3float %rel
-       %1054 = OpExtInst %v3float %1 Normalize %1053
-       %1055 = OpFNegate %v3float %1054
-               OpStore %to_eye %1055
-       %1058 = OpLoad %v3float %colour_here
-               OpStore %param_11 %1058
-       %1060 = OpLoad %float %metallic_0
-               OpStore %param_12 %1060
-       %1062 = OpLoad %float %roughness_0
-               OpStore %param_13 %1062
-       %1064 = OpLoad %v3float %n_2
-               OpStore %param_14 %1064
-       %1066 = OpLoad %v3float %to_eye
-               OpStore %param_15 %1066
-       %1067 = OpFunctionCall %v3float %under_sky_vf3_f1_f1_vf3_vf3_ %param_11 %param_12 %param_13 %param_14 %param_15
-       %1068 = OpAccessChain %_ptr_Uniform_v4float %f %int_1
-       %1069 = OpLoad %v4float %1068
-       %1070 = OpVectorShuffle %v3float %1069 %1069 0 1 2
-       %1071 = OpFMul %v3float %1067 %1070
-       %1072 = OpLoad %float %open
-       %1073 = OpVectorTimesScalar %v3float %1071 %1072
-               OpStore %sent %1073
-       %1075 = OpLoad %v3float %n_2
-       %1076 = OpLoad %v3float %to_eye
-       %1077 = OpDot %float %1075 %1076
-       %1078 = OpAccessChain %_ptr_Function_float %here %int_2
-               OpStore %1078 %1077
-       %1079 = OpAccessChain %_ptr_Function_float %here %int_2
-       %1080 = OpLoad %float %1079
-       %1081 = OpFOrdGreaterThan %bool %1080 %float_0
-               OpSelectionMerge %1083 None
-               OpBranchConditional %1081 %1082 %1083
-       %1082 = OpLabel
-       %1084 = OpLoad %v3float %n_2
-       %1085 = OpAccessChain %_ptr_Function_v3float %here %int_0
-               OpStore %1085 %1084
-       %1086 = OpLoad %v3float %to_eye
-       %1087 = OpAccessChain %_ptr_Function_v3float %here %int_1
-               OpStore %1087 %1086
-       %1089 = OpLoad %float %roughness_0
-       %1090 = OpExtInst %float %1 FClamp %1089 %float_0_0450000018 %float_1
-               OpStore %alpha %1090
-       %1091 = OpLoad %float %alpha
-       %1092 = OpLoad %float %alpha
-       %1093 = OpFMul %float %1092 %1091
-               OpStore %alpha %1093
-       %1094 = OpLoad %float %alpha
-       %1095 = OpLoad %float %alpha
-       %1096 = OpFMul %float %1094 %1095
-       %1097 = OpAccessChain %_ptr_Function_float %here %int_3
-               OpStore %1097 %1096
-       %1098 = OpAccessChain %_ptr_Function_float %here %int_2
-       %1099 = OpLoad %float %1098
-       %1100 = OpAccessChain %_ptr_Function_float %here %int_2
-       %1101 = OpLoad %float %1100
-       %1102 = OpFMul %float %1099 %1101
-       %1103 = OpAccessChain %_ptr_Function_float %here %int_3
-       %1104 = OpLoad %float %1103
-       %1105 = OpFSub %float %float_1 %1104
-       %1106 = OpFMul %float %1102 %1105
-       %1107 = OpAccessChain %_ptr_Function_float %here %int_3
-       %1108 = OpLoad %float %1107
-       %1109 = OpFAdd %float %1106 %1108
-       %1110 = OpExtInst %float %1 Sqrt %1109
-       %1111 = OpAccessChain %_ptr_Function_float %here %int_4
-               OpStore %1111 %1110
-       %1112 = OpLoad %v3float %colour_here
-       %1113 = OpFSub %v3float %1112 %239
-       %1114 = OpLoad %float %metallic_0
-       %1115 = OpVectorTimesScalar %v3float %1113 %1114
-       %1116 = OpFAdd %v3float %239 %1115
-       %1117 = OpAccessChain %_ptr_Function_v3float %here %int_5
-               OpStore %1117 %1116
-       %1118 = OpLoad %v3float %colour_here
-       %1119 = OpLoad %float %metallic_0
-       %1120 = OpFSub %float %float_1 %1119
-       %1121 = OpVectorTimesScalar %v3float %1118 %1120
-       %1122 = OpAccessChain %_ptr_Function_v3float %here %int_6
-               OpStore %1122 %1121
-       %1124 = OpLoad %v3float %n_2
-       %1125 = OpAccessChain %_ptr_Uniform_v4float %f %int_2
-       %1126 = OpLoad %v4float %1125
-       %1127 = OpVectorShuffle %v3float %1126 %1126 0 1 2
-       %1128 = OpDot %float %1124 %1127
-               OpStore %nl_1 %1128
-       %1129 = OpLoad %float %sunlit
-       %1130 = OpFOrdGreaterThan %bool %1129 %float_0
-       %1131 = OpLoad %float %nl_1
-       %1132 = OpFOrdGreaterThan %bool %1131 %float_0
-       %1133 = OpLogicalAnd %bool %1130 %1132
-               OpSelectionMerge %1135 None
-               OpBranchConditional %1133 %1134 %1135
-       %1134 = OpLabel
-       %1137 = OpLoad %Matter %here
-               OpStore %param_16 %1137
-       %1139 = OpAccessChain %_ptr_Uniform_v4float %f %int_2
-       %1140 = OpLoad %v4float %1139
-       %1141 = OpVectorShuffle %v3float %1140 %1140 0 1 2
-               OpStore %param_17 %1141
-       %1143 = OpLoad %float %nl_1
-               OpStore %param_18 %1143
-       %1144 = OpFunctionCall %v3float %lit_by_struct_Matter_vf3_vf3_f1_f1_f1_vf3_vf31_vf3_f1_ %param_16 %param_17 %param_18
-       %1145 = OpAccessChain %_ptr_Uniform_v4float %f %int_3
-       %1146 = OpLoad %v4float %1145
-       %1147 = OpVectorShuffle %v3float %1146 %1146 0 1 2
-       %1148 = OpFMul %v3float %1144 %1147
-       %1149 = OpLoad %float %sunlit
-       %1150 = OpFMul %float %float_3_14159274 %1149
-       %1151 = OpVectorTimesScalar %v3float %1148 %1150
-       %1152 = OpLoad %v3float %sent
-       %1153 = OpFAdd %v3float %1152 %1151
-               OpStore %sent %1153
-               OpBranch %1135
-       %1135 = OpLabel
-       %1155 = OpLoad %Matter %here
-               OpStore %param_19 %1155
-       %1157 = OpLoad %v3float %facing_4
-               OpStore %param_20 %1157
-       %1158 = OpFunctionCall %v3float %lamplight_struct_Matter_vf3_vf3_f1_f1_f1_vf3_vf31_vf3_ %param_19 %param_20
-       %1159 = OpLoad %v3float %sent
-       %1160 = OpFAdd %v3float %1159 %1158
-               OpStore %sent %1160
-               OpBranch %1083
-       %1083 = OpLabel
-       %1161 = OpLoad %v3float %glowing
-       %1162 = OpLoad %v3float %sent
-       %1163 = OpFAdd %v3float %1162 %1161
-               OpStore %sent %1163
-       %1165 = OpLoad %v3float %sent
-       %1166 = OpCompositeExtract %float %1165 0
-       %1167 = OpCompositeExtract %float %1165 1
-       %1168 = OpCompositeExtract %float %1165 2
-       %1169 = OpCompositeConstruct %v4float %1166 %1167 %1168 %float_1
-               OpStore %lit_1 %1169
-       %1172 = OpLoad %v4float %lit_1
-               OpStore %colour %1172
-       %1176 = OpLoad %uint %id
-       %1177 = OpLoad %v3float %rel
-       %1178 = OpExtInst %float %1 Length %1177
-       %1179 = OpBitcast %uint %1178
-       %1180 = OpCompositeConstruct %v2uint %1176 %1179
-               OpStore %visibility %1180
-       %1182 = OpLoad %v4float %lit_1
-       %1183 = OpVectorShuffle %v3float %1182 %1182 0 1 2
-       %1184 = OpCompositeConstruct %v3float %float_0 %float_0 %float_0
-       %1185 = OpCompositeConstruct %v3float %float_1 %float_1 %float_1
-       %1186 = OpExtInst %v3float %1 FClamp %1183 %1184 %1185
-               OpStore %c %1186
-       %1189 = OpLoad %v3float %c
-       %1191 = OpExtInst %v3float %1 FMax %1189 %1190
-       %1194 = OpExtInst %v3float %1 Pow %1191 %1193
-       %1195 = OpVectorTimesScalar %v3float %1194 %float_1_05499995
-       %1197 = OpCompositeConstruct %v3float %float_0_0549999997 %float_0_0549999997 %float_0_0549999997
-       %1198 = OpFSub %v3float %1195 %1197
-               OpStore %curve %1198
-       %1201 = OpLoad %v3float %c
-       %1202 = OpVectorTimesScalar %v3float %1201 %float_12_9200001
-       %1203 = OpLoad %v3float %curve
-       %1206 = OpLoad %v3float %c
-       %1207 = OpExtInst %v3float %1 Step %1205 %1206
-       %1208 = OpExtInst %v3float %1 FMix %1202 %1203 %1207
-       %1209 = OpCompositeExtract %float %1208 0
-       %1210 = OpCompositeExtract %float %1208 1
-       %1211 = OpCompositeExtract %float %1208 2
-       %1212 = OpCompositeConstruct %v4float %1209 %1210 %1211 %float_1
-               OpStore %shown %1212
-               OpReturn
-               OpFunctionEnd
-%lit_by_struct_Matter_vf3_vf3_f1_f1_f1_vf3_vf31_vf3_f1_ = OpFunction %v3float None %12
-          %s = OpFunctionParameter %_ptr_Function_Matter
-          %l = OpFunctionParameter %_ptr_Function_v3float
-         %nl = OpFunctionParameter %_ptr_Function_float
-         %17 = OpLabel
-        %n_0 = OpVariable %_ptr_Function_v3float Function
-        %v_0 = OpVariable %_ptr_Function_v3float Function
-         %nv = OpVariable %_ptr_Function_float Function
-         %a2 = OpVariable %_ptr_Function_float Function
-          %h = OpVariable %_ptr_Function_v3float Function
-        %len = OpVariable %_ptr_Function_float Function
-         %nh = OpVariable %_ptr_Function_float Function
-         %vh = OpVariable %_ptr_Function_float Function
-     %spread = OpVariable %_ptr_Function_float Function
-   %facing_3 = OpVariable %_ptr_Function_float Function
-       %seen = OpVariable %_ptr_Function_float Function
-       %rise = OpVariable %_ptr_Function_float Function
-    %fresnel = OpVariable %_ptr_Function_v3float Function
-         %57 = OpAccessChain %_ptr_Function_v3float %s %int_0
-         %58 = OpLoad %v3float %57
-               OpStore %n_0 %58
-         %61 = OpAccessChain %_ptr_Function_v3float %s %int_1
-         %62 = OpLoad %v3float %61
-               OpStore %v_0 %62
-         %65 = OpAccessChain %_ptr_Function_float %s %int_2
-         %66 = OpLoad %float %65
-               OpStore %nv %66
-         %69 = OpAccessChain %_ptr_Function_float %s %int_3
-         %70 = OpLoad %float %69
-               OpStore %a2 %70
-         %72 = OpLoad %v3float %v_0
-         %73 = OpLoad %v3float %l
-         %74 = OpFAdd %v3float %72 %73
-               OpStore %h %74
-         %76 = OpLoad %v3float %h
-         %77 = OpExtInst %float %1 Length %76
-               OpStore %len %77
-         %78 = OpLoad %float %len
-         %80 = OpFOrdGreaterThan %bool %78 %float_9_99999997en07
-         %81 = OpLogicalNot %bool %80
-               OpSelectionMerge %83 None
-               OpBranchConditional %81 %82 %83
-         %82 = OpLabel
-               OpReturnValue %85
-         %83 = OpLabel
-         %87 = OpLoad %float %len
-         %88 = OpLoad %v3float %h
-         %89 = OpCompositeConstruct %v3float %87 %87 %87
-         %90 = OpFDiv %v3float %88 %89
-               OpStore %h %90
-         %92 = OpLoad %v3float %n_0
-         %93 = OpLoad %v3float %h
-         %94 = OpDot %float %92 %93
-         %96 = OpExtInst %float %1 FClamp %94 %float_0 %float_1
-               OpStore %nh %96
-         %98 = OpLoad %v3float %v_0
-         %99 = OpLoad %v3float %h
-        %100 = OpDot %float %98 %99
-        %101 = OpExtInst %float %1 FClamp %100 %float_0 %float_1
-               OpStore %vh %101
-        %103 = OpLoad %float %nh
-        %104 = OpLoad %float %nh
-        %105 = OpFMul %float %103 %104
-        %106 = OpLoad %float %a2
-        %107 = OpFSub %float %106 %float_1
-        %108 = OpFMul %float %105 %107
-        %109 = OpFAdd %float %108 %float_1
-               OpStore %spread %109
-        %111 = OpLoad %float %a2
-        %113 = OpLoad %float %spread
-        %114 = OpFMul %float %float_3_14159274 %113
-        %115 = OpLoad %float %spread
-        %116 = OpFMul %float %114 %115
-        %117 = OpFDiv %float %111 %116
-               OpStore %facing_3 %117
-        %120 = OpLoad %float %nl
-        %122 = OpAccessChain %_ptr_Function_float %s %int_4
-        %123 = OpLoad %float %122
-        %124 = OpFMul %float %120 %123
-        %125 = OpLoad %float %nv
-        %126 = OpLoad %float %nl
-        %127 = OpLoad %float %nl
-        %128 = OpFMul %float %126 %127
-        %129 = OpLoad %float %a2
-        %130 = OpFSub %float %float_1 %129
-        %131 = OpFMul %float %128 %130
-        %132 = OpLoad %float %a2
-        %133 = OpFAdd %float %131 %132
-        %134 = OpExtInst %float %1 Sqrt %133
-        %135 = OpFMul %float %125 %134
-        %136 = OpFAdd %float %124 %135
-        %137 = OpFDiv %float %float_0_5 %136
-               OpStore %seen %137
-        %139 = OpLoad %float %vh
-        %140 = OpFSub %float %float_1 %139
-               OpStore %rise %140
-        %141 = OpLoad %float %rise
-        %142 = OpLoad %float %rise
-        %143 = OpFMul %float %141 %142
-        %144 = OpLoad %float %rise
-        %145 = OpFMul %float %143 %144
-        %146 = OpLoad %float %rise
-        %147 = OpFMul %float %145 %146
-        %148 = OpLoad %float %rise
-        %149 = OpFMul %float %147 %148
-               OpStore %rise %149
-        %152 = OpAccessChain %_ptr_Function_v3float %s %int_5
-        %153 = OpLoad %v3float %152
-        %155 = OpAccessChain %_ptr_Function_v3float %s %int_5
-        %156 = OpLoad %v3float %155
-        %157 = OpFSub %v3float %154 %156
-        %158 = OpLoad %float %rise
-        %159 = OpVectorTimesScalar %v3float %157 %158
-        %160 = OpFAdd %v3float %153 %159
-               OpStore %fresnel %160
-        %162 = OpAccessChain %_ptr_Function_v3float %s %int_6
-        %163 = OpLoad %v3float %162
-        %164 = OpLoad %v3float %fresnel
-        %165 = OpFSub %v3float %154 %164
-        %166 = OpFMul %v3float %163 %165
-        %167 = OpCompositeConstruct %v3float %float_3_14159274 %float_3_14159274 %float_3_14159274
-        %168 = OpFDiv %v3float %166 %167
-        %169 = OpLoad %v3float %fresnel
-        %170 = OpLoad %float %facing_3
-        %171 = OpVectorTimesScalar %v3float %169 %170
-        %172 = OpLoad %float %seen
-        %173 = OpVectorTimesScalar %v3float %171 %172
-        %174 = OpFAdd %v3float %168 %173
-        %175 = OpLoad %float %nl
-        %176 = OpVectorTimesScalar %v3float %174 %175
-               OpReturnValue %176
-               OpFunctionEnd
-%under_sky_vf3_f1_f1_vf3_vf3_ = OpFunction %v3float None %18
-       %base = OpFunctionParameter %_ptr_Function_v3float
-   %metallic = OpFunctionParameter %_ptr_Function_float
-  %roughness = OpFunctionParameter %_ptr_Function_float
-          %n = OpFunctionParameter %_ptr_Function_v3float
-          %v = OpFunctionParameter %_ptr_Function_v3float
-         %25 = OpLabel
-       %nv_0 = OpVariable %_ptr_Function_float Function
-          %r = OpVariable %_ptr_Function_float Function
-          %q = OpVariable %_ptr_Function_v4float Function
-       %a004 = OpVariable %_ptr_Function_float Function
-      %scale = OpVariable %_ptr_Function_float Function
-       %bias = OpVariable %_ptr_Function_float Function
-    %head_on = OpVariable %_ptr_Function_v3float Function
-        %180 = OpLoad %v3float %n
-        %181 = OpLoad %v3float %v
-        %182 = OpDot %float %180 %181
-        %183 = OpExtInst %float %1 FClamp %182 %float_0 %float_1
-               OpStore %nv_0 %183
-        %185 = OpLoad %float %roughness
-        %187 = OpExtInst %float %1 FClamp %185 %float_0_0450000018 %float_1
-               OpStore %r %187
-        %191 = OpLoad %float %r
-        %197 = OpVectorTimesScalar %v4float %196 %191
-        %202 = OpFAdd %v4float %197 %201
-               OpStore %q %202
-        %206 = OpAccessChain %_ptr_Function_float %q %uint_0
-        %207 = OpLoad %float %206
-        %208 = OpAccessChain %_ptr_Function_float %q %uint_0
-        %209 = OpLoad %float %208
-        %210 = OpFMul %float %207 %209
-        %212 = OpLoad %float %nv_0
-        %213 = OpFMul %float %float_n9_27999973 %212
-        %214 = OpExtInst %float %1 Exp2 %213
-        %215 = OpExtInst %float %1 FMin %210 %214
-        %216 = OpAccessChain %_ptr_Function_float %q %uint_0
-        %217 = OpLoad %float %216
-        %218 = OpFMul %float %215 %217
-        %220 = OpAccessChain %_ptr_Function_float %q %uint_1
-        %221 = OpLoad %float %220
-        %222 = OpFAdd %float %218 %221
-               OpStore %a004 %222
-        %225 = OpLoad %float %a004
-        %226 = OpFMul %float %float_n1_03999996 %225
-        %228 = OpAccessChain %_ptr_Function_float %q %uint_2
-        %229 = OpLoad %float %228
-        %230 = OpFAdd %float %226 %229
-               OpStore %scale %230
-        %232 = OpLoad %float %a004
-        %234 = OpAccessChain %_ptr_Function_float %q %uint_3
-        %235 = OpLoad %float %234
-        %236 = OpFAdd %float %232 %235
-               OpStore %bias %236
-        %240 = OpLoad %v3float %base
-        %241 = OpFSub %v3float %240 %239
-        %242 = OpLoad %float %metallic
-        %243 = OpVectorTimesScalar %v3float %241 %242
-        %244 = OpFAdd %v3float %239 %243
-               OpStore %head_on %244
-        %245 = OpLoad %v3float %base
-        %246 = OpLoad %float %metallic
-        %247 = OpFSub %float %float_1 %246
-        %248 = OpVectorTimesScalar %v3float %245 %247
-        %249 = OpLoad %v3float %head_on
-        %250 = OpLoad %float %scale
-        %251 = OpVectorTimesScalar %v3float %249 %250
-        %252 = OpFAdd %v3float %248 %251
-        %253 = OpLoad %float %bias
-        %254 = OpCompositeConstruct %v3float %253 %253 %253
-        %255 = OpFAdd %v3float %252 %254
-               OpReturnValue %255
-               OpFunctionEnd
-%lamp_i1_vf3_vf3_ = OpFunction %bool None %29
-     %number = OpFunctionParameter %_ptr_Function_int
-   %arriving = OpFunctionParameter %_ptr_Function_v3float
-         %to = OpFunctionParameter %_ptr_Function_v3float
-         %34 = OpLabel
-     %placed = OpVariable %_ptr_Function_v4float Function
-      %power = OpVariable %_ptr_Function_v4float Function
-    %pointed = OpVariable %_ptr_Function_v4float Function
-    %squared = OpVariable %_ptr_Function_float Function
-        %far = OpVariable %_ptr_Function_float Function
-       %part = OpVariable %_ptr_Function_float Function
-       %left = OpVariable %_ptr_Function_float Function
-      %along = OpVariable %_ptr_Function_float Function
-       %cone = OpVariable %_ptr_Function_float Function
-      %place = OpVariable %_ptr_Function_float Function
-        %267 = OpLoad %int %number
-        %268 = OpIMul %int %int_3 %267
-        %270 = OpAccessChain %_ptr_Uniform_v4float %lamps %int_0 %268
-        %271 = OpLoad %v4float %270
-               OpStore %placed %271
-        %273 = OpLoad %int %number
-        %274 = OpIMul %int %int_3 %273
-        %275 = OpIAdd %int %274 %int_1
-        %276 = OpAccessChain %_ptr_Uniform_v4float %lamps %int_0 %275
-        %277 = OpLoad %v4float %276
-               OpStore %power %277
-        %279 = OpLoad %int %number
-        %280 = OpIMul %int %int_3 %279
-        %281 = OpIAdd %int %280 %int_2
-        %282 = OpAccessChain %_ptr_Uniform_v4float %lamps %int_0 %281
-        %283 = OpLoad %v4float %282
-               OpStore %pointed %283
-        %284 = OpLoad %v4float %placed
-        %285 = OpVectorShuffle %v3float %284 %284 0 1 2
-        %288 = OpLoad %v3float %rel
-        %289 = OpFSub %v3float %285 %288
-               OpStore %to %289
-        %291 = OpLoad %v3float %to
-        %292 = OpLoad %v3float %to
-        %293 = OpDot %float %291 %292
-               OpStore %squared %293
-        %295 = OpLoad %float %squared
-        %296 = OpExtInst %float %1 Sqrt %295
-               OpStore %far %296
-               OpStore %arriving %85
-        %297 = OpLoad %float %far
-        %298 = OpFOrdGreaterThan %bool %297 %float_0
-               OpSelectionMerge %300 None
-               OpBranchConditional %298 %299 %300
-        %299 = OpLabel
-        %301 = OpLoad %float %far
-        %302 = OpAccessChain %_ptr_Function_float %placed %uint_3
-        %303 = OpLoad %float %302
-        %304 = OpFOrdLessThan %bool %301 %303
-               OpBranch %300
-        %300 = OpLabel
-        %305 = OpPhi %bool %298 %34 %304 %299
-        %306 = OpLogicalNot %bool %305
-               OpSelectionMerge %308 None
-               OpBranchConditional %306 %307 %308
-        %307 = OpLabel
-               OpReturnValue %false
-        %308 = OpLabel
-        %311 = OpLoad %float %far
-        %312 = OpLoad %v3float %to
-        %313 = OpCompositeConstruct %v3float %311 %311 %311
-        %314 = OpFDiv %v3float %312 %313
-               OpStore %to %314
-        %316 = OpLoad %float %far
-        %317 = OpAccessChain %_ptr_Function_float %placed %uint_3
-        %318 = OpLoad %float %317
-        %319 = OpFDiv %float %316 %318
-               OpStore %part %319
-        %321 = OpLoad %float %part
-        %322 = OpLoad %float %part
-        %323 = OpFMul %float %321 %322
-        %324 = OpLoad %float %part
-        %325 = OpFMul %float %323 %324
-        %326 = OpLoad %float %part
-        %327 = OpFMul %float %325 %326
-        %328 = OpFSub %float %float_1 %327
-        %329 = OpExtInst %float %1 FClamp %328 %float_0 %float_1
-               OpStore %left %329
-        %331 = OpLoad %v3float %to
-        %332 = OpLoad %v4float %pointed
-        %333 = OpVectorShuffle %v3float %332 %332 0 1 2
-        %334 = OpDot %float %331 %333
-        %335 = OpFNegate %float %334
-               OpStore %along %335
-               OpStore %cone %float_1
-        %337 = OpLoad %float %along
-        %338 = OpAccessChain %_ptr_Function_float %pointed %uint_3
-        %339 = OpLoad %float %338
-        %340 = OpFOrdLessThanEqual %bool %337 %339
-               OpSelectionMerge %342 None
-               OpBranchConditional %340 %341 %344
-        %341 = OpLabel
-               OpReturnValue %false
-        %344 = OpLabel
-        %345 = OpLoad %float %along
-        %346 = OpAccessChain %_ptr_Function_float %power %uint_3
-        %347 = OpLoad %float %346
-        %348 = OpFOrdLessThan %bool %345 %347
-               OpSelectionMerge %350 None
-               OpBranchConditional %348 %349 %350
-        %349 = OpLabel
-        %352 = OpLoad %float %along
-        %353 = OpAccessChain %_ptr_Function_float %pointed %uint_3
-        %354 = OpLoad %float %353
-        %355 = OpFSub %float %352 %354
-        %356 = OpAccessChain %_ptr_Function_float %power %uint_3
-        %357 = OpLoad %float %356
-        %358 = OpAccessChain %_ptr_Function_float %pointed %uint_3
-        %359 = OpLoad %float %358
-        %360 = OpFSub %float %357 %359
-        %361 = OpFDiv %float %355 %360
-               OpStore %place %361
-        %362 = OpLoad %float %place
-        %363 = OpLoad %float %place
-        %364 = OpFMul %float %362 %363
-               OpStore %cone %364
-               OpBranch %350
-        %350 = OpLabel
-               OpBranch %342
-        %342 = OpLabel
-        %365 = OpLoad %v4float %power
-        %366 = OpVectorShuffle %v3float %365 %365 0 1 2
-        %367 = OpLoad %float %left
-        %368 = OpLoad %float %left
-        %369 = OpFMul %float %367 %368
-        %370 = OpLoad %float %cone
-        %371 = OpFMul %float %369 %370
-        %372 = OpLoad %float %squared
-        %373 = OpFDiv %float %371 %372
-        %374 = OpVectorTimesScalar %v3float %366 %373
-               OpStore %arriving %374
-               OpReturnValue %true
-               OpFunctionEnd
-%reached_i1_f1_vf3_ = OpFunction %bool None %35
-      %which = OpFunctionParameter %_ptr_Function_int
-      %range = OpFunctionParameter %_ptr_Function_float
-     %facing = OpFunctionParameter %_ptr_Function_v3float
-         %40 = OpLabel
-          %m = OpVariable %_ptr_Function_mat4v4float Function
-       %wide = OpVariable %_ptr_Function_float Function
-        %387 = OpVariable %_ptr_Function_float Function
-        %396 = OpVariable %_ptr_Function_float Function
-        %404 = OpVariable %_ptr_Function_float Function
-    %along_0 = OpVariable %_ptr_Function_float Function
-   %step_off = OpVariable %_ptr_Function_float Function
-        %s_1 = OpVariable %_ptr_Function_v4float Function
-         %at = OpVariable %_ptr_Function_v2float Function
-      %depth = OpVariable %_ptr_Function_float Function
-        %482 = OpVariable %_ptr_Function_float Function
-        %496 = OpVariable %_ptr_Function_float Function
-        %507 = OpVariable %_ptr_Function_float Function
-    %nearest = OpVariable %_ptr_Function_float Function
-        %380 = OpLoad %int %which
-        %382 = OpAccessChain %_ptr_Uniform_mat4v4float %lamps %int_1 %380
-        %383 = OpLoad %mat4v4float %382
-               OpStore %m %383
-        %385 = OpLoad %int %which
-        %386 = OpIEqual %bool %385 %int_0
-               OpSelectionMerge %389 None
-               OpBranchConditional %386 %388 %393
-        %388 = OpLabel
-        %391 = OpAccessChain %_ptr_Uniform_float %lamps %int_3 %uint_0
-        %392 = OpLoad %float %391
-               OpStore %387 %392
-               OpBranch %389
-        %393 = OpLabel
-        %394 = OpLoad %int %which
-        %395 = OpIEqual %bool %394 %int_1
-               OpSelectionMerge %398 None
-               OpBranchConditional %395 %397 %401
-        %397 = OpLabel
-        %399 = OpAccessChain %_ptr_Uniform_float %lamps %int_3 %uint_1
-        %400 = OpLoad %float %399
-               OpStore %396 %400
-               OpBranch %398
-        %401 = OpLabel
-        %402 = OpLoad %int %which
-        %403 = OpIEqual %bool %402 %int_2
-               OpSelectionMerge %406 None
-               OpBranchConditional %403 %405 %409
-        %405 = OpLabel
-        %407 = OpAccessChain %_ptr_Uniform_float %lamps %int_3 %uint_2
-        %408 = OpLoad %float %407
-               OpStore %404 %408
-               OpBranch %406
-        %409 = OpLabel
-        %410 = OpAccessChain %_ptr_Uniform_float %lamps %int_3 %uint_3
-        %411 = OpLoad %float %410
-               OpStore %404 %411
-               OpBranch %406
-        %406 = OpLabel
-        %412 = OpLoad %float %404
-               OpStore %396 %412
-               OpBranch %398
-        %398 = OpLabel
-        %413 = OpLoad %float %396
-               OpStore %387 %413
-               OpBranch %389
-        %389 = OpLabel
-        %414 = OpLoad %float %387
-               OpStore %wide %414
-        %416 = OpLoad %mat4v4float %m
-        %417 = OpLoad %v3float %rel
-        %418 = OpCompositeExtract %float %417 0
-        %419 = OpCompositeExtract %float %417 1
-        %420 = OpCompositeExtract %float %417 2
-        %421 = OpCompositeConstruct %v4float %418 %419 %420 %float_1
-        %422 = OpMatrixTimesVector %v4float %416 %421
-        %423 = OpCompositeExtract %float %422 3
-               OpStore %along_0 %423
-        %426 = OpLoad %float %wide
-        %427 = OpFMul %float %float_1_5 %426
-        %428 = OpLoad %float %along_0
-        %430 = OpExtInst %float %1 FMax %428 %float_0_0500000007
-        %431 = OpFMul %float %427 %430
-               OpStore %step_off %431
-        %433 = OpLoad %mat4v4float %m
-        %434 = OpLoad %v3float %rel
-        %435 = OpLoad %v3float %facing
-        %436 = OpLoad %float %step_off
-        %437 = OpVectorTimesScalar %v3float %435 %436
-        %438 = OpFAdd %v3float %434 %437
-        %439 = OpCompositeExtract %float %438 0
-        %440 = OpCompositeExtract %float %438 1
-        %441 = OpCompositeExtract %float %438 2
-        %442 = OpCompositeConstruct %v4float %439 %440 %441 %float_1
-        %443 = OpMatrixTimesVector %v4float %433 %442
-               OpStore %s_1 %443
-        %444 = OpAccessChain %_ptr_Function_float %s_1 %uint_3
-        %445 = OpLoad %float %444
-        %446 = OpFOrdGreaterThan %bool %445 %float_0_0500000007
-        %447 = OpLogicalNot %bool %446
-               OpSelectionMerge %449 None
-               OpBranchConditional %447 %448 %449
-        %448 = OpLabel
-               OpReturnValue %true
-        %449 = OpLabel
-        %454 = OpLoad %v4float %s_1
-        %455 = OpVectorShuffle %v2float %454 %454 0 1
-        %456 = OpAccessChain %_ptr_Function_float %s_1 %uint_3
-        %457 = OpLoad %float %456
-        %458 = OpCompositeConstruct %v2float %457 %457
-        %459 = OpFDiv %v2float %455 %458
-        %460 = OpVectorTimesScalar %v2float %459 %float_0_5
-        %461 = OpCompositeConstruct %v2float %float_0_5 %float_0_5
-        %462 = OpFAdd %v2float %460 %461
-               OpStore %at %462
-        %463 = OpLoad %v2float %at
-        %466 = OpFOrdLessThan %v2bool %463 %464
-        %467 = OpAny %bool %466
-        %468 = OpLogicalNot %bool %467
-               OpSelectionMerge %470 None
-               OpBranchConditional %468 %469 %470
-        %469 = OpLabel
-        %471 = OpLoad %v2float %at
-        %473 = OpFOrdGreaterThan %v2bool %471 %472
-        %474 = OpAny %bool %473
-               OpBranch %470
-        %470 = OpLabel
-        %475 = OpPhi %bool %467 %449 %474 %469
-               OpSelectionMerge %477 None
-               OpBranchConditional %475 %476 %477
-        %476 = OpLabel
-               OpReturnValue %true
-        %477 = OpLabel
-        %480 = OpLoad %int %which
-        %481 = OpIEqual %bool %480 %int_0
-               OpSelectionMerge %484 None
-               OpBranchConditional %481 %483 %493
-        %483 = OpLabel
-        %489 = OpLoad %486 %map0
-        %490 = OpLoad %v2float %at
-        %491 = OpImageSampleExplicitLod %v4float %489 %490 Lod %float_0
-        %492 = OpCompositeExtract %float %491 0
-               OpStore %482 %492
-               OpBranch %484
-        %493 = OpLabel
-        %494 = OpLoad %int %which
-        %495 = OpIEqual %bool %494 %int_1
-               OpSelectionMerge %498 None
-               OpBranchConditional %495 %497 %504
-        %497 = OpLabel
-        %500 = OpLoad %486 %map1
-        %501 = OpLoad %v2float %at
-        %502 = OpImageSampleExplicitLod %v4float %500 %501 Lod %float_0
-        %503 = OpCompositeExtract %float %502 0
-               OpStore %496 %503
-               OpBranch %498
-        %504 = OpLabel
-        %505 = OpLoad %int %which
-        %506 = OpIEqual %bool %505 %int_2
-               OpSelectionMerge %509 None
-               OpBranchConditional %506 %508 %515
-        %508 = OpLabel
-        %511 = OpLoad %486 %map2
-        %512 = OpLoad %v2float %at
-        %513 = OpImageSampleExplicitLod %v4float %511 %512 Lod %float_0
-        %514 = OpCompositeExtract %float %513 0
-               OpStore %507 %514
-               OpBranch %509
-        %515 = OpLabel
-        %517 = OpLoad %486 %map3
-        %518 = OpLoad %v2float %at
-        %519 = OpImageSampleExplicitLod %v4float %517 %518 Lod %float_0
-        %520 = OpCompositeExtract %float %519 0
-               OpStore %507 %520
-               OpBranch %509
-        %509 = OpLabel
-        %521 = OpLoad %float %507
-               OpStore %496 %521
-               OpBranch %498
-        %498 = OpLabel
-        %522 = OpLoad %float %496
-               OpStore %482 %522
-               OpBranch %484
-        %484 = OpLabel
-        %523 = OpLoad %float %482
-               OpStore %depth %523
-        %525 = OpLoad %float %range
-        %526 = OpFMul %float %float_0_0500000007 %525
-        %527 = OpLoad %float %range
-        %528 = OpLoad %float %depth
-        %529 = OpLoad %float %range
-        %530 = OpFSub %float %529 %float_0_0500000007
-        %531 = OpFMul %float %528 %530
-        %532 = OpFSub %float %527 %531
-        %533 = OpFDiv %float %526 %532
-               OpStore %nearest %533
-        %534 = OpAccessChain %_ptr_Function_float %s_1 %uint_3
-        %535 = OpLoad %float %534
-        %536 = OpLoad %float %step_off
-        %537 = OpFSub %float %535 %536
-        %539 = OpFSub %float %537 %float_0_00200000009
-        %540 = OpLoad %float %nearest
-        %541 = OpFOrdLessThanEqual %bool %539 %540
-               OpReturnValue %541
-               OpFunctionEnd
-%unhidden_i1_vf3_ = OpFunction %bool None %41
-   %number_0 = OpFunctionParameter %_ptr_Function_int
-   %facing_0 = OpFunctionParameter %_ptr_Function_v3float
-         %45 = OpLabel
-       %held = OpVariable %_ptr_Function_v4bool Function
-        %563 = OpVariable %_ptr_Function_int Function
-        %569 = OpVariable %_ptr_Function_int Function
-      %param = OpVariable %_ptr_Function_int Function
-    %param_0 = OpVariable %_ptr_Function_float Function
-    %param_1 = OpVariable %_ptr_Function_v3float Function
-               OpReturnValue %true
-               OpFunctionEnd
-%sun_beyond_vf3_ = OpFunction %float None %46
-   %facing_1 = OpFunctionParameter %_ptr_Function_v3float
-         %49 = OpLabel
-      %far_0 = OpVariable %_ptr_Function_float Function
-        %s_2 = OpVariable %_ptr_Function_v4float Function
-        %lit = OpVariable %_ptr_Function_float Function
-      %faded = OpVariable %_ptr_Function_float Function
-     %beyond = OpVariable %_ptr_Function_float Function
-          %t = OpVariable %_ptr_Function_v4float Function
-       %last = OpVariable %_ptr_Function_float Function
-        %592 = OpAccessChain %_ptr_Uniform_float %f %int_6 %uint_3
-        %593 = OpLoad %float %592
-        %594 = OpFOrdLessThan %bool %593 %float_0_5
-               OpSelectionMerge %596 None
-               OpBranchConditional %594 %595 %596
-        %595 = OpLabel
-               OpReturnValue %float_1
-        %596 = OpLabel
-        %599 = OpLoad %v3float %rel
-        %600 = OpExtInst %float %1 Length %599
-               OpStore %far_0 %600
-        %603 = OpAccessChain %_ptr_Uniform_mat4v4float %f %int_7
-        %604 = OpLoad %mat4v4float %603
-        %605 = OpLoad %v3float %rel
-        %606 = OpLoad %v3float %facing_1
-        %608 = OpAccessChain %_ptr_Uniform_float %f %int_9 %uint_0
-        %609 = OpLoad %float %608
-        %610 = OpVectorTimesScalar %v3float %606 %609
-        %611 = OpFAdd %v3float %605 %610
-        %612 = OpCompositeExtract %float %611 0
-        %613 = OpCompositeExtract %float %611 1
-        %614 = OpCompositeExtract %float %611 2
-        %615 = OpCompositeConstruct %v4float %612 %613 %614 %float_1
-        %616 = OpMatrixTimesVector %v4float %604 %615
-               OpStore %s_2 %616
-        %618 = OpAccessChain %_ptr_Function_float %s_2 %uint_2
-        %619 = OpLoad %float %618
-        %620 = OpAccessChain %_ptr_Uniform_float %f %int_9 %uint_1
-        %621 = OpLoad %float %620
-        %622 = OpFSub %float %619 %621
-        %624 = OpLoad %486 %shadow1
-        %625 = OpLoad %v4float %s_2
-        %626 = OpVectorShuffle %v2float %625 %625 0 1
-        %627 = OpVectorTimesScalar %v2float %626 %float_0_5
-        %628 = OpCompositeConstruct %v2float %float_0_5 %float_0_5
-        %629 = OpFAdd %v2float %627 %628
-        %630 = OpImageSampleExplicitLod %v4float %624 %629 Lod %float_0
-        %631 = OpCompositeExtract %float %630 0
-        %632 = OpFOrdLessThanEqual %bool %622 %631
-        %633 = OpSelect %float %632 %float_1 %float_0
-               OpStore %lit %633
-        %635 = OpLoad %float %far_0
-        %636 = OpAccessChain %_ptr_Uniform_float %f %int_9 %uint_3
-        %637 = OpLoad %float %636
-        %638 = OpFSub %float %635 %637
-        %639 = OpAccessChain %_ptr_Uniform_float %f %int_9 %uint_2
-        %640 = OpLoad %float %639
-        %641 = OpFMul %float %638 %640
-        %642 = OpExtInst %float %1 FClamp %641 %float_0 %float_1
-               OpStore %faded %642
-        %643 = OpLoad %float %faded
-        %644 = OpFOrdGreaterThan %bool %643 %float_0
-        %645 = OpLogicalNot %bool %644
-               OpSelectionMerge %647 None
-               OpBranchConditional %645 %646 %647
-        %646 = OpLabel
-        %648 = OpLoad %float %lit
-               OpReturnValue %648
-        %647 = OpLabel
-               OpStore %beyond %float_1
-        %651 = OpAccessChain %_ptr_Uniform_float %f %int_6 %uint_3
-        %652 = OpLoad %float %651
-        %653 = OpFOrdGreaterThan %bool %652 %float_1_5
-               OpSelectionMerge %655 None
-               OpBranchConditional %653 %654 %655
-        %654 = OpLabel
-        %658 = OpAccessChain %_ptr_Uniform_mat4v4float %f %int_8
-        %659 = OpLoad %mat4v4float %658
-        %660 = OpLoad %v3float %rel
-        %661 = OpLoad %v3float %facing_1
-        %663 = OpAccessChain %_ptr_Uniform_float %f %int_10 %uint_0
-        %664 = OpLoad %float %663
-        %665 = OpVectorTimesScalar %v3float %661 %664
-        %666 = OpFAdd %v3float %660 %665
-        %667 = OpCompositeExtract %float %666 0
-        %668 = OpCompositeExtract %float %666 1
-        %669 = OpCompositeExtract %float %666 2
-        %670 = OpCompositeConstruct %v4float %667 %668 %669 %float_1
-        %671 = OpMatrixTimesVector %v4float %659 %670
-               OpStore %t %671
-        %673 = OpAccessChain %_ptr_Function_float %t %uint_2
-        %674 = OpLoad %float %673
-        %675 = OpAccessChain %_ptr_Uniform_float %f %int_10 %uint_1
-        %676 = OpLoad %float %675
-        %677 = OpFSub %float %674 %676
-        %679 = OpLoad %486 %shadow2
-        %680 = OpLoad %v4float %t
-        %681 = OpVectorShuffle %v2float %680 %680 0 1
-        %682 = OpVectorTimesScalar %v2float %681 %float_0_5
-        %683 = OpCompositeConstruct %v2float %float_0_5 %float_0_5
-        %684 = OpFAdd %v2float %682 %683
-        %685 = OpImageSampleExplicitLod %v4float %679 %684 Lod %float_0
-        %686 = OpCompositeExtract %float %685 0
-        %687 = OpFOrdLessThanEqual %bool %677 %686
-        %688 = OpSelect %float %687 %float_1 %float_0
-               OpStore %last %688
-        %689 = OpLoad %float %last
-        %690 = OpLoad %float %far_0
-        %691 = OpAccessChain %_ptr_Uniform_float %f %int_10 %uint_3
-        %692 = OpLoad %float %691
-        %693 = OpFSub %float %690 %692
-        %694 = OpAccessChain %_ptr_Uniform_float %f %int_10 %uint_2
-        %695 = OpLoad %float %694
-        %696 = OpFMul %float %693 %695
-        %697 = OpExtInst %float %1 FClamp %696 %float_0 %float_1
-        %698 = OpExtInst %float %1 FMix %689 %float_1 %697
-               OpStore %beyond %698
-               OpBranch %655
-        %655 = OpLabel
-        %699 = OpLoad %float %lit
-        %700 = OpLoad %float %beyond
-        %701 = OpLoad %float %faded
-        %702 = OpExtInst %float %1 FMix %699 %700 %701
-               OpReturnValue %702
-               OpFunctionEnd
-%lamplight_struct_Matter_vf3_vf3_f1_f1_f1_vf3_vf31_vf3_ = OpFunction %v3float None %50
-        %s_0 = OpFunctionParameter %_ptr_Function_Matter
-   %facing_2 = OpFunctionParameter %_ptr_Function_v3float
-         %54 = OpLabel
-        %n_1 = OpVariable %_ptr_Function_v3float Function
-        %sum = OpVariable %_ptr_Function_v3float Function
-    %depth_0 = OpVariable %_ptr_Function_float Function
-      %slice = OpVariable %_ptr_Function_float Function
-       %tile = OpVariable %_ptr_Function_v2float Function
-        %row = OpVariable %_ptr_Function_float Function
-       %four = OpVariable %_ptr_Function_v4float Function
-      %count = OpVariable %_ptr_Function_int Function
-       %at_0 = OpVariable %_ptr_Function_int Function
-          %k = OpVariable %_ptr_Function_int Function
-   %number_1 = OpVariable %_ptr_Function_int Function
-        %813 = OpVariable %_ptr_Function_float Function
-        %821 = OpVariable %_ptr_Function_float Function
-        %829 = OpVariable %_ptr_Function_float Function
- %arriving_0 = OpVariable %_ptr_Function_v3float Function
-       %to_0 = OpVariable %_ptr_Function_v3float Function
-    %param_2 = OpVariable %_ptr_Function_int Function
-    %param_3 = OpVariable %_ptr_Function_v3float Function
-    %param_4 = OpVariable %_ptr_Function_v3float Function
-       %nl_0 = OpVariable %_ptr_Function_float Function
-    %param_5 = OpVariable %_ptr_Function_int Function
-    %param_6 = OpVariable %_ptr_Function_v3float Function
-    %param_7 = OpVariable %_ptr_Function_Matter Function
-    %param_8 = OpVariable %_ptr_Function_v3float Function
-    %param_9 = OpVariable %_ptr_Function_float Function
-        %706 = OpAccessChain %_ptr_Function_v3float %s_0 %int_0
-        %707 = OpLoad %v3float %706
-               OpStore %n_1 %707
-               OpStore %sum %85
-        %709 = OpAccessChain %_ptr_Uniform_float %f %int_6 %uint_2
-        %710 = OpLoad %float %709
-        %711 = OpFOrdGreaterThan %bool %710 %float_0
-        %712 = OpLogicalNot %bool %711
-               OpSelectionMerge %714 None
-               OpBranchConditional %712 %713 %714
-        %713 = OpLabel
-        %715 = OpLoad %v3float %sum
-               OpReturnValue %715
-        %714 = OpLabel
-        %718 = OpLoad %v3float %rel
-        %719 = OpAccessChain %_ptr_Uniform_v4float %f %int_5
-        %720 = OpLoad %v4float %719
-        %721 = OpVectorShuffle %v3float %720 %720 0 1 2
-        %722 = OpDot %float %718 %721
-               OpStore %depth_0 %722
-        %725 = OpLoad %float %depth_0
-        %726 = OpExtInst %float %1 FMax %725 %float_9_99999997en07
-        %728 = OpFDiv %float %726 %float_0_100000001
-        %729 = OpExtInst %float %1 Log %728
-        %730 = OpFMul %float %float_24 %729
-        %732 = OpFDiv %float %730 %float_9_2103405
-        %733 = OpExtInst %float %1 Floor %732
-        %735 = OpExtInst %float %1 FClamp %733 %float_0 %float_23
-               OpStore %slice %735
-        %739 = OpLoad %v4float %gl_FragCoord
-        %740 = OpVectorShuffle %v2float %739 %739 0 1
-        %741 = OpAccessChain %_ptr_Uniform_v4float %f %int_6
-        %742 = OpLoad %v4float %741
-        %743 = OpVectorShuffle %v2float %742 %742 0 1
-        %744 = OpFMul %v2float %740 %743
-        %745 = OpExtInst %v2float %1 Floor %744
-        %749 = OpExtInst %v2float %1 FMin %745 %748
-               OpStore %tile %749
-        %751 = OpAccessChain %_ptr_Function_float %tile %uint_0
-        %752 = OpLoad %float %751
-        %754 = OpAccessChain %_ptr_Function_float %tile %uint_1
-        %755 = OpLoad %float %754
-        %757 = OpLoad %float %slice
-        %758 = OpFMul %float %float_9 %757
-        %759 = OpFAdd %float %755 %758
-        %760 = OpFMul %float %float_16 %759
-        %761 = OpFAdd %float %752 %760
-        %762 = OpFAdd %float %761 %float_0_5
-        %764 = OpFDiv %float %762 %float_3456
-               OpStore %row %764
-        %767 = OpLoad %486 %sorted
-        %769 = OpLoad %float %row
-        %770 = OpCompositeConstruct %v2float %float_0_055555556 %769
-        %771 = OpImageSampleExplicitLod %v4float %767 %770 Lod %float_0
-        %773 = OpVectorTimesScalar %v4float %771 %float_255
-        %774 = OpCompositeConstruct %v4float %float_0_5 %float_0_5 %float_0_5 %float_0_5
-        %775 = OpFAdd %v4float %773 %774
-               OpStore %four %775
-        %777 = OpAccessChain %_ptr_Function_float %four %uint_0
-        %778 = OpLoad %float %777
-        %779 = OpConvertFToS %int %778
-        %781 = OpExtInst %int %1 SMin %779 %int_32
-               OpStore %count %781
-               OpStore %at_0 %int_1
-               OpBranch %783
-        %783 = OpLabel
-               OpLoopMerge %785 %786 None
-               OpBranch %787
-        %787 = OpLabel
-        %788 = OpLoad %int %at_0
-        %789 = OpLoad %int %count
-        %790 = OpSLessThanEqual %bool %788 %789
-               OpBranchConditional %790 %784 %785
-        %784 = OpLabel
-        %792 = OpLoad %int %at_0
-        %793 = OpBitwiseAnd %int %792 %int_3
-               OpStore %k %793
-        %794 = OpLoad %int %k
-        %795 = OpIEqual %bool %794 %int_0
-               OpSelectionMerge %797 None
-               OpBranchConditional %795 %796 %797
-        %796 = OpLabel
-        %798 = OpLoad %486 %sorted
-        %799 = OpLoad %int %at_0
-        %800 = OpShiftRightArithmetic %int %799 %int_2
-        %801 = OpConvertSToF %float %800
-        %802 = OpFAdd %float %801 %float_0_5
-        %803 = OpFDiv %float %802 %float_9
-        %804 = OpLoad %float %row
-        %805 = OpCompositeConstruct %v2float %803 %804
-        %806 = OpImageSampleExplicitLod %v4float %798 %805 Lod %float_0
-        %807 = OpVectorTimesScalar %v4float %806 %float_255
-        %808 = OpCompositeConstruct %v4float %float_0_5 %float_0_5 %float_0_5 %float_0_5
-        %809 = OpFAdd %v4float %807 %808
-               OpStore %four %809
-               OpBranch %797
-        %797 = OpLabel
-        %811 = OpLoad %int %k
-        %812 = OpIEqual %bool %811 %int_0
-               OpSelectionMerge %815 None
-               OpBranchConditional %812 %814 %818
-        %814 = OpLabel
-        %816 = OpAccessChain %_ptr_Function_float %four %uint_0
-        %817 = OpLoad %float %816
-               OpStore %813 %817
-               OpBranch %815
-        %818 = OpLabel
-        %819 = OpLoad %int %k
-        %820 = OpIEqual %bool %819 %int_1
-               OpSelectionMerge %823 None
-               OpBranchConditional %820 %822 %826
-        %822 = OpLabel
-        %824 = OpAccessChain %_ptr_Function_float %four %uint_1
-        %825 = OpLoad %float %824
-               OpStore %821 %825
-               OpBranch %823
-        %826 = OpLabel
-        %827 = OpLoad %int %k
-        %828 = OpIEqual %bool %827 %int_2
-               OpSelectionMerge %831 None
-               OpBranchConditional %828 %830 %834
-        %830 = OpLabel
-        %832 = OpAccessChain %_ptr_Function_float %four %uint_2
-        %833 = OpLoad %float %832
-               OpStore %829 %833
-               OpBranch %831
-        %834 = OpLabel
-        %835 = OpAccessChain %_ptr_Function_float %four %uint_3
-        %836 = OpLoad %float %835
-               OpStore %829 %836
-               OpBranch %831
-        %831 = OpLabel
-        %837 = OpLoad %float %829
-               OpStore %821 %837
-               OpBranch %823
-        %823 = OpLabel
-        %838 = OpLoad %float %821
-               OpStore %813 %838
-               OpBranch %815
-        %815 = OpLabel
-        %839 = OpLoad %float %813
-        %840 = OpConvertFToS %int %839
-               OpStore %number_1 %840
-        %844 = OpLoad %int %number_1
-               OpStore %param_2 %844
-        %847 = OpFunctionCall %bool %lamp_i1_vf3_vf3_ %param_2 %param_3 %param_4
-        %848 = OpLoad %v3float %param_3
-               OpStore %arriving_0 %848
-        %849 = OpLoad %v3float %param_4
-               OpStore %to_0 %849
-               OpSelectionMerge %851 None
-               OpBranchConditional %847 %850 %851
-        %850 = OpLabel
-        %852 = OpLoad %v3float %facing_2
-        %853 = OpLoad %v3float %to_0
-        %854 = OpDot %float %852 %853
-        %855 = OpFOrdGreaterThan %bool %854 %float_0
-               OpBranch %851
-        %851 = OpLabel
-        %856 = OpPhi %bool %847 %815 %855 %850
-               OpSelectionMerge %858 None
-               OpBranchConditional %856 %857 %858
-        %857 = OpLabel
-        %860 = OpLoad %v3float %n_1
-        %861 = OpLoad %v3float %to_0
-        %862 = OpDot %float %860 %861
-               OpStore %nl_0 %862
-        %863 = OpLoad %float %nl_0
-        %864 = OpFOrdGreaterThan %bool %863 %float_0
-               OpSelectionMerge %866 None
-               OpBranchConditional %864 %865 %866
-        %865 = OpLabel
-        %868 = OpLoad %int %number_1
-               OpStore %param_5 %868
-        %870 = OpLoad %v3float %facing_2
-               OpStore %param_6 %870
-        %871 = OpFunctionCall %bool %unhidden_i1_vf3_ %param_5 %param_6
-               OpBranch %866
-        %866 = OpLabel
-        %872 = OpPhi %bool %864 %857 %871 %865
-               OpSelectionMerge %874 None
-               OpBranchConditional %872 %873 %874
-        %873 = OpLabel
-        %876 = OpLoad %Matter %s_0
-               OpStore %param_7 %876
-        %878 = OpLoad %v3float %to_0
-               OpStore %param_8 %878
-        %880 = OpLoad %float %nl_0
-               OpStore %param_9 %880
-        %881 = OpFunctionCall %v3float %lit_by_struct_Matter_vf3_vf3_f1_f1_f1_vf3_vf31_vf3_f1_ %param_7 %param_8 %param_9
-        %882 = OpLoad %v3float %arriving_0
-        %883 = OpFMul %v3float %881 %882
-        %884 = OpLoad %v3float %sum
-        %885 = OpFAdd %v3float %884 %883
-               OpStore %sum %885
-               OpBranch %874
-        %874 = OpLabel
-               OpBranch %858
-        %858 = OpLabel
-               OpBranch %786
-        %786 = OpLabel
-        %886 = OpLoad %int %at_0
-        %887 = OpIAdd %int %886 %int_1
-               OpStore %at_0 %887
-               OpBranch %783
-        %785 = OpLabel
-        %888 = OpLoad %v3float %sum
-               OpReturnValue %888
-               OpFunctionEnd
+OpCapability Shader
+%1 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %4 "main" %287 %738 %907 %1024 %1029 %1171 %1175 %1199 %1215
+OpExecutionMode %4 OriginUpperLeft
+OpDecorate %260 ArrayStride 16
+OpDecorate %263 ArrayStride 64
+OpDecorate %264 Block
+OpMemberDecorate %264 0 Offset 0
+OpMemberDecorate %264 1 ColMajor
+OpMemberDecorate %264 1 MatrixStride 16
+OpMemberDecorate %264 1 Offset 12288
+OpMemberDecorate %264 2 Offset 12544
+OpMemberDecorate %264 3 Offset 12560
+OpDecorate %266 Binding 2
+OpDecorate %266 DescriptorSet 0
+OpDecorate %287 Location 0
+OpDecorate %488 Binding 4
+OpDecorate %488 DescriptorSet 0
+OpDecorate %499 Binding 5
+OpDecorate %499 DescriptorSet 0
+OpDecorate %510 Binding 6
+OpDecorate %510 DescriptorSet 0
+OpDecorate %516 Binding 7
+OpDecorate %516 DescriptorSet 0
+OpDecorate %589 Block
+OpMemberDecorate %589 0 ColMajor
+OpMemberDecorate %589 0 MatrixStride 16
+OpMemberDecorate %589 0 Offset 0
+OpMemberDecorate %589 1 Offset 64
+OpMemberDecorate %589 2 Offset 80
+OpMemberDecorate %589 3 Offset 96
+OpMemberDecorate %589 4 Offset 112
+OpMemberDecorate %589 5 Offset 128
+OpMemberDecorate %589 6 Offset 144
+OpMemberDecorate %589 7 ColMajor
+OpMemberDecorate %589 7 MatrixStride 16
+OpMemberDecorate %589 7 Offset 160
+OpMemberDecorate %589 8 ColMajor
+OpMemberDecorate %589 8 MatrixStride 16
+OpMemberDecorate %589 8 Offset 224
+OpMemberDecorate %589 9 Offset 288
+OpMemberDecorate %589 10 Offset 304
+OpDecorate %591 Binding 0
+OpDecorate %591 DescriptorSet 0
+OpDecorate %623 Binding 8
+OpDecorate %623 DescriptorSet 0
+OpDecorate %678 Binding 9
+OpDecorate %678 DescriptorSet 0
+OpDecorate %738 BuiltIn FragCoord
+OpDecorate %766 Binding 3
+OpDecorate %766 DescriptorSet 0
+OpDecorate %907 Location 4
+OpDecorate %972 Binding 1
+OpDecorate %972 DescriptorSet 0
+OpDecorate %1013 Block
+OpMemberDecorate %1013 0 ColMajor
+OpMemberDecorate %1013 0 MatrixStride 16
+OpMemberDecorate %1013 0 Offset 0
+OpMemberDecorate %1013 1 Offset 64
+OpMemberDecorate %1013 2 Offset 80
+OpMemberDecorate %1013 3 Offset 96
+OpMemberDecorate %1013 4 Offset 112
+OpMemberDecorate %1013 5 Offset 124
+OpDecorate %1024 Flat
+OpDecorate %1024 Location 2
+OpDecorate %1029 Flat
+OpDecorate %1029 Location 3
+OpDecorate %1036 Block
+OpMemberDecorate %1036 0 Offset 0
+OpMemberDecorate %1036 1 Offset 16
+OpMemberDecorate %1036 2 Offset 32
+OpMemberDecorate %1036 3 Offset 48
+OpDecorate %1038 Binding 0
+OpDecorate %1038 DescriptorSet 3
+OpDecorate %1171 Location 0
+OpDecorate %1175 Location 2
+OpDecorate %1199 Location 1
+OpDecorate %1213 Binding 0
+OpDecorate %1213 DescriptorSet 1
+OpDecorate %1215 Location 1
+OpDecorate %1216 Binding 1
+OpDecorate %1216 DescriptorSet 1
+OpDecorate %1217 Binding 2
+OpDecorate %1217 DescriptorSet 1
+OpDecorate %1218 Binding 3
+OpDecorate %1218 DescriptorSet 1
+OpDecorate %1219 Binding 4
+OpDecorate %1219 DescriptorSet 1
+%2 = OpTypeVoid
+%3 = OpTypeFunction %2
+%6 = OpTypeFloat 32
+%7 = OpTypeVector %6 3
+%8 = OpTypeStruct %7 %7 %6 %6 %6 %7 %7
+%9 = OpTypePointer Function %8
+%10 = OpTypePointer Function %7
+%11 = OpTypePointer Function %6
+%12 = OpTypeFunction %7 %9 %10 %11
+%18 = OpTypeFunction %7 %10 %11 %11 %10 %10
+%26 = OpTypeInt 32 1
+%27 = OpTypePointer Function %26
+%28 = OpTypeBool
+%29 = OpTypeFunction %28 %27 %10 %10
+%35 = OpTypeFunction %28 %27 %11 %10
+%41 = OpTypeFunction %28 %27 %10
+%46 = OpTypeFunction %6 %10
+%50 = OpTypeFunction %7 %9 %10
+%56 = OpConstant %26 0
+%60 = OpConstant %26 1
+%64 = OpConstant %26 2
+%68 = OpConstant %26 3
+%79 = OpConstant %6 9.99999997e-07
+%84 = OpConstant %6 0
+%85 = OpConstantComposite %7 %84 %84 %84
+%95 = OpConstant %6 1
+%112 = OpConstant %6 3.14159274
+%119 = OpConstant %6 0.5
+%121 = OpConstant %26 4
+%151 = OpConstant %26 5
+%154 = OpConstantComposite %7 %95 %95 %95
+%161 = OpConstant %26 6
+%186 = OpConstant %6 0.0450000018
+%188 = OpTypeVector %6 4
+%189 = OpTypePointer Function %188
+%192 = OpConstant %6 -1
+%193 = OpConstant %6 -0.0274999999
+%194 = OpConstant %6 -0.572000027
+%195 = OpConstant %6 0.0219999999
+%196 = OpConstantComposite %188 %192 %193 %194 %195
+%198 = OpConstant %6 0.0425000004
+%199 = OpConstant %6 1.03999996
+%200 = OpConstant %6 -0.0399999991
+%201 = OpConstantComposite %188 %95 %198 %199 %200
+%204 = OpTypeInt 32 0
+%205 = OpConstant %204 0
+%211 = OpConstant %6 -9.27999973
+%219 = OpConstant %204 1
+%224 = OpConstant %6 -1.03999996
+%227 = OpConstant %204 2
+%233 = OpConstant %204 3
+%238 = OpConstant %6 0.0399999991
+%239 = OpConstantComposite %7 %238 %238 %238
+%259 = OpConstant %204 768
+%260 = OpTypeArray %188 %259
+%261 = OpTypeMatrix %188 4
+%262 = OpConstant %204 4
+%263 = OpTypeArray %261 %262
+%264 = OpTypeStruct %260 %263 %188 %188
+%265 = OpTypePointer Uniform %264
+%266 = OpVariable %265 Uniform
+%269 = OpTypePointer Uniform %188
+%286 = OpTypePointer Input %7
+%287 = OpVariable %286 Input
+%309 = OpConstantFalse %28
+%375 = OpConstantTrue %28
+%378 = OpTypePointer Function %261
+%381 = OpTypePointer Uniform %261
+%390 = OpTypePointer Uniform %6
+%425 = OpConstant %6 1.5
+%429 = OpConstant %6 0.0500000007
+%451 = OpTypeVector %6 2
+%452 = OpTypePointer Function %451
+%464 = OpConstantComposite %451 %84 %84
+%465 = OpTypeVector %28 2
+%472 = OpConstantComposite %451 %95 %95
+%485 = OpTypeImage %6 2D 0 0 0 1 Unknown
+%486 = OpTypeSampledImage %485
+%487 = OpTypePointer UniformConstant %486
+%488 = OpVariable %487 UniformConstant
+%499 = OpVariable %487 UniformConstant
+%510 = OpVariable %487 UniformConstant
+%516 = OpVariable %487 UniformConstant
+%538 = OpConstant %6 0.00200000009
+%545 = OpTypeVector %28 4
+%546 = OpTypePointer Function %545
+%560 = OpTypePointer Function %28
+%589 = OpTypeStruct %261 %188 %188 %188 %188 %188 %188 %261 %261 %188 %188
+%590 = OpTypePointer Uniform %589
+%591 = OpVariable %590 Uniform
+%602 = OpConstant %26 7
+%607 = OpConstant %26 9
+%623 = OpVariable %487 UniformConstant
+%657 = OpConstant %26 8
+%662 = OpConstant %26 10
+%678 = OpVariable %487 UniformConstant
+%724 = OpConstant %6 24
+%727 = OpConstant %6 0.100000001
+%731 = OpConstant %6 9.2103405
+%734 = OpConstant %6 23
+%737 = OpTypePointer Input %188
+%738 = OpVariable %737 Input
+%746 = OpConstant %6 15
+%747 = OpConstant %6 8
+%748 = OpConstantComposite %451 %746 %747
+%753 = OpConstant %6 16
+%756 = OpConstant %6 9
+%763 = OpConstant %6 3456
+%766 = OpVariable %487 UniformConstant
+%768 = OpConstant %6 0.055555556
+%772 = OpConstant %6 255
+%780 = OpConstant %26 32
+%907 = OpVariable %286 Input
+%915 = OpConstant %6 2
+%972 = OpVariable %487 UniformConstant
+%1013 = OpTypeStruct %261 %188 %188 %188 %7 %204
+%1014 = OpTypePointer PushConstant %1013
+%1015 = OpVariable %1014 PushConstant
+%1016 = OpTypePointer PushConstant %7
+%1019 = OpTypePointer Function %204
+%1021 = OpTypePointer PushConstant %204
+%1024 = OpVariable %286 Input
+%1028 = OpTypePointer Input %204
+%1029 = OpVariable %1028 Input
+%1036 = OpTypeStruct %188 %188 %188 %188
+%1037 = OpTypePointer Uniform %1036
+%1038 = OpVariable %1037 Uniform
+%1170 = OpTypePointer Output %188
+%1171 = OpVariable %1170 Output
+%1173 = OpTypeVector %204 2
+%1174 = OpTypePointer Output %1173
+%1175 = OpVariable %1174 Output
+%1188 = OpConstant %6 1.05499995
+%1190 = OpConstantComposite %7 %79 %79 %79
+%1192 = OpConstant %6 0.416666657
+%1193 = OpConstantComposite %7 %1192 %1192 %1192
+%1196 = OpConstant %6 0.0549999997
+%1199 = OpVariable %1170 Output
+%1200 = OpConstant %6 12.9200001
+%1204 = OpConstant %6 0.00313080009
+%1205 = OpConstantComposite %7 %1204 %1204 %1204
+%1213 = OpVariable %487 UniformConstant
+%1214 = OpTypePointer Input %451
+%1215 = OpVariable %1214 Input
+%1216 = OpVariable %487 UniformConstant
+%1217 = OpVariable %487 UniformConstant
+%1218 = OpVariable %487 UniformConstant
+%1219 = OpVariable %487 UniformConstant
+%4 = OpFunction %2 None %3
+%5 = OpLabel
+%891 = OpVariable %10 Function
+%906 = OpVariable %11 Function
+%910 = OpVariable %10 Function
+%932 = OpVariable %10 Function
+%936 = OpVariable %11 Function
+%942 = OpVariable %11 Function
+%957 = OpVariable %189 Function
+%971 = OpVariable %11 Function
+%981 = OpVariable %11 Function
+%991 = OpVariable %11 Function
+%996 = OpVariable %10 Function
+%999 = OpVariable %11 Function
+%1012 = OpVariable %10 Function
+%1020 = OpVariable %1019 Function
+%1033 = OpVariable %10 Function
+%1035 = OpVariable %11 Function
+%1041 = OpVariable %11 Function
+%1044 = OpVariable %11 Function
+%1045 = OpVariable %10 Function
+%1049 = OpVariable %11 Function
+%1052 = OpVariable %10 Function
+%1056 = OpVariable %10 Function
+%1057 = OpVariable %10 Function
+%1059 = OpVariable %11 Function
+%1061 = OpVariable %11 Function
+%1063 = OpVariable %10 Function
+%1065 = OpVariable %10 Function
+%1074 = OpVariable %9 Function
+%1088 = OpVariable %11 Function
+%1123 = OpVariable %11 Function
+%1136 = OpVariable %9 Function
+%1138 = OpVariable %10 Function
+%1142 = OpVariable %11 Function
+%1154 = OpVariable %9 Function
+%1156 = OpVariable %10 Function
+%1164 = OpVariable %189 Function
+%1181 = OpVariable %10 Function
+%1187 = OpVariable %10 Function
+%892 = OpLoad %7 %287
+%893 = OpDPdx %7 %892
+%894 = OpLoad %7 %287
+%895 = OpDPdy %7 %894
+%896 = OpExtInst %7 %1 Cross %893 %895
+%897 = OpExtInst %7 %1 Normalize %896
+OpStore %891 %897
+%898 = OpLoad %7 %891
+%899 = OpLoad %7 %287
+%900 = OpDot %6 %898 %899
+%901 = OpFOrdGreaterThan %28 %900 %84
+OpSelectionMerge %903 None
+OpBranchConditional %901 %902 %903
+%902 = OpLabel
+%904 = OpLoad %7 %891
+%905 = OpFNegate %7 %904
+OpStore %891 %905
+OpBranch %903
+%903 = OpLabel
+%908 = OpLoad %7 %907
+%909 = OpExtInst %6 %1 Length %908
+OpStore %906 %909
+%911 = OpLoad %7 %891
+OpStore %910 %911
+%912 = OpLoad %6 %906
+%913 = OpFOrdGreaterThan %28 %912 %119
+%914 = OpLoad %6 %906
+%916 = OpFOrdLessThan %28 %914 %915
+%917 = OpLogicalAnd %28 %913 %916
+OpSelectionMerge %919 None
+OpBranchConditional %917 %918 %919
+%918 = OpLabel
+%920 = OpLoad %7 %907
+%921 = OpLoad %6 %906
+%922 = OpCompositeConstruct %7 %921 %921 %921
+%923 = OpFDiv %7 %920 %922
+OpStore %910 %923
+%924 = OpLoad %7 %910
+%925 = OpLoad %7 %891
+%926 = OpDot %6 %924 %925
+%927 = OpFOrdLessThan %28 %926 %84
+OpSelectionMerge %929 None
+OpBranchConditional %927 %928 %929
+%928 = OpLabel
+%930 = OpLoad %7 %910
+%931 = OpFNegate %7 %930
+OpStore %910 %931
+OpBranch %929
+%929 = OpLabel
+OpBranch %919
+%919 = OpLabel
+%933 = OpAccessChain %269 %591 %60
+%934 = OpLoad %188 %933
+%935 = OpVectorShuffle %7 %934 %934 0 1 2
+OpStore %932 %935
+%937 = OpLoad %7 %910
+%938 = OpAccessChain %269 %591 %64
+%939 = OpLoad %188 %938
+%940 = OpVectorShuffle %7 %939 %939 0 1 2
+%941 = OpDot %6 %937 %940
+OpStore %936 %941
+OpStore %942 %84
+%943 = OpAccessChain %390 %591 %64 %233
+%944 = OpLoad %6 %943
+%945 = OpFOrdGreaterThan %28 %944 %84
+OpSelectionMerge %947 None
+OpBranchConditional %945 %946 %947
+%946 = OpLabel
+%948 = OpLoad %7 %891
+%949 = OpAccessChain %269 %591 %64
+%950 = OpLoad %188 %949
+%951 = OpVectorShuffle %7 %950 %950 0 1 2
+%952 = OpDot %6 %948 %951
+%953 = OpFOrdGreaterThan %28 %952 %84
+OpBranch %947
+%947 = OpLabel
+%954 = OpPhi %28 %945 %919 %953 %946
+OpSelectionMerge %956 None
+OpBranchConditional %954 %955 %956
+%955 = OpLabel
+%958 = OpAccessChain %381 %591 %56
+%959 = OpLoad %261 %958
+%960 = OpLoad %7 %287
+%961 = OpLoad %7 %891
+%962 = OpAccessChain %390 %591 %121 %205
+%963 = OpLoad %6 %962
+%964 = OpVectorTimesScalar %7 %961 %963
+%965 = OpFAdd %7 %960 %964
+%966 = OpCompositeExtract %6 %965 0
+%967 = OpCompositeExtract %6 %965 1
+%968 = OpCompositeExtract %6 %965 2
+%969 = OpCompositeConstruct %188 %966 %967 %968 %95
+%970 = OpMatrixTimesVector %188 %959 %969
+OpStore %957 %970
+%973 = OpLoad %486 %972
+%974 = OpLoad %188 %957
+%975 = OpVectorShuffle %451 %974 %974 0 1
+%976 = OpVectorTimesScalar %451 %975 %119
+%977 = OpCompositeConstruct %451 %119 %119
+%978 = OpFAdd %451 %976 %977
+%979 = OpImageSampleExplicitLod %188 %973 %978 Lod %84
+%980 = OpCompositeExtract %6 %979 0
+OpStore %971 %980
+%982 = OpLoad %7 %287
+%983 = OpExtInst %6 %1 Length %982
+%984 = OpAccessChain %390 %591 %121 %233
+%985 = OpLoad %6 %984
+%986 = OpFSub %6 %983 %985
+%987 = OpAccessChain %390 %591 %121 %227
+%988 = OpLoad %6 %987
+%989 = OpFMul %6 %986 %988
+%990 = OpExtInst %6 %1 FClamp %989 %84 %95
+OpStore %981 %990
+OpStore %991 %95
+%992 = OpLoad %6 %981
+%993 = OpFOrdGreaterThan %28 %992 %84
+OpSelectionMerge %995 None
+OpBranchConditional %993 %994 %995
+%994 = OpLabel
+%997 = OpLoad %7 %891
+OpStore %996 %997
+%998 = OpFunctionCall %6 %48 %996
+OpStore %991 %998
+OpBranch %995
+%995 = OpLabel
+%1000 = OpAccessChain %11 %957 %227
+%1001 = OpLoad %6 %1000
+%1002 = OpAccessChain %390 %591 %121 %219
+%1003 = OpLoad %6 %1002
+%1004 = OpFSub %6 %1001 %1003
+%1005 = OpLoad %6 %971
+%1006 = OpFOrdLessThanEqual %28 %1004 %1005
+%1007 = OpSelect %6 %1006 %95 %84
+%1008 = OpLoad %6 %991
+%1009 = OpLoad %6 %981
+%1010 = OpExtInst %6 %1 FMix %1007 %1008 %1009
+OpStore %999 %1010
+%1011 = OpLoad %6 %999
+OpStore %942 %1011
+OpBranch %956
+%956 = OpLabel
+%1017 = OpAccessChain %1016 %1015 %121
+%1018 = OpLoad %7 %1017
+OpStore %1012 %1018
+%1022 = OpAccessChain %1021 %1015 %151
+%1023 = OpLoad %204 %1022
+OpStore %1020 %1023
+%1025 = OpLoad %7 %1024
+%1026 = OpLoad %7 %1012
+%1027 = OpFMul %7 %1026 %1025
+OpStore %1012 %1027
+%1030 = OpLoad %204 %1029
+%1031 = OpLoad %204 %1020
+%1032 = OpIAdd %204 %1031 %1030
+OpStore %1020 %1032
+%1034 = OpLoad %7 %1012
+OpStore %1033 %1034
+%1039 = OpAccessChain %390 %1038 %56 %205
+%1040 = OpLoad %6 %1039
+OpStore %1035 %1040
+%1042 = OpAccessChain %390 %1038 %56 %219
+%1043 = OpLoad %6 %1042
+OpStore %1041 %1043
+OpStore %1044 %95
+%1046 = OpAccessChain %269 %1038 %60
+%1047 = OpLoad %188 %1046
+%1048 = OpVectorShuffle %7 %1047 %1047 0 1 2
+OpStore %1045 %1048
+%1050 = OpAccessChain %390 %1038 %64 %205
+%1051 = OpLoad %6 %1050
+OpStore %1049 %1051
+%1053 = OpLoad %7 %287
+%1054 = OpExtInst %7 %1 Normalize %1053
+%1055 = OpFNegate %7 %1054
+OpStore %1052 %1055
+%1058 = OpLoad %7 %1033
+OpStore %1057 %1058
+%1060 = OpLoad %6 %1035
+OpStore %1059 %1060
+%1062 = OpLoad %6 %1041
+OpStore %1061 %1062
+%1064 = OpLoad %7 %910
+OpStore %1063 %1064
+%1066 = OpLoad %7 %1052
+OpStore %1065 %1066
+%1067 = OpFunctionCall %7 %24 %1057 %1059 %1061 %1063 %1065
+%1068 = OpAccessChain %269 %591 %60
+%1069 = OpLoad %188 %1068
+%1070 = OpVectorShuffle %7 %1069 %1069 0 1 2
+%1071 = OpFMul %7 %1067 %1070
+%1072 = OpLoad %6 %1044
+%1073 = OpVectorTimesScalar %7 %1071 %1072
+OpStore %1056 %1073
+%1075 = OpLoad %7 %910
+%1076 = OpLoad %7 %1052
+%1077 = OpDot %6 %1075 %1076
+%1078 = OpAccessChain %11 %1074 %64
+OpStore %1078 %1077
+%1079 = OpAccessChain %11 %1074 %64
+%1080 = OpLoad %6 %1079
+%1081 = OpFOrdGreaterThan %28 %1080 %84
+OpSelectionMerge %1083 None
+OpBranchConditional %1081 %1082 %1083
+%1082 = OpLabel
+%1084 = OpLoad %7 %910
+%1085 = OpAccessChain %10 %1074 %56
+OpStore %1085 %1084
+%1086 = OpLoad %7 %1052
+%1087 = OpAccessChain %10 %1074 %60
+OpStore %1087 %1086
+%1089 = OpLoad %6 %1041
+%1090 = OpExtInst %6 %1 FClamp %1089 %186 %95
+OpStore %1088 %1090
+%1091 = OpLoad %6 %1088
+%1092 = OpLoad %6 %1088
+%1093 = OpFMul %6 %1092 %1091
+OpStore %1088 %1093
+%1094 = OpLoad %6 %1088
+%1095 = OpLoad %6 %1088
+%1096 = OpFMul %6 %1094 %1095
+%1097 = OpAccessChain %11 %1074 %68
+OpStore %1097 %1096
+%1098 = OpAccessChain %11 %1074 %64
+%1099 = OpLoad %6 %1098
+%1100 = OpAccessChain %11 %1074 %64
+%1101 = OpLoad %6 %1100
+%1102 = OpFMul %6 %1099 %1101
+%1103 = OpAccessChain %11 %1074 %68
+%1104 = OpLoad %6 %1103
+%1105 = OpFSub %6 %95 %1104
+%1106 = OpFMul %6 %1102 %1105
+%1107 = OpAccessChain %11 %1074 %68
+%1108 = OpLoad %6 %1107
+%1109 = OpFAdd %6 %1106 %1108
+%1110 = OpExtInst %6 %1 Sqrt %1109
+%1111 = OpAccessChain %11 %1074 %121
+OpStore %1111 %1110
+%1112 = OpLoad %7 %1033
+%1113 = OpFSub %7 %1112 %239
+%1114 = OpLoad %6 %1035
+%1115 = OpVectorTimesScalar %7 %1113 %1114
+%1116 = OpFAdd %7 %239 %1115
+%1117 = OpAccessChain %10 %1074 %151
+OpStore %1117 %1116
+%1118 = OpLoad %7 %1033
+%1119 = OpLoad %6 %1035
+%1120 = OpFSub %6 %95 %1119
+%1121 = OpVectorTimesScalar %7 %1118 %1120
+%1122 = OpAccessChain %10 %1074 %161
+OpStore %1122 %1121
+%1124 = OpLoad %7 %910
+%1125 = OpAccessChain %269 %591 %64
+%1126 = OpLoad %188 %1125
+%1127 = OpVectorShuffle %7 %1126 %1126 0 1 2
+%1128 = OpDot %6 %1124 %1127
+OpStore %1123 %1128
+%1129 = OpLoad %6 %942
+%1130 = OpFOrdGreaterThan %28 %1129 %84
+%1131 = OpLoad %6 %1123
+%1132 = OpFOrdGreaterThan %28 %1131 %84
+%1133 = OpLogicalAnd %28 %1130 %1132
+OpSelectionMerge %1135 None
+OpBranchConditional %1133 %1134 %1135
+%1134 = OpLabel
+%1137 = OpLoad %8 %1074
+OpStore %1136 %1137
+%1139 = OpAccessChain %269 %591 %64
+%1140 = OpLoad %188 %1139
+%1141 = OpVectorShuffle %7 %1140 %1140 0 1 2
+OpStore %1138 %1141
+%1143 = OpLoad %6 %1123
+OpStore %1142 %1143
+%1144 = OpFunctionCall %7 %16 %1136 %1138 %1142
+%1145 = OpAccessChain %269 %591 %68
+%1146 = OpLoad %188 %1145
+%1147 = OpVectorShuffle %7 %1146 %1146 0 1 2
+%1148 = OpFMul %7 %1144 %1147
+%1149 = OpLoad %6 %942
+%1150 = OpFMul %6 %112 %1149
+%1151 = OpVectorTimesScalar %7 %1148 %1150
+%1152 = OpLoad %7 %1056
+%1153 = OpFAdd %7 %1152 %1151
+OpStore %1056 %1153
+OpBranch %1135
+%1135 = OpLabel
+%1155 = OpLoad %8 %1074
+OpStore %1154 %1155
+%1157 = OpLoad %7 %891
+OpStore %1156 %1157
+%1158 = OpFunctionCall %7 %53 %1154 %1156
+%1159 = OpLoad %7 %1056
+%1160 = OpFAdd %7 %1159 %1158
+OpStore %1056 %1160
+OpBranch %1083
+%1083 = OpLabel
+%1161 = OpLoad %7 %1045
+%1162 = OpLoad %7 %1056
+%1163 = OpFAdd %7 %1162 %1161
+OpStore %1056 %1163
+%1165 = OpLoad %7 %1056
+%1166 = OpCompositeExtract %6 %1165 0
+%1167 = OpCompositeExtract %6 %1165 1
+%1168 = OpCompositeExtract %6 %1165 2
+%1169 = OpCompositeConstruct %188 %1166 %1167 %1168 %95
+OpStore %1164 %1169
+%1172 = OpLoad %188 %1164
+OpStore %1171 %1172
+%1176 = OpLoad %204 %1020
+%1177 = OpLoad %7 %287
+%1178 = OpExtInst %6 %1 Length %1177
+%1179 = OpBitcast %204 %1178
+%1180 = OpCompositeConstruct %1173 %1176 %1179
+OpStore %1175 %1180
+%1182 = OpLoad %188 %1164
+%1183 = OpVectorShuffle %7 %1182 %1182 0 1 2
+%1184 = OpCompositeConstruct %7 %84 %84 %84
+%1185 = OpCompositeConstruct %7 %95 %95 %95
+%1186 = OpExtInst %7 %1 FClamp %1183 %1184 %1185
+OpStore %1181 %1186
+%1189 = OpLoad %7 %1181
+%1191 = OpExtInst %7 %1 FMax %1189 %1190
+%1194 = OpExtInst %7 %1 Pow %1191 %1193
+%1195 = OpVectorTimesScalar %7 %1194 %1188
+%1197 = OpCompositeConstruct %7 %1196 %1196 %1196
+%1198 = OpFSub %7 %1195 %1197
+OpStore %1187 %1198
+%1201 = OpLoad %7 %1181
+%1202 = OpVectorTimesScalar %7 %1201 %1200
+%1203 = OpLoad %7 %1187
+%1206 = OpLoad %7 %1181
+%1207 = OpExtInst %7 %1 Step %1205 %1206
+%1208 = OpExtInst %7 %1 FMix %1202 %1203 %1207
+%1209 = OpCompositeExtract %6 %1208 0
+%1210 = OpCompositeExtract %6 %1208 1
+%1211 = OpCompositeExtract %6 %1208 2
+%1212 = OpCompositeConstruct %188 %1209 %1210 %1211 %95
+OpStore %1199 %1212
+OpReturn
+OpFunctionEnd
+%16 = OpFunction %7 None %12
+%13 = OpFunctionParameter %9
+%14 = OpFunctionParameter %10
+%15 = OpFunctionParameter %11
+%17 = OpLabel
+%55 = OpVariable %10 Function
+%59 = OpVariable %10 Function
+%63 = OpVariable %11 Function
+%67 = OpVariable %11 Function
+%71 = OpVariable %10 Function
+%75 = OpVariable %11 Function
+%91 = OpVariable %11 Function
+%97 = OpVariable %11 Function
+%102 = OpVariable %11 Function
+%110 = OpVariable %11 Function
+%118 = OpVariable %11 Function
+%138 = OpVariable %11 Function
+%150 = OpVariable %10 Function
+%57 = OpAccessChain %10 %13 %56
+%58 = OpLoad %7 %57
+OpStore %55 %58
+%61 = OpAccessChain %10 %13 %60
+%62 = OpLoad %7 %61
+OpStore %59 %62
+%65 = OpAccessChain %11 %13 %64
+%66 = OpLoad %6 %65
+OpStore %63 %66
+%69 = OpAccessChain %11 %13 %68
+%70 = OpLoad %6 %69
+OpStore %67 %70
+%72 = OpLoad %7 %59
+%73 = OpLoad %7 %14
+%74 = OpFAdd %7 %72 %73
+OpStore %71 %74
+%76 = OpLoad %7 %71
+%77 = OpExtInst %6 %1 Length %76
+OpStore %75 %77
+%78 = OpLoad %6 %75
+%80 = OpFOrdGreaterThan %28 %78 %79
+%81 = OpLogicalNot %28 %80
+OpSelectionMerge %83 None
+OpBranchConditional %81 %82 %83
+%82 = OpLabel
+OpReturnValue %85
+%83 = OpLabel
+%87 = OpLoad %6 %75
+%88 = OpLoad %7 %71
+%89 = OpCompositeConstruct %7 %87 %87 %87
+%90 = OpFDiv %7 %88 %89
+OpStore %71 %90
+%92 = OpLoad %7 %55
+%93 = OpLoad %7 %71
+%94 = OpDot %6 %92 %93
+%96 = OpExtInst %6 %1 FClamp %94 %84 %95
+OpStore %91 %96
+%98 = OpLoad %7 %59
+%99 = OpLoad %7 %71
+%100 = OpDot %6 %98 %99
+%101 = OpExtInst %6 %1 FClamp %100 %84 %95
+OpStore %97 %101
+%103 = OpLoad %6 %91
+%104 = OpLoad %6 %91
+%105 = OpFMul %6 %103 %104
+%106 = OpLoad %6 %67
+%107 = OpFSub %6 %106 %95
+%108 = OpFMul %6 %105 %107
+%109 = OpFAdd %6 %108 %95
+OpStore %102 %109
+%111 = OpLoad %6 %67
+%113 = OpLoad %6 %102
+%114 = OpFMul %6 %112 %113
+%115 = OpLoad %6 %102
+%116 = OpFMul %6 %114 %115
+%117 = OpFDiv %6 %111 %116
+OpStore %110 %117
+%120 = OpLoad %6 %15
+%122 = OpAccessChain %11 %13 %121
+%123 = OpLoad %6 %122
+%124 = OpFMul %6 %120 %123
+%125 = OpLoad %6 %63
+%126 = OpLoad %6 %15
+%127 = OpLoad %6 %15
+%128 = OpFMul %6 %126 %127
+%129 = OpLoad %6 %67
+%130 = OpFSub %6 %95 %129
+%131 = OpFMul %6 %128 %130
+%132 = OpLoad %6 %67
+%133 = OpFAdd %6 %131 %132
+%134 = OpExtInst %6 %1 Sqrt %133
+%135 = OpFMul %6 %125 %134
+%136 = OpFAdd %6 %124 %135
+%137 = OpFDiv %6 %119 %136
+OpStore %118 %137
+%139 = OpLoad %6 %97
+%140 = OpFSub %6 %95 %139
+OpStore %138 %140
+%141 = OpLoad %6 %138
+%142 = OpLoad %6 %138
+%143 = OpFMul %6 %141 %142
+%144 = OpLoad %6 %138
+%145 = OpFMul %6 %143 %144
+%146 = OpLoad %6 %138
+%147 = OpFMul %6 %145 %146
+%148 = OpLoad %6 %138
+%149 = OpFMul %6 %147 %148
+OpStore %138 %149
+%152 = OpAccessChain %10 %13 %151
+%153 = OpLoad %7 %152
+%155 = OpAccessChain %10 %13 %151
+%156 = OpLoad %7 %155
+%157 = OpFSub %7 %154 %156
+%158 = OpLoad %6 %138
+%159 = OpVectorTimesScalar %7 %157 %158
+%160 = OpFAdd %7 %153 %159
+OpStore %150 %160
+%162 = OpAccessChain %10 %13 %161
+%163 = OpLoad %7 %162
+%164 = OpLoad %7 %150
+%165 = OpFSub %7 %154 %164
+%166 = OpFMul %7 %163 %165
+%167 = OpCompositeConstruct %7 %112 %112 %112
+%168 = OpFDiv %7 %166 %167
+%169 = OpLoad %7 %150
+%170 = OpLoad %6 %110
+%171 = OpVectorTimesScalar %7 %169 %170
+%172 = OpLoad %6 %118
+%173 = OpVectorTimesScalar %7 %171 %172
+%174 = OpFAdd %7 %168 %173
+%175 = OpLoad %6 %15
+%176 = OpVectorTimesScalar %7 %174 %175
+OpReturnValue %176
+OpFunctionEnd
+%24 = OpFunction %7 None %18
+%19 = OpFunctionParameter %10
+%20 = OpFunctionParameter %11
+%21 = OpFunctionParameter %11
+%22 = OpFunctionParameter %10
+%23 = OpFunctionParameter %10
+%25 = OpLabel
+%179 = OpVariable %11 Function
+%184 = OpVariable %11 Function
+%190 = OpVariable %189 Function
+%203 = OpVariable %11 Function
+%223 = OpVariable %11 Function
+%231 = OpVariable %11 Function
+%237 = OpVariable %10 Function
+%180 = OpLoad %7 %22
+%181 = OpLoad %7 %23
+%182 = OpDot %6 %180 %181
+%183 = OpExtInst %6 %1 FClamp %182 %84 %95
+OpStore %179 %183
+%185 = OpLoad %6 %21
+%187 = OpExtInst %6 %1 FClamp %185 %186 %95
+OpStore %184 %187
+%191 = OpLoad %6 %184
+%197 = OpVectorTimesScalar %188 %196 %191
+%202 = OpFAdd %188 %197 %201
+OpStore %190 %202
+%206 = OpAccessChain %11 %190 %205
+%207 = OpLoad %6 %206
+%208 = OpAccessChain %11 %190 %205
+%209 = OpLoad %6 %208
+%210 = OpFMul %6 %207 %209
+%212 = OpLoad %6 %179
+%213 = OpFMul %6 %211 %212
+%214 = OpExtInst %6 %1 Exp2 %213
+%215 = OpExtInst %6 %1 FMin %210 %214
+%216 = OpAccessChain %11 %190 %205
+%217 = OpLoad %6 %216
+%218 = OpFMul %6 %215 %217
+%220 = OpAccessChain %11 %190 %219
+%221 = OpLoad %6 %220
+%222 = OpFAdd %6 %218 %221
+OpStore %203 %222
+%225 = OpLoad %6 %203
+%226 = OpFMul %6 %224 %225
+%228 = OpAccessChain %11 %190 %227
+%229 = OpLoad %6 %228
+%230 = OpFAdd %6 %226 %229
+OpStore %223 %230
+%232 = OpLoad %6 %203
+%234 = OpAccessChain %11 %190 %233
+%235 = OpLoad %6 %234
+%236 = OpFAdd %6 %232 %235
+OpStore %231 %236
+%240 = OpLoad %7 %19
+%241 = OpFSub %7 %240 %239
+%242 = OpLoad %6 %20
+%243 = OpVectorTimesScalar %7 %241 %242
+%244 = OpFAdd %7 %239 %243
+OpStore %237 %244
+%245 = OpLoad %7 %19
+%246 = OpLoad %6 %20
+%247 = OpFSub %6 %95 %246
+%248 = OpVectorTimesScalar %7 %245 %247
+%249 = OpLoad %7 %237
+%250 = OpLoad %6 %223
+%251 = OpVectorTimesScalar %7 %249 %250
+%252 = OpFAdd %7 %248 %251
+%253 = OpLoad %6 %231
+%254 = OpCompositeConstruct %7 %253 %253 %253
+%255 = OpFAdd %7 %252 %254
+OpReturnValue %255
+OpFunctionEnd
+%33 = OpFunction %28 None %29
+%30 = OpFunctionParameter %27
+%31 = OpFunctionParameter %10
+%32 = OpFunctionParameter %10
+%34 = OpLabel
+%258 = OpVariable %189 Function
+%272 = OpVariable %189 Function
+%278 = OpVariable %189 Function
+%290 = OpVariable %11 Function
+%294 = OpVariable %11 Function
+%315 = OpVariable %11 Function
+%320 = OpVariable %11 Function
+%330 = OpVariable %11 Function
+%336 = OpVariable %11 Function
+%351 = OpVariable %11 Function
+%267 = OpLoad %26 %30
+%268 = OpIMul %26 %68 %267
+%270 = OpAccessChain %269 %266 %56 %268
+%271 = OpLoad %188 %270
+OpStore %258 %271
+%273 = OpLoad %26 %30
+%274 = OpIMul %26 %68 %273
+%275 = OpIAdd %26 %274 %60
+%276 = OpAccessChain %269 %266 %56 %275
+%277 = OpLoad %188 %276
+OpStore %272 %277
+%279 = OpLoad %26 %30
+%280 = OpIMul %26 %68 %279
+%281 = OpIAdd %26 %280 %64
+%282 = OpAccessChain %269 %266 %56 %281
+%283 = OpLoad %188 %282
+OpStore %278 %283
+%284 = OpLoad %188 %258
+%285 = OpVectorShuffle %7 %284 %284 0 1 2
+%288 = OpLoad %7 %287
+%289 = OpFSub %7 %285 %288
+OpStore %32 %289
+%291 = OpLoad %7 %32
+%292 = OpLoad %7 %32
+%293 = OpDot %6 %291 %292
+OpStore %290 %293
+%295 = OpLoad %6 %290
+%296 = OpExtInst %6 %1 Sqrt %295
+OpStore %294 %296
+OpStore %31 %85
+%297 = OpLoad %6 %294
+%298 = OpFOrdGreaterThan %28 %297 %84
+OpSelectionMerge %300 None
+OpBranchConditional %298 %299 %300
+%299 = OpLabel
+%301 = OpLoad %6 %294
+%302 = OpAccessChain %11 %258 %233
+%303 = OpLoad %6 %302
+%304 = OpFOrdLessThan %28 %301 %303
+OpBranch %300
+%300 = OpLabel
+%305 = OpPhi %28 %298 %34 %304 %299
+%306 = OpLogicalNot %28 %305
+OpSelectionMerge %308 None
+OpBranchConditional %306 %307 %308
+%307 = OpLabel
+OpReturnValue %309
+%308 = OpLabel
+%311 = OpLoad %6 %294
+%312 = OpLoad %7 %32
+%313 = OpCompositeConstruct %7 %311 %311 %311
+%314 = OpFDiv %7 %312 %313
+OpStore %32 %314
+%316 = OpLoad %6 %294
+%317 = OpAccessChain %11 %258 %233
+%318 = OpLoad %6 %317
+%319 = OpFDiv %6 %316 %318
+OpStore %315 %319
+%321 = OpLoad %6 %315
+%322 = OpLoad %6 %315
+%323 = OpFMul %6 %321 %322
+%324 = OpLoad %6 %315
+%325 = OpFMul %6 %323 %324
+%326 = OpLoad %6 %315
+%327 = OpFMul %6 %325 %326
+%328 = OpFSub %6 %95 %327
+%329 = OpExtInst %6 %1 FClamp %328 %84 %95
+OpStore %320 %329
+%331 = OpLoad %7 %32
+%332 = OpLoad %188 %278
+%333 = OpVectorShuffle %7 %332 %332 0 1 2
+%334 = OpDot %6 %331 %333
+%335 = OpFNegate %6 %334
+OpStore %330 %335
+OpStore %336 %95
+%337 = OpLoad %6 %330
+%338 = OpAccessChain %11 %278 %233
+%339 = OpLoad %6 %338
+%340 = OpFOrdLessThanEqual %28 %337 %339
+OpSelectionMerge %342 None
+OpBranchConditional %340 %341 %344
+%341 = OpLabel
+OpReturnValue %309
+%344 = OpLabel
+%345 = OpLoad %6 %330
+%346 = OpAccessChain %11 %272 %233
+%347 = OpLoad %6 %346
+%348 = OpFOrdLessThan %28 %345 %347
+OpSelectionMerge %350 None
+OpBranchConditional %348 %349 %350
+%349 = OpLabel
+%352 = OpLoad %6 %330
+%353 = OpAccessChain %11 %278 %233
+%354 = OpLoad %6 %353
+%355 = OpFSub %6 %352 %354
+%356 = OpAccessChain %11 %272 %233
+%357 = OpLoad %6 %356
+%358 = OpAccessChain %11 %278 %233
+%359 = OpLoad %6 %358
+%360 = OpFSub %6 %357 %359
+%361 = OpFDiv %6 %355 %360
+OpStore %351 %361
+%362 = OpLoad %6 %351
+%363 = OpLoad %6 %351
+%364 = OpFMul %6 %362 %363
+OpStore %336 %364
+OpBranch %350
+%350 = OpLabel
+OpBranch %342
+%342 = OpLabel
+%365 = OpLoad %188 %272
+%366 = OpVectorShuffle %7 %365 %365 0 1 2
+%367 = OpLoad %6 %320
+%368 = OpLoad %6 %320
+%369 = OpFMul %6 %367 %368
+%370 = OpLoad %6 %336
+%371 = OpFMul %6 %369 %370
+%372 = OpLoad %6 %290
+%373 = OpFDiv %6 %371 %372
+%374 = OpVectorTimesScalar %7 %366 %373
+OpStore %31 %374
+OpReturnValue %375
+OpFunctionEnd
+%39 = OpFunction %28 None %35
+%36 = OpFunctionParameter %27
+%37 = OpFunctionParameter %11
+%38 = OpFunctionParameter %10
+%40 = OpLabel
+%379 = OpVariable %378 Function
+%384 = OpVariable %11 Function
+%387 = OpVariable %11 Function
+%396 = OpVariable %11 Function
+%404 = OpVariable %11 Function
+%415 = OpVariable %11 Function
+%424 = OpVariable %11 Function
+%432 = OpVariable %189 Function
+%453 = OpVariable %452 Function
+%479 = OpVariable %11 Function
+%482 = OpVariable %11 Function
+%496 = OpVariable %11 Function
+%507 = OpVariable %11 Function
+%524 = OpVariable %11 Function
+%380 = OpLoad %26 %36
+%382 = OpAccessChain %381 %266 %60 %380
+%383 = OpLoad %261 %382
+OpStore %379 %383
+%385 = OpLoad %26 %36
+%386 = OpIEqual %28 %385 %56
+OpSelectionMerge %389 None
+OpBranchConditional %386 %388 %393
+%388 = OpLabel
+%391 = OpAccessChain %390 %266 %68 %205
+%392 = OpLoad %6 %391
+OpStore %387 %392
+OpBranch %389
+%393 = OpLabel
+%394 = OpLoad %26 %36
+%395 = OpIEqual %28 %394 %60
+OpSelectionMerge %398 None
+OpBranchConditional %395 %397 %401
+%397 = OpLabel
+%399 = OpAccessChain %390 %266 %68 %219
+%400 = OpLoad %6 %399
+OpStore %396 %400
+OpBranch %398
+%401 = OpLabel
+%402 = OpLoad %26 %36
+%403 = OpIEqual %28 %402 %64
+OpSelectionMerge %406 None
+OpBranchConditional %403 %405 %409
+%405 = OpLabel
+%407 = OpAccessChain %390 %266 %68 %227
+%408 = OpLoad %6 %407
+OpStore %404 %408
+OpBranch %406
+%409 = OpLabel
+%410 = OpAccessChain %390 %266 %68 %233
+%411 = OpLoad %6 %410
+OpStore %404 %411
+OpBranch %406
+%406 = OpLabel
+%412 = OpLoad %6 %404
+OpStore %396 %412
+OpBranch %398
+%398 = OpLabel
+%413 = OpLoad %6 %396
+OpStore %387 %413
+OpBranch %389
+%389 = OpLabel
+%414 = OpLoad %6 %387
+OpStore %384 %414
+%416 = OpLoad %261 %379
+%417 = OpLoad %7 %287
+%418 = OpCompositeExtract %6 %417 0
+%419 = OpCompositeExtract %6 %417 1
+%420 = OpCompositeExtract %6 %417 2
+%421 = OpCompositeConstruct %188 %418 %419 %420 %95
+%422 = OpMatrixTimesVector %188 %416 %421
+%423 = OpCompositeExtract %6 %422 3
+OpStore %415 %423
+%426 = OpLoad %6 %384
+%427 = OpFMul %6 %425 %426
+%428 = OpLoad %6 %415
+%430 = OpExtInst %6 %1 FMax %428 %429
+%431 = OpFMul %6 %427 %430
+OpStore %424 %431
+%433 = OpLoad %261 %379
+%434 = OpLoad %7 %287
+%435 = OpLoad %7 %38
+%436 = OpLoad %6 %424
+%437 = OpVectorTimesScalar %7 %435 %436
+%438 = OpFAdd %7 %434 %437
+%439 = OpCompositeExtract %6 %438 0
+%440 = OpCompositeExtract %6 %438 1
+%441 = OpCompositeExtract %6 %438 2
+%442 = OpCompositeConstruct %188 %439 %440 %441 %95
+%443 = OpMatrixTimesVector %188 %433 %442
+OpStore %432 %443
+%444 = OpAccessChain %11 %432 %233
+%445 = OpLoad %6 %444
+%446 = OpFOrdGreaterThan %28 %445 %429
+%447 = OpLogicalNot %28 %446
+OpSelectionMerge %449 None
+OpBranchConditional %447 %448 %449
+%448 = OpLabel
+OpReturnValue %375
+%449 = OpLabel
+%454 = OpLoad %188 %432
+%455 = OpVectorShuffle %451 %454 %454 0 1
+%456 = OpAccessChain %11 %432 %233
+%457 = OpLoad %6 %456
+%458 = OpCompositeConstruct %451 %457 %457
+%459 = OpFDiv %451 %455 %458
+%460 = OpVectorTimesScalar %451 %459 %119
+%461 = OpCompositeConstruct %451 %119 %119
+%462 = OpFAdd %451 %460 %461
+OpStore %453 %462
+%463 = OpLoad %451 %453
+%466 = OpFOrdLessThan %465 %463 %464
+%467 = OpAny %28 %466
+%468 = OpLogicalNot %28 %467
+OpSelectionMerge %470 None
+OpBranchConditional %468 %469 %470
+%469 = OpLabel
+%471 = OpLoad %451 %453
+%473 = OpFOrdGreaterThan %465 %471 %472
+%474 = OpAny %28 %473
+OpBranch %470
+%470 = OpLabel
+%475 = OpPhi %28 %467 %449 %474 %469
+OpSelectionMerge %477 None
+OpBranchConditional %475 %476 %477
+%476 = OpLabel
+OpReturnValue %375
+%477 = OpLabel
+%480 = OpLoad %26 %36
+%481 = OpIEqual %28 %480 %56
+OpSelectionMerge %484 None
+OpBranchConditional %481 %483 %493
+%483 = OpLabel
+%489 = OpLoad %486 %488
+%490 = OpLoad %451 %453
+%491 = OpImageSampleExplicitLod %188 %489 %490 Lod %84
+%492 = OpCompositeExtract %6 %491 0
+OpStore %482 %492
+OpBranch %484
+%493 = OpLabel
+%494 = OpLoad %26 %36
+%495 = OpIEqual %28 %494 %60
+OpSelectionMerge %498 None
+OpBranchConditional %495 %497 %504
+%497 = OpLabel
+%500 = OpLoad %486 %499
+%501 = OpLoad %451 %453
+%502 = OpImageSampleExplicitLod %188 %500 %501 Lod %84
+%503 = OpCompositeExtract %6 %502 0
+OpStore %496 %503
+OpBranch %498
+%504 = OpLabel
+%505 = OpLoad %26 %36
+%506 = OpIEqual %28 %505 %64
+OpSelectionMerge %509 None
+OpBranchConditional %506 %508 %515
+%508 = OpLabel
+%511 = OpLoad %486 %510
+%512 = OpLoad %451 %453
+%513 = OpImageSampleExplicitLod %188 %511 %512 Lod %84
+%514 = OpCompositeExtract %6 %513 0
+OpStore %507 %514
+OpBranch %509
+%515 = OpLabel
+%517 = OpLoad %486 %516
+%518 = OpLoad %451 %453
+%519 = OpImageSampleExplicitLod %188 %517 %518 Lod %84
+%520 = OpCompositeExtract %6 %519 0
+OpStore %507 %520
+OpBranch %509
+%509 = OpLabel
+%521 = OpLoad %6 %507
+OpStore %496 %521
+OpBranch %498
+%498 = OpLabel
+%522 = OpLoad %6 %496
+OpStore %482 %522
+OpBranch %484
+%484 = OpLabel
+%523 = OpLoad %6 %482
+OpStore %479 %523
+%525 = OpLoad %6 %37
+%526 = OpFMul %6 %429 %525
+%527 = OpLoad %6 %37
+%528 = OpLoad %6 %479
+%529 = OpLoad %6 %37
+%530 = OpFSub %6 %529 %429
+%531 = OpFMul %6 %528 %530
+%532 = OpFSub %6 %527 %531
+%533 = OpFDiv %6 %526 %532
+OpStore %524 %533
+%534 = OpAccessChain %11 %432 %233
+%535 = OpLoad %6 %534
+%536 = OpLoad %6 %424
+%537 = OpFSub %6 %535 %536
+%539 = OpFSub %6 %537 %538
+%540 = OpLoad %6 %524
+%541 = OpFOrdLessThanEqual %28 %539 %540
+OpReturnValue %541
+OpFunctionEnd
+%44 = OpFunction %28 None %41
+%42 = OpFunctionParameter %27
+%43 = OpFunctionParameter %10
+%45 = OpLabel
+%547 = OpVariable %546 Function
+%563 = OpVariable %27 Function
+%569 = OpVariable %27 Function
+%579 = OpVariable %27 Function
+%581 = OpVariable %11 Function
+%584 = OpVariable %10 Function
+OpReturnValue %375
+OpFunctionEnd
+%48 = OpFunction %6 None %46
+%47 = OpFunctionParameter %10
+%49 = OpLabel
+%598 = OpVariable %11 Function
+%601 = OpVariable %189 Function
+%617 = OpVariable %11 Function
+%634 = OpVariable %11 Function
+%650 = OpVariable %11 Function
+%656 = OpVariable %189 Function
+%672 = OpVariable %11 Function
+%592 = OpAccessChain %390 %591 %161 %233
+%593 = OpLoad %6 %592
+%594 = OpFOrdLessThan %28 %593 %119
+OpSelectionMerge %596 None
+OpBranchConditional %594 %595 %596
+%595 = OpLabel
+OpReturnValue %95
+%596 = OpLabel
+%599 = OpLoad %7 %287
+%600 = OpExtInst %6 %1 Length %599
+OpStore %598 %600
+%603 = OpAccessChain %381 %591 %602
+%604 = OpLoad %261 %603
+%605 = OpLoad %7 %287
+%606 = OpLoad %7 %47
+%608 = OpAccessChain %390 %591 %607 %205
+%609 = OpLoad %6 %608
+%610 = OpVectorTimesScalar %7 %606 %609
+%611 = OpFAdd %7 %605 %610
+%612 = OpCompositeExtract %6 %611 0
+%613 = OpCompositeExtract %6 %611 1
+%614 = OpCompositeExtract %6 %611 2
+%615 = OpCompositeConstruct %188 %612 %613 %614 %95
+%616 = OpMatrixTimesVector %188 %604 %615
+OpStore %601 %616
+%618 = OpAccessChain %11 %601 %227
+%619 = OpLoad %6 %618
+%620 = OpAccessChain %390 %591 %607 %219
+%621 = OpLoad %6 %620
+%622 = OpFSub %6 %619 %621
+%624 = OpLoad %486 %623
+%625 = OpLoad %188 %601
+%626 = OpVectorShuffle %451 %625 %625 0 1
+%627 = OpVectorTimesScalar %451 %626 %119
+%628 = OpCompositeConstruct %451 %119 %119
+%629 = OpFAdd %451 %627 %628
+%630 = OpImageSampleExplicitLod %188 %624 %629 Lod %84
+%631 = OpCompositeExtract %6 %630 0
+%632 = OpFOrdLessThanEqual %28 %622 %631
+%633 = OpSelect %6 %632 %95 %84
+OpStore %617 %633
+%635 = OpLoad %6 %598
+%636 = OpAccessChain %390 %591 %607 %233
+%637 = OpLoad %6 %636
+%638 = OpFSub %6 %635 %637
+%639 = OpAccessChain %390 %591 %607 %227
+%640 = OpLoad %6 %639
+%641 = OpFMul %6 %638 %640
+%642 = OpExtInst %6 %1 FClamp %641 %84 %95
+OpStore %634 %642
+%643 = OpLoad %6 %634
+%644 = OpFOrdGreaterThan %28 %643 %84
+%645 = OpLogicalNot %28 %644
+OpSelectionMerge %647 None
+OpBranchConditional %645 %646 %647
+%646 = OpLabel
+%648 = OpLoad %6 %617
+OpReturnValue %648
+%647 = OpLabel
+OpStore %650 %95
+%651 = OpAccessChain %390 %591 %161 %233
+%652 = OpLoad %6 %651
+%653 = OpFOrdGreaterThan %28 %652 %425
+OpSelectionMerge %655 None
+OpBranchConditional %653 %654 %655
+%654 = OpLabel
+%658 = OpAccessChain %381 %591 %657
+%659 = OpLoad %261 %658
+%660 = OpLoad %7 %287
+%661 = OpLoad %7 %47
+%663 = OpAccessChain %390 %591 %662 %205
+%664 = OpLoad %6 %663
+%665 = OpVectorTimesScalar %7 %661 %664
+%666 = OpFAdd %7 %660 %665
+%667 = OpCompositeExtract %6 %666 0
+%668 = OpCompositeExtract %6 %666 1
+%669 = OpCompositeExtract %6 %666 2
+%670 = OpCompositeConstruct %188 %667 %668 %669 %95
+%671 = OpMatrixTimesVector %188 %659 %670
+OpStore %656 %671
+%673 = OpAccessChain %11 %656 %227
+%674 = OpLoad %6 %673
+%675 = OpAccessChain %390 %591 %662 %219
+%676 = OpLoad %6 %675
+%677 = OpFSub %6 %674 %676
+%679 = OpLoad %486 %678
+%680 = OpLoad %188 %656
+%681 = OpVectorShuffle %451 %680 %680 0 1
+%682 = OpVectorTimesScalar %451 %681 %119
+%683 = OpCompositeConstruct %451 %119 %119
+%684 = OpFAdd %451 %682 %683
+%685 = OpImageSampleExplicitLod %188 %679 %684 Lod %84
+%686 = OpCompositeExtract %6 %685 0
+%687 = OpFOrdLessThanEqual %28 %677 %686
+%688 = OpSelect %6 %687 %95 %84
+OpStore %672 %688
+%689 = OpLoad %6 %672
+%690 = OpLoad %6 %598
+%691 = OpAccessChain %390 %591 %662 %233
+%692 = OpLoad %6 %691
+%693 = OpFSub %6 %690 %692
+%694 = OpAccessChain %390 %591 %662 %227
+%695 = OpLoad %6 %694
+%696 = OpFMul %6 %693 %695
+%697 = OpExtInst %6 %1 FClamp %696 %84 %95
+%698 = OpExtInst %6 %1 FMix %689 %95 %697
+OpStore %650 %698
+OpBranch %655
+%655 = OpLabel
+%699 = OpLoad %6 %617
+%700 = OpLoad %6 %650
+%701 = OpLoad %6 %634
+%702 = OpExtInst %6 %1 FMix %699 %700 %701
+OpReturnValue %702
+OpFunctionEnd
+%53 = OpFunction %7 None %50
+%51 = OpFunctionParameter %9
+%52 = OpFunctionParameter %10
+%54 = OpLabel
+%705 = OpVariable %10 Function
+%708 = OpVariable %10 Function
+%717 = OpVariable %11 Function
+%723 = OpVariable %11 Function
+%736 = OpVariable %452 Function
+%750 = OpVariable %11 Function
+%765 = OpVariable %189 Function
+%776 = OpVariable %27 Function
+%782 = OpVariable %27 Function
+%791 = OpVariable %27 Function
+%810 = OpVariable %27 Function
+%813 = OpVariable %11 Function
+%821 = OpVariable %11 Function
+%829 = OpVariable %11 Function
+%841 = OpVariable %10 Function
+%842 = OpVariable %10 Function
+%843 = OpVariable %27 Function
+%845 = OpVariable %10 Function
+%846 = OpVariable %10 Function
+%859 = OpVariable %11 Function
+%867 = OpVariable %27 Function
+%869 = OpVariable %10 Function
+%875 = OpVariable %9 Function
+%877 = OpVariable %10 Function
+%879 = OpVariable %11 Function
+%706 = OpAccessChain %10 %51 %56
+%707 = OpLoad %7 %706
+OpStore %705 %707
+OpStore %708 %85
+%709 = OpAccessChain %390 %591 %161 %227
+%710 = OpLoad %6 %709
+%711 = OpFOrdGreaterThan %28 %710 %84
+%712 = OpLogicalNot %28 %711
+OpSelectionMerge %714 None
+OpBranchConditional %712 %713 %714
+%713 = OpLabel
+%715 = OpLoad %7 %708
+OpReturnValue %715
+%714 = OpLabel
+%718 = OpLoad %7 %287
+%719 = OpAccessChain %269 %591 %151
+%720 = OpLoad %188 %719
+%721 = OpVectorShuffle %7 %720 %720 0 1 2
+%722 = OpDot %6 %718 %721
+OpStore %717 %722
+%725 = OpLoad %6 %717
+%726 = OpExtInst %6 %1 FMax %725 %79
+%728 = OpFDiv %6 %726 %727
+%729 = OpExtInst %6 %1 Log %728
+%730 = OpFMul %6 %724 %729
+%732 = OpFDiv %6 %730 %731
+%733 = OpExtInst %6 %1 Floor %732
+%735 = OpExtInst %6 %1 FClamp %733 %84 %734
+OpStore %723 %735
+%739 = OpLoad %188 %738
+%740 = OpVectorShuffle %451 %739 %739 0 1
+%741 = OpAccessChain %269 %591 %161
+%742 = OpLoad %188 %741
+%743 = OpVectorShuffle %451 %742 %742 0 1
+%744 = OpFMul %451 %740 %743
+%745 = OpExtInst %451 %1 Floor %744
+%749 = OpExtInst %451 %1 FMin %745 %748
+OpStore %736 %749
+%751 = OpAccessChain %11 %736 %205
+%752 = OpLoad %6 %751
+%754 = OpAccessChain %11 %736 %219
+%755 = OpLoad %6 %754
+%757 = OpLoad %6 %723
+%758 = OpFMul %6 %756 %757
+%759 = OpFAdd %6 %755 %758
+%760 = OpFMul %6 %753 %759
+%761 = OpFAdd %6 %752 %760
+%762 = OpFAdd %6 %761 %119
+%764 = OpFDiv %6 %762 %763
+OpStore %750 %764
+%767 = OpLoad %486 %766
+%769 = OpLoad %6 %750
+%770 = OpCompositeConstruct %451 %768 %769
+%771 = OpImageSampleExplicitLod %188 %767 %770 Lod %84
+%773 = OpVectorTimesScalar %188 %771 %772
+%774 = OpCompositeConstruct %188 %119 %119 %119 %119
+%775 = OpFAdd %188 %773 %774
+OpStore %765 %775
+%777 = OpAccessChain %11 %765 %205
+%778 = OpLoad %6 %777
+%779 = OpConvertFToS %26 %778
+%781 = OpExtInst %26 %1 SMin %779 %780
+OpStore %776 %781
+OpStore %782 %60
+OpBranch %783
+%783 = OpLabel
+OpLoopMerge %785 %786 None
+OpBranch %787
+%787 = OpLabel
+%788 = OpLoad %26 %782
+%789 = OpLoad %26 %776
+%790 = OpSLessThanEqual %28 %788 %789
+OpBranchConditional %790 %784 %785
+%784 = OpLabel
+%792 = OpLoad %26 %782
+%793 = OpBitwiseAnd %26 %792 %68
+OpStore %791 %793
+%794 = OpLoad %26 %791
+%795 = OpIEqual %28 %794 %56
+OpSelectionMerge %797 None
+OpBranchConditional %795 %796 %797
+%796 = OpLabel
+%798 = OpLoad %486 %766
+%799 = OpLoad %26 %782
+%800 = OpShiftRightArithmetic %26 %799 %64
+%801 = OpConvertSToF %6 %800
+%802 = OpFAdd %6 %801 %119
+%803 = OpFDiv %6 %802 %756
+%804 = OpLoad %6 %750
+%805 = OpCompositeConstruct %451 %803 %804
+%806 = OpImageSampleExplicitLod %188 %798 %805 Lod %84
+%807 = OpVectorTimesScalar %188 %806 %772
+%808 = OpCompositeConstruct %188 %119 %119 %119 %119
+%809 = OpFAdd %188 %807 %808
+OpStore %765 %809
+OpBranch %797
+%797 = OpLabel
+%811 = OpLoad %26 %791
+%812 = OpIEqual %28 %811 %56
+OpSelectionMerge %815 None
+OpBranchConditional %812 %814 %818
+%814 = OpLabel
+%816 = OpAccessChain %11 %765 %205
+%817 = OpLoad %6 %816
+OpStore %813 %817
+OpBranch %815
+%818 = OpLabel
+%819 = OpLoad %26 %791
+%820 = OpIEqual %28 %819 %60
+OpSelectionMerge %823 None
+OpBranchConditional %820 %822 %826
+%822 = OpLabel
+%824 = OpAccessChain %11 %765 %219
+%825 = OpLoad %6 %824
+OpStore %821 %825
+OpBranch %823
+%826 = OpLabel
+%827 = OpLoad %26 %791
+%828 = OpIEqual %28 %827 %64
+OpSelectionMerge %831 None
+OpBranchConditional %828 %830 %834
+%830 = OpLabel
+%832 = OpAccessChain %11 %765 %227
+%833 = OpLoad %6 %832
+OpStore %829 %833
+OpBranch %831
+%834 = OpLabel
+%835 = OpAccessChain %11 %765 %233
+%836 = OpLoad %6 %835
+OpStore %829 %836
+OpBranch %831
+%831 = OpLabel
+%837 = OpLoad %6 %829
+OpStore %821 %837
+OpBranch %823
+%823 = OpLabel
+%838 = OpLoad %6 %821
+OpStore %813 %838
+OpBranch %815
+%815 = OpLabel
+%839 = OpLoad %6 %813
+%840 = OpConvertFToS %26 %839
+OpStore %810 %840
+%844 = OpLoad %26 %810
+OpStore %843 %844
+%847 = OpFunctionCall %28 %33 %843 %845 %846
+%848 = OpLoad %7 %845
+OpStore %841 %848
+%849 = OpLoad %7 %846
+OpStore %842 %849
+OpSelectionMerge %851 None
+OpBranchConditional %847 %850 %851
+%850 = OpLabel
+%852 = OpLoad %7 %52
+%853 = OpLoad %7 %842
+%854 = OpDot %6 %852 %853
+%855 = OpFOrdGreaterThan %28 %854 %84
+OpBranch %851
+%851 = OpLabel
+%856 = OpPhi %28 %847 %815 %855 %850
+OpSelectionMerge %858 None
+OpBranchConditional %856 %857 %858
+%857 = OpLabel
+%860 = OpLoad %7 %705
+%861 = OpLoad %7 %842
+%862 = OpDot %6 %860 %861
+OpStore %859 %862
+%863 = OpLoad %6 %859
+%864 = OpFOrdGreaterThan %28 %863 %84
+OpSelectionMerge %866 None
+OpBranchConditional %864 %865 %866
+%865 = OpLabel
+%868 = OpLoad %26 %810
+OpStore %867 %868
+%870 = OpLoad %7 %52
+OpStore %869 %870
+%871 = OpFunctionCall %28 %44 %867 %869
+OpBranch %866
+%866 = OpLabel
+%872 = OpPhi %28 %864 %857 %871 %865
+OpSelectionMerge %874 None
+OpBranchConditional %872 %873 %874
+%873 = OpLabel
+%876 = OpLoad %8 %51
+OpStore %875 %876
+%878 = OpLoad %7 %842
+OpStore %877 %878
+%880 = OpLoad %6 %859
+OpStore %879 %880
+%881 = OpFunctionCall %7 %16 %875 %877 %879
+%882 = OpLoad %7 %841
+%883 = OpFMul %7 %881 %882
+%884 = OpLoad %7 %708
+%885 = OpFAdd %7 %884 %883
+OpStore %708 %885
+OpBranch %874
+%874 = OpLabel
+OpBranch %858
+%858 = OpLabel
+OpBranch %786
+%786 = OpLabel
+%886 = OpLoad %26 %782
+%887 = OpIAdd %26 %886 %60
+OpStore %782 %887
+OpBranch %783
+%785 = OpLabel
+%888 = OpLoad %7 %708
+OpReturnValue %888
+OpFunctionEnd

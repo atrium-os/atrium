@@ -22,7 +22,8 @@ layout(set = 0, binding = 0) uniform Frame {
     // y: how much nearer the sun a texel may be without casting a shadow.
     vec4 shadow_bias;
 #ifndef SURFACE
-    // The way the camera looks, length one.
+    // The way the camera looks, length one; w is one when a show pass
+    // follows, which encodes the finished colour in this stage's place.
     vec4 forward;
     // x, y: cells of the view across and down for each pixel; z: how
     // many lights the scene has. With none, neither the lights' table
@@ -507,6 +508,12 @@ void main() {
 #endif
     colour = lit;
     visibility = uvec2(id, floatBitsToUint(length(rel)));
+#ifndef SURFACE
+    if (f.forward.w > 0.5) {
+        shown = vec4(0.0);
+        return;
+    }
+#endif
     vec3 c = clamp(lit.rgb, 0.0, 1.0);
 #if LEFT_OUT == 6
     shown = vec4(c, 1.0);

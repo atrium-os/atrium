@@ -75,6 +75,11 @@ struct Buffer {
 
 struct Pipeline {
     pipeline: vk::Pipeline,
+    /// The same writing only what a frame that is only shown needs, by
+    /// [`Kept`]: made when a pass first draws with it so.
+    lean: [Option<vk::Pipeline>; 2],
+    /// What it was made of, for those.
+    made_of: MadeOf,
     layout: vk::PipelineLayout,
     constants: u32,
     /// Depth only, into a shadow target.
@@ -89,6 +94,59 @@ struct Pipeline {
     show: bool,
     /// Its fragment stage reads a draw's own numbers.
     own: bool,
+}
+
+/// Which of a scene pass's three colour targets it keeps. The others are
+/// neither cleared nor written: on a GPU that shares the host's memory
+/// their twenty bytes a pixel, twice, are a good part of a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// All of them, for a check.
+    All,
+    /// The colour alone: what the show pass after it samples.
+    Colour,
+    /// The colour as shown, alone.
+    Shown,
+}
+
+impl Kept {
+    /// Its place among a pipeline's and the device's lean ones.
+    fn lean(self) -> Option<usize> {
+        match self {
+            Kept::All => None,
+            Kept::Colour => Some(0),
+            Kept::Shown => Some(1),
+        }
+    }
+
+    /// Whether it keeps the colour, the shown colour and the visibility.
+    fn targets(self) -> [bool; 3] {
+        match self {
+            Kept::All => [true; 3],
+            Kept::Colour => [true, false, false],
+            Kept::Shown => [false, true, false],
+        }
+    }
+}
+
+impl Pipeline {
+    /// The one that writes what a pass keeps; `make_lean` was asked for it.
+    fn keeping(&self, kept: Kept) -> vk::Pipeline {
+        kept.lean().and_then(|at| self.lean[at]).unwrap_or(self.pipeline)
+    }
+}
+
+/// A pipeline's description, its stages held apart.
+struct MadeOf {
+    vertex: Vec<u32>,
+    fragment: Option<Vec<u32>>,
+    rest: PipelineDesc<'static>,
+}
+
+impl MadeOf {
+    fn desc(&self) -> PipelineDesc<'_> {
+        PipelineDesc { vertex: &self.vertex, fragment: self.fragment.as_deref(), ..self.rest }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +191,10 @@ pub struct Vulkan {
     visibility: Image,
     depth: Image,
     render_pass: vk::RenderPass,
+    /// The same pass keeping fewer of its targets, by [`Kept`]: their
+    /// framebuffer and pipelines are the first one's, for passes that
+    /// differ in what they load and store alone are compatible.
+    lean_passes: [vk::RenderPass; 2],
     framebuffer: vk::Framebuffer,
     shadow_pass: vk::RenderPass,
     /// One uniform block and one sampled depth image, shared by every pass.
@@ -260,6 +322,7 @@ impl Vulkan {
             visibility: Image::default(),
             depth: Image::default(),
             render_pass: vk::RenderPass::null(),
+            lean_passes: [vk::RenderPass::null(); 2],
             framebuffer: vk::Framebuffer::null(),
             shadow_pass: vk::RenderPass::null(),
             set_layout: vk::DescriptorSetLayout::null(),
@@ -562,13 +625,25 @@ impl Vulkan {
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-        let info = vk::RenderPassCreateInfo::default()
-            .attachments(&attachments)
-            .subpasses(&subpasses)
-            .dependencies(&after);
-        // SAFETY: the device is live; `info` and its arrays outlive the call.
-        self.render_pass = unsafe { self.device.create_render_pass(&info, None) }
-            .map_err(failed("create render pass"))?;
+        for kept in [Kept::All, Kept::Colour, Kept::Shown] {
+            let mut attachments = attachments;
+            for (target, kept) in attachments.iter_mut().zip(kept.targets()) {
+                if !kept {
+                    *target = target.load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::DONT_CARE);
+                }
+            }
+            let info = vk::RenderPassCreateInfo::default()
+                .attachments(&attachments)
+                .subpasses(&subpasses)
+                .dependencies(&after);
+            // SAFETY: the device is live; `info` and its arrays outlive the call.
+            let made = unsafe { self.device.create_render_pass(&info, None) }
+                .map_err(failed("create render pass"))?;
+            match kept.lean() {
+                None => self.render_pass = made,
+                Some(at) => self.lean_passes[at] = made,
+            }
+        }
 
         let views = [self.colour.view, self.shown.view, self.visibility.view, self.depth.view];
         let info = vk::FramebufferCreateInfo::default()
@@ -1112,6 +1187,219 @@ impl Vulkan {
         }
     }
 
+    /// A pipeline as described, on that layout, which `create_pipeline`
+    /// made for the same description after checking it.
+    fn graphics_pipeline(&self, desc: &PipelineDesc<'_>, layout: vk::PipelineLayout, kept: Kept) -> Result<vk::Pipeline> {
+        let shadow = desc.fragment.is_none() || desc.cut;
+        let device = &self.device;
+        // SAFETY: the device is live, each create-info and the arrays it
+        // borrows outlive its call, and the shader modules are destroyed
+        // only after the pipeline that was built from them exists or failed.
+        unsafe {
+            let vertex = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(desc.vertex), None);
+            // A shadow pipeline without a fragment stage: the vertex module
+            // again, never used, since only the first stage is handed to
+            // the pipeline.
+            let fragment = device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(desc.fragment.unwrap_or(desc.vertex)),
+                None,
+            );
+            let built = match (&vertex, &fragment) {
+                (Ok(vertex), Ok(fragment)) => {
+                    let stages = [
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::VERTEX)
+                            .module(*vertex)
+                            .name(c"main"),
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::FRAGMENT)
+                            .module(*fragment)
+                            .name(c"main"),
+                    ];
+                    let stages = if desc.fragment.is_none() { &stages[..1] } else { &stages[..] };
+                    let bindings = [
+                        vk::VertexInputBindingDescription::default()
+                            .binding(0)
+                            .stride(desc.vertex_stride)
+                            .input_rate(vk::VertexInputRate::VERTEX),
+                        vk::VertexInputBindingDescription::default()
+                            .binding(1)
+                            .stride(ROW_BYTES)
+                            .input_rate(vk::VertexInputRate::INSTANCE),
+                    ];
+                    let bindings = if desc.rows { &bindings[..] } else { &bindings[..1] };
+                    let row = |location: u32, format, offset| {
+                        vk::VertexInputAttributeDescription::default()
+                            .location(location)
+                            .binding(1)
+                            .format(format)
+                            .offset(offset)
+                    };
+                    let mut attributes = vec![
+                        vk::VertexInputAttributeDescription::default()
+                            .location(0)
+                            .binding(0)
+                            .format(vk::Format::R32G32B32_SFLOAT)
+                            .offset(0),
+                        vk::VertexInputAttributeDescription::default()
+                            .location(1)
+                            .binding(0)
+                            .format(vk::Format::R32G32_SFLOAT)
+                            .offset(desc.uv_offset.unwrap_or(0)),
+                    ];
+                    if desc.uv_offset.is_none() {
+                        attributes.truncate(1);
+                    }
+                    if let Some(at) = desc.normal_offset {
+                        attributes.push(
+                            vk::VertexInputAttributeDescription::default()
+                                .location(8)
+                                .binding(0)
+                                .format(vk::Format::R32G32B32_SFLOAT)
+                                .offset(at),
+                        );
+                    }
+                    if desc.rows {
+                        attributes.extend([
+                            row(2, vk::Format::R32G32B32A32_SFLOAT, 0),
+                            row(3, vk::Format::R32G32B32A32_SFLOAT, 16),
+                            row(4, vk::Format::R32G32B32A32_SFLOAT, 32),
+                            row(5, vk::Format::R8G8B8A8_UNORM, 48),
+                        ]);
+                    }
+                    if let Some(at) = desc.skin {
+                        let skin = |location: u32, format, offset| {
+                            vk::VertexInputAttributeDescription::default()
+                                .location(location)
+                                .binding(0)
+                                .format(format)
+                                .offset(offset)
+                        };
+                        attributes.extend([
+                            skin(6, vk::Format::R8G8B8A8_UINT, at),
+                            skin(7, vk::Format::R8G8B8A8_UNORM, at + 4),
+                        ]);
+                    }
+                    let input = vk::PipelineVertexInputStateCreateInfo::default()
+                        .vertex_binding_descriptions(bindings)
+                        .vertex_attribute_descriptions(&attributes);
+                    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+                    // Set when a pass is recorded: targets differ in size.
+                    let viewport = vk::PipelineViewportStateCreateInfo::default()
+                        .viewport_count(1)
+                        .scissor_count(1);
+                    let dynamic_states =
+                        [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+                    let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+                        .dynamic_states(&dynamic_states);
+                    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                        .polygon_mode(vk::PolygonMode::FILL)
+                        .cull_mode(vk::CullModeFlags::NONE)
+                        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                        .line_width(1.0);
+                    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+                    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+                        .depth_test_enable(!desc.show)
+                        .depth_write_enable(!desc.show && desc.blend.is_none())
+                        .depth_compare_op(if shadow {
+                            vk::CompareOp::LESS
+                        } else {
+                            vk::CompareOp::GREATER
+                        });
+                    let unwritten = vk::PipelineColorBlendAttachmentState::default()
+                        .color_write_mask(vk::ColorComponentFlags::empty());
+                    let blended = |other| {
+                        vk::PipelineColorBlendAttachmentState::default()
+                            .color_write_mask(vk::ColorComponentFlags::RGBA)
+                            .blend_enable(true)
+                            .color_blend_op(vk::BlendOp::ADD)
+                            .src_color_blend_factor(vk::BlendFactor::ONE)
+                            .dst_color_blend_factor(other)
+                            .alpha_blend_op(vk::BlendOp::ADD)
+                            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                    };
+                    // A blending pipeline changes the colour alone.
+                    let targets = match desc.blend {
+                        None => kept.targets().map(|kept| if kept { unwritten.color_write_mask(vk::ColorComponentFlags::RGBA) } else { unwritten }),
+                        Some(Blend::Add) => [blended(vk::BlendFactor::ONE), unwritten, unwritten],
+                        Some(Blend::Over) => [blended(vk::BlendFactor::ONE_MINUS_SRC_ALPHA), unwritten, unwritten],
+                    };
+                    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
+                        if shadow {
+                            &targets[..0]
+                        } else if desc.show {
+                            &targets[..1]
+                        } else {
+                            &targets[..]
+                        },
+                    );
+                    let info = vk::GraphicsPipelineCreateInfo::default()
+                        .stages(stages)
+                        .vertex_input_state(&input)
+                        .input_assembly_state(&assembly)
+                        .viewport_state(&viewport)
+                        .rasterization_state(&raster)
+                        .multisample_state(&multisample)
+                        .depth_stencil_state(&depth)
+                        .color_blend_state(&blend)
+                        .dynamic_state(&dynamic)
+                        .layout(layout)
+                        .render_pass(if shadow {
+                            self.shadow_pass
+                        } else if desc.show {
+                            self.show_pass
+                        } else {
+                            self.render_pass
+                        })
+                        .subpass(0);
+                    device
+                        .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                        .map_err(|(_, code)| failed("create pipeline")(code))
+                        .and_then(|made| {
+                            made.first().copied().ok_or(Error::Device("no pipeline".into()))
+                        })
+                }
+                _ => Err(Error::Invalid("shader module")),
+            };
+            for module in [vertex, fragment].into_iter().flatten() {
+                device.destroy_shader_module(module, None);
+            }
+            built
+        }
+    }
+
+    /// What a scene pass keeps: all of it for a check, else what the
+    /// frame is shown from.
+    fn kept(&self, pass: &Pass<'_>) -> Kept {
+        match (self.readback, pass.show) {
+            (Readback::Check, _) => Kept::All,
+            (Readback::Shown, Some(_)) => Kept::Colour,
+            (Readback::Shown, None) => Kept::Shown,
+        }
+    }
+
+    /// Makes what the pass is drawn with that keeps only `kept`, for each
+    /// pipeline it names that was not drawn with so before.
+    fn make_lean(&mut self, pass: &Pass<'_>, kept: Kept) -> Result<()> {
+        let Some(at) = kept.lean() else { return Ok(()) };
+        for id in std::iter::once(pass.pipeline).chain(pass.draws.iter().filter_map(|draw| draw.pipeline)) {
+            let Some(pipeline) = self.pipelines.get(&id.0) else { continue };
+            // A blending pipeline writes the colour alone as it is.
+            if pipeline.lean[at].is_some() || (kept == Kept::Colour && pipeline.made_of.rest.blend.is_some()) {
+                continue;
+            }
+            let made = self.graphics_pipeline(&pipeline.made_of.desc(), pipeline.layout, kept)?;
+            if let Some(pipeline) = self.pipelines.get_mut(&id.0) {
+                pipeline.lean[at] = Some(made);
+            }
+        }
+        Ok(())
+    }
+
     /// Write the five images a texture set names.
     fn name_group(&self, set: vk::DescriptorSet, views: [vk::ImageView; GROUP]) {
         let images = views.map(|image_view| {
@@ -1156,6 +1444,7 @@ impl Vulkan {
 
     /// Record and submit the pass, and wait for it.
     fn submit(&mut self, pass: &Pass<'_>, pipeline: &Pipeline) -> Result<()> {
+        let kept = if pipeline.shadow { Kept::All } else { self.kept(pass) };
         let target = self.targets.get(&pass.shadow.0).ok_or(Error::Invalid("shadow target"))?;
         let extent = if pipeline.shadow {
             vk::Extent2D { width: target.side, height: target.side }
@@ -1309,7 +1598,7 @@ impl Vulkan {
                 }
             }
             vk::RenderPassBeginInfo::default()
-                .render_pass(self.render_pass)
+                .render_pass(kept.lean().map_or(self.render_pass, |at| self.lean_passes[at]))
                 .framebuffer(self.framebuffer)
                 .render_area(area)
                 .clear_values(&scene_clears)
@@ -1358,7 +1647,7 @@ impl Vulkan {
                 .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default())
                 .map_err(failed("begin commands"))?;
             device.cmd_begin_render_pass(commands, &begin, vk::SubpassContents::INLINE);
-            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
+            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.keeping(kept));
             device.cmd_set_viewport(commands, 0, &[viewport]);
             device.cmd_set_scissor(commands, 0, &[area]);
             if !pipeline.shadow {
@@ -1388,7 +1677,7 @@ impl Vulkan {
                 };
                 if bound != draw.pipeline {
                     bound = draw.pipeline;
-                    device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
+                    device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.keeping(kept));
                     // A layout with other constants keeps no set bound.
                     if !pipeline.shadow {
                         device.cmd_bind_descriptor_sets(
@@ -1841,202 +2130,31 @@ impl Device for Vulkan {
             return Err(Error::Unsupported("sampling the colour target"));
         }
         let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout, self.own_layout];
-        let device = &self.device;
-        // SAFETY: the device is live, each create-info and the arrays it
-        // borrows outlive its call, and the shader modules are destroyed
-        // only after the pipeline that was built from them exists or failed.
-        let (layout, built) = unsafe {
-            let layout = device
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&set_layouts)
-                        // A show pipeline may read none.
-                        .push_constant_ranges(if constants == 0 { &ranges[..0] } else { &ranges[..] }),
-                    None,
-                )
-                .map_err(failed("create pipeline layout"))?;
-            let vertex = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(desc.vertex), None);
-            // A shadow pipeline without a fragment stage: the vertex module
-            // again, never used, since only the first stage is handed to
-            // the pipeline.
-            let fragment = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(desc.fragment.unwrap_or(desc.vertex)),
+        // SAFETY: the device is live, and the create-info and the arrays it
+        // borrows outlive the call.
+        let layout = unsafe {
+            self.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    // A show pipeline may read none.
+                    .push_constant_ranges(if constants == 0 { &ranges[..0] } else { &ranges[..] }),
                 None,
-            );
-            let built = match (&vertex, &fragment) {
-                (Ok(vertex), Ok(fragment)) => {
-                    let stages = [
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::VERTEX)
-                            .module(*vertex)
-                            .name(c"main"),
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::FRAGMENT)
-                            .module(*fragment)
-                            .name(c"main"),
-                    ];
-                    let stages = if desc.fragment.is_none() { &stages[..1] } else { &stages[..] };
-                    let bindings = [
-                        vk::VertexInputBindingDescription::default()
-                            .binding(0)
-                            .stride(desc.vertex_stride)
-                            .input_rate(vk::VertexInputRate::VERTEX),
-                        vk::VertexInputBindingDescription::default()
-                            .binding(1)
-                            .stride(ROW_BYTES)
-                            .input_rate(vk::VertexInputRate::INSTANCE),
-                    ];
-                    let bindings = if desc.rows { &bindings[..] } else { &bindings[..1] };
-                    let row = |location: u32, format, offset| {
-                        vk::VertexInputAttributeDescription::default()
-                            .location(location)
-                            .binding(1)
-                            .format(format)
-                            .offset(offset)
-                    };
-                    let mut attributes = vec![
-                        vk::VertexInputAttributeDescription::default()
-                            .location(0)
-                            .binding(0)
-                            .format(vk::Format::R32G32B32_SFLOAT)
-                            .offset(0),
-                        vk::VertexInputAttributeDescription::default()
-                            .location(1)
-                            .binding(0)
-                            .format(vk::Format::R32G32_SFLOAT)
-                            .offset(desc.uv_offset.unwrap_or(0)),
-                    ];
-                    if desc.uv_offset.is_none() {
-                        attributes.truncate(1);
-                    }
-                    if let Some(at) = desc.normal_offset {
-                        attributes.push(
-                            vk::VertexInputAttributeDescription::default()
-                                .location(8)
-                                .binding(0)
-                                .format(vk::Format::R32G32B32_SFLOAT)
-                                .offset(at),
-                        );
-                    }
-                    if desc.rows {
-                        attributes.extend([
-                            row(2, vk::Format::R32G32B32A32_SFLOAT, 0),
-                            row(3, vk::Format::R32G32B32A32_SFLOAT, 16),
-                            row(4, vk::Format::R32G32B32A32_SFLOAT, 32),
-                            row(5, vk::Format::R8G8B8A8_UNORM, 48),
-                        ]);
-                    }
-                    if let Some(at) = desc.skin {
-                        let skin = |location: u32, format, offset| {
-                            vk::VertexInputAttributeDescription::default()
-                                .location(location)
-                                .binding(0)
-                                .format(format)
-                                .offset(offset)
-                        };
-                        attributes.extend([
-                            skin(6, vk::Format::R8G8B8A8_UINT, at),
-                            skin(7, vk::Format::R8G8B8A8_UNORM, at + 4),
-                        ]);
-                    }
-                    let input = vk::PipelineVertexInputStateCreateInfo::default()
-                        .vertex_binding_descriptions(bindings)
-                        .vertex_attribute_descriptions(&attributes);
-                    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-                    // Set when a pass is recorded: targets differ in size.
-                    let viewport = vk::PipelineViewportStateCreateInfo::default()
-                        .viewport_count(1)
-                        .scissor_count(1);
-                    let dynamic_states =
-                        [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-                    let dynamic = vk::PipelineDynamicStateCreateInfo::default()
-                        .dynamic_states(&dynamic_states);
-                    let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                        .polygon_mode(vk::PolygonMode::FILL)
-                        .cull_mode(vk::CullModeFlags::NONE)
-                        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-                        .line_width(1.0);
-                    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-                    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                        .depth_test_enable(!desc.show)
-                        .depth_write_enable(!desc.show && desc.blend.is_none())
-                        .depth_compare_op(if shadow {
-                            vk::CompareOp::LESS
-                        } else {
-                            vk::CompareOp::GREATER
-                        });
-                    let written = vk::PipelineColorBlendAttachmentState::default()
-                        .color_write_mask(vk::ColorComponentFlags::RGBA);
-                    // A blending pipeline changes the colour alone.
-                    let kept = vk::PipelineColorBlendAttachmentState::default()
-                        .color_write_mask(vk::ColorComponentFlags::empty());
-                    let blended = |other| {
-                        vk::PipelineColorBlendAttachmentState::default()
-                            .color_write_mask(vk::ColorComponentFlags::RGBA)
-                            .blend_enable(true)
-                            .color_blend_op(vk::BlendOp::ADD)
-                            .src_color_blend_factor(vk::BlendFactor::ONE)
-                            .dst_color_blend_factor(other)
-                            .alpha_blend_op(vk::BlendOp::ADD)
-                            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-                            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-                    };
-                    let targets = match desc.blend {
-                        None => [written, written, written],
-                        Some(Blend::Add) => [blended(vk::BlendFactor::ONE), kept, kept],
-                        Some(Blend::Over) => [blended(vk::BlendFactor::ONE_MINUS_SRC_ALPHA), kept, kept],
-                    };
-                    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
-                        if shadow {
-                            &targets[..0]
-                        } else if desc.show {
-                            &targets[..1]
-                        } else {
-                            &targets[..]
-                        },
-                    );
-                    let info = vk::GraphicsPipelineCreateInfo::default()
-                        .stages(stages)
-                        .vertex_input_state(&input)
-                        .input_assembly_state(&assembly)
-                        .viewport_state(&viewport)
-                        .rasterization_state(&raster)
-                        .multisample_state(&multisample)
-                        .depth_stencil_state(&depth)
-                        .color_blend_state(&blend)
-                        .dynamic_state(&dynamic)
-                        .layout(layout)
-                        .render_pass(if shadow {
-                            self.shadow_pass
-                        } else if desc.show {
-                            self.show_pass
-                        } else {
-                            self.render_pass
-                        })
-                        .subpass(0);
-                    device
-                        .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                        .map_err(|(_, code)| failed("create pipeline")(code))
-                        .and_then(|made| {
-                            made.first().copied().ok_or(Error::Device("no pipeline".into()))
-                        })
-                }
-                _ => Err(Error::Invalid("shader module")),
-            };
-            for module in [vertex, fragment].into_iter().flatten() {
-                device.destroy_shader_module(module, None);
-            }
-            (layout, built)
-        };
+            )
+        }
+        .map_err(failed("create pipeline layout"))?;
+        let built = self.graphics_pipeline(desc, layout, Kept::All);
         match built {
             Ok(pipeline) => {
                 self.pipelines.insert(
                     id,
                     Pipeline {
                         pipeline,
+                        lean: [None; 2],
+                        made_of: MadeOf {
+                            vertex: desc.vertex.to_vec(),
+                            fragment: desc.fragment.map(<[u32]>::to_vec),
+                            rest: PipelineDesc { vertex: &[], fragment: None, ..*desc },
+                        },
                         layout,
                         constants: desc.draw_constants,
                         shadow,
@@ -2216,6 +2334,9 @@ impl Device for Vulkan {
     }
 
     fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
+        if self.pipelines.get(&pass.pipeline.0).is_some_and(|pipeline| !pipeline.shadow) {
+            self.make_lean(pass, self.kept(pass))?;
+        }
         let pipeline =
             self.pipelines.remove(&pass.pipeline.0).ok_or(Error::Invalid("unknown pipeline"))?;
         let checked = pass.draws.iter().try_for_each(|draw| self.check(draw, &pipeline)).and_then(|()| {
@@ -2366,7 +2487,9 @@ impl Drop for Vulkan {
         unsafe {
             let _ = self.device.device_wait_idle();
             for (_, pipeline) in self.pipelines.drain() {
-                self.device.destroy_pipeline(pipeline.pipeline, None);
+                for made in [Some(pipeline.pipeline), pipeline.lean[0], pipeline.lean[1]].into_iter().flatten() {
+                    self.device.destroy_pipeline(made, None);
+                }
                 self.device.destroy_pipeline_layout(pipeline.layout, None);
             }
             for (_, (buffer, _)) in self.buffers.drain() {
@@ -2409,7 +2532,9 @@ impl Drop for Vulkan {
             self.device.destroy_framebuffer(self.show_framebuffer, None);
             self.device.destroy_render_pass(self.show_pass, None);
             self.device.destroy_framebuffer(self.framebuffer, None);
-            self.device.destroy_render_pass(self.render_pass, None);
+            for pass in [self.render_pass, self.lean_passes[0], self.lean_passes[1]] {
+                self.device.destroy_render_pass(pass, None);
+            }
             for image in [self.colour, self.visibility, self.depth, self.shown] {
                 self.device.destroy_image_view(image.view, None);
                 self.device.destroy_image(image.image, None);
