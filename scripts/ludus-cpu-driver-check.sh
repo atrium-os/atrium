@@ -60,11 +60,13 @@ ATRIUM_VK_ICD_SOCKET="$dir/sock" LUDUS_VK_DEVICE=atrium-vk-icd \
     sh "$root/scripts/ludus-m2-check.sh" >"$dir/m2.log" 2>&1 && m2=0 || m2=$?
 sed 's/^/  | /' "$dir/m2.log"
 check "the M2 gate passes on the CPU driver" 0 "$m2"
+# The M2 gate builds the shipping stages alone; the probe's test needs its own.
+PROBE=1 sh "$root/ludus-render/shaders/build.sh" || gate_abort "the probe's stages did not compile"
 VK_ICD_FILENAMES="$dir/icd.json" VK_DRIVER_FILES="$dir/icd.json" \
 ATRIUM_VK_ICD_SOCKET="$dir/sock" LUDUS_VK_DEVICE=atrium-vk-icd \
     sh -c "cd '$root/ludus-render' && cargo test --locked --release -- --test-threads=4" \
     >"$dir/parallel.log" 2>&1 && par=0 || par=$?
-grep -E '^test |^test result' "$dir/parallel.log" | sed 's/^/  | /'
+grep -E -A2 '^test |^test result|panicked at' "$dir/parallel.log" | sed 's/^/  | /'
 check "ludus-render's tests pass four at a time on one host" 0 "$par"
 adapter=$(sed -n 's/^  adapter: //p' "$dir/m1.log" | head -1)
 case "$adapter" in

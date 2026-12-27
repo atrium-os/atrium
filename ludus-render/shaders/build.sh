@@ -4,6 +4,10 @@
 set -eu
 cd "$(dirname "$0")"
 glslang=${GLSLANG:-glslangValidator}
+# PROBE=1 also builds, in probe/1 to probe/7, the scene's fragment stages
+# with one part left out of each, for a measurement (`Renderer::probe`).
+# Any other build leaves no such directory.
+rm -rf probe
 for src in *.vert *.frag; do
     "$glslang" --quiet -V --target-env vulkan1.0 -o "$src.spv" "$src"
     # A particle's stages, the show pass's and a cut-out's shadow have one
@@ -46,3 +50,25 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cat scene.frag ../../ludus-cook/fixtures/toon.surface.glsl >"$stage/toon.frag"
 "$glslang" --quiet -V --target-env vulkan1.0 -DSURFACE -o toon.surface.spv "$stage/toon.frag"
+[ "${PROBE:-0}" = 1 ] || exit 0
+for part in 1 2 3 4 5 6 7; do
+    mkdir -p "probe/$part"
+    probed() { # output flags...
+        out=$1
+        shift
+        "$glslang" --quiet -V --target-env vulkan1.0 "-DLEFT_OUT=$part" "$@" -o "probe/$part/$out" scene.frag
+    }
+    probed scene.frag.spv
+    probed scene.rows.frag.spv -DROWS
+    for kind in "" .bare .cut .sheer .bare.sheer; do
+        case $kind in
+        "") set -- ;;
+        .bare) set -- -DBARE ;;
+        .cut) set -- -DCUT ;;
+        .sheer) set -- -DSHEER ;;
+        *) set -- -DBARE -DSHEER ;;
+        esac
+        probed "scene.finish$kind.frag.spv" -DFINISH "$@"
+        probed "scene.finish$kind.rows.frag.spv" -DFINISH "$@" -DROWS
+    done
+done
