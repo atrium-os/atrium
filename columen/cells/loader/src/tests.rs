@@ -456,7 +456,7 @@ impl Bench {
         let objects = g.objects.borrow();
         let thread = &objects[&id].thread;
         assert!(thread.runs);
-        assert_eq!(thread.faults, Some(SlotAddr::root(PARENT).raw()));
+        assert_eq!(thread.faults, Some((cell.parent, 77)));
         let (time, reserve) = if cell.reserve {
             (None, Some(cell.time))
         } else {

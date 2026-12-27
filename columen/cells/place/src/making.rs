@@ -283,7 +283,8 @@ impl<const N: usize, const S: usize> Making<N, S> {
     }
 
     /// Put its thread together, with its time in `sched`: to run on,
-    /// or as a reserve. Its faults go to slot [`PARENT`]. It does not
+    /// or as a reserve. Its faults go where slot [`PARENT`]
+    /// of its CNode leads. It does not
     /// run yet.
     ///
     /// # Errors
@@ -302,8 +303,14 @@ impl<const N: usize, const S: usize> Making<N, S> {
             || thread.set_root(k, self.cnode),
             || ipc::yield_now(k),
         )?;
-        // After the CNode, which it is a slot of.
-        thread.set_fault_endpoint(k, Some(SlotAddr::root(PARENT)))?;
+        // The thread keeps a copy of its own: what the cell does to its
+        // way to its parent changes nothing.
+        let parent = SlotAddr::within(self.cnode.slot().index(), PARENT).ok_or(Error::NoSlot)?;
+        again(
+            BUSY_TRIES,
+            || thread.set_fault_endpoint(k, Some(Cap::at(parent))),
+            || ipc::yield_now(k),
+        )?;
         thread.set_buffer(k, *buffer)?;
         let registers = begin
             .registers()

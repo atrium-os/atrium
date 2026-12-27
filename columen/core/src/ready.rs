@@ -208,7 +208,11 @@ impl<M: Mem> Kernel<M> {
         };
         let fresh = was.is_some() && self.thread_load(t, thread::JOINED)? == self.entry;
         self.requeue(t)?;
-        if let (Some(core), true, None) = (was, fresh, t.ready_on(&self.mem)?) {
+        // The same if it went to another queue: a lender whose time is
+        // called back and taken in one step goes on on its reserve,
+        // which may be another core's.
+        let left = t.ready_on(&self.mem)? != was;
+        if let (Some(core), true, true) = (was, fresh, left) {
             let n = usize::try_from(core)
                 .ok()
                 .and_then(|c| self.joined.get_mut(c))

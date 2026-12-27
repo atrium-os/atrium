@@ -126,8 +126,8 @@ const ROOM: usize = FULL + STEP_MOST - 1;
 pub const RECORD_FULL: usize = FULL;
 /// What a record has room for: the step that fills it may add more.
 pub const RECORD_ROOM: usize = ROOM;
-/// The most steps of a `Delete`, `Revoke` or `SetRoot` that the model
-/// follows one by one. A call with a larger budget that has not ended
+/// The most steps of a `Delete`, `Revoke`, `SetRoot` or
+/// `SetFaultEndpoint` that the model follows one by one. A call with a larger budget that has not ended
 /// by then is more than the model says anything about (`Internal`):
 /// taking the rest as one step would run past the step that fills the
 /// record, where the kernel stops.
@@ -522,7 +522,8 @@ pub enum KernelCall {
     /// `Thread.SetFaultEndpoint` (kernel spec §4.3a).
     SetFaultEndpoint {
         thread: SlotRef,
-        at: Option<SlotAddr>,
+        endpoint: Option<SlotRef>,
+        budget: u32,
     },
     /// `Thread.BindNotification` (kernel spec §6.3a).
     BindNotification {
@@ -2026,9 +2027,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
-            KernelCall::SetFaultEndpoint { thread, at } => {
-                done(caps.set_fault_endpoint(thread, at))
-            }
+            KernelCall::SetFaultEndpoint {
+                thread,
+                endpoint,
+                budget,
+            } => caps.set_fault_endpoint(thread, endpoint, budget),
             KernelCall::BindNotification { thread, at } => done(caps.bind_notification(thread, at)),
             KernelCall::Faulted { budget } => {
                 let thread = by.ok_or(Error::NotConfigured)?;
@@ -3000,8 +3003,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// Run the call on a copy, a step at a time, and write the record
     /// as the kernel does (columen-core.md §4c): each step adds what it
     /// takes away, what the call has named so far counts like a record
-    /// some party has yet to answer, and a `Delete`, `Revoke` or
-    /// `SetRoot` stops after the step that fills the record. Any other
+    /// some party has yet to answer, and a `Delete`, `Revoke`,
+    /// `SetRoot` or `SetFaultEndpoint` stops after the step that fills
+    /// the record. Any other
     /// call is one step and must fit.
     fn attempt(
         &self,
@@ -3017,12 +3021,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 cnode,
                 budget: b,
             }),
+            KernelCall::SetFaultEndpoint {
+                thread, endpoint, ..
+            } => Some(KernelCall::SetFaultEndpoint {
+                thread,
+                endpoint,
+                budget: b,
+            }),
             _ => None,
         };
         let budget = match call {
             KernelCall::Delete { budget, .. }
             | KernelCall::Revoke { budget, .. }
-            | KernelCall::SetRoot { budget, .. } => budget,
+            | KernelCall::SetRoot { budget, .. }
+            | KernelCall::SetFaultEndpoint { budget, .. } => budget,
             _ => 0,
         };
         let mut named = Naming::EMPTY;

@@ -639,7 +639,7 @@ fn registers_are_the_owners_and_only_of_a_thread_that_does_not_run() {
     s.copy(root(A), copy, Rights::ALL).unwrap();
     assert_eq!(s.read_registers(copy), Err(Error::NoRights));
     assert_eq!(s.write_registers(copy), Err(Error::NoRights));
-    assert_eq!(s.read_faults(copy), Ok((None, 0)));
+    assert_eq!(s.read_faults(copy), Ok((false, 0)));
     s.delete(copy, BIG).unwrap();
     s.copy_owner(root(A), copy, Rights::REVOKE.union(Rights::READ))
         .unwrap();

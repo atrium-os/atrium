@@ -565,10 +565,8 @@ pub(crate) struct Obj {
     pub(crate) sched: Option<(ObjId, u64)>,
     /// Thread: resumed and not suspended since.
     pub(crate) started: bool,
-    /// Thread: where its faults are reported, as an address from its
-    /// root CNode (kernel spec §4.3a), and how many it has had that
-    /// were reported or stopped it.
-    pub(crate) fault_at: Option<crate::SlotAddr>,
+    /// Thread: how many faults it has had that were reported or stopped
+    /// it (kernel spec §4.3a).
     pub(crate) faults: u32,
     /// Thread: the notification it also listens to while it waits to
     /// receive at an endpoint, as an address from its root CNode
@@ -707,7 +705,6 @@ impl Obj {
         adrift: false,
         sched: None,
         started: false,
-        fault_at: None,
         faults: 0,
         bound_at: None,
         heard: false,
@@ -1600,7 +1597,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     #[must_use]
     pub fn slots_to_scan(&self, cnode: ObjId) -> usize {
         self.obj(cnode).map_or(0, |o| {
-            // A thread is destroyed the same way, with two slots.
+            // A thread is destroyed the same way, with its own few.
             let all = if o.kind == Some(Kind::Thread) {
                 usize::from(crate::threads::THREAD_SLOTS)
             } else {

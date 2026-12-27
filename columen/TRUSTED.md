@@ -95,7 +95,7 @@ What runs above the kernel is not part of what is trusted here: a wrong line in 
 harms the cell it runs in. It is counted all the same, by the same rule, over the
 whole directory of the crate, tests included:
 
-**Unsafe in `columen/cells/rt`: 51** lines (2 of them in its tests).
+**Unsafe in `columen/cells/rt`: 57** lines (2 of them in its tests).
 **Unsafe in `columen/cells/root`: 8** lines.
 **Unsafe in `columen/cells/probe`: 2** lines.
 

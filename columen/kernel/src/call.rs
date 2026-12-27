@@ -516,6 +516,9 @@ fn invoke<M: Mem, H: Hardware>(
 ) -> Result<Progress, Stop> {
     match method {
         Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
+        Method::ThreadSetFaultEndpoint => {
+            k.set_fault_endpoint(on, m.slot_or_none(k, root, 0)?, STEPS)
+        }
         Method::ThreadSetSpace => k
             .set_space(on, m.slot(k, root, 0)?)
             .map(|()| Progress::Done),
@@ -572,27 +575,19 @@ fn invoke_other<M: Mem, H: Hardware>(
         // buffer makes neither call.
         Method::ThreadReadRegisters => read_registers(k, hw, on),
         Method::ThreadWriteRegisters => write_registers(k, hw, on),
-        // Two words in the caller's message buffer: the count, and
-        // the address the faults are reported through (all ones for
-        // none).
+        // Two words in the caller's message buffer: the count, and 1
+        // if the faults are reported anywhere, 0 if not.
         Method::ThreadReadFaults => {
             let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
             if k.thread_buffer(caller)?.is_none() {
                 return Err(Error::NotConfigured.into());
             }
-            let (at, count) = k.read_faults(on)?;
-            let words = [u64::from(count), at.map_or(NO_SLOT, SlotAddr::raw)];
+            let (heard, count) = k.read_faults(on)?;
+            let words = [u64::from(count), u64::from(heard)];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }
             Ok(Progress::Done)
-        }
-        Method::ThreadSetFaultEndpoint => {
-            let at = match m.value(0)? {
-                NO_SLOT => None,
-                word => Some(SlotAddr::from_raw(word)),
-            };
-            k.set_fault_endpoint(on, at).map(done)
         }
         Method::ThreadBindNotification => {
             let at = match m.value(0)? {
@@ -708,6 +703,7 @@ fn invoke_other<M: Mem, H: Hardware>(
         // slip in that is the kernel's own, and stops it, where a
         // refusal could pass for one the caller had earned.
         Method::ThreadSetRoot
+        | Method::ThreadSetFaultEndpoint
         | Method::ThreadSetSpace
         | Method::ThreadSetIpcBuffer
         | Method::CNodeDelete

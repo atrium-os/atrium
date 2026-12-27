@@ -428,22 +428,23 @@ impl Cap<Thread> {
         )
     }
 
-    /// `Thread.SetFaultEndpoint`: the address, **in the thread's own
-    /// root CNode**, of the endpoint capability its faults are
-    /// reported through, or none. The kernel keeps the number and
-    /// looks it up at each fault.
+    /// `Thread.SetFaultEndpoint`: where the thread's faults are
+    /// reported from now on, with this capability's badge, or nowhere.
+    /// The thread gets a copy of its own, which no program can name: a
+    /// cell needs no capability to its handler, and a revoke of the
+    /// handler's takes the copy too.
     ///
     /// # Errors
     /// The kernel's.
     pub fn set_fault_endpoint<G: Gate>(
         self,
         k: &Kernel<'_, G>,
-        theirs: Option<SlotAddr>,
+        endpoint: Option<Cap<Endpoint>>,
     ) -> Result<(), Error> {
         k.done(
             self.slot,
             Method::ThreadSetFaultEndpoint,
-            &[Arg::Value(theirs.map_or(NO_SLOT, SlotAddr::raw))],
+            &[Arg::SlotOrNone(endpoint.map(|e| e.slot))],
         )
     }
 
@@ -537,20 +538,21 @@ impl Cap<Thread> {
     }
 
     /// `Thread.ReadFaults`, through the caller's message buffer: how
-    /// many faults the thread has had, and the address, in its own
-    /// root CNode, they are reported through, if it has one.
+    /// many faults the thread has had, and whether they are reported
+    /// anywhere.
     ///
     /// # Errors
     /// [`Error::NoBuffer`] without a buffer, before any trap; the
-    /// kernel's.
-    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<(u64, Option<SlotAddr>), Error> {
+    /// kernel's; [`Error::BadAnswer`] for a second word that is
+    /// neither yes nor no.
+    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<(u64, bool), Error> {
         let buffer = k.buffer.ok_or(Error::NoBuffer)?;
         k.done(self.slot, Method::ThreadReadFaults, &[])?;
-        let at = buffer.word(1);
-        Ok((
-            buffer.word(0),
-            (at != NO_SLOT).then(|| SlotAddr::from_raw(at)),
-        ))
+        match buffer.word(1) {
+            0 => Ok((buffer.word(0), false)),
+            1 => Ok((buffer.word(0), true)),
+            other => Err(Error::BadAnswer(other)),
+        }
     }
 }
 

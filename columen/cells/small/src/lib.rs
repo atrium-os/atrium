@@ -87,8 +87,8 @@ pub struct Thread {
     pub root: Option<Id>,
     /// Its message buffer.
     pub buffer: Option<Id>,
-    /// Where in its root CNode its fault endpoint is.
-    pub faults: Option<u64>,
+    /// Its fault endpoint, and the badge its faults are told with.
+    pub faults: Option<(Id, u64)>,
     /// Its time, and its reserve.
     pub time: Option<Id>,
     /// See `time`.
@@ -665,12 +665,12 @@ impl Small {
         let mut thread = self.objects.borrow()[&id].thread.clone();
         match method {
             Method::ThreadSetSpace => thread.space = named(ObjectType::AddressSpace)?,
-            Method::ThreadSetRoot => {
-                thread.root = named(ObjectType::CNode)?;
-                thread.faults = None;
-            }
+            Method::ThreadSetRoot => thread.root = named(ObjectType::CNode)?,
             Method::ThreadSetIpcBuffer => thread.buffer = named(ObjectType::Frame)?,
-            Method::ThreadSetFaultEndpoint => thread.faults = Some(r.words[0]),
+            Method::ThreadSetFaultEndpoint => {
+                let cap = self.of_kind(self.resolve(r.words[0])?, ObjectType::Endpoint)?;
+                thread.faults = Some((cap.object, cap.badge));
+            }
             Method::ThreadBindSchedContext => thread.time = named(ObjectType::SchedContext)?,
             Method::ThreadSetReserve => thread.reserve = named(ObjectType::SchedContext)?,
             Method::ThreadWriteRegisters => thread.registers = true,

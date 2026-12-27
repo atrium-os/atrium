@@ -157,8 +157,9 @@ still starts by itself is these two.
 
 - The file reader `columen_hal::elf` in a crate of its own, so that a cell does not link code
   for the kernel's hardware.
-- A fault endpoint that the thread holds itself (the reviewer's C-F-5). The loader keeps the
-  way to the root task only for its faults, as the memory manager does.
+- A fault endpoint that the thread holds itself (the reviewer's C-F-5). **Done** (2026-12-27): the
+  thread keeps a copy, made from slot `PARENT` of the cell's CNode when the thread is put together,
+  and what the cell does to that slot later changes nothing.
 
 ## 8. Order of building
 

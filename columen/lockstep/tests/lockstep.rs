@@ -167,7 +167,7 @@ enum Op {
     /// The frame is the thread's message buffer.
     SetBuffer(SlotRef, SlotRef),
     /// Where the thread's faults are reported.
-    SetFaultEndpoint(SlotRef, Option<A>),
+    SetFaultEndpoint(SlotRef, Option<SlotRef>, u32),
     /// The notification the thread listens to while it receives.
     BindNotification(SlotRef, Option<A>),
     /// The thread the core runs faults.
@@ -437,13 +437,16 @@ struct Seen {
     queue_turns: u64,
     /// SchedContexts bound, threads that can run in a space, threads
     /// with a revoke, threads being destroyed, threads that are or
-    /// have a husk, threads holding the last capability to their root.
+    /// have a husk, threads holding the last capability to their root,
+    /// and to their fault endpoint with threads waiting there (alive,
+    /// and being destroyed).
     sched_bound: u64,
     threads_ready: u64,
     thread_revokes: u64,
     thread_zombies: u64,
     thread_husks: u64,
     sole_roots: u64,
+    sole_endpoints: [u64; 2],
     done: u64,
     preempted: u64,
     refused: HashMap<&'static str, u64>,
@@ -1920,6 +1923,16 @@ impl World {
                     |p| p == columen_core::Progress::Done,
                 ),
             ),
+            Op::SetFaultEndpoint(t, e, budget) => (
+                from_model(self.model.set_fault_endpoint(*t, *e, *budget), |p| {
+                    p == Progress::Done
+                }),
+                from_kernel(
+                    self.kernel
+                        .set_fault_endpoint(self.name(*t), e.map(|e| self.name(e)), *budget),
+                    |p| p == columen_core::Progress::Done,
+                ),
+            ),
             Op::BindSched(t, sc) => (
                 from_model(self.model.bind_sched(*t, *sc), |()| true),
                 from_kernel(
@@ -2104,7 +2117,6 @@ impl World {
             | Op::ReplyRecv(..)
             | Op::SendAt(..)
             | Op::SignalAt(..)
-            | Op::SetFaultEndpoint(..)
             | Op::BindNotification(..)
             | Op::Faulted
             | Op::ReadRegisters(..)
@@ -2609,7 +2621,7 @@ impl World {
                 Kind::PageTable => ("PageTable header", "", 0),
                 Kind::Frame | Kind::Untyped => ("header", "", 0),
                 Kind::CNode => ("header", "CNode", u64::MAX),
-                Kind::Thread => ("header", "Thread", 4),
+                Kind::Thread => ("header", "Thread", 5),
                 Kind::IrqHandler => ("header", "IrqHandler", 2),
                 Kind::AddressSpace => ("header", "AddressSpace", 0),
                 Kind::Reply => ("header", "Reply", 0),
@@ -2902,7 +2914,7 @@ impl World {
                 Kind::CNode | Kind::Thread | Kind::Endpoint => {
                     let slots = match kind {
                         Kind::CNode => CN + 1,
-                        Kind::Thread => 4,
+                        Kind::Thread => 5,
                         _ => 1,
                     };
                     assert_eq!(h.slots(mem).unwrap() as usize, slots, "{ctx}");
@@ -2971,6 +2983,10 @@ impl World {
                         self.seen.thread_zombies += zombie;
                         self.seen.thread_husks += husk;
                         self.seen.sole_roots += sole;
+                        if let Some(e) = self.model.fault_endpoint(ObjId(id)) {
+                            let last = self.model.caps_to(e) == 1 && self.model.waiters(e) > 0;
+                            self.seen.sole_endpoints[usize::from(o.dying)] += u64::from(last);
+                        }
                     }
                     if o.dying {
                         self.seen.dying += 1;
@@ -3580,8 +3596,10 @@ impl World {
                 ..
             }) => {
                 assert_eq!(k, Some(Waiting::Calling(object(ep))), "wait: {ctx}");
+                // A fault's report names nothing, no root either.
+                assert!(via.is_some() || names.root == (0, 0), "{ctx}");
                 (
-                    named(via),
+                    via.map_or(nothing, named),
                     nothing,
                     items.map(|i| i.map(|(n, g)| (named(n), give(g)))),
                     into.map(|s| s.map(named)),
@@ -3614,13 +3632,15 @@ impl World {
                 reply,
                 into,
                 accept,
-                ..
+                fault,
             }) => {
                 assert_eq!(k, Some(Waiting::Answering(object(reply))), "wait: {ctx}");
                 // A caller held for its answer with no slot named
-                // still has its root kept.
-                let root = self.model.thread_root(id).unwrap();
-                assert_eq!(names.root.0, self.headers[&root.0].at().raw(), "{ctx}");
+                // still has its root kept; one whose fault a handler
+                // holds has none.
+                let root = self.model.thread_root(id).filter(|_| !fault);
+                let root = root.map_or(0, |r| self.headers[&r.0].at().raw());
+                assert_eq!(names.root.0, root, "{ctx}");
                 (
                     nothing,
                     nothing,
@@ -3684,12 +3704,11 @@ impl World {
             _ => None,
         };
         assert_eq!(h.listens(mem, KEYS).unwrap(), listens, "listens: {ctx}");
-        // Where its faults go, how many it has had, and whether the
-        // wait it is in is a fault's.
-        let (at, faults) = self.model.faults_of(id).unwrap();
+        // Whether its faults go anywhere (where, its slots say), how
+        // many it has had, and whether the wait it is in is a fault's.
         assert_eq!(
             self.kernel.faults_of(h).unwrap(),
-            (at.map(addr), faults),
+            self.model.faults_of(id).unwrap(),
             "faults: {ctx}"
         );
         let fault = matches!(
@@ -3713,7 +3732,7 @@ impl World {
     fn compare_slots(&self, id: ObjId, h: Header, kind: Kind, ctx: &str) {
         let mem = self.kernel.mem();
         let own = match kind {
-            Kind::Thread => 3,
+            Kind::Thread => 4,
             Kind::IrqHandler => 2,
             Kind::Endpoint => 0,
             _ => CN as u16,
@@ -4918,13 +4937,15 @@ impl World {
                     Note::Nothing,
                 )
             }
-            Op::SetFaultEndpoint(thread, at) => {
-                let t = self.name(thread);
+            Op::SetFaultEndpoint(thread, endpoint, budget) => {
+                let (t, e) = (self.name(thread), endpoint.map(|e| self.name(e)));
                 (
-                    KernelCall::SetFaultEndpoint { thread, at },
-                    Box::new(move |k: &mut K, _: &mut Hw| {
-                        done(k.set_fault_endpoint(t, at.map(addr)))
-                    }),
+                    KernelCall::SetFaultEndpoint {
+                        thread,
+                        endpoint,
+                        budget,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| k.set_fault_endpoint(t, e, budget)),
                     Note::Nothing,
                 )
             }
@@ -5110,9 +5131,9 @@ impl World {
                 (
                     KernelCall::ReadFaults { thread },
                     Box::new(move |k: &mut K, _: &mut Hw| {
-                        let (at, count) = k.read_faults(t)?;
+                        let (heard, count) = k.read_faults(t)?;
                         let want = want.unwrap();
-                        assert_eq!(at, want.0.map(addr), "where a thread reports faults");
+                        assert_eq!(heard, want.0, "whether a thread's faults are heard");
                         assert_eq!(count, want.1, "the faults a thread has had");
                         registers_seen(5);
                         Ok(CP::Done)
@@ -5996,6 +6017,7 @@ impl World {
             Op::Suspend(t) => Op::Suspend(swap(t)?),
             Op::SetSpace(t, s) => Op::SetSpace(swap(t)?, s),
             Op::SetBuffer(t, f) => Op::SetBuffer(swap(t)?, f),
+            Op::SetFaultEndpoint(t, e, budget) => Op::SetFaultEndpoint(swap(t)?, e, budget),
             Op::BindSched(t, s) => Op::BindSched(swap(t)?, s),
             Op::SetReserve(t, s) => Op::SetReserve(swap(t)?, s),
             _ => return None,
@@ -6029,6 +6051,9 @@ impl World {
             Op::SetReserve(t, Some(s)) => (Method::ThreadSetReserve, t, vec![s]),
             // The trap code gives the call its own count of steps.
             Op::SetRoot(t, c, TRAP_STEPS) => (Method::ThreadSetRoot, t, vec![c]),
+            Op::SetFaultEndpoint(t, Some(e), TRAP_STEPS) => {
+                (Method::ThreadSetFaultEndpoint, t, vec![e])
+            }
             _ => return None,
         };
         // An address the thread has for the slot, by which the model
@@ -6058,7 +6083,10 @@ impl World {
             .into_iter()
             .enumerate()
             .map(|(i, s)| match layout.word(i) {
-                Some(columen_abi::arguments::Word::Slot(reach)) => here(s, reach),
+                Some(
+                    columen_abi::arguments::Word::Slot(reach)
+                    | columen_abi::arguments::Word::SlotOrNone(reach),
+                ) => here(s, reach),
                 _ => None,
             })
             .collect();
@@ -6163,6 +6191,12 @@ impl World {
         let under = cored.hw.under.as_mut().unwrap();
         let r = match under.machines[core].registers_mut() {
             Some(r) => *r,
+            // Another core took its last capability before the trap: it
+            // is stopped, and its registers are nobody's.
+            None if thread.caps(self.kernel.mem()).unwrap() == 0 => {
+                trap_seen(4);
+                return Ok(Ran::Stopped);
+            }
             None => {
                 let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
                 let cpu = under.machines[core].cpu_mut();
@@ -8601,7 +8635,11 @@ fn thread_op(w: &World, rng: &mut Rng) -> Op {
             }
         }
         12..=23 => Op::SetSpace(thread(rng), slot_of(w, rng, Kind::AddressSpace)),
-        24..=37 => Op::SetRoot(thread(rng), slot_of(w, rng, Kind::CNode), any_budget(rng)),
+        24..=33 => Op::SetRoot(thread(rng), slot_of(w, rng, Kind::CNode), any_budget(rng)),
+        34..=37 => {
+            let endpoint = rng.chance(80).then(|| slot_of(w, rng, Kind::Endpoint));
+            Op::SetFaultEndpoint(thread(rng), endpoint, any_budget(rng))
+        }
         38..=47 => Op::BindSched(thread(rng), sched(rng)),
         48..=51 => Op::UnbindSched(sched(rng)),
         52..=63 => Op::Configure(
@@ -11366,6 +11404,8 @@ fn threads_wait_meet_and_answer_alike_in_both() {
         total.carried_by_answer += s.carried_by_answer;
         total.carried_by_send += s.carried_by_send;
         total.device_in_message += s.device_in_message;
+        total.sole_endpoints[0] += s.sole_endpoints[0];
+        total.sole_endpoints[1] += s.sole_endpoints[1];
         total.endpoint_zombies += s.endpoint_zombies;
         total.endpoints_set_aside += s.endpoints_set_aside;
         total.queue_turns += s.queue_turns;
@@ -11394,6 +11434,10 @@ fn threads_wait_meet_and_answer_alike_in_both() {
     }
     assert!(total.callers_queued > worlds && total.receivers_queued > worlds);
     assert!(total.held_for_answer > worlds, "few calls were delivered");
+    assert!(
+        total.sole_endpoints[0] > 0,
+        "no thread kept an endpoint others wait at alive"
+    );
     // What a Reply object says of its caller was asked of one that
     // held a caller, of one that had lost one, and of what would not
     // say.
@@ -12236,6 +12280,90 @@ fn a_thread_on_its_reserve_that_meets_a_caller_has_the_lenders_deadlines_on_its_
     }
 }
 
+/// A server whose reserve is used up for this period, on a caller's
+/// time, answers and receives in one call (review finding C-L-15):
+/// the answer gives that time back and leaves it on the empty
+/// reserve, and it waits to receive all the same, the reserve off.
+/// The next caller is served at once and not a period later. Also
+/// with a reserve that has no time in it at all.
+#[test]
+fn a_server_whose_reserve_is_used_up_answers_and_waits_for_the_next_caller() {
+    for emptied in [false, true] {
+        let (mut w, a, _, c, _) = run_world();
+        let (first, second) = (slot(a, 0), slot(a, 1));
+        let (t1, t2) = (object(&w, first), object(&w, second));
+        let spare = (0..8)
+            .map(|i| slot(c, i))
+            .find(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .unwrap();
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::SchedContext,
+            bits: 0,
+            dsts: vec![spare],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        let reserve = object(&w, spare);
+        let lent = w.model.sched_of(t1).unwrap();
+        let control = S::sched_control_slot();
+        let forever = u64::MAX;
+        w.keep_queues();
+        for op in [
+            Op::ConfigureBudget(control, spare, 5, 1000, 1),
+            Op::SetReserve(second, Some(spare)),
+            Op::UnbindSched(slot(a, 3)),
+        ] {
+            assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        }
+        assert!(w.take(1));
+        assert_eq!(w.cored().joined.running(1), Some(t2));
+        assert_eq!(w.model.sched_of(t2), Some(reserve));
+        // A caller waits. The server comes to receive with the last
+        // of its reserve, and has the caller's time.
+        let call = Op::CallUntil(here(0), forever);
+        assert_eq!(by(&mut w, 0, call.clone()), JoinOutcome::Done);
+        w.advance(5);
+        assert_eq!(
+            by(&mut w, 1, Op::RecvUntil(here(0), here(1), forever)),
+            JoinOutcome::Done
+        );
+        assert_eq!(w.model.sched_of(t2), Some(lent));
+        assert_eq!(w.model.left_of(reserve), Some(0));
+        if emptied {
+            let none = Op::Configure(control, spare, false);
+            assert!(w.take(0) || w.cored().joined.running(0).is_some());
+            assert_eq!(by(&mut w, 0, none), JoinOutcome::Done);
+        }
+        let on = |w: &mut World, t: ObjId| {
+            for _ in 0..3 {
+                if w.cored().joined.running(0) == Some(t) {
+                    return;
+                }
+                if w.cored().joined.running(0).is_some() {
+                    w.yield_core(0);
+                } else {
+                    let _ = w.take(0) || (w.halt(0) && w.serve(0));
+                }
+            }
+            panic!("core 0 never came to {t:?}");
+        };
+        for _ in 0..2 {
+            // On the caller's time, on the core that time is on.
+            on(&mut w, t2);
+            let both = Op::ReplyRecv(here(1), here(0), forever, None);
+            assert_eq!(by(&mut w, 0, both), JoinOutcome::Done);
+            assert!(matches!(w.model.wait_of(t2), Some(Wait::Receiving { .. })));
+            assert_eq!(w.model.sched_of(t2), None);
+            assert_eq!(w.model.sched_of(t1), Some(lent));
+            // The caller has its answer and calls again.
+            on(&mut w, t1);
+            assert_eq!(by(&mut w, 0, call.clone()), JoinOutcome::Done);
+            assert_eq!(w.model.sched_of(t2), Some(lent));
+        }
+        w.settle();
+    }
+}
+
 /// An endpoint with threads waiting, whose last capability lies in a
 /// CNode made from other memory. Destroying that CNode does not wake
 /// the threads, which would have whoever destroys the CNode pay for
@@ -12631,6 +12759,60 @@ fn set_root_ends_a_wait_before_it_has_budget_for_the_old_root() {
     assert!(w.model.obj_view(x).unwrap().kind.is_none());
     let recv = Op::Recv(t1, here(0), here(1), vec![], Accept::ANY, 5);
     assert_eq!(w.apply(&recv), Ok(true));
+}
+
+/// A thread that holds the last capability to its fault endpoint, with
+/// threads waiting there (review finding C-F-5): another choice, the
+/// thread's own deletion and a revoke of the endpoint's memory each wake
+/// them a step at a time.
+#[test]
+fn the_last_capability_to_a_fault_endpoint_goes_in_steps_alike_in_both() {
+    for end in 0..3 {
+        let (mut w, a, b, c) = wait_world();
+        let at = |cnode, index| SlotRef { cnode, index };
+        // An endpoint from the smaller untyped memory, which the
+        // callers and then the thread get.
+        let make = Op::Retype {
+            untyped: at(c, 2),
+            kind: Kind::Endpoint,
+            bits: 0,
+            dsts: vec![at(b, 5)],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        let endpoint = object(&w, at(b, 5));
+        let holder = at(a, 0);
+        let callers = [object(&w, at(a, 1)), object(&w, at(c, 3))];
+        assert_eq!(
+            w.apply(&Op::SetFaultEndpoint(holder, Some(at(b, 5)), 0)),
+            Ok(true)
+        );
+        for t in callers {
+            let call = Op::Call(t, here(5), vec![], vec![], Accept::ANY, 5);
+            assert_eq!(w.apply(&call), Ok(true));
+        }
+        assert_eq!(w.apply(&Op::Delete(at(b, 5), 5)), Ok(true));
+        assert_eq!(w.model.caps_to(endpoint), 1);
+        assert_eq!(w.model.waiters(endpoint), 2);
+        let step = match end {
+            0 => Op::SetFaultEndpoint(holder, None, 1),
+            1 => Op::Delete(holder, 1),
+            _ => Op::Revoke(at(c, 2), 1),
+        };
+        let mut turns = 0;
+        while w.apply(&step) == Ok(false) {
+            turns += 1;
+            assert!(turns < 20, "end {end}");
+        }
+        assert!(turns > 1, "end {end}");
+        // The thread is not of the endpoint's memory: deleted, it
+        // sets the endpoint aside for whoever takes that memory back.
+        let left = if end == 1 { 2 } else { 0 };
+        assert_eq!(w.model.waiters(endpoint), left, "end {end}");
+        while w.apply(&Op::Revoke(at(c, 2), 1)) == Ok(false) {}
+        assert_eq!(w.model.waiters(endpoint), 0);
+        assert!(callers.iter().all(|t| w.model.wait_of(*t).is_none()));
+        assert!(w.model.obj_view(endpoint).unwrap().kind.is_none());
+    }
 }
 
 /// What one waiting thread named is changed between its wait and the
@@ -15714,12 +15896,9 @@ fn the_registers_of_a_thread_in_a_faults_wait_come_home_from_the_core_it_faulted
         dsts: vec![far],
     };
     assert_eq!(w.apply(&make), Ok(true));
-    let ep = A {
-        via: Some(3),
-        index: far.index,
-    };
     let faulter = slot(a, 0);
-    assert_eq!(w.apply(&Op::SetFaultEndpoint(faulter, Some(ep))), Ok(true));
+    let set = Op::SetFaultEndpoint(faulter, Some(far), 9);
+    assert_eq!(w.apply(&set), Ok(true));
     let id = object(&w, faulter);
     let at = Some(w.headers[&id.0].at().raw());
     assert!(w.dispatch(0, faulter));
@@ -15801,7 +15980,7 @@ fn a_queued_fault_report_is_received_by_a_handler_on_its_reserve() {
         for op in [
             Op::Configure(control, spare, true),
             Op::SetReserve(handler, Some(spare)),
-            Op::SetFaultEndpoint(faulter, Some(ep)),
+            Op::SetFaultEndpoint(faulter, Some(free[0]), 9),
         ] {
             assert_eq!(w.apply(&op), Ok(true), "{op:?}");
         }
@@ -18094,8 +18273,14 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     const PER_WORLD: u64 = 300;
     // Four times the worlds for the walks that lend time: what is
     // rare there (lent time called back to a lender that loses it in
-    // the same call) is not met in fewer.
-    let worlds = steps() / 16 / PER_WORLD * if passive || CAPS_TOO.get() { 4 } else { 1 };
+    // the same call) is not met in fewer. Eight times for the walk with
+    // reserves, where a call refused on a reserve is as rare.
+    let worlds = steps() / 16 / PER_WORLD
+        * match (reserves && !faults, passive || CAPS_TOO.get()) {
+            (true, _) => 8,
+            (_, true) => 4,
+            _ => 1,
+        };
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -18109,7 +18294,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // And those that stopped a thread in the middle of a revoke,
     // which ends with it.
     let mut gave_up = 0u64;
-    // And the addresses a new root CNode made a thread forget.
+    // And the revokes that left a thread's faults unheard.
     let mut forgot = 0u64;
     let mut moved = 0u64;
     let mut away = 0u64;
@@ -18264,13 +18449,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         }
         let threads = [slot(a, 0), slot(a, 1), slot(c, 3)];
         if faults {
-            let third = match seed % 3 {
-                0 => Some(ep),
-                1 => None,
-                _ => Some(through(replies[0])),
-            };
-            for (thread, at) in threads.into_iter().zip([Some(ep), Some(ep), third]) {
-                assert_eq!(w.apply(&Op::SetFaultEndpoint(thread, at)), Ok(true));
+            let third = (seed % 3 == 0).then_some(free[0]);
+            for (thread, at) in threads
+                .into_iter()
+                .zip([Some(free[0]), Some(free[0]), third])
+            {
+                assert_eq!(w.apply(&Op::SetFaultEndpoint(thread, at, 9)), Ok(true));
             }
         }
         if bound {
@@ -18412,27 +18596,28 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     // the thread that began it finds no endpoint to
                     // report a fault at.
                     39 => Op::Revoke(S::BOOT_UNTYPED_SLOT, 1),
-                    // Its root CNode again: the address its faults
-                    // went to is forgotten (C-F-2).
-                    37 | 38 => Op::SetRoot(threads[rng.below(3)], slot(a, 5), 1000),
+                    // Its root CNode again, which its faults do not
+                    // depend on; and the handler's endpoint revoked:
+                    // nobody hears of them from then on (C-F-5).
+                    37 => Op::SetRoot(threads[rng.below(3)], slot(a, 5), 1000),
+                    38 => Op::Revoke(free[0], 1000),
                     n => match n % 8 {
                         0..=4 => Op::Faulted,
                         5 | 6 => Op::Resume(threads[rng.below(3)]),
                         _ => Op::SetFaultEndpoint(
                             threads[rng.below(3)],
-                            [Some(ep), None][rng.below(2)],
+                            [Some(free[0]), None][rng.below(2)],
+                            [TRAP_STEPS, 9][rng.below(2)],
                         ),
                     },
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
-                let named = |w: &World| {
-                    let Op::SetRoot(thread, ..) = op else {
-                        return None;
-                    };
-                    let t = w.model.slot_view(thread).ok()?.cap?.obj;
-                    w.model.faults_of(t)?.0
+                let heard = |w: &World| {
+                    let threads = w.threads().into_iter();
+                    let heard = threads.filter(|t| w.model.fault_endpoint(*t).is_some());
+                    heard.count()
                 };
-                let had = named(&w).is_some();
+                let had = heard(&w);
                 if let (Op::Faulted, Some(t), true) = (&op, runner, on_lent) {
                     fault_lent[0] += 1;
                     // Who lent it, and where their deadlines are.
@@ -18455,7 +18640,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     assert_ne!(went, Some(JoinOutcome::Waiting), "a fault waits");
                     assert!(!w.cored().joined.is_waiting(core), "a fault waits");
                 }
-                forgot += u64::from(had && named(&w).is_none());
+                forgot += u64::from(matches!(op, Op::Revoke(..)) && heard(&w) < had);
             } else if passive && rng.chance(4) {
                 // Anything else a core may do, mappings made and
                 // removed in the servers' address space among it.
@@ -19870,7 +20055,7 @@ fn a_long_answer_to_a_fault_report_leaves_the_faulters_buffer_as_it_was() {
     for op in [
         Op::SetBuffer(faulter, free[2]),
         Op::SetBuffer(handler, free[3]),
-        Op::SetFaultEndpoint(faulter, Some(ep)),
+        Op::SetFaultEndpoint(faulter, Some(free[0]), 9),
     ] {
         assert_eq!(w.apply(&op), Ok(true), "{op:?}");
     }

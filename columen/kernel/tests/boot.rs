@@ -4148,7 +4148,7 @@ mod first_cell {
     /// spec §4.3a): the handler has the kind as the label, the
     /// kernel's mark in the header, the instruction, the address, the
     /// error code, the cause and the count, with the badge of the
-    /// capability the thread's address names. The thread waits, and
+    /// capability the thread's own was copied from. The thread waits, and
     /// whatever ends the wait it has the registers it had. A fault
     /// with nowhere to go stops the thread. What the kernel has
     /// mapped above the programs' addresses is not told (review
@@ -4273,12 +4273,11 @@ mod first_cell {
         assert_eq!((told.went, told.unheard), (Went::Back, Some(client)));
         assert_eq!(on(&w), Some(server));
         assert_eq!(w.b.kernel.can_run(client), Ok(false));
-        assert_eq!(w.b.kernel.faults_of(client), Ok((None, 1)));
+        assert_eq!(w.b.kernel.faults_of(client), Ok((false, 1)));
         w.hw.depart(w.b.kernel.mem(), server).unwrap();
         assert_eq!(w.call(own, Method::ThreadResume, &[]), 0);
         // Where they go from now on, by a call anyone makes who may
-        // write the thread. What is named is looked at when a fault
-        // comes, not now.
+        // write the thread, with an endpoint it may send to.
         assert_eq!(
             w.call(sched, Method::ThreadSetFaultEndpoint, &[root(nine)]),
             error(Error::BadMethod)
@@ -4287,16 +4286,26 @@ mod first_cell {
             w.call(own, Method::ThreadSetFaultEndpoint, &[root(nine)]),
             0
         );
-        assert_eq!(
-            w.b.kernel.faults_of(client),
-            Ok((Some(SlotAddr::root(nine)), 1))
-        );
+        assert_eq!(w.b.kernel.faults_of(client), Ok((true, 1)));
+        // Refused, it keeps the one it has.
+        let empty = w.free(1)[0];
+        for (to, why) in [
+            (empty, Error::EmptySlot),
+            (reply, Error::WrongKind),
+            (own, Error::WrongKind),
+        ] {
+            assert_eq!(
+                w.call(own, Method::ThreadSetFaultEndpoint, &[root(to)]),
+                error(why)
+            );
+            assert_eq!(w.b.kernel.faults_of(client), Ok((true, 1)));
+        }
         // The handler waits for one.
         let _ = trap(&mut w, Trap::Recv, (door, reply), &[]);
         assert_eq!(on(&w), Some(client));
 
         // A page fault: the handler has it, with the badge of the
-        // capability the thread's address names.
+        // capability the thread's own was copied from.
         let (told, before) = faults(&mut w, page(0x5000, 6), at);
         assert_eq!((told.went, told.unheard), (Went::Back, None));
         assert_eq!(w.b.kernel.fault_wait(client), Ok(true));
@@ -4422,12 +4431,15 @@ mod first_cell {
         let had = count(&w, client);
 
         // Whose fault it is the badge says, and nothing else: with
-        // its address set to another capability the same handler
-        // hears another badge.
+        // another capability the same handler hears another badge.
+        // The thread has a copy of its own, and is heard with the
+        // capability it came from gone (C-F-5).
         assert_eq!(
             w.call(own, Method::ThreadSetFaultEndpoint, &[root(three)]),
             0
         );
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(three)]), 0);
+        assert!(cap(&w.b, three).is_none());
         let (told, before) = faults(&mut w, page(0x6000, 4), at);
         assert_eq!((told.went, told.unheard), (Went::Back, None));
         let heard = has(&mut w, server);
@@ -4450,12 +4462,22 @@ mod first_cell {
         w.hw.depart(w.b.kernel.mem(), client).unwrap();
         assert_eq!(w.hw.registers_mut().copied().unwrap(), before);
 
-        // An address that names nothing, and none: the thread stops.
-        let empty = w.free(1)[0];
-        for to in [root(empty), columen_abi::arguments::NO_SLOT] {
-            assert_eq!(w.call(own, Method::ThreadSetFaultEndpoint, &[to]), 0);
-            let set = w.b.kernel.faults_of(client).unwrap().0;
-            assert_eq!(set, (to == root(empty)).then_some(SlotAddr::root(empty)));
+        // Set to none, or with what the handler gave out taken back:
+        // the thread stops, whatever capabilities it can name.
+        for taken in [false, true] {
+            if taken {
+                let set = Method::ThreadSetFaultEndpoint;
+                assert_eq!(w.call(own, set, &[root(nine)]), 0);
+                assert!(w.b.kernel.faults_of(client).unwrap().0);
+                // The receive the handler waits in goes on: it was
+                // made through the capability itself.
+                assert_eq!(w.call(cnode, Method::CNodeRevoke, &[u64::from(door)]), 0);
+                assert!(cap(&w.b, nine).is_none() && cap(&w.b, door).is_some());
+            } else {
+                let none = columen_abi::arguments::NO_SLOT;
+                assert_eq!(w.call(own, Method::ThreadSetFaultEndpoint, &[none]), 0);
+            }
+            assert!(!w.b.kernel.faults_of(client).unwrap().0);
             let before = count(&w, client);
             let (told, _) = faults(&mut w, page(0x7000, 4), at);
             assert_eq!(told.unheard, Some(client));
@@ -5635,7 +5657,7 @@ mod first_cell {
             assert_eq!(w.call(weak, method, &[]), error(Error::NoRights));
         }
         assert_eq!(image(&w), [0xfeed; 20]);
-        // How many faults it has had, and where they are reported:
+        // How many faults it has had, and whether they are reported:
         // two words and not one more, for whoever may read the
         // thread, owner or not.
         assert_eq!(
@@ -5643,7 +5665,7 @@ mod first_cell {
             error(Error::BadMethod)
         );
         assert_eq!(w.call(weak, Method::ThreadReadFaults, &[]), 0);
-        assert_eq!(image(&w)[..3], [0, root(nine), 0xfeed]);
+        assert_eq!(image(&w)[..3], [0, 1, 0xfeed]);
         assert_eq!(
             w.call(
                 own,
@@ -5653,7 +5675,7 @@ mod first_cell {
             0
         );
         assert_eq!(w.call(own, Method::ThreadReadFaults, &[]), 0);
-        assert_eq!(image(&w)[..3], [0, columen_abi::arguments::NO_SLOT, 0xfeed]);
+        assert_eq!(image(&w)[..3], [0, 0, 0xfeed]);
         assert_eq!(
             w.call(own, Method::ThreadSetFaultEndpoint, &[root(nine)]),
             0

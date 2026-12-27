@@ -233,9 +233,10 @@ never used twice, and is checked when it is used.
 - **A trap page** is registered for good. If its frame goes, that address space can make
   no call again. **Trap pages never come from a chunk that can be taken back before the
   cell ends.**
-- **A fault endpoint and a bound notification's address** are numbers of slots in the
-  thread's root CNode, looked up each time. Nothing dangles, but whoever fills that slot
-  with something else redirects the thread's faults.
+- **A bound notification's address** is the number of a slot in the thread's root CNode,
+  looked up each time. Nothing dangles, but whoever fills that slot with something else
+  redirects what the thread hears. A thread's fault endpoint is a capability the thread
+  holds: a revoke takes it, and the thread's next fault stops it.
 - **An interrupt handler that loses its notification is unbound for good.** A
   notification a long-lived handler signals never comes from a lent chunk.
 - **A thread that loses its root CNode runs on**, and its calls answer `NotConfigured`;
@@ -413,8 +414,8 @@ ended (`rdi`: 1 its beginning, 2 this start, 3 serving) and by which error (`rsi
 `Error::word`).
 
 **It never calls the root task again.** Each would wait for the other. It cannot be left
-without the way: its faults are reported through that slot of its own CNode, which the
-kernel follows when a fault comes. So the program makes the one call and does not tell the
+without the way: that slot of its own CNode is there for the one call. (Its faults are
+reported through a capability its thread holds, not through that slot.) So the program makes the one call and does not tell the
 library of the slot, and the model's small kernel refuses any call to an endpoint, in every
 random run.
 
@@ -488,8 +489,10 @@ use it up. The manager then:
   are served in their order; each one's call runs on that caller's time again;
 - *keeps a caller waiting for up to a period*, 2^23 counts, about 8 ms at a thousand million
   counts a second. That is accepted for now. The size is to be set from timings on a real
-  processor, which are owed; the software machine says nothing about them. If the kernel let a
-  thread wait in a receive on a spent reserve, the wait would go (asked of the kernel).
+  processor, which are owed; the software machine says nothing about them. Since C-L-15 the
+  kernel lets a thread on a spent reserve wait in a receive, so a plain `ReplyRecv` costs its
+  callers nothing. The wait is still there behind an answer that hands something over: the
+  manager then runs on, on its reserve, to write down what became of it.
 
 The boot check `served-when-its-time-ran-out` (100 checks now) gives the manager its own budget
 in a period eight times as long, opens and ends 25 accounts, and wants the longest call to be

@@ -293,6 +293,10 @@ pub fn compile_blob(module: &Module, target: Target)
 fn emit_function_auto(
     func: &Function,
 ) -> Result<(Vec<u8>, Vec<(u32, u32)>), BackendError> {
+    if func.sample_mask_output.is_some() {
+        // There is no argument for it: the store would land in colour output 0.
+        return Err(BackendError::Unsupported("gl_SampleMask output".into()));
+    }
     // Testing lever: force spill mode so SMALL kernels (the
     // whole differential suite) exercise the spill machinery.
     if std::env::var("ATRIUM_SPV_FORCE_SPILL").is_ok() {
@@ -4667,10 +4671,9 @@ fn emit_function(
             // cranelift backend, which lowers it through the
             // `atrium_tex_sample_2d_dref` helper (#64).
             Op::ImageSampleDref { .. }
-            | Op::ImageSampleDrefExplicitLod { .. }
-            | Op::ImageSampleBias { .. } => {
+            | Op::ImageSampleDrefExplicitLod { .. } => {
                 return Err(BackendError::Unsupported(
-                    "ImageSampleDref / ImageSampleBias -- not handled by bespoke".into()));
+                    "ImageSampleDref -- not handled by bespoke".into()));
             }
             Op::Derivative { .. } => {
                 // Screen-space derivatives need the 2x2-quad
@@ -4680,7 +4683,10 @@ fn emit_function(
                 return Err(BackendError::Unsupported(
                     "Derivative (dFdx/dFdy/fwidth) -- handled by cranelift".into()));
             }
+            // A bias is added to the pixel's implicit level, which the rasterizer
+            // leaves in the texture descriptor (0 where it has none).
             Op::ImageSampleImplicitLod { sampled_image, coord }
+            | Op::ImageSampleBias { sampled_image, coord, .. }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
                 if is_subpass_ty(&sampled_image.ty) {
                     return Err(BackendError::Unsupported(
@@ -4792,7 +4798,8 @@ fn emit_function(
                 //   #48 sample_2d_array_lod  (ExplicitLod, 2DArray)
                 //   #56 sample_cube_lod      (ExplicitLod, Cube)
                 let explicit_lod_v: Option<asm::Vreg> = match &inst.op {
-                    Op::ImageSampleExplicitLod { lod, .. } => {
+                    Op::ImageSampleExplicitLod { lod, .. }
+                    | Op::ImageSampleBias { bias: lod, .. } => {
                         let lv = *scalars.get(&lod.id).ok_or_else(||
                             BackendError::Internal(format!(
                                 "ImageSampleExplicitLod lod {:?} not \
@@ -4883,6 +4890,14 @@ fn emit_function(
                 // <Xm>`, which treats reg 31 as XZR not SP).
                 // For `x2 = sp` we use `add x2, sp, #0` —
                 // the canonical SP-friendly MOV alias.
+                // A bias is added to the pixel's implicit level (v4 is free
+                // again after the copy).
+                if matches!(inst.op, Op::ImageSampleBias { .. }) {
+                    let lod = if two_extra { v3 } else { v2 };
+                    a.emit(asm::ldr_s_offset(v4, x10,
+                        atrium_spv_runtime::TEX_DESC_IMPLICIT_LOD_OFFSET as u16));
+                    a.emit(asm::fadd_s(lod, lod, v4));
+                }
                 a.emit(asm::mov_x(x0, x10));
                 a.emit(asm::mov_x(x1, x11));
                 a.emit(asm::add_imm_x(x2, sp, 0));
@@ -7294,7 +7309,8 @@ fn compute_last_use_flat(
                     for lid in &lane_ids { mark(*lid); }
                 }
             }
-            Op::ImageSampleExplicitLod { sampled_image, coord, lod } => {
+            Op::ImageSampleExplicitLod { sampled_image, coord, lod }
+            | Op::ImageSampleBias { sampled_image, coord, bias: lod } => {
                 mark(sampled_image.id);
                 mark(coord.id);
                 mark(lod.id);
@@ -7967,6 +7983,7 @@ mod tests {
                 output_varying_byte_offset: HashMap::new(),
                 input_varying_byte_offset: HashMap::new(),
                 frag_depth_output: None,
+                sample_mask_output: None,
                 ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,
@@ -8019,6 +8036,7 @@ mod tests {
                     output_varying_byte_offset: HashMap::new(),
                     input_varying_byte_offset: HashMap::new(),
                     frag_depth_output: None,
+                    sample_mask_output: None,
                     ubo_bindings: HashMap::new(),
                     varying_output_bytes: 0,
                     scratch_bytes: 0,

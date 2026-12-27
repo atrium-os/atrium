@@ -120,7 +120,8 @@ always set by our executor before use:
 - Streamout: not offered to clients; the kernel writes the streamout
   enables off at the switch.
 - GDS, GWS and OA: clients get none (`GDS_VMID*_SIZE` 0 and an empty OA
-  mask for client VMIDs). The audit checks the module sets them so.
+  mask for client VMIDs): `rdna2_gds_close`, at attach and after every GPU
+  reset, read back (9.8, "GDS").
 - Active queries (occlusion, pipeline statistics): the kernel stops them
   at the switch.
 - `SET_BASE` (index buffer and draw-indirect base): the executor sets
@@ -182,7 +183,7 @@ reading them. Two ways, checked in this order:
   parameters (SPI puts them in its LDS) leaves 1278 of 32768 words, and
   one writing 32 KiB leaves 16384. Across owners the cleaner leaves 0;
   without it 11678 and 163840 of 327680 leak (the same run).
-  GDS is not tested: see 9.8, "GDS".
+  GDS has its own test: see 9.8, "GDS".
 - Cost, not counting making and stopping its queue: 65 to 90 us a clean over
   20 single handovers, median 74 us; the longest of 60 more 203 us
   (igpu-20261227T094046Z-deadrace; `clean_us_last`, `clean_us_max`). The
@@ -536,6 +537,17 @@ limit holds the others up for about 3 s a minute, since its fourth such event
 bans it for 60 s (kills within 0.9 s are one event). Until item 13 is in,
 closes that finish within their 1 s are outside it.
 
+**A hang that fills the cores.** A dispatch of hung waves can take every wave
+slot: in igpu-20261227T190257Z-gds, 128 waves (4096 lanes) of a refused GDS job
+started, of the 512 it asked for, and none ended. With owners at once
+(`excl` 0) everyone else would then wait for a slot until the kill at 4 s,
+whatever the waves hang on: a loop, a GDS access, anything that never returns.
+This is read from the lane count, not measured with a second account.
+`si_leftover gdshang` hangs one workgroup only, so it shows that the GDS block
+holds no one up, not this. With turns the turn's limit bounds it. A later limit
+of wave slots per account, for owners at once, must cover this case too, and
+its test is a full-size hang beside another account's job.
+
 ### 9.6 Steps and boots
 
 Each step is a branch the reviewer clears before it is built, and each boot
@@ -584,8 +596,8 @@ numbers and decides whether `turns` goes on by default.
 
 ### 9.8 Step (c) in detail: virtual graphics queues (proposal, 2026-12-27)
 
-Not reviewed, nothing built. From reading the driver; what is not known is
-said.
+Reviewed 2026-12-27 and sound; its answers are folded in. Nothing built. From
+reading the driver; what is not known is said.
 
 **The virtual queue becomes a queue with its own numbers.** Today's
 (`gfx_share`) borrows the shared ring's: its `seq` is a ring number, and its
@@ -640,21 +652,66 @@ the next job only after the ring's fence landed.
 halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
 today. Proposal: leave it halted (`CP_ME_CNTL` bit 24). Nothing of ours uses
 it. *Not known:* whether the ME and PFP run with it halted, and whether the
-preamble's `SET_BASE` for the CE partition then matters. Test: draws are exact
-with it halted; a client's `WRITE_CONST_RAM` and `DUMP_CONST_RAM` leave
-nothing. If the CP needs it, the switch clears its RAM with a kernel CE IB.
+preamble's `SET_BASE` for the CE partition then matters. The kernel can't refuse
+a client's CE packets, since it does not parse IBs, so a test covers them.
+It passes only if all of these hold; if one fails, the CE stays on and the
+switch clears its RAM with a kernel CE IB:
+- draws are exact with it halted, after a GFXOFF exit and after a GPU reset;
+- a client sends `INDIRECT_BUFFER_CONST` on the graphics ring, and
+  `WAIT_ON_CE_COUNTER` and `INCREMENT_DE_COUNTER` from the ME side: it ends in
+  the kill, or in a reset charged to that client, never an uncharged one;
+- the CE is still halted after that recovery (`CP_ME_CNTL` read back);
+- the next owner's draw is exact.
 
 **GDS: a gap that exists today, turns or not.** Section 3 says clients get no
 GDS, GWS or OA, and that an audit checks it. The module writes none of those
 registers, and nothing tests it. If the reset values let a client VMID in, GDS
 is memory that every owner shares, and the cleaner does not clear it. So:
-- first a test in `si_leftover`, one owner after another: A writes the marker
-  to GDS from a compute shader, B reads it. Its positive control is A reading
-  back its own;
-- then the attach (and every GPU reset) sets base and size 0 and no GWS or OA
-  for VMIDs 1 to 15, and the same test has to read zeros, or fault.
-  The offsets have to come from amdgpu's register headers, which are not on
-  this machine.
+- first a test, `si_leftover` mode `gds` (branch `rdna2-gds`), on today's
+  module: A fills GDS and reads it back, then B, another owner, reads all of
+  it. The attach also reads back, for each client VMID, its GDS, GWS and OA
+  ranges, `SH_MEM_CONFIG` and `SH_MEM_BASES`, the trap handler's TBA and TMA
+  (nothing sets them; 0 or the same for all is fine, since a client's trap
+  only jumps inside its own VM) and the scratch setup. Positive control: one
+  VMID given a size on purpose;
+- then the attach, and every GPU reset, zeroes the ranges for VMIDs 1 to 15,
+  and the same test reads none of A's words.
+  As built (branch `rdna2-gds`): `rdna2_gds_close`, called by
+  `rdna2_vm_init` and `rdna2_vm_restore`, writes 0 to the four registers of
+  VMIDs 1 to 15 and reads them back; one that is not 0 fails the attach (no
+  client node) or the recovery. Offsets are from Linux 7.3's
+  `gc_10_3_0_offset.h`, the values from `gfx_v10_0_init_gds_vmid`.
+Both arms go in one kit, ahead of the rest of step (c). One module does both:
+- as attached with inject 0x2000 it leaves the ranges as the reset gave them,
+  which is today's behaviour; root's sysctl `vmid_regs` reads all 16 VMIDs'
+  registers back (`si_leftover gds` and `gdsregs` print them);
+- the control: with that inject, `gds_open` gives VMIDs all of GDS, and then
+  B must read A's words. If it does not, the test can't see a leak and its
+  pass means nothing;
+- without the inject, `gdsregs` checks the ranges are 0 as attached, after a
+  GFXOFF exit and after a GPU reset, and `gds` that B reads none of A's words.
+- first run (igpu-20261227T190257Z-gds): **the gap was real.** The reset gives
+  every VMID all 64 KiB of GDS and 64 GWS entries, and B read 16352 of A's 16384
+  words, 3 of 3. With the fix every range reads 0 in all three states, and B
+  read none. That run's verdict is still FAIL, for the `gds` jobs did not
+  complete in either arm, which the checks asked for. The likely cause: a GDS
+  access out of range never returns, so its wave hangs (RADV has a note that
+  streamout hangs with too little GDS). Open, that was the one wave with the
+  last word, which the shader's M0 can't take in; closed, it is every wave, and
+  the job is killed as any endless one is, with no GPU reset. The test now
+  leaves the last 256 bytes out, expects that kill when closed (`gds-refused`),
+  and runs an ordinary job after it (`gds-next`).
+- `gdshang` (kenv `excl` 0): while a client's one-workgroup job hangs, first in
+  a loop, then on a refused GDS read, a third account's jobs on another queue
+  must take no longer than before.
+- second run (igpu-20261227T194004Z-gds): **PASS, 7 of 7**, 3 runs a case, the
+  same module. Control: every job landed and B read all 16320 of A's words, so
+  leaving the last 256 bytes out did end the hang there. Fixed: the accesses
+  are refused, B reads nothing, there is no GPU reset, and an ordinary job runs
+  after. The third account's slowest job took under 1 ms alone, beside the loop
+  and beside the hung GDS read.
+- not read back: `COMPUTE_TMPRING_SIZE` and `SPI_TMPRING_SIZE`. They are
+  registers a client's own IB sets, and scratch is addressed in its own VM.
 
 **Commits, each reviewed:**
 1. GDS closed, with its test. Worth having on its own.
@@ -664,9 +721,11 @@ is memory that every owner shares, and the cleaner does not clear it. So:
    each part out; then graphics clients are let in.
 4. The tests of 9.5 items 1, 1b, 3 to 7, and three accounts drawing
    interleaved.
-All four ride in one boot, each with its own verdict.
+1 has a kit of its own, first; 2 to 4 share a boot, each with its own verdict.
 
-**Questions for the review:**
-- Halting the constant engine for good, against clearing its RAM?
-- Keeping the ring until detach: is an idle mapped ring a problem for GFXOFF?
-- Dropping `gfx_share` as a separate mode?
+**Settled in review:** the constant engine is halted, on the test above. An
+idle mapped ring is normal for GFXOFF; check that the sequence assumes no
+state survives a GFXOFF exit, and that a doorbell wakes it. The switch
+sequence is where no client can write or skip it, and runs before the new
+owner's first job. `gfx_share` goes once drawing by turns passes, after its
+two tests have moved. GDS comes first.
