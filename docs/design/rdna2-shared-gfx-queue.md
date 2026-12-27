@@ -704,6 +704,12 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
 - `gdshang` (kenv `excl` 0): while a client's one-workgroup job hangs, first in
   a loop, then on a refused GDS read, a third account's jobs on another queue
   must take no longer than before.
+- second run (igpu-20261227T194004Z-gds): **PASS, 7 of 7**, 3 runs a case, the
+  same module. Control: every job landed and B read all 16320 of A's words, so
+  leaving the last 256 bytes out did end the hang there. Fixed: the accesses
+  are refused, B reads nothing, there is no GPU reset, and an ordinary job runs
+  after. The third account's slowest job took under 1 ms alone, beside the loop
+  and beside the hung GDS read.
 - not read back: `COMPUTE_TMPRING_SIZE` and `SPI_TMPRING_SIZE`. They are
   registers a client's own IB sets, and scratch is addressed in its own VM.
 
