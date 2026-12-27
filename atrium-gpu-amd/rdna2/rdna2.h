@@ -379,6 +379,8 @@ struct rdna2_softc {
 	uint32_t		sdma_seen;	/* fence at the last trap seen */
 	bool			hub_wedged;	/* a flush timed out: EIO after */
 	uint32_t		hq_bad;		/* fe slots whose HQD is stuck */
+	u_int			slot_check;	/* 0 passed, else the slot */
+#define RDNA2_SLOT_CHECK_NONE	255		/* not run, or no table entry */
 	struct timeval		ih_fault_last;
 	int			ih_fault_pps;
 	u_int			ih_fault_quiet;	/* fault lines not printed */

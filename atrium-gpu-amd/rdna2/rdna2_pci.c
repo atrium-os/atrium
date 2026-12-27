@@ -796,6 +796,14 @@ rdna2_attach(device_t dev)
 	    "1 (the default; kenv hw.atrium_rdna2.excl at attach): one owner's "
 	    "shader queues at a time, the cleaner between owners; 0 lets owners "
 	    "share, and leftovers may cross");
+	sc->slot_check = RDNA2_SLOT_CHECK_NONE;
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "slot_check", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->slot_check, 0,
+	    priv_uint_sysctl, "IU",
+	    "attach: 0 every compute slot took a queue, 255 not checked, else "
+	    "the first slot that failed (no client node)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "clean_faults", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,

@@ -438,7 +438,8 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   failed and cost a GPU reset charged to no one; now it gets `EBUSY`. The
   number comes from a table by GC version (`rdna2_hq_queues`). At attach each
   slot must take a queue (`rdna2_hq_slots_check`), or the client node is not
-  made (inject 0x8000000 fails the last one). Test: `si_leftover slots`.
+  made (inject 0x8000000 fails the last one); root's sysctl
+  `slot_check` reads 0 if all did, else the first slot that failed. Test: `si_leftover slots`.
   Compute family, priority 0, kernel mode only (`USER_MODE` is
   `EOPNOTSUPP`: no MES). `QUEUE_SUBMIT` runs one IB under the VM's VMID,
   then a fence, with up to 16 out-syncobj points; in-dependencies are

@@ -612,15 +612,14 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 
 /*
  * MEC1's queues a pipe, by GC version: no register is known to say it. 0: not
- * in the table, and no queue is made. 10.3.6 measured (see rdna2.h); 10.3.0 is
- * amdgpu's number for it.
+ * in the table, and no queue is made.
  */
 u_int
 rdna2_hq_queues(const struct rdna2_softc *sc)
 {
 	static const struct { uint8_t major, minor, rev, queues; } t[] = {
-		{ 10, 3, 0, 4 },
-		{ 10, 3, 6, 4 },
+		{ 10, 3, 0, 4 },	/* from amdgpu, not run on our hardware */
+		{ 10, 3, 6, 4 },	/* measured: see rdna2.h */
 	};
 	u_int i;
 
@@ -631,7 +630,11 @@ rdna2_hq_queues(const struct rdna2_softc *sc)
 	return (0);
 }
 
-/* The PQ base of any queue number, there or not. hq_mtx; a read only. */
+/*
+ * The PQ base of any queue number, there or not: a read only. hq_mtx, as for
+ * every GRBM_GFX_CNTL select, and the select is back at 0 before it is
+ * dropped: the kernel's own queues are live by now.
+ */
 static uint32_t
 hq_probe_base(struct rdna2_softc *sc, u_int pipe, u_int queue)
 {
@@ -648,7 +651,8 @@ hq_probe_base(struct rdna2_softc *sc, u_int pipe, u_int queue)
  * At attach, before the client node: every compute slot of the table takes a
  * queue (hq_create wants ACTIVE to read back). An error keeps the node from
  * being made. It also says whether selecting queue k + 4 reads queue k's
- * registers: each slot's ring has an address of its own.
+ * registers. That comparison means something only here: hq_create has just
+ * given this slot a PQ_BASE no other slot has.
  */
 int
 rdna2_hq_slots_check(struct rdna2_softc *sc)
@@ -656,6 +660,7 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
 	struct rdna2_hq *q;
 	u_int slot, same = 0;
+	uint32_t own, past;
 	int err = 0, inject;
 
 	if (n == 0) {
@@ -676,10 +681,13 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 		if (err != 0)
 			break;
 		mtx_lock(&sc->hq_mtx);
-		if (hq_probe_base(sc, q->pipe, q->queue + 4) ==
-		    hq_probe_base(sc, q->pipe, q->queue))
-			same++;
+		own = hq_probe_base(sc, q->pipe, q->queue);
+		past = hq_probe_base(sc, q->pipe, q->queue + 4);
 		mtx_unlock(&sc->hq_mtx);
+		same += own == past;
+		device_printf(sc->dev, "hq: slot check: pipe %u queue %u PQ_BASE "
+		    "%#x; queue %u reads %#x\n", q->pipe, q->queue, own,
+		    q->queue + 4, past);
 		rdna2_hq_stop(sc, q);
 		rdna2_hq_free(q);
 		if (sc->hq_bad != 0) {
@@ -689,6 +697,7 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 	}
 	sc->inject = inject;
 	free(q, M_DEVBUF);
+	sc->slot_check = err != 0 ? slot : 0;
 	if (err != 0)
 		device_printf(sc->dev, "hq: SLOT CHECK FAILED: pipe %u queue %u "
 		    "(%d): no client queues\n", slot % RDNA2_HQ_PIPES,
