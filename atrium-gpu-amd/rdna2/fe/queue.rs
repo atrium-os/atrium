@@ -140,7 +140,10 @@ fn hang_ticks() -> c_int {
 
 impl QState {
     /// Has submission `seq` landed: Some(0), or Some(EIO) for work a reset dropped (an
-    /// engine reset for copy work, a GPU reset for any); None while it is pending.
+    /// engine reset for copy work, a GPU reset for any) or a wave kill took; None while it
+    /// is pending. Only retire() may call this, oldest first under the queue's state lock:
+    /// rdna2_hq_killed drops the marks older than `seq`, so asking about an earlier one after
+    /// a later one could read killed work as done.
     fn landed(&self, dev: Dev, seq: u32) -> Option<c_int> {
         // SAFETY: our live queue, of the kind `copy` says.
         let state = unsafe {
@@ -153,9 +156,10 @@ impl QState {
         match state {
             sys::RDNA2_FE_CQ_DONE => Some(0),
             sys::RDNA2_FE_CQ_DEAD => {
-                // The one EIO no other line names: a reset dropped this work.
+                // The one EIO no other line names: a reset dropped this work, or a wave
+                // kill for another queue of its VM took it.
                 println!(
-                    "atrium_gpu_amd_rdna2: fe: {} queue: work {:#x} failed EIO: dropped by an engine or GPU reset",
+                    "atrium_gpu_amd_rdna2: fe: {} queue: work {:#x} failed EIO: dropped by an engine or GPU reset, or its VM's waves were killed",
                     if self.copy { "copy" } else { "compute" },
                     seq
                 );

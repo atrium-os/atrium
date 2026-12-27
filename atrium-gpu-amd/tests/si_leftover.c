@@ -96,6 +96,9 @@
  *          queues, and a queue the hang check killed, are not charged; of
  *          ten opened up front and closed one by one, the fourth is
  *          (control: inject 0x4000000);
+ *   killsib: two queues of one VM, both hung; one is closed, or killed by
+ *          the hang check: the other's job reads EIO, never done, and that
+ *          queue runs on (control: inject 0x40000000, it reads done);
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1624,6 +1627,135 @@ kill_charge(uint32_t a, uint32_t family, const char *name)
 	kill_front(a + 4, family, name);
 }
 
+/* An errno keeps a syncobj for good: a new one for c, or -1 with errno. */
+static int
+cl_new_so(struct cl *c)
+{
+	struct atrium_gpu_syncobj_create sc;
+
+	memset(&sc, 0, sizeof(sc));
+	c->so = -1;
+	c->value = 0;
+	if (ioctl(c->dev, ATRIUM_GPU_IOC_SYNCOBJ_CREATE, &sc) != 0)
+		return (-1);
+	c->so = (int)sc.out_fd;
+	return (0);
+}
+
+/* A second queue of a's client on a's VM, with a syncobj of its own; it
+ * shares a's BOs. 0 or an errno. */
+static int
+sib_open(const struct cl *a, struct cl *b, uint32_t family)
+{
+	struct atrium_gpu_queue_create qc;
+
+	*b = *a;
+	b->q = b->so = -1;
+	memset(&qc, 0, sizeof(qc));
+	qc.struct_size = sizeof(qc);
+	qc.family_id = family;
+	if (ioctl(a->vm, ATRIUM_GPU_IOC_QUEUE_CREATE, &qc) != 0)
+		return (errno);
+	b->q = qc.out_queue_fd;
+	return (cl_new_so(b) != 0 ? errno : 0);
+}
+
+/*
+ * Two queues of one VM. The wave kill that stops one (its close, or the
+ * hang check) takes the other's running job too: that job must read EIO,
+ * soon after the kill, never done, while one that had finished before the
+ * kill stays done, and the queue still runs new work. An account a case.
+ */
+static void
+kill_siblings(void)
+{
+	static const struct { const char *tok, *what; int ga, gb, check; }
+	    t[4] = {
+	    { "sib-cs-cs", "a compute queue closed, a compute queue beside it",
+		0, 0, 0 },
+	    { "sib-gfx-cs", "a graphics queue closed, a compute queue beside it",
+		1, 0, 0 },
+	    { "sib-cs-gfx", "a compute queue closed, a graphics queue beside it",
+		0, 1, 0 },
+	    { "sib-hang", "a compute queue the hang check killed, a compute "
+		"queue beside it", 0, 0, 1 } };
+	struct timespec t0;
+	struct cl a, b, early;
+	int i, fd, r, before, ja, jb, after, ok;
+	long ms;
+
+	for (i = 0; i < 4; i++) {
+		before = ja = jb = after = -1;
+		ms = -1;
+		memset(&a, 0, sizeof(a));
+		a.vm = a.q = a.so = a.code = a.ib = a.dst = -1;
+		b = early = a;
+		r = (fd = mint_uid(60041 + i)) < 0 ? errno : 0;
+		if (r == 0 && cl_open(&a, fd, t[i].ga ?
+		    ATRIUM_GPU_QUEUE_FAMILY_GFX :
+		    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+			r = errno;
+		if (r == 0)
+			r = sib_open(&a, &b, t[i].gb ?
+			    ATRIUM_GPU_QUEUE_FAMILY_GFX :
+			    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
+		/* On b's queue: finished before the kill, read after it. */
+		if (r == 0) {
+			early = b;
+			if (cl_new_so(&early) != 0)
+				r = errno;
+		}
+		if (r == 0 && (r = cl_pass(&early, 1, 0x51b00001u, 0)) == 0) {
+			usleep(200000);
+			r = cl_endless(&a);
+		}
+		if (r == 0 && t[i].check)
+			usleep(2000000);	/* b's own check is 2 s later */
+		if (r == 0) {
+			r = cl_endless(&b);
+			usleep(100000);
+		}
+		if (r == 0) {
+			if (t[i].check)
+				ja = cl_wait(&a, 10000);
+			else {
+				close(a.q);
+				a.q = -1;
+			}
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			jb = cl_wait(&b, 10000);
+			ms = ms_since(&t0);
+			before = cl_wait(&early, 1000);
+			close(b.so);
+			if (cl_new_so(&b) == 0)
+				after = cl_pass(&b, 1, 0x51b00002u, 1);
+		}
+		if (b.q >= 0)
+			close(b.q);
+		if (b.so >= 0)
+			close(b.so);
+		if (early.so >= 0 && early.so != b.so)
+			close(early.so);
+		cl_close(&a);
+		if (fd >= 0)
+			close(fd);
+		printf("RESULT: %s: %s: its job reads %s %ld ms after; the job "
+		    "before it %s; its next job %s\n", t[i].tok, t[i].what,
+		    jb == -1 ? "(not run)" : jb ? strerror(jb) : "DONE", ms,
+		    before == -1 ? "(not run)" : before ? strerror(before) :
+		    "done", after == -1 ? "(not run)" : after ? strerror(after) :
+		    "done");
+		ok = r == 0 && jb == EIO && ms < 1500 && before == 0 &&
+		    after == 0 &&
+		    (!t[i].check || ja == EIO);
+		check(ok, "killsib: the other queue's killed job reads EIO, and "
+		    "that queue runs on", "%s: setup %s, %s", t[i].what,
+		    r ? strerror(r) : "ok", jb == -1 ? "not run" : jb ?
+		    strerror(jb) : "DONE");
+		gate(t[i].tok, ok);
+	}
+}
+
 static int
 excl_only(const char *mode)
 {
@@ -2259,6 +2391,8 @@ excl_only(const char *mode)
 		hang_close_other();
 	} else if (strcmp(mode, "stuckclose") == 0) {
 		stuck_close();
+	} else if (strcmp(mode, "killsib") == 0) {
+		kill_siblings();
 	} else if (strcmp(mode, "killcharge") == 0) {
 		nwg = 1;
 		kill_charge(60001, ATRIUM_GPU_QUEUE_FAMILY_GFX, "gfx");
@@ -2274,7 +2408,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge or gq\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib or gq\n",
 		    mode);
 		return (2);
 	}

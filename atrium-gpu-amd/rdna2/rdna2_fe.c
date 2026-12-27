@@ -720,6 +720,7 @@ fe_vq_new(struct rdna2_softc *sc, struct rdna2_hq *q)
 		q->gfx = true;
 		q->live = true;
 		q->seq = q->ring->seq;	/* nothing of its own yet: done */
+		LIST_INSERT_HEAD(&sc->gq_vqs, q, vq_link);
 	}
 	mtx_unlock(&sc->hq_mtx);
 	return (err);
@@ -774,6 +775,7 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (killed && !owed)	/* a reset owed is charged by hq_mark_bad */
 		rdna2_kill_note(sc, q);
 	q->live = false;
+	LIST_REMOVE(q, vq_link);
 	/* The last client's stop frees the ring: q answers for itself now. */
 	KASSERT(q->ring_gen == sc->gq_gen, ("rdna2: stop: the shared ring was "
 	    "freed under a live client (%u, now %u)", q->ring_gen, sc->gq_gen));
@@ -1102,28 +1104,6 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 	free(q, M_RDNA2FE);
 }
 
-/* A virtual queue's submission: on the ring, its fence the queue's seq. */
-static int
-fe_vq_submit(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *ib,
-    u_int n, uint32_t *seq)
-{
-	int err;
-
-	mtx_lock(&sc->hq_mtx);
-	if (!q->live) {
-		mtx_unlock(&sc->hq_mtx);
-		return (EIO);
-	}
-	mtx_unlock(&sc->hq_mtx);
-	if ((err = rdna2_hq_submit_own(sc, q->ring, ib, n, seq, q->blame,
-	    q->blame_uid)) != 0)
-		return (err);
-	mtx_lock(&sc->hq_mtx);
-	q->seq = *seq;
-	mtx_unlock(&sc->hq_mtx);
-	return (0);
-}
-
 /*
  * One IB of `dw` dwords at `va` under `vmid`, then a fence. Before it the
  * kernel's ACQUIRE_MEM drops every cached line, whatever the IB asks for:
@@ -1152,7 +1132,8 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	((struct rdna2_hq *)q)->ran_gen = sc->gpu_resets + 1;
 	mtx_unlock(&sc->hq_mtx);
 	if (((struct rdna2_hq *)q)->ring != NULL)
-		return (fe_vq_submit(sc, q, ib, n, seq));
+		return (rdna2_hq_submit_own(sc, ((struct rdna2_hq *)q)->ring,
+		    ib, n, seq, q));
 	return (rdna2_hq_submit(sc, q, ib, n, seq));
 }
 
@@ -1717,8 +1698,9 @@ rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 
 /*
  * Submission `seq` of a compute queue: RDNA2_FE_CQ_DEAD if a GPU reset
- * dropped it (checked first: later work lands with higher sequences),
- * RDNA2_FE_CQ_DONE once its fence landed, else pending.
+ * dropped it (checked first: later work lands with higher sequences), or
+ * its fence landed but a wave kill for another queue of its VM took work of
+ * it; RDNA2_FE_CQ_DONE once its fence landed, else pending.
  */
 bool
 rdna2_fe_gfx_on(struct rdna2_softc *sc)
@@ -1729,10 +1711,14 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
-	if (rdna2_hq_dead(sc, fe_q_hw(sc, q), seq))
+	struct rdna2_hq *hw = fe_q_hw(sc, q);
+
+	if (rdna2_hq_dead(sc, hw, seq))
 		return (RDNA2_FE_CQ_DEAD);
-	return (rdna2_hq_done(fe_q_hw(sc, q), seq) ? RDNA2_FE_CQ_DONE :
-	    RDNA2_FE_CQ_PENDING);
+	if (!rdna2_hq_done(hw, seq))
+		return (RDNA2_FE_CQ_PENDING);
+	return (rdna2_hq_killed(sc, q, seq) ? RDNA2_FE_CQ_DEAD :
+	    RDNA2_FE_CQ_DONE);
 }
 
 void *
