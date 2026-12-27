@@ -1219,8 +1219,8 @@ stay); another VMID's is left for the service task (`fault_other`). A known narr
 another VM's fault that latches between that read and the clear is wiped from
 the status register. The client's
 queue is lost either way and refuses new work. Without the fence a GPU reset
-is owed (branch
-`rdna2-no-resetq`, not built yet; before it every hung graphics queue the
+is owed (run
+igpu-20261227T143511Z-gfxhang; before it every hung graphics queue the
 hang check found cost one, since the reset unmap never worked).
 `si_leftover gfxhang` checks it for a hang and a fault; its control is
 inject 0x8. A queue that will not stop or reset sets `gq_bad`, and

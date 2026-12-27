@@ -1,0 +1,18 @@
+RESULT: gfxhang hang: setup ok; the job reads Device busy after 1504 ms; the other queue's Device busy; gpu_resets 0 -> 1, hang_kills 0 -> 0, ih_faults 0 -> 0, fault_left -1 -> -1 (another VMID's -1 -> -1); the next graphics queue's job Device busy (step its queue), 0 of 1024 words right
+PASS: lds-cu gfxhang: the graphics job reads EIO, for the reason meant (hang: 5 after 1504 ms, faults +0)
+GATE gfxhang-eio PASS
+FAIL: lds-cu gfxhang: killed without a GPU reset, and counted (hang: 0 -> 1, hang_kills +0)
+GATE gfxhang-noreset FAIL
+FAIL: lds-cu gfxhang: another queue's running work is untouched (hang: 5)
+GATE gfxhang-other FAIL
+FAIL: lds-cu gfxhang: the next graphics queue's job is right, with no fault left latched (hang: 16 at its queue, 0 words, fault_left +0)
+GATE gfxhang-next FAIL
+si_leftover gfxhang: FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_resets: 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.gq_close: 0
+dev.atrium_gpu_amd_rdna2.0.hang_kills: 0
+dev.atrium_gpu_amd_rdna2.0.kill_charges: 0
+dev.atrium_gpu_amd_rdna2.0.reset_charges: 1
+dev.atrium_gpu_amd_rdna2.0.charge_uid: 60051
