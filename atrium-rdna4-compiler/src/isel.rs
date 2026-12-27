@@ -1363,6 +1363,12 @@ impl<'a> Isel<'a> {
                             return Ok((vx, k as i32));
                         }
                         // `off` may be address-only (never materialised).
+                        // A 32-bit add is exact here: `vx` is the 32-bit
+                        // offset into a binding whose 64-bit base is SADDR
+                        // (PhysicalGlobal addresses never come through
+                        // address()), so it wraps as GIR's own 32-bit offset
+                        // arithmetic does; only offset + k >= 4 GiB, past
+                        // any binding, differs from the immediate form.
                         let t = O::R(self.vreg(Class::V, 1), 0);
                         self.valu("V_ADD_NC_U32", t, vec![vx, O::Imm(k)], 0);
                         return Ok((t, 0));
