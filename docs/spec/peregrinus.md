@@ -826,8 +826,12 @@ other jail's. Without it every name stayed until reboot, since `base` can make t
   (Shankar: per-class value): `[class_commit_percent]` in `etc/jaild.policy.toml` gives a
   system call class its own share, and ships with `windows = 100` and
   `windows-spawn = 100`. It says how much, not whether: only a machine whose
-  `[resource_control]` sets `commit_percent` gives any jail a commit limit, and a class
-  with no row takes the machine's value. With the machine at 200 in the cloud guest, the
+  `[resource_control]` sets `commit_percent` gives any jail a commit limit. A class row
+  can only lower the share: the smaller of it and the machine's value applies, because a
+  manifest can name some classes (`windows` is one) without consent and must not gain
+  commit that way. A class with no row, and a jail made with no system call class at
+  all, takes the machine's value. A row whose name is no sysfil profile stops the policy
+  from loading. With the machine at 200 in the cloud guest, the
   spawn check's jails got `swapuse:deny` equal to their limit (the 256 MiB program is
   refused at 208 MiB) and an image decoder worker's 256 MiB jail got 512 MiB. No machine
   sets `commit_percent` yet.
