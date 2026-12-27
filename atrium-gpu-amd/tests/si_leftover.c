@@ -81,6 +81,8 @@
  *   hangclose: a compute, then a graphics queue closed under an endless
  *          job: the job never reads done, and the next queue runs (also
  *          with kenv gfx_share 1: the shared ring's last client);
+ *   hangother: a graphics queue closed under an endless job, then another
+ *          account's: its job runs and it is not charged;
  *   gq:    (inject 0x1000) one graphics queue, cleaned on its own ring
  *          the old way: EIO, and dmesg says how many waves got in.
  *
@@ -1125,6 +1127,63 @@ hang_close(int fd, uint32_t family, const char *what)
 	cl_close(&c);
 }
 
+/*
+ * A's graphics queue closed with an endless job on it, then B, another
+ * account: B's job runs within HANG_OTHER_MS of A's close (a GPU reset A
+ * owes is over by then), and B is not charged for one (its second queue is
+ * made and runs too).
+ */
+#define HANG_OTHER_MS	2000
+static void
+hang_close_other(void)
+{
+	const char *what = "hangclose: another account after a stuck graphics "
+	    "queue closed";
+	long r0 = dev_sysctl("gpu_resets"), took[2] = { -1, -1 }, closed;
+	struct timespec t0;
+	struct cl a, b;
+	int fa, fb, i, r, rs[2] = { -1, -1 };
+
+	nwg = 1;
+	if ((fa = mint_fd()) < 0 || (fb = mint_fd()) < 0 ||
+	    cl_open(&a, fa, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+	    cl_endless(&a) != 0) {
+		check(0, what, "setup: %s", strerror(errno));
+		return;
+	}
+	usleep(300000);		/* it runs */
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	cl_close(&a);
+	closed = ms_since(&t0);
+	for (i = 0; i < 2; i++) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		do {
+			r = cl_open(&b, fb, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ?
+			    errno : 0;
+			if (r == 0)
+				rs[i] = cl_pass(&b, 0, 0, 1);
+			else
+				rs[i] = r;
+			took[i] = ms_since(&t0);
+			cl_close(&b);
+			if (r == EUSERS || r == EBUSY)
+				usleep(20000);
+		} while ((r == EUSERS || r == EBUSY) && ms_since(&t0) < 10000);
+	}
+	r = rs[0] == 0 && rs[1] == 0 && took[0] < HANG_OTHER_MS;
+	check(r, what, "B's first job %s after %ld ms (want < %d), its second "
+	    "queue's %s after %ld ms; gpu_resets %ld -> %ld",
+	    rs[0] ? strerror(rs[0]) : "ok", took[0], HANG_OTHER_MS,
+	    rs[1] ? strerror(rs[1]) : "ok", took[1], r0,
+	    dev_sysctl("gpu_resets"));
+	printf("RESULT: hangother: A's close took %ld ms; B's first job had "
+	    "run %ld ms after it returned, %ld ms after it began\n", closed,
+	    took[0], closed + took[0]);
+	gate("hang-other", r);
+	close(fa);
+	close(fb);
+}
+
 static int
 excl_only(const char *mode)
 {
@@ -1753,6 +1812,8 @@ excl_only(const char *mode)
 		    "hangclose: a compute queue closed under an endless job");
 		hang_close(fd, ATRIUM_GPU_QUEUE_FAMILY_GFX,
 		    "hangclose: a graphics queue closed under an endless job");
+	} else if (strcmp(mode, "hangother") == 0) {
+		hang_close_other();
 	} else if (strcmp(mode, "gq") == 0) {
 		struct cl c;
 		int r = 0;
