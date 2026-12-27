@@ -2716,7 +2716,10 @@ segment registers, `LTR`, `LIDT`), `Core::run_on` (go on on another stack),
 **The image.** `_start` boots, then goes on on the boot core's own stack
 (`on_own_stack`); `columen_trap` is the function the entry code calls. Two more
 smoke builds end in a fault made on purpose (`--smoke-undefined`,
-`--smoke-overflow`).
+`--smoke-overflow`). Later two more of the second kind: a started core's
+call stack (`--smoke-overflow-other`), and the stack the debug exception has
+for itself, which the kernel reaches by raising that exception from its own
+code (`--smoke-overflow-own`).
 
 **What ran.** `sh scripts/columen-smoke.sh`, now three boots and 28 checks: the
 stacks of 3 cores and the tables are made and loaded, the boot core runs on its own
@@ -4845,6 +4848,10 @@ Kernel spec §4.3a, core spec §4j.
   none is left out. A smoke image has the first started core write its
   counter back by a hundredth of a second (`--smoke-back`), and the machine
   stops with the line; every other boot says 0 counts.
+  The stop is after the fact (C-T-17, open): a core whose counter steps
+  forward fires its deadlines early until another core enters the kernel
+  after it and its count is seen below; with the other cores asleep and no
+  tick (kernel spec §8) nothing bounds how long that is.
 - No offset is kept per core and none applied: a core within the bound is
   taken as in step, and the kernel's deadlines are then wrong by the bound at
   most on such a core, which the ABI says (`COUNTER_STEP_PART`). The bound is far below what the boot's other waits
