@@ -828,7 +828,13 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
 		killed = true;
-		rdna2_hq_kill_vmid(sc, q->vmid);
+		if (q->blame != 0 &&
+		    (sc->turn_test & RDNA2_TURN_TEST_STUCK) != 0) {
+			sc->turn_test &= ~RDNA2_TURN_TEST_STUCK;
+			device_printf(sc->dev, "fe: turns_test: this close "
+			    "leaves the waves\n");
+		} else
+			rdna2_hq_kill_vmid(sc, q->vmid);
 		if (!fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
 			device_printf(sc->dev, "fe: VMID %u closed with work "
 			    "the shared graphics ring will not finish\n",

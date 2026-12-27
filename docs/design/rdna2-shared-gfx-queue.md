@@ -757,6 +757,22 @@ Both arms go in one kit, ahead of the rest of step (c). One module does both:
    interleaved.
 1 has a kit of its own, first; 2 to 4 share a boot, each with its own verdict.
 
+**The tests (commit 4, `si_leftover`, not compiled or run yet):**
+- `SI_TURN_FAMILY=gfx` runs the turn modes of boot 1 on graphics queues: 9.4's
+  rows, the order, and `turnslots` with 15 queues for apps.
+- `turndraw`: three accounts, 50 draws each, all three submitted before any is
+  waited for; every pixel and word right, the log in order.
+- `turnstate` (item 5): eight registers and predication, first within one
+  account (what does not stay there is reported as not shown), then across.
+  Controls: `turns_test` 0x20, 0x40 and 0x80.
+- `turnce`: the four constant engine cases above. Control: `turns_test` 0x100.
+- `turnring` (item 1, inject 8), `turnfree` (1b), `turnabab` (4), and
+  `turnlost`, which is `ringfail` for one owner's two clients. `ringfail`'s
+  control has no counterpart: a virtual queue's fence is no longer the ring's.
+- *Not written:* item 3, since the fourth kill bans the account, so five need
+  the driver's self-test; item 6 with a draw as the writer; and `SET_BASE`
+  left by another owner, which `turnstate` does not read.
+
 **Settled in review:** the constant engine is halted, on the test above. An
 idle mapped ring is normal for GFXOFF; check that the sequence assumes no
 state survives a GFXOFF exit, and that a doorbell wakes it. The switch
