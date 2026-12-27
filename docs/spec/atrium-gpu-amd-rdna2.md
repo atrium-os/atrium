@@ -440,6 +440,12 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   slot must take a queue (`rdna2_hq_slots_check`), or the client node is not
   made (inject 0x8000000 fails the last one); root's sysctl
   `slot_check` reads 0 if all did, else the first slot that failed. Test: `si_leftover slots`.
+  Selecting queue k + 4 reads queue k's registers, on all 15 slots (run
+  igpu-20261227T164012Z-turns), so a queue number past the table's can reach a
+  live queue. That fits the first failure seen, "pipe 0 queue 4 would not
+  drain before programming" (igpu-20261225T080932Z): pipe 0 queue 0 is the
+  KIQ's. It does not explain why pipe 3 queue 7 never read ACTIVE while pipe 3
+  queue 3 was idle (igpu-20261227T154730Z).
   Compute family, priority 0, kernel mode only (`USER_MODE` is
   `EOPNOTSUPP`: no MES). `QUEUE_SUBMIT` runs one IB under the VM's VMID,
   then a fence, with up to 16 out-syncobj points; in-dependencies are
