@@ -300,6 +300,11 @@ pub trait Device {
     fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         None
     }
+    /// How long the last scene pass timed took, in microseconds; `None`
+    /// if nothing is timed or none has run.
+    fn last_scene(&self) -> Option<u64> {
+        None
+    }
     /// The last scene pass as it is shown: four bytes a pixel, rows top to
     /// bottom, sRGB-encoded red, green and blue clamped to 0..=1, then 255.
     /// A device with no target of its own for it encodes its colour here.

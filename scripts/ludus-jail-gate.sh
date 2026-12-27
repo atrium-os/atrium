@@ -460,6 +460,21 @@ install -m 0644 shaders/*.spv "$tree/shaders/"
 # With LUDUS_GATE_DIRECT_MAP=1 (iGPU only) the worker maps host-visible
 # memory from its executor's BO, and so does the executor's bundle below.
 [ "${LUDUS_GATE_DIRECT_MAP:-0}" != 1 ] || : >"$tree/direct-map"
+# For a measurement of where the scene pass's time goes
+# (LUDUS_GATE_SCENE_PROBE=1, with a big play and LUDUS_GATE_READBACK_COMPARE=2):
+# the big play's worker, known by its extent, draws with parts of its
+# stages left out in turn and says each one's time. Its pictures are
+# wrong on purpose; the other plays' workers draw as usual.
+case ${LUDUS_GATE_SCENE_PROBE:-0} in
+0) ;;
+1)
+    [ -n "${LUDUS_GATE_BIG_PLAY:-}" ] && [ "${LUDUS_GATE_READBACK_COMPARE:-0}" = 2 ] ||
+        gate_abort "LUDUS_GATE_SCENE_PROBE needs LUDUS_GATE_BIG_PLAY and LUDUS_GATE_READBACK_COMPARE=2"
+    case $LUDUS_GATE_BIG_PLAY in *[!0-9x]*) gate_abort "LUDUS_GATE_BIG_PLAY takes WIDTHxHEIGHT" ;; esac
+    echo "$LUDUS_GATE_BIG_PLAY" >"$tree/scene-probe"
+    ;;
+*) gate_abort "LUDUS_GATE_SCENE_PROBE takes 0 or 1" ;;
+esac
 # Or, with 2: frames read back as shown only, and the parts of handing each
 # to the compositor timed (copies, the write, the wait for its answer).
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 2 ] || echo hand-over >"$tree/readback-compare"
@@ -1566,7 +1581,7 @@ if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
     [ ! -s "$output/limend-big.log" ] ||
-        grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
+        grep -h -E 'readback-us|hand-over-us|parts-us|probe-us|probing|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true

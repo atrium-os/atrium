@@ -194,6 +194,8 @@ pub struct Vulkan {
     /// each scene pass's copies as a submission of their own, and each read
     /// of the shown bytes. The latest `PARTS_KEPT` of each.
     parts: Option<[Vec<u64>; 4]>,
+    /// The last scene pass timed, in microseconds.
+    last_scene: Option<u64>,
 }
 
 impl Vulkan {
@@ -298,6 +300,7 @@ impl Vulkan {
             rendered: false,
             read_as: None,
             parts: None,
+            last_scene: None,
         };
         this.build_target(family)?;
         Ok(this)
@@ -1591,6 +1594,9 @@ impl Vulkan {
             run()?;
             took[if split { 2 } else { usize::from(!pipeline.shadow) }] = Some(began.elapsed());
         }
+        if let (Some(_), Some(scene)) = (self.parts.as_ref(), took[1]) {
+            self.last_scene = Some(u64::try_from(scene.as_micros()).unwrap_or(u64::MAX));
+        }
         if let Some(parts) = self.parts.as_mut() {
             for (kept, took) in parts.iter_mut().zip(took) {
                 if let (Some(took), true) = (took, kept.len() < PARTS_KEPT) {
@@ -2262,6 +2268,10 @@ impl Device for Vulkan {
 
     fn time_parts(&mut self) {
         self.parts = Some(Default::default());
+    }
+
+    fn last_scene(&self) -> Option<u64> {
+        self.last_scene
     }
 
     fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {

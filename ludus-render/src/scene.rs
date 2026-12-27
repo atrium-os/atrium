@@ -307,6 +307,9 @@ pub struct Renderer<D: Device> {
     far_radii: [Option<f64>; 2],
     /// Shadow passes drawn, and frames that kept the map they had.
     shadow_passes: (u64, u64),
+    /// For a measurement: the scene pass's times with each of
+    /// [`PROBES`] in turn, a run of frames each.
+    probe: Option<Vec<Vec<u64>>>,
     /// How far from the eye shadows reach when everything placed is wider
     /// than the eye can see that far; `None` keeps everything in the map.
     shadow_distance: Option<f64>,
@@ -759,6 +762,30 @@ fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]], normals: &[[f32; 3]], skin
 }
 
 /// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
+/// What [`Renderer::probe`] leaves out of the scene pass's stages in
+/// turn, as the bits `scene.frag` reads: nothing; the sun's shadow maps;
+/// the lights; the spots' shadow maps alone; a finish's formula (plain
+/// diffuse in its place); a finish's textures; the encoding of the
+/// shown colour; and everything, one colour written for each pixel.
+pub const PROBES: [(&str, u8); 8] = [
+    ("whole", 0),
+    ("no-sun-maps", 1),
+    ("no-lights", 2),
+    ("no-spot-maps", 4),
+    ("no-formula", 8),
+    ("no-textures", 16),
+    ("no-encoding", 32),
+    ("nothing", 64),
+];
+/// How many frames in a row are drawn with one of them, how many of
+/// those are not timed, and the most kept of each.
+pub const PROBE_RUN: u64 = 20;
+pub const PROBE_SETTLE: u64 = 4;
+const PROBE_KEPT: usize = 4096;
+/// Where the frame's constants hold the bits: the fourth number of the
+/// way the camera looks.
+const PROBE_AT: usize = 140;
+
 fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>, further: &[SunView], extent: (u32, u32)) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
     let mut out = Vec::with_capacity(320);
@@ -1035,6 +1062,7 @@ impl<D: Device> Renderer<D> {
             far_maps: Vec::new(),
             far_radii: [None; 2],
             shadow_passes: (0, 0),
+            probe: None,
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
             shadow_cut: 0,
@@ -1103,6 +1131,34 @@ impl<D: Device> Renderer<D> {
         self.shadow_distance = metres.map(f64::from).filter(|d| d.is_finite() && *d > 0.0);
         self.shadow_radius = None;
         self.far_radii = [None; 2];
+    }
+
+    /// For a measurement, never for a picture to be looked at: from now
+    /// on the scene pass is drawn with parts of its stages left out in
+    /// turn, [`PROBE_RUN`] frames each of [`PROBES`], and timed (which
+    /// [`Renderer::time_parts`] turns on). The frames drawn are wrong on
+    /// purpose wherever a part is left out.
+    pub fn probe(&mut self) {
+        self.time_parts();
+        self.probe = Some(vec![Vec::new(); PROBES.len()]);
+    }
+
+    /// What [`Renderer::probe`] found: for each of [`PROBES`] its name,
+    /// how many scene passes were timed with it, and their 10th
+    /// percentile, median and 90th percentile in microseconds.
+    pub fn probed(&self) -> Option<Vec<(&'static str, usize, [u64; 3])>> {
+        let times = self.probe.as_ref()?;
+        Some(
+            PROBES
+                .iter()
+                .zip(times)
+                .map(|((name, _), times)| {
+                    let mut t = times.clone();
+                    t.sort_unstable();
+                    (*name, t.len(), [1, 5, 9].map(|tenths| t.get(t.len() * tenths / 10).copied().unwrap_or(0)))
+                })
+                .collect(),
+        )
     }
 
     /// How many shadow passes were drawn, and how many frames with a sun
@@ -1553,6 +1609,8 @@ impl<D: Device> Renderer<D> {
         // Small meshes are a few hundred bytes and are not retained between
         // frames; they are sent again each time and released after the pass.
         let mut transient = Vec::new();
+        // A probing renderer draws this frame with one of `PROBES`.
+        let probing = self.probe.as_ref().map(|_| usize::try_from((self.frame / PROBE_RUN) % PROBES.len() as u64).unwrap_or(0));
         let result = (|| {
             for (mesh, surface) in &snapshot.surfaces {
                 let vertices = vertices(&mesh.positions, &[], &[], &[]);
@@ -2053,17 +2111,28 @@ impl<D: Device> Renderer<D> {
                     }
                 }
             };
+            let mut frame_constants = frame_constants(snapshot, view.as_ref(), &further, self.device.extent());
+            if let (Some(which), Some(bits)) = (probing, frame_constants.get_mut(PROBE_AT..PROBE_AT + 4)) {
+                bits.copy_from_slice(&f32::from(PROBES[which].1).to_le_bytes());
+            }
             self.device.render(&Pass {
                 pipeline: self.pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
-                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent()),
+                frame_constants: &frame_constants,
                 draws: &draws,
                 show: show.as_ref(),
                 lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),
                 far_shadows,
             })
         })();
+        if let (Some(which), Some(times), Some(took), true) = (probing, self.probe.as_mut(), self.device.last_scene(), result.is_ok()) {
+            // The first frames after a change are left out: they may
+            // still be paying for the one before.
+            if self.frame % PROBE_RUN >= PROBE_SETTLE && times[which].len() < PROBE_KEPT {
+                times[which].push(took);
+            }
+        }
         for buffer in transient {
             self.device.destroy_buffer(buffer);
         }

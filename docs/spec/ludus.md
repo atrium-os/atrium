@@ -3167,6 +3167,32 @@ picture as it was, which the reference tests hold it to.
   changes. Finishes alike in everything but which textures they name
   no longer share their sixty-four bytes. llvmpipe: M1 27 of 27, M2 22
   of 22. Not yet timed on the iGPU.
+- **A probe, to find where the time goes.** The iGPU has no profiler:
+  a boot can time a pass and nothing finer (the driver side's word).
+  So a renderer told to probe (`Renderer::probe`, `PROBES`) draws runs
+  of twenty frames with one part of its stages left out in each run,
+  by bits in the frame's constants that are zero in any frame drawn to
+  be looked at, and keeps the scene pass's time for each: the whole
+  stage; without the sun's shadow maps; without the lights; without
+  the spots' shadow maps; with plain diffuse in place of a finish's
+  formula; without a finish's textures; without the encoding of the
+  shown colour; and with nothing but one colour written. The
+  differences from the whole are what each part costs, taken in one
+  play, a few frames apart, so the host's other work falls on all
+  alike. The first four frames of a run are not timed. In a gate,
+  `LUDUS_SCENE_PROBE=1` (with the big play and
+  `LUDUS_READBACK_COMPARE=2`) puts the big play's extent in the
+  worker bundle's `scene-probe`; only a worker of that extent probes,
+  so the gate's other plays and their pictures are as ever, and the
+  worker prints a `probe-us` line for each part. The pictures of a
+  probing play are wrong on purpose. The test
+  `a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does`
+  holds the whole run's frame to the usual frame bit for bit and each
+  other to changing at least 500 pixels of a scene that has that part.
+  The branches cost a few scalar instructions a wave (the driver
+  side's reading of the compiled stage); they stay in the stages until
+  the measuring is done and are then to be taken out or kept on
+  Shankar's word.
 - `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
   fragment shader's machine code size and registers a pixel for the
   iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no

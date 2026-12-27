@@ -2647,6 +2647,57 @@ fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone
     fresco_3d::LightParams { spot: 1, direction: towards.map(|x| x / long), cone, ..lamp(position, power, range) }
 }
 
+/// The probe of a measurement: a renderer told to probe draws runs of
+/// frames with each part of its stages left out in turn and times them;
+/// with nothing left out its frame is the frame of a renderer that was
+/// never told, and each part left out changes the picture of a scene
+/// that has that part.
+#[test]
+fn a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does() {
+    let _alone = common::alone();
+    use ludus_render::{PROBES, PROBE_RUN, PROBE_SETTLE};
+    // No blended surface: a frame with one is shown by the show pass,
+    // which encodes it itself.
+    let mut scene = finished_scene();
+    scene.lights = vec![
+        fresco_3d::LightParams { shadow: 1, ..spot([-1.6, 1.4, 1.8], [1.1, -1.1, -1.4], [260., 220., 160.], 9.0, [0.5, 0.8]) },
+        lamp([0.0, -0.2, 1.2], [20., 15., 10.], 3.0),
+    ];
+    let mut plain = renderer();
+    plain.set_readback(ludus_render::device::Readback::Shown);
+    let usual = plain.render(&scene).unwrap().shown;
+    assert!(plain.probed().is_none());
+    drop(plain);
+    let mut renderer = renderer();
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    renderer.probe();
+    let mut differ = Vec::new();
+    for (which, (name, _)) in PROBES.iter().enumerate() {
+        let mut first = Vec::new();
+        for frame in 0..PROBE_RUN {
+            let shown = renderer.render(&scene).unwrap().shown;
+            if frame == 0 {
+                first = shown;
+            }
+        }
+        assert_eq!(first.len(), usual.len(), "{name}");
+        let changed = first.chunks_exact(4).zip(usual.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        differ.push(changed);
+        if which == 0 {
+            assert_eq!(changed, 0, "a probing renderer's whole frame is not the usual one");
+        } else {
+            assert!(changed > 500, "leaving out {name} changed {changed} pixels");
+        }
+    }
+    let probed = renderer.probed().unwrap();
+    drop(renderer);
+    common::say(&format!("probe: pixels changed {differ:?}; timed {probed:?}"));
+    assert_eq!(probed.len(), PROBES.len());
+    for (name, count, _) in probed {
+        assert_eq!(count as u64, PROBE_RUN - PROBE_SETTLE, "{name}");
+    }
+}
+
 #[test]
 fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them() {
     let _alone = common::alone();

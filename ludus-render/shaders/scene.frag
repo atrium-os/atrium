@@ -262,7 +262,7 @@ vec3 lamplight(vec3 n, vec3 facing, vec3 base, float metallic, float roughness, 
 vec3 lamplight(vec3 n, vec3 facing) {
 #endif
     vec3 sum = vec3(0.0);
-    if (!(f.cells.z > 0.0)) {
+    if (!(f.cells.z > 0.0) || (int(f.forward.w) & 2) != 0) {
         return sum;
     }
     float depth = dot(rel, f.forward.xyz);
@@ -282,7 +282,7 @@ vec3 lamplight(vec3 n, vec3 facing) {
             int number = int(k == 0 ? four.x : k == 1 ? four.y : k == 2 ? four.z : four.w);
             vec3 arriving;
             vec3 to;
-            if (lamp(number, arriving, to) && dot(facing, to) > 0.0 && unhidden(number, facing)) {
+            if (lamp(number, arriving, to) && dot(facing, to) > 0.0 && ((int(f.forward.w) & 4) != 0 || unhidden(number, facing))) {
 #ifdef FINISH
                 sum += lit_by(base, metallic, roughness, n, to_eye, to) * arriving;
 #else
@@ -292,6 +292,13 @@ vec3 lamplight(vec3 n, vec3 facing) {
         }
     }
     return sum;
+}
+#endif
+#ifndef SURFACE
+// For a measurement only (`Renderer::probe`): bits that leave a part of
+// this stage out, zero in any frame drawn to be looked at.
+bool left_out(int bit) {
+    return (int(f.forward.w) & bit) != 0;
 }
 #endif
 layout(location = 0) out vec4 colour;
@@ -320,6 +327,14 @@ vec4 levelled(sampler2D image, vec2 st, vec2 sx, vec2 sy) {
 
 #endif
 void main() {
+#ifndef SURFACE
+    if (left_out(64)) {
+        colour = vec4(d.reflectance, 1.0);
+        visibility = uvec2(d.id, 0u);
+        shown = vec4(d.reflectance, 1.0);
+        return;
+    }
+#endif
     // The triangle's own normal, turned to face the eye: surfaces have two
     // sides.
     vec3 facing = normalize(cross(dFdx(rel), dFdy(rel)));
@@ -347,7 +362,13 @@ void main() {
     if (f.sun_direction.w > 0.0 && cosine > 0.0 && dot(facing, f.sun_direction.xyz) > 0.0) {
 #endif
         vec4 s = f.shadow_from_rel * vec4(rel + facing * f.shadow_bias.x, 1.0);
-        float nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
+        float nearest = 1.0;
+#ifndef SURFACE
+        if (!left_out(1))
+#endif
+        {
+            nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
+        }
         // A map fitted near the eye reaches only so far: over the last of
         // that distance its shadows fade out (z: one over the fade's
         // length, w: where it begins; zeros for a map of everything).
@@ -357,7 +378,7 @@ void main() {
         // reads the first alone.
         float beyond = 1.0;
 #ifndef SURFACE
-        if (faded > 0.0) {
+        if (faded > 0.0 && !left_out(1)) {
             beyond = sun_beyond(facing);
         }
 #endif
@@ -400,18 +421,18 @@ void main() {
     }
 #endif
     vec4 based = vec4(1.0);
-    if (m.named.w > 0.0) {
+    if (m.named.w > 0.0 && !left_out(16)) {
         based = levelled(base, st, sx, sy);
     }
     vec3 colour_here = reflectance * based.rgb;
     float there = m.sheer.x * based.a;
     vec4 measured = vec4(1.0);
-    if (m.named.x > 0.0) {
+    if (m.named.x > 0.0 && !left_out(16)) {
         measured = levelled(measures, st, sx, sy);
     }
     float metallic = m.numbers.x * measured.b;
     float roughness = m.numbers.y * measured.g;
-    if (m.emissive.w > 0.0) {
+    if (m.emissive.w > 0.0 && !left_out(16)) {
         // The triangle's directions of growing u and growing v, from how
         // position and coordinates change across the screen: the pair
         // that explains both changes (`mapped_normal` in the reference).
@@ -443,19 +464,24 @@ void main() {
         }
     }
     float open = 1.0;
-    if (m.named.y > 0.0) {
+    if (m.named.y > 0.0 && !left_out(16)) {
         open = 1.0 + m.numbers.w * (levelled(opening, st, sx, sy).r - 1.0);
     }
     vec3 glowing = m.emissive.rgb;
-    if (m.named.z > 0.0) {
+    if (m.named.z > 0.0 && !left_out(16)) {
         glowing *= levelled(glow, st, sx, sy).rgb;
     }
 #endif
     vec3 to_eye = -normalize(rel);
-    vec3 sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
-    // The frame's sun is already divided by pi, for the plain surface.
-    sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
-    sent += lamplight(n, facing, colour_here, metallic, roughness, to_eye);
+    vec3 sent;
+    if (left_out(8)) {
+        sent = colour_here * (f.environment.rgb * open + f.sun_irradiance.rgb * (max(dot(n, f.sun_direction.xyz), 0.0) * sunlit));
+    } else {
+        sent = under_sky(colour_here, metallic, roughness, n, to_eye) * f.environment.rgb * open;
+        // The frame's sun is already divided by pi, for the plain surface.
+        sent += lit_by(colour_here, metallic, roughness, n, to_eye, f.sun_direction.xyz) * f.sun_irradiance.rgb * (PI * sunlit);
+        sent += lamplight(n, facing, colour_here, metallic, roughness, to_eye);
+    }
     sent += glowing;
 #ifdef SHEER
     // A blended surface: its colour times how much of it is there, for
@@ -474,4 +500,9 @@ void main() {
     vec3 c = clamp(lit.rgb, 0.0, 1.0);
     vec3 curve = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
     shown = vec4(mix(12.92 * c, curve, step(vec3(0.0031308), c)), 1.0);
+#ifndef SURFACE
+    if (left_out(32)) {
+        shown = vec4(c, 1.0);
+    }
+#endif
 }

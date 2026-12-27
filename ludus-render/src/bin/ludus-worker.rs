@@ -343,6 +343,19 @@ fn main() -> io::Result<()> {
     if hand_over {
         renderer.time_parts();
     }
+    // And one that holds the file `scene-probe`, naming this worker's
+    // own extent as WIDTHxHEIGHT, draws its scene passes with parts of
+    // their stages left out in turn, to time each: wrong pictures on
+    // purpose, for a measurement alone. A worker of any other extent
+    // draws as usual, so one bundle serves a gate's other plays.
+    let probe = std::env::current_exe().ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("scene-probe")))
+        .and_then(|mark| std::fs::read_to_string(mark).ok())
+        .is_some_and(|extent| extent.trim() == format!("{width}x{height}"));
+    if probe {
+        eprintln!("ludus-worker: probing the scene pass at {width}x{height}");
+        renderer.probe();
+    }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
             last = Some(frame.colour.clone());
@@ -372,6 +385,9 @@ fn main() -> io::Result<()> {
         eprintln!(
             "ludus-worker: parts-us shadow {shadows} {shadow} scene {scenes} {scene} copy {copies} {copy} read {reads} {read}"
         );
+    }
+    for (name, count, [low, median, high]) in renderer.probed().unwrap_or_default() {
+        eprintln!("ludus-worker: probe-us {name} {count} median {median} p10 {low} p90 {high}");
     }
     if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {
         eprintln!(

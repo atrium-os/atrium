@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 27
+gate_begin ludus-m1 28
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -145,6 +145,8 @@ ran "a spot that casts shadows is kept from what is hidden from it, four to a sc
     a_scene_takes_four_spots_that_cast_shadows_and_no_fifth
     a_spot_that_casts_shadows_is_kept_from_what_a_panel_hides_and_one_that_casts_none_is_not
     spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them"
+ran "a renderer told to probe leaves each part of its stages out in turn, and no other does" "
+    a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does"
 ran "the sun's further maps shadow what is past the first, to ten times the shadow distance" "
     boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps"
 ran "an unsupported feature is refused by name" "
