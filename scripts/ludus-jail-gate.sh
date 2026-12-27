@@ -226,6 +226,10 @@ case ${LUDUS_GATE_ONLY_RUNS:-0} in
     ;;
 *) gate_abort "LUDUS_GATE_ONLY_RUNS takes 0 to 10, not $LUDUS_GATE_ONLY_RUNS" ;;
 esac
+# The runner of some tests is an app's entry in that comparison alone: a
+# kit that holds it or its list for any other run is refused.
+[ "$only" != 0 ] || { [ ! -e only.txt ] && [ ! -e bin/ludus-fixture-only ]; } ||
+    gate_abort "the kit holds only.txt or bin/ludus-fixture-only, and this run is no comparison"
 # The arm with the driver's export for discarding shaders turned off, for
 # that comparison alone (LUDUS_GATE_NO_KILL_EXPORT=1): never a setting of
 # a run that is to pass.

@@ -320,6 +320,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         # Or only some of the reference tests, several times
         # (LUDUS_ONLY_TESTS=name,name with LUDUS_ONLY_RUNS and
         # LUDUS_ONLY_EXPECT=pass|fail): one arm of a comparison.
+        rm -f "$stage/jail/only.txt" "$stage/jail/bin/ludus-fixture-only"
         if [ -n "${LUDUS_ONLY_TESTS:-}" ]; then
             case ${LUDUS_ONLY_RUNS:-} in [1-9] | 10) ;; *) gate_abort "LUDUS_ONLY_TESTS needs LUDUS_ONLY_RUNS, 1 to 10" ;; esac
             case ${LUDUS_ONLY_EXPECT:-} in pass | fail) ;; *) gate_abort "LUDUS_ONLY_TESTS needs LUDUS_ONLY_EXPECT=pass or fail" ;; esac
