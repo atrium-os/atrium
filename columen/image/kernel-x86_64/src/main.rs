@@ -156,6 +156,12 @@ impl Platform for Machine {
     fn order_otherwise(&mut self) {
         self.core.order_by_rdtscp();
     }
+    fn msr_if_there(&self, number: u32) -> Option<u64> {
+        self.core.msr_if_there(number)
+    }
+    fn set_msr_if_taken(&mut self, number: u32, value: u64) -> bool {
+        self.core.set_msr_if_taken(number, value)
+    }
     #[cfg(feature = "smoke")]
     fn waived(&self) -> &'static [columen_hal::features::Feature] {
         &columen_hal::features::SMOKE_WAIVED
@@ -1694,6 +1700,52 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
         };
         let _ = writeln!(serial, "COLUMEN-TEST refused-state {result}");
     }
+    // A register no processor has: the read and the write are
+    // refused, and the kernel goes on from both.
+    #[cfg(feature = "test")]
+    {
+        const NONE: u32 = 0x8000_0000;
+        let read = local.hw.cpu().msr_if_there(NONE);
+        let wrote = local.hw.cpu_mut().set_msr_if_taken(NONE, 0);
+        let there = local
+            .hw
+            .cpu()
+            .msr_if_there(columen_hal::features::control::EFER);
+        let result = if read.is_none() && !wrote && there.is_some() {
+            "ok"
+        } else {
+            "FAILED"
+        };
+        let _ = writeln!(serial, "COLUMEN-TEST refused-register {result}");
+    }
+    // What the look at the register for the counter's adjustment
+    // costs an entry (review finding C-T-17): under a hypervisor a
+    // read of that register may leave the guest. Two readings of
+    // the counter with nothing between them are the measure's own
+    // cost.
+    #[cfg(feature = "test")]
+    if local.hw.counter_watched() {
+        const LOOKS: u64 = 1024;
+        let (mut least, mut sum, mut bare) = (u64::MAX, 0u64, u64::MAX);
+        for _ in 0..LOOKS {
+            let from = local.hw.cpu().time();
+            let between = local.hw.cpu().time();
+            let stands = local.hw.counter_stands();
+            let to = local.hw.cpu().time();
+            let took = to.wrapping_sub(between);
+            least = least.min(took);
+            sum = sum.saturating_add(took);
+            bare = bare.min(between.wrapping_sub(from));
+            if !stands {
+                break;
+            }
+        }
+        let _ = writeln!(
+            serial,
+            "columen: TEST a look at the time counter's adjustment took {least} counts at least, {} on average; two readings lie {bare} apart",
+            sum / LOOKS
+        );
+    }
     #[cfg(feature = "smoke-undefined")]
     {
         let _ = writeln!(serial, "columen: TEST next, an instruction that is none");
@@ -2462,10 +2514,12 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         address: entered.fault_address(),
     };
     let restore = entered.recoverable();
+    let [read, write] = entered.refusable();
     let calls = entered.calls();
     let places = Places {
         restore: restore.at,
         refused: restore.failed,
+        registers: [(read.at, read.failed), (write.at, write.failed)],
         call: calls.call,
         call_32: calls.call_32,
         idle: start::idled(),

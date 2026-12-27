@@ -1181,6 +1181,14 @@ The kernel never kills anything by policy.
 
 #### 4.3a Faults as messages, as built (2026-12-24)
 
+**Decided (Shankar, 2026-12-27): the report carries no registers.** It stays the five
+words below. Whoever handles the fault reads the thread's registers with
+`Thread.ReadRegisters`, which asks for the owner's right on the thread's capability: a
+thread names its own fault endpoint, so the report goes to whoever the thread points at,
+and registers go only to a holder of the thread. A page fault's handler needs the address
+and the error code and nothing more. Trap dispatch for personalities (§5.2) is designed
+apart and may carry registers on its own terms.
+
 Built for the processor's faults and the two faults of a trap; the timeout
 endpoint is not part of it. Reviewed as a design before it was built (the
 review's answers are at the end).
