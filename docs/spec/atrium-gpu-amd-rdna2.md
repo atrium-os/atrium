@@ -2260,7 +2260,7 @@ does not see. Two arms for a later run, both with reuse on:
 `loader_graphics_instance_rows` with `INSTANCE_ROWS_LUDUS=1` is the test.
 It includes the grid pass, and `INSTANCE_ROWS_TIME=n` prints GPU times.
 
-#### A discard with nothing to export (2026-12-27, not yet run on a GPU)
+#### A discard with nothing to export (2026-12-27)
 
 A depth-only pass whose pixel shader discards (Ludus's `cut.frag`) had
 `SPI_SHADER_COL_FORMAT` 0, so no export memory. radv
@@ -2269,8 +2269,11 @@ and kill does not work. Such a draw now gets 32_R there and in
 `SX_PS_DOWNCONVERT`, over a COLOR_32 FLOAT MRT0, with `CB_SHADER_MASK` 0
 and the CB off, and the shader ends in a NULL export carrying the valid
 mask, as radv's. GFX12 already did this. It is the likely cause of Ludus's
-two failing cut-out shadow tests (igpu-42), unproven until a boot passes
-them with it on and fails them with it off. Ludus's software run with a shadow
+failing cut-out shadow tests: in igpu-20261227T085544Z-bootnext all 34
+reference tests pass with it on, and with it off the three cut-out ones fail
+in 3 of 3 runs, two with igpu-42's own counts. With it off the discard does
+nothing at all: the fixture's 8-pixel squares, whole waves discarded, are
+written too, not only the mixed waves of the checkerboard. Ludus's software run with a shadow
 shader that never discards fails the same two tests by almost the same
 counts (17,222 and 14,151 pixels against 17,233 and 14,088), nearly all too
 dark. `loader_graphics_depth_discard` checks it alone: a checkerboard, 8-pixel
