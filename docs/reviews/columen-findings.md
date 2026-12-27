@@ -5436,7 +5436,20 @@ Review of 2de36fe (no High). Asked for and built:
     overflow image (C48-3, H3-1; its C-K-2 on this was raised on a
     wrong note of mine and withdrawn). The budget is half of the
     16 KiB call stack, so 7,800 leaves 392 bytes before the build
-    refuses and 8,584 before the page below. Owed (Low): the
+    refuses and 8,584 before the page below. (2026-12-27, built,
+    not reviewed: the deepest path is 6,568 bytes in the test
+    image, was 7,848, and 6,280 in the ordinary one, was 7,560,
+    so 1,624 before the build refuses. Nothing does less: the
+    traps that carry a message (`Send`, `Recv`, `ReplyRecv`, a
+    call on an endpoint) and every method but the five that take
+    capabilities away are made by functions of their own that
+    are never built into their caller, so the room they keep
+    for a message is no part of the stack of the calls that go
+    deepest in the kernel proper. `COLUMEN_FRAMES_PATH=1` makes
+    the check print the deepest path from each entry, a function
+    a line; the largest frames left on it are the trap's own
+    664, `from_program` 568, `entered` and `run_unsettled` 408
+    each.) Owed (Low): the
     overflow plant on a second core's call stack and on one of the
     fault stacks; a walk world that makes a large object and then
     several small ones, for C-Z-2's rule.

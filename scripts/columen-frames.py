@@ -31,6 +31,10 @@ stack was actually used, and the smoke boot compares it.
 
 With --planted, a fault is added to what was read, and the image must be
 refused: the build of an image runs each as this script's own control.
+
+With COLUMEN_FRAMES_PATH=1 in the environment, the deepest path from each
+entry is printed too, one function a line with the bytes of its own frame
+and of the deepest it can go.
 """
 import os
 import re
@@ -605,6 +609,23 @@ def main() -> int:
         if need > most // 2:
             print(f"columen-frames: {names[0]} can take {need} bytes of {what}, more than half of its {most}", file=sys.stderr)
             failed = True
+        # Asked for by COLUMEN_FRAMES_PATH=1: the deepest path from each
+        # entry, one function a line with its own frame, for whoever
+        # must take some of it away.
+        if os.environ.get("COLUMEN_FRAMES_PATH"):
+            depth = deep if never is None else without[never][0]
+            name, went = names[0], set()
+            while name is not None:
+                went.add(name)
+                print(f"    {frames[name]:6} {depth.get(name, 0):6} {name[:150]}")
+                # A circle's members are counted together and more
+                # than once (CYCLES): each is shown once, with what
+                # the whole circle and all below it take.
+                below = [
+                    c for c in direct[name]
+                    if c not in went and not (never is not None and re.search(never, c))
+                ]
+                name = max(below, key=lambda c: depth.get(c, 0), default=None)
     # A fault of the kernel's own while it answers a program is taken on
     # the same stack, below what the kernel has used of it by then. So is
     # the one interrupt the kernel lets in: where a core waits

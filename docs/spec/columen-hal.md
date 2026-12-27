@@ -3411,6 +3411,12 @@ image and not assumed. It is now.
 
   The ordinary image: 5352, 1104, 6456. Measured in the smoke boot: see
   the `TEST the call stack was used` line, compared as before.
+  (The table is of the day it was written. At 2026-12-27: 6,568 for an
+  entry from a program in the test image and 6,280 in the ordinary one,
+  after the traps that carry a message and the methods that take no
+  capability away were made functions of their own; with
+  `COLUMEN_FRAMES_PATH=1` the check prints the deepest path from each
+  entry.)
 
 ### 10n. As built (H3 step (e): the window on the firmware's tables, 2026-12-22)
 
