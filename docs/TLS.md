@@ -65,8 +65,11 @@ None of these block current work. They are listed so later threads pick them up.
    inside a process with core dumps and tracing off (arca.md §6.3). Locked allocations
    for rustls's buffers would need an allocator hook, so it's worth it only if a threat
    needs it.
-6. **Post-quantum key exchange.** rustls offers the X25519MLKEM768 hybrid with
-   aws-lc-rs (and in newer `ring`/rustls releases). Enable it when it's available on our
-   provider.
+6. **Post-quantum key exchange.** rustls offers the X25519MLKEM768 hybrid with aws-lc-rs,
+   not with `ring`. For that reason `ring::default_provider()` is marked deprecated since
+   rustls 0.23.48, and callers that move there need `#[allow(deprecated)]` with this reason
+   (vaahana-tls has it). In rustls 0.24 the `ring` provider is a crate of its own,
+   `rustls-ring` (0.24.0-dev at the end of 2026): moving to 0.24 means choosing between that
+   and a provider with the hybrid.
 7. **Session resumption** for the courier's per-endpoint reuse (arca.md §5.2): the default
    in-memory ticket cache is fine. Never persist it to disk.

@@ -1220,7 +1220,9 @@ Two choices that differ from Windows:
   one-shot workers with `network = "full"`. The machine's file must be root's, writable by root
   alone, at most 4 MiB and, with links resolved, either `/etc/ssl/cert.pem` or
   `/usr/local/share/certs/ca-root-nss.crt`. Otherwise the app starts without a store and
-  portcullisd logs it.
+  portcullisd logs it, and the published copy goes too, so running apps lose it as well. A
+  store that is missing, empty or cut short is read a second time 200 ms later first, so that a
+  tool rewriting it in place doesn't cause that.
 - **A folder is mounted, not the file** (a change from the design above). A jail's root is a
   unionfs, which makes a new vnode for a file at every lookup, so a mount on a file there is
   listed and never crossed: the app read the empty placeholder. portcullisd keeps
@@ -1229,7 +1231,7 @@ Two choices that differ from Windows:
   is mounted read-only at `/etc/ssl`, and is the one place added to jaild's mount list. An app
   that is running sees a changed store once another such app starts.
 - **Checks**: the test program `tests/windows/winschan.c` with `schan_check.py`, and the
-  session tests, in Vaahana, on Linux. Here `scripts/trust-store-vm-check.sh` (12, the mount
+  session tests, in Vaahana, on Linux. Here `scripts/trust-store-vm-check.sh` (13, the mount
   with native apps) and `scripts/peregrinus-curl-vm-check.sh` (19, the unmodified curl for
   Windows over HTTPS in its jail: right, wrong name, root taken out). A real public site was
   reached only through a cloud gateway that signs with its own root: refused in the guest, as

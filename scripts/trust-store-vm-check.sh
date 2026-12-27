@@ -11,7 +11,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin trust-store 12
+gate_begin trust-store 13
 V="$ROOT/scripts/vssh"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
 got() { "$V" "$1" 2>/dev/null | tr -d '\r'; }
@@ -44,8 +44,9 @@ T="${TARGET:-x86_64-unknown-freebsd}"
 "$V" "cat > $P.probe" < "$ROOT/portcullis/target/$T/release/examples/trust_store_probe" || gate_abort "the probe did not reach the guest"
 "$V" "sh -s" <<EOS >"$LOG" 2>&1 || gate_abort "setup failed in the guest: $(tail -2 "$LOG" | tr '\n' ' ')"
 set -e
-pgrep -x portcullisd >/dev/null || { mkdir -p /atrium/sockets; rm -f /atrium/sockets/portcullis.sock
-    daemon -f -o /var/log/trust-store-gate.log /usr/local/bin/portcullisd --socket /atrium/sockets/portcullis.sock; sleep 4; }
+# Started anew, so that its messages are in a file this check reads.
+pkill -x portcullisd || true; sleep 1; mkdir -p /atrium/sockets; rm -f /atrium/sockets/portcullis.sock /var/log/trust-store-gate.log
+daemon -f -o /var/log/trust-store-gate.log /usr/local/bin/portcullisd --socket /atrium/sockets/portcullis.sock; sleep 4
 test -S /atrium/sockets/portcullis.sock
 rm -rf $P; mkdir -p $P /etc/atrium/publishers; cp -p /etc/ssl/cert.pem $P/cert.pem
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out $P/key
@@ -84,7 +85,7 @@ check "with the one file in it, and even root can't write through the jail" "cer
 wait $HOLD
 
 # What the machine changes, the app's next start sees.
-got "chmod 644 /etc/ssl/cert.pem; cat /etc/ssl/certs/*.0 2>/dev/null | head -40 >> /etc/ssl/cert.pem; echo '# gate' >> /etc/ssl/cert.pem"
+got "chmod 644 /etc/ssl/cert.pem; echo '# gate' >> /etc/ssl/cert.pem"
 NEW=$(store); S=$(seen full)
 check "a change of the machine's store is seen at the next start" "changed $NEW" "$([ "$NEW" != "$ORIG" ] && echo changed) $S"
 got "mkdir -p ${NSS%/*}; install -m 444 $P/cert.pem $NSS; ln -sf $NSS /etc/ssl/cert.pem"
@@ -92,6 +93,9 @@ check "cert.pem as a link to the package's file: the app sees that file" "$ORIG"
 got "cp $P/cert.pem $P/elsewhere.pem; ln -sf $P/elsewhere.pem /etc/ssl/cert.pem"
 R=$(launch full)
 check "a link to any other place gives no store, and the app still starts" "rc=0 0" "$R $(got "grep -c BEGIN $P/full.out")"
+got "rm -f /etc/ssl/cert.pem; install -m 444 /dev/null /etc/ssl/cert.pem"
+R=$(launch full)
+check "an empty store is none, and is logged as that" "rc=0 ABSENT logged" "$R $(got "head -c 60 $P/full.out") $(got "grep -q 'gets no root certificates: .*empty' /var/log/trust-store-gate.log && echo logged")"
 got "rm -f /etc/ssl/cert.pem; install -m 664 $P/cert.pem /etc/ssl/cert.pem"
 R=$(launch full)
 check "nor does a file that others than root may write" "rc=0 0" "$R $(got "grep -c BEGIN $P/full.out")"

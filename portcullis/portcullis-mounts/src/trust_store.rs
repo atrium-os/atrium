@@ -32,7 +32,7 @@ pub fn add_trust_store(jc: &mut JailConfig, tree: &Path) {
     if !wants(jc, tree) {
         return;
     }
-    match read_store(Path::new(STORE), &PLACES.map(Path::new), 0)
+    match settled(|| read_store(Path::new(STORE), &PLACES.map(Path::new), 0))
         .and_then(|b| publish(Path::new(PUBLISHED), &b, 0))
     {
         Ok(()) => mount(jc, Path::new(PUBLISHED)),
@@ -53,8 +53,31 @@ fn mount(jc: &mut JailConfig, from: &Path) {
     jc.add_mount(from, &dst, "nullfs", &["ro", "nosuid", "noexec"]);
 }
 
+/// The machine's store, or its folder, is not in the hands of root alone.
 fn refused(p: &Path, why: &str) -> io::Error {
-    io::Error::other(format!("{}: {why}", p.display()))
+    io::Error::new(io::ErrorKind::PermissionDenied, format!("{}: {why}", p.display()))
+}
+
+/// The answer of `read`, asked twice unless the store is `refused`: a tool that rewrites the
+/// store in place leaves it missing or cut short for a moment, and that must not take the roots
+/// from apps that are running.
+fn settled(read: impl Fn() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    match read() {
+        Err(e) if e.kind() != io::ErrorKind::PermissionDenied => {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            read()
+        }
+        r => r,
+    }
+}
+
+/// `dir` is a folder that `owner` holds and nobody else can write.
+fn check_folder(dir: &Path, owner: u32) -> io::Result<()> {
+    let md = fs::symlink_metadata(dir)?;
+    if !md.is_dir() || md.uid() != owner || md.mode() & 0o022 != 0 {
+        return Err(refused(dir, "not a folder that only root can write"));
+    }
+    Ok(())
 }
 
 /// The store's bytes, links resolved: a regular file in one of `places` that `owner` holds and
@@ -73,7 +96,12 @@ fn read_store(store: &Path, places: &[&Path], owner: u32) -> io::Result<Vec<u8>>
     let mut b = Vec::new();
     f.take(MAX_BYTES + 1).read_to_end(&mut b)?;
     if b.len() as u64 > MAX_BYTES {
-        return Err(refused(&p, "too large for a certificate store"));
+        return Err(io::Error::other(format!("{}: too large for a certificate store", p.display())));
+    }
+    let lines = |what: &[u8]| b.split(|c| *c == b'\n').filter(|l| l.starts_with(what)).count();
+    let begun = lines(b"-----BEGIN CERTIFICATE-----");
+    if begun == 0 || begun != lines(b"-----END CERTIFICATE-----") {
+        return Err(io::Error::other(format!("{}: empty or cut short", p.display())));
     }
     Ok(b)
 }
@@ -82,14 +110,13 @@ fn read_store(store: &Path, places: &[&Path], owner: u32) -> io::Result<Vec<u8>>
 /// that are up have `dir` mounted.
 fn publish(dir: &Path, bytes: &[u8], owner: u32) -> io::Result<()> {
     static N: AtomicU32 = AtomicU32::new(0);
+    // Whoever can write the folder above could put another one in this one's place.
+    check_folder(dir.parent().ok_or_else(|| refused(dir, "no folder above"))?, owner)?;
     match fs::DirBuilder::new().mode(0o755).create(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
-    let md = fs::symlink_metadata(dir)?;
-    if !md.is_dir() || md.uid() != owner || md.mode() & 0o022 != 0 {
-        return Err(refused(dir, "not a folder that only root can write"));
-    }
+    check_folder(dir, owner)?;
     let to = dir.join("cert.pem");
     if fs::read(&to).is_ok_and(|b| b == bytes) {
         return Ok(());
@@ -141,19 +168,25 @@ mod tests {
         let (store, pkg, other) = (d.join("cert.pem"), d.join("pkg.crt"), d.join("other.pem"));
         let places = [store.as_path(), pkg.as_path()];
         assert!(read_store(&store, &places, me).is_err(), "missing");
+        let pem = |f: &Path| format!("# {}\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", f.display());
         for f in [&store, &pkg, &other] {
-            fs::write(f, f.to_str().unwrap()).unwrap();
+            fs::write(f, pem(f)).unwrap();
             fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
         }
-        assert_eq!(read_store(&store, &places, me).unwrap(), store.to_str().unwrap().as_bytes());
+        assert_eq!(read_store(&store, &places, me).unwrap(), pem(&store).as_bytes());
+        for (bad, why) in [(String::new(), "empty"), ("no certificate\n".into(), "none in it"), (pem(&store).trim_end_matches("-----END CERTIFICATE-----\n").into(), "cut short")] {
+            fs::write(&store, bad).unwrap();
+            assert_ne!(read_store(&store, &places, me).expect_err(why).kind(), io::ErrorKind::PermissionDenied, "{why}");
+        }
+        fs::write(&store, pem(&store)).unwrap();
         assert!(read_store(&store, &places, me + 1).is_err(), "another account's file");
         for mode in [0o664, 0o646] {
             fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(read_store(&store, &places, me).is_err(), "mode {mode:o}");
+            assert_eq!(read_store(&store, &places, me).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "mode {mode:o}");
         }
         fs::remove_file(&store).unwrap();
         std::os::unix::fs::symlink(&pkg, &store).unwrap();
-        assert_eq!(read_store(&store, &places, me).unwrap(), pkg.to_str().unwrap().as_bytes());
+        assert_eq!(read_store(&store, &places, me).unwrap(), pem(&pkg).as_bytes());
         fs::write(&pkg, vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
         assert!(read_store(&store, &places, me).is_err(), "too large");
         fs::remove_file(&store).unwrap();
@@ -163,6 +196,19 @@ mod tests {
         fs::create_dir(&store).unwrap();
         assert!(read_store(&store, &places, me).is_err(), "a folder");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_store_being_rewritten_is_read_again_and_a_refused_one_is_not() {
+        let asked = std::cell::Cell::new(0);
+        let ask = |first: io::ErrorKind| {
+            asked.set(0);
+            settled(|| { asked.set(asked.get() + 1); if asked.get() == 1 { Err(first.into()) } else { Ok(b"roots".to_vec()) } })
+        };
+        assert_eq!((ask(io::ErrorKind::NotFound).unwrap(), asked.get()), (b"roots".to_vec(), 2));
+        assert_eq!((ask(io::ErrorKind::Other).unwrap(), asked.get()), (b"roots".to_vec(), 2));
+        assert!(ask(io::ErrorKind::PermissionDenied).is_err());
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]
@@ -178,6 +224,10 @@ mod tests {
         assert_eq!(fs::metadata(out.join("cert.pem")).unwrap().mode() & 0o777, 0o444);
         fs::set_permissions(&out, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(publish(&out, b"4", me).is_err(), "a folder others can write");
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(publish(&out, b"4", me).is_err(), "the folder above can be written by others");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&out).unwrap();
         std::os::unix::fs::symlink(&d, &out).unwrap();
         assert!(publish(&out, b"4", me).is_err(), "a link in the folder's place");
