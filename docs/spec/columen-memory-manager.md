@@ -496,7 +496,8 @@ in a period eight times as long, opens and ends 25 accounts, and wants the longe
 more than a quarter of that period (the reserve did run out) and less than three. In 17 boots
 the longest was one period in eleven and just under two in six. The second is this image's own:
 its kernel says a line on the serial port each time it takes a thread from the queue, on that
-thread's time. With a budget of 2^18, about what such a line costs, the manager got nothing done
+thread's time; that is why the bound is three, and it is to be two where a kernel without those
+lines runs it (a real processor). With a budget of 2^18, about what such a line costs, the manager got nothing done
 for seconds; with those lines left out of the kernel the same boots ran through. So a reserve
 must be well above what the kernel itself spends between taking a thread and its first
 instruction.
