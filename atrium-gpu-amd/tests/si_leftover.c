@@ -5278,9 +5278,9 @@ cs_fill(struct cl *c, uint64_t va)
  * (kenv copy 1, turns 0, turns_test 8) Copies of two accounts are kept in
  * flight while an endless compute job of the first is closed and its queue
  * does not stop: one GPU reset, charged to that account. The other's copies
- * read ECANCELED and its queue runs on. The culprit's read EIO, or have no
- * error: it is banned before the reset, and what it had sent may finish until
- * then. copyhang is the case where the culprit's are sure to be lost.
+ * read ECANCELED and its queue runs on. The culprit's read EIO, or are done:
+ * it is banned before the reset, and what it had sent may finish until then.
+ * copyhang is the case where the culprit's are sure to be lost.
  */
 static void
 copy_spare(void)
@@ -5323,11 +5323,16 @@ copy_spare(void)
 	}
 	if (r == 0)
 		(void)waitpid(child, &st, 0);
-	/* A value never submitted: the syncobj's error, if a job was lost. */
+	/*
+	 * The reset is over. The culprit's last copy: it landed before the
+	 * reset (0) or was lost to it (EIO). B's: a value never submitted, so
+	 * the syncobj's error, if any job of it was lost.
+	 */
 	for (i = 0; i < 2 && r == 0; i++) {
 		uint64_t v = c[i].value;
 
-		c[i].value += 1000000;
+		if (i == 1)
+			c[i].value += 1000000;
 		e[i] = cl_wait(&c[i], 5000);
 		c[i].value = v;
 	}
@@ -5358,7 +5363,7 @@ copy_spare(void)
 	}
 	ok = r == 0 && st == 0 && r1 == r0 + 1 && c1 == c0 + 1 && s1 > s0 &&
 	    dev_sysctl("charge_uid") == (long)uid && (e[0] == EIO ||
-	    e[0] == ETIMEDOUT) && e[1] == ECANCELED && jn == 0 && mb == 0;
+	    e[0] == 0) && e[1] == ECANCELED && jn == 0 && mb == 0;
 	check(ok, "copies lost to another account's reset read ECANCELED, never "
 	    "the culprit's own", NULL);
 	gate("copyspare", ok);
@@ -5490,56 +5495,87 @@ kill_busy(void)
 }
 
 /*
- * (kenv gfxoff 1) The first job after GFX was let off for a second: an
- * ordinary client's, and the driver's own GDS read (sysctl gds_word), by
- * turns. Counts, no pass: next43 and next44 saw the GDS read not land.
+ * (kenv gfxoff 1) The first job after GFX was let off for a second, five ways
+ * by turns: a client's on a queue it had already; on a new queue; a new
+ * owner's, behind the cleaner's job; the driver's GDS read (sysctl gds_word);
+ * and that read 20 ms after something else woke GFX. Counts, not a pass: next43
+ * and next44 saw the GDS read not land. A driver without gds_word and me_cntl
+ * (main's) runs the first three. SI_WAKES of each, 8 if not set.
  */
 static void
 wake_job(void)
 {
-	int i, k, r, setup = 0, bad_c = 0, bad_g = 0, nc = 0, ng = 0;
-	long a0;
+	static const char *const how[] = { "a queue made before", "a new queue",
+	    "a new owner", "GDS read", "GDS read 20 ms after the wake" };
+	const char *e = getenv("SI_WAKES");
+	int n = e != NULL ? atoi(e) : 8, i, k, d, r = 0, setup = 0;
+	int kinds_n = dev_sysctl("me_cntl") >= 0 ? 5 : 3, bad[5] = { 0 };
+	int ran[5] = { 0 };
+	long a0, r0 = dev_sysctl("gpu_resets"), c0;
 	uint32_t v;
 	size_t len;
 	struct cl c;
 
 	K = &kinds[2];
 	nwg = 1;
-	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
-		setup = errno;
-	for (i = 0; i < 20 && setup == 0; i++) {
+	for (i = 0; i < n * kinds_n && setup == 0; i++) {
+		const int w = i % kinds_n;
+
+		if (dev_sysctl("gpu_resets") - r0 >= 3)
+			break;
+		if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0) {
+			setup = errno;
+			cl_close(&c);
+			break;
+		}
+		if (w != 0)
+			cl_close(&c);
 		a0 = dev_sysctl("gfxoff_allows");
-		(void)dev_sysctl("me_cntl");	/* a hold: off is allowed anew */
 		for (k = 0; dev_sysctl("gfxoff_allows") == a0 && k < 50; k++)
 			usleep(100000);
 		if (k == 50) {
 			setup = ETIMEDOUT;
+			if (w == 0)
+				cl_close(&c);
 			break;
 		}
 		usleep(1000000);
-		if (i % 2 == 0) {
-			nc++;
-			if ((r = cl_pass(&c, 1, 0x1ecc0000u, 1)) != 0) {
-				bad_c++;
-				printf("RESULT: wakejob: client job %d: %d\n",
-				    nc, r);
-				break;	/* its queue may be lost */
-			}
+		ran[w]++;
+		c0 = dev_sysctl("cleans");
+		if (w < 3) {
+			d = w == 2 ? mint_uid(UID_T + 2400 + (uint32_t)i) : fd;
+			r = 0;
+			if (d < 0 || (w != 0 && cl_open(&c, d,
+			    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0))
+				r = errno;
+			if (r == 0)
+				r = cl_pass(&c, 1, 0x1ecc0000u, 1);
+			if (d >= 0)
+				cl_close(&c);
+			if (w == 2 && d >= 0)
+				close(d);
+			if (w == 2 && r == 0 && dev_sysctl("cleans") == c0)
+				setup = EDOOFUS;	/* no handover ran */
 		} else {
-			ng++;
-			len = sizeof(v);
-			if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_word",
-			    &v, &len, NULL, 0) != 0) {
-				bad_g++;
-				printf("RESULT: wakejob: GDS read %d: %d\n", ng,
-				    errno);
+			if (w == 4) {
+				(void)dev_sysctl("me_cntl");
+				usleep(20000);
 			}
+			len = sizeof(v);
+			r = sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_word",
+			    &v, &len, NULL, 0) != 0 ? errno : 0;
+		}
+		if (r != 0) {
+			bad[w]++;
+			printf("RESULT: wakejob: %s, try %d: %d\n", how[w],
+			    ran[w], r);
 		}
 	}
-	cl_close(&c);
-	printf("RESULT: wakejob: setup %d; first jobs after GFX was off that "
-	    "failed: %d of %d client jobs, %d of %d GDS reads\n", setup, bad_c,
-	    nc, bad_g, ng);
+	for (i = 0; i < kinds_n; i++)
+		printf("RESULT: wakejob: first job after GFX was off, %s: %d of "
+		    "%d failed\n", how[i], bad[i], ran[i]);
+	printf("RESULT: wakejob: setup %d, gpu_resets +%ld\n", setup,
+	    dev_sysctl("gpu_resets") - r0);
 	check(setup == 0, "wakejob ran", NULL);
 	gate("wakejob-ran", setup == 0);
 }

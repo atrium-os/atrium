@@ -1575,13 +1575,24 @@ void
 rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 {
 	static const struct { const char *n; uint32_t r; } regs[] = {
-		{ "ACTIVE", CP_HQD_ACTIVE }, { "PQ_RPTR", CP_HQD_PQ_RPTR },
-		{ "PQ_WPTR", CP_HQD_PQ_WPTR_LO }, { "IB_RPTR", CP_HQD_IB_RPTR },
-		{ "IB_CONTROL", CP_HQD_IB_CONTROL },
-		{ "HQ_STATUS0", CP_HQD_HQ_STATUS0 },
-		{ "EOP_RPTR", CP_HQD_EOP_RPTR }, { "EOP_WPTR", CP_HQD_EOP_WPTR },
-		{ "EOP_EVENTS", CP_HQD_EOP_EVENTS }, { "ERROR", CP_HQD_ERROR },
-		{ "DEQUEUE_STATUS", CP_HQD_DEQUEUE_STATUS },
+		{ "CP_HQD_ACTIVE", CP_HQD_ACTIVE },
+		{ "CP_HQD_PQ_RPTR", CP_HQD_PQ_RPTR },
+		{ "CP_HQD_PQ_WPTR", CP_HQD_PQ_WPTR_LO },
+		{ "CP_HQD_IB_RPTR", CP_HQD_IB_RPTR },
+		{ "CP_HQD_IB_CONTROL", CP_HQD_IB_CONTROL },
+		{ "CP_HQD_HQ_STATUS0", CP_HQD_HQ_STATUS0 },
+		{ "CP_HQD_EOP_RPTR", CP_HQD_EOP_RPTR },
+		{ "CP_HQD_EOP_WPTR", CP_HQD_EOP_WPTR },
+		{ "CP_HQD_EOP_EVENTS", CP_HQD_EOP_EVENTS },
+		{ "CP_HQD_ERROR", CP_HQD_ERROR },
+		{ "CP_HQD_DEQUEUE_REQUEST", CP_HQD_DEQUEUE_REQUEST },
+		{ "CP_HQD_DEQUEUE_STATUS", CP_HQD_DEQUEUE_STATUS },
+		/* The whole chip's: is anything still busy, and which block? */
+		{ "GRBM_STATUS", GRBM_STATUS }, { "GRBM_STATUS2", GRBM_STATUS2 },
+		{ "GRBM_STATUS_SE0", GRBM_STATUS_SE0 },
+		{ "CP_CPC_STATUS", CP_CPC_STATUS },
+		{ "CP_CPC_BUSY_STAT", CP_CPC_BUSY_STAT },
+		{ "CP_CPC_STALLED_STAT1", CP_CPC_STALLED_STAT1 },
 	};
 	volatile uint32_t *wb = hq_wb(q);
 	uint32_t v[nitems(regs)];
@@ -1603,7 +1614,7 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 	    "%u, fence %u of %u, resets %u\n", q->pipe, q->queue, why, q->wptr,
 	    wb[WB_RPTR / 4], wb[WB_FENCE / 4], q->seq, q->resets);
 	for (i = 0; i < nitems(regs); i++)
-		device_printf(sc->dev, "hq:   CP_HQD_%s %#x\n", regs[i].n, v[i]);
+		device_printf(sc->dev, "hq:   %s %#x\n", regs[i].n, v[i]);
 }
 
 /*

@@ -43,7 +43,9 @@
 
 #define GRBM_CNTL		0x0da0
 #define GRBM_GFX_CNTL		0x0dc2
+#define GRBM_STATUS2		0x0da2
 #define GRBM_STATUS		0x0da4
+#define GRBM_STATUS_SE0		0x0da5
 #define GRBM_STATUS_GUI_ACTIVE	0x80000000
 #define SQ_CMD			0x111b
 /* SQ_CMD: CMD 3 (kill), MODE 1 (broadcast), CHECK_VMID, VM_ID [31:28]. */

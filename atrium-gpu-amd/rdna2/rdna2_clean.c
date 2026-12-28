@@ -488,8 +488,12 @@ gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 		device_printf(sc->dev, "gds: job on pipe %u queue %u failed at "
 		    "its %s (%d)\n", slot % RDNA2_HQ_PIPES,
 		    slot / RDNA2_HQ_PIPES, at, err);
-		if (at[0] == 'w')
+		if (at[0] == 'w') {
 			rdna2_hq_report(sc, q, "with a GDS job that did not land");
+			device_printf(sc->dev, "gds: that job %s\n",
+			    rdna2_hq_wait(sc, q, seq, 2000) == 0 ?
+			    "landed late" : "did not land late either");
+		}
 	}
 	rdna2_hq_stop(sc, q);		/* no-op when it was not made */
 	rdna2_hq_free(q);
