@@ -7135,5 +7135,6 @@ On 04a01d528, no High. C-B-12 as built is accepted.
   to 29 µs for one that zeroed nothing; the latest end of a wait or a budget came 0.3 to
   0.4 ms after its count, once 0.9. The cells' test failed three times of three, in two
   checks that took a slow machine for granted (`served-when-its-time-ran-out`,
-  `two-cut-callers-wait-a-period`); both were already replaced on main (7eb5d6099), and their
-  successors are yet to run there.
+  `two-cut-callers-wait-a-period`); both were already replaced on main (7eb5d6099). With
+  their successors, at e2413c6ff on the same machine, the cells' test passed three times of
+  three, 144 checks each, and the kernel's once more, 255.
