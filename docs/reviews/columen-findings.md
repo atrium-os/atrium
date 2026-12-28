@@ -7138,3 +7138,37 @@ On 04a01d528, no High. C-B-12 as built is accepted.
   `two-cut-callers-wait-a-period`); both were already replaced on main (7eb5d6099). With
   their successors, at e2413c6ff on the same machine, the cells' test passed three times of
   three, 144 checks each, and the kernel's once more, 255.
+
+### Every method by its trap (2026-12-28, C-W-2's fourth part, not reviewed)
+
+The lockstep's walks by traps make a method as the program does whenever the thread has an
+address for every slot it names: the CNode's methods on a capability to the CNode with
+indices, `Retype`, `Map`, `MapTable`, the control objects' methods and those with numbers
+now go that way too, with the trap code's own count of steps (32) in calls made in steps. A
+new walk, `the_methods_of_every_object_made_by_their_traps_go_alike_in_both`, gives the
+threads three different roots, one of them the first CNode with all memory and the control
+objects in it, and makes 34 of the 42 methods there is code for, and says so by name. Not in
+it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`,
+`Reply.Meeting` and `Reply.Lost`, whose answers are words the walk does not compare, and
+`Mint`, which the model with cores does not have.
+
+- **C-W-3 (Medium, mine, the kernel's, fixed): a revoke made by a trap belonged to nobody.**
+  `CNode.Revoke` called `Kernel::revoke`, not `revoke_as` with the thread that made the
+  trap. A revoke in steps marks its slot, and nothing can be derived from it until the
+  revoke is over; the thread it belongs to gives it up when it is stopped or ends (C3-2).
+  With no thread to belong to, the mark of a revoke whose maker was gone stayed until
+  somebody revoked the same slot again: memory a dead cell had begun to take back could be
+  used by nobody else. The model has had the rule since C3-2 and the lockstep compared
+  `revoke_as` with it; only the trap code did not call it. Found by an older walk with faults
+  as soon as its revokes went by the trap, and by the new walk.
+- **Of the harness, not of the kernel:** a thread that takes its own last capability by a
+  trap has no status anywhere, and what is left is the comparison after the step; an
+  interrupt that tells a core to look at its queue is spent when that core answers the
+  others in a trap that waits.
+- **Plants:** 20 slips in the trap code (one method made as another, slots or numbers
+  changed over, an argument dropped, a constant for a number, the device's path taken to
+  stand). 19 are found by the new walk, the lost owner of a revoke among them. **Not found
+  by any host test: `SetTrapPage` that forgets the entry it is given.** A page is registered
+  once for good, a thread that traps has one, and no world has a second address space with a
+  page to register. Owed.
+

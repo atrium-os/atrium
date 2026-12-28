@@ -526,7 +526,14 @@ fn invoke<M: Mem, H: Hardware>(
             .set_buffer(on, m.slot(k, root, 0)?)
             .map(|()| Progress::Done),
         Method::CNodeDelete => k.delete_at(root, m.index(0, Reach::Remove, at)?, STEPS),
-        Method::CNodeRevoke => k.revoke_at(root, m.index(0, Reach::Revoke, at)?, STEPS),
+        // It belongs to the thread that makes it until it is over: a
+        // thread that is stopped or ends in the middle gives it up,
+        // and the copies it blocked can be used again.
+        Method::CNodeRevoke => {
+            let slot = k.resolve(root, m.index(0, Reach::Revoke, at)?, Reach::Revoke)?;
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            k.revoke_as(caller, slot, STEPS)
+        }
         _ => invoke_other(k, hw, root, (on, at), method, m, (stands, word)),
     }
 }
