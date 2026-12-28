@@ -314,12 +314,21 @@ load of 0.7. The middle of the five boots' middles, and the most of all 105 roun
 | `State` | 51 | 69 | | | |
 
 **The reserves from it,** in microseconds now and not in counts, which stand for another time on every
-processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.5 ms in 16. Each budget is
-more than one and a half times the longest call, so that a call whose caller goes away ends within one
-budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
-`two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun. The reserve holds a call and a half in that check: with
-just one, a little debt, C-B-11, made the second wait for two periods as often as for one). The script holds a boot under KVM to
-that at the first try; that boot is owed.
+processor. **The rule: a reserve holds one longest call and one `late`** (150 µs, §16), the debt it may carry
+into a period from the one before (C-B-11):
+
+| server | longest call | with `late` | reserve, in 16 ms |
+|---|---|---|---|
+| memory manager | 1.15 ms | 1.30 ms | 2 ms |
+| loader | 0.91 ms | 1.06 ms | 2 ms |
+| scheduler | 0.12 ms | 0.27 ms | 0.5 ms |
+
+When a later measurement brings a sum near its reserve, the reserve has to grow. By this rule a call whose caller
+goes away ends within one budget, and a second cut in the same period waits for the next. The boot check is
+`two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun. Its
+reserve holds a call and a half; with just one the debt made the second wait for two periods as often as for
+one. The script holds a boot under KVM to that at the first try; that boot is owed.
+
 One and a half times is thin for the memory manager, so these numbers are owed again on hardware without a
 hypervisor; how often each server's reserve ran dry is said in every boot (`root reserve`: the counts used, and how often nothing was left).
 **Calls that are cut are not all that uses it.** Behind an answer that hands a capability over the server ran on its
