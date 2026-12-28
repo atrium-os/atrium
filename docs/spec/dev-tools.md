@@ -998,7 +998,8 @@ else, and for building Atrium apps in a workspace, we publish an SDK:
   cloud threads use.
 - **Templates**: `cargo atrium new --app` (a Pergola window, an `atrium.toml` with
   no capabilities) and `atrium-new --c` (a C window on `libatrium`, a Makefile using
-  `atrium.app.mk`).
+  `atrium.app.mk`). `cargo atrium new --list` names them all; `game` is a 3D
+  game on Ludus ([ludus.md](ludus.md) §9.37), and `ludus` is in the registry.
 
 ### 5.5 `cargo atrium`
 
@@ -1008,7 +1009,7 @@ A cargo subcommand (and an `atrium-bundle` CLI for C):
 |---|---|
 | `cargo atrium new [--app\|--service]` | a project from the SDK templates |
 | `cargo atrium check` | lints `atrium.toml`: unknown capabilities, restricted ones, what the consent prompt will say |
-| `cargo atrium run` | builds, then asks portcullisd for Run (W5); from a console the person's own CLI path needs no press, as `portcullis workspace run` today |
+| `cargo atrium run` | builds, then asks portcullisd for Run (W5); from a console the person's own CLI path needs no press, as `portcullis workspace run` today. Run takes the manifest, the programs, their libraries and the project's `assets/`; a game's `level.toml` is cooked into `assets/level/` first (as `bundle` does) |
 | `cargo atrium bundle [--sign <key>]` | builds release, resolves the closure (§4.5), writes the bundle; signing with a publisher key held in Arca |
 | `cargo atrium cross <target>` | builds for the other arch with the layer's std and the SDK sysroot |
 
