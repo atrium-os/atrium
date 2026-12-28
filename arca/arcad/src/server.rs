@@ -33,7 +33,11 @@ pub struct State {
     dir: PathBuf,
     /// The parameters new users get. Tests lower it; shipped builds use
     /// [`KdfParams::NO_TPM`] until TPM sealing lands (A4).
+    /// Set at the start only: a store is saved with the ones answered just
+    /// before it was made.
     pub kdf_default: KdfParams,
+    /// None: the file is damaged ([`salt_seed`]).
+    salt_seed: Option<[u8; 32]>,
     stores: HashMap<String, Store>,
     audit: Option<File>,
     handles: crate::handles::Handles,
@@ -186,12 +190,45 @@ fn print_pin_binding<'a>(r: &mut Reader<'a>) -> Result<(&'a str, &'a str, [u8; 3
 
 mod mail_refresh;
 
+/// Random bytes of this machine's, in arcad's folder `dir`, that the salts of
+/// new stores come from. Made at the first start and never again: a store is
+/// opened with the salt answered before it was made, so a seed that is there
+/// but can't be read is an error, not a reason for a new one.
+fn salt_seed(dir: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    let path = dir.join("salt-seed");
+    match std::fs::read(&path) {
+        Ok(b) => return b.try_into().map_err(|_| std::io::Error::other("salt-seed is not 32 bytes")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).map_err(std::io::Error::other)?;
+    write_whole(&path, &seed)?;
+    Ok(seed)
+}
+
+/// `bytes` at `path`, 0600: all of them or, after a crash, none; there for
+/// good once this returns. For arcad's own 0700 folders: the temporary name
+/// beside it is a fixed one.
+fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(path.parent().unwrap_or(path))?.sync_all()
+}
+
 impl State {
     /// `dir` holds one store directory per user, plus `audit.log`.
     pub fn new(dir: PathBuf) -> std::io::Result<State> {
         std::fs::DirBuilder::new().recursive(true).create(&dir)?;
         let audit = OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("audit.log")).ok();
+        let salt_seed = salt_seed(&dir)
+            .inspect_err(|e| eprintln!("arcad: salt-seed: {e}: no new store can be made; the ones there are not affected"))
+            .ok();
         Ok(State {
+            salt_seed,
             mail_leases: Default::default(),
             mail_sign_ins: Default::default(),
             #[cfg(all(feature = "legacy-smime-integration", any(target_os = "freebsd", all(test, feature = "host-openssl-tests"))))]
@@ -3605,39 +3642,44 @@ impl State {
         }
     }
 
-    /// The user's root-key derivation parameters, made on first ask.
+    /// The user's root-key derivation parameters. A name without a store gets
+    /// the ones its store would be made with, and nothing is kept for it: the
+    /// salt comes from [`salt_seed`], so it is the same at the next ask and
+    /// after a restart.
     fn kdf(&self, user: &str) -> Result<([u8; arca_store::root::SALT_LEN], KdfParams), Error> {
-        let dir = self.user_dir(user);
-        let path = dir.join("kdf");
-        if let Ok(b) = std::fs::read(&path) {
-            let mut r = Reader::new(&b);
-            let salt = r.array::<{ arca_store::root::SALT_LEN }>()?;
-            let k = KdfParams { m_kib: r.u32()?, t_cost: r.u32()?, p_cost: r.u32()? };
-            r.end()?;
-            // Editing this record gains an attacker nothing: other parameters
-            // or another salt give another root key, which fails to unwrap
-            // the master. Only sanity is checked.
-            if k.t_cost == 0 || k.p_cost == 0 || k.m_kib < 8 * k.p_cost {
-                return Err(Error::Corrupt("kdf parameters"));
+        match std::fs::read(self.user_dir(user).join("kdf")) {
+            Ok(b) => {
+                let mut r = Reader::new(&b);
+                let salt = r.array::<{ arca_store::root::SALT_LEN }>()?;
+                let k = KdfParams { m_kib: r.u32()?, t_cost: r.u32()?, p_cost: r.u32()? };
+                r.end()?;
+                // Editing this record gains an attacker nothing: other parameters
+                // or another salt give another root key, which fails to unwrap
+                // the master. Only sanity is checked.
+                if k.t_cost == 0 || k.p_cost == 0 || k.m_kib < 8 * k.p_cost {
+                    return Err(Error::Corrupt("kdf parameters"));
+                }
+                return Ok((salt, k));
             }
-            return Ok((salt, k));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        let salt = arca_store::root::new_salt()?;
-        let k = self.kdf_default;
+        let mut salt = [0u8; arca_store::root::SALT_LEN];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(self.salt_seed.as_ref().ok_or(Error::Corrupt("salt seed"))?), user.as_bytes())
+            .expand(b"atrium-arca-kdf-salt-v1", &mut salt)
+            .map_err(|_| Error::Corrupt("hkdf"))?;
+        Ok((salt, self.kdf_default))
+    }
+
+    /// Keep the parameters `user`'s new store was made with beside it.
+    fn save_kdf(&self, user: &str) -> Result<(), Error> {
+        let (salt, k) = self.kdf(user)?;
         let mut w = Writer::new();
         w.raw(&salt);
         w.u32(k.m_kib);
         w.u32(k.t_cost);
         w.u32(k.p_cost);
-        let tmp = dir.join("kdf.tmp");
-        {
-            let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(&w.buf)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)?;
-        Ok((salt, k))
+        Ok(write_whole(&self.user_dir(user).join("kdf"), &w.buf)?)
     }
 
     // ── trusted UI ───────────────────────────────────────────────────────

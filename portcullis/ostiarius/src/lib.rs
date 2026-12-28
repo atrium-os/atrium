@@ -458,7 +458,9 @@ impl<L: Launcher> Ostiarius<L> {
     pub fn boot(&mut self) -> Result<i32, String> {
         // One from before this process was started again: its jail ended with
         // the sign-in, or still runs, and its mounts are in the way either way.
-        let _ = self.launcher.teardown("org.atrium.vestibulum");
+        if let Err(e) = self.launcher.teardown("org.atrium.vestibulum") {
+            eprintln!("ostiarius: the last login screen's jail could not be cleared, its mounts may stop the next launch: {e}");
+        }
         let v = spec("org.atrium.vestibulum", "_login", "vestibulum", &[], vec!["graphics"]);
         self.launcher.launch(&v)
     }

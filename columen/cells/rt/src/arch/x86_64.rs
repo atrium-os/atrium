@@ -99,6 +99,32 @@ pub fn stop_saying(step: u64, why: u64) -> ! {
     }
 }
 
+/// Put `word` into a vector register, for a test of who keeps those:
+/// a program for this target is built without them, so that nothing
+/// but the kernel's switches changes it before [`held`] reads it.
+pub fn hold(word: u64) {
+    // SAFETY: MOVQ XMM7, RAX, as bytes because the program is built
+    // without its mnemonic: it changes that one register, which is
+    // named, and the kernel leaves the instruction to programs.
+    unsafe {
+        asm!(".byte 0x66, 0x48, 0x0f, 0x6e, 0xf8", in("rax") word, out("xmm7") _,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// What the vector register [`hold`] names has in it. Only on a target
+/// built without vector registers is that what was put there.
+#[must_use]
+pub fn held() -> u64 {
+    let word: u64;
+    // SAFETY: MOVQ RAX, XMM7, as bytes as above: it changes RAX alone.
+    unsafe {
+        asm!(".byte 0x66, 0x48, 0x0f, 0x7e, 0xf8", out("rax") word,
+            options(nomem, nostack, preserves_flags));
+    }
+    word
+}
+
 /// Read the word at `address`, wherever that is: for a test's thread
 /// that is to fault there.
 ///

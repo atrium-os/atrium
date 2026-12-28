@@ -12,10 +12,10 @@ fn main() {}
 mod program {
     use columen_abi::{Error, ObjectType, Rights, SlotAddr, Transfer, FOREVER};
     use columen_memory::client::Account;
-    use columen_rt::arch::x86_64::{counter, nought_then, stop, touch};
-    use columen_rt::cap::{Cap, Endpoint, Kernel, Untyped};
+    use columen_rt::arch::x86_64::{counter, held, hold, nought_then, stop, touch};
+    use columen_rt::cap::{Cap, Endpoint, Kernel, Reply, Untyped};
     use columen_rt::cell_entry;
-    use columen_rt::ipc::{self, Message};
+    use columen_rt::ipc::{self, Heard, Message};
     use columen_rt::record::Given;
     use columen_rt::start::Started;
     use columen_rt::Gate;
@@ -68,6 +68,12 @@ mod program {
         let Some((parent, number)) = started.record.given(Given::Parent) else {
             stop()
         };
+        if let Some((serves, _)) = started.record.given(Given::Serves) {
+            let Some((reply, KEEPER)) = started.record.given(Given::Service) else {
+                stop()
+            };
+            keeper(&k, Cap::at(serves), Cap::at(reply));
+        }
         if let Some((manager, HOG)) = started.record.given(Given::Service) {
             hog(&k, Cap::at(manager));
         }
@@ -176,6 +182,53 @@ mod program {
             }
         }
         full
+    }
+
+    /// The number beside the Reply object of one that serves.
+    const KEEPER: u64 = 4;
+    /// What the server below keeps in its memory.
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+
+    /// Serve calls of a word and a number of counts to work for. A
+    /// word is kept in memory and in a vector register from each call's
+    /// beginning to its end, and another from there to the next call's
+    /// beginning: a core it leaves in between has an old one. An answer
+    /// says how often either was not as kept, ever, and the call's word.
+    fn keeper<G: Gate>(k: &Kernel<'_, G>, serves: Cap<Endpoint>, reply: Cap<Reply>) -> ! {
+        let keep = |word: u64| {
+            hold(word);
+            KEPT.store(word, Ordering::Relaxed);
+            word
+        };
+        let is = |word: u64| held() == word && KEPT.load(Ordering::Relaxed) == word;
+        let mut odd = 0u64;
+        let mut word = keep(1);
+        let mut served = ipc::recv(k, serves, reply, FOREVER);
+        loop {
+            let Ok(Heard::Message(call)) = served.heard else {
+                odd = odd.saturating_add(1);
+                served = ipc::recv(k, serves, reply, FOREVER);
+                continue;
+            };
+            odd = odd.saturating_add(u64::from(!is(word)));
+            let [asked, counts, ..] = call.first;
+            word = keep(asked);
+            let from = counter();
+            while counter().saturating_sub(from) < counts {
+                core::hint::spin_loop();
+            }
+            odd = odd.saturating_add(u64::from(!is(word)));
+            word = keep(!asked);
+            let answer = Message {
+                label: 0,
+                words: &[odd, asked],
+                caps: &[],
+            };
+            let Ok(next) = ipc::reply_recv(k, reply, serves, &answer, FOREVER) else {
+                stop()
+            };
+            served = next;
+        }
     }
 
     /// The number of a service that is the memory manager, to be asked

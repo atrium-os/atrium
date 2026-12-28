@@ -22,7 +22,7 @@ use columen_loader::client::{Asker, New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
-use columen_rt::arch::x86_64::{counter, nought_then};
+use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
 use columen_rt::cap::{
     CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Place, Reply,
     Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
@@ -716,6 +716,8 @@ fn memory<G: Gate>(
         "two-cut-callers-wait-a-period",
         (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
     );
+    let kept = moved(root, soon);
+    said.check("moved-in-a-call-and-all-is-kept", kept == Ok(true));
 
     reserves(root);
 
@@ -948,6 +950,100 @@ fn two_cut<G: Gate>(
         && first < period / 2
         && second > period / 2
         && second < period.saturating_add(long.saturating_mul(2)))
+}
+
+/// A server whose reserve is on another core is called from this one,
+/// and the call given up in its middle; then it is called again at once.
+/// It ends the first call over there and is back here for the second,
+/// round after round, and has what it kept in a vector register and in
+/// memory each time, as this task has what it kept. That it was over
+/// there, every other round says: this task is above it and does not
+/// wait then, so that on this core the server would not go on.
+fn moved<G: Gate>(root: &mut Root<'_, Noted<G>>, soon: impl Fn() -> u64) -> Result<bool, Error> {
+    const CELL: u64 = 5;
+    const SERVES: u32 = 2;
+    const REPLY: u32 = 3;
+    /// What makes the probe do this.
+    const KEEPER: u64 = 4;
+    const ROUNDS: u64 = 16;
+    let k = root.k;
+    let change = Rights::READ.union(Rights::WRITE);
+    let mut server = None;
+    root.make_cell(CELL, 20, 3, |root, new| {
+        let serves: Cap<Endpoint> = new.memory.make(&k, &mut new.slots, 0)?;
+        let reply: Cap<Reply> = new.memory.make(&k, &mut new.slots, 0)?;
+        new.cnode.copy(&k, serves.slot(), SERVES, change)?;
+        new.cnode.copy(&k, reply.slot(), REPLY, change)?;
+        server = Some(serves);
+        let (budget, period) = root.counts((4000, 8000));
+        let plan = Plan {
+            number: CELL,
+            image: &PROBE,
+            memory_bits: 20,
+            stack_bits: 14,
+            slot_bits: 3,
+            time: Time::Reserve(budget, period),
+            given: &[(Given::Serves, SERVES, 0), (Given::Service, REPLY, KEEPER)],
+        };
+        root.fill(new, &plan)
+    })?;
+    let server = server.ok_or(Error::NoSlot)?;
+    let sched = root.cell(CELL).ok_or(Error::NoSlot)?.sched;
+    let ask = |word: u64, counts, deadline| {
+        let words = &[word, counts];
+        let call = Message {
+            label: 1,
+            words,
+            caps: &[],
+        };
+        ipc::call(&k, server, &call, deadline).map(|answer| {
+            let [odd, asked, ..] = answer.first;
+            (odd, asked == word)
+        })
+    };
+    // Once in peace: from its answer on it waits, and nobody runs on
+    // its reserve, which can go to its core.
+    let mut fine = ask(2, 0, soon()) == Ok((0, true));
+    let there = root.core_after(1);
+    root.give_time_on(sched, root.counts((4000, 8000)), there)?;
+    let long = root.counts((1000, 0)).0;
+    let me = root.own.thread;
+    me.set_priority(&k, levels::ROOT, me)?;
+    let (mut least, mut odd) = (u64::MAX, 0);
+    for n in 1..=ROUNDS {
+        let own = n.wrapping_mul(0x5851_f42d_4c95_7f2d);
+        let before = sched.consumed(&k)?;
+        hold(own);
+        let cut = ask(own ^ 1, long, counter().saturating_add(long / 4));
+        fine = fine && held() == own;
+        if n.is_multiple_of(2) {
+            let from = counter();
+            while counter().saturating_sub(from) < long.saturating_mul(2) {
+                core::hint::spin_loop();
+            }
+            least = least.min(sched.consumed(&k)?.since(before));
+        }
+        hold(!own);
+        let next = ask(own ^ 2, 0, soon());
+        fine = fine && held() == !own;
+        fine = fine && cut == Err(Error::Kernel(Status::TimedOut));
+        odd = next.map_or(u64::MAX, |(odd, _)| odd);
+        fine = fine && next == Ok((0, true));
+    }
+    me.set_priority(&k, 0, me)?;
+    root.take_down(CELL)?;
+    Line::new()
+        .text("root moved to")
+        .hex(there.into())
+        .text(" for")
+        .hex(least)
+        .text(" of")
+        .hex(long)
+        .text(" odd")
+        .hex(odd)
+        .say(k.gate);
+    // More than a look at the counter: a tenth of what was left.
+    Ok(fine && there != root.own.core && least > long / 13)
 }
 
 /// How much of the memory cell `number` is made from is left: it is
@@ -1383,9 +1479,9 @@ fn giving<G: Gate>(
             cores,
         })
     };
-    // Two eighths and a 32nd of this core are out, each rounded up,
-    // and a tenth of every core is the front's: of 75.
-    let whole = free(0, 35, 0);
+    // A 32nd of this core is out, rounded up, and a tenth of every core
+    // is the front's: of 75.
+    let whole = free(0, 61, 0);
     let refused_now = root.give_time(Cap::at(bench.time), (0, 0));
     said.check(
         "scheduler-state",
@@ -1410,7 +1506,7 @@ fn giving<G: Gate>(
     };
     let ask = |k: &Kernel<'_, Noted<G>>, n, core| ask_of(&it, k, n, core);
     let given = ask(&k, 1, Some(here));
-    // 10 parts are one more than there are, and a number is given
+    // 36 parts are one more than there are, and a number is given
     // once. Both answers would come into an empty slot.
     let (spare, spare_at) = root.slots.take().ok_or(Error::NoSlot)?;
     let time = |n, budget, core| {
@@ -1418,13 +1514,13 @@ fn giving<G: Gate>(
         it.way
             .time(&k, deadline, (budget, period), core, spare_at, soon())
     };
-    let too_much = time(2, milli.saturating_mul(19) / 10, Some(here));
+    let too_much = time(2, milli.saturating_mul(70) / 10, Some(here));
     let twice = time(1, milli, None);
     root.slots.give_back(spare);
     said.check(
         "time-is-given",
         given == Ok(here)
-            && state(&k, here) == free(26, 9, 1)
+            && state(&k, here) == free(26, 35, 1)
             && twice == Err(NoTime::Refused)
             && too_much == Err(NoTime::Limit),
     );
@@ -1467,14 +1563,17 @@ fn giving<G: Gate>(
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     said.check("time-is-free-again", state(&k, here) == whole);
 
-    // The core with the most room is another.
-    let given = ask(&k, 2, None);
+    // On another core, where one of the servers has its reserve.
+    let there = root.core_after(1);
+    let given = ask(&k, 2, Some(there));
     bench.start_on(root, false, &soon).map_err(not)?;
     let heard = root.next(None, soon());
     said.check(
         "cell-on-another-core",
-        given.is_ok_and(|core| core != here && state(&k, core) == free(26, 39, 1))
-            && state(&k, here) == free(0, 35, 1)
+        there != here
+            && given == Ok(there)
+            && state(&k, there) == free(26, 26, 1)
+            && state(&k, here) == free(0, 61, 1)
             && whole_probe(root, &heard, LOADED, 0b1110),
     );
     // It is ended by its time alone, before it is answered.

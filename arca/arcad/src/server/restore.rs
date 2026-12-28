@@ -319,6 +319,11 @@ impl State {
     /// good. If the import fails, the new store goes again, with no mark,
     /// so setup can begin the restore again.
     pub(super) fn after_create(&mut self, user: &str) -> Result<(), Error> {
+        if let Err(e) = self.save_kdf(user) {
+            self.stores.remove(user);
+            let _ = std::fs::remove_dir_all(self.user_dir(user));
+            return Err(e);
+        }
         if let Some(held) = self.restore.take() {
             let r = self.import_restore(user, &held);
             self.restore = Some(held);

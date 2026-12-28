@@ -12,6 +12,7 @@ extern crate std;
 
 use super::*;
 use columen_abi::ObjectType;
+use columen_rt::buffer::Buffer;
 use columen_small::{object, place, Id, Small, Time, CLIENTS};
 use std::boxed::Box;
 use std::cell::Cell;
@@ -103,7 +104,11 @@ impl Bench {
         Bench {
             gate,
             now,
-            scheduler: Scheduler::over(Kernel::new(gate), own, leak(vec![Row::EMPTY; rows])),
+            scheduler: Scheduler::over(
+                Kernel::new(gate).with(Buffer::over(&gate.words)),
+                own,
+                leak(vec![Row::EMPTY; rows]),
+            ),
             contexts,
             whose: BTreeMap::new(),
             had: Vec::new(),
@@ -124,6 +129,7 @@ impl Bench {
             *to = *from;
         }
         let before: Vec<Time> = self.contexts.iter().map(|c| self.time(*c)).collect();
+        self.gate.told.borrow_mut().clear();
         let answer = self.scheduler.handle(&Request {
             badge,
             label,
@@ -145,6 +151,20 @@ impl Bench {
         }
         for (context, before) in self.contexts.iter().zip(before) {
             let after = self.time(*context);
+            // One that has a time and is given another is told so in two
+            // calls. After each it has no more than before, or than in
+            // the end.
+            if label == CHANGE && before.budget != 0 {
+                for (_, now, _) in self.gate.told.borrow().iter().filter(|t| t.0 == *context) {
+                    let within = |of: Time| {
+                        (now.budget, now.period) == (of.budget, of.period) && now.level <= of.level
+                    };
+                    assert!(
+                        within(before) || within(after),
+                        "{before:?} {now:?} {after:?}"
+                    );
+                }
+            }
             assert_eq!(after.level, after.most);
             if (after.budget, after.period) == (before.budget, before.period) {
                 continue;
@@ -1213,4 +1233,39 @@ fn many_that_could_be_in_front_take_nothing_more() {
     assert_eq!(b.say(shell(), FRONT, &[one]), (DONE, vec![1]));
     assert_eq!(b.parts(one, 0), [0, 64]);
     assert_eq!(level_of(&b, one, 1), levels::FRONT);
+}
+
+/// The old and the new words both count until the kernel has been told
+/// the last of the two calls, and from then on for a period more: here
+/// the clock goes on with every call. If the last fails they count until
+/// the time is ended.
+#[test]
+fn both_words_count_until_the_last_call_is_through() {
+    // To a shorter period, which is a higher level, and to a longer.
+    for (from, to) in [(9000, 900), (900, 9000)] {
+        for fails in [false, true] {
+            let mut b = Bench::new(31, 2);
+            let one = asker(1, 2, 75);
+            assert_eq!(b.deadline(one, 1, from / 10, from, 0), DONE);
+            // As the kernel has it, which is a little shorter.
+            let had = b.time(b.contexts[0]).period;
+            let (gate, now) = (b.gate, b.now);
+            let clock = |calls: u32| now.get() + u64::from(calls) * 50;
+            b.scheduler.own.now = leak(move || clock(gate.traps.get()));
+            if fails {
+                gate.fails.set(Some((1, Status::NoRights)));
+            }
+            let (answer, _) = b.say(one, CHANGE, &[1, to / 10, to]);
+            assert_eq!(answer, if fails { FAILED } else { DONE });
+            let told = gate.told.borrow();
+            let at = clock(told.last().unwrap().2);
+            assert_eq!(told.len(), if fails { 1 } else { 2 });
+            let row = b.scheduler.rows[0];
+            let until = if fails { u64::MAX } else { at + had };
+            assert!(row.until >= until, "{} {until}", row.until);
+            assert_eq!(row.old_load.period, had);
+            assert!(had > from - 10 && row.load.period > to - 10);
+            assert!(row.load.period <= to);
+        }
+    }
 }

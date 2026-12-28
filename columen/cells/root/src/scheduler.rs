@@ -315,19 +315,34 @@ impl<G: Gate> Root<'_, G> {
     }
 
     /// The parts of a core that are out before the scheduler gives
-    /// any: the servers' reserves, all on the root task's core, and
+    /// any: the servers' reserves there, and
     /// the whole of a core that does not run.
-    fn out_on(&self, core: u32) -> u32 {
-        if self.cores.left.checked_shr(core).unwrap_or(0) & 1 == 1 {
+    pub(crate) fn out_on(&self, core: u32) -> u32 {
+        if !self.runs(core) {
             return WHOLE;
         }
-        if core != self.own.core {
-            return 0;
-        }
-        [memory::RESERVE, loader::RESERVE, RESERVE]
+        let servers = [
+            (memory::MANAGER, memory::RESERVE),
+            (loader::LOADER, loader::RESERVE),
+            (SCHEDULER, RESERVE),
+        ];
+        let here = servers
             .iter()
-            .fold(0, |all, (budget, period)| {
-                parts(*budget, *period).saturating_add(all)
-            })
+            .filter(|(server, _)| self.reserve_core(*server) == core);
+        here.fold(0, |all, (_, (budget, period))| {
+            parts(*budget, *period).saturating_add(all)
+        })
+    }
+
+    /// The core a server's reserve is on: each on another, as far as
+    /// there are cores, so that no core has the worst case of all of
+    /// them (docs/spec/columen-scheduler.md §23). The scheduler's, which
+    /// is the smallest, is on the root task's.
+    pub(crate) fn reserve_core(&self, server: u64) -> u32 {
+        self.core_after(match server {
+            memory::MANAGER => 1,
+            loader::LOADER => 2,
+            _ => 0,
+        })
     }
 }

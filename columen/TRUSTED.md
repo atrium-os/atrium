@@ -95,7 +95,7 @@ What runs above the kernel is not part of what is trusted here: a wrong line in 
 harms the cell it runs in. It is counted all the same, by the same rule, over the
 whole directory of the crate, tests included:
 
-**Unsafe in `columen/cells/rt`: 57** lines (2 of them in its tests).
+**Unsafe in `columen/cells/rt`: 59** lines (2 of them in its tests; 2 are `hold` and `held`, which put a word into one vector register and read it for a boot check: a program for that target is built without those registers, so only the kernel's switches could change it in between).
 **Unsafe in `columen/cells/root`: 8** lines.
 **Unsafe in `columen/cells/probe`: 2** lines.
 

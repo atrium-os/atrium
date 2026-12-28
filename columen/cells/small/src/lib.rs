@@ -24,11 +24,13 @@
 use columen_abi::arguments::NO_SLOT;
 use columen_abi::boot::{Contents, Header, Memory};
 use columen_abi::{
-    Access, Error as Status, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap,
+    pair, Access, Error as Status, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap,
 };
+use columen_rt::buffer::{Buffer, WORDS};
 use columen_rt::{Gate, Registers};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
 
 /// An object's number.
 pub type Id = usize;
@@ -159,6 +161,12 @@ pub struct Small {
     pub pairs: RefCell<BTreeMap<Id, Id>>,
     /// How many of those were ended by a call that says so.
     pub parted: Cell<u32>,
+    /// The caller's message buffer, for what `SchedContext.Consumed`
+    /// says: of its words only the last, its place in a pair.
+    pub words: [AtomicU64; WORDS],
+    /// Every time a context was told, in the order of the calls, and
+    /// how many calls there had been.
+    pub told: RefCell<Vec<(Id, Time, u32)>>,
 }
 
 /// Whoever answers a `Call` through an endpoint, of which the badge is
@@ -214,6 +222,8 @@ impl Small {
             made: Cell::new(0),
             pairs: RefCell::default(),
             parted: Cell::new(0),
+            words: [const { AtomicU64::new(0) }; WORDS],
+            told: RefCell::default(),
         };
         for id in [ROOT, CLIENTS] {
             let cnode = object(ObjectType::CNode, 14, 0, None);
@@ -617,6 +627,7 @@ impl Small {
                 }
                 (time.budget, time.period) = (budget, period);
                 time.core = core;
+                self.told.borrow_mut().push((id, *time, self.traps.get()));
                 Ok(())
             }
             Method::SchedControlSetPriority => {
@@ -629,6 +640,8 @@ impl Small {
                 let mut objects = self.objects.borrow_mut();
                 let time = &mut objects.get_mut(&sched.object).unwrap().time;
                 (time.level, time.most) = (level as u8, most as u8);
+                let told = (sched.object, *time, self.traps.get());
+                self.told.borrow_mut().push(told);
                 Ok(())
             }
             Method::SchedControlSetSecond => {
@@ -661,6 +674,20 @@ impl Small {
                     return Err(Status::NotConfigured);
                 }
                 pairs.insert(first, second);
+                Ok(())
+            }
+            Method::SchedContextConsumed => {
+                let sched = self.of_kind(at, ObjectType::SchedContext)?.object;
+                let pairs = self.pairs.borrow();
+                let place = if pairs.contains_key(&sched) {
+                    pair::FIRST
+                } else if pairs.values().any(|z| *z == sched) {
+                    pair::SECOND
+                } else {
+                    pair::NONE
+                };
+                let buffer = Buffer::over(&self.words);
+                buffer.put_word(4, place).unwrap();
                 Ok(())
             }
             Method::SchedContextUnbind => {

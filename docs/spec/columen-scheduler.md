@@ -864,9 +864,12 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
   it too when the first is unbound, when either gets a budget of nought, and when the last thread that had it goes. So `END` has no call for it.
 - **A `Front` time is for one thread.** Whoever has it can unbind it, or end the cell it ran, and then has the small budget alone. `CHANGE` makes the pair
   again; otherwise the time is ended and another asked for. Whether it is still a pair is asked and not read from an error with several meanings (review finding
-  C-SC-16, Medium, closed): `SetSecond` that would end what the *second* is the first of answers `BadArgument` for a context that is some first's second, and nothing for one
-  that is not. It is asked of the second alone: of a first the same call would end the pair, which the tests watch for after every call (planted). A read of the link would be the cleaner
-  question; the ABI has none, and it is asked of the kernel thread (Low). Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
+  C-SC-16, Medium, closed): the *second*'s place in a pair, which `SchedContext.Consumed` says
+  (kernel spec §8.4), and which changes nothing. Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
+- **Words and a level are two calls,** in the order of kernel spec §8.4: a level that goes down is told before the words, one that goes up after them. So in between nobody has more than
+  the old or than the new. The books count the old and the new until a period after the *second* call; if one of the two fails the time can only be ended, and both count until then.
+  Tested after every call of the random runs, and with a clock that goes on with each call; planted and found: either order for both, the old words let go at the first call, and
+  the period counted from the beginning of the request.
 - **A thread that is late and catches up does not wait,** so it goes on with its second until it is ready again after a real wait.
 - **What a change of front costs the reserve** (review). At most one level is told for each `Front` time of one asker: one for each core, and
   never more than 32, since there are 64 contexts and each takes two. One go tells 16 at most and what is left comes a period later or with the next
@@ -877,8 +880,7 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - **The deadlines of a core have 75 less its reserves less 10.** Before it was the smaller of 75 and what the reserves leave. That is
   35 on the first core, where the three servers' reserves are 30, and 65 on every other; it was 70 and 75.
   The old rule did not keep the limit of §20 (found while building, C-SC-13, fixed). A deadline on any core goes to
-  the one with the most room, so the first is the last to be used. **Owed, a step of its own:** the reserves on different cores (from the review), so that no core
-  carries all three servers' worst cases. A server that falls back to its reserve then goes on on another core than its callers, which has to be measured first.
+  the one with the most room. The reserves are on different cores since (§23), so it is 61 on the first and 52 on the next two.
 - A `Front` time counts as two of the times an asker may have. When it is ended, its first rests for a period, or its asker would
   have another whole budget by asking again.
 - A time that is asked for by who is in front is up from the start.
@@ -892,12 +894,36 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
   a millisecond of work every 20 ms, beside the root task, which always has work, is done within the period in front (4 to 12 ms at most in the software
   machine, where one step of the loader takes milliseconds) and more than 300 ms late while another is in front. The level comes a period after it is said, with
   no other call, so the receive with a deadline is in it.
-- **Open observation (2026-12-28), not explained:** in one of 27 boots in the software machine `deadline-is-kept-beside-busy-ones` failed: 3 of 16 periods missed, 32 ms at most out of 20.
-  A boot beside it had a delay of 28 ms in another check, so a stall of the host is likely and not proved. The check stays strict and is repeated under KVM.
+- **`deadline-is-kept-beside-busy-ones` failed in 3 of about 50 boots in the software machine (2026-12-28), explained:** three emulators ran at once on four processors. Sampled from the host in six boots, a
+  thread of theirs waited more than 5 ms for a processor 122 to 144 times in each, and 12 ms at most; the check has 2 ms to spare in a period, and one of the six failed. In two boots
+  that ran alone there was no such wait. So boots that are to show times run one at a time. The check stays strict.
 - **Planted faults:** 33, all found: 30 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
   a level that is no higher).
 - **The check takes the best of three tries.** In the software machine about one try in fifteen misses. Timed inside the scheduler: it wakes when it should, and its reserve then runs dry
   while it tells the level, once as a rule and five times in the worst (80 ms). Everything takes some twenty times as long there. On a real processor
-  it is owed with the next run there, with one try, and the boot says how often the reserve ran dry meanwhile: if it does once, the sum above is wrong and the reserve too small.
+  it was owed with one try under KVM, with how often the reserve ran dry meanwhile. **Run 2026-12-28** (two boots at b5b12ea1f): the first try did in both, the longest round took 0.57 and 0.74 ms, and the reserve
+  ran dry 0 times. So 0.5 ms is enough.
 - The boot's check that a number is given only once asked for less than the least budget, so it was refused
   for that and proved nothing; repaired. A share beside two busy threads is checked in the kernel's own tests and not on a boot here.
+
+## 23. The servers' reserves on different cores (2026-12-28; built and reviewed)
+
+Asked for in the review of §22: all three reserves were on the root task's core, 30 of its 100 parts, which left 35 for deadlines there, and one core carried
+the worst case of all three servers.
+
+- **Where.** The scheduler's reserve, the smallest, stays on the root task's core. The memory manager's goes to the next core that runs and the loader's to the one after that,
+  round and round: on two cores the loader's is back on the first, and on one all are there. Deadlines then have 61, 52 and 52 of the first three cores and 65 of the others.
+- **When.** At the server's start its first time is on the root task's core as before; its reserve is put on its own core when it says that it is ready. The scheduler is told the parts of
+  each core as before, at its start.
+- **What changes for a server.** Nothing while it works on its caller's time, on the caller's core. When its caller goes away in the middle it goes on on its reserve's core,
+  beside the callers and not behind them. The next caller's time brings it back.
+- **What it costs.** In the software machine, two runs of two boots of 21 rounds each way in the order A B B A, the longest call of a round (`scripts/columen-cells-measure.sh`): no kind of call has a
+  middle that is clearly higher in both runs, most are up to a tenth lower. A move between cores is dearer on a processor, so it is measured there again.
+- **What a server keeps when it moves** (asked for in the review): `moved-in-a-call-and-all-is-kept`. A server with its reserve on the next core is called from the root task's core, the call is given up
+  after a quarter of its work, and the server is called again: at once in every other round of 16. Else the root task, which is above it, spins first, so that work done meanwhile was done on the other core
+  (0.7 ms of the 0.75 left). The server has one word in a vector register and in memory over the way there, and another over the way back; the root task has one of its own in the same
+  register. Faults planted and found: the kernel does not save the vector registers on the other core (16 of 16 rounds), does not load them on the first one, and the reserve stays on the root task's core.
+  Both calls are the root task's own, one after the other; a second thread that calls while the server is still on the other core is owed (Low).
+- **Under KVM** (2026-12-28, girivs-ubuntu, b5b12ea1f, one guest at a time, two boots): the smoke is 149 of 149 both times, `deadline-is-kept-beside-busy-ones` among them; the move check has nothing out of place, with at least
+  0.73 ms of a round's work done on the other core.
+- **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores and the check above; the smoke is 148 of 148.
