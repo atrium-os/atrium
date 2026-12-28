@@ -1268,8 +1268,13 @@ fn short<M: Mem, H: Enters>(
         Some(Trap::ReplyRecv) => false,
         _ => return Ok(false),
     };
-    let usual = MessageInfo::from_raw(register(r, INFO))
-        .filter(|info| info.caps() == 0 && info.words() <= REGISTER_WORDS);
+    // (A call of the kernel's own has no deadline to say, and says
+    // nought: it goes no further than this.)
+    let usual = MessageInfo::from_raw(register(r, INFO)).filter(|info| {
+        info.caps() == 0
+            && info.words() <= REGISTER_WORDS
+            && register(r, TIMEOUT) != columen_abi::NO_WAIT
+    });
     let looked = match usual {
         None => Err(NotShort::Message),
         Some(info) => {
