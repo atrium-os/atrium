@@ -1,0 +1,172 @@
+//! A cooked level, out of a workspace and into the editor's own folder.
+
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use ludus::prelude::*;
+use ludus::Index;
+use ludus_scene::index::MAX_INDEX_BYTES;
+
+/// The most bytes of assets a level may bring: what a scene may hold.
+const MAX_ASSETS: u64 = fresco_3d::MAX_SCENE_BYTES as u64;
+
+/// A box along the axes: its least corner and its greatest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub low: Vec3,
+    pub high: Vec3,
+}
+
+impl Bounds {
+    /// The box round every point, if there is one and all are finite.
+    pub fn round(points: impl IntoIterator<Item = Vec3>) -> Option<Self> {
+        let (low, high) = points
+            .into_iter()
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| (low.min(p), high.max(p)));
+        (low.is_finite() && high.is_finite()).then_some(Self { low, high })
+    }
+    pub fn corners(&self) -> [Vec3; 8] {
+        std::array::from_fn(|i| {
+            let side = |bit: usize, low: f32, high: f32| if i >> bit & 1 == 1 { high } else { low };
+            Vec3::new(side(0, self.low.x, self.high.x), side(1, self.low.y, self.high.y), side(2, self.low.z, self.high.z))
+        })
+    }
+    pub fn with(self, other: Self) -> Self {
+        Self { low: self.low.min(other.low), high: self.high.max(other.high) }
+    }
+    pub fn centre(&self) -> Vec3 {
+        (self.low + self.high) / 2.0
+    }
+    /// From its centre to a corner.
+    pub fn radius(&self) -> f32 {
+        (self.high - self.low).length() / 2.0
+    }
+}
+
+/// A cooked level in the editor's own folder.
+pub struct Taken {
+    pub index: Index,
+    /// The folder of its assets, for the scene's worker.
+    pub assets: PathBuf,
+    /// Each of the index's geometries, as its mesh was made.
+    pub(crate) shapes: Vec<Option<Bounds>>,
+    /// The cube the editor draws its marks with, by its hash.
+    pub(crate) cube: [u8; 32],
+}
+
+fn name(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The bytes of a plain file, at most `limit`. A link in its place is not
+/// followed, and nothing a workspace puts there can hold the editor up.
+pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let say = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| say(&e))?;
+    if !file.metadata().map_err(|e| say(&e))?.is_file() {
+        return Err(say(&"not a plain file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| say(&e))?;
+    match u64::try_from(bytes.len()) {
+        Ok(n) if n <= limit => Ok(bytes),
+        _ => Err(say(&"too large")),
+    }
+}
+
+/// Put `bytes` in `dir` under their hash, whole or not at all.
+fn keep(dir: &Path, hash: &[u8; 32], bytes: &[u8]) -> Result<(), String> {
+    let (path, half) = (dir.join(name(hash)), dir.join(".half"));
+    let say = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = File::create(&half).map_err(say)?;
+    file.write_all(bytes).map_err(say)?;
+    std::fs::rename(&half, &path).map_err(say)
+}
+
+/// The box round a cooked geometry's positions.
+fn shape(cooked: &[u8]) -> Option<Bounds> {
+    let (head, body) = cooked.split_at_checked(fresco_3d::COOKED_GEOMETRY_HEADER)?;
+    if !head.starts_with(&fresco_3d::COOKED_GEOMETRY_MAGIC) {
+        return None;
+    }
+    let vertices = usize::try_from(u32::from_le_bytes(head.get(12..16)?.try_into().ok()?)).ok()?;
+    let positions = body.get(..vertices.checked_mul(12)?)?.as_chunks::<12>().0;
+    Bounds::round(positions.iter().map(|p| {
+        let [a, b, c, d, e, f, g, h, i, j, k, l] = *p;
+        Vec3::new(f32::from_le_bytes([a, b, c, d]), f32::from_le_bytes([e, f, g, h]), f32::from_le_bytes([i, j, k, l]))
+    }))
+}
+
+/// A cube of side one about the origin.
+fn cube() -> Result<Vec<u8>, String> {
+    let half = Bounds { low: Vec3::splat(-0.5), high: Vec3::splat(0.5) };
+    let positions = half.corners().map(|c| c.to_array());
+    let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+    let triangles: Vec<[u32; 3]> = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+    fresco_3d::cook_geometry(&positions, &triangles, None, None).map_err(|e| format!("the marks' cube: {e}"))
+}
+
+/// Take the level cooked into `cooked` (its `scene.ludus` and `assets/`)
+/// into `own`, a folder nothing else writes. A workspace's programs write
+/// `cooked`, now and while this reads, so every file is bounded and held to
+/// the hash it is named by, and the worker is only ever given `own`. What
+/// `own` already has is not copied again; what the level does not name is
+/// removed from it.
+pub fn take(cooked: &Path, own: &Path) -> Result<Taken, String> {
+    let limit = u64::try_from(MAX_INDEX_BYTES).map_err(|e| e.to_string())?;
+    let index = Index::decode(&read(&cooked.join("scene.ludus"), limit)?).map_err(|e| format!("the cooked level: {e}"))?;
+    let say = |e: std::io::Error| format!("{}: {e}", own.display());
+    std::fs::create_dir_all(own).map_err(say)?;
+
+    let cube = cube()?;
+    let marks = aqueduct::cas::hash(&cube);
+    // Clips move a game's figures and are not read by a scene.
+    let named: BTreeSet<[u8; 32]> =
+        index.geometries.iter().chain(&index.textures).chain(index.looks.iter().map(|look| &look.stage)).copied().collect();
+    let mut left = MAX_ASSETS;
+    let mut shapes = std::collections::BTreeMap::new();
+    let solid: BTreeSet<&[u8; 32]> = index.geometries.iter().collect();
+    for hash in &named {
+        let here = own.join(name(hash));
+        let had = match read(&here, left) {
+            Ok(bytes) if aqueduct::cas::verify(&bytes, hash) => Some(bytes),
+            _ => None,
+        };
+        let bytes = match had {
+            Some(bytes) => bytes,
+            None => {
+                let from = cooked.join("assets").join(name(hash));
+                let bytes = read(&from, left)?;
+                if !aqueduct::cas::verify(&bytes, hash) {
+                    return Err(format!("{}: not what its name says", from.display()));
+                }
+                keep(own, hash, &bytes)?;
+                bytes
+            }
+        };
+        left = left.saturating_sub(bytes.len() as u64);
+        if solid.contains(hash) {
+            shapes.insert(*hash, shape(&bytes));
+        }
+    }
+    keep(own, &marks, &cube)?;
+    let kept: BTreeSet<String> = named.iter().chain([&marks]).map(name).collect();
+    for entry in std::fs::read_dir(own).map_err(say)? {
+        let entry = entry.map_err(say)?;
+        if !entry.file_name().to_str().is_some_and(|n| kept.contains(n)) {
+            match std::fs::remove_file(entry.path()) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(format!("{}: {e}", entry.path().display())),
+                _ => (),
+            }
+        }
+    }
+    let shapes = index.geometries.iter().map(|hash| shapes.get(hash).copied().flatten()).collect();
+    Ok(Taken { index, assets: own.to_path_buf(), shapes, cube: marks })
+}

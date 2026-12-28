@@ -43,7 +43,12 @@ fn clear(dir: &Path) -> Result<(), String> {
 /// Cook the project's level with `cooker`. What the cooker said comes back;
 /// when it refuses, the last cooked level stays as it was.
 fn cook_with(proj: &Path, cooker: &Path) -> Result<String, String> {
-    crate::icon::real_dir(&proj.join("assets"), true)?;
+    let assets = proj.join("assets");
+    crate::icon::real_dir(&assets, true)?;
+    // One cook at a time: an editor cooks while a run may too. The lock is
+    // on the folder and goes with this handle.
+    let held = std::fs::File::open(&assets).and_then(|dir| dir.lock().map(|()| dir));
+    let _held = held.map_err(|e| format!("{}: {e}", assets.display()))?;
     let (cooked, cooking, replaced) = (proj.join(COOKED), proj.join(COOKING), proj.join(REPLACED));
     let cut_short = [&cooking, &replaced].iter().any(|dir| std::fs::symlink_metadata(dir).is_ok());
     clear(&cooking)?;
@@ -130,6 +135,22 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(proj.join("assets")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["level"]);
         assert_eq!(crate::icon::asset_files(&proj).unwrap(), ["assets/level/assets/blob", "assets/level/scene.ludus"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn cooks_at_the_same_time_take_turns() {
+        let d = dir("turns");
+        let cooker = stand_in(&d);
+        std::fs::write(d.join(SOURCE), "one").unwrap();
+        std::thread::scope(|on| {
+            let all: Vec<_> = (0..8).map(|_| on.spawn(|| cook_with(&d, &cooker))).collect();
+            for one in all {
+                // None found another's half-made level.
+                assert_eq!(one.join().unwrap().as_deref(), Ok("cooked 1 models"));
+            }
+        });
+        assert_eq!(std::fs::read_dir(d.join("assets")).unwrap().count(), 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

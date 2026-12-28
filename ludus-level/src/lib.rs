@@ -352,6 +352,40 @@ impl Level {
     }
 }
 
+/// The line, counted from nought, on which each piece and each light of a
+/// level's text says its name, in the order of the text's pieces and then
+/// its lights. Nothing for a text that is no TOML.
+pub fn lines(text: &str) -> Vec<(String, usize)> {
+    #[derive(Deserialize)]
+    struct Named {
+        name: toml::Spanned<String>,
+    }
+    #[derive(Deserialize)]
+    struct Names {
+        #[serde(default)]
+        piece: Vec<Named>,
+        #[serde(default)]
+        light: Vec<Named>,
+    }
+    if text.len() > MAX_BYTES {
+        return Vec::new();
+    }
+    let Ok(names) = toml::from_str::<Names>(text) else { return Vec::new() };
+    // Counted along the text once, in the order of the places.
+    let mut places: Vec<(usize, usize, String)> =
+        names.piece.into_iter().chain(names.light).enumerate().map(|(i, n)| (n.name.span().start, i, n.name.into_inner())).collect();
+    places.sort_unstable();
+    let (mut line, mut from) = (0, 0);
+    let mut found: Vec<(usize, String, usize)> = Vec::with_capacity(places.len());
+    for (at, i, name) in places {
+        line += text.as_bytes().get(from..at).unwrap_or(&[]).iter().filter(|b| **b == b'\n').count();
+        from = at;
+        found.push((i, name, line));
+    }
+    found.sort_unstable();
+    found.into_iter().map(|(_, name, line)| (name, line)).collect()
+}
+
 impl Piece {
     fn check(&self, what: &str) -> Result<(), Error> {
         let path = Path::new(&self.file);
@@ -456,6 +490,20 @@ start = [1, 2.5, 3]
         assert_eq!(level.values, want.map(|(name, value)| (name.to_owned(), value)).into());
         // The least a level is.
         assert_eq!(Level::parse("format = 1").unwrap().sky, [0.25, 0.3, 0.4]);
+    }
+
+    #[test]
+    fn each_name_is_found_on_its_line() {
+        let found = lines(WHOLE);
+        let names: Vec<_> = found.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["crate", "rest", "spot"]);
+        for (name, line) in &found {
+            assert_eq!(WHOLE.lines().nth(*line).unwrap(), format!("name = \"{name}\""));
+        }
+        // A light before the pieces is told after them, on its own line.
+        let text = "light = [{ name = \"l\" }]\n\n[[piece]]\nfile = \"\u{e9}\"\nname = 'p'";
+        assert_eq!(lines(text), [("p".to_owned(), 4), ("l".to_owned(), 0)]);
+        assert_eq!((lines("[[piece"), lines("[[piece]]"), lines("")), (vec![], vec![], vec![]));
     }
 
     #[test]
