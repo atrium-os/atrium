@@ -1,7 +1,6 @@
 //! Hand the linker the program's layout, and take in the programs of
 //! the cells the root task starts, each cut into its segments.
-use columen_hal::elf::Image;
-use columen_hal::paging::Use;
+use columen_elf::{Image, Use};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;

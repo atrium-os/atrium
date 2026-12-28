@@ -55,4 +55,4 @@ columen-scheduler = { path = "../scheduler" }
 # their segments, with the reader the loader reads the kernel's own
 # image with. The root task reads no file format.
 [build-dependencies]
-columen-hal = { path = "../../hal" }
+columen-elf = { path = "../../elf" }

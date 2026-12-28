@@ -458,3 +458,13 @@ fn both_sides_have_to_find_the_bad_slices() {
     assert_eq!(decided.bad_found, [Some(true), Some(false)]);
     assert_eq!(decided.picker(), None);
 }
+
+#[test]
+fn a_period_missed_for_a_stall_breaks_no_promise() {
+    let mut pairs = pairs();
+    let promise = [(0, 2600.0), (1, 2800.0)].map(|without| {
+        pairs[0].0.get_mut("audio").unwrap().missed = Some([(1, 3000.0), without]);
+        Decided::of(&pairs).promise
+    });
+    assert_eq!(promise, [Some(true), Some(false)]);
+}

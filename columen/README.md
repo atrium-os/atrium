@@ -17,6 +17,7 @@ and the regular build and gates do not touch it.
 |---|---|
 | `abi/` | `columen-abi`: the single list of what user space and kernel share (traps, object types, methods, rights, error codes, message header); its tests hold the spec's tables to it |
 | `core/` | `columen-core`: the kernel's capability code, over memory by address; no `unsafe` |
+| `elf/` | `columen-elf`: reads a program in an ELF file as input from outside; used by the boot loader, the kernel and the loader cell; no dependencies |
 | `hal/` | `columen-hal`: the part of the hardware layer that decides (firmware tables, memory map, IOMMU values, processor features and control registers, the kernel's page tables, the image, the hand-over from the loader); no `unsafe` |
 | `kernel/` | `columen-kernel`: the boot, from the loader's jump to the kernel's first objects, as safe code that runs under test on a host |
 | `arch-x86_64/` | `columen-arch-x86_64`: the x86-64 primitives, one instruction or one access to memory each. With the two images, the only `unsafe` code |

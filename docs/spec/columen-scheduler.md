@@ -513,9 +513,15 @@ does it: short steps from one look at the counter to the next are its own, a lon
 - *The slice.* Load 2 depends on it more than on anything else. It runs here with 4 ms, 2 ms and 1 ms, and
   the number of switches is said for each, since a short slice is paid with them.
 - *The host.* The stall probe runs on the fourth processor through every load and notes the moment and length of
-  each step longer than 50 microseconds. A window of 200 ms in which it saw a millisecond or more is left out, on
-  either side, and how many were is said. It does not see a stall of one other processor alone; what is left of
-  that is for the pairs to even out.
+  each step longer than 50 microseconds. No note is left out for it (a long delay would have more chances to be than
+  a short one, C-SC-9): what the probe was kept from is taken off each delay it overlaps, and both numbers are said. So is the part
+  of the notes that a stall touched; if it differs by more than 3 of 100 between two runs held against each other, nothing
+  is decided. It does not see a stall of one other processor alone; what is left of that is for the pairs to even out.
+- *The guests themselves.* The same processors, memory, processor flags and number of disks, and of FreeBSD nothing runs but
+  the kernel, a shell and the loads. In each boot a probe runs on every core for a minute with nothing else; if
+  one guest is kept from its cores more than twice as long as the other, nothing is decided. Steps of 5 to 20 microseconds are counted
+  too, but a difference there is only to be explained: most of them will be FreeBSD's clock tick, and that is a part of
+  what is compared.
 
 **What decides.** A side is clearly worse only if it is in each of the three pairs.
 
@@ -523,7 +529,8 @@ does it: short steps from one look at the counter to the next are its own, a lon
   promise of §16 says there is none.
 - *Load 2 is clearly worse* if the 99th is more than twice that of Laminar held to its cores and more than 2 ms
   above it (a frame at 120 Hz is 8.3), with every one of the three slices. If the 1 ms slice alone is good, the
-  slice is the answer, unless its switches take more than 1 of 100 parts of the core.
+  slice is the answer, unless its switches take more than 1 of 100 parts of the core: their number, times what one costs as
+  measured by itself (two threads that take turns, from one's last look at the counter to the other's first).
 - *Load 3 is clearly worse* if a part is more than 5 of 100 away from its weight here and not on Laminar, over
   the whole or in more than 1 of 100 windows.
 
@@ -545,7 +552,12 @@ purpose, here: the shared threads with slices of 100 ms, which is first come, fi
 Load 2 has to come out clearly worse by the rules above, or the rules have not been shown to fire. The
 scheduler gives no such slice (10 ms is its most, §4), and is not to be taught it for a test: the root task,
 which has the right to give time until the scheduler runs and keeps it for its restart, puts the 100 ms into the
-time behind the scheduler's back, in the measuring build alone.
+time behind the scheduler's back, in the measuring build alone. That shows that the rules fire, and says nothing of a
+picker. On Laminar the same: its slices are set to a tenth of a second and a thread that wakes is kept from coming
+before their end, and the rules have to find that clearly worse than Laminar as it is.
+
+**Known beforehand.** Laminar's own slices are 94 ms, and 16 ms from three threads on a core. Its parts over a window of 200 ms may
+well be too far from the weights; then the windows cannot say that this side is worse, and only the whole can.
 
 ## 18. The comparison's programs (as built, 2026-12-28; nothing measured yet)
 
@@ -564,14 +576,14 @@ time behind the scheduler's back, in the measuring build alone.
   interrupt that is shorter counts as its own, on both sides.
 - **Weights on Laminar** are `nice` 0, -3 and -6, which its table has as 1024, 1991 and 3906. The parts are held
   against those numbers and not against 1, 2 and 4.
-- **A dropped window.** A note is left out if the window it was due in or the one it ended in is.
-- **"Too dear"** (§17, load 2) is taken as: with the 1 ms slice more than 1 of 100 parts of the three cores is nobody's.
-  That has the interrupts in it as well as the switches, so it is the stricter reading.
-- **The verdict is "not known"**, and not "no", if a run is missing or the bad picker was not found.
-- **What was tried in the software machine:** all seven runs of the cells; the processes in a plain FreeBSD guest,
-  whose scheduler is ULE; the script with two pairs. The bad picker was found there (180 ms in the middle, against
-  2 to 7). Laminar's lane and its weights have run nowhere yet: the first thing on the real machine is a
-  short run (`--millis 2000`, one pair) that decides nothing.
+- **The IOMMU is not alike.** Columen does not start without one, and FreeBSD's disk driver takes no disk behind one.
+  Neither guest speaks to a device during a load, so it should cost nothing then; the idle minute is what shows it.
+- **The verdict is "not known"**, and not "no", if a run is missing, the guests are not alike, or the bad slices were
+  not found on both sides.
+- **What was tried in the software machine:** all nine runs of the cells; the processes in a plain FreeBSD guest, whose
+  scheduler is ULE or 4BSD; the script, and how it makes a disk with another kernel. The bad slices were found on
+  this side (180 ms in the middle, against 2 to 7). Laminar's lane, weights and bad slices have run nowhere yet: the first
+  thing on the real machine is a short run (`--millis 2000`, one pair) that decides nothing.
 
 To build and run them:
 
@@ -580,8 +592,9 @@ sh scripts/columen-cells-measure.sh build-loads loads.efi
 cargo build --release --manifest-path columen/cells/Cargo.toml -p columen-loads --bin columen-loads-report
 # with the FreeBSD linker flags of cloud-vm.sh env (ARCH=amd64):
 cargo build --release --target x86_64-unknown-freebsd --manifest-path scripts/columen-cells-loads/Cargo.toml
+python3 scripts/columen-cells-loads.py --prepare freebsd.raw --kernel DIR-OF-ATRIUM-NODEBUG --disk atrium.raw
 python3 scripts/columen-cells-loads.py --image loads.efi --disk atrium.raw \
     --program .../columen-loads-laminar --report .../columen-loads-report --out DIR
 ```
 
-Seven runs of Columen take three and a half minutes, six of Laminar under three: three pairs are about twenty.
+Nine runs of Columen take four and a half minutes, nine of Laminar as long: three pairs are about thirty with the boots.

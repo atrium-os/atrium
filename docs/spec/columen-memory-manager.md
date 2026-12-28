@@ -259,7 +259,7 @@ delete.
 2026-12-27; reviewed the same day, the findings are at the end.
 
 - **The build cuts the image, not the root task.** `columen/cells/root/build.rs` reads
-  the cell's program with the loader's own ELF reader (`columen_hal::elf`, a dependency
+  the cell's program with the loader's own ELF reader (`columen_elf`, a dependency
   of the build only) and writes a `columen_place::Image`: for each segment an address, a
   size, its bytes and what may be done there. `COLUMEN_CELL_PROBE` names the program;
   a build for the machine without it is refused.
