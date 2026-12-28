@@ -44,6 +44,8 @@ pub struct Memory {
     /// From this address on, a word nobody wrote reads as [`LEFT`]
     /// and not as zero: free memory is whatever the firmware left.
     pub left_from: Rc<Cell<Option<u64>>>,
+    /// How many words were read so far.
+    pub loads: Rc<Cell<u64>>,
 }
 
 /// What a word reads as that the firmware used and nobody wrote
@@ -53,6 +55,7 @@ pub const LEFT: u64 = 0xdead_beef_dead_beef;
 impl Words for Memory {
     fn load(&self, at: u64) -> u64 {
         assert_eq!(at % 8, 0);
+        self.loads.set(self.loads.get() + 1);
         let unwritten = match self.left_from.get() {
             Some(from) if at >= from => LEFT,
             _ => 0,

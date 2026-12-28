@@ -5292,8 +5292,18 @@ mod first_cell {
         };
         assert_eq!(away(&w), 0);
 
-        // One entry sends 32 away and is out of steps.
+        // One entry sends 32 away and is out of steps. That is the
+        // most work of a call in steps, and the bound on what a run
+        // past a budget costs is to be above it on every machine: it
+        // is no less than so many steps of zeroing, and this reads
+        // and writes fewer words by far (review finding C-B-15).
+        let touched = |w: &Runs| w.m.memory.loads.get() + w.m.memory.stores.borrow().len() as u64;
+        let before = touched(&w);
         trap(&mut w, Trap::Recv, (door, reply));
+        let work = touched(&w) - before;
+        let bound = columen_kernel::MOST_OWED_STEPS * columen_abi::ZERO_STEP / 8;
+        println!("{work} words read and written, {bound} in the bound");
+        assert!(work > 32 * 100 && work < bound / 4, "{work} of {bound}");
         assert_eq!(status(&mut w, server), error(Error::Preempted));
         assert_eq!(away(&w), 32);
         assert_eq!(
@@ -8022,10 +8032,10 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         let (booted, log) = run(&mut m);
         let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
         // One run past a budget is owed 150 microseconds at most, or
-        // eight steps where those are longer; all of it where the
+        // sixteen steps where those are longer; all of it where the
         // kernel does not know how long that is.
         let step = slow.get();
-        let of_time = |(hz, _): (u64, bool)| (hz * 3 / 20_000).max(8 * step);
+        let of_time = |(hz, _): (u64, bool)| (hz * 3 / 20_000).max(16 * step);
         let most = b.facts.time.map_or(u64::MAX, of_time);
         assert_eq!(b.kernel.most_owed(), most);
         let said = format!(

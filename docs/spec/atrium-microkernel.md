@@ -3244,12 +3244,15 @@ it is built; §8.1's timer is what it runs on.
    time (a budget of nought) does.
    **One overrun is owed up to a bound, and the rest by nobody** (review finding C-B-14). A
    thread that calls the kernel as its budget ends runs over by the kernel's longest
-   hold at most (0.1 ms measured under KVM). The bound is 150 µs, or eight steps of zeroing
-   where those take longer: a step is the longest work one call does before it can be
-   interrupted (§3.4a), and the boot measures one, the least of four, and prints both. The
-   invariant is that no step of the kernel's own takes longer than the bound; a test image
-   compares the shortest hold in which a whole step was zeroed with it and says FAILED if it
-   is longer, and says how many holds of any kind were longer. What
+   hold at most (0.1 ms measured under KVM). The bound is 150 µs, or sixteen steps of zeroing
+   (§3.4a) where those take longer: the boot measures a step, the least of four, and prints
+   both. The invariant is that no entry's work takes longer than the bound. The most work in
+   one entry is a receive that sends away callers it cannot serve until it is out of steps
+   (32): 17,000 words read and written, where sixteen steps of zeroing are 131,000; a host
+   test holds the first under a quarter of the second. A test image
+   compares the shortest hold in which a whole step was zeroed with the bound and says FAILED
+   if it is longer, and names the entries that held longer with the work done in each
+   (review finding C-B-15). What
    is longer was no work of the thread's: a hypervisor or the firmware had the processor.
    Until 2026-12-28 that was paid back too, and a pause of 3 ms in the turn of a thread with
    1 ms of every 4 kept it off its core for three periods more. Now a pause costs at most the

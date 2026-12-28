@@ -7188,10 +7188,21 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   In the software machine, where the kernel is some twenty times slower, that happens all
   the time, and shares measured there are looser than they were.
 - **C-B-14, what the reviewer asked for after that, built:** the bound is the larger of 150 µs
-  and eight steps of zeroing as the boot measures one, both printed; the invariant is written
+  and sixteen steps of zeroing as the boot measures one, both printed; the invariant is written
   down (kernel spec §8.2, point 3a) and a test image compares its own shortest hold with a
   whole step zeroed with the bound, loud if it is longer; what nobody owes is counted for
   each context too and is the fourth word of `SchedContext.Consumed`.
+- **C-B-15 (Medium until shown, the reviewer's):** three holds of the lock longer than the
+  bound in the cells' boot under KVM: the host's, or the kernel's? A test image counts now how
+  often the kernel read or wrote its memory in each hold, and says for the first six that were
+  too long which entry it was, how long, and that count; and the same for the hold with the
+  most work. In the software machine the longest had 700 to 1,400 accesses, the work of any
+  short call, while the busiest hold, 8,000 accesses, took a third less than the bound: those
+  were first times of an entry, which that machine translates then. The claim that a step of
+  zeroing is the longest work was wrong all the same: a receive that sends 32 callers away
+  is (17,000 accesses, a host test's figure), so the bound is sixteen steps and not eight. The
+  cells' boot test never had its memory given to it beforehand, which the kernel's has
+  under KVM; it takes `COLUMEN_VAAHANA_EXTRA` now.
 - **C-W-4 (Medium, the reviewer's), built:** `SetTrapPage` by its trap has two tests now, each
   in a world with a second address space: in the host's rig the calling thread goes to live
   in it and traps from outside its page, with an entry given and with none; in the lockstep

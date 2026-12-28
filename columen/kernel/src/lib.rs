@@ -821,10 +821,12 @@ fn bytes_of(bits: u8) -> u64 {
 /// which that takes longer has a bound of [`MOST_OWED_STEPS`].
 pub const MOST_OWED_MICROS: u64 = 150;
 
-/// The same bound in steps of zeroing, the longest work one call does
-/// before it can be interrupted (kernel spec §3.4a), as long as this
-/// machine takes for one. The larger of the two holds.
-pub const MOST_OWED_STEPS: u64 = 8;
+/// The same bound in steps of zeroing (kernel spec §3.4a), as long as
+/// this machine takes for one. The larger of the two holds. The
+/// longest work one entry does is a receive that sends away as many
+/// callers as it has steps, which reads and writes an eighth as many
+/// words, though not in a row (review finding C-B-15).
+pub const MOST_OWED_STEPS: u64 = 16;
 
 /// The counts one step of zeroing takes at `base`, which nobody uses
 /// yet: the least of a few, since a hypervisor may give the memory at

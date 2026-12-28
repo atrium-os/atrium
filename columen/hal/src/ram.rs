@@ -47,6 +47,11 @@ pub struct Ram<W> {
     /// that was not (review finding C-T-11).
     #[cfg(feature = "measure")]
     zeroed: u64,
+    /// How many times it was read or written so far, a zeroing
+    /// counted once: what the kernel did, whatever time that took
+    /// (review finding C-B-15).
+    #[cfg(feature = "measure")]
+    touched: Cell<u64>,
 }
 
 impl<W: Words> Ram<W> {
@@ -61,6 +66,8 @@ impl<W: Words> Ram<W> {
             sealed: None,
             #[cfg(feature = "measure")]
             zeroed: 0,
+            #[cfg(feature = "measure")]
+            touched: Cell::new(0),
         }
     }
 
@@ -68,6 +75,12 @@ impl<W: Words> Ram<W> {
     #[cfg(feature = "measure")]
     pub const fn zeroed(&self) -> u64 {
         self.zeroed
+    }
+
+    /// How many times this memory was read or written since boot.
+    #[cfg(feature = "measure")]
+    pub const fn touched(&self) -> u64 {
+        self.touched.get()
     }
 
     /// From now on, refuse every store and zeroing that touches
@@ -109,6 +122,8 @@ impl<W: Words> Ram<W> {
 
     #[inline]
     fn check(&self, at: Phys, words: u64) -> Result<(), Fault> {
+        #[cfg(feature = "measure")]
+        self.touched.set(self.touched.get().wrapping_add(1));
         let bytes = words.checked_mul(8).ok_or(Fault::NoMemory(at))?;
         if at.raw().is_multiple_of(8) && self.holds(at.raw(), bytes) {
             Ok(())
