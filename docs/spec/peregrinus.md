@@ -1272,9 +1272,9 @@ Two choices that differ from Windows:
   refused connection and SO_ERROR read 0. The test then printed neither the answer nor the
   events; it does now. Not a connection that reached itself: 0 of 7,170 in the guest.
 
-### 10.19 WinHTTP and WinINet (HTTPS step 3: WinHTTP built 2026-12-28, WinINet not yet)
+### 10.19 WinHTTP and WinINet (HTTPS step 3, built 2026-12-28)
 
-Status: accepted by Shankar 2026-12-28. 3a (WinHTTP) is built, see "As built" below; 3b is not.
+Status: accepted by Shankar 2026-12-28. Both parts are built, see "As built" below.
 
 **The gap.** WinHTTP and WinINet are Windows' own HTTP clients. A program that uses them hands
 Windows an address and gets the answer back; it never opens a socket itself. Today `WinHttpOpen`
@@ -1460,6 +1460,27 @@ Checked: 17 tests of the crate, one of them 200,000 broken answers read whole an
 seven deliberate faults in the engine, each caught; the checks of steps 1 and 2;
 and in jails `scripts/peregrinus-curl-vm-check.sh` with `DOTNET_WIN` and `GIT2_WIN`
 30 of 30.
+
+#### As built: 3b (Vaahana PR 184, main `a0249044`)
+
+`rt/win/wininet.rs` on 3a's connections and handles; what both libraries need of addresses, times,
+headers and text is in `http_api.rs`. All calls that programs in the sample use, in their A and W forms,
+and `URLDownloadToFile`. Where it says more than the text above:
+
+- A read that needs no waiting is over when it returns and has no notice, as on Windows. WinSparkle
+  takes "nothing read" for the end only from such a call and otherwise reads for ever.
+- `URLDownloadToFile` writes beside the file and renames it once it is whole: a download that is cut
+  off, or that the program stops, leaves what was there. Of `IBindStatusCallback` it calls
+  `OnProgress` only.
+- A program that turns a check of certificates off is named for it once on stderr (both libraries).
+- Cookies marked `HttpOnly` go to the server and are not shown to the program.
+- `MaskBlt` was missing; WinSparkle's "new version" window draws with it.
+
+Checked: `tests/windows/web_check.py` with a program on the W calls and one on the A calls, 253 checks
+each, 10,000 requests closed at every point; eleven deliberate faults, each caught; and in jails
+`scripts/peregrinus-curl-vm-check.sh` with `SPARKLE_WIN` too: 33 of 33. WinSparkle finds a newer version
+and goes on to its window, finds none for the newest, and reports an error, before any request, once
+the root is taken out. Its installing of an update was not tried.
 
 #### Open
 
