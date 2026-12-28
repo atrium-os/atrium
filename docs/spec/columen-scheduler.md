@@ -1144,4 +1144,14 @@ The reviewer has it as **C-SC-19, High** for the shared class. Deadlines are not
 **The way out is the kernel's** (agreed with the kernel thread, being built): when a budget ends, every thread that waits in a call with that time joins the end of its level when it
 goes on. The server still finishes on the new slice, and nobody's reserve pays. A period a little longer than the slice would also pass the turn on, but would put every cut call on the servers' reserves; not done.
 
+**With the kernel's change** (`1246198d6`, kernel spec §8.3 point 7) the turns are even: 40 slices ended for the caller and 40 for each of the others in the same time. But each of the
+caller's was 7.2 ms long and each of the others' 4.0, so it still had 374 to 393 of 1000 with one server and 394 to 399 with two (two boots, slices and time by the kernel's own counts). A call of the
+loader's for its state takes 0.3 ms there, so what a server does after a slice's end is not the reason.
+
+**The second cause:** the budget is filled again when its period has gone by, also in the middle of a turn. A period goes by on the clock, and what a budget is charged leaves out the
+kernel's own part of each switch. So with a switch every moment a 4 ms period ends before 4 ms are used up, the next step of the call fills the slice again (`Kernel::begins`), and the turn goes on. A thread that only computes uses its slice in just its period and never sees this.
+
+**Tried** in a scratch copy of the kernel: where the budget is as long as the period, `begins` leaves the slice as it is, and it is filled only when it is used up. Four boots, all checks good: 248 to 251 with one server, 248 to 252 with a little work, 282 to 297 with two
+(there a call is long, and one that takes several slices gives up one turn for all of them). Leaving the slice but beginning a new period is wrong: a slice that ends then has to wait for the period, and calls are cut (`who-takes-nothing-holds-nobody-up` failed in both boots). Handed to the kernel thread.
+
 **The boot says it** (`root by caller`, 2, 7 and 8 for the three rows above) and does not judge it yet. When the kernel's change is in, each becomes a check: 250 of 1000 for the caller.
