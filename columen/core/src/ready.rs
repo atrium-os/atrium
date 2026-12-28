@@ -49,7 +49,7 @@ impl<M: Mem> Kernel<M> {
     fn runs_somewhere(&self, thread: (u64, u64)) -> Result<bool, Fault> {
         for core in self.telling() {
             let block = self.block(core)?;
-            if self.run_of(block)?.is_some_and(|r| r.thread == thread) {
+            if self.run_thread(block)? == Some(thread) {
                 return Ok(true);
             }
         }
@@ -389,8 +389,8 @@ impl<M: Mem> Kernel<M> {
         }
         let now = t.ready_on(&self.mem)?;
         let mut want = None;
-        if self.can_run(t)? && !self.runs_somewhere(self.stamped(t)?)? {
-            if let Some(s) = t.sched(&self.mem, self.keys)? {
+        if let Some(s) = self.runs_on(t)? {
+            if !self.runs_somewhere(self.stamped(t)?)? {
                 want = Some(s.sched_core(&self.mem)?);
             }
         }

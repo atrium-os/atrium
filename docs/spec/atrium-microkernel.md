@@ -1035,7 +1035,7 @@ Every blocking trap takes a timeout.
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (a level up to the most of a thread that is named beside it, §8.3), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
-| SchedContext | `Consumed` (needs the read right; three words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
+| SchedContext | `Consumed` (needs the read right; four words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | Reply | `Meeting` (the number of the meeting its caller came by, or 0 if it holds none), `Lost` (how many callers it let go without an answer); both need the read right (§6.2c) |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
@@ -3241,13 +3241,31 @@ it is built; §8.1's timer is what it runs on.
    seconds to come to its first receive). And between the starts of
    any two periods no more is run than a budget for each and one overrun, however often
    the thread is overrun. `Configure` with other words forgives nothing of it; taking the
-   time (a budget of nought) does. Time a hypervisor or a trap below the kernel takes from
-   the processor counts as run, since the kernel cannot tell it apart, and is then paid
-   back in the same way. What an interrupt costs, from its entry on, is in nobody's budget
+   time (a budget of nought) does.
+   **One overrun is owed up to a bound, and the rest by nobody** (review finding C-B-14). A
+   thread that calls the kernel as its budget ends runs over by the kernel's longest
+   hold at most (0.1 ms measured under KVM). The bound is 150 µs, or sixteen steps of zeroing
+   (§3.4a) where those take longer: the boot measures a step, the least of four, and prints
+   both. The invariant is that no entry's work takes longer than the bound. The most work in
+   one entry is a receive that sends away callers it cannot serve until it is out of steps
+   (32): 17,000 words read and written, where sixteen steps of zeroing are 131,000; a host
+   test holds the first under a quarter of the second. A test image
+   compares the shortest hold in which a whole step was zeroed with the bound and says FAILED
+   if it is longer, and names the entries that held longer with the work done in each
+   (review finding C-B-15). What
+   is longer was no work of the thread's: a hypervisor or the firmware had the processor.
+   Until 2026-12-28 that was paid back too, and a pause of 3 ms in the turn of a thread with
+   1 ms of every 4 kept it off its core for three periods more. Now a pause costs at most the
+   rest of the period it falls in, and the one after is shorter by the bound. The kernel
+   counts for each core and for each context what nobody owed, and `Consumed` says the
+   context's: whoever admits threads by their budgets adds it to what it takes to be used.
+   All of it is also in the counts run. Where a
+   machine's kernel holds a core for longer than the bound, a thread can have the difference
+   for nothing, once a period. What an interrupt costs, from its entry on, is in nobody's budget
    (§8.3) and so in nobody's debt.
    **What this guarantees** (review finding C-B-12): with H the longest time a budget is
    overrun by on a machine, a budget of at least 2 H never loses a whole period, and its
-   thread has at least the budget less H in each. Below 2 H one overrun can cost a whole
+   thread has at least the budget less H in each. H is never more than the bound of 3a. Below 2 H one overrun can cost a whole
    period, also more than was run too long: the thread then runs in every other period
    only. The kernel does not refuse such a budget, as H is measured and not known; the
    scheduler that gives budgets out does.
@@ -3496,11 +3514,12 @@ type is added.
    their own, or takes the calls and answers in its own order.
 10. **What a thread waited for its core puts no later period off** (step 3, review finding
    C-SC-1): a period starts when the thread became ready, §8.2 point 4.
-11. **`SchedContext.Consumed`** (step 4), with the read right, writes three words at the
+11. **`SchedContext.Consumed`** (step 4), with the read right, writes four words at the
    start of the message area of the caller's message buffer (`NotConfigured` without one):
    how many counts of the time counter threads have run on the context since it was made;
-   how many are left of its budget now; and how many times nothing was left of a budget,
-   because it was run, was owed, or was taken by other words for it. In the first two is
+   how many are left of its budget now; how many times nothing was left of a budget,
+   because it was run, was owed, or was taken by other words for it; and how many were run
+   past its budgets that nobody owes (§8.2, point 3a). In the first two is
    also what a thread that a core runs on it at this moment has used since that core last
    counted; an interrupt that core is in at that moment comes off again when it is over.
    So a later answer can be less than an earlier one, by what interrupts took on the

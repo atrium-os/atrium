@@ -27,6 +27,12 @@ pub const STATS: u16 = 8;
 /// the drawing alone, and the handing over to whoever shows it.
 pub const TIMES: u16 = 9;
 
+/// Draw the newest accepted version now, if it was not drawn, and only
+/// then answer: the version last shown, a `u64`. Until the answer an owner
+/// need not start what is to be seen from its first frame on. A version the
+/// renderer refuses leaves the one before it on show, and the answer says so.
+pub const SETTLE: u16 = 11;
+
 /// How many of the latest frames the worker keeps times for.
 pub const TIMED_FRAMES: usize = 4096;
 
@@ -289,6 +295,10 @@ pub fn serve<D: Device>(
                             Err("unavailable")
                         }
                     }
+                }
+                SETTLE if p.is_empty() => {
+                    present(&mut scene, renderer, &mut counts, &mut stream, &mut on_frame)?;
+                    Ok(counts.version.to_le_bytes().to_vec())
                 }
                 QUIT if p.is_empty() => {
                     // The last accepted version is drawn before the worker goes.

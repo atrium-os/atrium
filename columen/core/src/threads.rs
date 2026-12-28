@@ -671,12 +671,15 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// A `Fault` if a link does not verify.
     pub fn can_run(&self, thread: Header) -> Result<bool, Fault> {
-        if !self.runs_in_time(thread)? {
-            return Ok(false);
-        }
-        match thread.sched(&self.mem, self.keys)? {
-            Some(s) => Ok(!self.spent(s)?),
-            None => Ok(false),
+        Ok(self.runs_on(thread)?.is_some())
+    }
+
+    /// The SchedContext the thread can run on now: that of one that
+    /// [`Kernel::can_run`], and `None` for any other.
+    pub(crate) fn runs_on(&self, thread: Header) -> Result<Option<Header>, Fault> {
+        match self.in_time(thread)? {
+            Some(s) if !self.spent(s)? => Ok(Some(s)),
+            _ => Ok(None),
         }
     }
 
@@ -687,17 +690,21 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// A `Fault` if a link does not verify.
     pub fn runs_in_time(&self, thread: Header) -> Result<bool, Fault> {
+        Ok(self.in_time(thread)?.is_some())
+    }
+
+    fn in_time(&self, thread: Header) -> Result<Option<Header>, Fault> {
         if thread.kind(&self.mem)? != ObjectType::Thread
             || thread.caps(&self.mem)? == 0
             || thread.is_dying(&self.mem)?
             || !thread.is_started(&self.mem)?
             || thread.wait(&self.mem, self.keys)?.is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
         match thread.sched(&self.mem, self.keys)? {
-            Some(s) => s.has_time(&self.mem),
-            None => Ok(false),
+            Some(s) if s.has_time(&self.mem)? => Ok(Some(s)),
+            _ => Ok(None),
         }
     }
 

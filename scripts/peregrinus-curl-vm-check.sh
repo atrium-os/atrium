@@ -18,6 +18,16 @@
 # DOTNET_WIN, if given, adds one app and three checks with a .NET program that checks its
 # HTTPS server itself: the folder made on any machine with the .NET 8 SDK by
 #   dotnet publish -c Release -o <folder> scripts/peregrinus-dotnet
+# and one app and two checks with the same program on Windows' own HTTP client (WinHTTP,
+# §10.19), which judges the server by the machine's roots.
+#
+# GIT2_WIN, if given, adds one app and three checks with git's library on the same client: the
+# folder with git2.exe, git2.dll, zlib.dll, libssh2.dll and libcrypto-3-x64.dll, from conda-forge's
+# win-64 package libgit2 2.0.0 and the packages above. It clones a repository made for the run.
+#
+# SPARKLE_WIN, if given, adds two apps and three checks with a real updater on WinINet: the folder
+# with WinSparkle.dll (x64, from its NuGet package WinSparkle 0.9.4) and sparkle.exe, which
+# scripts/peregrinus-sparkle/build.sh <folder> makes there.
 #
 # The host needs root, python3, curl, openssl, sshd and the ssh client tools: it runs a web
 # server, an HTTPS server and an SFTP server on its own loopback for the run, which the guest reaches at the test network's
@@ -29,13 +39,18 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-if [ -n "${DOTNET_WIN:-}" ]; then WANT=25; NAPPS=13; else WANT=22; NAPPS=12; fi
+WANT=22; NAPPS=12
+if [ -n "${DOTNET_WIN:-}" ]; then WANT=$((WANT+5)); NAPPS=$((NAPPS+2)); else echo "  (DOTNET_WIN is not set: the five .NET checks are not run)"; fi
+if [ -n "${GIT2_WIN:-}" ]; then WANT=$((WANT+3)); NAPPS=$((NAPPS+1)); else echo "  (GIT2_WIN is not set: the three checks with git's library are not run)"; fi
+if [ -n "${SPARKLE_WIN:-}" ]; then WANT=$((WANT+3)); NAPPS=$((NAPPS+2)); else echo "  (SPARKLE_WIN is not set: the three checks with WinSparkle are not run)"; fi
 gate_begin peregrinus-curl $WANT
-[ $WANT = 25 ] || echo "  (DOTNET_WIN is not set: the three .NET checks are not run)"
 : "${CURL_WIN:?the folder with curl.exe and its libraries}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
 DLLS="libcurl.dll zlib.dll libssh2.dll psl-5.dll icuuc79.dll icudt79.dll libcrypto-3-x64.dll libssl-3-x64.dll"
 for f in curl.exe $DLLS; do [ -s "$CURL_WIN/$f" ] || gate_abort "no $f in $CURL_WIN"; done
-[ $WANT = 22 ] || [ -s "$DOTNET_WIN/net.exe" ] || gate_abort "no net.exe in $DOTNET_WIN"
+[ -z "${DOTNET_WIN:-}" ] || [ -s "$DOTNET_WIN/net.exe" ] || gate_abort "no net.exe in $DOTNET_WIN"
+GITF="git2.exe git2.dll zlib.dll libssh2.dll libcrypto-3-x64.dll"
+[ -z "${GIT2_WIN:-}" ] || for f in $GITF; do [ -s "$GIT2_WIN/$f" ] || gate_abort "no $f in $GIT2_WIN"; done
+[ -z "${SPARKLE_WIN:-}" ] || for f in sparkle.exe WinSparkle.dll; do [ -s "$SPARKLE_WIN/$f" ] || gate_abort "no $f in $SPARKLE_WIN"; done
 SSHD="${SSHD:-/usr/sbin/sshd}"; [ -x "$SSHD" ] || gate_abort "the host needs sshd ($SSHD)"
 [ "$(id -u)" = 0 ] || gate_abort "run as root: the SFTP server's chroot needs it"
 V="$ROOT/scripts/vssh"
@@ -66,7 +81,7 @@ clean_host() {
 untrust() { got "[ ! -f /etc/ssl/cert.pem.pgcu ] || mv -f /etc/ssl/cert.pem.pgcu /etc/ssl/cert.pem" >/dev/null; }
 clean_guest() {
     untrust
-    got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_cu | cut -d\" \" -f1); do pkill -9 -j \$j; done; rm -rf $P/web $P/state $P/win $P/netwin $P/k $P/s.tgz /var/lib/atrium/apps/$IDP*" >/dev/null 2>&1
+    got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_cu | cut -d\" \" -f1); do pkill -9 -j \$j; done; rm -rf $P/web $P/state $P/win $P/netwin $P/gitwin $P/sparkwin $P/k $P/s.tgz /var/lib/atrium/apps/$IDP*" >/dev/null 2>&1
 }
 trap 'clean_host; clean_guest' EXIT
 trap 'exit 1' HUP INT TERM
@@ -118,17 +133,70 @@ mkdir "$J/tls"; chmod 700 "$J/tls"
     && printf 'subjectAltName=DNS:good.pgcu.test,IP:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$FETCH_GW" > ext \
     && openssl x509 -req -in srv.csr -CA root.pem -CAkey root.key -CAcreateserial -days 2 -extfile ext -out srv.pem) >"$W/tls.log" 2>&1 \
     || gate_abort "no certificates ($W/tls.log)"
+# The other clients' own copy, so that the log tells whose request it was.
+cp "$W/web/body.txt" "$W/web/winhttp.txt"
+mkdir -p "$J/git"
+if [ -n "${GIT2_WIN:-}" ]; then
+    # Forty files of random text in ten commits, each changing some of the last ones.
+    g() { git -c safe.directory='*' -c user.name=gate -c user.email=gate@gate.invalid -C "$J/tree" "$@"; }
+    git init -q -b main "$J/tree"; n=0
+    while [ $n -lt 10 ]; do
+        for f in 1 2 3 4; do mkdir -p "$J/tree/d$f"; head -c 3000 /dev/urandom | od -An -v -tx1 > "$J/tree/d$f/$n.txt"; done
+        [ $n = 0 ] || echo "changed by $n" >> "$J/tree/d1/$((n-1)).txt"
+        g add -A && g commit -q -m "commit $n" || gate_abort "no repository for the clone"
+        n=$((n+1))
+    done
+    git clone -q --bare "$J/tree" "$J/git/r.git" || gate_abort "no repository for the clone"
+fi
+# One line per file, the working tree without git's own folder.
+tree_sum() { find . -name .git -prune -o -type f -print | LC_ALL=C sort | while read -r f; do echo "$f $(cat "$f" | openssl dgst -sha256 | sed 's/.* //')"; done | openssl dgst -sha256 | sed 's/.* //'; }
 cat > "$J/tls/server.py" <<'EOF'
-import functools, http.server, ssl, sys
-port, cert, key, folder = sys.argv[1:]
-h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=folder)
+import functools, http.server, os, ssl, subprocess, sys
+port, cert, key, folder, repos = sys.argv[1:]
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    """The files of a folder, and git's own server program for what is under /git/."""
+    def body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
+            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        parts = []
+        while n := int(self.rfile.readline(20), 16):
+            parts.append(self.rfile.read(n))
+            self.rfile.readline(4)
+        self.rfile.readline(4)
+        return b"".join(parts)
+
+    def git(self):
+        path, _, query = self.path[4:].partition("?")
+        body = self.body()
+        env = {"PATH": os.environ["PATH"], "GIT_PROJECT_ROOT": repos, "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": path,
+               "QUERY_STRING": query, "REQUEST_METHOD": self.command, "CONTENT_LENGTH": str(len(body)),
+               "CONTENT_TYPE": self.headers.get("Content-Type", "")}
+        got = subprocess.run(["git", "http-backend"], input=body, stdout=subprocess.PIPE, env=env).stdout
+        head, _, answer = got.partition(b"\r\n\r\n")
+        head = [h.split(": ", 1) for h in head.decode().split("\r\n")]
+        self.send_response(next((int(v[:3]) for k, v in head if k == "Status"), 200))
+        for k, v in head:
+            if k != "Status":
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+    def do_GET(self):
+        self.git() if self.path.startswith("/git/") else super().do_GET()
+
+    def do_POST(self):
+        self.git() if self.path.startswith("/git/") else self.send_error(405)
+
+h = functools.partial(Handler, directory=folder)
 s = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), h)
 c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 c.load_cert_chain(cert, key)
 s.socket = c.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
 s.serve_forever()
 EOF
-python3 -I "$J/tls/server.py" "$TLS_PORT" "$J/tls/srv.pem" "$J/tls/srv.key" "$W/web" >"$W/tls-web.log" 2>&1 & TLS=$!
+python3 -I "$J/tls/server.py" "$TLS_PORT" "$J/tls/srv.pem" "$J/tls/srv.key" "$W/web" "$J/git" >"$W/tls-web.log" 2>&1 & TLS=$!
 sleep 1; [ -s "$J/sshd.pid" ] && kill -0 "$(cat "$J/sshd.pid")" 2>/dev/null && kill -0 $WEB 2>/dev/null && kill -0 $TLS 2>/dev/null || gate_abort "a server did not start ($W/sshd.log, $W/web.log, $W/tls-web.log)"
 
 # What the key opens, tried from here with the usual client: the one file and nothing else.
@@ -171,8 +239,18 @@ cp "$J/tls/root.pem" "$S/root.pem"
 cp "$J/tls/root.pem" "$S/win/own.pem"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=pgcu stranger" -keyout /dev/null -out "$S/win/stranger.pem" 2>/dev/null \
     || gate_abort "no second root certificate"
-if [ $WANT = 25 ]; then
+if [ -n "${DOTNET_WIN:-}" ]; then
     cp -r "$DOTNET_WIN" "$S/netwin"; cp "$S/win/own.pem" "$S/win/stranger.pem" "$S/netwin/"
+fi
+if [ -n "${GIT2_WIN:-}" ]; then mkdir "$S/gitwin"; for f in $GITF; do cp "$GIT2_WIN/$f" "$S/gitwin/"; done; fi
+if [ -n "${SPARKLE_WIN:-}" ]; then
+    mkdir "$S/sparkwin"; cp "$SPARKLE_WIN/sparkle.exe" "$SPARKLE_WIN/WinSparkle.dll" "$S/sparkwin/"
+    cat > "$W/web/appcast.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><title>Gate</title>
+<item><title>2.0</title><enclosure url="https://$FETCH_GW:$TLS_PORT/setup.exe" sparkle:version="2.0" length="1" type="application/octet-stream"/></item>
+</channel></rss>
+EOF
 fi
 # One app per line: id suffix, network capability, curl's arguments. An app starts in the root
 # of its bundle; the program's own folder is /guest there.
@@ -192,10 +270,16 @@ sftp full --hostpubsha256 $HOSTFP $SFTPARGS
 wronghost full --hostpubsha256 $OTHERFP $SFTPARGS
 self full --connect-timeout 5 http://$GUEST_IP:22/
 loop loopback --connect-timeout 5 $HTTP"
-[ $WANT = 22 ] || APPS="$APPS
-net full https://$FETCH_GW:$TLS_PORT/body.txt /guest/own.pem /guest/stranger.pem machine"
+[ -z "${DOTNET_WIN:-}" ] || APPS="$APPS
+net full https://$FETCH_GW:$TLS_PORT/body.txt /guest/own.pem /guest/stranger.pem machine
+netown full https://$FETCH_GW:$TLS_PORT/winhttp.txt winhttp"
+[ -z "${GIT2_WIN:-}" ] || APPS="$APPS
+git full clone https://$FETCH_GW:$TLS_PORT/git/r.git C:/Users/user/clone"
+[ -z "${SPARKLE_WIN:-}" ] || APPS="$APPS
+spark1 full https://$FETCH_GW:$TLS_PORT/appcast.xml 1.0
+spark2 full https://$FETCH_GW:$TLS_PORT/appcast.xml 2.0"
 printf '%s\n' "$APPS" | while read -r name net args; do
-    opts="--network $net"; case "$name" in version|net) ;; *) args="-sS -m 60 $args" ;; esac
+    opts="--network $net"; case "$name" in version|net|netown|git|spark?) ;; *) args="-sS -m 60 $args" ;; esac
     for a in $args; do opts="$opts --arg $a"; done
     printf '%s %s\n' "$name" "$opts"
 done > "$S/apps.txt"
@@ -203,7 +287,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
 "$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
 
 "$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod 644 win/*
-  [ ! -d netwin ] || chmod 644 netwin/*
+  for d in netwin gitwin sparkwin; do [ ! -d \$d ] || chmod 644 \$d/*; done
   kldstat -q -n hospes_trap && kldunload hospes_trap; kldload ./hospes_trap.ko
   # This tree's policy, keeping the machine's own answer on resource limits.
   r=\$(grep -c '^allow_rctl = true' /etc/atrium/jaild.policy.toml || true); cp jaild.policy.toml /etc/atrium/jaild.policy.toml
@@ -223,7 +307,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
   ./opifex catalog add site rt --arch amd64 --archive rt.insula --url https://gate.invalid/rt.insula
   mv rt.insula web/gate.invalid/; rm -rf rt libperegrinus.so.1
   while read -r name opts; do
-      case \$name in net) dir=netwin exe=net.exe ;; *) dir=win exe=curl.exe ;; esac
+      case \$name in net|netown) dir=netwin exe=net.exe ;; git) dir=gitwin exe=git2.exe ;; spark?) dir=sparkwin exe=sparkle.exe ;; *) dir=win exe=curl.exe ;; esac
       ./peregrinus-pack app --id $IDP\$name --name Curl-\$name --launch $P/launch \
           --target windows-x86_64 --mode cli --native-lane --entrypoint guest/\$exe \
           --guest $P/\$dir \$opts --out app-\$name --archive app-\$name.insula --sign k/platform
@@ -232,7 +316,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
       mv app-\$name.insula web/gate.invalid/; rm -rf app-\$name/guest app-\$name/bin
   done < apps.txt
   # The key stays: the last checks look for it, and then for its absence.
-  rm -rf netwin win/*.dll win/*.exe
+  rm -rf netwin gitwin sparkwin win/*.dll win/*.exe
   ./opifex catalog head site --key k/catalog
   openssl ec -in k/platform -pubout -out /etc/atrium/publishers/peregrinus-gate.pem 2>/dev/null
   pkill -x opifexd || true; sleep 1
@@ -298,6 +382,32 @@ check "over HTTPS with Windows' own TLS calls, from a server the machine's roots
 R=$(launch othername); printf '%s\n' "$R" | head -3 | sed 's/^/    other name: /'
 check "the same server under a name its certificate doesn't have is refused, and sees no request" "1 0 1" \
     "$(has "$R" '^rc=60$') $(size othername) $(gets)"
+# Windows' own HTTP client: a .NET program's, and git's library's.
+own() { grep -c 'GET /winhttp.txt' "$W/tls-web.log"; }
+clones() { grep -c '"[A-Z]* /git/' "$W/tls-web.log"; }
+C="/root/.atrium/apps/${IDP}git"
+if [ -n "${DOTNET_WIN:-}" ]; then
+    install netown; launch1 netown >/dev/null; O=$(got "cat $P/netown.out"); printf '%s\n' "$O" | tail -1 | cut -c1-200 | sed 's/^/    .NET, WinHTTP: /'
+    check "a .NET program downloads the file with Windows' own HTTP client" "1 1" "$(has "$O" "^winhttp: got $SUM") $(own)"
+fi
+if [ -n "${GIT2_WIN:-}" ]; then
+    install git; R=$(launch1 git); printf '%s\n' "$R" | head -3 | cut -c1-200 | sed 's/^/    git: /'
+    HERE=$(cd "$J/tree" && tree_sum); FILES=$(find "$J/tree" -name .git -prune -o -type f -print | wc -l)
+    # The clone is in the app's own data; the guest has no git, so its files are compared here.
+    "$V" "cd $C/nonexistent/clone && tar cf - ." > "$W/clone.tar" 2>/dev/null; rm -rf "$W/clone"; mkdir "$W/clone"; tar -C "$W/clone" -xf "$W/clone.tar" 2>/dev/null
+    check "git's library clones a repository over HTTPS: every file, and a history git finds whole" "1 40 $HERE 10 0" \
+        "$(has "$R" '^rc=0$') $FILES $(cd "$W/clone" && tree_sum) $(git -c safe.directory='*' -C "$W/clone" rev-list --count HEAD 2>&1) $(git -c safe.directory='*' -C "$W/clone" fsck --full >"$W/fsck.log" 2>&1; echo $?)"
+    N1=$(clones)
+    check "in two requests, the second a POST" "2 1" "$N1 $(grep -c '"POST /git/r.git/git-upload-pack' "$W/tls-web.log")"
+fi
+feeds() { grep -c 'GET /appcast.xml' "$W/tls-web.log"; }
+if [ -n "${SPARKLE_WIN:-}" ]; then
+    install spark1; R=$(launch1 spark1); O=$(got "cat $P/spark1.out"); printf '%s\n' "$R" "$O" | head -4 | cut -c1-200 | sed 's/^/    WinSparkle, 1.0: /'
+    check "WinSparkle reads its list of versions over WinINet and finds a newer one; the program goes on with its window" "1 1 0 1" \
+        "$(has "$O" '^sparkle: newer$') $(has "$O" 'still running') $(has "$R" 'unhandled\|unimplemented') $(feeds)"
+    R=$(launch spark2); O=$(got "cat $P/spark2.out"); printf '%s\n' "$R" "$O" | head -4 | cut -c1-200 | sed 's/^/    WinSparkle, 2.0: /'
+    check "and none for the newest" "1 2" "$(has "$O" '^sparkle: none newer$') $(feeds)"
+fi
 R=$(launch public); printf '%s\n' "$R" | head -3 | sed 's/^/    a public site (not counted): /'; echo "    a public site: $(size public) bytes"
 untrust
 check "the guest's own root certificates are back" "0 0" \
@@ -306,6 +416,22 @@ R=$(launch1 https); printf '%s\n' "$R" | head -3 | sed 's/^/    root taken out: 
 check "and the first site is refused from the next start on, before any request" "1 0 1" \
     "$(has "$R" '^rc=60$') $(size https) $(gets)"
 got "rm -rf ${A}https $P/web/gate.invalid/app-https.insula" >/dev/null
+if [ -n "${DOTNET_WIN:-}" ]; then
+    launch1 netown >/dev/null; O=$(got "cat $P/netown.out"); printf '%s\n' "$O" | tail -1 | cut -c1-200 | sed 's/^/    .NET, root taken out: /'
+    check "so is the .NET program on Windows' client, told the certificate is at fault" "1 1 1" \
+        "$(has "$O" '^winhttp: refused, WinHttpException') $(has "$O" '12175') $(own)"
+    got "rm -rf ${A}netown $P/web/gate.invalid/app-netown.insula; find $P/state -type f -size +5M -delete" >/dev/null
+fi
+if [ -n "${GIT2_WIN:-}" ]; then
+    # Moved, not removed: rm leaves a folder that holds the overlay's marks for deleted files.
+    got "mv $C/nonexistent/clone $C/first-clone" >/dev/null; R=$(launch1 git); printf '%s\n' "$R" | head -3 | cut -c1-200 | sed 's/^/    git, root taken out: /'
+    check "and git's library, before any request and with nothing cloned" "0 1 $N1 0" \
+        "$(has "$R" '^rc=0$') $(has "$R" 'certificate') $(clones) $(got "ls -d $C/nonexistent/clone/d1 2>/dev/null | wc -l" | tr -d ' ')"
+fi
+if [ -n "${SPARKLE_WIN:-}" ]; then
+    launch1 spark1 >/dev/null; O=$(got "cat $P/spark1.out"); printf '%s\n' "$O" | head -2 | cut -c1-200 | sed 's/^/    WinSparkle, root taken out: /'
+    check "and WinSparkle, before any request" "1 2" "$(has "$O" '^sparkle: error$') $(feeds)"
+fi
 # The machine doesn't vouch for the server now. curl checks it itself against a root in its own
 # folder (HTTPS through Windows' calls still, the certificate handed over).
 R=$(launch ownroot); printf '%s\n' "$R" | head -3 | sed 's/^/    own root: /'
@@ -317,7 +443,7 @@ check "with another root there it refuses, before any request" "1 0 2" \
 R=$(launch revoke); printf '%s\n' "$R" | head -3 | sed 's/^/    withdrawal asked for: /'
 check "asked whether the certificate was withdrawn, the answer is unknown and curl refuses" "1 0 2 1" \
     "$(has "$R" '^rc=60$') $(size revoke) $(gets) $(has "$R" 'revocation status is unknown')"
-if [ $WANT = 25 ]; then
+if [ -n "${DOTNET_WIN:-}" ]; then
     R=$(launch net); O=$(got "cat $P/net.out"); printf '%s\n' "$R" "$O" | head -7 | cut -c1-200 | sed 's/^/    .NET: /'
     check "a .NET program with that root as its own checks the server and downloads the file" "1 1" \
         "$(has "$R" '^rc=0$') $(has "$O" "^own: got $SUM")"
@@ -333,7 +459,7 @@ check "no call of any of them was refused by the filter" 0 "$(printf '%s' "$D" |
 keys() { got "find /var /tmp /atrium -type f -size -64k -print0 | xargs -0 grep -lF '$KEYLINE' | wc -l" | tr -d ' '; }
 K0=$(keys); PID=$(cat "$J/sshd.pid"); J0=$J; clean_host; clean_guest; wait "$PID" 2>/dev/null
 check "the guest holds no copy of the key any more, packed or not" "found 0 0" \
-    "$([ "${K0:-0}" -gt 0 ] && echo found) $(keys) $(got "ls -d $P/web $P/state $P/win $P/netwin /var/lib/atrium/apps/$IDP* 2>/dev/null | wc -l" | tr -d ' ')"
+    "$([ "${K0:-0}" -gt 0 ] && echo found) $(keys) $(got "ls -d $P/web $P/state $P/win $P/netwin $P/gitwin $P/sparkwin /var/lib/atrium/apps/$IDP* 2>/dev/null | wc -l" | tr -d ' ')"
 check "and the SFTP server, its folder and its keys are gone from the host" "stopped 0" \
     "$(kill -0 "$PID" 2>/dev/null || echo stopped) $(ls -d "$J0" "$W/stage" "$W/stage.tgz" 2>/dev/null | wc -l)"
 gate_end

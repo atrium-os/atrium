@@ -4912,6 +4912,54 @@ step of its own (`Step::SetPriority`, `first.rs`).
 as `Thread.ReadFaults` does. The order at an endpoint and the start of a period are the
 core's alone: nothing here changed for them.
 
+### 10zl. As built (what a switch costs, 2026-12-28)
+
+The cells' thread measured 48 µs for a call and its answer between two cells on one core,
+where FreeBSD's switch takes 13. A test image now times every entry from a program by its
+kind and by whether the core goes on with another thread: the wait for the lock, the way in,
+the kernel proper, the way out; and traps that switch by their number, with the least of
+each. The boot prints it (`columen: TEST entries:`, `TEST traps to another thread:`).
+
+Under KVM on a Ryzen 9 9900X (4.4 GHz, load below 1), means over the cells' boot test:
+
+| entry | kernel proper | all the rest |
+|---|---|---|
+| a trap, back to the same thread | 4.6 µs | 0.3 µs |
+| a trap, on to another thread | 24.5 µs | 0.9 µs |
+| the timer, on to another thread | 14.6 µs | 1.1 µs |
+
+- **The barrier at a change of cell** (IBPB, §3) takes 0.15 µs itself and about 5 µs
+  altogether: the kernel's code after it runs with nothing predicted (85,800 counts a
+  switching trap without it, 108,000 with it). It stays: it is what keeps one cell from
+  steering another's speculation. Less code between two barriers makes it cheaper.
+- **The rest was the kernel's own work done again and again.** One yield made 1,200 checked
+  accesses to kernel memory and verified 94 headers, most of them the same few. Changed,
+  with no rule given up: `Ram` looks first at the free range the last access was in, and
+  searches the list only when the bytes are not in it (the search was 40% of all
+  instructions); a body's address and its object's kind are read from their one word once;
+  readiness finds the thread's SchedContext once and not three times; small functions are
+  marked to be inlined. A call and its answer went from 531,000 instructions to 224,000 in the
+  host's test rig, and in the cells' boot test in the software machine a switching trap
+  from 399,000 counts to 206,000. Optimising for speed (`opt-level` 3) gave 2% and frames
+  over the bound: not taken.
+- **The same under KVM** (757e9b7b1, two boots, the means of both runs): a trap back to the
+  same thread 2.3 µs of the kernel proper instead of 4.6, a trap on to another thread 18.1 µs
+  instead of 24.5, the timer on to another 11.2 µs instead of 14.7. Half the instructions
+  gave a quarter of the time where the core changes cells. In the kernel's own boot test,
+  whose threads share an address space and so meet no barrier, a switching trap takes
+  4.9 µs. The least of one between cells is 9.6 µs. So most of what is left is the kernel's code and data met
+  cold after the barrier and another cell, not work done twice.
+- **The storm in the boot test** (`device-interrupt`) made its 512 calls before the
+  emulated device had begun to interrupt, once the calls took half as long: five checks
+  failed under KVM. The program now begins to measure when the first of the storm's
+  interrupts is in the handler's count.
+  At 0a814e95a, with that and all the rest of this section, under KVM: the kernel's boot test
+  258 of 258, the cells' 144 of 144; a step of zeroing 7.3 µs, the bound 150 µs, no hold in the
+  kernel's test longer than it.
+- **The bound on what an overrun costs** (kernel spec §8.2, point 3a) is set by the boot from
+  a step of zeroing it measures in the first block of the root task's memory, before
+  anything is made there (`MOST_OWED_MICROS`, `MOST_OWED_STEPS`).
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

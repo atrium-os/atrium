@@ -813,6 +813,38 @@ fn bytes_of(bits: u8) -> u64 {
     1u64.checked_shl(u32::from(bits)).unwrap_or(0)
 }
 
+/// The most of one run past a budget that comes off the thread's
+/// next budgets, in microseconds (kernel spec §8.2, point 3a). It is
+/// to be no less than the longest the kernel keeps a core from
+/// ending a budget: a thread that makes its longest calls as its
+/// budgets end would have the difference for nothing. A machine on
+/// which that takes longer has a bound of [`MOST_OWED_STEPS`].
+pub const MOST_OWED_MICROS: u64 = 150;
+
+/// The same bound in steps of zeroing (kernel spec §3.4a), as long as
+/// this machine takes for one. The larger of the two holds. The
+/// longest work one entry does is a receive that sends away as many
+/// callers as it has steps, which reads and writes an eighth as many
+/// words, though not in a row (review finding C-B-15).
+pub const MOST_OWED_STEPS: u64 = 16;
+
+/// The counts one step of zeroing takes at `base`, which nobody uses
+/// yet: the least of a few, since a hypervisor may give the memory at
+/// its first use, or take the processor meanwhile.
+fn step_takes<P: Platform>(
+    p: &P,
+    mem: &mut impl columen_core::Mem,
+    base: Phys,
+) -> Result<u64, Fault> {
+    let mut least = u64::MAX;
+    for _ in 0..4 {
+        let from = p.time();
+        mem.zero(base, columen_abi::ZERO_STEP / 8)?;
+        least = least.min(p.time().wrapping_sub(from));
+    }
+    Ok(least)
+}
+
 /// Boot: from the loader's hand-over at physical address `at` to a
 /// kernel with its first objects. Every step is written to `log`.
 ///
@@ -2007,10 +2039,25 @@ pub fn boot<P: Platform>(
         };
     }
     const _: () = assert!(BOOT_UNTYPED_INDEX == 2);
+    // What a run past a budget costs its thread at most: no less than
+    // what the kernel's own longest step can add to one here.
+    let most_owed = match (time_hz, Phys::new(first.base)) {
+        (Some(hz), Some(base)) if bytes_of(first.bits) >= columen_abi::ZERO_STEP => {
+            let step = step_takes(p, &mut mem, base).map_err(Stopped::Kernel)?;
+            let most = (MOST_OWED_MICROS.saturating_mul(hz) / 1_000_000)
+                .max(MOST_OWED_STEPS.saturating_mul(step));
+            say!("columen: a step of zeroing takes {step} counts; a run past a budget costs {most} at most");
+            Some(most)
+        }
+        _ => None,
+    };
     let (mut kernel, root) = Kernel::boot(mem, keys, boot).map_err(|f| {
         say!("columen: STOP the kernel refused its boot: {f:?}");
         Stopped::Kernel(f)
     })?;
+    if let Some(most) = most_owed {
+        kernel.owe_at_most(most);
+    }
     // The rate page says its rate from here on: written once now,
     // and again only when the counter itself has jumped.
     if let Some(rate) = rate {

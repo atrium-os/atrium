@@ -389,8 +389,11 @@ numbered! {
         ThreadSetReserve = 0x040e, "SetReserve";
 
         /// Read the time consumed: how many counts threads have run on
-        /// it, how many are left of its budget, and how often none
-        /// were. Read while a thread runs on it on another core, the
+        /// it, how many are left of its budget, how often none were,
+        /// and how many were run past its budgets that no later
+        /// budget pays for: time that something below the kernel took
+        /// from the processor. Whoever admits threads by their
+        /// budgets adds the last to what it takes to be used. Read while a thread runs on it on another core, the
         /// first can be more than a later answer, by up to the
         /// interrupt that core is in: take no difference below nought.
         /// Needs the read right.

@@ -37,11 +37,17 @@ use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS
 /// Ask a long-lived worker for its counts.
 const STATS: u16 = 8;
 const TIMES: u16 = 9;
+const SETTLE: u16 = 11;
 /// How long the worker may take to answer, or to read what it is sent.
 /// Longer than the minute a GPU driver may hold a game's drawing back
 /// after a reset the game caused: the game stands still for that time and
 /// then goes on, it does not end.
 const STALL: std::time::Duration = std::time::Duration::from_secs(90);
+/// How long [`Scene::settle`] waits: shorter than [`STALL`], so that a
+/// first draw that never ends is told from a worker that is gone, and longer
+/// than the 60 s a GPU driver holds back a client after a reset, which it
+/// follows if that changes.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(75);
 /// The most frame events read while waiting for one reply.
 const MAX_EVENTS_PER_REPLY: u32 = 4096;
 
@@ -53,6 +59,9 @@ pub enum Error {
     Refused(String),
     /// The worker answered with something this client does not understand.
     Protocol(&'static str),
+    /// The worker did not show the scene in the time [`Scene::settle`]
+    /// gives it. The scene is of no more use: the answer may still come.
+    Unsettled,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -60,6 +69,7 @@ impl fmt::Display for Error {
             Self::Io(e) => write!(f, "scene channel: {e}"),
             Self::Refused(why) => write!(f, "refused: {why}"),
             Self::Protocol(what) => write!(f, "worker protocol: {what}"),
+            Self::Unsettled => write!(f, "the worker did not show the scene within {} s", SETTLED.as_secs()),
         }
     }
 }
@@ -673,6 +683,27 @@ impl Scene {
         Ok(self.version)
     }
 
+    /// Wait until the last commit is on show, with all the worker makes
+    /// for a scene when it first draws it. Returns the version shown, which
+    /// is an earlier one if the renderer refused the last.
+    pub fn settle(&mut self) -> Result<u64> {
+        self.settle_within(SETTLED)
+    }
+
+    fn settle_within(&mut self, bound: std::time::Duration) -> Result<u64> {
+        self.stream.set_read_timeout(Some(bound))?;
+        let reply = self.ask(SETTLE, &[]);
+        self.stream.set_read_timeout(Some(STALL))?;
+        let reply = reply.map_err(|e| match e {
+            Error::Io(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                self.shutdown();
+                Error::Unsettled
+            }
+            other => other,
+        })?;
+        reply.as_slice().try_into().map(u64::from_le_bytes).map_err(|_| Error::Protocol("settle reply"))
+    }
+
     /// Close the channel. Every later call fails; the worker sees its
     /// owner leave.
     pub fn shutdown(&mut self) {
@@ -722,5 +753,38 @@ impl Scene {
     pub fn quit(mut self) -> Result<(u64, u64)> {
         self.ask(QUIT, &[])?;
         Ok((self.frames, self.shown))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker that is there and does not answer is told from one that is
+    /// gone, and is not listened to again.
+    #[test]
+    fn a_scene_never_shown_is_not_a_lost_worker() {
+        let scene = |stream| Scene {
+            stream,
+            handle: [0; 24],
+            limits: Limits { record_bytes: 0, scene_bytes: 0, nodes: 0, geometry_triangles: 0, view_extent: 0 },
+            version: 0,
+            next_node: 1,
+            camera: None,
+            environment: None,
+            sun: None,
+            frames: 0,
+            shown: 0,
+            sent: 0,
+        };
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut stuck = scene(ours);
+        let bound = std::time::Duration::from_millis(50);
+        assert!(matches!(stuck.settle_within(bound), Err(Error::Unsettled)));
+        assert!(matches!(stuck.settle_within(bound), Err(Error::Io(_))));
+        drop(theirs);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        assert!(matches!(scene(ours).settle_within(bound), Err(Error::Io(_))));
     }
 }

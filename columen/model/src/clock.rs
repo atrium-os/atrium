@@ -304,6 +304,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.objs.get(usize::from(sched.0)).map(|s| s.left)
     }
 
+    /// From here on what one run past a budget adds to what is owed
+    /// is `counts` at most. The rest is counted
+    /// ([`State::forgiven`]) and nobody pays it back (review finding
+    /// C-B-14).
+    pub const fn owe_at_most(&mut self, counts: u64) {
+        self.most_owed = counts;
+    }
+
+    /// The counts run past budgets that nobody owes.
+    #[must_use]
+    pub const fn forgiven(&self) -> u64 {
+        self.forgiven
+    }
+
     /// How much more than its budget threads have run on the
     /// SchedContext, as far as no later budget has been cut by it
     /// yet. `None` for one without a budget.
@@ -321,14 +335,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         (s.kind == Some(Kind::SchedContext)).then_some((s.ran, s.emptied))
     }
 
+    /// The counts run past the budgets of this SchedContext that
+    /// nobody owes, since it was made.
+    #[must_use]
+    pub fn forgiven_on(&self, sched: ObjId) -> Option<u64> {
+        let s = self.objs.get(usize::from(sched.0))?;
+        (s.kind == Some(Kind::SchedContext)).then_some(s.forgiven)
+    }
+
     /// `SchedContext.Consumed` (kernel spec §8.3): how many counts
-    /// threads have run on it, what is left of its budget, and how
-    /// many times nothing was, as far as the cores have counted. Needs
-    /// READ.
+    /// threads have run on it, what is left of its budget, how many
+    /// times nothing was, and how many were run past its budgets that
+    /// nobody owes, as far as the cores have counted. Needs READ.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u64), Error> {
+    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u64, u64), Error> {
         let cap = self.cap(sched)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::SchedContext {
             return Err(Error::WrongKind);
@@ -337,7 +359,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let (ran, emptied) = self.ran_on(cap.obj).ok_or(Error::Internal)?;
-        Ok((ran, self.left_of(cap.obj).unwrap_or(0), emptied))
+        let forgiven = self.forgiven_on(cap.obj).unwrap_or(0);
+        Ok((ran, self.left_of(cap.obj).unwrap_or(0), emptied, forgiven))
     }
 
     /// The count at which the period of the SchedContext that runs
@@ -432,7 +455,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// whatever the thread is bound to by now: a thread unbound from
     /// its time while it runs has not run for nothing. The counts are
     /// taken from what is left of the budget, and what is more than
-    /// that is owed. Returns whether the
+    /// that is owed, up to a bound ([`State::owe_at_most`]). Returns whether the
     /// budget has ended, and the thread is to leave the core. If the
     /// period has ended as well the budget is filled and the
     /// next period starts when a thread next runs on it; otherwise
@@ -447,22 +470,29 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !there.is_some_and(|s| s.kind == Some(Kind::SchedContext) && s.born == born) {
             return Ok(false);
         }
-        let now = self.time;
+        let (now, most_owed) = (self.time, self.most_owed);
         let s = self.obj_mut(sched)?;
         s.ran = s.ran.saturating_add(used);
         // A budget of nought: its time was taken while the thread ran.
         let Some((_, period)) = s.slice.filter(|(budget, _)| *budget != 0) else {
             return Ok(false);
         };
-        s.owes = s.owes.saturating_add(used.saturating_sub(s.left));
+        let over = used.saturating_sub(s.left);
+        let owed = over.min(most_owed);
+        let gone = over.saturating_sub(owed);
+        s.forgiven = s.forgiven.saturating_add(gone);
+        s.owes = s.owes.saturating_add(owed);
         s.left = s.left.saturating_sub(used);
-        if s.left != 0 {
+        let (left, until) = (s.left, s.until);
+        self.forgiven = self.forgiven.saturating_add(gone);
+        if left != 0 {
             return Ok(false);
         }
         // Out of time already: another core ran it out.
-        if s.until.is_some() {
+        if until.is_some() {
             return Ok(true);
         }
+        let s = self.obj_mut(sched)?;
         s.emptied = s.emptied.saturating_add(1);
         // Used up before a period began, by a core that still counted
         // on it: one begins, and it is out of time for that.

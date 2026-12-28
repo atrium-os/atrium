@@ -171,7 +171,7 @@ try:
     physics = all(abs(r["ball"][1] - 0.5) < 0.01 and abs(r["crate-b"][1] - 1.375) < 0.01 for r in (still, pushed))
     moved = abs(still["ball"][0]) < 0.01 and pushed["ball"][0] > 1.5 and pushed["crate-a"][0] > 3.05
     retained = all(c["device-bytes-at-open"] == c["device-bytes-at-end"] > 0
-                   and c["move-bytes"] == 64 * c["placements"] + 42 * (c["commits"] - 1)
+                   and c["move-bytes"] == 64 * c["placements"] + 42 * (c["commits"] - 1) + 10
                    and c["commits"] / 2 <= c["presented"] <= c["commits"] == c["shown"] for c in (sc, pc))
     print(int(physics), int(moved), int(retained))
 except Exception as e:
@@ -416,7 +416,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             [ "$tries" -lt 40 ] || gate_abort "the guest did not come back on Atrium's kernel"
             sleep 3
         done
-        vssh 'uname -v; kenv hw.atrium_rdna2.psp=4; kenv hw.atrium_rdna2.gmc=1; kenv hw.atrium_rdna2.gfx=1; kenv hw.atrium_rdna2.client=1
+        vssh 'uname -v; sysctl kern.sched.name; kenv hw.atrium_rdna2.psp=4; kenv hw.atrium_rdna2.gmc=1; kenv hw.atrium_rdna2.gfx=1; kenv hw.atrium_rdna2.client=1
             kldload /boot/kernel.atrium/atrium_gpu_amd_rdna2.ko; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || echo ATTACH-FAILED
             sleep 2; ls -l /dev/atrium-gpu0; kldstat; dmesg | tail -40' >"$evidence/igpu-attach.txt" 2>&1 || true
         vssh 'test -c /dev/atrium-gpu0' || { tail -30 "$evidence/igpu-attach.txt"; gate_abort "Atrium's driver did not take the GPU"; }

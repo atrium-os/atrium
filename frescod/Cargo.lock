@@ -134,6 +134,7 @@ dependencies = [
  "libc",
  "log",
  "portcullis-ipc",
+ "portcullis-toml",
  "postcard",
  "rayon",
  "rspirv",

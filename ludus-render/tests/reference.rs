@@ -701,6 +701,42 @@ fn a_measurement_names_the_frame_its_pipelines_were_made_in() {
     common::say(&format!("longest: {longest:?}"));
 }
 
+/// The first frame of a scene makes every pipeline its later frames draw
+/// with, and nothing makes one that no frame draws with: not opening the
+/// renderer, not a way of keeping a pass's targets that is never asked for.
+#[test]
+fn a_first_frame_makes_what_later_frames_draw_with_and_nothing_else() {
+    let _alone = common::alone();
+    use ludus_render::device::{Device, Readback};
+    let mut renderer = renderer();
+    assert_eq!(renderer.device().pipelines_made(), 0, "a renderer that drew nothing made pipelines");
+    renderer.set_readback(Readback::Shown);
+    // Two grey meshes under a sun: the scene's and the shadow's.
+    let texture = painted(64, [1.0; 3]);
+    let mut snapshot = Snapshot { emitters: Vec::new(), ..fountain(0.0, &texture) };
+    let plain = renderer.render(&snapshot).unwrap().shown;
+    assert_eq!(renderer.device().pipelines_made(), 2);
+    // Two sources before their first particle: the pass keeps the colour
+    // and not the shown bytes, and each blending and the show are made.
+    snapshot = fountain(0.0, &texture);
+    for emitter in &mut snapshot.emitters {
+        emitter.params.age = 0.0;
+        emitter.params.rate = 0.0;
+    }
+    let live = |s: &Snapshot| fresco_3d::sprayed(s.emitters.iter().map(|e| &e.params), &s.camera).iter().map(Vec::len).sum::<usize>();
+    assert_eq!(live(&snapshot), 0);
+    let before = renderer.render(&snapshot).unwrap().shown;
+    let made = renderer.device().pipelines_made();
+    assert!((5..=6).contains(&made), "{made} pipelines");
+    let worst = plain.iter().zip(&before).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(plain.len() == before.len() && worst <= Some(1), "sources with no particle changed the frame by {worst:?}");
+    // The first particles make none.
+    let spraying = fountain(1.0, &texture);
+    assert!(live(&spraying) > 100);
+    assert_ne!(renderer.render(&spraying).unwrap().shown, before);
+    assert_eq!(renderer.device().pipelines_made(), made, "the first particles made pipelines in their frame");
+}
+
 /// A measurement submits the copies apart from their pass; the frame read
 /// is the same frame, and every part of every frame is counted.
 #[test]
@@ -937,6 +973,32 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
     let brightest = before.iter().map(|c| c[0]).fold(0.0, f32::max);
     assert!(before.iter().any(|c| c[0] < 0.9 * brightest), "nothing on the wall was in shadow to begin with");
     assert!(far.iter().all(|c| (c[0] - brightest).abs() <= 1e-3 * brightest), "a shadow past its reach");
+}
+
+/// A level wide only by what lies behind the eye: the first map holds what
+/// is near and fades out, the further ones are made empty and nothing is
+/// drawn into them, and nothing the eye sees is lit as if it lay past the
+/// first.
+#[test]
+fn what_lies_far_behind_the_eye_draws_no_further_map_and_changes_nothing_seen() {
+    let _alone = common::alone();
+    let (_, mut snapshot) = scenes().remove(1);
+    snapshot.sun = Some(sun([0.5, 0.7, 0.6]));
+    let behind = snapshot.camera.origin[2] + 100.0;
+    snapshot.geometry.push(placed(&grid(2, |_, _| 0.0), 0.5, Some([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., behind]])));
+    let mut renderer = renderer();
+    let frame = renderer.render(&snapshot).unwrap();
+    // The first map drawn, and the two further ones made, each empty.
+    assert_eq!(renderer.shadow_passes(), (3, 0));
+    // Something moves out there: a map drawn for it would be drawn again.
+    snapshot.geometry.last_mut().unwrap().world_from_mesh.as_mut().unwrap()[1][3] += 1.0;
+    let again = renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.shadow_passes(), (3, 1));
+    assert!(again.colour == frame.colour);
+    let (compared, wrong, unlit) = lighting(&frame, &snapshot);
+    println!("a thing 100 m behind the eye: {compared} px compared, {unlit} not reached by the sun, {wrong} differ");
+    assert!(compared > WIDTH * HEIGHT / 10 && unlit > 1000);
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
 }
 
 /// A floor four hundred metres long with boards standing on it near, at

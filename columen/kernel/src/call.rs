@@ -526,7 +526,14 @@ fn invoke<M: Mem, H: Hardware>(
             .set_buffer(on, m.slot(k, root, 0)?)
             .map(|()| Progress::Done),
         Method::CNodeDelete => k.delete_at(root, m.index(0, Reach::Remove, at)?, STEPS),
-        Method::CNodeRevoke => k.revoke_at(root, m.index(0, Reach::Revoke, at)?, STEPS),
+        // It belongs to the thread that makes it until it is over: a
+        // thread that is stopped or ends in the middle gives it up,
+        // and the copies it blocked can be used again.
+        Method::CNodeRevoke => {
+            let slot = k.resolve(root, m.index(0, Reach::Revoke, at)?, Reach::Revoke)?;
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            k.revoke_as(caller, slot, STEPS)
+        }
         _ => invoke_other(k, hw, root, (on, at), method, m, (stands, word)),
     }
 }
@@ -589,15 +596,15 @@ fn invoke_other<M: Mem, H: Hardware>(
             }
             Ok(Progress::Done)
         }
-        // Three words there: the counts run, those left, and how many
-        // times none were.
+        // Four words there: the counts run, those left, how many times
+        // none were, and those run past the budgets that nobody owes.
         Method::SchedContextConsumed => {
             let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
             if k.thread_buffer(caller)?.is_none() {
                 return Err(Error::NotConfigured.into());
             }
-            let (ran, left, emptied) = k.consumed(on)?;
-            let words = [ran, left, emptied];
+            let (ran, left, emptied, forgiven) = k.consumed(on)?;
+            let words = [ran, left, emptied, forgiven];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }

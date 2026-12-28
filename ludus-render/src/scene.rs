@@ -310,7 +310,9 @@ pub struct Renderer<D: Device> {
     /// and kept: each one's target and the draws it holds, as the sun's.
     spot_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
     /// The sun's maps of what is further from the eye than the first
-    /// holds, made when first needed and kept likewise.
+    /// holds, kept likewise. Each is made once something seen is far
+    /// enough off to need it, or, in a frame that brings a mesh to the
+    /// device, something placed.
     far_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
     /// The radius each was last sized by (`settled_radius`).
     far_radii: [Option<f64>; 2],
@@ -469,6 +471,50 @@ fn seen_sphere(camera: &PhysicalCameraParams, distance: f64) -> Option<([f64; 3]
         (distance * cosine, distance * (1.0 - cosine * cosine).sqrt())
     };
     Some((std::array::from_fn(|i| o[i] + axis[i] * along), radius))
+}
+
+/// How far from the eye the furthest corner is of any of `boxes`, and of
+/// any the eye can see a part of. A box is taken for unseen only where all
+/// of it lies outside one side of the view, by more than the rounding of a
+/// camera given in 32-bit floats, so the second is never too small.
+fn reaches(camera: &PhysicalCameraParams, boxes: &[([[f32; 3]; 2], Rows)]) -> [f64; 2] {
+    let v = |a: [f32; 3]| a.map(f64::from);
+    let (o, ll, h, up) = (v(camera.origin), v(camera.lower_left), v(camera.horizontal), v(camera.vertical));
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = |p: [f64; 3], q: [f64; 3]| {
+        [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    };
+    let towards = |a: f64, b: f64| -> [f64; 3] { std::array::from_fn(|i| ll[i] + a * h[i] + b * up[i] - o[i]) };
+    let rim = [towards(0., 0.), towards(1., 0.), towards(1., 1.), towards(0., 1.)];
+    let middle = towards(0.5, 0.5);
+    // The view's four sides, each by its unit normal towards the inside.
+    let sides: [[f64; 3]; 4] = std::array::from_fn(|i| {
+        let n = cross(rim[i], rim[(i + 1) % 4]);
+        let length = dot(n, n).sqrt().copysign(dot(n, middle));
+        n.map(|x| x / length)
+    });
+    let mut furthest = [0.0f64; 2];
+    for (bounds, world_from_mesh) in boxes {
+        let mut far = 0.0f64;
+        let mut outside = [true; 4];
+        for corner in 0..8 {
+            let p: [f64; 3] = std::array::from_fn(|a| f64::from(bounds[(corner >> a) & 1][a]));
+            let from_eye: [f64; 3] = std::array::from_fn(|i| {
+                let r = &world_from_mesh[i];
+                r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3] - o[i]
+            });
+            let away = dot(from_eye, from_eye).sqrt();
+            far = far.max(away);
+            for (out, side) in outside.iter_mut().zip(&sides) {
+                *out &= dot(*side, from_eye) < -1e-3 * (1.0 + away);
+            }
+        }
+        furthest[0] = furthest[0].max(far);
+        if !outside.contains(&true) {
+            furthest[1] = furthest[1].max(far);
+        }
+    }
+    furthest
 }
 
 /// The radius the map is sized by, for a sphere of radius `raw`: the next
@@ -1303,8 +1349,9 @@ impl<D: Device> Renderer<D> {
     }
 
     /// The pipeline that draws with a game's surface stage, made when the
-    /// stage is first drawn. A device that will not take the stage refuses
-    /// here, and the frame with it.
+    /// stage is first drawn. A device that will not take the stage's words
+    /// refuses here, and the frame with it; one that will not make the
+    /// pipeline ends the renderer when the frame draws with it.
     fn stage(&mut self, stage: &fresco_3d::Stage) -> Result<PipelineId> {
         if let Some(pipeline) = self.staged.get(&stage.asset) {
             return Ok(*pipeline);
@@ -1766,11 +1813,14 @@ impl<D: Device> Renderer<D> {
                 placed.push((vertices, indices, index_count, IDENTITY, bounds, surface.reflectance));
                 textured.push(None);
             }
+            // Whether this frame brings a mesh to the device.
+            let mut brings = false;
             // The rows of the batch being read, and which batch.
             let mut open: Option<(u32, Vec<u8>)> = None;
             for placement in &snapshot.geometry {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
                 if !self.held.contains_key(&key) {
+                    brings = true;
                     let g = &placement.geometry;
                     let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
                     let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
@@ -1919,7 +1969,29 @@ impl<D: Device> Renderer<D> {
             // name a target that has been drawn once.
             // What casts into a map whose clip space `clip` gives: every
             // unit that is there and not blended, or those `casts` names.
-            let (shadow_rows_pipeline, shadow_skin_pipeline) = (self.shadow_rows_pipeline, self.shadow_skin_pipeline);
+            let shadow_pipeline = self.shadow_pipeline;
+            let shadow_pipelines = [shadow_pipeline, self.shadow_rows_pipeline, self.shadow_skin_pipeline];
+            // What a unit's shadow is drawn with.
+            let caster = |unit: &Unit, how: &How| {
+                let which = match (unit.rows, unit.joints) {
+                    (Some(_), _) => 1,
+                    (None, Some(_)) => 2,
+                    (None, None) => 0,
+                };
+                match (how, cut_shadows) {
+                    (How::Cut(_), Some(cut)) => cut[which],
+                    _ => shadow_pipelines[which],
+                }
+            };
+            let casters: Vec<PipelineId> = match snapshot.sun.is_some() || snapshot.lights.iter().any(|light| light.shadow == 1) {
+                true => units
+                    .iter()
+                    .zip(&dressed)
+                    .filter(|(_, (how, _))| !matches!(how, How::Sheer | How::Absent))
+                    .map(|(unit, (how, _))| caster(unit, how))
+                    .collect(),
+                false => Vec::new(),
+            };
             let casting = |clip: &[[f64; 4]; 4], casts: Option<&[bool]>| -> Vec<Draw> {
                 units
                         .iter()
@@ -1935,30 +2007,21 @@ impl<D: Device> Renderer<D> {
                             matrix(clip, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
                             // A cut-out's shadow is cut as its colour is:
                             // by its base texture, the first of its group.
-                            let cut = match (how, cut_shadows, finished) {
-                                (How::Cut(numbers), Some(pipelines), Some((_, group, _))) => {
+                            let group = match (how, finished) {
+                                (How::Cut(numbers), Some((_, group, _))) => {
                                     constants.extend([numbers[0], numbers[1], 0.0, 0.0].iter().flat_map(|x| x.to_le_bytes()));
-                                    Some((pipelines, *group))
+                                    *group
                                 }
                                 _ => None,
-                            };
-                            let which = match (unit.rows, unit.joints) {
-                                (Some(_), _) => 1,
-                                (None, Some(_)) => 2,
-                                (None, None) => 0,
                             };
                             Draw {
                                 vertices: *vertices,
                                 indices: *indices,
                                 index_count: *index_count,
                                 constants,
-                                texture: cut.and_then(|(_, group)| group),
-                                pipeline: match (cut, which) {
-                                    (Some((pipelines, _)), which) => Some(pipelines[which]),
-                                    (None, 1) => Some(shadow_rows_pipeline),
-                                    (None, 2) => Some(shadow_skin_pipeline),
-                                    (None, _) => None,
-                                },
+                                texture: group,
+                                // The pass's own needs no name.
+                                pipeline: Some(caster(unit, how)).filter(|own| *own != shadow_pipeline),
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                                 joints: unit.joints.map(|(buffer, _)| buffer),
                                 own: None,
@@ -2013,15 +2076,51 @@ impl<D: Device> Renderer<D> {
                 spot_shadows[slot] = Some(target);
             }
             // The sun's further maps: while the map before fades out
-            // short of everything placed, one more, fitted to what the
-            // eye sees that much further.
+            // short of something the eye sees, one more, fitted to what
+            // the eye sees that much further.
+            //
+            // Making one takes many times as long as drawing it, so it is
+            // made before it is drawn with: as soon as what is seen, or
+            // what a new mesh comes with, lies that far off, though the map
+            // before may hold all of it until something moves away.
             let mut further: Vec<SunView> = Vec::new();
             let mut far_shadows = [None; 2];
+            let [placed_to, seen_to] = reaches(&snapshot.camera, &boxes);
+            let mut held_to = 1.0;
             for (slot, times) in FAR_MAPS.iter().enumerate() {
                 let (Some(sun), Some(distance)) = (&snapshot.sun, self.shadow_distance) else { break };
-                let before = further.last().or(view.as_ref());
-                if before.is_none_or(|before| before.fade == [0.0; 2]) {
+                let fades = (1.0 - SHADOW_FADE) * distance * held_to;
+                held_to = *times;
+                if seen_to <= fades && !(brings && placed_to > fades) {
                     break;
+                }
+                let fresh = self.far_maps.len() <= slot;
+                if fresh {
+                    self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
+                    // At most once a map: which slow frame this was.
+                    if !brings {
+                        eprintln!("ludus-render: the sun's further map {} made in frame {}, which brought no mesh", slot + 1, self.frame);
+                    }
+                }
+                let before = if slot == 0 { view.as_ref() } else { further.get(slot - 1) };
+                if seen_to <= fades || before.is_none_or(|before| before.fade == [0.0; 2]) {
+                    // Drawn empty once, so that a device has done all that a
+                    // new target takes.
+                    if fresh {
+                        self.device.render(&Pass {
+                            pipeline: self.shadow_pipeline,
+                            shadow: self.far_maps[slot].0,
+                            clear: [0.; 4],
+                            frame_constants: &[],
+                            draws: &[],
+                            show: None,
+                            lights: None,
+                            far_shadows: [None; 2],
+                        })?;
+                        self.far_maps[slot].2 = true;
+                        self.shadow_passes.0 += 1;
+                    }
+                    continue;
                 }
                 let distance = distance * times;
                 let Some((centre, raw)) = seen_sphere(&snapshot.camera, distance) else { break };
@@ -2030,9 +2129,6 @@ impl<D: Device> Renderer<D> {
                 let Some(next) = sun_view(sun, &boxes, self.shadow_side, Some(((centre, radius), distance))) else { break };
                 let draws = casting(&next.rows, Some(&next.casts));
                 let reads = read(&draws);
-                if self.far_maps.len() <= slot {
-                    self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
-                }
                 let target = self.far_maps[slot].0;
                 if self.far_maps[slot].2 && self.far_maps[slot].1 == reads {
                     self.shadow_passes.1 += 1;
@@ -2085,6 +2181,8 @@ impl<D: Device> Renderer<D> {
             // After everything opaque the cut-outs, then the blended
             // objects by where their first placement is in the scene.
             let mut cuts = Vec::new();
+            // The game's stages this frame draws with, by the asset's hash.
+            let mut stages: Vec<([u8; 32], PipelineId)> = Vec::new();
             let mut sheer: HashMap<usize, Draw> = HashMap::new();
             for (unit, (how, finished)) in units.iter().zip(dressed) {
                 if how == How::Absent {
@@ -2105,6 +2203,9 @@ impl<D: Device> Renderer<D> {
                 let staged = match staged {
                     Some(staged) => {
                         let pipeline = self.stage(&staged.stage)?;
+                        if !stages.iter().any(|(_, drawn)| *drawn == pipeline) {
+                            stages.push((staged.stage.asset, pipeline));
+                        }
                         let bytes: Vec<u8> = staged.own.iter().flat_map(|x| x.to_le_bytes()).collect();
                         let size = bytes.len();
                         let (own, _) =
@@ -2189,8 +2290,12 @@ impl<D: Device> Renderer<D> {
             // Particles after those. A frame anything was blended into is
             // shown by the show pass.
             let sprayed = self.spray(snapshot, &clip, &mut uploaded)?;
-            let show = match (&self.sprays, sprayed.is_empty() && blended == 0, self.readback) {
-                (Some(sprays), false, Readback::Shown) => {
+            // A scene with an emitter is shown so in every frame, whether or
+            // not a particle lives in this one: what the frames are drawn
+            // with does not change when the first is born.
+            let blends = !snapshot.emitters.is_empty() || blended != 0;
+            let show = match (&self.sprays, blends, self.readback) {
+                (Some(sprays), true, Readback::Shown) if sprays.show.is_some() || !sprayed.is_empty() || blended != 0 => {
                     let pipeline =
                         sprays.show.ok_or(Error::Unsupported("showing a frame with particles: sampling the colour target"))?;
                     Some(Draw {
@@ -2208,6 +2313,28 @@ impl<D: Device> Renderer<D> {
                 _ => None,
             };
             draws.extend(sprayed);
+            // Those the scene's emitters and casters will draw with, though
+            // this frame has no particle of one or shadow of the other.
+            let mut ready: Vec<PipelineId> = Vec::new();
+            if let (Some(sprays), true) = (&self.sprays, show.is_some() || self.readback == Readback::Check) {
+                let of = |over| if over { sprays.over } else { sprays.add };
+                ready.extend(snapshot.emitters.iter().map(|e| of(e.params.blend == fresco_3d::BLEND_OVER)));
+            }
+            ready.extend(casters);
+            ready.sort_unstable();
+            ready.dedup();
+            self.device.make_ready(&ready, show.is_some())?;
+            // Each game's stage by itself, so that a device that will not
+            // make one says which.
+            for (asset, pipeline) in stages {
+                self.device.make_ready(&[pipeline], show.is_some()).map_err(|e| match e {
+                    Error::Device(why) => {
+                        let name: String = asset.iter().map(|b| format!("{b:02x}")).collect();
+                        Error::Device(format!("{why} ({name})"))
+                    }
+                    other => other,
+                })?;
+            }
             // The scene's lights, sorted into the cells of this view.
             let table = light_table(snapshot);
             let camera = camera_bits(&snapshot.camera);
@@ -2417,6 +2544,9 @@ mod tests {
     struct Unsampled {
         passes: Vec<(usize, bool)>,
         made: u32,
+        /// It makes no pipeline when told to get one ready.
+        makes_none: bool,
+        shadow_targets: u32,
     }
     impl Device for Unsampled {
         fn name(&self) -> String {
@@ -2443,11 +2573,18 @@ mod tests {
         }
         fn destroy_texture(&mut self, _: TextureId) {}
         fn create_shadow_target(&mut self, _: u32) -> Result<TargetId> {
-            Ok(TargetId(1))
+            self.shadow_targets += 1;
+            Ok(TargetId(self.shadow_targets))
         }
         fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
             self.passes.push((pass.draws.len(), pass.show.is_some()));
             Ok(())
+        }
+        fn make_ready(&mut self, pipelines: &[PipelineId], _: bool) -> Result<()> {
+            match self.makes_none && !pipelines.is_empty() {
+                true => Err(Error::Device("create pipeline: refused".into())),
+                false => Ok(()),
+            }
         }
         fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
             Ok(vec![[0.; 4]; 4])
@@ -2457,9 +2594,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
-        let shaders = Shaders {
+    fn no_shaders() -> Shaders<'static> {
+        Shaders {
             scene_vertex: &[],
             scene_fragment: &[],
             shadow_vertex: &[],
@@ -2477,7 +2613,132 @@ mod tests {
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
             alpha: [&[]; 10],
+        }
+    }
+
+    #[test]
+    fn a_games_stage_no_device_pipeline_is_made_of_is_named_by_its_hash() {
+        let stage = fresco_3d::Stage { words: Vec::new(), asset: [0xa5; 32] };
+        let ball = fresco_3d::GeometrySurface {
+            geometry: std::sync::Arc::new(fresco_3d::Geometry {
+                declared: fresco_3d::GeometryParams { vertices: 3, triangles: 1, streams: 0 },
+                asset: None,
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+                triangles: vec![[0, 1, 2]],
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                skin: Vec::new(),
+                joints: 0,
+            }),
+            surface: fresco_3d::PhysicalSurfaceParams { mesh: 0, reflectance: [0.5; 3] },
+            world_from_mesh: None,
+            texture: None,
+            batch: None,
+            pose: None,
+            stage: Some(fresco_3d::Staged { stage: std::sync::Arc::new(stage), own: [0.; 16] }),
+            finish: None,
         };
+        let snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: vec![ball],
+            camera: PhysicalCameraParams {
+                origin: [0., 0., 3.],
+                lower_left: [-1., -1., 2.],
+                horizontal: [2., 0., 0.],
+                vertical: [0., 2., 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.; 3] },
+            sun: None,
+            lights: Vec::new(),
+            emitters: Vec::new(),
+        };
+        let mut renderer = Renderer::new(Unsampled { makes_none: true, ..Unsampled::default() }, &no_shaders(), 1024).unwrap();
+        match renderer.render(&snapshot) {
+            Err(Error::Device(why)) => assert_eq!(why, format!("create pipeline: refused ({})", "a5".repeat(32))),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        renderer.device.makes_none = false;
+        renderer.render(&snapshot).unwrap();
+    }
+
+    #[test]
+    fn a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away() {
+        let slab = std::sync::Arc::new(fresco_3d::Geometry {
+            declared: fresco_3d::GeometryParams { vertices: 4, triangles: 2, streams: 0 },
+            asset: None,
+            positions: vec![[-1., 0., -1.], [1., 0., -1.], [1., 0., 1.], [-1., 0., 1.]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            skin: Vec::new(),
+            joints: 0,
+        });
+        let at = |half: f32, y: f32, z: f32| fresco_3d::GeometrySurface {
+            geometry: slab.clone(),
+            surface: fresco_3d::PhysicalSurfaceParams { mesh: 0, reflectance: [0.5; 3] },
+            world_from_mesh: Some([[half, 0., 0., 0.], [0., 1., 0., y], [0., 0., half, z]]),
+            texture: None,
+            batch: None,
+            pose: None,
+            stage: None,
+            finish: None,
+        };
+        // The eye four metres up looks level down -z. A ground 20 m square
+        // before it, and a thing over it.
+        let mut snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: vec![at(10., 0., -11.), at(0.5, 3., -8.)],
+            camera: PhysicalCameraParams {
+                origin: [0., 4., 0.],
+                lower_left: [-0.6, 3.6, -1.],
+                horizontal: [1.2, 0., 0.],
+                vertical: [0., 0.8, 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.; 3] },
+            sun: Some(SunParams { direction: [0.48, 0.8, 0.36], irradiance: [1.; 3] }),
+            lights: Vec::new(),
+            emitters: Vec::new(),
+        };
+        let fresh = || Renderer::new(Unsampled::default(), &no_shaders(), 1024).unwrap();
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        // One map still holds all of it; the second is there already, for
+        // the ground's far edge.
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (2, (2, 0)));
+        // The thing falls off and far down, out of sight: the first map
+        // now holds what is near alone, and the second is drawn. Nothing
+        // seen is far enough off for a third.
+        for y in [-40., -96., -300.] {
+            snapshot.geometry[1] = at(0.5, y, -8.);
+            let (passes, _) = renderer.shadow_passes();
+            renderer.render(&snapshot).unwrap();
+            assert!(renderer.shadow_passes().0 > passes);
+            assert_eq!(renderer.device.shadow_targets, 2, "a map was made in the play, at {y} m");
+        }
+        let (drawn, kept) = renderer.shadow_passes();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!(renderer.shadow_passes(), (drawn, kept + 2));
+
+        // A level that brings something far behind the eye has its maps
+        // made, and draws them once the eye has turned to it.
+        snapshot.geometry = vec![at(5., 0., -6.), at(0.5, 3., -8.), at(5., 0., 100.)];
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (3, (3, 0)));
+        snapshot.camera.lower_left[2] = 1.;
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes().0), (3, 6));
+
+        // A small level has the one.
+        snapshot.geometry = vec![at(3., 0., 6.)];
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (1, (1, 0)));
+    }
+
+    #[test]
+    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
+        let shaders = no_shaders();
         let snapshot = Snapshot {
             surfaces: Vec::new(),
             geometry: Vec::new(),

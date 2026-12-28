@@ -1358,8 +1358,8 @@ POLICY
         /frames go through shared memory/ { shared++ }
         /no shared memory for frames/ { refused++ }
         END { print (shared >= 2 && !refused) ? "ok" : "shared " shared + 0 " refused " refused + 0 }' "$output/limend.log")"
-    check "neither limend nor the worker panicked or was refused" 0 \
-        "$(cat "$output/limend.log" "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null | grep -c -E 'panicked|REFUSED|DENIED' || true)"
+    check "neither limend nor the worker panicked, was refused or left a frame undrawn" 0 \
+        "$(cat "$output/limend.log" "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null | grep -c -E 'panicked|REFUSED|DENIED|a frame was not drawn' || true)"
     [ "$GATE_FAILS" = 0 ] || {
         tail -15 "$output/launch.txt"
         tail -8 "$output/launch-again.txt" 2>/dev/null || true

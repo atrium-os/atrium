@@ -636,6 +636,8 @@ pub(crate) struct Obj {
     /// How many counts threads have run on it since it was made, and
     /// how many times nothing was left of its budget.
     pub(crate) ran: u64,
+    /// The counts run past its budgets that nobody owes.
+    pub(crate) forgiven: u64,
     pub(crate) emptied: u64,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
@@ -746,6 +748,7 @@ impl Obj {
         period: None,
         ended: 0,
         ran: 0,
+        forgiven: 0,
         emptied: 0,
         holds: None,
         lent: None,
@@ -880,6 +883,10 @@ pub struct State<const OBJS: usize, const CN: usize> {
     pub(crate) time: u64,
     /// The next number to give a wait with a deadline.
     pub(crate) timed_waits: u64,
+    /// The most counts one run past a budget is owed
+    /// ([`State::owe_at_most`]), and the counts nobody owes.
+    pub(crate) most_owed: u64,
+    pub(crate) forgiven: u64,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -961,6 +968,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             queues: false,
             time: 0,
             timed_waits: 0,
+            most_owed: u64::MAX,
+            forgiven: 0,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),
