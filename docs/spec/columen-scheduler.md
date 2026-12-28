@@ -739,3 +739,34 @@ parts, those budgets alone at most 10, and one of them at most 1 ms in 10. The s
 refused with an answer, never made smaller silently. The deadlines' own admission does not change: all of this is below them.
 
 Who is given that level is open: the shell knows which app a person is using.
+
+## 21. The comparison's answer (2026-12-28): no picker, a level
+
+Three pairs of whole runs on girivs-ubuntu under KVM, 06:49 to 07:20 UTC, by the rules of §17 with the log of §19 and none changed since. Measured:
+`78cdd21be` with the kernel of `0a814e95a` (on `main` as `bc793b5dc`, which differs in one bound that is the same there), against
+Laminar in `ATRIUM-NODEBUG`. The host kept each guest's processors for 20 to 26 and 58 to 70 us of a second: alike by the rule. Both
+controls were found on both sides. Three pairs, or their range:
+
+| | Columen | Laminar, held |
+|---|---|---|
+| audio, declared: missed of 30,000 | **0**, longest 0.84 ms | 14, in one delay of 8 to 16 ms at each start |
+| audio, not declared: missed of 10,000 | 7269 to 7271 | 3 and 8, and 7196 in the second pair |
+| a key, 99th of 100: slices of 1, 2, 4 ms | 2.1, 4.1, 8.0 ms | 0.015 ms, longest 14.8 |
+| **a key a level above, slices of 4 ms** | **0.029 ms, longest 0.26** | |
+| one switch | 25.5 us | 11 to 13 us (118 ms in the second pair, where the two did not take turns) |
+| furthest from the weights, of 100 | 0.0 to 0.1 | 71 to 85 |
+
+**By the rules:** a key among the shared threads is clearly later than Laminar's with every slice. A level above it is not, in any pair. The weights are right
+here. So **no picker is asked of the kernel.** The 7 missed periods of §19 did not come back; that run had the older rule for
+debts, so this agrees with point 4 there and does not prove it.
+
+**What it does not say:**
+
+- The level helps only who is given it. A program that says nothing waits its turn, and audio that is not declared misses most of its
+  periods, where Laminar is mostly in time without being told. So the scheduler has to give the level without each program asking (§20, point 3).
+- The key's work was 0.2 ms, within the budget. Longer work is held when the budget is used, which is what the second context of §20, point 4 is for.
+- Nothing about moving threads between cores: all were held here. Laminar free was not clearly better than held.
+- Laminar's shares are what its fault makes of them (§19). With that repaired its numbers have to be taken again before they are used for anything else.
+
+**Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
+§20; and who is given it.
