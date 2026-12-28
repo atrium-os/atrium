@@ -73,6 +73,7 @@ fn level(geometry: [u8; 32]) -> Index {
         looks: vec![],
         finishes: vec![],
         lights: vec![],
+        settings: vec![],
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -215,6 +216,60 @@ fn held_input_moves_the_ball_and_no_input_does_not() {
     assert!(pushed.z.abs() < 1e-3);
 }
 
+/// Where a point of the world is in a picture of `width` by `height`.
+fn seen_at(game: &Game, world: Vec3, width: f32, height: f32) -> Vec2 {
+    let view = game.app.world().resource::<View>();
+    let at = view.rotation.inverse() * (world - view.origin);
+    let half = (view.field_of_view / 2.0).tan() * -at.z;
+    Vec2::new((at.x / (half * view.aspect) + 1.0) * 0.5 * width, (1.0 - at.y / half) * 0.5 * height)
+}
+
+#[test]
+fn a_pick_finds_the_entity_a_level_put_there_and_the_row_of_a_batch() {
+    let store = Store::new("pick");
+    let geometry = store.put(&cube());
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    // A worker with no window has no input to tell of, and a game that
+    // asks plays on.
+    assert_eq!(game.listen().unwrap(), None);
+    game.hear().unwrap();
+    let marker = game.named("marker").unwrap();
+    let places = [Vec3::new(2.0, 4.0, 0.0), Vec3::new(3.0, 4.0, 0.0), Vec3::new(4.0, 4.0, 0.0)];
+    let rows: Vec<_> =
+        places.iter().map(|at| (Transform::from_translation(*at).with_scale(Vec3::splat(0.2)), [255; 3])).collect();
+    let rows = game.batch(marker, &rows, None).unwrap();
+    game.frame().unwrap();
+    let mut found = |world: Vec3| {
+        let at = seen_at(&game, world, 320.0, 180.0);
+        game.pick(at).unwrap().map(|(entity, _)| entity)
+    };
+    assert_eq!(found(Vec3::new(-4.0, 1.0, 0.0)), Some(marker));
+    assert_eq!(places.map(&mut found), [Some(rows[0]), Some(rows[1]), Some(rows[2])]);
+    assert_eq!(found(Vec3::new(2.5, 4.0, 0.0)), None);
+    // An entity that has moved is found where it is.
+    let ball = game.named("ball").unwrap();
+    for _ in 0..60 {
+        game.frame().unwrap();
+    }
+    let at = game.transform(ball).unwrap().translation;
+    assert!(at.y < 2.0, "the ball fell to {at}");
+    let centre = seen_at(&game, at, 320.0, 180.0);
+    assert_eq!(game.pick(centre).unwrap().map(|(entity, _)| entity), Some(ball));
+    let was = seen_at(&game, Vec3::new(0.0, 3.0, 0.0), 320.0, 180.0);
+    assert_eq!(game.pick(was).unwrap(), None);
+    assert!(game.pick(Vec2::new(-1.0, 0.0)).is_err(), "a point outside the picture");
+    // So many picks a frame and no more, until the next.
+    game.frame().unwrap();
+    for _ in 0..ludus::MAX_PICKS {
+        game.pick(centre).unwrap();
+    }
+    assert!(game.pick(centre).is_err());
+    game.frame().unwrap();
+    assert!(game.pick(centre).is_ok());
+    game.quit().unwrap();
+}
+
 #[test]
 fn a_level_naming_an_asset_the_title_lacks_is_refused() {
     let store = Store::new("lacking");
@@ -316,6 +371,8 @@ mod through_limend {
         frames: u64,
         texture: Option<(u32, u32)>,
         workers: Vec<Child>,
+        /// What the player does next over the worker's window.
+        play: Vec<(u16, Vec<u8>)>,
     }
 
     /// The compositor's end of a worker's connection: one window that
@@ -327,8 +384,18 @@ mod through_limend {
             SlotSetPayload, SlotSetShmPayload, WindowCreateReply,
         };
         std::thread::spawn(move || {
+            server.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
             let mut c = aqueduct::Connection::wrap(server).unwrap();
-            while let Ok(m) = c.recv_message() {
+            loop {
+                let played = std::mem::take(&mut seen.lock().unwrap().play);
+                for (op, payload) in played {
+                    c.send_message(CLASS_DISPLAY, op, flag::ASYNC_EVENT, &payload).unwrap();
+                }
+                let m = match c.recv_message() {
+                    Ok(m) => m,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                    Err(_) => return,
+                };
                 match m.op {
                     OP_WINDOW_CREATE => {
                         let reply = wire(&WindowCreateReply { window_id: 23, scale_milli: 1000 }).unwrap();
@@ -452,6 +519,39 @@ mod through_limend {
         for _ in 0..20 {
             game.frame().unwrap();
         }
+        // A click over the scene reaches the game through the worker, in the
+        // picture's pixels, and the game learns what was clicked.
+        assert_eq!(game.listen().unwrap(), Some(EXTENT));
+        let at = seen_at(&game, Vec3::new(-4.0, 1.0, 0.0), 96.0, 54.0);
+        {
+            use fresco_protocol::{control, encode, InputKeyEvent, InputPointerButtonEvent};
+            let button = |pressed| InputPointerButtonEvent {
+                window_id: 23, x: at.x, y: at.y, button: 1, pressed, modifiers: 0, activation: [5; 16],
+            };
+            let key = InputKeyEvent {
+                window_id: 23, hid_usage: 0x4f, pressed: true, modifiers: 0, activation: [5; 16], repeat: false,
+            };
+            seen.lock().unwrap().play = vec![
+                (control::EV_INPUT_POINTER_BUTTON, encode(&button(true)).unwrap()),
+                (control::EV_INPUT_KEY, encode(&key).unwrap()),
+            ];
+        }
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let mut told = Vec::new();
+        while told.len() < 2 {
+            assert!(std::time::Instant::now() < until, "the click never came: {told:?}");
+            game.hear().unwrap();
+            told.extend_from_slice(game.input().happened());
+            game.frame().unwrap();
+        }
+        assert_eq!(told, [
+            ludus_scene::Input::Button { x: at.x, y: at.y, button: 1, pressed: true, modifiers: 0 },
+            ludus_scene::Input::Key { usage: 0x4f, pressed: true, repeat: false, modifiers: 0 },
+        ]);
+        assert_eq!((game.input().pointer(), game.input().pointer_held(1)), (Some(at), true));
+        let marker = game.named("marker").unwrap();
+        assert_eq!(game.pick(at).unwrap().map(|(entity, _)| entity), Some(marker));
+
         let commits = game.link().commits;
         let (presented, shown) = game.quit().unwrap();
         assert_eq!(shown, commits);
@@ -673,6 +773,7 @@ fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
         looks: vec![],
         finishes: vec![],
         lights: vec![],
+        settings: vec![],
         models: vec![Model {
             name: "arm".into(),
             geometry: 0,
@@ -779,6 +880,38 @@ fn a_rig_posed_by_the_game_is_the_mesh_bent_by_hand_and_costs_its_joints() {
     let stale = drawn.iter().zip(&straight).filter(|(a, b)| a != b).count();
     println!("the same against the arm left straight: {stale} differ");
     assert!(stale > 500, "an arm left straight went unnoticed ({stale})");
+}
+
+#[test]
+fn a_pick_finds_a_rig_where_its_pose_puts_it() {
+    let store = Store::new("pick-rig");
+    let (positions, triangles, skin) = arm();
+    let geometry = store.put(&cook_skinned_geometry(&positions, &triangles, None, None, Some(&skin)).unwrap());
+    let (scene, seen) = watched(&store);
+    let mut game = Game::open(scene, &arm_level(geometry, true), Clock::Stepped).unwrap();
+    let rig = game.app.world_mut().query_filtered::<Entity, With<Rig>>().single(game.app.world()).unwrap();
+    game.app.world_mut().get_mut::<Rig>(rig).unwrap().joints[1].rotation = Quat::from_rotation_z(1.2);
+    game.frame().unwrap();
+    let picks: Vec<bool> = (0..180u16)
+        .step_by(6)
+        .flat_map(|y| (0..320u16).step_by(4).map(move |x| Vec2::new(f32::from(x) + 0.5, f32::from(y) + 0.5)))
+        .enumerate()
+        .map(|(i, at)| {
+            if i % 16 == 0 {
+                game.frame().unwrap();
+            }
+            game.pick(at).unwrap().is_some_and(|(entity, _)| entity == rig)
+        })
+        .collect();
+    game.quit().unwrap();
+    // The worker's own picture of it, at the same pixels.
+    let drawn = seen.recv_timeout(Duration::from_secs(60)).unwrap();
+    let drawn: Vec<bool> =
+        (0..180).step_by(6).flat_map(|y| (0..320).step_by(4).map(move |x| y * 320 + x)).map(|at| drawn[at].is_some()).collect();
+    let on = drawn.iter().filter(|on| **on).count();
+    let differ = picks.iter().zip(&drawn).filter(|(a, b)| a != b).count();
+    println!("a bent rig: {on} of {} points on it, {differ} picked otherwise than drawn", drawn.len());
+    assert!(on > 40 && differ * 20 <= on, "{on} {differ}");
 }
 
 #[test]

@@ -238,7 +238,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 4 * show + 10 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -373,9 +373,13 @@ need user-_frescod 'test "$(id -u _frescod)" = 65010'
 need user-_fresco-render 'test "$(id -u _fresco-render)" = 65011'
 need policy 'test -f /etc/atrium/policy.toml'
 need publishers 'test -d /etc/atrium/publishers'
+# Without it jaild refuses every jail that has a memory limit.
+need allow_rctl "awk '/^\\[/ { on = \$0 == \"[resource_control]\" } on && /^allow_rctl *= *true/ { found = 1 } END { exit !found }' /etc/atrium/jaild.policy.toml"
 need openssl 'command -v openssl'
 need vulkan-loader 'test -f /usr/local/lib/libvulkan.so.1'
 [ "$own" = 1 ] || need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
+# frescod's "system-sans" (scripts/vm-fonts.sh, vm_install_ui_font).
+[ "$show" = 0 ] || need interface-font 'ls /usr/local/share/fonts/ibm-plex/*.ttf || ls /usr/share/fonts/atrium/ibm-plex/*.ttf'
 [ "$show" = 0 ] || need compositor 'test -S /atrium/sockets/fresco/fresco.sock && test -S "$display/activation.sock" && pgrep -x frescod'
 for name in ludus-worker ludus-yard ludus-gate-host; do
     need "kit-$name" "file bin/$name | grep -E 'ELF 64-bit LSB.*FreeBSD'"
@@ -730,6 +734,7 @@ if [ "$(said 'all four jails are gone')" != 1 ]; then
 fi
 if [ "$show" = 1 ]; then
     check "each scene was bound into its game's window" 1 "$(said 'both scenes bound')"
+    check "a click in the second game's scene told it which crate, and the key after it came the same way" 1 "$(said 'the second game was told of a click in its scene')"
     check "a key was pressed at the compositor for the second game" 1 "$(said 'a key was pressed')"
     check "the screen was kept with both games showing" 1 "$(ls "$output/run/screen-both.png" 2>/dev/null | wc -l | tr -d ' ')"
     check "the screen was kept after one game was killed" 1 "$(ls "$output/run/screen-after.png" 2>/dev/null | wc -l | tr -d ' ')"

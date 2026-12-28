@@ -6,6 +6,7 @@
 
 pub mod device;
 pub mod display;
+pub mod input;
 mod shared;
 mod scene;
 pub mod vulkan;

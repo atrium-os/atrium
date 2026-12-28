@@ -705,3 +705,54 @@ fn the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte() {
     assert!(differ > 100 && differ < all / 20, "the stage changed {differ} of {all} pixels of the last frame");
     println!("the toon ball: {more} bytes with the level, {differ} of {all} pixels of the last frame");
 }
+
+#[test]
+fn the_yard_written_as_a_level_plays_as_its_gltf_does_and_its_value_is_the_push() {
+    let dir = Dir::new("level");
+    let options = ["--fountain", "--toon", "--lit"];
+    let gltf = bundle_of(&dir.0, "gltf", &options);
+    let source = dir.0.join("source");
+    assert!(Command::new("python3").arg(env("LUDUS_YARD_FIXTURE")).arg(&source).args(options).status().unwrap().success());
+    let text = std::fs::read_to_string(env("LUDUS_YARD_FIXTURE").with_file_name("yard.toml")).unwrap();
+    let level = |name: &str, push: &str| {
+        assert_eq!(text.matches("\npush = 0.05\n").count(), 1);
+        let written = source.join(format!("{name}.toml"));
+        std::fs::write(&written, text.replace("\npush = 0.05\n", &format!("\npush = {push}\n"))).unwrap();
+        let cooked = dir.0.join(name);
+        let cook = Command::new(env("LUDUS_COOK")).arg(written).arg(&cooked).output().unwrap();
+        assert!(cook.status.success(), "{}", String::from_utf8_lossy(&cook.stderr));
+        cooked
+    };
+    let held = "60 press left\n75 release left\n";
+    let from_gltf = play(&dir.0, &gltf, "gltf", held);
+    let same = play(&dir.0, &level("same", "0.05"), "same", held);
+    let harder = play(&dir.0, &level("harder", "0.1"), "harder", held);
+    let wrong = level("wrong", "\"hard\"");
+
+    // The same play: every body ends where it did, and the picture is the
+    // same but for rounding in the placements.
+    assert!(from_gltf.at["ball"][0] < -0.5, "the ball was pushed: {:?}", from_gltf.at["ball"]);
+    for (name, at) in &from_gltf.at {
+        let now = same.at[name];
+        assert!(at.iter().zip(&now).all(|(a, b)| (a - b).abs() < 0.01), "{name}: {at:?} {now:?}");
+    }
+    let differ = same.frame.2.iter().zip(&from_gltf.frame.2)
+        .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02))
+        .count();
+    let all = same.frame.2.len();
+    assert!(differ < all / 500, "{differ} of {all} pixels differ");
+    println!("the yard as a level: {differ} of {all} pixels of the last frame differ from the glTF scene's");
+
+    // The one number in the text is what the game pushes with.
+    assert!(harder.at["ball"][0] < from_gltf.at["ball"][0] - 0.3, "{:?} {:?}", harder.at["ball"], from_gltf.at["ball"]);
+    // And a value of another kind stops the game, which says why.
+    let out = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+        .arg("--bundle").arg(&wrong)
+        .arg("--worker").arg(env("LUDUS_WORKER"))
+        .arg("--shaders").arg(env("LUDUS_SHADERS"))
+        .args(["--frames", "3"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("the level's value \"push\" is text, not a number"), "{said}");
+}

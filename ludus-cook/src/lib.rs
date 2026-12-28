@@ -15,7 +15,7 @@
 //! fronts, UV (0,0) at the top left. A directional light's lux become
 //! irradiance at 683 lumens a watt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -24,9 +24,10 @@ use base64::Engine;
 use fresco_3d::{cook_skinned_geometry, cook_texture, MAX_GEOMETRY_TRIANGLES, MAX_TEXTURE_SIDE};
 use glam::{Mat4, Quat, Vec3};
 use gltf::khr_lights_punctual::Kind;
+use ludus_level::{Change, Level, Piece};
 use ludus_scene::clip::{self, Clip, Track};
 use ludus_scene::index::{
-    Body, Camera, ClipRef, Finish, Index, Joint, Look, Material, Model, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
+    Body, Camera, ClipRef, Finish, Index, Joint, Look, Material, Model, Setting, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
 };
 
 /// The largest scene file, buffer or image the cooker will read.
@@ -103,6 +104,15 @@ struct Physics {
     body: String,
     shape: String,
 }
+impl Physics {
+    fn of(body: &str, shape: ludus_level::Shape) -> Self {
+        let shape = match shape {
+            ludus_level::Shape::Box => "box",
+            ludus_level::Shape::Ball => "ball",
+        };
+        Self { body: body.to_owned(), shape: shape.to_owned() }
+    }
+}
 
 /// `{"ludus": {"stage": "toon.surface.glsl", "own": [3, 1.2]}}` in a
 /// material's `extras`: the material is drawn by the surface function in
@@ -150,25 +160,46 @@ fn resolve(base: &Path, uri: &str) -> Result<Vec<u8>> {
     read(&base.join(relative))
 }
 
+/// A glTF file being cooked from.
+struct File {
+    buffers: Vec<Vec<u8>>,
+    base: PathBuf,
+    /// glTF image index to texture index, so an image is decoded once.
+    images: BTreeMap<usize, u32>,
+    /// glTF material index (or none), and what a piece changes of it, to
+    /// material index.
+    materials: BTreeMap<Option<usize>, Vec<(Change, u32)>>,
+    /// A primitive, by its mesh, its place there and the skin it is under,
+    /// to its cooked geometry and the box around it.
+    meshes: BTreeMap<(usize, usize, Option<usize>), (u32, [Vec3; 2])>,
+    /// Each glTF node's parent, and its placement relative to it.
+    parents: Vec<Option<usize>>,
+    locals: Vec<Mat4>,
+}
+
+/// The piece of a level being cooked. A plain scene is cooked without one.
+struct Placing<'a> {
+    piece: &'a Piece,
+    /// The node it names; none for a file's whole scene.
+    top: Option<usize>,
+    /// The materials whose change was used.
+    changed: BTreeSet<&'a str>,
+}
+
 struct Cook<'a> {
     out: &'a Path,
-    buffers: Vec<Vec<u8>>,
-    base: &'a Path,
+    file: File,
+    /// What the nodes being cooked stand in.
+    place: Mat4,
+    placing: Option<Placing<'a>>,
     index: Index,
     /// Hash to its place in the index, so identical content is stored once.
     geometries: BTreeMap<[u8; 32], u32>,
     textures: BTreeMap<[u8; 32], u32>,
-    /// glTF image index to texture index, so an image is decoded once.
-    images: BTreeMap<usize, u32>,
-    /// glTF material index (or none) to material index.
-    materials: BTreeMap<Option<usize>, u32>,
     /// A surface function's file to its cooked stage's hash.
-    stages: BTreeMap<String, [u8; 32]>,
+    stages: BTreeMap<PathBuf, [u8; 32]>,
     stage_bytes: u64,
     glslang: &'a Path,
-    /// Each glTF node's parent, and its placement relative to it.
-    parents: Vec<Option<usize>>,
-    locals: Vec<Mat4>,
     /// glTF skin index to skin index, and for each joint of the glTF skin
     /// its number in the cooked one.
     skins: BTreeMap<usize, (u32, Vec<u8>)>,
@@ -289,13 +320,13 @@ impl Cook<'_> {
             self.note("a texture asks not to repeat; Ludus repeats every texture".into());
         }
         let image = texture.source();
-        if let Some(known) = self.images.get(&image.index()) {
+        if let Some(known) = self.file.images.get(&image.index()) {
             return Ok(*known);
         }
         let encoded = match image.source() {
-            gltf::image::Source::Uri { uri, .. } => resolve(self.base, uri)?,
+            gltf::image::Source::Uri { uri, .. } => resolve(&self.file.base, uri)?,
             gltf::image::Source::View { view, .. } => {
-                let buffer = self.buffers.get(view.buffer().index());
+                let buffer = self.file.buffers.get(view.buffer().index());
                 let end = view.offset().checked_add(view.length());
                 match (buffer, end) {
                     (Some(buffer), Some(end)) => buffer
@@ -331,7 +362,7 @@ impl Cook<'_> {
                 at
             }
         };
-        self.images.insert(image.index(), at);
+        self.file.images.insert(image.index(), at);
         Ok(at)
     }
 
@@ -339,10 +370,11 @@ impl Cook<'_> {
     /// stage, and keep the result if a worker would admit it. Returns its
     /// hash.
     fn stage(&mut self, which: &str, file: &str) -> Result<[u8; 32]> {
-        if let Some(known) = self.stages.get(file) {
+        let path = self.file.base.join(file);
+        if let Some(known) = self.stages.get(&path) {
             return Ok(*known);
         }
-        let surface = resolve(self.base, file)?;
+        let surface = resolve(&self.file.base, file)?;
         if surface.len() > MAX_SURFACE_SOURCE {
             return refuse(format!("{which}: {file}: a surface function may be at most {MAX_SURFACE_SOURCE} bytes"));
         }
@@ -379,17 +411,37 @@ impl Cook<'_> {
         if !self.stages.values().any(|known| *known == hash) {
             self.stage_bytes += built.len() as u64;
         }
-        self.stages.insert(file.to_owned(), hash);
+        self.stages.insert(path, hash);
         Ok(hash)
     }
 
     fn material(&mut self, material: &gltf::Material<'_>) -> Result<u32> {
-        if let Some(known) = self.materials.get(&material.index()) {
+        let change = match (&mut self.placing, material.name()) {
+            (Some(placing), Some(name)) => match placing.piece.materials.get_key_value(name) {
+                Some((name, change)) => {
+                    placing.changed.insert(name);
+                    change.clone()
+                }
+                None => Change::default(),
+            },
+            _ => Change::default(),
+        };
+        if let Some((_, known)) =
+            self.file.materials.get(&material.index()).and_then(|made| made.iter().find(|(with, _)| *with == change))
+        {
             return Ok(*known);
         }
         let which = material.name().map_or("a material".to_owned(), |n| format!("material {n}"));
         let pbr = material.pbr_metallic_roughness();
         let [r, g, b, a] = pbr.base_color_factor();
+        let [r, g, b] = change.colour.unwrap_or([r, g, b]);
+        let a = match change.opacity {
+            Some(_) if material.alpha_mode() == gltf::material::AlphaMode::Opaque => {
+                return refuse(format!("{which}: it is opaque in its file, so its opacity cannot be changed"));
+            }
+            Some(opacity) => opacity,
+            None => a,
+        };
         let texture = match pbr.base_color_texture() {
             Some(info) if info.tex_coord() != 0 => {
                 return refuse(format!("{which}: its texture uses a second UV set, which is not cooked"));
@@ -424,7 +476,11 @@ impl Cook<'_> {
             Some(info) => sampled(self, "emissive", info.tex_coord(), info.texture())?,
             None => None,
         };
-        let (metallic, roughness, emissive) = (pbr.metallic_factor(), pbr.roughness_factor(), material.emissive_factor());
+        let (metallic, roughness, emissive) = (
+            change.metallic.unwrap_or(pbr.metallic_factor()),
+            change.roughness.unwrap_or(pbr.roughness_factor()),
+            change.emissive.unwrap_or(material.emissive_factor()),
+        );
         let numbers = [metallic, roughness, normal_scale, occlusion_strength, emissive[0], emissive[1], emissive[2]];
         if numbers.iter().any(|x| !x.is_finite()) || normal_scale.abs() > ludus_scene::index::MAX_NORMAL_SCALE {
             return refuse(format!(
@@ -472,7 +528,13 @@ impl Cook<'_> {
                 .ludus,
             None => None,
         };
-        if let Some(staged) = staged {
+        if let Some(mut staged) = staged {
+            if change.metallic.is_some() || change.roughness.is_some() || change.emissive.is_some() || change.opacity.is_some() {
+                return refuse(format!("{which}: a surface stage draws it, which reads its colour and `own` alone"));
+            }
+            if let Some(own) = &change.own {
+                staged.own.clone_from(own);
+            }
             let mut own = [0.0f32; 16];
             if staged.own.len() > own.len() || staged.own.iter().any(|x| !x.is_finite()) {
                 return refuse(format!("{which}: a stage reads at most sixteen numbers, each a finite one"));
@@ -480,12 +542,14 @@ impl Cook<'_> {
             own[..staged.own.len()].copy_from_slice(&staged.own);
             let stage = self.stage(&which, &staged.stage)?;
             self.index.looks.push(Look { material: at, stage, own });
+        } else if change.own.is_some() {
+            return refuse(format!("{which}: no surface stage draws it, so nothing reads `own`"));
         } else {
             // A stage draws its material itself; every other material
             // has its finish.
             self.index.finishes.push(Finish { material: at, ..finish });
         }
-        self.materials.insert(material.index(), at);
+        self.file.materials.entry(material.index()).or_default().push((change, at));
         Ok(at)
     }
 
@@ -505,7 +569,7 @@ impl Cook<'_> {
         if primitive.mode() != gltf::mesh::Mode::Triangles {
             return refuse(format!("{which}: only triangle lists are cooked"));
         }
-        let buffers = &self.buffers;
+        let buffers = &self.file.buffers;
         let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
         let positions: Vec<[f32; 3]> = match reader.read_positions() {
             Some(positions) => positions.collect(),
@@ -599,7 +663,7 @@ impl Cook<'_> {
                 return refuse(format!("{which}: its skin names a joint twice"));
             }
         }
-        let buffers = &self.buffers;
+        let buffers = &self.file.buffers;
         let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
         let binds: Vec<Mat4> = match reader.read_inverse_bind_matrices() {
             Some(binds) => binds.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
@@ -619,10 +683,15 @@ impl Cook<'_> {
             if who.len() > MAX_NAME {
                 return refuse(format!("{who}: a name may be at most {MAX_NAME} bytes"));
             }
-            let own = *self.locals.get(node.index()).ok_or(Error("a joint is not a node".into()))?;
+            let own = *self.file.locals.get(node.index()).ok_or(Error("a joint is not a node".into()))?;
+            let top = self.placing.as_ref().and_then(|placing| placing.top);
+            if top == Some(node.index()) {
+                return refuse(format!("{who}: a joint is no piece; name the node that holds the skeleton and its mesh"));
+            }
+            let mut highest = node.index();
             // What the nodes folded in from above come to, without the joint.
             let mut folded = Mat4::IDENTITY;
-            let mut above = self.parents.get(node.index()).copied().flatten();
+            let mut above = self.file.parents.get(node.index()).copied().flatten();
             let mut parent = None;
             let mut steps = 0;
             while let Some(node) = above {
@@ -634,8 +703,15 @@ impl Cook<'_> {
                 if steps > MAX_DEPTH {
                     return refuse("the node tree is deeper than 64");
                 }
-                folded = *self.locals.get(node).ok_or(Error("a joint's parent is not a node".into()))? * folded;
-                above = self.parents.get(node).copied().flatten();
+                folded = *self.file.locals.get(node).ok_or(Error("a joint's parent is not a node".into()))? * folded;
+                highest = node;
+                above = self.file.parents.get(node).copied().flatten();
+            }
+            if parent.is_none() {
+                if top.is_some_and(|top| top != highest) {
+                    return refuse(format!("{who}: this joint stands outside the piece; name the node that holds the skeleton and its mesh"));
+                }
+                folded = self.place * folded;
             }
             let local = folded * own;
             let (scale, rotation, translation) = local.to_scale_rotation_translation();
@@ -719,7 +795,7 @@ impl Cook<'_> {
                 notes.push(format!("{which}: it moves {named}, which is no joint of a cooked skin; that is left out"));
                 continue;
             };
-            let buffers = &self.buffers;
+            let buffers = &self.file.buffers;
             let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
             let Some(times) = reader.read_inputs() else {
                 return refuse(format!("{which}: a channel has no key times"));
@@ -821,9 +897,20 @@ impl Cook<'_> {
         if depth > MAX_DEPTH {
             return refuse("the node tree is deeper than 64");
         }
-        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        let local = self.file.locals.get(node.index()).ok_or(Error("a child is not a node".into()))?;
+        let world = parent * *local;
         let which = node.name().map_or(format!("node {}", node.index()), str::to_owned);
-        let name = node.name().unwrap_or("");
+        let own_name = node.name().unwrap_or("");
+        // Whether this is the node a piece names, and what a game knows it by.
+        let piece = self.placing.as_ref().map(|placing| (placing.piece, placing.top == Some(node.index())));
+        let (which, name) = match piece {
+            None => (which, own_name.to_owned()),
+            Some((piece, true)) => (piece.name.clone(), piece.name.clone()),
+            Some((piece, false)) => (
+                format!("{}/{which}", piece.name),
+                if own_name.is_empty() { String::new() } else { format!("{}/{own_name}", piece.name) },
+            ),
+        };
         if name.len() > MAX_NAME {
             return refuse(format!("{which}: a name may be at most {MAX_NAME} bytes"));
         }
@@ -845,6 +932,15 @@ impl Cook<'_> {
             Some((Some(body), Some(shape))) => Some(Physics { body, shape }),
             Some((None, None)) | None => None,
             Some(_) => return refuse(format!("{which}: extras: a body is a body and a shape together")),
+        };
+        // What the level says of the piece's own body goes before the file.
+        let physics = match piece {
+            Some((Piece { body: Some(body), shape, .. }, true)) => match (body, shape) {
+                (ludus_level::Body::Fixed, Some(shape)) => Some(Physics::of("fixed", *shape)),
+                (ludus_level::Body::Dynamic, Some(shape)) => Some(Physics::of("dynamic", *shape)),
+                _ => None,
+            },
+            _ => physics,
         };
         if casts && !node.light().is_some_and(|light| matches!(light.kind(), Kind::Spot { .. })) {
             return refuse(format!("{which}: only a spot light casts shadows"));
@@ -880,7 +976,15 @@ impl Cook<'_> {
                     || material.emissive_texture().is_some();
                 let material = self.material(&material)?;
                 let joints = skin.as_ref().map(|(_, joints)| joints.as_slice());
-                let (geometry, [low, high]) = self.geometry(&which, primitive, textured, joints)?;
+                let key = (mesh.index(), primitive.index(), node.skin().map(|skin| skin.index()));
+                let (geometry, [low, high]) = match self.file.meshes.get(&key) {
+                    Some(known) => *known,
+                    None => {
+                        let made = self.geometry(&which, primitive, textured, joints)?;
+                        self.file.meshes.insert(key, made);
+                        made
+                    }
+                };
                 let (body, shape) = match &physics {
                     None => (Body::None, Shape::None),
                     Some(p) => {
@@ -909,7 +1013,7 @@ impl Cook<'_> {
                     }
                 };
                 self.index.models.push(Model {
-                    name: name.to_owned(),
+                    name: name.clone(),
                     geometry,
                     material,
                     translation: translation.into(),
@@ -926,6 +1030,7 @@ impl Cook<'_> {
 
         if let Some(camera) = node.camera() {
             match camera.projection() {
+                _ if piece.is_some() => self.note(format!("{which}: the view is the level's; this camera is left out")),
                 gltf::camera::Projection::Perspective(p) if self.index.camera.is_none() => {
                     self.index.camera = Some(Camera {
                         origin: translation.into(),
@@ -943,7 +1048,9 @@ impl Cook<'_> {
             }
         }
         if let Some(light) = node.light() {
-            if matches!(light.kind(), Kind::Directional) && self.index.sun.is_none() {
+            if matches!(light.kind(), Kind::Directional) && piece.is_some() {
+                self.note(format!("{which}: the sun is the level's; this light is left out"));
+            } else if matches!(light.kind(), Kind::Directional) && self.index.sun.is_none() {
                 let [r, g, b] = light.color();
                 let watts = light.intensity() / LUMENS_PER_WATT;
                 self.index.sun = Some(Sun {
@@ -1028,9 +1135,8 @@ impl Cook<'_> {
     }
 }
 
-/// Cook the glTF scene at `source` (`.gltf` or `.glb`) into `out`, which
-/// must not exist yet or be empty.
-pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
+/// Read a glTF file and what its buffers name.
+fn open(source: &Path) -> Result<(gltf::Document, File)> {
     let base: PathBuf = source.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let gltf::Gltf { document, blob } =
         gltf::Gltf::from_slice(&read(source)?).map_err(|e| Error(format!("{}: {e}", source.display())))?;
@@ -1048,12 +1154,6 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
         buffers.push(bytes);
     }
 
-    fs::create_dir_all(out.join("assets")).map_err(|e| Error(format!("{}: {e}", out.display())))?;
-    let occupied = |dir: &Path| fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(true);
-    if occupied(&out.join("assets")) || out.join("scene.ludus").exists() {
-        return refuse(format!("{}: already holds a cooked scene", out.display()));
-    }
-
     let mut parents = vec![None; document.nodes().len()];
     let mut locals = Vec::with_capacity(parents.len());
     for node in document.nodes() {
@@ -1064,74 +1164,259 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
             }
         }
     }
-
-    let mut cook = Cook {
-        out,
+    let file = File {
         buffers,
-        base: &base,
-        index: Index {
-            environment: options.environment,
-            camera: None,
-            sun: None,
-            geometries: Vec::new(),
-            textures: Vec::new(),
-            materials: Vec::new(),
-            skins: Vec::new(),
-            clips: Vec::new(),
-            looks: Vec::new(),
-            finishes: Vec::new(),
-            lights: Vec::new(),
-            models: Vec::new(),
-        },
-        geometries: BTreeMap::new(),
-        textures: BTreeMap::new(),
+        base,
         images: BTreeMap::new(),
         materials: BTreeMap::new(),
+        meshes: BTreeMap::new(),
         parents,
         locals,
-        skins: BTreeMap::new(),
-        joints: BTreeMap::new(),
-        clip_bytes: 0,
-        stages: BTreeMap::new(),
-        stage_bytes: 0,
-        glslang: &options.glslang,
-        geometry_bytes: 0,
-        texture_bytes: 0,
-        notes: Vec::new(),
     };
-    let scene = match document.default_scene().or_else(|| document.scenes().next()) {
-        Some(scene) => scene,
-        None => return refuse("the file holds no scene"),
-    };
+    Ok((document, file))
+}
+
+/// The scene a glTF file shows.
+fn shown<'a>(document: &'a gltf::Document) -> Result<gltf::Scene<'a>> {
+    match document.default_scene().or_else(|| document.scenes().next()) {
+        Some(scene) => Ok(scene),
+        None => refuse("the file holds no scene"),
+    }
+}
+
+/// Make `out` ready to take a cook.
+fn empty(out: &Path) -> Result<()> {
+    fs::create_dir_all(out.join("assets")).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+    let occupied = |dir: &Path| fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(true);
+    if occupied(&out.join("assets")) || out.join("scene.ludus").exists() {
+        return refuse(format!("{}: already holds a cooked scene", out.display()));
+    }
+    Ok(())
+}
+
+impl<'a> Cook<'a> {
+    fn new(out: &'a Path, glslang: &'a Path, environment: [f32; 3], file: File) -> Self {
+        Self {
+            out,
+            file,
+            place: Mat4::IDENTITY,
+            placing: None,
+            index: Index {
+                environment,
+                camera: None,
+                sun: None,
+                geometries: Vec::new(),
+                textures: Vec::new(),
+                materials: Vec::new(),
+                skins: Vec::new(),
+                clips: Vec::new(),
+                looks: Vec::new(),
+                finishes: Vec::new(),
+                lights: Vec::new(),
+                settings: Vec::new(),
+                models: Vec::new(),
+            },
+            geometries: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            skins: BTreeMap::new(),
+            joints: BTreeMap::new(),
+            clip_bytes: 0,
+            stages: BTreeMap::new(),
+            stage_bytes: 0,
+            glslang,
+            geometry_bytes: 0,
+            texture_bytes: 0,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Write the index.
+    fn finish(mut self) -> Result<Report> {
+        // Keep the camera's turn an exact unit quaternion on disk.
+        if let Some(camera) = &mut self.index.camera {
+            camera.rotation = Quat::from_array(camera.rotation).normalize().into();
+        }
+        let encoded = self.index.encode().map_err(|e| Error(format!("scene index: {e}")))?;
+        let path = self.out.join("scene.ludus");
+        fs::write(&path, encoded).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        Ok(Report {
+            index: self.index,
+            geometry_bytes: self.geometry_bytes,
+            texture_bytes: self.texture_bytes,
+            clip_bytes: self.clip_bytes,
+            stages: {
+                let mut distinct: Vec<_> = self.stages.values().collect();
+                distinct.sort_unstable();
+                distinct.dedup();
+                entry(distinct.len())?
+            },
+            stage_bytes: self.stage_bytes,
+            notes: self.notes,
+        })
+    }
+
+    /// Cook one piece of a level out of the file that is open.
+    fn piece(&mut self, piece: &'a Piece, document: &gltf::Document) -> Result<()> {
+        let [x, y, z] = piece.turn.map(f32::to_radians);
+        let turn = Quat::from_euler(glam::EulerRot::YXZ, y, x, z);
+        self.place = Mat4::from_scale_rotation_translation(piece.scale.each().into(), turn, piece.at.into());
+        // A skin holds where its piece stands, so each piece has its own.
+        self.skins.clear();
+        self.joints.clear();
+
+        let mut top = None;
+        if let Some(name) = &piece.node {
+            let mut named = document.nodes().filter(|node| node.name() == Some(name));
+            let node = match (named.next(), named.next()) {
+                (Some(node), None) => node,
+                (None, _) => return refuse(format!("{} has no node \"{name}\"", piece.file)),
+                (Some(_), Some(_)) => return refuse(format!("{} has more than one node \"{name}\"", piece.file)),
+            };
+            top = Some(node);
+        }
+        self.placing = Some(Placing { piece, top: top.as_ref().map(gltf::Node::index), changed: BTreeSet::new() });
+        match top {
+            Some(node) => {
+                // The node is cut from what it stands under and from where
+                // it stands, for as long as this piece is cooked.
+                const LACKS: &str = "the node is not in its own file";
+                let at = node.index();
+                let local = self.file.locals.get_mut(at).ok_or(Error(LACKS.into()))?;
+                let was = *local;
+                local.w_axis = glam::Vec4::W;
+                let above = self.file.parents.get_mut(at).ok_or(Error(LACKS.into()))?.take();
+                self.parts(&[node], document)?;
+                if let (Some(local), Some(parent)) = (self.file.locals.get_mut(at), self.file.parents.get_mut(at)) {
+                    (*local, *parent) = (was, above);
+                }
+            }
+            None => self.parts(&shown(document)?.nodes().collect::<Vec<_>>(), document)?,
+        }
+        let changed = self.placing.take().map(|placing| placing.changed).unwrap_or_default();
+        if let Some(name) = piece.materials.keys().find(|name| !changed.contains(name.as_str())) {
+            return refuse(format!("nothing in it has a material \"{name}\""));
+        }
+        Ok(())
+    }
+
+    /// Cook `nodes` and what is under them, then the animations of the
+    /// skins they brought in.
+    fn parts(&mut self, nodes: &[gltf::Node<'_>], document: &gltf::Document) -> Result<()> {
+        for node in nodes {
+            self.node(node, self.place, 0)?;
+        }
+        if self.skins.is_empty() && self.placing.is_some() {
+            return Ok(());
+        }
+        for animation in document.animations() {
+            self.animation(&animation)?;
+        }
+        Ok(())
+    }
+}
+
+/// Cook the glTF scene at `source` (`.gltf` or `.glb`) into `out`, which
+/// must not exist yet or be empty.
+pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
+    let (document, file) = open(source)?;
+    empty(out)?;
+    let mut cook = Cook::new(out, &options.glslang, options.environment, file);
+    let scene = shown(&document)?;
     if document.scenes().len() > 1 {
         cook.note("the file holds more than one scene; the default one is cooked".into());
     }
-    for node in scene.nodes() {
-        cook.node(&node, Mat4::IDENTITY, 0)?;
+    cook.parts(&scene.nodes().collect::<Vec<_>>(), &document)?;
+    cook.finish()
+}
+
+/// Cook the level at `source` (`level.toml`, `ludus_level`) into `out`,
+/// which must not exist yet or be empty. The files its pieces come from are
+/// beside it. The level says its own sky: `options.environment` is not
+/// read.
+pub fn cook_level(source: &Path, out: &Path, options: &Options) -> Result<Report> {
+    let text = String::from_utf8(read(source)?).map_err(|_| Error(format!("{}: not text", source.display())))?;
+    let level = Level::parse(&text).map_err(|e| Error(format!("{}: {e}", source.display())))?;
+    let base: PathBuf = source.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
+    // Every file is read once, before anything is written.
+    let mut files: BTreeMap<&str, (gltf::Document, File)> = BTreeMap::new();
+    for piece in &level.pieces {
+        if !files.contains_key(piece.file.as_str()) {
+            let opened = open(&base.join(&piece.file)).map_err(|e| Error(format!("piece \"{}\": {e}", piece.name)))?;
+            files.insert(&piece.file, opened);
+        }
     }
-    // After the nodes: an animation is cooked for the skins they brought in.
-    for animation in document.animations() {
-        cook.animation(&animation)?;
+    empty(out)?;
+    let none = File {
+        buffers: Vec::new(),
+        base,
+        images: BTreeMap::new(),
+        materials: BTreeMap::new(),
+        meshes: BTreeMap::new(),
+        parents: Vec::new(),
+        locals: Vec::new(),
+    };
+    let mut cook = Cook::new(out, &options.glslang, level.sky, none);
+    for piece in &level.pieces {
+        let Some((document, file)) = files.get_mut(piece.file.as_str()) else {
+            return refuse(format!("piece \"{}\": its file was not read", piece.name));
+        };
+        std::mem::swap(&mut cook.file, file);
+        cook.piece(piece, document).map_err(|e| Error(format!("piece \"{}\": {e}", piece.name)))?;
+        std::mem::swap(&mut cook.file, file);
     }
-    // Keep the camera's and sun's turns exact unit quaternions on disk.
-    if let Some(camera) = &mut cook.index.camera {
-        camera.rotation = Quat::from_array(camera.rotation).normalize().into();
+
+    if let Some(view) = &level.view {
+        let (at, to) = (Vec3::from(view.at), Vec3::from(view.look_at));
+        let back = (at - to).normalize();
+        // Level with the ground; straight up or down, with -z at the top.
+        let up = if back.y.abs() > 0.9999 { Vec3::NEG_Z } else { Vec3::Y };
+        let right = up.cross(back).normalize();
+        let turn = Quat::from_mat3(&glam::Mat3::from_cols(right, back.cross(right), back));
+        cook.index.camera = Some(Camera {
+            origin: view.at,
+            rotation: turn.normalize().into(),
+            field_of_view: view.field_of_view.to_radians(),
+            aspect: view.aspect,
+        });
     }
-    let encoded = cook.index.encode().map_err(|e| Error(format!("scene index: {e}")))?;
-    let path = out.join("scene.ludus");
-    fs::write(&path, encoded).map_err(|e| Error(format!("{}: {e}", path.display())))?;
-    Ok(Report {
-        index: cook.index,
-        geometry_bytes: cook.geometry_bytes,
-        texture_bytes: cook.texture_bytes,
-        clip_bytes: cook.clip_bytes,
-        stages: {
-            let mut distinct: Vec<_> = cook.stages.values().collect();
-            distinct.sort_unstable();
-            distinct.dedup();
-            entry(distinct.len())?
-        },
-        stage_bytes: cook.stage_bytes,
-        notes: cook.notes,
-    })
+    if let Some(sun) = &level.sun {
+        cook.index.sun = Some(Sun { direction: Vec3::from(sun.from).normalize().into(), irradiance: sun.irradiance });
+    }
+    for light in &level.lights {
+        let which = format!("light \"{}\"", light.name);
+        if cook.index.lights.len() >= fresco_3d::MAX_LIGHTS {
+            return refuse(format!("{which}: a scene holds {} lights, those in its pieces with them", fresco_3d::MAX_LIGHTS));
+        }
+        let shadowed = cook.index.lights.iter().filter(|light| light.shadow == 1).count();
+        let (spot, direction, cone, shadow) = match &light.spot {
+            None => (0, [0.0; 3], [0.0; 2], 0),
+            Some(spot) => (1, Vec3::from(spot.towards).normalize().into(), spot.cone.map(f32::to_radians), u32::from(spot.shadow)),
+        };
+        if shadow == 1 && shadowed >= fresco_3d::MAX_SHADOWED {
+            return refuse(format!("{which}: a scene holds {} spots that cast shadows", fresco_3d::MAX_SHADOWED));
+        }
+        if shadow == 1 && cone[1] > fresco_3d::MAX_SHADOW_CONE {
+            return refuse(format!(
+                "{which}: a spot that casts shadows has a cone of at most {:.1} degrees from its middle",
+                fresco_3d::MAX_SHADOW_CONE.to_degrees()
+            ));
+        }
+        let cooked =
+            fresco_3d::LightParams { position: light.at, power: light.power, range: light.range, spot, direction, cone, shadow };
+        if !cooked.valid() {
+            return refuse(format!("{which}: out of range; a light reaches at most {} m", fresco_3d::MAX_LIGHT_RANGE));
+        }
+        cook.index.lights.push(cooked);
+    }
+    for (name, value) in level.values {
+        let value = match value {
+            ludus_level::Value::Number(x) => Setting::Number(x),
+            ludus_level::Value::Flag(x) => Setting::Flag(x),
+            ludus_level::Value::Text(x) => Setting::Text(x),
+            ludus_level::Value::Numbers(x) => Setting::Numbers(x),
+        };
+        cook.index.settings.push((name, value));
+    }
+    cook.finish()
 }

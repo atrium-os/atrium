@@ -400,7 +400,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
 | M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
 | M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls | One fixture each; the yard's figure places its feet on the ramp |
-| M6 | An editor hosted in Artifex | Separate proposal |
+| M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -3540,6 +3540,220 @@ in the play. A game that did not wait had both in its play.
   and 64). The play on the CPU renderer pays more: its first frame took
   0.45 and 0.46 s with it, 0.29 and 0.27 without.
 
+### 9.34 M6: a level editor in Artifex, the design
+
+Accepted by Shankar as recommended on 2026-12-28 (D15 to D18, §11). Today a
+level is a whole glTF scene out of Blender, with bodies and looks written
+into its extras by hand, and to see a change one exports, cooks and starts
+the game again. M6 gives placing, lighting and tuning a home beside the
+game's code. It does not replace Blender.
+
+- **A level is a text file** (D15), `level.toml`: pieces of glTF files by
+  name, where each stands, its body, its material's changes, lights, the
+  view, and values the game's code reads by name. It can be compared and
+  merged like code. The cooker turns it into the index of §7, so a game
+  runs what it runs today.
+- **The Level view is part of Artifex** (D16). It gets its scene from
+  limend as a game does, and the scene worker draws it with the game's own
+  renderer: what is seen while editing is what the game shows. The view
+  cannot draw over the scene's slot, so the handles of a chosen piece are
+  drawn by the worker, as part of the scene.
+- **Meshes, UVs, skeletons and animation stay in Blender** (D17).
+- **Play starts the real game** (D18) as Artifex's Run starts any app, in
+  its own jails and window. The editor follows it over the project's
+  inspect socket: it shows where things are and sends a changed value.
+
+| Step | What | Its check |
+|---|---|---|
+| 1 | The mouse and the keys in the 3D view, and what lies under a point (§9.35) | A click in a guest names the right thing; the reference renderer agrees at every point of a grid |
+| 2 | The level file (crate `ludus-level`) and named values | A level written by hand cooks to the index the glTF scene of the same level cooks to |
+| 3 | `cargo atrium new game`, cooking in the build, Run | A new project runs in a guest from Artifex's Run |
+| 4 | The Level view: open a level, look around, choose a piece | The view's picture is the game's |
+| 5 | Placing: handles, snapping, undo | Each edit undone gives back the same file, byte for byte |
+| 6 | Properties: bodies, materials, lights, values | An edit in the panel is the edit in the text |
+| 7 | Live play: values changed in a running game | A changed value is seen in the game in the next frame |
+
+Each step goes to main on Shankar's word.
+
+### 9.35 M6, step 1 as built: the mouse in the 3D view
+
+The scene in a game's window is a window of the scene worker's (§9.7), so
+the compositor sends the pointer over it to the worker, and after a click
+there the keys too. The worker threw both away: a game had no mouse in its
+3D view, and a player who clicked the scene took the keys from the game.
+Now the worker passes them on, and answers what lies at a point.
+
+**Telling of input.** Two forms of one record, `INPUT` (op 12):
+
+- An owner asks once, with a reply. The reply is the picture's size in
+  pixels. A worker without a window answers `unsupported` and the scene is
+  as it was.
+- The reply lets the worker send **one** batch: an `INPUT` message without
+  flags, 1 to 64 events of 16 bytes. An owner that has taken a batch sends
+  an empty one-way `INPUT`, which lets the next one come. So an owner that
+  never asked is sent nothing, neither side can fill the other's channel,
+  and a batch nobody let come ends the client as a protocol error.
+- An event is the pointer's place, a button, the wheel, a key by its HID
+  usage, the keys coming to the scene or leaving it, or *lost*. Places are
+  in the picture's pixels, whatever the window's size and scale. Dragged out
+  of the window with a button held, the pointer has a place outside the
+  picture.
+- The worker keeps at most 256 events for a slow owner. Moves that follow
+  each other are one, the last. When it is full it is emptied and *lost* is
+  told first, so that the owner lets go of what it thinks is held.
+- **The activation tokens** that come with a press or a key are not passed
+  on. They are the worker's window's, and the worker has no use for them:
+  a game opens a link or takes a paste from a press in its own window.
+
+What the owner learns is what the player did in a window embedded in its
+own, with its keys. It learns nothing of other windows. That holds because a
+worker serves one owner for its whole life and opens one window, for that
+owner: **a worker must never show a window for another owner.** The
+compositor sends a window nothing while the seat is locked; the worker does
+not rely on it, and drops what is typed or clicked while its window is
+hidden, telling the owner *lost*.
+
+The worker now waits on the compositor's connection as well as the owner's,
+so it also follows a new window size while nothing moves. If its window goes
+while no frame is due it serves on, and the next frame ends it, as before:
+a game closing its window may still leave in order.
+
+**What lies at a point.** `PICK` (op 13) takes a point of the picture and
+answers with the scene version, the node there, the row if it is a batch,
+and the distance from the eye. It is answered on the CPU from the scene last
+accepted, by the ray and the triangle test of the reference renderer
+(`Session::pick`), with each mesh's box tested first so that one ray needs
+no hierarchy. A cut-out surface is passed through where it is cut away, and
+a blended one where it is wholly clear; elsewhere a pane is what is picked,
+where `primary_at` looks through it: `primary_at` is what the renderer's
+opaque pass is checked against, and a person who clicks a window pane means
+the pane. Particles are nothing. On a 4-core cloud host, busy with a
+build (not a product number), a pick took 0.7 ms among 10,000 rows of a
+batch and 8 ms, 17 at most, with the ray through 917,504 triangles; the
+worker draws nothing meanwhile, so `Game::pick` refuses a seventeenth pick
+between two frames. A worker whose window has gone answers `unavailable`. A question that cannot be answered
+leaves the scene as it was.
+
+**In the runtime.** `Game::listen` asks, `Game::hear` takes what has come
+into `Input` (the pointer, its buttons, and the events of the frame), and
+`Game::pick` gives the entity: a model, a batch's row or a rig. The yard
+listens when it has a window. Its keys work on after a click in the scene,
+and it says what was clicked (`clicked X Y NAME`). When the keys leave both
+of its windows it lets go of what the player held.
+
+**Limits.** The worker and `ludus-scene` must be of the same build or
+later than this step: an older worker takes the question for a damaged
+record. The worker reads input between frames, so an event waits for the
+frame being drawn. There is no pointer lock (a view turned by the mouse
+without end) and no pointer shape; both need the compositor.
+
+**Checked** on 2026-12-28 at `5e2165af6`, on the CPU backend of Atrium's
+own driver: M1 33 of 33, M2 23 of 23. The jailed game in a guest
+(`cloud-vm.sh test ludus-show`) passed whole at `ac27a621f`, which has step
+2 in it too: 16 checks in the guest, 10 in all. The second game was told
+`crate-a` for a click in its scene, then the key after it. That guest was on
+software Vaahana in a cloud container, drawn by llvmpipe. No guest on a
+machine with KVM or a GPU has run this step.
+
+**A guest in the cloud** needs four things a ready one has had since
+earlier: the platform (`cloud-vm.sh setup`), `allow_rctl = true` under
+`[resource_control]` in its `/etc/atrium/jaild.policy.toml`, the interface
+fonts (`scripts/vm-fonts.sh`), and `VAAHANA_EXTRA="--cpu max,-avx2"` until
+Vaahana's software processor has the gather instructions llvmpipe uses. The
+jail gate names the second and the third when they are missing. A run takes
+about six minutes on four cores, the platform's build before it ten.
+
+### 9.36 M6, step 2 as built: the level file
+
+A level is `level.toml`, read by the crate `ludus-level` and cooked by
+`ludus-cook LEVEL.toml OUT` into the bundle of §4.4. The crate's own page
+shows every key. The yard is written as one in
+`ludus-cook/fixtures/yard.toml`.
+
+- **A piece** has a name, a glTF file beside the level, and a node of it.
+  The node keeps the turn and the size it has in its file, so it looks as it
+  does in Blender; the level's `scale`, then its `turn`, are done to that,
+  and its origin is put at `at`. Where it stood in its file counts for
+  nothing, so a file can hold a shelf of parts. Without a node the piece is
+  the file's whole scene. The game finds the piece by its name; what stands
+  under the node is `piece/its own name`.
+- **Bodies** come from the file's extras unless the level says one, or
+  `body = "none"`. **Materials** are changed by their names in the file,
+  for one piece; pieces with the same change share the material.
+- **A skeleton** is placed with its piece: each piece of a rig has a skin
+  of its own, and its clips are cooked for where it stands. The skeleton and
+  its mesh must be under the node named, as Blender's armature has them.
+- **The view, the sky and the sun are the level's.** A camera or a sun in a
+  piece's file is left out, and the report says so. A lamp in a piece comes
+  with it.
+- **Angles are degrees, light is watts,** lengths are metres. A turn is
+  about z first, then x, then y: tilt, then heading.
+- **`[values]`** are numbers, true or false, text, or two to four numbers.
+  They go into the index after the lights (flag 64), and the game reads them
+  by name and kind: `game.values().number("push")`. One that is missing or of
+  another kind is an error that says which, never a number made up.
+- **What is refused:** a key that is not known (a slip in a name would
+  otherwise do nothing), a path that climbs out of the level's directory, two
+  things of one name, a change to a material the piece does not have, more lights than
+  a scene holds. A mistake in the text is told with its line, one of sense
+  with the name of the piece.
+
+**Whose level.** The cooker trusts the level's author with the files it
+runs beside: a symbolic link in the level's directory is followed wherever it
+leads. Before it cooks a level from anyone but the game's author (a mod), it
+must open each file without following links.
+
+**Checked.** The yard written by hand has the same models, meshes,
+materials and stages as its glTF scene, and the same placements, view, sun
+and lights to rounding; played, the ball ends in the same place and no pixel
+of the last frame differs (llvmpipe). A glTF scene cooks to the same bytes
+as before this step (four fixtures). No game links the level's reader (M2
+gate, 24 items).
+
+**Not in it.** A piece cannot stand in another piece, and there are no
+values for one piece alone; both can be added to the format when the editor
+(steps 4 to 6) or a game needs them. `cargo atrium` does not cook a level
+yet: step 3.
+
+### 9.37 M6, step 3: a new game from a template (design, not built)
+
+`cargo atrium new my-game --template game` makes a project that Artifex's
+Run starts as it is: a floor, a ball, a few crates, the arrow keys. Four
+parts, in this order.
+
+1. **The game's shell moves into the engine.** The yard has some 900 lines
+   to open a window, ask limend for the scene, turn keys into buttons, keep
+   the clock, and leave in order. No game should copy them. They become
+   `ludus::play(Settings, |game| ...)`: it reads the bundle, opens the
+   window and the scene, gives the closure the opened `Game` to add its
+   systems to, and runs until the window closes. The scene fills the window
+   and follows its size. What only the yard's gates need (scripts of input,
+   holds, dumps) stays in the yard, which runs on the shell where it has a
+   window. *Check: the jailed gate passes unchanged.*
+2. **The template.** `level.toml`, `art/pieces.gltf` (text, no binary),
+   `src/main.rs` of about forty lines, and `atrium.toml` with a window and
+   the scene and no other capability. *Check: the SDK's template tests
+   build it from a checkout; its game played by script ends where it
+   should.*
+3. **Cooking in the build.** A project that has a `level.toml` beside its
+   `atrium.toml` is a game: `cargo atrium run` and `bundle` cook it before
+   they place it, and a level that does not cook fails the build with the
+   cooker's own words. The cooker runs as its own program, `ludus-cook`,
+   found beside `cargo-atrium`: it brings image decoders and a shader
+   compiler that the tool has no other use for, and it reads art files that
+   may come from anyone. It cooks into a new folder that takes the old one's
+   place when it is whole, so a failed cook leaves the last good one.
+   *Check: an edit to the level is in the next bundle; a broken level is
+   refused and the old one kept.*
+4. **Run.** `atrium-run` starts a `dev.` app from its project folder. To
+   settle: whether limend grants a `dev.` app the scene role, and what the
+   person is asked. *Check: in a guest, a project made by the template and
+   started as Artifex's Run starts it shows its scene.*
+
+The SDK's registry gains the crates a game links (`ludus`, `ludus-scene`,
+`fresco-3d` and what they reach); each passes the licence audit there as it
+does here.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
@@ -3557,6 +3771,7 @@ in the play. A game that did not wait had both in its play.
 
 D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages the same day.
 D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
+D15 to D18 (M6, §9.34) accepted as recommended, 2026-12-28.
 
 | | Question | Recommendation |
 |---|---|---|
@@ -3574,3 +3789,7 @@ D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 | D12 | M5.1: the environment's part in a shiny surface | **The uniform environment** with the analytic specular term; an environment image is a follow-up (§9.22) |
 | D13 | M5.1: how many lights reach a pixel | **Clustered lights**, built by the worker on the CPU each frame (§9.22) |
 | D14 | M5.1: long sun shadows | **Three cascades** to 200 m in one atlas (§9.22) |
+| D15 | M6: what a level is | **A text file, `level.toml`**, that places pieces of glTF files; the glTF files stay as their author exported them (§9.34) |
+| D16 | M6: where the editor is | **A view inside Artifex** beside the code, not a plugin's panel: a panel is itself a slot, and a slot cannot hold the scene's slot (§9.34) |
+| D17 | M6: what is made in it | **Placing, lighting, bodies and values.** Meshes, UVs, skeletons and animation stay in Blender (§9.34) |
+| D18 | M6: what Play does | **Runs the real game** in its own window and jails, and follows it live (§9.34) |

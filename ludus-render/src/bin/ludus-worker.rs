@@ -33,14 +33,15 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use ludus_render::display::Display;
 use ludus_render::vulkan::Vulkan;
-use ludus_render::worker::{serve, Config};
-use ludus_render::Renderer;
+use ludus_render::input::Queue;
+use ludus_render::worker::{serve_shown, Config, Show};
+use ludus_render::{Frame, Renderer};
 
 fn err(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
@@ -180,6 +181,37 @@ const PROBE_FROM: usize = 150;
 /// How many frames in a row it draws with a part left out.
 const PROBE_RUN: usize = 20;
 
+/// Where this worker's frames go: its window, if it has one, and the last
+/// one's colour kept for a dump.
+struct Out {
+    display: Option<Display>,
+    keep: bool,
+    last: Option<Vec<[f32; 4]>>,
+}
+
+impl Show for Out {
+    fn frame(&mut self, version: u64, frame: &Frame) -> io::Result<()> {
+        if self.keep {
+            self.last = Some(frame.colour.clone());
+        }
+        self.display.as_mut().map_or(Ok(()), |display| display.frame(version, frame))
+    }
+    fn input(&mut self) -> Option<&mut Queue> {
+        self.display.as_mut()?.input()
+    }
+    fn speaks(&self) -> Option<(RawFd, bool)> {
+        self.display.as_ref()?.speaks()
+    }
+    fn lost(&self) -> bool {
+        self.display.as_ref().is_some_and(Show::lost)
+    }
+    fn listen(&mut self) {
+        if let Some(display) = self.display.as_mut() {
+            display.listen();
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -299,7 +331,7 @@ fn main() -> io::Result<()> {
         renderer.device().name()
     };
     eprintln!("ludus-worker: adapter: {adapter}");
-    let mut display = match display {
+    let display = match display {
         None if embedded => {
             let (mut child, embed, compositor) = attached()?;
             let (display, window) = Display::open(compositor, width, height, generation)?;
@@ -328,7 +360,6 @@ fn main() -> io::Result<()> {
         }
         _ => UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?),
     };
-    let mut last: Option<Vec<[f32; 4]>> = None;
     let keep = opts.contains_key("--dump-last");
     // A frame that is only shown is read back as it is shown; one that is
     // kept for a check or a dump, as drawn and with its visibility.
@@ -365,16 +396,9 @@ fn main() -> io::Result<()> {
         renderer.probe(plain, &plain.join("probe"), PROBE_FROM, PROBE_RUN)?;
         eprintln!("ludus-worker: probing the scene pass at {width}x{height} from frame {PROBE_FROM}");
     }
-    serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
-        if keep {
-            last = Some(frame.colour.clone());
-        }
-        match display.as_mut() {
-            Some(display) if frame.shown.is_empty() => display.present(&frame.colour),
-            Some(display) => display.present_shown(&frame.shown),
-            None => Ok(()),
-        }
-    })?;
+    let mut out = Out { display, keep, last: None };
+    serve_shown(stream, Config { token, generation, grant, assets }, &mut renderer, &mut out)?;
+    let Out { display, last, .. } = out;
     if let (true, Some(display)) = (hand_over, display.as_ref()) {
         let (frames, [copy, write, wait]) = display.hand_over();
         let [c, w, t] = [copy, write, wait].map(|[low, median, high]| format!("{median} p10 {low} p90 {high}"));

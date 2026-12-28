@@ -11,13 +11,18 @@
 //! the socket, set once and then updated in place.
 
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use fresco_3d::Input;
 use fresco_client::{Connection, Event};
 use fresco_protocol::{SlotKind, SlotSetShmPayload, TextureDesc, TextureFormat, TextureParams, WindowHints};
 
+use crate::input::Queue;
 use crate::shared::{Ring, Sent};
+use crate::worker::Show;
+use crate::Frame;
 
 const SLOT: u32 = 1;
 const IMAGE: u32 = 1;
@@ -69,6 +74,22 @@ pub struct Display {
     /// The window's size in the compositor's buffer pixels: where the frame
     /// is stretched to.
     extent: (u32, u32),
+    /// The window's size in points, which pointer places are in.
+    points: (f32, f32),
+    input: Queue,
+    /// The window is not on the screen: another covers it, or the seat is
+    /// locked. What is typed then is not the owner's to hear.
+    hidden: bool,
+    /// Whether to look again without waiting on the socket. Set when the
+    /// display opens, when a turn was cut short at `EVENTS_A_TURN`, and
+    /// when a turn ended with a question to the compositor, whose answer
+    /// may have been read with events behind it. Cleared by a turn that
+    /// found nothing left.
+    more: bool,
+    /// Why the window went, found while no frame was being shown. The next
+    /// frame fails with it; an owner with none to show may still leave in
+    /// its own time.
+    gone: Option<io::Error>,
     installed: bool,
     way: Way,
     /// The longest wait for a shared object to come back.
@@ -80,6 +101,12 @@ pub struct Display {
     /// give a shared object back, or to have taken the frame). The first
     /// `PARTS_KEPT` frames after the first.
     parts: [Vec<u64>; 3],
+}
+
+/// Whether a window may have this size, in buffer pixels and in points.
+fn possible(extent: (u32, u32), points: (f32, f32)) -> bool {
+    [extent.0, extent.1].iter().all(|side| (1..=MAX_SIDE).contains(side))
+        && [points.0, points.1].iter().all(|&side| side > 0.0 && side <= MAX_SIDE as f32)
 }
 
 /// How many frames' hand-over times a display keeps.
@@ -106,6 +133,8 @@ impl Display {
             return Err(invalid("the compositor gave no window"));
         }
         let mut extent = (width, height);
+        // Sizes are at most MAX_SIDE, exact in an f32.
+        let mut points = (width as f32, height as f32);
         let end = Instant::now() + WAIT;
         let token = loop {
             let left = end.saturating_duration_since(Instant::now());
@@ -114,8 +143,9 @@ impl Display {
             }
             match conn.wait_event(Some(left))? {
                 Some(Event::EmbedToken { window_id, token }) if window_id == window => break token,
-                Some(Event::Resized { window_id, buffer_width, buffer_height, .. }) if window_id == window => {
-                    extent = (buffer_width, buffer_height)
+                Some(Event::Resized { window_id, width, height, buffer_width, buffer_height, .. }) if window_id == window => {
+                    extent = (buffer_width, buffer_height);
+                    points = (width, height);
                 }
                 Some(Event::CloseRequested { window_id }) if window_id == window => {
                     return Err(io::ErrorKind::ConnectionAborted.into())
@@ -123,11 +153,11 @@ impl Display {
                 _ => (),
             }
         };
-        if !(1..=MAX_SIDE).contains(&extent.0) || !(1..=MAX_SIDE).contains(&extent.1) {
+        if !possible(extent, points) {
             return Err(invalid("the compositor gave an impossible window extent"));
         }
         conn.set_read_timeout(Some(WAIT))?;
-        Ok((Self { conn, window, frame: (width, height), extent, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), parts: Default::default() }, token))
+        Ok((Self { conn, window, frame: (width, height), extent, points, input: Queue::default(), hidden: false, more: true, gone: None, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), parts: Default::default() }, token))
     }
 
     fn texture_node(&mut self) -> io::Result<()> {
@@ -159,11 +189,39 @@ impl Display {
     /// display, and so does giving back what it does not have.
     fn heard(&mut self, event: Event) -> io::Result<()> {
         match event {
-            Event::Resized { window_id, buffer_width, buffer_height, .. } if window_id == self.window => {
-                if !(1..=MAX_SIDE).contains(&buffer_width) || !(1..=MAX_SIDE).contains(&buffer_height) {
+            Event::Resized { window_id, width, height, buffer_width, buffer_height, .. } if window_id == self.window => {
+                if !possible((buffer_width, buffer_height), (width, height)) {
                     return Err(invalid("the compositor gave an impossible window extent"));
                 }
                 self.extent = (buffer_width, buffer_height);
+                self.points = (width, height);
+            }
+            Event::VisibilityChanged { window_id, visible } if window_id == self.window => {
+                self.hidden = !visible;
+                if self.hidden {
+                    self.input.note(Input::Lost);
+                }
+            }
+            Event::PointerMotion { .. } | Event::PointerButton { .. } | Event::PointerScroll { .. } | Event::Key { .. }
+                if self.hidden => {}
+            // The tokens that come with a press or a key are the window's
+            // own, and are not told to the owner.
+            Event::PointerMotion { window_id, x, y } if window_id == self.window => {
+                let (x, y) = self.place(x, y);
+                self.input.note(Input::Pointer { x, y });
+            }
+            Event::PointerButton { window_id, x, y, button, pressed, modifiers, .. } if window_id == self.window => {
+                let (x, y) = self.place(x, y);
+                self.input.note(Input::Button { x, y, button, pressed, modifiers });
+            }
+            Event::PointerScroll { window_id, dx, dy, phase } if window_id == self.window => {
+                self.input.note(Input::Scroll { dx, dy, phase });
+            }
+            Event::Key { window_id, hid_usage, pressed, modifiers, repeat, .. } if window_id == self.window => {
+                self.input.note(Input::Key { usage: hid_usage, pressed, repeat, modifiers });
+            }
+            Event::FocusChanged { window_id, gained, .. } if window_id == self.window => {
+                self.input.note(Input::Focus { gained });
             }
             Event::WindowDestroyed { window_id } | Event::CloseRequested { window_id } if window_id == self.window => {
                 return Err(io::ErrorKind::ConnectionAborted.into())
@@ -186,12 +244,25 @@ impl Display {
         Ok(())
     }
 
+    /// A place in the window, in points, as one in the frame, in pixels.
+    fn place(&self, x: f32, y: f32) -> (f32, f32) {
+        // Sizes are at most MAX_SIDE, exact in an f32.
+        (x * self.frame.0 as f32 / self.points.0, y * self.frame.1 as f32 / self.points.1)
+    }
+
     /// Take what the compositor has said, and follow a new size.
     fn events(&mut self) -> io::Result<()> {
+        if let Some(why) = self.gone.take() {
+            return Err(why);
+        }
         let before = self.extent;
+        self.more = true;
         for _ in 0..EVENTS_A_TURN {
             match self.conn.poll_event()? {
-                None => break,
+                None => {
+                    self.more = false;
+                    break;
+                }
                 Some(event) => self.heard(event)?,
             }
         }
@@ -199,6 +270,7 @@ impl Display {
             self.conn.scene_frame_begin()?;
             self.texture_node()?;
             self.end_frame_and_wait()?;
+            self.more = true;
         }
         Ok(())
     }
@@ -343,6 +415,30 @@ impl Display {
             [1, 5, 9].map(|tenths| t.get(t.len() * tenths / 10).copied().unwrap_or(0))
         };
         (self.parts[0].len(), [median(&self.parts[0]), median(&self.parts[1]), median(&self.parts[2])])
+    }
+}
+
+impl Show for Display {
+    fn frame(&mut self, _: u64, frame: &Frame) -> io::Result<()> {
+        if frame.shown.is_empty() {
+            self.present(&frame.colour)
+        } else {
+            self.present_shown(&frame.shown)
+        }
+    }
+    fn input(&mut self) -> Option<&mut Queue> {
+        Some(&mut self.input)
+    }
+    fn speaks(&self) -> Option<(RawFd, bool)> {
+        self.gone.is_none().then(|| (self.conn.as_raw_fd(), self.more))
+    }
+    fn lost(&self) -> bool {
+        self.gone.is_some()
+    }
+    fn listen(&mut self) {
+        if let Err(why) = self.events() {
+            self.gone = Some(why);
+        }
     }
 }
 
