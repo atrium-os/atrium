@@ -232,8 +232,11 @@ spinners moved onto CPU 1 while running got 5.02 and 4.98 s of a 10 s window.
   on key-free, one run each) are not yet matched against balancer moves.
 - Open: a lane entity whose CPU leaves the cpuset mask (refuse or evict; it is
   counted now).
-- Owed: `wake_pick_max_us` with an interactive waker beside two busy threads,
-  `lag_slices` 1 against 2, under KVM.
+- Owed: `wake_pick_max_us` for a waker under 5% busy beside two busy threads
+  (p99 and max), `lag_slices` 1 against 2, under KVM. Two slices of wait is
+  right for a thread that is 90% busy, but not for audio, input or the
+  compositor. If the waker's max passes one slice, the next fix is a
+  wake-preemption path for light sleepers, not undoing `keep_debt`.
 - Owed (Low): signed-difference compares for vruntime wrap.
 
 ## 7. References
