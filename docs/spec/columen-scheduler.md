@@ -672,3 +672,55 @@ The new control has to be tried on the real machine before the long runs. If it 
 5. **Laminar's 3 missed periods** are one delay of 8 ms at the very start, in which no core lost time.
 
 **Open:** why a switch costs 48 us (with the kernel thread).
+
+## 20. What others do, and what fits here (2026-12-28; a study, nothing built)
+
+Asked for by Shankar on 2026-12-28. Read: the source of the BSDs, and of Linux and XNU only the documentation (Linux is GPL: ideas, no code).
+Of Fuchsia and of the two papers only summaries could be read from the cloud.
+
+| system | how it picks | what is good | what is not |
+|---|---|---|---|
+| FreeBSD ULE (`sched_ule.c`) | guesses who is interactive from its sleep against its running, and lets that go first | quick for who sleeps much, nothing to declare | a guess that a program can play. ["The Battle of the Schedulers"](https://www.usenix.org/conference/atc18/presentation/bouron) (ATC 2018) found that it can starve threads |
+| OpenBSD (`sched_bsd.c`), NetBSD `4BSD` | priority falls with the time used and comes back with time; OpenBSD changes between equals every 100 ms | small | slow to react, no real weights |
+| NetBSD `M2` (`sched_m2.c`) | slices of 20 to 150 ms by priority | simple | its own list still has "fair share queue" to do |
+| DragonFly (`usched_dfly.c`) | time used, and seven weights for where to run | keeps two that talk close to each other | its source calls one of the weights "ridiculously sensitive" |
+| Linux CFS ([doc](https://docs.kernel.org/scheduler/sched-design-CFS.html)), Fuchsia's fair class | least virtual time, or first virtual finish | fair by weight, a sleeper goes first, no guess | needs a rule for the credit of a sleeper, which is where Laminar's fault was. CFS's floor "is a monotonic increasing value" |
+| Linux EEVDF ([doc](https://docs.kernel.org/scheduler/sched-eevdf.html)), since 6.6 | of those who are owed time the one with the first virtual deadline; a short request gives an early one | quick and fair apart from each other | more to get right: there were [reports of slower databases](https://patchew.org/linux/20241017052000.99200-1-cpru@amazon.com/20241017052000.99200-2-cpru@amazon.com) and the rules for credit were changed since |
+| Linux `SCHED_DEADLINE` ([doc](https://docs.kernel.org/scheduler/sched-deadline.html)) | budget in a period, first deadline first, admission; can hand out what others leave | a real promise | only for who knows its needs |
+| Linux `sched_ext` ([doc](https://docs.kernel.org/scheduler/sched-ext.html)) | the policy is a program that can be changed; if a ready task stalls, the kernel goes back to its own | the policy outside, and a watch over it | |
+| macOS (XNU [Clutch](https://github.com/apple-oss-distributions/xnu/blob/main/doc/scheduler/sched_clutch_edge.md)) | shares between groups of threads, not threads; each class has a longest wait (0 to 250 ms) and a "warp" of 1 to 8 ms by which a higher one may go first | an app gets no more by having more threads; the advantage is bounded | three layers, many constants |
+| seL4 MCS ([doc](https://docs.sel4.systems/Tutorials/mcs.html)) | the kernel has budgets and priorities, the policy is a program | what Columen has | its answer for ordinary programs is the program's to find |
+
+**In a simulation of one core** (`scripts/columen-cells-schedulers.py`; for turns it gives what was measured to within 0.03 ms).
+Slices of 4 ms, a switch of 10 us; until a key's thread runs, and until its work is done, the 99th in ms:
+
+| | 0.2 ms of work, two busy | 0.2 ms, weights 1, 2, 4 | 3 ms, two busy | 3 ms, eight busy |
+|---|---|---|---|---|
+| turns, as now | 8.0, 8.2 | 27.9, 28.1 | 8.0, 11.0 | 32.0, 35.0 |
+| a level above, 1 ms in 10, held when it is used | 0.01, 0.2 | 0.01, 0.2 | 4.9, **32.0** | 4.9, 32.0 |
+| the same, but one of the others when it is used | 0.01, 0.2 | 0.01, 0.2 | 0.01, 11.0 | 4.9, 32.0 |
+| least virtual time first | 0.01, 0.2 | 0.01, 0.2 | 0.01, 3.0 | 24.1, 27.1 |
+| EEVDF, the key's thread asks for 1 ms | 0.9, 1.1 | 5.8, 6.0 | 0.9, 9.0 | 8.0, 27.1 |
+
+All keep the weights. It knows nothing of several cores.
+
+**What follows, proposed:**
+
+1. **The frame stays.** Promises for who declares, budgets and levels in the kernel, the policy in a cell: that is `SCHED_DEADLINE`,
+   seL4 and `sched_ext` together, and nothing read here speaks against it.
+2. **No guessing** (ULE, 4BSD). A program that is hostile plays it, and every client here is to be taken as hostile.
+3. **A level above the shared one for who waits for a person,** with a small budget, given by the scheduler cell and not taken: the bounded advantage of
+   XNU's warp. For short work it is as quick as a fair picker. That is `key-above` in the comparison.
+4. **One thing is missing for it in the kernel:** a thread there whose budget is used is held until the next period, even beside an idle core,
+   and longer work takes three times as long as with turns. It should go on at the shared level instead. That is one more level in a
+   `SchedContext`, without virtual times and without a new queue. To be asked of the kernel thread if `key-above` is good in the comparison.
+5. **A fair picker stays the second choice.** It is better in one case, longer work beside few others, and costs the most in the kernel:
+   an ordered queue, and the rules for credit that went wrong in Laminar and were changed again in Linux. If it is needed, then with a floor that never
+   falls and a credit of a slice at most.
+6. **Shares by app, not by thread** (XNU). Here a cell with more threads gets more of a core. The scheduler cell can divide a cell's weight among its
+   times; the kernel has no part in it.
+7. **A watch for who waits too long** (`sched_ext`). The longest wait of a ready thread, by core, would have shown Laminar's fault at once.
+   First as a check in the tests.
+
+Who is given the level of point 3 is open: the shell knows which app a person is using. How much of a core all of them may have together has to
+have a limit too, or the shared threads can be starved from there.
