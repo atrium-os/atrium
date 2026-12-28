@@ -219,7 +219,7 @@ fn an_unfair_part_is_found() {
         ..PLAIN
     }
     .sum();
-    assert!(good.far.unwrap().0 < 1e-4 && !far(&good) && good.lost.unwrap().abs() < 1e-3);
+    assert!(good.far.unwrap()[0] < 1e-4 && !far(&good) && good.lost.unwrap().abs() < 1e-3);
     // Over the whole: 6 in 100 from the greatest to the least.
     let ran = |weight, _| {
         weight * 200_000 / 7 + 12_000 * u64::from(weight == 1) - 12_000 * u64::from(weight == 4)
@@ -230,20 +230,37 @@ fn an_unfair_part_is_found() {
         ..PLAIN
     }
     .sum();
-    assert!(near(lean.far.unwrap().0, 0.06) && far(&lean));
-    // It leans this way and that: nothing over the whole.
-    let ran = |weight, window| match (weight, window % 2) {
-        (1, 0) | (4, 1) => weight * 200_000 / 7 + 12_000,
-        (1, 1) | (4, 0) => weight * 200_000 / 7 - 12_000,
-        _ => weight * 200_000 / 7,
-    };
-    let sway = Made {
-        name: "weights",
-        ran,
-        ..PLAIN
+    assert!(near(lean.far.unwrap()[0], 0.06) && far(&lean));
+    // It leans this way for a window or a second and that way for the
+    // next: nothing over the whole, and by the window nothing that is
+    // judged. A tenth of the core in one window of five is a fiftieth
+    // of the second.
+    fn sway(weight: u64, that_way: bool) -> u64 {
+        let part = weight * 200_000 / 7;
+        match (weight, that_way) {
+            (1, false) | (4, true) => part + 20_000,
+            (1, true) | (4, false) => part - 20_000,
+            _ => part,
+        }
     }
-    .sum();
-    assert!(sway.far.unwrap().0 < 1e-3 && near(sway.far.unwrap().1, 1.0) && far(&sway));
+    let [windows, seconds] = [
+        (|weight, window| sway(weight, window % 2 == 1)) as fn(u64, u64) -> u64,
+        |weight, window| sway(weight, window / 5 % 2 == 1),
+    ]
+    .map(|ran| {
+        Made {
+            name: "weights",
+            ran,
+            ..PLAIN
+        }
+        .sum()
+    });
+    let parts = |sum: &Sum| sum.far.unwrap().map(|part| (part * 100.0).round());
+    assert_eq!((parts(&windows), far(&windows)), ([0.0, 0.0, 100.0], false));
+    assert_eq!(
+        (parts(&seconds), far(&seconds)),
+        ([0.0, 100.0, 100.0], true)
+    );
     // A twentieth of the core is nobody's, and the parts are right.
     let ran = |weight, _| weight * 190_000 / 7;
     let lost = Made {
@@ -393,11 +410,11 @@ fn later_takes_both_twice_and_two_milliseconds() {
 fn unfair_parts_ask_for_one_unless_both_have_them() {
     let mut pairs = pairs();
     for (here, _) in &mut pairs {
-        here.get_mut("weights").unwrap().far = Some((0.01, 0.02));
+        here.get_mut("weights").unwrap().far = Some([0.01, 0.02, 0.0]);
     }
     assert_eq!(Decided::of(&pairs).picker(), Some(true));
     for (_, there) in &mut pairs {
-        there.get_mut("weights").unwrap().far = Some((0.06, 0.0));
+        there.get_mut("weights").unwrap().far = Some([0.06, 0.0, 0.0]);
     }
     let decided = Decided::of(&pairs);
     assert_eq!(

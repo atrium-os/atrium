@@ -35,6 +35,9 @@ const LATER: f64 = 2_000.0;
 const TIMES: f64 = 2.0;
 /// A part so far from its weight is too far.
 const FAR: f64 = 0.05;
+/// The parts are judged over so many windows at once, a second: long
+/// enough for a round of slices of 94 milliseconds, Laminar's own.
+const ROUND: usize = 5;
 /// So many of the windows may have a part that is.
 const FAR_WINDOWS: f64 = 0.01;
 /// What of a core the switches may take with the shortest slice.
@@ -130,8 +133,9 @@ struct Sum {
     /// How late each key was, in microseconds, in order: likewise.
     keys: [Vec<f64>; 2],
     /// The largest distance of a part from its weight, over the whole,
-    /// and of how many of the windows it was too far.
-    far: Option<(f64, f64)>,
+    /// and in what part of the seconds and of the windows it was too
+    /// far.
+    far: Option<[f64; 3]>,
     /// What of the cores was nobody's of the load.
     lost: Option<f64>,
     /// How often a second a thread was put off a core, for each core.
@@ -303,8 +307,13 @@ fn sum(run: &Run) -> Result<Sum, String> {
             }
             furthest
         };
-        let too_far = (0..count).filter(|n| furthest(*n..n + 1) > FAR).count();
-        sum.far = Some((furthest(0..count), too_far as f64 / count as f64));
+        // Of the pieces of so many windows, but for a shorter one last.
+        let too_far = |long: usize| {
+            let pieces = count / long;
+            let far = (0..pieces).filter(|n| furthest(n * long..(n + 1) * long) > FAR);
+            far.count() as f64 / pieces.max(1) as f64
+        };
+        sum.far = Some([furthest(0..count), too_far(ROUND), too_far(1)]);
         (0..count).for_each(|n| {
             both(&(begins(n), window));
         });
@@ -341,10 +350,12 @@ fn later(one: &Sum, other: &Sum) -> bool {
     one > other * TIMES && one > other + LATER
 }
 
-/// Parts are too far from their weights.
+/// Parts are too far from their weights, over the whole or over a
+/// second. Over a window they can be for the length of a slice alone,
+/// which is said and not judged.
 fn far(sum: &Sum) -> bool {
     sum.far
-        .is_some_and(|(whole, windows)| whole > FAR || windows > FAR_WINDOWS)
+        .is_some_and(|[whole, seconds, _]| whole > FAR || seconds > FAR_WINDOWS)
 }
 
 /// And on the first side alone.
@@ -512,11 +523,10 @@ fn table(side: &Side) -> String {
                 sum.keys[0].len()
             ));
         }
-        if let Some((whole, windows)) = sum.far {
+        if let Some(far) = sum.far {
+            let [whole, seconds, windows] = far.map(|part| part * 100.0);
             say(format!(
-                "    {:.1} of 100 from the weights at most, too far in {:.1} of 100 windows",
-                whole * 100.0,
-                windows * 100.0
+                "    {whole:.1} of 100 from the weights at most, too far in {seconds:.1} of 100 seconds and {windows:.1} of 100 windows"
             ));
         }
         if let Some(switch) = sum.switch {

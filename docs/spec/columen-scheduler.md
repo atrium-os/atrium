@@ -532,7 +532,7 @@ does it: short steps from one look at the counter to the next are its own, a lon
   slice is the answer, unless its switches take more than 1 of 100 parts of the core: their number, times what one costs as
   measured by itself (two threads that take turns, from one's last look at the counter to the other's first).
 - *Load 3 is clearly worse* if a part is more than 5 of 100 away from its weight here and not on Laminar, over
-  the whole or in more than 1 of 100 windows.
+  the whole or in more than 1 of 100 pieces of a second. (In 20 seconds that is any one of them.)
 
 If 2 or 3 is clearly worse, a picker is asked of the kernel thread, with the numbers. If neither
 is, the kernel stays as it is. Nearly equal is not worse.
@@ -556,8 +556,10 @@ time behind the scheduler's back, in the measuring build alone. That shows that 
 picker. On Laminar the same: its slices are set to a tenth of a second and a thread that wakes is kept from coming
 before their end, and the rules have to find that clearly worse than Laminar as it is.
 
-**Known beforehand.** Laminar's own slices are 94 ms, and 16 ms from three threads on a core. Its parts over a window of 200 ms may
-well be too far from the weights; then the windows cannot say that this side is worse, and only the whole can.
+**Known beforehand.** Laminar's own slices are 94 ms, and 16 ms from three threads on a core. Over a window of 200 ms its parts may
+well be far from the weights for that alone. So the parts are judged over a second, which holds a whole round of such slices,
+and those over 200 ms are said beside it. If Columen has more short steps in its idle minute, that is what its
+interrupts cost, those through the IOMMU too, and is said as that.
 
 ## 18. The comparison's programs (as built, 2026-12-28; nothing measured yet)
 
