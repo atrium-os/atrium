@@ -547,6 +547,15 @@ pub enum KernelCall {
         thread: SlotRef,
         sched: SlotRef,
     },
+    /// `SchedControl.SetSecond` (kernel spec §8.4).
+    SetSecond {
+        /// The SchedControl capability.
+        control: SlotRef,
+        /// The SchedContext that names the other.
+        first: SlotRef,
+        /// The one it names from now on, or none.
+        second: Option<SlotRef>,
+    },
     /// Set (`Some`) or clear a thread's reserve.
     SetReserve {
         thread: SlotRef,
@@ -2099,6 +2108,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::SetReserve { thread, sched } => done(caps.set_reserve(thread, sched)),
+            KernelCall::SetSecond {
+                control,
+                first,
+                second,
+            } => done(caps.set_second(control, first, second)),
             KernelCall::SetPriority {
                 thread,
                 level,
@@ -2395,7 +2409,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // entry, and sets nothing) (one that stays, waiting in its call for
         // the others, sets it when that is over); another whose
         // earliest deadline this step made earlier is told, and sets
-        // its own when it hears.
+        // its own when it hears, unless it waits in a call as well.
         for core in 0..K {
             let want = self.wants(core);
             let stays = self.is_waiting(core);
@@ -2404,7 +2418,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if self.rules.arm_own && !stays {
                     *armed = want;
                 }
-            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a)) && self.rules.tell_timer {
+            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a))
+                && !stays
+                && self.rules.tell_timer
+            {
                 *self.retime.get_mut(core).ok_or(JoinError::Internal)? = true;
             }
         }

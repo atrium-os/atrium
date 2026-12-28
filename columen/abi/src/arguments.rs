@@ -319,6 +319,12 @@ pub const LAYOUTS: &[Layout] = &[
         Use,
         &[Slot(Use), Value, Value],
     ),
+    // The first SchedContext; the second, or none to end the link.
+    row(
+        Method::SchedControlSetSecond,
+        Use,
+        &[Slot(Use), SlotOrNone(Use)],
+    ),
 ];
 
 /// How `method` is called.

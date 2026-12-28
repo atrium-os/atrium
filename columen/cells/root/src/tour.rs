@@ -2052,6 +2052,24 @@ fn tour<G: Gate>(
             && refused(&thread.set_priority(&k, 10, thread), Status::NoRights)
             && refused(&level((9, 3)), Status::BadArgument),
     );
+    // Two times as a pair, for a share and what is over: neither can
+    // be handed on by itself, and the pair ends as it was made.
+    let share: Cap<Sched> = memory.make(&k, &mut slots, 0)?;
+    let over: Cap<Sched> = memory.make(&k, &mut slots, 0)?;
+    for sched in [share, over] {
+        root.give_time(sched, (1 << 20, 1 << 21))?;
+    }
+    let second = |to| {
+        let control = root.control.as_ref().ok_or(Error::NoSlot)?;
+        control.set_second(&k, share, to)
+    };
+    said.check(
+        "a-second-time",
+        refused(&second(Some(reserve)), Status::AlreadyMapped)
+            && second(Some(over)) == Ok(())
+            && refused(&thread.bind_sched(&k, over), Status::AlreadyMapped)
+            && second(None) == Ok(()),
+    );
     let mut image = [0u64; columen_rt::buffer::IMAGE];
     for (n, word) in image.iter_mut().enumerate().take(16) {
         *word = u64::try_from(n).unwrap_or(0).wrapping_add(0x100);

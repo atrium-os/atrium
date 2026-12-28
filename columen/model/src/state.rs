@@ -666,6 +666,12 @@ pub(crate) struct Obj {
     /// SchedContext: the thread whose reserve it is (kernel spec
     /// §6.2b).
     pub(crate) reserve: Option<(ObjId, u64)>,
+    /// SchedContext: the other of the pair it is in (kernel spec
+    /// §8.4), whether it is the first of the two, and whether it
+    /// rests while the other is current.
+    pub(crate) second: Option<(ObjId, u64)>,
+    pub(crate) is_first: bool,
+    pub(crate) rests: bool,
     /// Notification: the bits signalled and not yet taken.
     pub(crate) signalled: u64,
     /// Device: the DMA domain it is attached to and when that was made.
@@ -759,6 +765,9 @@ impl Obj {
         hinted: 0,
         depth: 0,
         reserve: None,
+        second: None,
+        is_first: false,
+        rests: false,
         signalled: 0,
         attached: None,
         devices: 0,

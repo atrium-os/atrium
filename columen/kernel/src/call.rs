@@ -695,6 +695,10 @@ fn invoke_other<M: Mem, H: Hardware>(
             let sched = m.slot(k, root, 0)?;
             k.set_sched_priority(on, sched, level, most).map(done)
         }
+        Method::SchedControlSetSecond => {
+            let (first, second) = (m.slot(k, root, 0)?, m.slot_or_none(k, root, 1)?);
+            k.set_second(on, first, second).map(done)
+        }
         Method::IrqControlIssueHandler => {
             let (untyped, device) = (m.slot(k, root, 0)?, m.slot(k, root, 1)?);
             let span = (m.small(2)?, m.small(3)?);

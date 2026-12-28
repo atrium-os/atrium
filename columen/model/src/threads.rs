@@ -74,6 +74,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The last capability to a thread or a SchedContext is gone: the two
     /// let go of each other, and the thread's revoke is given up.
     pub(crate) fn detach_thread(&mut self, id: ObjId) -> Result<(), Error> {
+        // One of a pair goes: the other is as any.
+        if self.obj(id)?.kind == Some(Kind::SchedContext) {
+            self.cut(id)?;
+        }
         // Who has a level from this SchedContext has it no longer.
         let ranked = match self.obj(id)?.kind {
             Some(Kind::SchedContext) => self.ranked_by(id)?,
@@ -133,6 +137,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // A thread whose time is taken goes on on its reserve.
             if o.kind == Some(Kind::SchedContext) {
                 self.reserve_fits(t)?;
+            } else {
+                self.cut_if_free(s)?;
             }
         }
         match ranked {
@@ -635,6 +641,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             || s.sched.is_some()
             || s.lent.is_some()
             || s.reserve.is_some()
+            || s.rests
             || self.has_lent(tcap.obj)?
         {
             return Err(Error::AlreadyMapped);
@@ -642,6 +649,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.sched = Some((tcap.obj, t.born));
         self.ranks(tcap.obj)?;
+        self.first_again(tcap.obj)?;
         self.woke(tcap.obj)?;
         Ok(())
     }
@@ -660,7 +668,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some((thread, _)) = s.reserve {
             return self.clear_reserve(thread);
         }
-        if s.sched.is_none() && s.lent.is_none() {
+        // A second is nobody's; a first is taken whichever of the two
+        // is current.
+        let at = match s.second {
+            Some(_) if !s.is_first => return Err(Error::NotMapped),
+            Some((other, _)) if s.rests => self.obj(other)?,
+            _ => s,
+        };
+        if at.sched.is_none() && at.lent.is_none() {
             return Err(Error::NotMapped);
         }
         self.detach_thread(scap.obj)
@@ -686,7 +701,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !time && s.reserve.is_some() {
             return Err(Error::AlreadyBound);
         }
-        let bound = s.sched;
+        // No time is no pair (kernel spec §8.4, points 8 and 9), and
+        // a first that nobody has is being handed on.
+        let free = s.is_first && !s.rests && s.sched.is_none() && s.lent.is_none();
+        if !time || free {
+            self.cut(scap.obj)?;
+        }
+        let s = self.obj(scap.obj)?;
+        let (bound, paired) = (s.sched, s.second);
         if let (false, Some((t, _))) = (time, bound) {
             self.give_up(t)?;
         }
@@ -702,6 +724,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.until = None;
         if let (true, Some((t, _))) = (time, bound) {
             self.woke(t)?;
+        }
+        // Whoever was held goes on on this one.
+        if let Some((other, _)) = paired {
+            if self.obj(scap.obj)?.rests {
+                self.go_on(other)?;
+            }
         }
         Ok(())
     }

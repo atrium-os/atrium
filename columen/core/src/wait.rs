@@ -637,6 +637,7 @@ impl<M: Mem> Kernel<M> {
         let fault = self.fault_wait(t)?;
         self.leave(t, wait)?;
         t.set_answer(&mut self.mem, (!fault).then_some(Err(why)))?;
+        self.first_again(t)?;
         self.requeue(t)
     }
 
@@ -1194,6 +1195,7 @@ impl<M: Mem> Kernel<M> {
         // A receiver with no time of its own runs on the caller's
         // (kernel spec §6.2).
         self.lend(caller, receiver, reply)?;
+        self.first_again(receiver)?;
         self.requeue(receiver)?;
         self.set_fault_wait(caller, fault)?;
         self.timer_begin(caller, until)?;
@@ -1552,6 +1554,7 @@ impl<M: Mem> Kernel<M> {
         // caller let go with an error has the error and no more.
         let whole = answer.is_ok() && !fault;
         caller.set_message(&mut self.mem, message.filter(|_| whole))?;
+        self.first_again(caller)?;
         self.requeue(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
@@ -1610,6 +1613,7 @@ impl<M: Mem> Kernel<M> {
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
         receiver.set_message(&mut self.mem, message)?;
+        self.first_again(receiver)?;
         self.requeue(receiver)?;
         Ok(Progress::Done)
     }

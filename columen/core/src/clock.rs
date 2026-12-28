@@ -470,7 +470,7 @@ impl<M: Mem> Kernel<M> {
                     }
                     hw.timer(core, want.checked_sub(1));
                 }
-            } else if want != 0 && (armed == 0 || want < armed) {
+            } else if want != 0 && (armed == 0 || want < armed) && !self.has_record(block)? {
                 retime |= 1u64
                     .checked_shl(core)
                     .ok_or(Fault::BadAddress(u64::from(core)))?;
@@ -583,7 +583,7 @@ impl<M: Mem> Kernel<M> {
         Ok(own)
     }
 
-    fn sched_load(&self, s: Header, n: u64) -> Result<u64, Fault> {
+    pub(crate) fn sched_load(&self, s: Header, n: u64) -> Result<u64, Fault> {
         self.mem.load(s.sched_word(&self.mem, n)?)
     }
 
@@ -592,11 +592,11 @@ impl<M: Mem> Kernel<M> {
         self.mem.store(at, to)
     }
 
-    fn sched_flag(&self, s: Header, flag: crate::layout::Field) -> Result<bool, Fault> {
+    pub(crate) fn sched_flag(&self, s: Header, flag: crate::layout::Field) -> Result<bool, Fault> {
         Ok(flag.get(self.sched_load(s, sched::TIMER)?) != 0)
     }
 
-    fn set_sched_flag(
+    pub(crate) fn set_sched_flag(
         &mut self,
         s: Header,
         flag: crate::layout::Field,
@@ -831,6 +831,7 @@ impl<M: Mem> Kernel<M> {
         if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
             return Err(Error::BadArgument.into());
         }
+        self.pair_stays(s, budget != 0, Some(core))?;
         let same = s.has_time(&self.mem)? == (budget != 0)
             && self.slice_of(s)? == Some((budget, period))
             && s.sched_core(&self.mem)? == core;
@@ -885,7 +886,15 @@ impl<M: Mem> Kernel<M> {
         self.sched_store(s, sched::OWES, owes)?;
         self.sched_store(s, sched::UNTIL, end)?;
         self.set_sched_flag(s, sched::PERIOD_RUNS, runs.is_some())?;
-        if left == 0 {
+        if let Some(other) = s.second(&self.mem, self.keys)? {
+            if left == 0 {
+                self.emptied(s)?;
+            }
+            // Whichever of the two is current now has less or more.
+            let at = if self.rests(s)? { other } else { s };
+            self.timer_remove(at)?;
+            self.go_on(at)?;
+        } else if left == 0 {
             // Out of time as one whose budget ended while it ran
             // (review finding C-B-3).
             if let Some(t) = bound {
@@ -994,6 +1003,17 @@ impl<M: Mem> Kernel<M> {
     /// The SchedContext is out of time until the period that runs
     /// ends, and the thread bound to it with it.
     fn runs_out(&mut self, s: Header) -> Result<(), Fault> {
+        // One of a pair: the other goes on, or the thread is held
+        // until the earlier of the two is filled. One that rests by
+        // now is looked at when it is asked for (kernel spec §8.4).
+        if s.second(&self.mem, self.keys)?.is_some() {
+            self.emptied(s)?;
+            return if self.rests(s)? {
+                Ok(())
+            } else {
+                self.go_on(s)
+            };
+        }
         self.wait_for_period(s)?;
         // A thread bound to it cannot run from here on.
         // And gives its revoke up, as one that is suspended
@@ -1015,6 +1035,12 @@ impl<M: Mem> Kernel<M> {
     /// count goes on the timer of the core its time is on.
     fn wait_for_period(&mut self, s: Header) -> Result<(), Fault> {
         self.emptied(s)?;
+        self.on_timer(s)
+    }
+
+    /// The end of the period of the SchedContext, of which nothing is
+    /// left, goes on the timer of the core its time is on.
+    pub(crate) fn on_timer(&mut self, s: Header) -> Result<(), Fault> {
         let number = self.timed_waits;
         self.timed_waits = number.checked_add(1).ok_or(Fault::Corrupt(s.at()))?;
         self.sched_store(s, sched::UNTIL_NUMBER, number)?;
@@ -1024,7 +1050,7 @@ impl<M: Mem> Kernel<M> {
 
     /// Nothing is left of a budget of the SchedContext: one time
     /// more. At the most the field holds the count stands still.
-    fn emptied(&mut self, s: Header) -> Result<(), Fault> {
+    pub(crate) fn emptied(&mut self, s: Header) -> Result<(), Fault> {
         let word = self.sched_load(s, sched::RANK)?;
         let more = sched::EMPTIED.get(word).saturating_add(1);
         match sched::EMPTIED.set(word, more) {
@@ -1044,6 +1070,19 @@ impl<M: Mem> Kernel<M> {
     /// owes more than half a budget has none of this one: its period
     /// starts now and goes by without the thread.
     fn fill(&mut self, s: Header) -> Result<(), Fault> {
+        if !self.filled(s)? {
+            return self.runs_out(s);
+        }
+        match s.sched(&self.mem, self.keys)? {
+            Some(t) => self.requeue(t),
+            None => Ok(()),
+        }
+    }
+
+    /// The books of [`Kernel::fill`], and no more: whoever has the
+    /// SchedContext is the caller's matter. Returns whether there is
+    /// anything in the budget; if not, a period of none has begun.
+    pub(crate) fn filled(&mut self, s: Header) -> Result<bool, Fault> {
         let (budget, period) = self.slice_of(s)?.ok_or(Fault::Corrupt(s.at()))?;
         self.timer_remove(s)?;
         let (whole, left, owes) = repaid(budget, self.sched_load(s, sched::OWES)?);
@@ -1052,14 +1091,11 @@ impl<M: Mem> Kernel<M> {
         self.sched_store(s, sched::OWES, owes)?;
         if left == 0 {
             self.period_begins(s, self.time, period)?;
-            return self.runs_out(s);
+            return Ok(false);
         }
         self.sched_store(s, sched::UNTIL_NUMBER, 0)?;
         self.set_sched_flag(s, sched::PERIOD_RUNS, false)?;
-        match s.sched(&self.mem, self.keys)? {
-            Some(t) => self.requeue(t),
-            None => Ok(()),
-        }
+        Ok(true)
     }
 
     /// The SchedContext with a budget that a thread runs on, as a

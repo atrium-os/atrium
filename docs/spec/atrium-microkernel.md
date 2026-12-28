@@ -1032,7 +1032,7 @@ Every blocking trap takes a timeout.
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory), `IssueDevice` (the Device of one group of device functions, by the group's number) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
-| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3) |
+| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3), `SetSecond` (the SchedContext a thread goes on on when its own is used up, §8.4) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (a level up to the most of a thread that is named beside it, §8.3), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
 | SchedContext | `Consumed` (needs the read right; four words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
@@ -1044,7 +1044,7 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 63 methods: 70 operations in all. The list is the `columen-abi` crate
+7 traps and 64 methods: 71 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -1209,6 +1209,7 @@ grow, and wrap.
 | `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` the budget and `value` the period in counts of the time counter (other words than before are no new budget while a period runs, §8.2; a budget of nought takes the time away, and is refused as already bound for a SchedContext that is a thread's reserve, §6.2b; a budget above its period, or a period above 2^62, is a bad argument; a budget of all ones, which the ABI names ENDLESS, with a period of nought is time without an end: the thread is never preempted and keeps its core until it waits, yields or is stopped, and the kernel counts such contexts for each core), `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
 | `SchedControl.InterruptTime` | `use` | `value` the core |
 | `SchedControl.SetPriority` | `use` | `slot use` the SchedContext, `value` the level, `value` the most, which is no lower and at most 63 (§8.3) |
+| `SchedControl.SetSecond` | `use` | `slot use` the first SchedContext, `slot use or none` the second, or none to end the link; both must have time, on one core, and be tied to nothing else (§8.4) |
 
 ### 4.3 Faults are messages
 
@@ -3552,6 +3553,97 @@ order of every queue and who was told.
 
 **Not planned here:** moving a thread by load, a picker for the shared class (the
 scheduler's §8 measures first), the time-out endpoint.
+
+### 8.4 A second SchedContext (2026-12-28; built)
+
+Asked for by the scheduler cell ([its note](columen-scheduler.md) §20). A thread that
+answers a key or a pointer has a small budget above the shared level. When that is used
+it is held until the next period, even beside an idle core. It should go on as an ordinary
+shared thread instead. No object type is added.
+
+1. **A SchedContext, the first, can name another, the second.** The link is made and ended
+   with `SchedControl.SetSecond`, which names the first, and the second or none. Not with
+   the write right on both: a program has that on all its own times, and could link one to
+   another before it gives the first back, so that whoever is given the first next would run on
+   the program's time (the scheduler cell's finding, its note §22). The link is a word in each, like the
+   reserve's (§6.2b), with the birth stamp; no slot holds a capability for it. It ends too
+   when either context goes, and when the first's time is taken (point 9). `SchedContext.Unbind` on a second answers `NotMapped`: it is
+   bound to nobody.
+2. **The two are one pair** (review finding C-SC-11). A thread is bound to the pair by its
+   first; what is bound, lent, given back and taken is always the pair, whichever of the two
+   is current. What a thread is bound to and what the lending stack (§6.2a) names is the current
+   one, which has the pair's place; the other is nobody's and on no timer. A change between them
+   moves the place, in work the depth of a lend bounds, so lending, the reserve and the timer get
+   no new case. Whoever has the pair runs on the current one.
+3. **Which is current** is settled at three moments and at no other:
+   - **Whoever has the pair becomes ready after a wait** (an answer counts, and so does a call
+     that lends the pair to a server, and the answer to a call that server made in its turn): the first, if anything is left of its budget or a new period of
+     it can start; else the second, by the same test; else neither, and it is held.
+   - **The current one is used up.** The first: the second becomes current, or neither. The second:
+     the first if there is time in it by now, or neither. A context whose period
+     ends with its budget (a plain slice) is not used up, it is filled, and stays current.
+   - **It is held and one of the two is filled**: that one.
+
+   **The first being filled changes nothing by itself** while the thread is ready on the second.
+   Otherwise a thread that always has work would be taken out of its place in the shared queue in
+   every period and might never reach the front of it: in the scheduler cell's simulation
+   19.7 parts of 100 beside two busy threads instead of 33.
+4. **Each keeps its own books.** Budget, period, what is owed, what nobody owes, and
+   `Consumed` are each context's own, by the rules of §8.2. A core counts against the one it
+   took the thread with, and an overrun is owed by that one.
+5. **A change between them is a change of time** (§6.2b, C-B-9): the core counts the old one up to
+   that moment, and the thread joins the tail of the new one's level. So a server that has the pair in
+   the middle of a request goes on on the second when the first is used up, and is not stopped for
+   a period. That is shared time spent at a server's level, as with any shared caller today.
+6. **Levels.** A thread bound to the first has the level and the most of the current one; when it is
+   held, of the one that is filled first, which has the place. A level set with `Thread.SetPriority`
+   lasts until the next change between them. A server that was lent the pair keeps its own level (§8.3 point
+   8). `SchedControl.SetPriority` on the context that is not current is kept for when it is,
+   and moves nobody.
+7. **One core.** The second is on the first's core. Another is refused when the link is made,
+   and `SchedControl.Configure` refuses to move either while they are linked: whoever moves a
+   thread suspends it, ends the link, moves both, links them again and resumes the thread.
+   A change between them is so never told to another core. The kernel does not refuse a
+   resume before the link is there again: it sees two contexts and a thread with no second, which
+   is allowed and gives less time, never more.
+8. **Changing the second alone.** `Configure` with other words reaches a core that runs a thread
+   on it as §8.2 point 6a says. A budget of nought for it ends the link. When the link
+   ends while the second is current, the thread is held, or goes to the first if there is time in it.
+9. **Taking the first** stops the thread, whatever is left of the second: `Unbind` on the first,
+   or a budget of nought for it, is no time at all, and never a budget that is used up. The
+   two are told apart by the budget's word, not by what is left. Only the reserve of a server
+   steps in, as today. **Both also end the link** (review finding C-SC-12), so a first that goes to
+   another thread or another asker never brings the old one's second along. A `Configure` of
+   either with a budget that is not nought keeps it while somebody has the pair: that is how a
+   share is changed while it is in use. Of a first that nobody has it ends the link: that one is
+   being handed on, and the link is made after it. The link ends as well when the last thread that
+   had the pair is deleted, or cannot take it back.
+10. **What is refused.** A second that is bound, lent, a reserve, or named already; one
+    that names a second itself; a first that is a reserve or is some context's second. There
+    are no chains, and a second belongs to one first.
+11. **What it costs others.** At most one switch down for each period of the first, and one up when the
+    thread wakes, as any thread of that level does. A pair has one place on its core's timer at most,
+    the earlier end of period of the two, and only while it is held. So the bound on
+    one look (§8.2 point 5) counts threads, as it does now. The threads that are admitted by
+    their budgets see nothing new: above the shared level the pair takes what the first alone
+    takes.
+
+**The errors.** `NotConfigured` if either has no time; `BadArgument` for one context twice, for
+two cores, and for a second named as the first of a link to end; `AlreadyMapped` for everything
+else in point 10, for a `Configure` that would move one of a pair to another core, and where a
+second is to be bound or made a reserve. To end a link that is not there is no error.
+
+**True in every state of the model:** a core counts a thread's time to the current one of its
+pair and to nothing else; no thread is held while something is left of either, unless the first has
+no budget at all; no context is on two sides of a link, or a second and bound, lent or a
+reserve; no core's timer has more places for budgets than it has held threads; the
+counts charged to both add up to what the thread ran.
+
+**Plants, each found by a test:** a chain of servers that stays on a used-up first; an answer that
+gives back one of the two; a budget of nought for the first that falls back to the second, and
+a used-up one that does not; a timer place for each of the two; a first that is filled and takes
+the thread out of the shared queue; a chain of three; a second that two firsts share; a first that
+is unbound, or given no budget, and keeps its link.
 
 ## 9. Power
 
