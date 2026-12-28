@@ -5135,6 +5135,40 @@ mod first_cell {
             w.b.kernel.lent_of(lent),
             Ok(Some((8, object(&w, of(DEEP, 3)))))
         );
+        // A second goes with it at that depth: used up, the first
+        // gives its place in the whole row to the second (kernel
+        // spec §8.4).
+        w.hw.depart(w.b.kernel.mem(), ninth).unwrap();
+        let first = w.slot(|c| c.object == lent);
+        let more = of(0, 1);
+        let second = object(&w, more);
+        NOW.with(|now| now.set(1000));
+        for (method, words) in [
+            (
+                Method::SchedControlConfigure,
+                vec![root(more), 300, 4000, 0],
+            ),
+            (
+                Method::SchedControlConfigure,
+                vec![root(first), 500, 2000, 0],
+            ),
+            (Method::SchedControlSetSecond, vec![root(first), root(more)]),
+        ] {
+            assert_eq!(w.call(control, method, &words), 0, "{method:?}");
+        }
+        NOW.with(|now| now.set(1500));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(time(&w, ninth), Some(second));
+        assert_eq!(w.b.kernel.lent_of(lent), Ok(None));
+        assert_eq!(
+            w.b.kernel.lent_of(second),
+            Ok(Some((8, object(&w, of(DEEP, 3)))))
+        );
+        for i in (0..DEEP - 1).chain([DEEP]) {
+            let through = w.b.kernel.lent_through(object(&w, of(i, 3)));
+            assert_eq!(through, Ok(Some(second)), "server {i}");
+        }
     }
 
     /// The longest entries of the other kinds of work made in steps,

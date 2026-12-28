@@ -7285,3 +7285,35 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   leaves the caller on the second, and a reserve that is one of a pair.
   Under KVM at 4a7cb33d8, one boot of the kernel's test and two of the cells': 259 of 259, 145 of 145
   twice; a trap on to another thread 80,100 counts, as before the change (79,500).
+- **C-SC-13 (Medium until shown, the reviewer's): the link shares the reserve's word.** It does, on
+  purpose: a context is never both. `SetReserve` refuses one of a pair, `SetSecond` a reserve in either
+  place, and the kind of what the word names says which it is, so that `cut` of a reserve finds no
+  pair and touches nothing. Now with tests: each of the three refusals left out is found, and the end
+  of a link that is not there leaves the reserve. From the same review, built: `sched::TIMED` has its own
+  name (the bit was shared on purpose, as the layout said); `trade` compares the Reply objects it renamed
+  with the depth of the lend and says `Corrupt` if they differ, and a pair changes places at the
+  depth limit in a host test. That a context of which nothing is left is current only while it is on the
+  timer and its thread held, and that the resting one is then used up too and ends no earlier, was an
+  invariant of the model already, asked of every state of every walk.
+- **C-SC-14 (Medium, the reviewer's fourth point), built:** a budget that ends while the thread's own call
+  waits for the other cores was forgiven beyond the bound of C-B-14, and nothing bounds such a
+  wait. What the call waited is owed in full now. It was so before the second SchedContext; what
+  changed there was only the model's claim. Plants, all found: a wait forgiven, one that goes on not
+  counted, the next thread owing the last one's, waits kept after a count, and for C-SC-13 a
+  reserve in either place of a link and a Reply object left with the old context. The boot tests print the
+  longest such wait: 0.08 ms under KVM on three cores (three boots at 7913420be, 259 of 259 and 145
+  of 145 twice), so within the bound of 0.15 ms there; it grows with the cores.
+  Open (Low): what an entry waits for the lock itself is in the overrun but under the
+  bound; with many cores that queue for it, it could be longer than the bound. Under KVM the mean is 0.04 µs with
+  the few cores the tests have.
+- **C-SC-15 (Medium until shown, the reviewer's), built:** the word for what a call waited meant the count
+  it waited from while the wait ran, and the counts waited after. Read as the other it would be
+  a debt of the machine's whole time, or none. Two words now, and the kernel says `Corrupt`
+  where they do not fit (core spec §4u). Tests: a wait looked at five times is counted once (unit test); by single
+  steps beside the model, a thread stopped by another core in the middle of its call's wait, which owes what it had waited
+  and no more when the wait goes on, and the next thread on that core, which owes
+  the bound for a pause and nothing of the wait. The walks have the rest: calls that come back `Preempted` after a
+  wait, and other cores' interrupts in it. A core that waits takes no timer interrupt. Seven plants
+  found, six by the comparison and the seventh, one wait counted twice, by the unit test, which is the only one that
+  can reach it. Closed by the reviewer at 8f366e944. Owed at the next KVM slot: the longest wait of a call on
+  as many cores as the machine gives, since it grows with them.
