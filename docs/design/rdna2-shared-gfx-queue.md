@@ -753,7 +753,7 @@ VGPRS did not reach the next, and the controls did show it. A client's register 
 
 An app behind another's stuck job can still lose its work, and its queue, to that reset.
 Review: acceptable while `turns` is opt-in, if that app is not charged or banned, gets
-an error of its own (not `EIO`) and is counted. The last two are not written yet. Before
+an error of its own (not `EIO`) and is counted. The last two are not written yet: a condition of merging this. Before
 `turns` is on by default, measure how often the kill alone is enough (its count is
 logged) and how often an innocent app loses. The
 fixes and the new tests above are not compiled or run yet.

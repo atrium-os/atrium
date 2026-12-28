@@ -1047,7 +1047,7 @@ static int
 fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 {
 	u_int i, n;
-	bool limited;
+	bool limited, said, unasked;
 	int err;
 
 	if (!handover)
@@ -1069,12 +1069,24 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 		return (0);
 	}
 	if (err == EAGAIN) {
-		/* A GPU reset was owed already: no fault, tried again after it. */
-		device_printf(sc->dev, "clean: refused, a GPU reset is owed\n");
+		/*
+		 * A GPU reset was owed already: no fault. No kick, which would
+		 * spin until the reset: its end, or fe_tick, tries again. Said
+		 * once a reset.
+		 */
 		mtx_lock(&sc->hq_mtx);
 		sc->clean_owed = true;
+		/* Each of these brings the reset itself (rdna2_recover_needed). */
+		unasked = sc->hq_bad == 0 && !sc->gq_bad && !sc->clean_reset &&
+		    !sc->gpu_dead;
+		said = sc->clean_refused_gen == sc->gpu_resets + 1;
+		sc->clean_refused_gen = sc->gpu_resets + 1;
 		mtx_unlock(&sc->hq_mtx);
-		rdna2_fe_kick(sc, 0);
+		if (unasked)
+			atomic_store_rel_int(&sc->recover_req, 1);
+		if (!said)
+			device_printf(sc->dev, "clean: refused, a GPU reset is "
+			    "owed%s\n", unasked ? " (asked for now)" : "");
 		return (EBUSY);
 	}
 	mtx_lock(&sc->hq_mtx);

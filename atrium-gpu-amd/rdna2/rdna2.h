@@ -264,6 +264,7 @@ struct rdna2_softc {
 	u_int			clean_faults;	/* since attach, for the log */
 	sbintime_t		clean_fault_at[3];
 	bool			clean_owed;
+	u_int			clean_refused_gen; /* gpu_resets + 1 when last said */
 	bool			clean_reset;
 	bool			recover_driver;
 	u_int			clean_ms_max;	/* the slowest clean that landed */
