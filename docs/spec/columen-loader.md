@@ -124,7 +124,7 @@ knows what to end, also when it did not hear the answer to `Begin`.
 
 ## 5. The file
 
-The reader is `columen_hal::elf`, which the boot loader reads the kernel with: at most eight
+The reader is `columen_elf`, which the boot loader reads the kernel with: at most eight
 segments, no segment both written and run, none beyond the room for programs, none that
 overlap, an entry inside code. It has no unsafe code and was tested against damaged files.
 
@@ -174,7 +174,7 @@ still starts by itself is these two.
 
 ## 7. Asked of the kernel thread
 
-- The file reader `columen_hal::elf` in a crate of its own, so that a cell does not link code
+- **Done** (2026-12-28, `columen/elf`): the file reader `columen_hal::elf` in a crate of its own, so that a cell does not link code
   for the kernel's hardware.
 - A fault endpoint that the thread holds itself (the reviewer's C-F-5). **Done** (2026-12-27): the
   thread keeps a copy, made from slot `PARENT` of the cell's CNode when the thread is put together,
@@ -318,4 +318,4 @@ Nothing of the design falls. What changed by it:
 | L2, time from the asker | for the cell's own time it can only stop its own cell. The time it lends is the lever: the kernel takes it back in the middle of a call (`unbind_sched`, kernel spec §6.2) | §3, §4 |
 | L3, a ticket as the proof that a frame is sealed | works, but leaves a ticket on data if the loader stops in between. Better to copy first and check the copy | §4 |
 | L4, waiting for the memory manager | no cycle, since the manager never calls the loader. The danger is a cell left half done | §4, §6 |
-| L5, `columen_hal` in a cell | ask for `elf` as its own crate | §7 |
+| L5, `columen_hal` in a cell | `elf` is its own crate since 2026-12-28 | §7 |

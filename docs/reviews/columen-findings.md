@@ -7129,3 +7129,11 @@ On 04a01d528, no High. C-B-12 as built is accepted.
   waits a second it lasts 580 years.
 - **Damaged links in an endpoint's line that no call passes** are for the periodic sweep of
   the checking build (kernel spec §11), which is not built.
+- **On a real processor** (2026-12-28, 1c329bd2d, a Ryzen 9 9900X under KVM with nothing else
+  running): the kernel's boot test passed three times of three, 255 checks each. The longest
+  hold of the lock by a program's entry was 0.15 ms, 14 µs for one that zeroed a step and 25
+  to 29 µs for one that zeroed nothing; the latest end of a wait or a budget came 0.3 to
+  0.4 ms after its count, once 0.9. The cells' test failed three times of three, in two
+  checks that took a slow machine for granted (`served-when-its-time-ran-out`,
+  `two-cut-callers-wait-a-period`); both were already replaced on main (7eb5d6099), and their
+  successors are yet to run there.
