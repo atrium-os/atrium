@@ -862,16 +862,25 @@ ends it when the first is unbound, when either gets a budget of nought, and when
 **As built, the books** (`columen/cells/scheduler`; without the link in the kernel, so on a machine a `Front` time is answered `FAILED` until then,
 and no program is given one).
 
+- **What a change of front costs the reserve** (review). At most one level is told for each `Front` time of one asker: one for each core, and
+  never more than 32, since there are 64 contexts and each takes two. One go tells 16 at most and what is left comes a period later or with the next
+  request. By the rule of §15 the reserve has 500 less 150 = 350 us for one call; 16 at 5 us, an estimate from the measured system calls, are 80. So
+  it holds for as many cores as there can be (64); a change on more than 16 takes a period longer for each step.
+- **Nobody has a way to a context before its level is told,** which the tests assert after every call. An `ASK` that fails gives nothing out; a
+  `CHANGE` that fails leaves a time that can only be ended, and the books count the heavier of both levels until then.
 - **The deadlines of a core have 75 less its reserves less 10.** Before it was the smaller of 75 and what the reserves leave. That is
   35 on the first core, where the three servers' reserves are 30, and 65 on every other; it was 70 and 75.
+  The old rule did not keep the limit of §20 (found while building, C-SC-13, fixed). A deadline on any core goes to
+  the one with the most room, so the first is the last to be used. **Owed, a step of its own:** the reserves on different cores (from the review), so that no core
+  carries all three servers' worst cases. A server that falls back to its reserve then goes on on another core than its callers, which has to be measured first.
 - A `Front` time counts as two of the times an asker may have. When it is ended, its first rests for a period, or its asker would
   have another whole budget by asking again.
 - A time that is asked for by who is in front is up from the start.
 - A level the kernel did not take is told again at the next request, or after a period. Nobody is put up before all others are down, and the period
   that is waited for begins then.
-- **Tests:** 7 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
+- **Tests:** 8 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
   a period, no link on a context that is free, no copy of a second, deadlines within what is left. 60 runs of 600 random calls with failures.
-- **Planted faults:** 21, of which 19 were found on the host. The two others are in the receive with a deadline, which only a boot can show; that
+- **Planted faults:** 24, of which 22 were found on the host. The two others are in the receive with a deadline, which only a boot can show; that
   check comes with the kernel's step.
 - The boot has 143 of 143 with the new parts. Its check that a number is given only once asked for less than the least budget, so it was refused
   for that and proved nothing; repaired.

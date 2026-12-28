@@ -236,8 +236,12 @@ impl Bench {
             self.promises(core);
         }
         self.fronts();
-        // What is nobody's has no time, no thread and no copy.
+        // What is nobody's has no time, no thread and no copy. What
+        // is given and can go on is at the level the books say.
         for (n, row) in self.scheduler.rows.iter().enumerate() {
+            if row.stage == Stage::Live {
+                assert_eq!(self.time(self.contexts[n]).level, row.load.level);
+            }
             if matches!(row.stage, Stage::Free | Stage::Resting) {
                 let time = self.time(self.contexts[n]);
                 assert_eq!((time.budget, time.bound), (0, 0));
@@ -1136,4 +1140,60 @@ fn random_fronts_and_the_books_are_right() {
     }
     std::println!("{done} done, {fronts} fronts, {ups} up, {failed} failed");
     assert!(done > 5000 && fronts > 3000 && ups > 3000 && failed > 100);
+}
+
+/// More cores than levels that are told in one go.
+#[test]
+fn a_change_of_front_on_many_cores_is_made_in_steps() {
+    const CORES: u32 = 20;
+    let mut b = Bench::with_front(26, 80, ASIDE);
+    b.scheduler.own.spoken = leak([0; CORES as usize]);
+    b.scheduler.own.front = leak([10; CORES as usize]);
+    let [one, two] = [1, 2].map(|n| asker(n, 40, 75));
+    let ask = |b: &mut Bench, badge, core: u32| {
+        let core = u64::from(core);
+        let words = [core, Class::Front.raw(), 400, 400, core];
+        let answer = b.scheduler.handle(&Request {
+            badge,
+            label: ASK,
+            count: 5,
+            words,
+        });
+        assert_eq!(answer.label, DONE);
+    };
+    for core in 0..CORES {
+        ask(&mut b, one, core);
+        ask(&mut b, two, core);
+    }
+    let up = |b: &Bench, badge| {
+        let up = |core: &u32| level_of(b, badge, u64::from(*core)) == levels::FRONT;
+        (0..CORES).filter(up).count()
+    };
+    let say = |b: &mut Bench, badge| {
+        let words = [badge, 0, 0, 0, 0];
+        let answer = b.scheduler.handle(&Request {
+            badge: shell(),
+            label: FRONT,
+            count: 1,
+            words,
+        });
+        assert_eq!(answer.label, DONE);
+        answer.words()[0]
+    };
+    assert_eq!((say(&mut b, one), up(&b, one)), (0, 16));
+    b.scheduler.turn();
+    assert_eq!(up(&b, one), 20);
+    // The period begins when the last of them is down.
+    let begun = b.now.get();
+    assert_eq!((say(&mut b, two), up(&b, one)), (0, 4));
+    b.now.set(begun + 1000);
+    b.scheduler.turn();
+    assert_eq!((up(&b, one), up(&b, two)), (0, 0));
+    assert_eq!(b.scheduler.until(), begun + 2000);
+    b.now.set(begun + 2000);
+    b.scheduler.turn();
+    assert_eq!(up(&b, two), 16);
+    b.scheduler.turn();
+    assert_eq!(up(&b, two), 20);
+    assert_eq!(b.scheduler.until(), FOREVER);
 }

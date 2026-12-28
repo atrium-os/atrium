@@ -90,6 +90,10 @@ pub mod levels {
     /// The highest, for the shortest.
     pub const HIGHEST: u8 = 59;
 }
+/// How many levels are told in one go at a change of front, which may
+/// be on the scheduler's reserve (spec §22): what is left waits for
+/// the next.
+const MOST_LEVELS: u32 = 16;
 /// How many words a request has at most.
 pub const WORDS: usize = 5;
 /// How many steps of a revoke one `END` makes.
@@ -1000,13 +1004,14 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         }
     }
 
-    /// Tell the kernel each level that is not as it should be. One
-    /// that fails is tried again at the next turn.
+    /// Tell the kernel each level that is not as it should be, up to
+    /// [`MOST_LEVELS`]. One that fails and what is left come at the next
+    /// turn.
     fn put_levels(&mut self) {
         if !self.front.unsure {
             return;
         }
-        let mut all = true;
+        let (mut all, mut told) = (true, 0u32);
         for n in 0..self.rows.len() {
             let Some(row) = self.rows.get(n).copied() else {
                 break;
@@ -1016,6 +1021,11 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             if !out || row.class != Class::Front || row.load.level == level {
                 continue;
             }
+            if told >= MOST_LEVELS {
+                all = false;
+                break;
+            }
+            told = told.saturating_add(1);
             if self.set_level(n, level).is_ok() {
                 if let Some(row) = self.rows.get_mut(n) {
                     row.load.level = level;
