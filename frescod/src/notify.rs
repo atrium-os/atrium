@@ -4,22 +4,24 @@
 
 use std::sync::OnceLock;
 
-/// The uids granted the notification role: FRESCOD_NOTIFY_UIDS (comma
-/// separated), else none. Forum's shelf runs under its app's own uid, so
-/// the session lists it here, as praecod's `PRAECO_SUBSCRIBERS` does.
-pub fn uids() -> &'static [u32] {
+/// More uids granted the notification role: FRESCOD_NOTIFY_UIDS (comma
+/// separated; checks and hosts without a session layer), else none.
+fn uids() -> &'static [u32] {
     static U: OnceLock<Vec<u32>> = OnceLock::new();
     U.get_or_init(|| {
         let v: Vec<u32> = std::env::var("FRESCOD_NOTIFY_UIDS")
             .map(|s| s.split(',').filter_map(|u| u.trim().parse().ok()).collect())
             .unwrap_or_default();
-        eprintln!("frescod: notification layer for uids {v:?}");
+        if !v.is_empty() {
+            eprintln!("frescod: notification layer also for uids {v:?}");
+        }
         v
     })
 }
 
+/// Whether peer `uid` may open a notification surface.
 pub fn may(uid: u32) -> bool {
-    uids().contains(&uid)
+    uids().contains(&uid) || crate::activation::is_shelf(uid)
 }
 
 /// The session components that draw shell chrome: the Forum bar and dock

@@ -242,7 +242,7 @@ fn main() -> std::io::Result<()> {
     comp.lock().unwrap().set_event_sink(ev_tx.clone());
 
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
-    frontend.lock().unwrap().set_notification_uids(Some(notify::uids().to_vec()));
+    frontend.lock().unwrap().set_notification_may(Some(Box::new(notify::may)));
     frontend.lock().unwrap().set_chrome_may(Some(Box::new(notify::chrome_may)));
     frontend.lock().unwrap().set_hud_may(Box::new(notify::hud_may));
     /* Publish the desktop's size, so clients can ASK (OP_DISPLAY_INFO)
@@ -1638,7 +1638,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
     /* Real input in headless mode too, when tactusd runs (VM input tests). */
     tactus_client::spawn(ev_tx.clone(), comp.clone(), tactus_client::socket(), (W, H));
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
-    frontend.lock().unwrap().set_notification_uids(Some(notify::uids().to_vec()));
+    frontend.lock().unwrap().set_notification_may(Some(Box::new(notify::may)));
     frontend.lock().unwrap().set_chrome_may(Some(Box::new(notify::chrome_may)));
     frontend.lock().unwrap().set_hud_may(Box::new(notify::hud_may));
     /* Headless has no connector, but clients still need an answer — the surface

@@ -36,6 +36,17 @@ fn cap_bit(word: &str) -> Option<u8> {
     })
 }
 
+fn bits_of(c: &portcullis_toml::Capabilities) -> u8 {
+    [
+        (c.audio, CAP_AUDIO),
+        (c.microphone, CAP_MICROPHONE),
+        (c.audio_monitor, CAP_MONITOR),
+        (c.audio_control, CAP_CONTROL),
+        (c.media_control, CAP_MEDIA),
+        (c.audio_device, CAP_DEVICE),
+    ].into_iter().filter(|(on, _)| *on == Some(true)).fold(0, |bits, (_, bit)| bits | bit)
+}
+
 impl GrantStore {
     /// Parse the store from text (the file's contents).
     pub fn parse(text: &str) -> GrantStore {
@@ -75,29 +86,26 @@ impl GrantStore {
     pub fn from_portcullis(policy: &portcullis_policy::Policy) -> GrantStore {
         let mut map = HashMap::new();
         for (app_id, grant) in &policy.grants {
-            let c = &grant.capabilities;
-            let mut bits = 0u8;
-            if c.audio == Some(true) {
-                bits |= CAP_AUDIO;
-            }
-            if c.microphone == Some(true) {
-                bits |= CAP_MICROPHONE;
-            }
-            if c.audio_monitor == Some(true) {
-                bits |= CAP_MONITOR;
-            }
-            if c.audio_control == Some(true) {
-                bits |= CAP_CONTROL;
-            }
-            if c.media_control == Some(true) {
-                bits |= CAP_MEDIA;
-            }
-            if c.audio_device == Some(true) {
-                bits |= CAP_DEVICE;
-            }
-            map.insert(app_id.clone(), bits);
+            map.insert(app_id.clone(), bits_of(&grant.capabilities));
         }
         GrantStore { map }
+    }
+
+    /// What the session component `app_id` has: its manifest's, in the
+    /// system's own `dir`. One that can't be read has nothing, and says why.
+    pub fn of_component(dir: &str, app_id: &str) -> u8 {
+        if app_id.is_empty() || app_id.contains(['/', '\0']) || app_id.starts_with('.') {
+            return 0;
+        }
+        let path = format!("{dir}/{app_id}/atrium.toml");
+        match std::fs::read_to_string(&path).map_err(|e| e.to_string())
+            .and_then(|t| portcullis_toml::Manifest::from_str(&t).map_err(|e| e.to_string())) {
+            Ok(m) => bits_of(&m.capabilities),
+            Err(e) => {
+                eprintln!("choragusd: can't read {path} ({e}); {app_id} gets no sound");
+                0
+            }
+        }
     }
 
     /// Load the Portcullis grant store for `user` from
@@ -144,6 +152,25 @@ mod tests {
         let base = t.to_str().unwrap();
         assert_eq!(GrantStore::load_portcullis(base, "alice").granted("org.atrium.music"), 0);
         assert_eq!(GrantStore::load_portcullis(base, "nobody").granted("org.atrium.music"), 0);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn a_session_component_has_what_its_manifest_says() {
+        let t = std::env::temp_dir().join(format!("choragus-component-{}", std::process::id()));
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for id in ["forum-shelf", "forum-bar", "forum-dock"] {
+            let d = t.join(format!("org.atrium.{id}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::copy(shipped.join(id).join("atrium.toml"), d.join("atrium.toml")).unwrap();
+        }
+        let of = |id: &str| GrantStore::of_component(t.to_str().unwrap(), id);
+        assert_eq!(of("org.atrium.forum-shelf"), CAP_AUDIO);
+        assert_eq!(of("org.atrium.forum-bar") & (CAP_CONTROL | CAP_MEDIA), CAP_CONTROL | CAP_MEDIA);
+        assert_eq!(of("org.atrium.forum-dock"), 0);
+        for none in ["org.atrium.missing", "", "../org.atrium.forum-shelf", ".."] {
+            assert_eq!(of(none), 0, "{none}");
+        }
         std::fs::remove_dir_all(&t).unwrap();
     }
 

@@ -342,7 +342,7 @@ fn post_notices(notices: Vec<(String, String)>) {
     if notices.is_empty() {
         return;
     }
-    let sock = std::env::var_os("PRAECO_SOCKET").map_or_else(|| "/var/run/atrium/praecod.sock".into(), std::path::PathBuf::from);
+    let sock = praeco::client::socket();
     std::thread::spawn(move || {
         for (title, body) in notices {
             match praeco::client::post(&sock, praeco::proto::urgency::NORMAL, &title, &body) {

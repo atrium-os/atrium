@@ -552,7 +552,7 @@ pub struct Daemon {
     pub fetch_any_cmd: Vec<String>,
     /// praecod's socket, for the notice about updates waiting on a person
     /// (opifexd posts as a system poster: `PRAECO_SYSTEM_POSTERS=0:Updates`).
-    pub praeco: Option<PathBuf>,
+    pub praeco: Option<Box<dyn Fn() -> PathBuf + Send + Sync>>,
     /// Installed font packages and their pin list
     /// (`/usr/share/fonts/atrium-extra`, font.rs).
     pub fonts: PathBuf,
@@ -1120,7 +1120,7 @@ impl Daemon {
 
     fn praeco_post(&self, urgency: u8, title: &str, body: &str) {
         if let Some(sock) = &self.praeco {
-            if let Err(e) = praeco::client::post(sock, urgency, title, body) {
+            if let Err(e) = praeco::client::post(&sock(), urgency, title, body) {
                 eprintln!("opifexd: praecod: {e}");
             }
         }

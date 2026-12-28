@@ -940,7 +940,8 @@ fn mirror_cat_to_web(w: &World) {
 fn tick_auto_applies_klp_and_posts_single_praeco_notice_without_duplicates() {
     let mut w = setup_world("tick-praeco");
     let praeco = FakePraeco::start(w.d.join("praecod.sock"));
-    w.daemon.praeco = Some(praeco.sock.clone());
+    let sock = praeco.sock.clone();
+    w.daemon.praeco = Some(Box::new(move || sock.clone()));
 
     let kern_bid = vec![0x55; 20];
     let other_bid = vec![0x66; 20];
@@ -1058,7 +1059,8 @@ fn tick_auto_applies_klp_and_posts_single_praeco_notice_without_duplicates() {
 fn tick_posts_klp_error_notice_once_when_apply_fails() {
     let mut w = setup_world("tick-praeco-err");
     let praeco = FakePraeco::start(w.d.join("praecod.sock"));
-    w.daemon.praeco = Some(praeco.sock.clone());
+    let sock = praeco.sock.clone();
+    w.daemon.praeco = Some(Box::new(move || sock.clone()));
 
     let kern_bid = vec![0x77; 20];
     let ko = elf_payload(21);
@@ -1141,7 +1143,8 @@ impl OsStager for RecordingOsStager {
 fn stage_os_verifies_boot_key_and_dispatches_to_stager() {
     let mut w = setup_world("stage-os");
     let praeco = FakePraeco::start(w.d.join("praecod-os.sock"));
-    w.daemon.praeco = Some(praeco.sock.clone());
+    let sock = praeco.sock.clone();
+    w.daemon.praeco = Some(Box::new(move || sock.clone()));
 
     let bundle_dir = w.d.join("os-bundle");
     fs::create_dir_all(bundle_dir.join("boot/kernel")).unwrap();
