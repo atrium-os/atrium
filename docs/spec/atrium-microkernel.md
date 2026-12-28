@@ -3566,7 +3566,7 @@ shared thread instead. No object type is added.
    another before it gives the first back, so that whoever is given the first next would run on
    the program's time (the scheduler cell's finding, its note §22). The link is a word in each, like the
    reserve's (§6.2b), with the birth stamp; no slot holds a capability for it. It ends too
-   when either context goes. `SchedContext.Unbind` on a second answers `NotMapped`: it is
+   when either context goes, and when the first's time is taken (point 9). `SchedContext.Unbind` on a second answers `NotMapped`: it is
    bound to nobody.
 2. **The two are one pair** (review finding C-SC-11). A thread is bound to the pair by its
    first; what is bound, lent, given back and taken is always the pair, whichever of the two
@@ -3574,7 +3574,7 @@ shared thread instead. No object type is added.
    no new case. Whoever has the pair runs on the current one.
 3. **Which is current** is settled at three moments and at no other:
    - **Whoever has the pair becomes ready after a wait** (an answer counts, and so does a call
-     that lends the pair to a server): the first, if anything is left of its budget or a new period of
+     that lends the pair to a server, and the answer to a call that server made in its turn): the first, if anything is left of its budget or a new period of
      it can start; else the second, by the same test; else neither, and it is held.
    - **The current one is used up.** The first: the second becomes current, or neither. The second:
      the first if there is time in it by now, or neither. A context whose period
@@ -3603,14 +3603,15 @@ shared thread instead. No object type is added.
    resume before the link is there again: it sees two contexts and a thread with no second, which
    is allowed and gives less time, never more.
 8. **Changing the second alone.** `Configure` with other words reaches a core that runs a thread
-   on it as §8.2 point 6a says. A budget of nought is allowed: the thread is held, or runs,
-   as if there were no second. Ending the link while the second is current is the same: held,
-   unless there is time in the first.
+   on it as §8.2 point 6a says. A budget of nought for it ends the link. When the link
+   ends while the second is current, the thread is held, or goes to the first if there is time in it.
 9. **Taking the first** stops the thread, whatever is left of the second: `Unbind` on the first,
    or a budget of nought for it, is no time at all, and never a budget that is used up. The
    two are told apart by the budget's word, not by what is left. Only the reserve of a server
-   steps in, as today. `Unbind` on the first does not end the link; the scheduler does, before it
-   gives either to somebody else.
+   steps in, as today. **Both also end the link** (review finding C-SC-12), so a first that goes to
+   another thread or another asker never brings the old one's second along. A `Configure` of
+   either with a budget that is not nought keeps it: that is how a share is changed while it is in
+   use, and nobody new has the context by that.
 10. **What is refused.** A second that is bound, lent, a reserve, or named already; one
     that names a second itself; a first that is a reserve or is some context's second. There
     are no chains, and a second belongs to one first.
@@ -3630,7 +3631,8 @@ counts charged to both add up to what the thread ran.
 **Plants to be found:** a chain of servers that stays on a used-up first; an answer that
 gives back one of the two; a budget of nought for the first that falls back to the second, and
 a used-up one that does not; a timer place for each of the two; a first that is filled and takes
-the thread out of the shared queue; a chain of three; a second that two firsts share.
+the thread out of the shared queue; a chain of three; a second that two firsts share; a first that
+is unbound, or given no budget, and keeps its link.
 
 ## 9. Power
 
