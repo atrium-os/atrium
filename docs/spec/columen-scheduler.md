@@ -656,8 +656,10 @@ The new control has to be tried on the real machine before the long runs. If it 
    give it without a picker, so that is tried first. What a level cannot do: a thread there has a budget, and once it is used waits
    for its next period although the core may be idle.
 3. **The same credit lets Laminar starve busy threads.** In 20 seconds with three on a core, one had the whole core for the
-   first 8, 10 and 15 seconds, and one on each core had nothing at all from the second second to the end. Reported as a fault of
-   Laminar's; the comparison takes it as it is.
+   first 8, 10 and 15 seconds, and one on each core had nothing at all from the second second to the end. By its
+   source this is a fault and not meant: the queue's floor is set to the winner's virtual time, so it falls when a sleeper
+   with credit wins, and the next one's credit is counted from there. The credits add up. A simulation of those rules gives the same
+   pattern, and right shares once the floor cannot fall. No kernel has been tried with that. The comparison takes Laminar as it is.
 
 4. **The 7 missed periods here are one delay of 10.5 ms, most likely 3 ms of the host's made longer by our own rule.** In that window
    of 200 ms the two busy threads of the core ran 3.3 ms less than in the middle one, the least of all 135, and on the other cores nothing
