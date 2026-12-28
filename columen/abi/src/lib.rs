@@ -394,7 +394,9 @@ numbered! {
         /// budget pays for: time that something below the kernel took
         /// from the processor. Whoever admits threads by their
         /// budgets adds that to what it takes to be used. The fifth
-        /// word is its place in a pair ([`pair`]). Read while a thread runs on it on another core, the
+        /// word is its place in a pair ([`pair`]): so whoever may read a
+        /// first sees that it has a second, and nothing of which one
+        /// or how much. Read while a thread runs on it on another core, the
         /// first can be more than a later answer, by up to the
         /// interrupt that core is in: take no difference below nought.
         /// Needs the read right.
