@@ -12,6 +12,7 @@
 #                          stands where its paths to ../abi hold
 #   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (60; it
 #                          takes about five)
+#   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
 #   COLUMEN_CELLS_LOG      where the serial port's lines go
 #
 # The kernel and the loader are the tree's, unchanged: a test image's
@@ -172,7 +173,7 @@ check "each loader holds this kernel and its root task" 4 "$held"
 boot() { # loader, seconds, lines
     code=0
     timeout $(($2 + 10)) "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
-        --pci --smp 3 --mem "${COLUMEN_CELLS_MEM:-768M}" --serial stdio --esp "$1" --exit-port --no-reboot \
+        --pci --smp 3 --mem "${COLUMEN_CELLS_MEM:-768M}" --serial stdio --esp "$1" --exit-port ${COLUMEN_VAAHANA_EXTRA:-} --no-reboot \
         --timeout "$2" --cpu=max,-la57 --amd-iommu=pins --edu dma_mask=0xffffffff \
         < /dev/null > "$3.raw" 2>&1 || code=$?
     tr -d '\r' < "$3.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$3"

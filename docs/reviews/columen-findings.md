@@ -7170,5 +7170,82 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   stand). 19 are found by the new walk, the lost owner of a revoke among them. **Not found
   by any host test: `SetTrapPage` that forgets the entry it is given.** A page is registered
   once for good, a thread that traps has one, and no world has a second address space with a
-  page to register. Owed.
+  page to register. Owed; built since (C-W-4, below).
 
+### The bound on what an overrun costs, and cheaper entries (2026-12-28; the bound and the speed reviewed, what was asked for after not yet)
+
+- **C-B-14 (Medium, the reviewer's and the cells' thread's), built:** what is run past a budget
+  came off the next ones whatever it was, so a pause of the host's in a deadline thread's turn
+  kept that thread off its core for about three times the pause. One overrun is owed 150 µs at
+  most now; the rest is counted (`Kernel::forgiven`, one count for each core, in the boot test's lines) and
+  owed by nobody. The bound is on one overrun and not on the sum, since two cores can count
+  on one context for a moment. The model has the same rule (`State::owe_at_most`), every
+  third world of the budgets' walk runs with a bound of nought to three counts, and two
+  tests with fixed steps cover a pause and two cores that both run over. Six plants (no bound,
+  half of it, a bound on the sum, nothing counted, all counted, the boot sets none): all
+  found. **What it gives away:** a thread that makes a call longer than the bound as its
+  budget ends has the difference for nothing. The longest hold measured is 0.1 ms.
+  In the software machine, where the kernel is some twenty times slower, that happens all
+  the time, and shares measured there are looser than they were.
+- **C-B-14, what the reviewer asked for after that, built:** the bound is the larger of 150 µs
+  and sixteen steps of zeroing as the boot measures one, both printed; the invariant is written
+  down (kernel spec §8.2, point 3a) and a test image compares its own shortest hold with a
+  whole step zeroed with the bound, loud if it is longer; what nobody owes is counted for
+  each context too and is the fourth word of `SchedContext.Consumed`.
+- **C-B-15 (Medium until shown, the reviewer's):** three holds of the lock longer than the
+  bound in the cells' boot under KVM: the host's, or the kernel's? A test image counts now how
+  often the kernel read or wrote its memory in each hold, and says for the first six that were
+  too long which entry it was, how long, and that count; and the same for the hold with the
+  most work. In the software machine the longest had 700 to 1,400 accesses, the work of any
+  short call, while the busiest hold, 8,000 accesses, took a third less than the bound: those
+  were first times of an entry, which that machine translates then. The claim that a step of
+  zeroing is the longest work was wrong all the same: a receive that sends 32 callers away
+  is (17,000 accesses, a host test's figure), so the bound is sixteen steps and not eight. Under
+  KVM (057d1d305, girivs-ubuntu, all checks passed): in one boot of the cells' test two holds
+  were too long, 596 accesses in 828,960 counts (a `Yield`) and 1,793 in 946,528, beside the
+  busiest hold of that boot with 7,898 in 178,992; in the next boot, and in the kernel's own,
+  none. So a hold is long by chance and not by its work: the processor was taken away.
+  That is inferred and was not seen: such holds are counted, and what they cost a budget past
+  the bound is forgiven, but they are not explained. Owed: at the next run under KVM, a trace
+  of the host's side (its scheduler, or KVM's exits) that has one of them in it. The
+  author's guess, that the host gave memory at its first use, was wrong: the boot with the two
+  long holds had all its memory given beforehand (`COLUMEN_VAAHANA_EXTRA`, which the cells'
+  script takes now), and the one without had none. On the reviewer's suggestion the lockstep
+  counts the words read, written and zeroed in every trap, call, fault, timer, request and look at a
+  queue of its several-core worlds, and stops at one above a quarter of the bound's 131,000:
+  the most of a trap in any walk is 2,138, so the claim no longer hangs on a clock. Its worlds are small;
+  the host test above has the longest entry. The plant the reviewer asked for in place of the
+  one that could not be seen, a `still_runs` that compares neither the count's words nor the
+  bound context, so that the recorded one is charged on, is found by 14 tests. Its last two
+  points, Low, built: the calls that walks make on the core directly are counted too (3,843
+  at the most), and the longest entry of each other kind of work made in steps has a host test
+  by its trap: 8,694 words for a step of zeroing, 1,740 for a CNode of the most slots, 6,620
+  for a round of a revoke that takes threads away. The receive's 17,000 stay the most.
+- **C-W-4 (Medium, the reviewer's), built:** `SetTrapPage` by its trap has two tests now, each
+  in a world with a second address space: in the host's rig the calling thread goes to live
+  in it and traps from outside its page, with an entry given and with none; in the lockstep
+  the call is made as a trap beside the model. A `SetTrapPage` that forgets the entry is
+  found by both.
+- **C-SW-1 (performance, the cells' thread's measurement):** where 48 µs of a switch went, and
+  what was done about it, is in the hardware layer spec, §10zl. `Ram` keeps the range of
+  the last access; it is only ever a range of the free list, which does not change, and an
+  answer of no is never taken from it. `Ram` holds a `Cell` and so cannot be shared between
+  cores; the only thing that shares it is `Locked`, which gives it out under the lock.
+  `Header::body_of` refuses a header whose kind is not the one asked for, which a freed
+  header's never is (C-MM-1's rule stands). `runs_on` is asked anew in each `requeue`, after
+  the reserve and the lend have changed what they change, and is no part of what is charged:
+  that is the context the core recorded when it took the thread (C-B-2). Asking `runs_on`
+  before the reserve has changed things is found by four tests. Charging the context the
+  thread has now instead of the recorded one is not: an assertion that the two are alike
+  whenever there is anything to charge held in all walks, since whatever takes a running
+  thread's time counts first or stops the thread first.
+- **Eight plants** in this set (the entry of the trap page dropped; what nobody owes not
+  counted for the context, wiped by a lend, read from the core's sum; the bound without the
+  step, or of a step of nought; the two above): seven found, the eighth is the one that
+  changes nothing. The lend that wipes the count was found by no test at first: no walk lent
+  time that has a budget. Each walk with servers on their callers' time and with reserves
+  has worlds more now where all time has a small budget and the bound is nought to three.
+- **Of the build:** the ordinary kernel image, the one without tests, was over a frame bound
+  since before 6966c1c7f, and nothing built it. The bound for `_start` is 44 KiB now and the
+  boot test builds that image too. The state the cores share is held to its pages when the image
+  is built; one that outgrew them was found only as an image with its start code gone.

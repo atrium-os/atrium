@@ -15,6 +15,7 @@ pub struct Phys(u64);
 impl Phys {
     /// An address, or `None` if it is not a multiple of 8 or lies beyond
     /// what a processor can address.
+    #[inline]
     #[must_use]
     pub const fn new(raw: u64) -> Option<Phys> {
         let limit = match 1u64.checked_shl(MAX_PHYS_BITS) {
@@ -29,12 +30,14 @@ impl Phys {
     }
 
     /// The number.
+    #[inline]
     #[must_use]
     pub const fn raw(self) -> u64 {
         self.0
     }
 
     /// The address `words` words further on.
+    #[inline]
     #[must_use]
     pub const fn word(self, words: u64) -> Option<Phys> {
         match words.checked_mul(8) {
@@ -47,6 +50,7 @@ impl Phys {
     }
 
     /// Whether the address is a multiple of `2^bits`.
+    #[inline]
     #[must_use]
     pub const fn aligned(self, bits: u32) -> bool {
         match 1u64.checked_shl(bits) {

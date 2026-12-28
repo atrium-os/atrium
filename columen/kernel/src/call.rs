@@ -596,15 +596,15 @@ fn invoke_other<M: Mem, H: Hardware>(
             }
             Ok(Progress::Done)
         }
-        // Three words there: the counts run, those left, and how many
-        // times none were.
+        // Four words there: the counts run, those left, how many times
+        // none were, and those run past the budgets that nobody owes.
         Method::SchedContextConsumed => {
             let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
             if k.thread_buffer(caller)?.is_none() {
                 return Err(Error::NotConfigured.into());
             }
-            let (ran, left, emptied) = k.consumed(on)?;
-            let words = [ran, left, emptied];
+            let (ran, left, emptied, forgiven) = k.consumed(on)?;
+            let words = [ran, left, emptied, forgiven];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }

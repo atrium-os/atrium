@@ -1334,7 +1334,8 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
 `ready.rs`, `joined.rs`) and here (`lend.rs`, hooks in `wait.rs`,
 `threads.rs`, `ready.rs`, `clock.rs`, `cores.rs`), compared in lockstep.
 
-- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH`. Reply
+- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH` (its low eight bits;
+  the rest is `FORGIVEN`, the counts run past its budgets that nobody owes, C-B-14). Reply
   object: `LENT` (the SchedContext) and `OUTER` (the Reply object below). All
   are cleared by the step that ends the lending, so none outlives the object
   it names; the model keeps birth stamps beside the names and its invariants
@@ -1533,6 +1534,17 @@ on the timer; `Configure` carries it, and where a budget was filled and no perio
 yet it carries what came off that. A period that begins no longer makes the budget whole
 if it was filled already: what a core that still counted on the context took from it in
 between stays taken.
+
+**What is charged is what the core took the thread with**, never what the thread has at the
+end of the entry. A core counts at the end of an entry (`settle`), and by then a call may
+have given the thread other time: a `ReplyRecv` that gives back one caller's and is lent the
+next one's, an `Unbind` of its own, a cancelled call that goes on on the reserve, a fault
+that lends the faulter's time, another core's `Bind` between two steps. In each `still_runs`
+finds, before that count, that the context bound now is not the one of the run (C-B-9,
+C-T-5), and `stand_down` clears the run and leaves the count's own word. So a count that is
+made while the core still names its thread has the thread's context, and one made after it
+has only the recorded one: there is no moment at which the wrong one is there to be charged.
+That is why a plant that charges the bound context changes nothing.
 
 ## 4s. Who waits at an endpoint (2026-12-27; kernel spec §8.3, step 2)
 

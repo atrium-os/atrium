@@ -383,14 +383,22 @@ impl Free {
     /// Whether every byte of `base..base + bytes` is free.
     #[must_use]
     pub fn holds(&self, base: u64, bytes: u64) -> bool {
-        let Some(end) = base.checked_add(bytes) else {
-            return false;
-        };
+        self.range_of(base, bytes).is_some()
+    }
+
+    /// The range that has every byte of `base..base + bytes`; none
+    /// for no bytes.
+    #[must_use]
+    pub fn range_of(&self, base: u64, bytes: u64) -> Option<(u64, u64)> {
+        let end = base.checked_add(bytes)?;
         let ranges = self.ranges.get(..self.count).unwrap_or(&[]);
         // The first range that ends beyond the base is the only one
         // that can hold it: the ranges are in order and do not touch.
         let i = ranges.partition_point(|&(_, e)| e <= base);
-        bytes != 0 && ranges.get(i).is_some_and(|&(s, e)| s <= base && end <= e)
+        ranges
+            .get(i)
+            .copied()
+            .filter(|&(s, e)| bytes != 0 && s <= base && end <= e)
     }
 
     /// The largest blocks of the free memory, as many as `into` has

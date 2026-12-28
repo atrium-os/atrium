@@ -110,8 +110,62 @@ fn kernel_entry(i: u64) -> u64 {
 }
 
 type S = State<OBJS, CN>;
-type Memory = ArrayMem<WORDS>;
 type K = Kernel<Memory>;
+
+/// The memory, which counts the words that are read, written and
+/// zeroed in it (review finding C-B-15).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Memory(ArrayMem<WORDS>);
+
+impl Memory {
+    const fn new(base: Phys, fill: u64) -> Self {
+        Memory(ArrayMem::new(base, fill))
+    }
+}
+
+std::thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most work of one entry in this test's worlds, and which.
+    static MOST_WORK: std::cell::Cell<(u64, &'static str)> = const { std::cell::Cell::new((0, "")) };
+}
+
+fn works(words: u64) {
+    WORK.set(WORK.get() + words);
+}
+
+impl Mem for Memory {
+    fn load(&self, at: Phys) -> Result<u64, columen_core::Fault> {
+        works(1);
+        self.0.load(at)
+    }
+
+    fn store(&mut self, at: Phys, word: u64) -> Result<(), columen_core::Fault> {
+        works(1);
+        self.0.store(at, word)
+    }
+
+    fn zero(&mut self, from: Phys, words: u64) -> Result<(), columen_core::Fault> {
+        works(words);
+        self.0.zero(from, words)
+    }
+}
+
+/// What one entry may read, write and zero: a quarter of the words
+/// that the bound on what a run past a budget costs stands for
+/// (kernel spec §8.2, 3a), which is that many steps of zeroing.
+const MOST_ENTRY_WORDS: u64 = columen_kernel::MOST_OWED_STEPS * columen_abi::ZERO_STEP / 8 / 4;
+
+/// Makes one entry of the kernel, whose work is under the bound.
+fn entry<T>(name: &'static str, make: impl FnOnce() -> T) -> T {
+    let before = WORK.get();
+    let made = make();
+    let work = WORK.get() - before;
+    assert!(work <= MOST_ENTRY_WORDS, "{name}: {work} words");
+    if work > MOST_WORK.get().0 {
+        MOST_WORK.set((work, name));
+    }
+    made
+}
 
 const KEYS: Keys = Keys::new(0x0123_4567_89ab_cdef, 0xfeed_face_0bad_beef);
 /// What unwritten memory holds: nothing that reads as zero or as a link.
@@ -1398,9 +1452,6 @@ impl World {
         assert!(self.traps.insert((obj.0, view.born), page).is_none());
     }
 
-    /// Retype put a new object's capability in `d`: remember the
-    /// kernel's header for the model's object, or, for a frame of
-    /// device memory, which has none, where the kernel says it is.
     /// Both zero `bytes` a call from here on, so that memory as small
     /// as a test's takes several calls to zero.
     fn zero_in_steps_of(&mut self, bytes: u64) {
@@ -1411,6 +1462,18 @@ impl World {
         }
     }
 
+    /// One run past a budget is owed `counts` at most, in both.
+    fn owe_at_most(&mut self, counts: u64) {
+        self.model.owe_at_most(counts);
+        self.kernel.owe_at_most(counts);
+        if let Some(c) = self.cored.as_mut() {
+            c.joined.owe_at_most(counts);
+        }
+    }
+
+    /// Retype put a new object's capability in `d`: remember the
+    /// kernel's header for the model's object, or, for a frame of
+    /// device memory, which has none, where the kernel says it is.
     fn note_made(&mut self, d: SlotRef) {
         let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
         let k = self.kernel.cap(self.slot_at(d)).unwrap().unwrap();
@@ -3235,6 +3298,14 @@ impl World {
                     );
                     let owes = self.model.owes(id);
                     assert_eq!(self.kernel.owes(h).unwrap(), owes, "owed: {ctx}");
+                    let on = self.kernel.forgiven_on(h).unwrap();
+                    assert_eq!(Some(on), self.model.forgiven_on(id), "on it: {ctx}");
+                    if self.cored.is_some() {
+                        let gone = |core| self.kernel.forgiven(core).unwrap();
+                        let gone = (0..CORES as u32).map(gone).sum::<u64>();
+                        assert_eq!(gone, self.model.forgiven(), "forgiven: {ctx}");
+                        FORGIVEN.set(FORGIVEN.get().max(gone));
+                    }
                     if let (Some(owes @ 1..), Some((budget, _))) = (owes, self.model.slice_of(id)) {
                         let (some, more, passed) = OWED.get();
                         let whole = u64::from(owes >= budget);
@@ -5935,14 +6006,16 @@ impl World {
         cored.said = columen_core::Answered::Whole;
         cored.hw.told_answered.clear();
         trap_seen(0);
-        let went = columen_kernel::call::entered(
-            &mut self.kernel,
-            &mut cored.hw,
-            core as u32,
-            CORES as u32,
-            columen_kernel::trap::Entry::Call,
-            |_, _| false,
-        )
+        let went = entry("a trap", || {
+            columen_kernel::call::entered(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                columen_kernel::trap::Entry::Call,
+                |_, _| false,
+            )
+        })
         .map_err(Stop::Fault);
         cored.hw.steps = 0;
         let went = went?;
@@ -6493,8 +6566,10 @@ impl World {
             error: FAULT_ERROR,
             address: FAULT_AT,
         };
-        let told = columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
-            .map_err(Stop::Fault)?;
+        let told = entry("a fault", || {
+            columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
+        })
+        .map_err(Stop::Fault)?;
         use columen_kernel::call::Went;
         assert!(
             matches!(told.went, Went::Back | Went::Idle),
@@ -6636,13 +6711,15 @@ impl World {
         cored.hw.entering = core;
         cored.hw.now = self.kernel.now();
         trap_seen(6);
-        let went = columen_kernel::call::waited(
-            &mut self.kernel,
-            &mut cored.hw,
-            core as u32,
-            CORES as u32,
-            pending,
-        )
+        let went = entry("a trap that waits", || {
+            columen_kernel::call::waited(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                pending,
+            )
+        })
         .map_err(Stop::Fault)?;
         // It was there when it made the trap that waits.
         self.went(core, went, (thread, base), true)
@@ -6914,8 +6991,10 @@ impl World {
             drop(kernel_side);
             self.trapped(core, op, tag)
         } else {
-            self.kernel
-                .run_with(core as u32, &mut cored.hw, kernel_side)
+            entry("a call made directly", || {
+                self.kernel
+                    .run_with(core as u32, &mut cored.hw, kernel_side)
+            })
         };
         let cored = self.cored.as_deref_mut().unwrap();
         // The trap code looks once at a call that waits before it
@@ -7911,7 +7990,9 @@ impl World {
             levels_seen(2);
         }
         let ran = self.kernel.running(core as u32).unwrap().thread;
-        let k = self.kernel.serve(core as u32, &mut cored.hw).unwrap();
+        let k = entry("a request", || {
+            self.kernel.serve(core as u32, &mut cored.hw).unwrap()
+        });
         // With queues the core has taken the next thread already.
         let stopped = ran.is_some() && self.kernel.running(core as u32).unwrap().thread != ran;
         cored.seen.stopped_by_record += u64::from(stopped);
@@ -8083,7 +8164,9 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a look at the queue"),
         };
-        let k = self.kernel.look_again(core as u32, &mut cored.hw).unwrap();
+        let k = entry("a queue", || {
+            self.kernel.look_again(core as u32, &mut cored.hw).unwrap()
+        });
         cored.say(format!("core {core} looks at its queue: {m}"));
         assert_eq!(m, k, "core {core} looks at its queue");
         cored.seen.looked_again += u64::from(m);
@@ -8134,7 +8217,9 @@ impl World {
         // again, and the core is in the kernel now, where it sets it.
         cored.hw.armed[core] = None;
         cored.hw.retime[core] = false;
-        let ended = self.kernel.expire(core as u32, &mut cored.hw).unwrap();
+        let ended = entry("a timer", || {
+            self.kernel.expire(core as u32, &mut cored.hw).unwrap()
+        });
         let gone = before
             .iter()
             .filter(|(t, _)| cored.joined.caps().deadline_of(*t).is_none())
@@ -8363,14 +8448,16 @@ impl World {
             cored.hw.now = self.kernel.now();
             cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
             trap_seen(15);
-            let went = columen_kernel::call::entered(
-                &mut self.kernel,
-                &mut cored.hw,
-                core as u32,
-                CORES as u32,
-                columen_kernel::trap::Entry::Call,
-                |_, _| false,
-            )
+            let went = entry("a trap", || {
+                columen_kernel::call::entered(
+                    &mut self.kernel,
+                    &mut cored.hw,
+                    core as u32,
+                    CORES as u32,
+                    columen_kernel::trap::Entry::Call,
+                    |_, _| false,
+                )
+            })
             .unwrap();
             use columen_kernel::call::Went;
             assert!(
@@ -18898,6 +18985,17 @@ fn many_wait_at_an_endpoint_in_the_order_of_their_levels_alike_in_both() {
 /// thread has had no turn there that could end, and keeps its place.
 #[test]
 fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
+    time_that_two_cores_count_on(false);
+}
+
+/// Two cores count on one budget and both run past its end: the bound
+/// is on what each of the two adds to what is owed, not on the sum.
+#[test]
+fn what_two_cores_ran_past_one_budget_is_owed_for_each_alike_in_both() {
+    time_that_two_cores_count_on(true);
+}
+
+fn time_that_two_cores_count_on(both: bool) {
     let (mut w, a, _, c, d) = run_world();
     let control = S::sched_control_slot();
     let (fourth, fifth) = (slot(d, 4), slot(d, 5));
@@ -18925,11 +19023,12 @@ fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
         assert_eq!(w.apply(&op), Ok(true), "{op:?}");
     }
     let given = slot(a, 3);
+    let period = if both { 60 } else { 5 };
     let words = |w: &mut World, time, budget, core| {
         w.cored_mut().on = Some(core);
         match budget {
             0 => Op::Configure(control, time, true),
-            _ => Op::ConfigureBudget(control, time, budget, 5, core),
+            _ => Op::ConfigureBudget(control, time, budget, period, core),
         }
     };
     for (time, budget, core) in [(given, 4, 1), (slot(c, 4), 0, 2), (last, 0, 2)] {
@@ -18956,6 +19055,27 @@ fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
     let line = |w: &World| [fourth, fifth].map(|t| w.model.turn_of(object(w, t)).unwrap());
     let before = line(&w);
     assert!(before[0] < before[1] && before.map(|t| t.0) == [2, 2]);
+    if both {
+        w.owe_at_most(3);
+        // Core 2's thread goes, and the one with the time runs.
+        let gone = by(&mut w, 2, Op::Suspend(slot(c, 3)));
+        assert_eq!(gone, JoinOutcome::Done);
+        let _ = w.take(2);
+        assert_eq!(runs(&w, 2), id(&w, fourth));
+        w.advance(20);
+        assert!(w.serve(1));
+        let time = object(&w, given);
+        assert_eq!(w.model.owes(time), Some(3));
+        w.serve(2);
+        assert_eq!(w.model.owes(time), Some(6));
+        assert!(w.model.forgiven() > 6);
+        // All of it was run on this one, and it says so.
+        assert_eq!(w.model.forgiven_on(time), Some(w.model.forgiven()));
+        let said = w.cored().joined.consumed(time).unwrap();
+        assert_eq!(said.3, w.model.forgiven());
+        assert_eq!(by(&mut w, 2, Op::Consumed(given)), JoinOutcome::Done);
+        return;
+    }
     // Core 1 ran on it for all of its period, and says so as it stops.
     w.advance(5);
     assert!(w.serve(1));
@@ -18986,11 +19106,11 @@ fn time_read_while_it_runs_is_less_by_an_interrupt_and_no_more() {
         assert_eq!(by(w, 2, Op::Consumed(given)), JoinOutcome::Done);
         w.cored().joined.consumed(s).unwrap()
     };
-    assert_eq!(read(&mut w), (0, 40, 0));
+    assert_eq!(read(&mut w), (0, 40, 0, 0));
     w.advance(10);
-    assert_eq!(read(&mut w), (10, 30, 0));
+    assert_eq!(read(&mut w), (10, 30, 0, 0));
     w.uncount(1, 3);
-    assert_eq!(read(&mut w), (7, 33, 0));
+    assert_eq!(read(&mut w), (7, 33, 0, 0));
     assert_eq!(w.model.ran_on(s), Some((0, 0)));
     // The thread is stopped, and its core says what it ran.
     assert_eq!(by(&mut w, 2, Op::UnbindSched(given)), JoinOutcome::Waiting);
@@ -19294,6 +19414,71 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
     assert!(TRAPS_SEEN.get()[35] > 0);
 }
 
+/// An address space's page of trap stubs registered by the trap
+/// (review finding C-W-4). A page is registered once for good and the
+/// thread that calls has one, so each world has a second address
+/// space for it, and the page has the entry that was asked for, or
+/// none.
+#[test]
+fn a_page_of_trap_stubs_registered_by_its_trap_has_the_entry_asked_for() {
+    for dispatch in [false, true] {
+        let booted = World::boot_whole(BIG_BITS, true, true, 0, true, true, false);
+        let (mut w, a, _, c, d) = run_world_in(Box::new(booted));
+        trap_page(&mut w, a, d, Some(false));
+        // The first range of memory has room for three tables more if
+        // nothing small is made before them.
+        let (first, second) = (S::BOOT_UNTYPED_SLOT, S::memory_untyped_slot_of(0));
+        let small = slot(c, 2);
+        let make = |w: &mut World, untyped, kind, dst| {
+            let op = Op::Retype {
+                untyped,
+                kind,
+                bits: 0,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        };
+        let home = w.slots_where(|c| c.is_none())[0];
+        make(&mut w, small, Kind::CNode, home);
+        let e = object(&w, home);
+        let at = |i| slot(e, i);
+        for i in 0..4 {
+            let from = if i == 3 { second } else { first };
+            make(&mut w, from, Kind::PageTable, at(i));
+        }
+        make(&mut w, second, Kind::AddressSpace, at(4));
+        let mut place = TableAt::Top;
+        for i in 0..4 {
+            assert_eq!(w.apply(&Op::MapTable(at(i), at(4), place)), Ok(true));
+            place = match i {
+                0 => TableAt::Lower,
+                _ => TableAt::Under(object(&w, at(i))),
+            };
+        }
+        let leaf = object(&w, at(3));
+        for op in [
+            // The same page of stubs, run in both spaces.
+            Op::Copy(slot(d, 4), at(5), Rights::ALL),
+            Op::Endorse(at(5), S::exec_grant_slot(), at(6)),
+            Op::Map(at(5), at(4), leaf, Access::Exec, Some(at(6))),
+            Op::SetRoot(slot(a, 0), home, 1000),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        let space = object(&w, at(4));
+        let page = |w: &World| w.headers[&space.0].trap_page(w.kernel.mem()).unwrap();
+        assert_eq!(page(&w), None);
+        w.cored_mut().traps = true;
+        assert!(w.dispatch(0, slot(a, 0)));
+        let by_trap = w.cored().by_trap;
+        let op = Op::SetTrapPage(at(4), at(5), dispatch);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        assert_eq!(w.cored().by_trap, by_trap + 1);
+        let entry = page(&w).map(|p| p.dispatch);
+        assert_eq!(entry, Some(dispatch.then_some(TRAP_ENTRY)));
+    }
+}
+
 /// The same with servers that run on their callers' time (kernel
 /// spec §6.2b): here an answer takes lent time from a thread that
 /// another core runs, so a trap waits for that core, the trap code
@@ -19378,8 +19563,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     } else {
         0
     };
-    for seed in (1..=worlds + more).filter(|s| only.is_none_or(|o| o == *s)) {
-        let less = seed > worlds;
+    // Where time is lent, worlds more in which it has budgets that are
+    // run out and run past, on lent time and on reserves as well.
+    let budgets = if passive { (worlds / 3).max(9) } else { 0 };
+    for seed in (1..=worlds + more + budgets).filter(|s| only.is_none_or(|o| o == *s)) {
+        let less = seed > worlds && seed <= worlds + more;
+        let budgeted = seed > worlds + more;
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
         // Reply objects where the walk with time has its
@@ -19528,6 +19717,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 assert_eq!(w.apply(&op), Ok(true));
             }
             w.cored_mut().on = None;
+        }
+        if budgeted {
+            // What is run past a budget is owed up to a few counts.
+            w.owe_at_most(seed % 4);
+            for (k, time) in (0u8..).zip([slot(a, 2), slot(a, 3), slot(c, 4)]) {
+                let core = if (seed / 2) % 2 == 0 { k } else { 0 };
+                let op = Op::ConfigureBudget(S::sched_control_slot(), time, 5, 30, core);
+                assert_eq!(w.apply(&op), Ok(true));
+            }
         }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
@@ -20287,6 +20485,7 @@ thread_local! {
     static WENT_ON: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// States in which a SchedContext owed less than a budget, and
     /// more; and periods that went by to pay for it.
+    static FORGIVEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OWED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
     /// `SchedContext.Consumed` of one that a core runs a thread on and
     /// has yet to count, and of others.
@@ -20533,6 +20732,10 @@ fn budget_walk() {
         let (mut w, bells, _, _) = clock_world();
         w.cored_mut().serve_first = seed % 2 == 0;
         SAME_WORDS.with_borrow_mut(Vec::clear);
+        // Every third world owes little of one run past a budget.
+        if seed % 3 == 0 {
+            w.owe_at_most(seed / 3 % 4);
+        }
         w.keep_queues();
         if (seed / 2) % 2 == 0 {
             spread(&mut w);
@@ -20606,6 +20809,9 @@ fn budget_walk() {
     let (part, whole, passed) = OWED.get();
     println!("owed less than a budget: {part}, more: {whole}, periods gone by for it: {passed}");
     assert!(only.is_some() || (part.min(whole) > worlds / 8 && passed > worlds / 8));
+    let gone = FORGIVEN.get();
+    println!("run past budgets and owed by nobody, at most in one world: {gone}");
+    assert!(only.is_some() || gone > 0);
     named_dead(&[("core's block", 35)]);
 }
 
@@ -21459,6 +21665,9 @@ fn ran_together(floor: u64) {
     let (steps, two) = TOGETHER.get();
     println!("steps after which two cores or more ran threads: {two} of {steps}");
     assert!(two * 1000 > steps * floor, "{two} of {steps}");
+    let (most, which) = MOST_WORK.get();
+    println!("the most work of an entry: {most} words, {which}, of {MOST_ENTRY_WORDS}");
+    assert!(most > 100, "{most}");
 }
 
 /// Memory lent and taken back: every object made from `chunk` goes

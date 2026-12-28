@@ -46,6 +46,16 @@ impl Header {
         }
     }
 
+    /// Where the body is of an object that has to be of this kind:
+    /// the kind and the address are in one word, read once.
+    pub(crate) fn body_of<M: Mem>(self, m: &M, kind: ObjectType) -> Result<Phys, Fault> {
+        let word = get(m, self, header::BODY)?;
+        if header::KIND.get(word) != u64::from(kind.raw()) {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Phys::new(ADDRESS.get(word)).ok_or(Fault::Corrupt(self.at()))
+    }
+
     /// Capabilities to the object with a revoke in progress.
     ///
     /// # Errors
@@ -780,14 +790,16 @@ impl Header {
 
 impl Header {
     pub(crate) fn thread_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::Thread)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+        self.body_of(m, ObjectType::Thread)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Where word `n` of a SchedContext's body is.
     pub(crate) fn sched_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::SchedContext)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+        self.body_of(m, ObjectType::SchedContext)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Thread: its SchedContext. SchedContext: its thread. `None` for
@@ -1235,13 +1247,14 @@ impl Header {
     /// `NoMemory`.
     pub fn lent_depth<M: Mem>(self, m: &M) -> Result<u64, Fault> {
         self.expect(m, ObjectType::SchedContext)?;
-        m.load(self.lend_word(m, true)?)
+        Ok(sched::THROUGH.get(m.load(self.lend_word(m, true)?)?))
     }
 
     pub(crate) fn set_lent_depth<M: Mem>(self, m: &mut M, depth: u64) -> Result<(), Fault> {
         self.expect(m, ObjectType::SchedContext)?;
         let at = self.lend_word(m, true)?;
-        m.store(at, depth)
+        let word = sched::THROUGH.set(m.load(at)?, depth);
+        m.store(at, word.ok_or(Fault::Corrupt(self.at()))?)
     }
 
     /// Write the Reply object's end.
@@ -1282,8 +1295,9 @@ impl Header {
     }
 
     fn notification_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::Notification)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+        self.body_of(m, ObjectType::Notification)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Notification: the bits signalled and not yet taken.
@@ -1351,8 +1365,9 @@ impl Header {
     }
 
     pub(crate) fn endpoint_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
-        self.expect(m, ObjectType::Endpoint)?;
-        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+        self.body_of(m, ObjectType::Endpoint)?
+            .word(n)
+            .ok_or(Fault::Corrupt(self.at()))
     }
 
     /// Endpoint: the thread to be served first and the root of the

@@ -1512,6 +1512,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         Ok(())
     }
 
+    /// [`State::owe_at_most`] of the state.
+    pub const fn owe_at_most(&mut self, counts: u64) {
+        self.caps.owe_at_most(counts);
+    }
+
     /// The capability state.
     #[must_use]
     pub const fn caps(&self) -> &State<O, CN> {
@@ -3864,7 +3869,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// ([`State::consumed`]): with what the threads that cores run on
     /// it have used since those cores last counted.
     #[must_use]
-    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64)> {
+    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64, u64)> {
         let born = self.caps.objs.get(usize::from(sched.0))?.born;
         let (ran, emptied) = self.caps.ran_on(sched)?;
         let since: u64 = (0..K)
@@ -3880,6 +3885,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             ran.saturating_add(since),
             left.saturating_sub(since),
             emptied,
+            self.caps.forgiven_on(sched)?,
         ))
     }
 
