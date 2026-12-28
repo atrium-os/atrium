@@ -701,6 +701,42 @@ fn a_measurement_names_the_frame_its_pipelines_were_made_in() {
     common::say(&format!("longest: {longest:?}"));
 }
 
+/// The first frame of a scene makes every pipeline its later frames draw
+/// with, and nothing makes one that no frame draws with: not opening the
+/// renderer, not a way of keeping a pass's targets that is never asked for.
+#[test]
+fn a_first_frame_makes_what_later_frames_draw_with_and_nothing_else() {
+    let _alone = common::alone();
+    use ludus_render::device::{Device, Readback};
+    let mut renderer = renderer();
+    assert_eq!(renderer.device().pipelines_made(), 0, "a renderer that drew nothing made pipelines");
+    renderer.set_readback(Readback::Shown);
+    // Two grey meshes under a sun: the scene's and the shadow's.
+    let texture = painted(64, [1.0; 3]);
+    let mut snapshot = Snapshot { emitters: Vec::new(), ..fountain(0.0, &texture) };
+    let plain = renderer.render(&snapshot).unwrap().shown;
+    assert_eq!(renderer.device().pipelines_made(), 2);
+    // Two sources before their first particle: the pass keeps the colour
+    // and not the shown bytes, and each blending and the show are made.
+    snapshot = fountain(0.0, &texture);
+    for emitter in &mut snapshot.emitters {
+        emitter.params.age = 0.0;
+        emitter.params.rate = 0.0;
+    }
+    let live = |s: &Snapshot| fresco_3d::sprayed(s.emitters.iter().map(|e| &e.params), &s.camera).iter().map(Vec::len).sum::<usize>();
+    assert_eq!(live(&snapshot), 0);
+    let before = renderer.render(&snapshot).unwrap().shown;
+    let made = renderer.device().pipelines_made();
+    assert!((5..=6).contains(&made), "{made} pipelines");
+    let worst = plain.iter().zip(&before).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(plain.len() == before.len() && worst <= Some(1), "sources with no particle changed the frame by {worst:?}");
+    // The first particles make none.
+    let spraying = fountain(1.0, &texture);
+    assert!(live(&spraying) > 100);
+    assert_ne!(renderer.render(&spraying).unwrap().shown, before);
+    assert_eq!(renderer.device().pipelines_made(), made, "the first particles made pipelines in their frame");
+}
+
 /// A measurement submits the copies apart from their pass; the frame read
 /// is the same frame, and every part of every frame is counted.
 #[test]

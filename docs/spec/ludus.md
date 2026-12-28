@@ -3298,8 +3298,7 @@ picture as it was, which the reference tests hold it to.
   draw. igpu-56 to 59 (§9.32) name it with the worker's `longest-draws`
   line: a play's first frame takes 694 to 704 ms and makes 12 pipelines,
   and its second 120 to 126 ms and makes the 9 that keep one target; no
-  later frame makes any. Owed: make pipelines while a level loads, not in
-  a frame, and none that is never drawn with.
+  later frame makes any (§9.33).
 - **Where the time is now.** Of 28.4 ms unlit: the scene pass 12.1, the
   shadow passes about 1.9, and showing the frame 11.3, which no shader
   touches (§9.32).
@@ -3405,6 +3404,89 @@ path a game falls back to where a surface cannot be shared.
   not three. The commit also holds main's newer shader compiler, and
   drawing is 0.2 to 1 ms slower than before, not told apart: the next
   timing boot should run one arm with the old compiler.
+
+### 9.33 A level is on show before its first step
+
+The first frame of a play on the iGPU took 0.7 s and its second 0.12 s,
+because the device's pipelines were made in them (§9.31). Making one
+compiles its shaders for the GPU, 20 to 55 ms for a scene's fragment stage
+on the build host. The yard waited for its level's first frame before it
+began, so the 0.7 s was a longer start and not a stutter; the 0.12 s was
+in the play. A game that did not wait had both in its play.
+
+- **A pipeline is made when it is first drawn with.** `create_pipeline`
+  checks the description and makes the shader modules, and a device that
+  will not take a stage's SPIR-V refuses there. `Vulkan` makes the
+  pipeline itself
+  when a pass first uses it, for the targets that pass keeps. Before, each
+  was made at once for a check's targets, and again for a shown frame's; a
+  shown play drew with none of the first. A renderer that has drawn
+  nothing has made nothing. So a device that cannot compile a stage now
+  says so when the stage is first drawn with, and never for one no level
+  uses. That ends the worker, and its log says what was to be drawn with
+  it and, for a game's own stage, the stage's hash. `igpu_shaders` compiles
+  every one of the renderer's before a boot.
+- **A scene's first frame makes what its later frames need.**
+  `Device::make_ready` names what the frame itself may not draw with: each
+  emitter's blending before its first particle, and the shadow pipeline of
+  each thing that casts, though it stands outside the map today.
+- **A scene with an emitter always ends in the show pass**, with a live
+  particle or without. Before, the first particle changed which targets
+  the pass keeps, and so every pipeline in the scene. A frame with no
+  particle now pays for one full-screen triangle; its bytes differ from
+  the scene's without the emitter by at most one step of 255. The
+  reference tests compare the colour the show pass reads, which does not
+  change, and hold the shown bytes to that one step.
+- **`SETTLE`** (op 11) asks the worker to draw the newest accepted version
+  if it has not, and answers the version on show.
+  `ludus::Game::settle` sends what is staged and waits for that answer; no
+  step runs. The channel is its one owner's, as for every request. The
+  game waits at most 75 s: less than the 90 s after which a worker counts
+  as gone, and more than the 60 s the driver holds a client back after a
+  reset; the two change together. Then it ends, saying that the scene was
+  never shown. A frame the
+  renderer refuses is not waited for: the last one stays, the worker's log
+  says why, and the jailed gate fails on that line. The first
+  `Game::frame` does it unasked, so what a game adds
+  to its level between `open` and its first frame is on show before the
+  first step. That costs 10 bytes, and one version if anything was added.
+  A game that builds a second level calls it again.
+- **Still made in a frame**: what a play adds that its level had none of,
+  such as a first finish, a new stage, or the first emitter, which also
+  changes the targets kept. A game puts one in its level, or calls
+  `settle` where a pause does no harm.
+- **Held to**: a renderer test counts pipelines (none before a frame, two
+  for a plain scene, none for the first particles); a game test sees, in
+  the first step, the level and what was added to it on show.
+- **Timed on the iGPU** (28 December 2026, `14e0b34e1`; the play, module,
+  host and command of §9.32; evidence
+  `~/atrium-vm/evidence/ludus-2026-12-28/igpu-60` and `igpu-61`). Both
+  boots passed every check, 13 on the host and 58 lit or 57 unlit in the
+  guest. The host's load before a boot was 0.89 and 0.74. The guest ran
+  FreeBSD's ULE scheduler, not Laminar. One run an arm. Milliseconds, with
+  the pipelines made in the frame:
+
+  | Play | Runs | First frame | Second frame |
+  |---|---|---|---|
+  | big, before | igpu-56 to 59 | 694 to 704, 12 | 120 to 126, 9 |
+  | big, lit | igpu-60 | 382, 6 | 150, 8 |
+  | big, unlit | igpu-61 | 374, 6 | 145, 8 |
+  | small, launched, before | igpu-56 to 59 | 637 to 666, 9 | about 2, 0 |
+  | small, launched | igpu-60, 61 | 278 to 312, 3 | about 2, 0 |
+
+  The big play settles twice before its first step: once as opened, and
+  once with the crates and the fountain the yard adds. So both of its slow
+  frames are now part of the start, 0.52 to 0.53 s in all where they took
+  0.82, and the second is no longer in the play. A yard that did not ask
+  for its device bytes before adding them would settle once. No pipeline
+  shows in any later frame listed. The median frame did not change: 21.8 ms
+  lit (22.2 and 22.4 before) and 17.6 unlit (18.0 and 18.5).
+- **What is still slow in the play.** Around frame 400 of the big play one
+  frame takes 36 to 101 ms, in all six boots alike, and makes no pipeline.
+  At about that time in igpu-60 and 61 the executor makes a second 4096
+  shadow map. Likely it is the sun's next map, first needed when what
+  falls off the yard has spread the scene; not proven, since frames carry
+  no time of day.
 
 ## 10. Where it will not work
 

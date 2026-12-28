@@ -74,11 +74,10 @@ struct Buffer {
 }
 
 struct Pipeline {
-    pipeline: vk::Pipeline,
-    /// The same writing only what a frame that is only shown needs, by
-    /// [`Kept`]: made when a pass first draws with it so.
-    lean: [Option<vk::Pipeline>; 2],
-    /// What it was made of, for those.
+    /// One for each [`Kept`] a pass can ask of it, made when a pass first
+    /// draws with it so or [`Device::make_ready`] names it.
+    made: [Option<vk::Pipeline>; 3],
+    /// What they are made of.
     made_of: MadeOf,
     layout: vk::PipelineLayout,
     constants: u32,
@@ -130,22 +129,44 @@ impl Kept {
 }
 
 impl Pipeline {
-    /// The one that writes what a pass keeps; `make_lean` was asked for it.
-    fn keeping(&self, kept: Kept) -> vk::Pipeline {
-        kept.lean().and_then(|at| self.lean[at]).unwrap_or(self.pipeline)
+    /// Which of its pipelines draws in a pass that keeps `kept`: only a
+    /// scene pipeline that does not blend writes what is asked, the others
+    /// one thing whatever a pass keeps.
+    fn drawn_as(&self, kept: Kept) -> Kept {
+        match self.shadow || self.show || self.made_of.rest.blend.is_some() {
+            true => Kept::All,
+            false => kept,
+        }
+    }
+
+    /// The one that writes what a pass keeps, if `make` made it.
+    fn keeping(&self, kept: Kept) -> Option<vk::Pipeline> {
+        self.made[self.drawn_as(kept) as usize]
     }
 }
 
 /// A pipeline's description, its stages held apart.
 struct MadeOf {
-    vertex: Vec<u32>,
-    fragment: Option<Vec<u32>>,
+    vertex: vk::ShaderModule,
+    fragment: Option<vk::ShaderModule>,
+    /// All but the stages, which are not here.
     rest: PipelineDesc<'static>,
 }
 
 impl MadeOf {
-    fn desc(&self) -> PipelineDesc<'_> {
-        PipelineDesc { vertex: &self.vertex, fragment: self.fragment.as_deref(), ..self.rest }
+    /// What it draws, for whoever reads that a device would not make it.
+    fn draws(&self) -> &'static str {
+        match self.rest {
+            PipelineDesc { show: true, .. } => "the frame as shown",
+            PipelineDesc { cut: true, .. } => "a cut-out's shadow",
+            _ if self.fragment.is_none() => "a shadow",
+            PipelineDesc { finish: true, .. } => "a finish",
+            PipelineDesc { own: true, .. } => "a game's surface stage",
+            PipelineDesc { blend: Some(_), .. } => "particles",
+            PipelineDesc { rows: true, .. } => "a batch",
+            PipelineDesc { skin: Some(_), .. } => "a skinned mesh",
+            _ => "a mesh",
+        }
     }
 }
 
@@ -1211,35 +1232,27 @@ impl Vulkan {
 
     /// A pipeline as described, on that layout, which `create_pipeline`
     /// made for the same description after checking it.
-    fn graphics_pipeline(&self, desc: &PipelineDesc<'_>, layout: vk::PipelineLayout, kept: Kept) -> Result<vk::Pipeline> {
-        let shadow = desc.fragment.is_none() || desc.cut;
+    fn graphics_pipeline(&self, made_of: &MadeOf, layout: vk::PipelineLayout, kept: Kept) -> Result<vk::Pipeline> {
+        let desc = &made_of.rest;
+        let shadow = made_of.fragment.is_none() || desc.cut;
         let device = &self.device;
         // SAFETY: the device is live, each create-info and the arrays it
-        // borrows outlive its call, and the shader modules are destroyed
-        // only after the pipeline that was built from them exists or failed.
+        // borrows outlive its call, and the shader modules live as long as
+        // what is `made_of` them.
         unsafe {
-            let vertex = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(desc.vertex), None);
-            // A shadow pipeline without a fragment stage: the vertex module
-            // again, never used, since only the first stage is handed to
-            // the pipeline.
-            let fragment = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(desc.fragment.unwrap_or(desc.vertex)),
-                None,
-            );
-            let built = match (&vertex, &fragment) {
-                (Ok(vertex), Ok(fragment)) => {
                     let stages = [
                         vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::VERTEX)
-                            .module(*vertex)
+                            .module(made_of.vertex)
                             .name(c"main"),
                         vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::FRAGMENT)
-                            .module(*fragment)
+                            // Without a fragment stage never used: only the first
+                            // stage is handed to the pipeline.
+                            .module(made_of.fragment.unwrap_or(made_of.vertex))
                             .name(c"main"),
                     ];
-                    let stages = if desc.fragment.is_none() { &stages[..1] } else { &stages[..] };
+                    let stages = if made_of.fragment.is_none() { &stages[..1] } else { &stages[..] };
                     let bindings = [
                         vk::VertexInputBindingDescription::default()
                             .binding(0)
@@ -1384,42 +1397,37 @@ impl Vulkan {
                         .and_then(|made| {
                             made.first().copied().ok_or(Error::Device("no pipeline".into()))
                         })
-                }
-                _ => Err(Error::Invalid("shader module")),
-            };
-            for module in [vertex, fragment].into_iter().flatten() {
-                device.destroy_shader_module(module, None);
-            }
-            built
         }
     }
 
     /// What a scene pass keeps: all of it for a check, else what the
     /// frame is shown from.
-    fn kept(&self, pass: &Pass<'_>) -> Kept {
-        match (self.readback, pass.show) {
+    fn kept(&self, showing: bool) -> Kept {
+        match (self.readback, showing) {
             // A device that masks all targets alike or none keeps them.
             _ if !self.masks_apart => Kept::All,
             (Readback::Check, _) => Kept::All,
-            (Readback::Shown, Some(_)) => Kept::Colour,
-            (Readback::Shown, None) => Kept::Shown,
+            (Readback::Shown, true) => Kept::Colour,
+            (Readback::Shown, false) => Kept::Shown,
         }
     }
 
-    /// Makes what the pass is drawn with that keeps only `kept`, for each
-    /// pipeline it names that was not drawn with so before.
-    fn make_lean(&mut self, pass: &Pass<'_>, kept: Kept) -> Result<()> {
-        let Some(at) = kept.lean() else { return Ok(()) };
-        for id in std::iter::once(pass.pipeline).chain(pass.draws.iter().filter_map(|draw| draw.pipeline)) {
+    /// Makes what a pass that keeps `kept` draws with, for each of
+    /// `pipelines` that no such pass drew with before.
+    fn make(&mut self, pipelines: impl Iterator<Item = PipelineId>, kept: Kept) -> Result<()> {
+        for id in pipelines {
             let Some(pipeline) = self.pipelines.get(&id.0) else { continue };
-            // A blending pipeline writes the colour alone as it is.
-            if pipeline.lean[at].is_some() || (kept == Kept::Colour && pipeline.made_of.rest.blend.is_some()) {
+            if pipeline.keeping(kept).is_some() {
                 continue;
             }
-            let made = self.graphics_pipeline(&pipeline.made_of.desc(), pipeline.layout, kept)?;
+            let kept = pipeline.drawn_as(kept);
+            let made = self.graphics_pipeline(&pipeline.made_of, pipeline.layout, kept).map_err(|e| match e {
+                Error::Device(why) => Error::Device(format!("{why}, for {}", pipeline.made_of.draws())),
+                other => other,
+            })?;
             self.made += 1;
             if let Some(pipeline) = self.pipelines.get_mut(&id.0) {
-                pipeline.lean[at] = Some(made);
+                pipeline.made[kept as usize] = Some(made);
             }
         }
         Ok(())
@@ -1469,7 +1477,7 @@ impl Vulkan {
 
     /// Record and submit the pass, and wait for it.
     fn submit(&mut self, pass: &Pass<'_>, pipeline: &Pipeline) -> Result<()> {
-        let kept = if pipeline.shadow { Kept::All } else { self.kept(pass) };
+        let kept = if pipeline.shadow { Kept::All } else { self.kept(pass.show.is_some()) };
         let target = self.targets.get(&pass.shadow.0).ok_or(Error::Invalid("shadow target"))?;
         let extent = if pipeline.shadow {
             vk::Extent2D { width: target.side, height: target.side }
@@ -1672,7 +1680,10 @@ impl Vulkan {
                 .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default())
                 .map_err(failed("begin commands"))?;
             device.cmd_begin_render_pass(commands, &begin, vk::SubpassContents::INLINE);
-            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.keeping(kept));
+            // Not made where every draw names one of its own.
+            if let Some(made) = pipeline.keeping(kept) {
+                device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, made);
+            }
             device.cmd_set_viewport(commands, 0, &[viewport]);
             device.cmd_set_scissor(commands, 0, &[area]);
             if !pipeline.shadow {
@@ -1701,8 +1712,9 @@ impl Vulkan {
                     },
                 };
                 if bound != draw.pipeline {
+                    let Some(made) = pipeline.keeping(kept) else { continue };
                     bound = draw.pipeline;
-                    device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.keeping(kept));
+                    device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, made);
                     // A layout with other constants keeps no set bound.
                     if !pipeline.shadow {
                         device.cmd_bind_descriptor_sets(
@@ -1781,9 +1793,9 @@ impl Vulkan {
                 let pipeline = self.pipelines.get(&draw.pipeline?.0)?;
                 let (vertices, _) = self.buffers.get(&draw.vertices.0)?;
                 let (indices, _) = self.buffers.get(&draw.indices.0)?;
-                Some((draw, pipeline, vertices.buffer, indices.buffer))
+                Some((draw, pipeline, pipeline.keeping(kept)?, vertices.buffer, indices.buffer))
             });
-            if let Some((draw, pipeline, vertices, indices)) = shown_by {
+            if let Some((draw, pipeline, made, vertices, indices)) = shown_by {
                 let colour = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -1816,7 +1828,7 @@ impl Vulkan {
                     .framebuffer(self.show_framebuffer)
                     .render_area(area);
                 device.cmd_begin_render_pass(commands, &begin, vk::SubpassContents::INLINE);
-                device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline.pipeline);
+                device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, made);
                 device.cmd_set_viewport(commands, 0, &[viewport]);
                 device.cmd_set_scissor(commands, 0, &[area]);
                 device.cmd_bind_descriptor_sets(
@@ -2158,6 +2170,20 @@ impl Device for Vulkan {
         if desc.show && self.show_pass == vk::RenderPass::null() {
             return Err(Error::Unsupported("sampling the colour target"));
         }
+        let module = |words: &[u32]| {
+            // SAFETY: the device is live, and `words` outlives the call.
+            unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }
+                .map_err(|_| Error::Invalid("shader module"))
+        };
+        let vertex = module(desc.vertex)?;
+        let fragment = match desc.fragment.map(module).transpose() {
+            Ok(fragment) => fragment,
+            Err(e) => {
+                // SAFETY: made above, and nothing uses it.
+                unsafe { self.device.destroy_shader_module(vertex, None) };
+                return Err(e);
+            }
+        };
         let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout, self.own_layout];
         // SAFETY: the device is live, and the create-info and the arrays it
         // borrows outlive the call.
@@ -2170,39 +2196,41 @@ impl Device for Vulkan {
                 None,
             )
         }
-        .map_err(failed("create pipeline layout"))?;
-        let built = self.graphics_pipeline(desc, layout, Kept::All);
-        match built {
-            Ok(pipeline) => {
-                self.made += 1;
-                self.pipelines.insert(
-                    id,
-                    Pipeline {
-                        pipeline,
-                        lean: [None; 2],
-                        made_of: MadeOf {
-                            vertex: desc.vertex.to_vec(),
-                            fragment: desc.fragment.map(<[u32]>::to_vec),
-                            rest: PipelineDesc { vertex: &[], fragment: None, ..*desc },
-                        },
-                        layout,
-                        constants: desc.draw_constants,
-                        shadow,
-                        textured: !shadow || desc.cut,
-                        rows: desc.rows,
-                        skin: desc.skin.is_some(),
-                        own: desc.own || desc.finish,
-                        show: desc.show,
-                    },
-                );
-                Ok(PipelineId(id))
-            }
+        .map_err(failed("create pipeline layout"));
+        let layout = match layout {
+            Ok(layout) => layout,
             Err(e) => {
-                // SAFETY: the layout was created above and nothing uses it.
-                unsafe { self.device.destroy_pipeline_layout(layout, None) };
-                Err(e)
+                for module in std::iter::once(vertex).chain(fragment) {
+                    // SAFETY: made above, and nothing uses it.
+                    unsafe { self.device.destroy_shader_module(module, None) };
+                }
+                return Err(e);
             }
-        }
+        };
+        self.pipelines.insert(
+            id,
+            Pipeline {
+                made: [None; 3],
+                made_of: MadeOf {
+                    vertex,
+                    fragment,
+                    rest: PipelineDesc { vertex: &[], fragment: None, ..*desc },
+                },
+                layout,
+                constants: desc.draw_constants,
+                shadow,
+                textured: !shadow || desc.cut,
+                rows: desc.rows,
+                skin: desc.skin.is_some(),
+                own: desc.own || desc.finish,
+                show: desc.show,
+            },
+        );
+        Ok(PipelineId(id))
+    }
+
+    fn make_ready(&mut self, pipelines: &[PipelineId], showing: bool) -> Result<()> {
+        self.make(pipelines.iter().copied(), self.kept(showing))
     }
 
     fn create_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<TextureId> {
@@ -2364,9 +2392,9 @@ impl Device for Vulkan {
     }
 
     fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
-        if self.pipelines.get(&pass.pipeline.0).is_some_and(|pipeline| !pipeline.shadow) {
-            self.make_lean(pass, self.kept(pass))?;
-        }
+        let drawn = std::iter::once(pass.pipeline).filter(|_| pass.draws.iter().any(|draw| draw.pipeline.is_none()));
+        let own = pass.draws.iter().chain(pass.show).filter_map(|draw| draw.pipeline);
+        self.make(drawn.chain(own), self.kept(pass.show.is_some()))?;
         let pipeline =
             self.pipelines.remove(&pass.pipeline.0).ok_or(Error::Invalid("unknown pipeline"))?;
         let checked = pass.draws.iter().try_for_each(|draw| self.check(draw, &pipeline)).and_then(|()| {
@@ -2517,8 +2545,11 @@ impl Drop for Vulkan {
         unsafe {
             let _ = self.device.device_wait_idle();
             for (_, pipeline) in self.pipelines.drain() {
-                for made in [Some(pipeline.pipeline), pipeline.lean[0], pipeline.lean[1]].into_iter().flatten() {
+                for made in pipeline.made.into_iter().flatten() {
                     self.device.destroy_pipeline(made, None);
+                }
+                for module in std::iter::once(pipeline.made_of.vertex).chain(pipeline.made_of.fragment) {
+                    self.device.destroy_shader_module(module, None);
                 }
                 self.device.destroy_pipeline_layout(pipeline.layout, None);
             }

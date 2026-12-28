@@ -1303,8 +1303,9 @@ impl<D: Device> Renderer<D> {
     }
 
     /// The pipeline that draws with a game's surface stage, made when the
-    /// stage is first drawn. A device that will not take the stage refuses
-    /// here, and the frame with it.
+    /// stage is first drawn. A device that will not take the stage's words
+    /// refuses here, and the frame with it; one that will not make the
+    /// pipeline ends the renderer when the frame draws with it.
     fn stage(&mut self, stage: &fresco_3d::Stage) -> Result<PipelineId> {
         if let Some(pipeline) = self.staged.get(&stage.asset) {
             return Ok(*pipeline);
@@ -1919,7 +1920,29 @@ impl<D: Device> Renderer<D> {
             // name a target that has been drawn once.
             // What casts into a map whose clip space `clip` gives: every
             // unit that is there and not blended, or those `casts` names.
-            let (shadow_rows_pipeline, shadow_skin_pipeline) = (self.shadow_rows_pipeline, self.shadow_skin_pipeline);
+            let shadow_pipeline = self.shadow_pipeline;
+            let shadow_pipelines = [shadow_pipeline, self.shadow_rows_pipeline, self.shadow_skin_pipeline];
+            // What a unit's shadow is drawn with.
+            let caster = |unit: &Unit, how: &How| {
+                let which = match (unit.rows, unit.joints) {
+                    (Some(_), _) => 1,
+                    (None, Some(_)) => 2,
+                    (None, None) => 0,
+                };
+                match (how, cut_shadows) {
+                    (How::Cut(_), Some(cut)) => cut[which],
+                    _ => shadow_pipelines[which],
+                }
+            };
+            let casters: Vec<PipelineId> = match snapshot.sun.is_some() || snapshot.lights.iter().any(|light| light.shadow == 1) {
+                true => units
+                    .iter()
+                    .zip(&dressed)
+                    .filter(|(_, (how, _))| !matches!(how, How::Sheer | How::Absent))
+                    .map(|(unit, (how, _))| caster(unit, how))
+                    .collect(),
+                false => Vec::new(),
+            };
             let casting = |clip: &[[f64; 4]; 4], casts: Option<&[bool]>| -> Vec<Draw> {
                 units
                         .iter()
@@ -1935,30 +1958,21 @@ impl<D: Device> Renderer<D> {
                             matrix(clip, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
                             // A cut-out's shadow is cut as its colour is:
                             // by its base texture, the first of its group.
-                            let cut = match (how, cut_shadows, finished) {
-                                (How::Cut(numbers), Some(pipelines), Some((_, group, _))) => {
+                            let group = match (how, finished) {
+                                (How::Cut(numbers), Some((_, group, _))) => {
                                     constants.extend([numbers[0], numbers[1], 0.0, 0.0].iter().flat_map(|x| x.to_le_bytes()));
-                                    Some((pipelines, *group))
+                                    *group
                                 }
                                 _ => None,
-                            };
-                            let which = match (unit.rows, unit.joints) {
-                                (Some(_), _) => 1,
-                                (None, Some(_)) => 2,
-                                (None, None) => 0,
                             };
                             Draw {
                                 vertices: *vertices,
                                 indices: *indices,
                                 index_count: *index_count,
                                 constants,
-                                texture: cut.and_then(|(_, group)| group),
-                                pipeline: match (cut, which) {
-                                    (Some((pipelines, _)), which) => Some(pipelines[which]),
-                                    (None, 1) => Some(shadow_rows_pipeline),
-                                    (None, 2) => Some(shadow_skin_pipeline),
-                                    (None, _) => None,
-                                },
+                                texture: group,
+                                // The pass's own needs no name.
+                                pipeline: Some(caster(unit, how)).filter(|own| *own != shadow_pipeline),
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                                 joints: unit.joints.map(|(buffer, _)| buffer),
                                 own: None,
@@ -2085,6 +2099,8 @@ impl<D: Device> Renderer<D> {
             // After everything opaque the cut-outs, then the blended
             // objects by where their first placement is in the scene.
             let mut cuts = Vec::new();
+            // The game's stages this frame draws with, by the asset's hash.
+            let mut stages: Vec<([u8; 32], PipelineId)> = Vec::new();
             let mut sheer: HashMap<usize, Draw> = HashMap::new();
             for (unit, (how, finished)) in units.iter().zip(dressed) {
                 if how == How::Absent {
@@ -2105,6 +2121,9 @@ impl<D: Device> Renderer<D> {
                 let staged = match staged {
                     Some(staged) => {
                         let pipeline = self.stage(&staged.stage)?;
+                        if !stages.iter().any(|(_, drawn)| *drawn == pipeline) {
+                            stages.push((staged.stage.asset, pipeline));
+                        }
                         let bytes: Vec<u8> = staged.own.iter().flat_map(|x| x.to_le_bytes()).collect();
                         let size = bytes.len();
                         let (own, _) =
@@ -2189,8 +2208,12 @@ impl<D: Device> Renderer<D> {
             // Particles after those. A frame anything was blended into is
             // shown by the show pass.
             let sprayed = self.spray(snapshot, &clip, &mut uploaded)?;
-            let show = match (&self.sprays, sprayed.is_empty() && blended == 0, self.readback) {
-                (Some(sprays), false, Readback::Shown) => {
+            // A scene with an emitter is shown so in every frame, whether or
+            // not a particle lives in this one: what the frames are drawn
+            // with does not change when the first is born.
+            let blends = !snapshot.emitters.is_empty() || blended != 0;
+            let show = match (&self.sprays, blends, self.readback) {
+                (Some(sprays), true, Readback::Shown) if sprays.show.is_some() || !sprayed.is_empty() || blended != 0 => {
                     let pipeline =
                         sprays.show.ok_or(Error::Unsupported("showing a frame with particles: sampling the colour target"))?;
                     Some(Draw {
@@ -2208,6 +2231,28 @@ impl<D: Device> Renderer<D> {
                 _ => None,
             };
             draws.extend(sprayed);
+            // Those the scene's emitters and casters will draw with, though
+            // this frame has no particle of one or shadow of the other.
+            let mut ready: Vec<PipelineId> = Vec::new();
+            if let (Some(sprays), true) = (&self.sprays, show.is_some() || self.readback == Readback::Check) {
+                let of = |over| if over { sprays.over } else { sprays.add };
+                ready.extend(snapshot.emitters.iter().map(|e| of(e.params.blend == fresco_3d::BLEND_OVER)));
+            }
+            ready.extend(casters);
+            ready.sort_unstable();
+            ready.dedup();
+            self.device.make_ready(&ready, show.is_some())?;
+            // Each game's stage by itself, so that a device that will not
+            // make one says which.
+            for (asset, pipeline) in stages {
+                self.device.make_ready(&[pipeline], show.is_some()).map_err(|e| match e {
+                    Error::Device(why) => {
+                        let name: String = asset.iter().map(|b| format!("{b:02x}")).collect();
+                        Error::Device(format!("{why} ({name})"))
+                    }
+                    other => other,
+                })?;
+            }
             // The scene's lights, sorted into the cells of this view.
             let table = light_table(snapshot);
             let camera = camera_bits(&snapshot.camera);
@@ -2417,6 +2462,8 @@ mod tests {
     struct Unsampled {
         passes: Vec<(usize, bool)>,
         made: u32,
+        /// It makes no pipeline when told to get one ready.
+        makes_none: bool,
     }
     impl Device for Unsampled {
         fn name(&self) -> String {
@@ -2449,6 +2496,12 @@ mod tests {
             self.passes.push((pass.draws.len(), pass.show.is_some()));
             Ok(())
         }
+        fn make_ready(&mut self, pipelines: &[PipelineId], _: bool) -> Result<()> {
+            match self.makes_none && !pipelines.is_empty() {
+                true => Err(Error::Device("create pipeline: refused".into())),
+                false => Ok(()),
+            }
+        }
         fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
             Ok(vec![[0.; 4]; 4])
         }
@@ -2457,9 +2510,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
-        let shaders = Shaders {
+    fn no_shaders() -> Shaders<'static> {
+        Shaders {
             scene_vertex: &[],
             scene_fragment: &[],
             shadow_vertex: &[],
@@ -2477,7 +2529,57 @@ mod tests {
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
             alpha: [&[]; 10],
+        }
+    }
+
+    #[test]
+    fn a_games_stage_no_device_pipeline_is_made_of_is_named_by_its_hash() {
+        let stage = fresco_3d::Stage { words: Vec::new(), asset: [0xa5; 32] };
+        let ball = fresco_3d::GeometrySurface {
+            geometry: std::sync::Arc::new(fresco_3d::Geometry {
+                declared: fresco_3d::GeometryParams { vertices: 3, triangles: 1, streams: 0 },
+                asset: None,
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+                triangles: vec![[0, 1, 2]],
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                skin: Vec::new(),
+                joints: 0,
+            }),
+            surface: fresco_3d::PhysicalSurfaceParams { mesh: 0, reflectance: [0.5; 3] },
+            world_from_mesh: None,
+            texture: None,
+            batch: None,
+            pose: None,
+            stage: Some(fresco_3d::Staged { stage: std::sync::Arc::new(stage), own: [0.; 16] }),
+            finish: None,
         };
+        let snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: vec![ball],
+            camera: PhysicalCameraParams {
+                origin: [0., 0., 3.],
+                lower_left: [-1., -1., 2.],
+                horizontal: [2., 0., 0.],
+                vertical: [0., 2., 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.; 3] },
+            sun: None,
+            lights: Vec::new(),
+            emitters: Vec::new(),
+        };
+        let mut renderer = Renderer::new(Unsampled { makes_none: true, ..Unsampled::default() }, &no_shaders(), 1024).unwrap();
+        match renderer.render(&snapshot) {
+            Err(Error::Device(why)) => assert_eq!(why, format!("create pipeline: refused ({})", "a5".repeat(32))),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        renderer.device.makes_none = false;
+        renderer.render(&snapshot).unwrap();
+    }
+
+    #[test]
+    fn a_device_that_cannot_show_particles_shows_the_scene_without_them_and_counts_it() {
+        let shaders = no_shaders();
         let snapshot = Snapshot {
             surfaces: Vec::new(),
             geometry: Vec::new(),

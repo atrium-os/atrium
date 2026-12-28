@@ -514,10 +514,19 @@ fn draw(
     }
 }
 
+fn link_fault(link: &Link) -> Result<(), String> {
+    match &link.fault {
+        Some(fault) => Err(fault.clone()),
+        None => Ok(()),
+    }
+}
+
 /// A running game: a level's entities, their physics, and the scene they
 /// are drawn through.
 pub struct Game {
     pub app: App,
+    /// The level as it was opened and added to has been drawn.
+    settled: bool,
 }
 
 impl Game {
@@ -568,17 +577,32 @@ impl Game {
         link.commits = 1;
         app.insert_resource(link);
         app.insert_resource(physics);
-        Ok(Self { app })
+        Ok(Self { app, settled: false })
+    }
+
+    /// Send what is staged and wait until the worker shows it: what a
+    /// scene needs made before it can be drawn is made in here and not in a
+    /// play's first frames. The first [`Game::frame`] does this by itself;
+    /// a game that puts a new level up later calls it before it goes on.
+    /// No simulation step runs.
+    pub fn settle(&mut self) -> Result<(), String> {
+        self.app.world_mut().run_system_cached(draw).map_err(|e| e.to_string())?;
+        let link = &mut *self.link_mut();
+        if link.fault.is_none() {
+            link.fault = link.scene.settle().err().map(|e| e.to_string());
+        }
+        self.settled = true;
+        link_fault(self.link())
     }
 
     /// Run one frame: input as it stands, the simulation steps that are
     /// due, then the frame's edits. `Err` once the scene is lost.
     pub fn frame(&mut self) -> Result<(), String> {
-        self.app.update();
-        match &self.link().fault {
-            Some(fault) => Err(fault.clone()),
-            None => Ok(()),
+        if !self.settled {
+            self.settle()?;
         }
+        self.app.update();
+        link_fault(self.link())
     }
 
     pub fn link(&self) -> &Link {
