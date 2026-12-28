@@ -259,7 +259,7 @@ delete.
 2026-12-27; reviewed the same day, the findings are at the end.
 
 - **The build cuts the image, not the root task.** `columen/cells/root/build.rs` reads
-  the cell's program with the loader's own ELF reader (`columen_hal::elf`, a dependency
+  the cell's program with the loader's own ELF reader (`columen_elf`, a dependency
   of the build only) and writes a `columen_place::Image`: for each segment an address, a
   size, its bytes and what may be done there. `COLUMEN_CELL_PROBE` names the program;
   a build for the machine without it is refused.
@@ -514,10 +514,10 @@ instruction.
 - *Machines whose memory belongs to different processors.* An account would prefer blocks
   near the core its cell runs on. The boot information does not say which those are yet.
 
-## 13. What became of an answer, on the next caller's time (design, 2026-12-28)
+## 13. What became of an answer, on the next caller's time (built 2026-12-28)
 
-**C-MM-4, Medium, open.** Behind an answer that hands a capability over (`Open`, `Allow`) the
-manager goes back to its own reserve to learn whether it was taken. In the software machine a
+**C-MM-4, Medium, closed by this.** Behind an answer that hands a capability over (`Open`, `Allow`) the
+manager went back to its own reserve to learn whether it was taken. In the software machine a
 row of 321 `Allow`s left the reserve empty 56 times, and whoever asked then waited for up to a period
 (16 ms). Not measured on a real processor.
 
@@ -544,30 +544,48 @@ its own time.
   is before each. A fault report or a notification, which is no request, settles too.
 - *An error of the receive settles as well*, by its marks, and before the receive is made again:
   the marks come once.
-- *An error in settling does not lose the request.* What did not go stays the account's, and
-  the next `Open` or `Allow` empties the slot or says why not, as today.
+- *One answer at most is ever left to settle* (`Manager::unsettled`). Until it is, `Open`, `Allow`,
+  `Space` and `Close` say `Later`; what a cell asks for goes on.
+- *Settling that the kernel puts off goes on with the next request,* whoever makes it, where it
+  stopped. The request it was tried with is not lost.
+- *The payer's time may end in the middle:* the manager's thread goes on where it is, on its
+  reserve. Nothing is started again.
 - *What waits for long.* With no next caller the chunk nobody took stays in the hand-over slot,
-  counted as its account's, which is where it was before the answer.
+  and an account keeps its row and its promise. Both are accounted to the opener that asked, never
+  to free memory.
 
 **The price.** Whoever comes next pays for settling the answer before: nothing where it was taken
-(the ordinary case), one `Delete` for a chunk, two steps and a `Delete` for an account. An opener
-that names no place for what it asks for can make each next caller pay that. It is bounded per
-request, and only openers can. If the payer's time ends in the middle, the
-reserve ends the step, as for every request (§4).
+(the ordinary case), one `Delete` for a chunk, a `Delete` and two steps for an account. With a
+kernel that puts things off it is never more than `SETTLE_CALLS`, 11 calls with the yields between.
+A test holds each settling of its runs against that, and comes to it. An opener that names no place
+for what it asks for can make each next caller pay that, and no more: there is no queue of them.
 
 **What stays.** A caller whose own time ends in the middle of a request is finished on the reserve. A
 cell with a tiny budget can do that on purpose, once per period without anybody waiting and
 twice with (scheduler note §15). That is the rule C-L-3 and not changed here.
 
-**Checks.**
+**Checked on the host.** The marks to the outcomes, with an error of the receive and with something
+heard. The model test settles with the *next* request, so that every pair of an answer not taken
+and what follows it comes up. Settling that is put off for whole requests, and in the middle of an
+account. 15 planted faults, all found: not settled, taken and not taken exchanged, the marks beside
+an error passed over, forgotten when put off, handing over around it, tried for too long.
 
-- Host: the marks to the three outcomes, one table with the errors beside them; the model test
-  settles at the *next* request, so that every pair of an answer not taken and what follows it comes up,
-  closing the same account included.
-- Boot: the row of all chunks leaves the count of empty reserves as it was. That is the
-  assertion "empty only from a cut" where it can be made exactly. The checks that cut callers count apart.
-- Boot, hostile: a cell with an opener's way in asks for accounts without a place for them,
-  without a pause, while the root task times its own calls. None may wait for a period, and all
-  is free afterwards.
-- Planted: settle left out; settle after the request; taken and not taken exchanged; marks of an error
-  passed over; the old way with `hand_over` (the row must fail).
+**Checked on a boot** (143 checks in all), in the software machine:
+
+| check | before | now |
+|---|---|---|
+| `a-row-of-chunks-uses-no-reserve`: how often the reserve ran out over a row of all chunks (321) | 56 | 0 |
+| `a-row-of-calls-waits-for-no-period`: the longest of 25 accounts opened and ended, with a reserve whose period is 128 million counts | 119 million | 1.0 to 2.3 million |
+| `who-takes-nothing-holds-nobody-up`: the root task's longest call beside a cell that opens accounts without a place for them, same reserve | 125 million | 1.6 to 1.9 million |
+
+For the third, the same call with nobody else there takes 0.7 to 2.8 million at the longest, so what
+the hostile cell adds is within the machine's noise. The root task is above that cell there: between
+equals a call also waits for the other's turns, which is the scheduler's doing and not the manager's.
+The "before" of the last two rows is from the old way put back on purpose, and all three checks fail
+with it. With settling left out `account-not-taken-is-not-there` fails and the tour stops.
+
+`a-row-of-calls-waits-for-no-period` stands where `served-when-its-time-ran-out` was (§12): a row of
+calls does not run the reserve out any more. A reserve that did run out, and who waits then, is still
+in `two-cut-callers-wait-a-period`.
+
+**Not checked:** a real processor.

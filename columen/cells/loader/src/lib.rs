@@ -34,8 +34,7 @@ use calls::{
 use columen_abi::{
     Access, Error as Status, ObjectType, Rights, SlotAddr, Taking, FOREVER, PAGE_SIZE,
 };
-use columen_hal::elf;
-use columen_hal::paging::Use;
+use columen_elf::{self as elf, Use};
 use columen_memory::client::{patiently, No, Opener};
 use columen_memory::CHUNK_BITS;
 use columen_place::making::{Making, Program, Ready, Shares, PARENT, ROOM};

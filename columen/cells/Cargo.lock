@@ -7,26 +7,15 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
-name = "columen-core"
+name = "columen-elf"
 version = "0.0.1"
-dependencies = [
- "columen-abi",
-]
-
-[[package]]
-name = "columen-hal"
-version = "0.0.1"
-dependencies = [
- "columen-abi",
- "columen-core",
-]
 
 [[package]]
 name = "columen-loader"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
- "columen-hal",
+ "columen-elf",
  "columen-memory",
  "columen-place",
  "columen-rt",
@@ -65,7 +54,7 @@ name = "columen-root-task"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
- "columen-hal",
+ "columen-elf",
  "columen-loader",
  "columen-memory",
  "columen-place",

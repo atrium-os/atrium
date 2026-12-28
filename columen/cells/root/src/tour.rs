@@ -677,6 +677,7 @@ fn memory<G: Gate>(
     // received and no other: the manager is never wrong about what
     // became of an answer.
     let account = opener.open(&k, all, way, soon()).map_err(no)?;
+    let before = emptied(root)?;
     let mut had = 0u64;
     let mut end = Ok(21);
     while end == Ok(21) && had <= all {
@@ -686,6 +687,14 @@ fn memory<G: Gate>(
             root.own.root.delete(&k, chunk_slot)?;
         }
     }
+    let row = emptied(root)?.saturating_sub(before);
+    Line::new()
+        .text("root row of")
+        .hex(had)
+        .text(" emptied")
+        .hex(row)
+        .say(k.gate);
+    said.check("a-row-of-chunks-uses-no-reserve", row == 0);
     let full = opener.state(&k, soon()).map_err(no)?;
     // A step a chunk, each with a deadline of its own.
     let ended = (0..all.saturating_mul(100)).any(|_| opener.close(&k, account, soon()) == Ok(0));
@@ -697,7 +706,12 @@ fn memory<G: Gate>(
 
     // Before and after what takes a reserve away on purpose.
     reserves(root);
-    said.check("served-when-its-time-ran-out", dry(root, &it, way, soon)?);
+    said.check(
+        "a-row-of-calls-waits-for-no-period",
+        in_a_row(root, &it, way, soon)?,
+    );
+    let hogged = hogged(root, &it, way, soon);
+    said.check("who-takes-nothing-holds-nobody-up", hogged == Ok(true));
     said.check(
         "two-cut-callers-wait-a-period",
         (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
@@ -717,12 +731,17 @@ fn memory<G: Gate>(
     Ok(())
 }
 
-/// The memory manager with its reserve run out: it has the budget it
-/// always has, of a period long enough that its answers use that up.
-/// A call that comes then waits for the period to end, and is
-/// answered. One waits for a good part of a period, or the reserve
-/// never ran out here; none waits for three.
-fn dry<G: Gate>(
+/// How often the memory manager's reserve ran out.
+fn emptied<G: Gate>(root: &Root<'_, Noted<G>>) -> Result<u64, Error> {
+    let sched = root.cell(MANAGER).ok_or(Error::NoSlot)?.sched;
+    sched.consumed(&root.k).map(|has| has.emptied)
+}
+
+/// Calls in a row, each second one of which hands something over: the
+/// memory manager is on its callers' time for all of it. It has the
+/// budget it always has, of a period so long that a caller who waits
+/// for one is seen. None does.
+fn in_a_row<G: Gate>(
     root: &Root<'_, Noted<G>>,
     it: &Memory,
     way: SlotAddr,
@@ -764,17 +783,117 @@ fn dry<G: Gate>(
         .hex(long)
         .say(k.gate);
     let after = it.opener.state(&k, soon()).map_err(no)?;
-    let waited = longest > long / 4 && longest < long.saturating_mul(3);
-    Ok(waited && ended == TURNS && after == before)
+    Ok(longest < long / 4 && ended == TURNS && after == before)
+}
+
+/// A cell with an opener's way in opens accounts without a pause and
+/// says no place for them, so that whoever asks next pays for taking
+/// each back. The root task is above it, sleeps for a while, always
+/// another, and calls: at worst the cell's request is just being done
+/// and its answer is to be settled then. None of its calls waits for a
+/// period of the memory manager's reserve, which is made long enough
+/// to be seen, and that never runs out. In the end nothing is left.
+fn hogged<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    it: &Memory,
+    way: SlotAddr,
+    soon: impl Fn() -> u64,
+) -> Result<bool, Error> {
+    const CELL: u64 = 5;
+    const WAY: u32 = 2;
+    /// What makes the probe do this.
+    const HOG: u64 = 3;
+    /// How many accounts it opens at least, while the root task makes
+    /// so many calls.
+    const OPENED: u64 = 64;
+    const ROUNDS: u64 = 200;
+    let k = root.k;
+    let sched = root.cell(MANAGER).ok_or(Error::NoSlot)?.sched;
+    let before = it.opener.state(&k, soon()).map_err(no)?;
+    let (budget, usual) = root.counts(RESERVE);
+    let long = usual.saturating_mul(8);
+    let ask = Rights::WRITE.union(Rights::GRANT);
+    root.give_time(sched, (budget, long))?;
+    let own = root.own.thread;
+    own.set_priority(&k, levels::ROOT, own)?;
+    let clock = root.clock;
+    let mut longest = [0u64; 2];
+    let [mut opened, mut dry] = [0u64; 2];
+    // First with nobody else there, then beside it.
+    for (n, longest) in longest.iter_mut().enumerate() {
+        if n == 1 {
+            root.make_cell(CELL, 20, 3, |root, new| {
+                let to = root.grants.give(&k, CELL, it.endpoint, ask)?;
+                new.cnode
+                    .mint(&k, to.slot(), WAY, ask, calls::OPENER | CELL)?;
+                let plan = Plan {
+                    number: CELL,
+                    image: &PROBE,
+                    memory_bits: 20,
+                    stack_bits: 14,
+                    slot_bits: 3,
+                    // All of the core when nobody else runs: its time never
+                    // runs out in the middle of a call.
+                    time: Time::Own(1 << 26, 1 << 26),
+                    given: &[(Given::Service, WAY, HOG)],
+                };
+                root.fill(new, &plan)
+            })?;
+        }
+        let ran_out = emptied(root)?;
+        let mut first = 0u64;
+        for turn in 0..ROUNDS {
+            let wait = turn.saturating_mul(173_000).checked_rem(1_000_000);
+            let wait = wait.unwrap_or(0).saturating_add(100_000);
+            let until = clock.and_then(|c| c.after(counter(), wait));
+            match root.next(None, until.unwrap_or(FOREVER)) {
+                Err(Error::Kernel(Status::TimedOut)) => {}
+                _ => return Err(Error::BadAnswer(turn)),
+            }
+            let asked = counter();
+            it.opener.state(&k, soon()).map_err(no)?;
+            *longest = (*longest).max(counter().saturating_sub(asked));
+            if turn == 0 || turn.saturating_add(1) == ROUNDS {
+                // Accounts are numbered in their order.
+                let number = patiently(&k, || it.opener.open(&k, 1, way, soon())).map_err(no)?;
+                it.opener.end(&k, number, soon()).map_err(no)?;
+                opened = number.saturating_sub(first);
+                first = number;
+            }
+        }
+        dry = emptied(root)?.saturating_sub(ran_out);
+    }
+    own.set_priority(&k, 0, own)?;
+    root.take_down(CELL)?;
+    root.give_time(sched, (budget, usual))?;
+    let after = it.opener.state(&k, soon()).map_err(no)?;
+    let [alone, beside] = longest;
+    Line::new()
+        .text("root hog")
+        .hex(alone)
+        .hex(beside)
+        .text(" of")
+        .hex(long)
+        .text(" n")
+        .hex(opened)
+        .text(" dry")
+        .hex(dry)
+        .say(k.gate);
+    Ok(beside < long / 16 && opened > OPENED && dry == 0 && after == before)
 }
 
 /// Two callers go away in the middle of a long call each, in one period
-/// of the memory manager's reserve. That is made to hold one such
-/// call: the first ends on it at once, and the second when the next
-/// period has begun, as whoever comes after them sees.
+/// of the memory manager's reserve. That is made to hold one such call
+/// and a half: the first ends on it at once, and the second when the
+/// next period has begun, as whoever comes after them sees. (With a
+/// budget of just one call the second would not always end in the next
+/// period either: what is left of it then is all of one but for what
+/// the reserve was overrun by, which is owed, finding C-B-11.)
 ///
 /// A machine with something else to do takes longer for the same call
-/// from one time to the next: one try of a few has to come out so.
+/// from one time to the next: one try of a few has to come out so. A
+/// processor needs one, and `scripts/columen-cells-smoke.sh` holds a
+/// boot under KVM to that.
 fn two_cut<G: Gate>(
     root: &Root<'_, Noted<G>>,
     it: &Memory,
@@ -798,10 +917,11 @@ fn two_cut<G: Gate>(
         own.let_go(&k, at, soon()).map_err(no)?;
         long = long.min(counter().saturating_sub(asked));
     }
-    let period = long.saturating_mul(8);
+    let budget = long.saturating_add(long / 2);
+    let period = budget.saturating_mul(8);
     let (one, _) = own.get(&k, PAGES, soon()).map_err(no)?;
     let (other, _) = own.get(&k, PAGES, soon()).map_err(no)?;
-    root.give_time(sched, (long, period))?;
+    root.give_time(sched, (budget, period))?;
     let mut waits = [0u64; 2];
     let mut cut = true;
     for (wait, at) in waits.iter_mut().zip([one, other]) {
@@ -822,7 +942,7 @@ fn two_cut<G: Gate>(
         .text(" of")
         .hex(period)
         .say(k.gate);
-    // The second has less than a call left, and that is not enough.
+    // The second has about half a call left, and that is not enough.
     Ok(cut
         && after == before
         && first < period / 2
@@ -1449,6 +1569,9 @@ fn giving<G: Gate>(
     // this task's would let it run: the servers are below it.)
     let given = ask(5);
     let late = self::paced(root, bench, (milli.saturating_mul(3), period), 63, &soon);
+    if let Err(e) = &late {
+        said.why(e);
+    }
     let late = late.map(kept);
     let ended = it.way.end(&k, 5, &soon);
     said.check(
@@ -1510,6 +1633,13 @@ fn paced<G: Gate>(
         Err(Error::Kernel(Status::TimedOut)) => {}
         _ => return Err(Error::BadAnswer(2)),
     }
+    // It is below the deadlines still, so the probe begins within this
+    // period. Were it held up before that, it would begin after all the
+    // work below, and wait for its periods while this task listens.
+    let begun = counter();
+    while counter().saturating_sub(begun) < period {
+        core::hint::spin_loop();
+    }
     let own = root.own.thread;
     own.set_priority(&k, level, own)?;
     let mut busy = true;
@@ -1529,6 +1659,7 @@ fn paced<G: Gate>(
     let heard = root.next(None, soon());
     let said = match heard {
         Ok(Event::Called(m)) if m.badge == LOADED && m.label == 4 && m.words == 4 => Ok(m.first),
+        Ok(Event::Called(m)) => Err(Error::BadAnswer(u64::from(m.label) << 8 | 3)),
         _ => Err(Error::BadAnswer(3)),
     };
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
@@ -1771,7 +1902,7 @@ fn to_and_fro<G: Gate>(
             is_long = false;
         }
     }
-    let charged = time.consumed(&k)?.ran.saturating_sub(before.ran);
+    let charged = time.consumed(&k)?.since(before);
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     let at = time.slot().index();
     cnode.revoke(&k, at)?;

@@ -33,7 +33,7 @@ gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-ha
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
 memory-started memory-has-room memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
 pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
-account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out two-cut-callers-wait-a-period cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
+account-closed accounts-come-and-go a-row-of-chunks-uses-no-reserve every-chunk-can-be-had a-row-of-calls-waits-for-no-period who-takes-nothing-holds-nobody-up two-cut-callers-wait-a-period cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
 loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
 other-time-though-cut-short budget-changed-to-and-fro
@@ -53,9 +53,9 @@ device-issued domain-table device-attached device-detached
 handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
-gate_begin columen-cells-smoke $((COUNT + 13))
-
 ACCEL="${COLUMEN_ACCEL:-soft}"
+if [ "$ACCEL" = kvm ]; then MORE=14; else MORE=13; fi
+gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
     *) gate_abort "COLUMEN_ACCEL is kvm or soft, not $ACCEL" ;;
@@ -178,6 +178,20 @@ boot() { # loader, seconds, lines
     tr -d '\r' < "$3.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$3"
     echo "$code" > "$3.code"
 }
+# How many tries the two cut callers took, and how many of them had a
+# second wait of under a period and a quarter.
+cut_waits() { # log
+    tries=0
+    short=0
+    while read -r second period; do
+        [ -n "$second" ] || continue
+        tries=$((tries + 1))
+        if [ $((0x$second * 4)) -lt $((0x$period * 5)) ]; then short=$((short + 1)); fi
+    done << LINES
+$(sed -n 's/^COLUMEN-TEST root cut waits [0-9a-f]* \([0-9a-f]*\) of \([0-9a-f]*\)$/\1 \2/p' "$1")
+LINES
+    echo "$tries,$short"
+}
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log" &
 OTHER=$!
 boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
@@ -198,6 +212,11 @@ check "nothing failed" "0,1" \
 printf '%s\n' $WANTED > "$RUN/wanted"
 sed -n 's/^COLUMEN-TEST root \([a-z-]*\) ok$/\1/p' "$LOG" > "$RUN/said"
 if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no others"; else bad "the lines are not the list's: $(diff "$RUN/wanted" "$RUN/said" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+# The boot does not know what it runs on and allows a few tries, for a
+# call that ran long in the software machine. A processor needs one.
+if [ "$ACCEL" = kvm ]; then
+    check "the second of two cut callers waits for one period, at the first try" 1,1 "$(cut_waits "$LOG")"
+fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # The root task to run starts the memory manager and the loader, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and

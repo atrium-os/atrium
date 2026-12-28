@@ -314,21 +314,33 @@ load of 0.7. The middle of the five boots' middles, and the most of all 105 roun
 | `State` | 51 | 69 | | | |
 
 **The reserves from it,** in microseconds now and not in counts, which stand for another time on every
-processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.5 ms in 16. Each budget is
-more than one and a half times the longest call, so that a call whose caller goes away ends within one
-budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
-`two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun).
+processor. **The rule: a reserve holds one longest call and one `late`** (150 µs, §16), the debt it may carry
+into a period from the one before (C-B-11):
+
+| server | longest call | with `late` | reserve, in 16 ms |
+|---|---|---|---|
+| memory manager | 1.15 ms | 1.30 ms | 2 ms |
+| loader | 0.91 ms | 1.06 ms | 2 ms |
+| scheduler | 0.12 ms | 0.27 ms | 0.5 ms |
+
+When a later measurement brings a sum near its reserve, the reserve has to grow. By this rule a call whose caller
+goes away ends within one budget, and a second cut in the same period waits for the next. The boot check is
+`two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun. Its
+reserve holds a call and a half; with just one the debt made the second wait for two periods as often as for
+one. The script holds a boot under KVM to that at the first try; that boot is owed.
+
 One and a half times is thin for the memory manager, so these numbers are owed again on hardware without a
 hypervisor; how often each server's reserve ran dry is said in every boot (`root reserve`: the counts used, and how often nothing was left).
-**Calls that are cut are not all that uses it.** Behind an answer that hands a capability over the server runs on its
-reserve, writes down whether it was taken and goes back to its receive, since the answer gave the caller's time back
-(memory manager's note §12). Many of those one after another use the reserve up without anybody going away: in the software
+**Calls that are cut are not all that uses it.** Behind an answer that hands a capability over the server ran on its
+reserve, wrote down whether it was taken and went back to its receive, since the answer gave the caller's time back
+(memory manager's note §12). Many of those one after another used the reserve up without anybody going away: in the software
 machine, where all of it takes some twenty times as long, 56 of the memory manager's 67 empty reserves
-come from giving out all 321 chunks of the machine in one row (a third of a millisecond each), two from its start, nine from the
-checks that empty it on purpose, and none from the 300 accounts opened and ended one after the other. Whoever asks
-then waits for up to a period. Whether a cell can bring that
+came from giving out all 321 chunks of the machine in one row (a third of a millisecond each), two from its start, nine from the
+checks that empty it on purpose, and none from the 300 accounts opened and ended one after the other. Whoever asked
+then waited for up to a period. Whether a cell could bring that
 about on a real processor is not known: the measurement above was made with the reserves of before, whose period was too short for
-such a wait to stand out. The way out is to write it down on the time of the next caller; it is the memory manager's next step, with a note of its own.
+such a wait to stand out. Since 2026-12-28 the memory manager writes it
+down on the time of its next caller, and such a row empties nothing (its note §13).
 
 The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
 admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long

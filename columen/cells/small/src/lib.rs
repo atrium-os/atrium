@@ -152,6 +152,8 @@ pub struct Small {
     pub failed: Cell<Option<Method>>,
     /// How many methods whoever is served called.
     pub traps: Cell<u32>,
+    /// How many traps there were in all.
+    pub made: Cell<u32>,
 }
 
 /// Whoever answers a `Call` through an endpoint, of which the badge is
@@ -204,6 +206,7 @@ impl Small {
             fails: Cell::new(None),
             failed: Cell::new(None),
             traps: Cell::new(0),
+            made: Cell::new(0),
         };
         for id in [ROOT, CLIENTS] {
             let cnode = object(ObjectType::CNode, 14, 0, None);
@@ -793,6 +796,7 @@ pub fn place(cnode: Id, index: u32) -> Place {
 
 impl Gate for Small {
     fn enter(&self, r: &mut Registers) {
+        self.made.set(self.made.get().wrapping_add(1));
         self.tick();
         if r.trap == Trap::Yield.raw() {
             r.trap = 0;
