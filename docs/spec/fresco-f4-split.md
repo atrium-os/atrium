@@ -77,7 +77,7 @@ Plan as written:
 4. **What moves.** `EnvelopeFrontend`, the CAS store, slots, fonts and text all move into the renderer.
    - The broker keeps `Compositor`'s window table: ids, owner, position, size, z, focus, rendering. It also keeps the WM socket, the HID readers and the frame loop.
    - `WM_ENUMERATE` answers from the broker's table, using the title the renderer declared.
-5. **Fallback.** `FRESCOD_SPLIT=0` keeps today's single process until the split is proven in the VM.
+5. **Fallback.** `FRESCOD_SPLIT=0` keeps the single process, for checks and development; an installed system never sets it. As in split mode, a window whose client is between FRAME_BEGIN and FRAME_END keeps its last whole frame, and no other window waits for it (`WholeFrames` in frescod).
 
 ### F4c. Input routed by the layer list. Done.
 

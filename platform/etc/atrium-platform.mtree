@@ -6,6 +6,15 @@
         sockets
             arca            uid=65020 gid=65020
             ..
+            # forum-wm's four, bound for it by portcullisd: root's folders.
+            display-settings
+            ..
+            forum-capture
+            ..
+            forum-ctl
+            ..
+            forum-status
+            ..
             fresco          uid=65010 gid=65010
             ..
             fresco-activation uid=65010 gid=65010

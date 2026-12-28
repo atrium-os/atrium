@@ -437,7 +437,17 @@ pub enum Request {
     LaunchSessionComponent {
         component_id: String,
         owner_name:   String,
+        /// Whom it is shown to, for a component whose manifest says how it is
+        /// told (`[exec] person_option`): the lock screen's locked person.
+        /// Any other component is refused with one.
+        #[serde(default)]
+        for_person: Option<String>,
     },
+    /// `_ostiarius` waits for a component it launched to end, so that it can
+    /// open another login screen. Answered `Ok` once `jail_name`'s process has
+    /// ended or was torn down, at once if there is none. Same `session_launch`
+    /// gate; the connection serves nothing else meanwhile.
+    AwaitSessionComponent { jail_name: String },
     /// ★ After sign-in: start `owner`'s background apps that they allowed
     /// to open at sign-in (background-apps.md §3.3). Only from a
     /// `session_launch` service, as `LaunchSessionComponent`; portcullisd

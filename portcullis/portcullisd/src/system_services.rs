@@ -485,6 +485,10 @@ pub struct ManifestExec {
     pub gid:  u32,
     #[serde(default)]
     pub env:  Vec<ManifestEnv>,
+    /// session.d only: the option that tells the component whom it is shown
+    /// to (`--lock` for Vestibulum), when its launcher names a person.
+    #[serde(default)]
+    pub person_option: Option<String>,
 }
 
 /// `[ready]`: how a service reports that it serves.
