@@ -3710,6 +3710,45 @@ values for one piece alone; both can be added to the format when the editor
 (steps 4 to 6) or a game needs them. `cargo atrium` does not cook a level
 yet: step 3.
 
+### 9.37 M6, step 3: a new game from a template (design, not built)
+
+`cargo atrium new my-game --template game` makes a project that Artifex's
+Run starts as it is: a floor, a ball, a few crates, the arrow keys. Four
+parts, in this order.
+
+1. **The game's shell moves into the engine.** The yard has some 900 lines
+   to open a window, ask limend for the scene, turn keys into buttons, keep
+   the clock, and leave in order. No game should copy them. They become
+   `ludus::play(Settings, |game| ...)`: it reads the bundle, opens the
+   window and the scene, gives the closure the opened `Game` to add its
+   systems to, and runs until the window closes. The scene fills the window
+   and follows its size. What only the yard's gates need (scripts of input,
+   holds, dumps) stays in the yard, which runs on the shell where it has a
+   window. *Check: the jailed gate passes unchanged.*
+2. **The template.** `level.toml`, `art/pieces.gltf` (text, no binary),
+   `src/main.rs` of about forty lines, and `atrium.toml` with a window and
+   the scene and no other capability. *Check: the SDK's template tests
+   build it from a checkout; its game played by script ends where it
+   should.*
+3. **Cooking in the build.** A project that has a `level.toml` beside its
+   `atrium.toml` is a game: `cargo atrium run` and `bundle` cook it before
+   they place it, and a level that does not cook fails the build with the
+   cooker's own words. The cooker runs as its own program, `ludus-cook`,
+   found beside `cargo-atrium`: it brings image decoders and a shader
+   compiler that the tool has no other use for, and it reads art files that
+   may come from anyone. It cooks into a new folder that takes the old one's
+   place when it is whole, so a failed cook leaves the last good one.
+   *Check: an edit to the level is in the next bundle; a broken level is
+   refused and the old one kept.*
+4. **Run.** `atrium-run` starts a `dev.` app from its project folder. To
+   settle: whether limend grants a `dev.` app the scene role, and what the
+   person is asked. *Check: in a guest, a project made by the template and
+   started as Artifex's Run starts it shows its scene.*
+
+The SDK's registry gains the crates a game links (`ludus`, `ludus-scene`,
+`fresco-3d` and what they reach); each passes the licence audit there as it
+does here.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
