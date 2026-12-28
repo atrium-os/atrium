@@ -17,18 +17,34 @@ use aqueduct::{classes::CLASS_DISPLAY, flag, Connection as AqConn, MAX_PAYLOAD};
 use fresco_client::Connection as FrescoConn;
 use fresco_protocol::{
     control, decode, encode, scene_ops, AppearancePayload, FillParams, FillTransformParams,
-    FontClosePayload, FontOpenPayload, FontOpenResponse, GroupParams, InputKeyEvent,
-    InputPointerButtonEvent, InputPointerMotionEvent, PlaceParams, PopupCreatePayload,
-    PopupDismissedEvent, PopupPlacePayload, PopupPlacedEvent, RectParams, SceneNodeClearPayload,
-    SceneNodeSetPayload, SlotClearPayload, SlotSetPayload, SlotSetShmPayload,
-    SlotUpdateRegionPayload, TextMeasurePayload, TextMeasureResponse, TextRunInstallPayload,
-    TextureParams, TextureXfParams, WindowCloseRequestedEvent, WindowCreatePayload,
-    WindowCreateReply, WindowDestroyPayload, WindowFocusChangedEvent, WindowPresentDamagePayload,
+    FontClosePayload, FontOpenPayload, FontOpenResponse, GlyphRunParams, GroupParams,
+    InputKeyEvent, InputPointerButtonEvent, InputPointerMotionEvent, PlaceParams,
+    PopupCreatePayload, PopupDismissedEvent, PopupPlacePayload, PopupPlacedEvent, RectParams,
+    SceneNodeClearPayload, SceneNodeSetPayload, SlotClearPayload, SlotKind, SlotSetPayload,
+    SlotSetShmPayload, SlotUpdateRegionPayload, TextMeasurePayload, TextMeasureResponse,
+    TextRunInstallPayload, TextureDesc, TextureFormat, TextureParams, TexturePerspParams,
+    TextureXfParams, WindowCloseRequestedEvent, WindowCreatePayload, WindowCreateReply,
+    WindowDestroyPayload, WindowFocusChangedEvent, WindowPresentDamagePayload,
     WindowPresentPayload, WindowResizedEvent, WindowSetTitlePayload, APPEARANCE_LIGHT,
 };
 
 /// Upper bound on recorded ops to keep memory bounded even under quota tests.
 pub const MAX_RECORDED_OPS: usize = 131_072;
+
+/// Upper bound on live tracked `(window_id, slot_id)` entries.
+pub const MAX_TRACKED_SLOTS: usize = 4096;
+
+/// Tracked live texture slot state per `(target_window_id, slot_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundSlotInfo {
+    pub slot_id: u32,
+    pub hash: [u8; 32],
+    pub desc: TextureDesc,
+    /// Byte length of the CAS blob verified in `aqueduct::Connection` cache at bind time, if present.
+    pub blob_len: Option<usize>,
+    /// Number of `OP_SLOT_UPDATE_REGION` patches applied since the last `OP_SLOT_SET`.
+    pub update_count: usize,
+}
 
 /// Deterministic font metrics returned by `OP_FONT_OPEN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +164,14 @@ pub enum DecodedFrescoOp {
         node_id: u32,
         params: TextureXfParams,
     },
+    SceneNodeTexturePersp {
+        node_id: u32,
+        params: TexturePerspParams,
+    },
+    SceneNodeGlyphRun {
+        node_id: u32,
+        params: GlyphRunParams,
+    },
     SceneNodeOther {
         node_id: u32,
         op_id: u32,
@@ -179,6 +203,7 @@ enum ServerCmd {
 /// Running mock `frescod` server paired with a `fresco_client::Connection`.
 pub struct MockFrescod {
     recorded: Arc<Mutex<Vec<RecordedFrescoOp>>>,
+    slots: Arc<Mutex<HashMap<(u32, u32), BoundSlotInfo>>>,
     cmd_tx: mpsc::Sender<ServerCmd>,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -197,6 +222,8 @@ impl MockFrescod {
         let client = FrescoConn::wrap(client_s)?;
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_bg = Arc::clone(&recorded);
+        let slots = Arc::new(Mutex::new(HashMap::new()));
+        let slots_bg = Arc::clone(&slots);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ServerCmd>();
@@ -204,12 +231,13 @@ impl MockFrescod {
         let handle = thread::Builder::new()
             .name("mock-frescod".to_string())
             .spawn(move || {
-                run_server(server_s, config, recorded_bg, cmd_rx, shutdown_bg);
+                run_server(server_s, config, recorded_bg, slots_bg, cmd_rx, shutdown_bg);
             })?;
 
         Ok((
             Self {
                 recorded,
+                slots,
                 cmd_tx,
                 shutdown,
                 handle: Some(handle),
@@ -227,10 +255,40 @@ impl MockFrescod {
     }
 
     /// Clear recorded operations (helpful between frames/phases).
+    /// Does not clear live tracked `slots`, since bound slots persist across frames.
     pub fn clear_ops(&self) {
         if let Ok(mut g) = self.recorded.lock() {
             g.clear();
         }
+    }
+
+    /// Query live tracked metadata for `(window_id, slot_id)`, if currently bound.
+    pub fn bound_slot(&self, window_id: u32, slot_id: u32) -> Option<BoundSlotInfo> {
+        self.slots
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&(window_id, slot_id)).cloned())
+    }
+
+    /// Return all currently bound slots for `window_id` sorted by `slot_id`.
+    pub fn bound_slots_for_window(&self, window_id: u32) -> Vec<BoundSlotInfo> {
+        let mut out: Vec<BoundSlotInfo> = self
+            .slots
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|(&(wid, _), info)| {
+                        if wid == window_id {
+                            Some(info.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|info| info.slot_id);
+        out
     }
 
     /// Bounded wait until at least `min_ops` operations are recorded or timeout expires.
@@ -368,10 +426,73 @@ impl Drop for MockFrescod {
     }
 }
 
+/// Filter recorded `OP_SLOT_SET` operations, optionally matching a specific [`TextureFormat`].
+pub fn find_slot_sets(
+    ops: &[RecordedFrescoOp],
+    format: Option<TextureFormat>,
+) -> Vec<(u32, SlotSetPayload)> {
+    ops.iter()
+        .filter_map(|o| match &o.decoded {
+            DecodedFrescoOp::SlotSet(p) => match format {
+                None => Some((o.target_window_id, p.clone())),
+                Some(want) => match &p.kind {
+                    SlotKind::Texture(desc) if desc.format == want => {
+                        Some((o.target_window_id, p.clone()))
+                    }
+                    _ => None,
+                },
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Filter recorded `OP_SLOT_UPDATE_REGION` operations, optionally matching `slot_id`.
+pub fn find_slot_updates(
+    ops: &[RecordedFrescoOp],
+    slot_id: Option<u32>,
+) -> Vec<(u32, SlotUpdateRegionPayload)> {
+    ops.iter()
+        .filter_map(|o| match &o.decoded {
+            DecodedFrescoOp::SlotUpdateRegion(p)
+                if slot_id.is_none() || slot_id == Some(p.slot_id) =>
+            {
+                Some((o.target_window_id, p.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Collect recorded `ATRIUM_TEXT_GLYPH_RUN` operations as `(target_window_id, node_id, params)`.
+pub fn find_glyph_runs(ops: &[RecordedFrescoOp]) -> Vec<(u32, u32, GlyphRunParams)> {
+    ops.iter()
+        .filter_map(|o| match &o.decoded {
+            DecodedFrescoOp::SceneNodeGlyphRun { node_id, params } => {
+                Some((o.target_window_id, *node_id, params.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Collect recorded `ATRIUM_CORE_TEXTURE_PERSP` operations as `(target_window_id, node_id, params)`.
+pub fn find_texture_persps(ops: &[RecordedFrescoOp]) -> Vec<(u32, u32, TexturePerspParams)> {
+    ops.iter()
+        .filter_map(|o| match &o.decoded {
+            DecodedFrescoOp::SceneNodeTexturePersp { node_id, params } => {
+                Some((o.target_window_id, *node_id, *params))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn run_server(
     stream: UnixStream,
     config: MockFrescodConfig,
     recorded: Arc<Mutex<Vec<RecordedFrescoOp>>>,
+    slots: Arc<Mutex<HashMap<(u32, u32), BoundSlotInfo>>>,
     cmd_rx: mpsc::Receiver<ServerCmd>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -529,7 +650,12 @@ fn run_server(
                 Err(_) => DecodedFrescoOp::Other(msg.op),
             },
             control::OP_WINDOW_DESTROY => match decode::<WindowDestroyPayload>(&msg.payload) {
-                Ok(p) => DecodedFrescoOp::WindowDestroy(p),
+                Ok(p) => {
+                    if let Ok(mut guard) = slots.lock() {
+                        guard.retain(|&(wid, _), _| wid != p.window_id);
+                    }
+                    DecodedFrescoOp::WindowDestroy(p)
+                }
                 Err(_) => DecodedFrescoOp::Other(msg.op),
             },
             control::OP_WINDOW_SET_TITLE => match decode::<WindowSetTitlePayload>(&msg.payload) {
@@ -554,16 +680,47 @@ fn run_server(
             },
             control::OP_SCENE_NODE_SET => decode_scene_node_set(&msg.payload),
             control::OP_SLOT_SET => match decode::<SlotSetPayload>(&msg.payload) {
-                Ok(p) => DecodedFrescoOp::SlotSet(p),
+                Ok(p) => {
+                    let SlotKind::Texture(desc) = p.kind;
+                    let blob_len = conn.cache_get(&p.hash).map(|b| b.len());
+                    if let Ok(mut guard) = slots.lock() {
+                        let key = (target_window_id, p.slot_id);
+                        if guard.contains_key(&key) || guard.len() < MAX_TRACKED_SLOTS {
+                            guard.insert(
+                                key,
+                                BoundSlotInfo {
+                                    slot_id: p.slot_id,
+                                    hash: p.hash,
+                                    desc,
+                                    blob_len,
+                                    update_count: 0,
+                                },
+                            );
+                        }
+                    }
+                    DecodedFrescoOp::SlotSet(p)
+                }
                 Err(_) => DecodedFrescoOp::Other(msg.op),
             },
             control::OP_SLOT_CLEAR => match decode::<SlotClearPayload>(&msg.payload) {
-                Ok(p) => DecodedFrescoOp::SlotClear(p),
+                Ok(p) => {
+                    if let Ok(mut guard) = slots.lock() {
+                        guard.remove(&(target_window_id, p.slot_id));
+                    }
+                    DecodedFrescoOp::SlotClear(p)
+                }
                 Err(_) => DecodedFrescoOp::Other(msg.op),
             },
             control::OP_SLOT_UPDATE_REGION => {
                 match decode::<SlotUpdateRegionPayload>(&msg.payload) {
-                    Ok(p) => DecodedFrescoOp::SlotUpdateRegion(p),
+                    Ok(p) => {
+                        if let Ok(mut guard) = slots.lock() {
+                            if let Some(info) = guard.get_mut(&(target_window_id, p.slot_id)) {
+                                info.update_count = info.update_count.saturating_add(1);
+                            }
+                        }
+                        DecodedFrescoOp::SlotUpdateRegion(p)
+                    }
                     Err(_) => DecodedFrescoOp::Other(msg.op),
                 }
             }
@@ -667,6 +824,28 @@ fn decode_scene_node_set(payload: &[u8]) -> DecodedFrescoOp {
         },
         scene_ops::ATRIUM_CORE_TEXTURE_XF => match decode::<TextureXfParams>(&set.params) {
             Ok(params) => DecodedFrescoOp::SceneNodeTextureXf {
+                node_id: set.node_id,
+                params,
+            },
+            Err(_) => DecodedFrescoOp::SceneNodeOther {
+                node_id: set.node_id,
+                op_id: set.op_id,
+                params: set.params,
+            },
+        },
+        scene_ops::ATRIUM_CORE_TEXTURE_PERSP => match decode::<TexturePerspParams>(&set.params) {
+            Ok(params) => DecodedFrescoOp::SceneNodeTexturePersp {
+                node_id: set.node_id,
+                params,
+            },
+            Err(_) => DecodedFrescoOp::SceneNodeOther {
+                node_id: set.node_id,
+                op_id: set.op_id,
+                params: set.params,
+            },
+        },
+        scene_ops::ATRIUM_TEXT_GLYPH_RUN => match decode::<GlyphRunParams>(&set.params) {
+            Ok(params) => DecodedFrescoOp::SceneNodeGlyphRun {
                 node_id: set.node_id,
                 params,
             },

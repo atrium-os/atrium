@@ -101,6 +101,13 @@ pub const KIND_GLYPH_XF: u32 = 7;
 /// is the transformed 4-corner AABB intersected with clip, and `meta` is
 /// `[KIND_TEXTURE_XF, tex_index, opacity.to_bits(), 0]`.
 pub const KIND_TEXTURE_XF: u32 = 9;
+/// A textured quad under a 3x3 planar homography, UV sub-rect, opacity, and
+/// optional clip ([`TexturePersp`]): `p0` is `[m00, m01, m02, m20]` and `p1` is
+/// `[m10, m11, m12, m21]` for the center-normalized inverse homography
+/// `M = W(0.5, 0.5) * H^-1` (`m22` is stored in `meta[3]`), `p2` is `uv_rect`
+/// `[u0, v0, u1, v1]`, `p3` is the padded projected 4-corner AABB intersected
+/// with clip, and `meta` is `[KIND_TEXTURE_PERSP, tex_index, opacity.to_bits(), m22.to_bits()]`.
+pub const KIND_TEXTURE_PERSP: u32 = 10;
 /// How many layers the raster kernel keeps open at once (raster.comp's
 /// `SAVE_LAYER` registers); pack draws isolated groups nested deeper with
 /// multiplied alpha instead.
@@ -277,6 +284,155 @@ pub fn pack_texture_xf(xf: &TextureXf) -> Op {
     }
 }
 
+/// A textured quad under a 3x3 planar homography, UV sub-rect, straight-alpha
+/// opacity, and optional target-pixel clip ([`KIND_TEXTURE_PERSP`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TexturePersp {
+    /// Index into [`Scene::textures`].
+    pub texture: usize,
+    /// Row-major forward 3x3 homography mapping `(qx, qy, 1)^T ∈ [0, 1]^2 × {1}`
+    /// to homogeneous target-pixel coordinates `(X, Y, W)^T`, `(x, y) = (X/W, Y/W)`.
+    pub homography: [f32; 9],
+    /// Normalised `[u0, v0, u1, v1]` in `[0.0, 1.0]`, `u0 <= u1`, `v0 <= v1`.
+    pub uv_rect: [f32; 4],
+    /// Straight-alpha opacity multiplier in `[0.0, 1.0]`.
+    pub opacity: f32,
+    /// Optional target-pixel clip `[x0, y0, x1, y1)`.
+    pub clip: Option<[f32; 4]>,
+}
+
+/// Bound on [`TexturePersp`] window-space projected coordinates after group
+/// composition (`GroupParams` max scale 64 × wire `FILL_MAX_COORD` 32768).
+pub const TEXTURE_PERSP_MAX_COORD: f32 = 64.0 * 32768.0;
+/// Bound on projective row entries `h[6..9]`.
+pub const TEXTURE_PERSP_MAX_PROJ: f32 = TURN_MAX;
+/// Bound on homogeneous XY rows `h[0..6]` after group composition.
+pub const TEXTURE_PERSP_MAX_HOMOG_XY: f32 = TEXTURE_PERSP_MAX_COORD * TEXTURE_PERSP_MAX_PROJ;
+/// Smallest `|det_f64(H)|` accepted.
+pub const TEXTURE_PERSP_MIN_DET: f64 = 1.0 / 4096.0;
+/// Smallest homogeneous corner `W` accepted.
+pub const TEXTURE_PERSP_W_MIN: f64 = 1e-3;
+
+/// Whether `persp` has valid, finite, invertible, in-front-of-vanishing-plane
+/// parameters for [`pack_texture_persp`].
+pub fn texture_persp_ok(persp: &TexturePersp) -> bool {
+    let h = &persp.homography;
+    if !h.iter().all(|v| v.is_finite())
+        || !persp.uv_rect.iter().all(|v| v.is_finite())
+        || !persp.opacity.is_finite()
+        || persp.clip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+    {
+        return false;
+    }
+    if h[6..9].iter().any(|v| v.abs() > TEXTURE_PERSP_MAX_PROJ)
+        || h[0..6].iter().any(|v| v.abs() > TEXTURE_PERSP_MAX_HOMOG_XY)
+    {
+        return false;
+    }
+    let m = h.map(f64::from);
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7])
+        - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if !det.is_finite() || det.abs() < TEXTURE_PERSP_MIN_DET {
+        return false;
+    }
+    let max_coord = f64::from(TEXTURE_PERSP_MAX_COORD);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (qx, qy) in [(0.0f64, 0.0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let w = m[6] * qx + m[7] * qy + m[8];
+        if !w.is_finite() || w < TEXTURE_PERSP_W_MIN {
+            return false;
+        }
+        let px = (m[0] * qx + m[1] * qy + m[2]) / w;
+        let py = (m[3] * qx + m[4] * qy + m[5]) / w;
+        if !px.is_finite() || !py.is_finite() || px.abs() > max_coord || py.abs() > max_coord {
+            return false;
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    if !(max_x > min_x && max_y > min_y) {
+        return false;
+    }
+    let [u0, v0, u1, v1] = persp.uv_rect;
+    if u0 < 0.0 || v0 < 0.0 || u1 > 1.0 || v1 > 1.0 || u0 > u1 || v0 > v1 {
+        return false;
+    }
+    if !(0.0..=1.0).contains(&persp.opacity) {
+        return false;
+    }
+    if let Some(c) = persp.clip {
+        if c[0] > c[2] || c[1] > c[3] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pack one [`TexturePersp`] into a [`KIND_TEXTURE_PERSP`] kernel [`Op`].
+/// Invalid, singular, vanishing-plane, zero-opacity, or wholly-clipped inputs
+/// pack to an empty-box op that bins to zero tiles and draws nothing.
+pub fn pack_texture_persp(persp: &TexturePersp) -> Op {
+    let empty = Op { meta: [KIND_TEXTURE_PERSP, persp.texture as u32, 0, 0], ..Default::default() };
+    if !texture_persp_ok(persp) || persp.opacity == 0.0 {
+        return empty;
+    }
+    let h = persp.homography.map(f64::from);
+    let det = h[0] * (h[4] * h[8] - h[5] * h[7])
+        - h[1] * (h[3] * h[8] - h[5] * h[6])
+        + h[2] * (h[3] * h[7] - h[4] * h[6]);
+    // Center-normalized inverse M = W(0.5, 0.5) * adj(H) / det(H):
+    // guarantees w'(center) == 1.0 > 0, and exact [m20, m21, m22] = [0, 0, 1] for pure affine H.
+    let w_center = 0.5 * h[6] + 0.5 * h[7] + h[8];
+    let scale = w_center / det;
+    let adj = [
+        h[4] * h[8] - h[5] * h[7], h[2] * h[7] - h[1] * h[8], h[1] * h[5] - h[2] * h[4],
+        h[5] * h[6] - h[3] * h[8], h[0] * h[8] - h[2] * h[6], h[2] * h[3] - h[0] * h[5],
+        h[3] * h[7] - h[4] * h[6], h[1] * h[6] - h[0] * h[7], h[0] * h[4] - h[1] * h[3],
+    ];
+    let inv = adj.map(|v| (v * scale) as f32);
+    if !inv.iter().all(|v| v.is_finite()) {
+        return empty;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (qx, qy) in [(0.0f64, 0.0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let w = h[6] * qx + h[7] * qy + h[8];
+        let px = (h[0] * qx + h[1] * qy + h[2]) / w;
+        let py = (h[3] * qx + h[4] * qy + h[5]) / w;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    // Axis-aligned affine quads need no extra AA margin (floor/ceil already covers all
+    // pixels with dx_px > -0.5); rotated/projective quads pad by 1 px for edge AA.
+    let aligned = persp.homography[6] == 0.0
+        && persp.homography[7] == 0.0
+        && ((persp.homography[1] == 0.0 && persp.homography[3] == 0.0)
+            || (persp.homography[0] == 0.0 && persp.homography[4] == 0.0));
+    let pad = if aligned { 0.0 } else { 1.0 };
+    let op = Op {
+        p0: [inv[0], inv[1], inv[2], inv[6]],
+        p1: [inv[3], inv[4], inv[5], inv[7]],
+        p2: persp.uv_rect,
+        p3: bbox(
+            (min_x - pad) as f32,
+            (min_y - pad) as f32,
+            (max_x + pad) as f32,
+            (max_y + pad) as f32,
+        ),
+        meta: [KIND_TEXTURE_PERSP, persp.texture as u32, persp.opacity.to_bits(), inv[8].to_bits()],
+    };
+    match persp.clip {
+        Some(clip) => clip_op(&op, Some(clip)).unwrap_or(empty),
+        None => op,
+    }
+}
+
 /// One glyph of a run: `fresco_vulkan::GlyphInstance`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Glyph {
@@ -335,6 +491,10 @@ pub enum Node {
     /// [`Frame::pack_cached_with_texture_xfs`] /
     /// [`Frame::pack_ordered_with_texture_xfs`].
     TextureXf(usize),
+    /// Index into the `texture_persps` slice passed to
+    /// [`Frame::pack_cached_with_textures`] /
+    /// [`Frame::pack_ordered_with_textures`].
+    TexturePersp(usize),
     /// Batch and run of [`Scene::glyph_batches`].
     Run(usize, usize),
     /// In [`Frame::pack_ordered`]'s order only: start an isolated group
@@ -451,7 +611,7 @@ fn bbox(x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
 /// within [`MAX_OPS`]: drop the ops off the target, then every node from
 /// the one holding op `MAX_OPS` on, whole, reporting those as `OP_BUDGET`.
 /// Frames within the cap never come here, so they pack as before.
-fn budget(scene: &Scene, texture_xfs: &[TextureXf], fill_nodes: &[usize], ops: &mut Vec<Op>, width: u32, height: u32, dropped: &mut Vec<(Node, u8)>) {
+fn budget(scene: &Scene, texture_xfs: &[TextureXf], texture_persps: &[TexturePersp], fill_nodes: &[usize], ops: &mut Vec<Op>, width: u32, height: u32, dropped: &mut Vec<(Node, u8)>) {
     // The node of each op, in pack order.
     let mut owner = Vec::with_capacity(ops.len());
     owner.extend((0..scene.rects.len()).map(Node::Rect));
@@ -461,6 +621,7 @@ fn budget(scene: &Scene, texture_xfs: &[TextureXf], fill_nodes: &[usize], ops: &
         owner.extend((0..t.quads.len()).map(|q| Node::Quad(b, q)));
     }
     owner.extend((0..texture_xfs.len()).map(Node::TextureXf));
+    owner.extend((0..texture_persps.len()).map(Node::TexturePersp));
     for (b, g) in scene.glyph_batches.iter().enumerate() {
         for (r, run) in g.runs.iter().enumerate() {
             owner.extend(std::iter::repeat_n(Node::Run(b, r), run.glyphs.len()));
@@ -543,6 +704,8 @@ struct KindOps {
     quads: Vec<Vec<Op>>,
     /// Per [`TextureXf`].
     texture_xfs: Vec<Op>,
+    /// Per [`TexturePersp`].
+    texture_persps: Vec<Op>,
     /// Per glyph batch, per run, per glyph.
     runs: Vec<Vec<Vec<Op>>>,
 }
@@ -551,6 +714,7 @@ struct KindOps {
 fn kind_ops(
     scene: &Scene,
     texture_xfs: &[TextureXf],
+    texture_persps: &[TexturePersp],
     width: u32,
     height: u32,
     mut cache: Option<&mut fill::FillCache>,
@@ -666,6 +830,7 @@ fn kind_ops(
         }).collect()
     }).collect();
     let texture_xf_ops = texture_xfs.iter().map(pack_texture_xf).collect();
+    let texture_persp_ops = texture_persps.iter().map(pack_texture_persp).collect();
     let runs = scene.glyph_batches.iter().map(|b| {
         let t = &scene.textures[b.atlas];
         let (aw, ah) = (t.width as f32, t.height as f32);
@@ -689,7 +854,7 @@ fn kind_ops(
             }).collect()
         }).collect()
     }).collect();
-    (KindOps { rects, paths, fills, quads, texture_xfs: texture_xf_ops, runs }, tex, texels, dropped)
+    (KindOps { rects, paths, fills, quads, texture_xfs: texture_xf_ops, texture_persps: texture_persp_ops, runs }, tex, texels, dropped)
 }
 
 /// The ops of a run under turn `m` ([`KIND_GLYPH_XF`], one per glyph);
@@ -792,18 +957,34 @@ impl Frame {
         pitch: u32,
         cache: Option<&mut fill::FillCache>,
     ) -> (Frame, Vec<(Node, u8)>) {
+        Self::pack_cached_with_textures(scene, texture_xfs, &[], width, height, pitch, cache)
+    }
+
+    /// [`Frame::pack_cached`], also packing `texture_xfs` (`KIND_TEXTURE_XF`)
+    /// and `texture_persps` (`KIND_TEXTURE_PERSP`) after `scene.texture_batches`
+    /// and before `scene.glyph_batches`.
+    pub fn pack_cached_with_textures(
+        scene: &Scene,
+        texture_xfs: &[TextureXf],
+        texture_persps: &[TexturePersp],
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cache: Option<&mut fill::FillCache>,
+    ) -> (Frame, Vec<(Node, u8)>) {
         assert!(pitch >= width);
-        let (k, tex, texels, mut dropped) = kind_ops(scene, texture_xfs, width, height, cache);
+        let (k, tex, texels, mut dropped) = kind_ops(scene, texture_xfs, texture_persps, width, height, cache);
         let fill_nodes: Vec<usize> = (0..k.fills.len()).filter(|&i| k.fills[i].is_some()).collect();
-        // Draw order by kind: rects, paths, fills, textures, texture_xfs, glyphs.
+        // Draw order by kind: rects, paths, fills, textures, texture_xfs, texture_persps, glyphs.
         let mut ops = k.rects;
         ops.extend(k.paths);
         ops.extend(k.fills.into_iter().flatten());
         ops.extend(k.quads.into_iter().flatten());
         ops.extend(k.texture_xfs);
+        ops.extend(k.texture_persps);
         ops.extend(k.runs.into_iter().flatten().flatten());
         if ops.len() > MAX_OPS as usize {
-            budget(scene, texture_xfs, &fill_nodes, &mut ops, width, height, &mut dropped);
+            budget(scene, texture_xfs, texture_persps, &fill_nodes, &mut ops, width, height, &mut dropped);
         }
         (finish(ops, tex, texels, scene.textures.len(), width, height, pitch), dropped)
     }
@@ -840,8 +1021,24 @@ impl Frame {
         pitch: u32,
         cache: Option<&mut fill::FillCache>,
     ) -> (Frame, Vec<(Node, u8)>) {
+        Self::pack_ordered_with_textures(scene, texture_xfs, &[], order, width, height, pitch, cache)
+    }
+
+    /// [`Frame::pack_ordered`], also supplying `texture_xfs` and `texture_persps`
+    /// referenced by [`Node::TextureXf`] and [`Node::TexturePersp`] entries in `order`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_ordered_with_textures(
+        scene: &Scene,
+        texture_xfs: &[TextureXf],
+        texture_persps: &[TexturePersp],
+        order: &[Placed],
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cache: Option<&mut fill::FillCache>,
+    ) -> (Frame, Vec<(Node, u8)>) {
         assert!(pitch >= width);
-        let (k, tex, texels, fill_drops) = kind_ops(scene, texture_xfs, width, height, cache);
+        let (k, tex, texels, fill_drops) = kind_ops(scene, texture_xfs, texture_persps, width, height, cache);
         // Fills not drawn are reported in paint order, once each.
         let mut dropped = Vec::new();
         let mut owned: Vec<(Op, Node)> = Vec::new();
@@ -905,6 +1102,7 @@ impl Frame {
                 },
                 Node::Quad(b, q) => k.quads.get(b).and_then(|v| v.get(q..=q)).unwrap_or(&[]),
                 Node::TextureXf(i) => k.texture_xfs.get(i..=i).unwrap_or(&[]),
+                Node::TexturePersp(i) => k.texture_persps.get(i..=i).unwrap_or(&[]),
                 Node::Run(b, r) => k.runs.get(b).and_then(|v| v.get(r)).map(|v| v.as_slice()).unwrap_or(&[]),
                 Node::Push(_) | Node::PushMask(_) | Node::Pop => unreachable!(),
             };

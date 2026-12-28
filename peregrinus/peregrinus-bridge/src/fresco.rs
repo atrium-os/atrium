@@ -13,24 +13,25 @@ use std::time::{Duration, Instant};
 
 use fresco_client::{Connection as FrescoConn, DamageRect, Event};
 use fresco_protocol::{
-    popup_align, popup_side, AppearancePayload, FillParams, FillTransformParams, GroupParams,
-    PopupPlacedEvent, RectParams, SlotKind, SlotSetShmPayload, TextureDesc, TextureFormat,
-    TextureParams, TextureXfParams, WindowHints,
+    popup_align, popup_side, AppearancePayload, FillParams, FillTransformParams, GlyphInstance,
+    GlyphRunParams, GroupParams, PopupPlacedEvent, RectParams, SlotKind, SlotSetShmPayload,
+    TextureDesc, TextureFormat, TextureParams, TexturePerspParams, TextureXfParams, WindowHints,
 };
 use peregrinus_input::{point_in_device_px, ActivationLedger, DEFAULT_SCALE_MILLI};
 use peregrinus_wire::{
     appearance_scheme, focus_cause, popup_dismiss, popup_side as wire_popup_side, Ack,
-    AppMenuMessage, AppMenuPicked, Appearance, FrameBegin, GuestMessage, HostMessage, InputEvent, PopupEvent,
-    SceneOp, ShmSurfaceDesc, WireError, FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_POPUPS,
-    FEATURE_SCENE_V2, MAX_RECORD_BYTES, MAX_SURFACE_DIM, MAX_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_MILLI,
+    AppMenuMessage, AppMenuPicked, Appearance, FrameBegin, GuestMessage, HostMessage, InputEvent,
+    PixelFormat, PopupEvent, SceneOp, ShmSurfaceDesc, WireError, FEATURE_APPEARANCE,
+    FEATURE_APP_MENU, FEATURE_GLYPH_RUN, FEATURE_POPUPS, FEATURE_SCENE_V2, FEATURE_TEXTURE_PERSP,
+    MAX_RECORD_BYTES, MAX_SURFACE_DIM, MAX_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_MILLI,
 };
 use sha2::{Digest, Sha256};
 
 use crate::error::BridgeError;
 use crate::forum_menu::ForumMenuClient;
 use crate::pixel::{
-    convert_to_rgba8, extract_subrect_rgba8, plan_horizontal_bands, HorizontalBand, TextureBudget,
-    MAX_BAND_BYTES,
+    convert_to_rgba8, extract_subrect_r8, extract_subrect_rgba8, plan_horizontal_bands,
+    HorizontalBand, TextureBudget, MAX_BAND_BYTES,
 };
 use crate::scene_v2::{
     srgb_to_linear_rgba, translate_fill_paint, NodeKind, WindowSceneV2State, MAX_V2_POPUPS_PER_CONN,
@@ -45,6 +46,18 @@ const MAX_BLOB_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DISMISSED_POPUPS: usize = 64;
 /// How often a lost connection to the bar's menu socket is tried again.
 const FORUM_MENU_RETRY: Duration = Duration::from_secs(1);
+/// Bit 27 XOR mask pairing an R8 glyph atlas slot with its RGBA8 colour-emoji twin.
+/// `alloc_fresco_slot()` stays strictly `< COLOR_ATLAS_SLOT_BIT` so normal and twin
+/// Fresco slot IDs occupy disjoint ranges.
+const COLOR_ATLAS_SLOT_BIT: u32 = fresco_protocol::color_atlas_slot(0);
+
+#[inline]
+fn texture_format_bpp(format: TextureFormat) -> u64 {
+    match format {
+        TextureFormat::Rgba8UnormSrgb => 4,
+        TextureFormat::R8Unorm => 1,
+    }
+}
 
 /// Safe reader for guest physical/linear memory referenced by `SHM_SURFACE`.
 pub trait GuestMemoryReader {
@@ -97,10 +110,19 @@ impl Default for FrescoBridgeConfig {
 struct TiledSlotState {
     width: u32,
     height: u32,
+    format: TextureFormat,
     bands: Vec<BandBinding>,
     /// Currently installed `ATRIUM_CORE_TEXTURE` placement rect `(x, y, width, height)`,
     /// or `None` when no texture node is currently installed for this slot.
     installed_rect: Option<(i32, i32, u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+struct SlotPixelCache {
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    pixels: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,9 +149,9 @@ struct GuestWindow {
     slots: HashMap<u32, TiledSlotState>,
     /// Retained FEN1 v1/v2 scenegraph node & group state for this window.
     scene_v2: WindowSceneV2State,
-    /// Guest slot_id -> RGBA8 shadow copy (bounded within TextureBudget) for
-    /// partial damage updates when tiled.
-    rgba_cache: HashMap<u32, (u32, u32, Vec<u8>)>,
+    /// Guest slot_id -> format-tagged pixel shadow copy (bounded within TextureBudget)
+    /// for incremental `SlotUpdateRegion` patches.
+    slot_cache: HashMap<u32, SlotPixelCache>,
     active_frame: Option<FrameBegin>,
     pending_damage: Option<DamageRect>,
     /// Set when any scene node was mutated during the active frame so `End`
@@ -270,13 +292,14 @@ impl Drop for FrescoBridge {
     }
 }
 
-/// Overwrite sub-rectangle `[x, y, width, height]` of a `surf_w x surf_h` RGBA8
-/// surface with tightly-packed `src` pixels using bounds-checked row copies.
+/// Overwrite sub-rectangle `[x, y, width, height]` of a `surf_w x surf_h` surface
+/// (`bpp` bytes per pixel) with tightly-packed `src` pixels using bounds-checked row copies.
 #[allow(clippy::too_many_arguments)]
-fn blit_subrect_rgba8(
+fn blit_subrect_bpp(
     dst: &mut [u8],
     surf_w: u32,
     surf_h: u32,
+    bpp: usize,
     x: u32,
     y: u32,
     width: u32,
@@ -292,16 +315,16 @@ fn blit_subrect_rgba8(
     }
     let full_stride = usize::try_from(surf_w)
         .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(BridgeError::Overflow("surf_w * 4"))?;
+        .and_then(|w| w.checked_mul(bpp))
+        .ok_or(BridgeError::Overflow("surf_w * bpp"))?;
     let patch_stride = usize::try_from(width)
         .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(BridgeError::Overflow("width * 4"))?;
+        .and_then(|w| w.checked_mul(bpp))
+        .ok_or(BridgeError::Overflow("width * bpp"))?;
     let x_bytes = usize::try_from(x)
         .ok()
-        .and_then(|xi| xi.checked_mul(4))
-        .ok_or(BridgeError::Overflow("x * 4"))?;
+        .and_then(|xi| xi.checked_mul(bpp))
+        .ok_or(BridgeError::Overflow("x * bpp"))?;
     let y_usize = usize::try_from(y).map_err(|_| BridgeError::Overflow("y"))?;
     let height_usize = usize::try_from(height).map_err(|_| BridgeError::Overflow("height"))?;
     let expected_src_len = height_usize
@@ -338,6 +361,38 @@ fn blit_subrect_rgba8(
         dst_slice.copy_from_slice(src_slice);
     }
     Ok(())
+}
+
+/// Overwrite sub-rectangle `[x, y, width, height]` of a `surf_w x surf_h` RGBA8
+/// surface with tightly-packed `src` pixels using bounds-checked row copies.
+#[allow(clippy::too_many_arguments)]
+fn blit_subrect_rgba8(
+    dst: &mut [u8],
+    surf_w: u32,
+    surf_h: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    src: &[u8],
+) -> Result<(), BridgeError> {
+    blit_subrect_bpp(dst, surf_w, surf_h, 4, x, y, width, height, src)
+}
+
+/// Overwrite sub-rectangle `[x, y, width, height]` of a `surf_w x surf_h` R8 (1 B/px)
+/// surface with tightly-packed `src` pixels using bounds-checked row copies.
+#[allow(clippy::too_many_arguments)]
+fn blit_subrect_r8(
+    dst: &mut [u8],
+    surf_w: u32,
+    surf_h: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    src: &[u8],
+) -> Result<(), BridgeError> {
+    blit_subrect_bpp(dst, surf_w, surf_h, 1, x, y, width, height, src)
 }
 
 impl FrescoBridge {
@@ -490,7 +545,11 @@ impl FrescoBridge {
     ///
     /// Includes `FEATURE_APP_MENU` only when a live [`ForumMenuClient`] is attached.
     pub fn advertised_host_features(&self) -> u32 {
-        let mut features = FEATURE_SCENE_V2 | FEATURE_APPEARANCE | FEATURE_POPUPS;
+        let mut features = FEATURE_SCENE_V2
+            | FEATURE_APPEARANCE
+            | FEATURE_POPUPS
+            | FEATURE_TEXTURE_PERSP
+            | FEATURE_GLYPH_RUN;
         if self.has_forum_menu() {
             features |= FEATURE_APP_MENU;
         }
@@ -609,11 +668,23 @@ impl FrescoBridge {
         }
     }
 
-    fn active_frame_is_scene_v2(&self, guest_window: u32) -> bool {
+    fn active_frame_has_feature(&self, guest_window: u32, flag: u32) -> bool {
         self.windows
             .get(&guest_window)
             .and_then(|w| w.active_frame)
-            .is_some_and(|fb| (fb.features & FEATURE_SCENE_V2) != 0)
+            .is_some_and(|fb| (fb.features & flag) != 0)
+    }
+
+    fn active_frame_is_scene_v2(&self, guest_window: u32) -> bool {
+        self.active_frame_has_feature(guest_window, FEATURE_SCENE_V2)
+    }
+
+    fn active_frame_has_glyph_run(&self, guest_window: u32) -> bool {
+        self.active_frame_has_feature(guest_window, FEATURE_GLYPH_RUN)
+    }
+
+    fn active_frame_has_texture_persp(&self, guest_window: u32) -> bool {
+        self.active_frame_has_feature(guest_window, FEATURE_TEXTURE_PERSP)
     }
 
     pub fn texture_used_bytes(&self) -> u64 {
@@ -681,7 +752,7 @@ impl FrescoBridge {
                 parent_guest_window: None,
                 slots: HashMap::new(),
                 scene_v2: WindowSceneV2State::new(),
-                rgba_cache: HashMap::new(),
+                slot_cache: HashMap::new(),
                 active_frame: None,
                 pending_damage: None,
                 scene_ops_dirty: false,
@@ -767,7 +838,7 @@ impl FrescoBridge {
                 parent_guest_window: Some(parent_guest_window),
                 slots: HashMap::new(),
                 scene_v2: WindowSceneV2State::new(),
-                rgba_cache: HashMap::new(),
+                slot_cache: HashMap::new(),
                 active_frame: None,
                 pending_damage: None,
                 scene_ops_dirty: false,
@@ -906,11 +977,61 @@ impl FrescoBridge {
 
     fn alloc_fresco_slot(&mut self) -> Result<u32, BridgeError> {
         let id = self.next_fresco_slot;
-        self.next_fresco_slot = self
-            .next_fresco_slot
+        if id >= COLOR_ATLAS_SLOT_BIT {
+            return Err(BridgeError::Overflow(
+                "fresco slot id exceeds twin-pairing range",
+            ));
+        }
+        self.next_fresco_slot = id
             .checked_add(1)
             .ok_or(BridgeError::Overflow("fresco slot id"))?;
         Ok(id)
+    }
+
+    /// Look up the single-band Fresco slot ID of `guest_slot ^ COLOR_ATLAS_SLOT_BIT`
+    /// in the same `guest_window`, if already bound.
+    fn lookup_twin_single_band_fslot(&self, guest_window: u32, guest_slot: u32) -> Option<u32> {
+        let twin_guest = fresco_protocol::color_atlas_slot(guest_slot);
+        let w = self.windows.get(&guest_window)?;
+        if let Some(tiled) = w.slots.get(&twin_guest) {
+            if tiled.bands.len() == 1 {
+                return Some(tiled.bands[0].fresco_slot_id);
+            }
+        }
+        if let Some(ring) = w.shm_rings.get(&twin_guest) {
+            return Some(ring.fresco_slot_id);
+        }
+        None
+    }
+
+    /// True if `guest_slot ^ COLOR_ATLAS_SLOT_BIT` is currently bound in `guest_window`
+    /// as a single-band `R8Unorm` glyph atlas. Used to keep the paired RGBA8 color-emoji
+    /// atlas on `TiledSlotState` + `slot_cache` so incremental `SlotUpdateRegion` works
+    /// even when `use_shm_slots = true`.
+    fn twin_is_r8_atlas(&self, guest_window: u32, guest_slot: u32) -> bool {
+        let twin_guest = fresco_protocol::color_atlas_slot(guest_slot);
+        self.windows
+            .get(&guest_window)
+            .and_then(|w| w.slots.get(&twin_guest))
+            .is_some_and(|t| t.format == TextureFormat::R8Unorm && t.bands.len() == 1)
+    }
+
+    /// Choose the Fresco slot ID for a single-band binding of `guest_slot`, preserving
+    /// the XOR involution `color_atlas_slot(r8_fslot) == rgba_fslot` whenever its twin
+    /// `guest_slot ^ COLOR_ATLAS_SLOT_BIT` is already bound in `guest_window`.
+    fn resolve_single_band_fslot(
+        &mut self,
+        guest_window: u32,
+        guest_slot: u32,
+        existing_single_fslot: Option<u32>,
+    ) -> Result<u32, BridgeError> {
+        if let Some(twin_fslot) = self.lookup_twin_single_band_fslot(guest_window, guest_slot) {
+            return Ok(fresco_protocol::color_atlas_slot(twin_fslot));
+        }
+        if let Some(existing) = existing_single_fslot {
+            return Ok(existing);
+        }
+        self.alloc_fresco_slot()
     }
 
     fn alloc_fresco_node(&mut self) -> Result<u32, BridgeError> {
@@ -975,7 +1096,7 @@ impl FrescoBridge {
                 } else if let Some(t) = w.slots.get(&guest_slot) {
                     u64::from(t.width)
                         .saturating_mul(u64::from(t.height))
-                        .saturating_mul(4)
+                        .saturating_mul(texture_format_bpp(t.format))
                 } else {
                     0
                 }
@@ -1038,7 +1159,11 @@ impl FrescoBridge {
         {
             Some(r) if r.width == width && r.height == height => None,
             Some(old) => Some((old.fresco_slot_id, old.fresco_node_id)),
-            None => Some((self.alloc_fresco_slot()?, self.alloc_fresco_node()?)),
+            None => {
+                let fslot = self.resolve_single_band_fslot(guest_window, guest_slot, None)?;
+                let fnode = self.alloc_fresco_node()?;
+                Some((fslot, fnode))
+            }
         };
         // Reserve budget & allocate new ring before retiring stale tiled bands so
         // budget failures leave the prior tiled backing completely intact.
@@ -1111,7 +1236,9 @@ impl FrescoBridge {
                 if stale.auto_node_installed {
                     self.fresco.scene_node_clear(stale.fresco_node_id)?;
                 }
-                self.fresco.slot_clear(stale.fresco_slot_id)?;
+                if stale.fresco_slot_id != fslot {
+                    self.fresco.slot_clear(stale.fresco_slot_id)?;
+                }
             }
             self.fresco.slot_set_shm(
                 &SlotSetShmPayload {
@@ -1186,7 +1313,7 @@ impl FrescoBridge {
             };
         if let Some(w) = self.windows.get_mut(&guest_window) {
             w.slots.remove(&guest_slot);
-            w.rgba_cache.remove(&guest_slot);
+            w.slot_cache.remove(&guest_slot);
             if !stale_tiled_bands.is_empty() {
                 w.surface_nodes.remove(&guest_slot);
             }
@@ -1260,7 +1387,7 @@ impl FrescoBridge {
         damage: Option<DamageRect>,
         install_default_node: bool,
     ) -> Result<(), BridgeError> {
-        if self.use_shm_slots {
+        if self.use_shm_slots && !self.twin_is_r8_atlas(guest_window, guest_slot) {
             return self.upload_rgba_shm_surface_inner(
                 guest_window,
                 guest_slot,
@@ -1312,6 +1439,7 @@ impl FrescoBridge {
                 (Some(ex), Some(d))
                     if ex.width == width
                         && ex.height == height
+                        && ex.format == TextureFormat::Rgba8UnormSrgb
                         && ex.bands.len() == planned.len()
                         && ex.bands.iter().all(|b| b.auto_node_installed == install_default_node)
                         && ex.installed_rect == expected_installed_rect
@@ -1369,8 +1497,15 @@ impl FrescoBridge {
                 }
             }
             if let Some(w) = self.windows.get_mut(&guest_window) {
-                w.rgba_cache
-                    .insert(guest_slot, (width, height, std::mem::take(rgba)));
+                w.slot_cache.insert(
+                    guest_slot,
+                    SlotPixelCache {
+                        width,
+                        height,
+                        format: TextureFormat::Rgba8UnormSrgb,
+                        pixels: std::mem::take(rgba),
+                    },
+                );
                 if install_default_node {
                     w.record_damage(dmg);
                 } else {
@@ -1381,11 +1516,25 @@ impl FrescoBridge {
             return Ok(());
         }
 
-        // Full bind (initial upload or dimension change). Reuse existing slot/node IDs where available.
+        // Full bind (initial upload or dimension change). Reuse existing slot/node IDs where
+        // available, while honouring color-emoji twin-slot pairing for single-band uploads.
         let mut new_bindings = Vec::with_capacity(planned.len());
         let slot_existed = existing.is_some() || stale_shm.is_some();
         let prev_installed_rect = existing.as_ref().and_then(|e| e.installed_rect);
         let old_bands = existing.map(|e| e.bands).unwrap_or_default();
+
+        let single_band_target_slot = if planned.len() == 1 {
+            let existing_single = (old_bands.len() == 1).then(|| old_bands[0].fresco_slot_id);
+            match self.resolve_single_band_fslot(guest_window, guest_slot, existing_single) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    self.restore_slot_budget(fresco_id, guest_slot, prev_budget_bytes);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
 
         let owns_frame = self.active_frame_window.is_none();
         if let Err(e) = self.ensure_fresco_frame(fresco_id) {
@@ -1397,23 +1546,32 @@ impl FrescoBridge {
                 if old_auto {
                     self.fresco.scene_node_clear(old_node)?;
                 }
-                self.fresco.slot_clear(old_slot)?;
+                if single_band_target_slot != Some(old_slot) {
+                    self.fresco.slot_clear(old_slot)?;
+                }
             }
-            for (idx, band) in planned.iter().enumerate() {
-                let (slot_id, node_id, prev_auto) = match old_bands.get(idx) {
-                    Some(prev) => (
-                        prev.fresco_slot_id,
-                        prev.fresco_node_id,
-                        prev.auto_node_installed,
-                    ),
-                    None => (self.alloc_fresco_slot()?, self.alloc_fresco_node()?, false),
+            if let Some(target_slot) = single_band_target_slot {
+                let band = planned[0];
+                let (node_id, prev_auto, stale_start_idx) = match old_bands.first() {
+                    Some(prev) if prev.fresco_slot_id == target_slot => {
+                        (prev.fresco_node_id, prev.auto_node_installed, 1usize)
+                    }
+                    _ => (self.alloc_fresco_node()?, false, 0usize),
                 };
+                for stale in &old_bands[stale_start_idx..] {
+                    if stale.auto_node_installed {
+                        self.fresco.scene_node_clear(stale.fresco_node_id)?;
+                    }
+                    if stale.fresco_slot_id != target_slot {
+                        self.fresco.slot_clear(stale.fresco_slot_id)?;
+                    }
+                }
                 let slice = rgba
                     .get(band.byte_offset..band.byte_offset + band.byte_len)
                     .ok_or(BridgeError::Invalid("band slice out of bounds"))?;
                 let hash = self.fresco.upload_blob(slice)?;
                 self.fresco.slot_set_texture(
-                    slot_id,
+                    target_slot,
                     hash,
                     width,
                     band.height,
@@ -1427,26 +1585,68 @@ impl FrescoBridge {
                             y: band.y as f32,
                             w: width as f32,
                             h: band.height as f32,
-                            slot_id,
+                            slot_id: target_slot,
                         },
                     )?;
                 } else if prev_auto {
                     self.fresco.scene_node_clear(node_id)?;
                 }
                 new_bindings.push(BandBinding {
-                    band: *band,
-                    fresco_slot_id: slot_id,
+                    band,
+                    fresco_slot_id: target_slot,
                     fresco_node_id: node_id,
                     auto_node_installed: install_default_node,
                 });
-            }
-            // Clear any leftover bands if the surface shrunk.
-            if old_bands.len() > new_bindings.len() {
-                for stale in &old_bands[new_bindings.len()..] {
-                    if stale.auto_node_installed {
-                        self.fresco.scene_node_clear(stale.fresco_node_id)?;
+            } else {
+                for (idx, band) in planned.iter().enumerate() {
+                    let (slot_id, node_id, prev_auto) = match old_bands.get(idx) {
+                        Some(prev) => (
+                            prev.fresco_slot_id,
+                            prev.fresco_node_id,
+                            prev.auto_node_installed,
+                        ),
+                        None => (self.alloc_fresco_slot()?, self.alloc_fresco_node()?, false),
+                    };
+                    let slice = rgba
+                        .get(band.byte_offset..band.byte_offset + band.byte_len)
+                        .ok_or(BridgeError::Invalid("band slice out of bounds"))?;
+                    let hash = self.fresco.upload_blob(slice)?;
+                    self.fresco.slot_set_texture(
+                        slot_id,
+                        hash,
+                        width,
+                        band.height,
+                        TextureFormat::Rgba8UnormSrgb,
+                    )?;
+                    if install_default_node {
+                        self.fresco.scene_node_texture(
+                            node_id,
+                            TextureParams {
+                                x: 0.0,
+                                y: band.y as f32,
+                                w: width as f32,
+                                h: band.height as f32,
+                                slot_id,
+                            },
+                        )?;
+                    } else if prev_auto {
+                        self.fresco.scene_node_clear(node_id)?;
                     }
-                    self.fresco.slot_clear(stale.fresco_slot_id)?;
+                    new_bindings.push(BandBinding {
+                        band: *band,
+                        fresco_slot_id: slot_id,
+                        fresco_node_id: node_id,
+                        auto_node_installed: install_default_node,
+                    });
+                }
+                // Clear any leftover bands if the surface shrunk.
+                if old_bands.len() > new_bindings.len() {
+                    for stale in &old_bands[new_bindings.len()..] {
+                        if stale.auto_node_installed {
+                            self.fresco.scene_node_clear(stale.fresco_node_id)?;
+                        }
+                        self.fresco.slot_clear(stale.fresco_slot_id)?;
+                    }
                 }
             }
             Ok(())
@@ -1482,12 +1682,20 @@ impl FrescoBridge {
                 TiledSlotState {
                     width,
                     height,
+                    format: TextureFormat::Rgba8UnormSrgb,
                     bands: new_bindings,
                     installed_rect: expected_installed_rect,
                 },
             );
-            w.rgba_cache
-                .insert(guest_slot, (width, height, std::mem::take(rgba)));
+            w.slot_cache.insert(
+                guest_slot,
+                SlotPixelCache {
+                    width,
+                    height,
+                    format: TextureFormat::Rgba8UnormSrgb,
+                    pixels: std::mem::take(rgba),
+                },
+            );
             if placement_mutated {
                 w.scene_ops_dirty = true;
                 w.pending_damage = None;
@@ -1501,6 +1709,153 @@ impl FrescoBridge {
                     h: height,
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Upload and bind a single-band `R8Unorm` (1 B/px) glyph atlas to `guest_slot`
+    /// inside `guest_window`. Always bypasses `ShmSlotRing`, never auto-installs an
+    /// `ATRIUM_CORE_TEXTURE` node, and participates in `^ 0x0800_0000` twin pairing.
+    fn upload_r8_surface_inner(
+        &mut self,
+        guest_window: u32,
+        guest_slot: u32,
+        width: u32,
+        height: u32,
+        r8: Vec<u8>,
+    ) -> Result<(), BridgeError> {
+        if width == 0 || width > MAX_SURFACE_DIM || height == 0 || height > MAX_SURFACE_DIM {
+            return Err(BridgeError::Invalid("R8 surface dimensions out of bounds"));
+        }
+        let expected_len = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or(BridgeError::Overflow("R8 w * h"))?;
+        if expected_len > MAX_BAND_BYTES {
+            return Err(BridgeError::Invalid("R8 atlas exceeds MAX_BAND_BYTES"));
+        }
+        if r8.len() != expected_len {
+            return Err(BridgeError::Invalid("R8 buffer length mismatch"));
+        }
+
+        let fresco_id = self.ensure_window(guest_window, width, height)?;
+        let prev_budget_bytes = self.slot_budget_bytes(guest_window, guest_slot);
+        self.budget
+            .reserve(fresco_id, guest_slot, expected_len as u64)?;
+
+        let old_bands = self
+            .windows
+            .get(&guest_window)
+            .and_then(|w| w.slots.get(&guest_slot))
+            .map(|t| t.bands.clone())
+            .unwrap_or_default();
+        let stale_shm = self.windows.get(&guest_window).and_then(|w| {
+            w.shm_rings.get(&guest_slot).map(|r| {
+                (
+                    r.fresco_slot_id,
+                    r.fresco_node_id,
+                    w.shm_installed_rects.contains_key(&guest_slot),
+                )
+            })
+        });
+
+        let existing_single = (old_bands.len() == 1).then(|| old_bands[0].fresco_slot_id);
+        let slot_id = match self.resolve_single_band_fslot(guest_window, guest_slot, existing_single)
+        {
+            Ok(id) => id,
+            Err(e) => {
+                self.restore_slot_budget(fresco_id, guest_slot, prev_budget_bytes);
+                return Err(e);
+            }
+        };
+        let node_id = match old_bands.first() {
+            Some(prev) if prev.fresco_slot_id == slot_id => prev.fresco_node_id,
+            _ => match self.alloc_fresco_node() {
+                Ok(id) => id,
+                Err(e) => {
+                    self.restore_slot_budget(fresco_id, guest_slot, prev_budget_bytes);
+                    return Err(e);
+                }
+            },
+        };
+
+        let owns_frame = self.active_frame_window.is_none();
+        if let Err(e) = self.ensure_fresco_frame(fresco_id) {
+            self.restore_slot_budget(fresco_id, guest_slot, prev_budget_bytes);
+            return Err(e);
+        }
+        let res = (|| -> Result<(), BridgeError> {
+            if let Some((old_slot, old_node, old_auto)) = stale_shm {
+                if old_auto {
+                    self.fresco.scene_node_clear(old_node)?;
+                }
+                if old_slot != slot_id {
+                    self.fresco.slot_clear(old_slot)?;
+                }
+            }
+            for stale in &old_bands {
+                if stale.auto_node_installed {
+                    self.fresco.scene_node_clear(stale.fresco_node_id)?;
+                }
+                if stale.fresco_slot_id != slot_id {
+                    self.fresco.slot_clear(stale.fresco_slot_id)?;
+                }
+            }
+            let hash = self.fresco.upload_blob(&r8)?;
+            self.fresco
+                .slot_set_texture(slot_id, hash, width, height, TextureFormat::R8Unorm)?;
+            Ok(())
+        })();
+        let end_res = if owns_frame {
+            self.finish_fresco_frame()
+        } else {
+            if res.is_err() {
+                self.abort_fresco_frame_best_effort();
+            }
+            Ok(())
+        };
+        if res.is_err() || end_res.is_err() {
+            self.restore_slot_budget(fresco_id, guest_slot, prev_budget_bytes);
+        }
+        res?;
+        end_res?;
+
+        if let Some(w) = self.windows.get_mut(&guest_window) {
+            w.shm_rings.remove(&guest_slot);
+            w.shm_installed_rects.remove(&guest_slot);
+            w.surface_nodes.remove(&guest_slot);
+            w.slots.insert(
+                guest_slot,
+                TiledSlotState {
+                    width,
+                    height,
+                    format: TextureFormat::R8Unorm,
+                    bands: vec![BandBinding {
+                        band: HorizontalBand {
+                            band_index: 0,
+                            y: 0,
+                            height,
+                            byte_offset: 0,
+                            byte_len: expected_len,
+                        },
+                        fresco_slot_id: slot_id,
+                        fresco_node_id: node_id,
+                        auto_node_installed: false,
+                    }],
+                    installed_rect: None,
+                },
+            );
+            w.slot_cache.insert(
+                guest_slot,
+                SlotPixelCache {
+                    width,
+                    height,
+                    format: TextureFormat::R8Unorm,
+                    pixels: r8,
+                },
+            );
+            w.scene_ops_dirty = true;
+            w.pending_damage = None;
         }
         Ok(())
     }
@@ -1791,7 +2146,7 @@ impl FrescoBridge {
                         parent_guest_window: Some(po.parent_window),
                         slots: HashMap::new(),
                         scene_v2: WindowSceneV2State::new(),
-                        rgba_cache: HashMap::new(),
+                        slot_cache: HashMap::new(),
                         active_frame: None,
                         pending_damage: None,
                         scene_ops_dirty: false,
@@ -1921,6 +2276,11 @@ impl FrescoBridge {
                 "NodeSetTextureXf references unbound slot",
             ));
         };
+        if tiled.format != TextureFormat::Rgba8UnormSrgb {
+            return Err(BridgeError::Invalid(
+                "textured quad node requires an RGBA8 slot",
+            ));
+        }
         if tiled.bands.len() == 1 {
             return Ok((tiled.bands[0].fresco_slot_id, uv_rect));
         }
@@ -1963,25 +2323,49 @@ impl FrescoBridge {
                 format,
                 sha256,
             } => {
-                let raw = self
-                    .blobs
-                    .get(&sha256)
-                    .ok_or(BridgeError::Invalid("SlotSetBlob references unknown blob hash"))?
-                    .to_vec();
-                let stride = width
-                    .checked_mul(4)
-                    .ok_or(BridgeError::Overflow("stride"))?;
-                let mut rgba = convert_to_rgba8(&raw, width, height, stride, format)?;
-                let install_default = !self.active_frame_is_scene_v2(guest_window);
-                self.upload_rgba_surface_inner(
-                    guest_window,
-                    slot_id,
-                    width,
-                    height,
-                    &mut rgba,
-                    None,
-                    install_default,
-                )?;
+                if format == PixelFormat::R8 {
+                    if !self.active_frame_has_glyph_run(guest_window) {
+                        return Err(BridgeError::Invalid(
+                            "PixelFormat::R8 SlotSetBlob requires FEATURE_GLYPH_RUN",
+                        ));
+                    }
+                    let expected_len = usize::try_from(width)
+                        .ok()
+                        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+                        .ok_or(BridgeError::Overflow("R8 blob w * h"))?;
+                    if expected_len > MAX_BAND_BYTES {
+                        return Err(BridgeError::Invalid("R8 atlas exceeds MAX_BAND_BYTES"));
+                    }
+                    let raw_slice = self
+                        .blobs
+                        .get(&sha256)
+                        .ok_or(BridgeError::Invalid("SlotSetBlob references unknown blob hash"))?;
+                    if raw_slice.len() != expected_len {
+                        return Err(BridgeError::Invalid("R8 blob length mismatch"));
+                    }
+                    let raw = raw_slice.to_vec();
+                    self.upload_r8_surface_inner(guest_window, slot_id, width, height, raw)?;
+                } else {
+                    let raw = self
+                        .blobs
+                        .get(&sha256)
+                        .ok_or(BridgeError::Invalid("SlotSetBlob references unknown blob hash"))?
+                        .to_vec();
+                    let stride = width
+                        .checked_mul(4)
+                        .ok_or(BridgeError::Overflow("stride"))?;
+                    let mut rgba = convert_to_rgba8(&raw, width, height, stride, format)?;
+                    let install_default = !self.active_frame_is_scene_v2(guest_window);
+                    self.upload_rgba_surface_inner(
+                        guest_window,
+                        slot_id,
+                        width,
+                        height,
+                        &mut rgba,
+                        None,
+                        install_default,
+                    )?;
+                }
             }
             SceneOp::SlotUpdateRegion {
                 slot_id,
@@ -1992,97 +2376,241 @@ impl FrescoBridge {
                 format,
                 pixels,
             } => {
-                // Validate bounds and decode patch BEFORE removing or mutating `w.rgba_cache`.
+                // Validate bounds, feature gate, and format match BEFORE removing or mutating `w.slot_cache`.
                 let right = x.checked_add(width).ok_or(BridgeError::Overflow("x+w"))?;
                 let bottom = y.checked_add(height).ok_or(BridgeError::Overflow("y+h"))?;
-                let (surf_w, surf_h) = self
+                let incoming_tex_fmt = if format == PixelFormat::R8 {
+                    if !self.active_frame_has_glyph_run(guest_window) {
+                        return Err(BridgeError::Invalid(
+                            "PixelFormat::R8 SlotUpdateRegion requires FEATURE_GLYPH_RUN",
+                        ));
+                    }
+                    TextureFormat::R8Unorm
+                } else {
+                    TextureFormat::Rgba8UnormSrgb
+                };
+                let (surf_w, surf_h, bound_fmt) = self
                     .windows
                     .get(&guest_window)
-                    .and_then(|w| w.rgba_cache.get(&slot_id))
-                    .map(|(sw, sh, _)| (*sw, *sh))
+                    .and_then(|w| w.slot_cache.get(&slot_id))
+                    .map(|c| (c.width, c.height, c.format))
                     .ok_or(BridgeError::Invalid("SlotUpdateRegion on unbound slot"))?;
+                if incoming_tex_fmt != bound_fmt {
+                    return Err(BridgeError::Invalid(
+                        "SlotUpdateRegion pixel format mismatch with bound slot",
+                    ));
+                }
                 if right > surf_w || bottom > surf_h {
                     return Err(BridgeError::Invalid(
                         "SlotUpdateRegion exceeds surface bounds",
                     ));
                 }
-                let stride = width
-                    .checked_mul(4)
-                    .ok_or(BridgeError::Overflow("region stride"))?;
-                let rgba_patch = convert_to_rgba8(&pixels, width, height, stride, format)?;
-                let dmg = DamageRect {
-                    x,
-                    y,
-                    w: width,
-                    h: height,
-                };
-                // Merge into cached RGBA buffer with an O(damage_area) backup so any
-                // upload failure (e.g. tiled->SHM TextureBudgetExceeded) restores both
-                // `w.rgba_cache` and its exact pre-patch pixels without cloning the full surface.
-                let (surf_w, surf_h, mut surf_rgba) = self
-                    .windows
-                    .get_mut(&guest_window)
-                    .and_then(|w| w.rgba_cache.remove(&slot_id))
-                    .ok_or(BridgeError::Invalid("SlotUpdateRegion on unbound slot"))?;
-                let prev_patch =
-                    match extract_subrect_rgba8(&surf_rgba, surf_w, surf_h, x, y, width, height) {
+
+                if bound_fmt == TextureFormat::R8Unorm {
+                    let expected_len = usize::try_from(width)
+                        .ok()
+                        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+                        .ok_or(BridgeError::Overflow("R8 region w * h"))?;
+                    if expected_len > MAX_BAND_BYTES || pixels.len() != expected_len {
+                        return Err(BridgeError::Invalid(
+                            "R8 SlotUpdateRegion payload length invalid or exceeds MAX_BAND_BYTES",
+                        ));
+                    }
+                    let (fresco_id, fresco_slot_id) = {
+                        let w = self
+                            .windows
+                            .get(&guest_window)
+                            .ok_or(BridgeError::Invalid("missing guest window"))?;
+                        let tiled = w.slots.get(&slot_id).ok_or(BridgeError::Invalid(
+                            "SlotUpdateRegion on unbound R8 slot",
+                        ))?;
+                        if tiled.format != TextureFormat::R8Unorm || tiled.bands.len() != 1 {
+                            return Err(BridgeError::Invalid(
+                                "SlotUpdateRegion R8 target is not a single-band R8 slot",
+                            ));
+                        }
+                        (w.fresco_id, tiled.bands[0].fresco_slot_id)
+                    };
+                    let mut cache = self
+                        .windows
+                        .get_mut(&guest_window)
+                        .and_then(|w| w.slot_cache.remove(&slot_id))
+                        .ok_or(BridgeError::Invalid("SlotUpdateRegion on unbound slot"))?;
+                    let prev_patch = match extract_subrect_r8(
+                        &cache.pixels,
+                        surf_w,
+                        surf_h,
+                        x,
+                        y,
+                        width,
+                        height,
+                    ) {
                         Ok(p) => p,
                         Err(e) => {
                             if let Some(w) = self.windows.get_mut(&guest_window) {
-                                w.rgba_cache.insert(slot_id, (surf_w, surf_h, surf_rgba));
+                                w.slot_cache.insert(slot_id, cache);
                             }
                             return Err(e);
                         }
                     };
-                if let Err(e) = blit_subrect_rgba8(
-                    &mut surf_rgba,
-                    surf_w,
-                    surf_h,
-                    x,
-                    y,
-                    width,
-                    height,
-                    &rgba_patch,
-                ) {
-                    let _ = blit_subrect_rgba8(
-                        &mut surf_rgba,
+                    if let Err(e) = blit_subrect_r8(
+                        &mut cache.pixels,
                         surf_w,
                         surf_h,
                         x,
                         y,
                         width,
                         height,
-                        &prev_patch,
-                    );
-                    if let Some(w) = self.windows.get_mut(&guest_window) {
-                        w.rgba_cache.insert(slot_id, (surf_w, surf_h, surf_rgba));
+                        &pixels,
+                    ) {
+                        let _ = blit_subrect_r8(
+                            &mut cache.pixels,
+                            surf_w,
+                            surf_h,
+                            x,
+                            y,
+                            width,
+                            height,
+                            &prev_patch,
+                        );
+                        if let Some(w) = self.windows.get_mut(&guest_window) {
+                            w.slot_cache.insert(slot_id, cache);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
-                }
-                let install_default = !self.active_frame_is_scene_v2(guest_window);
-                if let Err(e) = self.upload_rgba_surface_inner(
-                    guest_window,
-                    slot_id,
-                    surf_w,
-                    surf_h,
-                    &mut surf_rgba,
-                    Some(dmg),
-                    install_default,
-                ) {
-                    let _ = blit_subrect_rgba8(
-                        &mut surf_rgba,
+                    let win_u16 = match u16::try_from(fresco_id) {
+                        Ok(u) => u,
+                        Err(_) => {
+                            let _ = blit_subrect_r8(
+                                &mut cache.pixels,
+                                surf_w,
+                                surf_h,
+                                x,
+                                y,
+                                width,
+                                height,
+                                &prev_patch,
+                            );
+                            if let Some(w) = self.windows.get_mut(&guest_window) {
+                                w.slot_cache.insert(slot_id, cache);
+                            }
+                            return Err(BridgeError::Overflow("fresco window_id u16"));
+                        }
+                    };
+                    self.set_fresco_default_window(win_u16);
+                    if let Err(e) = self.fresco.slot_update_region(
+                        fresco_slot_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        pixels,
+                    ) {
+                        let _ = blit_subrect_r8(
+                            &mut cache.pixels,
+                            surf_w,
+                            surf_h,
+                            x,
+                            y,
+                            width,
+                            height,
+                            &prev_patch,
+                        );
+                        if let Some(w) = self.windows.get_mut(&guest_window) {
+                            w.slot_cache.insert(slot_id, cache);
+                        }
+                        return Err(e.into());
+                    }
+                    if let Some(w) = self.windows.get_mut(&guest_window) {
+                        w.slot_cache.insert(slot_id, cache);
+                        w.scene_ops_dirty = true;
+                        w.pending_damage = None;
+                    }
+                } else {
+                    let stride = width
+                        .checked_mul(4)
+                        .ok_or(BridgeError::Overflow("region stride"))?;
+                    let rgba_patch = convert_to_rgba8(&pixels, width, height, stride, format)?;
+                    let dmg = DamageRect {
+                        x,
+                        y,
+                        w: width,
+                        h: height,
+                    };
+                    // Merge into cached RGBA buffer with an O(damage_area) backup so any
+                    // upload failure restores both `w.slot_cache` and its exact pre-patch pixels.
+                    let mut cache = self
+                        .windows
+                        .get_mut(&guest_window)
+                        .and_then(|w| w.slot_cache.remove(&slot_id))
+                        .ok_or(BridgeError::Invalid("SlotUpdateRegion on unbound slot"))?;
+                    let prev_patch = match extract_subrect_rgba8(
+                        &cache.pixels,
                         surf_w,
                         surf_h,
                         x,
                         y,
                         width,
                         height,
-                        &prev_patch,
-                    );
-                    if let Some(w) = self.windows.get_mut(&guest_window) {
-                        w.rgba_cache.insert(slot_id, (surf_w, surf_h, surf_rgba));
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Some(w) = self.windows.get_mut(&guest_window) {
+                                w.slot_cache.insert(slot_id, cache);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = blit_subrect_rgba8(
+                        &mut cache.pixels,
+                        surf_w,
+                        surf_h,
+                        x,
+                        y,
+                        width,
+                        height,
+                        &rgba_patch,
+                    ) {
+                        let _ = blit_subrect_rgba8(
+                            &mut cache.pixels,
+                            surf_w,
+                            surf_h,
+                            x,
+                            y,
+                            width,
+                            height,
+                            &prev_patch,
+                        );
+                        if let Some(w) = self.windows.get_mut(&guest_window) {
+                            w.slot_cache.insert(slot_id, cache);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
+                    let install_default = !self.active_frame_is_scene_v2(guest_window);
+                    if let Err(e) = self.upload_rgba_surface_inner(
+                        guest_window,
+                        slot_id,
+                        surf_w,
+                        surf_h,
+                        &mut cache.pixels,
+                        Some(dmg),
+                        install_default,
+                    ) {
+                        let _ = blit_subrect_rgba8(
+                            &mut cache.pixels,
+                            surf_w,
+                            surf_h,
+                            x,
+                            y,
+                            width,
+                            height,
+                            &prev_patch,
+                        );
+                        if let Some(w) = self.windows.get_mut(&guest_window) {
+                            w.slot_cache.insert(slot_id, cache);
+                        }
+                        return Err(e);
+                    }
                 }
             }
             SceneOp::SlotClear { slot_id } => {
@@ -2092,7 +2620,7 @@ impl FrescoBridge {
                         let tiled = w.slots.remove(&slot_id);
                         let ring = w.shm_rings.remove(&slot_id);
                         let had_shm_auto = w.shm_installed_rects.remove(&slot_id).is_some();
-                        w.rgba_cache.remove(&slot_id);
+                        w.slot_cache.remove(&slot_id);
                         w.surface_nodes.remove(&slot_id);
                         (fid, tiled, ring, had_shm_auto)
                     })
@@ -2197,6 +2725,16 @@ impl FrescoBridge {
                 // placement (and installs nodes even in hybrid FEATURE_SCENE_V2 frames), while
                 // preserving OP_WINDOW_PRESENT_DAMAGE when a legacy v1 stream re-asserts the
                 // exact placement rect already installed by SlotSetBlob / SlotUpdateRegion.
+                if self
+                    .windows
+                    .get(&guest_window)
+                    .and_then(|w| w.slots.get(&slot_id))
+                    .is_some_and(|t| t.format != TextureFormat::Rgba8UnormSrgb)
+                {
+                    return Err(BridgeError::Invalid(
+                        "NodeSetSurface requires an RGBA8 slot",
+                    ));
+                }
                 let target = self.windows.get_mut(&guest_window).map(|w| {
                     w.surface_nodes.insert(slot_id, node_id);
                     let fid = w.fresco_id;
@@ -2693,6 +3231,139 @@ impl FrescoBridge {
                 }
                 if let Some(win) = self.windows.get_mut(&guest_window) {
                     win.scene_v2.commit_leaf(node_id, fnode, NodeKind::TextRun);
+                    win.scene_ops_dirty = true;
+                    win.pending_damage = None;
+                }
+            }
+            SceneOp::NodeSetGlyphRun {
+                node_id,
+                x,
+                y,
+                atlas_slot_id,
+                atlas_width,
+                atlas_height,
+                rgba,
+                glyphs,
+            } => {
+                if !self.active_frame_has_glyph_run(guest_window) {
+                    return Err(BridgeError::Invalid(
+                        "NodeSetGlyphRun requires FEATURE_GLYPH_RUN",
+                    ));
+                }
+                let (fresco_id, fresco_atlas_slot, existing) = {
+                    let win = self
+                        .windows
+                        .get(&guest_window)
+                        .ok_or(BridgeError::Invalid("missing guest window"))?;
+                    let Some(tiled) = win.slots.get(&atlas_slot_id) else {
+                        return Err(BridgeError::Invalid(
+                            "NodeSetGlyphRun references unbound atlas slot",
+                        ));
+                    };
+                    if tiled.format != TextureFormat::R8Unorm {
+                        return Err(BridgeError::Invalid(
+                            "NodeSetGlyphRun requires an R8Unorm atlas slot",
+                        ));
+                    }
+                    if tiled.bands.len() != 1 {
+                        return Err(BridgeError::Invalid(
+                            "NodeSetGlyphRun requires a single-band atlas slot",
+                        ));
+                    }
+                    if tiled.width != atlas_width || tiled.height != atlas_height {
+                        return Err(BridgeError::Invalid(
+                            "NodeSetGlyphRun atlas dimensions mismatch bound slot",
+                        ));
+                    }
+                    (
+                        win.fresco_id,
+                        tiled.bands[0].fresco_slot_id,
+                        win.scene_v2.plan_leaf(node_id)?,
+                    )
+                };
+                let [r, g, b, a] = srgb_to_linear_rgba(rgba);
+                let fresco_glyphs: Vec<GlyphInstance> = glyphs
+                    .into_iter()
+                    .map(|gl| GlyphInstance {
+                        dx: gl.dx,
+                        dy: gl.dy,
+                        atlas_u: gl.atlas_u,
+                        atlas_v: gl.atlas_v,
+                        atlas_w: gl.atlas_w,
+                        atlas_h: gl.atlas_h,
+                        bearing_x: gl.bearing_x,
+                        bearing_y: gl.bearing_y,
+                    })
+                    .collect();
+                let params = GlyphRunParams {
+                    x,
+                    y,
+                    atlas_slot_id: fresco_atlas_slot,
+                    atlas_width,
+                    atlas_height,
+                    r,
+                    g,
+                    b,
+                    a,
+                    glyphs: fresco_glyphs,
+                };
+                let fnode = match existing {
+                    Some(n) => n,
+                    None => self.alloc_fresco_node()?,
+                };
+                self.ensure_fresco_frame(fresco_id)?;
+                if let Err(e) = self.fresco.scene_node_glyph_run(fnode, params) {
+                    self.abort_fresco_frame_best_effort();
+                    return Err(e.into());
+                }
+                if let Some(win) = self.windows.get_mut(&guest_window) {
+                    win.scene_v2.commit_leaf(node_id, fnode, NodeKind::GlyphRun);
+                    win.scene_ops_dirty = true;
+                    win.pending_damage = None;
+                }
+            }
+            SceneOp::NodeSetTexturePersp {
+                node_id,
+                slot_id,
+                homography,
+                uv_rect,
+                opacity,
+                clip,
+            } => {
+                if !self.active_frame_has_texture_persp(guest_window) {
+                    return Err(BridgeError::Invalid(
+                        "NodeSetTexturePersp requires FEATURE_TEXTURE_PERSP",
+                    ));
+                }
+                let (fresco_slot_id, eff_uv) =
+                    self.resolve_texture_xf_slot(guest_window, slot_id, uv_rect)?;
+                let params = TexturePerspParams {
+                    slot_id: fresco_slot_id,
+                    homography,
+                    uv_rect: eff_uv,
+                    opacity,
+                    clip,
+                };
+                params.validate().map_err(BridgeError::Invalid)?;
+                let (fresco_id, existing) = {
+                    let win = self
+                        .windows
+                        .get(&guest_window)
+                        .ok_or(BridgeError::Invalid("missing guest window"))?;
+                    (win.fresco_id, win.scene_v2.plan_leaf(node_id)?)
+                };
+                let fnode = match existing {
+                    Some(n) => n,
+                    None => self.alloc_fresco_node()?,
+                };
+                self.ensure_fresco_frame(fresco_id)?;
+                if let Err(e) = self.fresco.scene_node_texture_persp(fnode, params) {
+                    self.abort_fresco_frame_best_effort();
+                    return Err(e.into());
+                }
+                if let Some(win) = self.windows.get_mut(&guest_window) {
+                    win.scene_v2
+                        .commit_leaf(node_id, fnode, NodeKind::TexturePersp);
                     win.scene_ops_dirty = true;
                     win.pending_damage = None;
                 }

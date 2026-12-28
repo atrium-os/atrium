@@ -9,13 +9,16 @@ use aqueduct::{classes::CLASS_DISPLAY, flag, Connection as AqConn, MAX_PAYLOAD};
 use forum_ctl::{FromStatus, ToStatus};
 use fresco_client::Connection as FrescoConn;
 use fresco_protocol::{
-    control, decode, encode, scene_ops, AppearancePayload, FillPaint as FrescoFillPaint,
-    FillParams, FillTransformParams, FontClosePayload, FontOpenPayload, FontOpenResponse,
-    GroupParams, InputKeyEvent, InputPointerButtonEvent, InputPointerMotionEvent, PlaceParams,
-    PopupCreatePayload, PopupDismissedEvent, PopupPlacePayload, PopupPlacedEvent, RectParams,
-    SceneNodeClearPayload, SceneNodeSetPayload, TextMeasurePayload, TextMeasureResponse,
-    TextRunInstallPayload, TextureParams, TextureXfParams, WindowCreateReply, WindowDestroyPayload,
-    WindowFocusChangedEvent, WindowPresentDamagePayload, WindowPresentPayload,
+    color_atlas_slot, control, decode, encode, scene_ops, AppearancePayload,
+    FillPaint as FrescoFillPaint, FillParams, FillTransformParams, FontClosePayload,
+    FontOpenPayload, FontOpenResponse, GlyphRunParams, GroupParams, InputKeyEvent,
+    InputPointerButtonEvent, InputPointerMotionEvent, PlaceParams, PopupCreatePayload,
+    PopupDismissedEvent, PopupPlacePayload, PopupPlacedEvent, RectParams, SceneNodeClearPayload,
+    SceneNodeSetPayload, SlotClearPayload, SlotKind, SlotSetPayload, SlotSetShmPayload,
+    SlotUpdateRegionPayload, TextMeasurePayload, TextMeasureResponse, TextRunInstallPayload,
+    TextureFormat, TextureParams, TexturePerspParams, TextureXfParams, WindowCreateReply,
+    WindowDestroyPayload, WindowFocusChangedEvent, WindowPresentDamagePayload,
+    WindowPresentPayload, GLYPH_COLOR,
 };
 use peregrinus_bridge::scene_v2::{
     srgb_byte_to_linear, srgb_rgba_to_f32, srgb_to_linear_rgba, translate_fill_paint, NodeKind,
@@ -28,9 +31,11 @@ use peregrinus_bridge::{
 use peregrinus_wire::{
     appearance_scheme, fill_rule, fill_verb, focus_cause, group_flags, popup_align, popup_dismiss,
     popup_side, tag, Ack, AppMenuItem, AppMenuMessage, AppMenuPicked, AppMenuSection, FillPaint,
-    FontOpen, FrameBegin, GradientStop, GuestMessage, HostMessage, InputEvent, OpRecord,
-    PixelFormat, PopupEvent, PopupOpen, PopupPlace, SceneOp, TextMeasure, WindowHeader, WireError,
-    FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_POPUPS, FEATURE_SCENE_V2,
+    FontOpen, FrameBegin, GlyphInstance as WireGlyphInstance, GradientStop, GuestMessage,
+    HostMessage, InputEvent, OpRecord, PixelFormat, PopupEvent, PopupOpen, PopupPlace, SceneOp,
+    TextMeasure, WindowHeader, WireError, COLOR_ATLAS_SLOT_XOR, FEATURE_APPEARANCE,
+    FEATURE_APP_MENU, FEATURE_GLYPH_RUN, FEATURE_POPUPS, FEATURE_SCENE_V2, FEATURE_TEXTURE_PERSP,
+    GLYPH_COLOR_FLAG, MAX_TEXTURE_PERSP_HOMOG_XY, MAX_TEXTURE_PERSP_PROJ,
 };
 use sha2::{Digest, Sha256};
 
@@ -2034,7 +2039,11 @@ fn appearance_initial_live_force_light_only_and_host_features() {
     // 7a. Follow-system mode: initial Dark + live switch to Light.
     let (mut bridge, _rx, ev_tx, server_thread) = new_test_bridge(dark_cfg.clone());
     let mut out = Vec::new();
-    let expected_features = FEATURE_SCENE_V2 | FEATURE_APPEARANCE | FEATURE_POPUPS;
+    let expected_features = FEATURE_SCENE_V2
+        | FEATURE_APPEARANCE
+        | FEATURE_POPUPS
+        | FEATURE_TEXTURE_PERSP
+        | FEATURE_GLYPH_RUN;
     assert_eq!(bridge.advertised_host_features(), expected_features);
 
     let initial = bridge
@@ -8814,6 +8823,1190 @@ fn t5_a_r2_n1_serve_fen1_stream_v2_buffered_writer_clean_guest_disconnect_return
         "serve_fen1_stream_v2 with BufWriter<UnixStream> must return Ok on clean guest disconnect, got {res:?}"
     );
     let _ = srv_frescod.join();
+}
+
+// ---------------------------------------------------------------------------
+// Part 3 Tests: R8 Glyph Atlases, Twin-Slot Pairing, GlyphRun & TexturePersp
+// ---------------------------------------------------------------------------
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+fn send_frame_ops(
+    bridge: &mut FrescoBridge,
+    window: u32,
+    version: u64,
+    features: u32,
+    blobs: Vec<Vec<u8>>,
+    ops: Vec<SceneOp>,
+) -> Result<(), BridgeError> {
+    let mem = SliceGuestMemory::default();
+    let now = Instant::now();
+    let mut out = Vec::new();
+    bridge.handle_guest_message(
+        GuestMessage::Begin(frame_begin(window, version, features)),
+        &mem,
+        Some(&mut out),
+        now,
+    )?;
+    for blob in blobs {
+        bridge.handle_guest_message(GuestMessage::Blob(blob), &mem, Some(&mut out), now)?;
+    }
+    for op in ops {
+        bridge.handle_guest_message(make_op(op), &mem, Some(&mut out), now)?;
+    }
+    bridge.handle_guest_message(GuestMessage::End { version }, &mem, Some(&mut out), now)?;
+    Ok(())
+}
+
+fn recv_until_op(rx: &mpsc::Receiver<RecordedWire>, stop_ops: &[u16]) -> Vec<RecordedWire> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut out = Vec::new();
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            panic!("timed out waiting for Fresco wire op in {stop_ops:?}; got {} records", out.len());
+        }
+        let msg = rx
+            .recv_timeout(rem)
+            .expect("mock frescod channel closed before expected op");
+        let done = stop_ops.contains(&msg.op);
+        out.push(msg);
+        if done {
+            break;
+        }
+    }
+    out
+}
+
+fn recv_frame_wire(rx: &mpsc::Receiver<RecordedWire>) -> Vec<RecordedWire> {
+    recv_until_op(
+        rx,
+        &[
+            control::OP_WINDOW_PRESENT,
+            control::OP_WINDOW_PRESENT_DAMAGE,
+        ],
+    )
+}
+
+fn collect_slot_sets(wire: &[RecordedWire]) -> Vec<SlotSetPayload> {
+    wire.iter()
+        .filter(|w| w.op == control::OP_SLOT_SET)
+        .map(|w| decode(&w.payload).expect("decode SlotSetPayload"))
+        .collect()
+}
+
+fn collect_slot_clears(wire: &[RecordedWire]) -> Vec<SlotClearPayload> {
+    wire.iter()
+        .filter(|w| w.op == control::OP_SLOT_CLEAR)
+        .map(|w| decode(&w.payload).expect("decode SlotClearPayload"))
+        .collect()
+}
+
+fn collect_slot_shm_sets(wire: &[RecordedWire]) -> Vec<SlotSetShmPayload> {
+    wire.iter()
+        .filter(|w| w.op == control::OP_SLOT_SET_SHM)
+        .map(|w| decode(&w.payload).expect("decode SlotSetShmPayload"))
+        .collect()
+}
+
+#[test]
+fn r8_slot_set_blob_update_region_budget_and_hostile_rejections() {
+    let (mut bridge, rx, _ev_tx, server_thread) = new_test_bridge(MockFrescodConfig::default());
+    // Enable SHM slots to prove R8 ALWAYS bypasses ShmSlotRing!
+    bridge.set_shm_slots(true, 2);
+    let feats = FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN;
+
+    // 1. Bind 51 x 37 odd-sized R8 atlas (1_887 bytes == 1 B/px, NOT 4 B/px).
+    let r8_pixels = vec![0x42u8; 51 * 37];
+    let r8_hash = sha256_bytes(&r8_pixels);
+    send_frame_ops(
+        &mut bridge,
+        1,
+        1,
+        feats,
+        vec![r8_pixels],
+        vec![SceneOp::SlotSetBlob {
+            slot_id: 10,
+            width: 51,
+            height: 37,
+            format: PixelFormat::R8,
+            sha256: r8_hash,
+        }],
+    )
+    .expect("R8 SlotSetBlob");
+
+    assert_eq!(
+        bridge.texture_used_bytes(),
+        (51 * 37) as u64,
+        "R8 slot must be budgeted at 1 B/px"
+    );
+    let wire1 = recv_frame_wire(&rx);
+    let slot_sets = collect_slot_sets(&wire1);
+    assert_eq!(slot_sets.len(), 1);
+    assert_eq!(
+        slot_sets[0].kind,
+        SlotKind::Texture(fresco_protocol::TextureDesc {
+            width: 51,
+            height: 37,
+            format: TextureFormat::R8Unorm,
+        })
+    );
+    let r8_fslot = slot_sets[0].slot_id;
+    assert!(collect_slot_shm_sets(&wire1).is_empty(), "R8 must bypass SHM ring");
+    assert!(
+        wire1.iter().all(|w| w.op != control::OP_SCENE_NODE_SET),
+        "R8 atlas must not auto-install ATRIUM_CORE_TEXTURE"
+    );
+    assert!(
+        wire1.iter().any(|w| w.op == control::OP_WINDOW_PRESENT),
+        "R8 upload must present full window"
+    );
+
+    // 2. Incremental SlotUpdateRegion on odd sub-rect (7, 5, 3, 5) = 15 bytes.
+    let patch: Vec<u8> = (1u8..=15).collect();
+    send_frame_ops(
+        &mut bridge,
+        1,
+        2,
+        feats,
+        vec![],
+        vec![SceneOp::SlotUpdateRegion {
+            slot_id: 10,
+            x: 7,
+            y: 5,
+            width: 3,
+            height: 5,
+            format: PixelFormat::R8,
+            pixels: patch.clone(),
+        }],
+    )
+    .expect("R8 SlotUpdateRegion");
+
+    let wire2 = recv_frame_wire(&rx);
+    let upd: Vec<SlotUpdateRegionPayload> = wire2
+        .iter()
+        .filter(|w| w.op == control::OP_SLOT_UPDATE_REGION)
+        .map(|w| decode(&w.payload).expect("decode SlotUpdateRegionPayload"))
+        .collect();
+    assert_eq!(upd.len(), 1);
+    assert_eq!(upd[0].slot_id, r8_fslot);
+    assert_eq!((upd[0].dst_x, upd[0].dst_y, upd[0].width, upd[0].height), (7, 5, 3, 5));
+    assert_eq!(upd[0].bytes, patch);
+    assert!(
+        wire2.iter().any(|w| w.op == control::OP_WINDOW_PRESENT),
+        "R8 SlotUpdateRegion must trigger OP_WINDOW_PRESENT"
+    );
+    assert!(
+        wire2
+            .iter()
+            .all(|w| w.op != control::OP_WINDOW_PRESENT_DAMAGE),
+        "R8 SlotUpdateRegion must not scissor to damage"
+    );
+
+    // 3. Hostile / negative controls:
+    // 3a. SlotUpdateRegion(Rgba8) on R8 slot -> format mismatch error.
+    let err = send_frame_ops(
+        &mut bridge,
+        1,
+        3,
+        feats,
+        vec![],
+        vec![SceneOp::SlotUpdateRegion {
+            slot_id: 10,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba8,
+            pixels: vec![0xFF; 16],
+        }],
+    );
+    assert!(err.is_err(), "RGBA8 patch on R8 slot must fail closed");
+
+    // 3b. SlotUpdateRegion(R8) without FEATURE_GLYPH_RUN -> rejected.
+    let err = send_frame_ops(
+        &mut bridge,
+        1,
+        4,
+        FEATURE_SCENE_V2,
+        vec![],
+        vec![SceneOp::SlotUpdateRegion {
+            slot_id: 10,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            format: PixelFormat::R8,
+            pixels: vec![0xAA; 4],
+        }],
+    );
+    assert!(err.is_err(), "R8 SlotUpdateRegion without FEATURE_GLYPH_RUN must fail");
+
+    // 3c. SlotSetBlob(R8) without FEATURE_GLYPH_RUN -> rejected.
+    let small_r8 = vec![0x11u8; 16];
+    let small_hash = sha256_bytes(&small_r8);
+    let err = send_frame_ops(
+        &mut bridge,
+        1,
+        5,
+        FEATURE_SCENE_V2,
+        vec![small_r8],
+        vec![SceneOp::SlotSetBlob {
+            slot_id: 11,
+            width: 4,
+            height: 4,
+            format: PixelFormat::R8,
+            sha256: small_hash,
+        }],
+    );
+    assert!(err.is_err(), "R8 SlotSetBlob without FEATURE_GLYPH_RUN must fail");
+    assert_eq!(bridge.texture_used_bytes(), (51 * 37) as u64);
+
+    // 3d. SlotSetBlob(R8) exceeding MAX_BAND_BYTES (4096 x 4096 = 16_777_216 > 16_773_120) -> rejected, budget untouched.
+    let err = send_frame_ops(
+        &mut bridge,
+        1,
+        6,
+        feats,
+        vec![],
+        vec![SceneOp::SlotSetBlob {
+            slot_id: 12,
+            width: 4096,
+            height: 4096,
+            format: PixelFormat::R8,
+            sha256: [0x99; 32],
+        }],
+    );
+    assert!(err.is_err(), "R8 > MAX_BAND_BYTES must fail closed");
+    assert_eq!(bridge.texture_used_bytes(), (51 * 37) as u64);
+
+    // 3e. Bind an RGBA8 slot (SHM off) and verify SlotUpdateRegion(R8) on RGBA8 slot is rejected.
+    bridge.set_shm_slots(false, 2);
+    let rgba_px = vec![0x55u8; 4 * 4 * 4];
+    let rgba_hash = sha256_bytes(&rgba_px);
+    send_frame_ops(
+        &mut bridge,
+        1,
+        7,
+        feats,
+        vec![rgba_px],
+        vec![SceneOp::SlotSetBlob {
+            slot_id: 20,
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba8,
+            sha256: rgba_hash,
+        }],
+    )
+    .expect("RGBA8 SlotSetBlob");
+    let _ = recv_frame_wire(&rx);
+    assert_eq!(
+        bridge.texture_used_bytes(),
+        (51 * 37 + 4 * 4 * 4) as u64
+    );
+
+    let err = send_frame_ops(
+        &mut bridge,
+        1,
+        8,
+        feats,
+        vec![],
+        vec![SceneOp::SlotUpdateRegion {
+            slot_id: 20,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            format: PixelFormat::R8,
+            pixels: vec![0xAA; 4],
+        }],
+    );
+    assert!(err.is_err(), "R8 patch on RGBA8 slot must fail closed");
+
+    // 3f. NodeSetSurface on R8 slot -> rejected.
+    let err = send_frame_ops(
+        &mut bridge,
+        1,
+        9,
+        feats,
+        vec![],
+        vec![SceneOp::NodeSetSurface {
+            node_id: 1,
+            z: 0,
+            x: 0,
+            y: 0,
+            width: 51,
+            height: 37,
+            slot_id: 10,
+        }],
+    );
+    assert!(err.is_err(), "NodeSetSurface on R8 slot must fail closed");
+
+    // 3g. SlotClear releases exact R8 budget.
+    send_frame_ops(
+        &mut bridge,
+        1,
+        10,
+        feats,
+        vec![],
+        vec![SceneOp::SlotClear { slot_id: 10 }],
+    )
+    .expect("SlotClear R8");
+    let _ = recv_frame_wire(&rx);
+    assert_eq!(bridge.texture_used_bytes(), (4 * 4 * 4) as u64);
+
+    drop(bridge);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn color_emoji_twin_slot_pairing_all_orders_rebinds_and_shm() {
+    let (mut bridge, rx, _ev_tx, server_thread) = new_test_bridge(MockFrescodConfig::default());
+    let feats = FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN;
+
+    let r8_small = vec![0x22u8; 16 * 16];
+    let r8_small_hash = sha256_bytes(&r8_small);
+    let rgba_small = vec![0x88u8; 8 * 8 * 4];
+    let rgba_small_hash = sha256_bytes(&rgba_small);
+
+    // Order A: bind R8 S=1 first, then RGBA8 S ^ XOR.
+    let s_a = 1u32;
+    let s_a_twin = s_a ^ COLOR_ATLAS_SLOT_XOR;
+    send_frame_ops(
+        &mut bridge,
+        1,
+        1,
+        feats,
+        vec![r8_small.clone(), rgba_small.clone()],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: s_a,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: s_a_twin,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+        ],
+    )
+    .expect("Order A pair");
+    let sets_a = collect_slot_sets(&recv_frame_wire(&rx));
+    assert_eq!(sets_a.len(), 2);
+    let fslot_a_r8 = sets_a[0].slot_id;
+    let fslot_a_rgba = sets_a[1].slot_id;
+    assert_eq!(fslot_a_rgba, color_atlas_slot(fslot_a_r8));
+
+    // Order B: bind RGBA8 S_b ^ XOR first, then R8 S_b.
+    let s_b = 2u32;
+    let s_b_twin = s_b ^ COLOR_ATLAS_SLOT_XOR;
+    send_frame_ops(
+        &mut bridge,
+        1,
+        2,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: s_b_twin,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: s_b,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+        ],
+    )
+    .expect("Order B pair");
+    let sets_b = collect_slot_sets(&recv_frame_wire(&rx));
+    assert_eq!(sets_b.len(), 2);
+    let fslot_b_rgba = sets_b[0].slot_id;
+    let fslot_b_r8 = sets_b[1].slot_id;
+    assert_eq!(fslot_b_rgba, color_atlas_slot(fslot_b_r8));
+    assert_ne!(fslot_a_r8, fslot_b_r8);
+
+    // Rebind R8 S_a with larger dims (32x32) -> preserves exact paired fslot with ZERO OP_SLOT_CLEAR.
+    let r8_grown = vec![0x33u8; 32 * 32];
+    let r8_grown_hash = sha256_bytes(&r8_grown);
+    send_frame_ops(
+        &mut bridge,
+        1,
+        3,
+        feats,
+        vec![r8_grown],
+        vec![SceneOp::SlotSetBlob {
+            slot_id: s_a,
+            width: 32,
+            height: 32,
+            format: PixelFormat::R8,
+            sha256: r8_grown_hash,
+        }],
+    )
+    .expect("rebind grow R8");
+    let wire_grow = recv_frame_wire(&rx);
+    assert!(
+        collect_slot_clears(&wire_grow).is_empty(),
+        "in-place rebind must emit zero OP_SLOT_CLEAR"
+    );
+    let sets_grow = collect_slot_sets(&wire_grow);
+    assert_eq!(sets_grow.len(), 1);
+    assert_eq!(sets_grow[0].slot_id, fslot_a_r8);
+
+    // SLOT_CLEAR one half (s_a_twin) then rebind -> restores exact XOR pairing.
+    send_frame_ops(
+        &mut bridge,
+        1,
+        4,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotClear { slot_id: s_a_twin },
+            SceneOp::SlotSetBlob {
+                slot_id: s_a_twin,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+        ],
+    )
+    .expect("clear twin & rebind");
+    let wire_rebind_twin = recv_frame_wire(&rx);
+    assert_eq!(collect_slot_clears(&wire_rebind_twin)[0].slot_id, fslot_a_rgba);
+    assert_eq!(collect_slot_sets(&wire_rebind_twin)[0].slot_id, fslot_a_rgba);
+
+    // SLOT_CLEAR the other half (s_a) then rebind -> restores exact XOR pairing.
+    send_frame_ops(
+        &mut bridge,
+        1,
+        5,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotClear { slot_id: s_a },
+            SceneOp::SlotSetBlob {
+                slot_id: s_a,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+        ],
+    )
+    .expect("clear primary & rebind");
+    let wire_rebind_pri = recv_frame_wire(&rx);
+    assert_eq!(collect_slot_clears(&wire_rebind_pri)[0].slot_id, fslot_a_r8);
+    assert_eq!(collect_slot_sets(&wire_rebind_pri)[0].slot_id, fslot_a_r8);
+
+    // SLOT_CLEAR both halves then rebind -> allocates fresh paired IDs.
+    send_frame_ops(
+        &mut bridge,
+        1,
+        6,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotClear { slot_id: s_a },
+            SceneOp::SlotClear { slot_id: s_a_twin },
+            SceneOp::SlotSetBlob {
+                slot_id: s_a,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: s_a_twin,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+        ],
+    )
+    .expect("clear both & rebind");
+    let sets_fresh = collect_slot_sets(&recv_frame_wire(&rx));
+    assert_eq!(sets_fresh.len(), 2);
+    assert_ne!(sets_fresh[0].slot_id, fslot_a_r8);
+    assert_eq!(sets_fresh[1].slot_id, color_atlas_slot(sets_fresh[0].slot_id));
+
+    // Multi-window isolation: Window 2 binds identical guest slot IDs (s_a, s_a_twin).
+    // All 4 Fresco slot IDs across Window 1 & Window 2 must be distinct and each pair XOR-matched!
+    send_frame_ops(
+        &mut bridge,
+        2,
+        1,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: s_a,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: s_a_twin,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+        ],
+    )
+    .expect("window 2 twin pair");
+    let sets_w2 = collect_slot_sets(&recv_frame_wire(&rx));
+    assert_eq!(sets_w2.len(), 2);
+    assert_eq!(sets_w2[1].slot_id, color_atlas_slot(sets_w2[0].slot_id));
+    assert_ne!(sets_w2[0].slot_id, sets_fresh[0].slot_id);
+    assert_ne!(sets_w2[1].slot_id, sets_fresh[1].slot_id);
+
+    // Multi-band -> single-band rebind while twin is bound:
+    // Upload multi-band RGBA8 surface (2048 x 2100 * 4 = 17_203_200 > MAX_BAND_BYTES = 2 bands)
+    // on guest slot s_c = 3, then bind twin s_c ^ XOR as single-band R8, then shrink s_c to 8x8.
+    let s_c = 3u32;
+    let s_c_twin = s_c ^ COLOR_ATLAS_SLOT_XOR;
+    let multi_rgba = vec![0x11u8; 2048 * 2100 * 4];
+    bridge
+        .upload_rgba_surface(1, s_c, 2048, 2100, multi_rgba, None)
+        .expect("multi-band upload");
+    let wire_mb = recv_until_op(&rx, &[control::OP_SCENE_FRAME_END]);
+    let mb_sets = collect_slot_sets(&wire_mb);
+    assert_eq!(mb_sets.len(), 2, "2048x2100 RGBA8 must span 2 bands");
+    let mb_fslots = [mb_sets[0].slot_id, mb_sets[1].slot_id];
+
+    send_frame_ops(
+        &mut bridge,
+        1,
+        7,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: s_c_twin,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: s_c,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+        ],
+    )
+    .expect("multi-band shrink to paired single-band");
+    let wire_shrink = recv_frame_wire(&rx);
+    let shrink_sets = collect_slot_sets(&wire_shrink);
+    assert_eq!(shrink_sets.len(), 2);
+    let c_twin_fslot = shrink_sets[0].slot_id;
+    let c_shrunk_fslot = shrink_sets[1].slot_id;
+    assert_eq!(c_shrunk_fslot, color_atlas_slot(c_twin_fslot));
+    let shrink_clears: Vec<u32> = collect_slot_clears(&wire_shrink)
+        .iter()
+        .map(|c| c.slot_id)
+        .collect();
+    assert!(shrink_clears.contains(&mb_fslots[0]));
+    assert!(shrink_clears.contains(&mb_fslots[1]));
+
+    // use_shm_slots = true tests:
+    bridge.set_shm_slots(true, 2);
+    // (a) R8 s_d bound first, then RGBA8 s_d ^ XOR -> bypasses ShmSlotRing so incremental
+    //     SlotUpdateRegion on the color-emoji RGBA8 atlas succeeds!
+    let s_d = 4u32;
+    let s_d_twin = s_d ^ COLOR_ATLAS_SLOT_XOR;
+    send_frame_ops(
+        &mut bridge,
+        1,
+        8,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: s_d,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: s_d_twin,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+            SceneOp::SlotUpdateRegion {
+                slot_id: s_d_twin,
+                x: 2,
+                y: 2,
+                width: 2,
+                height: 2,
+                format: PixelFormat::Rgba8,
+                pixels: vec![0xEE; 16],
+            },
+        ],
+    )
+    .expect("SHM-enabled R8 + RGBA8 twin + SlotUpdateRegion");
+    let wire_d = recv_frame_wire(&rx);
+    let sets_d = collect_slot_sets(&wire_d);
+    assert_eq!(sets_d.len(), 2);
+    assert_eq!(sets_d[1].slot_id, color_atlas_slot(sets_d[0].slot_id));
+    assert!(
+        collect_slot_shm_sets(&wire_d).is_empty(),
+        "RGBA8 color-emoji twin of R8 atlas must bypass ShmSlotRing"
+    );
+    let upd_d: Vec<SlotUpdateRegionPayload> = wire_d
+        .iter()
+        .filter(|w| w.op == control::OP_SLOT_UPDATE_REGION)
+        .map(|w| decode(&w.payload).expect("decode SlotUpdateRegionPayload"))
+        .collect();
+    assert_eq!(
+        upd_d.len(),
+        1,
+        "expected exactly 1 OP_SLOT_UPDATE_REGION on RGBA8 color-emoji twin s_d_twin"
+    );
+    assert_eq!(upd_d[0].slot_id, sets_d[1].slot_id);
+    assert_eq!(
+        (upd_d[0].dst_x, upd_d[0].dst_y, upd_d[0].width, upd_d[0].height),
+        (2, 2, 2, 2)
+    );
+    assert_eq!(upd_d[0].bytes, vec![0xEE; 16]);
+
+    // (b) RGBA8 s_e ^ XOR bound first via SHM ring, then R8 s_e -> pairs to shm_fslot ^ XOR!
+    //     Then switch s_e ^ XOR from SHM ring to R8 -> must NOT emit OP_SLOT_CLEAR(X) + OP_SLOT_SET(X).
+    let s_e = 5u32;
+    let s_e_twin = s_e ^ COLOR_ATLAS_SLOT_XOR;
+    send_frame_ops(
+        &mut bridge,
+        1,
+        9,
+        feats,
+        vec![],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: s_e_twin,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_small_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: s_e,
+                width: 16,
+                height: 16,
+                format: PixelFormat::R8,
+                sha256: r8_small_hash,
+            },
+        ],
+    )
+    .expect("SHM ring first then R8 twin");
+    let wire_e = recv_frame_wire(&rx);
+    let shm_e = collect_slot_shm_sets(&wire_e);
+    let sets_e = collect_slot_sets(&wire_e);
+    assert_eq!(shm_e.len(), 1);
+    assert_eq!(sets_e.len(), 1);
+    assert_eq!(sets_e[0].slot_id, color_atlas_slot(shm_e[0].slot_id));
+    let shm_e_fslot = shm_e[0].slot_id;
+
+    // Now rebind s_e_twin (currently SHM ring at shm_e_fslot) as R8 -> reuses shm_e_fslot with ZERO OP_SLOT_CLEAR!
+    send_frame_ops(
+        &mut bridge,
+        1,
+        10,
+        feats,
+        vec![],
+        vec![SceneOp::SlotSetBlob {
+            slot_id: s_e_twin,
+            width: 16,
+            height: 16,
+            format: PixelFormat::R8,
+            sha256: r8_small_hash,
+        }],
+    )
+    .expect("SHM to R8 in-place rebind");
+    let wire_e2 = recv_frame_wire(&rx);
+    assert!(
+        collect_slot_clears(&wire_e2).is_empty(),
+        "SHM -> R8 in-place rebind on same slot ID must not emit OP_SLOT_CLEAR"
+    );
+    let sets_e2 = collect_slot_sets(&wire_e2);
+    assert_eq!(sets_e2.len(), 1);
+    assert_eq!(sets_e2[0].slot_id, shm_e_fslot);
+
+    drop(bridge);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn node_set_glyph_run_translation_srgb_color_emoji_and_hostile() {
+    let (mut bridge, rx, _ev_tx, server_thread) = new_test_bridge(MockFrescodConfig::default());
+    let feats = FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN;
+
+    let r8 = vec![0x7Fu8; 256 * 128];
+    let r8_hash = sha256_bytes(&r8);
+    let rgba_twin = vec![0xFFu8; 128 * 64 * 4];
+    let rgba_twin_hash = sha256_bytes(&rgba_twin);
+
+    let atlas_slot = 7u32;
+    let color_slot = atlas_slot ^ COLOR_ATLAS_SLOT_XOR;
+    let srgb_ink = [0x9E, 0x66, 0x28, 0xCC]; // Atrium bronze @ 80% alpha
+    let glyphs = vec![
+        WireGlyphInstance {
+            dx: 0.0,
+            dy: 0.0,
+            atlas_u: 4,
+            atlas_v: 8,
+            atlas_w: 10,
+            atlas_h: 14,
+            bearing_x: 1.0,
+            bearing_y: -11.0,
+        },
+        WireGlyphInstance {
+            dx: 12.0,
+            dy: 0.5,
+            atlas_u: GLYPH_COLOR_FLAG | 16,
+            atlas_v: 16,
+            atlas_w: 24,
+            atlas_h: 24,
+            bearing_x: 0.0,
+            bearing_y: -20.0,
+        },
+    ];
+
+    send_frame_ops(
+        &mut bridge,
+        1,
+        1,
+        feats,
+        vec![r8, rgba_twin],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: atlas_slot,
+                width: 256,
+                height: 128,
+                format: PixelFormat::R8,
+                sha256: r8_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: color_slot,
+                width: 128,
+                height: 64,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_twin_hash,
+            },
+            SceneOp::NodeSetGroup {
+                node_id: 1,
+                parent: None,
+                order: 0,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                clip: None,
+                opacity: 1.0,
+                flags: 0,
+            },
+            SceneOp::NodeSetGlyphRun {
+                node_id: 2,
+                x: 24.5,
+                y: 48.0,
+                atlas_slot_id: atlas_slot,
+                atlas_width: 256,
+                atlas_height: 128,
+                rgba: srgb_ink,
+                glyphs: glyphs.clone(),
+            },
+            SceneOp::NodePlace {
+                node_id: 2,
+                parent: Some(1),
+                order: 0,
+            },
+        ],
+    )
+    .expect("GlyphRun frame");
+
+    assert_eq!(bridge.window_scene_counts(1), Some((2, 1)));
+    let wire = recv_frame_wire(&rx);
+    let slot_sets = collect_slot_sets(&wire);
+    assert_eq!(slot_sets.len(), 2);
+    let fslot_r8 = slot_sets[0].slot_id;
+    let fslot_rgba = slot_sets[1].slot_id;
+    assert_eq!(fslot_rgba, color_atlas_slot(fslot_r8));
+
+    let glyph_nodes: Vec<GlyphRunParams> = wire
+        .iter()
+        .filter(|w| w.op == control::OP_SCENE_NODE_SET)
+        .filter_map(|w| {
+            let p: SceneNodeSetPayload = decode(&w.payload).ok()?;
+            (p.op_id == scene_ops::ATRIUM_TEXT_GLYPH_RUN)
+                .then(|| decode(&p.params).expect("decode GlyphRunParams"))
+        })
+        .collect();
+    assert_eq!(glyph_nodes.len(), 1);
+    let gp = &glyph_nodes[0];
+    assert_eq!(gp.x, 24.5);
+    assert_eq!(gp.y, 48.0);
+    assert_eq!(gp.atlas_slot_id, fslot_r8);
+    assert_eq!((gp.atlas_width, gp.atlas_height), (256, 128));
+    let expected_lin = srgb_to_linear_rgba(srgb_ink);
+    assert!(approx_eq(gp.r, expected_lin[0], 1e-6));
+    assert!(approx_eq(gp.g, expected_lin[1], 1e-6));
+    assert!(approx_eq(gp.b, expected_lin[2], 1e-6));
+    assert!(approx_eq(gp.a, expected_lin[3], 1e-6));
+    assert_eq!(gp.glyphs.len(), 2);
+    assert_eq!(gp.glyphs[0].atlas_u, 4);
+    assert_eq!(gp.glyphs[1].atlas_u, GLYPH_COLOR | 16);
+
+    // Hostile / negative controls (must leave scene_v2 counts untouched and not leak frames):
+    let mk_glyph_op = |slot: u32, aw: u32, ah: u32| SceneOp::NodeSetGlyphRun {
+        node_id: 99,
+        x: 0.0,
+        y: 0.0,
+        atlas_slot_id: slot,
+        atlas_width: aw,
+        atlas_height: ah,
+        rgba: srgb_ink,
+        glyphs: vec![glyphs[0]],
+    };
+    // Missing FEATURE_GLYPH_RUN
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        2,
+        FEATURE_SCENE_V2,
+        vec![],
+        vec![mk_glyph_op(atlas_slot, 256, 128)]
+    )
+    .is_err());
+    // Unbound slot
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        3,
+        feats,
+        vec![],
+        vec![mk_glyph_op(999, 256, 128)]
+    )
+    .is_err());
+    // RGBA8 slot instead of R8Unorm
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        4,
+        feats,
+        vec![],
+        vec![mk_glyph_op(color_slot, 128, 64)]
+    )
+    .is_err());
+    // Dimension mismatch
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        5,
+        feats,
+        vec![],
+        vec![mk_glyph_op(atlas_slot, 128, 128)]
+    )
+    .is_err());
+    assert_eq!(
+        bridge.window_scene_counts(1),
+        Some((2, 1)),
+        "failed GlyphRun ops must not mutate scene_v2"
+    );
+
+    // NodeClear works on GlyphRun node and drops node count from 2 -> 1.
+    send_frame_ops(
+        &mut bridge,
+        1,
+        6,
+        feats,
+        vec![],
+        vec![SceneOp::NodeClear { node_id: 2 }],
+    )
+    .expect("NodeClear GlyphRun");
+    let _ = recv_frame_wire(&rx);
+    assert_eq!(bridge.window_scene_counts(1), Some((1, 1)));
+
+    drop(bridge);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn node_set_texture_persp_translation_multiband_r8_rejection_and_validation_parity() {
+    let (mut bridge, rx, _ev_tx, server_thread) = new_test_bridge(MockFrescodConfig::default());
+    let feats = FEATURE_SCENE_V2 | FEATURE_TEXTURE_PERSP | FEATURE_GLYPH_RUN;
+
+    let rgba = vec![0xCCu8; 64 * 64 * 4];
+    let rgba_hash = sha256_bytes(&rgba);
+    let r8 = vec![0x55u8; 32 * 32];
+    let r8_hash = sha256_bytes(&r8);
+
+    let homography = [160.0, 14.0, 20.0, -6.0, 110.0, 12.0, 0.2, -0.05, 1.0];
+    let uv = [0.25, 0.125, 0.75, 0.875];
+    let clip = Some([0.0, 0.0, 400.0, 300.0]);
+
+    send_frame_ops(
+        &mut bridge,
+        1,
+        1,
+        feats,
+        vec![rgba, r8],
+        vec![
+            SceneOp::SlotSetBlob {
+                slot_id: 1,
+                width: 64,
+                height: 64,
+                format: PixelFormat::Rgba8,
+                sha256: rgba_hash,
+            },
+            SceneOp::SlotSetBlob {
+                slot_id: 2,
+                width: 32,
+                height: 32,
+                format: PixelFormat::R8,
+                sha256: r8_hash,
+            },
+            SceneOp::NodeSetTexturePersp {
+                node_id: 10,
+                slot_id: 1,
+                homography,
+                uv_rect: uv,
+                opacity: 0.9,
+                clip,
+            },
+            SceneOp::NodePlace {
+                node_id: 10,
+                parent: None,
+                order: 0,
+            },
+        ],
+    )
+    .expect("TexturePersp frame");
+
+    assert_eq!(bridge.window_scene_counts(1), Some((1, 0)));
+    let wire = recv_frame_wire(&rx);
+    let slot_sets = collect_slot_sets(&wire);
+    let rgba_fslot = slot_sets[0].slot_id;
+    let persp_nodes: Vec<TexturePerspParams> = wire
+        .iter()
+        .filter(|w| w.op == control::OP_SCENE_NODE_SET)
+        .filter_map(|w| {
+            let p: SceneNodeSetPayload = decode(&w.payload).ok()?;
+            (p.op_id == scene_ops::ATRIUM_CORE_TEXTURE_PERSP)
+                .then(|| decode(&p.params).expect("decode TexturePerspParams"))
+        })
+        .collect();
+    assert_eq!(persp_nodes.len(), 1);
+    assert_eq!(
+        persp_nodes[0],
+        TexturePerspParams {
+            slot_id: rgba_fslot,
+            homography,
+            uv_rect: uv,
+            opacity: 0.9,
+            clip,
+        }
+    );
+
+    // Hostile / negative controls:
+    // 1. Missing FEATURE_TEXTURE_PERSP
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        2,
+        FEATURE_SCENE_V2,
+        vec![],
+        vec![SceneOp::NodeSetTexturePersp {
+            node_id: 11,
+            slot_id: 1,
+            homography,
+            uv_rect: uv,
+            opacity: 1.0,
+            clip: None,
+        }]
+    )
+    .is_err());
+    // 2. Unbound slot
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        3,
+        feats,
+        vec![],
+        vec![SceneOp::NodeSetTexturePersp {
+            node_id: 11,
+            slot_id: 999,
+            homography,
+            uv_rect: uv,
+            opacity: 1.0,
+            clip: None,
+        }]
+    )
+    .is_err());
+    // 3. R8Unorm slot rejected on BOTH NodeSetTexturePersp and NodeSetTextureXf!
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        4,
+        feats,
+        vec![],
+        vec![SceneOp::NodeSetTexturePersp {
+            node_id: 11,
+            slot_id: 2,
+            homography,
+            uv_rect: uv,
+            opacity: 1.0,
+            clip: None,
+        }]
+    )
+    .is_err());
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        5,
+        feats,
+        vec![],
+        vec![SceneOp::NodeSetTextureXf {
+            node_id: 11,
+            slot_id: 2,
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            w: 32.0,
+            h: 32.0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            opacity: 1.0,
+            clip: None,
+        }]
+    )
+    .is_err());
+    assert_eq!(bridge.window_scene_counts(1), Some((1, 0)));
+
+    // Multi-band tiled RGBA8 slot (2048 x 2100 -> 2 bands: rows 0..2047, 2047..2100):
+    // Band-contained UV remaps cleanly; band-straddling UV fails closed.
+    let mb_rgba = vec![0x33u8; 2048 * 2100 * 4];
+    bridge
+        .upload_rgba_surface(1, 3, 2048, 2100, mb_rgba, None)
+        .expect("multi-band upload");
+    let mb_sets = collect_slot_sets(&recv_until_op(&rx, &[control::OP_SCENE_FRAME_END]));
+    assert_eq!(mb_sets.len(), 2);
+    let band0_fslot = mb_sets[0].slot_id;
+
+    // Band-contained UV [0.0, 0.0, 1.0, 0.5] lies strictly inside band 0.
+    send_frame_ops(
+        &mut bridge,
+        1,
+        6,
+        feats,
+        vec![],
+        vec![SceneOp::NodeSetTexturePersp {
+            node_id: 12,
+            slot_id: 3,
+            homography,
+            uv_rect: [0.0, 0.0, 1.0, 0.5],
+            opacity: 1.0,
+            clip: None,
+        }],
+    )
+    .expect("band-contained TexturePersp");
+    let wire_mb = recv_frame_wire(&rx);
+    let mb_persp: Vec<TexturePerspParams> = wire_mb
+        .iter()
+        .filter(|w| w.op == control::OP_SCENE_NODE_SET)
+        .filter_map(|w| {
+            let p: SceneNodeSetPayload = decode(&w.payload).ok()?;
+            (p.op_id == scene_ops::ATRIUM_CORE_TEXTURE_PERSP)
+                .then(|| decode(&p.params).expect("decode TexturePerspParams"))
+        })
+        .collect();
+    assert_eq!(mb_persp.len(), 1);
+    assert_eq!(mb_persp[0].slot_id, band0_fslot);
+    assert!(mb_persp[0].uv_rect[3] > 0.5, "band-0 v1 must be remapped to band height");
+
+    // Band-straddling UV [0.0, 0.0, 1.0, 1.0] spans both bands -> rejected!
+    assert!(send_frame_ops(
+        &mut bridge,
+        1,
+        7,
+        feats,
+        vec![],
+        vec![SceneOp::NodeSetTexturePersp {
+            node_id: 13,
+            slot_id: 3,
+            homography,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            opacity: 1.0,
+            clip: None,
+        }]
+    )
+    .is_err());
+
+    // Exact wire-vs-fresco_protocol TexturePerspParams::validate() parity corpus!
+    let parity_cases: &[([f32; 9], [f32; 4], f32, Option<[f32; 4]>)] = &[
+        // Valid cases (boundaries included)
+        ([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        (homography, uv, 0.75, clip),
+        ([-100.0, 0.0, 100.0, 0.0, 50.0, 0.0, 0.0, 0.0, 1.0], [0.5, 0.0, 0.5, 1.0], 0.0, Some([0.0, 0.0, 0.0, 10.0])),
+        ([10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1e-3_f32], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        (
+            [MAX_TEXTURE_PERSP_HOMOG_XY, 0.0, 0.0, 0.0, MAX_TEXTURE_PERSP_HOMOG_XY, 0.0, 0.0, 0.0, MAX_TEXTURE_PERSP_PROJ],
+            [0.0, 0.0, 1.0, 1.0],
+            1.0,
+            None,
+        ),
+        // Invalid cases (exact boundaries & hostile values)
+        ([10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0009999999_f32], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        ([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 64.5], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        ([MAX_TEXTURE_PERSP_HOMOG_XY + 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 64.0], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        ([1.0 / 128.0, 0.0, 0.0, 0.0, 1.0 / 128.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        ([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, -0.6, -0.6, 1.0], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        ([10.0, 0.0, 400.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.01], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+        ([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], [0.7, 0.0, 0.2, 1.0], 1.0, None),
+        ([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 1.01, None),
+        ([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 1.0, Some([10.0, 0.0, 5.0, 10.0])),
+        ([f32::NAN, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 1.0, None),
+    ];
+    for (idx, &(h, uvr, op, cl)) in parity_cases.iter().enumerate() {
+        let wire_ok = SceneOp::NodeSetTexturePersp {
+            node_id: 1,
+            slot_id: 1,
+            homography: h,
+            uv_rect: uvr,
+            opacity: op,
+            clip: cl,
+        }
+        .validate()
+        .is_ok();
+        let fresco_ok = TexturePerspParams {
+            slot_id: 1,
+            homography: h,
+            uv_rect: uvr,
+            opacity: op,
+            clip: cl,
+        }
+        .validate()
+        .is_ok();
+        assert_eq!(
+            wire_ok, fresco_ok,
+            "wire vs fresco_protocol TexturePerspParams::validate() mismatch on case {idx}"
+        );
+    }
+
+    drop(bridge);
+    let _ = server_thread.join();
 }
 
 

@@ -6,16 +6,19 @@ use peregrinus_wire::{
     pointer_lock_decode, popup_align, popup_close_decode, popup_dismiss, popup_side, read_record,
     rumble_decode, tag, try_read_record, write_record, Ack, AppMenuItem, AppMenuMessage,
     AppMenuPicked, AppMenuSection, Appearance, Cursor, FillPaint, FontOpen, FontReply, FrameBegin,
-    GradientStop, GuestMessage, GuestSgSeg, HostMessage, InputEvent, MeshTri, OpRecord, PadState,
-    PixelFormat, PopupEvent, PopupOpen, PopupPlace, Record, RecordDecoder, SceneOp, ShmSurfaceDesc,
-    TextMeasure, TextMeasureReply, WindowHeader, WireError, APPEARANCE_LEN, APP_MENU_PICKED_LEN,
-    FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_GPU_RESOURCE, FEATURE_MESH_VIEW, FEATURE_POPUPS,
-    FEATURE_SCENE_V2, FEATURE_SHM_SURFACE, FONT_CLOSE_LEN, FONT_REPLY_LEN,
-    MAX_APP_MENU_ITEMS, MAX_APP_MENU_LABEL_BYTES, MAX_APP_MENU_NAME_BYTES,
-    MAX_APP_MENU_SECTIONS, MAX_APP_MENU_TITLE_BYTES, MAX_CLIPBOARD_BYTES, MAX_FILL_POINTS,
-    MAX_FILL_STOPS, MAX_FILL_VERBS, MAX_FONT_NAME_BYTES, MAX_MESH_TRIANGLES, MAX_RECORD_BYTES,
-    MAX_SG_SEGMENTS, MAX_SURFACE_DIM, MAX_TEXT_RUN_BYTES, POPUP_CLOSE_LEN, POPUP_EVENT_LEN,
-    POPUP_OPEN_LEN, POPUP_PLACE_LEN, TEXT_MEASURE_REPLY_LEN, WINDOW_HEADER_LEN, WINDOW_MAGIC,
+    GlyphInstance, GradientStop, GuestMessage, GuestSgSeg, HostMessage, InputEvent, MeshTri,
+    OpRecord, PadState, PixelFormat, PopupEvent, PopupOpen, PopupPlace, Record, RecordDecoder,
+    SceneOp, ShmSurfaceDesc, TextMeasure, TextMeasureReply, WindowHeader, WireError,
+    APPEARANCE_LEN, APP_MENU_PICKED_LEN, FEATURE_APPEARANCE, FEATURE_APP_MENU,
+    FEATURE_GLYPH_RUN, FEATURE_GPU_RESOURCE, FEATURE_MESH_VIEW, FEATURE_POPUPS, FEATURE_SCENE_V2,
+    FEATURE_SHM_SURFACE, FEATURE_TEXTURE_PERSP, FONT_CLOSE_LEN, FONT_REPLY_LEN, GLYPH_COLOR_FLAG,
+    GLYPH_INSTANCE_LEN, GLYPH_RUN_HEADER_LEN, MAX_APP_MENU_ITEMS, MAX_APP_MENU_LABEL_BYTES,
+    MAX_APP_MENU_NAME_BYTES, MAX_APP_MENU_SECTIONS, MAX_APP_MENU_TITLE_BYTES, MAX_CLIPBOARD_BYTES,
+    MAX_FILL_POINTS, MAX_FILL_STOPS, MAX_FILL_VERBS, MAX_FONT_NAME_BYTES, MAX_GLYPH_RUN_GLYPHS,
+    MAX_MESH_TRIANGLES, MAX_RECORD_BYTES, MAX_SCENE_COORD, MAX_SG_SEGMENTS, MAX_SURFACE_DIM,
+    MAX_TEXTURE_PERSP_HOMOG_XY, MAX_TEXTURE_PERSP_PROJ, MAX_TEXT_RUN_BYTES,
+    NODE_SET_TEXTURE_PERSP_LEN, POPUP_CLOSE_LEN, POPUP_EVENT_LEN, POPUP_OPEN_LEN, POPUP_PLACE_LEN,
+    TEXT_MEASURE_REPLY_LEN, WINDOW_HEADER_LEN, WINDOW_MAGIC,
 };
 
 #[test]
@@ -488,14 +491,18 @@ fn host_messages_ack_input_and_negative_cases() {
 
 #[test]
 fn feature_bits_and_xbgr8_roundtrip() {
+    assert_eq!(FEATURE_TEXTURE_PERSP, 1 << 7);
+    assert_eq!(FEATURE_GLYPH_RUN, 1 << 8);
     let all_features = FEATURE_MESH_VIEW
         | FEATURE_SHM_SURFACE
         | FEATURE_GPU_RESOURCE
         | FEATURE_SCENE_V2
         | FEATURE_APPEARANCE
         | FEATURE_APP_MENU
-        | FEATURE_POPUPS;
-    assert_eq!(all_features, 0x7F);
+        | FEATURE_POPUPS
+        | FEATURE_TEXTURE_PERSP
+        | FEATURE_GLYPH_RUN;
+    assert_eq!(all_features, 0x1FF);
 
     let fb = FrameBegin {
         window: 3,
@@ -511,7 +518,10 @@ fn feature_bits_and_xbgr8_roundtrip() {
     assert_eq!(FrameBegin::decode(&enc).unwrap(), fb);
 
     assert_eq!(PixelFormat::from_u8(4), Some(PixelFormat::Xbgr8));
-    assert_eq!(PixelFormat::from_u8(5), None);
+    assert_eq!(PixelFormat::from_u8(5), Some(PixelFormat::R8));
+    assert_eq!(PixelFormat::from_u8(6), None);
+    assert_eq!(PixelFormat::R8.bytes_per_pixel(), 1);
+    assert_eq!(PixelFormat::Xbgr8.bytes_per_pixel(), 4);
 
     let shm = ShmSurfaceDesc {
         slot_id: 9,
@@ -1878,4 +1888,786 @@ fn host_v2_hostile_and_reserved_tags() {
             Err(WireError::UnknownTag(t)) if t == reserved
         ));
     }
+}
+
+#[test]
+fn pixel_format_r8_slot_ops_and_shm_rejection() {
+    // 8192 x 8192 x 1 B = 64 MiB == MAX_SURFACE_BYTES is valid for R8.
+    let big_r8 = SceneOp::SlotSetBlob {
+        slot_id: 1,
+        width: MAX_SURFACE_DIM,
+        height: MAX_SURFACE_DIM,
+        format: PixelFormat::R8,
+        sha256: [0xAB; 32],
+    };
+    let enc = big_r8.encode().unwrap();
+    assert_eq!(enc.len(), 47);
+    assert_eq!(enc[14], PixelFormat::R8 as u8);
+    assert_eq!(SceneOp::decode(&enc).unwrap(), big_r8);
+
+    // 4096 x 4097 x 4 B > 64 MiB fails for RGBA8, while 4096 x 4097 x 1 B passes for R8.
+    assert!(SceneOp::SlotSetBlob {
+        slot_id: 2,
+        width: 4096,
+        height: 4097,
+        format: PixelFormat::Rgba8,
+        sha256: [0; 32],
+    }
+    .validate()
+    .is_err());
+    assert!(SceneOp::SlotSetBlob {
+        slot_id: 2,
+        width: 4096,
+        height: 4097,
+        format: PixelFormat::R8,
+        sha256: [0; 32],
+    }
+    .validate()
+    .is_ok());
+
+    // SlotUpdateRegion with odd dimensions (3 x 5 = 15 bytes, non-4-multiple) round-trips for R8.
+    let pixels_r8: Vec<u8> = (0u8..15).collect();
+    let upd_r8 = SceneOp::SlotUpdateRegion {
+        slot_id: 3,
+        x: 7,
+        y: 11,
+        width: 3,
+        height: 5,
+        format: PixelFormat::R8,
+        pixels: pixels_r8.clone(),
+    };
+    let upd_enc = upd_r8.encode().unwrap();
+    assert_eq!(upd_enc.len(), 27 + 15);
+    assert_eq!(SceneOp::decode(&upd_enc).unwrap(), upd_r8);
+
+    // Wrong byte counts rejected on encode and decode: 4 B/px supplied for R8, 1 B/px for RGBA8.
+    assert!(matches!(
+        SceneOp::SlotUpdateRegion {
+            slot_id: 3,
+            x: 0,
+            y: 0,
+            width: 3,
+            height: 5,
+            format: PixelFormat::R8,
+            pixels: vec![0u8; 60],
+        }
+        .encode(),
+        Err(WireError::LengthMismatch {
+            expected: 15,
+            actual: 60
+        })
+    ));
+    assert!(matches!(
+        SceneOp::SlotUpdateRegion {
+            slot_id: 3,
+            x: 0,
+            y: 0,
+            width: 3,
+            height: 5,
+            format: PixelFormat::Rgba8,
+            pixels: pixels_r8,
+        }
+        .encode(),
+        Err(WireError::LengthMismatch {
+            expected: 60,
+            actual: 15
+        })
+    ));
+
+    // Craft raw SLOT_UPDATE_REGION with R8 format and 4 B/px payload -> rejected on decode.
+    let mut bad_raw = Vec::new();
+    bad_raw.extend_from_slice(&op::SLOT_UPDATE_REGION.to_le_bytes());
+    bad_raw.extend_from_slice(&3u32.to_le_bytes());
+    bad_raw.extend_from_slice(&0u32.to_le_bytes());
+    bad_raw.extend_from_slice(&0u32.to_le_bytes());
+    bad_raw.extend_from_slice(&2u32.to_le_bytes());
+    bad_raw.extend_from_slice(&2u32.to_le_bytes());
+    bad_raw.push(PixelFormat::R8 as u8);
+    bad_raw.extend_from_slice(&16u32.to_le_bytes());
+    bad_raw.extend_from_slice(&[0u8; 16]);
+    assert!(matches!(
+        SceneOp::decode(&bad_raw),
+        Err(WireError::LengthMismatch {
+            expected: 4,
+            actual: 16
+        })
+    ));
+
+    // ShmSurfaceDesc rejects PixelFormat::R8 on validate(), encode(), and raw decode().
+    let shm_r8 = ShmSurfaceDesc {
+        slot_id: 1,
+        width: 8,
+        height: 4,
+        stride: 32,
+        format: PixelFormat::R8,
+        dmg_x: 0,
+        dmg_y: 0,
+        dmg_w: 8,
+        dmg_h: 4,
+        segments: vec![GuestSgSeg {
+            gpa: 0x1000,
+            len: 128,
+        }],
+    };
+    assert!(matches!(
+        shm_r8.validate(),
+        Err(WireError::InvalidField(_))
+    ));
+    assert!(matches!(shm_r8.encode(), Err(WireError::InvalidField(_))));
+
+    // Raw decode with byte 16 = 5 (R8) rejected even with valid 4-byte-aligned stride & segments,
+    // AND rejected BEFORE segment allocation when nseg is huge.
+    let mut shm_raw = ShmSurfaceDesc {
+        format: PixelFormat::Rgba8,
+        ..shm_r8
+    }
+    .encode()
+    .unwrap();
+    shm_raw[16] = PixelFormat::R8 as u8;
+    assert!(matches!(
+        ShmSurfaceDesc::decode(&shm_raw),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut shm_bomb = shm_raw[..40].to_vec();
+    shm_bomb[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        ShmSurfaceDesc::decode(&shm_bomb),
+        Err(WireError::InvalidField(_))
+    ));
+}
+
+#[test]
+fn scene_op_glyph_run_roundtrip_and_hostile() {
+    let empty = SceneOp::NodeSetGlyphRun {
+        node_id: 100,
+        x: 12.5,
+        y: -4.25,
+        atlas_slot_id: 7,
+        atlas_width: 1024,
+        atlas_height: 512,
+        rgba: [0x11, 0x22, 0x33, 0xFF],
+        glyphs: vec![],
+    };
+    let empty_bytes = empty.encode().unwrap();
+    assert_eq!(empty_bytes.len(), GLYPH_RUN_HEADER_LEN);
+    assert_eq!(SceneOp::decode(&empty_bytes).unwrap(), empty);
+
+    let mixed = SceneOp::NodeSetGlyphRun {
+        node_id: 101,
+        x: 100.0,
+        y: 200.5,
+        atlas_slot_id: 9,
+        atlas_width: 1024,
+        atlas_height: 1024,
+        rgba: [0xF0, 0xE0, 0xD0, 0xCC],
+        glyphs: vec![
+            // Monochrome glyph in full 1024x1024 atlas
+            GlyphInstance {
+                dx: 0.0,
+                dy: 0.0,
+                atlas_u: 10,
+                atlas_v: 20,
+                atlas_w: 12,
+                atlas_h: 16,
+                bearing_x: 1.5,
+                bearing_y: -12.0,
+            },
+            // Color emoji glyph in half-dimension (512x512) paired RGBA8 atlas
+            GlyphInstance {
+                dx: 14.0,
+                dy: 0.0,
+                atlas_u: GLYPH_COLOR_FLAG | 480,
+                atlas_v: 480,
+                atlas_w: 32,
+                atlas_h: 32,
+                bearing_x: 0.0,
+                bearing_y: -28.0,
+            },
+            // Zero-size space glyph
+            GlyphInstance {
+                dx: 48.0,
+                dy: 0.0,
+                atlas_u: 0,
+                atlas_v: 0,
+                atlas_w: 0,
+                atlas_h: 0,
+                bearing_x: 0.0,
+                bearing_y: 0.0,
+            },
+        ],
+    };
+    let mixed_bytes = mixed.encode().unwrap();
+    assert_eq!(
+        mixed_bytes.len(),
+        GLYPH_RUN_HEADER_LEN + 3 * GLYPH_INSTANCE_LEN
+    );
+    assert_eq!(u16::from_le_bytes([mixed_bytes[0], mixed_bytes[1]]), op::NODE_SET_GLYPH_RUN);
+    assert_eq!(
+        u32::from_le_bytes([mixed_bytes[30], mixed_bytes[31], mixed_bytes[32], mixed_bytes[33]]),
+        3
+    );
+    assert_eq!(SceneOp::decode(&mixed_bytes).unwrap(), mixed);
+
+    // Round-trip via GuestMessage::Op(to_op_record).
+    let msg = GuestMessage::Op(mixed.to_op_record().unwrap());
+    let mut wire = Vec::new();
+    msg.write_to(&mut wire).unwrap();
+    match GuestMessage::read_from(&mut IoCursor::new(&wire))
+        .unwrap()
+        .unwrap()
+    {
+        GuestMessage::Op(rec) => assert_eq!(rec.decode_scene_op().unwrap(), mixed),
+        other => panic!("expected GuestMessage::Op, got {other:?}"),
+    }
+
+    // Hostile decode checks: truncated header, trailing byte, pre-alloc OOM bombs.
+    assert!(matches!(
+        SceneOp::decode(&empty_bytes[..GLYPH_RUN_HEADER_LEN - 1]),
+        Err(WireError::Truncated { .. })
+    ));
+    let mut extra = mixed_bytes.clone();
+    extra.push(0);
+    assert!(matches!(
+        SceneOp::decode(&extra),
+        Err(WireError::LengthMismatch { .. })
+    ));
+
+    let mut bomb_over = empty_bytes.clone();
+    bomb_over[30..34].copy_from_slice(&((MAX_GLYPH_RUN_GLYPHS as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        SceneOp::decode(&bomb_over),
+        Err(WireError::InvalidField(_))
+    ));
+
+    let mut bomb_max = empty_bytes.clone();
+    bomb_max[30..34].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        SceneOp::decode(&bomb_max),
+        Err(WireError::InvalidField(_))
+    ));
+
+    let mut bomb_missing = empty_bytes.clone();
+    bomb_missing[30..34].copy_from_slice(&(MAX_GLYPH_RUN_GLYPHS as u32).to_le_bytes());
+    assert!(matches!(
+        SceneOp::decode(&bomb_missing),
+        Err(WireError::LengthMismatch { .. })
+    ));
+
+    // Validation rejects: non-finite / out-of-range coords, atlas dims, mono/color sub-rect, overflow.
+    let ok_glyph = GlyphInstance {
+        dx: 0.0,
+        dy: 0.0,
+        atlas_u: 0,
+        atlas_v: 0,
+        atlas_w: 8,
+        atlas_h: 8,
+        bearing_x: 0.0,
+        bearing_y: 0.0,
+    };
+    let mk = |x: f32, y: f32, aw: u32, ah: u32, glyphs: Vec<GlyphInstance>| {
+        SceneOp::NodeSetGlyphRun {
+            node_id: 1,
+            x,
+            y,
+            atlas_slot_id: 1,
+            atlas_width: aw,
+            atlas_height: ah,
+            rgba: [0, 0, 0, 255],
+            glyphs,
+        }
+    };
+    for bad in [
+        mk(f32::NAN, 0.0, 256, 256, vec![ok_glyph]),
+        mk(0.0, f32::INFINITY, 256, 256, vec![ok_glyph]),
+        mk(MAX_SCENE_COORD + 1.0, 0.0, 256, 256, vec![ok_glyph]),
+        mk(0.0, -(MAX_SCENE_COORD + 1.0), 256, 256, vec![ok_glyph]),
+        mk(0.0, 0.0, 0, 256, vec![]),
+        mk(0.0, 0.0, 256, 0, vec![]),
+        mk(0.0, 0.0, MAX_SURFACE_DIM + 1, 256, vec![]),
+        mk(0.0, 0.0, 256, MAX_SURFACE_DIM + 1, vec![]),
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                dx: f32::NAN,
+                ..ok_glyph
+            }],
+        ),
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                dy: MAX_SCENE_COORD + 1.0,
+                ..ok_glyph
+            }],
+        ),
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                bearing_x: f32::NEG_INFINITY,
+                ..ok_glyph
+            }],
+        ),
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                bearing_y: MAX_SCENE_COORD + 1.0,
+                ..ok_glyph
+            }],
+        ),
+        // Mono exceeds atlas_width / atlas_height
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                atlas_u: 250,
+                atlas_w: 7,
+                ..ok_glyph
+            }],
+        ),
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                atlas_v: 250,
+                atlas_h: 7,
+                ..ok_glyph
+            }],
+        ),
+        // Color glyph exceeds half-dims (256/2 = 128) even though <= 256!
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                atlas_u: GLYPH_COLOR_FLAG | 121,
+                atlas_w: 8,
+                ..ok_glyph
+            }],
+        ),
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                atlas_u: GLYPH_COLOR_FLAG,
+                atlas_v: 121,
+                atlas_h: 8,
+                ..ok_glyph
+            }],
+        ),
+        // Color glyph on 1x1 atlas -> eff_w = 0, w = 1 rejected
+        mk(
+            0.0,
+            0.0,
+            1,
+            1,
+            vec![GlyphInstance {
+                atlas_u: GLYPH_COLOR_FLAG,
+                atlas_w: 1,
+                atlas_h: 0,
+                ..ok_glyph
+            }],
+        ),
+        // Exceeds MAX_GLYPH_RUN_GLYPHS
+        mk(0.0, 0.0, 256, 256, vec![ok_glyph; MAX_GLYPH_RUN_GLYPHS + 1]),
+    ] {
+        assert!(bad.validate().is_err(), "expected error for {bad:?}");
+    }
+
+    // Integer overflow checks on u + w and v + h.
+    assert!(matches!(
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                atlas_u: GLYPH_COLOR_FLAG | 0x7FFF_FFFF,
+                atlas_w: u32::MAX,
+                ..ok_glyph
+            }]
+        )
+        .validate(),
+        Err(WireError::Overflow(_))
+    ));
+    assert!(matches!(
+        mk(
+            0.0,
+            0.0,
+            256,
+            256,
+            vec![GlyphInstance {
+                atlas_v: u32::MAX,
+                atlas_h: 1,
+                ..ok_glyph
+            }]
+        )
+        .validate(),
+        Err(WireError::Overflow(_))
+    ));
+}
+
+#[test]
+fn scene_op_texture_persp_roundtrip_and_hostile() {
+    // 1. Projective 3D tilted quad with clip: Some(...)
+    let tilted = SceneOp::NodeSetTexturePersp {
+        node_id: 200,
+        slot_id: 4,
+        homography: [
+            160.0, 12.0, 24.0, // row 0
+            -8.0, 120.0, 32.0, // row 1
+            0.25, -0.1, 1.0, // row 2 (W >= 0.9 at all 4 corners)
+        ],
+        uv_rect: [0.125, 0.25, 0.875, 0.75],
+        opacity: 0.85,
+        clip: Some([10.0, 20.0, 300.0, 240.0]),
+    };
+    let tilted_bytes = tilted.encode().unwrap();
+    assert_eq!(tilted_bytes.len(), NODE_SET_TEXTURE_PERSP_LEN);
+    assert_eq!(
+        u16::from_le_bytes([tilted_bytes[0], tilted_bytes[1]]),
+        op::NODE_SET_TEXTURE_PERSP
+    );
+    assert_eq!(SceneOp::decode(&tilted_bytes).unwrap(), tilted);
+
+    // 2. Full HD 1920x1080 quad with clip: None -> bytes 66..83 must all be 0.
+    let hd = SceneOp::NodeSetTexturePersp {
+        node_id: 201,
+        slot_id: 5,
+        homography: [1920.0, 0.0, 0.0, 0.0, 1080.0, 0.0, 0.0, 0.0, 1.0],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        opacity: 1.0,
+        clip: None,
+    };
+    let hd_bytes = hd.encode().unwrap();
+    assert_eq!(hd_bytes.len(), NODE_SET_TEXTURE_PERSP_LEN);
+    assert!(hd_bytes[66..83].iter().all(|&b| b == 0));
+    assert_eq!(SceneOp::decode(&hd_bytes).unwrap(), hd);
+
+    // Round-trip via GuestMessage::Op(to_op_record).
+    let msg = GuestMessage::Op(tilted.to_op_record().unwrap());
+    let mut wire = Vec::new();
+    msg.write_to(&mut wire).unwrap();
+    match GuestMessage::read_from(&mut IoCursor::new(&wire))
+        .unwrap()
+        .unwrap()
+    {
+        GuestMessage::Op(rec) => assert_eq!(rec.decode_scene_op().unwrap(), tilted),
+        other => panic!("expected GuestMessage::Op, got {other:?}"),
+    }
+
+    // 3. Negative-determinant horizontal flip + degenerate UV edge accepted.
+    let flipped = SceneOp::NodeSetTexturePersp {
+        node_id: 202,
+        slot_id: 5,
+        homography: [-100.0, 0.0, 100.0, 0.0, 50.0, 0.0, 0.0, 0.0, 1.0],
+        uv_rect: [0.5, 0.0, 0.5, 1.0],
+        opacity: 0.5,
+        clip: Some([0.0, 0.0, 0.0, 50.0]),
+    };
+    assert_eq!(SceneOp::decode(&flipped.encode().unwrap()).unwrap(), flipped);
+
+    // 4. Boundary W == 1e-3_f32 (f64::from(1e-3_f32) > 1e-3_f64) accepted; below rejected.
+    let w_ok = SceneOp::NodeSetTexturePersp {
+        node_id: 203,
+        slot_id: 5,
+        homography: [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1e-3_f32],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        opacity: 1.0,
+        clip: None,
+    };
+    assert!(w_ok.validate().is_ok());
+    let w_below = SceneOp::NodeSetTexturePersp {
+        node_id: 203,
+        slot_id: 5,
+        homography: [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0009999999_f32],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        opacity: 1.0,
+        clip: None,
+    };
+    assert!(w_below.validate().is_err());
+
+    // 5. Boundary |h[6..9]| == 64.0 and |h[0..6]| == 2_097_152.0 (with h[8] = 64.0) accepted.
+    let bound_ok = SceneOp::NodeSetTexturePersp {
+        node_id: 204,
+        slot_id: 5,
+        homography: [
+            MAX_TEXTURE_PERSP_HOMOG_XY,
+            0.0,
+            0.0,
+            0.0,
+            MAX_TEXTURE_PERSP_HOMOG_XY,
+            0.0,
+            0.0,
+            0.0,
+            MAX_TEXTURE_PERSP_PROJ,
+        ],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        opacity: 1.0,
+        clip: None,
+    };
+    assert!(bound_ok.validate().is_ok());
+
+    // Hostile decode checks: truncated (82 B), trailing (84 B), has_clip = 2, non-zero ignored clip bytes when has_clip = 0.
+    assert!(matches!(
+        SceneOp::decode(&hd_bytes[..NODE_SET_TEXTURE_PERSP_LEN - 1]),
+        Err(WireError::LengthMismatch { .. })
+    ));
+    let mut hd_extra = hd_bytes.clone();
+    hd_extra.push(0);
+    assert!(matches!(
+        SceneOp::decode(&hd_extra),
+        Err(WireError::LengthMismatch { .. })
+    ));
+    let mut bad_hc = hd_bytes.clone();
+    bad_hc[66] = 2;
+    assert!(matches!(
+        SceneOp::decode(&bad_hc),
+        Err(WireError::InvalidField(_))
+    ));
+    let mut nonzero_ignored_clip = hd_bytes.clone();
+    nonzero_ignored_clip[67..71].copy_from_slice(&999.0f32.to_le_bytes());
+    assert_eq!(SceneOp::decode(&nonzero_ignored_clip).unwrap(), hd);
+
+    // Validation rejects (1-to-1 mirror of fresco_protocol::TexturePerspParams::validate()).
+    let mk = |h: [f32; 9], uv: [f32; 4], opacity: f32, clip: Option<[f32; 4]>| {
+        SceneOp::NodeSetTexturePersp {
+            node_id: 1,
+            slot_id: 1,
+            homography: h,
+            uv_rect: uv,
+            opacity,
+            clip,
+        }
+    };
+    let ok_h = [100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0];
+    let ok_uv = [0.0, 0.0, 1.0, 1.0];
+    for bad in [
+        // Non-finite
+        mk([f32::NAN, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], ok_uv, 1.0, None),
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, f32::INFINITY], ok_uv, 1.0, None),
+        mk(ok_h, [f32::NAN, 0.0, 1.0, 1.0], 1.0, None),
+        mk(ok_h, ok_uv, f32::NAN, None),
+        mk(ok_h, ok_uv, 1.0, Some([0.0, f32::INFINITY, 10.0, 10.0])),
+        // |h[6..9]| > 64.0
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, MAX_TEXTURE_PERSP_PROJ + 0.5], ok_uv, 1.0, None),
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, MAX_TEXTURE_PERSP_PROJ + 0.5, 0.0, 1.0], ok_uv, 1.0, None),
+        // |h[0..6]| > MAX_TEXTURE_PERSP_HOMOG_XY
+        mk([MAX_TEXTURE_PERSP_HOMOG_XY + 1.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 64.0], ok_uv, 1.0, None),
+        // Singular / rank-2 / near-singular (det = 1/16384 < 1/4096)
+        mk([1.0, 2.0, 0.0, 2.0, 4.0, 0.0, 0.0, 0.0, 1.0], ok_uv, 1.0, None),
+        mk([1.0 / 128.0, 0.0, 0.0, 0.0, 1.0 / 128.0, 0.0, 0.0, 0.0, 1.0], ok_uv, 1.0, None),
+        // Vanishing plane at corners
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0], ok_uv, 1.0, None),
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, -0.1], ok_uv, 1.0, None),
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 5e-4], ok_uv, 1.0, None),
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, -0.6, -0.6, 1.0], ok_uv, 1.0, None),
+        mk([100.0, 0.0, 0.0, 0.0, 100.0, 0.0, -1.0, 0.0, 1.0], ok_uv, 1.0, None),
+        // Projected corner past +-32_768 even though |h[0..6]| <= MAX_HOMOG_XY
+        mk([10.0, 0.0, 400.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.01], ok_uv, 1.0, None),
+        // Invalid / inverted uv_rect
+        mk(ok_h, [-0.1, 0.0, 1.0, 1.0], 1.0, None),
+        mk(ok_h, [0.0, 0.0, 1.1, 1.0], 1.0, None),
+        mk(ok_h, [0.6, 0.0, 0.4, 1.0], 1.0, None),
+        mk(ok_h, [0.0, 0.7, 1.0, 0.2], 1.0, None),
+        // Invalid opacity
+        mk(ok_h, ok_uv, -0.01, None),
+        mk(ok_h, ok_uv, 1.01, None),
+        // Invalid / inverted clip
+        mk(ok_h, ok_uv, 1.0, Some([-32_769.0, 0.0, 10.0, 10.0])),
+        mk(ok_h, ok_uv, 1.0, Some([20.0, 0.0, 10.0, 10.0])),
+        mk(ok_h, ok_uv, 1.0, Some([0.0, 20.0, 10.0, 10.0])),
+    ] {
+        assert!(bad.validate().is_err(), "expected error for {bad:?}");
+    }
+
+    // Next unused opcode 0x001D returns unsupported SceneOp opcode.
+    assert!(matches!(
+        SceneOp::decode(&0x001Du16.to_le_bytes()),
+        Err(WireError::InvalidField("unsupported SceneOp opcode"))
+    ));
+}
+
+#[test]
+fn slot_update_region_record_bound_and_prealloc_checks() {
+    let mk_header = |x: u32, y: u32, width: u32, height: u32, format: PixelFormat, plen: u32| {
+        let mut hdr = Vec::with_capacity(27);
+        hdr.extend_from_slice(&op::SLOT_UPDATE_REGION.to_le_bytes());
+        hdr.extend_from_slice(&1u32.to_le_bytes()); // slot_id
+        hdr.extend_from_slice(&x.to_le_bytes());
+        hdr.extend_from_slice(&y.to_le_bytes());
+        hdr.extend_from_slice(&width.to_le_bytes());
+        hdr.extend_from_slice(&height.to_le_bytes());
+        hdr.push(format as u8);
+        hdr.extend_from_slice(&plen.to_le_bytes());
+        assert_eq!(hdr.len(), 27);
+        hdr
+    };
+
+    // 1. Accepted near-maximum boundary: 2537 x 6613 R8 = 16_777_181 B <= MAX_RECORD_BYTES - 28.
+    let ok_len = 2537usize * 6613usize;
+    assert_eq!(ok_len, 16_777_181);
+    assert!(ok_len <= MAX_RECORD_BYTES - 28);
+    let ok_op = SceneOp::SlotUpdateRegion {
+        slot_id: 7,
+        x: 3,
+        y: 5,
+        width: 2537,
+        height: 6613,
+        format: PixelFormat::R8,
+        pixels: vec![0xA5u8; ok_len],
+    };
+    assert!(ok_op.validate().is_ok());
+    let ok_raw = ok_op.encode().expect("2537x6613 R8 must encode");
+    assert_eq!(ok_raw.len(), 27 + ok_len);
+    let ok_rec = Record::new(tag::OP, ok_raw.clone()).expect("2537x6613 R8 must fit Record");
+    assert_eq!(1 + ok_rec.body.len(), 28 + ok_len);
+    assert_eq!(SceneOp::decode(&ok_raw).expect("2537x6613 R8 must decode"), ok_op);
+
+    // 2. Exact first oversize boundary: 3289 x 5101 R8 = 16_777_189 B == MAX_RECORD_BYTES - 27.
+    let over1_len = 3289usize * 5101usize;
+    assert_eq!(over1_len, MAX_RECORD_BYTES - 27);
+    let over1_op = SceneOp::SlotUpdateRegion {
+        slot_id: 1,
+        x: 0,
+        y: 0,
+        width: 3289,
+        height: 5101,
+        format: PixelFormat::R8,
+        pixels: vec![0u8; over1_len],
+    };
+    assert!(matches!(
+        over1_op.validate(),
+        Err(WireError::RecordLength(16_777_217))
+    ));
+    assert!(matches!(
+        over1_op.encode(),
+        Err(WireError::RecordLength(16_777_217))
+    ));
+    let mut over1_raw = mk_header(0, 0, 3289, 5101, PixelFormat::R8, over1_len as u32);
+    // Truncated 27-byte header must reject immediately before any allocation.
+    assert!(matches!(
+        SceneOp::decode(&over1_raw),
+        Err(WireError::RecordLength(16_777_217))
+    ));
+    // Full 16_777_216-byte raw body must also reject with RecordLength(16_777_217).
+    over1_raw.resize(27 + over1_len, 0);
+    assert!(matches!(
+        SceneOp::decode(&over1_raw),
+        Err(WireError::RecordLength(16_777_217))
+    ));
+    assert!(matches!(
+        Record::new(tag::OP, over1_raw),
+        Err(WireError::RecordLength(16_777_217))
+    ));
+
+    // 3. 4096 x 4096 R8 = 16_777_216 B == MAX_RECORD_BYTES (raw body 16_777_243 B).
+    let over2_len = 4096usize * 4096usize;
+    assert_eq!(over2_len, MAX_RECORD_BYTES);
+    let over2_op = SceneOp::SlotUpdateRegion {
+        slot_id: 1,
+        x: 0,
+        y: 0,
+        width: 4096,
+        height: 4096,
+        format: PixelFormat::R8,
+        pixels: vec![0u8; over2_len],
+    };
+    assert!(matches!(
+        over2_op.validate(),
+        Err(WireError::RecordLength(16_777_244))
+    ));
+    assert!(matches!(
+        over2_op.encode(),
+        Err(WireError::RecordLength(16_777_244))
+    ));
+    let mut over2_raw = mk_header(0, 0, 4096, 4096, PixelFormat::R8, over2_len as u32);
+    assert!(matches!(
+        SceneOp::decode(&over2_raw),
+        Err(WireError::RecordLength(16_777_244))
+    ));
+    over2_raw.resize(27 + over2_len, 0);
+    assert!(matches!(
+        SceneOp::decode(&over2_raw),
+        Err(WireError::RecordLength(16_777_244))
+    ));
+
+    // 4. Truncated 27-byte header hostile pre-allocation bombs:
+    //    - 8192 x 8192 R8 (64 MiB) -> RecordLength(67_108_892)
+    //    - width = 8193, height = 1 (out of MAX_SURFACE_DIM) -> InvalidField
+    //    - width = 0, height = 1 -> InvalidField
+    //    - valid 1x1 dims with plen > MAX_RECORD_BYTES - 28 -> RecordLength
+    let hdr_64m = mk_header(0, 0, 8192, 8192, PixelFormat::R8, 8192 * 8192);
+    assert!(matches!(
+        SceneOp::decode(&hdr_64m),
+        Err(WireError::RecordLength(67_108_892))
+    ));
+    let hdr_bad_dim = mk_header(0, 0, MAX_SURFACE_DIM + 1, 1, PixelFormat::R8, MAX_SURFACE_DIM + 1);
+    assert!(matches!(
+        SceneOp::decode(&hdr_bad_dim),
+        Err(WireError::InvalidField(_))
+    ));
+    let hdr_zero_dim = mk_header(0, 0, 0, 1, PixelFormat::R8, 0);
+    assert!(matches!(
+        SceneOp::decode(&hdr_zero_dim),
+        Err(WireError::InvalidField(_))
+    ));
+    let hdr_huge_plen = mk_header(0, 0, 1, 1, PixelFormat::R8, (MAX_RECORD_BYTES - 27) as u32);
+    assert!(matches!(
+        SceneOp::decode(&hdr_huge_plen),
+        Err(WireError::RecordLength(16_777_217))
+    ));
+    let hdr_max_plen = mk_header(0, 0, 1, 1, PixelFormat::R8, u32::MAX);
+    assert!(matches!(
+        SceneOp::decode(&hdr_max_plen),
+        Err(WireError::RecordLength(_)) | Err(WireError::Overflow(_))
+    ));
+
+    // 5. Checked x + width and y + height overflow checks across validate(), encode(), and decode().
+    let x_ovf = SceneOp::SlotUpdateRegion {
+        slot_id: 1,
+        x: u32::MAX,
+        y: 0,
+        width: 1,
+        height: 1,
+        format: PixelFormat::R8,
+        pixels: vec![0u8; 1],
+    };
+    assert!(matches!(x_ovf.validate(), Err(WireError::Overflow(_))));
+    assert!(matches!(x_ovf.encode(), Err(WireError::Overflow(_))));
+    let mut x_ovf_raw = mk_header(u32::MAX, 0, 1, 1, PixelFormat::R8, 1);
+    x_ovf_raw.push(0);
+    assert!(matches!(SceneOp::decode(&x_ovf_raw), Err(WireError::Overflow(_))));
+
+    let y_ovf = SceneOp::SlotUpdateRegion {
+        slot_id: 1,
+        x: 0,
+        y: u32::MAX,
+        width: 1,
+        height: 1,
+        format: PixelFormat::R8,
+        pixels: vec![0u8; 1],
+    };
+    assert!(matches!(y_ovf.validate(), Err(WireError::Overflow(_))));
+    assert!(matches!(y_ovf.encode(), Err(WireError::Overflow(_))));
+    let mut y_ovf_raw = mk_header(0, u32::MAX, 1, 1, PixelFormat::R8, 1);
+    y_ovf_raw.push(0);
+    assert!(matches!(SceneOp::decode(&y_ovf_raw), Err(WireError::Overflow(_))));
 }
