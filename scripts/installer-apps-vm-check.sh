@@ -1,7 +1,8 @@
 #!/bin/sh
 # installer-apps-vm-check.sh: an installed Atrium comes up to its login screen
 # with a network address, lets its person choose a passcode and sign in with it
-# to a desktop, locks and unlocks, and runs Windows apps, with nothing loaded or started by hand
+# to a desktop, locks and unlocks, shares it with a second person, and runs
+# Windows apps, with nothing loaded or started by hand
 # (docs/spec/conditor.md §5.6-§5.8, §6.2, docs/spec/peregrinus.md §10.20, §12). What
 # a person does there is typed on an emulated USB keyboard.
 #
@@ -35,7 +36,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 50
+gate_begin installer-apps 55
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -403,6 +404,49 @@ keys "text:$PASS" ret
 await 40 "! pgrep -qx vestibulum"
 check "the passcode opens it again, and no other screen follows" "0 0 1" \
     "$(got "cat $LOCKFILE 2>/dev/null | grep -c .; pgrep -x vestibulum | wc -l; pgrep -x forum-wm | wc -l" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+
+# A second person, with an account made by hand. They sign in and out as
+# Vestibulum does it, over its socket and with the uid it runs as, so that
+# nothing here depends on how a screen for two looks.
+OTHER=guest2 OPASS=Copper-Kettle-17
+got "echo $OPASS | pw useradd $OTHER -m -s /usr/sbin/nologin -h 0" > /dev/null
+tell() { got "printf '%s\n' '$1' | chroot -u \$(awk '\$2 == \"_login\" && \$3 == \"org.atrium.vestibulum\" {print \$1; exit}' /var/run/atrium/app-registry) / nc -U -w 120 /atrium/sockets/ostiarius/ostiarius.sock" | tee -a "$W/two.log"; }
+signin() { tell "{\"op\":\"login\",\"user\":\"$1\",\"password\":\"$2\",\"frontend\":\"gui\"}"; }
+# In the guest: pids P PROGRAM is P's process of that name; parts P all their
+# desktop's; jails P the jails those are in.
+"$V" 'cat > /var/gate/parts.sh' <<'SH'
+pids() { for u in $(awk -v p="$1" '$2 == p && $4 == "session" {print $1}' /var/run/atrium/app-registry); do pgrep -u $u -x $2; done; }
+parts() { for n in forum-wm forum-bar forum-dock; do pids $1 $n; done; }
+jails() { for i in $(parts $1); do ps -o jid= -p $i; done | sort -u | while read j; do jls -j $j name; done; }
+SH
+G=". /var/gate/parts.sh"
+got "$G; parts atrium" > "$W/one.log"
+signin $OTHER $OPASS > /dev/null
+await 60 "$G; [ \$(parts $OTHER | wc -l) = 3 ]"
+check "a second person signs in beside the first, each with a desktop in jails of their own" "$OTHER same 3 6" \
+    "$(got "cat $SEAT") $(got "$G; parts atrium" | cmp -s - "$W/one.log" && echo same) $(got "$G; parts $OTHER | wc -l; { jails atrium; jails $OTHER; } | sort -u | wc -l" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+got "$G; parts $OTHER" > "$W/two-other.log"
+got "$G; kill -9 \$(pids atrium forum-dock)" > /dev/null
+await 30 "grep -q 'forum-dock of atrium.s session ended.*when they are back' /var/log/atrium/atrium-ostiarius.log"
+check "a dock that crashes for the one who is away leaves the desktop in front alone, and waits" "same 0 2" \
+    "$(got "$G; parts $OTHER" | cmp -s - "$W/two-other.log" && echo same) $(got "$G; pids atrium forum-dock | wc -l; parts atrium | wc -l" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+got "$G; parts atrium" > "$W/two-one.log"
+got "$G; kill -9 \$(pids $OTHER forum-dock)" > /dev/null
+await 40 "$G; [ -n \"\$(pids $OTHER forum-dock)\" ]"
+got "$G; parts $OTHER" > "$W/two-other2.log"
+check "one that crashes for the one in front comes back, and nothing of the other's is touched" "3 2 same" \
+    "$(wc -l < "$W/two-other2.log" | tr -d ' ') $(grep -cxF -f "$W/two-other.log" "$W/two-other2.log") $(got "$G; parts atrium" | cmp -s - "$W/two-one.log" && echo same)"
+signin atrium "$PASS" > /dev/null
+await 40 "$G; [ -n \"\$(pids atrium forum-dock)\" ]"
+got "$G; parts atrium" > "$W/two-one2.log"
+check "the first person gets their dock back with the seat, and keeps the rest" "atrium 3 2 same" \
+    "$(got "cat $SEAT") $(wc -l < "$W/two-one2.log" | tr -d ' ') $(grep -cxF -f "$W/one.log" "$W/two-one2.log") $(got "$G; parts $OTHER" | cmp -s - "$W/two-other2.log" && echo same)"
+signin $OTHER $OPASS > /dev/null; tell '{"op":"logout"}' > /dev/null
+await 40 "$G; [ \$(parts $OTHER | wc -l) = 0 ] && pgrep -qx vestibulum"
+signin atrium "$PASS" > /dev/null
+got 'pkill -x vestibulum; sleep 3' > /dev/null
+check "and one's sign-out ends their own desktop only" "atrium 0 same 0" \
+    "$(got "cat $SEAT; $G; parts $OTHER | wc -l" | tr '\n' ' ' | tr -s ' ')$(got "$G; parts atrium" | cmp -s - "$W/two-one2.log" && echo same) $(got "mount -p | grep -c 'jails/org.atrium.forum-dock-'\$(awk '\$2 == \"$OTHER\" && \$3 == \"org.atrium.forum-dock\" {print \$1; exit}' /var/run/atrium/app-registry)")"
 
 # ── 5. Controls ─────────────────────────────────────────────────────────────
 # /boot is mounted read-only, so the unsigned module is a copy elsewhere. The

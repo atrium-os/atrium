@@ -54,13 +54,31 @@ pub struct LaunchSpec {
     pub caps: Vec<&'static str>,
 }
 
+/// The jail of one launch. A person's have names of their own: of two people
+/// signed in, each has a dock (docs/spec/ostiarius-privsep.md §2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Jail {
+    pub name: String,
+    /// Its process, which says which launch it is. Not the jail's number: jaild
+    /// answers 0 for that when it starts a program in a jail.
+    pub pid: i32,
+}
+
+impl Jail {
+    /// The login or lock screen's, whichever launch: the name is the machine's.
+    /// No program is process 0, so waiting for the end of this one waits for nothing.
+    fn screen() -> Jail {
+        Jail { name: jail_name(VESTIBULUM), pid: 0 }
+    }
+}
+
 /// The launcher seam — the only thing that reaches the TCB. Production:
 /// [`JaildLauncher`] (verify → allocate → register → jaild). Tests: a recorder.
 pub trait Launcher {
-    /// Request a jailed launch; returns the pid jaild reports.
-    fn launch(&mut self, spec: &LaunchSpec) -> Result<i32, String>;
-    /// Tear a previously-launched app down (best-effort).
-    fn teardown(&mut self, app_id: &str) -> Result<(), String>;
+    /// Request a jailed launch; returns the jail it got.
+    fn launch(&mut self, spec: &LaunchSpec) -> Result<Jail, String>;
+    /// Tear down the jail called `jail` (best-effort).
+    fn teardown(&mut self, jail: &str) -> Result<(), String>;
     /// `user` is logging out: their apps and workspaces stop and their app
     /// overlays are unmounted before their Arca locks (tessera-encryption.md
     /// E6). The default (demo launchers) has nothing to stop.
@@ -252,6 +270,8 @@ const VESTIBULUM: &str = "org.atrium.vestibulum";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launched {
     pub app_id: String,
+    /// The jail to wait for; one that is gone if the launch failed.
+    pub jail: Jail,
     /// Which launch: every one counts up, whatever it launched.
     pub nth: u64,
     /// How long to wait before it is launched again when it ends: longer
@@ -293,6 +313,11 @@ impl Run {
 struct Part {
     spec: LaunchSpec,
     run: Run,
+    /// Its jail; the last one it had, once that has ended.
+    jail: Jail,
+    /// It ended while somebody else was in front, and is launched again when
+    /// its person is back.
+    down: bool,
 }
 
 /// The doorkeeper.
@@ -524,34 +549,34 @@ impl<L: Launcher> Ostiarius<L> {
     }
 
     /// Boot: request jaild to launch the login UI (vestibulum). No session yet.
-    pub fn boot(&mut self) -> Result<i32, String> {
+    pub fn boot(&mut self) -> Result<Jail, String> {
         // One from before this process was started again: its jail ended with
         // the sign-in, or still runs, and its mounts are in the way either way.
-        self.clear(VESTIBULUM);
+        self.clear(&Jail::screen().name);
         self.open_screen(None)
     }
 
     /// One launch, of something that ended early `early` times in a row.
-    fn run(&mut self, spec: &LaunchSpec, early: u32) -> (Run, Result<i32, String>) {
+    fn run(&mut self, spec: &LaunchSpec, early: u32) -> (Run, Result<Jail, String>) {
         self.launches += 1;
         let run = Run { nth: self.launches, since: std::time::Instant::now(), early };
         (run, self.launcher.launch(spec))
     }
 
-    fn watch(&self, app_id: &str, run: Run) {
+    fn watch(&self, app_id: &str, jail: Jail, run: Run) {
         if let Some(watch) = &self.watch {
-            watch(Launched { app_id: app_id.into(), nth: run.nth, pause: run.pause() });
+            watch(Launched { app_id: app_id.into(), jail, nth: run.nth, pause: run.pause() });
         }
     }
 
     /// Launch Vestibulum, whose last jail is gone: the login screen, or the
     /// lock screen over `locked`'s session.
-    fn open_screen(&mut self, locked: Option<&str>) -> Result<i32, String> {
+    fn open_screen(&mut self, locked: Option<&str>) -> Result<Jail, String> {
         let mut v = spec(VESTIBULUM, "_login", "vestibulum", &[], vec!["graphics"]);
         v.for_person = locked.map(str::to_string);
         let (run, r) = self.run(&v, self.screen.map_or(0, |s| s.early));
         self.screen = Some(run);
-        self.watch(VESTIBULUM, run);
+        self.watch(VESTIBULUM, r.clone().unwrap_or_else(|_| Jail::screen()), run);
         r
     }
 
@@ -578,36 +603,51 @@ impl<L: Launcher> Ostiarius<L> {
         if active.is_some() && !locked {
             // Its jail, mounts and process entry are of no use to anyone.
             self.screen = None;
-            return self.launcher.teardown(VESTIBULUM);
+            return self.launcher.teardown(&Jail::screen().name);
         }
         if let Some(s) = &mut self.screen {
             s.early = s.early_now();
         }
         eprintln!("ostiarius: the {} screen ended: opening another", if active.is_some() { "lock" } else { "login" });
-        self.clear(VESTIBULUM);
+        self.clear(&Jail::screen().name);
         self.open_screen(active.as_deref()).map(|_| ())
     }
 
     /// Part `i` of `human`'s session has ended, which it never does by
     /// itself: launch it again, with their apps left as they are. This goes
-    /// on until they sign out, locked and switched away from too.
+    /// on until they sign out, locked too. While somebody else is in front it
+    /// waits until they are back: a window manager launched now would take
+    /// the sockets of the one in front (forum.md §3).
     fn part_ended(&mut self, human: &str, i: usize) -> Result<(), String> {
+        let in_front = self.active_human().as_deref() == Some(human);
+        let Some(part) = self.sessions.get_mut(human).and_then(|parts| parts.get_mut(i)) else { return Ok(()) };
+        part.run.early = part.run.early_now();
+        part.down = true;
+        let (app_id, jail) = (part.spec.app_id.clone(), part.jail.name.clone());
+        eprintln!("ostiarius: {app_id} of {human}'s session ended: launching it again{}",
+            if in_front { "" } else { " when they are back" });
+        self.clear(&jail);
+        if in_front { self.launch_part(human, i) } else { Ok(()) }
+    }
+
+    /// Launch part `i` of `human`'s session, which has ended, again.
+    fn launch_part(&mut self, human: &str, i: usize) -> Result<(), String> {
         let Some(part) = self.sessions.get(human).and_then(|parts| parts.get(i)) else { return Ok(()) };
-        let (spec, early) = (part.spec.clone(), part.run.early_now());
-        eprintln!("ostiarius: {} of {human}'s session ended: launching it again", spec.app_id);
-        self.clear(&spec.app_id);
-        let (run, r) = self.run(&spec, early);
-        if let Some(part) = self.sessions.get_mut(human).and_then(|parts| parts.get_mut(i)) {
-            part.run = run;
-        }
-        self.watch(&spec.app_id, run);
-        r.map(|_| ())
+        let spec = part.spec.clone();
+        let (run, r) = self.run(&spec, part.run.early);
+        let Some(part) = self.sessions.get_mut(human).and_then(|parts| parts.get_mut(i)) else { return Ok(()) };
+        part.run = run;
+        part.down = false;
+        let r = r.map(|jail| part.jail = jail);
+        let jail = part.jail.clone();
+        self.watch(&spec.app_id, jail, run);
+        r
     }
 
     /// What is left of one that ended goes: its jail, its mounts.
-    fn clear(&mut self, app_id: &str) {
-        if let Err(e) = self.launcher.teardown(app_id) {
-            eprintln!("ostiarius: the jail of {app_id} could not be cleared, its mounts may stop the next launch: {e}");
+    fn clear(&mut self, jail: &str) {
+        if let Err(e) = self.launcher.teardown(jail) {
+            eprintln!("ostiarius: the jail {jail} could not be cleared, its mounts may stop the next launch: {e}");
         }
     }
 
@@ -651,12 +691,12 @@ impl<L: Launcher> Ostiarius<L> {
             // recording only what actually launched (so teardown matches).
             for s in session_layer(human, frontend) {
                 match self.run(&s, 0) {
-                    (run, Ok(_)) => {
+                    (run, Ok(jail)) => {
                         // A shell that ends was left by the person.
                         if frontend == Frontend::Gui {
-                            self.watch(&s.app_id, run);
+                            self.watch(&s.app_id, jail.clone(), run);
                         }
-                        parts.push(Part { spec: s, run });
+                        parts.push(Part { spec: s, run, jail, down: false });
                     }
                     (_, Err(e)) => eprintln!("ostiarius: session component {} failed: {e}", s.app_id),
                 }
@@ -665,6 +705,14 @@ impl<L: Launcher> Ostiarius<L> {
             // After the session's own components, so a bar app finds the bar.
             if let Err(e) = self.launcher.start_background(human) {
                 eprintln!("ostiarius: background apps for {human}: {e}");
+            }
+            return Ok(());
+        }
+        for i in 0..self.sessions.get(human).map_or(0, Vec::len) {
+            if self.sessions.get(human).is_some_and(|parts| parts[i].down) {
+                if let Err(e) = self.launch_part(human, i) {
+                    eprintln!("ostiarius: a part of {human}'s session: {e}");
+                }
             }
         }
         Ok(())
@@ -680,7 +728,7 @@ impl<L: Launcher> Ostiarius<L> {
             // of theirs should still be writing.
             if let Some(parts) = self.sessions.remove(&active) {
                 for p in parts {
-                    let _ = self.launcher.teardown(&p.spec.app_id);
+                    let _ = self.launcher.teardown(&p.jail.name);
                 }
             }
             // Their apps' overlays too: the images are in their key groups
@@ -721,7 +769,7 @@ impl<L: Launcher> Ostiarius<L> {
         let user = self.active_human().ok_or("no active session to lock")?;
         self.set_locked(true)?;
         // The login screen's jail from boot, or the last lock's, goes first.
-        let _ = self.launcher.teardown(VESTIBULUM);
+        let _ = self.launcher.teardown(&Jail::screen().name);
         if let Err(e) = self.open_screen(Some(&user)) {
             let _ = self.set_locked(false);
             return Err(format!("lock screen: {e}"));
@@ -1090,7 +1138,7 @@ pub mod control {
     /// are tried again each second.
     pub fn watch(
         control_sock: String,
-        wait: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+        wait: impl Fn(&crate::Jail) -> Result<(), String> + Send + Sync + 'static,
     ) -> crate::Watch {
         const AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
         let wait = std::sync::Arc::new(wait);
@@ -1098,7 +1146,7 @@ pub mod control {
             let (wait, control_sock) = (wait.clone(), control_sock.clone());
             let app_id = launched.app_id.clone();
             let watcher = std::thread::Builder::new().name("ostiarius-watch".into()).spawn(move || {
-                while wait(&launched.app_id).is_err() {
+                while wait(&launched.jail).is_err() {
                     std::thread::sleep(AGAIN);
                 }
                 std::thread::sleep(launched.pause);
@@ -1256,7 +1304,7 @@ impl Default for JaildLauncher {
 }
 
 impl Launcher for JaildLauncher {
-    fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+    fn launch(&mut self, s: &LaunchSpec) -> Result<Jail, String> {
         // De-rooted launch: ask the portcullisd broker to create the session jail.
         // The broker (root TCB) owns the trust (the session.d registry, keyed by
         // the jail name), the uid allocate+register, the CreateJail->jaild forward,
@@ -1270,14 +1318,14 @@ impl Launcher for JaildLauncher {
             for_person:   s.for_person.clone(),
         })?;
         match resp {
-            Response::SessionComponentLaunched { pid, .. } => Ok(pid),
+            Response::SessionComponentLaunched { pid, jail_name, .. } => Ok(Jail { name: jail_name, pid }),
             Response::Error { message } => Err(format!("broker launch: {message}")),
             other => Err(format!("broker launch: {other:?}")),
         }
     }
 
-    fn teardown(&mut self, app_id: &str) -> Result<(), String> {
-        match self.broker(Request::TeardownSessionComponent { jail_name: jail_name(app_id) })? {
+    fn teardown(&mut self, jail: &str) -> Result<(), String> {
+        match self.broker(Request::TeardownSessionComponent { jail_name: jail.to_string() })? {
             Response::Ok => Ok(()),
             Response::Error { message } => Err(format!("broker teardown: {message}")),
             other => Err(format!("broker teardown: {other:?}")),
@@ -1330,10 +1378,10 @@ impl Launcher for JaildLauncher {
 use portcullis_ipc::{Request, Response};
 
 impl JaildLauncher {
-    /// Blocks until the component launched last as `app_id` has ended; at once
-    /// if there is none.
-    pub fn await_end(&self, app_id: &str) -> Result<(), String> {
-        match self.broker(Request::AwaitSessionComponent { jail_name: jail_name(app_id) })? {
+    /// Blocks until the component in `jail` has ended; at once if there is
+    /// none, or a later one has the name.
+    pub fn await_end(&self, jail: &Jail) -> Result<(), String> {
+        match self.broker(Request::AwaitSessionComponent { jail_name: jail.name.clone(), pid: jail.pid })? {
             Response::Ok => Ok(()),
             Response::Error { message } => Err(format!("broker await: {message}")),
             other => Err(format!("broker await: {other:?}")),
@@ -1356,8 +1404,8 @@ impl JaildLauncher {
     }
 }
 
-/// The jail name for a component — shared by launch + teardown so RemoveJail
-/// targets exactly what CreateJail made.
+/// What session.d calls a component, and the login screen's jail with it. A
+/// person's jail has the name the broker answers its launch with.
 fn jail_name(app_id: &str) -> String {
     format!("app-{}", app_id.replace(['.', '/'], "-"))
 }
@@ -1375,6 +1423,11 @@ mod tests {
         assert!(s.jail_path.ends_with("org.atrium.vestibulum"));
     }
 
+    /// The name the broker gives a launch's jail.
+    fn jail_of(s: &LaunchSpec) -> String {
+        if s.owner == "_login" { jail_name(&s.app_id) } else { format!("{}-{}", jail_name(&s.app_id), s.owner) }
+    }
+
     /// A recording launcher — proves the orchestration without a live jaild.
     #[derive(Default)]
     struct MockLauncher {
@@ -1390,9 +1443,9 @@ mod tests {
         background: Vec<(String, usize)>,
     }
     impl Launcher for MockLauncher {
-        fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+        fn launch(&mut self, s: &LaunchSpec) -> Result<Jail, String> {
             self.launched.push(s.clone());
-            Ok(50_000 + self.launched.len() as i32)
+            Ok(Jail { name: jail_of(s), pid: self.launched.len() as i32 })
         }
         fn teardown(&mut self, app: &str) -> Result<(), String> {
             self.torn_down.push(app.to_string());
@@ -1427,7 +1480,7 @@ mod tests {
         assert!(o.active_human().is_none(), "no session at boot");
         assert_eq!(o.launcher.launched.len(), 1);
         assert_eq!(o.launcher.launched[0].app_id, "org.atrium.vestibulum");
-        assert_eq!(o.launcher.torn_down, ["org.atrium.vestibulum"], "one left from before goes first");
+        assert_eq!(o.launcher.torn_down, ["app-org-atrium-vestibulum"], "one left from before goes first");
         assert!(!o.launcher.launched[0].caps.contains(&"window-management"));
     }
 
@@ -1478,7 +1531,7 @@ mod tests {
         o.login("alice", Frontend::Gui).unwrap();
         o.logout().unwrap();
         assert!(o.active_human().is_none(), "seat unbound → back to login");
-        assert!(o.launcher.torn_down.contains(&"org.atrium.forum-wm".to_string()), "Forum torn down");
+        assert!(o.launcher.torn_down.contains(&"app-org-atrium-forum-wm-alice".to_string()), "Forum torn down");
         let n = o.launcher.torn_down.len();
         assert_eq!(o.launcher.ended, vec![("alice".to_string(), n)], "then her apps stop, before Arca locks");
     }
@@ -1573,7 +1626,7 @@ mod tests {
         let v = o.launcher.launched.last().unwrap();
         assert_eq!((v.app_id.as_str(), v.owner.as_str()), ("org.atrium.vestibulum", "_login"));
         assert_eq!(v.for_person.as_deref(), Some("alice"));
-        assert!(o.launcher.torn_down.contains(&"org.atrium.vestibulum".to_string()), "the old login screen goes first");
+        assert!(o.launcher.torn_down.contains(&"app-org-atrium-vestibulum".to_string()), "the old login screen goes first");
         // Locking again launches nothing more.
         let n = o.launcher.launched.len();
         handle_as(&mut o, Access::Own, Request::Lock);
@@ -1649,7 +1702,7 @@ mod tests {
         assert_eq!(o.launcher.launched.len(), n + 1, "it, and nothing else");
         let again = o.launcher.launched.last().unwrap();
         assert_eq!((again.app_id.as_str(), again.owner.as_str()), ("org.atrium.forum-dock", "alice"));
-        assert_eq!(o.launcher.torn_down, ["org.atrium.forum-dock"], "what was left of it went first");
+        assert_eq!(o.launcher.torn_down, ["app-org-atrium-forum-dock-alice"], "what was left of it went first");
         assert_eq!(o.launcher.background.len(), 1, "her apps are not started again");
         // The one that was replaced says nothing more; the new one does,
         // locked too, and its pause grows.
@@ -1660,19 +1713,48 @@ mod tests {
         let pauses: Vec<u64> = runs(&seen, "org.atrium.forum-dock").iter().map(|l| l.pause.as_secs()).collect();
         assert_eq!(pauses, [1, 2, 4]);
         assert_eq!(runs(&seen, "org.atrium.forum-wm").len(), 1);
-        // A switch to somebody else leaves her desktop to come back to.
-        o.login("bob", Frontend::Gui).unwrap();
-        o.ended(runs(&seen, "org.atrium.forum-dock").iter().rfind(|l| l.pause.as_secs() == 4).unwrap().nth).unwrap();
-        assert_eq!(o.launcher.launched.last().unwrap().owner, "alice");
-        o.login("alice", Frontend::Gui).unwrap();
         o.logout().unwrap();
         let n = o.launcher.launched.len();
         for l in seen.borrow().clone() {
-            if l.pause.as_secs() == 8 {
+            if l.pause.as_secs() == 4 {
                 o.ended(l.nth).unwrap();
             }
         }
         assert_eq!(o.launcher.launched.len(), n, "signed out: it stays gone");
+    }
+
+    #[test]
+    fn one_persons_dock_that_ends_leaves_the_others_alone() {
+        let (mut o, seen) = watched("twodocks");
+        let dock = "org.atrium.forum-dock";
+        o.login("alice", Frontend::Gui).unwrap();
+        o.login("bob", Frontend::Gui).unwrap();
+        let docks = runs(&seen, dock);
+        let (alices, bobs) = (docks[0].clone(), docks[1].clone());
+        assert_ne!(alices.jail.name, bobs.jail.name);
+        // Bob is in front: his comes back at once, in the place of his own.
+        o.ended(bobs.nth).unwrap();
+        assert_eq!(o.launcher.torn_down, [bobs.jail.name.clone()]);
+        assert_eq!(o.launcher.launched.last().unwrap().owner, "bob");
+        // Hers goes, and comes back with her: his window manager has the
+        // sockets until then.
+        let n = o.launcher.launched.len();
+        o.ended(alices.nth).unwrap();
+        assert_eq!(o.launcher.torn_down, [bobs.jail.name.clone(), alices.jail.name.clone()]);
+        assert_eq!(o.launcher.launched.len(), n);
+        o.login("bob", Frontend::Gui).unwrap();
+        assert_eq!(o.launcher.launched.len(), n, "he misses nothing");
+        o.login("alice", Frontend::Gui).unwrap();
+        assert_eq!(o.launcher.launched.len(), n + 1, "it, and nothing else");
+        let again = runs(&seen, dock).pop().unwrap();
+        assert_eq!((again.jail.name.as_str(), again.pause.as_secs()), (alices.jail.name.as_str(), 2));
+        o.login("bob", Frontend::Gui).unwrap();
+        o.login("alice", Frontend::Gui).unwrap();
+        assert_eq!(o.launcher.launched.len(), n + 1, "once");
+        // Her sign-out ends hers only.
+        o.launcher.torn_down.clear();
+        o.logout().unwrap();
+        assert!(o.launcher.torn_down.iter().all(|j| j.ends_with("-alice")), "{:?}", o.launcher.torn_down);
     }
 
     #[test]
@@ -1716,11 +1798,12 @@ mod tests {
         let tries = std::sync::Arc::new(AtomicU32::new(0));
         let t2 = tries.clone();
         // The first wait fails: portcullisd was away.
-        let watch = crate::control::watch(control.clone(), move |app_id| {
-            assert_eq!(app_id, "org.atrium.forum-dock");
+        let watch = crate::control::watch(control.clone(), move |jail| {
+            assert_eq!((jail.name.as_str(), jail.pid), ("app-org-atrium-forum-dock-50001", 12));
             if t2.fetch_add(1, Ordering::SeqCst) == 0 { Err("away".into()) } else { Ok(()) }
         });
-        watch(Launched { app_id: "org.atrium.forum-dock".into(), nth: 7, pause: std::time::Duration::ZERO });
+        let jail = Jail { name: "app-org-atrium-forum-dock-50001".into(), pid: 12 };
+        watch(Launched { app_id: "org.atrium.forum-dock".into(), jail, nth: 7, pause: std::time::Duration::ZERO });
         let l = std::os::unix::net::UnixListener::bind(&control).unwrap();
         let (c, _) = l.accept().unwrap();
         let mut line = String::new();
@@ -1777,7 +1860,7 @@ mod tests {
     #[derive(Default)]
     struct FailLauncher;
     impl Launcher for FailLauncher {
-        fn launch(&mut self, _: &LaunchSpec) -> Result<i32, String> {
+        fn launch(&mut self, _: &LaunchSpec) -> Result<Jail, String> {
             Err("no jail".into())
         }
         fn teardown(&mut self, _: &str) -> Result<(), String> {
@@ -2292,9 +2375,9 @@ mod tests {
         fail_persona_end: bool,
     }
     impl Launcher for SeqLauncher {
-        fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+        fn launch(&mut self, s: &LaunchSpec) -> Result<Jail, String> {
             self.events.lock().unwrap().push(format!("launch:{}", s.app_id));
-            Ok(50_000)
+            Ok(Jail { name: jail_of(s), pid: 1 })
         }
         fn teardown(&mut self, app: &str) -> Result<(), String> {
             self.events.lock().unwrap().push(format!("teardown:{app}"));
@@ -2354,7 +2437,7 @@ mod tests {
         assert_eq!(
             *events.lock().unwrap(),
             vec![
-                "teardown:org.atrium.vestibulum",
+                "teardown:app-org-atrium-vestibulum",
                 "launch:org.atrium.vestibulum",
                 "persona_ended:alice/finance",
                 "arca.lock_persona:alice/finance",
@@ -2497,7 +2580,7 @@ mod tests {
         );
         events.lock().unwrap().clear();
         assert_eq!(handle_as(&mut o, Access::Power, Request::Suspend), Response::Ok { active: Some("bob".into()) });
-        assert_eq!(*events.lock().unwrap(), vec!["teardown:org.atrium.vestibulum", "launch:org.atrium.vestibulum", "suspend"]);
+        assert_eq!(*events.lock().unwrap(), vec!["teardown:app-org-atrium-vestibulum", "launch:org.atrium.vestibulum", "suspend"]);
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }
 }

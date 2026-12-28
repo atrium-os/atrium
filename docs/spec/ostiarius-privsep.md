@@ -87,8 +87,15 @@ same `session_launch` grant. This preserves the die-with-holder safety inside th
 TCB and means a crashed/compromised `_ostiarius` can neither leak nor silently
 keep session jails alive.
 
-`AwaitSessionComponent { jail_name }` (same grant) is answered when that component's process has ended, or at
-once if there is none. portcullisd watches the process without a second copy of its descriptor, since the last
+**Each person's parts have jails of their own.** Two people can be signed in, each with a dock. The jail of a
+person's component is named after the manifest and the uid it runs as (`app-org-atrium-forum-dock-50007`), and so
+is its root folder; that uid is one per person and component, so it stays the same over a restart. portcullisd
+(`session_jail.rs`) makes the name, answers the launch with it, and finds the component and the folder again from
+it; the watch, the teardown and the unmounting all go by that name. A name that belongs to no component is
+refused. The login and lock screen is the machine's, one at a time, and keeps the plain name.
+
+`AwaitSessionComponent { jail_name, pid }` (same grant) is answered when that component's process has ended, or at
+once if there is none or a later launch has the name. portcullisd watches the process without a second copy of its descriptor, since the last
 close is what kills it. Ostiarius uses it for the login and lock screen ([lock-screen.md](lock-screen.md) §4.1)
 and for the parts of a desktop.
 
@@ -96,7 +103,9 @@ and for the parts of a desktop.
 themselves, so when one does, ostiarius clears its jail away and launches it again for the same person, after the
 pauses of lock-screen.md §4.1 (1 s, doubling to 32 s while it keeps ending within a minute). The person's programs
 are left alone, and those that open at sign-in are not opened a second time. This goes on until the person signs
-out, behind the lock screen and while somebody else is in front too. Not launched again: a part that could not be
+out, behind the lock screen too. A part that ends while somebody else is in front is cleared away and launched
+when its person is back: a window manager launched before that would take the socket paths of the one in front
+(below). Not launched again: a part that could not be
 launched at the sign-in (a machine without printing has no status program), and a console shell, which ends
 because the person left it. An ostiarius that is itself started again knows of no session, so it no longer
 watches the parts of one.

@@ -6,12 +6,12 @@
 //!   ostiarius                    the daemon (drives the real JaildLauncher) —
 //!                                the boot→login loop lands incrementally.
 
-use ostiarius::{seat, Frontend, JaildLauncher, Launcher, LaunchSpec, Ostiarius};
+use ostiarius::{seat, Frontend, Jail, JaildLauncher, Launcher, LaunchSpec, Ostiarius};
 
 /// A launcher that logs instead of contacting jaild — for the demo.
 struct LogLauncher;
 impl Launcher for LogLauncher {
-    fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+    fn launch(&mut self, s: &LaunchSpec) -> Result<Jail, String> {
         // `owner` is the human identity the app belongs to — NOT its run uid. The
         // real JaildLauncher allocates a dedicated per-app uid (≥50000) and execs
         // under it; no app runs as root. We log a placeholder uid to make that
@@ -22,7 +22,7 @@ impl Launcher for LogLauncher {
             if s.argv.is_empty() { String::new() } else { format!(" {}", s.argv.join(" ")) },
             s.caps
         );
-        Ok(50_000)
+        Ok(Jail { name: s.app_id.clone(), pid: 0 })
     }
     fn teardown(&mut self, app: &str) -> Result<(), String> {
         eprintln!("  → request jaild: teardown {app}");
@@ -37,7 +37,7 @@ impl Launcher for LogLauncher {
 /// app gets its own non-root uid, owned by the human — without needing the TCB.
 struct AllocLauncher;
 impl Launcher for AllocLauncher {
-    fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+    fn launch(&mut self, s: &LaunchSpec) -> Result<Jail, String> {
         let reg = portcullis_peer::DEFAULT_REGISTRY;
         let _guard = portcullis_peer::lock_registry(reg).map_err(|e| e.to_string())?;
         let uid = portcullis_peer::allocate(reg).map_err(|e| format!("allocate uid: {e}"))?;
@@ -47,7 +47,7 @@ impl Launcher for AllocLauncher {
             "  → jaild: jail {} owner={} exec-uid={} ({}) caps={:?}",
             s.app_id, s.owner, uid, s.bin, s.caps,
         );
-        Ok(uid as i32)
+        Ok(Jail { name: s.app_id.clone(), pid: 0 })
     }
     fn teardown(&mut self, app: &str) -> Result<(), String> {
         eprintln!("  → jaild: teardown {app}");
@@ -228,8 +228,8 @@ fn main() {
         // skips it (e.g. driving login by hand against an already-running UI).
         if std::env::var_os("OSTIARIUS_NO_BOOT").is_none() {
             match o.boot() {
-                Ok(pid) => {
-                    eprintln!("ostiarius(prod-test): booted vestibulum (pid {pid})");
+                Ok(jail) => {
+                    eprintln!("ostiarius(prod-test): booted vestibulum (pid {})", jail.pid);
                     // The login screen is up: idle-class services may start
                     // (fast-boot.md §6.3).
                     let _ = atrium_listen::ready();
@@ -278,7 +278,7 @@ fn main() {
 /// they end while they are needed.
 fn watch(control_sock: &str, broker_sock: &str) -> ostiarius::Watch {
     let l = JaildLauncher { broker_sock: broker_sock.into() };
-    ostiarius::control::watch(control_sock.into(), move |app_id| l.await_end(app_id))
+    ostiarius::control::watch(control_sock.into(), move |jail| l.await_end(jail))
 }
 
 /// Arca control socket (`$ARCA_SOCKET`, default `/atrium/sockets/arca/arcad.sock`);
