@@ -401,6 +401,11 @@ numbered! {
         /// Run the bound thread on the caller's time.
         SchedContextYieldTo = 0x0501, "YieldTo";
         /// Take the context from the thread it is bound or lent to.
+        /// This, `SchedControl.Configure` and deleting the last
+        /// capability take time back. Revoking a copy of a capability
+        /// to a SchedContext never does: the thread it was bound to by
+        /// that copy keeps it. The second of a pair is bound to no
+        /// thread; what takes a pair is this call on its first.
         SchedContextUnbind = 0x0502, "Unbind";
 
         /// Whether the Reply object holds a caller, as one word: the
@@ -523,6 +528,18 @@ numbered! {
         /// SchedContext of its own has those of its reserve, and
         /// nought and nought without that.
         SchedControlSetPriority = 0x2602, "SetPriority";
+        /// Link a SchedContext, the first, to another, the second, or
+        /// end the link. A thread that has the first goes on on the
+        /// second, at that one's level, when the first is used up, and
+        /// is on the first again when it is next ready after a wait
+        /// and there is time in it. The two are lent, given back and
+        /// taken as one, by the first. Both must have time on one
+        /// core, and stay there while they are linked. The link ends
+        /// too when either is deleted or given no time, when the first
+        /// is taken from its thread, and when a first that no thread
+        /// has is configured: whoever is given it next has no second
+        /// until this call is made again.
+        SchedControlSetSecond = 0x2603, "SetSecond";
     }
 }
 
@@ -591,7 +608,8 @@ impl Method {
             Method::IrqControlIssueHandler => ObjectType::IrqControl,
             Method::SchedControlConfigure
             | Method::SchedControlInterruptTime
-            | Method::SchedControlSetPriority => ObjectType::SchedControl,
+            | Method::SchedControlSetPriority
+            | Method::SchedControlSetSecond => ObjectType::SchedControl,
         }
     }
 }

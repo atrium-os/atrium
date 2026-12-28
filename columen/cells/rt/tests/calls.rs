@@ -275,6 +275,15 @@ fn every_wrapper_writes_what_the_table_says() {
     );
     ctl.set_priority(&k, Cap::at(s(2)), 7, 40).unwrap();
     check(&gate, Method::SchedControlSetPriority, &[s(2).raw(), 7, 40]);
+    ctl.set_second(&k, Cap::at(s(2)), Some(Cap::at(s(3))))
+        .unwrap();
+    check(
+        &gate,
+        Method::SchedControlSetSecond,
+        &[s(2).raw(), s(3).raw()],
+    );
+    ctl.set_second(&k, Cap::at(s(2)), None).unwrap();
+    check(&gate, Method::SchedControlSetSecond, &[s(2).raw(), u64::MAX]);
     ctl.interrupt_time(&k, 2).unwrap();
     check(&gate, Method::SchedControlInterruptTime, &[2]);
 

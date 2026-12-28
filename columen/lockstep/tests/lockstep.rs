@@ -6461,6 +6461,11 @@ impl World {
                 let words = std::iter::once(Slot(sched)).chain(words).collect();
                 (M::SchedControlConfigure, Some(control), words)
             }
+            Op::SetSecond(control, first, ref second) => (
+                M::SchedControlSetSecond,
+                Some(control),
+                vec![Slot(first), or_none(second)],
+            ),
             Op::SetSchedPriority(control, sched, level, most) => (
                 M::SchedControlSetPriority,
                 Some(control),
@@ -20853,7 +20858,10 @@ fn pairs_of_budgets_go_alike_in_both() {
     budget_walk();
     let seen = PAIRS_SEEN.get();
     println!("pairs: {seen:?}");
-    assert!([0, 1, 2, 5, 6, 7].iter().all(|n| seen[*n] > 100), "{seen:?}");
+    assert!(
+        [0, 1, 2, 5, 6, 7].iter().all(|n| seen[*n] > 100),
+        "{seen:?}"
+    );
 }
 
 /// And where the pairs are lent to servers without time.

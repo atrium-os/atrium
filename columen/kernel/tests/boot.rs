@@ -6718,6 +6718,92 @@ mod first_cell {
         );
     }
 
+    /// A SchedContext with a second (kernel spec §8.4), linked by the
+    /// call: the timer takes the core from the thread when the first
+    /// is used up, the next in the queue has its turn, and the thread
+    /// goes on on the second when that one yields, until that is used
+    /// up as well. What cannot be linked is refused by the call, and
+    /// the call with no second ends the link.
+    #[test]
+    fn a_thread_goes_on_on_its_second_budget_when_the_first_ends() {
+        use columen_abi::arguments::NO_SLOT;
+        use columen_abi::ObjectType;
+        use columen_kernel::given;
+        let mut w = runs();
+        let first = w.cell.thread;
+        let block = w.cell.from;
+        let slots = w.free(3);
+        let (thread, sched, more) = (slots[0], slots[1], slots[2]);
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        for kind in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::SchedContext, more),
+        ] {
+            let made = [u64::from(kind.0.raw()), 0, root(kind.1)];
+            assert_eq!(w.call(block, Method::UntypedRetype, &made), 0);
+        }
+        let link = |w: &mut Runs, first: u32, second: u64| {
+            let words = [root(first), second];
+            w.call(control, Method::SchedControlSetSecond, &words)
+        };
+        assert_eq!(link(&mut w, sched, root(more)), error(Error::NotConfigured));
+        for (slot, budget, period) in [(sched, 500, 2000), (more, 300, 4000)] {
+            let words = [root(slot), budget, period, 0];
+            assert_eq!(w.call(control, Method::SchedControlConfigure, &words), 0);
+        }
+        for (method, words) in [
+            (Method::ThreadSetSpace, vec![root(space)]),
+            (Method::ThreadSetRoot, vec![root(cnode)]),
+            (Method::ThreadBindSchedContext, vec![root(sched)]),
+        ] {
+            assert_eq!(w.call(thread, method, &words), 0);
+        }
+        assert_eq!(link(&mut w, sched, root(sched)), error(Error::BadArgument));
+        assert_eq!(link(&mut w, sched, root(more)), 0);
+        assert_eq!(link(&mut w, more, root(sched)), error(Error::AlreadyMapped));
+        assert_eq!(link(&mut w, more, NO_SLOT), error(Error::BadArgument));
+        let unbound = w.call(more, Method::SchedContextUnbind, &[]);
+        assert_eq!(unbound, error(Error::NotMapped));
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let spins = cap(&w.b, thread).unwrap().object;
+        let times = [sched, more].map(|s| cap(&w.b, s).unwrap().object);
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let left = |w: &Runs| times.map(|t| w.b.kernel.left_of(t).unwrap());
+        let yields = [(TRAP, Trap::Yield.raw()), (CAPABILITY, 0), (TIMEOUT, 0)];
+        // At 1000 the thread runs on the first, to 1500.
+        for (from, end, now_left) in [
+            (1000, 1500, [Some(0), Some(300)]),
+            (1600, 1900, [Some(0), Some(0)]),
+        ] {
+            NOW.with(|now| now.set(from));
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
+            assert_eq!(went, Went::Back);
+            assert_eq!(on(&w), Some(spins));
+            assert_eq!(w.b.kernel.armed(0), Ok(Some(end)));
+            NOW.with(|now| now.set(end));
+            let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+            assert_eq!(went, Went::Back);
+            assert_eq!(on(&w), Some(first));
+            assert_eq!(left(&w), now_left);
+            assert_eq!(w.b.kernel.can_run(spins), Ok(end == 1500));
+        }
+        // Held until the first's period ends, which is the earlier.
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(2000)));
+        assert_eq!(w.b.kernel.sched_of(spins), Ok(Some(times[0])));
+        assert_eq!(link(&mut w, sched, NO_SLOT), 0);
+        assert_eq!(w.b.kernel.second_of(times[0]), Ok(None));
+        assert!(w.b.kernel.filled_at(times[1]).unwrap().is_some());
+    }
+
     /// A thread with a budget that never calls the kernel: the
     /// timer takes the core from it when the budget ends, the next
     /// thread runs, and it is ready again when its period ends.

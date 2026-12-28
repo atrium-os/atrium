@@ -2390,6 +2390,59 @@ mod test {
                 && again != ran,
             [away, ran, again.wrapping_sub(ran)],
         );
+        // With a second SchedContext (kernel spec §8.4) it goes on
+        // when the first is used up: this thread has the core back at
+        // the end of the first, the other runs at its next yield,
+        // on the second, and does not at the one after that. The
+        // call that would make a chain of the two is refused.
+        {
+            let more = free.wrapping_add(3);
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+            let link = |kernel: Kernel, first: u32, second: u64| {
+                let words = [at(first), second];
+                kernel.call(control, Method::SchedControlSetSecond, &words)
+            };
+            let made = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::SchedContext.raw()), 0, at(more)],
+                ),
+                kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(more), budget, period, here],
+                ),
+                link(kernel, sched, at(more)),
+            ];
+            let chain = link(kernel, more, at(sched));
+            let mut seen = [0u64; 3];
+            let start = now();
+            for place in &mut seen {
+                let _ = yields(kernel);
+                *place = spun(&words);
+            }
+            let took = now().wrapping_sub(start);
+            let cut = link(kernel, sched, NO_SLOT);
+            let ended = end(kernel);
+            let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(more)]);
+            let [first, second, third] = seen;
+            result(
+                kernel,
+                "second-budget-goes-on",
+                begun
+                    && ended
+                    && made == [0; 3]
+                    && chain != 0
+                    && [cut, gone] == [0, 0]
+                    && first != 0
+                    && second > first
+                    && third == second
+                    && took >= budget.saturating_mul(2),
+                [first, second, third],
+            );
+        }
         if let Some(core) = other {
             // The same on the other core, where it is alone: it runs
             // for its budget of every period and stands still for
