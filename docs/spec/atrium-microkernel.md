@@ -3562,7 +3562,10 @@ shared thread instead. No object type is added.
 
 1. **A SchedContext, the first, can name another, the second.** A link kept at both ends, like
    the reserve's (§6.2b): no slot holds a capability for it. One new method on the first
-   sets it, with the write right on both.
+   sets it, with the write right on both. As with the reserve, revoking a copy of the capability the
+   link was made with does not end it: whoever has the write right on the second ends it with
+   `SchedContext.Unbind`, and so does the last capability to either going. Each has the
+   other's name with its birth stamp.
 2. **The two are one pair** (review finding C-SC-11). A thread is bound to the pair by its
    first; what is bound, lent, given back and taken is always the pair, whichever of the two
    is current. The current one is the first while anything is left of its budget, otherwise
@@ -3617,7 +3620,8 @@ with a second in which something is left is ready whenever it does not wait.
 
 **Plants to be found:** a chain of servers that stays on a used-up first; an answer that
 gives back one of the two; a budget of nought for the first that falls back to the second, and
-a used-up one that does not; a timer place for each of the two.
+a used-up one that does not; a timer place for each of the two; a chain of three; a second
+that two firsts share.
 
 **Open:** whether a thread that comes back to the first should join the front of its level and
 not the tail (one turn in each period; the tail is proposed, as for every change of time).
