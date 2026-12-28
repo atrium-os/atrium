@@ -2133,6 +2133,7 @@ mod tests {
                 uid: 1001,
                 gid: 1001,
                 env: vec![],
+                person_option: None,
             }),
             sockets: vec![],
             after: vec![],
@@ -2383,6 +2384,7 @@ mod reload_tests {
                     key: "TEST_ROLE".into(),
                     value: role.into(),
                 }],
+                person_option: None,
             }),
             sockets: vec![ManifestSocket {
                 path: sock_path.to_string_lossy().into_owned(),

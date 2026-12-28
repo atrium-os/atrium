@@ -2430,28 +2430,39 @@ pub fn app_manages_workspaces(app_id: &str) -> bool {
     installed(app_id).is_some_and(|m| m.capabilities.workspaces == Some(true))
 }
 
+/// Where the session's own components are (the dock, the bar): the platform's
+/// files, which no installer writes to.
+const COMPONENTS_DIR: &str = "/usr/local/share/atrium/apps";
+
+/// The manifest `app_id` runs under: the installed app's, or for a component
+/// that isn't installed as one, the platform's.
+fn running_manifest(app_id: &str) -> Option<Manifest> {
+    manifest_in(&[Path::new(APPS_DIR), Path::new(COMPONENTS_DIR)], app_id)
+}
+
+/// The first folder that has `app_id` decides: a manifest there that can't be
+/// read or parsed is not made up for by a later one.
+fn manifest_in(dirs: &[&Path], app_id: &str) -> Option<Manifest> {
+    let tree = dirs.iter().map(|d| d.join(app_id)).find(|t| fs::symlink_metadata(t).is_ok())?;
+    Manifest::from_str(&fs::read_to_string(tree.join("atrium.toml")).ok()?).ok()
+}
+
 pub fn app_may_launch_apps(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = running_manifest(app_id) else { return false };
     m.capabilities.app_launch == Some(true)
 }
 
 /// Does this app's INSTALLED manifest hold `navigator-broker`? Read from
 /// the app tree, never from anything the caller sends.
 pub fn app_is_navigator_broker(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = running_manifest(app_id) else { return false };
     m.capabilities.navigator_broker == Some(true)
 }
 
 /// Does this app's INSTALLED manifest hold `net-fetch` (docs/spec/nuntius.md
 /// §2)? Read from the app tree, never from anything the caller sends.
 pub fn app_may_fetch(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = running_manifest(app_id) else { return false };
     m.capabilities.net_fetch == Some(true)
 }
 
@@ -2468,18 +2479,14 @@ pub fn portal_app() -> Option<String> {
 }
 
 pub fn app_may_open_portal(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = running_manifest(app_id) else { return false };
     m.capabilities.network_portal == Some(true)
 }
 
 /// Does this app's INSTALLED manifest hold `protected-media`
 /// (docs/spec/hospes.md §3)? Read from the app tree, never from the caller.
 pub fn app_may_play_protected(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = running_manifest(app_id) else { return false };
     m.capabilities.protected_media == Some(true)
 }
 
@@ -2598,9 +2605,7 @@ fn not_instanced_manifest(m: &Manifest) -> Option<String> {
 /// current manifest declares, and quietly allowing a second instance of an app
 /// that did not ask for it is the worse default.
 pub fn is_single_instance(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return true };
-    let Ok(m) = Manifest::from_str(&text) else { return true };
+    let Some(m) = running_manifest(app_id) else { return true };
     !matches!(
         m.supervision.as_ref().and_then(|s| s.instances),
         Some(portcullis_toml::InstancesPolicy::Multi)
@@ -2613,6 +2618,34 @@ pub fn is_single_instance(app_id: &str) -> bool {
 /// gets one even when it opens no file types.
 pub fn receives_pictures(app_id: &str, screen_capture: bool) -> bool {
     app_id == portcullis_policy::pictures::SCREENSHOT || screen_capture
+}
+
+#[cfg(test)]
+mod running_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn an_installed_app_goes_before_a_component_and_a_broken_one_has_nothing() {
+        let d = std::env::temp_dir().join(format!("portcullisd-running-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (apps, components) = (d.join("apps"), d.join("components"));
+        let put = |dir: &Path, id: &str, caps: &str| {
+            fs::create_dir_all(dir.join(id)).unwrap();
+            fs::write(dir.join(id).join("atrium.toml"),
+                      format!("[app]\nid = \"{id}\"\nname = \"x\"\nversion = \"1.0.0\"\nentry = \"bin/x\"\n[capabilities]\n{caps}\n")).unwrap();
+        };
+        put(&components, "org.example.dock", "app-launch = true");
+        put(&components, "org.example.both", "app-launch = true");
+        put(&apps, "org.example.both", "app-launch = false");
+        put(&components, "org.example.broken", "app-launch = true");
+        fs::create_dir_all(apps.join("org.example.broken")).unwrap();
+        let launches = |id: &str| manifest_in(&[&apps, &components], id).map(|m| m.capabilities.app_launch == Some(true));
+        assert_eq!(launches("org.example.dock"), Some(true));
+        assert_eq!(launches("org.example.both"), Some(false));
+        assert_eq!(launches("org.example.broken"), None);
+        assert_eq!(launches("org.example.none"), None);
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]
