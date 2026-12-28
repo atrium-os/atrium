@@ -1618,6 +1618,9 @@ fn in_front<G: Gate>(
     let heard = root.next(None, soon());
     let whole_one = whole_probe(root, &heard, LOADED, 0b1110);
     let stays = root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1));
+    // Other words, while the kernel has the two as a pair.
+    let slice = milli.saturating_mul(4);
+    let changed = it.way.change(&k, 1, (slice, slice), soon());
     let own = root.own.thread;
     own.set_priority(&k, levels::SHARED, own)?;
     let beside = away(&k, milli.saturating_mul(200), milli / 2);
@@ -1631,6 +1634,7 @@ fn in_front<G: Gate>(
         given == Ok(here)
             && whole_one
             && refused(&stays, Status::TimedOut)
+            && changed == Ok(())
             && beside > 500
             && ended == Ok(()),
     );
@@ -1663,6 +1667,11 @@ fn in_front<G: Gate>(
         let over = root.next(None, counter().saturating_add(period));
         fine = fine && refused(&over, Status::TimedOut);
         let given = ask(n);
+        let dry = |root: &Root<'_, Noted<G>>| {
+            let has = root.cell(SCHEDULER).map(|cell| cell.sched.consumed(&k));
+            has.and_then(Result::ok).map_or(0, |has| has.emptied)
+        };
+        let before = dry(root);
         let turn = n != 2;
         if turn {
             fine = fine
@@ -1681,7 +1690,9 @@ fn in_front<G: Gate>(
             }
         };
         let line = Line::new().text("root front").hex(n).hex(missed);
-        line.hex(longest).text(" of").hex(period).say(k.gate);
+        // And how often the scheduler's reserve ran dry meanwhile.
+        let dry = dry(root).saturating_sub(before);
+        line.hex(longest).text(" dry").hex(dry).say(k.gate);
         fine = fine && (rounds, odd) == (ROUNDS, 0);
         if turn {
             quick = quick.min(longest);

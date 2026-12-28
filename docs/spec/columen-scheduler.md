@@ -863,7 +863,9 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - **The pair is made last,** after both have their words and levels, since the kernel ends it when a first that nobody has gets words. It ends
   it too when the first is unbound, when either gets a budget of nought, and when the last thread that had it goes. So `END` has no call for it.
 - **A `Front` time is for one thread.** Whoever has it can unbind it, or end the cell it ran, and then has the small budget alone. `CHANGE` makes the pair
-  again; otherwise the time is ended and another asked for.
+  again; otherwise the time is ended and another asked for. Whether it is still a pair is asked and not read from an error with several meanings (review finding
+  C-SC-16, Medium, closed): `SetSecond` that would end what the *second* is the first of answers `BadArgument` for a context that is some first's second, and nothing for one
+  that is not. Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
 - **A thread that is late and catches up does not wait,** so it goes on with its second until it is ready again after a real wait.
 - **What a change of front costs the reserve** (review). At most one level is told for each `Front` time of one asker: one for each core, and
   never more than 32, since there are 64 contexts and each takes two. One go tells 16 at most and what is left comes a period later or with the next
@@ -881,16 +883,18 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - A time that is asked for by who is in front is up from the start.
 - A level the kernel did not take is told again at the next request, or after a period. Nobody is put up before all others are down, and the period
   that is waited for begins then.
-- **Tests:** 9 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
+- **What is set aside is a number for each core** and not a count of times: ten askers that could be in front on one core take nothing from its deadlines, and neither
+  does the one that is.
+- **Tests:** 11 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
   a period, no pair in which one is free, no copy of a second, deadlines within what is left. 60 runs of 600 random calls with failures.
 - **On a boot,** 3 checks more, 147 of 147 in all, and 12 more boots of 12: a cell that always has work goes on past its small budget; nobody puts itself in front; and a quarter of
   a millisecond of work every 20 ms, beside the root task, which always has work, is done within the period in front (4 to 12 ms at most in the software
   machine, where one step of the loader takes milliseconds) and more than 300 ms late while another is in front. The level comes a period after it is said, with
   no other call, so the receive with a deadline is in it.
-- **Planted faults:** 29, all found: 26 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
+- **Planted faults:** 32, all found: 29 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
   a level that is no higher).
 - **The check takes the best of three tries.** In the software machine about one try in fifteen misses. Timed inside the scheduler: it wakes when it should, and its reserve then runs dry
   while it tells the level, once as a rule and five times in the worst (80 ms). Everything takes some twenty times as long there. On a real processor
-  it is to be seen that once is enough; owed with the next run there.
+  it is owed with the next run there, with one try, and the boot says how often the reserve ran dry meanwhile: if it does once, the sum above is wrong and the reserve too small.
 - The boot's check that a number is given only once asked for less than the least budget, so it was refused
   for that and proved nothing; repaired. A share beside two busy threads is checked in the kernel's own tests and not on a boot here.

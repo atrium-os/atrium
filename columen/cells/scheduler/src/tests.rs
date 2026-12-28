@@ -1031,8 +1031,8 @@ fn whatever_fails_a_time_in_front_can_be_ended() {
         assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 64, 0, 2, 3]));
         assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, DONE);
     }
-    // Two times words and level, the link; words and level; nought
-    // twice, and twice the revoke and the unbind.
+    // Two times words and level, the pair; words, level and whether it
+    // is one; nought twice, and twice the revoke and the unbind.
     assert_eq!(failed, 14);
 }
 
@@ -1178,4 +1178,37 @@ fn a_pair_that_its_holder_ended_is_made_again() {
     b.gate.pairs.borrow_mut().remove(&first);
     b.end(one, 1);
     assert_eq!(b.time(second).budget, 0);
+}
+
+/// What the holder of the first did with it is in the way of a pair:
+/// that is no pair, and it is said.
+#[test]
+fn a_pair_that_cannot_be_made_is_not_taken_for_one() {
+    let mut b = Bench::with_front(28, 4, ASIDE);
+    let one = asker(1, 4, 75);
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, DONE);
+    let first = b.contexts[0];
+    b.gate.pairs.borrow_mut().remove(&first);
+    let mut thread = object(ObjectType::Thread, 0, 0, None);
+    thread.thread.reserve = Some(first);
+    b.gate.fresh(thread);
+    assert_eq!(b.say(one, CHANGE, &[1, 300, 300]).0, FAILED);
+    assert_eq!(b.say(one, CHANGE, &[1, 200, 200]).0, REFUSED);
+    b.end(one, 1);
+}
+
+/// What is set aside is for the one in front: how many could be is
+/// nothing to the deadlines, and it is not used up by them.
+#[test]
+fn many_that_could_be_in_front_take_nothing_more() {
+    let mut b = Bench::with_front(29, 24, ASIDE);
+    for n in 1..=10 {
+        let badge = asker(n, 2, 75);
+        assert_eq!(b.say(badge, ASK, &[1, 3, 400, 400, 0]).0, DONE);
+        assert_eq!(b.parts(badge, 0), [0, 64]);
+    }
+    let one = asker(1, 2, 75);
+    assert_eq!(b.say(shell(), FRONT, &[one]), (DONE, vec![1]));
+    assert_eq!(b.parts(one, 0), [0, 64]);
+    assert_eq!(level_of(&b, one, 1), levels::FRONT);
 }

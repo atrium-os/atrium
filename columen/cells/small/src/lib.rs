@@ -634,6 +634,9 @@ impl Small {
                 let first = context(r.words[0])?.object;
                 let mut pairs = self.pairs.borrow_mut();
                 if r.words[1] == NO_SLOT {
+                    if pairs.values().any(|z| *z == first) {
+                        return Err(Status::BadArgument);
+                    }
                     pairs.remove(&first);
                     return Ok(());
                 }
@@ -644,7 +647,9 @@ impl Small {
                     return Err(Status::BadArgument);
                 }
                 let taken = |id| pairs.iter().any(|(a, z)| *a == id || *z == id);
-                if taken(first) || taken(second) || z.bound != 0 {
+                let objects = self.objects.borrow();
+                let kept = |id| objects.values().any(|o| o.thread.reserve == Some(id));
+                if taken(first) || taken(second) || z.bound != 0 || kept(first) || kept(second) {
                     return Err(Status::AlreadyMapped);
                 }
                 if a.budget == 0 || z.budget == 0 {

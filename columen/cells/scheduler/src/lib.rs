@@ -969,6 +969,26 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         )
     }
 
+    /// Whether the context of row `second` is what the thread of the
+    /// other row goes on on. The kernel is asked to end what it would be
+    /// the first of: it refuses that for a second, and only for one.
+    /// (That a pair cannot be made would not say so: the holder of the
+    /// first can have made that a reserve.)
+    fn is_paired(&self, second: usize) -> Result<bool, Error> {
+        let of: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(second)?));
+        let (k, control) = (self.k, self.own.control);
+        let ended = again(
+            BUSY_TRIES,
+            || control.set_second(&k, of, None),
+            || ipc::yield_now(&k),
+        );
+        match ended {
+            Ok(()) => Ok(false),
+            Err(Error::Kernel(Status::BadArgument)) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Say who is in front: a badge, or nought. The answer is whether
     /// it is so by now.
     fn choose_front(&mut self, asker: Asker, badge: u64) -> Result<Answer, Why> {
@@ -1112,12 +1132,13 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         if let Some(second) = row.other {
             // Whoever has the first can take it from its thread, which
             // ends the pair. This makes it again.
-            match self.pair(n, second) {
-                Ok(()) | Err(Error::Kernel(Status::AlreadyMapped)) => {}
-                Err(e) => {
-                    self.broke(n);
-                    return Err(e.into());
-                }
+            let paired = match self.is_paired(second) {
+                Ok(false) => self.pair(n, second),
+                other => other.map(|_| ()),
+            };
+            if let Err(e) = paired {
+                self.broke(n);
+                return Err(e.into());
             }
         }
         let after = (self.own.now)().saturating_add(row.load.period);
