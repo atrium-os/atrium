@@ -4477,13 +4477,16 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
         Some(Trap::ReplyRecv) => false,
         _ => return,
     };
-    let made = |short: bool| {
+    let made = |short: bool, instruction: u64| {
         let mut k = Box::new(kernel.clone());
         let mut told = Heard {
             short,
             // Some time went by since the kernel last looked.
             now: std::cell::Cell::new(kernel.now() + 3),
-            registers: Some(registers),
+            registers: Some(columen_hal::registers::Registers {
+                instruction,
+                ..registers
+            }),
             all: Vec::new(),
             went: None,
         };
@@ -4497,10 +4500,16 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
         );
         (k, told, format!("{went:?}"))
     };
-    let (one, told, went) = made(true);
+    let (one, told, went) = made(true, registers.instruction);
     let Some(how) = told.went.clone() else {
         return;
     };
+    // The same registers, from a trap that did not end where the page
+    // of trap stubs allows one to: never on the short path.
+    if how.is_ok() {
+        let (_, astray, _) = made(true, registers.instruction.wrapping_add(1 << 20));
+        assert!(!matches!(astray.went, Some(Ok(_))), "a trap from elsewhere");
+    }
     SHORT_SEEN.with_borrow_mut(|seen| match &how {
         Ok(form) => {
             // Lent more than once, before a call or after an answer.
@@ -4555,7 +4564,7 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
     if how.is_err() {
         return;
     }
-    let (other, mut plain, went_other) = made(false);
+    let (other, mut plain, went_other) = made(false, registers.instruction);
     plain.went = told.went.clone();
     plain.short = told.short;
     // Another core whose timer is late was asked to set it before this
@@ -19209,6 +19218,212 @@ fn usual_calls_made_as_traps_go_alike_on_both_paths() {
         let (odd, not) = seen.not.split_last().unwrap();
         assert!(not.iter().all(|n| *n > 0) && *odd == 0, "{seen:?}");
     }
+}
+
+/// What the walks hardly come to: between a receive and the call that
+/// would meet it, a name the receiver waits by comes to be another's.
+/// The short path sees that and leaves the call to the general one. It
+/// makes the call if nothing changed, if the caller's time got other
+/// words while it ran and some of the run is not counted, and if the time it lends, with a deadline, is on
+/// another core than the caller's was before. (That a trap from elsewhere is not one it makes,
+/// `both_paths` asks at every trap.)
+#[test]
+fn the_short_path_sees_what_changed_since_the_receive() {
+    use columen_core::NotShort;
+    BY_TRAPS.set(true);
+    for (what, why) in [
+        ("nothing", None),
+        ("the endpoint's name", Some(NotShort::Name)),
+        ("the Reply object's name", Some(NotShort::Name)),
+        ("the caller's time", None),
+        ("the core of time that is lent", None),
+    ] {
+        SHORT_SEEN.take();
+        let (mut w, a, b, c, d) = run_world();
+        trap_page(&mut w, a, d, Some(false));
+        w.cored_mut().traps = true;
+        let spare = (0..8)
+            .map(|i| slot(b, i))
+            .rfind(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .expect("an empty slot in the root");
+        // The server receives by a copy, and by the first Reply object.
+        // The third thread is out of the way.
+        assert_eq!(w.apply(&Op::Suspend(slot(c, 3))), Ok(true));
+        assert_eq!(w.apply(&Op::Copy(slot(b, 0), spare, Rights::ALL)), Ok(true));
+        let lends = what == "the core of time that is lent";
+        let core = usize::from(lends);
+        if lends {
+            w.cored_mut().on = Some(1);
+            let op = Op::Configure(S::sched_control_slot(), slot(a, 3), true);
+            assert_eq!(w.apply(&op), Ok(true));
+            w.cored_mut().on = None;
+        }
+        w.keep_queues();
+        let recv = Op::RecvUntil(here(spare.index), here(1), u64::MAX);
+        assert_eq!(by(&mut w, 0, recv), JoinOutcome::Done);
+        if lends {
+            w.take(0);
+            w.take(1);
+            let took = by(&mut w, 1, Op::UnbindSched(slot(a, 2)));
+            assert_eq!(took, JoinOutcome::Done);
+        }
+        let client = w.cored().joined.running(core).expect("the other thread");
+        assert_eq!(client, object(&w, slot(a, 1)));
+        let other = |w: &mut World, kind, at: SlotRef| {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts: vec![at],
+            };
+            for op in [Op::Delete(at, 64), make] {
+                assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+            }
+        };
+        match what {
+            "the endpoint's name" => other(&mut w, Kind::Endpoint, spare),
+            "the Reply object's name" => {
+                // It lives on by another name.
+                let (reply, second) = (slot(b, 1), slot(b, 2));
+                for op in [Op::Delete(second, 64), Op::Move(reply, second)] {
+                    assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+                }
+                let make = Op::Retype {
+                    untyped: S::BOOT_UNTYPED_SLOT,
+                    kind: Kind::Reply,
+                    bits: 0,
+                    dsts: vec![reply],
+                };
+                assert_eq!(w.apply(&make), Ok(true));
+            }
+            "the caller's time" => {
+                let time = slot(a, 3);
+                let op = Op::ConfigureBudget(S::sched_control_slot(), time, 500, 3000, 0);
+                assert_eq!(w.apply(&op), Ok(true));
+                // And some of what goes by is not to be counted.
+                w.advance(9);
+                w.uncount(0, 4);
+            }
+            _ => {}
+        }
+        let until = if lends {
+            w.kernel.now() + 1000
+        } else {
+            u64::MAX
+        };
+        by(&mut w, core, Op::CallUntil(here(0), until));
+        let seen = SHORT_SEEN.take();
+        println!("{what}: {seen:?}");
+        let short = seen.forms.get("a call").copied().unwrap_or(0);
+        assert_eq!(short, u64::from(why.is_none()), "{what}");
+        let lent = seen.forms.get("a call that lends").copied().unwrap_or(0);
+        assert_eq!(lent, u64::from(lends), "{what}");
+        if let Some(why) = why {
+            let place = NotShort::ALL.iter().position(|w| *w == why).unwrap();
+            assert_eq!(seen.not[place], 1, "{what}: {seen:?}");
+        }
+    }
+}
+
+/// A core that may have halted is interrupted, and looks at its queue.
+fn rouse(w: &mut World, core: usize) {
+    w.halt(core);
+    w.serve(core);
+    w.take(core);
+}
+
+/// A world with queues in which the second thread, with its time on
+/// `core`, has called the first, which has no time of its own and so
+/// runs there on the second's. The call has a deadline. The third
+/// thread's time is on `third`, which runs it.
+fn lent_among_queues(core: u8, third: u8) -> (Box<World>, [SlotRef; 3], SlotRef) {
+    let (mut w, a, _, c, d) = run_world();
+    trap_page(&mut w, a, d, Some(false));
+    w.cored_mut().traps = true;
+    let times = [slot(a, 2), slot(a, 3), slot(c, 4)];
+    for (time, on) in [(times[1], core), (times[2], third)] {
+        w.cored_mut().on = Some(on);
+        let op = Op::Configure(S::sched_control_slot(), time, true);
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    w.cored_mut().on = None;
+    w.keep_queues();
+    let recv = Op::RecvUntil(here(0), here(1), u64::MAX);
+    assert_eq!(by(&mut w, 0, recv), JoinOutcome::Done);
+    let core = usize::from(core);
+    for looks in [0, core, usize::from(third)] {
+        w.take(looks);
+    }
+    assert_eq!(
+        by(&mut w, core, Op::UnbindSched(times[0])),
+        JoinOutcome::Done
+    );
+    let until = w.kernel.now() + 1000;
+    let call = Op::CallUntil(here(0), until);
+    assert_eq!(by(&mut w, core, call), JoinOutcome::Done);
+    let server = object(&w, slot(a, 0));
+    assert_eq!(w.cored().joined.running(core), Some(server));
+    (w, times, slot(c, 3))
+}
+
+/// An answer on the short path to a thread that runs on time lent to
+/// it, which was put on this core since that thread last ran: the
+/// deadline of who lent it comes along, off the timer of the core
+/// where it was.
+#[test]
+fn a_short_answer_takes_the_deadlines_of_the_lenders_along() {
+    BY_TRAPS.set(true);
+    let (mut w, times, _) = lent_among_queues(0, 1);
+    // The third thread serves the first, on time of its own.
+    let recv = Op::RecvUntil(here(0), here(2), u64::MAX);
+    assert_eq!(by(&mut w, 1, recv), JoinOutcome::Done);
+    let call = Op::CallUntil(here(0), u64::MAX);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    rouse(&mut w, 1);
+    w.cored_mut().on = Some(1);
+    let op = Op::Configure(S::sched_control_slot(), times[1], true);
+    assert_eq!(by(&mut w, 1, op), JoinOutcome::Done);
+    w.cored_mut().on = None;
+    assert!(w.kernel.timer_of(0).unwrap().is_some());
+    assert_eq!(w.kernel.timer_of(1), Ok(None));
+    SHORT_SEEN.take();
+    let answer = Op::ReplyRecv(here(2), here(0), u64::MAX, None);
+    assert_eq!(by(&mut w, 1, answer), JoinOutcome::Done);
+    let seen = SHORT_SEEN.take();
+    assert_eq!(seen.forms.get("an answer"), Some(&1), "{seen:?}");
+    assert_eq!(w.kernel.timer_of(0), Ok(None));
+    assert!(w.kernel.timer_of(1).unwrap().is_some());
+}
+
+/// A thread whose own trap waits for another core still has its
+/// registers on the core that made the trap, though it is in the line
+/// of an endpoint already. A call that would hand it this core is
+/// left to the general path, which waits until they are home.
+#[test]
+fn a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with() {
+    BY_TRAPS.set(true);
+    let (mut w, times, third) = lent_among_queues(1, 2);
+    // The third thread answers for the server that runs on core 1.
+    let answer = Op::ReplyRecv(here(1), here(0), u64::MAX, None);
+    assert_eq!(by(&mut w, 2, answer), JoinOutcome::Waiting);
+    assert!(w.serve(1));
+    w.take(1);
+    assert_eq!(by(&mut w, 1, Op::UnbindSched(times[2])), JoinOutcome::Done);
+    SHORT_SEEN.take();
+    let call = Op::CallUntil(here(0), u64::MAX);
+    assert_eq!(by(&mut w, 1, call), JoinOutcome::Done);
+    let seen = SHORT_SEEN.take();
+    let partner = columen_core::NotShort::ALL
+        .iter()
+        .position(|w| *w == columen_core::NotShort::Partner);
+    assert_eq!(seen.not[partner.unwrap()], 1, "{seen:?}");
+    // They are home when that trap is over, and this core goes on
+    // with it then.
+    rouse(&mut w, 0);
+    assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+    rouse(&mut w, 1);
+    let third = object(&w, third);
+    assert_eq!(w.cored().joined.running(1), Some(third));
 }
 
 /// The walk with receivers bound to a notification, by traps: the

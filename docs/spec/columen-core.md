@@ -1638,20 +1638,22 @@ address of the trap is one the program may trap from, whether the thread still r
 
 1. Threads are queued by cores; the core has no record to wait for, its idle word is not set,
    no other core's request is unanswered, and the thread it runs still runs there.
-2. The message is in registers: no capability is sent or named to receive, no word beyond the
-   registers, and the time limit is "for ever".
+2. The message is in registers: no capability is sent, no word beyond the registers; and the
+   call waits: its deadline is "for ever" or later than now. Slots it names for capabilities that
+   may come are free.
 3. The names are found in the thread's root CNode itself, with the rights the general path asks for.
-4. `Call`: a receiver waits first in the endpoint's line, has no time limit, was not bound to a
-   notification that has something for it, and its Reply object is there and holds nobody.
-   `ReplyRecv`: the Reply object holds a caller that waits for this answer with no time limit;
+4. `Call`: a receiver waits alone in the endpoint's line, what it named still names that endpoint
+   and its Reply object, and the slots it named are free.
+   `ReplyRecv`: the Reply object holds a caller that waits for this answer;
    the line of the endpoint has no caller in it, and no notification of the server's has anything.
 5. The thread that goes on has its time on this core (its own, or, for a server without any,
-   what the caller lends, one deep), neither side is on a reserve, has a second SchedContext or
+   what the caller lends, also when that was lent to the caller), neither side is on a reserve,
+   has a second SchedContext or
    is held at the end of a budget, and the budget of each that is counted has more left than was run.
 6. No thread is ready on this core at the level of the one that goes on, or above it. So the general
    path would take that thread next, and no fairness is given up.
-7. Neither thread is being stopped or moved, and the revoke of neither is under way. The endpoint, the
-   Reply object and the address space the core goes to are live, none is being taken back or
+7. Neither thread is being stopped or moved. (A revoke of its own that the thread has not finished
+   is given up, as every wait gives it up.) The endpoint, the Reply object and the address space the core goes to are live, none is being taken back or
    destroyed, and none is held by a record.
 8. The general path would write nothing into a message buffer for this message.
 
@@ -1671,6 +1673,8 @@ what the general path would have made of the same state.* That is tested as it i
   one that never declined for each of the conditions above.
 - In that comparison the clock moves on at each time it is read, so a path that reads it once more or
   at another moment differs; and what the hardware is told is compared in its order.
+  Sixteen forms are counted apart (lent time, time lent on, a listener, a reserve, a deadline
+  set and one ended, named slots, a revoke given up, budgets, levels), and each must be met.
 - The first part is given memory that cannot be written (`&self`), so "not this one" has changed
   nothing by its type. That a store in it does not compile is one of the plants.
 - Each condition is taken out in turn (a plant), and a walk must notice.
@@ -1680,6 +1684,12 @@ what the general path would have made of the same state.* That is tested as it i
   whether the case is drawn too narrowly for real programs.
 - This is a test and not a proof. If the Verus proofs reach this code, what is owed is: the short path
   refines the general one.
+
+**What was drawn too narrowly at first.** As agreed, the case had no deadline, no named slot, no time lent
+twice and no revoke in progress. In the cells' boot test not one call of 51,200 was such: a
+server names slots for what may come, the memory manager leaves revokes for later, a
+service's own call lends on what was lent to it. With those four taken in, 46,900 of them (92%) go by the short
+path. The counts per condition, which the reviewer asked for, are what showed it.
 
 **When it stays.** It is a second way to do one thing, which is a cost for good. It stays only if
 it takes a quarter or more off a switch between two cells under KVM, measured in turn with a build
