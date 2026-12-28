@@ -3443,7 +3443,8 @@ in the play. A game that did not wait had both in its play.
   step runs. The channel is its one owner's, as for every request. The
   game waits at most 75 s: less than the 90 s after which a worker counts
   as gone, and more than the 60 s the driver holds a client back after a
-  reset. Then it ends, saying that the scene was never shown. A frame the
+  reset; the two change together. Then it ends, saying that the scene was
+  never shown. A frame the
   renderer refuses is not waited for: the last one stays, the worker's log
   says why, and the jailed gate fails on that line. The first
   `Game::frame` does it unasked, so what a game adds

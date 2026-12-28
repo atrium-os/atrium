@@ -45,7 +45,8 @@ const SETTLE: u16 = 11;
 const STALL: std::time::Duration = std::time::Duration::from_secs(90);
 /// How long [`Scene::settle`] waits: shorter than [`STALL`], so that a
 /// first draw that never ends is told from a worker that is gone, and longer
-/// than the 60 s a GPU driver holds back a client after a reset.
+/// than the 60 s a GPU driver holds back a client after a reset, which it
+/// follows if that changes.
 const SETTLED: std::time::Duration = std::time::Duration::from_secs(75);
 /// The most frame events read while waiting for one reply.
 const MAX_EVENTS_PER_REPLY: u32 = 4096;
