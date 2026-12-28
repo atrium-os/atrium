@@ -11,6 +11,7 @@ pub mod worker;
 pub mod bundle;
 pub mod programs;
 pub mod icon;
+pub mod level;
 
 #[cfg(test)]
 mod w17_tests {

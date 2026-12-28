@@ -3,9 +3,10 @@
 //! A game is entities and systems. The runtime gives them time, physics and
 //! input, and draws the world by describing it: once a frame, a system turns
 //! every placement that changed into a scene edit and commits them together
-//! (`ludus-scene`). Nothing here parses glTF or an image, opens a window or
-//! holds a GPU handle; a level arrives cooked, as a scene index naming
-//! assets by hash.
+//! (`ludus-scene`). Nothing here parses glTF or an image or holds a GPU
+//! handle; a level arrives cooked, as a scene index naming assets by hash.
+//! [`play::play`] is the whole of a game started the ordinary way but its
+//! rules.
 //!
 //! ```text
 //! FixedUpdate   Simulate::Control   the game's own systems: read Input, push bodies
@@ -17,6 +18,7 @@
 
 pub mod anim;
 pub mod host;
+pub mod play;
 pub mod save;
 pub mod sound;
 pub mod system;

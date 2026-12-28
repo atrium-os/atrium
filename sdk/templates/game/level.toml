@@ -1,0 +1,67 @@
+# The level. `cargo atrium run` and `cargo atrium bundle` cook it into
+# assets/level/, where the game finds it. A piece is a node of a glTF file;
+# export more from Blender into art/ and place them here.
+format = 1
+sky = [0.35, 0.45, 0.6]
+
+[view]
+at = [0, 6, 12]
+look_at = [0, 0.5, 0]
+
+[sun]
+from = [0.5, 1, 0.4]
+irradiance = [3, 3, 2.8]
+
+[[piece]]
+name = "floor"
+file = "art/pieces.gltf"
+node = "cube"
+at = [0, -0.5, 0]
+scale = [20, 1, 20]
+body = "fixed"
+shape = "box"
+materials.plain = { colour = [0.45, 0.5, 0.45] }
+
+[[piece]]
+name = "ball"
+file = "art/pieces.gltf"
+node = "ball"
+at = [0, 2, 0]
+body = "dynamic"
+shape = "ball"
+materials.plain = { colour = [0.8, 0.15, 0.1], roughness = 0.35 }
+
+[[piece]]
+name = "crate-a"
+file = "art/pieces.gltf"
+node = "cube"
+at = [3, 0.5, 0]
+body = "dynamic"
+shape = "box"
+materials.plain = { colour = [0.85, 0.5, 0.15] }
+
+[[piece]]
+name = "crate-b"
+file = "art/pieces.gltf"
+node = "cube"
+at = [3.1, 1.5, 0]
+turn = [0, 20, 0]
+body = "dynamic"
+shape = "box"
+materials.plain = { colour = [0.85, 0.5, 0.15] }
+
+[[piece]]
+name = "crate-c"
+file = "art/pieces.gltf"
+node = "cube"
+at = [-3, 0.375, -2]
+turn = [0, 35, 0]
+scale = 0.75
+body = "dynamic"
+shape = "box"
+materials.plain = { colour = [0.3, 0.5, 0.8] }
+
+# Numbers, texts and switches the game reads by name (src/rules.rs).
+[values]
+# How hard a held direction pushes the ball each step, in newton seconds.
+push = 0.05
