@@ -3,7 +3,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin freebsd-base-pack 15
+gate_begin freebsd-base-pack 16
 W="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$W"' EXIT
 P="$ROOT/scripts/freebsd-base-pack.py"
 mkdir -p "$W/src" "$W/world/lib/x" "$W/world/tmp/t" "$W/kern/modules$W/src/sys/modules/zfs"
@@ -43,6 +43,8 @@ check "the list keeps owners and modes, drops file flags and headers" "passes 1 
 cp "$W/root/METALOG" "$W/metalog"
 : > "$W/root/bin/x"; echo './bin/x type=file uname=root gname=wheel mode=04555' >> "$W/root/METALOG"
 check "a setuid program nobody decided on stops it, and is named" "stops 1" "$(list) $(grep -c '\./bin/x$' "$W/out")"
+sed 's/mode=04555/mode=5755/' "$W/root/METALOG" > "$W/m" && cp "$W/m" "$W/root/METALOG"
+check "with the sticky bit too" "stops 1" "$(list) $(grep -c '\./bin/x$' "$W/out")"
 rm "$W/root/bin/x"; cp "$W/metalog" "$W/root/METALOG"
 : > "$W/root/bin/stray"
 check "a file nobody recorded an owner for stops it" stops "$(list)"

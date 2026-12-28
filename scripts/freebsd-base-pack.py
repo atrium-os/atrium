@@ -62,6 +62,7 @@ CHOICE = re.compile(
 # What a Linux-style driver tells the module loader; it says BSD too.
 MODULE_DUAL = re.compile(rb'MODULE_LICENSE\("Dual BSD/GPL"\)')
 # Files that name a copyleft licence without being under one: each was read.
+# A name here exempts the whole file, whatever it comes to say later.
 NAMES_ONLY = {
     "sys/dev/acpi_support/acpi_asus.c": "GPLV is a method name of the firmware",
     "sys/dev/bwn/if_bwn_phy_n.c": "the GPL part is another file, behind BWN_GPL_PHY, off",
@@ -243,7 +244,7 @@ def list_files(a):
             continue
         out.append(f"{quote(p)} {entries[p]}")
     setid = [p for p in sorted(entries) if "type=file" in entries[p] and p not in SETID
-             and re.search(r"mode=0*[2467][0-7]{3}\b", entries[p]) and not any(fnmatch.fnmatch(p, x) for x in DROP)]
+             and re.search(r"mode=0*[2-7][0-7]{3}\b", entries[p]) and not any(fnmatch.fnmatch(p, x) for x in DROP)]
     if setid:
         die("setuid or setgid, and nobody has decided on it: " + " ".join(setid))
     if missing:
