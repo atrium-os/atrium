@@ -7280,3 +7280,6 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   core that the model told of a timer, the model's level read before the caller's wait was
   written, and the count of what a timer ended in the test itself. The call graph check of the image
   found a circle of calls.
+  Plants: 7 in the model and 26 in the core. The walks found all but four, for which there are two tests by
+  single steps now: a held thread that keeps its revoke, a turn that is not the pair's, an answer that
+  leaves the caller on the second, and a reserve that is one of a pair.
