@@ -71,9 +71,15 @@ impl<M: Mem> Kernel<M> {
         let (least, most) = sizes(helped);
         let name = matches!(helped, ObjectType::Device) || helped.raw() >= ObjectType::Core.raw();
         let untyped = helped == ObjectType::Untyped;
+        // On its size, but for the root CNode, which boot puts on a
+        // slot's.
+        let on = match helped {
+            ObjectType::CNode if parent == 0 => 7,
+            _ => h.bits(mem)?.into(),
+        };
         must(
             (least..=most).contains(&bits)
-                && body.is_multiple_of(1u64.checked_shl(h.bits(mem)?.into()).unwrap_or(1))
+                && body.is_multiple_of(1u64.checked_shl(on).unwrap_or(1))
                 && (body == at) == name
                 && mark(53) != untyped
                 && (untyped || !mark(52))

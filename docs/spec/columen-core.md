@@ -1736,6 +1736,17 @@ Most of these say what a program or the clock put there, and any value is a stat
 the model knows which. The words of a wait are read only when it is met. A stamp or a mark that is
 wrong by a little is a state that another order of calls could have made.
 
+**What no state says by itself.** Two things are asked beside the sweep:
+
+- *Counts that only grow* (a thread's faults, what ran on a context, how often it was out of time, what nobody
+  owes, an endpoint's joins, a Reply object's numbers, a handler's and a core's counts) are no less after a step of the random walks than
+  before it, for as long as their object is the same one. A boot has no memory for the last values and does not ask.
+- *What a core has beside the memory* is compared with the block the kernel keeps for it: that the top table it has loaded
+  is the one of what it runs, and that its timer is set for the count written down, or fired after it
+  (`Machine::agrees` in the hardware layer). Each core asks that of itself, under the lock, at every entry of an image that
+  sweeps. No other core has to stop for it: what a core holds without the lock is its own, and at an entry of its own it is
+  between two of them.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

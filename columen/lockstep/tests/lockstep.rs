@@ -710,6 +710,9 @@ struct World {
     /// object the next sweep counts for.
     boot_headers: Vec<Phys>,
     sweeps: u32,
+    /// What only ever grows, as the last step left it, by where the
+    /// object's header is, its stamp, and which of its counts.
+    grown: std::collections::HashMap<(u64, u64, u64), u64>,
     /// For each thread where it was after the last step, and its level.
     places: std::collections::BTreeMap<u16, (Place, u8)>,
     /// How often each context (by birth stamp) had been emptied when a
@@ -1181,6 +1184,7 @@ impl World {
             kernel,
             boot_headers,
             sweeps: 0,
+            grown: std::collections::HashMap::new(),
             headers: HashMap::from([(S::ROOT_CNODE.0, root), (S::BOOT_UNTYPED.0, untyped)]),
             old_headers: HashSet::new(),
             places: std::collections::BTreeMap::new(),
@@ -2949,9 +2953,52 @@ impl World {
             .filter(|o| o.kind.is_some_and(|k| !o.device || k == Kind::Untyped))
             .count();
         assert_eq!(swept.objects as usize, objects, "objects after {after}");
+        self.grows(after);
         if DAMAGE.with_borrow(Option::is_some) {
             self.damage();
         }
+    }
+
+    /// The counts that only ever grow are no less than a step ago, for
+    /// as long as their object is the same one. No single state says
+    /// that of them, so the sweep can't.
+    fn grows(&mut self, after: &str) {
+        let mem = self.kernel.mem();
+        let load = |at: u64, n: u64| mem.load(Phys::new(at + 8 * n).unwrap()).unwrap();
+        let mut now = std::collections::HashMap::new();
+        for h in self.headers.values() {
+            // One that ended in this step is not there any more.
+            let Ok(kind) = h.kind(mem) else { continue };
+            // Which word of the body, from which bit, how many bits.
+            let counts: &[(u64, u32, u32)] = match kind {
+                ObjectType::Thread => &[(132, 0, 32)],
+                ObjectType::SchedContext => &[(10, 8, 56), (13, 16, 48), (15, 0, 64)],
+                ObjectType::Endpoint => &[(18, 0, 64)],
+                ObjectType::Reply => &[(3, 0, 64), (4, 0, 64)],
+                ObjectType::IrqHandler => &[(3 * SLOT_WORDS, 0, 64)],
+                _ => &[],
+            };
+            let (at, born) = (h.at().raw(), h.born(mem).unwrap());
+            let body = h.body(mem).unwrap().raw();
+            for (word, from, bits) in counts {
+                let value = load(body, *word) >> from & (u64::MAX >> (64 - bits));
+                now.insert((at, born, *word), value);
+            }
+        }
+        for core in 0..self.cored.as_ref().map_or(0, |_| CORES as u64) {
+            let block = CORE_BASE + 8 * CORE_BLOCK * core;
+            for word in [3, 13, 27, 28, 29, 31, 32, 33] {
+                now.insert((block, 0, word), load(block, word));
+            }
+        }
+        for (count, value) in &now {
+            let before = self.grown.get(count).copied().unwrap_or(0);
+            assert!(
+                before <= *value,
+                "{count:x?} was {before} before {after}, is {value}"
+            );
+        }
+        self.grown = now;
     }
 
     /// Change one bit of one word of the kernel's state, have it swept,
@@ -4608,6 +4655,9 @@ struct Told {
 impl columen_hal::x86_64::Cpu for Told {
     fn write_root(&mut self, table: columen_hal::x86_64::TopTable) {
         self.did.push(Did::Root(table.address()));
+    }
+    fn read_root(&self) -> u64 {
+        0
     }
     fn forget_page(&mut self, vaddr: u64) {
         self.did.push(Did::Page(vaddr));

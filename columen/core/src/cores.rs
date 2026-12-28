@@ -1584,6 +1584,23 @@ impl<M: Mem> Kernel<M> {
         })
     }
 
+    /// Where the top table is that a core loaded for what it runs,
+    /// to read from outside; none where it runs nothing.
+    ///
+    /// # Errors
+    /// `BadAddress` if there is no such core, `Corrupt` if the table is
+    /// no longer the one it was.
+    pub fn loaded_root(&self, core: u32) -> Result<Option<Phys>, Fault> {
+        let block = self.block(core)?;
+        let Some(run) = self.run_of(block)? else {
+            return Ok(None);
+        };
+        Header::lookup(&self.mem, self.keys, run.root.0, run.root.1)?
+            .ok_or(Fault::Corrupt(block))?
+            .body_of(&self.mem, ObjectType::PageTable)
+            .map(Some)
+    }
+
     /// The header of thread `i` of those a core's record names, to
     /// read from outside.
     ///

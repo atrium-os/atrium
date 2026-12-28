@@ -2153,6 +2153,10 @@ fn user(
     if !sweep::entry(&mut shared, cell, serial, || local.hw.cpu().time()) {
         return Err(sweep::BROKEN);
     }
+    // And what the core has beside it: at every entry, since it is
+    // two registers.
+    #[cfg(feature = "sweep")]
+    local.hw.agrees(&shared.booted.kernel)?;
     let mut since = local.hw.cpu().time();
     // A test image measures the wait for the lock, and the time the
     // lock is held for a device's interrupt.

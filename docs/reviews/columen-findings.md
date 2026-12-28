@@ -7428,8 +7428,10 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
   flag in the list again:* lent depth, holds, `RESTS`, `TIMED` and `FIRST` had rules already, but the list went by words and
   so could not show it. It goes by bits now, and a dozen that something else does say became rules: an object's size and a control object's address, the marks for device
   memory and for memory that was cleared, unused bits beside links, a slot's word for a zombie's revoke, whether a period runs, and what a core's record names (nothing asked that of it before).
-- **Owed, in this order:** a sweep with every core stopped, counts that only grow
-  between two sweeps, a debt no larger than what was late, and worlds in which programs run freely.
-- **Left:** what a core holds without the lock is not looked at (a sweep with every core stopped would see it); what may
-  only grow or shrink between two sweeps (counts spent, what a context owes) is not compared; a fault that needs cores to contend
+- **Also done:** counts that only grow are compared from step to step in the walks, and each core of an image that sweeps compares its loaded table and its timer with
+  what is written down for it, at every entry. That stands for the sweep with every core stopped: what a core holds without the lock is only its own, so
+  it can ask it of itself. The first boot found a mistake in the new reading of headers that no walk has a case of: the root CNode lies on a slot's
+  size and not on its own.
+- **Owed:** a debt no larger than what was late, and worlds in which programs run freely.
+- **Left:** what a context owes is not compared between two sweeps; a fault that needs cores to contend
   may hide behind the time a sweep takes.
