@@ -197,6 +197,18 @@ $(sed -n 's/^COLUMEN-TEST root cut waits [0-9a-f]* \([0-9a-f]*\) of \([0-9a-f]*\
 LINES
     echo "$tries,$short"
 }
+# How many of the tries gave a cell the quarter of the core it has, by the
+# kernel's count.
+quarters() { # log
+    whole=0
+    while read -r part; do
+        [ -n "$part" ] || continue
+        if [ $((0x$part)) -ge 200 ] && [ $((0x$part)) -lt 270 ]; then whole=$((whole + 1)); fi
+    done << LINES
+$(sed -n 's/^COLUMEN-TEST root away [0-9a-f]* \([0-9a-f]*\) of 3e8$/\1/p' "$1")
+LINES
+    echo "$whole"
+}
 # One after the other: the first is judged by its times too.
 boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
@@ -220,6 +232,9 @@ if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no ot
 # call that ran long in the software machine. A processor needs one.
 if [ "$ACCEL" = kvm ]; then
     check "the second of two cut callers waits for one period, at the first try" 1,1 "$(cut_waits "$LOG")"
+    # The boot is content with one whole quarter in three tries, since the
+    # software machine can take time away. Here none may be lost.
+    check "a cell whose time was changed by cut calls has a whole quarter, three times of three" 3 "$(quarters "$LOG")"
 fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # A miss of a deadline can be a pause of the machine, and the boot tries

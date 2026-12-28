@@ -2495,7 +2495,9 @@ fn retimed_short<G: Gate>(
     let [_, cut, odd, labels] = pestered(root, &bench.loader, (ASKER, Some(time)), &soon)?;
     // The kernel's own count of that time is never more than a quarter,
     // and a whole one in one of three tries: a machine that does
-    // something else meanwhile takes from it. What is seen from here
+    // something else meanwhile takes from it. On a processor nothing
+    // does, and there the smoke script holds the boot to a whole one in
+    // all three. What is seen from here
     // has that in it as well: it is only said here, and judged where
     // nothing was cut (`to_and_fro`).
     let (mut whole_quarter, mut over) = (false, false);
