@@ -466,7 +466,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Ok(false);
         };
         let born = self.obj(sched)?.born;
-        self.charge_context(sched, born, used)
+        self.charge_context(sched, born, (used, 0))
     }
 
     /// A core ran a thread for `used` counts on this SchedContext,
@@ -474,7 +474,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// whatever the thread is bound to by now: a thread unbound from
     /// its time while it runs has not run for nothing. The counts are
     /// taken from what is left of the budget, and what is more than
-    /// that is owed, up to a bound ([`State::owe_at_most`]). Returns whether the
+    /// that is owed, up to a bound ([`State::owe_at_most`]) and the
+    /// `waited` counts of them for which a call of the thread's kept
+    /// the core waiting for others. Returns whether the
     /// budget has ended, and the thread is to leave the core. If the
     /// period has ended as well the budget is filled and the
     /// next period starts when a thread next runs on it; otherwise
@@ -484,7 +486,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ///
     /// # Errors
     /// `Internal` if the counts run out.
-    pub fn charge_context(&mut self, sched: ObjId, born: u64, used: u64) -> Result<bool, Error> {
+    pub fn charge_context(
+        &mut self,
+        sched: ObjId,
+        born: u64,
+        (used, waited): (u64, u64),
+    ) -> Result<bool, Error> {
         let there = self.objs.get(usize::from(sched.0));
         if !there.is_some_and(|s| s.kind == Some(Kind::SchedContext) && s.born == born) {
             return Ok(false);
@@ -497,7 +504,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Ok(false);
         };
         let over = used.saturating_sub(s.left);
-        let owed = over.min(most_owed);
+        let owed = over.min(most_owed.saturating_add(waited));
         let gone = over.saturating_sub(owed);
         s.forgiven = s.forgiven.saturating_add(gone);
         s.owes = s.owes.saturating_add(owed);

@@ -3260,13 +3260,23 @@ it is built; §8.1's timer is what it runs on.
    rest of the period it falls in, and the one after is shorter by the bound. The kernel
    counts for each core and for each context what nobody owed, and `Consumed` says the
    context's: whoever admits threads by their budgets adds it to what it takes to be used.
-   All of it is also in the counts run. Where a
+   All of it is also in the counts run.
+   **What the thread's own call waited is owed in full, whatever the bound** (review finding
+   C-SC-14). A call that takes something away returns when every other core has forgotten it,
+   and its core does nothing else meanwhile, not even set its timer. That wait is as long as the
+   others take to come to it, each with its own hold of the lock before: no bound of one core's
+   work holds it. A thread that makes such a call as its budget ends keeps its core from the
+   others on it by its own doing, so the bound on one overrun is made longer by the counts its
+   calls waited since the core last counted. What a hypervisor does to another
+   core in that time is owed too: it cannot be told apart. A thread that is stopped in the middle of
+   the wait owes what it had waited by then.
+   Where a
    machine's kernel holds a core for longer than the bound, a thread can have the difference
    for nothing, once a period. What an interrupt costs, from its entry on, is in nobody's budget
    (§8.3) and so in nobody's debt.
    **What this guarantees** (review finding C-B-12): with H the longest time a budget is
    overrun by on a machine, a budget of at least 2 H never loses a whole period, and its
-   thread has at least the budget less H in each. H is never more than the bound of 3a. Below 2 H one overrun can cost a whole
+   thread has at least the budget less H in each. H is never more than the bound of 3a and the longest wait of a call the thread makes. Below 2 H one overrun can cost a whole
    period, also more than was run too long: the thread then runs in every other period
    only. The kernel does not refuse such a budget, as H is measured and not known; the
    scheduler that gives budgets out does.
