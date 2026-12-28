@@ -4635,6 +4635,7 @@ static const struct {
 #define G_NLEFT		(sizeof(g_left) / sizeof(g_left[0]))
 #define G_LEFT_MARK	0x3e5a5a5au
 #define G_READ_OFF	0x40u		/* in gdst, past nothing a draw left */
+#define G_NEVER		0x77777777u	/* a word no job wrote */
 
 /* The registers above set to the marker. */
 static void
@@ -4756,6 +4757,13 @@ turn_state(void)
 		g_left_pred(&a, &p);
 		if ((r = g_run(&a, &p)) != 0)
 			break;
+		for (k = 0; k < G_NLEFT; k++)
+			got[k] = G_NEVER;
+		if (bo_xfer(b.c.dev, b.gdst, got, sizeof(got), G_READ_OFF,
+		    1) != 0) {
+			r = errno;
+			break;
+		}
 		p.n = 0;
 		g_left_get(&b, &p);
 		if ((r = g_run(&b, &p)) != 0)
@@ -4770,8 +4778,13 @@ turn_state(void)
 				printf("  turnstate: B read A's %s\n",
 				    g_left[k].name);
 			left[g_left[k].part] += got[k] == G_LEFT_MARK;
+			if (got[k] == G_NEVER) {
+				printf("  turnstate: B's read of %s never "
+				    "came\n", g_left[k].name);
+				r = EIO;	/* nothing read proves nothing */
+			}
 		}
-		if ((r = tg_blank(&b)) != 0)
+		if (r != 0 || (r = tg_blank(&b)) != 0)
 			break;
 		g_pred = 1;
 		r = gx_draw(&b, 'q', mark);
@@ -4805,8 +4818,6 @@ turn_state(void)
 	    "%d of %d", exact, rounds);
 	gate("turnstate-exact", ok);
 }
-
-#define G_NEVER		0x77777777u	/* a word no job wrote */
 
 /*
  * The constant engine's RAM: `mark` (not 0) into its first and last 16 bytes,
@@ -5328,7 +5339,7 @@ gds_reg(void)
 	uint32_t ib[256], ga[4], gb[4], x, y, v, left, after;
 	struct g_pm4 p = { ib, 0, 256 };
 	long r0 = dev_sysctl("gpu_resets"), r1, regs;
-	int r, ra = -1, rb = -1, method, reach, crossed;
+	int r, ra = -1, rb = -1, method, reach, crossed, seen;
 	struct cl a, b;
 
 	do {
@@ -5377,8 +5388,9 @@ gds_reg(void)
 	}
 	tc_close(&b);
 	r1 = dev_sysctl("gpu_resets");
-	crossed = left != 0 && left != G_NEVER &&
-	    (after == left || gb[1] == left);
+	/* Not crossed counts only if a word was there and root read after. */
+	seen = left != 0 && left != G_NEVER && after != G_NEVER;
+	crossed = after == left || gb[1] == left;
 	printf("RESULT: gdsreg: setup %d; root's word %s, by the kernel's "
 	    "registers %#lx; A's job %d: began %d, "
 	    "read %#x (root's %#x), went on %d, then root read %#x (A's %#x); "
@@ -5390,7 +5402,7 @@ gds_reg(void)
 		inconclusive = 1;
 	gate("gdsreg-method", r == 0 && method);
 	gate("gdsreg-reach", r != 0 || !method ? -1 : reach);
-	gate("gdsreg-crossed", r != 0 || !method ? -1 : crossed);
+	gate("gdsreg-crossed", r != 0 || !method || !seen ? -1 : crossed);
 }
 
 /*
@@ -5590,9 +5602,14 @@ turn_base(void)
 
 /*
  * The dummy page with a draw as its writer: A's pixel shader stores where no
- * buffer is bound, and its target is there too. The handover to B must find
- * the page written (dummy_dirty) and zero it: B's load through an unmapped
- * address reads none of A's marker. The control, inject 0x100 (no clean).
+ * buffer is bound, and its target is there too. That the draw got there is a
+ * fault or its landing (turndummy-ran). B's load through an unmapped address
+ * must bring none of A's marker (turndummy-none); it may bring nothing, since
+ * the fault may lose it. Whether the store reached the page at all
+ * (dummy_dirty, turndummy-written) is reported: a compute store does not
+ * (case 8). If it does, the control, inject 0x100 (no clean), must bring A's
+ * marker (turndummy-crossed). That the handover finds and zeroes a written page
+ * is mode plant's to show.
  */
 static void
 turn_dummy(void)
@@ -5603,7 +5620,8 @@ turn_dummy(void)
 	const uint32_t mark = 0x1e760100u;
 	const uint64_t nowhere = 3ull << 32;	/* past every BO, as case 8's */
 	const struct kind *k0 = K;
-	long d0, d1, hits = 0, nz = 0;
+	long d0, d1, f0, f1, hits = 0, nz = 0, came = 0;
+	int ran;
 	int i, r, ra = -1, rb = -1;
 	uint64_t dst, cb;
 	uint32_t *w;
@@ -5614,8 +5632,15 @@ turn_dummy(void)
 	cl_none(&b);
 	if ((r = tg_open(&a, UID_T + 158)) == 0)
 		r = tc_open(&b, UID_T + 159);
-	if (r == 0 && cl_clear(&b) != 0)
-		r = errno;
+	if (r == 0 && (w = malloc(4096)) != NULL) {
+		for (i = 0; i < 1024; i++)
+			w[i] = G_NEVER;
+		if (cl_clear(&b) != 0 || bo_xfer(b.dev, b.dst, w, 4096, 0,
+		    1) != 0)
+			r = errno;
+		free(w);
+	}
+	f0 = dev_sysctl("ih_faults");
 	d0 = dev_sysctl("dummy_dirty");
 	if (r == 0) {
 		dst = a.gdst_va;
@@ -5623,27 +5648,33 @@ turn_dummy(void)
 		a.gdst_va += nowhere;
 		a.cb_va += nowhere;
 		ra = gx_draw(&a, 'q', mark);	/* the fault may lose it */
+		f1 = dev_sysctl("ih_faults");
 		a.gdst_va = dst;
 		a.cb_va = cb;
 		K = &dk;
 		rb = cl_pass(&b, 0, 0, 1);
 		K = k0;
-	}
+	} else
+		f1 = f0;
 	d1 = dev_sysctl("dummy_dirty");
 	if (r == 0 && (w = malloc(4096)) != NULL) {
 		if (bo_xfer(b.dev, b.dst, w, 4096, 0, 0) != 0)
 			r = errno;
 		for (i = 0; i < 1024 && r == 0; i++) {
 			hits += (w[i] & ~0x1fu) == mark;
-			nz += w[i] != 0;
+			nz += w[i] != 0 && w[i] != G_NEVER;
+			came += w[i] != G_NEVER;
 		}
 		free(w);
 	}
 	tg_close(&a);
 	tc_close(&b);
-	printf("RESULT: turndummy: error %d; A's draw %d, B's load %d: %ld of "
-	    "1024 words A's marker, %ld not 0; dummy_dirty +%ld\n", r, ra, rb,
-	    hits, nz, d1 - d0);
+	ran = r == 0 && (ra == 0 || (f0 >= 0 && f1 > f0));
+	printf("RESULT: turndummy: error %d; A's draw %d (faults +%ld), B's load "
+	    "%d: %ld of 1024 words came, %ld A's marker, %ld not 0; dummy_dirty "
+	    "+%ld\n", r, ra, f1 - f0, rb, came, hits, nz, d1 - d0);
+	check(ran, "turndummy: A's draw reached the unmapped address", NULL);
+	gate("turndummy-ran", ran);
 	gate("turndummy-written", r == 0 && d0 >= 0 && d1 > d0);
 	check(r == 0 && nz == 0, "turndummy: B reads zeros where A's draw stored",
 	    "%ld", nz);
