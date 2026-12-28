@@ -666,12 +666,13 @@ impl<M: Mem> Kernel<M> {
     /// last counted is in the first two; an interrupt that core is in
     /// comes off again when it is over, so that a later answer can be
     /// less by what interrupts took since, and never by more. A
-    /// context whose time has no end is not counted. Needs the read
-    /// right.
+    /// context whose time has no end is not counted. Then whether it
+    /// is the first of a pair, and nothing if it is in none (kernel
+    /// spec §8.4). Needs the read right.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u64, u64), Stop> {
+    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u64, u64, Option<bool>), Stop> {
         let s = self
             .held(sched, ObjectType::SchedContext, Rights::READ)?
             .object;
@@ -686,7 +687,8 @@ impl<M: Mem> Kernel<M> {
         let (ran, emptied) = self.ran_on(s)?;
         let left = self.sched_load(s, sched::LEFT)?.saturating_sub(since);
         let forgiven = self.forgiven_on(s)?;
-        Ok((ran.saturating_add(since), left, emptied, forgiven))
+        let first = self.second_of(s)?.map(|(_, first, _)| first);
+        Ok((ran.saturating_add(since), left, emptied, forgiven, first))
     }
 
     /// What the core's thread has run since the core last counted,

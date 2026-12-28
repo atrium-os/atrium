@@ -3909,7 +3909,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// ([`State::consumed`]): with what the threads that cores run on
     /// it have used since those cores last counted.
     #[must_use]
-    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64, u64)> {
+    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64, u64, Option<bool>)> {
         let born = self.caps.objs.get(usize::from(sched.0))?.born;
         let (ran, emptied) = self.caps.ran_on(sched)?;
         let since: u64 = (0..K)
@@ -3926,6 +3926,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             left.saturating_sub(since),
             emptied,
             self.caps.forgiven_on(sched)?,
+            self.caps.second_of(sched).map(|(_, first, _)| first),
         ))
     }
 

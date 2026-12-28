@@ -7317,3 +7317,9 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   found, six by the comparison and the seventh, one wait counted twice, by the unit test, which is the only one that
   can reach it. Closed by the reviewer at 8f366e944. Owed at the next KVM slot: the longest wait of a call on
   as many cores as the machine gives, since it grows with them.
+- **Two requests of the scheduler cell (Low, 2026-12-28).** (1) *A read of the pair*, from its review finding
+  C-SC-16, built: the fifth word of `SchedContext.Consumed` says 0, 1 or 2. Compared with the model for both
+  contexts after every link made and ended in the walks, by the call in a host test, and in the root cell's tour on a boot.
+  (2) *One call for words and level*, not built: the scheduler can order the two calls so that nothing between them is
+  more than what it has admitted (kernel spec §8.4, "Words and level by two calls"), and what can be done outside
+  stays outside. It is open again if a case is found that this does not cover.

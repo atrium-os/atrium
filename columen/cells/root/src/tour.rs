@@ -24,8 +24,8 @@ use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
 use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
 use columen_rt::cap::{
-    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Reply, Sched,
-    Space as SpaceKind, Thread, Untyped, OFFERED,
+    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Place, Reply,
+    Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
 };
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
@@ -2295,12 +2295,15 @@ fn tour<G: Gate>(
         let control = root.control.as_ref().ok_or(Error::NoSlot)?;
         control.set_second(&k, share, to)
     };
+    let places = || -> Result<_, Error> { Ok([share.consumed(&k)?.pair, over.consumed(&k)?.pair]) };
     said.check(
         "a-second-time",
         refused(&second(Some(reserve)), Status::AlreadyMapped)
             && second(Some(over)) == Ok(())
             && refused(&thread.bind_sched(&k, over), Status::AlreadyMapped)
-            && second(None) == Ok(()),
+            && places() == Ok([Some(Place::First), Some(Place::Second)])
+            && second(None) == Ok(())
+            && places() == Ok([None, None]),
     );
     let mut image = [0u64; columen_rt::buffer::IMAGE];
     for (n, word) in image.iter_mut().enumerate().take(16) {
