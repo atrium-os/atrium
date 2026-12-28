@@ -18364,7 +18364,8 @@ fn a_core_that_waits_in_a_call_sets_its_timer_when_it_leaves() {
     let moved = Op::Configure(control, slot(a, 2), true);
     assert_eq!(by(&mut w, 2, moved), JoinOutcome::Done);
     assert_eq!(w.kernel.timer_of(1), Ok(Some(9)));
-    assert!(w.cored().hw.retime[1]);
+    // It is in the kernel and need not be told.
+    assert!(!w.cored().hw.retime[1]);
     // It looks again and still waits: its timer is as it was.
     assert_eq!(w.retire(1), Some(JoinOutcome::Waiting));
     assert_eq!(w.kernel.armed(1), Ok(None));
@@ -19382,7 +19383,8 @@ fn method_op(w: &World, rng: &mut Rng) -> Op {
             [0, 1000, 4000][rng.below(3)],
             rng.below(CORES) as u8,
         ),
-        7 | 8 => Op::MakeDomain(
+        7 => Op::SetSecond(control, sched, Some(slot_of(w, rng, Kind::SchedContext))),
+        8 => Op::MakeDomain(
             untyped_slot(w, rng),
             S::iommu_control_slot(),
             empty_slot(w, rng),

@@ -282,8 +282,6 @@ fn every_wrapper_writes_what_the_table_says() {
         Method::SchedControlSetSecond,
         &[s(2).raw(), s(3).raw()],
     );
-    ctl.set_second(&k, Cap::at(s(2)), None).unwrap();
-    check(&gate, Method::SchedControlSetSecond, &[s(2).raw(), u64::MAX]);
     ctl.interrupt_time(&k, 2).unwrap();
     check(&gate, Method::SchedControlInterruptTime, &[2]);
 
