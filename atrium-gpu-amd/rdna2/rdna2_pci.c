@@ -905,6 +905,10 @@ rdna2_attach(device_t dev)
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_ms", &ms);
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_comp_ms", &comp);
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns_test", &sc->turn_test);
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.hq_try", &sc->hq_try);
+		if (sc->hq_try != 0)
+			device_printf(dev, "hq_try %#x: TEST BEHAVIOUR\n",
+			    sc->hq_try);
 		sc->turns = on != 0;
 		/* Zero GDS at each handover too. Off until it has run. */
 		on = 0;

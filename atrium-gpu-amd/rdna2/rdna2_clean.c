@@ -474,6 +474,11 @@ gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 	if ((slot = clean_slot(sc)) == n)
 		return (EBUSY);
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
+	if ((sc->hq_try & 4) != 0) {
+		mtx_lock(&sc->hq_mtx);
+		(void)rdna2_rlc_safe_mode(sc, true);
+		mtx_unlock(&sc->hq_mtx);
+	}
 	err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
 	    slot / RDNA2_HQ_PIPES);
 	if (err == 0) {
@@ -483,6 +488,11 @@ gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 	if (err == 0) {
 		at = "wait";
 		err = rdna2_hq_wait(sc, q, seq, CLEAN_MS);
+	}
+	if ((sc->hq_try & 4) != 0) {
+		mtx_lock(&sc->hq_mtx);
+		(void)rdna2_rlc_safe_mode(sc, false);
+		mtx_unlock(&sc->hq_mtx);
 	}
 	if (err != 0) {
 		device_printf(sc->dev, "gds: job on pipe %u queue %u failed at "

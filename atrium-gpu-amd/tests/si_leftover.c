@@ -110,6 +110,7 @@
  *   killbusy: (turns 0) SI_STOPS busy apps killed; counts the stops that did
  *          not take; wakejob: (kenv gfxoff 1) counts first jobs that fail
  *          after GFX was off;
+ *   wakefirst: (kenv gfxoff 1) the first compute job since an attach;
  *   gdsblock: (turns 0, turns_test 0x1000) a GDS that is never zeroed, with
  *          the clients' ranges closed, or open (inject 0x2000);
  *   stopmany: (turns 0) SI_STOPS closes under an endless compute job; counts
@@ -3723,7 +3724,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -5583,6 +5584,26 @@ wake_job(void)
 }
 
 /*
+ * (kenv gfxoff 1, GFX off when this starts) One client job on a new queue, the
+ * first compute job since the attach. Prints 0, or 60 if it never landed.
+ */
+static void
+wake_first(void)
+{
+	struct cl c;
+	int r;
+
+	K = &kinds[2];
+	nwg = 1;
+	r = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? 1000 +
+	    errno : cl_pass(&c, 1, 0x1ecc0000u, 1);
+	cl_close(&c);
+	printf("wakefirst: error %d\n", r);
+	printf("RESULT: wakefirst: %d\n", r == EIO ? ETIMEDOUT : r);
+	check(r == 0 || r == EIO || r == ETIMEDOUT, "wakefirst ran", NULL);
+}
+
+/*
  * (turns 0, turns_test 0x1000: GDS is never zeroed) An owner, then another.
  * SI_GDS_WANT=blocked (inject 0x2000: a client may have a range): the second
  * gets no queue in 3 s. Not set (ranges closed): it gets one and runs.
@@ -6373,6 +6394,8 @@ gfx_turn_modes(const char *mode)
 		turn_dummy();
 	else if (strcmp(mode, "drawexcl") == 0)
 		draw_excl();
+	else if (strcmp(mode, "wakefirst") == 0)
+		wake_first();
 	else if (strcmp(mode, "gdsblock") == 0)
 		gds_block();
 	else if (strcmp(mode, "gdsreg") == 0)

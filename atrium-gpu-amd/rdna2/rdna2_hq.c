@@ -469,6 +469,13 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 * before ACTIVE, as kgd_gfx_v10_hqd_load does); without that the
 	 * cleared pointers and the fetcher disagree and no fence lands.
 	 */
+	q->eop_was[0] = gc_r(sc, CP_HQD_EOP_RPTR);
+	q->eop_was[1] = gc_r(sc, CP_HQD_EOP_WPTR);
+	if ((sc->hq_try & 2) != 0) {
+		gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_RESET_FETCHER);
+		(void)gc_r(sc, CP_HQD_EOP_RPTR);
+		DELAY(1);
+	}
 	gc_w(sc, CP_HQD_EOP_RPTR, 0);
 	gc_w(sc, CP_HQD_EOP_WPTR, 0);
 	gc_w(sc, CP_HQD_EOP_EVENTS, 0);
@@ -503,6 +510,7 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_INIT_FETCHER);
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	v = gc_r(sc, CP_HQD_ACTIVE);
+	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
 	if ((v & 1) == 0) {
 		uint32_t dq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST),
 		    st = gc_r(sc, CP_HQD_HQ_STATUS0), er = gc_r(sc, CP_HQD_ERROR),
@@ -545,7 +553,12 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
 	}
 	for (tries = 1; ; tries++) {
+		if ((sc->hq_try & 1) != 0 &&
+		    rdna2_rlc_safe_mode(sc, true) != 0)
+			device_printf(sc->dev, "hq: no RLC safe mode\n");
 		err = hq_program_once(sc, q);
+		if ((sc->hq_try & 1) != 0)
+			(void)rdna2_rlc_safe_mode(sc, false);
 		if (err != EIO || tries == 3)
 			break;
 		DELAY(1000);
@@ -1613,6 +1626,9 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 	device_printf(sc->dev, "hq: pipe %u queue %u %s: wptr %u, rptr report "
 	    "%u, fence %u of %u, resets %u\n", q->pipe, q->queue, why, q->wptr,
 	    wb[WB_RPTR / 4], wb[WB_FENCE / 4], q->seq, q->resets);
+	device_printf(sc->dev, "hq:   when programmed: EOP_RPTR %#x EOP_WPTR "
+	    "%#x found, EOP_RPTR %#x once active\n", q->eop_was[0],
+	    q->eop_was[1], q->eop_made);
 	for (i = 0; i < nitems(regs); i++)
 		device_printf(sc->dev, "hq:   %s %#x\n", regs[i].n, v[i]);
 }

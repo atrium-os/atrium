@@ -356,6 +356,14 @@ struct rdna2_softc {
 	 */
 	bool			gfxoff_on;
 	int			gfxoff_cg;	/* clock gating with it */
+	/*
+	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's
+	 * first fence is sometimes lost after GFXOFF (next45). Programming an
+	 * HQD: 1 in RLC safe mode (no clock or power gating meanwhile); 2 with
+	 * the end-of-pipe fetcher reset (RESET_FETCHER) before it starts. 4: a
+	 * GDS job runs in RLC safe mode from its queue's start to its fence.
+	 */
+	int			hq_try;
 	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */
 	u_int			gfx_holds;	/* gfx_sx */
 	struct sx		gfx_sx;
@@ -740,6 +748,8 @@ struct rdna2_hq {
 	 * and again after (as the old code read it), for the self-test.
 	 */
 	uint32_t	rst_fence_pre, rst_fence_post;
+	uint32_t	eop_was[2];	/* EOP_RPTR, _WPTR found when programmed */
+	uint32_t	eop_made;	/* EOP_RPTR read back once active */
 	/*
 	 * Stopped: the last fence that landed by itself. The queue's state is
 	 * read from here and its own dead range, not from the hardware queue:
