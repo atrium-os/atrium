@@ -3553,7 +3553,7 @@ order of every queue and who was told.
 **Not planned here:** moving a thread by load, a picker for the shared class (the
 scheduler's §8 measures first), the time-out endpoint.
 
-### 8.4 A second SchedContext: a design note (2026-12-28; not reviewed, not built)
+### 8.4 A second SchedContext: a design note (2026-12-28; reviewed; not built)
 
 Asked for by the scheduler cell ([its note](columen-scheduler.md) §20). A thread that
 answers a key or a pointer has a small budget above the shared level. When that is used
@@ -3563,11 +3563,15 @@ shared thread instead. No object type is added.
 1. **A SchedContext, the first, can name another, the second.** A link kept at both ends, like
    the reserve's (§6.2b): no slot holds a capability for it. One new method on the first
    sets it, with the write right on both.
-2. **The two go as one.** A thread is bound to the first and to nothing else; what is bound,
-   lent, given back and taken is always the first. At every moment one of the two is what
-   the thread runs on: the first while anything is left of its budget, otherwise the second
-   while anything is left of that, otherwise neither, and the thread is held until one is
-   filled. So lending (§6.2a) and the reserve get no new case.
+2. **The two are one pair** (review finding C-SC-11). A thread is bound to the pair by its
+   first; what is bound, lent, given back and taken is always the pair, whichever of the two
+   is current. The current one is the first while anything is left of its budget, otherwise
+   the second while anything is left of that, otherwise neither, and whoever has the pair is held until
+   one is filled. So a call made on the second lends the pair with the second current; when
+   the first is filled while a server has the pair, that server goes on to the first through
+   the queue; when the first is used up at the end of a chain of servers, the last of them
+   goes on on the second; and an answer gives the pair back as it then is. The lending stack
+   (§6.2a) names the first alone, so lending and the reserve get no new case.
 3. **Each keeps its own books.** Budget, period, what is owed, what nobody owes, and
    `Consumed` are each context's own, by the rules of §8.2. A core counts against the one it
    took the thread with, and an overrun is owed by that one.
@@ -3578,16 +3582,18 @@ shared thread instead. No object type is added.
 5. **Levels.** A thread bound to the first has the level and the most of the one it runs on; when it is held, those
    of the first. A server that was lent the first keeps its own level (§8.3 point 8) and
    goes on at once on the caller's second in the middle of a request, so it is not stopped for a
-   period.
+   period. That is shared time spent at a server's level, as with any shared caller today.
 6. **One core.** The second is on the first's core. Another is refused when the link is made,
    and `SchedControl.Configure` refuses to move either while they are linked: whoever moves a
-   thread takes the link away, moves both and sets it again. So a change between them is
-   never told to another core.
+   thread suspends it, takes the link away, moves both, sets it again and resumes the thread.
+   A change between them is so never told to another core. The kernel does not refuse a resume before the
+   link is there again: it sees two contexts and a thread with no second, which is allowed.
 7. **Changing the second alone.** `Configure` with other words reaches a core that runs a thread
    on it as §8.2 point 6a says. A budget of nought is allowed: the thread is held, or runs,
    as if there were no second. `SchedContext.Unbind` on the second ends the link and leaves the first alone.
 8. **Taking the first** stops the thread, whatever is left of the second: `Unbind` on the first,
-   or a budget of nought for it, is no time at all, and not a budget that is used up. Only
+   or a budget of nought for it, is no time at all, and never a budget that is used up. The
+   two are told apart by the budget's word, not by what is left. Only
    the reserve of a server steps in, as today. The link stays with the first until the second
    is unbound or either is deleted.
 9. **What is refused.** A second that is bound, lent, a reserve, or named already; one
@@ -3597,14 +3603,21 @@ shared thread instead. No object type is added.
     thread that is held. For each period of the first, the shared threads of that core
     see at most one more interrupt and two more switches: up when the first is filled and down when it is
     used. The threads that are admitted by their budgets see nothing new: above the shared
-    level the pair takes what the first alone takes. Both can be on the timer at once, so a
-    core's timer has at most two places for a thread's time where it had one, and
-    the bound on one look (§8.2 point 5) holds as it is.
+    level the pair takes what the first alone takes. A pair has one place
+    on its core's timer at most: the first's end of period while whoever has the pair runs or is ready on the
+    second, the earlier of the two while both are used up, and none while it waits, since a
+    period that has ended is seen when the thread becomes ready. So the bound on one look
+    (§8.2 point 5) counts threads, as it does now.
 
 **To be true in every state of the model:** a core that runs a thread on a second does so
 only while nothing is left of the first; no context is on two sides of a link, or in one and
-bound, lent or a reserve; the counts charged to both add up to what the thread ran; a thread
+bound, lent or a reserve; no core's timer has more places for budgets than threads that
+could run but for them or run on a second; the counts charged to both add up to what the thread ran; a thread
 with a second in which something is left is ready whenever it does not wait.
+
+**Plants to be found:** a chain of servers that stays on a used-up first; an answer that
+gives back one of the two; a budget of nought for the first that falls back to the second, and
+a used-up one that does not; a timer place for each of the two.
 
 **Open:** whether a thread that comes back to the first should join the front of its level and
 not the tail (one turn in each period; the tail is proposed, as for every change of time).
