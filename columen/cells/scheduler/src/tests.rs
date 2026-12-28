@@ -283,7 +283,7 @@ fn the_bounds_follow_the_counter() {
     let b = Bounds::of(3_000_000_000);
     assert_eq!(
         (b.least, b.deadline, b.late),
-        (600_000, 300_000_000, 300_000)
+        (900_000, 300_000_000, 450_000)
     );
     assert_eq!((b.shared, b.background), (30_000_000, 6_000_000));
     // Whatever rate a counter has, there are times that fit.
@@ -483,8 +483,8 @@ fn a_level_follows_from_the_class_and_the_period() {
     assert_eq!(level(Class::Shared, 5000, 5000), levels::SHARED);
     assert_eq!(level(Class::Background, 2000, 2000), levels::BACKGROUND);
     let mut last = levels::DEADLINE;
-    for period in (300..=100_000).rev() {
-        let level = level(Class::Deadline, 200, period);
+    for period in (450..=100_000).rev() {
+        let level = level(Class::Deadline, 300, period);
         assert!((last..=last + 1).contains(&level), "{period}: {level}");
         last = level;
     }
@@ -495,10 +495,10 @@ fn a_level_follows_from_the_class_and_the_period() {
     }
     // Its period is shorter than what was asked for by what a release
     // can be late.
-    let load = bounds.load(Class::Deadline, (micros(200), micros(1000)));
-    assert_eq!(load.unwrap().period, micros(900));
+    let load = bounds.load(Class::Deadline, (micros(300), micros(1000)));
+    assert_eq!(load.unwrap().period, micros(850));
     assert_eq!(
-        bounds.load(Class::Deadline, (micros(901), micros(1000))),
+        bounds.load(Class::Deadline, (micros(851), micros(1000))),
         None
     );
 }

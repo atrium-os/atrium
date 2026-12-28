@@ -695,11 +695,15 @@ fn memory<G: Gate>(
         had == all && end == Err(No::Limit) && full.free == 0 && ended && after == whole,
     );
 
+    // Before and after what takes a reserve away on purpose.
+    reserves(root);
     said.check("served-when-its-time-ran-out", dry(root, &it, way, soon)?);
     said.check(
         "two-cut-callers-wait-a-period",
         (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
     );
+
+    reserves(root);
 
     taken_from(root, said, &it, way, soon)?;
     let after = opener.state(&k, soon()).map_err(no)?;
@@ -1458,7 +1462,14 @@ fn giving<G: Gate>(
         let line = Line::new().text("root interrupts").hex(u64::from(core));
         line.hex(spent).text(" of").hex(counter()).say(k.gate);
     }
-    // What each server used of its reserve, and how often it ran dry.
+    reserves(root);
+    it.down(root)
+}
+
+/// Say what each server used of its reserve, and how often that ran
+/// dry.
+fn reserves<G: Gate>(root: &Root<'_, Noted<G>>) {
+    let k = root.k;
     for number in [MANAGER, LOADER, SCHEDULER] {
         let has = root.cell(number).map(|cell| cell.sched.consumed(&k));
         if let Some(Ok(has)) = has {
@@ -1466,7 +1477,6 @@ fn giving<G: Gate>(
             line.text(" dry").hex(has.emptied).say(k.gate);
         }
     }
-    it.down(root)
 }
 
 /// The number of a cell that is begun and never runs.

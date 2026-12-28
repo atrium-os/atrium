@@ -319,7 +319,16 @@ more than one and a half times the longest call, so that a call whose caller goe
 budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
 `two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun).
 One and a half times is thin for the memory manager, so these numbers are owed again on hardware without a
-hypervisor; how often each server's reserve ran dry is said at the end of a boot (`root reserve`). The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
+hypervisor; how often each server's reserve ran dry is said in every boot (`root reserve`: the counts used, and how often nothing was left).
+**Calls that are cut are not all that uses it.** Behind an answer that hands a capability over the server runs on its
+reserve, writes down whether it was taken and goes back to its receive, since the answer gave the caller's time back
+(memory manager's note §12). Many of those one after another use the reserve up without anybody going away: in the software
+machine, where all of it takes some twenty times as long, 56 of the memory manager's 67 empty reserves
+come from giving out all 321 chunks of the machine in one row (a third of a millisecond each), two from its start, nine from the
+checks that empty it on purpose, and none from the 300 accounts opened and ended one after the other. Whoever asks
+then waits for up to a period. On the real processor that did not happen in 105 rounds of calls without a pause, two
+of each round handing something over: the longest took 1.15 ms, and a wait for the period would be up to 14. A longer row was not
+tried there. The way out is to write it down on the time of the next caller; it is the memory manager's next step, with a note of its own. The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
 admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long
 and ends over several periods; the boot checks pass there.
 
@@ -404,9 +413,9 @@ back later (C-B-11). The parts of §6 stay as a second limit: 75 of 100, less th
 - **`T` is shorter than what was asked for by `late`** (§14), for the kernel and in the books, so that a release that is late by that much
   and the next one on time find a whole budget.
 - **The least budget is twice `late`** (C-B-12), or a thread that is overrun loses every other period.
-- **`late` is 100 microseconds until it is measured** without a hypervisor. The kernel thread's figures under KVM on a
-  quiet host: 26 to 36 for the longest hold (up to 110 in the boots with an IOMMU), and 2 to 19 for a budget run past its end. So no budget is
-  below 200. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
+- **`late` is 150 microseconds until it is measured** without a hypervisor (review finding C-SC-8: 100 was too little with an IOMMU). One value for every machine, the larger one. The kernel thread's figures under KVM on a
+  quiet host: 26 to 36 for the longest hold (up to 110 in the boots with an IOMMU), and 2 to 19 for a budget run past its end, so up to 129 together. No budget is
+  below 300. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
 - **Waiting for the kernel's lock is the waiting thread's own time (C-SC-7),** also when another core holds it. The kernel reads the
   counter for what it leaves out only when it has the lock (`began` in `kernel/src/call.rs`), so the wait
   is charged to the thread that runs, and it is within its budget: `C_j` has to be asked for with one longest hold for each call it
