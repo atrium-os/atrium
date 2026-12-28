@@ -5148,20 +5148,21 @@ mod first_cell {
         let k = &w.b.kernel;
         let time = k.sched_of(w.cell.thread).unwrap().unwrap();
         let words = |n: u64| time.at().raw() + n * 8;
-        // The check word and the three it is always made of.
-        let was: Vec<u64> = (0..4).map(|n| w.m.memory.load(words(n))).collect();
+        // The body, the parent, the birth stamp, and the check word
+        // that is made of them.
         let look = || k.sched_of(w.cell.thread);
-        for n in 0..4 {
+        for n in [0, 1, 2, 7] {
+            let was = w.m.memory.load(words(n));
             k.mem().forget_proved();
             assert_eq!(look(), Ok(Some(time)));
-            w.m.memory.put_words(words(n), &[was[n as usize] ^ 1 << 20]);
+            w.m.memory.put_words(words(n), &[was ^ 1 << 20]);
             // Proved in this hold already.
             assert_eq!(look(), Ok(Some(time)), "word {n}");
             k.mem().forget_proved();
             for _ in 0..2 {
                 assert!(look().is_err(), "word {n}");
             }
-            w.m.memory.put_words(words(n), &[was[n as usize]]);
+            w.m.memory.put_words(words(n), &[was]);
         }
     }
 
