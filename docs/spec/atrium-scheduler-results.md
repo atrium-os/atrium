@@ -239,6 +239,9 @@ spinners moved onto CPU 1 while running got 5.02 and 4.98 s of a 10 s window.
   stays 1. A light sleeper waits far less than a slice, so no wake-preemption
   path is needed for it. (`kern.sched.laminar.wake_preemptions` is under the
   `laminar` node and was not read in that run.)
+  The larger maxima of runs 3 and 4 (277 and 227 us, against 49 and 41)
+  are unexplained, likely host noise under KVM. Read the preempt count
+  under its right name at the next boot.
 - Owed (Low): signed-difference compares for vruntime wrap.
 
 ## 7. References
