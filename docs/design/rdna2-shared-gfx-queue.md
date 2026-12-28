@@ -718,6 +718,13 @@ way of section 3: it runs, and the kernel clears its RAM. `turns_test` 0x4000 ha
 again, to show that this alone was the cause. What follows is the proposal as it
 was reviewed.
 
+Boot next41 (2026-12-28, run igpu-20261228T052904Z-vgq) showed the rest of
+that: with the engine running and its RAM cleared the preamble was read and the
+queue's own check passed; with 0x4000 it was not (rptr 0). It then stopped on a
+fault of `si_leftover`'s: `turndraw` wanted every word of a draw's waves to be
+the marker, and a wave's uncovered lanes store none. So nothing about drawing by
+turns is shown yet.
+
 *The proposal.* Its microcode is loaded and `gq_me_start` clears its
 halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
 today. Proposal: leave it halted (`CP_ME_CNTL` bit 24). Nothing of ours uses

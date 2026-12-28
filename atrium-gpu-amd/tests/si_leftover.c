@@ -4462,9 +4462,15 @@ tg_close(struct gx *g)
 	g->c.dev = -1;
 }
 
-/* What one 'q' draw left: the marker's words, all words, the target's pixels. */
+/*
+ * What one 'q' draw left: the marker's words, those not 0, all words of its
+ * waves, and the target's pixels. Every covered pixel stores its 128 registers,
+ * all the marker. A wave's other lanes store nothing and read 0, and how many
+ * there are is the packing's: `words` is more than G_HITS and says nothing.
+ */
+#define G_HITS		((long)G_W * G_H * 128)
 struct g_seen {
-	long hits, words, px;
+	long hits, nz, words, px;
 	uint32_t at[G_CB / 4 / 32];	/* which pixels, a bit each */
 };
 
@@ -4489,11 +4495,10 @@ tg_seen(struct gx *g, uint32_t mark, struct g_seen *n)
 {
 	struct cus m = { { 0 } };
 	uint32_t *w;
-	long nz;
 	size_t i;
 
 	memset(n, 0, sizeof(*n));
-	if ((n->hits = gx_count(g, 128, mark, &n->words, &nz, &m)) < 0 ||
+	if ((n->hits = gx_count(g, 128, mark, &n->words, &n->nz, &m)) < 0 ||
 	    (w = malloc(G_CB)) == NULL)
 		return (EIO);
 	if (bo_xfer(g->c.dev, g->cb, w, G_CB, 0, 0) != 0) {
@@ -4509,11 +4514,11 @@ tg_seen(struct gx *g, uint32_t mark, struct g_seen *n)
 	return (0);
 }
 
-/* The same pixels as the reference, and every word this draw's marker. */
+/* The reference's pixels, each with all its words this draw's, and no others. */
 static int
 tg_exact(const struct g_seen *n, const struct g_seen *ref)
 {
-	return (n->words > 0 && n->hits == n->words && n->px == ref->px &&
+	return (n->hits == G_HITS && n->nz == G_HITS && n->px == ref->px &&
 	    memcmp(n->at, ref->at, sizeof(n->at)) == 0);
 }
 
@@ -4523,10 +4528,17 @@ tg_ref(struct gx *g, uint32_t mark, struct g_seen *ref)
 {
 	int r;
 
+	memset(ref, 0, sizeof(*ref));
 	if ((r = tg_blank(g)) == 0 && (r = gx_draw(g, 'q', mark)) == 0)
 		r = tg_seen(g, mark, ref);
-	return (r != 0 ? r : ref->px > 0 && ref->words > 0 &&
-	    ref->hits == ref->words ? 0 : ENOATTR);
+	if (r == 0 && (ref->px == 0 || !tg_exact(ref, ref)))
+		r = ENOATTR;
+	if (r != 0)
+		printf("RESULT: the reference draw: error %d (%d: it ran, and "
+		    "is not whole): %ld words the marker, %ld not 0, of %ld (want "
+		    "%ld); %ld pixels\n", r, ENOATTR, ref->hits, ref->nz,
+		    ref->words, G_HITS, ref->px);
+	return (r);
 }
 
 /*
@@ -4588,9 +4600,10 @@ turn_draw(void)
 		if (g[k].c.dev >= 0)
 			tg_close(&g[k]);
 	printf("RESULT: turndraw: error %d, %d of %d draws exact (%ld pixels, "
-	    "%ld words each), the log %s; switches +%ld, overlap +%ld, "
-	    "gpu_resets +%ld\n", r, exact, 3 * rounds, r ? 0 : ref.px,
-	    r ? 0 : ref.words, order ? "in order" : "out of order", s1 - s0,
+	    "%ld words each, the first in %ld), the log %s; switches +%ld, "
+	    "overlap +%ld, gpu_resets +%ld\n", r, exact, 3 * rounds,
+	    r ? 0 : ref.px, r ? 0 : ref.hits, r ? 0 : ref.words,
+	    order ? "in order" : "out of order", s1 - s0,
 	    o1 - o0, r1 - r0);
 	ok = r == 0 && exact == 3 * rounds;
 	check(ok, "turndraw: three accounts' draws are all exact", NULL);
