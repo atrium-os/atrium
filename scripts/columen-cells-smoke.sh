@@ -57,7 +57,7 @@ handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=14; else MORE=13; fi
+if [ "$ACCEL" = kvm ]; then MORE=15; else MORE=14; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -220,6 +220,8 @@ if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no ot
 if [ "$ACCEL" = kvm ]; then
     check "the second of two cut callers waits for one period, at the first try" 1,1 "$(cut_waits "$LOG")"
 fi
+check "what the short path takes for granted was so at every call" 1 \
+    "$(grep -a -c "^columen: TEST short path: no: the kernel's own 0\$" "$LOG" || true)"
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # The root task to run starts the memory manager and the loader, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
