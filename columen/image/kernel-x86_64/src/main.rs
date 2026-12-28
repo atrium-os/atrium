@@ -297,6 +297,10 @@ struct Local {
     /// step a call (kernel spec §3.4a).
     #[cfg(feature = "test")]
     most_zeroed: u64,
+    /// The longest a call from the program waited for other cores to
+    /// forget what it took away, from when it first let the lock go.
+    #[cfg(feature = "test")]
+    most_waited: u64,
     /// The entries from the program that it made with its flag for
     /// reaching program memory set: calls, faults, interrupts.
     #[cfg(feature = "test")]
@@ -938,6 +942,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     held_idle_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
                     most_zeroed: 0,
+                    #[cfg(feature = "test")]
+                    most_waited: 0,
                     #[cfg(feature = "test")]
                     open: [0; 3],
                     #[cfg(feature = "test")]
@@ -1769,6 +1775,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 most_zeroed: 0,
                 #[cfg(feature = "test")]
+                most_waited: 0,
+                #[cfg(feature = "test")]
                 open: [0; 3],
                 #[cfg(feature = "test")]
                 expected: None,
@@ -2221,6 +2229,8 @@ fn user(
     // between its looks, for as long as a core waits for the lock.
     let mut went = went;
     let mut wait = None;
+    #[cfg(feature = "test")]
+    let mut let_go_at = None;
     if matches!(went, Ok(Went::Waiting(_))) {
         local.waited = local.waited.saturating_add(1);
     }
@@ -2261,6 +2271,7 @@ fn user(
         #[cfg(feature = "test")]
         {
             looks = looks.saturating_add(1);
+            let_go_at = let_go_at.or(Some(now));
         }
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
         if !wait.goes_on(now) {
@@ -2289,6 +2300,11 @@ fn user(
             cores,
             pending,
         );
+    }
+    #[cfg(feature = "test")]
+    if let Some(at) = let_go_at {
+        let waited = local.hw.cpu().time().wrapping_sub(at);
+        local.most_waited = local.most_waited.max(waited);
     }
     if local.hw.broken() == Some(columen_hal::x86_64::Broken::CounterMoved) {
         return Err(MOVED);
@@ -2713,7 +2729,10 @@ fn finish(local: &mut Local) -> ! {
         if let Some(answered) = answered {
             serial.text("columen: TEST ");
             serial.decimal(u64::from(local.waited));
-            serial.text(" calls waited for other cores to forget what they took away");
+            serial
+                .text(" calls waited for other cores to forget what they took away, for at most ");
+            serial.decimal(local.most_waited);
+            serial.text(" counts");
             for (core, count) in (0u64..).zip(answered).filter(|(_, n)| *n != 0) {
                 serial.text("; core ");
                 serial.decimal(core);

@@ -83,7 +83,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (165 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (166 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -20855,6 +20855,59 @@ fn a_revoke_goes_on_on_the_second_budget_and_ends_with_it() {
     w.settle();
 }
 
+/// What a thread's own call kept its core waiting for the others is
+/// owed in full where its budget ends in that wait, and what a pause
+/// of the machine took is not (review finding C-SC-14): with the
+/// thread that goes on at the end of its call, and with one that is
+/// stopped in the middle of it.
+#[test]
+fn a_wait_in_a_threads_own_call_is_owed_in_full() {
+    for stopped in [false, true] {
+        let (mut w, a, _, c, _) = run_world();
+        w.keep_queues();
+        let time = slot(a, 2);
+        let t = object(&w, slot(a, 0));
+        let words = Op::ConfigureBudget(S::sched_control_slot(), time, 10, 1000, 0);
+        let on = |w: &mut World| {
+            for _ in 0..6 {
+                match w.cored().joined.running(0) {
+                    Some(it) if it == t => return,
+                    Some(_) => assert!(w.yield_core(0)),
+                    None => assert!(w.take(0)),
+                }
+            }
+            panic!("core 0 never came to the thread");
+        };
+        // A thread of the first world's other time runs on core 2.
+        w.cored_mut().on = Some(2);
+        let moved = Op::Configure(S::sched_control_slot(), slot(c, 4), true);
+        assert_eq!(by(&mut w, 0, moved), JoinOutcome::Done);
+        assert!(w.take(2));
+        on(&mut w);
+        assert_eq!(by(&mut w, 0, words), JoinOutcome::Done);
+        w.owe_at_most(3);
+        on(&mut w);
+        w.advance(4);
+        assert_eq!(by(&mut w, 0, Op::Unmap(slot(c, 0))), JoinOutcome::Waiting);
+        w.advance(30);
+        if stopped {
+            let stop = Op::Suspend(slot(a, 0));
+            assert_eq!(by(&mut w, 2, stop), JoinOutcome::Waiting);
+            // Core 0 answers in the middle of its call.
+            assert!(w.serve(0));
+            assert_eq!(w.model.owes(object(&w, time)), Some(24));
+        }
+        assert!(w.serve(1) && w.serve(2));
+        assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+        assert_eq!(w.model.owes(object(&w, time)), Some(24));
+        assert_eq!(w.model.forgiven(), 0);
+        if stopped {
+            assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+        }
+        w.settle();
+    }
+}
+
 /// A pair by single steps (kernel spec §8.4): a server that is lent it
 /// goes on with the caller's turn, on whichever of the two it has;
 /// answered when the first has a period again, the caller is back on
@@ -20945,6 +20998,31 @@ fn a_turn_is_the_pairs_and_an_answer_brings_the_first_back() {
     let answer = Op::Reply(free[1], vec![]);
     assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
     assert_eq!(time(&w, client), Some(one));
+    // The link ended, a reserve is linked with neither: the word of
+    // the link is the reserve's too (review finding C-SC-13).
+    let kept = slot(a, 3);
+    for op in [
+        Op::SetSecond(control, first, None),
+        Op::SetReserve(slot(c, 3), Some(kept)),
+    ] {
+        on(&mut w, client);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    for (one, other) in [(kept, second), (first, kept)] {
+        on(&mut w, client);
+        assert_eq!(
+            by(&mut w, 0, Op::SetSecond(control, one, Some(other))),
+            JoinOutcome::Refused(columen_model::Error::AlreadyMapped)
+        );
+    }
+    on(&mut w, client);
+    // Nor does the end of a link it is not in take the reserve away.
+    let end = Op::SetSecond(control, kept, None);
+    assert_eq!(by(&mut w, 0, end), JoinOutcome::Done);
+    assert_eq!(
+        w.model.reserve_of(object(&w, slot(c, 3))),
+        Some(object(&w, kept))
+    );
     w.settle();
 }
 

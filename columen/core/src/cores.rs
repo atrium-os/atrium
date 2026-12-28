@@ -1351,6 +1351,13 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// The core's wait for the others in a call begins or ends: the
+    /// word is a count from which on it waits, or the counts waited.
+    fn waits(&mut self, block: Phys) -> Result<(), Fault> {
+        let was = self.block_word(block, cb::WAITED)?;
+        self.set_block_word(block, cb::WAITED, self.time.saturating_sub(was))
+    }
+
     pub(crate) fn has_record(&self, block: Phys) -> Result<bool, Fault> {
         Ok(self.block_word(block, cb::STATE)? != 0 || self.block_word(block, cb::WAITING)? != 0)
     }
@@ -1781,6 +1788,7 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, cb::STATE, cb::THEN.set(state, then).ok_or(corrupt)?)?;
         self.posted = self.posted.checked_add(1).ok_or(corrupt)?;
         self.set_block_word(block, cb::SERIAL, self.posted)?;
+        self.waits(block)?;
         // What each group whose attachment the call changed is
         // attached to now, before anything of a domain is forgotten:
         // a device that is blocked first brings nothing back.
@@ -2181,6 +2189,7 @@ impl<M: Mem> Kernel<M> {
         if self.block_word(block, cb::WAITING)? != 0 {
             return Ok(Ran::Waiting);
         }
+        self.waits(block)?;
         // No scan reads this record any more: no party is waited for
         // and no call is writing it.
         for i in 0..self.entries(block)? {

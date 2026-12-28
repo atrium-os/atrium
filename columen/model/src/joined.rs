@@ -1115,6 +1115,8 @@ struct Record<const O: usize, const K: usize> {
     asked_iommu: bool,
     /// What the call returns when the wait is over.
     then: Progress,
+    /// The count at which it was posted: its core waits from then on.
+    at: u64,
     /// Which record this is, of all that were ever posted.
     serial: u64,
 }
@@ -1363,6 +1365,10 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     since: [u64; K],
     /// Of the time since then, the counts that are not the thread's.
     uncounted: [u64; K],
+    /// And of the time since then, the counts for which the core
+    /// waited for the others in calls that are over (review finding
+    /// C-SC-14).
+    waited: [u64; K],
     /// For each core, the SchedContext with a budget that it read
     /// when it took the thread it runs, by object and birth stamp:
     /// what it charges. Kept until the core has counted after it
@@ -1430,6 +1436,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             armed: [None; K],
             retime: [false; K],
             since: [0; K],
+            waited: [0; K],
             uncounted: [0; K],
             counting: [None; K],
             stood_down: 0,
@@ -2302,9 +2309,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let used = now.saturating_sub(*since).saturating_sub(*spent);
                 *since = now;
                 *spent = 0;
+                // What the call waited is the thread's own doing, also
+                // what it has waited by now of a wait that goes on.
+                let waited = self.waited.get_mut(core).ok_or(JoinError::Internal)?;
+                let still = self.records.get(core).copied().flatten();
+                let still = still.map_or(0, |r| now.saturating_sub(r.at));
+                let own = waited.saturating_add(still);
+                *waited = 0;
                 let ended = self
                     .caps
-                    .charge_context(sched, born, used)
+                    .charge_context(sched, born, (used, own))
                     .map_err(|_| JoinError::Internal)?;
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
                 if ended {
@@ -2547,6 +2561,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
         *self.uncounted.get_mut(core).ok_or(JoinError::Internal)? = 0;
+        *self.waited.get_mut(core).ok_or(JoinError::Internal)? = 0;
         *self.counting.get_mut(core).ok_or(JoinError::Internal)? =
             run.time.map(|(sched, born, ..)| (sched, born));
         *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
@@ -2920,6 +2935,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Err(JoinError::NotEnabled);
                 };
                 *place = None;
+                let now = self.caps.now();
+                let waited = self.waited.get_mut(core).ok_or(JoinError::Internal)?;
+                *waited = waited.saturating_add(now.saturating_sub(record.at));
                 if self.rules.hold_frames {
                     for m in record.mappings.iter().flatten() {
                         self.caps.let_go(m.frame).map_err(|_| JoinError::Internal)?;
@@ -4117,6 +4135,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             iommu: device && self.rules.iommu_answers,
             asked_iommu: device && self.rules.iommu_answers,
             then,
+            at: self.caps.now(),
             serial: self.posted,
         };
         for held in self.tlbs.get_mut(core).ok_or(JoinError::Internal)? {

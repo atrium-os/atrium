@@ -11,7 +11,7 @@
 
 use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
-use crate::layout::{sched, thread};
+use crate::layout::sched;
 use crate::lend::MAX_LEND_DEPTH;
 use crate::mem::{Fault, Mem};
 use columen_abi::{Error, ObjectType};
@@ -137,13 +137,17 @@ impl<M: Mem> Kernel<M> {
         let lent = from.lent(&self.mem, self.keys)?;
         let depth = from.lent_depth(&self.mem)?;
         self.timer_remove(from)?;
-        let mut at = lent;
+        let (mut at, mut renamed) = (lent, 0u64);
         for _ in 0..MAX_LEND_DEPTH {
             let Some(reply) = at else {
                 break;
             };
             reply.set_lent(&mut self.mem, Some(to))?;
             at = reply.lent_outer(&self.mem, self.keys)?;
+            renamed = renamed.saturating_add(1);
+        }
+        if at.is_some() || renamed != depth {
+            return Err(Fault::Corrupt(from.at()));
         }
         if let Some(t) = holder {
             t.set_sched(&mut self.mem, Some(to))?;
@@ -201,7 +205,7 @@ impl<M: Mem> Kernel<M> {
             self.trade(current, other)?;
             holder = other;
         }
-        if !self.sched_flag(holder, thread::TIMED)? {
+        if !self.sched_flag(holder, sched::TIMED)? {
             self.on_timer(holder)?;
         }
         match holder.sched(&self.mem, self.keys)? {
@@ -235,7 +239,7 @@ impl<M: Mem> Kernel<M> {
         for s in [first, second] {
             s.set_reserve(&mut self.mem, None)?;
             self.set_sched_flag(s, sched::RESTS, false)?;
-            if s.has_time(&self.mem)? && self.spent(s)? && !self.sched_flag(s, thread::TIMED)? {
+            if s.has_time(&self.mem)? && self.spent(s)? && !self.sched_flag(s, sched::TIMED)? {
                 self.on_timer(s)?;
             }
         }
