@@ -16,7 +16,8 @@ vm_install_fonts() {
     g "rm -rf /usr/share/fonts/atrium && mkdir -p /usr/share/fonts/atrium && tar -xzf /tmp/atrium-fonts.tgz -C /usr/share/fonts/atrium && chmod -R a+rX,go-w /usr/share/fonts/atrium && echo $_stamp > /usr/share/fonts/atrium/.stamp && rm /tmp/atrium-fonts.tgz"
 }
 
-# The interface fonts, laid out as scripts/build-live-installer.sh does and nowhere else, so that
+# The interface fonts, laid out as scripts/build-live-installer.sh ("Stage fonts") does and nowhere
+# else: change both together, so that
 # a check fails when an installed system's frescod would not find them. Call it after
 # vm_install_fonts. A copy in /usr/local, left by another check, would hide that: it goes, in a
 # disposable guest.
