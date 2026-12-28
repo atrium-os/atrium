@@ -170,12 +170,22 @@ impl Header {
         Self::marked(m, self.0, word(m, self.0, header::BODY)?)
     }
 
+    /// Whether the header's check word is right. A memory that knows
+    /// it was, and that nothing was stored there since, is not asked
+    /// for the words again ([`Mem::is_proved`]).
     fn verified<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<bool, Fault> {
+        if m.is_proved(at) {
+            return Ok(true);
+        }
         let born = word(m, at, header::BORN)?;
         let w0 = word(m, at, header::BODY)?;
         let w1 = word(m, at, header::PARENT)?;
         let published = Self::marked(m, at, w0)?;
-        Ok(word(m, at, header::CHECK)? == Self::check(keys, at, born, w0, w1, published))
+        let right = word(m, at, header::CHECK)? == Self::check(keys, at, born, w0, w1, published);
+        if right {
+            m.proved(at);
+        }
+        Ok(right)
     }
 
     fn aligned(raw: u64) -> Result<Phys, Fault> {

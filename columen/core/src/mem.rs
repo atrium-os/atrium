@@ -89,6 +89,21 @@ pub trait Mem {
     /// `NoMemory` if the address is not memory given at boot.
     fn load(&self, at: Phys) -> Result<u64, Fault>;
 
+    /// Whether the check word of the header at `header` was found
+    /// right since this memory last forgot, and nothing in the
+    /// header's bytes was stored since ([`Mem::proved`]). A memory
+    /// that keeps no such thing says no, and every use of a header
+    /// computes its check.
+    #[inline]
+    fn is_proved(&self, _header: Phys) -> bool {
+        false
+    }
+
+    /// The check word of the header at `header` was just computed
+    /// and is right.
+    #[inline]
+    fn proved(&self, _header: Phys) {}
+
     /// Write one word.
     ///
     /// # Errors

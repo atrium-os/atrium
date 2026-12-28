@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 264; else gate_begin columen-smoke 258; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 265; else gate_begin columen-smoke 259; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -375,6 +375,8 @@ check "the kernel says what budgets were run past and nobody owes" 1 \
 check "a whole step's hold is within what a run past a budget costs" 1 \
     "$(has '^columen: TEST a whole step is held for [1-9][0-9]* counts at least, and [0-9][0-9]* holds were longer than the [1-9][0-9]* a run past a budget costs$')"
 ok "step: $(line '^columen: TEST a whole step is held for ' | sed 's/^columen: TEST //'); $(line '^columen: a step of zeroing takes ' | sed 's/^columen: //')"
+check "a header proved in one hold of the lock is proved again in the next" 1 \
+    "$(has '^columen: TEST headers proved in one hold of the lock and forgotten at the next: [1-9][0-9]*$')"
 ok "overrun: $(line '^columen: TEST a budget was run past its end by ' | sed 's/^columen: TEST //')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
