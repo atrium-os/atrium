@@ -6202,6 +6202,32 @@ impl World {
                 on.via = Some(lesser[rng.below(lesser.len())]);
             }
         }
+        // And of a thread without a message buffer, often one of the
+        // methods that need it.
+        use columen_abi::Method as M;
+        let in_buffer = [
+            M::ThreadReadRegisters,
+            M::ThreadWriteRegisters,
+            M::ThreadReadFaults,
+            M::SchedContextConsumed,
+        ];
+        let bare = self.model.thread_buffer(actor).is_none();
+        let asks = BARE_TOO.get() && bare && rng.chance(25);
+        if asks {
+            let has = |index: &u16| {
+                let held = self.model.slot_view(SlotRef {
+                    cnode: root,
+                    index: *index,
+                });
+                held.ok()
+                    .and_then(|v| v.cap)
+                    .is_some_and(|c| matches!(c.kind, Kind::Thread | Kind::SchedContext))
+            };
+            let there: Vec<u16> = (0..CN as u16).filter(has).collect();
+            if let Some(index) = rng.pick(&there) {
+                on = A { via: None, index };
+            }
+        }
         // Mostly a method of the kind of object the capability is
         // of, with the count of words it takes: what is wrong is
         // then further in.
@@ -6214,7 +6240,7 @@ impl World {
         let own: Vec<columen_abi::Method> = columen_abi::Method::ALL
             .iter()
             .copied()
-            .filter(|m| Some(m.object()) == held)
+            .filter(|m| Some(m.object()) == held && (!asks || in_buffer.contains(m)))
             .collect();
         let method = match rng.below(10) {
             0..=5 if !own.is_empty() => Some(own[rng.below(own.len())]),
@@ -6314,10 +6340,12 @@ impl World {
                     return Some("BadArgument");
                 }
             }
-            match self.model.resolve(root, on, model_reach(row.on)) {
-                Ok(_) => None,
-                Err(e) => Some(model_error_name(e)),
+            if let Err(e) = self.model.resolve(root, on, model_reach(row.on)) {
+                return Some(model_error_name(e));
             }
+            // The methods that answer or are told in the caller's
+            // message buffer, of a caller that has none.
+            (bare && in_buffer.contains(&method)).then_some("NotConfigured")
         })();
         let Some(expected) = expected else {
             PROBES_SEEN.with_borrow_mut(|seen| *seen.entry("not made").or_default() += 1);
@@ -19477,6 +19505,9 @@ thread_local! {
     /// error's name.
     static METHODS_REFUSED: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// Whether threads without a message buffer ask for answers that
+    /// go there ([`World::probe`]).
+    static BARE_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many methods made by their traps answered with a word, and
     /// how many in the caller's message buffer, as the model says.
     static METHODS_ANSWERED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
@@ -19700,6 +19731,7 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
 #[test]
 fn what_methods_made_by_their_traps_answer_is_what_the_model_says() {
     PAIRS_TOO.set(true);
+    BARE_TOO.set(true);
     methods_by_their_traps(true);
 }
 
@@ -19797,6 +19829,10 @@ fn methods_by_their_traps(answers: bool) {
         M::CNodeMint,
     ];
     if answers {
+        // Asked too by threads that have no buffer for the answer.
+        let bare = PROBES_SEEN.with_borrow(|seen| seen.get("NotConfigured").copied());
+        eprintln!("asked without a buffer: {bare:?}");
+        assert!(bare > Some(10), "{bare:?}");
         let answered = METHODS_ANSWERED.get();
         eprintln!("answered with a word, and in the buffer: {answered:?}");
         assert!(answered.0.min(answered.1) > 100, "{answered:?}");
