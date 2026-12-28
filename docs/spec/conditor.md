@@ -413,6 +413,12 @@ same on every machine). `--bundle DIR` puts it in the image, and `atrium-platfor
 `opifex install` when its signature file changed. `opifex` checks the signature against
 `/etc/atrium/publishers`, so an image without `--trust-dir` draws no windows.
 
+**The bare desktop.** The image also has the window manager, the bar and the dock with their session
+manifests, and nothing else to open: Shankar (2026-12-28) left Files, Settings, Terminal and the other apps
+out. Signing in opens those three, and the dock starts what is installed later. Ostiarius asks for a fourth
+component, printing's bar item, which the image doesn't have: that is one line in its log. There is no sign-out
+in the bar yet (only the control socket's `logout`), and the clock is not set by anything (HANDOFF).
+
 `scripts/installer-apps-vm-check.sh` checks it from an empty disk.
 
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE

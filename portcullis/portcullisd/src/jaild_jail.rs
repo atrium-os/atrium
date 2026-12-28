@@ -85,6 +85,24 @@ impl Running {
     }
 }
 
+/// Waits for the exit of a process whose descriptor somebody else holds. No
+/// copy of it is kept, since the last close is what kills the process; once
+/// the holder closes it this never fires, so wait in turns and look again.
+pub struct ExitWatch(OwnedFd);
+
+impl ExitWatch {
+    pub fn new(procdesc: &OwnedFd) -> io::Result<ExitWatch> {
+        let kq = kqueue()?;
+        watch_exit(&kq, procdesc)?;
+        Ok(ExitWatch(kq))
+    }
+
+    /// Whether it ended within `turn`.
+    pub fn ended(&self, turn: Duration) -> io::Result<bool> {
+        Ok(next_exit(&self.0, Some(turn))?.is_some())
+    }
+}
+
 /// An exit status as `ExitStatus::code` reads it: the code of a normal exit,
 /// `None` for a signal.
 pub fn exit_code(status: i32) -> Option<i32> {

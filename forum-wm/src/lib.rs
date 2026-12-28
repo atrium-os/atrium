@@ -632,6 +632,16 @@ pub mod game_mode;
 pub mod media;
 pub mod status;
 
+/// A file forum-wm keeps things in: in the state folder portcullisd mounts for
+/// a session component (forum.md §6.1), else `/var/db/atrium/<user>/`.
+pub fn state_file(name: &str) -> String {
+    if let Some(d) = std::env::var("ATRIUM_STATE_DIR").ok().filter(|d| !d.is_empty()) {
+        return format!("{d}/{name}");
+    }
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    format!("/var/db/atrium/{user}/{name}")
+}
+
 pub mod displays {
     use fresco_protocol::{WmOutput, WmOutputPlacement};
     use std::collections::HashMap;
@@ -904,13 +914,12 @@ pub mod displays {
         })
     }
 
-    /// `$FORUM_DISPLAYS` → `/var/db/atrium/<user>/forum-displays.state`.
+    /// `$FORUM_DISPLAYS` → [`crate::state_file`].
     pub fn default_path() -> std::path::PathBuf {
         if let Some(p) = std::env::var_os("FORUM_DISPLAYS") {
             return p.into();
         }
-        let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
-        format!("/var/db/atrium/{user}/forum-displays.state").into()
+        crate::state_file("forum-displays.state").into()
     }
 
     /// Load the memory (empty when there is none or it can't be read).

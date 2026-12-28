@@ -135,7 +135,14 @@ check "its manifest asks for the plain windows class, fresco, the font library r
 # One frame of the screen, as frescod composed it, to out-dir/screen-NAME.png.
 shot() { sleep "${2:-2}"; got "openssl base64 -A -in $P/gui/screen.png" | python3 -I -c 'import sys,base64; open(sys.argv[1],"wb").write(base64.b64decode(sys.stdin.read()))' "$W/screen-$1.png"; }
 # Input through frescod's injector: one line per event.
-inject() { for l in "$@"; do printf '%s\n' "$l"; done > "$W/inject.txt"; "$V" "nc -U -w 2 $P/gui/inject.sock" < "$W/inject.txt" >/dev/null 2>&1; }
+# ssh's own failure (255: a busy guest) means nothing was sent: send it again.
+inject() {
+    for l in "$@"; do printf '%s\n' "$l"; done > "$W/inject.txt"
+    for try in 1 2 3; do
+        "$V" "nc -U -w 2 $P/gui/inject.sock" < "$W/inject.txt" >/dev/null 2>&1; [ $? = 255 ] || return 0
+    done
+    echo "    lost input: $*"
+}
 click() { inject "MOVE $1 $2" "BTN 1 1" "BTN 1 0"; }
 key() { inject "KEY $1 1 ${2:-0}" "KEY $1 0 ${2:-0}"; }
 # pixels X Y W H R G B TOL: how many pixels of that colour the box holds.
@@ -184,7 +191,7 @@ atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 # Its colour is neutral-600 (#5A636C) of the Light look (docs/design/atrium-visual-language.md;
 # grey_text in Vaahana's theme_draw.rs), blended with the surface at the edges.
 menu() { [ "$(pixels "$1" 4 2 200 14 243 244 246 12)" -ge 1000 ] && pixels "$1" 4 2 200 14 96 96 96 94 || echo 0; }
-text() { pixels "$1" 4 22 60 16 0 0 0 150; }
+text() { [ "$(pixels "$1" 4 40 200 100 250 250 252 12)" -ge 10000 ] && pixels "$1" 4 22 60 16 0 0 0 200 || echo 0; }
 # The engine's file dialog: either FEN1 v2 Atrium card (bronze IDOK primary CTA #9E6628
 # at (374,216,86,26) + elevated/surface body) or Atrium Light GDI surface (#F2F4F6 / #EFEFEF).
 dialog_open() {

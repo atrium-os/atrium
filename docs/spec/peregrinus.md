@@ -1505,10 +1505,19 @@ could start on an installed system.
 5. A copy of the module without its signature doesn't load, and without the module the Windows program
    doesn't start. The system's own start script then loads the signed one again.
 
-What the check still adds itself is listed in its header. The ones that matter: frescod is started by
-the check, because the desktop's services are not in the image, and `plain_app_data` is on, because
-nobody logs in and so no key group is open. An app with its data sealed after a real login on an
-installed system is not covered yet.
+6. Since the login screen and the desktop are in the image (conditor.md §5.8), the person chooses a
+   passcode and signs in on an emulated keyboard, and the apps keep their data in that person's encrypted
+   folder.
+7. A small Windows program with standard controls and a menu (`scripts/peregrinus-desktop/winmenu.c`)
+   shows §12 there: File and Help are in Forum's bar and what is chosen reaches the program, Fresco draws
+   the controls, and a live switch to dark gives the same picture as a start in the dark.
+
+What the check still adds itself is listed in its header.
+
+The seventh found a fault in Vaahana. A control that Fresco draws was also painted into the window's own
+picture, under it. For a label, a check box, a group box, a progress bar or a slider, which have no
+background of their own there, both showed as soon as the control was repainted. Such a control now paints
+only what is under it: the brush its parent chose, or the parent's background.
 
 ## 11. If Columen replaces FreeBSD
 
@@ -1653,7 +1662,7 @@ Exact byte-offset tables, sizes, and validation rules for scene ops `0x0014..=0x
 ### 12.5 Popups, Top-Level `HMENU` Lifting & Coordinate Consistency
 
 - **Popups in parent logical points:** `POPUP_OPEN` (`19`), `POPUP_PLACE` (`20`), and `POPUP_CLOSE` (`21`) translate to `fresco-client` `popup_create`, `popup_place`, and `window_destroy`. `anchor = [x, y, w, h]` (zero `w, h` permitted for pointer-anchored context menus) and `(width, height)` travel in **parent logical points**. `peregrinus-bridge` preserves `default_window` across `popup_create` and forwards `Event::PopupPlaced` / `Event::PopupDismissed` back to the guest via `TAG_POPUP_EVENT` (`0x87`).
-- **Top-level `HMENU` lifting:** `ForumMenuClient` (`peregrinus-bridge/src/forum_menu.rs`) connects to `forum_ctl::status_socket_path()` (`/atrium/sockets/forum-status/forum-status.sock`) using a persistent stream (`ToStatus::SetAppMenu` ↔ `FromStatus::AppMenuPicked`). `peregrinus-bridge` sets `FEATURE_APP_MENU` in `TAG_APPEARANCE.host_features` only when that connection is open and accepted (requires `status-item = true` in the bundle's `atrium.toml`).
+- **Top-level `HMENU` lifting:** `ForumMenuClient` (`peregrinus-bridge/src/forum_menu.rs`) connects to `forum_ctl::status_socket_path()` (`/atrium/sockets/forum-status/forum-status.sock`) using a persistent stream (`ToStatus::SetAppMenu` ↔ `FromStatus::AppMenuPicked`). `peregrinus-bridge` sets `FEATURE_APP_MENU` in `TAG_APPEARANCE.host_features` only when that connection is open and accepted (requires `status-item = true` in the bundle's `atrium.toml`, which `peregrinus-pack app --bar-menu` writes).
 - **Graceful fallback:** When `forum-status.sock` is absent (`ENOENT`), returns `Denied`, or a Win32 menu contains nested cascading submenus that exceed flat `AppMenuSection`s (`<= 8` sections, `<= 32` items), the guest falls back seamlessly to an Atrium-styled in-window menu bar plus Fresco popups.
 - **Coordinate invariant:** Whenever a top-level `HMENU` is lifted to `forum-bar`, `user.rs::menu_h(hwnd)` MUST return `0` so `GetClientRect`, `WM_SIZE`, rendering, and pointer hit-testing agree; when the in-window fallback bar is active, `menu_h(hwnd)` returns the in-window bar height uniformly.
 

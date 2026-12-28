@@ -269,7 +269,7 @@ shot 4 clock-5-stopped
 echo "=== locked: the lock screen draws the alarm"
 # Vestibulum as Ostiarius launches it (`_login`, org.atrium.vestibulum in
 # the registry), alice's seat locked (clock.md §5).
-V "pw usershow vlock >/dev/null 2>&1 || pw useradd vlock -u 50890 -d /nonexistent -s /usr/sbin/nologin; sed -i '' '/^50890 /d' $REG; printf '50890 _login org.atrium.vestibulum\n' >> $REG"
+V "pw usershow vlock >/dev/null 2>&1 || pw useradd vlock -u 50890 -d /nonexistent -s /usr/sbin/nologin; sed -i '' '/^50890 /d' $REG; printf '50890 _login org.atrium.vestibulum session\n' >> $REG"
 V "printf 'alice\n' > /atrium/sockets/ostiarius/session-locked"
 shot 3 clock-6-locked-before
 V "daemon -f -o /tmp/clk/vest.log -u vlock env FRESCO_SOCK=/atrium/sockets/fresco/fresco.sock VESTIBULUM_ALARM_SOCKET=/atrium/sockets/praeco-alarm/praeco-alarm.sock RUST_LOG=info $B/vestibulum --lock alice </dev/null"

@@ -1,8 +1,8 @@
 #!/bin/sh
 # installer-apps-vm-check.sh: an installed Atrium comes up to its login screen
-# with a network address, lets its person choose a passcode and sign in with it,
-# and runs Windows apps, with nothing loaded or started by hand
-# (docs/spec/conditor.md §5.6-§5.8, §6.2, docs/spec/peregrinus.md §10.20). What
+# with a network address, lets its person choose a passcode and sign in with it
+# to a desktop, locks and unlocks, and runs Windows apps, with nothing loaded or started by hand
+# (docs/spec/conditor.md §5.6-§5.8, §6.2, docs/spec/peregrinus.md §10.20, §12). What
 # a person does there is typed on an emulated USB keyboard.
 #
 # The image builder makes the base payload, conditord installs it on an empty
@@ -15,7 +15,7 @@
 # It starts and stops its own two guests on cloud-vm.sh's disk: none may be
 # running. Needs, built for x86_64-unknown-freebsd (release):
 #   conditor, atrium-oobe, portcullis, dispensator, frescod, vestibulum,
-#   tactus, arca/arcad, atrium-net, atrium-tessera/rs tools, peregrinus launch and libperegrinus.so; for the host: atrium-klp,
+#   forum-wm, forum-bar, forum-dock, forum-ctl, tactus, arca/arcad, atrium-net, atrium-tessera/rs tools, peregrinus launch and libperegrinus.so; for the host: atrium-klp,
 #   HOST_OPIFEX and HOST_PACK (opifex, peregrinus-pack), HOST_SEED
 #   (fresco-compute's seed_kernels example); tessera_fs.ko
 #   (tessera-kmod-rust.sh), hospes_trap.ko (hospes-kmod.sh), KSIG_KO (its Rust
@@ -24,6 +24,7 @@
 #   LOADER_EFI (LOADER_TESSERA_SUPPORT=yes); FreeBSD's userland and kernel
 #   (freebsd-base.sh build, KOBJ), which this packs and signs itself; in the
 #   guest that runs the installer, /boot/kernel.atrium (hospes-k1-vm.sh kernel).
+#   clang and lld-link, for peregrinus-desktop's test program.
 #   WINRAWSYS  winrawsys.exe, Vaahana tests/windows/winrawsys.c
 #   WINGUI     the window program of peregrinus-window-vm-check.sh
 #
@@ -34,7 +35,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 32
+gate_begin installer-apps 45
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -55,7 +56,7 @@ LAUNCH="$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch"
 CB="$ROOT/conditor/target/$T/release"
 TB="$ROOT/atrium-tessera/rs/target/$T/release"
 for f in "$HOST_OPIFEX" "$HOST_PACK" "$HOST_SEED" "$RENDERER" "$KLP" "$TRAP_KO" "$TESSERA_KO" "$KSIG_KO" "$LOADER_EFI" "$PLIB" "$LAUNCH" \
-         "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$WINRAWSYS" "$WINGUI"; do
+         "$ROOT/forum-ctl/target/$T/release/forum-ctl" "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$WINRAWSYS" "$WINGUI"; do
     [ -f "$f" ] || gate_abort "missing $f"
 done
 "$V" true 2>/dev/null && gate_abort "a guest is already running: this check starts its own"
@@ -78,6 +79,7 @@ sign "$W/ko"
 TARGET=amd64 KLP="$KLP" sh "$ROOT/scripts/freebsd-base.sh" pack --key "$W/k/boot" --out "$W/freebsd.tar" \
     --ko "$TESSERA_KO" --ko "$KSIG_KO" > "$W/base.log" 2>&1 || gate_abort "packing FreeBSD: $(tail -3 "$W/base.log" | tr '\n' ' ')"
 
+sh "$ROOT/scripts/peregrinus-desktop/build.sh" "$W/winmenu.exe" > "$W/winmenu.log" 2>&1 || gate_abort "winmenu.exe: $(tail -1 "$W/winmenu.log")"
 S="$W/site"
 { "$HOST_OPIFEX" catalog root-new "$S" --name 'Installer gate' --root "$W/k/one" --root "$W/k/two" --root "$W/k/three" \
       --catalog "$W/k/catalog" --platform "$W/k/platform" \
@@ -90,7 +92,10 @@ S="$W/site"
   && "$HOST_PACK" app --id org.atrium.peregrinus.winraw --name 'Win raw call' --launch "$LAUNCH" \
       --target windows-x86_64 --mode cli --native-lane --entrypoint guest/app.exe --guest "$WINRAWSYS" \
       --out "$W/wr" --archive "$W/wr.insula" --sign "$W/k/platform" \
-  && for b in rt wg wr; do
+  && "$HOST_PACK" app --id org.atrium.peregrinus.winmenu --name 'Menu test' --launch "$LAUNCH" \
+      --target windows-x86_64 --mode gui --native-lane --system-fonts --bar-menu --entrypoint guest/app.exe --guest "$W/winmenu.exe" \
+      --out "$W/wm" --archive "$W/wm.insula" --sign "$W/k/platform" \
+  && for b in rt wg wr wm; do
          "$HOST_OPIFEX" catalog add "$S" "$W/$b" --arch amd64 --archive "$W/$b.insula" --url "https://gate.invalid/$b.insula" || exit 1
      done \
   && "$HOST_OPIFEX" catalog head "$S" --key "$W/k/catalog"; } > "$W/catalog.log" 2>&1 \
@@ -133,8 +138,9 @@ sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_HEADLESS_PNG",/' "$W/image
 grep -q FRESCOD_HEADLESS_PNG "$G/zz/etc/atrium/jaild.policy.toml" || { echo "jaild.policy.toml: no place for the gate's key"; exit 1; }
 cp -R "$S" "$G/zz/var/gate/site"
 mkdir -p "$G/zz/var/gate/web/gate.invalid"
-cp "$W/rt.insula" "$W/wg.insula" "$W/wr.insula" "$G/zz/var/gate/web/gate.invalid/"
-cp "$ROOT/portcullis/target/$T/release/opifex-fetch" "$G/zz/var/gate/opifex-fetch"; chmod 755 "$G/zz/var/gate/opifex-fetch"
+cp "$W/rt.insula" "$W/wg.insula" "$W/wr.insula" "$W/wm.insula" "$G/zz/var/gate/web/gate.invalid/"
+cp "$ROOT/portcullis/target/$T/release/opifex-fetch" "$ROOT/forum-ctl/target/$T/release/forum-ctl" "$G/zz/var/gate/"
+chmod 755 "$G/zz/var/gate/opifex-fetch" "$G/zz/var/gate/forum-ctl"
 cat > "$G/zz/etc/rc.conf.local" <<'RC'
 sshd_enable="YES"
 atrium_opifexd_env="OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none OPIFEX_FETCH='/var/gate/opifex-fetch --dir /var/gate/web'"
@@ -269,12 +275,12 @@ check "a taken-over name service can't steer where root writes at the next start
 P=/var/gate
 got "opifex sync $P/site" > "$W/apps.log"
 ask() { got "printf '%s\n' '$1' | nc -U -w 180 /atrium/sockets/opifex/opifex.sock"; }
-for id in org.atrium.peregrinus.wingui org.atrium.peregrinus.winraw; do
+for id in org.atrium.peregrinus.wingui org.atrium.peregrinus.winraw org.atrium.peregrinus.winmenu; do
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$id\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
     ask "{\"op\":\"install_approved\",\"id\":\"$id\",\"manifest_sha256\":\"$sha\",\"for_uid\":$(got 'id -u atrium')}" >> "$W/apps.log"
     got "su -l atrium -c 'portcullis policy grant $id'" >> "$W/apps.log"
 done
-check "both Windows apps install from the trusted catalog" 2 "$(grep -c '"answer":"done"' "$W/apps.log")"
+check "the Windows apps install from the trusted catalog" 3 "$(grep -c '"answer":"done"' "$W/apps.log")"
 # As the person who signed in, with what they granted.
 raw() { got "su -l atrium -c 'timeout 120 portcullis launch org.atrium.peregrinus.winraw' 2>&1 </dev/null; echo rc=\$?"; }
 R=$(raw); printf '%s\n' "$R" > "$W/raw.log"
@@ -291,7 +297,83 @@ check "each app has its own volume, in the person's encrypted folder" "2 1 0" \
     "$(grep -c '^/dev/md[0-9]*[[:space:]]*/home/atrium/.atrium/apps/org.atrium.peregrinus.*tessera' "$W/data.log") $(grep -c "atrium's personal has key group" "$W/data.log") $(grep -c 'PLAIN\|not encrypted\|stays a plain' "$W/data.log")"
 check "a first sign-in does not write the whole free disk over" 0 "$(grep -c 'scrub: .*zeroed' "$W/data.log")"
 
-# ── 4. Controls ─────────────────────────────────────────────────────────────
+# ── 4. The desktop ──────────────────────────────────────────────────────────
+# Window manager, bar and dock: one process each, each in a jail, three accounts.
+check "the window manager, the bar and the dock each run in a jail, under accounts of their own" "3 3" \
+    "$(got 'for p in forum-wm forum-bar forum-dock; do ps -ax -o uid= -o jid= -o comm= | awk -v p=$p "\$1 >= 50000 && \$2 > 0 && \$3 == p {print \$1, \$2}"; done' > "$W/desk.log"; cut -d' ' -f1 "$W/desk.log" | sort -u | wc -l | tr -d ' ') $(cut -d' ' -f2 "$W/desk.log" | sort -u | wc -l | tr -d ' ')"
+got 'cat /var/log/portcullisd.log' > "$W/dock.log"
+check "the dock is given the list of installed programs" "yes 0" \
+    "$(grep -q 'catalog -> org.atrium.forum-dock' "$W/dock.log" && echo yes) $(grep -c 'catalog DENIED to org.atrium.forum-dock' "$W/dock.log")"
+# A package under the dock's id: not installed, and one put there by hand is
+# neither launched nor read for what the running dock may do.
+D=org.atrium.forum-dock; C=/usr/local/share/atrium/apps/$D; A=/var/lib/atrium/apps/$D
+got "opifex install $C 2>&1; mkdir -p $A && sed 's/^app-launch.*/app-launch = false/' $C/atrium.toml > $A/atrium.toml; portcullis launch --no-prompt $D 2>&1" > "$W/planted.log"
+check "no package is installed or launched under the dock's id" "2 yes" \
+    "$(grep -c "$D is part of the system" "$W/planted.log") $([ -z "$(got "ls $A/bin 2>/dev/null")" ] && echo yes)"
+got "n=\$((\$(wc -l < /var/log/portcullisd.log) + 1)); i=0
+  while [ \$i -lt 20 ] && ! tail -n +\$n /var/log/portcullisd.log | grep -q 'catalog.*$D'; do sleep 2; i=\$((i+1)); done
+  tail -n +\$n /var/log/portcullisd.log; rm -r $A" > "$W/planted-dock.log"
+check "and the running dock keeps its own rights beside one" "yes 0" \
+    "$(grep -q "catalog -> $D" "$W/planted-dock.log" && echo yes) $(grep -c "catalog DENIED to $D" "$W/planted-dock.log")"
+M=org.atrium.peregrinus.winmenu
+FC='env FORUM_CTL_SOCKET=/atrium/sockets/forum-ctl/forum-ctl.sock /var/gate/forum-ctl'
+menu_app() { got "(su -l atrium -c 'timeout 300 portcullis launch $M' > $P/$1 2>&1 </dev/null &) ; i=0
+  while [ \$i -lt 60 ] && ! $FC app-menu | grep -q $M; do sleep 1; i=\$((i+1)); done; sleep 3"; }
+# painted FILE: a picture of the program's window once its controls are in it.
+painted() {
+    for _ in 1 2 3 4 5 6 7 8; do
+        picture "$1"
+        python3 -I - "$1" <<'PY' && break
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+filled = im.getpixel((40, 240)) == im.getpixel((1200, 700))
+sys.exit(0 if filled and len(im.convert("L").crop((20, 54, 300, 150)).getcolors()) > 8 else 1)
+PY
+        sleep 5
+    done
+}
+menu_app m1; painted "$W/menu-light.png"
+check "a Windows program's menu is in the bar" "Menu test ($M): File Help" "$(got "$FC app-menu")"
+got "$FC app-menu-pick $M 0 0; sleep 3" > /dev/null
+check "and what is chosen there reaches the program" 1 "$(got "cat $P/m1" | grep -c '^MENU 000101$')"
+got "$FC appearance dark; sleep 12" > /dev/null; picture "$W/menu-dark.png"
+got "cat $P/m1" > "$W/m1.log"
+check "it is told when the desktop turns dark, and gets the dark colours" "2 yes" \
+    "$(grep '^COLOR' "$W/m1.log" | sort -u | wc -l | tr -d ' ') $([ "$(grep '^COLOR' "$W/m1.log" | tail -1)" != "$(grep '^COLOR' "$W/m1.log" | head -1)" ] && echo yes)"
+got "$FC app-menu-pick $M 0 2; sleep 5" > /dev/null
+check "Exit in the bar's menu ends it" 1 "$(got "cat $P/m1" | grep -c '^END')"
+menu_app m2; painted "$W/menu-fresh.png"
+# Its window, without the bar. Between the check box and its label Fresco leaves
+# a gap; the program's own drawing would have the label start there.
+look() { python3 -I - "$W/menu-light.png" "$W/menu-dark.png" "$W/menu-fresh.png" <<'PY'
+import sys
+from PIL import Image, ImageChops
+a, b, c = (Image.open(p).convert("RGB").crop((4, 42, 1276, 716)) for p in sys.argv[1:4])
+differ = lambda x, y: sum(1 for p in ImageChops.difference(x, y).convert("L").getdata() if p > 24)
+gap = lambda im: len(set(im.crop((34, 92, 38, 104)).getdata()))
+print(differ(a, b) > 400000, differ(b, c) < 40, gap(a), gap(b))
+PY
+}
+check "its controls are drawn by the desktop, and a live switch to dark draws them as a dark start does" "True True 1 1" "$(look)"
+got "$FC app-menu-pick $M 0 2; $FC appearance light; sleep 3" > /dev/null
+
+# The lock screen, and the login service's watch over it.
+LOCKFILE=/atrium/sockets/ostiarius/session-locked
+LOCKED="\$(ps -ax -o jid= -o command= | awk '\$1 > 0 && /vestibulum --lock atrium/' | wc -l | tr -d ' ')"
+got 'printf "{\"op\":\"lock\"}\n" | nc -U -w 20 /atrium/sockets/ostiarius-lock/lock.sock' > "$W/lock.log"
+await 40 "[ $LOCKED = 1 ]"
+check "Lock opens the lock screen, for the person whose session it is" "1 atrium" "$(got "echo $LOCKED; cat $LOCKFILE" | tr '\n' ' ' | sed 's/ $//')"
+got 'pgrep -x vestibulum > /var/gate/v1; pkill -9 -x vestibulum; sleep 1'
+await 40 "[ $LOCKED = 1 ]"
+check "a lock screen that crashes comes back as one, and the session stays locked" "1 new atrium" \
+    "$(got "echo $LOCKED; [ \$(pgrep -x vestibulum) != \$(cat /var/gate/v1) ] && echo new; cat $LOCKFILE" | tr '\n' ' ' | sed 's/ $//')"
+keys "text:$PASS" ret
+await 40 "! pgrep -qx vestibulum"
+check "the passcode opens it again, and no other screen follows" "0 0 1" \
+    "$(got "cat $LOCKFILE 2>/dev/null | grep -c .; pgrep -x vestibulum | wc -l; pgrep -x forum-wm | wc -l" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+
+# ── 5. Controls ─────────────────────────────────────────────────────────────
 # /boot is mounted read-only, so the unsigned module is a copy elsewhere. The
 # module stays while a process that uses it lives: the apps' jails go first.
 got 'i=0; while [ $i -lt 20 ] && kldstat -q -n hospes_trap.ko; do
@@ -311,5 +393,11 @@ await 90 'pgrep -qx vestibulum && pgrep -qx atrium-ostiarius'
 check "once somebody has a passcode, the login service starts again without the passcode screen" "gone 0 1 same" \
     "$(got "[ -e /var/db/atrium/oobe/oobe-pending.toml ] || echo gone; $FIRST; pgrep -x vestibulum | wc -l
       [ \$(grep -c 'opening the first-boot screen' /var/log/atrium/atrium-ostiarius.log) = \$(cat /var/gate/opened) ] && echo same" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+got 'pgrep -x vestibulum > /var/gate/v1; pkill -9 -x vestibulum; sleep 1'
+await 40 'pgrep -qx vestibulum'
+picture "$W/again.png"
+check "a login screen that crashes is opened again" "1 new" \
+    "$(got 'pgrep -x vestibulum | wc -l; [ $(pgrep -x vestibulum) != $(cat /var/gate/v1) ] && echo new' | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+got 'cat /var/log/atrium/atrium-ostiarius.log /var/log/portcullisd.log' > "$W/end.log"
 VAAHANA_DISK=$DISK vm down
 gate_end

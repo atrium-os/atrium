@@ -67,7 +67,7 @@ fn leak<T>(t: T) -> &'static mut T {
     Box::leak(Box::new(t))
 }
 
-fn asker(number: u32, most: u8, parts: u8) -> u64 {
+fn asker(number: u64, most: u8, parts: u8) -> u64 {
     Asker::new(number, &Class::ALL, most, parts).badge()
 }
 
@@ -349,21 +349,81 @@ impl Bench {
 #[test]
 fn a_badge_says_who_and_what_for() {
     let audio = Asker::new(7, &[Class::Deadline], 3, 40);
-    assert_eq!(audio.badge(), 7 << 32 | 40 << 16 | 3 << 8 | 1);
+    assert_eq!(audio.badge(), 7 << 20 | 3 << 12 | 40 << 5 | 1);
     assert_eq!(Asker::from_badge(audio.badge()), Some(audio));
     assert!(audio.may(Class::Deadline) && !audio.may(Class::Shared));
     assert!(!audio.may(Class::Background));
-    // Nobody's number, a class there is not, and bits with no meaning.
-    for wrong in [40 << 16 | 3 << 8 | 1, 7 << 32 | 32, 7 << 32 | 1 << 24] {
+    let shell = Asker::chooser(7);
+    assert_eq!(shell.badge(), 7 << 20 | 16);
+    assert_eq!(Asker::from_badge(shell.badge()), Some(shell));
+    // Nobody's number, more parts than a core has, and one who chooses
+    // and has something else by it.
+    let rights = 3 << 12 | 40 << 5 | 1;
+    for wrong in [
+        rights,
+        7 << 20 | 101 << 5,
+        7 << 20 | 16 | 2,
+        7 << 20 | 16 | 1 << 12,
+        7 << 20 | 16 | 1 << 5,
+    ] {
         assert_eq!(Asker::from_badge(wrong), None);
     }
     for class in Class::ALL {
         assert_eq!(Class::from_raw(class.raw()), Some(class));
     }
     assert_eq!(Class::from_raw(4), None);
-    let shell = audio.choosing();
-    assert_eq!(shell.badge(), audio.badge() | 16);
-    assert_eq!(Asker::from_badge(shell.badge()), Some(shell));
+}
+
+/// The one place where a manifest becomes rights.
+#[test]
+fn a_manifest_gives_what_it_says_and_no_more() {
+    let last = (1u64 << 44) - 1;
+    for number in [1, 1 << 32, last] {
+        for (window, deadlines) in [(false, 0), (true, 0), (false, 30), (true, 100)] {
+            let manifest = Manifest {
+                window,
+                deadlines,
+                most: 255,
+            };
+            let badge = Asker::of_cell(number, manifest).badge();
+            let one = Asker::from_badge(badge).unwrap();
+            assert_eq!((one.number, one.most, one.parts), (number, 255, deadlines));
+            assert!(one.may(Class::Shared) && one.may(Class::Background));
+            assert_eq!(one.may(Class::Front), window);
+            assert_eq!(one.may(Class::Deadline), deadlines != 0);
+            // It says of nobody that they are in front, itself included.
+            let mut b = Bench::with_front(41, 4, ASIDE);
+            for name in [0, badge] {
+                assert_eq!(b.say(badge, FRONT, &[name]).0, REFUSED);
+            }
+            // And only one with a window is taken for one who can be.
+            let named = b.say(shell(), FRONT, &[badge]).0;
+            assert_eq!(named, if window { DONE } else { REFUSED });
+        }
+        // Who chooses gets no time of any class.
+        let chooser = Asker::chooser(number).badge();
+        let mut b = Bench::with_front(42, 4, ASIDE);
+        for class in 0..4 {
+            assert_eq!(b.say(chooser, ASK, &[1, class, 100, 1000, 0]).0, REFUSED);
+        }
+        assert_eq!(b.say(chooser, FRONT, &[0]).0, DONE);
+    }
+    // A number there is no room for is nobody's and not another's.
+    let too_large = Asker::of_cell(last + 1, Manifest::default());
+    assert_eq!(Asker::from_badge(too_large.badge()), None);
+    assert_eq!(Asker::from_badge(Asker::chooser(u64::MAX).badge()), None);
+}
+
+/// No number comes twice, and there is an end.
+#[test]
+fn a_number_is_given_once() {
+    let mut numbers = Numbers::after(0);
+    assert_eq!([numbers.give(), numbers.give()], [Some(1), Some(2)]);
+    let mut numbers = Numbers::after(LAST_NUMBER - 1);
+    assert_eq!(numbers.give(), Some((1 << 44) - 1));
+    for _ in 0..3 {
+        assert_eq!(numbers.give(), None);
+    }
 }
 
 #[test]
@@ -600,7 +660,7 @@ fn what_is_no_call_changes_nothing() {
     let traps = b.gate.traps.get();
     let wrong: &[(u64, u16, &[u64])] = &[
         (0, ASK, &[1, 0, 100, 1000, 0]),
-        (any | 1 << 24, ASK, &[1, 0, 100, 1000, 0]),
+        (any | 127 << 5, ASK, &[1, 0, 100, 1000, 0]),
         (audio, 0, &[]),
         (audio, 6, &[1]),
         (audio, ASK, &[2, 0, 100, 1000]),
@@ -864,7 +924,7 @@ fn level_of(b: &Bench, badge: u64, name: u64) -> u8 {
 const ASIDE: [u32; 3] = [10, 10, 10];
 
 fn shell() -> u64 {
-    Asker::new(99, &[], 0, 0).choosing().badge()
+    Asker::chooser(99).badge()
 }
 
 #[test]

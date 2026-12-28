@@ -40,8 +40,12 @@ source = "/usr/local/share/atrium"
 dest   = "usr/local/share/atrium"
 kind   = "ro_nullfs"
 [[mounts]]
-source = "/atrium/sockets"
+source = "/atrium/sockets"                        # rw as for every service that serves sockets; the folders are root's
 dest   = "atrium/sockets"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/app-registry"           # ro: which app a window or a caller is (one file)
+dest   = "var/run/atrium/app-registry"
 kind   = "ro_nullfs"
 [[mounts]]
 source = "/var/run/atrium/moderamen-wm"
@@ -59,6 +63,22 @@ kind   = "ro_nullfs"
 source = "/var/db/atrium"
 dest   = "var/db/atrium"
 kind   = "ro_nullfs"
+
+# Bound by portcullisd at launch and handed over, so the bar and the dock,
+# launched right after, can connect at once. 0666: a folder is mounted only
+# into jails that hold its capability, and that mount is the authority.
+[[sockets]]
+path = "/atrium/sockets/forum-ctl/forum-ctl.sock"
+mode = "0666"
+[[sockets]]
+path = "/atrium/sockets/forum-status/forum-status.sock"
+mode = "0666"
+[[sockets]]
+path = "/atrium/sockets/forum-capture/forum-capture.sock"
+mode = "0666"
+[[sockets]]
+path = "/atrium/sockets/display-settings/display-settings.sock"
+mode = "0666"
 
 [exec]
 path = "/usr/local/share/atrium/apps/org.atrium.forum-wm/bin/forum-wm"

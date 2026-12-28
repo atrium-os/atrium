@@ -483,6 +483,8 @@ fn trigger_w() -> f32 {
     (pergola::theme::size::em(15.0) + 12.0).round()
 }
 
+/// The design's reference session, shown only without a window manager
+/// ([`poll_status`]): nothing tells the bar the real names yet.
 const SESSION_LINE: &str = "seat0 · lucius · forum-wm";
 
 impl BarView {
@@ -504,6 +506,11 @@ impl BarView {
         (side_w, slot_w)
     }
 
+    /// Showing the design's reference session, not a real one.
+    fn reference(&self) -> bool {
+        !self.space.get_cloned().0.is_empty()
+    }
+
     fn shed(&self) -> Vec<Shed> {
         use pergola::theme::font;
         let (side_w, _) = self.zone_widths();
@@ -517,8 +524,13 @@ impl BarView {
             let base_l = 18.0 + gap + 1.0 + 4.0;
             let chips = self.chips.get_cloned();
             let chip_w: f32 = chips.iter().map(|c| 2.0 * 9.0 + glyph(c.glyph, 14.0) + 6.0 + 5.0).sum::<f32>() + 4.0 * (chips.len().max(1) - 1) as f32;
+            let session_w = if self.reference() {
+                gap + text_w(SESSION_LINE, font::MONO, type_size::XS, Weight::Regular)
+            } else {
+                0.0
+            };
             let opt_l = [
-                (Shed::Session, gap + text_w(SESSION_LINE, font::MONO, type_size::XS, Weight::Regular)),
+                (Shed::Session, session_w),
                 (Shed::Surfaces, gap + chip_w),
                 (Shed::BrandWord, 8.0 + text_w("atrium", font::MONO, type_size::SM, Weight::Semibold)),
             ];
@@ -546,10 +558,10 @@ impl BarView {
         let date = text_w(&self.date.get_cloned(), font::MONO, type_size::XXS, Weight::Regular);
         base_r += gap + time;
         let (ws_name, ws_hash) = self.space.get_cloned();
-        let space_w = gap + 2.0 * 10.0 + glyph(phosphor::STACK_SIMPLE, 13.0) + 7.0
+        let space_w = if !self.reference() { 0.0 } else { gap + 2.0 * 10.0 + glyph(phosphor::STACK_SIMPLE, 13.0) + 7.0
             + text_w(&ws_name, font::MONO, type_size::XS, Weight::Regular)
             + 7.0
-            + text_w(&format!("#{ws_hash}"), font::MONO, type_size::XS, Weight::Regular);
+            + text_w(&format!("#{ws_hash}"), font::MONO, type_size::XS, Weight::Regular) };
         let one = |g: char| row_gap + glyph(g, 15.0).max(22.0);
         let gm_w = if self.game_mode.get_cloned().active {
             gap + 2.0 * 9.0 + glyph(phosphor::GAME_CONTROLLER, 13.0) + 6.0
@@ -779,7 +791,7 @@ impl View for BarView {
             ctx.pop();
         } else {
             // Session line.
-            if !gone(Shed::Session) {
+            if self.reference() && !gone(Shed::Session) {
                 Label::new(SESSION_LINE)
                     .mono()
                     .size(type_size::XS)
@@ -787,7 +799,7 @@ impl View for BarView {
                     .emit(ctx);
             }
 
-            if !gone(Shed::Session) || !gone(Shed::Surfaces) {
+            if (self.reference() && !gone(Shed::Session)) || !gone(Shed::Surfaces) {
                 Divider::vertical(16.0).emit(ctx);
             }
 
@@ -841,7 +853,7 @@ impl View for BarView {
             ..FlexStyle::default()
         });
 
-        if !gone(Shed::Space) {
+        if self.reference() && !gone(Shed::Space) {
             let (ws_name, ws_hash) = self.space.get_cloned();
             Chip::new(
                 shell::SPACE_CHIP_H,
@@ -1304,7 +1316,7 @@ fn poll_status() -> (Vec<ChipData>, (String, String)) {
                 }
             })
             .collect();
-        return (chips, ("atelier".into(), "a3f8".into()));
+        return (chips, (String::new(), String::new()));
     }
     // Standalone: the handoff's reference session.
     let sample = [("atrium-edit", true), ("stoa", false), ("atrium-files", false)];
@@ -2508,6 +2520,19 @@ mod tests {
             second.len(),
             second.first(),
         );
+    }
+
+    /// With a window manager the bar shows no made-up person or workspace.
+    #[test]
+    fn a_real_session_shows_no_reference_names() {
+        let view = sample_view();
+        view.space.set((String::new(), String::new()));
+        let (tree, _) = render(&view, Semantic::LIGHT);
+        for (_, n) in tree.iter() {
+            if let Node::Text { content, .. } = n {
+                assert!(content != SESSION_LINE && !content.starts_with('#') && content != "atelier", "{content}");
+            }
+        }
     }
 
     /// A narrow bar leaves out what only informs first, puts its

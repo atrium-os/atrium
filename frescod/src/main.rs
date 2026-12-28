@@ -1977,6 +1977,68 @@ pub(crate) fn fenestra_uids() -> std::io::Result<Vec<u32>> {
     }
 }
 
+/// The last whole frame of each window drawn from the live scene (single-process
+/// mode), by window id, with its owner: an id used again by another client
+/// never shows the first one's.
+#[derive(Default)]
+struct WholeFrames(HashMap<u32, (u32, u32, WindowFrame)>);
+
+impl WholeFrames {
+    /// What to draw for `id` now. Between a client's FRAME_BEGIN and FRAME_END
+    /// its old scene is cleared and its new one incomplete, so the window keeps
+    /// its last whole frame, or is left out if it has none. Nothing waits: a
+    /// client that never ends its frame holds up only its own window.
+    fn pick(&mut self, id: u32, owner: (u32, u32), in_frame: bool, packed: impl FnOnce() -> Option<WindowFrame>) -> Option<WindowFrame> {
+        if in_frame {
+            return self.0.get(&id).filter(|(c, u, _)| (*c, *u) == owner).map(|(.., w)| w.clone());
+        }
+        let w = packed();
+        match &w {
+            Some(w) => drop(self.0.insert(id, (owner.0, owner.1, w.clone()))),
+            None => drop(self.0.remove(&id)),
+        }
+        w
+    }
+
+    /// Windows that are gone or hidden keep nothing.
+    fn retain(&mut self, shown: &[u32]) {
+        self.0.retain(|id, _| shown.contains(id));
+    }
+}
+
+static WHOLE_FRAMES: std::sync::LazyLock<Mutex<WholeFrames>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+mod whole_frame_tests {
+    use super::*;
+
+    fn at(w: u32) -> Option<WindowFrame> {
+        Some(WindowFrame { id: 1, size: (w, 1), ..Default::default() })
+    }
+    fn width(w: Option<WindowFrame>) -> Option<u32> {
+        w.map(|w| w.size.0)
+    }
+
+    #[test]
+    fn a_window_in_mid_frame_keeps_its_last_and_holds_up_no_other() {
+        let mut f = WholeFrames::default();
+        let never = || -> Option<WindowFrame> { panic!("half a frame was packed") };
+        // Window 2 opens a frame before it ever ended one, and never ends it.
+        assert_eq!(width(f.pick(2, (2, 60), true, never)), None);
+        for n in 1..=50 {
+            assert_eq!(width(f.pick(1, (1, 50), false, || at(n))), Some(n), "the other window's every frame is drawn");
+            assert_eq!(width(f.pick(2, (2, 60), true, never)), None);
+        }
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), Some(50));
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), Some(50), "again, as long as it takes");
+        // The id is another client's, or another uid's, now.
+        assert_eq!(width(f.pick(1, (3, 50), true, never)), None);
+        assert_eq!(width(f.pick(1, (1, 51), true, never)), None);
+        f.retain(&[2]);
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), None, "a window that went away keeps nothing");
+    }
+}
+
 pub(crate) fn render_one_frame(
     renderer: &mut Backend<'_>,
     frontend: &Arc<Mutex<EnvelopeFrontend>>,
@@ -2035,6 +2097,10 @@ pub(crate) fn render_one_frame(
     let promote = renderer.takes_pixels();
     /* Clients' socket threads wait on this lock to apply their ops, so
      * how long packing holds it is how long frescod stops reading them. */
+    let owners: HashMap<u32, (u32, u32)> = comp.lock().unwrap().windows.iter()
+        .map(|(&id, w)| (u32::from(id), (w.owner, w.owner_uid))).collect();
+    let mut whole = WHOLE_FRAMES.lock().unwrap();
+    whole.retain(&layers.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
     let t_pack = Instant::now();
     {
         let mut fe = frontend.lock().unwrap();
@@ -2052,13 +2118,14 @@ pub(crate) fn render_one_frame(
                 w.pos = *pos;
                 Some((commit, w))
             } else {
+                let in_frame = fe.window_state(*win_id).is_some_and(|s| s.in_frame);
                 let commit = fe.window_state(*win_id).filter(|s| !s.in_frame && s.track_presentation).map_or(0, |s| s.committed_frames);
-                let w = if promote {
-                    pack::window_frame_promoted(&fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
+                let w = whole.pick(*win_id, owners.get(win_id).copied().unwrap_or_default(), in_frame, || if promote {
+                    pack::window_frame_promoted(fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
                 } else {
-                    pack::window_frame(&fe, *win_id, *pos, *size)
-                };
-                w.map(|w| (commit, w))
+                    pack::window_frame(fe, *win_id, *pos, *size)
+                });
+                w.map(|mut w| { w.pos = *pos; (commit, w) })
             };
             if let Some((commit, w)) = drawing {
                 if let Some(&(token, presented)) = guards.get(win_id) {

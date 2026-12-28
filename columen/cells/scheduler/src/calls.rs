@@ -32,7 +32,7 @@ pub const STATE: u16 = 4;
 /// Which asker is in front, so that its times of the class
 /// [`crate::Class::Front`] are above the shared ones for a moment after
 /// each wait, and nobody else's are. Only for whoever's badge says so
-/// ([`crate::Asker::choosing`]). Word: the asker's badge, or nought for
+/// ([`crate::Asker::chooser`]). Word: the asker's badge, or nought for
 /// nobody. Answer: 1 if it is so, and 0 if it will be: the one before
 /// is no more in front, and this one is when a period has gone by. Of
 /// several within that time the last counts.
