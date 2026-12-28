@@ -431,6 +431,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// (review finding C-SC-1), but not before the last one ended;
     /// and it starts now if it would be over by now.
     ///
+    /// A budget as long as its period is a slice: only its end gives
+    /// the next one, with a turn for the others.
+    ///
     /// # Errors
     /// `Internal` if the counts run out.
     pub fn begins(&mut self, thread: ObjId) -> Result<(), Error> {
@@ -444,7 +447,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Ok(());
         };
         let ended = match s.period {
-            Some(end) if now < end => return Ok(()),
+            Some(end) if now < end || budget == period => return Ok(()),
             Some(end) => {
                 s.left = budget;
                 s.whole = budget;

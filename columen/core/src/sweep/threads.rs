@@ -8,7 +8,7 @@ use crate::handle::Header;
 use crate::kernel::Kernel;
 use crate::layout::{sched, thread};
 use crate::lend::MAX_LEND_DEPTH;
-use crate::mem::{Fault, Mem};
+use crate::mem::Mem;
 use crate::object::Waiting;
 
 impl<M: Mem> Kernel<M> {
@@ -85,6 +85,7 @@ impl<M: Mem> Kernel<M> {
         let whole = self.sched_load(s, sched::WHOLE)?;
         let rests = self.rests(s)?;
         let timed = self.sched_flag(s, sched::TIMED)?;
+        let runs = self.sched_flag(s, sched::PERIOD_RUNS)?;
         let named = s.caps(&self.mem)? != 0;
         self.priority_of(s)?;
         must(
@@ -92,13 +93,17 @@ impl<M: Mem> Kernel<M> {
                 Some((budget, period)) => {
                     time == (budget != 0) && budget <= period && left <= whole && whole <= period
                 }
-                None => left == 0 && owes == 0 && whole == 0,
+                None => {
+                    let set =
+                        self.sched_load(s, sched::BUDGET)? | self.sched_load(s, sched::PERIOD)?;
+                    left == 0 && owes == 0 && whole == 0 && set == 0 && !runs
+                }
             } && (owes == 0 || left == 0),
             Rule::Budget,
             s.at(),
         )?;
         let out = time && slice.is_some() && left == 0;
-        must(!timed || (out && !rests), Rule::Timer, s.at())?;
+        must(!timed || (out && runs && !rests), Rule::Timer, s.at())?;
         // Out of time it is on its core's timer until its period ends.
         must(timed || !out || rests || !named, Rule::Budget, s.at())?;
         if timed {
@@ -138,7 +143,9 @@ impl<M: Mem> Kernel<M> {
         // names it and holds the caller that lent it on.
         let mut at = lent;
         for _ in 0..s.lent_depth(&self.mem)? {
-            let r = at.ok_or(Fault::Corrupt(s.at()))?;
+            let Some(r) = at else {
+                return must(false, Rule::Lent, s.at());
+            };
             let held = r.held(&self.mem, self.keys)?;
             let answers = match held {
                 Some(t) => t.wait(&self.mem, self.keys)? == Some(Waiting::Answering(r)),

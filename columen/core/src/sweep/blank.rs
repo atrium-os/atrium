@@ -4,16 +4,13 @@
 
 use columen_abi::ObjectType;
 
-use super::{add, must, Check, Rule};
+use super::{add, must, spare, Check, Rule};
 use crate::frames::shape;
 use crate::handle::{CapWord, Header, SlotAt};
 use crate::kernel::Kernel;
-use crate::layout::{header, sched, slot, thread, Field, MAX_PHYS_BITS};
+use crate::layout::{header, sched, slot, thread, ADDRESS};
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES, USED};
-
-/// The bits of a link that are the address.
-const ADDRESS_MASK: u64 = (1 << MAX_PHYS_BITS) - 1;
 
 impl<M: Mem> Kernel<M> {
     /// The word `n` of the header or slot at `at`.
@@ -36,15 +33,23 @@ impl<M: Mem> Kernel<M> {
         let blank = match kind {
             // The list it is on or the root of, while it is destroyed.
             ObjectType::CNode | ObjectType::Thread | ObjectType::Endpoint => {
-                dying || (a, b, c) == (0, 0, 0)
+                (dying && spare(a, &[ADDRESS, header::ROOT]) == 0) || (a, b, c) == (0, 0, 0)
             }
             ObjectType::Reply | ObjectType::Notification => (a, b, c) == (0, 0, 0),
-            ObjectType::SchedContext => (b, c) == (0, 0),
-            ObjectType::AddressSpace | ObjectType::Device => c == 0 && (a != 0 || b == 0),
-            ObjectType::DmaDomain => a != 0 || b == 0,
+            ObjectType::SchedContext => {
+                let fields = [ADDRESS, header::HAS_TIME, header::SCHED_CORE];
+                (b, c) == (0, 0) && spare(a, &fields) == 0
+            }
+            // A link and the stamp of what it leads to.
+            ObjectType::AddressSpace | ObjectType::Device => {
+                c == 0 && (a != 0 || b == 0) && spare(a, &[ADDRESS]) == 0
+            }
+            ObjectType::DmaDomain => (a != 0 || b == 0) && spare(a, &[ADDRESS]) == 0,
             ObjectType::Frame => {
                 let published = header::PUBLISHED.get(b);
-                header::PUBLISHED.set(header::EXECUTORS.get(b), published) == Some(b) && c == 0
+                // The kernel's own page was made from nothing.
+                let own = published == 0 || h.parent(&self.mem, self.keys)?.is_none();
+                own && spare(b, &[header::PUBLISHED, header::EXECUTORS]) == 0 && c == 0
             }
             ObjectType::IrqHandler => c == 0,
             ObjectType::Untyped => !h.is_device(&self.mem)? || b == 0,
@@ -80,14 +85,29 @@ impl<M: Mem> Kernel<M> {
         for n in slot::KIND_A.saturating_add(used)..slot::PEER {
             left |= word(n)?;
         }
+        if used == 4 {
+            let fields = [ADDRESS, slot::MAP_DMA, slot::MAP_UNCACHED];
+            left |= spare(word(slot::MAP_SPACE)?, &fields);
+        }
+        if cap.device.is_some() {
+            let fields = [ADDRESS, slot::DEVICE_SIZE, slot::DEVICE_FRAME];
+            left |= spare(word(slot::DEVICE_PLACE)?, &fields);
+        }
         // A link ends at the address, but for the mark of one that
         // leads up.
         let mut beside = 0;
-        for n in slot::PREV..=slot::LAST_CHILD {
-            beside |= slot::IS_PARENT.set(word(n)?, 0).unwrap_or(u64::MAX) & !ADDRESS_MASK;
+        for n in [slot::PREV, slot::NEXT] {
+            let link = word(n)?;
+            beside |= match ADDRESS.get(link) {
+                0 => link,
+                _ => spare(link, &[ADDRESS, slot::IS_PARENT]),
+            };
+        }
+        for n in [slot::FIRST_CHILD, slot::LAST_CHILD] {
+            beside |= spare(word(n)?, &[ADDRESS]);
         }
         // Nobody revokes here, and it is no root's husk.
-        let idle = cap.zombie || cap.revoking || word(slot::REVOKER)? == 0;
+        let idle = cap.revoking || word(slot::REVOKER)? == 0;
         let ends = matches!(cap.kind, ObjectType::Frame | ObjectType::ExecGrant);
         must(
             (left, beside) == (0, 0)
@@ -128,6 +148,15 @@ impl<M: Mem> Kernel<M> {
                 ],
             ),
             (thread::READY, &[thread::QUEUED, thread::READY_CORE]),
+            (
+                thread::FAULTS,
+                &[
+                    thread::FAULT_COUNT,
+                    thread::FAULT_WAIT,
+                    thread::HEARD,
+                    thread::UNTOLD,
+                ],
+            ),
         ];
         for (n, fields) in had {
             left |= spare(self.thread_load(t, n)?, fields);
@@ -208,11 +237,4 @@ impl<M: Mem> Kernel<M> {
         let (_, pages) = shape(bits).ok_or(corrupt)?;
         u32::try_from(pages).map_err(|_| corrupt)
     }
-}
-
-/// What a word has in none of these fields.
-fn spare(word: u64, fields: &[Field]) -> u64 {
-    fields
-        .iter()
-        .fold(word, |word, f| f.set(word, 0).unwrap_or(word))
 }

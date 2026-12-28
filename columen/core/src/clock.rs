@@ -936,6 +936,12 @@ impl<M: Mem> Kernel<M> {
     /// for its core puts no later period off (review finding C-SC-1),
     /// but not before the last one ended; and it starts now if it
     /// would be over by now.
+    ///
+    /// A budget as long as its period is a slice, and only its end
+    /// ([`Kernel::charge`]) gives the next one, with a turn for the
+    /// others: the period goes by with what the kernel takes as well,
+    /// which is in nobody's budget, and a thread that calls without a
+    /// pause would have a new slice in the middle of each turn.
     pub(crate) fn begins(&mut self, t: Header, s: Header) -> Result<(), Fault> {
         let Some((budget, period)) = self.slice_of(s)? else {
             return Ok(());
@@ -943,7 +949,7 @@ impl<M: Mem> Kernel<M> {
         let runs = self.sched_flag(s, sched::PERIOD_RUNS)?;
         let ended = self.sched_load(s, sched::UNTIL)?;
         if runs {
-            if self.time < ended {
+            if self.time < ended || budget == period {
                 return Ok(());
             }
             self.sched_store(s, sched::LEFT, budget)?;

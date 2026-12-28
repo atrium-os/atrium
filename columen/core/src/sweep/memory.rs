@@ -160,10 +160,14 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<Option<Header>, super::Broken> {
         let corrupt = Fault::Corrupt(u.at());
         let mut place = last.map_or(range.limit, |h| h.at().raw());
+        let mut beside = true;
         while place > range.headers {
             place = place.checked_sub(HEADER_BYTES).ok_or(corrupt)?;
             let at = Phys::new(place).ok_or(corrupt)?;
             let Some(h) = self.header_or_none(at)? else {
+                // One that was made between them is gone, and with it
+                // where it ended.
+                beside = false;
                 continue;
             };
             let bits = h.bits(&self.mem)?;
@@ -177,14 +181,21 @@ impl<M: Mem> Kernel<M> {
                 Some(l) => end(l)?,
                 None => range.base,
             };
+            // The first place on its size behind the last one's end, and
+            // nothing was handed out behind the last of all.
+            let first = 1u64
+                .checked_shl(u32::from(bits))
+                .and_then(|size| from.checked_next_multiple_of(size));
             must(
                 h.parent(&self.mem, self.keys)? == Some(u)
                     && bits <= u.bits(&self.mem)?
                     && (h.kind(&self.mem)? != ObjectType::Untyped || bits < u.bits(&self.mem)?)
                     && !h.is_device(&self.mem)?
                     && body.aligned(u32::from(bits))
-                    && body.raw() >= from
-                    && end(h)? <= range.used,
+                    && first.is_some_and(|first| {
+                        body.raw() == first || (!beside && body.raw() > first)
+                    })
+                    && (end(h)? == range.used || (place > range.headers && end(h)? < range.used)),
                 Rule::Place,
                 at,
             )?;

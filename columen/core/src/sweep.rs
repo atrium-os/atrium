@@ -14,6 +14,7 @@ use columen_abi::ObjectType;
 
 use crate::handle::{Header, SlotAt};
 use crate::kernel::Kernel;
+use crate::layout::Field;
 use crate::mem::{Fault, Mem, Phys};
 
 mod blank;
@@ -21,6 +22,7 @@ mod counts;
 mod memory;
 mod slots;
 mod threads;
+mod view;
 mod waits;
 
 /// What a sweep asks. One line each in the table of the core spec
@@ -29,10 +31,11 @@ mod waits;
 pub enum Rule {
     /// Everything read along the way verifies.
     Reads,
-    /// A header's place holds a header or nothing.
+    /// A header's place holds a header or nothing, and the header,
+    /// read a second way, says the same and nothing its kind can't.
     Header,
-    /// An object lies in the part of its untyped object that was
-    /// handed out, on its size, behind the one made before it.
+    /// An object lies where the sizes of those made before it put it,
+    /// in the part of its untyped object that was handed out.
     Place,
     /// The marks of an untyped object leave room for each other.
     Marks,
@@ -82,7 +85,8 @@ pub enum Rule {
     Pair,
     /// Lent time and the Reply objects it went through.
     Lent,
-    /// What a core says it runs, and its handlers, are there.
+    /// What a core says it runs, what its record names, and its
+    /// handlers, are there.
     Core,
     /// The counts of one object, or of all: capabilities, revokes,
     /// holds, writers, runners, entries, tables, devices.
@@ -244,6 +248,7 @@ impl<M: Mem> Kernel<M> {
 
     fn sweep_object(&self, h: Header, swept: &mut Swept) -> Check {
         must(h.born(&self.mem)? < self.clock(), Rule::Stamp, h.at())?;
+        self.sweep_view(h)?;
         self.sweep_blank_header(h)?;
         self.sweep_slots(h, swept)?;
         self.sweep_destruction(h, swept)?;
@@ -278,4 +283,11 @@ impl<M: Mem> Kernel<M> {
         }
         Ok(())
     }
+}
+
+/// What a word has in none of these fields.
+pub(crate) fn spare(word: u64, fields: &[Field]) -> u64 {
+    fields
+        .iter()
+        .fold(word, |word, f| f.set(word, 0).unwrap_or(word))
 }

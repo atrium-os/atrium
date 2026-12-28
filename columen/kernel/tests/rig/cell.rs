@@ -179,6 +179,9 @@ pub fn real() -> Real {
 
 impl columen_hal::x86_64::Cpu for NoCpu {
     fn write_root(&mut self, _: columen_hal::x86_64::TopTable) {}
+    fn read_root(&self) -> u64 {
+        0
+    }
     fn forget_page(&mut self, _: u64) {}
     fn write_msr(&mut self, _: u32, _: u64) {}
     fn read_msr(&self, _: u32) -> u64 {
@@ -306,14 +309,20 @@ impl Cpu for Wired {
     fn write_root(&mut self, table: TopTable) {
         self.roots.push(table.address());
     }
+    fn read_root(&self) -> u64 {
+        self.roots.last().copied().unwrap_or(0)
+    }
     fn forget_page(&mut self, at: u64) {
         self.pages.push(at);
     }
     fn write_msr(&mut self, msr: u32, value: u64) {
         self.msrs.push((msr, value));
     }
-    fn read_msr(&self, _: u32) -> u64 {
-        0
+    // The deadline of the timer, as it was last set; nothing else
+    // reads as what was written.
+    fn read_msr(&self, msr: u32) -> u64 {
+        let set = self.msrs.iter().rev().find(|(m, _)| *m == msr);
+        set.map_or(0, |(_, value)| if msr == 0x6e0 { *value } else { 0 })
     }
     fn time(&self) -> u64 {
         let step = STEP.with(std::cell::Cell::get);
