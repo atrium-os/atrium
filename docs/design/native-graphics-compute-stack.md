@@ -1,6 +1,6 @@
 # Native Atrium Graphics & Compute Stack
 
-**Status:** revised draft architecture & Stage 1 measurement plan (2026-12-28, updated from adversarial review). No code changed yet.
+**Status:** **D1–D8 accepted (2026-12-28, Shankar)** after adversarial review close-out (`1dd2cf9`). Stage 1 teamwork execution plan: [`native-graphics-stage1-teamwork-plan.md`](native-graphics-stage1-teamwork-plan.md).
 **Scope:** Atrium's long-term native (non-Vulkan) primary graphics architecture (`fresco-compute`, `fresco-3d` / Ludus), its strict security boundaries, and an isolated four-step Stage 1 measurement plan on today's GPU ABI. Four large subsystems referenced in the overview are explicitly carved out into their own dedicated follow-on specs (§7).
 
 > **Terminology note:** This stack is **Native** (Atrium-first), not "cleanroom" in the legal sense — Atrium intentionally reuses MIT-licensed AMD machine-readable ISA XML and open hardware trap-handler definitions (`cwsr_trap_handler_gfx12.asm`, Linux MIT register headers) where permitted by [`docs/LICENSING-POLICY.md`](../LICENSING-POLICY.md).
@@ -251,9 +251,9 @@ Rather than signing off five large subsystems as one monolith, each major backen
 
 ---
 
-## 8. Decisions for sign-off (D1–D8, revised)
+## 8. Decisions (D1–D8 — Accepted 2026-12-28, Shankar)
 
-| # | Subject | Proposed Decision |
+| # | Subject | Accepted Decision |
 |---|---|---|
 | **D1** | Native stack as primary, Vulkan as Road 2 compat | **Adopt as architectural north star** (replacing [`ludus.md` §6](../spec/ludus.md)'s earlier perf-only rule); keep `atrium-vk-icd` strictly as Road 2 compat. Flip Ludus's default backend only after Step 1.3 passes D8; its Vulkan backend then stays for development hosts and software test gates only (§3.2). |
 | **D2** | Order of work | **Run Stage 1 (Steps 1.1–1.4) on today's existing ABI first**; freeze `'A'` ABI v3 and write `atrium-gpu-abi-v3.md` *after* Stage 1 measurements are in. |
