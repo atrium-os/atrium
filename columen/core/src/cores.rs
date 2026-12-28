@@ -62,6 +62,8 @@ use crate::pte;
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
 mod stand;
+#[cfg(any(test, feature = "checking"))]
+mod sweep;
 
 /// The most entries one step of a call, or a call that is not made in
 /// steps, adds to its record: a message gives away three mapped

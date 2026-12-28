@@ -1,0 +1,290 @@
+//! What the sweep of the checking build (design §4w) asks of each
+//! core's block: its queues, its timer, what it runs and its record.
+
+use columen_abi::ObjectType;
+
+use crate::handle::{Header, SlotAt};
+use crate::irq::MOST_UNANSWERED;
+use crate::kernel::Kernel;
+use crate::layout::{core_block as cb, handler};
+use crate::mem::{Fault, Mem, Phys};
+use crate::object::IrqState;
+use crate::rank::MOST_LEVEL;
+use crate::sweep::{must, Check, Rule, Swept};
+use crate::tree::MOST_HEIGHT;
+
+impl<M: Mem> Kernel<M> {
+    pub(crate) fn sweep_cores(
+        &self,
+        boot: impl Iterator<Item = Phys> + Clone,
+        swept: &Swept,
+    ) -> Check {
+        let (mut ready, mut timed) = (0u32, 0u32);
+        for core in self.telling() {
+            let block = self.block(core)?;
+            self.sweep_queues(core, block, &mut ready)?;
+            self.sweep_run(core, block)?;
+            self.sweep_record(block)?;
+            self.sweep_vectors(core, block)?;
+            timed = timed.saturating_add(self.sweep_timer(core, block)?);
+            // Time without an end on this core.
+            let mut endless = 0u64;
+            self.each_object(boot.clone(), &mut |h| {
+                if h.kind(&self.mem)? == ObjectType::SchedContext
+                    && self.endless_of(h)? == Some(core)
+                {
+                    endless = endless.saturating_add(1);
+                }
+                Ok(())
+            })?;
+            must(self.endless_on(core)? == endless, Rule::Counts, block)?;
+        }
+        let Some(first) = self.cores.map(|c| c.base) else {
+            return Ok(());
+        };
+        must(ready == swept.ready, Rule::Ready, first)?;
+        must(timed == swept.timed, Rule::Timer, first)
+    }
+
+    /// A level is marked if and only if its queue has a first and a
+    /// last thread, and the one leads to the other.
+    fn sweep_queues(&self, core: u32, block: Phys, ready: &mut u32) -> Check {
+        let levels = self.block_word(block, cb::READY_LEVELS)?;
+        for level in 0..=MOST_LEVEL {
+            let marked = levels.checked_shr(u32::from(level)).unwrap_or(0) & 1 != 0;
+            let first = self.ready_end(block, core, level, false)?;
+            let last = self.ready_end(block, core, level, true)?;
+            must(
+                first.is_some() == marked && last.is_some() == marked,
+                Rule::Ready,
+                block,
+            )?;
+            // Each thread names the one before it (`sweep_ready`), so
+            // the way from one that has none before it ends.
+            let mut at = first;
+            if let Some(t) = first {
+                let before = t.queued_beside(&self.mem, self.keys, false)?;
+                must(before.is_none(), Rule::Ready, t.at())?;
+            }
+            let mut end = None;
+            while let Some(t) = at {
+                *ready = ready.saturating_add(1);
+                end = Some(t);
+                at = t.queued_beside(&self.mem, self.keys, true)?;
+            }
+            must(end == last, Rule::Ready, block)?;
+        }
+        Ok(())
+    }
+
+    /// The first of the core's deadlines is the leftmost of its tree;
+    /// how many the tree has.
+    fn sweep_timer(&self, core: u32, block: Phys) -> Result<u32, crate::sweep::Broken> {
+        let root = self.block_word(block, cb::TIMER_ROOT)?;
+        let first = self.block_word(block, cb::TIMER_FIRST)?;
+        if root == 0 {
+            must(first == 0, Rule::Timer, block)?;
+            return Ok(0);
+        }
+        // Down to the leftmost, then from each to the next in order.
+        let corrupt = Fault::Corrupt(block);
+        let mut at = root;
+        for _ in 0..MOST_HEIGHT {
+            match self.timer_links(at, core)?.0 {
+                0 => break,
+                left => at = left,
+            }
+        }
+        must(at == first, Rule::Timer, block)?;
+        let mut n = 1u32;
+        loop {
+            let (_, right, mut up) = self.timer_links(at, core)?;
+            if right == 0 {
+                // Up to the first above that this lies to the left of.
+                let mut from = at;
+                for _ in 0..MOST_HEIGHT {
+                    if up == 0 || self.timer_links(up, core)?.0 == from {
+                        break;
+                    }
+                    (from, up) = (up, self.timer_links(up, core)?.2);
+                }
+                if up == 0 {
+                    return Ok(n);
+                }
+                at = up;
+            } else {
+                at = right;
+                for _ in 0..MOST_HEIGHT {
+                    match self.timer_links(at, core)?.0 {
+                        0 => break,
+                        left => at = left,
+                    }
+                }
+            }
+            n = n.checked_add(1).ok_or(corrupt)?;
+        }
+    }
+
+    /// What the core runs is a thread, in a space, that no other core
+    /// runs or has the registers of; if it can no longer run there, the
+    /// core has been told, or finds it at its next look.
+    fn sweep_run(&self, core: u32, block: Phys) -> Check {
+        // Names are written and taken away whole.
+        let runs = self.block_word(block, cb::RUN_THREAD)? != 0;
+        for n in [
+            cb::RUN_THREAD,
+            cb::RUN_SPACE,
+            cb::RUN_ROOT,
+            cb::RUN_SCHED,
+            cb::REGISTERS,
+            cb::COUNT_SCHED,
+        ] {
+            let at = self.block_word(block, n)?;
+            let born = self.block_word(block, n.saturating_add(1))?;
+            let of_run = !matches!(n, cb::REGISTERS | cb::COUNT_SCHED);
+            must(
+                (at == 0) == (born == 0) && born < self.clock() && (runs || !of_run || at == 0),
+                Rule::Core,
+                block,
+            )?;
+        }
+        must(
+            self.block_word(block, cb::SERIAL)? <= self.posted,
+            Rule::Core,
+            block,
+        )?;
+        let owner = self.registers_of(block)?;
+        if let Some(r) = self.run_of(block)? {
+            let t = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?;
+            let is = match t {
+                Some(t) => t.kind(&self.mem)? == ObjectType::Thread,
+                None => false,
+            };
+            must(is && owner == Some(r.thread), Rule::Core, block)?;
+            must(
+                self.still_runs(core, r)? || self.told_to_stop(core, r.thread)?,
+                Rule::Core,
+                block,
+            )?;
+        }
+        if let Some((at, born)) = owner {
+            let t = Header::lookup(&self.mem, self.keys, at, born)?;
+            must(t.is_some(), Rule::Core, block)?;
+            for other in self.telling() {
+                must(
+                    other == core || self.registers_of(self.block(other)?)? != owner,
+                    Rule::Core,
+                    block,
+                )?;
+            }
+        }
+        // It counts a wait only while it waits in a call.
+        must(
+            self.block_word(block, cb::WAITS_FROM)? == 0 || self.has_record(block)?,
+            Rule::Core,
+            block,
+        )
+    }
+
+    /// The record waits for parties there are and says nothing past
+    /// its entries and its names; without one, nothing at all. What is
+    /// a yes or a no is one of the two, and an idle core runs nothing.
+    fn sweep_record(&self, block: Phys) -> Check {
+        let config = self.cores.ok_or(Fault::Corrupt(block))?;
+        let state = self.block_word(block, cb::STATE)?;
+        let parties = 1u64
+            .checked_shl(u32::from(config.cores))
+            .map_or(u64::MAX, |n| n.saturating_sub(1));
+        let waiting = self.block_word(block, cb::WAITING)?;
+        let none = !self.has_record(block)?;
+        must(
+            cb::IOMMU.set(waiting, 0).unwrap_or(waiting) & !parties == 0
+                && (!none || self.block_word(block, cb::SERIAL)? == 0),
+            Rule::Core,
+            block,
+        )?;
+        let entries = cb::ENTRIES.get(state).saturating_mul(cb::ENTRY_WORDS);
+        let names = cb::THREADS.get(state).saturating_mul(cb::NAME_WORDS);
+        let past_entries = cb::FIRST_ENTRY.saturating_add(entries)..config.first_name();
+        let past_names = config.first_name().saturating_add(names)..config.first_vector();
+        let mut left = 0;
+        for n in past_entries.chain(past_names) {
+            left |= self.block_word(block, n)?;
+        }
+        for n in [cb::STARTED, cb::IDLE, cb::ASKED] {
+            left |= self.block_word(block, n)? & !1;
+        }
+        let idle = self.block_word(block, cb::IDLE)? != 0;
+        let runs = self.block_word(block, cb::RUN_THREAD)? != 0;
+        must(left == 0 && !(idle && runs), Rule::Core, block)
+    }
+
+    /// A handler a vector names is bound to that vector of this core.
+    fn sweep_vectors(&self, core: u32, block: Phys) -> Check {
+        for vector in 0..self.handler_vectors() {
+            let Some((at, born)) = self.vector_names(core, vector)? else {
+                continue;
+            };
+            let Some(h) = Header::lookup(&self.mem, self.keys, at, born)? else {
+                continue;
+            };
+            let there = match h.irq(&self.mem)? {
+                Some(i) => u32::from(i.core) == core && i.vector == vector,
+                None => true,
+            };
+            must(there, Rule::Core, block)?;
+        }
+        Ok(())
+    }
+
+    /// A bound handler has its copy of its device's capability, and is
+    /// the one its vector names; only one that is bound and has
+    /// somebody to tell has arrivals nobody answered.
+    pub(crate) fn sweep_handler(&self, h: Header) -> Check {
+        let own = |index| self.cap(SlotAt::in_handler(&self.mem, h, index)?);
+        let (device, listener) = (own(handler::DEVICE)?, own(handler::NOTIFICATION)?);
+        let irq = h.irq(&self.mem)?;
+        if let Some(i) = irq {
+            let group = device.and_then(|d| self.groups?.group_of(d.object.at()));
+            must(
+                h.caps(&self.mem)? != 0
+                    && group == Some(i.group)
+                    && self.vector_names(u32::from(i.core), i.vector)? == Some(self.stamped(h)?),
+                Rule::Core,
+                h.at(),
+            )?;
+        }
+        let state = h.irq_state(&self.mem)?;
+        let tells = irq.is_some() && listener.is_some();
+        must(
+            (tells || state == IrqState::default())
+                && (state.pending || (!state.stormed && state.arrivals == 0))
+                && state.stormed == (state.arrivals >= MOST_UNANSWERED),
+            Rule::Core,
+            h.at(),
+        )
+    }
+
+    /// How many records hold the object: one hold for each that names
+    /// it, however often.
+    pub(crate) fn held_by_records(&self, h: Header) -> Result<u32, Fault> {
+        let me = self.stamped(h)?;
+        let mut n = 0u32;
+        for core in self.telling() {
+            let block = self.block(core)?;
+            let state = self.block_word(block, cb::STATE)?;
+            for i in 0..cb::ENTRIES.get(state) {
+                let e = self.entry(block, i)?;
+                if e.holds && (e.object, e.born) == me {
+                    n = n.saturating_add(1);
+                }
+            }
+            for i in 0..cb::THREADS.get(state) {
+                if self.thread_name(block, i)? == me {
+                    n = n.saturating_add(1);
+                }
+            }
+        }
+        Ok(n)
+    }
+}

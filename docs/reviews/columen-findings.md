@@ -7390,3 +7390,24 @@ that adds up the time, so a level gives one turn up for each end.
   pairs does not: with three threads that case is too rare there.
 - **Left, and said in the spec:** a caller is ahead by what its server takes after the end of each slice, and a call that takes
   several slices on end gives one turn up for all of them.
+
+### The sweep of the checking build (C-D10, 2026-12-28)
+
+What the comparison with the model cannot do is look at the image's own memory with real cores. The sweep can: one walk over
+everything the kernel keeps, with 26 rules (core design §4w). It runs after every step of the random walks, at every
+sixty-fourth entry of a kernel built for it, and once before that kernel's machine ends the run.
+
+- **It found no fault in the kernel**, in the walks, in the kernel's boot test and in the cells'. Where it stopped it asked too much:
+  a budget of nought with a period, and the word beside entry 256 of a table that lies below another, which is a link there and the
+  mark of the kernel's half only in a top table. The cells' boot test met that; the walks never put anything in the upper half of
+  a lower table, and now do so first.
+- **Control:** one bit of one word changed after each step, about 400,000 times, half of them with a matching check. Every rule is the one
+  that notices something. The words it can't judge are a list in the design with a reason for each, which the test compares with
+  what it saw: a new word nobody asks about fails the test. The list made the sweep ask more: a thread's revoke, turns that are over,
+  bits no field has, a table that is installed nowhere, and all of a core's record, of which it had only counted the holds.
+- **Control on the machine:** an image that changes one bit of the first program's thread stops at the next sweep and names the rule.
+- **The kernel that ships** is built without it: the image does not build with the feature on, and the image script looks for the
+  sweep's words in every image.
+- **Left:** what a core holds without the lock is not looked at (a sweep with every core stopped would see it); what may
+  only grow or shrink between two sweeps (counts spent, what a context owes) is not compared; a fault that needs cores to contend
+  may hide behind the time a sweep takes.

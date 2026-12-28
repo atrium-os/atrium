@@ -178,6 +178,16 @@ impl Header {
         Ok(word(m, at, header::CHECK)? == Self::check(keys, at, born, w0, w1, published))
     }
 
+    /// Write the check that goes with the words as they are now.
+    #[cfg(feature = "test-memory")]
+    pub(crate) fn recheck<M: Mem>(m: &mut M, keys: Keys, at: Phys) -> Result<(), Fault> {
+        let w0 = word(m, at, header::BODY)?;
+        let (w1, born) = (word(m, at, header::PARENT)?, word(m, at, header::BORN)?);
+        let published = Self::marked(m, at, w0)?;
+        let check = Self::check(keys, at, born, w0, w1, published);
+        set_word(m, at, header::CHECK, check)
+    }
+
     fn aligned(raw: u64) -> Result<Phys, Fault> {
         Phys::new(raw)
             .filter(|at| at.aligned(u32::from(columen_abi::OBJECT_HEADER_BITS)))
@@ -586,6 +596,15 @@ impl SlotAt {
     fn is_grant<M: Mem>(m: &M, at: Phys) -> Result<bool, Fault> {
         let cap = word(m, at, slot::CAP)?;
         Ok(slot::KIND.get(cap) == u64::from(ObjectType::ExecGrant.raw()))
+    }
+
+    /// Write the check that goes with the words as they are now.
+    #[cfg(feature = "test-memory")]
+    pub(crate) fn recheck<M: Mem>(m: &mut M, keys: Keys, at: Phys) -> Result<(), Fault> {
+        let (cap, badge) = (word(m, at, slot::CAP)?, word(m, at, slot::BADGE)?);
+        let fixed = Self::fixed_words(m, at, cap)?;
+        let check = Self::check(keys, at, word(m, at, slot::BORN)?, cap, badge, fixed);
+        set_word(m, at, slot::CHECK, check)
     }
 
     fn occupied<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<bool, Fault> {

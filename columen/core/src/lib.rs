@@ -44,6 +44,8 @@ mod pte;
 mod rank;
 mod ready;
 mod second;
+#[cfg(any(test, feature = "checking"))]
+mod sweep;
 mod tables;
 mod threads;
 mod tree;
@@ -83,4 +85,10 @@ pub use ready::MOST_STOOD_DOWN;
 /// that this is `false`.
 pub const FREE_DISPATCH: bool = cfg!(any(test, feature = "free-dispatch"));
 pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
+/// Whether this build can check all of its own state
+/// ([`Kernel::sweep`]). An image for a machine is built without it
+/// and says so by asserting that this is `false`.
+pub const CHECKING: bool = cfg!(any(test, feature = "checking"));
+#[cfg(any(test, feature = "checking"))]
+pub use sweep::{Broken, Count, Rule, Swept};
 pub use wait::{Accept, Answered, Give, Kinds, Message, Names, MAX_MESSAGE_CAPS, MESSAGE_WORDS};

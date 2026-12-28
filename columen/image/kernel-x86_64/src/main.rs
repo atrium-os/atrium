@@ -196,12 +196,15 @@ mod emulator {
 // of a caller's choosing on a core are not in this image.
 const _: () = assert!(!columen_core::FREE_DISPATCH);
 
+// Only the image that is for it checks its own state.
+const _: () = assert!(columen_core::CHECKING == cfg!(feature = "sweep"));
+
 /// The pages the boot is asked for: for what all cores share, and
 /// for each core's own state.
-const SHARED_PAGES: u64 = 4;
+const SHARED_PAGES: u64 = if cfg!(feature = "sweep") { 5 } else { 4 };
 // One that outgrows its pages is refused as the kernel boots; here it
 // does not build.
-const _: () = assert!(size_of::<Shared>() <= 4 * 4096);
+const _: () = assert!(size_of::<Shared>() as u64 <= SHARED_PAGES * columen_hal::paging::PAGE);
 const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
 /// Of a core's pages, the first are for what it is started with,
 /// the rest for its own state.
@@ -231,6 +234,9 @@ struct Shared {
     /// sum of the kernel proper for them, and the least of one.
     #[cfg(feature = "test")]
     traps: [[u64; 3]; 7],
+    /// How often the state was swept, and how long it took.
+    #[cfg(feature = "sweep")]
+    sweeps: sweep::Sweeps,
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -1735,6 +1741,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 kinds: [[0; 5]; 8],
                 #[cfg(feature = "test")]
                 traps: [[0, 0, u64::MAX]; 7],
+                #[cfg(feature = "sweep")]
+                sweeps: sweep::Sweeps::NONE,
             }),
         )
     };
@@ -2139,6 +2147,12 @@ fn user(
     let Some(cell) = shared.cell else {
         return Err("entry from user mode before there is any");
     };
+    // The state is whole whenever the lock is free, so this finds what
+    // the entry before left.
+    #[cfg(feature = "sweep")]
+    if !sweep::entry(&mut shared, cell, serial, || local.hw.cpu().time()) {
+        return Err(sweep::BROKEN);
+    }
     let mut since = local.hw.cpu().time();
     // A test image measures the wait for the lock, and the time the
     // lock is held for a device's interrupt.
@@ -2547,6 +2561,17 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
 /// The first program has left the core for good.
 fn finish(local: &mut Local) -> ! {
     let mut serial = local.serial();
+    #[cfg(feature = "sweep")]
+    if let Ok(mut shared) = local.lock() {
+        let whole = sweep::last(&mut shared, &mut serial, || local.hw.cpu().time());
+        drop(shared);
+        if !whole {
+            serial.text("columen: STOP ");
+            serial.text(sweep::BROKEN);
+            serial.text("\n");
+            stopped(local.hw.cpu_mut(), &mut serial)
+        }
+    }
     // What the other cores did for this one's calls, read before the
     // line's turn is taken: no lock is waited for with the turn. No
     // call of the program is under way, so nothing is asked of them
@@ -2843,6 +2868,145 @@ fn finish(local: &mut Local) -> ! {
 /// first state loads; what was saved loads again; a saved area the
 /// processor must refuse is refused, the kernel goes on, and the
 /// first state loads after it.
+/// The sweeps of the kernel's whole state (core design §4w).
+#[cfg(feature = "sweep")]
+mod sweep {
+    use super::{Cell, Io, Serial, Shared};
+    use columen_core::{Broken, Count, Fault, Phys, Swept};
+    use columen_hal::uart::Log as _;
+
+    /// A sweep at each so manyth entry from a program.
+    const EACH: u32 = 64;
+    pub const BROKEN: &str = "the kernel's state is not whole";
+
+    pub struct Sweeps {
+        entries: u32,
+        made: u32,
+        /// The object the next one counts for.
+        next: u32,
+        /// Counts of the time counter the longest took.
+        longest: u64,
+    }
+
+    impl Sweeps {
+        pub const NONE: Sweeps = Sweeps {
+            entries: 0,
+            made: 0,
+            next: 0,
+            longest: 0,
+        };
+    }
+
+    /// Before the work of an entry. Whether the state is whole.
+    pub fn entry(
+        shared: &mut Shared,
+        cell: Cell,
+        serial: &mut Serial<Io>,
+        time: impl Fn() -> u64,
+    ) -> bool {
+        shared.sweeps.entries = shared.sweeps.entries.wrapping_add(1);
+        if !shared.sweeps.entries.is_multiple_of(EACH) {
+            return true;
+        }
+        damage(shared, cell);
+        let next = shared.sweeps.next;
+        match sweep(shared, Count::One(next), serial, time) {
+            Some(swept) => {
+                let after = next.checked_add(1).filter(|n| *n < swept.objects);
+                shared.sweeps.next = after.unwrap_or(0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The last one, with the counts of every object.
+    pub fn last(shared: &mut Shared, serial: &mut Serial<Io>, time: impl Fn() -> u64) -> bool {
+        let Some(swept) = sweep(shared, Count::All, serial, time) else {
+            return false;
+        };
+        for (text, n) in [
+            (
+                "columen: TEST the state was swept ",
+                shared.sweeps.made.into(),
+            ),
+            (" times and is whole: ", swept.objects.into()),
+            (" objects, ", swept.caps.into()),
+            (" capabilities; the longest took ", shared.sweeps.longest),
+        ] {
+            serial.text(text);
+            serial.decimal(n);
+        }
+        serial.text(" counts\n");
+        true
+    }
+
+    fn sweep(
+        shared: &mut Shared,
+        count: Count,
+        serial: &mut Serial<Io>,
+        time: impl Fn() -> u64,
+    ) -> Option<Swept> {
+        let began = time();
+        let from = shared.booted.sweeps_from.iter();
+        let from = from.filter(|at| **at != 0).filter_map(|at| Phys::new(*at));
+        let found = shared.booted.kernel.sweep(from, count);
+        let took = time().wrapping_sub(began);
+        shared.sweeps.made = shared.sweeps.made.saturating_add(1);
+        shared.sweeps.longest = shared.sweeps.longest.max(took);
+        match found {
+            Ok(swept) => Some(swept),
+            Err(broken) => {
+                say(broken, serial);
+                None
+            }
+        }
+    }
+
+    /// Which rule, by its row in the design's table, and where.
+    fn say(broken: Broken, serial: &mut Serial<Io>) {
+        let row = columen_core::Rule::ALL
+            .iter()
+            .position(|r| *r == broken.rule);
+        serial.text("columen: the sweep found rule ");
+        serial.decimal(row.and_then(|n| u64::try_from(n).ok()).unwrap_or(u64::MAX));
+        serial.text(" broken at ");
+        serial.decimal(broken.at);
+        let (what, at) = match broken.fault {
+            None => ("", 0),
+            Some(Fault::NoMemory(at)) => (", no memory at ", at.raw()),
+            Some(Fault::BadAddress(at)) => (", a bad address, ", at),
+            Some(Fault::NotAnObject(at)) => (", nothing that verifies at ", at.raw()),
+            Some(Fault::Corrupt(at)) => (", a word nothing writes at ", at.raw()),
+        };
+        if !what.is_empty() {
+            serial.text(what);
+            serial.decimal(at);
+        }
+        serial.text("\n");
+    }
+
+    /// The first program's thread gets a highest level its time does
+    /// not have.
+    #[cfg(feature = "smoke-sweep-damaged")]
+    fn damage(shared: &mut Shared, cell: Cell) {
+        use columen_core::Mem;
+        const RANK: u64 = 135;
+        const MOST: u64 = 1 << 8;
+        if shared.sweeps.made != 3 {
+            return;
+        }
+        let k = &mut shared.booted.kernel;
+        let at = cell.thread.body(k.mem()).ok().and_then(|b| b.word(RANK));
+        if let Some((at, was)) = at.and_then(|at| Some((at, k.mem().load(at).ok()?))) {
+            let _ = k.mem_mut().store(at, was ^ MOST);
+        }
+    }
+
+    #[cfg(not(feature = "smoke-sweep-damaged"))]
+    fn damage(_: &mut Shared, _: Cell) {}
+}
+
 #[cfg(feature = "test")]
 fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
     use columen_hal::ram::Words;
