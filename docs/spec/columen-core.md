@@ -1608,6 +1608,9 @@ That is why a plant that charges the bound context changes nothing.
 - **One that joins a queue, changes level and leaves it in one step** was counted as having
   joined twice, so an idle core could be told of a thread that was not there. `set_level` counts
   it once.
+- **What a call waited** is `core_block::WAITED` (word 37): from when the record is posted to when
+  it is retired, taken with `SINCE` when the core next counts, and wiped when it takes a thread.
+  `charge` adds it to the bound on what one overrun is owed (kernel spec §8.2, point 3a).
 
 ## 5. Order of building
 

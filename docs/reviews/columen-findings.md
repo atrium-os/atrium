@@ -7285,3 +7285,23 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   leaves the caller on the second, and a reserve that is one of a pair.
   Under KVM at 4a7cb33d8, one boot of the kernel's test and two of the cells': 259 of 259, 145 of 145
   twice; a trap on to another thread 80,100 counts, as before the change (79,500).
+- **C-SC-13 (Medium until shown, the reviewer's): the link shares the reserve's word.** It does, on
+  purpose: a context is never both. `SetReserve` refuses one of a pair, `SetSecond` a reserve in either
+  place, and the kind of what the word names says which it is, so that `cut` of a reserve finds no
+  pair and touches nothing. Now with tests: each of the three refusals left out is found, and the end
+  of a link that is not there leaves the reserve. From the same review, built: `sched::TIMED` has its own
+  name (the bit was shared on purpose, as the layout said); `trade` compares the Reply objects it renamed
+  with the depth of the lend and says `Corrupt` if they differ, and a pair changes places at the
+  depth limit in a host test. That a context of which nothing is left is current only while it is on the
+  timer and its thread held, and that the resting one is then used up too and ends no earlier, was an
+  invariant of the model already, asked of every state of every walk.
+- **C-SC-14 (Medium, the reviewer's fourth point), built:** a budget that ends while the thread's own call
+  waits for the other cores was forgiven beyond the bound of C-B-14, and nothing bounds such a
+  wait. What the call waited is owed in full now. It was so before the second SchedContext; what
+  changed there was only the model's claim. Plants, all found: a wait forgiven, one that goes on not
+  counted, the next thread owing the last one's, waits kept after a count, and for C-SC-13 a
+  reserve in either place of a link and a Reply object left with the old context. The boot tests print the
+  longest such wait.
+  Open (Low): what an entry waits for the lock itself is in the overrun but under the
+  bound; with many cores that queue for it, it could be longer than the bound. Under KVM the mean is 0.04 µs with
+  the few cores the tests have.

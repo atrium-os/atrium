@@ -725,7 +725,7 @@ check "the first program was told which processor does not run, and why" 1 \
     "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 6$' || echo 0)"
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
-        && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away; core 1 answered [1-9]' || echo 0)"
+        && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away, for at most [1-9][0-9]* counts; core 1 answered [1-9]' || echo 0)"
 
 # A processor whose time counter is truly out of step (review finding
 # C-T-14): the machine has the third processor's counter 2000000
