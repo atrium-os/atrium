@@ -35,7 +35,7 @@ ostiarius writes; it does not trust any client to tell it the screen is locked o
   refuse hidden ones.
 - Each frame frescod reads the lock state (polled at most every 100 ms) and calls
   `set_lock`. The allowed uids are vestibulum's (the launch registry's uid for
-  `org.atrium.vestibulum` owned by `_login`) and the sheet uids
+  the session component `org.atrium.vestibulum` owned by `_login`, not an app of that name) and the sheet uids
   (`activation::sheet_uids`).
 - Window 0 (the WM's background) is drawn blank while locked; the pointer over it goes
   nowhere.
@@ -63,6 +63,22 @@ ostiarius writes; it does not trust any client to tell it the screen is locked o
   unlock the app is back on top and gets keys.
 - Real hardware FIDO2 check (2026-12-06, Vaahana `arm64` HVF USB passthrough `--pci --xhci --usb host:1050:0406` of Yubico YubiKey FIDO+CCID through jailed `atrium-dispensatord` + `atrium-sigillum-fido-0`): `sigillum-real-key-ceremony.sh` (register + assert) and `sigillum-real-key-unlock.sh` (`EnrolKey` PAM passcode + PIN + touch -> `KeyEnrolled`, `VerifyUser` PIN + touch -> `Verified { SecurityKey, KeyUv }`, `sign_count` `3 -> 6`) both PASSED.
 - Full end-to-end headless gate `scripts/lock-screen-e2e-vm-check.sh` (2026-12-06, FreeBSD 16 `arm64` HVF): **11/11** (`portcullisd` with `libpam`, `ostiarius`, `sigillumd`, `sigillum-ui`, `navigator-softkey` PIN `4711`, `EnrolKey` as `org.atrium.curia`, `0600 _sigillum` store & cross-user `ListKeys` refusal, `vestibulum --lock` -> `"Use a security key"` -> `sigillum-ui` Verify sheet -> unlock clearing `session-locked` with `sign_count` `1 -> 2`, Curia Devices page Security Keys screenshot, and passcode-confirmed `RemoveKey`).
+
+### 4.1 A screen that ends too early (built 2026-12-28)
+
+Vestibulum's process ends after a sign-in and after an unlock. If it ends in any other way, there would be no way
+in: nobody is signed in, or the session stays locked, as it must. So ostiarius watches each login and lock screen
+it opens (`control::screen_watch`). When one ends, it looks at what is needed now: nothing but clearing its jail away while an unlocked
+session is in front, the lock screen for its person while it is locked, and the login screen otherwise. It waits
+1 s first, and twice as long after each screen that lasted under a minute, up to 32 s. A screen that can't be
+opened counts as one that ended. After a sign-out the login screen opens at once.
+
+The watch tells ostiarius's own control socket, as `screen_ended` with the screen's number, so that word of one
+that has since been replaced does nothing. Only ostiarius's own uid may send it. An app's way to that socket is
+the lock socket, which passes on `lock` alone.
+
+Checked on an installed system by `scripts/installer-apps-vm-check.sh`: the lock screen killed with SIGKILL comes
+back as the lock screen of the same person, and the login screen comes back too.
 
 ## 5. Not in this step
 

@@ -50,7 +50,12 @@ ruleset — the trusted, operator-curated definition.
 
 ostiarius (as `_ostiarius`) sends portcullisd:
 
-    LaunchSessionComponent { component_id, owner_name }
+    LaunchSessionComponent { component_id, owner_name, for_person }
+
+`for_person` is for the lock screen, which has to know whose session is locked. portcullisd appends it to the
+program's arguments after the option the component's own manifest names (`[exec] person_option = "--lock"` in
+Vestibulum's). A component whose manifest names none is refused with one, and so is anything that isn't a plain
+name. (Until 2026-12-28 the request had no such field, and the lock screen came up as an ordinary login screen.)
 
 portcullisd:
 1. Confirms the peer is `_ostiarius` (getpeereid) and holds the
@@ -81,6 +86,19 @@ component exiting) closes the fd, killing the persist=0 jail, and is gated on th
 same `session_launch` grant. This preserves the die-with-holder safety inside the
 TCB and means a crashed/compromised `_ostiarius` can neither leak nor silently
 keep session jails alive.
+
+`AwaitSessionComponent { jail_name }` (same grant) is answered when that component's process has ended, or at
+once if there is none. portcullisd watches the process without a second copy of its descriptor, since the last
+close is what kills it. Ostiarius uses it for the login and lock screen ([lock-screen.md](lock-screen.md) §4.1).
+
+**What a component may ask for** is read from its `atrium.toml` as for an app: the installed one, or, for a
+component that isn't installed as an app, the platform's under `/usr/local/share/atrium/apps`. The dock's
+`app-launch` comes from there on an installed system.
+
+**A component's sockets.** A session manifest may list `[[sockets]]` as a service's may
+([fast-boot.md](fast-boot.md) §5). portcullisd binds them in the host's folders and hands them over, so the
+window manager serves its four although its jail's user can't write there. One path serves the machine: with two
+people signed in, the second one's window manager takes the paths over.
 
 ### 2.2 Capability: `VerifyCredential`
 

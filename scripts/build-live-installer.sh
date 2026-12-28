@@ -894,8 +894,8 @@ PLATFORM_BINS="atrium-jaild atrium-volumes atrium-volumes-cli atrium-portcullisd
 APP_PLATFORM="none"
 LOGIN_SCREEN="none"
 KMODS_UNSIGNED=""
-# The programs of the login screen and the network, as "installed path, cargo
-# target directory, program".
+# The programs of the login screen, the desktop behind it (Forum: windows, bar,
+# dock) and the network, as "installed path, cargo target directory, program".
 LOGIN_BINS="usr/local/bin/atrium-portcullisd-bootstrap portcullis atrium-portcullisd-bootstrap
 usr/local/bin/atrium-ostiarius portcullis ostiarius
 usr/local/bin/atrium-frescod frescod frescod
@@ -908,7 +908,10 @@ usr/local/bin/atrium-netctl atrium-net atrium-netctl
 usr/local/libexec/atrium-lease atrium-net atrium-lease
 usr/local/libexec/atrium-probe atrium-net atrium-probe
 usr/local/libexec/atrium-mdns atrium-net atrium-mdns
-usr/local/share/atrium/apps/org.atrium.vestibulum/bin/vestibulum vestibulum vestibulum"
+usr/local/share/atrium/apps/org.atrium.vestibulum/bin/vestibulum vestibulum vestibulum
+usr/local/share/atrium/apps/org.atrium.forum-wm/bin/forum-wm forum-wm forum-wm
+usr/local/share/atrium/apps/org.atrium.forum-bar/bin/forum-bar forum-bar forum-bar
+usr/local/share/atrium/apps/org.atrium.forum-dock/bin/forum-dock forum-dock forum-dock"
 
 # Vestibulum, and what starts, draws and signs in for it (conditor.md §5.8).
 stage_login_screen() {
@@ -940,7 +943,9 @@ EOF
 $LOGIN_BINS
 EOF
     _la="$PAYLOAD_TREE/usr/local/share/atrium"
-    cp "$ROOT/vestibulum/atrium.toml" "$_la/apps/org.atrium.vestibulum/atrium.toml"
+    for _c in vestibulum forum-wm forum-bar forum-dock; do
+        cp "$ROOT/$_c/atrium.toml" "$_la/apps/org.atrium.$_c/atrium.toml"
+    done
     # frescod's own copy of the kernels its renderer bundle carries.
     cp -R "$_renderer/usr/local/share/fresco-kernels" "$_la/fresco-kernels"
     mkdir -p "$PAYLOAD_TREE/etc/atrium/session.d" "$PAYLOAD_TREE/usr/local/etc/pam.d" \
@@ -950,7 +955,9 @@ EOF
               portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml; do
         cp "$ROOT/$_f" "$PAYLOAD_TREE/etc/atrium/services.d/"
     done
-    cp "$ROOT/portcullis/ostiarius/etc/session.d/org.atrium.vestibulum.toml" "$PAYLOAD_TREE/etc/atrium/session.d/"
+    for _c in vestibulum forum-wm forum-bar forum-dock; do
+        cp "$ROOT/portcullis/ostiarius/etc/session.d/org.atrium.$_c.toml" "$PAYLOAD_TREE/etc/atrium/session.d/"
+    done
     cp "$ROOT/portcullis/ostiarius/etc/pam.d/atrium-login" "$PAYLOAD_TREE/usr/local/etc/pam.d/"
     cp "$ROOT/tactus/etc/devices.d/30-tactus.toml" "$PAYLOAD_TREE/usr/local/etc/atrium/devices.d/"
     cp "$ROOT/etc/policy.toml" "$PAYLOAD_TREE/etc/atrium/policy.toml"
