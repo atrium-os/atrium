@@ -1272,10 +1272,9 @@ Two choices that differ from Windows:
   refused connection and SO_ERROR read 0. The test then printed neither the answer nor the
   events; it does now. Not a connection that reached itself: 0 of 7,170 in the guest.
 
-### 10.19 WinHTTP and WinINet (HTTPS step 3: proposal of 2026-12-28, not built)
+### 10.19 WinHTTP and WinINet (HTTPS step 3: WinHTTP built 2026-12-28, WinINet not yet)
 
-Status: a proposal, read by the reviewer (2026-12-28; its answers are in the text). Nothing
-here is built, and building it is Shankar's decision.
+Status: accepted by Shankar 2026-12-28. 3a (WinHTTP) is built, see "As built" below; 3b is not.
 
 **The gap.** WinHTTP and WinINet are Windows' own HTTP clients. A program that uses them hands
 Windows an address and gets the answer back; it never opens a socket itself. Today `WinHttpOpen`
@@ -1423,10 +1422,48 @@ This is where most of the risk is: the program gives buffers and a callback, the
   3b WinSparkle reads its list of updates. Each also refuses once the root is taken out.
 - The checks of steps 1 and 2 as they are. `scripts/licence-audit.py` on the runtime crate.
 
+#### As built: 3a (Vaahana PR 183)
+
+`crates/vaahana-http`, and in `rt/win/`: `http.rs` (connections and requests), `http_io.rs`
+(handles, calls, notices) and `winhttp.rs` (about 40 calls). WinINet is to use the first three.
+Defaults were read in Microsoft's own documentation package (`microsoft.windows.sdk.win32docs`),
+numbers in its `windows-sys` crate.
+
+Where it differs from the text above, or says more:
+
+- One call at a time runs on a request (above: one read and one write).
+- One engine thread polls all the sockets of requests with notices and moves them on. It writes a
+  program's buffer only through the checked helpers, under that one request's own lock and no other.
+- A request goes out only after the program's callback for "about to send" has returned, and
+  a redirect is followed only after the one for "redirect" has. So a program that looks at the certificate
+  there can stop the request, and one that writes headers anew for the next server is heard. Such a new
+  password or cookie header does go to the new server; the old value never does.
+- Closing a session or connection leaves its open requests usable: they hold what they need.
+- A time limit covers the whole step for connecting and for the head. For bodies it starts again with
+  each piece that moves, as a download may take long.
+- With a check turned off, the handshake is followed by the engine's own judgement of the same
+  chain, which finds every fault and compares it with the ones the program allowed.
+- A 307 or 308 whose body the program wrote in pieces fails with "resend the request".
+- An answer that comes before the whole body was sent ends the sending.
+- HTTP/2 options are taken and answered "HTTP/1.1 was used"; insisting on it fails.
+
+Three faults of the engine that git's library met, none of them in HTTP:
+
+- A failed host call inside a Win32 call changed the C runtime's `errno`; the clone stopped at its
+  end on it.
+- To a program running as root, its own files belonged to "Administrators". They are its user's now.
+- Hiding a file called `chflags`, which an app jail's filter refuses. Where the runtime keeps no
+  file attributes, hiding succeeds and does nothing.
+
+Checked: 17 tests of the crate, one of them 200,000 broken answers read whole and in pieces;
+`tests/windows/web_check.py` against its hostile servers, with 10,000 requests closed at every point;
+seven deliberate faults in the engine, each caught; the checks of steps 1 and 2;
+and in jails `scripts/peregrinus-curl-vm-check.sh` with `DOTNET_WIN` and `GIT2_WIN`
+30 of 30.
+
 #### Open
 
-- Microsoft's pages can't be opened from the cloud session. The defaults named here come from
-  search results of those pages and must be read on the page itself before they are built.
+- 3b.
 - arm64 stays on its older engine, as in steps 1 and 2.
 
 ## 11. If Columen replaces FreeBSD
