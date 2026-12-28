@@ -232,11 +232,13 @@ spinners moved onto CPU 1 while running got 5.02 and 4.98 s of a 10 s window.
   on key-free, one run each) are not yet matched against balancer moves.
 - Open: a lane entity whose CPU leaves the cpuset mask (refuse or evict; it is
   counted now).
-- Owed: `wake_pick_max_us` for a waker under 5% busy beside two busy threads
-  (p99 and max), `lag_slices` 1 against 2, under KVM. Two slices of wait is
-  right for a thread that is 90% busy, but not for audio, input or the
-  compositor. If the waker's max passes one slice, the next fix is a
-  wake-preemption path for light sleepers, not undoing `keep_debt`.
+- A light waker (2 ms period, ~50 us of work, ~2.5% busy) beside two busy
+  threads on one CPU, 20 s, 10,000 wakes per run, one KVM boot with four runs:
+  lateness past the deadline p50 7 us, p99 10-17 us, p999 16-33 us, max
+  41-277 us, none over 1 ms. `lag_slices` 1 and 2 look alike, so the default
+  stays 1. A light sleeper waits far less than a slice, so no wake-preemption
+  path is needed for it. (`kern.sched.laminar.wake_preemptions` is under the
+  `laminar` node and was not read in that run.)
 - Owed (Low): signed-difference compares for vruntime wrap.
 
 ## 7. References
