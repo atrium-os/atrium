@@ -147,14 +147,26 @@ impl Pipeline {
 
 /// A pipeline's description, its stages held apart.
 struct MadeOf {
-    vertex: Vec<u32>,
-    fragment: Option<Vec<u32>>,
+    vertex: vk::ShaderModule,
+    fragment: Option<vk::ShaderModule>,
+    /// All but the stages, which are not here.
     rest: PipelineDesc<'static>,
 }
 
 impl MadeOf {
-    fn desc(&self) -> PipelineDesc<'_> {
-        PipelineDesc { vertex: &self.vertex, fragment: self.fragment.as_deref(), ..self.rest }
+    /// What it draws, for whoever reads that a device would not make it.
+    fn draws(&self) -> &'static str {
+        match self.rest {
+            PipelineDesc { show: true, .. } => "the frame as shown",
+            PipelineDesc { cut: true, .. } => "a cut-out's shadow",
+            _ if self.fragment.is_none() => "a shadow",
+            PipelineDesc { finish: true, .. } => "a finish",
+            PipelineDesc { own: true, .. } => "a game's surface stage",
+            PipelineDesc { blend: Some(_), .. } => "particles",
+            PipelineDesc { rows: true, .. } => "a batch",
+            PipelineDesc { skin: Some(_), .. } => "a skinned mesh",
+            _ => "a mesh",
+        }
     }
 }
 
@@ -1220,35 +1232,27 @@ impl Vulkan {
 
     /// A pipeline as described, on that layout, which `create_pipeline`
     /// made for the same description after checking it.
-    fn graphics_pipeline(&self, desc: &PipelineDesc<'_>, layout: vk::PipelineLayout, kept: Kept) -> Result<vk::Pipeline> {
-        let shadow = desc.fragment.is_none() || desc.cut;
+    fn graphics_pipeline(&self, made_of: &MadeOf, layout: vk::PipelineLayout, kept: Kept) -> Result<vk::Pipeline> {
+        let desc = &made_of.rest;
+        let shadow = made_of.fragment.is_none() || desc.cut;
         let device = &self.device;
         // SAFETY: the device is live, each create-info and the arrays it
-        // borrows outlive its call, and the shader modules are destroyed
-        // only after the pipeline that was built from them exists or failed.
+        // borrows outlive its call, and the shader modules live as long as
+        // what is `made_of` them.
         unsafe {
-            let vertex = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(desc.vertex), None);
-            // A shadow pipeline without a fragment stage: the vertex module
-            // again, never used, since only the first stage is handed to
-            // the pipeline.
-            let fragment = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(desc.fragment.unwrap_or(desc.vertex)),
-                None,
-            );
-            let built = match (&vertex, &fragment) {
-                (Ok(vertex), Ok(fragment)) => {
                     let stages = [
                         vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::VERTEX)
-                            .module(*vertex)
+                            .module(made_of.vertex)
                             .name(c"main"),
                         vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::FRAGMENT)
-                            .module(*fragment)
+                            // Without a fragment stage never used: only the first
+                            // stage is handed to the pipeline.
+                            .module(made_of.fragment.unwrap_or(made_of.vertex))
                             .name(c"main"),
                     ];
-                    let stages = if desc.fragment.is_none() { &stages[..1] } else { &stages[..] };
+                    let stages = if made_of.fragment.is_none() { &stages[..1] } else { &stages[..] };
                     let bindings = [
                         vk::VertexInputBindingDescription::default()
                             .binding(0)
@@ -1393,13 +1397,6 @@ impl Vulkan {
                         .and_then(|made| {
                             made.first().copied().ok_or(Error::Device("no pipeline".into()))
                         })
-                }
-                _ => Err(Error::Invalid("shader module")),
-            };
-            for module in [vertex, fragment].into_iter().flatten() {
-                device.destroy_shader_module(module, None);
-            }
-            built
         }
     }
 
@@ -1424,7 +1421,10 @@ impl Vulkan {
                 continue;
             }
             let kept = pipeline.drawn_as(kept);
-            let made = self.graphics_pipeline(&pipeline.made_of.desc(), pipeline.layout, kept)?;
+            let made = self.graphics_pipeline(&pipeline.made_of, pipeline.layout, kept).map_err(|e| match e {
+                Error::Device(why) => Error::Device(format!("{why}, for {}", pipeline.made_of.draws())),
+                other => other,
+            })?;
             self.made += 1;
             if let Some(pipeline) = self.pipelines.get_mut(&id.0) {
                 pipeline.made[kept as usize] = Some(made);
@@ -2170,6 +2170,20 @@ impl Device for Vulkan {
         if desc.show && self.show_pass == vk::RenderPass::null() {
             return Err(Error::Unsupported("sampling the colour target"));
         }
+        let module = |words: &[u32]| {
+            // SAFETY: the device is live, and `words` outlives the call.
+            unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }
+                .map_err(|_| Error::Invalid("shader module"))
+        };
+        let vertex = module(desc.vertex)?;
+        let fragment = match desc.fragment.map(module).transpose() {
+            Ok(fragment) => fragment,
+            Err(e) => {
+                // SAFETY: made above, and nothing uses it.
+                unsafe { self.device.destroy_shader_module(vertex, None) };
+                return Err(e);
+            }
+        };
         let set_layouts = [self.set_layout, self.texture_layout, self.joints_layout, self.own_layout];
         // SAFETY: the device is live, and the create-info and the arrays it
         // borrows outlive the call.
@@ -2182,14 +2196,24 @@ impl Device for Vulkan {
                 None,
             )
         }
-        .map_err(failed("create pipeline layout"))?;
+        .map_err(failed("create pipeline layout"));
+        let layout = match layout {
+            Ok(layout) => layout,
+            Err(e) => {
+                for module in std::iter::once(vertex).chain(fragment) {
+                    // SAFETY: made above, and nothing uses it.
+                    unsafe { self.device.destroy_shader_module(module, None) };
+                }
+                return Err(e);
+            }
+        };
         self.pipelines.insert(
             id,
             Pipeline {
                 made: [None; 3],
                 made_of: MadeOf {
-                    vertex: desc.vertex.to_vec(),
-                    fragment: desc.fragment.map(<[u32]>::to_vec),
+                    vertex,
+                    fragment,
                     rest: PipelineDesc { vertex: &[], fragment: None, ..*desc },
                 },
                 layout,
@@ -2523,6 +2547,9 @@ impl Drop for Vulkan {
             for (_, pipeline) in self.pipelines.drain() {
                 for made in pipeline.made.into_iter().flatten() {
                     self.device.destroy_pipeline(made, None);
+                }
+                for module in std::iter::once(pipeline.made_of.vertex).chain(pipeline.made_of.fragment) {
+                    self.device.destroy_shader_module(module, None);
                 }
                 self.device.destroy_pipeline_layout(pipeline.layout, None);
             }

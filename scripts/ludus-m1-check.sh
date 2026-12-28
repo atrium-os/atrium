@@ -165,7 +165,8 @@ ran "a renderer told to probe leaves each part of its stages out in turn, and no
     a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does"
 ran "the sun's further maps shadow what is past the first, to ten times the shadow distance" "
     boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps"
-ran "an unsupported feature is refused by name" "
+ran "an unsupported feature, and a stage no pipeline can be made of, is refused by name" "
+    a_games_stage_no_device_pipeline_is_made_of_is_named_by_its_hash
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "
     three_hundred_frames_of_moving_models_over_one_connection

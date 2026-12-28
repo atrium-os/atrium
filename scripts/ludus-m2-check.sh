@@ -79,6 +79,7 @@ ran "a glTF scene's point lights and spots cook to an index's lights, and a leve
     a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them"
 ran "the runtime simulates once its level is on show, takes input and draws by placements alone" "
     no_step_runs_before_the_level_is_on_show
+    a_scene_never_shown_is_not_a_lost_worker
     a_ball_falls_rests_and_is_drawn_by_placements_alone
     held_input_moves_the_ball_and_no_input_does_not
     a_level_naming_an_asset_the_title_lacks_is_refused

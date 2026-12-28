@@ -3415,13 +3415,17 @@ began, so the 0.7 s was a longer start and not a stutter; the 0.12 s was
 in the play. A game that did not wait had both in its play.
 
 - **A pipeline is made when it is first drawn with.** `create_pipeline`
-  checks and keeps the description. `Vulkan` makes the pipeline itself
+  checks the description and makes the shader modules, and a device that
+  will not take a stage's SPIR-V refuses there. `Vulkan` makes the
+  pipeline itself
   when a pass first uses it, for the targets that pass keeps. Before, each
   was made at once for a check's targets, and again for a shown frame's; a
   shown play drew with none of the first. A renderer that has drawn
-  nothing has made nothing. A device that refuses a stage now does so when
-  the stage is first drawn with, and never for one no level uses:
-  `igpu_shaders` compiles every one before a boot.
+  nothing has made nothing. So a device that cannot compile a stage now
+  says so when the stage is first drawn with, and never for one no level
+  uses. That ends the worker, and its log says what was to be drawn with
+  it and, for a game's own stage, the stage's hash. `igpu_shaders` compiles
+  every one of the renderer's before a boot.
 - **A scene's first frame makes what its later frames need.**
   `Device::make_ready` names what the frame itself may not draw with: each
   emitter's blending before its first particle, and the shadow pipeline of
@@ -3429,12 +3433,20 @@ in the play. A game that did not wait had both in its play.
 - **A scene with an emitter always ends in the show pass**, with a live
   particle or without. Before, the first particle changed which targets
   the pass keeps, and so every pipeline in the scene. A frame with no
-  particle now pays for one full-screen triangle; its bytes differ by at
-  most one step of 255.
+  particle now pays for one full-screen triangle; its bytes differ from
+  the scene's without the emitter by at most one step of 255. The
+  reference tests compare the colour the show pass reads, which does not
+  change, and hold the shown bytes to that one step.
 - **`SETTLE`** (op 11) asks the worker to draw the newest accepted version
   if it has not, and answers the version on show.
   `ludus::Game::settle` sends what is staged and waits for that answer; no
-  step runs. The first `Game::frame` does it unasked, so what a game adds
+  step runs. The channel is its one owner's, as for every request. The
+  game waits at most 75 s: less than the 90 s after which a worker counts
+  as gone, and more than the 60 s the driver holds a client back after a
+  reset. Then it ends, saying that the scene was never shown. A frame the
+  renderer refuses is not waited for: the last one stays, the worker's log
+  says why, and the jailed gate fails on that line. The first
+  `Game::frame` does it unasked, so what a game adds
   to its level between `open` and its first frame is on show before the
   first step. That costs 10 bytes, and one version if anything was added.
   A game that builds a second level calls it again.
