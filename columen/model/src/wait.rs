@@ -452,6 +452,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         t.wait = None;
         t.until = None;
         t.answer = (!fault).then_some(answer);
+        self.first_again(thread)?;
         self.woke(thread)?;
         Ok(())
     }
@@ -892,6 +893,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // A receiver with no time of its own runs on the
                 // caller's (kernel spec §6.2).
                 self.lend(caller, receiver, reply)?;
+                self.first_again(receiver)?;
                 self.woke(receiver)?;
                 Wait::Answering {
                     reply,
@@ -1199,6 +1201,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     t.wait = None;
                     t.until = None;
                     t.answer = (!fault).then_some(Err(e));
+                    self.first_again(caller)?;
                     self.woke(caller)?;
                 }
             }
@@ -1362,6 +1365,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         c.answer = (!fault).then_some(answer);
         // The time the caller lent comes back with the answer.
         self.unlend(pcap.obj, Some(caller))?;
+        self.first_again(caller)?;
         self.woke(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
@@ -1440,6 +1444,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         r.wait = None;
         r.until = None;
         r.answer = Some(Ok(badge));
+        self.first_again(receiver)?;
         self.woke(receiver)?;
         Ok(Progress::Done)
     }

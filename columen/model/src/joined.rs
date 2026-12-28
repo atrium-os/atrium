@@ -547,6 +547,15 @@ pub enum KernelCall {
         thread: SlotRef,
         sched: SlotRef,
     },
+    /// `SchedControl.SetSecond` (kernel spec §8.4).
+    SetSecond {
+        /// The SchedControl capability.
+        control: SlotRef,
+        /// The SchedContext that names the other.
+        first: SlotRef,
+        /// The one it names from now on, or none.
+        second: Option<SlotRef>,
+    },
     /// Set (`Some`) or clear a thread's reserve.
     SetReserve {
         thread: SlotRef,
@@ -2099,6 +2108,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::SetReserve { thread, sched } => done(caps.set_reserve(thread, sched)),
+            KernelCall::SetSecond {
+                control,
+                first,
+                second,
+            } => done(caps.set_second(control, first, second)),
             KernelCall::SetPriority {
                 thread,
                 level,

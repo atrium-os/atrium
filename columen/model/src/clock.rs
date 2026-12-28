@@ -209,6 +209,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if budget > period || period > MOST_PERIOD {
             return Err(Error::BadArgument);
         }
+        // A first that nobody has is being handed on: it brings no
+        // second along (review finding C-SC-12). While somebody has
+        // the pair both stay on their core.
+        let s = *self.obj(scap.obj)?;
+        if s.is_first && !s.rests && s.sched.is_none() && s.lent.is_none() {
+            self.cut(scap.obj)?;
+        } else if s.second.is_some() && budget != 0 && s.core != core {
+            return Err(Error::AlreadyMapped);
+        }
         let s = self.obj(scap.obj)?;
         let same = s.budget == (budget != 0) && s.slice == Some((budget, period)) && s.core == core;
         if same {
@@ -242,8 +251,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             runs = Some(self.time.saturating_add(period));
         }
         let bound = s.sched;
+        let paired = s.second.is_some();
         let until = match runs {
-            Some(end) if left == 0 => {
+            Some(end) if left == 0 && !paired => {
                 let number = self.timed_waits;
                 self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
                 // Out of time as one whose budget ended while it ran
@@ -267,6 +277,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.emptied = s.emptied.saturating_add(u64::from(left == 0));
         s.period = runs;
         s.until = until;
+        if paired {
+            // Whichever of the two is current now has less or more.
+            let at = match self.obj(scap.obj)?.second {
+                Some((other, _)) if self.obj(scap.obj)?.rests => other,
+                _ => scap.obj,
+            };
+            self.obj_mut(at)?.until = None;
+            self.go_on(at)?;
+        }
         if let Some((t, _)) = bound {
             self.woke(t)?;
         }
@@ -498,6 +517,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // on it: one begins, and it is out of time for that.
         let end = *s.period.get_or_insert(now.saturating_add(period));
         match end {
+            // One of a pair: the other goes on, or the thread is held
+            // until the earlier of the two is filled. One that rests
+            // by now is looked at when it is asked for.
+            end if now < end && self.obj(sched)?.second.is_some() => {
+                if !self.obj(sched)?.rests {
+                    self.go_on(sched)?;
+                }
+            }
             end if now < end => {
                 let number = self.timed_waits;
                 self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
@@ -520,7 +547,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// next period starts when its thread is next ready and runs. One that owes more
     /// than half a budget has none of this one: its period starts now
     /// and goes by without the thread.
-    fn fill(&mut self, sched: ObjId) -> Result<(), Error> {
+    pub(crate) fn fill(&mut self, sched: ObjId) -> Result<(), Error> {
         let now = self.time;
         let number = self.timed_waits;
         let s = self.obj_mut(sched)?;
@@ -532,11 +559,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             s.emptied = s.emptied.saturating_add(1);
             let end = now.saturating_add(period);
             s.period = Some(end);
-            s.until = Some((end, number));
+            // One that rests is on no timer.
+            s.until = (!s.rests).then_some((end, number));
             let bound = s.sched;
             self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
             if let Some((t, _)) = bound {
                 self.give_up(t)?;
+            }
+            // The other of a pair may be filled before that.
+            if !self.obj(sched)?.rests && self.obj(sched)?.second.is_some() {
+                self.go_on(sched)?;
             }
             return Ok(());
         }

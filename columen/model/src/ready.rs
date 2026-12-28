@@ -46,8 +46,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         time: bool,
         core: u8,
     ) -> Result<(), Error> {
-        self.configure_sched(control, sched, time)?;
         let scap = self.written(sched, Kind::SchedContext)?;
+        // Both of a pair stay on their core.
+        let s = self.obj(scap.obj)?;
+        let had = !s.is_first || s.rests || s.sched.is_some() || s.lent.is_some();
+        if time && s.second.is_some() && had && s.core != core {
+            self.written(control, Kind::SchedControl)?;
+            return Err(Error::AlreadyMapped);
+        }
+        self.configure_sched(control, sched, time)?;
         self.obj_mut(scap.obj)?.core = core;
         Ok(())
     }
