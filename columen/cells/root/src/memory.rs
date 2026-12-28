@@ -221,7 +221,7 @@ impl<G: Gate> Root<'_, G> {
         let control = self.control.as_ref();
         let control = control.ok_or(Error::Kernel(Status::NoRights))?;
         control.set_priority(&self.k, sched, (levels::SERVERS, levels::SERVERS))?;
-        self.give_time(sched, self.counts(reserve))?;
+        self.give_time_on(sched, self.counts(reserve), self.reserve_core(number))?;
         match self.next(Some(&Message::empty(label)), NO_WAIT) {
             Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => Ok(said),
             Ok(_) => Err(gone),

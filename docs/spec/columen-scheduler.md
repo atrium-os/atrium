@@ -877,8 +877,7 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - **The deadlines of a core have 75 less its reserves less 10.** Before it was the smaller of 75 and what the reserves leave. That is
   35 on the first core, where the three servers' reserves are 30, and 65 on every other; it was 70 and 75.
   The old rule did not keep the limit of §20 (found while building, C-SC-13, fixed). A deadline on any core goes to
-  the one with the most room, so the first is the last to be used. **Owed, a step of its own:** the reserves on different cores (from the review), so that no core
-  carries all three servers' worst cases. A server that falls back to its reserve then goes on on another core than its callers, which has to be measured first.
+  the one with the most room. The reserves are on different cores since (§23), so it is 61 on the first and 52 on the next two.
 - A `Front` time counts as two of the times an asker may have. When it is ended, its first rests for a period, or its asker would
   have another whole budget by asking again.
 - A time that is asked for by who is in front is up from the start.
@@ -892,8 +891,9 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
   a millisecond of work every 20 ms, beside the root task, which always has work, is done within the period in front (4 to 12 ms at most in the software
   machine, where one step of the loader takes milliseconds) and more than 300 ms late while another is in front. The level comes a period after it is said, with
   no other call, so the receive with a deadline is in it.
-- **Open observation (2026-12-28), not explained:** in one of 27 boots in the software machine `deadline-is-kept-beside-busy-ones` failed: 3 of 16 periods missed, 32 ms at most out of 20.
-  A boot beside it had a delay of 28 ms in another check, so a stall of the host is likely and not proved. The check stays strict and is repeated under KVM.
+- **`deadline-is-kept-beside-busy-ones` failed in 3 of about 50 boots in the software machine (2026-12-28), explained:** three emulators ran at once on four processors. Sampled from the host in six boots, a
+  thread of theirs waited more than 5 ms for a processor 122 to 144 times in each, and 12 ms at most; the check has 2 ms to spare in a period, and one of the six failed. In two boots
+  that ran alone there was no such wait. So boots that are to show times run one at a time. The check stays strict.
 - **Planted faults:** 33, all found: 30 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
   a level that is no higher).
 - **The check takes the best of three tries.** In the software machine about one try in fifteen misses. Timed inside the scheduler: it wakes when it should, and its reserve then runs dry
@@ -901,3 +901,18 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
   it is owed with the next run there, with one try, and the boot says how often the reserve ran dry meanwhile: if it does once, the sum above is wrong and the reserve too small.
 - The boot's check that a number is given only once asked for less than the least budget, so it was refused
   for that and proved nothing; repaired. A share beside two busy threads is checked in the kernel's own tests and not on a boot here.
+
+## 23. The servers' reserves on different cores (2026-12-28; built, not reviewed)
+
+Asked for in the review of §22: all three reserves were on the root task's core, 30 of its 100 parts, which left 35 for deadlines there, and one core carried
+the worst case of all three servers.
+
+- **Where.** The scheduler's reserve, the smallest, stays on the root task's core. The memory manager's goes to the next core that runs and the loader's to the one after that,
+  round and round: on two cores the loader's is back on the first, and on one all are there. Deadlines then have 61, 52 and 52 of the first three cores and 65 of the others.
+- **When.** At the server's start its first time is on the root task's core as before; its reserve is put on its own core when it says that it is ready. The scheduler is told the parts of
+  each core as before, at its start.
+- **What changes for a server.** Nothing while it works on its caller's time, on the caller's core. When its caller goes away in the middle it goes on on its reserve's core,
+  beside the callers and not behind them. The next caller's time brings it back.
+- **What it costs.** In the software machine, two runs of two boots of 21 rounds each way in the order A B B A, the longest call of a round (`scripts/columen-cells-measure.sh`): no kind of call has a
+  middle that is clearly higher in both runs, most are up to a tenth lower. A move between cores is dearer on a processor, so it is measured there again.
+- **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores, and the smoke is 147 of 147.

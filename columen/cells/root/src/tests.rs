@@ -285,3 +285,45 @@ fn what_a_cell_is_given_is_enough() {
     // The books do count: something came near to it.
     assert!(most > 50, "{most}");
 }
+
+/// Each server's reserve is on a core that runs, on as many as there
+/// are, and the parts that are told the scheduler are where they are.
+#[test]
+fn reserves_are_on_different_cores() {
+    use crate::{loader::LOADER, memory::MANAGER, scheduler::SCHEDULER};
+    let books = Books {
+        buffer: [const { AtomicU64::new(0) }; buffer::WORDS],
+        memory: RefCell::default(),
+        tables: RefCell::default(),
+    };
+    let mut root = root(&books, 20);
+    for count in 1..=6u32 {
+        for (own, left) in (0..count).flat_map(|own| (0..1u64 << count).map(move |l| (own, l))) {
+            if left >> own & 1 == 1 {
+                continue;
+            }
+            root.own.core = own;
+            root.cores = crate::Cores { count, left };
+            let running = count - left.count_ones();
+            let on = [SCHEDULER, MANAGER, LOADER].map(|server| root.reserve_core(server));
+            assert_eq!(on[0], own);
+            assert!(on.iter().all(|core| *core < count && left >> core & 1 == 0));
+            let mut different = on.to_vec();
+            different.sort_unstable();
+            different.dedup();
+            assert_eq!(
+                different.len(),
+                usize::try_from(running.min(3)).unwrap(),
+                "{count} {left:b} {own}"
+            );
+            // 4 for the scheduler and 13 for each of the others.
+            for core in 0..count {
+                let parts = [4, 13, 13];
+                let there = on.iter().zip(parts).filter(|(at, _)| **at == core);
+                let there: u32 = there.map(|(_, parts)| parts).sum();
+                let whole = left >> core & 1 == 1;
+                assert_eq!(root.out_on(core), if whole { 100 } else { there });
+            }
+        }
+    }
+}

@@ -1383,9 +1383,9 @@ fn giving<G: Gate>(
             cores,
         })
     };
-    // Two eighths and a 32nd of this core are out, each rounded up,
-    // and a tenth of every core is the front's: of 75.
-    let whole = free(0, 35, 0);
+    // A 32nd of this core is out, rounded up, and a tenth of every core
+    // is the front's: of 75.
+    let whole = free(0, 61, 0);
     let refused_now = root.give_time(Cap::at(bench.time), (0, 0));
     said.check(
         "scheduler-state",
@@ -1410,7 +1410,7 @@ fn giving<G: Gate>(
     };
     let ask = |k: &Kernel<'_, Noted<G>>, n, core| ask_of(&it, k, n, core);
     let given = ask(&k, 1, Some(here));
-    // 10 parts are one more than there are, and a number is given
+    // 36 parts are one more than there are, and a number is given
     // once. Both answers would come into an empty slot.
     let (spare, spare_at) = root.slots.take().ok_or(Error::NoSlot)?;
     let time = |n, budget, core| {
@@ -1418,13 +1418,13 @@ fn giving<G: Gate>(
         it.way
             .time(&k, deadline, (budget, period), core, spare_at, soon())
     };
-    let too_much = time(2, milli.saturating_mul(19) / 10, Some(here));
+    let too_much = time(2, milli.saturating_mul(70) / 10, Some(here));
     let twice = time(1, milli, None);
     root.slots.give_back(spare);
     said.check(
         "time-is-given",
         given == Ok(here)
-            && state(&k, here) == free(26, 9, 1)
+            && state(&k, here) == free(26, 35, 1)
             && twice == Err(NoTime::Refused)
             && too_much == Err(NoTime::Limit),
     );
@@ -1467,14 +1467,17 @@ fn giving<G: Gate>(
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     said.check("time-is-free-again", state(&k, here) == whole);
 
-    // The core with the most room is another.
-    let given = ask(&k, 2, None);
+    // On another core, where one of the servers has its reserve.
+    let there = root.core_after(1);
+    let given = ask(&k, 2, Some(there));
     bench.start_on(root, false, &soon).map_err(not)?;
     let heard = root.next(None, soon());
     said.check(
         "cell-on-another-core",
-        given.is_ok_and(|core| core != here && state(&k, core) == free(26, 39, 1))
-            && state(&k, here) == free(0, 35, 1)
+        there != here
+            && given == Ok(there)
+            && state(&k, there) == free(26, 26, 1)
+            && state(&k, here) == free(0, 61, 1)
             && whole_probe(root, &heard, LOADED, 0b1110),
     );
     // It is ended by its time alone, before it is answered.
