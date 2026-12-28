@@ -104,6 +104,7 @@ We evaluated the two existing pixel-ingest mechanisms in `frescod` ([fresco-surf
   - Multi-window & popup support: Win32 owned popups/menus and Wayland `xdg_popup` map to either secondary `window_create` windows (for top-level dialogs) or Fresco `OP_POPUP_CREATE` (`0x0507`) / `OP_POPUP_PLACE` (`0x0508`) anchored popups (`EV_POPUP_PLACED` `0x058b`, `EV_POPUP_DISMISSED` `0x058c`), each with its own texture slot inside the `96 MiB` per-client budget.
 - **Phase 2 performance optimization (`OP_SLOT_SET_SHM` / `OP_SLOT_DAMAGE_SHM`)**:
   - Once GPU drivers are active or high-FPS games/video run under Peregrinus, add a sealed-`memfd` slot backing op (`OP_SLOT_SET_SHM`, `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, double/triple-buffered with `EV_SLOT_RELEASED`) modeled on `fresco_sink.rs`'s `ptr::read_volatile` copy pattern, usable on **both** `Compute` and `Gpu` texture slots without breaking Path A semantics or `MAX_TEXTURE_BYTES` accounting.
+  - As built, the frames after the first for a slot bound with the same size and format replace its texels with no hash and no blob ([ludus.md](ludus.md) §9.32).
 
 ### 3.2 Window Chrome & Visual Language Alignment
 

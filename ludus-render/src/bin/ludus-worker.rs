@@ -395,6 +395,12 @@ fn main() -> io::Result<()> {
             "ludus-worker: parts-us shadow {shadows} {shadow} scene {scenes} {scene} copy {copies} {copy} read {reads} {read}"
         );
     }
+    // Which frames were the longest, and whether pipelines were made in them.
+    if let Some((frames, longest)) = renderer.longest() {
+        let each: Vec<String> =
+            longest.iter().map(|l| format!("frame {} us {} pipelines {}", l.frame, l.micros, l.made)).collect();
+        eprintln!("ludus-worker: longest-draws of {frames}: {}", each.join(", "));
+    }
     // Every time of every run, for whoever reads them to judge by.
     for (run, (arm, times)) in renderer.probed().unwrap_or_default().iter().enumerate() {
         let times: Vec<String> = times.iter().map(u64::to_string).collect();

@@ -2080,10 +2080,10 @@ pub(crate) fn render_one_frame(
     if std::env::var_os("FRESCOD_RENDER_TIMES").is_some() {
         eprintln!("frescod: snapshot {:.1} ms ({} windows)", held.as_secs_f64() * 1e3, windows.len());
     }
-    let (uploads, clears) = {
+    let ((uploads, clears), passed_over) = {
         let mut fe = frontend.lock().unwrap();
         fenrec::draw();
-        fe.take_pending_uploads()
+        (fe.take_pending_uploads(), fe.updates_passed_over())
     };
     if held >= Duration::from_millis(20) {
         let ops: usize = windows.iter().map(|w| w.rects.len() + w.paths.len() + w.fills.len() + w.run_ids.iter().map(|r| r.len()).sum::<usize>()).sum();
@@ -2299,7 +2299,7 @@ pub(crate) fn render_one_frame(
         windows.iter().filter(|w| w.pixels.is_some()).map(|w| w.id).collect();
     let owners: HashMap<u32, u32> = {
         let c = comp.lock().unwrap();
-        frame_stats::frame(windows.iter().filter(|w| w.id != 0).map(|w| {
+        frame_stats::frame(passed_over, windows.iter().filter(|w| w.id != 0).map(|w| {
             let key = match (&w.pixels, split.and_then(|b| b.frame(w.id))) {
                 (Some(p), _) => p.gen,
                 (None, Some(f)) => Arc::as_ptr(&f) as u64,

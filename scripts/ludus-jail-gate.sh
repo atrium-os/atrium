@@ -238,7 +238,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 4 * show + 10 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1354,6 +1354,10 @@ POLICY
         "$(grep -c '^save none' "$output/launch.txt" || true) $(grep -c '^saved ball ' "$output/launch.txt" || true)"
     check "the second play started the ball where the first left it" "0 ${saved:-no save}" \
         "$again_rc $(sed -n 's/^restored ball //p' "$output/launch-again.txt" | head -1)"
+    check "both plays' frames went to the screen through shared memory" "ok" "$(awk '
+        /frames go through shared memory/ { shared++ }
+        /no shared memory for frames/ { refused++ }
+        END { print (shared >= 2 && !refused) ? "ok" : "shared " shared + 0 " refused " refused + 0 }' "$output/limend.log")"
     check "neither limend nor the worker panicked or was refused" 0 \
         "$(cat "$output/limend.log" "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null | grep -c -E 'panicked|REFUSED|DENIED' || true)"
     [ "$GATE_FAILS" = 0 ] || {
@@ -1583,10 +1587,10 @@ check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker"
 if [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 0 ]; then
     # Count and median microseconds of a frame's drawing, read back for a
     # check and as shown, one line a worker. Not a counted check.
-    grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
+    grep -h -E 'readback-us|hand-over-us|parts-us|shadow-map|shown-frame|longest-draws' "$output/limend.log" "$output"/run/*.log 2>/dev/null >"$output/readback-compare.txt" || true
     sed 's/^/LUDUS_GATE /' "$output/readback-compare.txt"
     [ ! -s "$output/limend-big.log" ] ||
-        grep -h -E 'readback-us|hand-over-us|parts-us|probe-run|probing|shadow-map|shown-frame' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
+        grep -h -E 'readback-us|hand-over-us|parts-us|probe-run|probing|shadow-map|shown-frame|longest-draws' "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play /'
     [ -s "$output/readback-compare.txt" ] || echo "LUDUS_GATE readback-us: no worker reported"
 fi
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true

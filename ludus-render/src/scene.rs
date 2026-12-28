@@ -381,7 +381,22 @@ pub struct Renderer<D: Device> {
     /// For a measurement: frames in a block, and how long each `render`
     /// took in microseconds, by what it read back (check, then shown).
     compare: Option<(u64, [Vec<u64>; 2])>,
+    /// For a measurement: the frames asked for and the longest of them.
+    longest: Option<(u64, Vec<Longest>)>,
 }
+
+/// One of the longest frames of a measurement: see [`Renderer::longest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Longest {
+    pub micros: u64,
+    /// Which frame it was, the first being 1.
+    pub frame: u64,
+    /// Pipelines made in it.
+    pub made: u64,
+}
+
+/// How many of the longest frames a measurement keeps.
+const LONGEST: usize = 3;
 
 fn bounds_of<'a>(positions: impl Iterator<Item = &'a [f32; 3]>) -> [[f32; 3]; 2] {
     let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
@@ -1119,6 +1134,7 @@ impl<D: Device> Renderer<D> {
             far_radii: [None; 2],
             shadow_passes: (0, 0),
             probe: None,
+            longest: None,
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
             shadow_cut: 0,
@@ -1171,6 +1187,13 @@ impl<D: Device> Renderer<D> {
     /// See [`Device::time_parts`].
     pub fn time_parts(&mut self) {
         self.device.time_parts();
+        self.longest = Some((0, Vec::new()));
+    }
+
+    /// The frames drawn since `time_parts` and the three that took
+    /// longest to draw and read back, longest first.
+    pub fn longest(&self) -> Option<(u64, &[Longest])> {
+        self.longest.as_ref().map(|(frames, longest)| (*frames, longest.as_slice()))
     }
 
     /// How far from the eye shadows reach in a scene too wide for one map
@@ -1672,6 +1695,20 @@ impl<D: Device> Renderer<D> {
     }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        let made = self.device.pipelines_made();
+        let began = std::time::Instant::now();
+        let drawn = self.render_as_asked(snapshot)?;
+        if let Some((frames, longest)) = &mut self.longest {
+            *frames += 1;
+            let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+            longest.push(Longest { micros, frame: *frames, made: self.device.pipelines_made() - made });
+            longest.sort_by_key(|frame| std::cmp::Reverse(frame.micros));
+            longest.truncate(LONGEST);
+        }
+        Ok(drawn)
+    }
+
+    fn render_as_asked(&mut self, snapshot: &Snapshot) -> Result<Frame> {
         if let Some(mut probe) = self.probe.take() {
             let drawn = self.draw_probing(&mut probe, snapshot);
             self.probe = Some(probe);

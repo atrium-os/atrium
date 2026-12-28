@@ -68,5 +68,9 @@ mod imp {
     pub fn draw() {}
 }
 
+/// Whether this build can record: what is sent past the frontend's own
+/// messages must then go by them, for a recording to hold it.
+pub const RECORDS: bool = cfg!(feature = "fenestra-record");
+
 #[allow(unused_imports)]
 pub use imp::*;

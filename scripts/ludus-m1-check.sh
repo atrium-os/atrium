@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 30
+gate_begin ludus-m1 31
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -67,8 +67,14 @@ ran "what the scene holds reaches the device once" "
     held_geometry_is_not_sent_again_when_only_placements_change"
 ran "a frame read back only to be shown is the drawn colour, encoded" "
     a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else"
-ran "a frame timed in its parts is the same frame" "
-    a_timed_frame_is_the_same_frame_and_each_part_is_counted"
+ran "a frame goes through memory the compositor has given back, or down the socket, and a wrong or no answer ends the window" "
+    an_object_is_written_again_only_once_it_was_given_back
+    frames_go_through_shared_memory_and_none_is_written_over_before_it_is_given_back
+    a_compositor_that_gives_no_frame_back_or_the_wrong_one_ends_the_display
+    frames_go_to_an_embedded_window_as_one_texture_updated_in_place"
+ran "a frame timed in its parts is the same frame, and the longest are named" "
+    a_timed_frame_is_the_same_frame_and_each_part_is_counted
+    a_measurement_names_the_frame_its_pipelines_were_made_in"
 ran "the shadow map is kept only while its pass would read the same" "
     the_shadow_map_is_kept_only_while_its_pass_would_read_the_same"
 ran "a wide level is shadowed finely near the eye, and shadows end at their reach" "
