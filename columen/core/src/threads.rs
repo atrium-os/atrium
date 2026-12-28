@@ -24,7 +24,7 @@ use crate::kernel::{
     finish, has, Budget, Halt, Kernel, Progress, SlotName, Stop, LEAF_ROUNDS, MAX_DEPTH,
 };
 use crate::layout::{sched, thread};
-use crate::mem::{Fault, Mem};
+use crate::mem::{within, Fault, Mem};
 use crate::object::Waiting;
 use columen_abi::{Access, Error, ObjectType, Rights};
 
@@ -519,12 +519,11 @@ impl<M: Mem> Kernel<M> {
         let Some(frame) = self.thread_buffer(thread)? else {
             return Ok(None);
         };
-        if word >= columen_abi::buffer::WORDS {
-            return Err(Fault::Corrupt(thread.at()));
-        }
+        let words = u64::from(columen_abi::buffer::WORDS);
+        let word = within(u64::from(word), words).ok_or(Fault::Corrupt(thread.at()))?;
         let at = frame
             .body(&self.mem)?
-            .word(u64::from(word))
+            .word(word)
             .ok_or(Fault::Corrupt(frame.at()))?;
         self.mem.load(at).map(Some)
     }
@@ -540,12 +539,11 @@ impl<M: Mem> Kernel<M> {
         let Some(frame) = self.thread_buffer(thread)? else {
             return Ok(false);
         };
-        if word >= columen_abi::buffer::WORDS {
-            return Err(Fault::Corrupt(thread.at()));
-        }
+        let words = u64::from(columen_abi::buffer::WORDS);
+        let word = within(u64::from(word), words).ok_or(Fault::Corrupt(thread.at()))?;
         let at = frame
             .body(&self.mem)?
-            .word(u64::from(word))
+            .word(word)
             .ok_or(Fault::Corrupt(frame.at()))?;
         self.mem.store(at, value)?;
         Ok(true)

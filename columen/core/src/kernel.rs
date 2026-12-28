@@ -16,7 +16,7 @@ use crate::check::Keys;
 use crate::cores::CoreMemory;
 use crate::handle::{CapWord, DevicePlace, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use crate::pte::KERNEL_HALF;
 use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 
@@ -325,10 +325,7 @@ impl Groups {
 
     /// Where the header of group `n` is.
     pub(crate) fn header_of(&self, n: u16) -> Option<Phys> {
-        if n >= self.count {
-            return None;
-        }
-        u64::from(n)
+        within(u64::from(n), u64::from(self.count))?
             .checked_mul(GROUP_BYTES)
             .and_then(|offset| self.base.raw().checked_add(offset))
             .and_then(Phys::new)

@@ -305,9 +305,14 @@ on a fence, hand a completed image to the compositor.
 
 - **Vulkan backend first.** It runs today on the R9700 through the Atrium ICD, and on any
   Linux or macOS development host, on the remote viewer, and on other GPUs later.
-- **Direct backend later, on evidence.** The worker could speak Aqueduct GPU operations to
-  the broker without the ICD between. Build it only when a measurement on the same
-  workload shows the Vulkan layer costing frame time or memory that matters.
+- **Direct backend next, as the primary one on Atrium.** The worker sends typed GPU
+  operations to a separate executor jail that holds the GPU, with no Vulkan between. The
+  reason is the architecture, not speed: it must match the reference and be no measurably
+  slower. The plan and its bars are in
+  [native-graphics-compute-stack.md](../design/native-graphics-compute-stack.md) (§6 Step
+  1.3, §8 D1 and D8). The Vulkan backend then stays for development hosts and the software
+  test gates. (This replaces the earlier rule, "only when Vulkan costs frame time or
+  memory that matters".)
 
 What layer 2 needs from the GPU stack, in the order it needs it: indexed draws with depth,
 sampled textures, storage buffers in vertex and fragment stages, indirect draws, compute,
