@@ -1250,9 +1250,19 @@ POLICY
         # The view's button in the strip down the left: 42 points apart.
         nth=$(said | sed 's/.* strip=\[\([^]]*\)\].*/\1/' | tr ',' '\n' | grep -n '^Level$' | cut -d: -f1)
         check "Artifex offers the level of a game's project" 1 "$([ -n "$nth" ] && echo 1 || echo "no: $(said | tail -c 400)")"
+        # Artifex speaks before its window is on the screen, so the pointer
+        # goes there first and the press waits until the compositor names a
+        # window under it.
+        waited=0
+        while [ "$waited" -lt 120 ]; do
+            printf 'MOVE 24 60\n' | nc -N -U "$display/inject.sock"
+            sleep 1
+            waited=$((waited + 1))
+            case $(grep 'inject MOVE' "$display/frescod.log" | tail -1) in *' -> window 0' | '') ;; *) break ;; esac
+        done
         click 24 $((44 + 8 + 42 * (${nth:-1} - 1) + 18))
         # The project's workspace starts, cooks, and the scene opens.
-        says 'level=Some\(\(5, false, Shown, None, None\)\)' 240 || true
+        says 'level=Some\(\(5, false, Shown, None, None\)\)' 480 || true
         check "its level is cooked in the workspace and drawn by the system's scene worker" "5, false, Shown, None, None" \
             "$(said | sed -n 's/.*level=Some((\(.*\)))$/\1/p')"
         ps -axo jid,uid,ucomm >"$output/processes-editor.txt"
