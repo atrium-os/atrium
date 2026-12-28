@@ -1723,6 +1723,49 @@ it takes a quarter or more off a switch between two cells under KVM, measured in
 without it, as C-D8 was, and its code is counted beside it (bytes, and cache lines met), so the reason
 is seen and not only the time. Otherwise it is dropped and the measurement kept.
 
+## 4w. Proposal C-D10 (for the review, nothing built): the sweep of the checking build
+
+Kernel spec §11 has a build that checks its own state. A call finds a damaged link only where it
+passes, and the comparison with the model runs on a host, over an array, never on the image's own
+memory with real cores. What is proposed is the full sweep; checking the objects of each call is
+what the handles do already, at every load.
+
+- **What it is:** `Kernel::sweep(&self) -> Result<Swept, Fault>`, in a module of its own that
+  exists with the feature `checking` only. The image that ships is built without it and asserts
+  so, as it does for `free-dispatch`. It takes the kernel by shared reference, so it cannot repair
+  or change anything, and it is one walk in one hold of the lock: nothing to resume, no cursor
+  that a call could pull a slot out from under.
+- **The walk:** the derivation tree from the root task's first capabilities, by the links in the
+  slots, with no recursion and no allocation. It is bounded by the number of slots all CNodes have
+  between them, which the walk itself counts: a tree with more is a cycle.
+- **What it checks at each slot:** the links lead back both ways; first and last child are the ends
+  of one row; the depth is the parent's and one; the rights are no more than the parent's; the
+  object verifies and the capability's birth is the object's.
+- **At each object** (at each of its capabilities whose parent names another object: nearly always
+  one, and a second look at the same object is harmless): an endpoint's queue (order, heights, both ways, each waiter's
+  level, each waits here), a thread's place in its core's queue of ready threads, its deadline in the
+  core's tree, thread and SchedContext naming each other, a lent SchedContext's stack of Reply
+  objects and its depth, a CNode's count of occupied slots, a table's count of entries.
+- **Counts that belong to the whole** (how many capabilities name an object, a frame's writers and
+  runners) need one more walk for each object. The sweep does that for one object each time, the
+  next in the walk's order, and so comes round to all of them. The place it has reached is a number
+  the image keeps, not a pointer.
+- **When:** in the test image, at each `n`th entry from a program and once before the machine is
+  stopped, after the entry's own work and with the other cores as they are, since all of this
+  is state under the lock. What a core holds without the lock is not looked at. The time of a sweep
+  is left out of the figures for the longest hold and is said beside them. Test runs that measure
+  time are made without it.
+- **On a fault** the machine stops as it does for any `Corrupt`, with the slot or object and the
+  number of the rule.
+- **How the sweep itself is checked:** the comparison with the model runs it after every step of its
+  random walks, where it must find nothing. For each rule a test damages that one word in the array
+  and the sweep must name that rule. A rule no damage can reach is taken out.
+- **What it does not show:** that the state is the *right* one, only that it is whole. That is the
+  model's part.
+
+**Questions to the review:** is one walk in one hold acceptable for a test image, given that it hides
+faults that only show when cores contend; and is there a rule above that the handles make pointless?
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
