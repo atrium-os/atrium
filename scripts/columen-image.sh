@@ -165,12 +165,18 @@ fi
 
 # The kernel is linked for fixed addresses (kernel.ld). The prologue
 # stays at the entry of every function: see columen-check.sh.
+# No jump tables: a program's number would choose a word of one, and a
+# processor that guesses past the check jumps where the word beyond it
+# says (review finding C-SP-1).
 # shellcheck disable=SC2086
-RUSTFLAGS="-D warnings -C relocation-model=static -C llvm-args=-enable-shrink-wrap=false" \
+RUSTFLAGS="-D warnings -C relocation-model=static -C llvm-args=-enable-shrink-wrap=false -C jump-tables=no" \
     cargo build --quiet --release --manifest-path "$MANIFEST" \
     -p columen-image-kernel-x86_64 --target x86_64-unknown-none $FEATURES >&2
 KERNEL="$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-kernel"
 [ -f "$KERNEL" ] || { echo "no kernel image at $KERNEL" >&2; exit 1; }
+if objdump -d --no-show-raw-insn "$KERNEL" | grep -qE 'jmp +\*[^%]*\(,?%r[a-z0-9]+,'; then
+    echo "the kernel has a jump by a table (C-SP-1)" >&2; exit 1
+fi
 # The kernel never opens program memory to itself (review finding
 # C-R-2): the instruction that would is nowhere in the image, whatever
 # a dependency brings, and the one that closes it is there once, at

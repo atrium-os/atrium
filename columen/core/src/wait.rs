@@ -37,7 +37,7 @@ use crate::clock::FOREVER;
 use crate::handle::{CapWord, Header, SlotAt};
 use crate::kernel::{has, Halt, Kernel, Progress, SlotName, Stop};
 use crate::layout::thread;
-use crate::mem::{Fault, Mem};
+use crate::mem::{within, Fault, Mem};
 use crate::object::Waiting;
 use columen_abi::{Error, ObjectType, Rights, SlotAddr, Taking};
 
@@ -1059,6 +1059,9 @@ impl<M: Mem> Kernel<M> {
         }
         let (source, target) = (source.body(&self.mem)?, target.body(&self.mem)?);
         for n in 0..beyond.min(BUFFER_WORDS) {
+            // A program says how many: the processor may guess that
+            // there are more.
+            let n = within(n, BUFFER_WORDS).ok_or(Fault::Corrupt(source))?;
             let word = self
                 .mem
                 .load(source.word(n).ok_or(Fault::Corrupt(source))?)?;

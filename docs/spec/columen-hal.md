@@ -102,7 +102,12 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   the comparison ends. So where the kernel turns such a number into a place (a slot of a CNode,
   an entry of a page table, a core, a vector, a group of devices, a level) the index is also
   cut by arithmetic (`within`, `columen-core/src/mem.rs`): a guess past the comparison reads the
-  table's first place and nothing else. A test holds that list of functions.
+  table's first place and nothing else. The words of a message are cut to its buffer's page in the same
+  way, one by one, since a program says how many there are. A test holds that list of functions.
+  The kernel is built without jump tables (`-C jump-tables=no`): a method's number would choose a word
+  of one, and a guess past the check would jump where the word beyond it says. The image's build
+  refuses a kernel that has one. What is not claimed: that no other branch in the kernel can be
+  guessed wrong with some effect.
 - PAT: entry 3 is uncached, for device frames (C30-3); the model's `Mapping.uncached`
   selects it. The PAT MSR value is one constant, the same on every core.
 - arm64 is not designed here. The traits are meant to fit it (the `Hardware` trait has

@@ -49,6 +49,9 @@ fn a_programs_number_is_cut_to_its_table_everywhere() {
         ("cores.rs", "fn vector_at("),
         ("kernel.rs", "fn header_of("),
         ("ready.rs", "fn ready_word("),
+        ("threads.rs", "fn buffer_word("),
+        ("threads.rs", "fn buffer_store("),
+        ("wait.rs", "fn copy_words("),
     ] {
         let text = std::fs::read_to_string(src.join(file)).unwrap();
         let (_, from) = text.split_once(function).unwrap();

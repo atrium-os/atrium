@@ -7245,11 +7245,16 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
 - **C-D9, owed:** the measurement under KVM that decides
   whether it stays.
 - **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that
-  the short path cut a program's index as the general path does. The general path did not: a slot's
+  a short path for calls (in work, on the branch) cut a program's index as the general path does.
+  The general path did not: a slot's
   index out of a register was compared with the CNode's size and used, so a processor that
   guessed the comparison wrong could read a slot's words anywhere the direct map reaches and leave a
   trace of them. `within` cuts it by arithmetic at the one place slots are found, and at the five others
-  where a program's number becomes a place (hardware layer spec, §3).
+  where a program's number becomes a place (hardware layer spec, §3). The review of it: `within` held
+  only for an index below 2^63 past its table (every one there is has 32 bits or fewer), it now holds
+  for all; the words of a message buffer are cut as well; the kernel is built without jump tables, of
+  which it had 53, the one of the methods among them. Looked at and left: the entry `IssueHandler`
+  names is only stored, and the level `SetPriority` names reaches a queue through `ready_word` alone.
 - **C-D8 (performance, the design thread's), measured and dropped (2026-12-28):** prove a header
   once in a hold of the lock, and remember it until the kernel stores into it. Built with the
   reviewer's conditions and its plants, on the understanding that it stays only if it takes 5%
