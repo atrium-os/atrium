@@ -33,13 +33,15 @@ pub struct Window {
 pub struct Happened {
     /// Buttons that went down (`true`) or up, in order.
     pub buttons: Vec<(bool, ludus::Button)>,
+    /// The keys came to this window (`true`) or left it, if they moved.
+    pub focus: Option<bool>,
     /// The window was asked to close, or is gone.
     pub closed: bool,
 }
 
 /// The keys the yard answers to, by USB HID usage: the arrow keys and
 /// W A S D for the four directions, and space.
-fn button(hid_usage: u16) -> Option<ludus::Button> {
+pub fn button(hid_usage: u16) -> Option<ludus::Button> {
     use ludus::Button;
     Some(match hid_usage {
         0x50 | 0x04 => Button::LEFT,
@@ -111,6 +113,7 @@ impl Window {
                         out.buttons.push((pressed, button));
                     }
                 }
+                Some(Event::FocusChanged { window_id, gained, .. }) if window_id == self.id => out.focus = Some(gained),
                 Some(Event::CloseRequested { window_id } | Event::WindowDestroyed { window_id })
                     if window_id == self.id =>
                 {

@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 22
+gate_begin ludus-m2 24
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -38,7 +38,7 @@ ok "the cooker, the worker and the game built"
 
 : >"$log"
 # One thread: the tests share the adapter.
-for crate in ludus-scene ludus-cook ludus ludus-yard; do
+for crate in ludus-scene ludus-level ludus-cook ludus ludus-yard; do
     (cd "$root/$crate" && cargo test --locked --release -- --test-threads=1 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
@@ -77,6 +77,17 @@ ran "a glTF scene's point lights and spots cook to an index's lights, and a leve
     an_indexs_lights_read_back_as_written_and_none_out_of_range_is_taken
     point_lights_and_spots_cook_to_watts_a_range_and_a_cone_and_no_more_than_a_scene_holds
     a_levels_lights_are_the_lights_set_by_hand_and_light_what_is_near_them"
+ran "a level written as text cooks to the scene its glTF cooks to, plays the same, and its values reach the game" "
+    a_level_reads_as_it_is_written_with_what_it_leaves_out_filled_in
+    what_makes_no_sense_is_refused_and_says_where
+    the_yard_written_as_a_level_cooks_to_the_scene_its_gltf_cooks_to
+    a_piece_brings_what_is_under_its_node_and_takes_the_levels_changes
+    a_skeleton_stands_where_its_piece_is_put_and_its_clips_move_it_there
+    a_level_that_asks_for_what_is_not_there_is_refused_by_name
+    a_view_straight_down_has_a_top_and_looks_where_it_says
+    settings_read_back_in_order_and_none_out_of_order_or_range_is_taken
+    a_value_is_read_as_what_it_is_and_as_nothing_else
+    the_yard_written_as_a_level_plays_as_its_gltf_does_and_its_value_is_the_push"
 ran "the runtime simulates once its level is on show, takes input and draws by placements alone" "
     no_step_runs_before_the_level_is_on_show
     a_scene_never_shown_is_not_a_lost_worker
@@ -113,7 +124,11 @@ ran "a material's surface function cooks to a stage a worker admits, a look set 
     the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte"
 ran "the yard lit by a lamp and a spot that casts shadows, with a steel orb, costs no step a byte" "
     the_lit_yard_has_its_lamp_its_spot_and_its_steel_orb_and_they_cost_no_step_a_byte"
-ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
+ran "a pick finds the entity, the batch's row or the rig drawn there, and a worker is let send input a batch at a time" "
+    a_pick_finds_the_entity_a_level_put_there_and_the_row_of_a_batch
+    a_pick_finds_a_rig_where_its_pose_puts_it
+    a_worker_is_let_send_one_batch_at_a_time_and_none_it_was_not_let"
+ran "a game gets its scene from limend, its frames reach the window bound into its own, and a click there reaches it" "
     a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window"
 ran "the game runs from its cooked bundle with the authoring files gone" "
     the_yard_runs_from_its_cooked_bundle_alone
@@ -133,10 +148,10 @@ ran "clips mix into one stream, and the ball landing is heard" "
     the_ball_landing_is_heard_and_nothing_is_heard_before_it"
 
 # What a game links. The names are the crates that read glTF, JSON, PNG and
-# JPEG in the cooker; none may be in the runtime's or the game's tree, but
+# JPEG in the cooker, and a level's text; none may be in the runtime's or the game's tree, but
 # for the JSON reader inside the system's own client libraries, which a game
 # that asks limend for its scene links (see `json_users`).
-parsers='gltf|gltf-json|serde_json|image|png|zune-jpeg|base64'
+parsers='gltf|gltf-json|serde_json|image|png|zune-jpeg|base64|ludus-level'
 links() {
     (cd "$root/$1" && cargo tree --locked -e normal --prefix none 2>/dev/null) |
         awk '{ print $1 }' | sort -u | grep -c -x -E "$parsers" || true
@@ -147,16 +162,16 @@ json_users() {
         awk 'NR > 1 { print $1 }' | sort -u | tr '\n' ' '
 }
 parsers_all=$parsers
-parsers='gltf|gltf-json|image|png|zune-jpeg|base64'
+parsers='gltf|gltf-json|image|png|zune-jpeg|base64|ludus-level'
 found=0
 for crate in ludus-scene ludus ludus-yard; do
     found=$((found + $(links "$crate")))
 done
-check "the runtime and the game link no parser of an authoring format" 0 "$found"
+check "the runtime and the game link no parser of an authoring format, a level's among them" 0 "$found"
 check "the scene client links no JSON reader at all" "" "$(json_users ludus-scene)"
 check "the game's only JSON reader is the system's own, for its launch and address wires" \
     "navigator-control portcullis-ipc " "$(json_users ludus-yard)"
 parsers=$parsers_all
 # The same probe on the cooker, which links every one of them.
-check "the probe finds all seven parsers in the cooker" 7 "$(links ludus-cook)"
+check "the probe finds all eight parsers in the cooker" 8 "$(links ludus-cook)"
 gate_end

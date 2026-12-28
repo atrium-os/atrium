@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 31
+gate_begin ludus-m1 33
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -173,6 +173,15 @@ ran "an unsupported feature, and a stage no pipeline can be made of, is refused 
 ran "the long-lived worker carries a game loop over one connection" "
     three_hundred_frames_of_moving_models_over_one_connection
     the_worker_binary_serves_its_standard_input_and_dumps_its_last_frame"
+ran "a pick names the node and the row the reference sees at every pixel, past what is cut away and not past a pane" "
+    a_pick_names_what_the_reference_sees_at_every_pixel
+    a_pick_passes_through_what_is_cut_away_or_wholly_clear_and_stops_at_a_pane
+    an_owner_asks_what_lies_at_a_point_and_a_question_refused_leaves_the_scene_as_it_is"
+ran "what the player does in the worker's window reaches an owner that asked, one batch at a time, and no other" "
+    input_and_hits_cross_the_wire_whole_and_nothing_else_is_taken
+    input_is_kept_once_wanted_with_moves_merged_and_never_past_the_most
+    an_owner_that_asks_is_told_what_the_player_does_in_the_frames_pixels_a_batch_at_a_time
+    a_window_that_goes_ends_the_worker_at_its_next_frame_and_not_before"
 
 # Three timed frames for each of the eight scene runs, and the adapter they
 # came from: a timing without its adapter means nothing.

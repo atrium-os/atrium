@@ -1161,6 +1161,7 @@ dependencies = [
  "aqueduct",
  "fresco-3d",
  "fresco-protocol",
+ "libc",
  "serde",
 ]
 
