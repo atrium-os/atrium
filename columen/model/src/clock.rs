@@ -264,7 +264,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.owes = owes;
         // The last period, if there was one, ended when it did.
         s.ended = s.period.filter(|end| *end <= now).unwrap_or(s.ended);
-        s.emptied = s.emptied.saturating_add(u32::from(left == 0));
+        s.emptied = s.emptied.saturating_add(u64::from(left == 0));
         s.period = runs;
         s.until = until;
         if let Some((t, _)) = bound {
@@ -316,7 +316,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// How many counts the SchedContext was charged since it was
     /// made, and how many times nothing was left of its budget.
     #[must_use]
-    pub fn ran_on(&self, sched: ObjId) -> Option<(u64, u32)> {
+    pub fn ran_on(&self, sched: ObjId) -> Option<(u64, u64)> {
         let s = self.objs.get(usize::from(sched.0))?;
         (s.kind == Some(Kind::SchedContext)).then_some((s.ran, s.emptied))
     }
@@ -328,7 +328,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u32), Error> {
+    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u64), Error> {
         let cap = self.cap(sched)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::SchedContext {
             return Err(Error::WrongKind);

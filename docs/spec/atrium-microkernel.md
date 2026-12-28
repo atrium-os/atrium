@@ -3502,7 +3502,9 @@ type is added.
    how many are left of its budget now; and how many times nothing was left of a budget,
    because it was run, was owed, or was taken by other words for it. In the first two is
    also what a thread that a core runs on it at this moment has used since that core last
-   counted. The third stands still at 2^32 - 1. Time without an end, which only the first
+   counted; an interrupt that core is in at that moment comes off again when it is over.
+   So a later answer can be less than an earlier one, by what interrupts took on the
+   cores in between and never by more: a reader takes no difference below nought. Time without an end, which only the first
    cell's context has, is not counted. What an interrupt took is in none of them
    (`SchedControl.InterruptTime`). A thread's use of time says something about what it
    does, so a read copy of a SchedContext is for its owner and the scheduler only.
@@ -3590,7 +3592,9 @@ fault injection (§7); AI audit and the adversarial reviewer on every change.
   operations, faults, interrupts above a rate, scheduling changes of state, update
   steps). It records who talks to whom, so it is readable only with the Debug capability.
 - **Checking builds** verify the model's invariants on the objects each call touched,
-  plus a periodic full sweep. (Checking everything on every call, as revision 1 said,
+  plus a periodic full sweep. The sweep goes through every endpoint's line as well
+  (order, heights, links both ways, every waiter's level): a call finds a damaged link
+  only where it passes. (Checking everything on every call, as revision 1 said,
   does not scale.)
 - **Self-describing state:** object layouts are typed and versioned (§13), so a snapshot
   of kernel memory can be walked offline. A debugger cell with the Debug capability can
