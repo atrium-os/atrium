@@ -479,6 +479,9 @@ pub(crate) mod thread {
     pub(crate) const RANK: u64 = 135;
     pub(crate) const LEVEL: Field = Field::new(0, 8);
     pub(crate) const MOST: Field = Field::new(8, 8);
+    /// In the same word: a budget ended with which the thread waits in
+    /// a call, so its turn is over and it joins the tail of its level.
+    pub(crate) const HAD_TURN: Field = flag(16);
     /// In an endpoint's queue: the thread above it in the tree, by
     /// header (0 for none); its number among all that ever joined
     /// that queue, which orders two of one level (and says nothing
