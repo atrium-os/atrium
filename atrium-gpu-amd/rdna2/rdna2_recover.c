@@ -94,7 +94,10 @@ bool
 rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
     uint32_t uid_b)
 {
-	/* 0: the client node's own clients, one account a uid (or none known). */
+	/*
+	 * 0: clients of the client node itself, which is root's and the
+	 * compositor's. Those with no uid known all count as one account.
+	 */
 	if (jail_a == 0 || jail_b == 0)
 		return (jail_a == jail_b && uid_a == uid_b);
 	return (jail_a == jail_b ||

@@ -1836,11 +1836,12 @@ rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
 	bool beside;
 	int err;
 
-	rdna2_turn_drop(sc, q, false);	/* the queue is lost: the rest never runs */
-	FE_GATE(sc);
+	/* First of all: nothing done here may let the next account's job in. */
 	mtx_lock(&sc->hq_mtx);
 	beside = rdna2_turn_beside(sc, q);
 	mtx_unlock(&sc->hq_mtx);
+	rdna2_turn_drop(sc, q, false);	/* the queue is lost: the rest never runs */
+	FE_GATE(sc);
 	err = sc->gpu_dead ? EIO : fe_q_reset(sc, q);
 	/* One that failed owes a GPU reset, which is charged (hq_mark_bad). */
 	if (err == 0) {
