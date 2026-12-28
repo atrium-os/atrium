@@ -712,8 +712,13 @@ All keep the weights. It knows nothing of several cores.
 3. **A level above the shared one for who waits for a person,** with a small budget, given by the scheduler cell and not taken: the bounded advantage of
    XNU's warp. For short work it is as quick as a fair picker. That is `key-above` in the comparison.
 4. **One thing is missing for it in the kernel:** a thread there whose budget is used is held until the next period, even beside an idle core,
-   and longer work takes three times as long as with turns. It should go on at the shared level instead. That is one more level in a
-   `SchedContext`, without virtual times and without a new queue. To be asked of the kernel thread if `key-above` is good in the comparison.
+   and longer work takes three times as long as with turns. It should go on at the shared level instead. A second level
+   in one `SchedContext` would not do (review finding C-SC-10, Medium): what is lent to a server runs at the server's level, so an empty
+   context that goes on would give its thread that level without a bound; and its debt, its refill and what counts as having a budget
+   would all need a rule more. Instead **a context may name a second one, of the shared class,** and a thread whose first is
+   used up runs on that as if it were bound to it, until the first is filled again. Charge, debt, lending and level are then
+   each context's own, by the rules there are. It costs a slot for a capability. To be asked of the kernel thread if `key-above` is good
+   in the comparison, with where the thread joins its queue each time.
 5. **A fair picker stays the second choice.** It is better in one case, longer work beside few others, and costs the most in the kernel:
    an ordered queue, and the rules for credit that went wrong in Laminar and were changed again in Linux. If it is needed, then with a floor that never
    falls and a credit of a slice at most.
@@ -722,5 +727,8 @@ All keep the weights. It knows nothing of several cores.
 7. **A watch for who waits too long** (`sched_ext`). The longest wait of a ready thread, by core, would have shown Laminar's fault at once.
    First as a check in the tests.
 
-Who is given the level of point 3 is open: the shell knows which app a person is using. How much of a core all of them may have together has to
-have a limit too, or the shared threads can be starved from there.
+**The limit for point 3** (from the review): on each core the deadlines, the reserves and the budgets above together at most 75 of 100
+parts, those budgets alone at most 10, and one of them at most 1 ms in 10. The shared class keeps a quarter of every core. What does not fit is
+refused with an answer, never made smaller silently. The deadlines' own admission does not change: all of this is below them.
+
+Who is given that level is open: the shell knows which app a person is using.
