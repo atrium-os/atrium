@@ -359,3 +359,66 @@ The boot checks keep 340 as their upper limit until `SchedContext.Consumed` lets
 expected. Where they go is not known yet: it can be the kernel's test build, the change of address space with its
 barrier, or the hypervisor. It is a floor under every call to a server, and to be found before §8's loads
 are compared.
+
+## 16. Stage 2, what is to be built (2026-12-28, for review)
+
+On the kernel's steps 1 to 3 (kernel spec §8.3: levels go with the `SchedContext`; a changed budget
+keeps the smaller one until the running period ends; what is overrun is paid back; a period starts when
+the thread becomes ready).
+
+**Levels.** Fixed, and said with the context, whose most is its level: a cell can put its own threads lower and none higher.
+
+| level | who |
+|---|---|
+| 0 | what has no level yet: the cells the root task makes before the scheduler runs |
+| 1, 2 | background, shared |
+| 4 | the servers: memory manager, loader, scheduler (on their reserves' contexts) |
+| 5 | the root task, once the scheduler runs |
+| 8 to 59 | deadlines: four levels for each doubling of the period, the shortest the highest |
+
+- **A deadline's level follows from its period alone,** so a new one never changes another's, and no call
+  has many levels to set. Two in one level count against each other as if each were the higher.
+- **The servers are below the deadlines, and this changes §4.** There (C-SC-2) a server was to be at the level of its
+  highest client. Then every deadline on every core could be kept waiting for one whole request of any
+  program: 1.15 ms, measured, out of an audio period of 2.7. Below the deadlines, a request is put off at once,
+  and costs a deadline nothing. The price: **the promise does not cover a call that a deadline thread makes to
+  one of these three.** Such a call goes on at level 4, after every deadline of the core, though before every shared
+  thread. A thread with a deadline allocates and loads before it begins, as audio code does today. A
+  server that deadlines do need in their work (the audio or compositor service) runs on a deadline time itself.
+
+**Admission.** For each deadline `j` of the core that a new one can delay, and for the new one,
+
+`R = late + C_j + sum over the others i at its level or above of (ceil((R + T_i - C_i) / T_i) * C_i + late)`
+
+and it is admitted if every `R` is at most `T_j`. The rounding has the seam in it (C-SC-1): one budget at the very end of a period
+and the next ones back to back. `late` is one constant for the longest hold of the kernel's lock and
+the timer's lateness: once for the thread's own start and once for each other's overrun, which the kernel pays
+back later (C-B-11). The parts of §6 stay as a second limit: 75 of 100, less the reserves.
+
+- **`T` is shorter than what was asked for by `late`** (§14), for the kernel and in the books, so that a release that is late by that much
+  and the next one on time find a whole budget.
+- **The least budget is twice `late`** (C-B-12), or a thread that is overrun loses every other period.
+- **`late` is 50 microseconds until it is measured** on a real processor; the longest hold seen under KVM
+  is about 30. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
+- **Interrupts are not in the sum.** Their time is in nobody's budget, and nothing bounds how often other cores wake a
+  thread here. The kernel counts it (`InterruptTime`). It is to be measured in §8, and is a stated hole until then.
+- **Bounded work:** at most 16 deadlines on a core, and one count of steps for the whole call; when it is used up the
+  answer is `Limit`. For any core, the three with the most room are tried.
+- `Ask` and `Change` answer 1 for every deadline that is admitted, and 0 for the other classes.
+
+**A change** (this ends the double count of §12). In the period that runs a thread gets no more than either
+budget allows, and the new words hold from the next. So of a core it has the larger of old and new parts, not their sum,
+until the old period has gone by; and in the analysis it counts, until then, with the larger budget, the
+shorter period and the higher level. A time can then be made smaller in place on a full core, and a second change need
+not wait for the first. The promise for the new words starts when the old period has gone by. An `End` stays as it is: another
+context is another budget, so what was given back rests for its period.
+
+**How it is checked.** The formula against a simulation of one core, count by count, with the kernel's rules
+(levels, turns within a level, budgets, a period from the moment of being ready, overruns paid back, a hold of
+up to `late` at the worst moment) and threads that are released as badly as they can be: all sets of small numbers, and random larger
+ones. Nothing admitted is ever late; and as a control, admission without the seam and without `late`
+must be caught. On a boot: a deadline among busy shared cells is never late by the counter; a shared cell cannot
+raise itself; `budget-changed-to-and-fro` asserts 25 and the seam.
+
+**Questions.** (1) Do the servers belong below the deadlines? (2) Is one `late` for each other thread enough for overruns
+paid back? (3) Is the envelope of a change (larger budget, shorter period, higher level) safe for the others, whenever it comes?
