@@ -1022,12 +1022,13 @@ An app learns nothing new: it is told of the focus already.
   (`why answer 4`, 1 of some 30 boots; always with the chooser made 60 ms late on purpose). A cell heard that way is told to wait again now, and a round that was not made ready a period before it begins is not judged.
   (b) `deadline-is-kept-beside-busy-ones` missed 4 of 16 periods in 1 of 18 boots, the longest taking 43 ms. A pause of the whole machine by `SIGSTOP` does the same: one of 20 ms gave 3 misses and 44 ms (or 2 and 24), one of 4 or 8 ms none.
   The budget has 2 ms to spare; what a pause takes beyond that is paid by waiting for the next period. That the one boot had such a pause was not seen, only that it looks the same. The check prints each try and asks for one of three without a miss; a root task above the deadline
-  misses in all three. What this gives up: a fault that misses in one boot of many is a printed line now, not a failure.
+  misses in all three. What this gives up: a fault that misses in one boot of many is a printed line, not a failure. So the smoke script counts them (from the review): `COLUMEN_CELLS_BOOTS=9` boots nine times, and more than one that needed another try
+  fails the run; under KVM none may.
 - Owed: the check with an app of two cells on two cores on a boot (on a host the books raise all of an asker's times); the same under KVM.
 
 The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.
 
-## 25. Shares by app (design, 2026-12-28; at the reviewer, nothing built)
+## 25. Shares by app (design, 2026-12-28; the first review's points taken in, nothing built)
 
 **What is wrong now.** Turns are by thread. An app with eight busy threads on a core gets 88 parts of 100 beside an app with one (§20, point 6). Whoever makes more threads gets more, which a hostile
 app does on purpose and a build does without meaning to.
@@ -1044,6 +1045,8 @@ app does on purpose and a build does without meaning to.
 | 1 busy; 8 of which one is ready at a time, 30 ms each | 53, 46 | **89, 10** | **79, 20** | 53, 46 | 53, 46 |
 | four with 1 busy; 8 together for 0.1 s of every 0.2 | 17 each, 32 | 22, 9 | 17, **32** | 17, **32** | 22, 10 |
 | four with 1 busy; 1 busy and 7 more for 0.1 s of every 0.2 | 14, 42 | 22, 10 | 16, **35** | 16, **35** | 21, 17 |
+| two with 1 busy; 8 busy, each ended and made anew every 50 ms | 10, 78 | 45, 9 | 13, **74** | 11, **78** | 11, **77**; with the number kept 32, 33 |
+| two with 1 busy; 8 asleep for 1 ms before and after each look | 10, 78 | 44, 10 | 33, 32 | 32, 34 | 33, 33 |
 
 - *By count* punishes every app with threads that sleep, which is every app with a window.
 - *By use* (the sum of what its threads used, by the largest) takes a thread that hands over to the next for two at once.
@@ -1051,16 +1054,29 @@ app does on purpose and a build does without meaning to.
 - **Back by halves:** the number for an app goes up at once and comes down by half of the way at each look, and not at all in a look in which the app was ready for less than 9 parts of 10. Without that, an app that is
   busy in every second look has long slices in just those.
 
+- **The number is the asker's, for a core, and outlasts its times** (from the review). The scheduler keeps a table of its own, one row for each asker and core: the number, and the turns used since the last look, those of times that ended or whose slice changed
+  included, each by the slice it was used with. A new time is handed out with the slice of now. A row without times is forgotten after 1.6 s, so ending everything gains one look in 1.6 s. A full table gives a new time its share by the count of threads.
+
+**Why another's thread is the yardstick** (asked in the review; an app's own use alone is the column "by use", which takes a thread that hands over for two at once and gives that app 20 of 100 for 50). What a hostile thread can do with it:
+
+- *Have fewer turns than it could:* then somebody else's are the most, at worst those of the app itself. That is "by use", never worse. It takes nothing below what that column shows.
+- *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one, but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
+  of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the servers' longest steps (§15) are part of this bound, and a server that is made slower
+  weakens it.
+
+**Whose is a server's work on lent time?** The caller's asker, by the context: `Consumed` counts by context and knows no thread.
+
 **As it would be built:**
 
-1. A look at one core at a time, each core every 100 ms, and only at cores where two askers have shared times and one of them has two or more. No other core costs anything. If nothing ran there since the last look, the next is after twice as long, up to 1.6 s.
-2. A look reads `Consumed` of the shared times of that core (at most 16, `MOST_ON_CORE`) and tells the kernel the slices that differ by more than an eighth, at most 16 calls. It runs on the scheduler's reserve (0.5 ms in 16), after requests.
-   Only one look in a period of the reserve.
+1. **One core in one period of the scheduler's reserve** (16 ms), round and round, over the cores where two askers have shared times and one of them has two or more; each of those at most every 100 ms. So with more than six such cores a look is later than 100 ms: 0.4 s with 24, 1 s with 64. No other core costs anything.
+   If nothing ran on a core since its last look, the next is after twice as long, up to 1.6 s.
+2. A look reads `Consumed` of the shared times of that core (at most 16, `MOST_ON_CORE`) and tells the kernel the slices that differ by more than an eighth, at most 16 calls. There is **no look in a period with a change of front** or with a level still to be told: it waits for the next. So the
+   reserve has to hold the larger of the two and not the sum. How long the largest look takes and how often the reserve is dry is measured on a boot, as for the front, before it goes to `main`.
 3. The second context of a time in front is a shared time like others and counts. The first is not: its bound is its own (1 ms in 10, one for each core and asker).
 4. No slice under 0.5 ms: at 25 us a switch that is 5 parts of 100 lost. So more than eight busy threads on one core are still more than one share (16 beside 1: 64 of 100, not 94).
-5. **A share is the same for everybody, 4 ms.** Now an asker names its slice up to 10 ms, and so its weight. The bound of the shared class comes down to 4 ms: asking for less gives less, asking for more is refused. An app that may be late has the background class. A real weight is
-   the supervisor's to give, not the app's, and is not designed: the badge has no bit left.
-6. The books do not change: a shared time has no parts in the admission. `Change` by an asker says what the slice is divided from, not what is told.
+5. **A share is the same for everybody, 4 ms.** Now an asker names its slice up to 10 ms, and so its weight. The bound of the shared class comes down to 4 ms: asking for less gives less, asking for more is refused. An app that may be late has the background class. When weights come
+   they are in the scheduler's books by asker and not in the badge, which stays a name (from the review).
+6. The books of the admission do not change: a shared time has no parts in it. `Change` by an asker says what the slice is divided from, not what is told.
 
 **What it does not do:**
 
@@ -1070,7 +1086,6 @@ app does on purpose and a build does without meaning to.
 - The simulation is one core with whole turns. It is an argument for the rule, not a number for a product.
 
 **To be checked:** host tests of the rule against the table's loads and of a time that is made, ended or moved between two looks; on a boot, one app with one busy cell beside one with three, on one core, by the kernel's own count: a half each within
-five parts, where it is a quarter and three quarters without the rule; and that a sleeping cell more costs its app nothing. Planted: no division, by count, a number that never comes down.
+five parts, where it is a quarter and three quarters without the rule; and that a sleeping cell more costs its app nothing. Planted: no division, by count, a number that never comes down. Also planted: a number that ends with its times.
 
-**Asked of the reviewer:** (a) an app that can hold more than its share by any pattern of readiness for longer than a look; (b) one that can make the number of *another* app wrong (the most turns on a core may be a hostile thread's: it had them because it was ready, so it can
-only be right, but a slice changed between two looks makes turns that are not whole); (c) whether 4 ms for everybody is right without weights.
+Looks at times that nobody can know (a quarter earlier or later at random) change nothing in the simulation, since a look counts all that was used since the last and not who is ready just then. They are left out.

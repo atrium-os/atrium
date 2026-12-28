@@ -13,6 +13,8 @@
 #   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (60; it
 #                          takes about five)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
+#   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
+#                          time (1; nine before a push)
 #   COLUMEN_CELLS_LOG      where the serial port's lines go
 #
 # The kernel and the loader are the tree's, unchanged: a test image's
@@ -57,7 +59,7 @@ handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=14; else MORE=13; fi
+if [ "$ACCEL" = kvm ]; then MORE=15; else MORE=14; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -221,6 +223,28 @@ if [ "$ACCEL" = kvm ]; then
     check "the second of two cut callers waits for one period, at the first try" 1,1 "$(cut_waits "$LOG")"
 fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
+# A miss of a deadline can be a pause of the machine, and the boot tries
+# again. One boot of a run may do so in the software machine, and none
+# on a processor. The last of the lines is of the check after it.
+BOOTS="${COLUMEN_CELLS_BOOTS:-1}"
+clean=0
+again=0
+boot_no=1
+while [ "$boot_no" -le "$BOOTS" ]; do
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+    cp "$RUN/test.log" "$LOG.$boot_no"
+    paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
+    if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \
+        && [ "$(cat "$RUN/test.log.code")" = 33 ]; then clean=$((clean + 1)); fi
+    if [ "$paced" -gt 2 ]; then again=$((again + 1)); fi
+    boot_no=$((boot_no + 1))
+done
+if [ "$ACCEL" = kvm ]; then allowed=0; else allowed=1; fi
+if [ "$clean" -eq "$BOOTS" ] && [ "$again" -le "$allowed" ]; then
+    ok "each of $BOOTS boots is clean, and $again tried a deadline again (at most $allowed)"
+else
+    bad "$clean of $BOOTS boots are clean, and $again tried a deadline again (at most $allowed)"
+fi
 # The root task to run starts the memory manager and the loader, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
 # were it to leave its core, the run would end through the exit port.
