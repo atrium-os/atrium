@@ -310,7 +310,9 @@ pub struct Renderer<D: Device> {
     /// and kept: each one's target and the draws it holds, as the sun's.
     spot_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
     /// The sun's maps of what is further from the eye than the first
-    /// holds, made when first needed and kept likewise.
+    /// holds, kept likewise. Each is made once something seen is far
+    /// enough off to need it, or, in a frame that brings a mesh to the
+    /// device, something placed.
     far_maps: Vec<(TargetId, Vec<ShadowRead>, bool)>,
     /// The radius each was last sized by (`settled_radius`).
     far_radii: [Option<f64>; 2],
@@ -469,6 +471,50 @@ fn seen_sphere(camera: &PhysicalCameraParams, distance: f64) -> Option<([f64; 3]
         (distance * cosine, distance * (1.0 - cosine * cosine).sqrt())
     };
     Some((std::array::from_fn(|i| o[i] + axis[i] * along), radius))
+}
+
+/// How far from the eye the furthest corner is of any of `boxes`, and of
+/// any the eye can see a part of. A box is taken for unseen only where all
+/// of it lies outside one side of the view, by more than the rounding of a
+/// camera given in 32-bit floats, so the second is never too small.
+fn reaches(camera: &PhysicalCameraParams, boxes: &[([[f32; 3]; 2], Rows)]) -> [f64; 2] {
+    let v = |a: [f32; 3]| a.map(f64::from);
+    let (o, ll, h, up) = (v(camera.origin), v(camera.lower_left), v(camera.horizontal), v(camera.vertical));
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = |p: [f64; 3], q: [f64; 3]| {
+        [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    };
+    let towards = |a: f64, b: f64| -> [f64; 3] { std::array::from_fn(|i| ll[i] + a * h[i] + b * up[i] - o[i]) };
+    let rim = [towards(0., 0.), towards(1., 0.), towards(1., 1.), towards(0., 1.)];
+    let middle = towards(0.5, 0.5);
+    // The view's four sides, each by its unit normal towards the inside.
+    let sides: [[f64; 3]; 4] = std::array::from_fn(|i| {
+        let n = cross(rim[i], rim[(i + 1) % 4]);
+        let length = dot(n, n).sqrt().copysign(dot(n, middle));
+        n.map(|x| x / length)
+    });
+    let mut furthest = [0.0f64; 2];
+    for (bounds, world_from_mesh) in boxes {
+        let mut far = 0.0f64;
+        let mut outside = [true; 4];
+        for corner in 0..8 {
+            let p: [f64; 3] = std::array::from_fn(|a| f64::from(bounds[(corner >> a) & 1][a]));
+            let from_eye: [f64; 3] = std::array::from_fn(|i| {
+                let r = &world_from_mesh[i];
+                r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3] - o[i]
+            });
+            let away = dot(from_eye, from_eye).sqrt();
+            far = far.max(away);
+            for (out, side) in outside.iter_mut().zip(&sides) {
+                *out &= dot(*side, from_eye) < -1e-3 * (1.0 + away);
+            }
+        }
+        furthest[0] = furthest[0].max(far);
+        if !outside.contains(&true) {
+            furthest[1] = furthest[1].max(far);
+        }
+    }
+    furthest
 }
 
 /// The radius the map is sized by, for a sphere of radius `raw`: the next
@@ -1767,11 +1813,14 @@ impl<D: Device> Renderer<D> {
                 placed.push((vertices, indices, index_count, IDENTITY, bounds, surface.reflectance));
                 textured.push(None);
             }
+            // Whether this frame brings a mesh to the device.
+            let mut brings = false;
             // The rows of the batch being read, and which batch.
             let mut open: Option<(u32, Vec<u8>)> = None;
             for placement in &snapshot.geometry {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
                 if !self.held.contains_key(&key) {
+                    brings = true;
                     let g = &placement.geometry;
                     let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
                     let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
@@ -2027,15 +2076,51 @@ impl<D: Device> Renderer<D> {
                 spot_shadows[slot] = Some(target);
             }
             // The sun's further maps: while the map before fades out
-            // short of everything placed, one more, fitted to what the
-            // eye sees that much further.
+            // short of something the eye sees, one more, fitted to what
+            // the eye sees that much further.
+            //
+            // Making one takes many times as long as drawing it, so it is
+            // made before it is drawn with: as soon as what is seen, or
+            // what a new mesh comes with, lies that far off, though the map
+            // before may hold all of it until something moves away.
             let mut further: Vec<SunView> = Vec::new();
             let mut far_shadows = [None; 2];
+            let [placed_to, seen_to] = reaches(&snapshot.camera, &boxes);
+            let mut held_to = 1.0;
             for (slot, times) in FAR_MAPS.iter().enumerate() {
                 let (Some(sun), Some(distance)) = (&snapshot.sun, self.shadow_distance) else { break };
-                let before = further.last().or(view.as_ref());
-                if before.is_none_or(|before| before.fade == [0.0; 2]) {
+                let fades = (1.0 - SHADOW_FADE) * distance * held_to;
+                held_to = *times;
+                if seen_to <= fades && !(brings && placed_to > fades) {
                     break;
+                }
+                let fresh = self.far_maps.len() <= slot;
+                if fresh {
+                    self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
+                    // At most once a map: which slow frame this was.
+                    if !brings {
+                        eprintln!("ludus-render: the sun's further map {} made in frame {}, which brought no mesh", slot + 1, self.frame);
+                    }
+                }
+                let before = if slot == 0 { view.as_ref() } else { further.get(slot - 1) };
+                if seen_to <= fades || before.is_none_or(|before| before.fade == [0.0; 2]) {
+                    // Drawn empty once, so that a device has done all that a
+                    // new target takes.
+                    if fresh {
+                        self.device.render(&Pass {
+                            pipeline: self.shadow_pipeline,
+                            shadow: self.far_maps[slot].0,
+                            clear: [0.; 4],
+                            frame_constants: &[],
+                            draws: &[],
+                            show: None,
+                            lights: None,
+                            far_shadows: [None; 2],
+                        })?;
+                        self.far_maps[slot].2 = true;
+                        self.shadow_passes.0 += 1;
+                    }
+                    continue;
                 }
                 let distance = distance * times;
                 let Some((centre, raw)) = seen_sphere(&snapshot.camera, distance) else { break };
@@ -2044,9 +2129,6 @@ impl<D: Device> Renderer<D> {
                 let Some(next) = sun_view(sun, &boxes, self.shadow_side, Some(((centre, radius), distance))) else { break };
                 let draws = casting(&next.rows, Some(&next.casts));
                 let reads = read(&draws);
-                if self.far_maps.len() <= slot {
-                    self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
-                }
                 let target = self.far_maps[slot].0;
                 if self.far_maps[slot].2 && self.far_maps[slot].1 == reads {
                     self.shadow_passes.1 += 1;
@@ -2464,6 +2546,7 @@ mod tests {
         made: u32,
         /// It makes no pipeline when told to get one ready.
         makes_none: bool,
+        shadow_targets: u32,
     }
     impl Device for Unsampled {
         fn name(&self) -> String {
@@ -2490,7 +2573,8 @@ mod tests {
         }
         fn destroy_texture(&mut self, _: TextureId) {}
         fn create_shadow_target(&mut self, _: u32) -> Result<TargetId> {
-            Ok(TargetId(1))
+            self.shadow_targets += 1;
+            Ok(TargetId(self.shadow_targets))
         }
         fn render(&mut self, pass: &Pass<'_>) -> Result<()> {
             self.passes.push((pass.draws.len(), pass.show.is_some()));
@@ -2575,6 +2659,81 @@ mod tests {
         }
         renderer.device.makes_none = false;
         renderer.render(&snapshot).unwrap();
+    }
+
+    #[test]
+    fn a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away() {
+        let slab = std::sync::Arc::new(fresco_3d::Geometry {
+            declared: fresco_3d::GeometryParams { vertices: 4, triangles: 2, streams: 0 },
+            asset: None,
+            positions: vec![[-1., 0., -1.], [1., 0., -1.], [1., 0., 1.], [-1., 0., 1.]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            skin: Vec::new(),
+            joints: 0,
+        });
+        let at = |half: f32, y: f32, z: f32| fresco_3d::GeometrySurface {
+            geometry: slab.clone(),
+            surface: fresco_3d::PhysicalSurfaceParams { mesh: 0, reflectance: [0.5; 3] },
+            world_from_mesh: Some([[half, 0., 0., 0.], [0., 1., 0., y], [0., 0., half, z]]),
+            texture: None,
+            batch: None,
+            pose: None,
+            stage: None,
+            finish: None,
+        };
+        // The eye four metres up looks level down -z. A ground 20 m square
+        // before it, and a thing over it.
+        let mut snapshot = Snapshot {
+            surfaces: Vec::new(),
+            geometry: vec![at(10., 0., -11.), at(0.5, 3., -8.)],
+            camera: PhysicalCameraParams {
+                origin: [0., 4., 0.],
+                lower_left: [-0.6, 3.6, -1.],
+                horizontal: [1.2, 0., 0.],
+                vertical: [0., 0.8, 0.],
+            },
+            environment: fresco_3d::PhysicalEnvironmentParams { radiance: [0.; 3] },
+            sun: Some(SunParams { direction: [0.48, 0.8, 0.36], irradiance: [1.; 3] }),
+            lights: Vec::new(),
+            emitters: Vec::new(),
+        };
+        let fresh = || Renderer::new(Unsampled::default(), &no_shaders(), 1024).unwrap();
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        // One map still holds all of it; the second is there already, for
+        // the ground's far edge.
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (2, (2, 0)));
+        // The thing falls off and far down, out of sight: the first map
+        // now holds what is near alone, and the second is drawn. Nothing
+        // seen is far enough off for a third.
+        for y in [-40., -96., -300.] {
+            snapshot.geometry[1] = at(0.5, y, -8.);
+            let (passes, _) = renderer.shadow_passes();
+            renderer.render(&snapshot).unwrap();
+            assert!(renderer.shadow_passes().0 > passes);
+            assert_eq!(renderer.device.shadow_targets, 2, "a map was made in the play, at {y} m");
+        }
+        let (drawn, kept) = renderer.shadow_passes();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!(renderer.shadow_passes(), (drawn, kept + 2));
+
+        // A level that brings something far behind the eye has its maps
+        // made, and draws them once the eye has turned to it.
+        snapshot.geometry = vec![at(5., 0., -6.), at(0.5, 3., -8.), at(5., 0., 100.)];
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (3, (3, 0)));
+        snapshot.camera.lower_left[2] = 1.;
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes().0), (3, 6));
+
+        // A small level has the one.
+        snapshot.geometry = vec![at(3., 0., 6.)];
+        let mut renderer = fresh();
+        renderer.render(&snapshot).unwrap();
+        assert_eq!((renderer.device.shadow_targets, renderer.shadow_passes()), (1, (1, 0)));
     }
 
     #[test]

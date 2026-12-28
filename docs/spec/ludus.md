@@ -2943,15 +2943,15 @@ backend or the iGPU.
 
 - **Three maps of the sun** (D14). The first is the map of §9.12,
   fitted to what the eye sees within the shadow distance (20 m). While
-  a map fades out short of everything placed, the renderer fits one
+  a map fades out short of something the eye sees, the renderer fits one
   more the same way to what the eye sees three times, then ten times
   that far (`FAR_MAPS`): to 60 m and to 200 m. A level small enough for
   one map has one, as before, and `set_shadow_distance(None)` still
   puts everything in one.
 - **Departure from D14's "one 4096 atlas of 2048 squares":** each map is
   a depth target of its own, of the renderer's shadow side, for the
-  reason §9.27 gives; the two further ones are made when first needed
-  and sampled at set 0 bindings 8 and 9 (`Pass::far_shadows`). Each is
+  reason §9.27 gives; the two further ones are made ahead of their
+  first use (§9.33) and sampled at set 0 bindings 8 and 9 (`Pass::far_shadows`). Each is
   drawn again only when its draws change, and its window moves by whole
   texels, as the first's.
 - **The hand-over.** Over the last tenth of a map's reach (its fade,
@@ -3481,12 +3481,45 @@ in the play. A game that did not wait had both in its play.
   for its device bytes before adding them would settle once. No pipeline
   shows in any later frame listed. The median frame did not change: 21.8 ms
   lit (22.2 and 22.4 before) and 17.6 unlit (18.0 and 18.5).
-- **What is still slow in the play.** Around frame 400 of the big play one
-  frame takes 36 to 101 ms, in all six boots alike, and makes no pipeline.
-  At about that time in igpu-60 and 61 the executor makes a second 4096
-  shadow map. Likely it is the sun's next map, first needed when what
-  falls off the yard has spread the scene; not proven, since frames carry
-  no time of day.
+- **One slow frame was left in the play.** Around frame 400 of the big
+  play one frame took 36 to 101 ms, in all six boots (igpu-56 to 61), and
+  made no pipeline. By then a thing had fallen so far off the yard that
+  one map no longer held everything placed, so the renderer took up the
+  sun's second map (§9.28) and made it there and then: in igpu-60 and 61
+  the executor makes a second 4096 shadow map at about that time.
+- **A further map is made before it is drawn with.** It is made in the
+  first frame in which something seen lies past where the map before
+  fades out, though that map may still hold all of it; and in a frame
+  that brings a mesh to the device, when anything placed does, seen or
+  not. It is drawn empty once. A level all within 18 m of the eye still
+  has one map, and one that reaches to 54 m has two: 64 MiB each at a
+  side of 4096. They count against the worker's device memory: three maps
+  and the targets of a 1080p frame are about 260 MiB of the 1 GiB the
+  broker mints with. A map is now drawn only where the eye sees something past
+  the map before; until now a thing fallen out of sight was enough. Still
+  made in the play: a map for what comes into sight at a distance the
+  level did not hold when its last mesh came; the worker's log names that
+  frame.
+  `a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away`
+  holds it, and fails on the renderer before.
+- **Timed on the iGPU** (28 December 2026, `c9228b2ad`; igpu-60's play,
+  module, host and command; evidence `igpu-62`; one run, lit). Every
+  check passed, 13 on the host and 58 in the guest. The executor makes
+  both 4096 maps as the play opens, the worker's log names none made
+  later, and the longest frame after the two settled ones takes 24.7 ms
+  to draw, against a median of 23.1; it took 63.4 in igpu-60. The start
+  costs a little more: the big play's settled frames 0.56 s (0.53 in
+  igpu-60), and a small play's first frame 0.35 to 0.47 s (0.28 to 0.31),
+  since the small yard reaches past 18 m too.
+- **Not explained: this run was slower throughout.** The big play's
+  median frame took 23.6 ms (21.8 in igpu-60, 22.2 and 22.4 in igpu-56
+  and 57) and its scene pass 17.5 (16.2). It drew as many shadow passes as
+  igpu-60 (1,051 and 1,063) with the same shaders. The small plays on the
+  iGPU, which draw nothing into the further map, were 4 to 13% slower than
+  in igpu-60 too, and the one on the CPU was not. So either the GPU ran
+  slower that hour, which no log records, or holding 64 MiB more costs
+  something. The next boot must tell: the same build with and without the
+  map.
 
 ## 10. Where it will not work
 

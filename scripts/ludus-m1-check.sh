@@ -163,8 +163,10 @@ ran "a frame only shown, which keeps one target of three, is the frame a check d
     every_kind_of_surface_is_shown_as_a_check_draws_it"
 ran "a renderer told to probe leaves each part of its stages out in turn, and no other does" "
     a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does"
-ran "the sun's further maps shadow what is past the first, to ten times the shadow distance" "
-    boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps"
+ran "the sun's further maps shadow what is past the first, to ten times the shadow distance, and are made with the level" "
+    boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps
+    a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away
+    what_lies_far_behind_the_eye_draws_no_further_map_and_changes_nothing_seen"
 ran "an unsupported feature, and a stage no pipeline can be made of, is refused by name" "
     a_games_stage_no_device_pipeline_is_made_of_is_named_by_its_hash
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
