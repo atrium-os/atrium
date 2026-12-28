@@ -10,6 +10,7 @@ use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
 mod emitter;
+mod input;
 mod stage;
 mod render;
 pub mod shade;
@@ -17,6 +18,7 @@ pub use emitter::{
     facing, sprayed, EmitterParams, Particle, BLEND_ADD, BLEND_OVER, MAX_EMITTER_PARTICLES, MAX_PARTICLE_VIEW,
     MAX_SCENE_FILL, MAX_SCENE_PARTICLES,
 };
+pub use input::{input_batch, Hit, Input, HIT_BYTES, INPUT, INPUT_BYTES, MAX_INPUT_BATCH, MAX_INPUT_PLACE, PICK};
 pub use stage::{admit as admit_stage, Stage, MAX_STAGE_BYTES, MAX_STAGE_WORK, STAGE_INTERFACE, STAGE_OWN_BYTES};
 pub use render::{frame_at, primary_at, shaded_as, shaded_at, shaded_without_levels, SurfaceInputs, HEIGHT, MAX_EXTENT, WIDTH};
 
@@ -1882,8 +1884,22 @@ pub struct Emitter {
     pub texture: Option<Arc<Texture>>,
 }
 
+/// The node each placement of a resolved scene was made from: the
+/// small-mesh surfaces, then the geometry placements, each in the
+/// snapshot's order.
+#[derive(Default)]
+struct Named {
+    surfaces: Vec<u32>,
+    geometry: Vec<u32>,
+}
+
 impl Snapshot {
     fn resolve(nodes: &Nodes) -> Result<Self, &'static str> {
+        Self::resolve_named(nodes).map(|(snapshot, _)| snapshot)
+    }
+
+    fn resolve_named(nodes: &Nodes) -> Result<(Self, Named), &'static str> {
+        let mut named = Named::default();
         let (mut camera, mut environment) = (None, None);
         let mut sun = None;
         let mut emitters = Vec::new();
@@ -1961,6 +1977,7 @@ impl Snapshot {
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
+                    named.geometry.push(id);
                     geometry.push(GeometrySurface {
                         geometry: g.clone(),
                         surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
@@ -1986,6 +2003,7 @@ impl Snapshot {
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
+                    named.geometry.push(id);
                     geometry.push(GeometrySurface {
                         geometry: g.clone(),
                         surface: PhysicalSurfaceParams { mesh: model.geometry, reflectance },
@@ -2033,6 +2051,7 @@ impl Snapshot {
                     for (number, row) in (0u32..).zip(&batch.rows) {
                         // The tint as a shader reads it: a byte over 255.
                         let reflectance = [0, 1, 2].map(|c| base[c] * (f32::from(row.tint[c]) / 255.0));
+                        named.geometry.push(id);
                         geometry.push(GeometrySurface {
                             geometry: g.clone(),
                             surface: PhysicalSurfaceParams { mesh: batch.declared.geometry, reflectance },
@@ -2098,6 +2117,7 @@ impl Snapshot {
                     if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
                         return Err("capacity");
                     }
+                    named.geometry.push(id);
                     geometry.push(GeometrySurface {
                         geometry: g.clone(),
                         surface: surface.clone(),
@@ -2126,9 +2146,10 @@ impl Snapshot {
                     }
                 }
             }
+            named.surfaces.push(id);
             surfaces.push((resolved, surface.clone()));
         }
-        Ok(Self {
+        let snapshot = Self {
             surfaces,
             geometry,
             camera: camera.ok_or("invalid")?,
@@ -2136,7 +2157,8 @@ impl Snapshot {
             sun,
             emitters,
             lights,
-        })
+        };
+        Ok((snapshot, named))
     }
 }
 
@@ -2938,6 +2960,30 @@ impl Session {
     /// How many accepted versions the published frame is behind.
     pub fn frames_behind(&self) -> u64 {
         self.version.saturating_sub(self.presented)
+    }
+
+    /// What the newest accepted version has at the point (`x`, `y`) of a
+    /// picture of it `width` by `height` pixels, and that version. The
+    /// nearest surface there: a cut-out one where it is there, and a
+    /// blended one, unlike in [`primary_at`], wherever it is not wholly
+    /// clear, for a pane is what one points at and not what is behind it.
+    /// Particles are nothing.
+    pub fn pick(&self, width: u32, height: u32, x: f32, y: f32) -> Result<(u64, Option<Hit>), &'static str> {
+        let (snapshot, named) = Snapshot::resolve_named(&self.active)?;
+        let hit = render::pick(&snapshot, [width, height], [x, y])?;
+        let hit = hit.map(|(placement, distance)| {
+            let small = named.surfaces.len();
+            // A placement number was made from a `u32`.
+            let at = placement as usize;
+            match at.checked_sub(small) {
+                None => named.surfaces.get(at).map(|&node| Hit { node, row: None, distance }),
+                Some(at) => named.geometry.get(at).zip(snapshot.geometry.get(at)).map(|(&node, placed)| {
+                    Hit { node, row: placed.batch.map(|batch| batch.row), distance }
+                }),
+            }
+            .ok_or("invalid")
+        });
+        Ok((self.version, hit.transpose()?))
     }
 
     /// For a worker with its own renderer: the newest accepted version and
@@ -4375,6 +4421,100 @@ mod geometry_tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_pick_names_what_the_reference_sees_at_every_pixel() {
+        let store = Store::new("pick");
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let quad = store.put(&cook_geometry(&quad_positions(), &triangles, None, None).unwrap());
+        let held = store.put(
+            &cook_skinned_geometry(&quad_positions(), &triangles, None, None, Some(&[[0, 1, 0, 0, 0, 255, 0, 0]; 4]))
+                .unwrap(),
+        );
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 0 }).unwrap();
+        set(&mut s, 6, GEOMETRY_ASSET, GeometryAssetParams { hash: held }).unwrap();
+        // A small mesh low on the left, half a metre behind the rest.
+        set(
+            &mut s,
+            40,
+            ATRIUM_CORE_MESH,
+            MeshParams { positions: vec![[-2., -2., -0.5], [0.5, -2., -0.5], [-2., 1.5, -0.5]], triangles: vec![[0, 1, 2]] },
+        )
+        .unwrap();
+        set(&mut s, 41, SURFACE, PhysicalSurfaceParams { mesh: 40, reflectance: [0.5; 3] }).unwrap();
+        // A batch above it, declared before the model that leans through it.
+        set(&mut s, 7, BATCH, BatchParams { geometry: 1, material: 3, rows: 12 }).unwrap();
+        let rows: Vec<u8> = (0..12u8)
+            .flat_map(|i| {
+                let x = f32::from(i % 4) * 0.7 - 0.6;
+                let y = f32::from(i / 4) * 0.6 - 0.2;
+                let z = f32::from(i) * 0.03 - 0.2;
+                BatchRow { world_from_mesh: [[0.3, 0., 0., x], [0., 0.12, 0., y], [0., 0., 0.3, z]], tint: [255; 4] }
+                    .to_wire()
+            })
+            .collect();
+        data(&mut s, 7, STREAM_ROWS, &rows).unwrap();
+        let leaning = [[0.4, 0., 0., 0.6], [0., 0.3, 0.5, 0.1], [0.3, -0.5, 0.4, 0.1]];
+        set(&mut s, 8, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: leaning }).unwrap();
+        // A skinned quad that rests out of view to the left; its pose
+        // brings it low on the right.
+        set(&mut s, 9, POSE, PoseParams { joints: 2 }).unwrap();
+        data(&mut s, 9, STREAM_ROWS, &joints(40.0)).unwrap();
+        let far = [[0.4, 0., 0., -14.6], [0., 0.2, 0., -1.2], [0., 0., 1., 0.]];
+        set(&mut s, 10, SKINNED, SkinnedParams { geometry: 6, material: 3, pose: 9, world_from_mesh: far }).unwrap();
+
+        let mut seen = Vec::new();
+        s.commit(0, |_, snapshot, _, _| {
+            let nodes: Vec<u32> = std::iter::once(41).chain(std::iter::repeat_n(7, 12)).chain([8, 10]).collect();
+            assert_eq!(nodes.len(), 1 + snapshot.geometry.len());
+            seen = render::primary_at(snapshot, 64, 48)
+                .unwrap()
+                .into_iter()
+                .map(|seen| {
+                    seen.map(|(at, distance)| {
+                        let at = at as usize;
+                        let row = at.checked_sub(1).and_then(|g| snapshot.geometry[g].batch).map(|b| b.row);
+                        Hit { node: nodes[at], row, distance }
+                    })
+                })
+                .collect();
+            Ok(())
+        })
+        .unwrap();
+        for (pixel, seen) in seen.iter().enumerate() {
+            let (x, y) = ((pixel % 64) as f32 + 0.5, (pixel / 64) as f32 + 0.5);
+            assert_eq!(s.pick(64, 48, x, y), Ok((1, *seen)), "at {x}, {y}");
+        }
+        // Every one of them is somewhere in that picture, as is nothing.
+        let named = |node: u32| seen.iter().flatten().filter(|hit| hit.node == node).count();
+        let rows: std::collections::BTreeSet<u32> = seen.iter().flatten().filter_map(|hit| hit.row).collect();
+        assert!(named(41) > 50 && named(8) > 50 && named(10) > 50, "{} {} {}", named(41), named(8), named(10));
+        assert_eq!(rows.len(), 12);
+        assert!(seen.iter().filter(|seen| seen.is_none()).count() > 50);
+
+        // A picture's edges are in it, and nothing past them or of no size.
+        assert!(s.pick(64, 48, 0.0, 0.0).is_ok() && s.pick(64, 48, 64.0, 48.0).is_ok());
+        for (w, h, x, y) in [
+            (64, 48, -0.1, 1.0),
+            (64, 48, 1.0, 48.1),
+            (64, 48, f32::NAN, 1.0),
+            (0, 48, 0.0, 1.0),
+            (64, u32::MAX, 1.0, 1.0),
+        ] {
+            assert_eq!(s.pick(w, h, x, y), Err("invalid"), "{w} {h} {x} {y}");
+        }
+        // Of an edit not committed nothing is said; a scene that never was
+        // has nothing to ask about.
+        set(&mut s, 8, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: far }).unwrap();
+        let on_model = seen.iter().position(|hit| hit.is_some_and(|hit| hit.node == 8)).unwrap();
+        let (x, y) = ((on_model % 64) as f32 + 0.5, (on_model / 64) as f32 + 0.5);
+        assert_eq!(s.pick(64, 48, x, y), Ok((1, seen[on_model])));
+        assert_eq!(Session::new(65_536).unwrap().pick(64, 48, 1.0, 1.0), Err("invalid"));
     }
 
     #[test]

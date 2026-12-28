@@ -109,6 +109,73 @@ struct Stops {
 /// The longest a script may have the game stand still at one frame.
 const MAX_PAUSE_MS: u64 = 60_000;
 
+/// The player at the game's window and at the scene in it, which is a
+/// window of its own: a click there takes the keys with it.
+#[derive(Default)]
+struct Player {
+    /// What the player holds, apart from what a script does.
+    held: std::collections::BTreeSet<Button>,
+    /// Whether the game's window has the keys, and the scene's.
+    keys: [bool; 2],
+}
+
+impl Player {
+    /// Take what the player did into the game's input. The buttons that
+    /// went down, the places clicked, and whether the window was closed.
+    fn look(&mut self, game: &mut Game, window: &mut window::Window) -> Result<(usize, Vec<Vec2>, bool), String> {
+        use ludus::Heard;
+        let happened = window.happened()?;
+        game.hear().map_err(|e| e.to_string())?;
+        let (mut downs, mut clicks) = (0, Vec::new());
+        let had = self.keys;
+        self.keys[0] = happened.focus.unwrap_or(self.keys[0]);
+        let mut buttons = happened.buttons;
+        for event in game.input().happened() {
+            match *event {
+                Heard::Key { usage, pressed, .. } => buttons.extend(window::button(usage).map(|button| (pressed, button))),
+                Heard::Button { x, y, pressed: true, .. } => clicks.push(Vec2::new(x, y)),
+                Heard::Focus { gained } => self.keys[1] = gained,
+                _ => (),
+            }
+        }
+        // Keys gone to neither window, or some that were dropped on the
+        // way: a key let go now would not be heard of.
+        let deaf = had != self.keys && self.keys == [false; 2];
+        if deaf || game.input().happened().contains(&Heard::Lost) {
+            for button in std::mem::take(&mut self.held) {
+                game.input().release(button);
+            }
+        }
+        for (press, button) in buttons {
+            if press {
+                downs += 1;
+                self.held.insert(button);
+                game.input().press(button);
+            } else {
+                self.held.remove(&button);
+                game.input().release(button);
+            }
+        }
+        Ok((downs, clicks, happened.closed))
+    }
+}
+
+/// Say what the player clicked, by the level's name for it.
+fn say_clicked(game: &mut Game, clicks: &[Vec2]) -> Result<(), String> {
+    for at in clicks {
+        let on = game.pick(*at).map_err(|e| e.to_string())?.map(|(entity, _)| entity);
+        let world = game.app.world();
+        let name = match on.map(|on| (world.get::<Name>(on), world.get::<Row>(on))) {
+            None => "nothing".into(),
+            Some((Some(name), _)) => name.to_string(),
+            Some((None, Some(row))) => format!("crate {}", row.row()),
+            Some((None, None)) => "something".into(),
+        };
+        println!("clicked {:.1} {:.1} {name}", at.x, at.y);
+    }
+    Ok(())
+}
+
 /// The input script: frame number to the changes made before that frame.
 fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Stops), String> {
     let mut changes: BTreeMap<u64, Vec<(bool, Button)>> = BTreeMap::new();
@@ -163,7 +230,7 @@ fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Stops), Str
 /// output, and wait there for an answer. Standard output is then a socket:
 /// this is how a gate holds a game still while it inspects its jail. `GO`
 /// lets the game go on (`false`); `K?` asks it to stay until a key has gone
-/// down in its window and to say so (`true`), after which the gate answers
+/// down in its window or over the scene in it, and to say so (`true`), after which the gate answers
 /// again without a new announcement.
 fn hold(frame: u64, announce: bool) -> Result<bool, String> {
     use std::io::{Read, Write};
@@ -488,6 +555,11 @@ fn run() -> Result<(), String> {
     let mut best = saves.as_ref().and_then(|saves| saves.read(BEST).ok().flatten()).and_then(|b| best_from(&b));
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
+    let mut player = Player::default();
+    if window.is_some() {
+        let picture = game.listen().map_err(|e| e.to_string())?;
+        eprintln!("ludus-yard: input over the scene: {picture:?}");
+    }
     for frame in 0..last {
         if holds.contains(&frame) {
             let mut announce = true;
@@ -500,14 +572,9 @@ fn run() -> Result<(), String> {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 let mut seen = false;
                 while !seen {
-                    for (press, button) in window.happened()?.buttons {
-                        if press {
-                            game.input().press(button);
-                            seen = true;
-                        } else {
-                            game.input().release(button);
-                        }
-                    }
+                    let (downs, clicks, _) = player.look(&mut game, window)?;
+                    say_clicked(&mut game, &clicks)?;
+                    seen = downs > 0;
                     if !seen {
                         if std::time::Instant::now() >= deadline {
                             return Err("hold: no key reached the window".into());
@@ -532,15 +599,9 @@ fn run() -> Result<(), String> {
         // The player's keys, where the game has a window: they add to
         // whatever a script holds.
         if let Some(window) = window.as_mut() {
-            let happened = window.happened()?;
-            for (press, button) in happened.buttons {
-                if press {
-                    game.input().press(button);
-                } else {
-                    game.input().release(button);
-                }
-            }
-            if happened.closed {
+            let (_, clicks, closed) = player.look(&mut game, window)?;
+            say_clicked(&mut game, &clicks)?;
+            if closed {
                 break;
             }
             // A worker that is gone cannot be drawn to; limend says so.

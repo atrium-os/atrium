@@ -395,7 +395,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
 | M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
 | M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls | One fixture each; the yard's figure places its feet on the ramp |
-| M6 | An editor hosted in Artifex | Separate proposal |
+| M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -3535,6 +3535,106 @@ in the play. A game that did not wait had both in its play.
   and 64). The play on the CPU renderer pays more: its first frame took
   0.45 and 0.46 s with it, 0.29 and 0.27 without.
 
+### 9.34 M6: a level editor in Artifex, the design
+
+Accepted by Shankar as recommended on 2026-12-28 (D15 to D18, §11). Today a
+level is a whole glTF scene out of Blender, with bodies and looks written
+into its extras by hand, and to see a change one exports, cooks and starts
+the game again. M6 gives placing, lighting and tuning a home beside the
+game's code. It does not replace Blender.
+
+- **A level is a text file** (D15), `level.toml`: pieces of glTF files by
+  name, where each stands, its body, its material's changes, lights, the
+  view, and values the game's code reads by name. It can be compared and
+  merged like code. The cooker turns it into the index of §7, so a game
+  runs what it runs today.
+- **The Level view is part of Artifex** (D16). It gets its scene from
+  limend as a game does, and the scene worker draws it with the game's own
+  renderer: what is seen while editing is what the game shows. The view
+  cannot draw over the scene's slot, so the handles of a chosen piece are
+  drawn by the worker, as part of the scene.
+- **Meshes, UVs, skeletons and animation stay in Blender** (D17).
+- **Play starts the real game** (D18) as Artifex's Run starts any app, in
+  its own jails and window. The editor follows it over the project's
+  inspect socket: it shows where things are and sends a changed value.
+
+| Step | What | Its check |
+|---|---|---|
+| 1 | The mouse and the keys in the 3D view, and what lies under a point (§9.35) | A click in a guest names the right thing; the reference renderer agrees at every point of a grid |
+| 2 | The level file (crate `ludus-level`) and named values | A level written by hand cooks to the index the glTF scene of the same level cooks to |
+| 3 | `cargo atrium new game`, cooking in the build, Run | A new project runs in a guest from Artifex's Run |
+| 4 | The Level view: open a level, look around, choose a piece | The view's picture is the game's |
+| 5 | Placing: handles, snapping, undo | Each edit undone gives back the same file, byte for byte |
+| 6 | Properties: bodies, materials, lights, values | An edit in the panel is the edit in the text |
+| 7 | Live play: values changed in a running game | A changed value is seen in the game in the next frame |
+
+Each step goes to main on Shankar's word.
+
+### 9.35 M6, step 1 as built: the mouse in the 3D view
+
+The scene in a game's window is a window of the scene worker's (§9.7), so
+the compositor sends the pointer over it to the worker, and after a click
+there the keys too. The worker threw both away: a game had no mouse in its
+3D view, and a player who clicked the scene took the keys from the game.
+Now the worker passes them on, and answers what lies at a point.
+
+**Telling of input.** Two forms of one record, `INPUT` (op 12):
+
+- An owner asks once, with a reply. The reply is the picture's size in
+  pixels. A worker without a window answers `unsupported` and the scene is
+  as it was.
+- The reply lets the worker send **one** batch: an `INPUT` message without
+  flags, 1 to 64 events of 16 bytes. An owner that has taken a batch sends
+  an empty one-way `INPUT`, which lets the next one come. So an owner that
+  never asked is sent nothing, neither side can fill the other's channel,
+  and a batch nobody let come ends the client as a protocol error.
+- An event is the pointer's place, a button, the wheel, a key by its HID
+  usage, the keys coming to the scene or leaving it, or *lost*. Places are
+  in the picture's pixels, whatever the window's size and scale. Dragged out
+  of the window with a button held, the pointer has a place outside the
+  picture.
+- The worker keeps at most 256 events for a slow owner. Moves that follow
+  each other are one, the last. When it is full it is emptied and *lost* is
+  told first, so that the owner lets go of what it thinks is held.
+- **The activation tokens** that come with a press or a key are not passed
+  on. They are the worker's window's, and the worker has no use for them:
+  a game opens a link or takes a paste from a press in its own window.
+
+What the owner learns is what the player did in a window embedded in its
+own, with its keys. It learns nothing of other windows.
+
+The worker now waits on the compositor's connection as well as the owner's,
+so it also follows a new window size while nothing moves. If its window goes
+while no frame is due it serves on, and the next frame ends it, as before:
+a game closing its window may still leave in order.
+
+**What lies at a point.** `PICK` (op 13) takes a point of the picture and
+answers with the scene version, the node there, the row if it is a batch,
+and the distance from the eye. It is answered on the CPU from the scene last
+accepted, by the ray and the triangle test of the reference renderer
+(`Session::pick`), with each mesh's box tested first so that one ray needs
+no hierarchy. A cut-out surface is passed through where it is cut away, and
+a blended one where it is wholly clear; elsewhere a pane is what is picked,
+where `primary_at` looks through it, because a person who clicks a window
+means the window. Particles are nothing. On a 4-core cloud host, busy with a
+build (not a product number), a pick took 0.7 ms among 10,000 rows of a
+batch and 8 ms, 17 at most, with the ray through 917,504 triangles; the
+worker draws nothing meanwhile, so a pick is for a click. A question that cannot be answered
+leaves the scene as it was.
+
+**In the runtime.** `Game::listen` asks, `Game::hear` takes what has come
+into `Input` (the pointer, its buttons, and the events of the frame), and
+`Game::pick` gives the entity: a model, a batch's row or a rig. The yard
+listens when it has a window. Its keys work on after a click in the scene,
+and it says what was clicked (`clicked X Y NAME`). When the keys leave both
+of its windows it lets go of what the player held.
+
+**Limits.** The worker and `ludus-scene` must be of the same build or
+later than this step: an older worker takes the question for a damaged
+record. The worker reads input between frames, so an event waits for the
+frame being drawn. There is no pointer lock (a view turned by the mouse
+without end) and no pointer shape; both need the compositor.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
@@ -3552,6 +3652,7 @@ in the play. A game that did not wait had both in its play.
 
 D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages the same day.
 D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
+D15 to D18 (M6, §9.34) accepted as recommended, 2026-12-28.
 
 | | Question | Recommendation |
 |---|---|---|
@@ -3569,3 +3670,7 @@ D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 | D12 | M5.1: the environment's part in a shiny surface | **The uniform environment** with the analytic specular term; an environment image is a follow-up (§9.22) |
 | D13 | M5.1: how many lights reach a pixel | **Clustered lights**, built by the worker on the CPU each frame (§9.22) |
 | D14 | M5.1: long sun shadows | **Three cascades** to 200 m in one atlas (§9.22) |
+| D15 | M6: what a level is | **A text file, `level.toml`**, that places pieces of glTF files; the glTF files stay as their author exported them (§9.34) |
+| D16 | M6: where the editor is | **A view inside Artifex** beside the code, not a plugin's panel: a panel is itself a slot, and a slot cannot hold the scene's slot (§9.34) |
+| D17 | M6: what is made in it | **Placing, lighting, bodies and values.** Meshes, UVs, skeletons and animation stay in Blender (§9.34) |
+| D18 | M6: what Play does | **Runs the real game** in its own window and jails, and follows it live (§9.34) |

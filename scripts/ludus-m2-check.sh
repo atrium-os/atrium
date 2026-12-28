@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 22
+gate_begin ludus-m2 23
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -113,7 +113,11 @@ ran "a material's surface function cooks to a stage a worker admits, a look set 
     the_toon_ball_is_drawn_by_the_yards_own_stage_and_costs_no_step_a_byte"
 ran "the yard lit by a lamp and a spot that casts shadows, with a steel orb, costs no step a byte" "
     the_lit_yard_has_its_lamp_its_spot_and_its_steel_orb_and_they_cost_no_step_a_byte"
-ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
+ran "a pick finds the entity, the batch's row or the rig drawn there, and a worker is let send input a batch at a time" "
+    a_pick_finds_the_entity_a_level_put_there_and_the_row_of_a_batch
+    a_pick_finds_a_rig_where_its_pose_puts_it
+    a_worker_is_let_send_one_batch_at_a_time_and_none_it_was_not_let"
+ran "a game gets its scene from limend, its frames reach the window bound into its own, and a click there reaches it" "
     a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window"
 ran "the game runs from its cooked bundle with the authoring files gone" "
     the_yard_runs_from_its_cooked_bundle_alone

@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use bevy_app::{App, FixedUpdate, PostUpdate};
 use bevy_ecs::prelude::*;
-use bevy_math::{Mat3, Mat4, Quat, Vec3};
+use bevy_math::{Mat3, Mat4, Quat, Vec2, Vec3};
 use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
@@ -35,6 +35,8 @@ use ludus_scene::{Camera, Placement};
 pub use level::Level;
 pub use ludus_scene::index::{self, Index};
 pub use ludus_scene::Scene;
+/// One thing the player did over the scene.
+pub use ludus_scene::Input as Heard;
 pub use physics::{Body, Physics};
 
 /// What a game needs in scope.
@@ -44,7 +46,7 @@ pub mod prelude {
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
-    pub use bevy_math::{Quat, Vec3};
+    pub use bevy_math::{Quat, Vec2, Vec3};
     pub use bevy_time::{Fixed, Time};
     pub use bevy_transform::components::Transform;
 }
@@ -262,13 +264,56 @@ impl Button {
     pub const ACTION: Self = Self(5);
 }
 
-/// What is held down now. Whoever owns the game's input sets it between
-/// frames; systems read it.
+/// What is held down now, and what the player did over the scene. Whoever
+/// owns the game's input sets it between frames; systems read it.
 #[derive(Resource, Default, Debug)]
 pub struct Input {
     held: BTreeSet<Button>,
+    pointer: Option<Vec2>,
+    /// The pointer's buttons, as Fresco numbers them.
+    pressed: BTreeSet<u8>,
+    happened: Vec<ludus_scene::Input>,
 }
 impl Input {
+    /// Where the pointer was last seen over the scene, in the picture's
+    /// pixels from its top left corner. It may be outside while a button
+    /// that went down inside is held.
+    pub fn pointer(&self) -> Option<Vec2> {
+        self.pointer
+    }
+    /// Whether a button of the pointer that went down over the scene is
+    /// still held.
+    pub fn pointer_held(&self, button: u8) -> bool {
+        self.pressed.contains(&button)
+    }
+    /// All the player did over the scene between the last two calls of
+    /// [`Game::hear`], in order: the clicks, turns of the wheel and keys.
+    /// A frame may run several simulation steps, or none, so a system in
+    /// `FixedUpdate` may meet the same events twice or never; one that
+    /// answers them belongs in `Update`.
+    pub fn happened(&self) -> &[ludus_scene::Input] {
+        &self.happened
+    }
+    fn hear(&mut self, events: Vec<ludus_scene::Input>) {
+        use ludus_scene::Input::{Focus, Key, Lost, Pointer, Scroll};
+        for event in &events {
+            match *event {
+                Pointer { x, y } => self.pointer = Some(Vec2::new(x, y)),
+                ludus_scene::Input::Button { x, y, button, pressed, .. } => {
+                    self.pointer = Some(Vec2::new(x, y));
+                    if pressed {
+                        self.pressed.insert(button);
+                    } else {
+                        self.pressed.remove(&button);
+                    }
+                }
+                Lost => self.pressed.clear(),
+                Scroll { .. } | Key { .. } | Focus { .. } => (),
+            }
+        }
+        self.happened = events;
+    }
+
     pub fn press(&mut self, button: Button) {
         self.held.insert(button);
     }
@@ -613,6 +658,41 @@ impl Game {
     }
     pub fn input(&mut self) -> Mut<'_, Input> {
         self.app.world_mut().resource_mut::<Input>()
+    }
+
+    /// Ask to be told what the player does over the scene; [`Game::hear`]
+    /// then takes it. The answer is the picture's size in pixels, or `None`
+    /// where the scene's worker shows no window. Once the player has
+    /// clicked the scene, the keys come this way too and no longer to the
+    /// game's own window.
+    pub fn listen(&mut self) -> Result<Option<(u32, u32)>, ludus_scene::Error> {
+        self.link_mut().scene.listen()
+    }
+
+    /// Take what the player did over the scene since the last call into
+    /// the game's [`Input`], without waiting. Call it once before each
+    /// frame.
+    pub fn hear(&mut self) -> Result<(), ludus_scene::Error> {
+        let events = self.link_mut().scene.input()?;
+        self.input().hear(events);
+        Ok(())
+    }
+
+    /// The entity seen at a point of the picture, in pixels, as of the last
+    /// frame, and its distance from the eye in metres. A blended surface is
+    /// seen where it is not wholly clear; particles are not. The worker is
+    /// asked, and answers before it draws on: for a click, not for every
+    /// frame of a play.
+    pub fn pick(&mut self, at: Vec2) -> Result<Option<(Entity, f32)>, ludus_scene::Error> {
+        let Some(hit) = self.link_mut().scene.pick(at.x, at.y)? else { return Ok(None) };
+        let world = self.app.world_mut();
+        let mut drawn = world.query::<(Entity, Option<&Drawn>, Option<&Row>, Option<&Rig>)>();
+        let found = drawn.iter(world).find(|(_, drawn, row, rig)| {
+            drawn.is_some_and(|drawn| drawn.model.hit_by(&hit))
+                || row.is_some_and(|row| row.batch.hit_by(&hit) == Some(row.row))
+                || rig.is_some_and(|rig| rig.model.hit_by(&hit))
+        });
+        Ok(found.map(|(entity, ..)| (entity, hit.distance)))
     }
 
     /// The entity a level named `name`, if exactly one has that name.

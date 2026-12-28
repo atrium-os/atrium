@@ -19,7 +19,9 @@
 //! connection that can only open windows waiting to be embedded, binds each
 //! worker's window into its game's window, and keeps the screen as it was
 //! with both games showing and after one was killed. In that run no script
-//! moves the ball: the supervisor clicks the second game's window and holds
+//! moves the ball: the supervisor clicks a crate in the second game's scene,
+//! which is the worker's window, and presses a key there, and the game must
+//! say what was clicked; then it clicks the game's own window and holds
 //! the right arrow key through the compositor's input socket, so the
 //! game's result is right only if the key reached the game.
 //!
@@ -59,6 +61,10 @@ const SETTLE: Duration = Duration::from_millis(2500);
 /// file), and the right arrow key's HID usage.
 const GAME_B_AT: (u32, u32) = (440, 60);
 const KEY_RIGHT: u16 = 0x4f;
+const KEY_UP: u16 = 0x52;
+/// Where the yard's fixed camera sees the middle of `crate-a`, at rest at
+/// (3, 0.5, 0), in the scene's frame.
+const CRATE_AT: (u32, u32) = (224, 92);
 
 /// The headless compositor of a display run: its private sockets and its
 /// picture of the screen.
@@ -455,7 +461,31 @@ fn main() -> Result<()> {
         }
         screen.keep(out, "both")?;
         println!("LUDUS_GATE both scenes bound into their games' windows and the screen kept");
-        // The player clicks the second game's window, in its frame above
+        // The player clicks the crate in the second game's scene. The press
+        // goes to the worker's window, and so does the key after it; the
+        // game hears of both from its worker.
+        let (left, top) = (GAME_B_AT.0 + SCENE_AT[0] as u32, GAME_B_AT.1 + SCENE_AT[1] as u32);
+        game_b.control.write_all(b"K?\n")?;
+        screen.input(&[
+            format!("MOVE {} {}", left + CRATE_AT.0, top + CRATE_AT.1),
+            "BTN 1 1".into(),
+            "BTN 1 0".into(),
+        ])?;
+        let said = control_line(&mut game_b.control, CALL_TIMEOUT)
+            .map_err(|e| fail(format!("the click in the scene did not reach the second game: {e}")))?;
+        if !(said.starts_with("clicked ") && said.ends_with(" crate-a")) {
+            return Err(fail(format!("{}: expected `clicked X Y crate-a`, got {said:?}", game_b.name)).into());
+        }
+        // A press and its release while the game holds still, so that this
+        // key moves nothing.
+        screen.input(&[format!("KEY {KEY_UP} 1"), format!("KEY {KEY_UP} 0")])?;
+        let key = control_line(&mut game_b.control, CALL_TIMEOUT)
+            .map_err(|e| fail(format!("the key over the scene did not reach the second game: {e}")))?;
+        if key != "seen key" {
+            return Err(fail(format!("{}: expected `seen key`, got {key:?}", game_b.name)).into());
+        }
+        println!("LUDUS_GATE the second game was told of a click in its scene ({said}) and of the key after it");
+        // Then the second game's own window, in its frame above
         // the scene (the press goes there; which window has the keys is the
         // window manager's to say, and here it is the topmost), and holds
         // the right arrow. Nothing else moves the ball
