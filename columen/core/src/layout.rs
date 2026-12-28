@@ -37,6 +37,7 @@ impl Field {
         Field { lo, width }
     }
 
+    #[inline]
     const fn mask(self) -> u64 {
         match 1u64.checked_shl(self.width) {
             Some(top) => top.wrapping_sub(1),
@@ -45,6 +46,7 @@ impl Field {
     }
 
     /// The field's value in `word`.
+    #[inline]
     pub(crate) const fn get(self, word: u64) -> u64 {
         match word.checked_shr(self.lo) {
             Some(v) => v & self.mask(),
@@ -54,6 +56,7 @@ impl Field {
 
     /// `word` with the field set to `value`, or `None` if the value does
     /// not fit: nothing is ever cut to size.
+    #[inline]
     pub(crate) const fn set(self, word: u64, value: u64) -> Option<u64> {
         if value & !self.mask() != 0 {
             return None;
@@ -523,6 +526,7 @@ pub(crate) mod sched {
     /// time), which core's, and the height. And whether it has a
     /// budget and a period at all, and whether a period runs.
     pub(crate) const TIMER: u64 = 5;
+    pub(crate) const TIMED: Field = thread::TIMED;
     pub(crate) const SLICED: Field = flag(32);
     pub(crate) const PERIOD_RUNS: Field = flag(33);
     pub(crate) const TIMER_LEFT: u64 = 6;
@@ -533,8 +537,19 @@ pub(crate) mod sched {
     /// Reply objects it is lent (kernel spec §6.2).
     pub(crate) const LENT: u64 = 9;
     pub(crate) const DEPTH: u64 = 10;
-    /// The thread whose reserve it is, by header (0 for none).
+    pub(crate) const THROUGH: Field = Field::new(0, 8);
+    /// In the same word: the counts threads ran on it past the ends
+    /// of its budgets that nobody owes (review finding C-B-14). The
+    /// field is full after a hundred days of them, and stays so.
+    pub(crate) const FORGIVEN: Field = Field::new(8, 56);
+    /// The thread whose reserve it is, by header (0 for none), or the
+    /// other of the pair of SchedContexts it is in: a reserve is in
+    /// none (kernel spec §8.4). In the word `TIMER`: whether it is
+    /// the first of that pair, and whether it rests while the other
+    /// is current.
     pub(crate) const RESERVE: u64 = 11;
+    pub(crate) const FIRST: Field = flag(34);
+    pub(crate) const RESTS: Field = flag(35);
     /// The budget the period that runs counts by. `BUDGET` may have
     /// been changed since: a larger one counts from the next period
     /// on, a smaller one at once (review finding C-B-10).
@@ -642,8 +657,12 @@ pub(crate) mod core_block {
     /// Words 12 and 14, which stay as well: the levels at which the
     /// core has ready threads, a bit each, and whether the core has
     /// set its idle word: it runs nothing, found nothing it could run
-    /// and is to be told when there is. (Word 13 is spare.)
+    /// and is to be told when there is.
     pub(crate) const READY_LEVELS: u64 = 12;
+    /// Word 13, which stays: of what was run past the budgets of the
+    /// contexts on this core, the counts nobody owes (review finding
+    /// C-B-14).
+    pub(crate) const FORGIVEN: u64 = 13;
     pub(crate) const IDLE: u64 = 14;
     /// Word 15, which stays too: the vector the core's next interrupt
     /// handler is looked for from.
@@ -716,11 +735,18 @@ pub(crate) mod core_block {
     /// core runs was bound to when the core took it, by header and
     /// birth stamp, with a budget or without (0 for none).
     pub(crate) const RUN_SCHED: u64 = 35;
-    /// Words 37 to 164, which stay: for each level the first and the
+    /// Words 37 and 38, which stay. While the core waits in a call for
+    /// the other cores: one more than the count from which on the
+    /// wait has yet to be counted; 0 while it waits for nobody. And
+    /// of the counts since `SINCE`, those it waited, as far as they are
+    /// counted (review findings C-SC-14 and C-SC-15).
+    pub(crate) const WAITS_FROM: u64 = 37;
+    pub(crate) const WAITED: u64 = 38;
+    /// Words 39 to 166, which stay: for each level the first and the
     /// last thread of the core's queue of ready threads of that
     /// level, by header (0 for none).
-    pub(crate) const READY_ENDS: u64 = 37;
-    pub(crate) const FIRST_ENTRY: u64 = 165;
+    pub(crate) const READY_ENDS: u64 = 39;
+    pub(crate) const FIRST_ENTRY: u64 = 167;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -761,8 +787,13 @@ pub(crate) mod core_block {
     pub(crate) const DEVICE_PLACE: u64 = 5;
     const _: () = assert!(ADDRESS.end() <= 52 && HOLDS.end() <= 64 && SIZE_BITS.end() <= 64);
     const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < STARTED && STARTED < RUN_THREAD);
-    const _: () =
-        assert!(REGISTERS + 2 == READY_LEVELS && IDLE < VECTOR_TURN && THREADS.end() <= 64);
+    const _: () = assert!(
+        REGISTERS + 2 == READY_LEVELS
+            && READY_LEVELS < FORGIVEN
+            && FORGIVEN < IDLE
+            && IDLE < VECTOR_TURN
+            && THREADS.end() <= 64
+    );
     const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
     const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < ENDLESS);
     const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FLOOR && EARLY < INTERRUPTS);
@@ -773,7 +804,9 @@ pub(crate) mod core_block {
             && LATE_BY < OVERRUN
             && OVERRUN < ASKED
             && ASKED < RUN_SCHED
-            && RUN_SCHED + 2 == READY_ENDS
+            && RUN_SCHED + 2 == WAITS_FROM
+            && WAITS_FROM + 1 == WAITED
+            && WAITED + 1 == READY_ENDS
             && crate::rank::MOST_LEVEL == 63
             && READY_ENDS + 2 * 64 == FIRST_ENTRY
     );

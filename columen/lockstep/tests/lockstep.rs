@@ -82,8 +82,11 @@ const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BITS);
 const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
-const CORE_WORDS: u64 =
-    3 * (165 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+/// Where in a core's block the entries of its record begin
+/// (`FIRST_ENTRY` in `layout.rs`).
+const CORE_FIRST_ENTRY: u64 = 167;
+const CORE_WORDS: u64 = 3
+    * (CORE_FIRST_ENTRY + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -110,12 +113,89 @@ fn kernel_entry(i: u64) -> u64 {
 }
 
 type S = State<OBJS, CN>;
-type Memory = ArrayMem<WORDS>;
 type K = Kernel<Memory>;
+
+/// The memory, which counts the words that are read, written and
+/// zeroed in it (review finding C-B-15).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Memory(ArrayMem<WORDS>);
+
+impl Memory {
+    const fn new(base: Phys, fill: u64) -> Self {
+        Memory(ArrayMem::new(base, fill))
+    }
+}
+
+std::thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most work of one entry in this test's worlds, and which.
+    static MOST_WORK: std::cell::Cell<(u64, &'static str)> = const { std::cell::Cell::new((0, "")) };
+}
+
+fn works(words: u64) {
+    WORK.set(WORK.get() + words);
+}
+
+impl Mem for Memory {
+    fn load(&self, at: Phys) -> Result<u64, columen_core::Fault> {
+        works(1);
+        self.0.load(at)
+    }
+
+    fn store(&mut self, at: Phys, word: u64) -> Result<(), columen_core::Fault> {
+        works(1);
+        self.0.store(at, word)
+    }
+
+    fn zero(&mut self, from: Phys, words: u64) -> Result<(), columen_core::Fault> {
+        works(words);
+        self.0.zero(from, words)
+    }
+}
+
+/// What one entry may read, write and zero: a quarter of the words
+/// that the bound on what a run past a budget costs stands for
+/// (kernel spec §8.2, 3a), which is that many steps of zeroing.
+const MOST_ENTRY_WORDS: u64 = columen_kernel::MOST_OWED_STEPS * columen_abi::ZERO_STEP / 8 / 4;
+
+/// Makes one entry of the kernel, whose work is under the bound.
+fn entry<T>(name: &'static str, make: impl FnOnce() -> T) -> T {
+    let before = WORK.get();
+    let made = make();
+    let work = WORK.get() - before;
+    assert!(work <= MOST_ENTRY_WORDS, "{name}: {work} words");
+    if work > MOST_WORK.get().0 {
+        MOST_WORK.set((work, name));
+    }
+    made
+}
 
 const KEYS: Keys = Keys::new(0x0123_4567_89ab_cdef, 0xfeed_face_0bad_beef);
 /// What unwritten memory holds: nothing that reads as zero or as a link.
 const JUNK: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+
+/// What a method that answers with one word is asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asked {
+    /// `Reply.Meeting`.
+    Meeting,
+    /// `Reply.Lost`.
+    Lost,
+    /// `SchedControl.InterruptTime` of a core.
+    Interrupts(u8),
+}
+
+/// What a method made by its trap must have answered with.
+enum Said {
+    Nothing,
+    /// One word, in the first message register.
+    Word(u64),
+    /// Words in the caller's message buffer.
+    Buffer(Vec<u64>),
+    /// The registers the thread keeps, there; or those it was given
+    /// are what it keeps.
+    Kept(ObjId, Option<[u64; 20]>),
+}
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -178,6 +258,8 @@ enum Op {
     /// The thread and the SchedContext.
     BindSched(SlotRef, SlotRef),
     SetReserve(SlotRef, Option<SlotRef>),
+    /// The SchedContext names the other as its second, or none.
+    SetSecond(SlotRef, SlotRef, Option<SlotRef>),
     /// The level of a thread, on the authority of another.
     SetPriority(SlotRef, u8, SlotRef),
     /// The level and the most that go with a SchedContext, by the
@@ -185,6 +267,8 @@ enum Op {
     SetSchedPriority(SlotRef, SlotRef, u8, u8),
     /// What the Reply object says of its caller: both questions.
     ReplyAsks(SlotRef),
+    /// A method whose answer is one word: among cores only.
+    Ask(Asked, SlotRef),
     UnbindSched(SlotRef),
     /// By the control capability, time into the SchedContext or out.
     Configure(SlotRef, SlotRef, bool),
@@ -1070,6 +1154,7 @@ impl World {
                 gone: false,
                 by_trap: 0,
                 methods_by_trap: 0,
+                answers: [(0, 0); CORES],
                 probe: Rng(0x5eed_0bad_0c0d_e5ed),
                 said: columen_core::Answered::Whole,
                 until: u64::MAX,
@@ -1398,9 +1483,6 @@ impl World {
         assert!(self.traps.insert((obj.0, view.born), page).is_none());
     }
 
-    /// Retype put a new object's capability in `d`: remember the
-    /// kernel's header for the model's object, or, for a frame of
-    /// device memory, which has none, where the kernel says it is.
     /// Both zero `bytes` a call from here on, so that memory as small
     /// as a test's takes several calls to zero.
     fn zero_in_steps_of(&mut self, bytes: u64) {
@@ -1411,6 +1493,18 @@ impl World {
         }
     }
 
+    /// One run past a budget is owed `counts` at most, in both.
+    fn owe_at_most(&mut self, counts: u64) {
+        self.model.owe_at_most(counts);
+        self.kernel.owe_at_most(counts);
+        if let Some(c) = self.cored.as_mut() {
+            c.joined.owe_at_most(counts);
+        }
+    }
+
+    /// Retype put a new object's capability in `d`: remember the
+    /// kernel's header for the model's object, or, for a frame of
+    /// device memory, which has none, where the kernel says it is.
     fn note_made(&mut self, d: SlotRef) {
         let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
         let k = self.kernel.cap(self.slot_at(d)).unwrap().unwrap();
@@ -1981,6 +2075,17 @@ impl World {
                     |()| true,
                 ),
             ),
+            Op::SetSecond(control, first, second) => (
+                from_model(self.model.set_second(*control, *first, *second), |()| true),
+                from_kernel(
+                    self.kernel.set_second(
+                        self.name(*control),
+                        self.name(*first),
+                        second.map(|s| self.name(s)),
+                    ),
+                    |()| true,
+                ),
+            ),
             Op::SetPriority(t, level, authority) => (
                 from_model(self.model.set_priority(*t, *level, *authority), |()| true),
                 from_kernel(
@@ -2178,6 +2283,7 @@ impl World {
             | Op::WriteRegisters(..)
             | Op::ReadFaults(..)
             | Op::Consumed(..)
+            | Op::Ask(..)
             | Op::ConfigureBudget(..)
             | Op::Probe(..) => {
                 unreachable!("{op:?} in a world without cores")
@@ -3179,6 +3285,23 @@ impl World {
                         of.map(|t| self.headers[&t]),
                         "reserve of: {ctx}"
                     );
+                    // The other of its pair, and which of the two is
+                    // what.
+                    let pair = self.model.second_of(ObjId(id));
+                    assert_eq!(
+                        self.kernel.second_of(h).unwrap(),
+                        pair.map(|(s, first, current)| (self.headers[&s.0], first, current)),
+                        "second: {ctx}"
+                    );
+                    if let Some((_, first, true)) = pair {
+                        pairs_seen(usize::from(!first));
+                        if self.model.filled_at(ObjId(id)).is_some() {
+                            pairs_seen(2);
+                        }
+                        if let Some((depth, _)) = lent {
+                            pairs_seen(if depth > 1 { 4 } else { 3 });
+                        }
+                    }
                     self.seen.lent += u64::from(lent.is_some());
                     self.seen.lent_deep += u64::from(lent.is_some_and(|(depth, _)| depth > 1));
                     self.seen.lent_unheld += u64::from(lent.is_some() && o.sched.is_none());
@@ -3235,6 +3358,14 @@ impl World {
                     );
                     let owes = self.model.owes(id);
                     assert_eq!(self.kernel.owes(h).unwrap(), owes, "owed: {ctx}");
+                    let on = self.kernel.forgiven_on(h).unwrap();
+                    assert_eq!(Some(on), self.model.forgiven_on(id), "on it: {ctx}");
+                    if self.cored.is_some() {
+                        let gone = |core| self.kernel.forgiven(core).unwrap();
+                        let gone = (0..CORES as u32).map(gone).sum::<u64>();
+                        assert_eq!(gone, self.model.forgiven(), "forgiven: {ctx}");
+                        FORGIVEN.set(FORGIVEN.get().max(gone));
+                    }
                     if let (Some(owes @ 1..), Some((budget, _))) = (owes, self.model.slice_of(id)) {
                         let (some, more, passed) = OWED.get();
                         let whole = u64::from(owes >= budget);
@@ -4888,6 +5019,9 @@ struct Cored {
     /// How many of them were methods of an object, made by the
     /// `Call` trap with the method's label (review finding C-W-2).
     methods_by_trap: u64,
+    /// The header and the first word each core's thread had after
+    /// its last trap.
+    answers: [(u64, u64); CORES],
     /// The generator of the traps that are wrong on purpose
     /// ([`World::probe`]): its own, so that the walks' calls are
     /// what they were without those.
@@ -5102,6 +5236,19 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::SetSecond(control, first, second) => {
+                let (c, f) = (self.name(control), self.name(first));
+                let to = second.map(|s| self.name(s));
+                (
+                    KernelCall::SetSecond {
+                        control,
+                        first,
+                        second,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_second(c, f, to))),
+                    Note::Nothing,
+                )
+            }
             Op::SetPriority(thread, level, authority) => {
                 let (t, a) = (self.name(thread), self.name(authority));
                 (
@@ -5221,8 +5368,7 @@ impl World {
                 let given = r::from_words(&words).unwrap();
                 let user = |n: usize| words[n] < 1 << 47;
                 let ok = user(16) && user(r::STACK) && user(18) && user(19);
-                let mut want = words;
-                want[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+                let want = registers_made(words);
                 let stopped = self.model.cap(thread).ok().flatten().map(|c| c.obj);
                 let home = stopped.and_then(|o| self.headers.get(&o.0)).copied();
                 (
@@ -5245,6 +5391,40 @@ impl World {
                         assert_eq!(stored, want, "what a write of registers stored");
                         registers_seen(1);
                         registers_seen(if want == words { 7 } else { 6 });
+                        Ok(CP::Done)
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::Mint(src, dst, mask, badge) => {
+                let (s, d) = (self.name(src), self.name(dst));
+                (
+                    KernelCall::Mint {
+                        src,
+                        dst,
+                        mask,
+                        badge,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.mint(s, d, rights(mask), badge))),
+                    Note::Nothing,
+                )
+            }
+            Op::Ask(what, on) => {
+                let name = self.name(on);
+                let want = self.word_said(what, on);
+                (
+                    match what {
+                        Asked::Meeting => KernelCall::ReplyMeeting { reply: on },
+                        Asked::Lost => KernelCall::ReplyLost { reply: on },
+                        Asked::Interrupts(_) => KernelCall::InterruptTime { control: on },
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        let said = match what {
+                            Asked::Meeting => k.reply_meeting(name),
+                            Asked::Lost => k.reply_lost(name),
+                            Asked::Interrupts(core) => k.interrupt_time(name, core.into()),
+                        }?;
+                        assert_eq!(Some(said), want, "what {on:?} says of {what:?}");
                         Ok(CP::Done)
                     }),
                     Note::Nothing,
@@ -5284,6 +5464,9 @@ impl World {
                         let (live, still) = CONSUMED.get();
                         let more = u64::from(charged.is_some_and(|c| said.0 > c.0));
                         CONSUMED.set((live + more, still + 1 - more));
+                        if let Some(first) = said.4 {
+                            pairs_seen(8 + usize::from(first));
+                        }
                         Ok(CP::Done)
                     }),
                     Note::Nothing,
@@ -5903,6 +6086,10 @@ impl World {
             let taking =
                 columen_abi::Taking::new(into.len() as u8, accept.moved, accept.owner, kinds);
             let mut words = vec![(TAKING, taking.unwrap().raw())];
+            // The registers another thread is to have.
+            if let Op::WriteRegisters(_, given) = op {
+                words.extend((columen_abi::buffer::MESSAGE..).zip(*given));
+            }
             for (i, (slot, give)) in items.iter().enumerate() {
                 let how = match give {
                     Give::Move => columen_abi::Transfer::Give,
@@ -5935,14 +6122,16 @@ impl World {
         cored.said = columen_core::Answered::Whole;
         cored.hw.told_answered.clear();
         trap_seen(0);
-        let went = columen_kernel::call::entered(
-            &mut self.kernel,
-            &mut cored.hw,
-            core as u32,
-            CORES as u32,
-            columen_kernel::trap::Entry::Call,
-            |_, _| false,
-        )
+        let went = entry("a trap", || {
+            columen_kernel::call::entered(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                columen_kernel::trap::Entry::Call,
+                |_, _| false,
+            )
+        })
         .map_err(Stop::Fault);
         cored.hw.steps = 0;
         let went = went?;
@@ -6201,6 +6390,7 @@ impl World {
         let actor = self.actor?;
         let root = self.model.thread_root(actor)?;
         let or_none = |s: &Option<SlotRef>| s.map_or(W(NO_SLOT), Slot);
+        let buffered = self.model.thread_buffer(actor).is_some();
         let mask = |m: Rights| W(u64::from(rights(m).raw()));
         // `None` for the capability a call is made on: one to the
         // CNode the slot is in, by which the slot is reached.
@@ -6345,11 +6535,31 @@ impl World {
                 let words = std::iter::once(Slot(sched)).chain(words).collect();
                 (M::SchedControlConfigure, Some(control), words)
             }
+            Op::SetSecond(control, first, ref second) => (
+                M::SchedControlSetSecond,
+                Some(control),
+                vec![Slot(first), or_none(second)],
+            ),
             Op::SetSchedPriority(control, sched, level, most) => (
                 M::SchedControlSetPriority,
                 Some(control),
                 vec![Slot(sched), W(level.into()), W(most.into())],
             ),
+            Op::Ask(what, on) => {
+                let (method, word) = match what {
+                    Asked::Meeting => (M::ReplyMeeting, None),
+                    Asked::Lost => (M::ReplyLost, None),
+                    Asked::Interrupts(core) => (M::SchedControlInterruptTime, Some(core)),
+                };
+                let words = word.map(|core| W(core.into())).into_iter().collect();
+                (method, Some(on), words)
+            }
+            // Those that use the caller's message buffer, of a
+            // thread that has one.
+            Op::ReadFaults(t) if buffered => (M::ThreadReadFaults, Some(t), vec![]),
+            Op::Consumed(s) if buffered => (M::SchedContextConsumed, Some(s), vec![]),
+            Op::ReadRegisters(t) if buffered => (M::ThreadReadRegisters, Some(t), vec![]),
+            Op::WriteRegisters(t, _) if buffered => (M::ThreadWriteRegisters, Some(t), vec![]),
             _ => return None,
         };
         // An address the thread has for the slot, by which the model
@@ -6493,8 +6703,10 @@ impl World {
             error: FAULT_ERROR,
             address: FAULT_AT,
         };
-        let told = columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
-            .map_err(Stop::Fault)?;
+        let told = entry("a fault", || {
+            columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
+        })
+        .map_err(Stop::Fault)?;
         use columen_kernel::call::Went;
         assert!(
             matches!(told.went, Went::Back | Went::Idle),
@@ -6575,6 +6787,10 @@ impl World {
         }
         assert_eq!(r.instruction, base + 2, "core {core}");
         let status = r.general[usize::from(columen_abi::x86_64::TRAP.raw())];
+        cored.answers[core] = (
+            r.general[usize::from(columen_abi::x86_64::INFO.raw())],
+            r.general[usize::from(columen_abi::x86_64::WORDS[0].raw())],
+        );
         // How the answer of a `ReplyRecv` went, said here beside the
         // error its receive ended with: whole, without what it
         // carried, or to nobody, and nothing else. With no error it
@@ -6626,6 +6842,77 @@ impl World {
         }
     }
 
+    /// The one word the model, or for time the kernel's own count,
+    /// says a method answers with.
+    fn word_said(&self, what: Asked, on: SlotRef) -> Option<u64> {
+        match what {
+            Asked::Meeting => self.model.reply_meeting(on).ok(),
+            Asked::Lost => self.model.reply_lost(on).ok(),
+            Asked::Interrupts(core) => self.kernel.interrupts_spent(core.into()).ok(),
+        }
+    }
+
+    /// What a method that was made by its trap must have answered
+    /// with, from the model before it.
+    fn words_said(&self, op: &Op) -> Said {
+        let object = |s: SlotRef| self.model.cap(s).ok().flatten().map(|c| c.obj);
+        match *op {
+            Op::Ask(what, on) => self.word_said(what, on).map_or(Said::Nothing, Said::Word),
+            Op::ReadFaults(t) => object(t)
+                .and_then(|t| self.model.faults_of(t))
+                .map_or(Said::Nothing, |(heard, count)| {
+                    Said::Buffer(vec![count.into(), heard.into()])
+                }),
+            Op::Consumed(s) => object(s)
+                .and_then(|s| self.cored().joined.consumed(s))
+                .map_or(Said::Nothing, |(ran, left, emptied, forgiven, first)| {
+                    let place = first.map_or(0, |first| if first { 1 } else { 2 });
+                    Said::Buffer(vec![ran, left, emptied, forgiven, place])
+                }),
+            Op::ReadRegisters(t) => object(t).map_or(Said::Nothing, |t| Said::Kept(t, None)),
+            Op::WriteRegisters(t, words) => object(t).map_or(Said::Nothing, |t| {
+                Said::Kept(t, Some(registers_made(words)))
+            }),
+            _ => Said::Nothing,
+        }
+    }
+
+    /// A method made by its trap is done: its answer is in the
+    /// registers of the thread or in its message buffer, which is
+    /// compared after the step as every buffer is.
+    fn hear(&mut self, core: usize, op: &Op, said: Said) {
+        let words = match said {
+            Said::Nothing => return,
+            Said::Word(want) => {
+                let answer = self.cored().answers[core];
+                let one = columen_abi::MessageInfo::new(0, 1, 0).unwrap().raw();
+                assert_eq!(answer, (one, want), "the answer to {op:?} by core {core}");
+                METHODS_ANSWERED.with(|n| n.set((n.get().0 + 1, n.get().1)));
+                return;
+            }
+            Said::Buffer(words) => words,
+            Said::Kept(thread, want) => {
+                let area = self.kernel.registers_at(self.headers[&thread.0]).unwrap();
+                let kept: Vec<u64> = (0..20)
+                    .map(|n| self.kernel.mem().load(area.word(n).unwrap()).unwrap())
+                    .collect();
+                if let Some(want) = want {
+                    assert_eq!(kept, want, "what a write of registers stored");
+                    return;
+                }
+                kept
+            }
+        };
+        let actor = self.actor.expect("a thread made the trap");
+        let frame = self
+            .model
+            .thread_buffer(actor)
+            .expect("a method that needs one");
+        let from = usize::from(columen_abi::buffer::MESSAGE);
+        self.shadow.get_mut(&frame.0).unwrap()[from..from + words.len()].copy_from_slice(&words);
+        METHODS_ANSWERED.with(|n| n.set((n.get().0, n.get().1 + 1)));
+    }
+
     /// The core looks again at a trap that waits.
     fn waited(
         &mut self,
@@ -6636,13 +6923,15 @@ impl World {
         cored.hw.entering = core;
         cored.hw.now = self.kernel.now();
         trap_seen(6);
-        let went = columen_kernel::call::waited(
-            &mut self.kernel,
-            &mut cored.hw,
-            core as u32,
-            CORES as u32,
-            pending,
-        )
+        let went = entry("a trap that waits", || {
+            columen_kernel::call::waited(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                pending,
+            )
+        })
         .map_err(Stop::Fault)?;
         // It was there when it made the trap that waits.
         self.went(core, went, (thread, base), true)
@@ -6843,6 +7132,7 @@ impl World {
             }
             _ => columen_core::Answered::Whole,
         };
+        let said = self.words_said(op);
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
@@ -6914,8 +7204,10 @@ impl World {
             drop(kernel_side);
             self.trapped(core, op, tag)
         } else {
-            self.kernel
-                .run_with(core as u32, &mut cored.hw, kernel_side)
+            entry("a call made directly", || {
+                self.kernel
+                    .run_with(core as u32, &mut cored.hw, kernel_side)
+            })
         };
         let cored = self.cored.as_deref_mut().unwrap();
         // The trap code looks once at a call that waits before it
@@ -7111,6 +7403,9 @@ impl World {
         self.model = self.cored().joined.caps().clone();
         self.seen.zero_steps +=
             u64::from(matches!(op, Op::Retype { .. }) && m == JoinOutcome::Preempted);
+        if by_trap && m == JoinOutcome::Done {
+            self.hear(core, op, said);
+        }
         self.carry(op, &model_before, tag);
         // A call that only makes something waits too, when it finds a
         // thread on another core that can no longer run there: what it
@@ -7911,7 +8206,9 @@ impl World {
             levels_seen(2);
         }
         let ran = self.kernel.running(core as u32).unwrap().thread;
-        let k = self.kernel.serve(core as u32, &mut cored.hw).unwrap();
+        let k = entry("a request", || {
+            self.kernel.serve(core as u32, &mut cored.hw).unwrap()
+        });
         // With queues the core has taken the next thread already.
         let stopped = ran.is_some() && self.kernel.running(core as u32).unwrap().thread != ran;
         cored.seen.stopped_by_record += u64::from(stopped);
@@ -8083,7 +8380,9 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a look at the queue"),
         };
-        let k = self.kernel.look_again(core as u32, &mut cored.hw).unwrap();
+        let k = entry("a queue", || {
+            self.kernel.look_again(core as u32, &mut cored.hw).unwrap()
+        });
         cored.say(format!("core {core} looks at its queue: {m}"));
         assert_eq!(m, k, "core {core} looks at its queue");
         cored.seen.looked_again += u64::from(m);
@@ -8134,7 +8433,9 @@ impl World {
         // again, and the core is in the kernel now, where it sets it.
         cored.hw.armed[core] = None;
         cored.hw.retime[core] = false;
-        let ended = self.kernel.expire(core as u32, &mut cored.hw).unwrap();
+        let ended = entry("a timer", || {
+            self.kernel.expire(core as u32, &mut cored.hw).unwrap()
+        });
         let gone = before
             .iter()
             .filter(|(t, _)| cored.joined.caps().deadline_of(*t).is_none())
@@ -8150,9 +8451,11 @@ impl World {
             .count();
         let (some, more, passed) = OWED.get();
         OWED.set((some, more, passed + (paid + filled - empty.len()) as u64));
-        assert_eq!(
-            usize::from(ended),
-            gone + filled,
+        // (A pair that comes back to its first with the end of a call
+        // is off the timer with no budget filled.)
+        let (ended_or_filled, seen) = (gone + filled, usize::from(ended));
+        assert!(
+            seen == ended_or_filled || PAIRS_TOO.get() && seen >= gone && seen < ended_or_filled,
             "waits the timer ended and budgets it filled"
         );
         cored.seen.filled += filled as u64;
@@ -8363,14 +8666,16 @@ impl World {
             cored.hw.now = self.kernel.now();
             cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
             trap_seen(15);
-            let went = columen_kernel::call::entered(
-                &mut self.kernel,
-                &mut cored.hw,
-                core as u32,
-                CORES as u32,
-                columen_kernel::trap::Entry::Call,
-                |_, _| false,
-            )
+            let went = entry("a trap", || {
+                columen_kernel::call::entered(
+                    &mut self.kernel,
+                    &mut cored.hw,
+                    core as u32,
+                    CORES as u32,
+                    columen_kernel::trap::Entry::Call,
+                    |_, _| false,
+                )
+            })
             .unwrap();
             use columen_kernel::call::Went;
             assert!(
@@ -8642,6 +8947,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SetRoot(..)
             | Op::BindSched(..)
             | Op::SetReserve(..)
+            | Op::SetSecond(..)
             | Op::SetPriority(..)
             | Op::SetSchedPriority(..)
             | Op::UnbindSched(..)
@@ -8671,6 +8977,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::WriteRegisters(..)
             | Op::ReadFaults(..)
             | Op::Consumed(..)
+            | Op::Ask(..)
             | Op::Faulted
     );
     if by_slot_only || !rng.chance(40) {
@@ -8727,6 +9034,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::SetRoot(..)
         | Op::BindSched(..)
         | Op::SetReserve(..)
+        | Op::SetSecond(..)
         | Op::SetPriority(..)
         | Op::SetSchedPriority(..)
         | Op::ReplyAsks(..)
@@ -8757,6 +9065,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::WriteRegisters(..)
         | Op::ReadFaults(..)
         | Op::Consumed(..)
+        | Op::Ask(..)
         | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
@@ -13964,7 +14273,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
 #[test]
 fn three_cores_remove_wait_and_answer_alike_in_both() {
     three_cores_remove(None);
-    named_dead(&[("core's block", 167)]);
+    named_dead(&[("core's block", CORE_FIRST_ENTRY + 2)]);
 }
 
 /// The same among three cores where a `Retype` zeroes an eighth of a
@@ -18225,7 +18534,8 @@ fn a_core_that_waits_in_a_call_sets_its_timer_when_it_leaves() {
     let moved = Op::Configure(control, slot(a, 2), true);
     assert_eq!(by(&mut w, 2, moved), JoinOutcome::Done);
     assert_eq!(w.kernel.timer_of(1), Ok(Some(9)));
-    assert!(w.cored().hw.retime[1]);
+    // It is in the kernel and need not be told.
+    assert!(!w.cored().hw.retime[1]);
     // It looks again and still waits: its timer is as it was.
     assert_eq!(w.retire(1), Some(JoinOutcome::Waiting));
     assert_eq!(w.kernel.armed(1), Ok(None));
@@ -18581,9 +18891,9 @@ const STAMPED: &[(&str, u64)] = &[
     ("Reply", 5),
     ("core's block", 19),
     ("core's block", 35),
-    ("core's block", 167),
-    ("core's block", 173),
-    ("core's block", 179),
+    ("core's block", CORE_FIRST_ENTRY + 2),
+    ("core's block", CORE_FIRST_ENTRY + 8),
+    ("core's block", CORE_FIRST_ENTRY + 14),
 ];
 
 /// Names that outlived their object were there to be looked at.
@@ -18680,6 +18990,93 @@ fn levels_seen(which: usize) {
         all[which] += 1;
         seen.set(all);
     });
+}
+
+std::thread_local! {
+    /// Whether the walk of this test makes pairs of SchedContexts
+    /// (kernel spec §8.4).
+    static PAIRS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// States with a pair on its first, on its second, held with
+    /// nothing left of either, and lent once or deeper; and calls
+    /// that made a link, that ended one, and that were refused; and
+    /// answers that a context is a second, and that it is a first.
+    static PAIRS_SEEN: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
+}
+
+fn pairs_seen(what: usize) {
+    let mut seen = PAIRS_SEEN.get();
+    seen[what] += 1;
+    PAIRS_SEEN.set(seen);
+}
+
+/// A step of a walk with pairs: towards a link of two SchedContexts,
+/// one of which has to be nobody's and both on one core with a
+/// budget; the link; its end; or any call to make one.
+fn pairs_step(w: &mut World, rng: &mut Rng) -> bool {
+    if !PAIRS_TOO.get() || !rng.chance(14) {
+        return false;
+    }
+    // A core that runs a thread, which makes the call.
+    let able: Vec<usize> = (0..CORES)
+        .filter(|c| w.cored().joined.running(*c).is_some() && !w.cored().joined.is_waiting(*c))
+        .collect();
+    let Some(core) = rng.pick(&able) else {
+        return false;
+    };
+    let control = S::sched_control_slot();
+    let (first, second) = (
+        slot_of(w, rng, Kind::SchedContext),
+        slot_of(w, rng, Kind::SchedContext),
+    );
+    let of = |s: SlotRef| w.model.slot_view(s).ok().and_then(|v| v.cap);
+    let bound = |s: SlotRef| {
+        of(s).is_some_and(|c| w.model.obj_view(c.obj).is_ok_and(|o| o.sched.is_some()))
+    };
+    let small = [1, 2, 3, 5][rng.below(4)];
+    let words = (small, small + [2, 5, 9, 25][rng.below(4)]);
+    let on = w.model.now() as u8 % CORES as u8;
+    let op = match rng.below(20) {
+        0 => Op::SetSecond(control, first, None),
+        1..=4 => Op::SetSecond(control, first, Some(second)),
+        5..=7 => Op::ConfigureBudget(control, first, words.0, words.1, on),
+        8..=10 => Op::ConfigureBudget(control, second, words.0, words.1, on),
+        11..=13 if bound(second) => Op::UnbindSched(second),
+        // One of the kind that can be: found, not waited for.
+        _ => {
+            let times = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::SchedContext));
+            let mut fit = Vec::new();
+            for f in &times {
+                for s in &times {
+                    let (Some(x), Some(y)) = (of(*f), of(*s)) else {
+                        continue;
+                    };
+                    let mut after = w.model.clone();
+                    if x.obj != y.obj && after.set_second(control, *f, Some(*s)).is_ok() {
+                        fit.push((*f, *s));
+                    }
+                }
+            }
+            match rng.pick(&fit) {
+                Some((f, s)) => Op::SetSecond(control, f, Some(s)),
+                None => Op::ConfigureBudget(control, second, words.0, words.1, on),
+            }
+        }
+    };
+    let went = w.call_on(core, &op);
+    match (op, went) {
+        (Op::SetSecond(_, first, to), Some(JoinOutcome::Done)) => {
+            pairs_seen(if to.is_some() { 5 } else { 6 });
+            // Each says which of the two it is now.
+            for sched in [Some(first), to].into_iter().flatten() {
+                if !w.cored().joined.is_waiting(core) {
+                    w.call_on(core, &Op::Consumed(sched));
+                }
+            }
+        }
+        (Op::SetSecond(..), _) => pairs_seen(7),
+        _ => {}
+    }
+    true
 }
 
 /// With [`LEVELS_TOO`], now and then: a core sets the level of a
@@ -18898,6 +19295,17 @@ fn many_wait_at_an_endpoint_in_the_order_of_their_levels_alike_in_both() {
 /// thread has had no turn there that could end, and keeps its place.
 #[test]
 fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
+    time_that_two_cores_count_on(false);
+}
+
+/// Two cores count on one budget and both run past its end: the bound
+/// is on what each of the two adds to what is owed, not on the sum.
+#[test]
+fn what_two_cores_ran_past_one_budget_is_owed_for_each_alike_in_both() {
+    time_that_two_cores_count_on(true);
+}
+
+fn time_that_two_cores_count_on(both: bool) {
     let (mut w, a, _, c, d) = run_world();
     let control = S::sched_control_slot();
     let (fourth, fifth) = (slot(d, 4), slot(d, 5));
@@ -18925,11 +19333,12 @@ fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
         assert_eq!(w.apply(&op), Ok(true), "{op:?}");
     }
     let given = slot(a, 3);
+    let period = if both { 60 } else { 5 };
     let words = |w: &mut World, time, budget, core| {
         w.cored_mut().on = Some(core);
         match budget {
             0 => Op::Configure(control, time, true),
-            _ => Op::ConfigureBudget(control, time, budget, 5, core),
+            _ => Op::ConfigureBudget(control, time, budget, period, core),
         }
     };
     for (time, budget, core) in [(given, 4, 1), (slot(c, 4), 0, 2), (last, 0, 2)] {
@@ -18956,6 +19365,27 @@ fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
     let line = |w: &World| [fourth, fifth].map(|t| w.model.turn_of(object(w, t)).unwrap());
     let before = line(&w);
     assert!(before[0] < before[1] && before.map(|t| t.0) == [2, 2]);
+    if both {
+        w.owe_at_most(3);
+        // Core 2's thread goes, and the one with the time runs.
+        let gone = by(&mut w, 2, Op::Suspend(slot(c, 3)));
+        assert_eq!(gone, JoinOutcome::Done);
+        let _ = w.take(2);
+        assert_eq!(runs(&w, 2), id(&w, fourth));
+        w.advance(20);
+        assert!(w.serve(1));
+        let time = object(&w, given);
+        assert_eq!(w.model.owes(time), Some(3));
+        w.serve(2);
+        assert_eq!(w.model.owes(time), Some(6));
+        assert!(w.model.forgiven() > 6);
+        // All of it was run on this one, and it says so.
+        assert_eq!(w.model.forgiven_on(time), Some(w.model.forgiven()));
+        let said = w.cored().joined.consumed(time).unwrap();
+        assert_eq!(said.3, w.model.forgiven());
+        assert_eq!(by(&mut w, 2, Op::Consumed(given)), JoinOutcome::Done);
+        return;
+    }
     // Core 1 ran on it for all of its period, and says so as it stops.
     w.advance(5);
     assert!(w.serve(1));
@@ -18986,11 +19416,11 @@ fn time_read_while_it_runs_is_less_by_an_interrupt_and_no_more() {
         assert_eq!(by(w, 2, Op::Consumed(given)), JoinOutcome::Done);
         w.cored().joined.consumed(s).unwrap()
     };
-    assert_eq!(read(&mut w), (0, 40, 0));
+    assert_eq!(read(&mut w), (0, 40, 0, 0, None));
     w.advance(10);
-    assert_eq!(read(&mut w), (10, 30, 0));
+    assert_eq!(read(&mut w), (10, 30, 0, 0, None));
     w.uncount(1, 3);
-    assert_eq!(read(&mut w), (7, 33, 0));
+    assert_eq!(read(&mut w), (7, 33, 0, 0, None));
     assert_eq!(w.model.ran_on(s), Some((0, 0)));
     // The thread is stopped, and its core says what it ran.
     assert_eq!(by(&mut w, 2, Op::UnbindSched(given)), JoinOutcome::Waiting);
@@ -19018,6 +19448,13 @@ fn levels_and_budgets_go_alike_in_both() {
     levels_were_seen();
 }
 
+/// The registers a thread has when it is given these: of the flags
+/// it keeps those it may set, and has the two that are always set.
+fn registers_made(mut words: [u64; 20]) -> [u64; 20] {
+    words[17] = words[17] & 0b1100_1101_0101 | 0b10_0000_0010;
+    words
+}
+
 fn registers_seen(which: usize) {
     REGISTERS_SEEN.with(|seen| {
         let mut all = seen.get();
@@ -19040,6 +19477,9 @@ thread_local! {
     /// error's name.
     static METHODS_REFUSED: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// How many methods made by their traps answered with a word, and
+    /// how many in the caller's message buffer, as the model says.
+    static METHODS_ANSWERED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 fn trap_seen(which: usize) {
@@ -19105,11 +19545,55 @@ fn calls_and_receives_made_as_traps_go_alike_in_both() {
 
 /// A method of some object, aimed at an object of its kind: those a
 /// walk of anything a core can do makes seldom or never.
-fn method_op(w: &World, rng: &mut Rng) -> Op {
+fn method_op(w: &World, rng: &mut Rng, answers: bool) -> Op {
     let thread = slot_of(w, rng, Kind::Thread);
     let sched = slot_of(w, rng, Kind::SchedContext);
     let control = S::sched_control_slot();
-    match rng.below(20) {
+    match rng.below(if answers { 28 } else { 20 }) {
+        20 => Op::ReadFaults(thread),
+        21 => Op::Consumed(sched),
+        22 => Op::Ask(Asked::Interrupts(rng.below(CORES) as u8), control),
+        // Mostly of a Reply object that has something to say.
+        23 | 24 => {
+            let says = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::Reply));
+            let says: Vec<SlotRef> = says
+                .into_iter()
+                .filter(|s| {
+                    let (met, lost) = (w.model.reply_meeting(*s), w.model.reply_lost(*s));
+                    met != lost && met.is_ok()
+                })
+                .collect();
+            let reply = rng.pick(&says);
+            let reply = reply.unwrap_or_else(|| slot_of(w, rng, Kind::Reply));
+            let what = [Asked::Meeting, Asked::Lost][rng.below(2)];
+            Op::Ask(what, reply)
+        }
+        25 => Op::Mint(
+            slot_of(w, rng, Kind::Endpoint),
+            empty_slot(w, rng),
+            any_rights(rng),
+            rng.next(),
+        ),
+        26 | 27 => {
+            let stopped = w.slots_where(|c| {
+                c.is_some_and(|c| {
+                    c.kind == Kind::Thread && w.model.obj_view(c.obj).is_ok_and(|o| !o.started)
+                })
+            });
+            let thread = rng.pick(&stopped).unwrap_or(thread);
+            if rng.chance(50) {
+                Op::ReadRegisters(thread)
+            } else {
+                let mut words = [0u64; 20];
+                for word in &mut words {
+                    *word = rng.next() >> 17;
+                }
+                if rng.chance(20) {
+                    words[16] |= 1 << 47;
+                }
+                Op::WriteRegisters(thread, words)
+            }
+        }
         0 | 1 => Op::SetBuffer(thread, slot_of(w, rng, Kind::Frame)),
         2 => Op::SetReserve(thread, Some(sched)),
         3 => Op::SetPriority(
@@ -19130,7 +19614,8 @@ fn method_op(w: &World, rng: &mut Rng) -> Op {
             [0, 1000, 4000][rng.below(3)],
             rng.below(CORES) as u8,
         ),
-        7 | 8 => Op::MakeDomain(
+        7 => Op::SetSecond(control, sched, Some(slot_of(w, rng, Kind::SchedContext))),
+        8 => Op::MakeDomain(
             untyped_slot(w, rng),
             S::iommu_control_slot(),
             empty_slot(w, rng),
@@ -19206,6 +19691,19 @@ fn method_op(w: &World, rng: &mut Rng) -> Op {
 /// the CNode the threads are in, and one's their usual one.
 #[test]
 fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
+    methods_by_their_traps(false);
+}
+
+/// The same walk with the methods that answer with words: one word,
+/// in the caller's registers, or some in its message buffer. Each says
+/// what the model says, to whoever asked and nowhere else.
+#[test]
+fn what_methods_made_by_their_traps_answer_is_what_the_model_says() {
+    PAIRS_TOO.set(true);
+    methods_by_their_traps(true);
+}
+
+fn methods_by_their_traps(answers: bool) {
     const PER_WORLD: u64 = 200;
     let worlds = steps() / 4 / PER_WORLD;
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -19232,6 +19730,29 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
             let op = Op::SetRoot(thread, root, 1000);
             assert_eq!(w.apply(&op), Ok(true));
         }
+        // Each core has had interrupts of its own.
+        if answers {
+            for core in 0..CORES as u32 {
+                let cost = w.kernel.interrupt_cost(core, None, 7 * u64::from(core) + 5);
+                cost.unwrap();
+            }
+        }
+        // Some worlds begin with a message buffer for two threads, so
+        // that the methods that answer there have one.
+        if answers && seed % 3 == 0 {
+            let page = empty_slot(&w, &mut rng);
+            let made = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind: Kind::Frame,
+                bits: 0,
+                dsts: vec![page],
+            };
+            if w.apply(&made) == Ok(true) {
+                for thread in [slot(a, 0), slot(a, 1)] {
+                    assert_eq!(w.apply(&Op::SetBuffer(thread, page)), Ok(true));
+                }
+            }
+        }
         w.cored_mut().traps = true;
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
@@ -19250,22 +19771,22 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
             let op = if irq && rng.chance(50) {
                 irq_op(&w, &mut rng)
             } else {
-                method_op(&w, &mut rng)
+                method_op(&w, &mut rng, answers)
             };
             w.cored_mut().on = Some(rng.below(CORES) as u8);
             w.call_on(core, &op);
         }
         w.settle();
     }
-    // Each was made by its trap but those the walk has no call for,
-    // or whose answer is words it has nothing to compare with: seven
-    // that read or write what a thread, a SchedContext or a Reply
-    // object says, and `Mint`, which the joined model has not.
     use columen_abi::Method as M;
     let methods = METHODS_SEEN.with_borrow(Clone::clone);
     let refused = METHODS_REFUSED.with_borrow(Clone::clone);
     eprintln!("{methods:x?} {refused:?}");
-    let never = [
+    if only.is_some() {
+        return;
+    }
+    // Every method is made by its trap in one walk or the other.
+    let with_words = [
         M::ThreadReadRegisters,
         M::ThreadWriteRegisters,
         M::ThreadReadFaults,
@@ -19275,14 +19796,20 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
         M::ReplyLost,
         M::CNodeMint,
     ];
-    if only.is_some() {
+    if answers {
+        let answered = METHODS_ANSWERED.get();
+        eprintln!("answered with a word, and in the buffer: {answered:?}");
+        assert!(answered.0.min(answered.1) > 100, "{answered:?}");
+        for method in with_words {
+            assert!(methods.contains_key(&method.raw()), "{method:?}");
+        }
         return;
     }
     for method in M::ALL {
         let row = columen_abi::arguments::layout(*method);
         if row.is_some_and(|row| row.words.is_some()) {
             let made = methods.contains_key(&method.raw());
-            assert_eq!(made, !never.contains(method), "{method:?}");
+            assert_eq!(made, !with_words.contains(method), "{method:?}");
         }
     }
     // Refused for what only the method itself can find wrong, a
@@ -19292,6 +19819,71 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
         assert!(refused.contains_key(error), "{error} in {refused:?}");
     }
     assert!(TRAPS_SEEN.get()[35] > 0);
+}
+
+/// An address space's page of trap stubs registered by the trap
+/// (review finding C-W-4). A page is registered once for good and the
+/// thread that calls has one, so each world has a second address
+/// space for it, and the page has the entry that was asked for, or
+/// none.
+#[test]
+fn a_page_of_trap_stubs_registered_by_its_trap_has_the_entry_asked_for() {
+    for dispatch in [false, true] {
+        let booted = World::boot_whole(BIG_BITS, true, true, 0, true, true, false);
+        let (mut w, a, _, c, d) = run_world_in(Box::new(booted));
+        trap_page(&mut w, a, d, Some(false));
+        // The first range of memory has room for three tables more if
+        // nothing small is made before them.
+        let (first, second) = (S::BOOT_UNTYPED_SLOT, S::memory_untyped_slot_of(0));
+        let small = slot(c, 2);
+        let make = |w: &mut World, untyped, kind, dst| {
+            let op = Op::Retype {
+                untyped,
+                kind,
+                bits: 0,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        };
+        let home = w.slots_where(|c| c.is_none())[0];
+        make(&mut w, small, Kind::CNode, home);
+        let e = object(&w, home);
+        let at = |i| slot(e, i);
+        for i in 0..4 {
+            let from = if i == 3 { second } else { first };
+            make(&mut w, from, Kind::PageTable, at(i));
+        }
+        make(&mut w, second, Kind::AddressSpace, at(4));
+        let mut place = TableAt::Top;
+        for i in 0..4 {
+            assert_eq!(w.apply(&Op::MapTable(at(i), at(4), place)), Ok(true));
+            place = match i {
+                0 => TableAt::Lower,
+                _ => TableAt::Under(object(&w, at(i))),
+            };
+        }
+        let leaf = object(&w, at(3));
+        for op in [
+            // The same page of stubs, run in both spaces.
+            Op::Copy(slot(d, 4), at(5), Rights::ALL),
+            Op::Endorse(at(5), S::exec_grant_slot(), at(6)),
+            Op::Map(at(5), at(4), leaf, Access::Exec, Some(at(6))),
+            Op::SetRoot(slot(a, 0), home, 1000),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        let space = object(&w, at(4));
+        let page = |w: &World| w.headers[&space.0].trap_page(w.kernel.mem()).unwrap();
+        assert_eq!(page(&w), None);
+        w.cored_mut().traps = true;
+        assert!(w.dispatch(0, slot(a, 0)));
+        let by_trap = w.cored().by_trap;
+        let op = Op::SetTrapPage(at(4), at(5), dispatch);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        assert_eq!(w.cored().by_trap, by_trap + 1);
+        let entry = page(&w).map(|p| p.dispatch);
+        assert_eq!(entry, Some(dispatch.then_some(TRAP_ENTRY)));
+    }
 }
 
 /// The same with servers that run on their callers' time (kernel
@@ -19320,7 +19912,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             (true, _) => 8,
             (_, true) => 4,
             _ => 1,
-        };
+        }
+        * if PAIRS_TOO.get() { 4 } else { 1 };
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -19378,8 +19971,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     } else {
         0
     };
-    for seed in (1..=worlds + more).filter(|s| only.is_none_or(|o| o == *s)) {
-        let less = seed > worlds;
+    // Where time is lent, worlds more in which it has budgets that are
+    // run out and run past, on lent time and on reserves as well.
+    let budgets = if passive { (worlds / 3).max(9) } else { 0 };
+    for seed in (1..=worlds + more + budgets).filter(|s| only.is_none_or(|o| o == *s)) {
+        let less = seed > worlds && seed <= worlds + more;
+        let budgeted = seed > worlds + more || PAIRS_TOO.get();
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
         // Reply objects where the walk with time has its
@@ -19529,11 +20126,20 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             }
             w.cored_mut().on = None;
         }
+        if budgeted {
+            // What is run past a budget is owed up to a few counts.
+            w.owe_at_most(seed % 4);
+            for (k, time) in (0u8..).zip([slot(a, 2), slot(a, 3), slot(c, 4)]) {
+                let core = if (seed / 2) % 2 == 0 { k } else { 0 };
+                let op = Op::ConfigureBudget(S::sched_control_slot(), time, 5, 30, core);
+                assert_eq!(w.apply(&op), Ok(true));
+            }
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
             }
-            if levels_step(&mut w, &mut rng) {
+            if levels_step(&mut w, &mut rng) || pairs_step(&mut w, &mut rng) {
                 continue;
             }
             let core = rng.below(CORES);
@@ -20287,6 +20893,7 @@ thread_local! {
     static WENT_ON: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// States in which a SchedContext owed less than a budget, and
     /// more; and periods that went by to pay for it.
+    static FORGIVEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OWED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
     /// `SchedContext.Consumed` of one that a core runs a thread on and
     /// has yet to count, and of others.
@@ -20458,6 +21065,259 @@ fn a_budget_made_less_than_was_used_ends_the_threads_revoke() {
     w.settle();
 }
 
+/// A thread that goes on on its second SchedContext keeps its revoke;
+/// one that is held, since there is nothing in either, gives it up
+/// (kernel spec §8.4).
+#[test]
+fn a_revoke_goes_on_on_the_second_budget_and_ends_with_it() {
+    let (mut w, a, b, c, d) = run_world();
+    let free: Vec<SlotRef> = (0..8)
+        .flat_map(|i| [slot(c, i), slot(b, i)])
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let (first, held, second) = (slot(a, 2), free[0], slot(d, 4));
+    let control = S::sched_control_slot();
+    let make = |kind, dst| Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind,
+        bits: 0,
+        dsts: vec![dst],
+    };
+    for op in [
+        make(Kind::Notification, held),
+        Op::Copy(held, free[1], Rights::ALL),
+        Op::Copy(held, free[2], Rights::ALL),
+        make(Kind::SchedContext, second),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    w.keep_queues();
+    let t = object(&w, slot(a, 0));
+    let on = |w: &mut World| {
+        for _ in 0..4 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    for op in [
+        Op::ConfigureBudget(control, first, 9, 1000, 0),
+        Op::ConfigureBudget(control, second, 3, 1000, 0),
+        Op::SetSecond(control, first, Some(second)),
+    ] {
+        on(&mut w);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    on(&mut w);
+    w.advance(5);
+    assert_eq!(by(&mut w, 0, Op::Revoke(held, 1)), JoinOutcome::Preempted);
+    let left = |w: &World, s| w.model.left_of(object(w, s));
+    on(&mut w);
+    w.advance(4);
+    assert!(w.expire(0));
+    assert_eq!((left(&w, first), left(&w, second)), (Some(0), Some(3)));
+    assert_eq!(w.model.revoker(held), Some(t));
+    on(&mut w);
+    w.advance(3);
+    assert!(w.expire(0));
+    assert_eq!((left(&w, first), left(&w, second)), (Some(0), Some(0)));
+    assert_eq!(w.model.revoker(held), None);
+    w.settle();
+}
+
+/// What a thread's own call kept its core waiting for the others is
+/// owed in full where its budget ends in that wait, and what a pause
+/// of the machine took is not (review finding C-SC-14): with the
+/// thread that goes on at the end of its call, and with one that is
+/// stopped in the middle of it.
+#[test]
+fn a_wait_in_a_threads_own_call_is_owed_in_full() {
+    for stopped in [false, true] {
+        let (mut w, a, _, c, _) = run_world();
+        w.keep_queues();
+        let time = slot(a, 2);
+        let t = object(&w, slot(a, 0));
+        let words = Op::ConfigureBudget(S::sched_control_slot(), time, 10, 1000, 0);
+        let on = |w: &mut World| {
+            for _ in 0..6 {
+                match w.cored().joined.running(0) {
+                    Some(it) if it == t => return,
+                    Some(_) => assert!(w.yield_core(0)),
+                    None => assert!(w.take(0)),
+                }
+            }
+            panic!("core 0 never came to the thread");
+        };
+        // A thread of the first world's other time runs on core 2.
+        w.cored_mut().on = Some(2);
+        let moved = Op::Configure(S::sched_control_slot(), slot(c, 4), true);
+        assert_eq!(by(&mut w, 0, moved), JoinOutcome::Done);
+        assert!(w.take(2));
+        let next = slot(a, 3);
+        let control = S::sched_control_slot();
+        let others = Op::ConfigureBudget(control, next, 10, 1000, 0);
+        for op in [others, words] {
+            on(&mut w);
+            assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        }
+        w.owe_at_most(3);
+        on(&mut w);
+        w.advance(4);
+        assert_eq!(by(&mut w, 0, Op::Unmap(slot(c, 0))), JoinOutcome::Waiting);
+        w.advance(30);
+        if stopped {
+            let stop = Op::Suspend(slot(a, 0));
+            assert_eq!(by(&mut w, 2, stop), JoinOutcome::Waiting);
+            // Core 0 answers in the middle of its call, and its
+            // timer has nothing to say while it waits.
+            assert!(w.serve(0));
+            assert_eq!(w.model.owes(object(&w, time)), Some(24));
+            assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+            w.advance(70);
+        }
+        assert!(w.serve(1) && w.serve(2));
+        assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+        assert_eq!(w.model.owes(object(&w, time)), Some(24));
+        assert_eq!(w.model.forgiven(), 0);
+        if stopped {
+            assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+        }
+        // The next thread there pays for nothing of it: a pause while
+        // it runs costs it the bound.
+        let other = Some(object(&w, slot(a, 1)));
+        if w.cored().joined.running(0) != other {
+            assert!(w.take(0));
+        }
+        assert_eq!(w.cored().joined.running(0), other);
+        w.advance(50);
+        assert!(w.expire(0));
+        assert_eq!(w.model.owes(object(&w, next)), Some(3));
+        assert_eq!(w.model.owes(object(&w, time)), Some(24));
+        w.settle();
+    }
+}
+
+/// A pair by single steps (kernel spec §8.4): a server that is lent it
+/// goes on with the caller's turn, on whichever of the two it has;
+/// answered when the first has a period again, the caller is back on
+/// that; and neither of the two can be a reserve.
+#[test]
+fn a_turn_is_the_pairs_and_an_answer_brings_the_first_back() {
+    let (mut w, a, _, c, d) = run_world();
+    let free: Vec<SlotRef> = (0..8)
+        .map(|i| slot(c, i))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    let (first, second) = (slot(a, 2), slot(d, 4));
+    for (kind, dst) in [
+        (Kind::Endpoint, free[0]),
+        (Kind::Reply, free[1]),
+        (Kind::SchedContext, second),
+    ] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    w.keep_queues();
+    let (ep, reply) = (through(free[0]), through(free[1]));
+    let (client, server) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+    let on = |w: &mut World, t: ObjId| {
+        for _ in 0..6 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    let control = S::sched_control_slot();
+    let first_words = |budget| Op::ConfigureBudget(control, first, budget, 20, 0);
+    for op in [
+        first_words(9),
+        Op::ConfigureBudget(control, second, 100, 1000, 0),
+        Op::SetSecond(control, first, Some(second)),
+    ] {
+        on(&mut w, client);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    for one in [first, second] {
+        on(&mut w, server);
+        assert_eq!(
+            by(&mut w, 0, Op::SetReserve(slot(c, 3), Some(one))),
+            JoinOutcome::Refused(columen_model::Error::AlreadyMapped)
+        );
+    }
+    let time = |w: &World, t| w.model.sched_of(t);
+    let (one, two) = (object(&w, first), object(&w, second));
+    on(&mut w, client);
+    w.advance(5);
+    assert_eq!(by(&mut w, 0, first_words(5)), JoinOutcome::Done);
+    assert_eq!(time(&w, client), Some(two));
+    on(&mut w, server);
+    let op = Op::RecvUntil(ep, reply, u64::MAX);
+    assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    on(&mut w, client);
+    let op = Op::UnbindSched(slot(a, 3));
+    assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    // The first has a period again: the server has the pair with it,
+    // and runs before the third thread, which was ready first.
+    w.advance(20);
+    let call = Op::CallUntil(ep, u64::MAX);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    assert_eq!(time(&w, server), Some(one));
+    if w.cored().joined.running(0).is_none() {
+        assert!(w.take(0));
+    }
+    assert_eq!(w.cored().joined.running(0), Some(server));
+    // It uses the first up, and answers when that has a period again.
+    w.advance(5);
+    assert!(w.expire(0));
+    assert_eq!(time(&w, server), Some(two));
+    on(&mut w, server);
+    w.advance(20);
+    let answer = Op::Reply(free[1], vec![]);
+    assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+    assert_eq!(time(&w, client), Some(one));
+    // The link ended, a reserve is linked with neither: the word of
+    // the link is the reserve's too (review finding C-SC-13).
+    let kept = slot(a, 3);
+    for op in [
+        Op::SetSecond(control, first, None),
+        Op::SetReserve(slot(c, 3), Some(kept)),
+    ] {
+        on(&mut w, client);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    for (one, other) in [(kept, second), (first, kept)] {
+        on(&mut w, client);
+        assert_eq!(
+            by(&mut w, 0, Op::SetSecond(control, one, Some(other))),
+            JoinOutcome::Refused(columen_model::Error::AlreadyMapped)
+        );
+    }
+    on(&mut w, client);
+    // Nor does the end of a link it is not in take the reserve away.
+    let end = Op::SetSecond(control, kept, None);
+    assert_eq!(by(&mut w, 0, end), JoinOutcome::Done);
+    assert_eq!(
+        w.model.reserve_of(object(&w, slot(c, 3))),
+        Some(object(&w, kept))
+    );
+    w.settle();
+}
+
 /// A budget raised, lowered and raised again while its period runs:
 /// what is left is never above the budget the period began with less
 /// what was used, and the last words count whole from the next period
@@ -20517,9 +21377,35 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
     budget_walk();
 }
 
+/// The same where SchedContexts are linked in pairs, and threads go
+/// on on the second as the first is used up (kernel spec §8.4).
+#[test]
+fn pairs_of_budgets_go_alike_in_both() {
+    PAIRS_TOO.set(true);
+    LEVELS_TOO.set(true);
+    budget_walk();
+    let seen = PAIRS_SEEN.get();
+    println!("pairs: {seen:?}");
+    assert!(
+        [0, 1, 2, 5, 6, 7, 8, 9].iter().all(|n| seen[*n] > 100),
+        "{seen:?}"
+    );
+}
+
+/// And where the pairs are lent to servers without time.
+#[test]
+fn pairs_lent_among_three_cores_go_alike_in_both() {
+    PAIRS_TOO.set(true);
+    LEVELS_TOO.set(true);
+    deadline_walk(false, false, false, (true, false));
+    let seen = PAIRS_SEEN.get();
+    println!("pairs: {seen:?}");
+    assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
+}
+
 fn budget_walk() {
     const PER_WORLD: u64 = 300;
-    let worlds = steps() / 8 / PER_WORLD;
+    let worlds = steps() / 8 / PER_WORLD * if PAIRS_TOO.get() { 4 } else { 1 };
     let mut total = CoreSeen::default();
     let (mut out, mut told, mut ran_on_budget) = (0u64, 0u64, 0u64);
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -20533,6 +21419,10 @@ fn budget_walk() {
         let (mut w, bells, _, _) = clock_world();
         w.cored_mut().serve_first = seed % 2 == 0;
         SAME_WORDS.with_borrow_mut(Vec::clear);
+        // Every third world owes little of one run past a budget.
+        if seed % 3 == 0 {
+            w.owe_at_most(seed / 3 % 4);
+        }
         w.keep_queues();
         if (seed / 2) % 2 == 0 {
             spread(&mut w);
@@ -20554,7 +21444,7 @@ fn budget_walk() {
                     .collect()
             };
             let before = empty(&w);
-            let outcome = if levels_step(&mut w, &mut rng) {
+            let outcome = if levels_step(&mut w, &mut rng) || pairs_step(&mut w, &mut rng) {
                 None
             } else {
                 budget_step(&mut w, &mut rng, &bells)
@@ -20606,6 +21496,9 @@ fn budget_walk() {
     let (part, whole, passed) = OWED.get();
     println!("owed less than a budget: {part}, more: {whole}, periods gone by for it: {passed}");
     assert!(only.is_some() || (part.min(whole) > worlds / 8 && passed > worlds / 8));
+    let gone = FORGIVEN.get();
+    println!("run past budgets and owed by nobody, at most in one world: {gone}");
+    assert!(only.is_some() || gone > 0);
     named_dead(&[("core's block", 35)]);
 }
 
@@ -21459,6 +22352,9 @@ fn ran_together(floor: u64) {
     let (steps, two) = TOGETHER.get();
     println!("steps after which two cores or more ran threads: {two} of {steps}");
     assert!(two * 1000 > steps * floor, "{two} of {steps}");
+    let (most, which) = MOST_WORK.get();
+    println!("the most work of an entry: {most} words, {which}, of {MOST_ENTRY_WORDS}");
+    assert!(most > 100, "{most}");
 }
 
 /// Memory lent and taken back: every object made from `chunk` goes

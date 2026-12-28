@@ -35,10 +35,12 @@ use crate::layout::{
 use crate::mem::{Fault, Mem, Phys};
 use columen_abi::{Access, ObjectType, Rights, MAX_FRAME_BITS};
 
+#[inline]
 fn word<M: Mem>(m: &M, base: Phys, n: u64) -> Result<u64, Fault> {
     m.load(base.word(n).ok_or(Fault::BadAddress(base.raw()))?)
 }
 
+#[inline]
 fn set_word<M: Mem>(m: &mut M, base: Phys, n: u64, value: u64) -> Result<(), Fault> {
     m.store(base.word(n).ok_or(Fault::BadAddress(base.raw()))?, value)
 }
@@ -1220,6 +1222,11 @@ mod tests {
         let (mut m, cnode) = world();
         assert_eq!(cnode.kind(&m), Ok(ObjectType::CNode));
         assert_eq!(cnode.body(&m), Ok(at(0)));
+        assert_eq!(cnode.body_of(&m, ObjectType::CNode), Ok(at(0)));
+        assert_eq!(
+            cnode.body_of(&m, ObjectType::Thread),
+            Err(Fault::Corrupt(cnode.at()))
+        );
         assert_eq!(cnode.bits(&m), Ok(10));
         assert_eq!(cnode.born(&m), Ok(7));
         assert_eq!(cnode.parent(&m, KEYS), Ok(None));

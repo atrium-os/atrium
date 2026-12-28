@@ -715,24 +715,8 @@ impl Bpf {
     pub fn read(&mut self) -> Vec<Vec<u8>> {
         // SAFETY: `self.fd` is an open `/dev/bpf` fd and `self.buf` is writable for `self.buf.len()` bytes.
         let n = unsafe { libc::read(self.fd.as_raw_fd(), self.buf.as_mut_ptr().cast(), self.buf.len()) };
-        let mut out = Vec::new();
-        if n <= 0 {
-            return out;
-        }
-        let n = n as usize;
-        let mut off = 0;
-        let hl = std::mem::size_of::<libc::bpf_hdr>();
-        while off + hl <= n {
-            // SAFETY: `off + hl <= n <= self.buf.len()`, so `bpf_hdr` lies within `self.buf`.
-            let h = unsafe { std::ptr::read_unaligned(self.buf.as_ptr().add(off) as *const libc::bpf_hdr) };
-            let (cap, hdr) = (h.bh_caplen as usize, h.bh_hdrlen as usize);
-            if hdr < hl || off.checked_add(hdr).and_then(|x| x.checked_add(cap)).is_none_or(|end| end > n) {
-                break;
-            }
-            out.push(self.buf[off + hdr..off + hdr + cap].to_vec());
-            off += (hdr + cap + 7) & !7;
-        }
-        out
+        let n = usize::try_from(n).unwrap_or(0);
+        crate::wrap::bpf_frames(self.buf.get(..n).unwrap_or_default())
     }
 
     pub fn write(&self, f: &[u8]) -> io::Result<()> {

@@ -579,6 +579,9 @@ pub struct Kernel<M: Mem> {
     pub(crate) below: u64,
     /// How many waits ever had a deadline.
     pub(crate) timed_waits: u64,
+    /// The most counts one run past a budget is owed
+    /// ([`Kernel::owe_at_most`]).
+    pub(crate) most_owed: u64,
     /// Whether the kernel is handed what its cores run.
     /// For tests of memory too small for a real step: the most bytes
     /// one `retype` zeroes, in place of the ABI's.
@@ -912,6 +915,7 @@ impl<M: Mem> Kernel<M> {
                 back: 0,
                 below: 0,
                 timed_waits: 0,
+                most_owed: u64::MAX,
                 #[cfg(any(test, feature = "test-memory"))]
                 zero_step: columen_abi::ZERO_STEP,
                 #[cfg(any(test, feature = "free-dispatch"))]

@@ -1,6 +1,6 @@
 #!/bin/sh
 # peregrinus-e2e-runner.sh — Opaque-box 4-tier E2E suite runner for Peregrinus
-# Windows Native Scenegraph & Atrium Look-and-Feel (Feature F16).
+# Windows Native Scenegraph, Atrium Look-and-Feel & Custom Canvas Recording (F13).
 #
 # Usage:
 #   sh scripts/peregrinus-e2e-runner.sh [--tier 1|2|3|4|all] [--compile-only] [-h|--help]
@@ -137,13 +137,13 @@ if [ "$COMPILE_ONLY" -eq 0 ]; then
             run_tier "tier3" "tier3_pairwise" 12
             ;;
         4)
-            run_tier "tier4" "tier4_scenarios" 5
+            run_tier "tier4" "tier4_scenarios" 9
             ;;
         all)
             run_tier "tier1" "tier1_features" 45
             run_tier "tier2" "tier2_boundaries" 45
             run_tier "tier3" "tier3_pairwise" 12
-            run_tier "tier4" "tier4_scenarios" 5
+            run_tier "tier4" "tier4_scenarios" 9
             ;;
     esac
 fi

@@ -6,12 +6,18 @@
 #
 # Usage: sh scripts/columen-cells-measure.sh build IMAGE
 #            build it, with nothing booted
+#        sh scripts/columen-cells-measure.sh build-loads IMAGE
+#            build the root task that runs the loads instead
+#            (columen/cells/root/src/loads.rs), for
+#            scripts/columen-cells-loads.sh
 #        sh scripts/columen-cells-measure.sh run IMAGE [BOOTS]
 #            boot it, one after the other (3), and say the numbers
 #   VAAHANA_BIN, VAAHANA_UEFI_X86   the emulator and its firmware
 #                          (else found by scripts/lib/vaahana-env.sh)
 #   COLUMEN_ACCEL=kvm      under KVM (default: soft). A time of the
 #                          software machine is not one of a processor.
+#   COLUMEN_LOADS_MILLIS   build loads that run so many milliseconds each,
+#                          a multiple of 200: to try them, not to measure
 #   COLUMEN_MEASURE_ARGS   more for Vaahana, as --mem-prealloc
 #   COLUMEN_CELLS_DIR      where it builds (default /tmp/columen-cells)
 #   COLUMEN_CELLS_LOG      where the lines go, a file for each boot
@@ -23,10 +29,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/columen-toolchain.sh"
 
 no() { echo "columen-cells-measure: $*" >&2; exit 1; }
-[ $# -ge 2 ] || no "build IMAGE, or run IMAGE [BOOTS]"
+[ $# -ge 2 ] || no "build IMAGE, build-loads IMAGE, or run IMAGE [BOOTS]"
 case "$2" in /*) IMAGE="$2" ;; *) IMAGE="$PWD/$2" ;; esac
 
-build() {
+build() { # what the root task is to do
     export CARGO_TARGET_DIR="${COLUMEN_CELLS_DIR:-${TMPDIR:-/tmp}/columen-cells}"
     mkdir -p "$CARGO_TARGET_DIR"
     LOCK="$CARGO_TARGET_DIR.lock"
@@ -43,14 +49,20 @@ build() {
             cargo build --quiet --release --locked --manifest-path "$ROOT/columen/cells/Cargo.toml" \
             --target x86_64-unknown-none "$@"
     }
-    COLUMEN_STAND_IN=large cells -p columen-probe --bin columen-stand-in
-    cp "$BARE/columen-stand-in" "$RUN/large"
-    [ "$(wc -c < "$RUN/large")" -gt 600000 ] || no "the large program is not large"
+    # The program that the loader starts, and what the root task does with it.
+    if [ "$1" = loads ]; then
+        cells -p columen-loads --bin columen-loads
+        cp "$BARE/columen-loads" "$RUN/started"
+    else
+        COLUMEN_STAND_IN=large cells -p columen-probe --bin columen-stand-in
+        cp "$BARE/columen-stand-in" "$RUN/started"
+        [ "$(wc -c < "$RUN/started")" -gt 600000 ] || no "the large program is not large"
+    fi
     cells -p columen-memory -p columen-scheduler
-    COLUMEN_LOADER_FILES="$RUN/large" cells -p columen-loader
+    COLUMEN_LOADER_FILES="$RUN/started" cells -p columen-loader
     for cell in memory scheduler loader; do cp "$BARE/columen-$cell" "$RUN/$cell"; done
-    COLUMEN_CELL_PROBE="$RUN/large" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader" \
-        COLUMEN_CELL_SCHEDULER="$RUN/scheduler" cells -p columen-root-task --features measure
+    COLUMEN_CELL_PROBE="$RUN/started" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader" \
+        COLUMEN_CELL_SCHEDULER="$RUN/scheduler" cells -p columen-root-task --features "$1"
     cp "$BARE/columen-root-task" "$RUN/root"
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$CARGO_TARGET_DIR/columen-kernel-test-cells.inside" COLUMEN_ROOT="$RUN/root" \
         cargo build --quiet --release --manifest-path "$ROOT/columen/image/Cargo.toml" \
@@ -94,14 +106,15 @@ $(sed -n 's/^COLUMEN-TEST took //p' "$LOG.$n")
 EOF
         if [ "$(grep -c '^COLUMEN-TEST measured$' "$LOG.$n")" != 1 ]; then
             bad=1
-            echo "  boot $n was not measured to the end: $(grep -a 'not measured\|STOP\|PANIC' "$LOG.$n" | head -2 | tr '\n' ' ')"
+            echo "  boot $n was not measured to the end: $(grep -a 'not run\|STOP\|PANIC' "$LOG.$n" | head -2 | tr '\n' ' ')"
         fi
     done
     return "$bad"
 }
 
 case "$1" in
-    build) build ;;
+    build) build measure ;;
+    build-loads) build loads ;;
     run) run "${3:-3}" ;;
-    *) no "build IMAGE, or run IMAGE [BOOTS]" ;;
+    *) no "build IMAGE, build-loads IMAGE, or run IMAGE [BOOTS]" ;;
 esac

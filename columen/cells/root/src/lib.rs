@@ -11,6 +11,8 @@ extern crate std;
 
 pub mod grants;
 pub mod loader;
+#[cfg(feature = "loads")]
+pub mod loads;
 #[cfg(feature = "test-kernel")]
 pub mod measure;
 pub mod memory;
@@ -347,11 +349,46 @@ impl<'a, G: Gate> Root<'a, G> {
         sched: Cap<Sched>,
         (budget, period): (u64, u64),
     ) -> Result<(), Error> {
+        self.give_time_on(sched, (budget, period), self.own.core)
+    }
+
+    /// The same on another core.
+    pub(crate) fn give_time_on(
+        &self,
+        sched: Cap<Sched>,
+        (budget, period): (u64, u64),
+        core: u32,
+    ) -> Result<(), Error> {
         let control = self
             .control
             .as_ref()
             .ok_or(Error::Kernel(columen_abi::Error::NoRights))?;
-        control.configure(&self.k, sched, (budget, period), self.own.core)
+        control.configure(&self.k, sched, (budget, period), core)
+    }
+
+    /// Whether this core runs.
+    pub(crate) fn runs(&self, core: u32) -> bool {
+        core < self.cores.count && self.cores.left.checked_shr(core).unwrap_or(0) & 1 == 0
+    }
+
+    /// The core that is `after` running ones after the root task's own,
+    /// round and round.
+    pub(crate) fn core_after(&self, after: u32) -> u32 {
+        let own = self.own.core;
+        let count = self.cores.count;
+        let place = |core: &u32| core.checked_sub(own).unwrap_or(core.saturating_add(count));
+        let running = (0..count).filter(|core| self.runs(*core));
+        let all = u32::try_from(running.clone().count()).unwrap_or(0);
+        let nth = after.checked_rem(all).unwrap_or(0);
+        // In the order from its own on: the one with `nth` before it.
+        let before = |core: &u32| {
+            let less = running.clone().filter(|c| place(c) < place(core));
+            u32::try_from(less.count()).unwrap_or(u32::MAX)
+        };
+        running
+            .clone()
+            .find(|core| before(core) == nth)
+            .unwrap_or(own)
     }
 
     /// Whether a cell with this number can be looked after.

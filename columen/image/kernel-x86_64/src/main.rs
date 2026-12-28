@@ -199,6 +199,9 @@ const _: () = assert!(!columen_core::FREE_DISPATCH);
 /// The pages the boot is asked for: for what all cores share, and
 /// for each core's own state.
 const SHARED_PAGES: u64 = 4;
+// One that outgrows its pages is refused as the kernel boots; here it
+// does not build.
+const _: () = assert!(size_of::<Shared>() <= 4 * 4096);
 const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
 /// Of a core's pages, the first are for what it is started with,
 /// the rest for its own state.
@@ -219,6 +222,15 @@ struct Shared {
     /// last asked.
     #[cfg(feature = "test")]
     measured: test::Measured,
+    /// By the kind of entry ([`KINDS`]): how many, and the sums of
+    /// the wait for the lock, the way in, the kernel proper and the
+    /// way out.
+    #[cfg(feature = "test")]
+    kinds: [[u64; 5]; 8],
+    /// By the trap's number: how many went on to another thread, the
+    /// sum of the kernel proper for them, and the least of one.
+    #[cfg(feature = "test")]
+    traps: [[u64; 3]; 7],
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -256,6 +268,26 @@ struct Local {
     /// the first touch, or runs something else).
     #[cfg(feature = "test")]
     held_split: (u64, u64),
+    /// The shortest hold among the entries for which the kernel
+    /// zeroed a whole step or more: its own longest work, with
+    /// nothing of the machine's in it (review finding C-B-14).
+    #[cfg(feature = "test")]
+    step_least: u64,
+    /// How many holds were longer than what a run past a budget
+    /// costs at most.
+    #[cfg(feature = "test")]
+    held_over: u32,
+    /// The first of those: which entries, for how long, and how
+    /// often the kernel read or wrote its memory in each. One with
+    /// the work of a short hold was not long by the kernel's doing
+    /// (review finding C-B-15). And the count at its end, to look
+    /// for what the host did then.
+    #[cfg(feature = "test")]
+    over: [(By, u64, u64, u64); 6],
+    /// The same of the hold with the most such work, how long it was
+    /// aside.
+    #[cfg(feature = "test")]
+    busiest: (By, u64, u64, u64),
     /// The trap and the message header of the entry that zeroed
     /// nothing and held the lock longest.
     #[cfg(feature = "test")]
@@ -265,6 +297,10 @@ struct Local {
     /// step a call (kernel spec §3.4a).
     #[cfg(feature = "test")]
     most_zeroed: u64,
+    /// The longest a call from the program waited for other cores to
+    /// forget what it took away, from when it first let the lock go.
+    #[cfg(feature = "test")]
+    most_waited: u64,
     /// The entries from the program that it made with its flag for
     /// reaching program memory set: calls, faults, interrupts.
     #[cfg(feature = "test")]
@@ -314,6 +350,28 @@ fn take_lock(
 }
 
 impl Local {
+    /// A hold of the lock for `held` counts in which the kernel
+    /// zeroed `zeroed` words and touched its memory `touched` times,
+    /// against the `most` counts a run past a
+    /// budget costs.
+    #[cfg(feature = "test")]
+    fn weigh(&mut self, by: By, (zeroed, touched): (u64, u64), held: u64, most: u64) {
+        let ended = self.hw.cpu().time();
+        if zeroed >= columen_abi::ZERO_STEP / 8 {
+            self.step_least = self.step_least.min(held);
+        }
+        if touched > self.busiest.2 {
+            self.busiest = (by, held, touched, ended);
+        }
+        if held > most {
+            let n = usize::try_from(self.held_over).unwrap_or(usize::MAX);
+            if let Some(place) = self.over.get_mut(n) {
+                *place = (by, held, touched, ended);
+            }
+            self.held_over = self.held_over.saturating_add(1);
+        }
+    }
+
     /// The kernel's lock, for this core.
     fn lock(&self) -> Result<Guard<'static, Shared, Halt>, Lost> {
         take_lock(self.shared, self.number, &self.patience, self.hw.cpu())
@@ -873,9 +931,19 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     #[cfg(feature = "test")]
                     held_split: (0, 0),
                     #[cfg(feature = "test")]
+                    step_least: u64::MAX,
+                    #[cfg(feature = "test")]
+                    held_over: 0,
+                    #[cfg(feature = "test")]
+                    over: [(By::Trap(0, 0), 0, 0, 0); 6],
+                    #[cfg(feature = "test")]
+                    busiest: (By::Trap(0, 0), 0, 0, 0),
+                    #[cfg(feature = "test")]
                     held_idle_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
                     most_zeroed: 0,
+                    #[cfg(feature = "test")]
+                    most_waited: 0,
                     #[cfg(feature = "test")]
                     open: [0; 3],
                     #[cfg(feature = "test")]
@@ -1436,6 +1504,21 @@ impl Stop for Halt {
     }
 }
 
+/// The kinds of entry [`Shared::kinds`] counts apart: a trap, the
+/// core's timer, another core's asking and the rest, each by whether
+/// the core goes back to the thread it came from.
+#[cfg(feature = "test")]
+const KINDS: [&str; 8] = [
+    "trap, same thread",
+    "trap, another",
+    "timer, same thread",
+    "timer, another",
+    "asked, same thread",
+    "asked, another",
+    "other, same thread",
+    "other, another",
+];
+
 /// The line when a core would leave the kernel with its lock.
 const HELD: &str = "the core would leave the kernel with the kernel's lock held";
 
@@ -1643,6 +1726,10 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 answered: [0; 64],
                 #[cfg(feature = "test")]
                 measured: test::Measured::NONE,
+                #[cfg(feature = "test")]
+                kinds: [[0; 5]; 8],
+                #[cfg(feature = "test")]
+                traps: [[0, 0, u64::MAX]; 7],
             }),
         )
     };
@@ -1676,9 +1763,19 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_split: (0, 0),
                 #[cfg(feature = "test")]
+                step_least: u64::MAX,
+                #[cfg(feature = "test")]
+                held_over: 0,
+                #[cfg(feature = "test")]
+                over: [(By::Trap(0, 0), 0, 0, 0); 6],
+                #[cfg(feature = "test")]
+                busiest: (By::Trap(0, 0), 0, 0, 0),
+                #[cfg(feature = "test")]
                 held_idle_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
                 most_zeroed: 0,
+                #[cfg(feature = "test")]
+                most_waited: 0,
                 #[cfg(feature = "test")]
                 open: [0; 3],
                 #[cfg(feature = "test")]
@@ -2064,6 +2161,13 @@ fn user(
         Entry::Interrupt(vector) => By::Interrupt(u64::from(vector)),
     };
     local.hw.arrive(taken);
+    #[cfg(feature = "test")]
+    let ran_before = shared
+        .booted
+        .kernel
+        .running(local.number)
+        .ok()
+        .and_then(|r| r.thread);
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     // An interrupt that asks this core may only have been to wake
     // it, sent while its idle word was still set and taken after
@@ -2072,6 +2176,10 @@ fn user(
     let asked = matches!(shared.booted.kernel.is_asked(local.number), Ok(true));
     #[cfg(feature = "test")]
     let zeroed_at = shared.booted.kernel.mem().zeroed();
+    #[cfg(feature = "test")]
+    let mut touched_at = shared.booted.kernel.mem().touched();
+    #[cfg(feature = "test")]
+    let most = shared.booted.kernel.most_owed();
     #[cfg(feature = "test")]
     let mut looks = 0u32;
     #[cfg(feature = "test")]
@@ -2105,6 +2213,10 @@ fn user(
         )
     };
     #[cfg(feature = "test")]
+    let done_at = local.hw.cpu().time();
+    #[cfg(feature = "test")]
+    let straight = !matches!(went, Ok(Went::Waiting(_)));
+    #[cfg(feature = "test")]
     if of_device {
         let answered = local.hw.cpu().time();
         shared.measured.before.add(asked_at.wrapping_sub(since));
@@ -2117,12 +2229,21 @@ fn user(
     // between its looks, for as long as a core waits for the lock.
     let mut went = went;
     let mut wait = None;
+    #[cfg(feature = "test")]
+    let mut let_go_at = None;
     if matches!(went, Ok(Went::Waiting(_))) {
         local.waited = local.waited.saturating_add(1);
     }
     while let Ok(Went::Waiting(pending)) = went {
         #[cfg(feature = "test")]
         let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
+        #[cfg(feature = "test")]
+        let touched = shared
+            .booted
+            .kernel
+            .mem()
+            .touched()
+            .wrapping_sub(touched_at);
         drop(shared);
         // The hold ends where the lock is let go: what a test image
         // then writes to the serial line is not in it.
@@ -2134,6 +2255,7 @@ fn user(
             local.most_zeroed = local.most_zeroed.max(zeroed);
             let before = local.held_split.1;
             local.held_split = split(local.held_split, zeroed, now.wrapping_sub(since));
+            local.weigh(entered_by, (zeroed, touched), now.wrapping_sub(since), most);
             if local.held_split.1 > before {
                 local.held_idle_by = entered_by;
             }
@@ -2149,6 +2271,7 @@ fn user(
         #[cfg(feature = "test")]
         {
             looks = looks.saturating_add(1);
+            let_go_at = let_go_at.or(Some(now));
         }
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
         if !wait.goes_on(now) {
@@ -2159,6 +2282,11 @@ fn user(
             .lock()
             .map_err(|why| lost(serial, why, local.number))?;
         since = local.hw.cpu().time();
+        // Other cores had the memory since.
+        #[cfg(feature = "test")]
+        {
+            touched_at = shared.booted.kernel.mem().touched();
+        }
         // A core that has a call under way takes no interrupt: the
         // kernel is told of a device's only by a core with nothing
         // of its own to finish (review finding C-H5-34).
@@ -2172,6 +2300,11 @@ fn user(
             cores,
             pending,
         );
+    }
+    #[cfg(feature = "test")]
+    if let Some(at) = let_go_at {
+        let waited = local.hw.cpu().time().wrapping_sub(at);
+        local.most_waited = local.most_waited.max(waited);
     }
     if local.hw.broken() == Some(columen_hal::x86_64::Broken::CounterMoved) {
         return Err(MOVED);
@@ -2294,6 +2427,50 @@ fn user(
     }
     #[cfg(feature = "test")]
     let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
+    #[cfg(feature = "test")]
+    let touched = shared
+        .booted
+        .kernel
+        .mem()
+        .touched()
+        .wrapping_sub(touched_at);
+    #[cfg(feature = "test")]
+    if straight && zeroed == 0 {
+        let runs = shared
+            .booted
+            .kernel
+            .running(local.number)
+            .ok()
+            .and_then(|r| r.thread);
+        let base = match entry {
+            Entry::Call => 0,
+            Entry::Interrupt(columen_hal::x86_64::TIMER_VECTOR) => 2,
+            Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) => 4,
+            _ => 6,
+        };
+        let kernel = done_at.wrapping_sub(asked_at);
+        if base == 0 && runs != ran_before {
+            let number = usize::try_from(asked_for(columen_abi::x86_64::TRAP)).unwrap_or(0);
+            if let Some([count, sum, least]) = shared.traps.get_mut(number) {
+                *count = count.wrapping_add(1);
+                *sum = sum.wrapping_add(kernel);
+                *least = kernel.min(*least);
+            }
+        }
+        let out = local.hw.cpu().time();
+        let parts = [
+            1,
+            since.wrapping_sub(came),
+            asked_at.wrapping_sub(since),
+            kernel,
+            out.wrapping_sub(done_at),
+        ];
+        if let Some(sums) = shared.kinds.get_mut(base + usize::from(runs != ran_before)) {
+            for (sum, part) in sums.iter_mut().zip(parts) {
+                *sum = sum.wrapping_add(part);
+            }
+        }
+    }
     drop(shared);
     // The hold ends here, before a test image writes what it
     // measured: those lines took the serial line's time, not the
@@ -2311,6 +2488,7 @@ fn user(
         local.most_zeroed = local.most_zeroed.max(zeroed);
         let before = local.held_split.1;
         local.held_split = split(local.held_split, zeroed, held);
+        local.weigh(entered_by, (zeroed, touched), held, most);
         if local.held_split.1 > before {
             local.held_idle_by = entered_by;
         }
@@ -2390,6 +2568,19 @@ fn finish(local: &mut Local) -> ! {
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
+    #[cfg(feature = "test")]
+    let kinds = local.lock().ok().map(|shared| (shared.kinds, shared.traps));
+    // What was run past budgets and is owed by nobody, on all cores,
+    // and the most of one such run that is owed.
+    #[cfg(feature = "test")]
+    let forgiven = local.lock().ok().map(|shared| {
+        let k = &shared.booted.kernel;
+        let cores = u32::try_from(local.facts.processors).unwrap_or(0);
+        let sum = (0..cores).fold(0u64, |sum, core| {
+            sum.saturating_add(k.forgiven(core).unwrap_or(u64::MAX))
+        });
+        (sum, k.most_owed())
+    });
     // How many calls met a server of a lower level than their own.
     #[cfg(feature = "test")]
     let below = local
@@ -2440,6 +2631,34 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
+        let (kinds, traps) = kinds.unwrap_or(([[0; 5]; 8], [[0; 3]; 7]));
+        for (name, k) in KINDS.iter().zip(kinds) {
+            let each = |sum: u64| sum.checked_div(k[0]).unwrap_or(0);
+            serial.text("columen: TEST entries: ");
+            serial.text(name);
+            for (what, n) in [
+                (": count ", k[0]),
+                (", each on average waited ", each(k[1])),
+                (", way in ", each(k[2])),
+                (", kernel ", each(k[3])),
+                (", way out ", each(k[4])),
+            ] {
+                serial.text(what);
+                serial.decimal(n);
+            }
+            serial.text("\n");
+        }
+        for (number, [count, sum, least]) in (0u64..).zip(traps).filter(|(_, t)| t[0] != 0) {
+            serial.text("columen: TEST traps to another thread: number ");
+            serial.decimal(number);
+            serial.text(", count ");
+            serial.decimal(count);
+            serial.text(", kernel ");
+            serial.decimal(sum.checked_div(count).unwrap_or(0));
+            serial.text(" on average, the least ");
+            serial.decimal(least);
+            serial.text("\n");
+        }
         serial.text("columen: TEST the kernel's lock was held for at most ");
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
@@ -2456,6 +2675,42 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" counts by an entry that zeroed a whole step, and ");
         serial.decimal(local.held_split.1);
         serial.text(" by one that zeroed nothing\n");
+        // The bound on what a run past a budget costs is to be no
+        // less than the kernel's own longest work, or a thread could
+        // have the difference for nothing. The least of those holds
+        // is without what a hypervisor added to the others.
+        let most = forgiven.map_or(0, |(_, most)| most);
+        serial.text(if local.step_least <= most {
+            "columen: TEST a whole step is held for "
+        } else {
+            "columen: TEST FAILED a whole step is held for "
+        });
+        serial.decimal(local.step_least);
+        serial.text(" counts at least, and ");
+        serial.decimal(u64::from(local.held_over));
+        serial.text(" holds were longer than the ");
+        serial.decimal(most);
+        serial.text(" a run past a budget costs\n");
+        let told = local
+            .over
+            .iter()
+            .take(usize::try_from(local.held_over).unwrap_or(0))
+            .map(|of| ("a hold longer than that", of));
+        for (what, (by, held, touched, ended)) in
+            core::iter::once(("the most work in one hold", &local.busiest)).chain(told)
+        {
+            serial.text("columen: TEST ");
+            serial.text(what);
+            serial.text(": ");
+            by.say(&mut serial);
+            serial.text(", ");
+            serial.decimal(*touched);
+            serial.text(" accesses in ");
+            serial.decimal(*held);
+            serial.text(" counts, up to the count ");
+            serial.decimal(*ended);
+            serial.text("\n");
+        }
         serial.text("columen: TEST the one that zeroed nothing was ");
         local.held_idle_by.say(&mut serial);
         serial.text("\n");
@@ -2474,7 +2729,10 @@ fn finish(local: &mut Local) -> ! {
         if let Some(answered) = answered {
             serial.text("columen: TEST ");
             serial.decimal(u64::from(local.waited));
-            serial.text(" calls waited for other cores to forget what they took away");
+            serial
+                .text(" calls waited for other cores to forget what they took away, for at most ");
+            serial.decimal(local.most_waited);
+            serial.text(" counts");
             for (core, count) in (0u64..).zip(answered).filter(|(_, n)| *n != 0) {
                 serial.text("; core ");
                 serial.decimal(core);
@@ -2531,6 +2789,13 @@ fn finish(local: &mut Local) -> ! {
             serial.text("columen: TEST a budget was run past its end by ");
             serial.decimal(late.1);
             serial.text(" counts at most\n");
+            if let Some((gone, most)) = forgiven {
+                serial.text("columen: TEST of what budgets were run past their ends, ");
+                serial.decimal(gone);
+                serial.text(" counts are owed by nobody, and ");
+                serial.decimal(most);
+                serial.text(" at most of one run\n");
+            }
             serial.text("columen: TEST ");
             serial.decimal(early);
             serial.text(" interrupts of a timer came before the count it was set for, by ");

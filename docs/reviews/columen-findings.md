@@ -7170,5 +7170,179 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   stand). 19 are found by the new walk, the lost owner of a revoke among them. **Not found
   by any host test: `SetTrapPage` that forgets the entry it is given.** A page is registered
   once for good, a thread that traps has one, and no world has a second address space with a
-  page to register. Owed.
+  page to register. Owed; built since (C-W-4, below).
 
+### The bound on what an overrun costs, and cheaper entries (2026-12-28; the bound and the speed reviewed, what was asked for after not yet)
+
+- **C-B-14 (Medium, the reviewer's and the cells' thread's), built:** what is run past a budget
+  came off the next ones whatever it was, so a pause of the host's in a deadline thread's turn
+  kept that thread off its core for about three times the pause. One overrun is owed 150 µs at
+  most now; the rest is counted (`Kernel::forgiven`, one count for each core, in the boot test's lines) and
+  owed by nobody. The bound is on one overrun and not on the sum, since two cores can count
+  on one context for a moment. The model has the same rule (`State::owe_at_most`), every
+  third world of the budgets' walk runs with a bound of nought to three counts, and two
+  tests with fixed steps cover a pause and two cores that both run over. Six plants (no bound,
+  half of it, a bound on the sum, nothing counted, all counted, the boot sets none): all
+  found. **What it gives away:** a thread that makes a call longer than the bound as its
+  budget ends has the difference for nothing. The longest hold measured is 0.1 ms.
+  In the software machine, where the kernel is some twenty times slower, that happens all
+  the time, and shares measured there are looser than they were.
+- **C-B-14, what the reviewer asked for after that, built:** the bound is the larger of 150 µs
+  and sixteen steps of zeroing as the boot measures one, both printed; the invariant is written
+  down (kernel spec §8.2, point 3a) and a test image compares its own shortest hold with a
+  whole step zeroed with the bound, loud if it is longer; what nobody owes is counted for
+  each context too and is the fourth word of `SchedContext.Consumed`.
+- **C-B-15 (Medium until shown, the reviewer's):** three holds of the lock longer than the
+  bound in the cells' boot under KVM: the host's, or the kernel's? A test image counts now how
+  often the kernel read or wrote its memory in each hold, and says for the first six that were
+  too long which entry it was, how long, and that count; and the same for the hold with the
+  most work. In the software machine the longest had 700 to 1,400 accesses, the work of any
+  short call, while the busiest hold, 8,000 accesses, took a third less than the bound: those
+  were first times of an entry, which that machine translates then. The claim that a step of
+  zeroing is the longest work was wrong all the same: a receive that sends 32 callers away
+  is (17,000 accesses, a host test's figure), so the bound is sixteen steps and not eight. Under
+  KVM (057d1d305, girivs-ubuntu, all checks passed): in one boot of the cells' test two holds
+  were too long, 596 accesses in 828,960 counts (a `Yield`) and 1,793 in 946,528, beside the
+  busiest hold of that boot with 7,898 in 178,992; in the next boot, and in the kernel's own,
+  none. So a hold is long by chance and not by its work: the processor was taken away.
+  That is inferred and was not seen: such holds are counted, and what they cost a budget past
+  the bound is forgiven, but they are not explained. Owed: at the next run under KVM, a trace
+  of the host's side (its scheduler, or KVM's exits) that has one of them in it. The
+  author's guess, that the host gave memory at its first use, was wrong: the boot with the two
+  long holds had all its memory given beforehand (`COLUMEN_VAAHANA_EXTRA`, which the cells'
+  script takes now), and the one without had none. On the reviewer's suggestion the lockstep
+  counts the words read, written and zeroed in every trap, call, fault, timer, request and look at a
+  queue of its several-core worlds, and stops at one above a quarter of the bound's 131,000:
+  the most of a trap in any walk is 2,138, so the claim no longer hangs on a clock. Its worlds are small;
+  the host test above has the longest entry. The plant the reviewer asked for in place of the
+  one that could not be seen, a `still_runs` that compares neither the count's words nor the
+  bound context, so that the recorded one is charged on, is found by 14 tests. Its last two
+  points, Low, built: the calls that walks make on the core directly are counted too (3,843
+  at the most), and the longest entry of each other kind of work made in steps has a host test
+  by its trap: 8,694 words for a step of zeroing, 1,740 for a CNode of the most slots, 6,620
+  for a round of a revoke that takes threads away. The receive's 17,000 stay the most.
+- **C-W-4 (Medium, the reviewer's), built:** `SetTrapPage` by its trap has two tests now, each
+  in a world with a second address space: in the host's rig the calling thread goes to live
+  in it and traps from outside its page, with an entry given and with none; in the lockstep
+  the call is made as a trap beside the model. A `SetTrapPage` that forgets the entry is
+  found by both.
+- **C-D8 (performance, the design thread's), measured and dropped (2026-12-28):** prove a header
+  once in a hold of the lock, and remember it until the kernel stores into it. Built with the
+  reviewer's conditions and its plants, on the understanding that it stays only if it takes 5%
+  or more off a switch between programs. Under KVM on the Ryzen 9 9900X, the cells' boot test,
+  three boots of each in turn: the kernel's part of a trap on to another thread 79,544 counts
+  without it and 79,108 with it (18.1 and 18.0 µs, 0.5%); of a trap back to the same thread
+  10,415 and 9,353 (10%, 0.24 µs). The host rig's 13% did not carry over: a switch between
+  programs meets cold memory, and computing a check is not what it waits for. It is out of the
+  code: a header is checked at each use, with nothing remembered.
+- **C-B-15, seen from the host's side in the same eight boots:** the longest hold of all, 887 µs,
+  has a wait of 841 µs of its processor's thread in the host's run queue (the host's `schedstat`,
+  read about every millisecond), the only wait of more than 0.2 ms any processor's thread had. Eight
+  others, of 159 to 550 µs with 484 to 1,687 accesses each, have none over 20 µs that was seen: what
+  held those is not the host's queue, and is not known. The most work done in one hold took 37 to 52 µs in
+  every boot, with 7,146 to 7,898 accesses. Owed: the host's trace of what stops the guest (its exits, its
+  interrupts) over one such hold.
+- **The predictor barrier, measured in the same runs:** without it (two boots of a build that
+  is on no branch's tip) the same trap takes 51,900 counts: the barrier and what it leaves cold are
+  6.2 µs of 18, 34%. It stays (it is what keeps one cell from steering another's
+  predictions); what is left to win is the 11.8 µs of the rest.
+- **C-SW-1 (performance, the cells' thread's measurement):** where 48 µs of a switch went, and
+  what was done about it, is in the hardware layer spec, §10zl. `Ram` keeps the range of
+  the last access; it is only ever a range of the free list, which does not change, and an
+  answer of no is never taken from it. `Ram` holds a `Cell` and so cannot be shared between
+  cores; the only thing that shares it is `Locked`, which gives it out under the lock.
+  `Header::body_of` refuses a header whose kind is not the one asked for, which a freed
+  header's never is (C-MM-1's rule stands). `runs_on` is asked anew in each `requeue`, after
+  the reserve and the lend have changed what they change, and is no part of what is charged:
+  that is the context the core recorded when it took the thread (C-B-2). Asking `runs_on`
+  before the reserve has changed things is found by four tests. Charging the context the
+  thread has now instead of the recorded one is not: an assertion that the two are alike
+  whenever there is anything to charge held in all walks, since whatever takes a running
+  thread's time counts first or stops the thread first.
+- **Eight plants** in this set (the entry of the trap page dropped; what nobody owes not
+  counted for the context, wiped by a lend, read from the core's sum; the bound without the
+  step, or of a step of nought; the two above): seven found, the eighth is the one that
+  changes nothing. The lend that wipes the count was found by no test at first: no walk lent
+  time that has a budget. Each walk with servers on their callers' time and with reserves
+  has worlds more now where all time has a small budget and the bound is nought to three.
+- **Of the build:** the ordinary kernel image, the one without tests, was over a frame bound
+  since before 6966c1c7f, and nothing built it. The bound for `_start` is 44 KiB now and the
+  boot test builds that image too. The state the cores share is held to its pages when the image
+  is built; one that outgrew them was found only as an image with its start code gone.
+- **C-SC-11, C-SC-12 (the reviewer's, on the design of the second SchedContext), built:** kernel
+  spec §8.4, core spec §4u. The pair is one for binding, lending, giving back and taking; the
+  link ends with `Unbind` of the first, with no time in either, and with a `Configure` of a first
+  that nobody has. Three things in the build are not as the note had them: the lending stack
+  names the current one and not the first; a held thread has the level of the one that is filled
+  first; the link also ends when the last holder is deleted or cannot take the pair back. The
+  walks with pairs, one with every budget small and one where they are lent, found four faults
+  before anything else did: a thread counted as joining a queue twice in one step, a waiting
+  core that the model told of a timer, the model's level read before the caller's wait was
+  written, and the count of what a timer ended in the test itself. The call graph check of the image
+  found a circle of calls.
+  Plants: 7 in the model and 26 in the core. The walks found all but four, for which there are two tests by
+  single steps now: a held thread that keeps its revoke, a turn that is not the pair's, an answer that
+  leaves the caller on the second, and a reserve that is one of a pair.
+  Under KVM at 4a7cb33d8, one boot of the kernel's test and two of the cells': 259 of 259, 145 of 145
+  twice; a trap on to another thread 80,100 counts, as before the change (79,500).
+- **C-SC-13 (Medium until shown, the reviewer's): the link shares the reserve's word.** It does, on
+  purpose: a context is never both. `SetReserve` refuses one of a pair, `SetSecond` a reserve in either
+  place, and the kind of what the word names says which it is, so that `cut` of a reserve finds no
+  pair and touches nothing. Now with tests: each of the three refusals left out is found, and the end
+  of a link that is not there leaves the reserve. From the same review, built: `sched::TIMED` has its own
+  name (the bit was shared on purpose, as the layout said); `trade` compares the Reply objects it renamed
+  with the depth of the lend and says `Corrupt` if they differ, and a pair changes places at the
+  depth limit in a host test. That a context of which nothing is left is current only while it is on the
+  timer and its thread held, and that the resting one is then used up too and ends no earlier, was an
+  invariant of the model already, asked of every state of every walk.
+- **C-SC-14 (Medium, the reviewer's fourth point), built:** a budget that ends while the thread's own call
+  waits for the other cores was forgiven beyond the bound of C-B-14, and nothing bounds such a
+  wait. What the call waited is owed in full now. It was so before the second SchedContext; what
+  changed there was only the model's claim. Plants, all found: a wait forgiven, one that goes on not
+  counted, the next thread owing the last one's, waits kept after a count, and for C-SC-13 a
+  reserve in either place of a link and a Reply object left with the old context. The boot tests print the
+  longest such wait: 0.08 ms under KVM on three cores (three boots at 7913420be, 259 of 259 and 145
+  of 145 twice), so within the bound of 0.15 ms there; it grows with the cores.
+  Open (Low): what an entry waits for the lock itself is in the overrun but under the
+  bound; with many cores that queue for it, it could be longer than the bound. Under KVM the mean is 0.04 µs with
+  the few cores the tests have.
+- **C-SC-15 (Medium until shown, the reviewer's), built:** the word for what a call waited meant the count
+  it waited from while the wait ran, and the counts waited after. Read as the other it would be
+  a debt of the machine's whole time, or none. Two words now, and the kernel says `Corrupt`
+  where they do not fit (core spec §4u). Tests: a wait looked at five times is counted once (unit test); by single
+  steps beside the model, a thread stopped by another core in the middle of its call's wait, which owes what it had waited
+  and no more when the wait goes on, and the next thread on that core, which owes
+  the bound for a pause and nothing of the wait. The walks have the rest: calls that come back `Preempted` after a
+  wait, and other cores' interrupts in it. A core that waits takes no timer interrupt. Seven plants
+  found, six by the comparison and the seventh, one wait counted twice, by the unit test, which is the only one that
+  can reach it. Closed by the reviewer at 8f366e944. Owed at the next KVM slot: the longest wait of a call on
+  as many cores as the machine gives, since it grows with them.
+  **Measured** (KVM, 4.4 GHz, 24 threads, b5b12ea1f, 30 waits in each boot): at most 0.61 ms on 3 cores,
+  0.57 on 8, 0.11 on 16, and 2.7 and 2.9 ms in two boots on 24, where the guest had every thread the host has.
+  So it did not grow with the cores as long as the host had some to spare, and one figure of a boot is mostly how long the host took to run
+  the processor that was asked: 0.08 ms was the longest on 3 in earlier boots. What the kernel's own part
+  is, a longest value under a host does not say. Owed: the sum beside the longest, for a mean, and a run on hardware. The rule
+  of C-SC-14 stands either way: a thread owes what its own call waited, also where that was the host's.
+- **Two requests of the scheduler cell (Low, 2026-12-28).** (1) *A read of the pair*, from its review finding
+  C-SC-16, built: the fifth word of `SchedContext.Consumed` says 0, 1 or 2. Compared with the model for both
+  contexts after every link made and ended in the walks, by the call in a host test, and in the root cell's tour on a boot.
+  (2) *One call for words and level*, not built: the scheduler can order the two calls so that nothing between them is
+  more than what it has admitted (kernel spec §8.4, "Words and level by two calls"), and what can be done outside
+  stays outside. It is open again if a case is found that this does not cover.
+
+### What a method answers, by its trap (2026-12-28, the rest of C-W-2, not reviewed)
+
+The walk of the methods by their traps left eight out: seven whose answer is words and `Mint`. A second
+walk, `what_methods_made_by_their_traps_answer_is_what_the_model_says`, makes them. One word is read from the
+caller's registers with its header (`Reply.Meeting`, `Reply.Lost`, `SchedControl.InterruptTime`); words in the
+message buffer (`ReadFaults`, `Consumed`, `ReadRegisters`) are put into what the harness says every buffer
+holds, so a word too many and a word in another thread's buffer are seen as well; `WriteRegisters` takes them from there
+and what the thread keeps is compared. With that every method there is code for is made by its trap beside
+the model, and the walks say so by name. The time of interrupts is the kernel's own count, since the
+model has no clock for it; the model says who may ask. A caller without a buffer (`NotConfigured`) is the host tests'.
+
+- **No difference between the kernel and the model was found.**
+- **Plants:** 11 slips in the trap code (one question answered as another, words or places changed over, a register
+  left out each way, the wrong register, no header, no badge). 8 were found at first. The other three needed what the walk did
+  not have: a caller held by the Reply object that is asked, interrupts that differ by core, and linked pairs. With those
+  all 11 are found.

@@ -170,6 +170,80 @@ is principle, not maturity.
   pro-path end-to-end latency tails. Both are the validation axis, deferred by the
   federation doc's own pitch order (Atrium-native axis first).
 
+## 6a. Busy threads no longer starve (as built, 2026-12-28)
+
+**Fault.** Three busy threads on one core (nice 0, -3, -6) under KVM: one held
+the core for 8 to 15 s and the others got nothing (the cells thread's weights
+load, `scripts/columen-cells-loads`). Over 3 free cores, 4 of 9 got nothing.
+It had three causes in `sys/kern/sched_laminar.c`:
+
+1. The per-CPU floor `ltdq_vtime` could fall in `tdq_choose`, so credit added
+   up, and `lag_cap` (1,000,000) was seconds of a core.
+2. A timeshare thread woken from a kernel sleep is added at its kernel sleep
+   priority. `laminar_is_timeshare()` then said no, so the bound and the CPU
+   move rule were skipped. That was the real cause for the cells load.
+3. `sched_laminar_affinity` did nothing, so a cpuset change never moved a
+   thread that never sleeps.
+
+**Rules now** (freebsd-src `atrium-os`, `d429f4ceb..c8b9d67f4`):
+
+- The floor only rises.
+- A thread's credit is bounded by `kern.sched.lag_slices` (default 1) slices
+  at its own weight, `laminar_lag_limit()`. `kern.sched.lag_cap` is only a
+  ceiling now.
+- A waking thread keeps its debt up to the same bound
+  (`kern.sched.keep_debt=1`; 0 is the old clamp to the floor). The debt is
+  bounded, unlike CFS: a thread can lose at most one slice to it.
+- Every CPU change (balancer, `sched_bind`, a wake or fork placed elsewhere)
+  rebases `v - from.floor + to.floor`, saturating at 0.
+- The rules go by the class (`laminar_keeps_vruntime`: `PRI_BASE(td_pri_class)
+  == PRI_TIMESHARE`), not by the thread's priority at that moment.
+- A cpuset change moves a queued or running thread as ULE does: re-add, or an
+  AST plus `IPI_PREEMPT`. `sched_bind` always takes the running branch.
+  `kern.sched.affinity_unmoved` counts switches where the picker still
+  returned a CPU the mask forbids.
+
+**Measured under KVM on girivs-ubuntu** (4 vCPU, `c8b9d67f4`; the fault runs
+are from the same host on the same day):
+
+| | before | after (3 runs) |
+|---|---|---|
+| weights, points off the weights in 100 s | 85.1 / 71.1 / 85.1 | 0.4 / 0.3 / 0.3 |
+| weights, empty 200 ms windows | 6 of 9 threads for 16-20 s | none |
+| weights-free, points off | 85.1 / 71.0 / 70.8 | 1.6 / 25.3 / 6.5 |
+| key wait, middle / 99th | 9 / 15-16 us | 9 / 15-16 us |
+| key-free keys lost | about a third | none |
+| audio-undeclared missed periods | 8 / 7196 / 3 | 3 / 9 / 12 |
+
+Sleeper beside a never-sleeper on one CPU, same nice, 20 s (one boot):
+busy 10.02 s, sleeper 9.96 s (`keep_debt=1`); 9.00 / 10.97 with
+`keep_debt=0`; 9.95 / 10.02 with `lag_slices=2`. The sleeper's longest
+wait is 173 ms with `keep_debt=1` and 102 ms with 0: about two slices, which
+is the bound (one slice of debt plus the slice that is running). Cpuset: two
+spinners moved onto CPU 1 while running got 5.02 and 4.98 s of a 10 s window.
+`affinity_unmoved` stayed 0.
+
+**Not claimed yet.**
+
+- Fairness for free threads. In weights-free run 2 the shares by table group
+  are uneven (25.3 off) with nobody starving, which points at the balancer's
+  placement, not at vruntime.
+- Single long gaps of about one and a half slices (15.7 ms on weights, 14.8 ms
+  on key-free, one run each) are not yet matched against balancer moves.
+- Open: a lane entity whose CPU leaves the cpuset mask (refuse or evict; it is
+  counted now).
+- A light waker (2 ms period, ~50 us of work, ~2.5% busy) beside two busy
+  threads on one CPU, 20 s, 10,000 wakes per run, one KVM boot with four runs:
+  lateness past the deadline p50 7 us, p99 10-17 us, p999 16-33 us, max
+  41-277 us, none over 1 ms. `lag_slices` 1 and 2 look alike, so the default
+  stays 1. A light sleeper waits far less than a slice, so no wake-preemption
+  path is needed for it. (`kern.sched.laminar.wake_preemptions` is under the
+  `laminar` node and was not read in that run.)
+  The larger maxima of runs 3 and 4 (277 and 227 us, against 49 and 41)
+  are unexplained, likely host noise under KVM. Read the preempt count
+  under its right name at the next boot.
+- Owed (Low): signed-difference compares for vruntime wrap.
+
 ## 7. References
 
 - `scratch/sched-sim/WHITEPAPER.md` — the cost-composition timeshare mechanism (sim).

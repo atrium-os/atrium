@@ -21,13 +21,16 @@
     clippy::must_use_candidate
 )]
 
+use columen_abi::arguments::NO_SLOT;
 use columen_abi::boot::{Contents, Header, Memory};
 use columen_abi::{
-    Access, Error as Status, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap,
+    pair, Access, Error as Status, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap,
 };
+use columen_rt::buffer::{Buffer, WORDS};
 use columen_rt::{Gate, Registers};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
 
 /// An object's number.
 pub type Id = usize;
@@ -154,6 +157,16 @@ pub struct Small {
     pub traps: Cell<u32>,
     /// How many traps there were in all.
     pub made: Cell<u32>,
+    /// Which SchedContext goes on on which (kernel spec §8.4).
+    pub pairs: RefCell<BTreeMap<Id, Id>>,
+    /// How many of those were ended by a call that says so.
+    pub parted: Cell<u32>,
+    /// The caller's message buffer, for what `SchedContext.Consumed`
+    /// says: of its words only the last, its place in a pair.
+    pub words: [AtomicU64; WORDS],
+    /// Every time a context was told, in the order of the calls, and
+    /// how many calls there had been.
+    pub told: RefCell<Vec<(Id, Time, u32)>>,
 }
 
 /// Whoever answers a `Call` through an endpoint, of which the badge is
@@ -207,6 +220,10 @@ impl Small {
             failed: Cell::new(None),
             traps: Cell::new(0),
             made: Cell::new(0),
+            pairs: RefCell::default(),
+            parted: Cell::new(0),
+            words: [const { AtomicU64::new(0) }; WORDS],
+            told: RefCell::default(),
         };
         for id in [ROOT, CLIENTS] {
             let cnode = object(ObjectType::CNode, 14, 0, None);
@@ -594,10 +611,23 @@ impl Small {
                 if budget > period {
                     return Err(Status::BadArgument);
                 }
+                let (id, core) = (sched.object, r.words[3] as u32);
                 let mut objects = self.objects.borrow_mut();
-                let time = &mut objects.get_mut(&sched.object).unwrap().time;
+                // A pair with no time in one of them is none, and
+                // neither is one whose first nobody has.
+                let is_in = |(a, z): (&Id, &Id)| *a == id || *z == id;
+                let bound = objects.values().any(|o| o.thread.time == Some(id));
+                let time = &mut objects.get_mut(&id).unwrap().time;
+                let mut pairs = self.pairs.borrow_mut();
+                let unheld = pairs.contains_key(&id) && time.bound == 0 && !bound;
+                if budget == 0 || unheld {
+                    pairs.retain(|a, z| !is_in((a, z)));
+                } else if pairs.iter().any(is_in) && time.core != core {
+                    return Err(Status::AlreadyMapped);
+                }
                 (time.budget, time.period) = (budget, period);
-                time.core = r.words[3] as u32;
+                time.core = core;
+                self.told.borrow_mut().push((id, *time, self.traps.get()));
                 Ok(())
             }
             Method::SchedControlSetPriority => {
@@ -610,10 +640,59 @@ impl Small {
                 let mut objects = self.objects.borrow_mut();
                 let time = &mut objects.get_mut(&sched.object).unwrap().time;
                 (time.level, time.most) = (level as u8, most as u8);
+                let told = (sched.object, *time, self.traps.get());
+                self.told.borrow_mut().push(told);
+                Ok(())
+            }
+            Method::SchedControlSetSecond => {
+                self.of_kind(at, ObjectType::SchedControl)?;
+                let context = |word| self.of_kind(self.resolve(word)?, ObjectType::SchedContext);
+                let first = context(r.words[0])?.object;
+                let mut pairs = self.pairs.borrow_mut();
+                if r.words[1] == NO_SLOT {
+                    if pairs.values().any(|z| *z == first) {
+                        return Err(Status::BadArgument);
+                    }
+                    if pairs.remove(&first).is_some() {
+                        self.parted.set(self.parted.get() + 1);
+                    }
+                    return Ok(());
+                }
+                let second = context(r.words[1])?.object;
+                let time = |id| self.objects.borrow()[&id].time;
+                let (a, z) = (time(first), time(second));
+                if first == second || a.core != z.core {
+                    return Err(Status::BadArgument);
+                }
+                let taken = |id| pairs.iter().any(|(a, z)| *a == id || *z == id);
+                let objects = self.objects.borrow();
+                let kept = |id| objects.values().any(|o| o.thread.reserve == Some(id));
+                if taken(first) || taken(second) || z.bound != 0 || kept(first) || kept(second) {
+                    return Err(Status::AlreadyMapped);
+                }
+                if a.budget == 0 || z.budget == 0 {
+                    return Err(Status::NotConfigured);
+                }
+                pairs.insert(first, second);
+                Ok(())
+            }
+            Method::SchedContextConsumed => {
+                let sched = self.of_kind(at, ObjectType::SchedContext)?.object;
+                let pairs = self.pairs.borrow();
+                let place = if pairs.contains_key(&sched) {
+                    pair::FIRST
+                } else if pairs.values().any(|z| *z == sched) {
+                    pair::SECOND
+                } else {
+                    pair::NONE
+                };
+                let buffer = Buffer::over(&self.words);
+                buffer.put_word(4, place).unwrap();
                 Ok(())
             }
             Method::SchedContextUnbind => {
                 let sched = self.of_kind(at, ObjectType::SchedContext)?.object;
+                self.pairs.borrow_mut().remove(&sched);
                 let mut objects = self.objects.borrow_mut();
                 let has = |o: &&mut Object| {
                     o.thread.time == Some(sched) || o.thread.reserve == Some(sched)

@@ -49,6 +49,8 @@ pub struct Scheduler {
     /// Its endpoint, without a badge and with the owner's right: other
     /// askers' ways are made from it.
     pub endpoint: Cap<Endpoint>,
+    /// The badge of `way`: the root task as an asker.
+    pub badge: u64,
     /// How many times there can be.
     pub times: u64,
     control: Control,
@@ -97,6 +99,25 @@ impl Control {
     ) -> Result<(), Error> {
         self.0.set_priority(k, sched, level, most)
     }
+
+    /// As the call of this name.
+    #[cfg(feature = "test-kernel")]
+    pub(crate) fn set_second<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        first: Cap<Sched>,
+        second: Option<Cap<Sched>>,
+    ) -> Result<(), Error> {
+        self.0.set_second(k, first, second)
+    }
+}
+
+/// The root task as an asker: any class, all times and all there is of
+/// a core. It does not say who is in front.
+fn own_badge() -> u64 {
+    let most = u8::try_from(TIMES).unwrap_or(u8::MAX);
+    let all = u8::try_from(MOST_DEADLINE).unwrap_or(0);
+    Asker::new(ASKER, &Class::ALL, most, all).badge()
 }
 
 impl Scheduler {
@@ -135,6 +156,37 @@ impl Scheduler {
         self.control.interrupt_time(k, core)
     }
 
+    /// Put other words into a time that it gave, which it does not
+    /// know of: the bad picker the loads are tried against, whose
+    /// slices it would never give.
+    ///
+    /// # Errors
+    /// The kernel's.
+    #[cfg(feature = "loads")]
+    pub(crate) fn configure<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        words: (u64, u64),
+        core: u32,
+    ) -> Result<(), Error> {
+        self.control.configure(k, sched, words, core)
+    }
+
+    /// Put a time that it gave at a level it has no class for.
+    ///
+    /// # Errors
+    /// The kernel's.
+    #[cfg(feature = "loads")]
+    pub(crate) fn raise<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        level: u8,
+    ) -> Result<(), Error> {
+        self.control.set_priority(k, sched, (level, level))
+    }
+
     /// Take it down for good, which only a test does.
     ///
     /// # Errors
@@ -168,10 +220,9 @@ impl<G: Gate> Root<'_, G> {
         let endpoint: Cap<Endpoint> = self.memory.make(&k, &mut self.slots, 0)?;
         let (way, way_at) = self.slots.take().ok_or(Error::NoSlot)?;
         let ask = Rights::WRITE.union(Rights::GRANT);
-        let most = u8::try_from(TIMES).unwrap_or(u8::MAX);
-        let all = u8::try_from(MOST_DEADLINE).unwrap_or(0);
-        let badge = Asker::new(ASKER, &Class::ALL, most, all).badge();
-        self.own.root.mint(&k, endpoint.slot(), way, ask, badge)?;
+        self.own
+            .root
+            .mint(&k, endpoint.slot(), way, ask, own_badge())?;
         self.run_scheduler(endpoint, Way(Cap::at(way_at)))
     }
 
@@ -257,25 +308,41 @@ impl<G: Gate> Root<'_, G> {
         Ok(Scheduler {
             way,
             endpoint,
+            badge: own_badge(),
             times,
             control,
         })
     }
 
     /// The parts of a core that are out before the scheduler gives
-    /// any: the servers' reserves, all on the root task's core, and
+    /// any: the servers' reserves there, and
     /// the whole of a core that does not run.
-    fn out_on(&self, core: u32) -> u32 {
-        if self.cores.left.checked_shr(core).unwrap_or(0) & 1 == 1 {
+    pub(crate) fn out_on(&self, core: u32) -> u32 {
+        if !self.runs(core) {
             return WHOLE;
         }
-        if core != self.own.core {
-            return 0;
-        }
-        [memory::RESERVE, loader::RESERVE, RESERVE]
+        let servers = [
+            (memory::MANAGER, memory::RESERVE),
+            (loader::LOADER, loader::RESERVE),
+            (SCHEDULER, RESERVE),
+        ];
+        let here = servers
             .iter()
-            .fold(0, |all, (budget, period)| {
-                parts(*budget, *period).saturating_add(all)
-            })
+            .filter(|(server, _)| self.reserve_core(*server) == core);
+        here.fold(0, |all, (_, (budget, period))| {
+            parts(*budget, *period).saturating_add(all)
+        })
+    }
+
+    /// The core a server's reserve is on: each on another, as far as
+    /// there are cores, so that no core has the worst case of all of
+    /// them (docs/spec/columen-scheduler.md §23). The scheduler's, which
+    /// is the smallest, is on the root task's.
+    pub(crate) fn reserve_core(&self, server: u64) -> u32 {
+        self.core_after(match server {
+            memory::MANAGER => 1,
+            loader::LOADER => 2,
+            _ => 0,
+        })
     }
 }

@@ -22,10 +22,10 @@ use columen_loader::client::{Asker, New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
-use columen_rt::arch::x86_64::{counter, nought_then};
+use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
 use columen_rt::cap::{
-    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Reply, Sched,
-    Space as SpaceKind, Thread, Untyped, OFFERED,
+    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Place, Reply,
+    Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
 };
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
@@ -33,8 +33,8 @@ use columen_rt::memory::{Space, Untypeds};
 use columen_rt::record::Given;
 use columen_rt::slots::Slots;
 use columen_rt::{Error, Gate, Registers};
-use columen_scheduler::client::{No as NoTime, State as Times};
-use columen_scheduler::{levels, Class};
+use columen_scheduler::client::{No as NoTime, State as Times, Way};
+use columen_scheduler::{levels, Asker as Asks, Class};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A gate that notes which methods and traps the kernel said yes to.
@@ -716,6 +716,8 @@ fn memory<G: Gate>(
         "two-cut-callers-wait-a-period",
         (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
     );
+    let kept = moved(root, soon);
+    said.check("moved-in-a-call-and-all-is-kept", kept == Ok(true));
 
     reserves(root);
 
@@ -948,6 +950,100 @@ fn two_cut<G: Gate>(
         && first < period / 2
         && second > period / 2
         && second < period.saturating_add(long.saturating_mul(2)))
+}
+
+/// A server whose reserve is on another core is called from this one,
+/// and the call given up in its middle; then it is called again at once.
+/// It ends the first call over there and is back here for the second,
+/// round after round, and has what it kept in a vector register and in
+/// memory each time, as this task has what it kept. That it was over
+/// there, every other round says: this task is above it and does not
+/// wait then, so that on this core the server would not go on.
+fn moved<G: Gate>(root: &mut Root<'_, Noted<G>>, soon: impl Fn() -> u64) -> Result<bool, Error> {
+    const CELL: u64 = 5;
+    const SERVES: u32 = 2;
+    const REPLY: u32 = 3;
+    /// What makes the probe do this.
+    const KEEPER: u64 = 4;
+    const ROUNDS: u64 = 16;
+    let k = root.k;
+    let change = Rights::READ.union(Rights::WRITE);
+    let mut server = None;
+    root.make_cell(CELL, 20, 3, |root, new| {
+        let serves: Cap<Endpoint> = new.memory.make(&k, &mut new.slots, 0)?;
+        let reply: Cap<Reply> = new.memory.make(&k, &mut new.slots, 0)?;
+        new.cnode.copy(&k, serves.slot(), SERVES, change)?;
+        new.cnode.copy(&k, reply.slot(), REPLY, change)?;
+        server = Some(serves);
+        let (budget, period) = root.counts((4000, 8000));
+        let plan = Plan {
+            number: CELL,
+            image: &PROBE,
+            memory_bits: 20,
+            stack_bits: 14,
+            slot_bits: 3,
+            time: Time::Reserve(budget, period),
+            given: &[(Given::Serves, SERVES, 0), (Given::Service, REPLY, KEEPER)],
+        };
+        root.fill(new, &plan)
+    })?;
+    let server = server.ok_or(Error::NoSlot)?;
+    let sched = root.cell(CELL).ok_or(Error::NoSlot)?.sched;
+    let ask = |word: u64, counts, deadline| {
+        let words = &[word, counts];
+        let call = Message {
+            label: 1,
+            words,
+            caps: &[],
+        };
+        ipc::call(&k, server, &call, deadline).map(|answer| {
+            let [odd, asked, ..] = answer.first;
+            (odd, asked == word)
+        })
+    };
+    // Once in peace: from its answer on it waits, and nobody runs on
+    // its reserve, which can go to its core.
+    let mut fine = ask(2, 0, soon()) == Ok((0, true));
+    let there = root.core_after(1);
+    root.give_time_on(sched, root.counts((4000, 8000)), there)?;
+    let long = root.counts((1000, 0)).0;
+    let me = root.own.thread;
+    me.set_priority(&k, levels::ROOT, me)?;
+    let (mut least, mut odd) = (u64::MAX, 0);
+    for n in 1..=ROUNDS {
+        let own = n.wrapping_mul(0x5851_f42d_4c95_7f2d);
+        let before = sched.consumed(&k)?;
+        hold(own);
+        let cut = ask(own ^ 1, long, counter().saturating_add(long / 4));
+        fine = fine && held() == own;
+        if n.is_multiple_of(2) {
+            let from = counter();
+            while counter().saturating_sub(from) < long.saturating_mul(2) {
+                core::hint::spin_loop();
+            }
+            least = least.min(sched.consumed(&k)?.since(before));
+        }
+        hold(!own);
+        let next = ask(own ^ 2, 0, soon());
+        fine = fine && held() == !own;
+        fine = fine && cut == Err(Error::Kernel(Status::TimedOut));
+        odd = next.map_or(u64::MAX, |(odd, _)| odd);
+        fine = fine && next == Ok((0, true));
+    }
+    me.set_priority(&k, 0, me)?;
+    root.take_down(CELL)?;
+    Line::new()
+        .text("root moved to")
+        .hex(there.into())
+        .text(" for")
+        .hex(least)
+        .text(" of")
+        .hex(long)
+        .text(" odd")
+        .hex(odd)
+        .say(k.gate);
+    // More than a look at the counter: a tenth of what was left.
+    Ok(fine && there != root.own.core && least > long / 13)
 }
 
 /// How much of the memory cell `number` is made from is left: it is
@@ -1383,8 +1479,9 @@ fn giving<G: Gate>(
             cores,
         })
     };
-    // Two eighths and a 32nd of this core are out, each rounded up.
-    let whole = free(0, 70, 0);
+    // A 32nd of this core is out, rounded up, and a tenth of every core
+    // is the front's: of 75.
+    let whole = free(0, 61, 0);
     let refused_now = root.give_time(Cap::at(bench.time), (0, 0));
     said.check(
         "scheduler-state",
@@ -1409,21 +1506,21 @@ fn giving<G: Gate>(
     };
     let ask = |k: &Kernel<'_, Noted<G>>, n, core| ask_of(&it, k, n, core);
     let given = ask(&k, 1, Some(here));
-    // 45 parts are one more than there are, and a number is given
+    // 36 parts are one more than there are, and a number is given
     // once. Both answers would come into an empty slot.
     let (spare, spare_at) = root.slots.take().ok_or(Error::NoSlot)?;
     let time = |n, budget, core| {
         let deadline = (n, Class::Deadline);
         it.way
-            .time(&k, deadline, (budget, milli), core, spare_at, soon())
+            .time(&k, deadline, (budget, period), core, spare_at, soon())
     };
-    let too_much = time(2, milli.saturating_mul(419) / 1000, Some(here));
-    let twice = time(1, milli / 4, None);
+    let too_much = time(2, milli.saturating_mul(70) / 10, Some(here));
+    let twice = time(1, milli, None);
     root.slots.give_back(spare);
     said.check(
         "time-is-given",
         given == Ok(here)
-            && state(&k, here) == free(26, 44, 1)
+            && state(&k, here) == free(26, 35, 1)
             && twice == Err(NoTime::Refused)
             && too_much == Err(NoTime::Limit),
     );
@@ -1448,7 +1545,7 @@ fn giving<G: Gate>(
     let some = part(&k);
     let changed = it
         .way
-        .change(&k, 1, (milli.saturating_mul(8), period), soon());
+        .change(&k, 1, (milli.saturating_mul(13) / 2, period), soon());
     let more = part(&k);
     let ended = it.way.end(&k, 1, &soon);
     let none = part(&k);
@@ -1460,20 +1557,23 @@ fn giving<G: Gate>(
     said.check("budget-is-kept", stays && (200..340).contains(&some));
     said.check(
         "time-is-changed",
-        changed == Ok(()) && (340..480).contains(&more),
+        changed == Ok(()) && (300..420).contains(&more) && more > some.saturating_add(30),
     );
     said.check("time-is-taken", ended == Ok(()) && none < 50);
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     said.check("time-is-free-again", state(&k, here) == whole);
 
-    // The core with the most room is another.
-    let given = ask(&k, 2, None);
+    // On another core, where one of the servers has its reserve.
+    let there = root.core_after(1);
+    let given = ask(&k, 2, Some(there));
     bench.start_on(root, false, &soon).map_err(not)?;
     let heard = root.next(None, soon());
     said.check(
         "cell-on-another-core",
-        given.is_ok_and(|core| core != here && state(&k, core) == free(26, 49, 1))
-            && state(&k, here) == free(0, 70, 1)
+        there != here
+            && given == Ok(there)
+            && state(&k, there) == free(26, 26, 1)
+            && state(&k, here) == free(0, 61, 1)
             && whole_probe(root, &heard, LOADED, 0b1110),
     );
     // It is ended by its time alone, before it is answered.
@@ -1543,6 +1643,8 @@ fn giving<G: Gate>(
         given == Ok(here) && whole_one && stays && above < 50 && beside > 500 && ended == Ok(()),
     );
 
+    in_front(said, root, bench, (&it, milli), &soon)?;
+
     // A deadline beside this task, which works without a pause at the
     // level of the programs that share, and calls the loader.
     let ask = |n| ask_of(&it, &k, n, Some(here));
@@ -1567,6 +1669,8 @@ fn giving<G: Gate>(
     );
     // And if this task is above it, it is late, and says so. (A call of
     // this task's would let it run: the servers are below it.)
+    // What the one before had is free when its period is over.
+    let over = quiet(root.next(None, counter().saturating_add(period)));
     let given = ask(5);
     let late = self::paced(root, bench, (milli.saturating_mul(3), period), 63, &soon);
     if let Err(e) = &late {
@@ -1576,7 +1680,7 @@ fn giving<G: Gate>(
     let ended = it.way.end(&k, 5, &soon);
     said.check(
         "a-late-one-is-seen",
-        given == Ok(here)
+        over && given == Ok(here)
             && late.is_ok_and(|(rounds, missed, _)| rounds == ROUNDS && missed > 0)
             && ended == Ok(()),
     );
@@ -1587,6 +1691,127 @@ fn giving<G: Gate>(
     }
     reserves(root);
     it.down(root)
+}
+
+/// A time in front (scheduler's note §22): its thread is an ordinary
+/// one until its asker is in front, and quick then for as long as its
+/// small budget goes, and never held when that is used.
+fn in_front<G: Gate>(
+    said: &mut Said<'_, Noted<G>>,
+    root: &mut Root<'_, Noted<G>>,
+    bench: &Bench,
+    (it, milli): (&Scheduler, u64),
+    soon: impl Fn() -> u64,
+) -> Result<(), Error> {
+    let (k, here) = (root.k, root.own.core);
+    let slice = milli.saturating_mul(5);
+    let ask = |n| {
+        let front = (n, Class::Front);
+        it.way
+            .time(&k, front, (slice, slice), Some(here), bench.time, soon())
+    };
+    // One that always has work takes the core from this task, which only
+    // lets others run: with the small budget alone it would be a tenth.
+    let given = ask(1);
+    bench.start_on(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    let whole_one = whole_probe(root, &heard, LOADED, 0b1110);
+    let stays = root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1));
+    // Other words, while the kernel has the two as a pair.
+    let slice = milli.saturating_mul(4);
+    let changed = it.way.change(&k, 1, (slice, slice), soon());
+    let own = root.own.thread;
+    own.set_priority(&k, levels::SHARED, own)?;
+    let beside = away(&k, milli.saturating_mul(200), milli / 2);
+    own.set_priority(&k, levels::ROOT, own)?;
+    let line = Line::new().text("root goes on").hex(beside);
+    line.text(" of 3e8").say(k.gate);
+    bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    let ended = it.way.end(&k, 1, &soon);
+    said.check(
+        "goes-on-past-its-small-budget",
+        given == Ok(here)
+            && whole_one
+            && refused(&stays, Status::TimedOut)
+            && changed == Ok(())
+            && beside > 500
+            && ended == Ok(()),
+    );
+
+    // The way of whoever says who is in front, and somebody who is.
+    let (slot, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let says = Asks::new(2, &[], 0, 0).choosing().badge();
+    let other = Asks::new(3, &[Class::Front], 0, 0).badge();
+    let ask_rights = Rights::WRITE.union(Rights::GRANT);
+    let root_slots = root.own.root;
+    root_slots.mint(&k, it.endpoint.slot(), slot, ask_rights, says)?;
+    let shell = Way(Cap::at(at));
+    said.check(
+        "nobody-puts-itself-in-front",
+        it.way.front(&k, Some(it.badge), soon()) == Err(NoTime::Refused)
+            && shell.front(&k, Some(says), soon()) == Err(NoTime::Refused)
+            && shell.front(&k, Some(other), soon()) == Ok(true),
+    );
+
+    // A quarter of a millisecond of work in every twenty, beside this
+    // task, which always has work and gives nobody a turn: once while
+    // another is in front, and then in front, which comes a period
+    // after it is said and without another call. The best of three: a
+    // machine that has something else to do for longer than the small
+    // budget has the cell go on beside this task, and wait for it.
+    let period = milli.saturating_mul(20);
+    let (mut fine, mut waited, mut quick) = (true, 0, u64::MAX);
+    for n in 2u64..6 {
+        // What the one before had is free when its period is over.
+        let over = root.next(None, counter().saturating_add(period));
+        fine = fine && refused(&over, Status::TimedOut);
+        let given = ask(n);
+        let dry = |root: &Root<'_, Noted<G>>| {
+            let has = root.cell(SCHEDULER).map(|cell| cell.sched.consumed(&k));
+            has.and_then(Result::ok).map_or(0, |has| has.emptied)
+        };
+        let before = dry(root);
+        let turn = n != 2;
+        if turn {
+            fine = fine
+                && shell.front(&k, Some(other), soon()).is_ok()
+                && shell.front(&k, Some(it.badge), soon()) == Ok(false);
+        }
+        let paced = paced(root, bench, (milli / 4, period), levels::SHARED, &soon);
+        let ended = it.way.end(&k, n, &soon);
+        fine = fine && given == Ok(here) && ended == Ok(());
+        let [rounds, missed, longest, odd, ..] = match paced {
+            Ok(words) => words,
+            Err(e) => {
+                said.why(&e);
+                fine = false;
+                break;
+            }
+        };
+        let line = Line::new().text("root front").hex(n).hex(missed);
+        // And how often the scheduler's reserve ran dry meanwhile.
+        let dry = dry(root).saturating_sub(before);
+        line.hex(longest).text(" dry").hex(dry).say(k.gate);
+        fine = fine && (rounds, odd) == (ROUNDS, 0);
+        if turn {
+            quick = quick.min(longest);
+            // The servers are above it: one of the loader's longest
+            // steps, some milliseconds in the software machine, comes
+            // first.
+            if quick < period {
+                break;
+            }
+        } else {
+            waited = longest;
+        }
+    }
+    said.check(
+        "quick-in-front-and-not-before",
+        fine && quick < period && waited > period.saturating_mul(4),
+    );
+    root_slots.delete(&k, slot)?;
+    root.slots.give_back(slot);
+    Ok(())
 }
 
 /// Say what each server used of its reserve, and how often that ran
@@ -1636,11 +1861,18 @@ fn paced<G: Gate>(
     // It is below the deadlines still, so the probe begins within this
     // period. Were it held up before that, it would begin after all the
     // work below, and wait for its periods while this task listens.
+    // One that shares is let go first, for the same reason.
+    let own = root.own.thread;
+    if level < levels::ROOT {
+        own.set_priority(&k, level, own)?;
+        for _ in 0..4 {
+            ipc::yield_now(&k);
+        }
+    }
     let begun = counter();
     while counter().saturating_sub(begun) < period {
         core::hint::spin_loop();
     }
-    let own = root.own.thread;
     own.set_priority(&k, level, own)?;
     let mut busy = true;
     let end = counter().saturating_add(period.saturating_mul(ROUNDS.saturating_add(2)));
@@ -2051,6 +2283,27 @@ fn tour<G: Gate>(
             && thread.set_priority(&k, 9, thread) == Ok(())
             && refused(&thread.set_priority(&k, 10, thread), Status::NoRights)
             && refused(&level((9, 3)), Status::BadArgument),
+    );
+    // Two times as a pair, for a share and what is over: neither can
+    // be handed on by itself, and the pair ends as it was made.
+    let share: Cap<Sched> = memory.make(&k, &mut slots, 0)?;
+    let over: Cap<Sched> = memory.make(&k, &mut slots, 0)?;
+    for sched in [share, over] {
+        root.give_time(sched, (1 << 20, 1 << 21))?;
+    }
+    let second = |to| {
+        let control = root.control.as_ref().ok_or(Error::NoSlot)?;
+        control.set_second(&k, share, to)
+    };
+    let places = || -> Result<_, Error> { Ok([share.consumed(&k)?.pair, over.consumed(&k)?.pair]) };
+    said.check(
+        "a-second-time",
+        refused(&second(Some(reserve)), Status::AlreadyMapped)
+            && second(Some(over)) == Ok(())
+            && refused(&thread.bind_sched(&k, over), Status::AlreadyMapped)
+            && places() == Ok([Some(Place::First), Some(Place::Second)])
+            && second(None) == Ok(())
+            && places() == Ok([None, None]),
     );
     let mut image = [0u64; columen_rt::buffer::IMAGE];
     for (n, word) in image.iter_mut().enumerate().take(16) {

@@ -10,7 +10,7 @@
 use crate::buffer::Buffer;
 use crate::{judged, Error, Gate, Registers};
 use columen_abi::arguments::{self, Word, NO_SLOT};
-use columen_abi::{Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
+use columen_abi::{pair, Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use core::marker::PhantomData;
 
 /// One message word of a method, by what it is.
@@ -586,6 +586,20 @@ pub struct Consumed {
     pub left: u64,
     /// How many times none were left of a budget.
     pub emptied: u64,
+    /// How many were run past its budgets that no later budget pays
+    /// for.
+    pub forgiven: u64,
+    /// Its place in a pair ([`Cap::set_second`]); `None` in none.
+    pub pair: Option<Place>,
+}
+
+/// The place of a SchedContext in a pair.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// It is the one that is bound and lent.
+    First,
+    /// It is what the first's thread goes on on.
+    Second,
 }
 
 impl Consumed {
@@ -600,8 +614,8 @@ impl Cap<Sched> {
     /// `SchedContext.Consumed`, through the caller's message buffer.
     ///
     /// # Errors
-    /// [`Error::NoBuffer`] without a buffer, before any trap; the
-    /// kernel's.
+    /// [`Error::NoBuffer`] without a buffer, before any trap;
+    /// [`Error::BadAnswer`] for a place there is not; the kernel's.
     pub fn consumed<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Consumed, Error> {
         let buffer = k.buffer.ok_or(Error::NoBuffer)?;
         k.done(self.slot, Method::SchedContextConsumed, &[])?;
@@ -609,6 +623,13 @@ impl Cap<Sched> {
             ran: buffer.word(0),
             left: buffer.word(1),
             emptied: buffer.word(2),
+            forgiven: buffer.word(3),
+            pair: match buffer.word(4) {
+                pair::NONE => None,
+                pair::FIRST => Some(Place::First),
+                pair::SECOND => Some(Place::Second),
+                other => return Err(Error::BadAnswer(other)),
+            },
         })
     }
 
@@ -670,6 +691,28 @@ impl Cap<SchedControl> {
                 Arg::Slot(sched.slot),
                 Arg::Value(u64::from(level)),
                 Arg::Value(u64::from(most)),
+            ],
+        )
+    }
+
+    /// `SchedControl.SetSecond`: a thread that has `first` goes on on
+    /// `second` when `first` is used up, or on nothing (kernel spec
+    /// §8.4).
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_second<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        first: Cap<Sched>,
+        second: Option<Cap<Sched>>,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::SchedControlSetSecond,
+            &[
+                Arg::Slot(first.slot),
+                Arg::SlotOrNone(second.map(|s| s.slot)),
             ],
         )
     }
@@ -1067,4 +1110,5 @@ pub const OFFERED: &[Method] = &[
     Method::SchedControlConfigure,
     Method::SchedControlInterruptTime,
     Method::SchedControlSetPriority,
+    Method::SchedControlSetSecond,
 ];

@@ -1,8 +1,8 @@
 #!/bin/sh
 #
 # PROVIDE: atrium_oobe
-# REQUIRE: FILESYSTEMS atrium_gpu_trial
-# BEFORE: LOGIN
+# REQUIRE: FILESYSTEMS atrium_gpu_trial atrium_platform
+# BEFORE: LOGIN atrium_jaild
 # KEYWORD: nojail
 #
 # First-boot account, home directory, Work persona, policy.toml, and scratch
@@ -10,7 +10,9 @@
 #
 # Checks non-symlink /var/db/atrium/oobe-pending.toml or
 # /var/db/atrium/oobe/oobe-pending.toml and runs
-# `/usr/local/bin/atrium-oobe --provision-account` before LOGIN/vestibulum.
+# `/usr/local/bin/atrium-oobe --provision-account` before LOGIN/vestibulum: it
+# leaves the marker for Ostiarius (made by atrium_platform), which starts under
+# jaild and opens the passcode screen when it finds it.
 
 . /etc/rc.subr
 

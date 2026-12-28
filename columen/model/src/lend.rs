@@ -164,14 +164,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.reserve_fits(holder)?;
         }
         let Some(caller) = caller else {
-            return Ok(());
+            return self.cut_if_free(sched);
         };
         let c = *self.obj(caller)?;
         if c.kind == Some(Kind::Thread) && c.caps != 0 && !c.dying && c.sched.is_none() {
             self.obj_mut(caller)?.sched = Some((sched, born));
             self.obj_mut(sched)?.sched = Some((caller, c.born));
         }
-        Ok(())
+        self.cut_if_free(sched)
     }
 
     /// Whether the thread runs on its reserve.
@@ -242,7 +242,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         let scap = self.written(sched, Kind::SchedContext)?;
         let s = *self.obj(scap.obj)?;
-        if t.reserve.is_some() || s.sched.is_some() || s.lent.is_some() || s.reserve.is_some() {
+        if t.reserve.is_some()
+            || s.sched.is_some()
+            || s.lent.is_some()
+            || s.reserve.is_some()
+            || s.second.is_some()
+        {
             return Err(Error::AlreadyMapped);
         }
         // A reserve without time would leave its thread where it is

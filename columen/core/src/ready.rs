@@ -49,7 +49,7 @@ impl<M: Mem> Kernel<M> {
     fn runs_somewhere(&self, thread: (u64, u64)) -> Result<bool, Fault> {
         for core in self.telling() {
             let block = self.block(core)?;
-            if self.run_of(block)?.is_some_and(|r| r.thread == thread) {
+            if self.run_thread(block)? == Some(thread) {
                 return Ok(true);
             }
         }
@@ -203,7 +203,7 @@ impl<M: Mem> Kernel<M> {
     /// tail otherwise.
     fn ready_join(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let front = match self.turn {
-            Some((of, on)) => of == core && self.bound_to(t)? == Some(on),
+            Some((of, on)) => of == core && self.has_of(t, on)?,
             None => false,
         };
         self.ready_insert(core, t, front)
@@ -285,6 +285,11 @@ impl<M: Mem> Kernel<M> {
         let Some(s) = Header::lookup(&self.mem, self.keys, on.0, on.1)? else {
             return Ok(());
         };
+        // Of a pair, whichever is current now.
+        let s = match s.second(&self.mem, self.keys)? {
+            Some(other) if self.rests(s)? => other,
+            _ => s,
+        };
         let Some(t) = s.sched(&self.mem, self.keys)? else {
             return Ok(());
         };
@@ -323,6 +328,10 @@ impl<M: Mem> Kernel<M> {
         };
         if let Some(core) = queued {
             self.ready_remove(core, t)?;
+            // One that joined in this very step has joined once.
+            if self.thread_load(t, thread::JOINED)? == self.entry {
+                self.unjoined(core)?;
+            }
         }
         let waits = self.unline(t)?;
         let word = self.thread_load(t, thread::RANK)?;
@@ -389,8 +398,8 @@ impl<M: Mem> Kernel<M> {
         }
         let now = t.ready_on(&self.mem)?;
         let mut want = None;
-        if self.can_run(t)? && !self.runs_somewhere(self.stamped(t)?)? {
-            if let Some(s) = t.sched(&self.mem, self.keys)? {
+        if let Some(s) = self.runs_on(t)? {
+            if !self.runs_somewhere(self.stamped(t)?)? {
                 want = Some(s.sched_core(&self.mem)?);
             }
         }
@@ -480,6 +489,7 @@ impl<M: Mem> Kernel<M> {
             return Err(Error::BadArgument.into());
         }
         self.time_stays(s, time)?;
+        self.pair_stays(s, time, Some(core))?;
         let was = self.endless_of(s)?;
         s.set_sched_core(&mut self.mem, core)?;
         self.sched_time(s, time)?;
@@ -532,6 +542,12 @@ impl<M: Mem> Kernel<M> {
             let counted = self.counted(t)?;
             self.set_count(block, counted)?;
             self.set_block_word(block, cb::SINCE, self.time)?;
+            // What the core waited for was another thread's call, or
+            // this one's before it had this budget.
+            if self.block_word(block, cb::WAITS_FROM)? != 0 {
+                return Err(Fault::Corrupt(block));
+            }
+            self.set_block_word(block, cb::WAITED, 0)?;
             // A core counts before it takes (`settle`), and a count
             // leaves nothing left out: counts left out here would be
             // kept from the budget of the thread it takes (review

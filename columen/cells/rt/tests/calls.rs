@@ -252,10 +252,14 @@ fn every_wrapper_writes_what_the_table_says() {
 
     let sc: Cap<cap::Sched> = Cap::at(on);
     words[2].store(9, Ordering::Relaxed);
+    words[3].store(4, Ordering::Relaxed);
+    words[4].store(columen_abi::pair::SECOND, Ordering::Relaxed);
     let consumed = cap::Consumed {
         ran: 3,
         left: 2,
         emptied: 9,
+        forgiven: 4,
+        pair: Some(cap::Place::Second),
     };
     assert_eq!(sc.consumed(&k), Ok(consumed));
     let less = cap::Consumed {
@@ -263,6 +267,14 @@ fn every_wrapper_writes_what_the_table_says() {
         ..consumed
     };
     assert_eq!((consumed.since(less), less.since(consumed)), (1, 0));
+    for (word, pair) in [
+        (columen_abi::pair::NONE, Ok(None)),
+        (columen_abi::pair::FIRST, Ok(Some(cap::Place::First))),
+        (3, Err(Error::BadAnswer(3))),
+    ] {
+        words[4].store(word, Ordering::Relaxed);
+        assert_eq!(sc.consumed(&k).map(|c| c.pair), pair);
+    }
     check(&gate, Method::SchedContextConsumed, &[]);
     sc.unbind(&k).unwrap();
     check(&gate, Method::SchedContextUnbind, &[]);
@@ -275,6 +287,13 @@ fn every_wrapper_writes_what_the_table_says() {
     );
     ctl.set_priority(&k, Cap::at(s(2)), 7, 40).unwrap();
     check(&gate, Method::SchedControlSetPriority, &[s(2).raw(), 7, 40]);
+    ctl.set_second(&k, Cap::at(s(2)), Some(Cap::at(s(3))))
+        .unwrap();
+    check(
+        &gate,
+        Method::SchedControlSetSecond,
+        &[s(2).raw(), s(3).raw()],
+    );
     ctl.interrupt_time(&k, 2).unwrap();
     check(&gate, Method::SchedControlInterruptTime, &[2]);
 

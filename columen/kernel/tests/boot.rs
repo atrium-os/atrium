@@ -2575,6 +2575,74 @@ mod first_cell {
         assert!(found.run && found.user && !found.write);
     }
 
+    /// A page of trap stubs registered by the trap (review finding
+    /// C-W-4), in an address space of its own that the thread then
+    /// goes to live in: from outside that page a trap is taken to the
+    /// entry the page was given, and is a fault where it was given
+    /// none.
+    #[test]
+    fn a_page_of_trap_stubs_has_the_entry_the_call_gave_it() {
+        use columen_abi::Access;
+        const AT: u64 = 0x40_0000;
+        for entry in [None, Some(0x7c0)] {
+            let mut w = runs();
+            let (untyped, thread) = (w.cell.from, w.thread_slot());
+            let grant = w.b.told.controls[2];
+            let [space, one, two, three, four, page, ticket] = w.free(7)[..] else {
+                panic!()
+            };
+            let kinds = [
+                (ObjectType::AddressSpace, 0, space),
+                (ObjectType::PageTable, 0, one),
+                (ObjectType::PageTable, 0, two),
+                (ObjectType::PageTable, 0, three),
+                (ObjectType::PageTable, 0, four),
+                (ObjectType::Frame, 12, page),
+            ];
+            for (kind, bits, to) in kinds {
+                let words = [u64::from(kind.raw()), bits, root(to)];
+                assert_eq!(w.call(untyped, Method::UntypedRetype, &words), 0);
+            }
+            for (level, table) in (1..).zip([one, two, three, four]) {
+                let vaddr = if level == 4 { AT } else { 0 };
+                let words = [root(table), vaddr, level];
+                let made = w.call(space, Method::AddressSpaceMapTable, &words);
+                assert_eq!(made, 0, "level {level}");
+            }
+            let run = AT | u64::from(Access::Exec.raw());
+            for (on, method, words) in [
+                (page, Method::FrameSeal, vec![]),
+                (
+                    grant,
+                    Method::ExecGrantEndorse,
+                    vec![root(page), root(ticket)],
+                ),
+                (page, Method::FrameMap, vec![root(space), run, root(ticket)]),
+                (
+                    space,
+                    Method::AddressSpaceSetTrapPage,
+                    vec![root(page), entry.map_or(u64::MAX, u64::from)],
+                ),
+                (thread, Method::ThreadSetSpace, vec![root(space)]),
+            ] {
+                assert_eq!(w.call(on, method, &words), 0, "{method:?}");
+            }
+            let object = cap(&w.b, space).unwrap().object;
+            let has = object.trap_page(w.b.kernel.mem()).unwrap().unwrap();
+            assert_eq!((has.address, has.dispatch), (AT, entry));
+            let yields = [(TRAP, Trap::Yield.raw())];
+            let (went, _) = w.enter(Entry::Call, AT + 2, &yields, |_| panic!());
+            assert_eq!(went, Went::Back);
+            // Where the page of the space it came from was.
+            let outside = match entry {
+                None => Went::Fault(Faulted::TrapOutsideTrapPage),
+                Some(_) => Went::Unbuilt("trap dispatch"),
+            };
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
+            assert_eq!(went, outside);
+        }
+    }
+
     /// A program reaches the calls about devices: a DMA domain is made
     /// by the IommuControl capability, and a machine whose kernel was
     /// given no groups has no device to issue, whatever number is
@@ -5067,6 +5135,102 @@ mod first_cell {
             w.b.kernel.lent_of(lent),
             Ok(Some((8, object(&w, of(DEEP, 3)))))
         );
+        // A second goes with it at that depth: used up, the first
+        // gives its place in the whole row to the second (kernel
+        // spec §8.4).
+        w.hw.depart(w.b.kernel.mem(), ninth).unwrap();
+        let first = w.slot(|c| c.object == lent);
+        let more = of(0, 1);
+        let second = object(&w, more);
+        NOW.with(|now| now.set(1000));
+        for (method, words) in [
+            (
+                Method::SchedControlConfigure,
+                vec![root(more), 300, 4000, 0],
+            ),
+            (
+                Method::SchedControlConfigure,
+                vec![root(first), 500, 2000, 0],
+            ),
+            (Method::SchedControlSetSecond, vec![root(first), root(more)]),
+        ] {
+            assert_eq!(w.call(control, method, &words), 0, "{method:?}");
+        }
+        NOW.with(|now| now.set(1500));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(time(&w, ninth), Some(second));
+        assert_eq!(w.b.kernel.lent_of(lent), Ok(None));
+        assert_eq!(
+            w.b.kernel.lent_of(second),
+            Ok(Some((8, object(&w, of(DEEP, 3)))))
+        );
+        for i in (0..DEEP - 1).chain([DEEP]) {
+            let through = w.b.kernel.lent_through(object(&w, of(i, 3)));
+            assert_eq!(through, Ok(Some(second)), "server {i}");
+        }
+    }
+
+    /// The longest entries of the other kinds of work made in steps,
+    /// each by its trap: memory zeroed, a CNode of the most slots
+    /// looked through for what is in it, and a revoke with more below
+    /// it than one entry takes away. None reads and writes more than
+    /// a quarter of the words the bound on what a run past a budget
+    /// costs stands for (review finding C-B-15).
+    #[test]
+    fn no_entry_of_work_made_in_steps_is_near_the_bound() {
+        use columen_abi::{ObjectType, MAX_CNODE_SLOTS, ZERO_STEP};
+        const BELOW: usize = 40;
+        let mut w = runs();
+        let blocks = &w.b.told.memory[..w.b.told.memory_count];
+        let block = blocks.iter().max_by_key(|m| m.bits).unwrap().slot;
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        let slots = w.free(3 + BELOW);
+        let (frame, wide, part) = (slots[0], slots[1], slots[2]);
+        // The call made again until it is done: how often it was, and
+        // the most words one entry read and wrote.
+        let made = |w: &mut Runs, slot: u32, method: Method, words: &[u64]| {
+            let touched =
+                |w: &Runs| w.m.memory.loads.get() + w.m.memory.stores.borrow().len() as u64;
+            let mut most = 0;
+            for entries in 1..=4096u32 {
+                let before = touched(w);
+                let answer = w.call(slot, method, words);
+                most = most.max(touched(w) - before);
+                if answer != error(Error::Preempted) {
+                    assert_eq!(answer, 0, "{method:?}");
+                    return (entries, most);
+                }
+            }
+            panic!("{method:?} is never done");
+        };
+        let retype = |kind: ObjectType, bits: u32, to: u32| {
+            [u64::from(kind.raw()), u64::from(bits), root(to)]
+        };
+        let bound = columen_kernel::MOST_OWED_STEPS * ZERO_STEP / 8;
+
+        let words = retype(ObjectType::Frame, 21, frame);
+        let zeroed = made(&mut w, block, Method::UntypedRetype, &words);
+        assert!(zeroed.0 >= 32 && zeroed.1 >= ZERO_STEP / 8, "{zeroed:?}");
+
+        let words = retype(ObjectType::CNode, MAX_CNODE_SLOTS.ilog2(), wide);
+        made(&mut w, block, Method::UntypedRetype, &words);
+        let scanned = made(&mut w, cnode, Method::CNodeDelete, &[u64::from(wide)]);
+
+        let words = retype(ObjectType::Untyped, 20, part);
+        made(&mut w, block, Method::UntypedRetype, &words);
+        for to in &slots[3..] {
+            let words = retype(ObjectType::Thread, 0, *to);
+            made(&mut w, part, Method::UntypedRetype, &words);
+        }
+        let revoked = made(&mut w, cnode, Method::CNodeRevoke, &[u64::from(part)]);
+        assert!(slots[3..].iter().all(|s| cap(&w.b, *s).is_none()));
+        assert!(revoked.0 > 1, "{revoked:?}");
+
+        println!("entries, most words: zeroing {zeroed:?}, a CNode {scanned:?}, a revoke {revoked:?}; {bound} in the bound");
+        for (_, most) in [zeroed, scanned, revoked] {
+            assert!(most > 0 && most < bound / 4, "{most} of {bound}");
+        }
     }
 
     /// A receive on the reserve that is cut short, through the traps
@@ -5224,8 +5388,18 @@ mod first_cell {
         };
         assert_eq!(away(&w), 0);
 
-        // One entry sends 32 away and is out of steps.
+        // One entry sends 32 away and is out of steps. That is the
+        // most work of a call in steps, and the bound on what a run
+        // past a budget costs is to be above it on every machine: it
+        // is no less than so many steps of zeroing, and this reads
+        // and writes fewer words by far (review finding C-B-15).
+        let touched = |w: &Runs| w.m.memory.loads.get() + w.m.memory.stores.borrow().len() as u64;
+        let before = touched(&w);
         trap(&mut w, Trap::Recv, (door, reply));
+        let work = touched(&w) - before;
+        let bound = columen_kernel::MOST_OWED_STEPS * columen_abi::ZERO_STEP / 8;
+        println!("{work} words read and written, {bound} in the bound");
+        assert!(work > 32 * 100 && work < bound / 4, "{work} of {bound}");
         assert_eq!(status(&mut w, server), error(Error::Preempted));
         assert_eq!(away(&w), 32);
         assert_eq!(
@@ -5704,14 +5878,14 @@ mod first_cell {
         assert_eq!(w.call(own, Method::ThreadReadFaults, &[]), 0);
         assert_eq!(image(&w)[..3], [0, 0, 0xfeed]);
         // How long threads ran on a SchedContext, what is left of its
-        // budget and how often nothing was: three words. Nothing has
-        // run on this one.
+        // budget, how often nothing was, what nobody owes and its
+        // place in a pair: five words. Nothing has run on this one.
         assert_eq!(
             w.call(own, Method::SchedContextConsumed, &[]),
             error(Error::BadMethod)
         );
         assert_eq!(w.call(sched, Method::SchedContextConsumed, &[]), 0);
-        assert_eq!(image(&w)[..4], [0, 0, 0, 0xfeed]);
+        assert_eq!(image(&w)[..6], [0, 0, 0, 0, 0, 0xfeed]);
         // Nothing to whoever may not read it.
         let deaf = w.free(1)[0];
         let words = [root(sched), u64::from(deaf), send];
@@ -6549,6 +6723,110 @@ mod first_cell {
         );
     }
 
+    /// A SchedContext with a second (kernel spec §8.4), linked by the
+    /// call: the timer takes the core from the thread when the first
+    /// is used up, the next in the queue has its turn, and the thread
+    /// goes on on the second when that one yields, until that is used
+    /// up as well. What cannot be linked is refused by the call, and
+    /// the call with no second ends the link.
+    #[test]
+    fn a_thread_goes_on_on_its_second_budget_when_the_first_ends() {
+        use columen_abi::arguments::NO_SLOT;
+        use columen_abi::{pair, ObjectType};
+        use columen_kernel::given;
+        let mut w = runs();
+        let first = w.cell.thread;
+        let own = w.thread_slot();
+        let block = w.cell.from;
+        let slots = w.free(4);
+        let (thread, sched, more, page) = (slots[0], slots[1], slots[2], slots[3]);
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        for kind in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::SchedContext, more),
+            (ObjectType::Frame, page),
+        ] {
+            let made = [u64::from(kind.0.raw()), 0, root(kind.1)];
+            assert_eq!(w.call(block, Method::UntypedRetype, &made), 0);
+        }
+        let link = |w: &mut Runs, first: u32, second: u64| {
+            let words = [root(first), second];
+            w.call(control, Method::SchedControlSetSecond, &words)
+        };
+        assert_eq!(link(&mut w, sched, root(more)), error(Error::NotConfigured));
+        for (slot, budget, period) in [(sched, 500, 2000), (more, 300, 4000)] {
+            let words = [root(slot), budget, period, 0];
+            assert_eq!(w.call(control, Method::SchedControlConfigure, &words), 0);
+        }
+        for (method, words) in [
+            (Method::ThreadSetSpace, vec![root(space)]),
+            (Method::ThreadSetRoot, vec![root(cnode)]),
+            (Method::ThreadBindSchedContext, vec![root(sched)]),
+        ] {
+            assert_eq!(w.call(thread, method, &words), 0);
+        }
+        assert_eq!(link(&mut w, sched, root(sched)), error(Error::BadArgument));
+        // Which of a pair each is, in the last word of what is said
+        // of its time.
+        assert_eq!(w.call(own, Method::ThreadSetIpcBuffer, &[root(page)]), 0);
+        let places = |w: &mut Runs| {
+            let page = cap(&w.b, page).unwrap().object;
+            let body = page.body(w.b.kernel.mem()).unwrap().raw();
+            let at = body + (u64::from(columen_abi::buffer::MESSAGE) + 4) * 8;
+            [sched, more].map(|slot| {
+                w.m.memory.put_words(at, &[0xfeed]);
+                assert_eq!(w.call(slot, Method::SchedContextConsumed, &[]), 0);
+                w.m.memory.load(at)
+            })
+        };
+        assert_eq!(places(&mut w), [pair::NONE; 2]);
+        assert_eq!(link(&mut w, sched, root(more)), 0);
+        assert_eq!(places(&mut w), [pair::FIRST, pair::SECOND]);
+        assert_eq!(link(&mut w, more, root(sched)), error(Error::AlreadyMapped));
+        assert_eq!(link(&mut w, more, NO_SLOT), error(Error::BadArgument));
+        let unbound = w.call(more, Method::SchedContextUnbind, &[]);
+        assert_eq!(unbound, error(Error::NotMapped));
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let spins = cap(&w.b, thread).unwrap().object;
+        let times = [sched, more].map(|s| cap(&w.b, s).unwrap().object);
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let left = |w: &Runs| times.map(|t| w.b.kernel.left_of(t).unwrap());
+        let yields = [(TRAP, Trap::Yield.raw()), (CAPABILITY, 0), (TIMEOUT, 0)];
+        // At 1000 the thread runs on the first, to 1500.
+        for (from, end, now_left) in [
+            (1000, 1500, [Some(0), Some(300)]),
+            (1600, 1900, [Some(0), Some(0)]),
+        ] {
+            NOW.with(|now| now.set(from));
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
+            assert_eq!(went, Went::Back);
+            assert_eq!(on(&w), Some(spins));
+            assert_eq!(w.b.kernel.armed(0), Ok(Some(end)));
+            NOW.with(|now| now.set(end));
+            let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+            assert_eq!(went, Went::Back);
+            assert_eq!(on(&w), Some(first));
+            assert_eq!(left(&w), now_left);
+            assert_eq!(w.b.kernel.can_run(spins), Ok(end == 1500));
+        }
+        // Held until the first's period ends, which is the earlier.
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(2000)));
+        assert_eq!(w.b.kernel.sched_of(spins), Ok(Some(times[0])));
+        assert_eq!(link(&mut w, sched, NO_SLOT), 0);
+        assert_eq!(w.b.kernel.second_of(times[0]), Ok(None));
+        assert_eq!(places(&mut w), [pair::NONE; 2]);
+        assert!(w.b.kernel.filled_at(times[1]).unwrap().is_some());
+    }
+
     /// A thread with a budget that never calls the kernel: the
     /// timer takes the core from it when the budget ends, the next
     /// thread runs, and it is ready again when its period ends.
@@ -6697,6 +6975,21 @@ mod first_cell {
         assert_eq!(on(&w), Some(spins));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(3693)));
         assert_eq!(w.b.kernel.filled_at(time), Ok(None));
+        // The processor is somebody else's for 3000 counts as that
+        // budget ends. Of those the thread owes the bound and no
+        // more, and it has the next period with the rest of its
+        // budget (review finding C-B-14).
+        w.b.kernel.owe_at_most(100);
+        assert_eq!(w.b.kernel.forgiven(0), Ok(0));
+        NOW.with(|now| now.set(6693));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.overrun(0), Ok(3000));
+        assert_eq!(w.b.kernel.forgiven(0), Ok(2900));
+        assert_eq!(w.b.kernel.forgiven_on(time), Ok(2900));
+        assert_eq!(w.b.kernel.can_run(spins), Ok(true));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(400)));
+        assert_eq!(w.b.kernel.owes(time), Ok(Some(0)));
     }
 
     /// A waiting thread's time is moved to another core: its
@@ -7923,8 +8216,12 @@ fn fixed_table(port: u32, long: Option<u8>) -> Vec<u8> {
 fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
     let map = usual_map();
     let hz = 4_400_000_123u64;
+    // A step of zeroing is measured too, and the bound is of the
+    // larger of the two kinds.
+    let slow = std::cell::Cell::new(1_000);
     let with = |table: Option<Vec<u8>>, power: Option<(u16, u64, u64)>, leaf: bool| {
         let mut m = machine(&map, 2);
+        m.step_takes = slow.get();
         if let Some(table) = table {
             firmware_with(&m.memory, 2, true, &[table]);
         }
@@ -7934,6 +8231,17 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         }
         let (booted, log) = run(&mut m);
         let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+        // One run past a budget is owed 150 microseconds at most, or
+        // sixteen steps where those are longer; all of it where the
+        // kernel does not know how long that is.
+        let step = slow.get();
+        let of_time = |(hz, _): (u64, bool)| (hz * 3 / 20_000).max(16 * step);
+        let most = b.facts.time.map_or(u64::MAX, of_time);
+        assert_eq!(b.kernel.most_owed(), most);
+        let said = format!(
+            "columen: a step of zeroing takes {step} counts; a run past a budget costs {most} at most"
+        );
+        assert_eq!(log.contains(&said), b.facts.time.is_some());
         (b.facts.time, b.told.time_hz, m.clock_looks.get(), log)
     };
     // Measured: within a part in ten thousand, in two windows.
@@ -7957,6 +8265,9 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         (Some((3_000_000_000, false)), 3_000_000_000, 0)
     );
     assert!(log.contains("times a second, the processor says"));
+    slow.set(1_000_000);
+    with(Some(fixed_table(0x608, None)), Some((0x608, hz, 300)), true);
+    slow.set(1_000);
     // Under a hypervisor that says the rate: that, said so, and no
     // look at any clock; the root task is told it like any other.
     let mut m = machine(&map, 2);

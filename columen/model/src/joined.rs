@@ -221,6 +221,13 @@ pub enum KernelCall {
         dst: SlotRef,
         mask: Rights,
     },
+    /// `Copy` with a badge.
+    Mint {
+        src: SlotRef,
+        dst: SlotRef,
+        mask: Rights,
+        badge: u64,
+    },
     /// `Copy` that keeps the owner's right if the mask asks for it.
     CopyOwner {
         src: SlotRef,
@@ -509,6 +516,18 @@ pub enum KernelCall {
     Consumed {
         sched: SlotRef,
     },
+    /// `Reply.Meeting` (kernel spec §6.2c).
+    ReplyMeeting {
+        reply: SlotRef,
+    },
+    /// `Reply.Lost`.
+    ReplyLost {
+        reply: SlotRef,
+    },
+    /// `SchedControl.InterruptTime` of a core there is.
+    InterruptTime {
+        control: SlotRef,
+    },
     /// `Thread.Resume`.
     ResumeThread {
         thread: SlotRef,
@@ -546,6 +565,15 @@ pub enum KernelCall {
     BindSched {
         thread: SlotRef,
         sched: SlotRef,
+    },
+    /// `SchedControl.SetSecond` (kernel spec §8.4).
+    SetSecond {
+        /// The SchedControl capability.
+        control: SlotRef,
+        /// The SchedContext that names the other.
+        first: SlotRef,
+        /// The one it names from now on, or none.
+        second: Option<SlotRef>,
     },
     /// Set (`Some`) or clear a thread's reserve.
     SetReserve {
@@ -1106,6 +1134,9 @@ struct Record<const O: usize, const K: usize> {
     asked_iommu: bool,
     /// What the call returns when the wait is over.
     then: Progress,
+    /// The count from which on its core's wait has yet to be counted:
+    /// the one at which it was posted, or the last count since.
+    at: u64,
     /// Which record this is, of all that were ever posted.
     serial: u64,
 }
@@ -1354,6 +1385,10 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     since: [u64; K],
     /// Of the time since then, the counts that are not the thread's.
     uncounted: [u64; K],
+    /// And of the time since then, the counts for which the core
+    /// waited for the others in calls that are over (review finding
+    /// C-SC-14).
+    waited: [u64; K],
     /// For each core, the SchedContext with a budget that it read
     /// when it took the thread it runs, by object and birth stamp:
     /// what it charges. Kept until the core has counted after it
@@ -1421,6 +1456,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             armed: [None; K],
             retime: [false; K],
             since: [0; K],
+            waited: [0; K],
             uncounted: [0; K],
             counting: [None; K],
             stood_down: 0,
@@ -1510,6 +1546,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         self.caps.zero_step = bytes;
         Ok(())
+    }
+
+    /// [`State::owe_at_most`] of the state.
+    pub const fn owe_at_most(&mut self, counts: u64) {
+        self.caps.owe_at_most(counts);
     }
 
     /// The capability state.
@@ -1864,6 +1905,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 dst,
             } => caps.retype_step(untyped, kind, size_bits, &[dst]),
             KernelCall::Copy { src, dst, mask } => done(caps.copy(src, dst, mask)),
+            KernelCall::Mint {
+                src,
+                dst,
+                mask,
+                badge,
+            } => done(caps.mint(src, dst, mask, badge)),
             KernelCall::CopyOwner { src, dst, mask } => done(caps.copy_owner(src, dst, mask)),
             KernelCall::MakeDomain {
                 untyped,
@@ -2073,6 +2120,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             KernelCall::ReadFaults { thread } => done(caps.read_faults(thread).map(|_| ())),
             KernelCall::Consumed { sched } => done(caps.consumed(sched).map(|_| ())),
+            KernelCall::ReplyMeeting { reply } => done(caps.reply_meeting(reply).map(|_| ())),
+            KernelCall::ReplyLost { reply } => done(caps.reply_lost(reply).map(|_| ())),
+            KernelCall::InterruptTime { control } => done(caps.may_ask_interrupts(control)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
@@ -2094,6 +2144,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::SetReserve { thread, sched } => done(caps.set_reserve(thread, sched)),
+            KernelCall::SetSecond {
+                control,
+                first,
+                second,
+            } => done(caps.set_second(control, first, second)),
             KernelCall::SetPriority {
                 thread,
                 level,
@@ -2283,9 +2338,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let used = now.saturating_sub(*since).saturating_sub(*spent);
                 *since = now;
                 *spent = 0;
+                // What the call waited is the thread's own doing, also
+                // what it has waited by now of a wait that goes on.
+                let waited = self.waited.get_mut(core).ok_or(JoinError::Internal)?;
+                let record = self.records.get_mut(core).and_then(Option::as_mut);
+                let still = record.map_or(0, |r| {
+                    let more = now.saturating_sub(r.at);
+                    r.at = now;
+                    more
+                });
+                let own = waited.saturating_add(still);
+                *waited = 0;
                 let ended = self
                     .caps
-                    .charge_context(sched, born, used)
+                    .charge_context(sched, born, (used, own))
                     .map_err(|_| JoinError::Internal)?;
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
                 if ended {
@@ -2390,7 +2456,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // entry, and sets nothing) (one that stays, waiting in its call for
         // the others, sets it when that is over); another whose
         // earliest deadline this step made earlier is told, and sets
-        // its own when it hears.
+        // its own when it hears, unless it waits in a call as well.
         for core in 0..K {
             let want = self.wants(core);
             let stays = self.is_waiting(core);
@@ -2399,7 +2465,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if self.rules.arm_own && !stays {
                     *armed = want;
                 }
-            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a)) && self.rules.tell_timer {
+            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a))
+                && !stays
+                && self.rules.tell_timer
+            {
                 *self.retime.get_mut(core).ok_or(JoinError::Internal)? = true;
             }
         }
@@ -2525,6 +2594,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
         *self.uncounted.get_mut(core).ok_or(JoinError::Internal)? = 0;
+        *self.waited.get_mut(core).ok_or(JoinError::Internal)? = 0;
         *self.counting.get_mut(core).ok_or(JoinError::Internal)? =
             run.time.map(|(sched, born, ..)| (sched, born));
         *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
@@ -2898,6 +2968,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Err(JoinError::NotEnabled);
                 };
                 *place = None;
+                let now = self.caps.now();
+                let waited = self.waited.get_mut(core).ok_or(JoinError::Internal)?;
+                *waited = waited.saturating_add(now.saturating_sub(record.at));
                 if self.rules.hold_frames {
                     for m in record.mappings.iter().flatten() {
                         self.caps.let_go(m.frame).map_err(|_| JoinError::Internal)?;
@@ -3864,7 +3937,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// ([`State::consumed`]): with what the threads that cores run on
     /// it have used since those cores last counted.
     #[must_use]
-    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64)> {
+    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64, u64, Option<bool>)> {
         let born = self.caps.objs.get(usize::from(sched.0))?.born;
         let (ran, emptied) = self.caps.ran_on(sched)?;
         let since: u64 = (0..K)
@@ -3880,6 +3953,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             ran.saturating_add(since),
             left.saturating_sub(since),
             emptied,
+            self.caps.forgiven_on(sched)?,
+            self.caps.second_of(sched).map(|(_, first, _)| first),
         ))
     }
 
@@ -4094,6 +4169,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             iommu: device && self.rules.iommu_answers,
             asked_iommu: device && self.rules.iommu_answers,
             then,
+            at: self.caps.now(),
             serial: self.posted,
         };
         for held in self.tlbs.get_mut(core).ok_or(JoinError::Internal)? {

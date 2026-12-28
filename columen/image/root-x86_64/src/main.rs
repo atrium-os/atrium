@@ -885,6 +885,8 @@ mod test {
     const EDU_STORM: u64 = 0xa0;
     /// How many interrupts the storm that is left to run out has.
     const STORM: u32 = 200_000;
+    /// How many calls are made for the storm to begin, at most.
+    const STORM_LOOKS: u32 = 1 << 20;
     /// How many calls are made while the kernel measures.
     const ASKS: u32 = 512;
 
@@ -1210,6 +1212,13 @@ mod test {
                 .say(self.kernel);
             measure(self);
             write32(storm, u32::MAX);
+            // The device starts when it starts, which can be after
+            // as many calls as are measured: those are made once its
+            // first interrupt has been counted.
+            let cost = |d: &Driver| d.kernel.asked(handler, Method::IrqHandlerAck, &[]);
+            if !(0..STORM_LOOKS).any(|_| cost(self).1 > before.1) {
+                return Err((80, before.1.unwrap_or(0)));
+            }
             asks(self, 75)?;
             write32(storm, 0);
             Line::new()
@@ -2381,6 +2390,59 @@ mod test {
                 && again != ran,
             [away, ran, again.wrapping_sub(ran)],
         );
+        // With a second SchedContext (kernel spec §8.4) it goes on
+        // when the first is used up: this thread has the core back at
+        // the end of the first, the other runs at its next yield,
+        // on the second, and does not at the one after that. The
+        // call that would make a chain of the two is refused.
+        {
+            let more = free.wrapping_add(3);
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+            let link = |kernel: Kernel, first: u32, second: u64| {
+                let words = [at(first), second];
+                kernel.call(control, Method::SchedControlSetSecond, &words)
+            };
+            let made = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::SchedContext.raw()), 0, at(more)],
+                ),
+                kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(more), budget, period, here],
+                ),
+                link(kernel, sched, at(more)),
+            ];
+            let chain = link(kernel, more, at(sched));
+            let mut seen = [0u64; 3];
+            let start = now();
+            for place in &mut seen {
+                let _ = yields(kernel);
+                *place = spun(&words);
+            }
+            let took = now().wrapping_sub(start);
+            let cut = link(kernel, sched, NO_SLOT);
+            let ended = end(kernel);
+            let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(more)]);
+            let [first, second, third] = seen;
+            result(
+                kernel,
+                "second-budget-goes-on",
+                begun
+                    && ended
+                    && made == [0; 3]
+                    && chain != 0
+                    && [cut, gone] == [0, 0]
+                    && first != 0
+                    && second > first
+                    && third == second
+                    && took >= budget.saturating_mul(2),
+                [first, second, third],
+            );
+        }
         if let Some(core) = other {
             // The same on the other core, where it is alone: it runs
             // for its budget of every period and stands still for

@@ -151,6 +151,12 @@ pub mod op {
     /// `str user | str persona` → nothing. Unlock one named persona (unsealing
     /// its TPM persona secret if enrolled and reloading its Tessera key-group keys).
     pub const V_UNLOCK_PERSONA: u16 = 0x49;
+    /// `str user [| root[32]]` → nothing, `WRONG_ROOT` or `NO_STORE`. Is this the
+    /// user's passcode? Without one: does the user have a store (asked first, since
+    /// `V_KDF` leaves a file for any name)? No store is unlocked, and no persona
+    /// that was locked on its own comes back. Counted as a guess, like every op
+    /// that takes a passcode's key ([`crate::guess`]).
+    pub const V_VERIFY: u16 = 0x4a;
 
     /// The user, in Arca's trusted UI, grants an app-held item to its app:
     /// `str user | publisher[32] | str app_id | id[16]` → nothing.
@@ -835,6 +841,9 @@ pub mod status {
     pub const RECOVERY_REQUIRED: u8 = 15;
     /// TPM firmware advisory refuses device-bound signing keys (§4.6).
     pub const TPM_FIRMWARE_UNTRUSTED: u8 = 16;
+    /// Too many wrong passcodes in a row for this store: `u32 seconds` until the
+    /// next one is looked at ([`crate::guess`]).
+    pub const TOO_MANY_GUESSES: u8 = 17;
 }
 
 /// Validate a 4-byte little-endian frame length against `[min, MAX_FRAME]`.

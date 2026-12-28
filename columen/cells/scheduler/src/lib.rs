@@ -23,6 +23,11 @@
 //! budget, is done within the period, beside all that was given before
 //! and will be given after.
 //!
+//! **The front** (spec §22). A [`Class::Front`] time is two contexts: a
+//! small budget, and an ordinary shared one that its thread goes on
+//! with. The small one is above the shared class only while its asker
+//! is said to be in front, and on no core are two up in one period.
+//!
 //! In its root CNode the scheduler has one slot for each row of its
 //! books, with the context in it.
 #![no_std]
@@ -37,16 +42,17 @@ mod tests;
 
 use promise::{is_kept, Load};
 
-use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, LIMIT, REFUSED, STATE};
+use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, FRONT, LIMIT, REFUSED, STATE};
 use columen_abi::{Error as Status, Rights, SlotAddr, Taking, Transfer, FOREVER};
-use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply, Sched, SchedControl};
+use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Place, Reply, Sched, SchedControl};
 use columen_rt::ipc::{self, Heard, Incoming, Message};
 use columen_rt::memory::BUSY_TRIES;
 use columen_rt::{again, Error, Gate};
 
 /// How many parts a core has.
 pub const WHOLE: u32 = 100;
-/// The most parts of a core that go to deadlines, as in Laminar.
+/// The most parts of a core that go to deadlines, with the servers'
+/// reserves and the front.
 pub const MOST_DEADLINE: u32 = 75;
 /// How many times there are at most, of all askers.
 pub const TIMES: usize = 64;
@@ -72,6 +78,8 @@ pub mod levels {
     pub const BACKGROUND: u8 = 1;
     /// Of the shared class.
     pub const SHARED: u8 = 2;
+    /// Of the small budget of whoever is in front.
+    pub const FRONT: u8 = 3;
     /// Of the servers every program calls: above all programs that
     /// share, and below the deadlines, which they never keep waiting.
     pub const SERVERS: u8 = 4;
@@ -82,6 +90,10 @@ pub mod levels {
     /// The highest, for the shortest.
     pub const HIGHEST: u8 = 59;
 }
+/// How many levels are told in one go at a change of front, which may
+/// be on the scheduler's reserve (spec §22): what is left waits for
+/// the next.
+const MOST_LEVELS: u32 = 16;
 /// How many words a request has at most.
 pub const WORDS: usize = 5;
 /// How many steps of a revoke one `END` makes.
@@ -102,11 +114,19 @@ pub enum Class {
     Shared,
     /// What may be late: as shared.
     Background,
+    /// Shared, and in front of the others for a moment after each wait
+    /// while its asker is in front.
+    Front,
 }
 
 impl Class {
     /// All of them.
-    pub const ALL: [Class; 3] = [Class::Deadline, Class::Shared, Class::Background];
+    pub const ALL: [Class; 4] = [
+        Class::Deadline,
+        Class::Shared,
+        Class::Background,
+        Class::Front,
+    ];
 
     /// The class with this number in a message.
     #[must_use]
@@ -115,6 +135,7 @@ impl Class {
             0 => Some(Class::Deadline),
             1 => Some(Class::Shared),
             2 => Some(Class::Background),
+            3 => Some(Class::Front),
             _ => None,
         }
     }
@@ -126,6 +147,7 @@ impl Class {
             Class::Deadline => 0,
             Class::Shared => 1,
             Class::Background => 2,
+            Class::Front => 3,
         }
     }
 
@@ -135,9 +157,13 @@ impl Class {
             Class::Deadline => 1,
             Class::Shared => 2,
             Class::Background => 4,
+            Class::Front => 8,
         }
     }
 }
+
+/// The bit in a badge of who says which asker is in front.
+const CHOOSES: u8 = 16;
 
 /// Who asks, and what for at most. All of it is in the badge, so
 /// whoever hands out the way to the scheduler decides it, and the
@@ -148,7 +174,10 @@ pub struct Asker {
     /// askers all the same.
     pub number: u32,
     classes: u8,
+    /// Whether it says who is in front.
+    chooses: bool,
     /// How many times it has at most, in all classes and on all cores.
+    /// One of [`Class::Front`] counts as two.
     pub most: u8,
     /// How many parts of any one core it has at most for deadlines.
     pub parts: u8,
@@ -161,19 +190,30 @@ impl Asker {
         Asker {
             number,
             classes: classes.iter().fold(0, |all, class| all | class.bit()),
+            chooses: false,
             most,
             parts,
         }
     }
 
-    /// The badge that says so: the classes in the bits 0 to 2, the
-    /// most from bit 8 on, the parts from bit 16 on and the number in
+    /// The same, and it says who is in front ([`calls::FRONT`]).
+    #[must_use]
+    pub const fn choosing(self) -> Asker {
+        Asker {
+            chooses: true,
+            ..self
+        }
+    }
+
+    /// The badge that says so: the classes in the bits 0 to 3, whether
+    /// it says who is in front in bit 4, the most from bit 8 on, the parts from bit 16 on and the number in
     /// the upper half. The rest is nought.
     #[must_use]
     pub const fn badge(self) -> u64 {
         let n = self.number.to_le_bytes();
+        let chooses = if self.chooses { CHOOSES } else { 0 };
         u64::from_le_bytes([
-            self.classes,
+            self.classes | chooses,
             self.most,
             self.parts,
             0,
@@ -187,14 +227,15 @@ impl Asker {
     /// The asker with this badge, or none.
     #[must_use]
     pub const fn from_badge(badge: u64) -> Option<Asker> {
-        let [classes, most, parts, rest, a, b, c, d] = badge.to_le_bytes();
+        let [first, most, parts, rest, a, b, c, d] = badge.to_le_bytes();
         let number = u32::from_le_bytes([a, b, c, d]);
-        if number == 0 || classes & !7 != 0 || rest != 0 {
+        if number == 0 || first & !(15 | CHOOSES) != 0 || rest != 0 {
             return None;
         }
         Some(Asker {
             number,
-            classes,
+            classes: first & 15,
+            chooses: first & CHOOSES != 0,
             most,
             parts,
         })
@@ -221,6 +262,8 @@ pub struct Bounds {
     pub shared: u64,
     /// The longest slice in the background.
     pub background: u64,
+    /// The small budget of a time in front, and its period.
+    pub front: (u64, u64),
     /// The longest that the kernel can keep a thread from its core or
     /// leave it there beyond its budget: a hold of its lock, and the
     /// timer's lateness.
@@ -246,6 +289,7 @@ impl Bounds {
             deadline: micros(100_000),
             shared: micros(10_000),
             background: micros(2_000),
+            front: (micros(1_000), micros(10_000)),
             late,
         }
     }
@@ -266,11 +310,12 @@ impl Bounds {
         })
     }
 
-    /// The same for a time of any class.
+    /// The same for a time of any class. For the front it is what its
+    /// thread goes on with.
     fn load(&self, class: Class, (budget, period): (u64, u64)) -> Option<Load> {
         let level = match class {
             Class::Deadline => return self.deadline(budget, period),
-            Class::Shared => levels::SHARED,
+            Class::Shared | Class::Front => levels::SHARED,
             Class::Background => levels::BACKGROUND,
         };
         Some(Load {
@@ -284,7 +329,7 @@ impl Bounds {
     fn hold(&self, class: Class, budget: u64, period: u64) -> bool {
         let (longest, whole) = match class {
             Class::Deadline => (self.deadline, false),
-            Class::Shared => (self.shared, true),
+            Class::Shared | Class::Front => (self.shared, true),
             Class::Background => (self.background, true),
         };
         budget != 0
@@ -328,6 +373,9 @@ enum Stage {
     Live,
     /// It can only be ended.
     Ending,
+    /// The context a time in front goes on with. The row of that one
+    /// says how far both are.
+    Second,
     /// Ended, and its context is nobody's again. What it had of the
     /// core is still taken, until `Row::until`.
     Resting,
@@ -349,6 +397,8 @@ pub struct Row {
     name: u64,
     class: Class,
     core: u32,
+    /// The other of the two rows of a time in front.
+    other: Option<usize>,
     /// What it has of the core, if it is a deadline.
     parts: u32,
     /// What the kernel was told.
@@ -369,6 +419,7 @@ impl Row {
         name: 0,
         class: Class::Background,
         core: 0,
+        other: None,
         parts: 0,
         load: NOTHING,
         old_parts: 0,
@@ -423,6 +474,9 @@ pub struct Own<'a> {
     /// deadlines are not to have: the reserves of the servers there.
     /// All of them for a core that does not run.
     pub spoken: &'a [u32],
+    /// For each core, the parts set aside for the front. A core with
+    /// fewer than one such budget is has none.
+    pub front: &'a [u32],
     /// What a budget and a period can be.
     pub bounds: Bounds,
     /// The time counter now.
@@ -489,18 +543,45 @@ impl From<Error> for Why {
     }
 }
 
+/// Who is in front. Askers are named by their badges, and nought is
+/// nobody.
+#[derive(Clone, Copy, Debug)]
+struct Front {
+    /// Who is to be.
+    wish: u64,
+    /// Whose times are up, or are being put up.
+    up: u64,
+    /// From when on another's may be: a period after the last of those
+    /// before is down, or `None` while one of them may still be up.
+    from: Option<u64>,
+    /// Whether some level is not known to be as it should.
+    unsure: bool,
+}
+
 /// The scheduler.
 pub struct Scheduler<'a, G: Gate> {
     k: Kernel<'a, G>,
     own: Own<'a>,
     rows: &'a mut [Row],
+    front: Front,
 }
 
 impl<'a, G: Gate> Scheduler<'a, G> {
     /// With a row for each time there can be, all [`Row::EMPTY`].
     #[must_use]
     pub fn over(k: Kernel<'a, G>, own: Own<'a>, rows: &'a mut [Row]) -> Scheduler<'a, G> {
-        Scheduler { k, own, rows }
+        let front = Front {
+            wish: 0,
+            up: 0,
+            from: Some(0),
+            unsure: false,
+        };
+        Scheduler {
+            k,
+            own,
+            rows,
+            front,
+        }
     }
 
     /// Do what is asked, and say what to answer.
@@ -511,6 +592,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 *row = Row::EMPTY;
             }
         }
+        self.turn();
         let done = match Asker::from_badge(request.badge) {
             None => Err(Why::Refused),
             Some(asker) => self.done(asker, request, now),
@@ -533,6 +615,9 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                     failed = 0;
                     answer = request.map(|request| self.handle(&request));
                 }
+                // Nobody asked, and there is a change of front to end. It
+                // runs on its reserve.
+                Err(Error::Kernel(Status::TimedOut)) => self.turn(),
                 Err(e) => {
                     failed = failed.saturating_add(1);
                     if failed >= SERVE_TRIES {
@@ -552,6 +637,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     /// for what is none.
     fn next(&mut self, answer: Option<Answer>) -> Result<Option<Request>, Error> {
         let k = self.k;
+        let until = self.until();
         let Own {
             endpoint, reply, ..
         } = self.own;
@@ -559,7 +645,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         let nothing = Taking::new(0, false, false, 0).ok_or(Error::NoSlot)?;
         k.buffer.ok_or(Error::NoBuffer)?.take_into(&[], nothing)?;
         let served = match answer {
-            None => ipc::recv(&k, endpoint, reply, FOREVER),
+            None => ipc::recv(&k, endpoint, reply, until),
             Some(answer) => {
                 // A copy that can be bound and lent. Whether it was
                 // taken is not asked: an asker that did not get it ends
@@ -571,7 +657,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                     words: answer.words(),
                     caps: gift.as_ref().map_or(&[], |g| g.as_slice()),
                 };
-                ipc::reply_recv(&k, reply, endpoint, &message, FOREVER)?
+                ipc::reply_recv(&k, reply, endpoint, &message, until)?
             }
         };
         match served.heard? {
@@ -600,6 +686,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 Ok(Answer::new(DONE, &[left]))
             }
             (STATE, 1) => self.state(asker, first, now),
+            (FRONT, 1) => self.choose_front(asker, first),
             _ => Err(Why::Refused),
         }
     }
@@ -634,11 +721,29 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     /// The most parts of `core` that go to deadlines, or none if there
     /// is no such core or it has nothing to give: it does not run.
     fn most(&self, core: u32) -> Option<u32> {
-        let spoken = self.own.spoken.get(usize::try_from(core).ok()?)?;
-        if *spoken >= WHOLE {
+        let n = usize::try_from(core).ok()?;
+        let spoken = *self.own.spoken.get(n)?;
+        if spoken >= WHOLE {
             return None;
         }
-        Some(WHOLE.saturating_sub(*spoken).min(MOST_DEADLINE))
+        let front = self.own.front.get(n).copied().unwrap_or(0);
+        Some(MOST_DEADLINE.saturating_sub(spoken.saturating_add(front)))
+    }
+
+    /// Whether `core` has room for a time in front.
+    fn has_front(&self, core: u32) -> bool {
+        let n = usize::try_from(core).unwrap_or(usize::MAX);
+        let (budget, period) = self.own.bounds.front;
+        let set_aside = self.own.front.get(n).copied().unwrap_or(0);
+        self.most(core).is_some() && set_aside >= parts(budget, period)
+    }
+
+    /// Whether this asker has a time in front on `core`, or had one
+    /// within its last period.
+    fn is_in_front_on(&self, core: u32, badge: u64) -> bool {
+        self.rows
+            .iter()
+            .any(|row| is_of(row, badge) && (row.core, row.class) == (core, Class::Front))
     }
 
     /// Whether `more` parts of `core` are there for the asker, with
@@ -717,17 +822,24 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     }
 
     /// The core for another time that can be on any: the one with the
-    /// fewest of its class.
-    fn choose(&self, class: Class) -> Option<u32> {
+    /// fewest of its class. The front is of the shared one there.
+    fn choose(&self, class: Class, badge: u64) -> Option<u32> {
+        let as_one = |class| match class {
+            Class::Front => Class::Shared,
+            class => class,
+        };
         let cores = u32::try_from(self.own.spoken.len()).unwrap_or(u32::MAX);
         let here = |core| {
             let same = |row: &&Row| {
                 let out = matches!(row.stage, Stage::Live | Stage::Ending);
-                out && (row.core, row.class) == (core, class)
+                out && (row.core, as_one(row.class)) == (core, as_one(class))
             };
             self.rows.iter().filter(same).count()
         };
-        let there = (0..cores).filter(|core| self.most(*core).is_some());
+        let there = (0..cores).filter(|core| match class {
+            Class::Front => self.has_front(*core) && !self.is_in_front_on(*core, badge),
+            _ => self.most(*core).is_some(),
+        });
         there.min_by_key(|core| here(*core))
     }
 
@@ -750,22 +862,31 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         let load = self.own.bounds.load(class, (budget, period));
         let load = load.ok_or(Why::Refused)?;
         let has = self.rows.iter().filter(|row| is_of(row, badge)).count();
-        if has >= usize::from(asker.most) {
+        let needs = if class == Class::Front { 2 } else { 1 };
+        if has.saturating_add(needs) > usize::from(asker.most) {
             return Err(Why::Limit);
         }
         let more = match class {
             Class::Deadline => parts(load.budget, load.period),
-            Class::Shared | Class::Background => 0,
+            Class::Shared | Class::Background | Class::Front => 0,
         };
         let core = if core == ANY {
             let found = match class {
                 Class::Deadline => self.choose_for(asker, load, more, now),
-                Class::Shared | Class::Background => self.choose(class),
+                Class::Shared | Class::Background | Class::Front => self.choose(class, badge),
             };
             found.ok_or(Why::Limit)?
         } else {
             let core = u32::try_from(core).map_err(|_| Why::Refused)?;
             self.most(core).ok_or(Why::Refused)?;
+            if class == Class::Front {
+                if !self.has_front(core) {
+                    return Err(Why::Refused);
+                }
+                if self.is_in_front_on(core, badge) {
+                    return Err(Why::Limit);
+                }
+            }
             if class == Class::Deadline {
                 self.room(asker, core, more, None, now).ok_or(Why::Limit)?;
                 let mut steps = PROMISE_STEPS;
@@ -775,10 +896,15 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             }
             core
         };
-        let free = |row: &Row| row.stage == Stage::Free;
-        let n = self.rows.iter().position(free).ok_or(Why::Limit)?;
+        let free = |(_, row): &(usize, &Row)| row.stage == Stage::Free;
+        let mut free = self.rows.iter().enumerate().filter(free).map(|(n, _)| n);
+        let n = free.next().ok_or(Why::Limit)?;
+        let second = match class {
+            Class::Front => Some(free.next().ok_or(Why::Limit)?),
+            _ => None,
+        };
         // In the books before it is out.
-        *self.row(n)? = Row {
+        let row = Row {
             stage: Stage::Live,
             badge,
             name,
@@ -786,13 +912,168 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             core,
             parts: more,
             load,
+            other: second,
             ..Row::EMPTY
         };
-        self.give(n, load)?;
+        *self.row(n)? = row;
+        if let Some(second) = second {
+            *self.row(second)? = Row {
+                stage: Stage::Second,
+                other: Some(n),
+                ..row
+            };
+            self.give_front(n, second, load)?;
+        } else {
+            self.give(n, load, load.level)?;
+        }
         let promise = u64::from(class == Class::Deadline);
         let mut answer = Answer::new(DONE, &[u64::from(core), promise]);
         answer.gift = Some(SlotAddr::root(self.slot(n)?));
         Ok(answer)
+    }
+
+    /// Give both contexts of a time in front what they have, and say
+    /// that they belong together.
+    fn give_front(&mut self, n: usize, second: usize, load: Load) -> Result<(), Error> {
+        let (budget, period) = self.own.bounds.front;
+        let row = *self.row(n)?;
+        let level = self.level_of(&row);
+        let first = Load {
+            budget,
+            period,
+            level,
+        };
+        self.row(n)?.load = first;
+        self.give(second, load, load.level)?;
+        self.give(n, first, first.level)?;
+        let told = self.pair(n, second);
+        if told.is_err() {
+            self.broke(n);
+        }
+        told
+    }
+
+    /// Tell the kernel that the thread of row `n` goes on on the context
+    /// of row `second`. It ends that by itself when the first is
+    /// unbound, when either has no budget and when either goes, and
+    /// when the first is given words while nobody has it: so this comes
+    /// last.
+    fn pair(&self, n: usize, second: usize) -> Result<(), Error> {
+        let of = |n| Ok::<_, Error>(Cap::<Sched>::at(SlotAddr::root(self.slot(n)?)));
+        let (first, second) = (of(n)?, of(second)?);
+        let (k, control) = (self.k, self.own.control);
+        again(
+            BUSY_TRIES,
+            || control.set_second(&k, first, Some(second)),
+            || ipc::yield_now(&k),
+        )
+    }
+
+    /// Whether the context of row `second` is what the thread of
+    /// another goes on on. Nobody but this server makes pairs, so that
+    /// other is the first it was given with.
+    fn is_paired(&self, second: usize) -> Result<bool, Error> {
+        let of: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(second)?));
+        let k = self.k;
+        let has = again(BUSY_TRIES, || of.consumed(&k), || ipc::yield_now(&k))?;
+        Ok(has.pair == Some(Place::Second))
+    }
+
+    /// Say who is in front: a badge, or nought. The answer is whether
+    /// it is so by now.
+    fn choose_front(&mut self, asker: Asker, badge: u64) -> Result<Answer, Why> {
+        let may = |asker: Asker| asker.may(Class::Front);
+        if !asker.chooses || (badge != 0 && !Asker::from_badge(badge).is_some_and(may)) {
+            return Err(Why::Refused);
+        }
+        self.front.wish = badge;
+        self.turn();
+        let now = self.front.up == badge && !self.front.unsure;
+        Ok(Answer::new(DONE, &[u64::from(now)]))
+    }
+
+    /// The level of the first context of a time in front.
+    fn level_of(&self, row: &Row) -> u8 {
+        if row.stage == Stage::Live && row.badge == self.front.up {
+            levels::FRONT
+        } else {
+            levels::SHARED
+        }
+    }
+
+    /// Go on with a change of front, as far as it can be now. Whoever
+    /// was in front is down first, and the next is up a period later:
+    /// the one before may have used its budget in this one.
+    fn turn(&mut self) {
+        if self.front.up != self.front.wish && self.front.up != 0 {
+            self.front.up = 0;
+            self.front.from = None;
+            self.front.unsure = true;
+        }
+        self.put_levels();
+        if self.front.unsure {
+            return;
+        }
+        let now = (self.own.now)();
+        let after = now.saturating_add(self.own.bounds.front.1);
+        let from = *self.front.from.get_or_insert(after);
+        if self.front.up != self.front.wish && from <= now {
+            self.front.up = self.front.wish;
+            self.front.unsure = true;
+            self.put_levels();
+        }
+    }
+
+    /// Tell the kernel each level that is not as it should be, up to
+    /// [`MOST_LEVELS`]. One that fails and what is left come at the next
+    /// turn.
+    fn put_levels(&mut self) {
+        if !self.front.unsure {
+            return;
+        }
+        let (mut all, mut told) = (true, 0u32);
+        for n in 0..self.rows.len() {
+            let Some(row) = self.rows.get(n).copied() else {
+                break;
+            };
+            let out = matches!(row.stage, Stage::Live | Stage::Ending);
+            let level = self.level_of(&row);
+            if !out || row.class != Class::Front || row.load.level == level {
+                continue;
+            }
+            if told >= MOST_LEVELS {
+                all = false;
+                break;
+            }
+            told = told.saturating_add(1);
+            if self.set_level(n, level).is_ok() {
+                if let Some(row) = self.rows.get_mut(n) {
+                    row.load.level = level;
+                }
+            } else {
+                all = false;
+            }
+        }
+        self.front.unsure = !all;
+    }
+
+    /// Until when it can wait for the next request.
+    fn until(&self) -> u64 {
+        let Front {
+            wish,
+            up,
+            from,
+            unsure,
+        } = self.front;
+        if wish == up && !unsure {
+            return FOREVER;
+        }
+        let later = (self.own.now)().saturating_add(self.own.bounds.front.1);
+        if unsure {
+            later
+        } else {
+            from.unwrap_or(later)
+        }
     }
 
     fn change(
@@ -835,7 +1116,24 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 ..row
             };
         }
-        self.give(n, load)?;
+        // Of a time in front, what its thread goes on with. The small
+        // budget is always the same.
+        let of = row.other.unwrap_or(n);
+        let was = self.row(of)?.load.level;
+        let was = if of == n { row.load.level } else { was };
+        self.give(of, load, was)?;
+        if let Some(second) = row.other {
+            // Whoever has the first can take it from its thread, which
+            // ends the pair. This makes it again.
+            let paired = match self.is_paired(second) {
+                Ok(false) => self.pair(n, second),
+                other => other.map(|_| ()),
+            };
+            if let Err(e) = paired {
+                self.broke(n);
+                return Err(e.into());
+            }
+        }
         let after = (self.own.now)().saturating_add(row.load.period);
         if promise {
             self.row(n)?.until = after.max(old_until);
@@ -846,34 +1144,30 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     /// Take back what row `n` has out: how much is left at least.
     fn end(&mut self, n: usize) -> Result<u64, Why> {
         self.row(n)?.stage = Stage::Ending;
-        // First the time: a thread that runs on it stops now.
+        let second = self.row(n)?.other;
+        // First the time: a thread that runs on it stops now. With that
+        // the kernel forgets that the two belong together.
         self.configure(n, 0, 0)?;
-        let slot = self.slot(n)?;
-        let (k, root) = (self.k, self.own.root);
-        let revoked = again(REVOKE_TRIES, || root.revoke(&k, slot), || {});
-        match revoked {
-            Ok(()) => {}
-            Err(Error::Spent(_)) => return Ok(1),
-            Err(e) => return Err(e.into()),
-        }
-        // No copy is left to bind it with again. The thread it was
-        // bound to may still be there.
-        let context: Cap<Sched> = Cap::at(SlotAddr::root(slot));
-        let mut free = false;
-        for _ in 0..UNBIND_TRIES {
-            match again(BUSY_TRIES, || context.unbind(&k), || ipc::yield_now(&k)) {
-                Ok(()) => {}
-                Err(Error::Kernel(Status::NotMapped)) => {
-                    free = true;
-                    break;
-                }
-                Err(e) => return Err(e.into()),
+        if let Some(second) = second {
+            self.configure(second, 0, 0)?;
+            if !self.take_back(second)? {
+                return Ok(1);
             }
         }
-        if !free {
+        if !self.take_back(n)? {
             return Ok(1);
         }
         let now = (self.own.now)();
+        if let Some(second) = second {
+            *self.row(second)? = Row::EMPTY;
+            // Else its asker could have another whole small budget by
+            // ending this one.
+            let row = self.row(n)?;
+            row.other = None;
+            row.until = now.saturating_add(row.load.period);
+            row.stage = Stage::Resting;
+            return Ok(0);
+        }
         let row = self.row(n)?;
         if row.class == Class::Deadline {
             // From here on it is nobody's, and still taken.
@@ -889,6 +1183,30 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             *row = Row::EMPTY;
         }
         Ok(0)
+    }
+
+    /// Take the context of row `n` from everybody. Whether it is
+    /// nobody's now: else something is left to do.
+    fn take_back(&self, n: usize) -> Result<bool, Error> {
+        let slot = self.slot(n)?;
+        let (k, root) = (self.k, self.own.root);
+        let revoked = again(REVOKE_TRIES, || root.revoke(&k, slot), || {});
+        match revoked {
+            Ok(()) => {}
+            Err(Error::Spent(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        // No copy is left to bind it with again. The thread it was
+        // bound to may still be there.
+        let context: Cap<Sched> = Cap::at(SlotAddr::root(slot));
+        for _ in 0..UNBIND_TRIES {
+            match again(BUSY_TRIES, || context.unbind(&k), || ipc::yield_now(&k)) {
+                Ok(()) => {}
+                Err(Error::Kernel(Status::NotMapped)) => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
     }
 
     fn state(&self, asker: Asker, core: u64, now: u64) -> Result<Answer, Why> {
@@ -918,24 +1236,57 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     /// Tell the kernel what the context of row `n` has, and its level.
     /// Its thread can be given none higher. If one of them fails, it
     /// can only be ended.
-    fn give(&mut self, n: usize, load: Load) -> Result<(), Error> {
+    ///
+    /// The level it had, `was`, says which of the two is first: one
+    /// that goes down, before the words, and one that goes up, after
+    /// them. So what stands in between is at no moment more to anybody
+    /// than what it had or than what it is to have. (One that is
+    /// nobody's yet has no thread, and either will do.)
+    fn give(&mut self, n: usize, load: Load, was: u8) -> Result<(), Error> {
         // Such a one could lose every other period.
         if load.budget < self.own.bounds.least {
-            self.row(n)?.stage = Stage::Ending;
+            self.broke(n);
             return Err(Error::Kernel(Status::BadArgument));
         }
+        if load.level < was {
+            self.tell_level(n, load.level)?;
+            return self.configure(n, load.budget, load.period);
+        }
         self.configure(n, load.budget, load.period)?;
-        let context: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(n)?));
-        let (k, control) = (self.k, self.own.control);
-        let told = again(
-            BUSY_TRIES,
-            || control.set_priority(&k, context, load.level, load.level),
-            || ipc::yield_now(&k),
-        );
+        self.tell_level(n, load.level)
+    }
+
+    /// As [`Self::set_level`]; if it fails, the time can only be ended.
+    fn tell_level(&mut self, n: usize, level: u8) -> Result<(), Error> {
+        let told = self.set_level(n, level);
         if told.is_err() {
-            self.row(n)?.stage = Stage::Ending;
+            self.broke(n);
         }
         told
+    }
+
+    /// Tell the kernel the level of the context of row `n`, which is
+    /// the most its thread can have as well.
+    fn set_level(&self, n: usize, level: u8) -> Result<(), Error> {
+        let context: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(n)?));
+        let (k, control) = (self.k, self.own.control);
+        again(
+            BUSY_TRIES,
+            || control.set_priority(&k, context, level, level),
+            || ipc::yield_now(&k),
+        )
+    }
+
+    /// The kernel was not told all of row `n`: its time can only be
+    /// ended. That is said in the row its asker names.
+    fn broke(&mut self, n: usize) {
+        let named = match self.rows.get(n) {
+            Some(row) if row.stage == Stage::Second => row.other.unwrap_or(n),
+            _ => n,
+        };
+        if let Some(row) = self.rows.get_mut(named) {
+            row.stage = Stage::Ending;
+        }
     }
 
     /// Tell the kernel what time the context of row `n` has. If that fails,
@@ -950,7 +1301,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             || ipc::yield_now(&k),
         );
         if told.is_err() {
-            self.row(n)?.stage = Stage::Ending;
+            self.broke(n);
         }
         told
     }

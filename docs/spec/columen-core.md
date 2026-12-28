@@ -1334,7 +1334,8 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
 `ready.rs`, `joined.rs`) and here (`lend.rs`, hooks in `wait.rs`,
 `threads.rs`, `ready.rs`, `clock.rs`, `cores.rs`), compared in lockstep.
 
-- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH`. Reply
+- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH` (its low eight bits;
+  the rest is `FORGIVEN`, the counts run past its budgets that nobody owes, C-B-14). Reply
   object: `LENT` (the SchedContext) and `OUTER` (the Reply object below). All
   are cleared by the step that ends the lending, so none outlives the object
   it names; the model keeps birth stamps beside the names and its invariants
@@ -1534,6 +1535,17 @@ yet it carries what came off that. A period that begins no longer makes the budg
 if it was filled already: what a core that still counted on the context took from it in
 between stays taken.
 
+**What is charged is what the core took the thread with**, never what the thread has at the
+end of the entry. A core counts at the end of an entry (`settle`), and by then a call may
+have given the thread other time: a `ReplyRecv` that gives back one caller's and is lent the
+next one's, an `Unbind` of its own, a cancelled call that goes on on the reserve, a fault
+that lends the faulter's time, another core's `Bind` between two steps. In each `still_runs`
+finds, before that count, that the context bound now is not the one of the run (C-B-9,
+C-T-5), and `stand_down` clears the run and leaves the count's own word. So a count that is
+made while the core still names its thread has the thread's context, and one made after it
+has only the recorded one: there is no moment at which the wrong one is there to be charged.
+That is why a plant that charges the bound context changes nothing.
+
 ## 4s. Who waits at an endpoint (2026-12-27; kernel spec §8.3, step 2)
 
 - **`line.rs`** has the queue: the balanced tree of the timers (`tree.rs`) over words of
@@ -1568,9 +1580,42 @@ between stays taken.
   context whose budget was taken while the thread ran. `sched::EMPTIED` (48 bits of word 13)
   counts in `wait_for_period`, which every way of being out of time goes through, and where a
   budget ends with its period. A SchedContext's 16 words are all used now.
-- **`consumed`** goes through the cores, 64 at most, for those that count on the context.
+- **`consumed`** goes through the cores, 64 at most, for those that count on the context. It also
+  says whether the context is the first or the second of a pair (kernel spec §8.4).
 - **In the model** the same, with `ready_at` set at the end of a call; every state of the
   walk with budgets is asked that no period starts before the one before it has ended.
+
+## 4u. A second SchedContext (2026-12-28; kernel spec §8.4)
+
+- **Two words, none new.** The link is in `sched::RESERVE` (word 11), the header of the other:
+  a reserve is never one of a pair, and the kind of what the word names says which it is
+  (`Header::reserve`, `Header::second`; both ends are read). Two flags in `sched::TIMER` say
+  which is the first and which rests.
+- **The place.** The one that does not rest is bound, lent and on the timer as any SchedContext;
+  `trade` (`second.rs`) moves all that to the other: the holder's word, the Reply objects of the
+  lend, the depth, the level. No other code asks whether a context is one of two, but where it
+  is bound, unbound, configured, made a reserve or deleted.
+- **When.** `first_again` at every end of a wait, before `requeue`; `go_on` from `runs_out`, which
+  is where a budget ends; and where a held one is given more. A context that rests is on no
+  timer: its budget is filled when it is looked at, if its period has ended.
+- **No way back into itself.** `runs_out` calls `go_on`, which may have to fill the other: it
+  calls `filled`, the books of `fill` without what follows from them, or the calls would make a
+  circle. The check of the image's call graph found the circle as first written.
+- **The turn of a core** (kernel spec §8.3) is the pair's: a thread put off by a higher one goes
+  on with it, whichever of the two it has by then; a budget that ends ends the turn, and the
+  thread joins the tail.
+- **A core that waits in a call is not told** to set its timer: it sets it as it leaves. The
+  model said it was told, at a moment when the kernel did not run; both are without it now.
+- **One that joins a queue, changes level and leaves it in one step** was counted as having
+  joined twice, so an idle core could be told of a thread that was not there. `set_level` counts
+  it once.
+- **What a call waited** is two words of the core's block: `WAITS_FROM` (37), one more than the count
+  from which on the wait has yet to be counted, 0 for no wait, written as the record is posted and
+  cleared as it is retired; and `WAITED` (38), what is counted since `SINCE`. A count in the middle of a
+  wait (the core stops its thread there) moves the first on, so nothing is counted twice. `charge`
+  adds `WAITED` to the bound on what one overrun is owed (kernel spec §8.2, point 3a). `Corrupt`
+  is said for a wait that begins twice or ends without having begun, for a core that takes a
+  thread while it waits, and for more waited than the time that is counted with it.
 
 ## 5. Order of building
 

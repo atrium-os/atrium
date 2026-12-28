@@ -17,7 +17,7 @@ use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
 use columen_abi::x86_64::OUTSIDE_ERROR;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
 use columen_abi::{
-    buffer, fault, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
+    buffer, fault, pair, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
     Transfer, Trap, FAULT_REPORT,
 };
 use columen_core::{
@@ -596,15 +596,20 @@ fn invoke_other<M: Mem, H: Hardware>(
             }
             Ok(Progress::Done)
         }
-        // Three words there: the counts run, those left, and how many
-        // times none were.
+        // Four words there: the counts run, those left, how many times
+        // none were, and those run past the budgets that nobody owes.
         Method::SchedContextConsumed => {
             let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
             if k.thread_buffer(caller)?.is_none() {
                 return Err(Error::NotConfigured.into());
             }
-            let (ran, left, emptied) = k.consumed(on)?;
-            let words = [ran, left, emptied];
+            let (ran, left, emptied, forgiven, first) = k.consumed(on)?;
+            let place = match first {
+                None => pair::NONE,
+                Some(true) => pair::FIRST,
+                Some(false) => pair::SECOND,
+            };
+            let words = [ran, left, emptied, forgiven, place];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }
@@ -694,6 +699,10 @@ fn invoke_other<M: Mem, H: Hardware>(
             let (level, most) = (m.small(1)?, m.small(2)?);
             let sched = m.slot(k, root, 0)?;
             k.set_sched_priority(on, sched, level, most).map(done)
+        }
+        Method::SchedControlSetSecond => {
+            let (first, second) = (m.slot(k, root, 0)?, m.slot_or_none(k, root, 1)?);
+            k.set_second(on, first, second).map(done)
         }
         Method::IrqControlIssueHandler => {
             let (untyped, device) = (m.slot(k, root, 0)?, m.slot(k, root, 1)?);

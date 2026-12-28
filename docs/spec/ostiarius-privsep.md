@@ -88,6 +88,18 @@ ostiarius forwards the credential it received from vestibulum:
 
     VerifyCredential { user, password }  ->  Ok(user) | Err
 
+It does so only for a person without an Arca store; with one, arcad checks the
+passcode ([arca.md](arca.md) §4.2.1, `ostiarius::check_passcode`). portcullisd
+holds to that itself: it looks for the person's store on disk, as root, and
+refuses if there is one or it can't tell. So with arcad stopped, a system
+password still opens no account that has a passcode.
+
+The first sign-in of an account made by hand, with a system password and no
+store, is checked by PAM first; only then does ostiarius ask arcad to make the
+store, with that same password as its passcode (`Request::Login`:
+`authenticate`, then `unlock_secrets`). An account with neither can't be signed
+in to, so nobody who merely reaches the screen first can set a passcode for it.
+
 portcullisd performs the check (PAM, or the dev stub) — it is root and can read
 shadow / drive PAM — and returns only a yes/no plus the canonical username.
 **The shadow hashes never leave portcullisd; `_ostiarius` never reads them.**

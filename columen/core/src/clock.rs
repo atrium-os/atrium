@@ -302,6 +302,51 @@ impl<M: Mem> Kernel<M> {
         self.block_word(self.block(core)?, cb::OVERRUN)
     }
 
+    /// From here on what one run past a budget adds to what is owed
+    /// is `counts` at most: the longest the kernel itself keeps a
+    /// core from ending a budget in time. What is more was no work of
+    /// the thread's, which had no way to make it: a hypervisor or
+    /// the firmware had the processor (review finding C-B-14). It is
+    /// counted ([`Kernel::forgiven`]) and nobody pays it back.
+    pub const fn owe_at_most(&mut self, counts: u64) {
+        self.most_owed = counts;
+    }
+
+    /// The bound set by [`Kernel::owe_at_most`]: none to begin with.
+    #[must_use]
+    pub const fn most_owed(&self) -> u64 {
+        self.most_owed
+    }
+
+    /// The counts run past the budgets of the SchedContexts whose
+    /// core this is that nobody owes ([`Kernel::owe_at_most`]).
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn forgiven(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::FORGIVEN)
+    }
+
+    /// The counts run past the budgets of this SchedContext that
+    /// nobody owes, since it was made.
+    ///
+    /// # Errors
+    /// As [`Kernel::slice_of`].
+    pub fn forgiven_on(&self, s: Header) -> Result<u64, Fault> {
+        Ok(sched::FORGIVEN.get(self.sched_load(s, sched::DEPTH)?))
+    }
+
+    /// `more` counts are owed by nobody: they are counted for the
+    /// context and for its core.
+    fn forgive(&mut self, s: Header, own: Phys, more: u64) -> Result<(), Fault> {
+        let gone = self.block_word(own, cb::FORGIVEN)?.saturating_add(more);
+        self.set_block_word(own, cb::FORGIVEN, gone)?;
+        let word = self.sched_load(s, sched::DEPTH)?;
+        let sum = sched::FORGIVEN.get(word).saturating_add(more);
+        let full = sched::FORGIVEN.set(word, sum.min(u64::MAX >> sched::FORGIVEN.lo()));
+        self.sched_store(s, sched::DEPTH, full.ok_or(Fault::Corrupt(s.at()))?)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -425,7 +470,7 @@ impl<M: Mem> Kernel<M> {
                     }
                     hw.timer(core, want.checked_sub(1));
                 }
-            } else if want != 0 && (armed == 0 || want < armed) {
+            } else if want != 0 && (armed == 0 || want < armed) && !self.has_record(block)? {
                 retime |= 1u64
                     .checked_shl(core)
                     .ok_or(Fault::BadAddress(u64::from(core)))?;
@@ -538,7 +583,7 @@ impl<M: Mem> Kernel<M> {
         Ok(own)
     }
 
-    fn sched_load(&self, s: Header, n: u64) -> Result<u64, Fault> {
+    pub(crate) fn sched_load(&self, s: Header, n: u64) -> Result<u64, Fault> {
         self.mem.load(s.sched_word(&self.mem, n)?)
     }
 
@@ -547,11 +592,11 @@ impl<M: Mem> Kernel<M> {
         self.mem.store(at, to)
     }
 
-    fn sched_flag(&self, s: Header, flag: crate::layout::Field) -> Result<bool, Fault> {
+    pub(crate) fn sched_flag(&self, s: Header, flag: crate::layout::Field) -> Result<bool, Fault> {
         Ok(flag.get(self.sched_load(s, sched::TIMER)?) != 0)
     }
 
-    fn set_sched_flag(
+    pub(crate) fn set_sched_flag(
         &mut self,
         s: Header,
         flag: crate::layout::Field,
@@ -615,17 +660,19 @@ impl<M: Mem> Kernel<M> {
 
     /// `SchedContext.Consumed` (kernel spec §8.3): how many counts
     /// threads have run on it since it was made, what is left of its
-    /// budget now, and how many times nothing was left of one. What a
+    /// budget now, how many times nothing was left of one, and how
+    /// many counts were run past its budgets that nobody owes. What a
     /// thread that a core runs on it now has used since that core
     /// last counted is in the first two; an interrupt that core is in
     /// comes off again when it is over, so that a later answer can be
     /// less by what interrupts took since, and never by more. A
-    /// context whose time has no end is not counted. Needs the read
-    /// right.
+    /// context whose time has no end is not counted. Then whether it
+    /// is the first of a pair, and nothing if it is in none (kernel
+    /// spec §8.4). Needs the read right.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u64), Stop> {
+    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u64, u64, Option<bool>), Stop> {
         let s = self
             .held(sched, ObjectType::SchedContext, Rights::READ)?
             .object;
@@ -639,7 +686,9 @@ impl<M: Mem> Kernel<M> {
         }
         let (ran, emptied) = self.ran_on(s)?;
         let left = self.sched_load(s, sched::LEFT)?.saturating_sub(since);
-        Ok((ran.saturating_add(since), left, emptied))
+        let forgiven = self.forgiven_on(s)?;
+        let first = self.second_of(s)?.map(|(_, first, _)| first);
+        Ok((ran.saturating_add(since), left, emptied, forgiven, first))
     }
 
     /// What the core's thread has run since the core last counted,
@@ -670,7 +719,7 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// As [`Kernel::slice_of`].
     pub fn filled_at(&self, s: Header) -> Result<Option<u64>, Fault> {
-        if !self.sched_flag(s, thread::TIMED)? {
+        if !self.sched_flag(s, sched::TIMED)? {
             return Ok(None);
         }
         self.sched_load(s, sched::UNTIL).map(Some)
@@ -784,6 +833,7 @@ impl<M: Mem> Kernel<M> {
         if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
             return Err(Error::BadArgument.into());
         }
+        self.pair_stays(s, budget != 0, Some(core))?;
         let same = s.has_time(&self.mem)? == (budget != 0)
             && self.slice_of(s)? == Some((budget, period))
             && s.sched_core(&self.mem)? == core;
@@ -838,7 +888,15 @@ impl<M: Mem> Kernel<M> {
         self.sched_store(s, sched::OWES, owes)?;
         self.sched_store(s, sched::UNTIL, end)?;
         self.set_sched_flag(s, sched::PERIOD_RUNS, runs.is_some())?;
-        if left == 0 {
+        if let Some(other) = s.second(&self.mem, self.keys)? {
+            if left == 0 {
+                self.emptied(s)?;
+            }
+            // Whichever of the two is current now has less or more.
+            let at = if self.rests(s)? { other } else { s };
+            self.timer_remove(at)?;
+            self.go_on(at)?;
+        } else if left == 0 {
             // Out of time as one whose budget ended while it ran
             // (review finding C-B-3).
             if let Some(t) = bound {
@@ -883,14 +941,21 @@ impl<M: Mem> Kernel<M> {
     /// A core ran a thread for `used` counts on the SchedContext it
     /// read when it took the thread, whatever the thread is bound to
     /// by now (review finding C-B-2). The counts are taken from what
-    /// is left of the budget, and what is more than that is owed.
+    /// is left of the budget, and what is more than that is owed, up
+    /// to a bound ([`Kernel::owe_at_most`]) and the `waited` counts for
+    /// which the thread's own call kept the core waiting.
     /// Returns whether the budget has ended,
     /// and the thread is to leave the core. If the period has ended
     /// as well the budget is filled; otherwise the context is
     /// out of time until the period ends, on its core's timer.
     /// Nothing is done for a context that is gone or has no budget
     /// any more.
-    pub(crate) fn charge(&mut self, sched: (u64, u64), used: u64) -> Result<bool, Fault> {
+    pub(crate) fn charge(
+        &mut self,
+        sched: (u64, u64),
+        used: u64,
+        waited: u64,
+    ) -> Result<bool, Fault> {
         let Some(s) = Header::lookup(&self.mem, self.keys, sched.0, sched.1)? else {
             return Ok(false);
         };
@@ -908,9 +973,13 @@ impl<M: Mem> Kernel<M> {
         self.sched_store(s, sched::LEFT, left)?;
         let over = used.saturating_sub(had);
         if over != 0 {
-            let owes = self.sched_load(s, sched::OWES)?.saturating_add(over);
+            let owed = over.min(self.most_owed.saturating_add(waited));
+            let owes = self.sched_load(s, sched::OWES)?.saturating_add(owed);
             self.sched_store(s, sched::OWES, owes)?;
             let own = self.block(s.sched_core(&self.mem)?)?;
+            if over > owed {
+                self.forgive(s, own, over.saturating_sub(owed))?;
+            }
             if over > self.block_word(own, cb::OVERRUN)? {
                 self.set_block_word(own, cb::OVERRUN, over)?;
             }
@@ -922,7 +991,7 @@ impl<M: Mem> Kernel<M> {
         // is asked to stop a thread runs it until it answers; the
         // context may have gone to another thread on another core
         // by then, and that one may have run it out.)
-        if self.sched_flag(s, thread::TIMED)? {
+        if self.sched_flag(s, sched::TIMED)? {
             return Ok(true);
         }
         // Used up before a period began, by a core that still counted
@@ -942,6 +1011,17 @@ impl<M: Mem> Kernel<M> {
     /// The SchedContext is out of time until the period that runs
     /// ends, and the thread bound to it with it.
     fn runs_out(&mut self, s: Header) -> Result<(), Fault> {
+        // One of a pair: the other goes on, or the thread is held
+        // until the earlier of the two is filled. One that rests by
+        // now is looked at when it is asked for (kernel spec §8.4).
+        if s.second(&self.mem, self.keys)?.is_some() {
+            self.emptied(s)?;
+            return if self.rests(s)? {
+                Ok(())
+            } else {
+                self.go_on(s)
+            };
+        }
         self.wait_for_period(s)?;
         // A thread bound to it cannot run from here on.
         // And gives its revoke up, as one that is suspended
@@ -963,6 +1043,12 @@ impl<M: Mem> Kernel<M> {
     /// count goes on the timer of the core its time is on.
     fn wait_for_period(&mut self, s: Header) -> Result<(), Fault> {
         self.emptied(s)?;
+        self.on_timer(s)
+    }
+
+    /// The end of the period of the SchedContext, of which nothing is
+    /// left, goes on the timer of the core its time is on.
+    pub(crate) fn on_timer(&mut self, s: Header) -> Result<(), Fault> {
         let number = self.timed_waits;
         self.timed_waits = number.checked_add(1).ok_or(Fault::Corrupt(s.at()))?;
         self.sched_store(s, sched::UNTIL_NUMBER, number)?;
@@ -972,7 +1058,7 @@ impl<M: Mem> Kernel<M> {
 
     /// Nothing is left of a budget of the SchedContext: one time
     /// more. At the most the field holds the count stands still.
-    fn emptied(&mut self, s: Header) -> Result<(), Fault> {
+    pub(crate) fn emptied(&mut self, s: Header) -> Result<(), Fault> {
         let word = self.sched_load(s, sched::RANK)?;
         let more = sched::EMPTIED.get(word).saturating_add(1);
         match sched::EMPTIED.set(word, more) {
@@ -992,6 +1078,19 @@ impl<M: Mem> Kernel<M> {
     /// owes more than half a budget has none of this one: its period
     /// starts now and goes by without the thread.
     fn fill(&mut self, s: Header) -> Result<(), Fault> {
+        if !self.filled(s)? {
+            return self.runs_out(s);
+        }
+        match s.sched(&self.mem, self.keys)? {
+            Some(t) => self.requeue(t),
+            None => Ok(()),
+        }
+    }
+
+    /// The books of [`Kernel::fill`], and no more: whoever has the
+    /// SchedContext is the caller's matter. Returns whether there is
+    /// anything in the budget; if not, a period of none has begun.
+    pub(crate) fn filled(&mut self, s: Header) -> Result<bool, Fault> {
         let (budget, period) = self.slice_of(s)?.ok_or(Fault::Corrupt(s.at()))?;
         self.timer_remove(s)?;
         let (whole, left, owes) = repaid(budget, self.sched_load(s, sched::OWES)?);
@@ -1000,14 +1099,11 @@ impl<M: Mem> Kernel<M> {
         self.sched_store(s, sched::OWES, owes)?;
         if left == 0 {
             self.period_begins(s, self.time, period)?;
-            return self.runs_out(s);
+            return Ok(false);
         }
         self.sched_store(s, sched::UNTIL_NUMBER, 0)?;
         self.set_sched_flag(s, sched::PERIOD_RUNS, false)?;
-        match s.sched(&self.mem, self.keys)? {
-            Some(t) => self.requeue(t),
-            None => Ok(()),
-        }
+        Ok(true)
     }
 
     /// The SchedContext with a budget that a thread runs on, as a
@@ -1129,9 +1225,22 @@ impl<M: Mem> Kernel<M> {
             return Ok(None);
         };
         let used = self.run_since(block)?;
+        let since = self.block_word(block, cb::SINCE)?;
+        let whole = self.time.saturating_sub(since);
         self.set_block_word(block, cb::SINCE, self.time)?;
         self.set_block_word(block, cb::UNCOUNTED, 0)?;
-        if !self.charge(c.sched, used)? {
+        // What the thread's call waited, also of a wait that goes on.
+        // It lies in the time that is counted here: a number that does
+        // not would be a debt nobody made (review finding C-SC-15).
+        if self.block_word(block, cb::WAITS_FROM)? != 0 {
+            self.count_wait(block, true)?;
+        }
+        let waited = self.block_word(block, cb::WAITED)?;
+        if waited > whole {
+            return Err(Fault::Corrupt(block));
+        }
+        self.set_block_word(block, cb::WAITED, 0)?;
+        if !self.charge(c.sched, used, waited)? {
             return Ok(None);
         }
         self.turn = None;

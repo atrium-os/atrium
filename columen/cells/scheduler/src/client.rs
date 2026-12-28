@@ -151,6 +151,23 @@ impl Way {
         Err(No::NoEnd)
     }
 
+    /// Say which asker is in front, by its badge, or nobody. Whether
+    /// it is by now; if not, it will be without another call.
+    ///
+    /// # Errors
+    /// The scheduler's; [`No::Refused`] if this one may not say it, or
+    /// that one may not be.
+    pub fn front<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        badge: Option<u64>,
+        deadline: u64,
+    ) -> Result<bool, No> {
+        let words = [badge.unwrap_or(0)];
+        let ([now, ..], _) = self.ask(k, (calls::FRONT, &words), None, deadline)?;
+        Ok(now == 1)
+    }
+
     /// What there is on `core`.
     ///
     /// # Errors

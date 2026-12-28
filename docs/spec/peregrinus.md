@@ -563,7 +563,7 @@ recorded here because it is what makes "jump into libc's `execve`" an exit from 
 the overlay `noexec` for the Windows classes, which closes fork plus `execve` of a freshly
 written program. Also open: a Windows app that also needs the network (a
 manifest's class replaces `networked`, so the two do not combine yet); loading
-`hospes_trap.ko` at boot in the image; arm64.
+arm64. (`hospes_trap.ko` at boot in the image: done, §10.20.)
 
 ### 10.12 The window program on x86-64 (as built 2026-12-26; R3's second half)
 
@@ -1487,6 +1487,29 @@ the root is taken out. Its installing of an update was not tried.
 - 3b.
 - arm64 stays on its older engine, as in steps 1 and 2.
 
+### 10.20 Windows apps on an installed system (built 2026-12-28)
+
+Shankar picked this on 2026-12-28. The image now carries the trap module and the services that install
+and start apps, and the installer turns them on (conditor.md §5.6). Before that, no app of any kind
+could start on an installed system.
+
+`scripts/installer-apps-vm-check.sh` (cloud amd64 guest) proves it from the image on:
+
+1. The image builder makes the payload, FreeBSD included (conditor.md §5.7); every module carries a
+   signature by a throwaway boot key. Nothing on the installed disk comes from a test machine.
+2. `conditord` installs it on an empty disk.
+3. That disk boots alone with `kern.kld.require_sig=1`. The module is loaded, the six services run, and
+   the pf rules and memory accounting are on.
+4. A Windows console program and a Windows window program install from a signed catalog and run in
+   enforcing jails.
+5. A copy of the module without its signature doesn't load, and without the module the Windows program
+   doesn't start. The system's own start script then loads the signed one again.
+
+What the check still adds itself is listed in its header. The ones that matter: frescod is started by
+the check, because the desktop's services are not in the image, and `plain_app_data` is on, because
+nobody logs in and so no key group is open. An app with its data sealed after a real login on an
+installed system is not covered yet.
+
 ## 11. If Columen replaces FreeBSD
 
 Asked by Shankar 2026-12-26: scope now what changes if Columen
@@ -1654,3 +1677,67 @@ Exact byte-offset tables, sizes, and validation rules for scene ops `0x0014..=0x
 | **I5** (Persona data stays in persona key group) | Zero new on-disk persistence; all scenegraph, font, appearance, and menu state is in-memory only. |
 | **I6** (No new kernel ABI / syscalls) | Zero kernel or kmod changes; operates purely over existing AF_UNIX / Aqueduct IPC. |
 
+### 12.8 Custom Canvas Display-List Recording — GDI, GDI+, Direct2D
+
+Section 12.3's `TEXTURE_XF` fallback is extended so custom-painted and owner-drawn Windows `HWND`s (such as AkelPad/Scintilla editors, PuTTY terminals, GDI+ charts, Direct2D UIs, and SumatraPDF vector/text overlays) record native Fresco vector, gradient, `ALPHA_MASK`, aux-slot `TEXTURE_XF`, and server-shaped `TEXT_RUN` commands in an in-guest display-list engine (`vaahana-x86-user/src/rt/win/canvas.rs`) with automatic taint fallback to `SceneBuilder::surface_slice`.
+
+#### 12.8.1 M1 Dual-Write (Option A), Keys & Bitmap Recordability
+
+- **M1 Dual-Write (Option A):** Every recorded GDI (`gdi.rs`, `gdi2.rs`, `shape.rs`, `theme.rs`), GDI Text (`text.rs`), GDI+ (`gdiplus_draw.rs`, `gdiplus_text.rs`), and Direct2D (`d2d.rs`) draw call preserves its existing pixel rasterization into `w.surface` / `Bitmap.bits` alongside `CanvasList` recording. This guarantees zero regressions for `GetPixel`, `WM_PRINT`, partial invalidation, and instant taint fallback. M2 lazy on-demand replay is explicitly deferred to a follow-up pass.
+- **Keys & operations (`rt/win/canvas.rs`):** `CANVAS_STORE` tracks `CanvasList { ops, tainted, generation, clip_depth, mask_depth, set_pixel_count, scope_stack, paint_clip_depth }` keyed by `CanvasKey::{Hwnd(u64), Bitmap(u64)}`. Recorded entries are `CanvasOp::{Rect, Fill, TextRun, Image(Arc<[u8]>), PushClip, PopClip, PushPathMask, PopPathMask}`. `PushPathMask` emits a `GROUP_FLAG_ALPHA_MASK` group (`0x0015`) whose `order == 0` child is a solid white (`[255, 255, 255, 255]`) `NODE_SET_FILL` coverage mask followed by `order >= 1` masked content, closed by `PopPathMask`.
+- **`Gdi.recordable_bitmaps` vs `Bitmap.owned`:** `Bitmap.owned: bool` tracks only heap ownership (`mem::free` vs section unmap) and is `true` for standard `CreateDIBSection(..., hSection == 0)` despite exposing a raw mutable guest pointer (`ppvBits`), so `Bitmap.owned` MUST NOT govern recordability. Recordability is tracked in `Gdi.recordable_bitmaps: HashSet<u64>`, populated strictly for `CreateCompatibleBitmap` / `CreateDiscardableBitmap` and blank `gdi::canvas` — never for `CreateDIBSection`, `CreateBitmap` with initial bits, `load_dib_section`, `load_bitmap`, `bitmap_from`, or `gdiplus::to_hbitmap`. `gdi::get_object` hides `bmBits` (`0`) and 104-byte `DIBSECTION` metadata for recordable DDBs; `canvas_bits`, `dib_bits`, `SetDIBits`, `SetDIBColorTable`, `GetBufferedPaintBits`, `BufferedPaintClear`, and `BufferedPaintSetAlpha` revoke recordability and taint outside `GDI`. Newly created recordable bitmaps (and `BPPF_ERASE` buffered-paint buffers) seed an initial opaque-black `[0, 0, 0, 255]` `CanvasOp::Rect` matching zero-filled pixel RAM 1:1 on partial blits.
+- **Double-buffered splice vs DIB image:** `BitBlt`/`StretchBlt(SRCCOPY)` (and `EndBufferedPaint(BPPF_ERASE)`) from an untainted recordable `Bitmap` splice its recorded ops directly into the destination via `canvas::splice_bitmap` with `(dx - sx, dy - sy)` translation and blit-rect clip (validated atomically before mutating destination). Blits from tainted/DIB/scaled/flipped bitmaps (`CreateDIBSection`, `StretchDIBits`, `SetDIBitsToDevice`, `AlphaBlend`) emit a single `CanvasOp::Image` (`NODE_SET_TEXTURE_XF` via aux slot `1000..1032`) without tainting the destination `HWND`, allowing mixed raster-page + vector/text overlays.
+- **Default-taint soundness net:** Instrumented writers call `gdi::draw_recorded` / `gdi::modify_recorded` (Dual-Write without tainting). Default `gdi::draw` / `gdi::modify` automatically taint the target `CanvasKey` outside all locks, ensuring uninstrumented pixel writers (`icon.rs`, `imagelist.rs`, `theme_draw.rs`, `ddraw.rs`) never leave stale vector state behind.
+
+#### 12.8.2 Paint Lifecycle, Lock-Ordering DAG & Atomic Scene Emission
+
+- **Full-client vs partial-rect `BeginPaint`:** `user::begin_paint` and `user::def_proc(WM_PAINT)` call `canvas::begin_paint(hwnd, update, client_size, erase)` and `user::end_paint` calls `canvas::end_paint(hwnd)`.
+  - A full-client `update` (`cw > 0 && ch > 0` covering `0..cw × 0..ch`, regardless of `erase` so flicker-free `InvalidateRect(NULL, FALSE)` editors stay untainted) calls `canvas::reset(Hwnd(hwnd))`, clearing prior ops and taint for a fresh generation.
+  - A partial sub-rect `update` taints `hwnd` if no prior untainted non-empty `CanvasList` exists (preserving unrepainted `w.surface` pixels via `surface_slice`); otherwise it pushes `PushClip(rcPaint)` closed by `PopClip` in `end_paint`.
+- **ABA-safe teardown:** `user::remove_window` invokes `canvas::remove_hwnd(hwnd)` outside `user::STATE`. `gdi::delete(h)` drops `GDI`, calls `canvas::remove_bitmap(h)` and frees/unmaps pixel backing, and ONLY THEN recycles `h` back to `Gdi.free`.
+- **Strict leaf-lock DAG:** `CANVAS_STORE` is a strict leaf lock — no code may acquire `user::STATE`, `gdi::GDI`, `gdiplus::THINGS`, `com::with`, `text::*`, `theme::THEMES`, `scene::PREV_FRAMES`, or `fenestra::*` while holding `CANVAS_STORE`. Callers always drop every higher lock before calling `canvas::*` or `fenestra::font_open` / `fenestra::text_measure`.
+- **Lock-free flush & atomic emission:** `user::flush` snapshots `WinSnap` and drops `user::STATE`, takes a single brief leaf-lock snapshot via `canvas::snapshot_for_tree(&root_snap)` (cheap `Arc<[u8]>` image clones), and calls `scene::build_window_scene_with_canvases`. In `scene::emit_node`, exclusive routing dispatches native controls to `emit_native_control`, clean custom canvases to `canvas::emit_hwnd_scene(snap, list, b)`, and tainted/empty canvases to `b.surface_slice(snap.surface_rect)`. `emit_hwnd_scene` wraps emission in `SceneBuilder::checkpoint()` / `rollback()` (restoring all mutable builder state including `aux_slot_map` and `group_stack`), so any mid-list failure (group/leaf cap, aux-slot exhaustion, missing font, `ISOLATE_DEPTH` ceiling, invalid shifted clip) rolls back atomically to `surface_slice` with zero leaked nodes or slots.
+
+#### 12.8.3 Caps, Affine Matrix Convention & Text Metric Lockstep
+
+| Constant / Limit | Value | Enforcement / Rationale |
+| --- | --- | --- |
+| `MAX_CANVAS_OPS_HWND` | `2_048` | Per-`HWND` op ceiling before automatic taint fallback |
+| `MAX_CANVAS_OPS_BITMAP` | `1_024` | Per-offscreen `HBITMAP` op ceiling before taint |
+| `MAX_CANVAS_CLIP_DEPTH` | `8` | Max nested `PushClip`/`PopClip` depth (`<= MAX_V2_GROUP_DEPTH = 32`) |
+| `MAX_CANVAS_MASK_DEPTH` | `3` | Strictly `< MAX_ISOLATE_DEPTH` / `fresco-compute::ISOLATE_DEPTH` (`4`) so `frescod` never drops masked subtrees |
+| `MAX_SET_PIXEL_OPS` | `16` | Max `SetPixel`/`SetPixelV` 1×1 `Rect` ops before 17th auto-taints |
+| `MAX_CANVAS_IMAGE_BYTES` / `MAX_BAND_BYTES` | `16_773_120` B (`16 MiB - 4 KiB`) | Max single RGBA8 aux-slot upload (Path A band limit) |
+| `MAX_CANVAS_ENTRIES` | `8_192` | Bounded `CANVAS_STORE` map cap with untainted eviction + `untracked_tainted` overflow latch |
+| `AUX_SLOT_BASE`..`AUX_SLOT_LIMIT` | `1000..1032` (`32` slots) | Per-frame auxiliary RGBA8 texture slots; leading `NodeClear`/`SlotClear` ops are framed before `prepared_slots` (`TAG_BEGIN` → leading clears → `TAG_SHM_SURFACE` / `TAG_BLOB` + `SlotSetBlob` → body ops → `TAG_END`), emitting shrunk-tail clears (`cur..prev`) normally or a full `0..prev` pre-clear whenever `peer_bytes + prev_aux_bytes + cur_aux_bytes + max(prev_base_fp, cur_base_fp) > 96 MiB` (plus leading `SlotClear(fen)` when dropping the base surface), where `peer_bytes` sums committed `aux_slot_bytes + (used_base_surface ? base_footprint : 0)` across all live sibling windows (`id != fen`) on the shared FEN1 connection |
+| `MAX_AUX_SLOT_BYTES` / effective cap | `64 MiB` (`67_108_864` B) ceiling; `min(64 MiB, 96 MiB - peer_bytes - base_surface_footprint)` | Cumulative per-frame aux-slot RGBA8 byte budget accounting for live sibling windows (`peer_bytes`, reclaimed on `on_window_closed`) and the window's own `base_surface_footprint` (`w × h × 4` for Path A blobs or `2 × w × h × 4` when `should_use_gdi_shm`, matching `ShmSlotRing`'s `MIN_RING_BUFFERS = 2`) — retaining `64 MiB` at single-window `<= 1080p` and tightening dynamically for 4K SHM (`~32.72 MiB` / `34_308_096` B) or multi-window scenes so combined frames never exceed `96 MiB` |
+| `BRIDGE_MAX_TEXTURE_BYTES` / `MAX_TEXTURE_BYTES` | `96 MiB` (`100_663_296` B) | Bridge per-client Path A texture budget (`TextureBudgetExceeded`) |
+| `MAX_TEXT_RUN_BYTES` | `16_384` | Max UTF-8 bytes per `NODE_SET_TEXT_RUN` / `TAG_TEXT_MEASURE` |
+| `MIN_TEXT_SIZE_PX`..`MAX_TEXT_SIZE_PX` | `1.0..=512.0` px | Valid font size range for `TextRun` and host metric lockstep |
+| `MAX_FILL_STOPS` | `16` | Max linear/radial gradient stops (`1..=16`, unlinearized sRGB per §12.4) |
+| `MAX_FILL_VERBS` / `MAX_FILL_POINTS` | `65_536` / `196_608` | Per-`NODE_SET_FILL` path verb & vertex limits |
+| `MAX_SCENE_COORD` / `MAX_LINEAR_TRANSFORM` | `32_768.0` / `64.0` | Coordinate/translation and linear matrix element (`t[0..4]`) bounds |
+| `MIN_TEXTURE_XF_DET` / `fresco-protocol::TextureXfParams::MIN_DET` / `fresco-compute::TURN_MIN_DET` | `1.0 / 4096.0` (in `f64`) | Minimum `\|det\|` magnitude for `NODE_SET_TEXTURE_XF` |
+| `MAX_GRADIENT_TRI_PIXELS` | `16_777_216` (`4096 × 4096`) | Cumulative barycentric pixel budget for `GRADIENT_FILL_TRIANGLE` |
+| `gdiplus_region::MAX_DEPTH` | `64` | Max GDI+ region boolean AST depth (at most `3` path masks) |
+| `MAX_GEOMETRY_NODES` / `MAX_GEOMETRY_DEPTH` / `MAX_FLATTENED_POINTS` | `1_024` / `16` / `16_384` | Direct2D geometry DAG traversal & contour vertex budgets (`MAX_FLATTEN_DEPTH = 8`, `MAX_RT_DIM = 16_384`) |
+
+- **1:1 2D affine matrix convention:** `[a, b, c, d, tx, ty]` maps `(x, y)` to `x' = a * x + c * y + tx`, `y' = b * x + d * y + ty` identically (zero transposition) across Vaahana (`canvas::affine_*`), GDI+ `geom::Matrix`, Direct2D `D2D1_MATRIX_3X2_F`, Win32 `XFORM`, `peregrinus-wire`, `peregrinus-bridge`, `fresco-protocol`, `fresco-render-core`, and `fresco-compute`. Path-space gradients (`FillPaint::Linear` / `FillPaint::Radial`) live in path space (`fresco-compute` applies the inverse fill transform), so translating a `Fill` shifts `transform[4..6]` only without mutating `paint` coordinates or path `points`.
+- **`TA_TOP` em-box origin & host-gated `fenestra::text_measure` lockstep:** `CanvasOp::TextRun.y` is always the top of the em-box (`TA_TOP`). `text.rs` adjusts `TA_BASELINE` by subtracting `ascent` and `TA_BOTTOM` by subtracting `height` before recording; GDI+ `GdipDrawString` and DirectWrite `DrawText`/`DrawTextLayout` likewise emit cell-top `y`. Built-in families map via `canvas::map_builtin_font_alias` to `"system-mono"` (monospace families or fixed-pitch/modern `lfPitchAndFamily`) or `"system-sans"`. When `fenestra::scene_v2_enabled()` and `face.can_record()`, `text.rs` queries cached `fenestra::font_open` + `fenestra::text_measure` (`MAX_FONT_CACHE = 64`, `MAX_MEASURE_CACHE = 4_096`) so `GetTextExtentPoint32[A/W]`, `GetTextExtentExPoint`, `GetCharWidth32`, `GetCharABCWidths`, `GetTextMetrics`, `DrawText`, and `TabbedTextOut` stay metric-locked to server-rendered glyphs (falling back to offline `fontdue` metrics when `scene_v2` is disabled).
+
+#### 12.8.4 Automatic Taint Trigger Matrix (GDI, GDI Text, GDI+, Direct2D)
+
+| Subsystem | Automatic Taint Triggers (Fallback to `surface_slice` until next full-client redraw / full `Clear`) |
+| --- | --- |
+| **Core Engine (`canvas.rs`, `scene.rs`, `fenestra.rs`)** | `ops.len() >= MAX_CANVAS_OPS_HWND` (`2_048`) or `MAX_CANVAS_OPS_BITMAP` (`1_024`); `clip_depth >= 8`; `mask_depth >= 3` or `isolate_depth >= 4`; unbalanced `PopClip`/`PopPathMask`; `> 16` `SetPixel`/`SetPixelV`; non-finite or out-of-range coords, clips, transforms (`\|t[0..4]\| > 64.0`, `\|coords\| > 32_768.0`, `\|det\| < 1/4096`), UV rects, opacity, gradient stops (`0` or `> 16`), or path verbs (`> 65_536` verbs / `> 196_608` points / non-`MOVE` first verb); image `> MAX_CANVAS_IMAGE_BYTES` (`16_773_120` B); self-splice; partial `BeginPaint` with no prior untainted non-empty list; `CANVAS_STORE` overflow (`MAX_CANVAS_ENTRIES = 8_192`, `untracked_tainted` latch); atomic `emit_hwnd_scene` rollback (aux-slot `1000..1032` or cross-window/base-surface-aware effective aux cap `min(64 MiB, 96 MiB - peer_bytes - base_surface_footprint)` exhaustion, node/group cap, missing host font). Cross-frame and multi-window `TextureBudget` spikes are prevented by framing leading `NodeClear`/`SlotClear` ops strictly before `prepared_slots` in `present_scene_v2_on` and pre-clearing all `0..prev.aux_slot_count` whenever `peer_bytes + prev_aux_bytes + cur_aux_bytes + max(prev_base_fp, cur_base_fp) > 96 MiB`; `present_scene_v2` returns transactional `PresentV2Outcome::{Committed, NotSent, ClosedOrDead}` (with `ReaderDeadGuard` syncing `Conn.dead` on EOF) so post-write ACK timeouts still commit `PREV_FRAMES`, concurrent closes / dead streams suppress v1 fallback, and v1 fallback runs strictly on `NotSent`. |
+| **GDI & BufferedPaint (`gdi.rs`, `gdi2.rs`, `shape.rs`, `theme.rs`)** | Uninstrumented `gdi::draw`/`gdi::modify` writers (`icon.rs`, `imagelist.rs`, `theme_draw.rs`, `ddraw.rs`); non-`SRCCOPY` ROPs (`SRCINVERT`, `DSTINVERT`, `NOTSRCCOPY`, `PatBlt` outside `BLACKNESS`/`WHITENESS`/`PATCOPY`); `rop2 != R2_COPYPEN`; `GetPixel` on top-level or child window DC (taints that `HWND` only); `FloodFill`/`ExtFloodFill`; `InvertRect`/`DrawFocusRect`; `> 16` `SetPixel`/`SetPixelV`; styled/dashed pens (`PS_DASH` etc.); non-solid brushes (`CreateHatchBrush`, `CreatePatternBrush`, `CreateBrushIndirect` `lbStyle >= 2`); non-identity `SetWorldTransform`/`ModifyWorldTransform`; interior/notch/split `ExcludeClipRect` (`Dc.non_rect_clip = true`); self-`BitBlt` or window-DC source `BitBlt`/`AlphaBlend`; `AlphaBlend` non-`AC_SRC_OVER`, `BlendFlags != 0`, unknown `AlphaFormat`, or super-luminous premultiplied `c > a`; `GRADIENT_FILL_TRIANGLE`; `SetDIBits`/`SetDIBColorTable`/`canvas_bits`/`dib_bits` (also revokes `recordable_bitmaps`); `!BPPF_ERASE` `EndBufferedPaint(TRUE)` or `BufferedPaintClear`/`BufferedPaintSetAlpha`/`GetBufferedPaintBits`. |
+| **GDI Text (`text.rs`)** | Non-recordable bitmap targets; `rop2 != R2_COPYPEN`; private app-loaded fonts (`AddFontResourceEx`/`AddFontMemResourceEx`, `idx >= BUILTIN`); italic (`face.italic`); non-zero `escapement`; font size outside `1.0..=512.0` px; `ETO_GLYPH_INDEX`; `ETO_PDY`; non-uniform `lpDx`; non-zero `dt.extra`; negative advances; UTF-8 segment `> MAX_TEXT_RUN_BYTES` (`16_384`); uninstrumented `text::paint` callers. |
+| **GDI+ (`gdiplus_draw.rs`, `gdiplus_text.rs`, `gdiplus_region.rs`)** | `Brush::Hatch`/`Texture`/`PathGrad`; linear gradients with `> 16` stops, tiling wrap modes, or `gamma == true`; `ColorMatrix` 5×5 or non-noop `ImageAttributes` (`!Attrs::is_noop`); `Region` clip modes `UNION`/`XOR`/`EXCLUDE`/`COMPLEMENT`, `RegionClass::Unsupported`, depth `> 64`, or `> 3` path masks; translucent `SourceCopy` (`GdipGraphicsClear` or draw/image with `alpha < 255`); `rop2 != R2_COPYPEN`; `GdipDrawString` with RTL/vertical format, non-solid brush, rotated/sheared/reflected/non-uniform transform, italic, private font, size outside `1.0..=512.0` px, or `> MAX_TEXT_RUN_BYTES`; `GdipDrawDriverString` (unconditional DC taint); `GdipDrawImage*` with `\|det\| < 1/4096` or oversized crop `> MAX_CANVAS_IMAGE_BYTES`; `geom::MAX_COORD` exceedance or `f64→f32` zero-area clip collapse. |
+| **Direct2D (`d2d.rs`)** | Unsupported render-target ops (`DrawImage` effects, `DrawGdiMetafile`, `FillMesh`, `FillOpacityMask`, `DrawGlyphRun`); `ID2D1BitmapBrush` draw use; linear/radial gradient `> 16` stops; non-`SOURCE_OVER` blend mode; readback (`CopyFromRenderTarget`, `ID2D1Bitmap1::Map`); `PushLayer` with `opacityBrush != 0`, depth `> 3`, or scratch layer `> MAX_CANVAS_IMAGE_BYTES`; `StrokeStyle1` `FIXED`/`HAIRLINE` transform types; geometry traversal exceeding `MAX_GEOMETRY_NODES` (`1_024`) / `MAX_GEOMETRY_DEPTH` (`16`) / `MAX_FLATTENED_POINTS` (`16_384`); `DrawBitmap` with OOB `sourceRectangle`, `\|det\| < 1/4096`, or `> MAX_CANVAS_IMAGE_BYTES`; DirectWrite `DrawText`/`DrawTextLayout` with custom `IDWriteFontCollection`, `IDWriteInMemoryFontFileLoader` (`DWRITE_CUSTOM_FAMILIES`), `text::private_families()`, italic/oblique, `SetInlineObject`, per-range `SetFont*`/underline/strikethrough/drawing-effect overrides, non-solid brush, non-pure-translation transform, or invalid bounds; unbalanced `PushAxisAlignedClip`/`PushLayer` on `EndDraw`/`BeginDraw`/`BindDC`/`Drop` or across `ReleaseDC`/`SelectObject` target swaps (tracked via per-entry `pushed_key`). *(DXGI/D3D11 `ID2D1DeviceContext` targeting `ID2D1Bitmap1` stays strictly pixel-only.)* |
+| **Cross-Track DC Non-Rect Clip (`gdi::dc_has_non_rect_clip`)** | Checked across all four recording tracks (GDI, GDI Text `text.rs`, GDI+ `resolve_dc_record`, and Direct2D `ID2D1DCRenderTarget`) so a memory DC reused after an interior `ExcludeClipRect` taints any newly selected bitmap cleanly until the clip is reset. |
+
+#### 12.8.5 Zero Wire/Daemon Churn, Invariants I1–I6 & Verification
+
+- **Zero wire, bridge, runtime, daemon, or VMM changes:** Custom canvas recording reuses the existing FEN1 v2 opcodes (`0x0014..=0x001A`, `SLOT_SET_BLOB`, `SLOT_CLEAR`, `FONT_OPEN`/`TEXT_MEASURE`) shipped in §12.1–§12.7 with zero edits to `peregrinus-wire`, `peregrinus-bridge`, `peregrinus-runtime`, `frescod`, `portcullisd`, `jaild`, or `vaahana-virt`.
+- **Invariants I1–I6 preserved:** §10.1 Invariants `I1`–`I6` and §12.7 server-side authority boundaries hold unchanged: `CANVAS_STORE` and `recordable_bitmaps` are process-private, in-memory-only guest structures inside each jailed app (`I1`, `I3`, `I4`, `I5`, `I6`), while `peregrinus-wire`, `peregrinus-bridge`, and `fresco-scene-server` / `fresco-compute` remain the sole security and budget authority (`I2`).
+- **Verification:** Opaque-box Tier-4 E2E scenarios `t4_s6`..`t4_s9` in `peregrinus/e2e-scenegraph/tests/tier4_scenarios.rs` (`scripts/peregrinus-e2e-runner.sh --tier all`, `111 / 111` tests) validate double-buffered editor lockstep (zero textures on Light & Dark frames), mixed 15 MiB aux-slot PDF image + vector/text overlays with `96 MiB` budget & `SLOT_CLEAR` reclamation, GDI+/Direct2D cubic paths, unlinearized sRGB gradients, depth-3 `GROUP_FLAG_ALPHA_MASK` chains, and partial-repaint / taint-fallback / raw-wire rejection / clean recovery, alongside cross-track Vaahana integration & concurrency stress tests in `vaahana-x86-user/src/rt/win/canvas_integration_tests.rs`.
