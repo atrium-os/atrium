@@ -203,7 +203,7 @@ impl<M: Mem> Kernel<M> {
     /// tail otherwise.
     fn ready_join(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let front = match self.turn {
-            Some((of, on)) => of == core && self.bound_to(t)? == Some(on),
+            Some((of, on)) => of == core && self.has_of(t, on)?,
             None => false,
         };
         self.ready_insert(core, t, front)
@@ -285,6 +285,11 @@ impl<M: Mem> Kernel<M> {
         let Some(s) = Header::lookup(&self.mem, self.keys, on.0, on.1)? else {
             return Ok(());
         };
+        // Of a pair, whichever is current now.
+        let s = match s.second(&self.mem, self.keys)? {
+            Some(other) if self.rests(s)? => other,
+            _ => s,
+        };
         let Some(t) = s.sched(&self.mem, self.keys)? else {
             return Ok(());
         };
@@ -323,6 +328,10 @@ impl<M: Mem> Kernel<M> {
         };
         if let Some(core) = queued {
             self.ready_remove(core, t)?;
+            // One that joined in this very step has joined once.
+            if self.thread_load(t, thread::JOINED)? == self.entry {
+                self.unjoined(core)?;
+            }
         }
         let waits = self.unline(t)?;
         let word = self.thread_load(t, thread::RANK)?;
@@ -480,6 +489,7 @@ impl<M: Mem> Kernel<M> {
             return Err(Error::BadArgument.into());
         }
         self.time_stays(s, time)?;
+        self.pair_stays(s, time, Some(core))?;
         let was = self.endless_of(s)?;
         s.set_sched_core(&mut self.mem, core)?;
         self.sched_time(s, time)?;

@@ -980,6 +980,21 @@ fn check_module_signatures(
     ))
 }
 
+/// An account with an empty password lets anyone at the console in.
+fn check_no_empty_password(ops: &dyn SystemOps, root: &Path) -> Result<(), String> {
+    let Some(passwd) = ops.read_file_optional(&root.join("etc/master.passwd"))? else { return Ok(()) };
+    for line in passwd.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let mut f = line.split(':');
+        let (Some(name), Some(password)) = (f.next(), f.next()) else { continue };
+        // master.passwd(5): the shell is the tenth field, and /bin/sh when empty.
+        let shell = f.nth(7).unwrap_or("");
+        if password.is_empty() && !shell.ends_with("/nologin") && shell != "/nonexistent" {
+            return Err(format!("the base payload's account {name} has an empty password"));
+        }
+    }
+    Ok(())
+}
+
 /// The `/etc/rc.conf` lines for what the base carries.
 pub fn render_base_parts_rc(parts: BaseParts) -> String {
     let mut out = String::new();
@@ -1765,6 +1780,7 @@ where
 
         // Write /etc/rc.conf (dumpdev="NO", atrium_zram_enable="YES", no conditord!)
         let mut rc_conf = render_rc_conf(plan, validation, resolved.zram_backing_dev.as_deref())?;
+        check_no_empty_password(ops, &stage_dir)?;
         let parts = base_parts(ops, &stage_dir)?;
         rc_conf.push_str(&render_base_parts_rc(parts));
         if parts.app_platform {
@@ -3543,6 +3559,17 @@ mod tests {
         check_module_signatures(&bare, root, BaseParts::default(), want).unwrap();
         let signed = kos.iter().fold(bare, |o, m| o.with_existing_path(format!("boot/kernel/{m}.ko.sig")));
         check_module_signatures(&signed, root, parts, want).unwrap();
+    }
+
+    #[test]
+    fn an_account_anyone_can_log_in_to_stops_the_install_before_the_esp() {
+        for bad in ["root::0:0::0:0:Charlie &:/root:/bin/sh\n", "# x\nroot:*:0:0::0:0::/root:/bin/sh\ntoor::0:0::0:0::/root:\n"] {
+            let (r, ops) = install_with_base(&[], Some(bad));
+            assert!(r.unwrap_err().message.contains("empty password"), "{bad}");
+            assert!(!ops.touched_esp_or_nvram());
+        }
+        let ok = "#root::0\nroot:*:0:0::0:0::/root:/bin/sh\nnobody::65534:65534::0:0::/:/usr/sbin/nologin\n";
+        install_with_base(&[], Some(ok)).0.unwrap();
     }
 
     #[test]

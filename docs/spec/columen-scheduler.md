@@ -778,7 +778,7 @@ Reviewed on 2026-12-28 without objection. The raw notes of Laminar's boots are i
 **Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
 §20; and who is given it.
 
-## 22. The front: a level for who waits for a person (design, 2026-12-28; reviewed; the books built)
+## 22. The front: a level for who waits for a person (design, 2026-12-28; reviewed; built)
 
 Against the kernel thread's note on a second `SchedContext` (kernel spec §8.4, branch only). Two things are asked to be other there.
 
@@ -855,13 +855,16 @@ and given out again has no time but its own.
 
 **Order:** the kernel's note with A and B; the books on a host; then, with the kernel's step, the rest.
 
-**The kernel's answer** (its note §8.4): A and B are in. In one point it differs from A: a server that has the caller's pair and becomes ready after a wait of its
-own goes to the first if that has time, like anybody. Nothing here speaks against it. The link is `SchedControl.SetSecond`; the kernel
-ends it when the first is unbound, when either gets a budget of nought, and when either goes. So `END` has no call for it.
+**The kernel's answer** (its spec §8.4, on `main` as `14569b32a`): A and B are in. In one point it differs from A: a server that has the caller's pair and becomes ready after a wait of its
+own goes to the first if that has time, like anybody. Nothing here speaks against it.
 
-**As built, the books** (`columen/cells/scheduler`; without the link in the kernel, so on a machine a `Front` time is answered `FAILED` until then,
-and no program is given one).
+**As built** (`columen/cells/scheduler`, on the kernel's `SchedControl.SetSecond`).
 
+- **The pair is made last,** after both have their words and levels, since the kernel ends it when a first that nobody has gets words. It ends
+  it too when the first is unbound, when either gets a budget of nought, and when the last thread that had it goes. So `END` has no call for it.
+- **A `Front` time is for one thread.** Whoever has it can unbind it, or end the cell it ran, and then has the small budget alone. `CHANGE` makes the pair
+  again; otherwise the time is ended and another asked for.
+- **A thread that is late and catches up does not wait,** so it goes on with its second until it is ready again after a real wait.
 - **What a change of front costs the reserve** (review). At most one level is told for each `Front` time of one asker: one for each core, and
   never more than 32, since there are 64 contexts and each takes two. One go tells 16 at most and what is left comes a period later or with the next
   request. By the rule of §15 the reserve has 500 less 150 = 350 us for one call; 16 at 5 us, an estimate from the measured system calls, are 80. So
@@ -878,9 +881,16 @@ and no program is given one).
 - A time that is asked for by who is in front is up from the start.
 - A level the kernel did not take is told again at the next request, or after a period. Nobody is put up before all others are down, and the period
   that is waited for begins then.
-- **Tests:** 8 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
-  a period, no link on a context that is free, no copy of a second, deadlines within what is left. 60 runs of 600 random calls with failures.
-- **Planted faults:** 24, of which 22 were found on the host. The two others are in the receive with a deadline, which only a boot can show; that
-  check comes with the kernel's step.
-- The boot has 143 of 143 with the new parts. Its check that a number is given only once asked for less than the least budget, so it was refused
-  for that and proved nothing; repaired.
+- **Tests:** 9 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
+  a period, no pair in which one is free, no copy of a second, deadlines within what is left. 60 runs of 600 random calls with failures.
+- **On a boot,** 3 checks more, 147 of 147 in all, and 12 more boots of 12: a cell that always has work goes on past its small budget; nobody puts itself in front; and a quarter of
+  a millisecond of work every 20 ms, beside the root task, which always has work, is done within the period in front (4 to 12 ms at most in the software
+  machine, where one step of the loader takes milliseconds) and more than 300 ms late while another is in front. The level comes a period after it is said, with
+  no other call, so the receive with a deadline is in it.
+- **Planted faults:** 29, all found: 26 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
+  a level that is no higher).
+- **The check takes the best of three tries.** In the software machine about one try in fifteen misses. Timed inside the scheduler: it wakes when it should, and its reserve then runs dry
+  while it tells the level, once as a rule and five times in the worst (80 ms). Everything takes some twenty times as long there. On a real processor
+  it is to be seen that once is enough; owed with the next run there.
+- The boot's check that a number is given only once asked for less than the least budget, so it was refused
+  for that and proved nothing; repaired. A share beside two busy threads is checked in the kernel's own tests and not on a boot here.

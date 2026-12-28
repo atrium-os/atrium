@@ -31,7 +31,9 @@ done
 [ -z "$OUT" ] || mkdir -p "$OUT"
 LIST="$(mktemp)"
 trap 'rm -f "$LIST"' EXIT
-find "$@" -type f -name '*.ko' > "$LIST"
+# Links too (if_igb.ko -> if_em.ko): the kernel looks for the signature of the
+# name it was asked for.
+find "$@" \( -type f -o -type l \) -name '*.ko' > "$LIST"
 [ -s "$LIST" ] || die "no .ko under $*"
 if [ -n "$OUT" ]; then
     dup="$(sed 's|.*/||' "$LIST" | sort | uniq -d | head -3 | tr '\n' ' ')"

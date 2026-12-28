@@ -14,7 +14,7 @@ use super::*;
 use columen_abi::ObjectType;
 use columen_small::{object, place, Id, Small, Time, CLIENTS};
 use std::boxed::Box;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::vec::Vec;
 use std::{assert, assert_eq, vec};
@@ -56,10 +56,6 @@ struct Bench {
     whose: BTreeMap<Id, u64>,
     had: Vec<Had>,
     next: u32,
-    /// Which context goes on with which.
-    links: &'static RefCell<BTreeMap<Id, Id>>,
-    /// The how manieth link from now on fails, or nought.
-    link_fails: &'static Cell<u32>,
     front: [u32; 3],
     /// When a small budget was above the shared level last: the core,
     /// the context and until when that counts.
@@ -80,8 +76,6 @@ impl Bench {
     }
 
     fn with_front(seed: u64, rows: usize, front: [u32; 3]) -> Bench {
-        let links: &'static RefCell<BTreeMap<Id, Id>> = leak(RefCell::new(BTreeMap::new()));
-        let tries: &'static Cell<u32> = leak(Cell::new(0));
         let gate: &'static Small = leak(Small::new(seed));
         gate.root.set(CLIENTS);
         let here = |n| place(CLIENTS, n);
@@ -103,22 +97,6 @@ impl Bench {
             first: FIRST,
             spoken: &SPOKEN,
             front: leak(front),
-            link: leak(move |first: SlotAddr, second: SlotAddr| {
-                let id = |slot: SlotAddr| gate.cap(place(CLIENTS, slot.index())).unwrap().object;
-                let (first, second) = (id(first), id(second));
-                let count = tries.get();
-                tries.set(count.saturating_sub(1));
-                if count == 1 {
-                    return Err(Error::Kernel(Status::NoRights));
-                }
-                // As the kernel's note has it (its spec §8.4).
-                let time = |id| gate.objects.borrow()[&id].time;
-                let (a, z) = (time(first), time(second));
-                assert!(first != second && a.core == z.core);
-                assert!(a.budget != 0 && z.budget != 0 && z.bound == 0);
-                assert!(links.borrow_mut().insert(first, second).is_none());
-                Ok(())
-            }),
             bounds: BOUNDS,
             now: leak(|| now.get()),
         };
@@ -130,8 +108,6 @@ impl Bench {
             whose: BTreeMap::new(),
             had: Vec::new(),
             next: THEIRS,
-            links,
-            link_fails: tries,
             front,
             ups: Vec::new(),
         }
@@ -194,7 +170,6 @@ impl Bench {
             let to = place(CLIENTS, self.next);
             self.gate.hang(to, context, 0, false, Some(from));
         }
-        self.cut();
         self.look();
         (answer.label, answer.words().to_vec())
     }
@@ -276,12 +251,6 @@ impl Bench {
         }
     }
 
-    /// What the kernel does by itself: a budget of nought ends a link.
-    fn cut(&self) {
-        let has = |id: &Id| self.time(*id).budget != 0;
-        self.links.borrow_mut().retain(|a, z| has(a) && has(z));
-    }
-
     /// The levels, the links and the fronts of each core.
     fn fronts(&mut self) {
         let now = self.now.get();
@@ -291,7 +260,7 @@ impl Bench {
             let above = (levels::SHARED + 1..levels::SERVERS).contains(&time.level);
             // One that was told its words and not its level goes to
             // nobody.
-            let out = self.copies(n) != 0 || self.links.borrow().values().any(|z| *z == id);
+            let out = self.copies(n) != 0 || self.gate.pairs.borrow().values().any(|z| *z == id);
             if above && time.budget != 0 && out {
                 assert_eq!((time.budget, time.period), BOUNDS.front);
                 // Another's only while the kernel has not taken its level.
@@ -304,13 +273,16 @@ impl Bench {
             }
             match (row.stage, row.other) {
                 (Stage::Live, Some(other)) => {
-                    assert_eq!(self.links.borrow().get(&id), Some(&self.contexts[other]));
+                    assert_eq!(
+                        self.gate.pairs.borrow().get(&id),
+                        Some(&self.contexts[other])
+                    );
                     assert_eq!(self.scheduler.rows[other].stage, Stage::Second);
                 }
                 // Nobody has a way to it.
                 (Stage::Second, Some(_)) => assert_eq!(self.copies(n), 0),
                 (Stage::Free | Stage::Resting | Stage::Live, _) => {
-                    let links = self.links.borrow();
+                    let links = self.gate.pairs.borrow();
                     assert!(links.iter().all(|(a, z)| *a != id && *z != id));
                 }
                 _ => {}
@@ -889,7 +861,7 @@ fn a_time_in_front_is_a_small_one_and_a_shared_one() {
     };
     assert_eq!(b.time(first), time(100, 1000));
     assert_eq!(b.time(second), time(400, 400));
-    assert_eq!(b.links.borrow().get(&first), Some(&second));
+    assert_eq!(b.gate.pairs.borrow().get(&first), Some(&second));
     // Its asker has the first alone.
     assert_eq!((b.copies(0), b.copies(1)), (1, 0));
     // Two rows, and ten parts are set aside whoever is in front.
@@ -1040,11 +1012,7 @@ fn whatever_fails_a_time_in_front_can_be_ended() {
         let mut b = Bench::with_front(25, 2, ASIDE);
         let one = asker(1, 2, 75);
         b.say(shell(), FRONT, &[one]);
-        if after == 19 {
-            b.link_fails.set(1);
-        } else {
-            b.gate.fails.set(Some((after, Status::NoRights)));
-        }
+        b.gate.fails.set(Some((after, Status::NoRights)));
         let mut worst = DONE;
         for (label, said) in [
             (ASK, &[1, 3, 400, 400, 0][..]),
@@ -1065,7 +1033,7 @@ fn whatever_fails_a_time_in_front_can_be_ended() {
     }
     // Two times words and level, the link; words and level; nought
     // twice, and twice the revoke and the unbind.
-    assert_eq!(failed, 13);
+    assert_eq!(failed, 14);
 }
 
 #[test]
@@ -1080,9 +1048,6 @@ fn random_fronts_and_the_books_are_right() {
                 .set(b.now.get() + [0, 1, 40, 900][g.random(4) as usize]);
             if g.random(40) == 0 {
                 g.fails.set(Some((g.random(6) as u32, Status::NoRights)));
-            }
-            if g.random(60) == 0 {
-                b.link_fails.set(1);
             }
             if g.random(20) == 0 {
                 g.slow.set((0, g.random(9) as u32));
@@ -1123,7 +1088,6 @@ fn random_fronts_and_the_books_are_right() {
             }
         }
         b.gate.fails.set(None);
-        b.link_fails.set(0);
         for badge in askers {
             for name in 0..4 {
                 if b.scheduler.find(badge, name).is_some() {
@@ -1136,7 +1100,7 @@ fn random_fronts_and_the_books_are_right() {
             let state = b.say(askers[0], STATE, &[core as u64]);
             assert_eq!(state, (DONE, vec![0, u64::from(*room) - 10, 0, 12, 3]));
         }
-        assert!(b.links.borrow().is_empty());
+        assert!(b.gate.pairs.borrow().is_empty());
     }
     std::println!("{done} done, {fronts} fronts, {ups} up, {failed} failed");
     assert!(done > 5000 && fronts > 3000 && ups > 3000 && failed > 100);
@@ -1196,4 +1160,22 @@ fn a_change_of_front_on_many_cores_is_made_in_steps() {
     b.scheduler.turn();
     assert_eq!(up(&b, two), 20);
     assert_eq!(b.scheduler.until(), FOREVER);
+}
+
+/// Whoever has the first can unbind it, and is without the second then
+/// until it asks for other words. A second that nobody had for a while is
+/// still its own.
+#[test]
+fn a_pair_that_its_holder_ended_is_made_again() {
+    let mut b = Bench::with_front(27, 4, ASIDE);
+    let one = asker(1, 4, 75);
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, DONE);
+    let [first, second] = [b.contexts[0], b.contexts[1]];
+    b.gate.pairs.borrow_mut().remove(&first);
+    assert_eq!(b.say(one, CHANGE, &[1, 300, 300]).0, DONE);
+    assert_eq!(b.gate.pairs.borrow().get(&first), Some(&second));
+    assert_eq!(b.say(one, CHANGE, &[1, 200, 200]).0, DONE);
+    b.gate.pairs.borrow_mut().remove(&first);
+    b.end(one, 1);
+    assert_eq!(b.time(second).budget, 0);
 }

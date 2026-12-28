@@ -674,6 +674,28 @@ impl Cap<SchedControl> {
         )
     }
 
+    /// `SchedControl.SetSecond`: a thread that has `first` goes on on
+    /// `second` when `first` is used up, or on nothing (kernel spec
+    /// §8.4).
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_second<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        first: Cap<Sched>,
+        second: Option<Cap<Sched>>,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::SchedControlSetSecond,
+            &[
+                Arg::Slot(first.slot),
+                Arg::SlotOrNone(second.map(|s| s.slot)),
+            ],
+        )
+    }
+
     /// `SchedControl.InterruptTime`: the counts the kernel has spent
     /// on interrupts on `core`.
     ///
@@ -1067,4 +1089,5 @@ pub const OFFERED: &[Method] = &[
     Method::SchedControlConfigure,
     Method::SchedControlInterruptTime,
     Method::SchedControlSetPriority,
+    Method::SchedControlSetSecond,
 ];

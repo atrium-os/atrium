@@ -541,8 +541,14 @@ pub(crate) mod sched {
     /// of its budgets that nobody owes (review finding C-B-14). The
     /// field is full after a hundred days of them, and stays so.
     pub(crate) const FORGIVEN: Field = Field::new(8, 56);
-    /// The thread whose reserve it is, by header (0 for none).
+    /// The thread whose reserve it is, by header (0 for none), or the
+    /// other of the pair of SchedContexts it is in: a reserve is in
+    /// none (kernel spec §8.4). In the word `TIMER`: whether it is
+    /// the first of that pair, and whether it rests while the other
+    /// is current.
     pub(crate) const RESERVE: u64 = 11;
+    pub(crate) const FIRST: Field = flag(34);
+    pub(crate) const RESTS: Field = flag(35);
     /// The budget the period that runs counts by. `BUDGET` may have
     /// been changed since: a larger one counts from the next period
     /// on, a smaller one at once (review finding C-B-10).

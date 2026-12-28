@@ -120,6 +120,7 @@ impl<M: Mem> Kernel<M> {
         if matches!(wait, Waiting::Receiving(..)) {
             waiter.set_message(&mut self.mem, Some(crate::wait::Message::NOTIFIED))?;
         }
+        self.first_again(waiter)?;
         self.requeue(waiter)?;
         Ok(Signalled::Woke(waiter))
     }

@@ -23,7 +23,7 @@ use crate::handle::{CapWord, Header, SlotAt};
 use crate::kernel::{
     finish, has, Budget, Halt, Kernel, Progress, SlotName, Stop, LEAF_ROUNDS, MAX_DEPTH,
 };
-use crate::layout::thread;
+use crate::layout::{sched, thread};
 use crate::mem::{Fault, Mem};
 use crate::object::Waiting;
 use columen_abi::{Access, Error, ObjectType, Rights};
@@ -151,6 +151,10 @@ impl<M: Mem> Kernel<M> {
     /// since none of the slots ever holds a thread.
     pub(crate) fn detach_thread(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
+        // One of a pair goes: the other is as any.
+        if kind == ObjectType::SchedContext {
+            self.cut(h)?;
+        }
         // Who has a level from this SchedContext has it no longer.
         let ranked = if kind == ObjectType::SchedContext {
             self.ranked_by(h)?
@@ -208,7 +212,13 @@ impl<M: Mem> Kernel<M> {
             h.set_sched(&mut self.mem, None)?;
         }
         match (kind, thread) {
-            (ObjectType::Thread, _) => self.unready(h),
+            (ObjectType::Thread, _) => {
+                self.unready(h)?;
+                match other {
+                    Some(s) => self.cut_if_free(s),
+                    None => Ok(()),
+                }
+            }
             // Lent time that was called back came to its lender and
             // is taken in this same step: the queue that lender
             // joined for a moment has gained nothing.
@@ -554,6 +564,7 @@ impl<M: Mem> Kernel<M> {
             || s.sched(&self.mem, self.keys)?.is_some()
             || s.lent(&self.mem, self.keys)?.is_some()
             || s.reserve(&self.mem, self.keys)?.is_some()
+            || self.rests(s)?
             || self.has_lent(t)?
         {
             return Err(Error::AlreadyMapped.into());
@@ -561,6 +572,7 @@ impl<M: Mem> Kernel<M> {
         t.set_sched(&mut self.mem, Some(s))?;
         s.set_sched(&mut self.mem, Some(t))?;
         self.ranks(t)?;
+        self.first_again(t)?;
         self.requeue(t)?;
         Ok(())
     }
@@ -578,7 +590,16 @@ impl<M: Mem> Kernel<M> {
         if let Some(t) = s.reserve(&self.mem, self.keys)? {
             return self.clear_reserve(t);
         }
-        if s.sched(&self.mem, self.keys)?.is_none() && s.lent(&self.mem, self.keys)?.is_none() {
+        // A second is nobody's; a first is taken whichever of the two
+        // is current.
+        let at = match s.second(&self.mem, self.keys)? {
+            Some(_) if !self.sched_flag(s, sched::FIRST)? => {
+                return Err(Error::NotMapped.into());
+            }
+            Some(other) if self.rests(s)? => other,
+            _ => s,
+        };
+        if at.sched(&self.mem, self.keys)?.is_none() && at.lent(&self.mem, self.keys)?.is_none() {
             return Err(Error::NotMapped.into());
         }
         self.detach_thread(s, LEAF_ROUNDS)?;
@@ -601,6 +622,7 @@ impl<M: Mem> Kernel<M> {
         self.written(control, ObjectType::SchedControl)?;
         let s = self.written(sched, ObjectType::SchedContext)?.object;
         self.time_stays(s, time)?;
+        self.pair_stays(s, time, None)?;
         let was = self.endless_of(s)?;
         self.sched_time(s, time)?;
         Ok(self.endless_moved(s, was)?)
@@ -630,6 +652,12 @@ impl<M: Mem> Kernel<M> {
         s.set_time(&mut self.mem, time)?;
         if let Some(t) = s.sched(&self.mem, self.keys)? {
             self.requeue(t)?;
+        }
+        // Whoever was held goes on on this one.
+        if let Some(other) = s.second(&self.mem, self.keys)? {
+            if self.rests(s)? {
+                self.go_on(other)?;
+            }
         }
         Ok(())
     }

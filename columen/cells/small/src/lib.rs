@@ -21,6 +21,7 @@
     clippy::must_use_candidate
 )]
 
+use columen_abi::arguments::NO_SLOT;
 use columen_abi::boot::{Contents, Header, Memory};
 use columen_abi::{
     Access, Error as Status, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap,
@@ -154,6 +155,8 @@ pub struct Small {
     pub traps: Cell<u32>,
     /// How many traps there were in all.
     pub made: Cell<u32>,
+    /// Which SchedContext goes on on which (kernel spec §8.4).
+    pub pairs: RefCell<BTreeMap<Id, Id>>,
 }
 
 /// Whoever answers a `Call` through an endpoint, of which the badge is
@@ -207,6 +210,7 @@ impl Small {
             failed: Cell::new(None),
             traps: Cell::new(0),
             made: Cell::new(0),
+            pairs: RefCell::default(),
         };
         for id in [ROOT, CLIENTS] {
             let cnode = object(ObjectType::CNode, 14, 0, None);
@@ -594,10 +598,22 @@ impl Small {
                 if budget > period {
                     return Err(Status::BadArgument);
                 }
+                let (id, core) = (sched.object, r.words[3] as u32);
                 let mut objects = self.objects.borrow_mut();
-                let time = &mut objects.get_mut(&sched.object).unwrap().time;
+                // A pair with no time in one of them is none, and
+                // neither is one whose first nobody has.
+                let is_in = |(a, z): (&Id, &Id)| *a == id || *z == id;
+                let bound = objects.values().any(|o| o.thread.time == Some(id));
+                let time = &mut objects.get_mut(&id).unwrap().time;
+                let mut pairs = self.pairs.borrow_mut();
+                let unheld = pairs.contains_key(&id) && time.bound == 0 && !bound;
+                if budget == 0 || unheld {
+                    pairs.retain(|a, z| !is_in((a, z)));
+                } else if pairs.iter().any(is_in) && time.core != core {
+                    return Err(Status::AlreadyMapped);
+                }
                 (time.budget, time.period) = (budget, period);
-                time.core = r.words[3] as u32;
+                time.core = core;
                 Ok(())
             }
             Method::SchedControlSetPriority => {
@@ -612,8 +628,34 @@ impl Small {
                 (time.level, time.most) = (level as u8, most as u8);
                 Ok(())
             }
+            Method::SchedControlSetSecond => {
+                self.of_kind(at, ObjectType::SchedControl)?;
+                let context = |word| self.of_kind(self.resolve(word)?, ObjectType::SchedContext);
+                let first = context(r.words[0])?.object;
+                let mut pairs = self.pairs.borrow_mut();
+                if r.words[1] == NO_SLOT {
+                    pairs.remove(&first);
+                    return Ok(());
+                }
+                let second = context(r.words[1])?.object;
+                let time = |id| self.objects.borrow()[&id].time;
+                let (a, z) = (time(first), time(second));
+                if first == second || a.core != z.core {
+                    return Err(Status::BadArgument);
+                }
+                let taken = |id| pairs.iter().any(|(a, z)| *a == id || *z == id);
+                if taken(first) || taken(second) || z.bound != 0 {
+                    return Err(Status::AlreadyMapped);
+                }
+                if a.budget == 0 || z.budget == 0 {
+                    return Err(Status::NotConfigured);
+                }
+                pairs.insert(first, second);
+                Ok(())
+            }
             Method::SchedContextUnbind => {
                 let sched = self.of_kind(at, ObjectType::SchedContext)?.object;
+                self.pairs.borrow_mut().remove(&sched);
                 let mut objects = self.objects.borrow_mut();
                 let has = |o: &&mut Object| {
                     o.thread.time == Some(sched) || o.thread.reserve == Some(sched)

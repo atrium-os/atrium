@@ -18,20 +18,21 @@
 #   (tessera-kmod-rust.sh), hospes_trap.ko (hospes-kmod.sh), KSIG_KO (its Rust
 #   part built with atrium-ksig/.cargo/config.toml's flags: an RUSTFLAGS in the
 #   environment, even an empty one, replaces them and the module does not link),
-#   LOADER_EFI (LOADER_TESSERA_SUPPORT=yes); in the guest /boot/kernel.atrium
-#   (hospes-k1-vm.sh kernel), whose modules' build directory is KMODS_DIR.
+#   LOADER_EFI (LOADER_TESSERA_SUPPORT=yes); FreeBSD's userland and kernel
+#   (freebsd-base.sh build, KOBJ), which this packs and signs itself; in the
+#   guest that runs the installer, /boot/kernel.atrium (hospes-k1-vm.sh kernel).
 #   WINRAWSYS  winrawsys.exe, Vaahana tests/windows/winrawsys.c
 #   WINGUI     the window program of peregrinus-window-vm-check.sh
 #
-# What the check adds to the image, as its own payload files: FreeBSD's base
-# and the kernel (from the guest; the builder has none), ssh and a network
-# address to look inside, `plain_app_data = true` (no person logs in here, so
+# Nothing of the installed system comes from the guest that installs it. What
+# the check adds to the image, as its own payload file: a serial console, ssh
+# and a network address to look inside, `plain_app_data = true` (no person logs in here, so
 # no key group is open), and a catalog with throwaway keys. The desktop is
 # not part of the image yet: frescod, which is, is started by the check.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 17
+gate_begin installer-apps 19
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -44,7 +45,6 @@ HOST_PACK="${HOST_PACK:-$ROOT/peregrinus/peregrinus-pack/target/release/peregrin
 KLP="${KLP:-$ROOT/atrium-klp/target/release/atrium-klp}"
 TRAP_KO="${HOSPES_TRAP_KO:-$ROOT/hospes/kmod/out/amd64-ATRIUM-NODEBUG/hospes_trap.ko}"
 TESSERA_KO="${TESSERA_KO:-$ROOT/atrium-tessera/kmod/out/amd64-ATRIUM-NODEBUG/tessera_fs.ko}"
-: "${KMODS_DIR:?the module build directory of the guest kernel.atrium}"
 : "${KSIG_KO:?atrium_ksig.ko}" "${LOADER_EFI:?loader_lua.efi with Tessera support}"
 PLIB="${PEREGRINUS_LIB_DIR:-$ROOT/peregrinus/peregrinus-runtime/target/$T/release}/libperegrinus.so"
 LAUNCH="$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch"
@@ -67,13 +67,12 @@ for n in one two three platform catalog boot; do
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$W/k/$n" 2>/dev/null
 done
 openssl pkey -in "$W/k/boot" -pubout -out "$W/k/boot.pub"
-BOOTID=$(openssl pkey -in "$W/k/boot" -pubout -outform DER | sha256sum | cut -d' ' -f1)
-BOOTKEY="$BOOTID:$(openssl pkey -in "$W/k/boot" -pubout -outform DER | tail -c 65 | od -An -v -tx1 | tr -d ' \n')"
 mkdir -p "$W/ko"
 cp "$TRAP_KO" "$W/ko/hospes_trap.ko"
 sign() { KLP="$KLP" sh "$ROOT/scripts/sign-kmods.sh" --key "$W/k/boot" "$@" >> "$W/sign.log" 2>&1 || gate_abort "signing: $(tail -1 "$W/sign.log")"; }
 sign "$W/ko"
-sign --out "$W/sigs" "$KMODS_DIR"
+TARGET=amd64 KLP="$KLP" sh "$ROOT/scripts/freebsd-base.sh" pack --key "$W/k/boot" --out "$W/freebsd.tar" \
+    --ko "$TESSERA_KO" --ko "$KSIG_KO" > "$W/base.log" 2>&1 || gate_abort "packing FreeBSD: $(tail -3 "$W/base.log" | tr '\n' ' ')"
 
 S="$W/site"
 { "$HOST_OPIFEX" catalog root-new "$S" --name 'Installer gate' --root "$W/k/one" --root "$W/k/two" --root "$W/k/three" \
@@ -96,9 +95,15 @@ cp "$S/root.toml" "$W/trust/root.toml"
 openssl ec -in "$W/k/platform" -pubout -out "$W/trust/publishers/installer-gate.pem" 2>/dev/null
 
 HOSPES_TRAP_KO="$W/ko/hospes_trap.ko" sh "$ROOT/scripts/build-live-installer.sh" --arch amd64 --stage-only \
-    --stage-dir "$W/live" --loader "$LOADER_EFI" --trust-dir "$W/trust" > "$W/image.log" 2>&1 \
+    --stage-dir "$W/live" --loader "$LOADER_EFI" --trust-dir "$W/trust" --freebsd-base "$W/freebsd.tar" > "$W/image.log" 2>&1 \
     || gate_abort "the image builder: $(tail -2 "$W/image.log" | tr '\n' ' ')"
-B="$W/live/root/atrium/install-payload/base-os.tar"
+PAY="$W/live/root/atrium/install-payload"
+B="$PAY/base-os.tar"
+tar -tvf "$PAY/00-freebsd.tar" > "$W/btoc" 2>/dev/null
+check "the image carries FreeBSD, and none of the parts under licences we do not ship" "1 0" \
+    "$(grep -c '^freebsd_base=00-freebsd.tar$' "$W/live/STAGING_SUMMARY.txt") $(grep -Ec '/(zfs|zpool|dtrace|libzfs[^/]*|libctf[^/]*|libnvpair[^/]*|opensolaris\.ko|zfs\.ko|dtrace\.ko)$' "$W/btoc")"
+check "every module in it is signed, and no account has an empty password" "yes 0" \
+    "$([ "$(grep -c '\.ko$' "$W/btoc")" -gt 100 ] && [ "$(grep -c '\.ko$' "$W/btoc")" = "$(grep -c '\.ko\.sig$' "$W/btoc")" ] && echo yes) $(tar -xOf "$PAY/00-freebsd.tar" ./etc/master.passwd | grep -v '^#' | awk -F: '$2 == ""' | wc -l | tr -d ' ')"
 check "the image carries the whole app platform" 1 "$(grep -c '^app_platform=staged$' "$W/live/STAGING_SUMMARY.txt")"
 tar -tvf "$B" > "$W/toc" 2>/dev/null
 check "every file in it belongs to root" 0 "$(awk '$2 != "root/wheel"' "$W/toc" | wc -l | tr -d ' ')"
@@ -106,9 +111,9 @@ check "it holds the trap module, its signature, and no setting for unencrypted a
     "$(grep -c 'boot/kernel/hospes_trap.ko$' "$W/toc") $(grep -c 'boot/kernel/hospes_trap.ko.sig$' "$W/toc") $(tar -xOf "$B" ./etc/atrium/volumes.policy.toml | grep -v '^ *#' | grep -c plain_app_data)"
 
 # ── 2. Install it on an empty disk ──────────────────────────────────────────
-G="$W/guest"; rm -rf "$G"; mkdir -p "$G/pay" "$G/zz/etc/atrium" "$G/zz/var/gate"
-cp "$B" "$G/pay/10-base-os.tar"
-cp "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$LOADER_EFI" "$TESSERA_KO" "$KSIG_KO" "$G/"
+G="$W/guest"; rm -rf "$G"; mkdir -p "$G/pay" "$G/zz/etc/atrium" "$G/zz/etc/ssh" "$G/zz/boot" "$G/zz/root/.ssh" "$G/zz/var/gate"
+cp "$PAY/00-freebsd.tar" "$PAY/base-os.tar" "$PAY/MANIFEST.sha256" "$G/pay/"
+cp "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$LOADER_EFI" "$TESSERA_KO" "$G/"
 mv "$G/$(basename "$LOADER_EFI")" "$G/loader.efi"
 # The gate's own additions, in a payload file of their own.
 { printf 'plain_app_data = true\n'; cat "$ROOT/etc/volumes.policy.toml"; } > "$G/zz/etc/atrium/volumes.policy.toml"
@@ -121,39 +126,20 @@ ifconfig_vtnet0="DHCP"
 sshd_enable="YES"
 atrium_opifexd_env="OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none OPIFEX_FETCH='/var/gate/opifex-fetch --dir /var/gate/web'"
 RC
+# Added to FreeBSD's own files, which are read back from the image.
+{ tar -xOf "$PAY/00-freebsd.tar" ./boot/loader.conf; printf 'boot_serial="YES"\nconsole="comconsole"\nautoboot_delay="1"\n'; } > "$G/zz/boot/loader.conf"
+{ tar -xOf "$PAY/00-freebsd.tar" ./etc/ssh/sshd_config; printf 'PermitRootLogin prohibit-password\n'; } > "$G/zz/etc/ssh/sshd_config"
+cp "$HOME/.ssh/fresco_bsd_ed25519.pub" "$G/zz/root/.ssh/authorized_keys"
+chmod 700 "$G/zz/root" "$G/zz/root/.ssh"
 chmod -R go-w "$G/zz"
 tar --owner=root:0 --group=wheel:0 -cf "$G/pay/20-gate.tar" -C "$G/zz" .
-cp -R "$W/sigs" "$G/sigs"
+(cd "$G/pay" && sha256sum 20-gate.tar >> MANIFEST.sha256)
 cat > "$G/plan.json" <<'J'
 {"target_disk":"vtbd1","strategy":{"mode":"guided-uefi"},"username":"atrium","full_name":"Atrium Apps Gate","hostname":"atrium-apps","timezone":"UTC","keymap":"us","enable_gpu_trial":false,"payload_source":"/mnt/ia/pay","confirmation_phrase":"ERASE vtbd1"}
 J
 cat > "$G/install.sh" <<'I'
 set -e
 cd /mnt/ia
-K=/boot/kernel.atrium
-R=/mnt/ia/tree
-mkdir -p $R/boot/kernel $R/dev $R/mnt $R/media $R/proc $R/root/.ssh $R/tmp $R/usr/local/bin $R/var/db $R/var/empty $R/var/tmp $R/etc
-chmod 1777 $R/tmp $R/var/tmp; chmod 700 $R/root $R/root/.ssh
-mtree -deU -f /etc/mtree/BSD.var.dist -p $R/var >/dev/null
-cp $K/kernel $K/*.ko $R/boot/kernel/
-cp tessera_fs.ko atrium_ksig.ko sigs/*.sig $R/boot/kernel/
-cp -a /boot/lua /boot/defaults /boot/device.hints $R/boot/
-cp /root/.ssh/authorized_keys $R/root/.ssh/
-tar -cf - -C / --exclude etc/atrium --exclude etc/rc.conf --exclude etc/rc.conf.local --exclude 'etc/start_if.*' \
-    --exclude etc/devfs.rules --exclude etc/fstab --exclude etc/atrium-disposable-guest etc | tar -xpf - -C $R
-# FreeBSD's own accounts only, not those earlier checks left in this guest:
-# the installer makes Atrium's.
-awk -F: '/^#/ || $3 < 1000 || $1 == "nobody"' /etc/master.passwd > $R/etc/master.passwd
-awk -F: '/^#/ || $3 < 1000 || $1 ~ /^no(body|group)$/' /etc/group > $R/etc/group
-pwd_mkdb -p -d $R/etc $R/etc/master.passwd
-printf 'boot_serial="YES"\nconsole="comconsole"\nautoboot_delay="1"\nkern.kld.require_sig="1"\nkern.klp.boot_keys="%s"\n' "$(cat bootkey)" > $R/boot/loader.conf
-printf 'PermitRootLogin prohibit-password\n' >> $R/etc/ssh/sshd_config
-tar --no-fflags --no-acls --no-xattrs -cf pay/00-freebsd.tar \
-    --exclude usr/lib/debug --exclude 'usr/lib/*.a' --exclude usr/lib/clang --exclude usr/share/doc --exclude usr/share/man \
-    --exclude usr/share/examples --exclude usr/bin/clang --exclude usr/bin/lldb \
-    -C / bin sbin lib libexec usr/bin usr/sbin usr/lib usr/libexec usr/share -C $R boot dev etc mnt media proc root tmp usr var
-rm -rf $R
-for f in pay/*.tar; do echo "$(sha256 -q $f)  $(basename $f)"; done > pay/MANIFEST.sha256
 kldload ./tessera_fs.ko 2>/dev/null || kldstat -q -n tessera_fs.ko
 pw groupshow _installer >/dev/null 2>&1 || pw groupadd _installer
 pw usershow _installer >/dev/null 2>&1 || pw useradd _installer -g _installer -d /nonexistent -s /usr/sbin/nologin
@@ -171,7 +157,6 @@ rm -f /etc/atrium/live-media.marker
 tail -3 install.log
 echo "INSTALL_RC=$rc"
 I
-printf '%s' "$BOOTKEY" > "$G/bootkey"
 tar --owner=root:0 --group=wheel:0 -czf "$W/guest.tgz" --exclude=./zz -C "$G" .
 rm -f "$DISK"; truncate -s 6G "$DISK"
 VAAHANA_EXTRA="--disk $DISK" vm up

@@ -910,6 +910,40 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// The two of a pair of SchedContexts name each other; one is the
+    /// first and one is current; both have time and are on one core;
+    /// neither is a reserve; the one that rests is nobody's and on no
+    /// timer; somebody has the pair or it was never bound; and whoever
+    /// has it is held only while neither has time, until the earlier
+    /// of the two is filled (kernel spec §8.4).
+    fn check_second(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Thread(id));
+        let Some((other, born)) = o.second else {
+            return if o.is_first || o.rests { bad } else { Ok(()) };
+        };
+        let Some(x) = self.objs.get(usize::from(other.0)) else {
+            return bad;
+        };
+        let pair = o.kind == Some(Kind::SchedContext)
+            && x.kind == o.kind
+            && x.born == born
+            && x.second == Some((id, o.born))
+            && x.is_first != o.is_first
+            && x.rests != o.rests
+            && x.core == o.core;
+        if !pair || !o.budget || o.caps == 0 || o.reserve.is_some() {
+            return bad;
+        }
+        if o.rests && (o.sched.is_some() || o.lent.is_some() || o.depth != 0 || o.until.is_some()) {
+            return bad;
+        }
+        let held = |s: &Obj| s.slice.is_some() && s.left == 0;
+        if !o.rests && held(o) && (!held(x) || x.period < o.period) {
+            return bad;
+        }
+        Ok(())
+    }
+
     fn check_lent(&self, id: ObjId, o: &Obj) -> Check {
         let bad = Err(Violation::Thread(id));
         let is_sched = o.kind == Some(Kind::SchedContext);
@@ -1014,6 +1048,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         self.check_lent(id, o)?;
         self.check_reserve(id, o)?;
+        self.check_second(id, o)?;
         // A deadline is a waiting thread's, for as long as it waits
         // (kernel spec §8.1), whatever it waits in.
         // And the count at which a SchedContext that is out of time
@@ -1029,7 +1064,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 budget <= period && o.left <= budget && o.budget == (budget != 0)
             });
             let filled = o.until.map(|(until, _)| until);
-            if !whole || (out && (filled.is_none() || filled != o.period)) {
+            if !whole || (out && !o.rests && (filled.is_none() || filled != o.period)) {
                 return bad;
             }
             // Something is owed only where nothing is left.

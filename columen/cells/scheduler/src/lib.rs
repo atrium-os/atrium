@@ -477,9 +477,6 @@ pub struct Own<'a> {
     /// For each core, the parts set aside for the front. A core with
     /// fewer than one such budget is has none.
     pub front: &'a [u32],
-    /// Say what the thread of the first of these contexts goes on with.
-    /// The kernel ends it when either has no budget or goes.
-    pub link: &'a dyn Fn(SlotAddr, SlotAddr) -> Result<(), Error>,
     /// What a budget and a period can be.
     pub bounds: Bounds,
     /// The time counter now.
@@ -949,14 +946,27 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         self.row(n)?.load = first;
         self.give(second, load)?;
         self.give(n, first)?;
-        let [from, to] = [self.slot(n)?, self.slot(second)?].map(SlotAddr::root);
-        let k = self.k;
-        let link = self.own.link;
-        let told = again(BUSY_TRIES, || link(from, to), || ipc::yield_now(&k));
+        let told = self.pair(n, second);
         if told.is_err() {
             self.broke(n);
         }
         told
+    }
+
+    /// Tell the kernel that the thread of row `n` goes on on the context
+    /// of row `second`. It ends that by itself when the first is
+    /// unbound, when either has no budget and when either goes, and
+    /// when the first is given words while nobody has it: so this comes
+    /// last.
+    fn pair(&self, n: usize, second: usize) -> Result<(), Error> {
+        let of = |n| Ok::<_, Error>(Cap::<Sched>::at(SlotAddr::root(self.slot(n)?)));
+        let (first, second) = (of(n)?, of(second)?);
+        let (k, control) = (self.k, self.own.control);
+        again(
+            BUSY_TRIES,
+            || control.set_second(&k, first, Some(second)),
+            || ipc::yield_now(&k),
+        )
     }
 
     /// Say who is in front: a badge, or nought. The answer is whether
@@ -1099,6 +1109,17 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         // Of a time in front, what its thread goes on with. The small
         // budget is always the same.
         self.give(row.other.unwrap_or(n), load)?;
+        if let Some(second) = row.other {
+            // Whoever has the first can take it from its thread, which
+            // ends the pair. This makes it again.
+            match self.pair(n, second) {
+                Ok(()) | Err(Error::Kernel(Status::AlreadyMapped)) => {}
+                Err(e) => {
+                    self.broke(n);
+                    return Err(e.into());
+                }
+            }
+        }
         let after = (self.own.now)().saturating_add(row.load.period);
         if promise {
             self.row(n)?.until = after.max(old_until);
