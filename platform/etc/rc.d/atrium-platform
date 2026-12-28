@@ -70,7 +70,7 @@ atrium_platform_resolver()
 		[ ! -f "$_c" ] || install -m 0644 "$_c" "$_d/conf.d/" || _rc=1
 	done
 	[ ! -s /etc/ssl/cert.pem ] ||
-	    install -m 0644 /etc/ssl/cert.pem "$_d/atrium-ca.pem" || _rc=1
+	    install -m 0644 /etc/ssl/cert.pem "$_d/conf.d/atrium-ca.pem" || _rc=1
 	grep -qs '^nameserver 127\.0\.0\.1' /etc/resolv.conf ||
 	    printf 'nameserver 127.0.0.1\noptions edns0\n' > /etc/resolv.conf || _rc=1
 	return $_rc
