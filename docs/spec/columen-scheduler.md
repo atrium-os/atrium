@@ -901,7 +901,8 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
   a level that is no higher).
 - **The check takes the best of three tries.** In the software machine about one try in fifteen misses. Timed inside the scheduler: it wakes when it should, and its reserve then runs dry
   while it tells the level, once as a rule and five times in the worst (80 ms). Everything takes some twenty times as long there. On a real processor
-  it is owed with the next run there, with one try, and the boot says how often the reserve ran dry meanwhile: if it does once, the sum above is wrong and the reserve too small.
+  it was owed with one try under KVM, with how often the reserve ran dry meanwhile. **Run 2026-12-28** (two boots at b5b12ea1f): the first try did in both, the longest round took 0.57 and 0.74 ms, and the reserve
+  ran dry 0 times. So 0.5 ms is enough.
 - The boot's check that a number is given only once asked for less than the least budget, so it was refused
   for that and proved nothing; repaired. A share beside two busy threads is checked in the kernel's own tests and not on a boot here.
 
@@ -922,5 +923,7 @@ the worst case of all three servers.
   after a quarter of its work, and the server is called again: at once in every other round of 16. Else the root task, which is above it, spins first, so that work done meanwhile was done on the other core
   (0.7 ms of the 0.75 left). The server has one word in a vector register and in memory over the way there, and another over the way back; the root task has one of its own in the same
   register. Faults planted and found: the kernel does not save the vector registers on the other core (16 of 16 rounds), does not load them on the first one, and the reserve stays on the root task's core.
-  Both calls are the root task's own, one after the other. Owed under KVM.
+  Both calls are the root task's own, one after the other; a second thread that calls while the server is still on the other core is owed (Low).
+- **Under KVM** (2026-12-28, girivs-ubuntu, b5b12ea1f, one guest at a time, two boots): the smoke is 149 of 149 both times, `deadline-is-kept-beside-busy-ones` among them; the move check has nothing out of place, with at least
+  0.73 ms of a round's work done on the other core.
 - **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores and the check above; the smoke is 148 of 148.
