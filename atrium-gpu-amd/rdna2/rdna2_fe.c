@@ -677,6 +677,7 @@ fe_q_made(struct rdna2_softc *sc, struct rdna2_hq *q, u_int vmid,
  */
 #define VQ_CLOSE_MS	1000	/* a closing client's work may finish */
 #define VQ_KILL_MS	200	/* after its waves are killed */
+#define VQ_KILL_STEP_MS	20	/* and killed again this often */
 
 /* Stop and free the ring, if there is one: no virtual queue is on it. */
 static void
@@ -798,6 +799,30 @@ fe_vq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 	    rdna2_hq_wait(sc, q, seq, ms) == 0);
 }
 
+/*
+ * Kill the VMID's waves until `seq` is finished, for VQ_KILL_MS at most: one
+ * SQ_CMD reaches the waves there are, and the CP may start more of the same
+ * job after it (amdgpu_ring_soft_recovery repeats it too). Work of the VMID
+ * behind `seq` can be hit only if seq lands between the check and the command;
+ * the kill marks it failed then (hq_kill_mark).
+ */
+static bool
+fe_vq_kill(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
+{
+	u_int n;
+
+	for (n = 1; n <= VQ_KILL_MS / VQ_KILL_STEP_MS; n++) {
+		rdna2_hq_kill_vmid(sc, q->vmid);
+		if (fe_vq_wait(sc, q, seq, VQ_KILL_STEP_MS)) {
+			if (n > 1)
+				device_printf(sc->dev, "fe: VMID %u's work "
+				    "ended after %u kills\n", q->vmid, n);
+			return (true);
+		}
+	}
+	return (false);
+}
+
 /* Killed after a VM fault: the next job must not meet that fault. hq_mtx. */
 static void
 fe_vq_unlatch(struct rdna2_softc *sc, const struct rdna2_hq *q)
@@ -816,7 +841,7 @@ static void
 fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	uint32_t seq, fence = 0;
-	bool killed = false, live, owed = false;
+	bool killed = false, live, owed = false, ran;
 
 	mtx_lock(&sc->hq_mtx);
 	if (q->ended) {
@@ -834,9 +859,10 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			sc->turn_test &= ~RDNA2_TURN_TEST_STUCK;
 			device_printf(sc->dev, "fe: turns_test: this close "
 			    "leaves the waves\n");
+			ran = fe_vq_wait(sc, q, seq, VQ_KILL_MS);
 		} else
-			rdna2_hq_kill_vmid(sc, q->vmid);
-		if (!fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
+			ran = fe_vq_kill(sc, q, seq);
+		if (!ran) {
 			device_printf(sc->dev, "fe: VMID %u closed with work "
 			    "the shared graphics ring will not finish\n",
 			    q->vmid);
@@ -874,8 +900,7 @@ fe_vq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_unlock(&sc->hq_mtx);
 	if (!q->ring->live)
 		return (ENXIO);
-	rdna2_hq_kill_vmid(sc, q->vmid);
-	if (fe_vq_wait(sc, q, seq, VQ_KILL_MS)) {
+	if (fe_vq_kill(sc, q, seq)) {
 		mtx_lock(&sc->hq_mtx);
 		fe_vq_unlatch(sc, q);
 		mtx_unlock(&sc->hq_mtx);
@@ -1223,6 +1248,9 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
 	if (q->gfx)
 		buf[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
+	/* A test: the client's IB goes to the constant engine instead. */
+	if (q->gfx && (sc->turn_test & RDNA2_TURN_TEST_CE_IB) != 0)
+		buf[ACQUIRE_MEM_DW] = PACKET3(PACKET3_INDIRECT_BUFFER_CNST, 2);
 	q->ran_gen = sc->gpu_resets + 1;
 	if (q->ring != NULL) {
 		if (!q->live)

@@ -785,6 +785,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_GDS_FAIL 0x1000	/* rdna2_gds_zero's job is not run */
 #define RDNA2_TURN_TEST_GDS_ONCE 0x2000	/* the first time only */
 #define RDNA2_TURN_TEST_CE_HALT	0x4000	/* the constant engine stays halted */
+#define RDNA2_TURN_TEST_CE_IB	0x8000	/* clients' graphics IBs go to it */
 int	rdna2_ce_prepare(struct rdna2_softc *sc);
 u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
 int	rdna2_switch_prepare(struct rdna2_softc *sc);

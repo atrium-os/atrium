@@ -3710,7 +3710,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnabab, turnlost, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -4826,6 +4826,7 @@ turn_state(void)
  * back) and reads then. The words are G_NEVER before.
  */
 #define CE_TOP		0xfff0u
+static int ce_raw;		/* the IB is the engine's (turns_test 0x8000) */
 static int
 ce_job(struct gx *g, uint32_t mark, int *ja)
 {
@@ -4855,6 +4856,13 @@ ce_job(struct gx *g, uint32_t mark, int *ja)
 	}
 	while (q.n % 8 != 0)
 		g_put(&q, 0xffff1000u);
+	if (ce_raw) {
+		if ((r = gx_ib(g, ce, q.n)) != 0)
+			return (r);
+		*ja = cl_wait(&g->c, 15000);
+		usleep(300000);
+		return (0);
+	}
 	/* After the shaders in the code BO, which end sooner. */
 	if (bo_xfer(g->c.dev, g->gcode, ce, q.n * 4, G_CODE - 256, 1) != 0)
 		return (errno);
@@ -4987,6 +4995,61 @@ ce_spin(void)
 	gate("turnce-spin", ok);
 }
 
+/* One raw job (ce_job), one of no-ops behind it, and what the first dumped. */
+static int
+ce_raw_job(struct gx *g, uint32_t mark, uint32_t got[8])
+{
+	uint32_t nop[8];
+	int i, j = -1, r;
+
+	for (i = 0; i < 8; i++)
+		nop[i] = 0xffff1000u;
+	if ((r = ce_job(g, mark, &j)) != 0 || (r = j) != 0 ||
+	    (r = gx_ib(g, nop, 8)) != 0 || (r = cl_wait(&g->c, 5000)) != 0)
+		return (r);
+	return (bo_xfer(g->c.dev, g->c.dst, got, 32, 0, 0) != 0 ? errno : 0);
+}
+
+/*
+ * (turns_test 0x8000) The kernel gives each client's IB to the constant engine
+ * itself, as no client can ask it to: A writes its RAM and reads it back, twice;
+ * B, the next owner, reads it. That A's words come is the control for mode
+ * turnce's, where the packets sit in an ordinary IB. B's zeros show the kernel's
+ * clear; the control, 0x8100, brings A's words.
+ */
+static void
+turn_ceraw(void)
+{
+	uint32_t ga[8] = { 0 }, gs[8] = { 0 }, gb[8] = { 0 };
+	const uint32_t mark = 0x4ce00004u;
+	struct gx a, b;
+	int r, ok;
+
+	ce_raw = 1;
+	cl_none(&b.c);
+	if ((r = tg_open(&a, UID_T + 170)) == 0 &&
+	    (r = ce_raw_job(&a, mark, ga)) == 0)
+		r = ce_raw_job(&a, 0, gs);
+	/* Turns off: one account at a time, so B's ring is a new one. */
+	if (dev_sysctl("turns") != 1)
+		tg_close(&a);
+	if (r == 0 && (r = tg_open(&b, UID_T + 171)) == 0)
+		r = ce_raw_job(&b, 0, gb);
+	tg_close(&a);
+	tg_close(&b);
+	ce_raw = 0;
+	printf("RESULT: turnceraw: error %d; A dumped %#x, top %#x; at its next "
+	    "job %#x, %#x; B dumped %#x, %#x\n", r, ga[0], ga[4], gs[0], gs[4],
+	    gb[0], gb[4]);
+	ok = r == 0 && ce_same(ga, mark) && ce_same(ga + 4, mark) &&
+	    ce_same(gs, mark) && ce_same(gs + 4, mark);
+	gate("turnceraw-ran", ok);
+	check(ok && ce_same(gb, 0) && ce_same(gb + 4, 0), "turnceraw: the next "
+	    "owner finds the engine's RAM at zero", NULL);
+	gate("turnceraw-clear", ok && ce_same(gb, 0) && ce_same(gb + 4, 0));
+	gate("turnceraw-left", ok && ce_same(gb, mark) && ce_same(gb + 4, mark));
+}
+
 /*
  * The constant engine from a client, an account a case, each with another
  * account after. "ram": A writes the engine's RAM and dumps it (turnce-ran);
@@ -5084,11 +5147,12 @@ turn_ce(void)
 		snprintf(tok, sizeof(tok), "turnce-%s", name[i]);
 		gate(tok, ok);
 	}
-	gate("turnce-ran", ran);
-	gate("turnce-stays", stays);
-	check(clear, "turnce: B finds the engine's RAM at zero", NULL);
-	gate("turnce-clear", clear);
-	gate("turnce-left", left);		/* the control's */
+	/* Did the packets in an ordinary IB reach the engine at all? */
+	gate("turnce-reach", ran);
+	check(!left, "turnce: B reads none of A's words", NULL);
+	gate("turnce-stays", ran ? stays : -1);
+	gate("turnce-clear", ran ? clear : -1);
+	gate("turnce-left", ran ? left : -1);	/* the control's */
 	ce_spin();
 }
 
@@ -5097,59 +5161,64 @@ turn_ce(void)
  * it at once): A, B, A, B, and A's second never ends. The hang check kills it:
  * B's two read done, with their words there, and so does A's first.
  */
+static const char *ab_name[3] = { "alone", "behind", "first" };
 static void
-turn_abab(void)
+turn_abab_one(int v)
 {
-	uint32_t ids[2 * 16], ids2[2 * 16];
-	struct cl a, b, a2, b2;
-	long r0 = dev_sysctl("gpu_resets"), r1, h1 = 0, h2 = 0;
-	int d, i, r, j[4] = { -1, -1, -1, -1 }, ok;
+	uint32_t ids[2 * 16];
+	struct cl c[4];
+	long r0 = dev_sysctl("gpu_resets"), r1, h[4] = { 0 };
+	const int bad = v == 2 ? 0 : 2;		/* whose job never ends */
+	const int n = v == 0 ? 3 : v == 1 ? 4 : 2;
+	int d, i, k, r, j[4] = { -1, -1, -1, -1 }, ok;
+	char tok[32];
 
 	K = &kinds[2];
 	nwg = 16;
-	cl_none(&a);
-	cl_none(&b);
-	cl_none(&a2);
-	cl_none(&b2);
-	r = (d = mint_uid(UID_T + 140)) < 0 ? errno : 0;
-	/* Each job its own IB: a client each, two on A's VM by sib_open. */
-	if (r == 0 && (cl_open(&a, d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
-	    cl_open(&b, d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
-	    cl_open(&b2, d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
-	    cl_open(&a2, d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
-	    cl_clear(&b) != 0 || cl_clear(&b2) != 0))
-		r = errno;
-	if (r == 0 && (r = cl_pass(&a, 1, 0x7a770001u, 0)) == 0 &&
-	    (r = cl_pass(&b, 1, 0x7a770002u, 0)) == 0 &&
-	    (r = cl_endless(&a2)) == 0)
-		r = cl_pass(&b2, 1, 0x7a770004u, 0);
-	if (r == 0) {
-		j[2] = cl_wait(&a2, 10000);
-		j[3] = cl_wait(&b2, 10000);
-		j[0] = cl_wait(&a, 1000);
-		j[1] = cl_wait(&b, 1000);
-		if (bo_xfer(d, b.dst, ids, sizeof(ids), IDS_OFF, 0) == 0 &&
-		    bo_xfer(d, b2.dst, ids2, sizeof(ids2), IDS_OFF, 0) == 0)
-			for (i = 0; i < 32; i++) {
-				h1 += ids[i] != 0;
-				h2 += ids2[i] != 0;
-			}
+	for (k = 0; k < 4; k++)
+		cl_none(&c[k]);
+	r = (d = mint_uid(UID_T + 180 + (uint32_t)v)) < 0 ? errno : 0;
+	/* Each client has a VM and an IB of its own, all of one owner. */
+	for (k = 0; k < n && r == 0; k++)
+		if (cl_open(&c[k], d, ATRIUM_GPU_QUEUE_FAMILY_GFX) != 0 ||
+		    cl_clear(&c[k]) != 0)
+			r = errno;
+	for (k = 0; k < n && r == 0; k++)
+		r = k == bad ? cl_endless(&c[k]) :
+		    cl_pass(&c[k], 1, 0x7a770001u + (uint32_t)k, 0);
+	for (k = 0; k < n && r == 0; k++) {
+		j[k] = cl_wait(&c[k], 10000);
+		if (k != bad && bo_xfer(d, c[k].dst, ids, sizeof(ids), IDS_OFF,
+		    0) == 0)
+			for (i = 0; i < 32; i++)
+				h[k] += ids[i] != 0;
 	}
 	r1 = dev_sysctl("gpu_resets");
-	cl_close(&a);
-	cl_close(&b);
-	cl_close(&a2);
-	cl_close(&b2);
+	ok = r == 0 && r0 >= 0 && r1 == r0;
+	for (k = 0; k < n; k++)
+		ok = ok && (k == bad ? j[k] == EIO : j[k] == 0 && h[k] > 0);
+	for (k = 0; k < 4; k++)
+		cl_close(&c[k]);
 	if (d >= 0)
 		close(d);
-	printf("RESULT: turnabab: setup %d; jobs %d, %d, %d (endless), %d; B's "
-	    "words %ld and %ld; gpu_resets +%ld\n", r, j[0], j[1], j[2], j[3],
-	    h1, h2, r1 - r0);
-	ok = r == 0 && j[0] == 0 && j[1] == 0 && j[2] == EIO && j[3] == 0 &&
-	    h1 > 0 && h2 > 0 && r0 >= 0 && r1 == r0;
-	check(ok, "turnabab: a kill leaves the other client's jobs on the ring "
-	    "done", NULL);
-	gate("turnabab", ok);
+	printf("RESULT: turnabab %s: setup %d; %d clients, number %d never ends; "
+	    "jobs %d, %d, %d, %d; words %ld, %ld, %ld, %ld; gpu_resets +%ld\n",
+	    ab_name[v], r, n, bad + 1, j[0], j[1], j[2], j[3], h[0], h[1], h[2],
+	    h[3], r1 - r0);
+	check(ok, "turnabab: a kill leaves the other clients' jobs on the ring "
+	    "done", "%s", ab_name[v]);
+	snprintf(tok, sizeof(tok), "turnabab-%s", ab_name[v]);
+	gate(tok, ok);
+}
+
+/* The third of three with nothing behind it, with one behind it, the first. */
+static void
+turn_abab(void)
+{
+	int v;
+
+	for (v = 0; v < 3; v++)
+		turn_abab_one(v);
 }
 
 /*
@@ -5489,7 +5558,10 @@ turn_swhang(void)
 		    ms_since(&t0) < 10000)
 			usleep(50000);
 		usleep(300000);
-		if ((r = tg_blank(&b)) == 0 &&
+		/* Its queue is lost with the job: B opens another. */
+		tg_close(&b);
+		if ((r = tg_open(&b, UID_T + 155)) == 0 &&
+		    (r = tg_blank(&b)) == 0 &&
 		    (r = gx_draw(&b, 'q', 0x1e740200u)) == 0)
 			r = tg_seen(&b, 0x1e740200u, &n);
 	}
@@ -5585,18 +5657,24 @@ turn_base(void)
 		printf("RESULT: turnbase: B by A's base: job %d, %ld pixels\n",
 		    rb, n.px);
 	}
+	/* Killed for that job, B lost its queue and may be banned: another draws. */
+	if (r == 0 && rb != 0) {
+		usleep(500000);			/* a reset it owes is done */
+		tg_close(&b);
+		r = tg_open(&b, UID_T + 172);
+	}
 	if (r == 0 && (r = tg_blank(&b)) == 0 &&
 	    (r = gx_draw(&b, 'q', 0x1e750300u)) == 0 &&
 	    (r = tg_seen(&b, 0x1e750300u, &n)) == 0)
 		ok = tg_exact(&n, &ref);
 	tg_close(&a);
 	tg_close(&b);
-	printf("RESULT: turnbase: error %d, B's ordinary draw after %s\n", r,
+	printf("RESULT: turnbase: error %d, the next ordinary draw %s\n", r,
 	    ok ? "exact" : "WRONG");
 	gate("turnbase-stays", stays);
 	check(r != 0 || none, "turnbase: B does not draw by A's base", NULL);
 	gate("turnbase-none", r != 0 ? -1 : none);
-	check(ok, "turnbase: B's ordinary draw is exact after", NULL);
+	check(ok, "turnbase: the next ordinary draw is exact", NULL);
 	gate("turnbase-next", ok);
 }
 
@@ -5731,6 +5809,12 @@ draw_excl(void)
 	    "dumped %#x, top %#x; the second (job %d) %#x, %#x\n", ja, ga[0],
 	    ga[4], jb, gb[0], gb[4]);
 	ok = r == 0 && ja == 0 && jb == 0 && ce_same(ga, 0x4ce00002u);
+	if (r == 0 && ja == 0 && ce_same(ga, G_NEVER)) {
+		printf("  drawexcl: packets in an ordinary IB never reached the "
+		    "engine: not shown either way (turnceraw does)\n");
+		gate("drawexcl-ce", -1);
+		return;
+	}
 	check(ok && ce_same(gb, 0) && ce_same(gb + 4, 0), "drawexcl: the next "
 	    "owner finds the constant engine's RAM at zero", NULL);
 	gate("drawexcl-ce", ok && ce_same(gb, 0) && ce_same(gb + 4, 0));
@@ -5749,6 +5833,8 @@ gfx_turn_modes(const char *mode)
 		turn_state();
 	else if (strcmp(mode, "turnce") == 0)
 		turn_ce();
+	else if (strcmp(mode, "turnceraw") == 0)
+		turn_ceraw();
 	else if (strcmp(mode, "turnabab") == 0)
 		turn_abab();
 	else if (strcmp(mode, "turnlost") == 0)

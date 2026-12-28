@@ -722,8 +722,35 @@ Boot next41 (2026-12-28, run igpu-20261228T052904Z-vgq) showed the rest of
 that: with the engine running and its RAM cleared the preamble was read and the
 queue's own check passed; with 0x4000 it was not (rptr 0). It then stopped on a
 fault of `si_leftover`'s: `turndraw` wanted every word of a draw's waves to be
-the marker, and a wave's uncovered lanes store none. So nothing about drawing by
-turns is shown yet.
+the marker, and a wave's uncovered lanes store none.
+
+**Boot next42 (2026-12-28, run igpu-20261228T061006Z-vgq): 33 of 44 checks.**
+Three accounts' 150 draws by turns were exact and in order in all three runs, and after
+GFXOFF and a GPU reset; what one leaves in registers, context, the CP, LDS and
+VGPRS did not reach the next, and the controls did show it. A client's register packets read
+0 from GDS and changed nothing in it (6 of 6 on both queue families), so
+`clean_gds` stays off by the rule set before the boot. What failed:
+- *The cleaner waited for a fence that never comes.* It starts with a wait for
+  the shared ring's last fence. A GPU reset that drops work leaves that fence
+  unlanded for good, so no clean landed after it, and each failed clean asked
+  for another reset, until three in 60 s stopped the handovers. Now
+  `rdna2_hq_fence` names a fence only if work is outstanding.
+- *One kill did not end a client's endless job with another client's job behind
+  it on the ring*, so a GPU reset followed (`turnabab`). The cause is not known.
+  The kill is now repeated every 20 ms while the job has not landed, as amdgpu's
+  soft recovery does; the CP's state is logged if that fails, and the test has two more
+  shapes to tell a VMID apart from a job behind.
+- *The constant engine's tests read nothing*, their controls included: the
+  packets sat in an ordinary client IB. Either the engine ignores them there,
+  and then no client reaches its RAM and main has no gap, or the test is wrong. `turns_test`
+  0x8000 makes the kernel hand the client's IB to the engine itself
+  (`turnceraw`), which shows the test's packets work, and the kernel's clear.
+- *Two expectations were wrong:* the queue whose job a hang took is lost, so
+  the test must open another (`turnswhang`, `turnbase`). A client whose own indirect
+  draw reads an unmapped address stops the CP, and that costs a GPU reset, charged to it.
+
+An app behind another's stuck job can still lose its queue to that reset. The
+fixes and the new tests above are not compiled or run yet.
 
 *The proposal.* Its microcode is loaded and `gq_me_start` clears its
 halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true

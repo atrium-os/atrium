@@ -746,15 +746,16 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 
 /*
  * The address the queue's fences are written to and the last fence's
- * number, for another queue to wait on; false when it is not live.
- * hq_mtx held.
+ * number, for another queue to wait on; false when there is nothing to wait
+ * for: not live, all landed, or what had not landed was dropped by a GPU reset
+ * (its fence never comes). hq_mtx held.
  */
 bool
 rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
     uint32_t *seq)
 {
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	if (q == NULL || !q->live)
+	if (q == NULL || !q->live || !rdna2_hq_busy(q))
 		return (false);
 	*va = hq_gart(q, HQ_WB) + WB_FENCE;
 	*seq = q->seq;
@@ -1248,6 +1249,8 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		device_printf(sc->dev, "hq: graphics queue reset (fence %u of "
 		    "%u): waves killed, the ring %s\n", fence, seq,
 		    settled ? "ran on" : "is stuck");
+		if (!settled)
+			rdna2_hq_report(sc, q, "after the kill");
 		return (err);
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
