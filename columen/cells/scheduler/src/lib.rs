@@ -44,7 +44,7 @@ use promise::{is_kept, Load};
 
 use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, FRONT, LIMIT, REFUSED, STATE};
 use columen_abi::{Error as Status, Rights, SlotAddr, Taking, Transfer, FOREVER};
-use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply, Sched, SchedControl};
+use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Place, Reply, Sched, SchedControl};
 use columen_rt::ipc::{self, Heard, Incoming, Message};
 use columen_rt::memory::BUSY_TRIES;
 use columen_rt::{again, Error, Gate};
@@ -924,7 +924,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             };
             self.give_front(n, second, load)?;
         } else {
-            self.give(n, load)?;
+            self.give(n, load, load.level)?;
         }
         let promise = u64::from(class == Class::Deadline);
         let mut answer = Answer::new(DONE, &[u64::from(core), promise]);
@@ -944,8 +944,8 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             level,
         };
         self.row(n)?.load = first;
-        self.give(second, load)?;
-        self.give(n, first)?;
+        self.give(second, load, load.level)?;
+        self.give(n, first, first.level)?;
         let told = self.pair(n, second);
         if told.is_err() {
             self.broke(n);
@@ -969,26 +969,14 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         )
     }
 
-    /// Whether the context of row `second` is what the thread of the
-    /// other row goes on on. The kernel is asked to end what it would be
-    /// the first of: it refuses that for a second, and only for one.
-    /// (That a pair cannot be made would not say so: the holder of the
-    /// first can have made that a reserve.) Never of a first: that would
-    /// end its pair. A row says which its second is for as long as it is
-    /// out.
+    /// Whether the context of row `second` is what the thread of
+    /// another goes on on. Nobody but this server makes pairs, so that
+    /// other is the first it was given with.
     fn is_paired(&self, second: usize) -> Result<bool, Error> {
         let of: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(second)?));
-        let (k, control) = (self.k, self.own.control);
-        let ended = again(
-            BUSY_TRIES,
-            || control.set_second(&k, of, None),
-            || ipc::yield_now(&k),
-        );
-        match ended {
-            Ok(()) => Ok(false),
-            Err(Error::Kernel(Status::BadArgument)) => Ok(true),
-            Err(e) => Err(e),
-        }
+        let k = self.k;
+        let has = again(BUSY_TRIES, || of.consumed(&k), || ipc::yield_now(&k))?;
+        Ok(has.pair == Some(Place::Second))
     }
 
     /// Say who is in front: a badge, or nought. The answer is whether
@@ -1130,7 +1118,10 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         }
         // Of a time in front, what its thread goes on with. The small
         // budget is always the same.
-        self.give(row.other.unwrap_or(n), load)?;
+        let of = row.other.unwrap_or(n);
+        let was = self.row(of)?.load.level;
+        let was = if of == n { row.load.level } else { was };
+        self.give(of, load, was)?;
         if let Some(second) = row.other {
             // Whoever has the first can take it from its thread, which
             // ends the pair. This makes it again.
@@ -1245,14 +1236,29 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     /// Tell the kernel what the context of row `n` has, and its level.
     /// Its thread can be given none higher. If one of them fails, it
     /// can only be ended.
-    fn give(&mut self, n: usize, load: Load) -> Result<(), Error> {
+    ///
+    /// The level it had, `was`, says which of the two is first: one
+    /// that goes down, before the words, and one that goes up, after
+    /// them. So what stands in between is at no moment more to anybody
+    /// than what it had or than what it is to have. (One that is
+    /// nobody's yet has no thread, and either will do.)
+    fn give(&mut self, n: usize, load: Load, was: u8) -> Result<(), Error> {
         // Such a one could lose every other period.
         if load.budget < self.own.bounds.least {
             self.broke(n);
             return Err(Error::Kernel(Status::BadArgument));
         }
+        if load.level < was {
+            self.tell_level(n, load.level)?;
+            return self.configure(n, load.budget, load.period);
+        }
         self.configure(n, load.budget, load.period)?;
-        let told = self.set_level(n, load.level);
+        self.tell_level(n, load.level)
+    }
+
+    /// As [`Self::set_level`]; if it fails, the time can only be ended.
+    fn tell_level(&mut self, n: usize, level: u8) -> Result<(), Error> {
+        let told = self.set_level(n, level);
         if told.is_err() {
             self.broke(n);
         }

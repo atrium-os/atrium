@@ -864,9 +864,12 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
   it too when the first is unbound, when either gets a budget of nought, and when the last thread that had it goes. So `END` has no call for it.
 - **A `Front` time is for one thread.** Whoever has it can unbind it, or end the cell it ran, and then has the small budget alone. `CHANGE` makes the pair
   again; otherwise the time is ended and another asked for. Whether it is still a pair is asked and not read from an error with several meanings (review finding
-  C-SC-16, Medium, closed): `SetSecond` that would end what the *second* is the first of answers `BadArgument` for a context that is some first's second, and nothing for one
-  that is not. It is asked of the second alone: of a first the same call would end the pair, which the tests watch for after every call (planted). A read of the link would be the cleaner
-  question; the ABI has none, and it is asked of the kernel thread (Low). Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
+  C-SC-16, Medium, closed): the *second*'s place in a pair, which `SchedContext.Consumed` says
+  (kernel spec §8.4), and which changes nothing. Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
+- **Words and a level are two calls,** in the order of kernel spec §8.4: a level that goes down is told before the words, one that goes up after them. So in between nobody has more than
+  the old or than the new. The books count the old and the new until a period after the *second* call; if one of the two fails the time can only be ended, and both count until then.
+  Tested after every call of the random runs, and with a clock that goes on with each call; planted and found: either order for both, the old words let go at the first call, and
+  the period counted from the beginning of the request.
 - **A thread that is late and catches up does not wait,** so it goes on with its second until it is ready again after a real wait.
 - **What a change of front costs the reserve** (review). At most one level is told for each `Front` time of one asker: one for each core, and
   never more than 32, since there are 64 contexts and each takes two. One go tells 16 at most and what is left comes a period later or with the next
