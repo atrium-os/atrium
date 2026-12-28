@@ -98,8 +98,8 @@ pub mod levels {
 /// be on the scheduler's reserve (spec §22): what is left waits for
 /// the next.
 const MOST_LEVELS: u32 = 16;
-/// How many words a request has at most.
-pub const WORDS: usize = 5;
+/// How many words a request or an answer has at most.
+pub const WORDS: usize = 6;
 /// How many steps of a revoke one `END` makes.
 const REVOKE_TRIES: u32 = 4;
 /// How often a context can be taken from a thread before it is
@@ -493,8 +493,11 @@ pub struct Row {
     old_load: Load,
     old_period: u64,
     until: u64,
-    /// Of one that shares: the slice its asker asked for, which `load`
-    /// can be less than.
+    /// The slice its asker asked for, which `load` can be less than, for
+    /// a context that takes turns with others and may go on: a shared
+    /// time, or what a time in front goes on with. For every other row,
+    /// also one whose time ends, it is nought, and such a row is never
+    /// told a slice: that would give it time again.
     asked: u64,
     /// What its context had run in all when it was last looked at, if
     /// that is known, and the turns it had since the last whole look.
@@ -693,6 +696,8 @@ pub struct Scheduler<'a, G: Gate> {
     front: Front,
     shares: Shares<'a>,
     watch: Watch,
+    /// How many slices the kernel did not take since the start.
+    untold: u64,
 }
 
 impl<'a, G: Gate> Scheduler<'a, G> {
@@ -723,6 +728,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 step: None,
                 next: 0,
             },
+            untold: 0,
         }
     }
 
@@ -820,7 +826,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
 
     fn done(&mut self, asker: Asker, request: &Request, now: u64) -> Result<Answer, Why> {
         let badge = request.badge;
-        let [first, second, third, fourth, fifth] = request.words;
+        let [first, second, third, fourth, fifth, _] = request.words;
         match (request.label, request.count) {
             (ASK, 5) => {
                 let class = Class::from_raw(second).ok_or(Why::Refused)?;
@@ -1070,7 +1076,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             parts: more,
             load,
             other: second,
-            asked,
+            asked: if class == Class::Shared { asked } else { 0 },
             ..Row::EMPTY
         };
         *self.row(n)? = row;
@@ -1078,6 +1084,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             *self.row(second)? = Row {
                 stage: Stage::Second,
                 other: Some(n),
+                asked,
                 ..row
             };
             self.settle(second);
@@ -1230,21 +1237,9 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         }
     }
 
-    /// Whether row `n` is a time that takes turns with others and that
-    /// can go on: one that shares, or what a time in front goes on with.
-    /// One that ends has no slice and is not to be told one.
+    /// Whether row `n` can be told a slice: see [`Row::asked`].
     fn is_shared(&self, n: usize) -> bool {
-        let Some(row) = self.rows.get(n) else {
-            return false;
-        };
-        match (row.class, row.stage) {
-            (Class::Shared, Stage::Live) => true,
-            (Class::Front, Stage::Second) => row
-                .other
-                .and_then(|first| self.rows.get(first))
-                .is_some_and(|first| first.stage == Stage::Live),
-            _ => false,
-        }
+        self.rows.get(n).is_some_and(|row| row.asked != 0)
     }
 
     /// Write down the turns that row `n` had since it was last asked,
@@ -1409,6 +1404,9 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 || ipc::yield_now(&k),
             )
         });
+        if done.is_err() {
+            self.untold = self.untold.saturating_add(1);
+        }
         if let Some(row) = self.rows.get_mut(n) {
             row.unsure = done.is_err();
             if done.is_ok() {
@@ -1519,6 +1517,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             self.settle(of);
         }
         self.row(n)?.stage = Stage::Ending;
+        self.row(of)?.asked = 0;
         // First the time: a thread that runs on it stops now. With that
         // the kernel forgets that the two belong together.
         self.configure(n, 0, 0)?;
@@ -1606,6 +1605,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 count(has),
                 count(free.count()),
                 count(self.own.spoken.len()),
+                self.untold,
             ],
         ))
     }
@@ -1665,8 +1665,14 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             Some(row) if row.stage == Stage::Second => row.other.unwrap_or(n),
             _ => n,
         };
+        let mut second = None;
         if let Some(row) = self.rows.get_mut(named) {
             row.stage = Stage::Ending;
+            row.asked = 0;
+            second = row.other;
+        }
+        if let Some(row) = second.and_then(|second| self.rows.get_mut(second)) {
+            row.asked = 0;
         }
     }
 

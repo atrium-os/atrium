@@ -321,7 +321,13 @@ into a period from the one before (C-B-11):
 |---|---|---|---|
 | memory manager | 1.15 ms | 1.30 ms | 2 ms |
 | loader | 0.91 ms | 1.06 ms | 2 ms |
-| scheduler | 0.12 ms | 0.27 ms | 0.5 ms |
+| scheduler | 0.12 ms | 0.27 ms | 1 ms |
+
+The scheduler's own is one millisecond since the looks of §25 came in. A look is a step of 32 calls of the kernel at
+most, in place of a request and not beside one, so its sum is that step and one `late`. How long such a step takes on a real processor is
+owed; 32 calls of 10 µs would be 0.32 ms, and with `late` 0.47 ms. A step that is overdue is taken on the time of the next caller, whoever that is. **So a call
+of the scheduler's can be longer by one step, and a thread with a deadline that calls it (`Change`) has to count that in or call from another
+thread:** like asking for memory, it is outside of what the deadline's promise covers.
 
 When a later measurement brings a sum near its reserve, the reserve has to grow. By this rule a call whose caller
 goes away ends within one budget, and a second cut in the same period waits for the next. The boot check is
@@ -1101,13 +1107,14 @@ Looks at times that nobody can know (a quarter earlier or later at random) chang
 - The times ended, changed or asked for are read then, so what a time ran counts for its asker also when it is gone, and by the slice it had. That is one call of the kernel more in `Ask`, `Change` and `End`, on the caller's time.
 - An asker that never leaves a moment without a request would hold up the looks, which come when nobody asks. One that is overdue by 100 ms is taken before the next request, on that caller's time.
 - A slice that the kernel does not take breaks nothing: the one it has is a slice as well. It is told again at the next look.
-- A time that ends is told nothing any more, also when its end takes several calls: a slice would give it time again.
+- Only a time that is as it was given can be told a slice, and of a pair only the second, never the first with its small budget. The books say so themselves: a row has the slice that was asked for (`Row::asked`) only while that holds, and loses it in the step that begins its end or in which something of it breaks. A slice told to one that ends would give it time again.
+- How many slices the kernel did not take is counted and said (`State`), and a boot prints it: `root by app ... and untold 0`.
 - An app alone on a core has whole slices. The table remembers an asker without times for 1.6 s.
 - The longest slice of the shared class is 4 ms. The loads of §17 that ask for more, for a weight, are refused now; they belong to that comparison and are not run again without a way to say a weight.
 
 **Checked:** the loads of the table above against the rule itself; the whole scheduler with threads that take turns by the slices the small kernel was told (a time in front among them, two cores, everything ended and asked for again, each kind of failure at each of the first
-twelve calls of a look); the random tests with 3000 seeds each, 300 as a rule. **On a boot** (`an-app-has-one-share`): one busy cell of one app beside three of another: 494 to 500 of 1000, and about 167 for each of the three, by the kernel's count; without the division each of the four has about 250.
-**Planted and found:** no division (also on a boot), a number that never comes down, one that comes down at once, one that comes down in sleep, one that ends with its times, the use of an ended time lost, a slice for one that ends, a look beside a change of front, a step without a limit, looks held up by requests.
+twelve calls of a look); the random tests with 3000 seeds each, every time. **On a boot** (`an-app-has-one-share`): one busy cell of one app beside three of another: 473 to 500 of 1000, and about 167 for each of the three, by the kernel's count; without the division each of the four has about 250.
+**Planted and found:** no division (also on a boot), a number that never comes down, one that comes down at once, one that comes down in sleep, one that ends with its times, the use of an ended time lost, a slice for one that ends, for one that broke, for its second, for a first and for a deadline, slices not taken and not counted, a look beside a change of front, a step without a limit, looks held up by requests.
 
 More seeds first showed a promise to a deadline that did not hold, also with the code on `main`. It was the test: it counted a time whose level the kernel had refused, which was answered with `Failed` and which nobody has.
 

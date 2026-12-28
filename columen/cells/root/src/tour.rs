@@ -1512,6 +1512,7 @@ fn giving<G: Gate>(
             times,
             more: 64u64.saturating_sub(times),
             cores,
+            untold: 0,
         })
     };
     // A 16th of this core is out, rounded up, and a tenth of every core
@@ -2213,7 +2214,10 @@ fn by_app<G: Gate>(
     let of = |part: u64| part.saturating_mul(1000).checked_div(all).unwrap_or(0);
     let line = Line::new().text("root by app").hex(of(parts[0]));
     let line = line.hex(of(parts[1])).hex(of(parts[2])).hex(of(parts[3]));
-    line.text(" of 3e8").say(k.gate);
+    let line = line.text(" of 3e8");
+    let state = ways[0].ok_or(Error::NoSlot)?.state(&k, here, soon());
+    let untold = state.map_err(no_time)?.untold;
+    line.text(" and untold").hex(untold).say(k.gate);
     for (cell, way) in CELLS.into_iter().zip(ways) {
         bench.loader.asker.end(&k, cell, &soon).map_err(not)?;
         let way = way.ok_or(Error::NoSlot)?;
@@ -2489,9 +2493,23 @@ fn retimed_short<G: Gate>(
     let stays = root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1));
     let stays = refused(&stays, Status::TimedOut);
     let [_, cut, odd, labels] = pestered(root, &bench.loader, (ASKER, Some(time)), &soon)?;
-    let share = || away(&k, 1 << 27, 1 << 19);
-    let has = share().min(share()).min(share());
-    Line::new().text("root away").hex(has).say(k.gate);
+    // The kernel's own count of that time is never more than a quarter,
+    // and a whole one in one of three tries: a machine that does
+    // something else meanwhile takes from it. What is seen from here
+    // has that in it as well: it is only said here, and judged where
+    // nothing was cut (`to_and_fro`).
+    let (mut whole_quarter, mut over) = (false, false);
+    for _ in 0..3 {
+        let (began, before) = (counter(), time.consumed(&k)?);
+        let seen = away(&k, 1 << 27, 1 << 19);
+        let ran = time.consumed(&k)?.since(before);
+        let all = counter().saturating_sub(began);
+        let charged = ran.saturating_mul(1000).checked_div(all).unwrap_or(0);
+        let line = Line::new().text("root away").hex(seen).hex(charged);
+        line.text(" of 3e8").say(k.gate);
+        whole_quarter = whole_quarter || (200..270).contains(&charged);
+        over = over || charged >= 270;
+    }
     // And by a caller that nobody disturbs. The loader's capability went
     // with the cell it came from, and the time is still the cell's: the
     // loader cannot take it away then, and says so.
@@ -2507,7 +2525,7 @@ fn retimed_short<G: Gate>(
     root.slots.give_back(time.slot().index());
     let fine = whole && stays && kept && labels == 1 << RETIME && again == Ok(());
     let there = matches!(state, Ok((1, _, 0))) && ended == Ok(());
-    if fine && there && cut >= 16 && odd == 0 && (200..340).contains(&has) {
+    if fine && there && cut >= 16 && odd == 0 && whole_quarter && !over {
         Ok(())
     } else {
         Err(Error::BadAnswer(cut << 8 | odd))

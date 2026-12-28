@@ -197,10 +197,9 @@ $(sed -n 's/^COLUMEN-TEST root cut waits [0-9a-f]* \([0-9a-f]*\) of \([0-9a-f]*\
 LINES
     echo "$tries,$short"
 }
-boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log" &
-OTHER=$!
+# One after the other: the first is judged by its times too.
 boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
-wait "$OTHER"
+boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
 cp "$RUN/ordinary.log" "$LOG.ordinary"

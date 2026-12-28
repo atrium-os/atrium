@@ -27,7 +27,8 @@ pub const END: u16 = 3;
 /// What there is on one core. Word: the core. Answer: the parts of
 /// it in 100 that are the asker's for deadlines, the parts free for
 /// deadlines, how many times the asker has on all cores, how many
-/// more there can be in all, and how many cores there are.
+/// more there can be in all, how many cores there are, and how many
+/// slices of shared times the kernel did not take since the start.
 pub const STATE: u16 = 4;
 /// Which asker is in front, so that its times of the class
 /// [`crate::Class::Front`] are above the shared ones for a moment after
