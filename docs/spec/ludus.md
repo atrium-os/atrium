@@ -3829,6 +3829,17 @@ choose the ball, two crates and the floor; the marks go without a trace; the
 eye moves as said and comes home to the same pixels; a link, a pipe, a
 folder, changed bytes and too much are refused by `take`. Artifex's own
 tests cover the list, the engine's side and the slot.
+In a guest (`cloud-vm.sh test ludus-launch`, jails 39 of 39 with seven new
+checks, and a new judge of the pictures): Artifex, installed and jailed like
+any app, offers the level of a new game's project, cooks it in the project's
+workspace and shows it by a worker in a jail and as a user of its own; a
+click on the ball in the picture chooses it and the bars round it are all
+that changes in the picture; a level gone wrong is told in the cooker's words
+over the picture that was there; with Artifex gone the worker goes too. That
+run was in the cloud, on an emulated processor without a GPU, so it says
+nothing of times; the first mark took it 7 s, for the shader that blended
+things need is built then. Pressing Allow, by which a person gives Artifex a
+workspace, is not part of it.
 
 **Left out**: a change made to `level.toml` by another program is seen when
 the view is opened or *Cook again* pressed. While the picture has the keys,
