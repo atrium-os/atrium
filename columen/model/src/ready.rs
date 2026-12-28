@@ -124,7 +124,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// any. Threads that join in the same call do so in the order in
     /// which the call made them able to run. `keeps` is a thread that
     /// goes on with the turn of a core: if it joins that core's queue
-    /// now it joins at the front of its level. Returns the cores whose
+    /// now it joins at the front of its level, unless a budget ended
+    /// while it waited for the answer: then it has had its turn. Returns the cores whose
     /// queues gained a thread, a bit each.
     ///
     /// # Errors
@@ -174,7 +175,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let Some((_, id, core)) = next else {
                 break;
             };
-            let turn = if keeps == Some((core, ObjId(id))) {
+            let had = core::mem::take(&mut self.obj_mut(ObjId(id))?.had_turn);
+            if let (true, Some((time, _))) = (had, self.obj(ObjId(id))?.sched) {
+                // Its level's turn, for a caller of that level further
+                // back as well.
+                let level = self.obj(ObjId(id))?.level;
+                for caller in self.lenders(time)?.into_iter().flatten() {
+                    let o = self.obj_mut(caller)?;
+                    o.had_turn &= o.level != level;
+                }
+            }
+            let turn = if !had && keeps == Some((core, ObjId(id))) {
                 // Before every other: they all move up by one.
                 for o in &mut self.objs {
                     if let Some((_, turn)) = o.queued.as_mut() {
@@ -188,6 +199,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.turn = self.turn.checked_add(1).ok_or(Error::Internal)?;
             self.obj_mut(ObjId(id))?.queued = Some((core, turn));
             gained |= 1u64.checked_shl(u32::from(core)).unwrap_or(0);
+        }
+        // Whose wait is over and who cannot run has nothing of it left.
+        for o in &mut self.objs {
+            o.had_turn &= matches!(o.wait, Some(crate::wait::Wait::Answering { .. }));
         }
         self.renumber()?;
         Ok(gained)

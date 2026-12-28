@@ -39,6 +39,10 @@ use crate::state::{Error, Kind, ObjId, SlotRef, State};
 /// The most passive servers one SchedContext is lent through at once.
 pub const MAX_LEND_DEPTH: u8 = 8;
 
+/// The same as a number of places.
+const LENDERS: usize = 8;
+const _: () = assert!(MAX_LEND_DEPTH == 8 && LENDERS == 8);
+
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Whether the call of `caller` may meet `receiver`: `TooDeep` if
     /// the meeting would lend the caller's SchedContext deeper than
@@ -318,6 +322,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         let (owner, _) = self.obj(first)?.holds.ok_or(Error::Internal)?;
         Ok(Some(owner))
+    }
+
+    /// The threads that wait for an answer with this time, the one that
+    /// lent it last first.
+    pub(crate) fn lenders(&self, sched: ObjId) -> Result<[Option<ObjId>; LENDERS], Error> {
+        let mut found = [None; LENDERS];
+        let mut at = self.obj(sched)?.lent;
+        for place in &mut found {
+            let Some((reply, _)) = at else {
+                break;
+            };
+            let r = *self.obj(reply)?;
+            *place = Some(r.holds.ok_or(Error::Internal)?.0);
+            at = r.outer;
+        }
+        Ok(found)
     }
 
     /// The time of a lent SchedContext is on `core` from now on: the

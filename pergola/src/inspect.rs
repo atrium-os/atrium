@@ -78,6 +78,7 @@ pub fn describe(node: &Node) -> (&'static str, String) {
         Node::Fill(_) => ("Shape", "a filled path".into()),
         Node::Image { image, .. } => { let d = image.data(); ("Image", format!("{}×{} px", d.width, d.height)) }
         Node::ImageXf { image, opacity, .. } => { let d = image.data(); ("ImageXf", format!("{}×{} px op={opacity:.2}", d.width, d.height)) }
+        Node::ImagePersp { image, opacity, .. } => { let d = image.data(); ("ImagePersp", format!("{}×{} px op={opacity:.2}", d.width, d.height)) }
     }
 }
 

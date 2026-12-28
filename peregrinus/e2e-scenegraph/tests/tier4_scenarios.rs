@@ -1,4 +1,4 @@
-//! Tier 4 — 9 Full Real-World Application & Custom Canvas Scenarios (`t4_s1`..`t4_s9`).
+//! Tier 4 — 12 Full Real-World Application, Custom Canvas & GTK4 GSK Scenarios (`t4_s1`..`t4_s12`).
 //!
 //! Aligned 1:1 with `TEST_INFRA.md` §4:
 //! 1. `t4_s1_7zfm_dual_pane_archive_manager`
@@ -10,6 +10,9 @@
 //! 7. `t4_s7_custom_canvas_mixed_pdf_image_and_vector_overlay`
 //! 8. `t4_s8_custom_canvas_gdiplus_and_d2d_paths_gradients_alpha_mask`
 //! 9. `t4_s9_custom_canvas_partial_repaint_taint_fallback_and_recovery`
+//! 10. `t4_s10_gtk4_gsk_native_document_window_glyph_run_and_live_appearance`
+//! 11. `t4_s11_gtk4_gsk_3d_perspective_card_mixed_vector_glyph_and_hostile_rejection`
+//! 12. `t4_s12_gtk4_org_gtk_menus_anchored_popup_and_gsk_live_appearance`
 
 #![forbid(unsafe_code)]
 
@@ -17,9 +20,10 @@ use std::time::{Duration, Instant};
 
 use forum_ctl::ToStatus;
 use fresco_protocol::{
-    focus_cause as fresco_focus_cause, popup_align, popup_dismiss, popup_side, AppearancePayload,
-    FillPaint as FrescoFillPaint, PopupDismissedEvent, PopupPlacedEvent, SlotKind, TextureDesc,
-    WindowFocusChangedEvent, APPEARANCE_DARK, APPEARANCE_LIGHT,
+    color_atlas_slot, focus_cause as fresco_focus_cause, popup_align, popup_dismiss, popup_side,
+    AppearancePayload, FillPaint as FrescoFillPaint, PopupDismissedEvent, PopupPlacedEvent,
+    SlotKind, TextureDesc, TextureFormat, WindowFocusChangedEvent, APPEARANCE_DARK,
+    APPEARANCE_LIGHT, GLYPH_COLOR,
 };
 use peregrinus_bridge::{
     BridgeError, ForumMenuClient, FrescoBridge, SliceGuestMemory, MAX_BAND_BYTES,
@@ -28,12 +32,17 @@ use peregrinus_bridge::{
 };
 use peregrinus_e2e_scenegraph::guest::{
     assert_zero_forbidden_win_blue, base_manifest_toml, count_accent_fill_ctas,
-    decode_host_messages, make_solid_slot_blob, parse_manifest_appearance, send_frame_step,
+    decode_host_messages, make_color_emoji_glyph, make_glyph_run_op, make_mono_glyph,
+    make_paired_color_atlas_blob, make_r8_atlas_blob, make_r8_slot_update_region,
+    make_rgba8_slot_update_region, make_solid_slot_blob, make_texture_persp_op,
+    parse_manifest_appearance, persp_rect_homography, persp_rotate_y, send_frame_step,
     spawn_bridge, spawn_bridge_with_forum_menu, StreamBridgeSession, ALL_V2_FEATURES,
+    ALL_V2_PART3_FEATURES, PART3_FEATURES,
 };
 use peregrinus_e2e_scenegraph::mock_forum_status::{MockForumStatusMode, MockForumStatusServer};
 use peregrinus_e2e_scenegraph::mock_frescod::{
-    DecodedFrescoOp, MockFrescod, MockFrescodConfig, RecordedFrescoOp,
+    find_glyph_runs, find_slot_sets, find_slot_updates, find_texture_persps, DecodedFrescoOp,
+    MockFrescod, MockFrescodConfig, RecordedFrescoOp,
 };
 use peregrinus_e2e_scenegraph::tokens::{
     approx_rgba, font_alias, metrics, radius, srgb8_to_linear_rgba, srgb8_to_srgb_f32, token,
@@ -42,9 +51,10 @@ use peregrinus_manifest::{ManifestError, PeregrinusManifest};
 use peregrinus_wire::{
     appearance_scheme, fill_rule, fill_verb, focus_cause, group_flags, op, tag, Ack, AppMenuItem,
     AppMenuMessage, AppMenuPicked, AppMenuSection, FillPaint, FontOpen, FrameBegin, GradientStop,
-    GuestMessage, HostMessage, InputEvent, OpRecord, PixelFormat, PopupEvent, PopupOpen,
-    PopupPlace, Record, SceneOp, TextMeasure, WireError, FEATURE_APPEARANCE, FEATURE_APP_MENU,
-    FEATURE_POPUPS, FEATURE_SCENE_V2, MAX_FILL_STOPS, MAX_RECORD_BYTES,
+    GuestMessage, GuestSgSeg, HostMessage, InputEvent, OpRecord, PixelFormat, PopupEvent,
+    PopupOpen, PopupPlace, Record, SceneOp, ShmSurfaceDesc, TextMeasure, WireError,
+    FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_POPUPS, FEATURE_SCENE_V2, MAX_FILL_STOPS,
+    MAX_RECORD_BYTES,
 };
 use sha2::{Digest, Sha256};
 
@@ -2964,4 +2974,1581 @@ fn t4_s9_custom_canvas_partial_repaint_taint_fallback_and_recovery() {
         DecodedFrescoOp::TextRunInstall(tr) if tr.text == "Recovered native canvas"
     )));
     assert_zero_forbidden_win_blue(&ops4);
+}
+
+/// Probe genuine `FrescoBridge::handle_guest_message` rejection of a raw invalid `OpRecord`
+/// with explicit `features` (used by Part 3 GTK4 GSK hostile probes).
+fn probe_rejected_raw_op_with_features(
+    mock: &MockFrescod,
+    bridge: &mut FrescoBridge,
+    version: u64,
+    features: u32,
+    raw_op: OpRecord,
+    expected_reason: &str,
+    label: &str,
+) {
+    let mem = SliceGuestMemory { bytes: Vec::new() };
+    let mut out = Vec::new();
+    let now = Instant::now();
+    mock.clear_ops();
+    bridge
+        .handle_guest_message(
+            GuestMessage::Begin(FrameBegin {
+                window: 1,
+                epoch: 1,
+                base: version.saturating_sub(1),
+                version,
+                width: 1024,
+                height: 640,
+                features,
+            }),
+            &mem,
+            Some(&mut out),
+            now,
+        )
+        .expect("BEGIN before Part 3 invalid-op probe must succeed");
+    let res = bridge.handle_guest_message(GuestMessage::Op(raw_op), &mem, Some(&mut out), now);
+    assert!(
+        matches!(
+            res,
+            Err(BridgeError::Wire(WireError::InvalidField(msg))) if msg == expected_reason
+        ),
+        "{label}: expected Err(BridgeError::Wire(WireError::InvalidField({expected_reason:?}))), got {res:?}"
+    );
+    assert!(
+        !bridge.has_active_frame(),
+        "{label}: bridge must abort active frame after rejecting invalid Part 3 op"
+    );
+    assert!(
+        out.is_empty(),
+        "{label}: bridge must not emit ACK for aborted invalid frame"
+    );
+    let recorded = mock.snapshot_ops();
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            o.decoded,
+            DecodedFrescoOp::WindowPresent(_) | DecodedFrescoOp::WindowPresentDamage(_)
+        )),
+        "{label}: bridge must not present an aborted invalid frame"
+    );
+}
+
+#[test]
+fn t4_s10_gtk4_gsk_native_document_window_glyph_run_and_live_appearance() {
+    let (mock, bridge) =
+        spawn_bridge("t4-s10-gtk4-doc-window", MockFrescodConfig::default()).unwrap();
+    let mut sess = StreamBridgeSession::start(bridge, 1, 1).unwrap();
+
+    // Verify initial TAG_APPEARANCE advertises Part 3 bits and Light scheme.
+    let init = sess.read_until(Duration::from_millis(500), |ms| {
+        ms.iter().any(|m| matches!(m, HostMessage::Appearance(_)))
+    });
+    assert!(init.iter().any(|m| matches!(
+        m,
+        HostMessage::Appearance(a)
+            if a.scheme == appearance_scheme::LIGHT
+                && a.accent == 0
+                && (a.host_features & PART3_FEATURES) == PART3_FEATURES
+    )));
+
+    // Frame 1 (Light): flat Atrium HeaderBar + folded rounded-clip primary CTA (<= 1 accent_fill) +
+    // ALPHA_MASK card (mask Fill at child order=0) + R8 shelf-packed atlas + paired RGBA8 color-emoji
+    // twin + shaped NODE_SET_GLYPH_RUN + tight per-node Cairo fallback NODE_SET_TEXTURE_XF sibling.
+    let (r8_blob, r8_op) = make_r8_atlas_blob(100, 256, 256, 0xE8);
+    let (_color_slot, color_blob, color_op) =
+        make_paired_color_atlas_blob(100, 256, 256, [0xF2, 0xB8, 0x2E, 0xFF]);
+    let (cairo_blob, cairo_op) = make_solid_slot_blob(200, 96, 64, [0x68, 0x7A, 0x8C, 0xFF]);
+    let doc_glyphs = vec![
+        make_mono_glyph(0.0, 0.0, 4, 4, 10, 14, 1.0, 12.0),
+        make_mono_glyph(11.0, 0.0, 18, 4, 9, 14, 0.0, 12.0),
+        make_color_emoji_glyph(24.0, 0.0, 16, 16, 20, 20, 0.0, 16.0),
+    ];
+
+    sess.send_frame(
+        FrameBegin {
+            window: 1,
+            epoch: 1,
+            base: 0,
+            version: 1,
+            width: 1024,
+            height: 640,
+            features: FEATURE_SCENE_V2 | PART3_FEATURES,
+        },
+        &[r8_blob, color_blob, cairo_blob],
+        &[
+            r8_op,
+            color_op,
+            cairo_op,
+            // Root container.
+            SceneOp::NodeSetGroup {
+                node_id: 1,
+                parent: None,
+                order: 0,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                opacity: 1.0,
+                clip: Some([0.0, 0.0, 1024.0, 640.0]),
+                flags: 0,
+            },
+            // Window canvas backdrop.
+            SceneOp::NodeSetRectRounded {
+                node_id: 2,
+                z: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 1024.0,
+                h: 640.0,
+                radius: 0.0,
+                rgba: token("bg_canvas").light_srgb,
+            },
+            SceneOp::NodePlace {
+                node_id: 2,
+                parent: Some(1),
+                order: 0,
+            },
+            // Flat HeaderBar surface.
+            SceneOp::NodeSetRectRounded {
+                node_id: 3,
+                z: 1,
+                x: 0.0,
+                y: 0.0,
+                w: 1024.0,
+                h: 48.0,
+                radius: 0.0,
+                rgba: token("bg_surface").light_srgb,
+            },
+            SceneOp::NodePlace {
+                node_id: 3,
+                parent: Some(1),
+                order: 1,
+            },
+            // Folded RoundedClip primary CTA button (sole accent_fill CTA in window).
+            SceneOp::NodeSetRectRounded {
+                node_id: 4,
+                z: 2,
+                x: 880.0,
+                y: 10.0,
+                w: 120.0,
+                h: 28.0,
+                radius: radius::MD,
+                rgba: token("accent_fill").light_srgb,
+            },
+            SceneOp::NodePlace {
+                node_id: 4,
+                parent: Some(1),
+                order: 2,
+            },
+            // ALPHA_MASK card group (mask at child order=0, card content at order=1).
+            SceneOp::NodeSetGroup {
+                node_id: 10,
+                parent: Some(1),
+                order: 3,
+                transform: [1.0, 0.0, 0.0, 1.0, 32.0, 72.0],
+                opacity: 1.0,
+                clip: Some([0.0, 0.0, 640.0, 480.0]),
+                flags: group_flags::ALPHA_MASK,
+            },
+            SceneOp::NodePlace {
+                node_id: 10,
+                parent: Some(1),
+                order: 3,
+            },
+            SceneOp::NodeSetFill {
+                node_id: 11,
+                rule: fill_rule::NONZERO,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                opacity: 1.0,
+                clip: None,
+                paint: FillPaint::Solid {
+                    rgba: [0xFF, 0xFF, 0xFF, 0xFF],
+                },
+                verbs: vec![
+                    fill_verb::MOVE,
+                    fill_verb::LINE,
+                    fill_verb::LINE,
+                    fill_verb::LINE,
+                    fill_verb::CLOSE,
+                ],
+                points: vec![[0.0, 0.0], [640.0, 0.0], [640.0, 480.0], [0.0, 480.0]],
+            },
+            SceneOp::NodePlace {
+                node_id: 11,
+                parent: Some(10),
+                order: 0,
+            },
+            SceneOp::NodeSetRectRounded {
+                node_id: 12,
+                z: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 640.0,
+                h: 480.0,
+                radius: radius::LG,
+                rgba: token("bg_elevated").light_srgb,
+            },
+            SceneOp::NodePlace {
+                node_id: 12,
+                parent: Some(10),
+                order: 1,
+            },
+            // Shaped document glyph run (mono + colour emoji) inside the ALPHA_MASK card.
+            make_glyph_run_op(
+                13,
+                24.0,
+                40.0,
+                100,
+                256,
+                256,
+                token("text_primary").light_srgb,
+                doc_glyphs.clone(),
+            ),
+            SceneOp::NodePlace {
+                node_id: 13,
+                parent: Some(10),
+                order: 2,
+            },
+            // Per-node Cairo fallback widget sibling via NODE_SET_TEXTURE_XF.
+            SceneOp::NodeSetTextureXf {
+                node_id: 20,
+                slot_id: 200,
+                transform: [1.0, 0.0, 0.0, 1.0, 720.0, 88.0],
+                w: 96.0,
+                h: 64.0,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+                clip: None,
+            },
+            SceneOp::NodePlace {
+                node_id: 20,
+                parent: Some(1),
+                order: 4,
+            },
+        ],
+    )
+    .expect("Frame 1 Light GTK4 document window must send");
+
+    let ops1 = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    assert!(
+        ops1.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "Frame 1 must emit SceneFrameEnd"
+    );
+    assert!(
+        ops1.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "Frame 1 must emit WindowPresent before clear_ops"
+    );
+    let acks1 = sess.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Ack(Ack::Holds {
+                    window: 1,
+                    version: 1,
+                    ..
+                })
+            )
+        })
+    });
+    assert!(
+        acks1.iter().any(|m| matches!(
+            m,
+            HostMessage::Ack(Ack::Holds {
+                window: 1,
+                version: 1,
+                ..
+            })
+        )),
+        "Frame 1 must emit HostMessage::Ack(version=1), got {acks1:?}"
+    );
+    assert_eq!(count_accent_fill_ctas(&ops1), 1, "<= 1 accent_fill CTA");
+    assert_zero_forbidden_win_blue(&ops1);
+
+    let r8_sets = find_slot_sets(&ops1, Some(TextureFormat::R8Unorm));
+    let rgba_sets = find_slot_sets(&ops1, Some(TextureFormat::Rgba8UnormSrgb));
+    assert_eq!(r8_sets.len(), 1);
+    assert_eq!(rgba_sets.len(), 2, "paired emoji twin + Cairo fallback slot");
+    let (fwin, r8_set) = &r8_sets[0];
+    let r8_fslot = r8_set.slot_id;
+    let emoji_fslot = color_atlas_slot(r8_fslot);
+    assert!(
+        rgba_sets.iter().any(|(_, s)| s.slot_id == emoji_fslot),
+        "paired color-emoji twin slot must match color_atlas_slot(r8_fslot)"
+    );
+    assert_eq!(mock.bound_slot(*fwin, r8_fslot).unwrap().blob_len, Some(256 * 256));
+    assert_eq!(
+        mock.bound_slot(*fwin, emoji_fslot).unwrap().blob_len,
+        Some(128 * 128 * 4)
+    );
+
+    // Verify ALPHA_MASK group and child order=0 for mask Fill.
+    let mask_gid = ops1
+        .iter()
+        .find_map(|o| match &o.decoded {
+            DecodedFrescoOp::SceneNodeGroup { node_id, params }
+                if (params.flags & group_flags::ALPHA_MASK) != 0 =>
+            {
+                Some(*node_id)
+            }
+            _ => None,
+        })
+        .expect("ALPHA_MASK card group must exist");
+    let mask_fill_nid = ops1
+        .iter()
+        .find_map(|o| match &o.decoded {
+            DecodedFrescoOp::SceneNodeFill { node_id, .. } => Some(*node_id),
+            _ => None,
+        })
+        .expect("ALPHA_MASK mask fill must exist");
+    assert_eq!(place_order(&ops1, mask_fill_nid, mask_gid), 0);
+
+    let runs1 = find_glyph_runs(&ops1);
+    assert_eq!(runs1.len(), 1);
+    assert_eq!(runs1[0].2.atlas_slot_id, r8_fslot);
+    assert_eq!(runs1[0].2.glyphs[2].atlas_u, 16 | GLYPH_COLOR);
+    assert!(ops1
+        .iter()
+        .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneNodeTextureXf { .. })));
+
+    // Frame 2: incremental odd-offset SLOT_UPDATE_REGION(R8) glyph upload (13, 7, 19, 11 -> 209 B).
+    mock.clear_ops();
+    let new_glyph_bitmap: Vec<u8> = (0u16..209).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    let mut doc_glyphs_f2 = doc_glyphs;
+    doc_glyphs_f2.push(make_mono_glyph(48.0, 0.0, 13, 7, 19, 11, 0.0, 11.0));
+    sess.send_frame(
+        FrameBegin {
+            window: 1,
+            epoch: 1,
+            base: 1,
+            version: 2,
+            width: 1024,
+            height: 640,
+            features: FEATURE_SCENE_V2 | PART3_FEATURES,
+        },
+        &[],
+        &[
+            make_r8_slot_update_region(100, 13, 7, 19, 11, new_glyph_bitmap.clone()),
+            make_glyph_run_op(
+                13,
+                24.0,
+                40.0,
+                100,
+                256,
+                256,
+                token("text_primary").light_srgb,
+                doc_glyphs_f2.clone(),
+            ),
+        ],
+    )
+    .expect("Frame 2 incremental R8 glyph upload must send");
+
+    let ops2 = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    assert!(
+        ops2.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "Frame 2 must emit SceneFrameEnd"
+    );
+    assert!(
+        ops2.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "Frame 2 must emit WindowPresent before clear_ops"
+    );
+    let acks2 = sess.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Ack(Ack::Holds {
+                    window: 1,
+                    version: 2,
+                    ..
+                })
+            )
+        })
+    });
+    assert!(
+        acks2.iter().any(|m| matches!(
+            m,
+            HostMessage::Ack(Ack::Holds {
+                window: 1,
+                version: 2,
+                ..
+            })
+        )),
+        "Frame 2 must emit HostMessage::Ack(version=2), got {acks2:?}"
+    );
+    let r8_upds = find_slot_updates(&ops2, Some(r8_fslot));
+    assert_eq!(r8_upds.len(), 1);
+    assert_eq!(r8_upds[0].1.dst_x, 13);
+    assert_eq!(r8_upds[0].1.dst_y, 7);
+    assert_eq!(r8_upds[0].1.width, 19);
+    assert_eq!(r8_upds[0].1.height, 11);
+    assert_eq!(r8_upds[0].1.bytes, new_glyph_bitmap);
+    assert_eq!(mock.bound_slot(*fwin, r8_fslot).unwrap().update_count, 1);
+
+    // Frame 3: live Light -> Dark OP_APPEARANCE flip and re-frame with Dark Atrium tokens.
+    mock.clear_ops();
+    mock.inject_appearance(AppearancePayload {
+        scheme: APPEARANCE_DARK,
+        high_contrast: false,
+        accent: 0,
+        text_size_milli: 1000,
+    });
+    let dark_msgs = sess.read_until(Duration::from_millis(500), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Appearance(a) if a.scheme == appearance_scheme::DARK
+            )
+        })
+    });
+    assert!(dark_msgs.iter().any(|m| matches!(
+        m,
+        HostMessage::Appearance(a) if a.scheme == appearance_scheme::DARK
+    )));
+
+    let dark_text = token("text_secondary").dark_srgb;
+    sess.send_frame(
+        FrameBegin {
+            window: 1,
+            epoch: 1,
+            base: 2,
+            version: 3,
+            width: 1024,
+            height: 640,
+            features: FEATURE_SCENE_V2 | PART3_FEATURES,
+        },
+        &[],
+        &[
+            SceneOp::NodeSetRectRounded {
+                node_id: 2,
+                z: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 1024.0,
+                h: 640.0,
+                radius: 0.0,
+                rgba: token("bg_canvas").dark_srgb,
+            },
+            SceneOp::NodeSetRectRounded {
+                node_id: 3,
+                z: 1,
+                x: 0.0,
+                y: 0.0,
+                w: 1024.0,
+                h: 48.0,
+                radius: 0.0,
+                rgba: token("bg_surface").dark_srgb,
+            },
+            SceneOp::NodeSetRectRounded {
+                node_id: 4,
+                z: 2,
+                x: 880.0,
+                y: 10.0,
+                w: 120.0,
+                h: 28.0,
+                radius: radius::MD,
+                rgba: token("accent_fill").dark_srgb,
+            },
+            make_glyph_run_op(13, 24.0, 40.0, 100, 256, 256, dark_text, doc_glyphs_f2),
+        ],
+    )
+    .expect("Frame 3 Dark re-frame must send");
+
+    let ops3 = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    assert!(
+        ops3.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "Frame 3 must emit SceneFrameEnd"
+    );
+    assert!(
+        ops3.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "Frame 3 must emit WindowPresent"
+    );
+    assert!(ops3.iter().any(|o| match &o.decoded {
+        DecodedFrescoOp::SceneNodeRect { params, .. } => approx_rgba(
+            [params.r, params.g, params.b, params.a],
+            token("bg_canvas").dark_linear(),
+            1e-4,
+        ),
+        _ => false,
+    }));
+    let dark_runs = find_glyph_runs(&ops3);
+    assert_eq!(dark_runs.len(), 1);
+    assert!(approx_rgba(
+        [
+            dark_runs[0].2.r,
+            dark_runs[0].2.g,
+            dark_runs[0].2.b,
+            dark_runs[0].2.a
+        ],
+        srgb8_to_linear_rgba(dark_text),
+        1e-4
+    ));
+    assert!(count_accent_fill_ctas(&ops3) <= 1);
+    assert_zero_forbidden_win_blue(&ops3);
+    let acks3 = sess.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Ack(Ack::Holds {
+                    window: 1,
+                    version: 3,
+                    ..
+                })
+            )
+        })
+    });
+    assert!(
+        acks3.iter().any(|m| matches!(
+            m,
+            HostMessage::Ack(Ack::Holds {
+                window: 1,
+                version: 3,
+                ..
+            })
+        )),
+        "Frame 3 must emit HostMessage::Ack(version=3) before shutdown, got {acks3:?}"
+    );
+    let _ = sess.finish().expect("clean session finish");
+}
+
+#[test]
+fn t4_s11_gtk4_gsk_3d_perspective_card_mixed_vector_glyph_and_hostile_rejection() {
+    let (mock, mut bridge) =
+        spawn_bridge("t4-s11-gtk4-3d-carousel", MockFrescodConfig::default()).unwrap();
+    let mut out = Vec::new();
+
+    // Frame 1: 3D carousel (left -35deg, right +35deg, center front) composed with native
+    // rounded-rect backdrop, rounded-border Fill, and mono+emoji caption GlyphRun in exact painter's order.
+    let (cards_blob, cards_op) = make_solid_slot_blob(10, 256, 128, [0x38, 0x52, 0x6B, 0xFF]);
+    let (r8_blob, r8_op) = make_r8_atlas_blob(20, 128, 128, 0xD8);
+    let (color_slot, color_blob, color_op) =
+        make_paired_color_atlas_blob(20, 128, 128, [0xE2, 0x9E, 0x38, 0xFF]);
+
+    let h_left = persp_rotate_y(220.0, 320.0, 240.0, 180.0, 600.0, -35.0);
+    let h_right = persp_rotate_y(804.0, 320.0, 240.0, 180.0, 600.0, 35.0);
+    let h_center = persp_rect_homography(382.0, 220.0, 260.0, 200.0);
+    let caption_glyphs = vec![
+        make_mono_glyph(0.0, 0.0, 0, 0, 10, 14, 0.0, 12.0),
+        make_color_emoji_glyph(14.0, 0.0, 8, 8, 16, 16, 0.0, 14.0),
+    ];
+
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        1,
+        1024,
+        640,
+        FEATURE_SCENE_V2 | PART3_FEATURES,
+        &[cards_blob, r8_blob, color_blob],
+        &[
+            cards_op,
+            r8_op,
+            color_op,
+            SceneOp::NodeSetGroup {
+                node_id: 1,
+                parent: None,
+                order: 0,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                opacity: 1.0,
+                clip: Some([0.0, 0.0, 1024.0, 640.0]),
+                flags: 0,
+            },
+            SceneOp::NodeSetRectRounded {
+                node_id: 2,
+                z: 0,
+                x: 32.0,
+                y: 80.0,
+                w: 960.0,
+                h: 480.0,
+                radius: radius::LG,
+                rgba: token("bg_surface").light_srgb,
+            },
+            SceneOp::NodePlace {
+                node_id: 2,
+                parent: Some(1),
+                order: 0,
+            },
+            make_texture_persp_op(
+                3,
+                10,
+                h_left,
+                [0.0, 0.0, 0.5, 1.0],
+                0.9,
+                Some([60.0, 140.0, 420.0, 500.0]),
+            ),
+            SceneOp::NodePlace {
+                node_id: 3,
+                parent: Some(1),
+                order: 1,
+            },
+            make_texture_persp_op(
+                4,
+                10,
+                h_right,
+                [0.5, 0.0, 1.0, 1.0],
+                0.9,
+                Some([600.0, 140.0, 960.0, 500.0]),
+            ),
+            SceneOp::NodePlace {
+                node_id: 4,
+                parent: Some(1),
+                order: 2,
+            },
+            make_texture_persp_op(5, 10, h_center, [0.0, 0.0, 0.5, 1.0], 1.0, None),
+            SceneOp::NodePlace {
+                node_id: 5,
+                parent: Some(1),
+                order: 3,
+            },
+            SceneOp::NodeSetFill {
+                node_id: 6,
+                rule: fill_rule::EVEN_ODD,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                opacity: 1.0,
+                clip: None,
+                paint: FillPaint::Solid {
+                    rgba: token("border_strong").light_srgb,
+                },
+                verbs: vec![
+                    fill_verb::MOVE,
+                    fill_verb::LINE,
+                    fill_verb::LINE,
+                    fill_verb::LINE,
+                    fill_verb::CLOSE,
+                ],
+                points: vec![[380.0, 218.0], [644.0, 218.0], [644.0, 422.0], [380.0, 422.0]],
+            },
+            SceneOp::NodePlace {
+                node_id: 6,
+                parent: Some(1),
+                order: 4,
+            },
+            make_glyph_run_op(
+                7,
+                420.0,
+                452.0,
+                20,
+                128,
+                128,
+                token("text_primary").light_srgb,
+                caption_glyphs.clone(),
+            ),
+            SceneOp::NodePlace {
+                node_id: 7,
+                parent: Some(1),
+                order: 5,
+            },
+        ],
+        &mut out,
+    )
+    .expect("Frame 1 3D perspective carousel must succeed");
+
+    let ops1 = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    assert!(
+        ops1.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "Frame 1 must emit SceneFrameEnd"
+    );
+    assert!(
+        ops1.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "Frame 1 must emit WindowPresent before clear_ops"
+    );
+    let counts_f1 = bridge.window_scene_counts(1).unwrap();
+    let root_gid = ops1
+        .iter()
+        .find_map(|o| match &o.decoded {
+            DecodedFrescoOp::SceneNodeGroup { node_id, .. } => Some(*node_id),
+            _ => None,
+        })
+        .unwrap();
+    let backdrop_nid = ops1
+        .iter()
+        .find_map(|o| match &o.decoded {
+            DecodedFrescoOp::SceneNodeRect { node_id, .. } => Some(*node_id),
+            _ => None,
+        })
+        .unwrap();
+    let persps1 = find_texture_persps(&ops1);
+    assert_eq!(persps1.len(), 3);
+    let border_nid = ops1
+        .iter()
+        .find_map(|o| match &o.decoded {
+            DecodedFrescoOp::SceneNodeFill { node_id, .. } => Some(*node_id),
+            _ => None,
+        })
+        .unwrap();
+    let runs1 = find_glyph_runs(&ops1);
+    assert_eq!(runs1.len(), 1);
+    let caption_nid = runs1[0].1;
+
+    let orders = [
+        place_order(&ops1, backdrop_nid, root_gid),
+        place_order(&ops1, persps1[0].1, root_gid),
+        place_order(&ops1, persps1[1].1, root_gid),
+        place_order(&ops1, persps1[2].1, root_gid),
+        place_order(&ops1, border_nid, root_gid),
+        place_order(&ops1, caption_nid, root_gid),
+    ];
+    assert_eq!(orders, [0, 1, 2, 3, 4, 5], "exact painter's order");
+
+    let r8_fslot = find_slot_sets(&ops1, Some(TextureFormat::R8Unorm))[0].1.slot_id;
+    let rgba_fslots: Vec<u32> = find_slot_sets(&ops1, Some(TextureFormat::Rgba8UnormSrgb))
+        .into_iter()
+        .map(|(_, s)| s.slot_id)
+        .collect();
+    assert!(rgba_fslots.contains(&color_atlas_slot(r8_fslot)));
+    assert_zero_forbidden_win_blue(&ops1);
+
+    // Frame 2: incremental odd-offset R8 + RGBA8 twin atlas updates + retained-ID animation (zero node leak).
+    mock.clear_ops();
+    out.clear();
+    let h_left_anim = persp_rotate_y(220.0, 320.0, 240.0, 180.0, 600.0, -20.0);
+    let h_right_anim = persp_rotate_y(804.0, 320.0, 240.0, 180.0, 600.0, 20.0);
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        2,
+        1024,
+        640,
+        FEATURE_SCENE_V2 | PART3_FEATURES,
+        &[],
+        &[
+            make_r8_slot_update_region(20, 13, 7, 19, 11, vec![0xB4; 19 * 11]),
+            make_rgba8_slot_update_region(color_slot, 8, 8, 8, 8, vec![0xEE; 8 * 8 * 4]),
+            make_texture_persp_op(
+                3,
+                10,
+                h_left_anim,
+                [0.0, 0.0, 0.5, 1.0],
+                0.92,
+                Some([60.0, 140.0, 420.0, 500.0]),
+            ),
+            make_texture_persp_op(
+                4,
+                10,
+                h_right_anim,
+                [0.5, 0.0, 1.0, 1.0],
+                0.92,
+                Some([600.0, 140.0, 960.0, 500.0]),
+            ),
+            make_glyph_run_op(
+                7,
+                420.0,
+                452.0,
+                20,
+                128,
+                128,
+                token("text_primary").light_srgb,
+                caption_glyphs,
+            ),
+        ],
+        &mut out,
+    )
+    .expect("Frame 2 retained-ID animation + atlas updates must succeed");
+    let ops2 = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    let f2_end_idx = ops2
+        .iter()
+        .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+        .expect("Frame 2 must emit SceneFrameEnd before hostile probes");
+    assert!(
+        ops2[f2_end_idx + 1..]
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "Frame 2 must emit WindowPresent after SceneFrameEnd before hostile probes"
+    );
+    assert_eq!(
+        bridge.window_scene_counts(1),
+        Some(counts_f1),
+        "retained-ID animation must not leak nodes"
+    );
+    assert_eq!(find_slot_updates(&ops2, Some(r8_fslot)).len(), 1);
+    assert_eq!(find_slot_updates(&ops2, Some(color_atlas_slot(r8_fslot))).len(), 1);
+
+    // Hostile probes: vanishing-plane (W < 1e-3) and singular (|det| < 1/4096) rejected cleanly
+    // without corrupting prior window state or texture budget.
+    let budget_before_hostile = bridge.texture_used_bytes();
+    let make_raw_persp = |h: [f32; 9]| -> OpRecord {
+        let mut p = Vec::with_capacity(81);
+        p.extend_from_slice(&3u32.to_le_bytes()); // node_id
+        p.extend_from_slice(&10u32.to_le_bytes()); // slot_id
+        for v in h {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f32, 0.0, 1.0, 1.0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&1.0f32.to_le_bytes()); // opacity
+        p.push(0u8); // has_clip = 0
+        p.extend_from_slice(&[0u8; 16]);
+        OpRecord {
+            op: op::NODE_SET_TEXTURE_PERSP,
+            payload: p,
+        }
+    };
+    probe_rejected_raw_op_with_features(
+        &mock,
+        &mut bridge,
+        3,
+        FEATURE_SCENE_V2 | PART3_FEATURES,
+        make_raw_persp([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0005]),
+        "texture_persp corner crosses vanishing plane",
+        "t4_s11 vanishing-plane probe",
+    );
+    probe_rejected_raw_op_with_features(
+        &mock,
+        &mut bridge,
+        4,
+        FEATURE_SCENE_V2 | PART3_FEATURES,
+        make_raw_persp([1.0 / 64.0, 0.0, 0.0, 0.0, 0.015_624_999, 0.0, 0.0, 0.0, 1.0]),
+        "texture_persp homography not invertible",
+        "t4_s11 singular-det probe",
+    );
+    assert_eq!(bridge.window_scene_counts(1), Some(counts_f1));
+    assert_eq!(bridge.texture_used_bytes(), budget_before_hostile);
+
+    // Frame 3: multi-band 2048x2100 ShmSurface rendered via NODE_SET_TEXTURE_PERSP in Band 1.
+    mock.clear_ops();
+    out.clear();
+    let mb_w = 2048u32;
+    let mb_h = 2100u32;
+    let mb_stride = mb_w * 4;
+    let mb_bytes = (mb_stride as usize) * (mb_h as usize);
+    let mb_mem = SliceGuestMemory {
+        bytes: vec![0x5Au8; mb_bytes],
+    };
+    let mb_desc = ShmSurfaceDesc {
+        slot_id: 30,
+        width: mb_w,
+        height: mb_h,
+        stride: mb_stride,
+        format: PixelFormat::Rgba8,
+        dmg_x: 0,
+        dmg_y: 0,
+        dmg_w: mb_w,
+        dmg_h: mb_h,
+        segments: vec![GuestSgSeg {
+            gpa: 0,
+            len: mb_bytes as u32,
+        }],
+    };
+    let now = Instant::now();
+    bridge
+        .handle_guest_message(
+            GuestMessage::Begin(FrameBegin {
+                window: 1,
+                epoch: 1,
+                base: 4,
+                version: 5,
+                width: 1024,
+                height: 640,
+                features: FEATURE_SCENE_V2 | PART3_FEATURES,
+            }),
+            &mb_mem,
+            Some(&mut out),
+            now,
+        )
+        .unwrap();
+    bridge
+        .handle_guest_message(GuestMessage::ShmSurface(mb_desc), &mb_mem, Some(&mut out), now)
+        .expect("multi-band 2048x2100 ShmSurface must bind");
+    let mb_persp = make_texture_persp_op(
+        5,
+        30,
+        persp_rotate_y(512.0, 320.0, 320.0, 180.0, 600.0, 15.0),
+        [0.0, 2050.0 / 2100.0, 1.0, 2090.0 / 2100.0],
+        1.0,
+        None,
+    );
+    bridge
+        .handle_guest_message(
+            GuestMessage::Op(mb_persp.to_op_record().unwrap()),
+            &mb_mem,
+            Some(&mut out),
+            now,
+        )
+        .expect("Band-1 NodeSetTexturePersp must succeed");
+    bridge
+        .handle_guest_message(GuestMessage::End { version: 5 }, &mb_mem, Some(&mut out), now)
+        .unwrap();
+    let ops3 = mock.wait_for_frame_end(1, Duration::from_secs(1));
+    let mb_sets = find_slot_sets(&ops3, Some(TextureFormat::Rgba8UnormSrgb));
+    assert_eq!(mb_sets.len(), 2);
+    let band1_fslot = mb_sets[1].1.slot_id;
+    let persps3 = find_texture_persps(&ops3);
+    assert_eq!(persps3.len(), 1);
+    assert_eq!(persps3[0].2.slot_id, band1_fslot);
+    assert!((persps3[0].2.uv_rect[1] - (3.0 / 53.0)).abs() < 2e-3);
+    assert!((persps3[0].2.uv_rect[3] - (43.0 / 53.0)).abs() < 2e-3);
+
+    // Frame 4: SLOT_CLEAR all slots -> 100% budget reclamation back to 0.
+    out.clear();
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        6,
+        1024,
+        640,
+        FEATURE_SCENE_V2 | PART3_FEATURES,
+        &[],
+        &[
+            SceneOp::SlotClear { slot_id: 10 },
+            SceneOp::SlotClear { slot_id: 20 },
+            SceneOp::SlotClear {
+                slot_id: color_slot,
+            },
+            SceneOp::SlotClear { slot_id: 30 },
+        ],
+        &mut out,
+    )
+    .expect("SLOT_CLEAR reclamation must succeed");
+    assert_eq!(bridge.texture_used_bytes(), 0);
+}
+
+#[test]
+fn t4_s12_gtk4_org_gtk_menus_anchored_popup_and_gsk_live_appearance() {
+    // Part A: Full GTK4 app with live org.gtk.Menus (MockForumStatusServer), anchored xdg_popup
+    // with popup-local R8 NODE_SET_GLYPH_RUN, and live Light -> Dark OP_APPEARANCE flip.
+    let status = MockForumStatusServer::spawn(MockForumStatusMode::Normal).unwrap();
+    let forum_client =
+        ForumMenuClient::try_connect_path(status.path()).expect("connect forum-status.sock");
+    let (mock, bridge) =
+        spawn_bridge_with_forum_menu("t4-s12-gtk4-menus", MockFrescodConfig::default(), forum_client)
+            .unwrap();
+    let mut sess = StreamBridgeSession::start(bridge, 1, 1).unwrap();
+
+    // 1. Initial TAG_APPEARANCE advertises ALL_V2_PART3_FEATURES (0x1F8).
+    let init = sess.read_until(Duration::from_millis(500), |ms| {
+        ms.iter().any(|m| matches!(m, HostMessage::Appearance(_)))
+    });
+    assert!(init.iter().any(|m| matches!(
+        m,
+        HostMessage::Appearance(a)
+            if a.scheme == appearance_scheme::LIGHT && a.host_features == ALL_V2_PART3_FEATURES
+    )));
+
+    // 2. Lift org.gtk.Menus via TAG_APP_MENU -> verify SetAppMenu -> inject AppMenuPicked.
+    sess.send(&GuestMessage::AppMenu(AppMenuMessage {
+        window: 1,
+        app_name: "AtriumNotes".into(),
+        sections: vec![
+            AppMenuSection {
+                title: "File".into(),
+                items: vec![
+                    AppMenuItem::Action {
+                        label: "New".into(),
+                        enabled: true,
+                    },
+                    AppMenuItem::Separator,
+                    AppMenuItem::Action {
+                        label: "Quit".into(),
+                        enabled: true,
+                    },
+                ],
+            },
+            AppMenuSection {
+                title: "Edit".into(),
+                items: vec![AppMenuItem::Action {
+                    label: "Undo".into(),
+                    enabled: true,
+                }],
+            },
+            AppMenuSection {
+                title: "View".into(),
+                items: vec![
+                    AppMenuItem::Action {
+                        label: "Zoom In".into(),
+                        enabled: true,
+                    },
+                    AppMenuItem::Action {
+                        label: "Dark Mode".into(),
+                        enabled: true,
+                    },
+                ],
+            },
+        ],
+    }))
+    .expect("TAG_APP_MENU must send");
+    let menu_frames = status.wait_for_recorded(1, Duration::from_secs(1));
+    assert!(matches!(
+        menu_frames.first(),
+        Some(ToStatus::SetAppMenu { menus, .. }) if menus.len() == 3
+    ));
+    status.inject_picked(2, 1);
+    let picked_msgs = sess.read_until(Duration::from_millis(500), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, HostMessage::AppMenuPicked(_)))
+    });
+    assert!(picked_msgs.iter().any(|m| matches!(
+        m,
+        HostMessage::AppMenuPicked(AppMenuPicked {
+            window: 1,
+            menu: 2,
+            index: 1,
+        })
+    )));
+
+    // 3. Parent GSK window Frame 1 (Light): R8 atlas + NODE_SET_GLYPH_RUN + rounded surface.
+    let (parent_r8_blob, parent_r8_op) = make_r8_atlas_blob(10, 128, 128, 0xE0);
+    let parent_glyphs = vec![make_mono_glyph(0.0, 0.0, 0, 0, 12, 16, 0.0, 14.0)];
+    sess.send_frame(
+        FrameBegin {
+            window: 1,
+            epoch: 1,
+            base: 0,
+            version: 1,
+            width: 960,
+            height: 600,
+            features: ALL_V2_PART3_FEATURES,
+        },
+        &[parent_r8_blob],
+        &[
+            parent_r8_op,
+            SceneOp::NodeSetRectRounded {
+                node_id: 1,
+                z: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 960.0,
+                h: 600.0,
+                radius: 0.0,
+                rgba: token("bg_canvas").light_srgb,
+            },
+            make_glyph_run_op(
+                2,
+                24.0,
+                36.0,
+                10,
+                128,
+                128,
+                token("text_primary").light_srgb,
+                parent_glyphs.clone(),
+            ),
+        ],
+    )
+    .expect("parent Frame 1 must send");
+    let parent_ops1 = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    assert!(
+        parent_ops1
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "parent Frame 1 must emit SceneFrameEnd"
+    );
+    assert!(
+        parent_ops1
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "parent Frame 1 must emit WindowPresent before clear_ops"
+    );
+    let parent_acks1 = sess.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Ack(Ack::Holds {
+                    window: 1,
+                    version: 1,
+                    ..
+                })
+            )
+        })
+    });
+    assert!(
+        parent_acks1.iter().any(|m| matches!(
+            m,
+            HostMessage::Ack(Ack::Holds {
+                window: 1,
+                version: 1,
+                ..
+            })
+        )),
+        "parent Frame 1 must emit HostMessage::Ack(version=1), got {parent_acks1:?}"
+    );
+    let parent_r8_sets = find_slot_sets(&parent_ops1, Some(TextureFormat::R8Unorm));
+    assert_eq!(parent_r8_sets.len(), 1);
+    let fwin_parent = parent_r8_sets[0].0;
+    let parent_r8_fslot = parent_r8_sets[0].1.slot_id;
+
+    // 4. Open anchored xdg_popup (POPUP_OPEN -> PopupPlaced -> POPUP_PLACE -> popup-local R8 GLYPH_RUN -> POPUP_CLOSE).
+    mock.clear_ops();
+    sess.send(&GuestMessage::PopupOpen(PopupOpen {
+        popup_id: 77,
+        parent_window: 1,
+        anchor: [120.0, 44.0, 80.0, 24.0],
+        side: popup_side::BELOW,
+        align: popup_align::START,
+        width: 220,
+        height: 140,
+        grab: true,
+    }))
+    .expect("POPUP_OPEN must send");
+    let pop_create_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::PopupCreate { .. }))
+    });
+    let fpopup = pop_create_ops
+        .iter()
+        .find_map(|o| match o.decoded {
+            DecodedFrescoOp::PopupCreate { assigned_id, .. } => Some(assigned_id),
+            _ => None,
+        })
+        .expect("PopupCreate assigned_id");
+    assert_ne!(fpopup, fwin_parent);
+
+    mock.inject_popup_placed(PopupPlacedEvent {
+        window_id: fpopup,
+        x: 120.0,
+        y: 68.0,
+        width: 220.0,
+        height: 140.0,
+        side: popup_side::BELOW,
+    });
+    let placed_msgs = sess.read_until(Duration::from_millis(500), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::PopupEvent(PopupEvent::Placed { popup_id: 77, .. })
+            )
+        })
+    });
+    assert!(placed_msgs.iter().any(|m| matches!(
+        m,
+        HostMessage::PopupEvent(PopupEvent::Placed {
+            popup_id: 77,
+            x,
+            y,
+            ..
+        }) if (*x - 120.0).abs() < 1e-4 && (*y - 68.0).abs() < 1e-4
+    )));
+
+    sess.send(&GuestMessage::PopupPlace(PopupPlace {
+        popup_id: 77,
+        anchor: [140.0, 44.0, 80.0, 24.0],
+        side: popup_side::BELOW,
+        align: popup_align::START,
+        width: 220,
+        height: 140,
+    }))
+    .expect("POPUP_PLACE must send");
+    let place_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::PopupPlace(_)))
+    });
+    assert!(
+        place_ops.iter().any(|o| matches!(
+            o.decoded,
+            DecodedFrescoOp::PopupPlace(ref p)
+                if p.window_id == fpopup
+                    && (p.anchor[0] - 140.0).abs() < 1e-4
+                    && (p.anchor[1] - 44.0).abs() < 1e-4
+                    && (p.anchor[2] - 80.0).abs() < 1e-4
+                    && (p.anchor[3] - 24.0).abs() < 1e-4
+                    && p.side == popup_side::BELOW
+                    && p.align == popup_align::START
+                    && p.width == 220
+                    && p.height == 140
+        )),
+        "expected PopupPlace for fpopup={fpopup} with anchor=[140,44,80,24] and size=(220,140), got {place_ops:?}"
+    );
+
+    mock.clear_ops();
+    let (pop_r8_blob, pop_r8_op) = make_r8_atlas_blob(11, 64, 64, 0xCC);
+    sess.send_frame(
+        FrameBegin {
+            window: 77,
+            epoch: 1,
+            base: 0,
+            version: 1,
+            width: 220,
+            height: 140,
+            features: ALL_V2_PART3_FEATURES,
+        },
+        &[pop_r8_blob],
+        &[
+            pop_r8_op,
+            make_glyph_run_op(
+                701,
+                12.0,
+                20.0,
+                11,
+                64,
+                64,
+                token("text_primary").light_srgb,
+                vec![make_mono_glyph(0.0, 0.0, 0, 0, 8, 12, 0.0, 10.0)],
+            ),
+        ],
+    )
+    .expect("popup-local GSK glyph run must send");
+    let pop_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..].iter().any(|o| {
+                    matches!(
+                        o.decoded,
+                        DecodedFrescoOp::WindowPresent(ref p) if p.window_id == fpopup
+                    )
+                })
+            })
+    });
+    assert!(
+        pop_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "popup frame must emit SceneFrameEnd"
+    );
+    assert!(
+        pop_ops.iter().any(|o| {
+            matches!(
+                o.decoded,
+                DecodedFrescoOp::WindowPresent(ref p) if p.window_id == fpopup
+            )
+        }),
+        "popup frame must emit WindowPresent for fpopup before clear_ops"
+    );
+    let pop_acks = sess.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Ack(Ack::Holds {
+                    window: 77,
+                    version: 1,
+                    ..
+                })
+            )
+        })
+    });
+    assert!(
+        pop_acks.iter().any(|m| matches!(
+            m,
+            HostMessage::Ack(Ack::Holds {
+                window: 77,
+                version: 1,
+                ..
+            })
+        )),
+        "popup frame must emit HostMessage::Ack(window=77, version=1), got {pop_acks:?}"
+    );
+    let pop_runs = find_glyph_runs(&pop_ops);
+    assert_eq!(pop_runs.len(), 1);
+    assert_eq!(pop_runs[0].0, fpopup, "popup glyph run must route to popup window");
+
+    // Close popup and verify parent default_window + parent R8 slot remain intact.
+    mock.clear_ops();
+    sess.send(&GuestMessage::PopupClose { popup_id: 77 })
+        .expect("POPUP_CLOSE must send");
+    let close_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter().any(|o| {
+            matches!(
+                o.decoded,
+                DecodedFrescoOp::WindowDestroy(ref d) if d.window_id == fpopup
+            )
+        })
+    });
+    assert!(
+        close_ops.iter().any(|o| matches!(
+            o.decoded,
+            DecodedFrescoOp::WindowDestroy(ref d) if d.window_id == fpopup
+        )),
+        "expected WindowDestroy for fpopup={fpopup} on POPUP_CLOSE, got {close_ops:?}"
+    );
+    assert!(
+        mock.bound_slots_for_window(fpopup).is_empty(),
+        "popup slots must be cleared after WindowDestroy(fpopup)"
+    );
+    assert!(
+        mock.bound_slot(fwin_parent, parent_r8_fslot).is_some(),
+        "parent R8 slot must survive popup close"
+    );
+
+    // 5. Live Light -> Dark OP_APPEARANCE flip on parent GSK window.
+    mock.clear_ops();
+    mock.inject_appearance(AppearancePayload {
+        scheme: APPEARANCE_DARK,
+        high_contrast: false,
+        accent: 0,
+        text_size_milli: 1000,
+    });
+    let dark_ev = sess.read_until(Duration::from_millis(500), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Appearance(a) if a.scheme == appearance_scheme::DARK
+            )
+        })
+    });
+    assert!(dark_ev.iter().any(|m| matches!(
+        m,
+        HostMessage::Appearance(a)
+            if a.scheme == appearance_scheme::DARK && a.host_features == ALL_V2_PART3_FEATURES
+    )));
+
+    let dark_fg = token("text_secondary").dark_srgb;
+    sess.send_frame(
+        FrameBegin {
+            window: 1,
+            epoch: 1,
+            base: 1,
+            version: 2,
+            width: 960,
+            height: 600,
+            features: ALL_V2_PART3_FEATURES,
+        },
+        &[],
+        &[
+            SceneOp::NodeSetRectRounded {
+                node_id: 1,
+                z: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 960.0,
+                h: 600.0,
+                radius: 0.0,
+                rgba: token("bg_canvas").dark_srgb,
+            },
+            make_glyph_run_op(2, 24.0, 36.0, 10, 128, 128, dark_fg, parent_glyphs),
+        ],
+    )
+    .expect("parent Dark re-frame after popup close must send");
+    let parent_dark_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    assert!(
+        parent_dark_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "parent Dark re-frame must emit SceneFrameEnd"
+    );
+    assert!(
+        parent_dark_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "parent Dark re-frame must emit WindowPresent"
+    );
+    let dark_runs = find_glyph_runs(&parent_dark_ops);
+    assert_eq!(dark_runs.len(), 1);
+    assert_eq!(
+        dark_runs[0].0, fwin_parent,
+        "parent default_window routing must remain intact after popup close"
+    );
+    assert!(approx_rgba(
+        [
+            dark_runs[0].2.r,
+            dark_runs[0].2.g,
+            dark_runs[0].2.b,
+            dark_runs[0].2.a
+        ],
+        srgb8_to_linear_rgba(dark_fg),
+        1e-4
+    ));
+    assert_zero_forbidden_win_blue(&parent_dark_ops);
+    let parent_dark_acks = sess.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Ack(Ack::Holds {
+                    window: 1,
+                    version: 2,
+                    ..
+                })
+            )
+        })
+    });
+    assert!(
+        parent_dark_acks.iter().any(|m| matches!(
+            m,
+            HostMessage::Ack(Ack::Holds {
+                window: 1,
+                version: 2,
+                ..
+            })
+        )),
+        "parent Dark re-frame must emit HostMessage::Ack(version=2) before Part A shutdown, got {parent_dark_acks:?}"
+    );
+    let _ = sess.finish().expect("clean Part A shutdown");
+
+    // Part B: Degraded jail fallback (appearance = "light-only", NO forum-status.sock).
+    let degraded_toml = base_manifest_toml("appearance = \"light-only\"");
+    assert_eq!(
+        parse_manifest_appearance(&degraded_toml).unwrap().as_deref(),
+        Some("light-only")
+    );
+    let (mock_deg, bridge_deg) =
+        spawn_bridge("t4-s12-degraded-gtk4", MockFrescodConfig::default()).unwrap();
+    let bridge_deg = bridge_deg.with_force_light_only(true);
+    let mut sess_deg = StreamBridgeSession::start(bridge_deg, 1, 1).unwrap();
+
+    let deg_init = sess_deg.read_until(Duration::from_millis(500), |ms| {
+        ms.iter().any(|m| matches!(m, HostMessage::Appearance(_)))
+    });
+    assert!(deg_init.iter().any(|m| matches!(
+        m,
+        HostMessage::Appearance(a)
+            if a.scheme == appearance_scheme::LIGHT
+                && (a.host_features & FEATURE_APP_MENU) == 0
+                && (a.host_features & PART3_FEATURES) == PART3_FEATURES
+    )));
+
+    // System Dark switch MUST be clamped to LIGHT for appearance = "light-only".
+    mock_deg.inject_appearance(AppearancePayload {
+        scheme: APPEARANCE_DARK,
+        high_contrast: false,
+        accent: 0,
+        text_size_milli: 1000,
+    });
+    let clamped = sess_deg.read_until(Duration::from_millis(500), |ms| {
+        ms.iter().any(|m| matches!(m, HostMessage::Appearance(_)))
+    });
+    assert!(clamped.iter().any(|m| matches!(
+        m,
+        HostMessage::Appearance(a)
+            if a.scheme == appearance_scheme::LIGHT
+                && (a.host_features & FEATURE_APP_MENU) == 0
+                && (a.host_features & PART3_FEATURES) == PART3_FEATURES
+    )));
+
+    // Clean GSK frame (R8 glyph run + texture_persp) still commits cleanly in degraded jail.
+    let (deg_r8_blob, deg_r8_op) = make_r8_atlas_blob(1, 64, 64, 0xFF);
+    let (deg_rgba_blob, deg_rgba_op) = make_solid_slot_blob(2, 64, 64, [0x50, 0x60, 0x70, 0xFF]);
+    sess_deg
+        .send_frame(
+            FrameBegin {
+                window: 1,
+                epoch: 1,
+                base: 0,
+                version: 1,
+                width: 640,
+                height: 480,
+                features: FEATURE_SCENE_V2 | PART3_FEATURES,
+            },
+            &[deg_r8_blob, deg_rgba_blob],
+            &[
+                deg_r8_op,
+                deg_rgba_op,
+                make_glyph_run_op(
+                    10,
+                    16.0,
+                    24.0,
+                    1,
+                    64,
+                    64,
+                    token("text_primary").light_srgb,
+                    vec![make_mono_glyph(0.0, 0.0, 0, 0, 8, 12, 0.0, 10.0)],
+                ),
+                make_texture_persp_op(
+                    11,
+                    2,
+                    persp_rotate_y(320.0, 240.0, 180.0, 120.0, 600.0, 20.0),
+                    [0.0, 0.0, 1.0, 1.0],
+                    1.0,
+                    None,
+                ),
+            ],
+        )
+        .expect("degraded-jail GSK frame must send");
+    let deg_ops = mock_deg.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .position(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd))
+            .is_some_and(|end_idx| {
+                ops[end_idx + 1..]
+                    .iter()
+                    .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+            })
+    });
+    assert!(
+        deg_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SceneFrameEnd)),
+        "degraded-jail GSK frame must emit SceneFrameEnd"
+    );
+    assert!(
+        deg_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "degraded-jail GSK frame must emit WindowPresent"
+    );
+    assert_eq!(find_glyph_runs(&deg_ops).len(), 1);
+    assert_eq!(find_texture_persps(&deg_ops).len(), 1);
+    assert_zero_forbidden_win_blue(&deg_ops);
+    let deg_acks = sess_deg.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                HostMessage::Ack(Ack::Holds {
+                    window: 1,
+                    version: 1,
+                    ..
+                })
+            )
+        })
+    });
+    assert!(
+        deg_acks.iter().any(|m| matches!(
+            m,
+            HostMessage::Ack(Ack::Holds {
+                window: 1,
+                version: 1,
+                ..
+            })
+        )),
+        "degraded-jail GSK frame must emit HostMessage::Ack(version=1) before Part B shutdown, got {deg_acks:?}"
+    );
+    let _ = sess_deg.finish().expect("clean Part B shutdown");
 }

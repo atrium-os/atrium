@@ -322,7 +322,8 @@ struct Tenants {
     /// keyed by jail name. Holding the fd here (the long-lived root TCB daemon)
     /// keeps each persist=0 session jail alive; dropping it on teardown kills the
     /// jail. See docs/spec/ostiarius-privsep.md §2.1.
-    session_procdescs: HashMap<String, std::os::fd::OwnedFd>,
+    /// With the pid, which says which launch has the name.
+    session_procdescs: HashMap<String, (i32, std::os::fd::OwnedFd)>,
 }
 
 impl Tenants {
@@ -4005,6 +4006,11 @@ fn handle_run(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 1
     }
 }
 
+/// One Run is read and installed at a time, whoever asks: each holds a
+/// project's programs, libraries and assets in memory, and descriptors for
+/// its folders, until it is done.
+static RUNS: Mutex<()> = Mutex::new(());
+
 fn run_dev(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 16], mode: RunMode, shared: &Mutex<Tenants>) -> Result<(Response, Option<OwnedFd>), String> {
     let debug = mode == RunMode::Debug;
     let what = match mode { RunMode::Plain => "Run", RunMode::Debug => "Debug", RunMode::Inspect => "Inspect" };
@@ -4013,6 +4019,7 @@ fn run_dev(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 16],
         Ok(a) => a,
         Err(why) => return refuse(why),
     };
+    let _one = RUNS.lock().unwrap_or_else(|e| e.into_inner());
     let p = match dev::prepare(owner, ws, project) {
         Ok(p) => p,
         Err(why) => return refuse(why),
@@ -5126,7 +5133,7 @@ fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
         }
         Request::LaunchSessionComponent { component_id, owner_name, for_person } =>
             launch_session_component(&component_id, &owner_name, for_person.as_deref(), shared),
-        Request::AwaitSessionComponent { jail_name } => await_session_component(&jail_name, shared),
+        Request::AwaitSessionComponent { jail_name, pid } => await_session_component(&jail_name, pid, shared),
         Request::TeardownSessionComponent { jail_name } =>
             teardown_session_component(&jail_name, shared),
         Request::SessionEnded { user, persona } => match persona {
@@ -5248,7 +5255,7 @@ fn persona_ended(user: &str, persona: &str) -> Response {
 /// returned procdesc in daemon state so the persist=0 jail stays alive.
 fn launch_session_component(component_id: &str, owner_name: &str, for_person: Option<&str>,
                             shared: &Mutex<Tenants>) -> Response {
-    use portcullisd::{jaild_client::Client, system_services};
+    use portcullisd::{jaild_client::Client, session_jail, system_services};
     use std::os::fd::FromRawFd;
 
     let manifests = match system_services::load_dir(std::path::Path::new(SESSION_DIR)) {
@@ -5303,6 +5310,12 @@ fn launch_session_component(component_id: &str, owner_name: &str, for_person: Op
         exec.uid = owner_uid;
         exec.gid = owner_uid;
     }
+    if let Err(e) = session_jail::place(&mut create, owner_name, owner_uid) {
+        return Response::Error { message: format!("{component_id}: {e}") };
+    }
+    if let Err(e) = session_jail::make_file_mount_points(&create.path, &create.mounts) {
+        return Response::Error { message: format!("{component_id}: its jail's folder: {e}") };
+    }
     // A passwd entry, as an app's uid has: portcullisd refuses peers it can't
     // name, so without one the dock (a session component) could never ask for
     // the catalog or a launch.
@@ -5349,7 +5362,7 @@ fn launch_session_component(component_id: &str, owner_name: &str, for_person: Op
                 // and handed us ownership. Holding the OwnedFd in daemon state keeps
                 // the persist=0 jail alive until teardown drops it.
                 let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-                shared.lock().unwrap().session_procdescs.insert(jail_name.clone(), owned);
+                shared.lock().unwrap().session_procdescs.insert(jail_name.clone(), (r.pid, owned));
             }
             Response::SessionComponentLaunched { pid: r.pid, jid: r.jid, jail_name }
         }
@@ -5362,12 +5375,13 @@ fn launch_session_component(component_id: &str, owner_name: &str, for_person: Op
 
 /// `AwaitSessionComponent`: see there. The held procdesc is looked at again
 /// every few seconds, since a teardown closes it without waking the watch.
-fn await_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Response {
+fn await_session_component(jail_name: &str, pid: i32, shared: &Mutex<Tenants>) -> Response {
     use portcullisd::jaild_jail::ExitWatch;
     loop {
         let watch = {
             let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            match s.session_procdescs.get(jail_name).map(ExitWatch::new) {
+            let held = s.session_procdescs.get(jail_name).filter(|(p, _)| *p == pid);
+            match held.map(|(_, fd)| ExitWatch::new(fd)) {
                 None => return Response::Ok,
                 Some(Err(e)) => return Response::Error { message: format!("watch {jail_name}: {e}") },
                 Some(Ok(w)) => w,
@@ -5385,7 +5399,15 @@ fn await_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Response
 /// jailed process + reaps the persist=0 jail), RemoveJail to clear jaild state,
 /// then unmount the create-time host-namespace mounts.
 fn teardown_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Response {
-    use portcullisd::{jaild_client::Client, system_services, host_mount};
+    use portcullisd::{jaild_client::Client, session_jail, system_services, host_mount};
+
+    let manifests = match system_services::load_dir(std::path::Path::new(SESSION_DIR)) {
+        Ok(o) => o.manifests,
+        Err(e) => return Response::Error { message: format!("session.d load: {e}") },
+    };
+    let Some((component, root)) = session_jail::of(&manifests, jail_name) else {
+        return Response::Error { message: format!("{jail_name:?} is no session component's jail") };
+    };
 
     // 1. Drop the held procdesc → the kernel SIGKILLs the jailed process.
     shared.lock().unwrap().session_procdescs.remove(jail_name);
@@ -5402,19 +5424,15 @@ fn teardown_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Respo
     // supervisor's handle_exit). Re-derive from the session.d registry and unmount
     // via the shared host_mount::unmount_jail_dest. After RemoveJail so the jail's
     // procs are gone (no EBUSY).
-    if let Ok(o) = system_services::load_dir(std::path::Path::new(SESSION_DIR)) {
-        if let Some(m) = o.manifests.into_iter().find(|m| m.name == jail_name) {
-            // The state folder was mounted last, so it goes first.
-            if let Err(e) = host_mount::unmount_jail_dest(&m.path, STATE_DEST) {
-                if e.raw_os_error() != Some(libc::EINVAL) && e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("portcullisd: teardown unmount {} {STATE_DEST}: {e}", m.path);
-                }
-            }
-            for mt in &m.mounts {
-                if let Err(e) = host_mount::unmount_jail_dest(&m.path, &mt.dest) {
-                    eprintln!("portcullisd: teardown unmount {} {}: {e}", m.path, mt.dest);
-                }
-            }
+    // The state folder was mounted last, so it goes first.
+    if let Err(e) = host_mount::unmount_jail_dest(&root, STATE_DEST) {
+        if e.raw_os_error() != Some(libc::EINVAL) && e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("portcullisd: teardown unmount {root} {STATE_DEST}: {e}");
+        }
+    }
+    for mt in &component.mounts {
+        if let Err(e) = host_mount::unmount_jail_dest(&root, &mt.dest) {
+            eprintln!("portcullisd: teardown unmount {root} {}: {e}", mt.dest);
         }
     }
     match rm {

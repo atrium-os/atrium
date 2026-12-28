@@ -1058,7 +1058,24 @@ impl<M: Mem> Kernel<M> {
 
     /// Nothing is left of a budget of the SchedContext: one time
     /// more. At the most the field holds the count stands still.
+    ///
+    /// Who has the time goes behind the others of its level. Whoever
+    /// waits in a call with it, at another level, has had its turn
+    /// too: it does not go on with the turn of the core when the
+    /// answer comes, or one that calls without a pause would never let
+    /// another of its level have the core (kernel spec §8.3).
     pub(crate) fn emptied(&mut self, s: Header) -> Result<(), Fault> {
+        if self.queues() {
+            let holder = s.sched(&self.mem, self.keys)?;
+            let behind = holder.map(|t| self.level_of(t)).transpose()?;
+            self.each_lender(s, |k, caller| {
+                let had = Some(k.level_of(caller)?) != behind;
+                k.set_had_turn(caller, had)
+            })?;
+            if let Some(t) = holder {
+                self.set_had_turn(t, false)?;
+            }
+        }
         let word = self.sched_load(s, sched::RANK)?;
         let more = sched::EMPTIED.get(word).saturating_add(1);
         match sched::EMPTIED.set(word, more) {

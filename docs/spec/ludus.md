@@ -3715,44 +3715,66 @@ values for one piece alone; both can be added to the format when the editor
 (steps 4 to 6) or a game needs them. `cargo atrium` does not cook a level
 yet: step 3.
 
-### 9.37 M6, step 3: a new game from a template (design, not built)
+### 9.37 M6, step 3: a new game from a template (as built)
 
 `cargo atrium new my-game --template game` makes a project that Artifex's
-Run starts as it is: a floor, a ball, a few crates, the arrow keys. Four
-parts, in this order.
+Run starts as it is: a floor, a ball, three crates, the arrow keys.
 
-1. **The game's shell moves into the engine.** The yard has some 900 lines
-   to open a window, ask limend for the scene, turn keys into buttons, keep
-   the clock, and leave in order. No game should copy them. They become
-   `ludus::play(Settings, |game| ...)`: it reads the bundle, opens the
-   window and the scene, gives the closure the opened `Game` to add its
-   systems to, and runs until the window closes. The scene fills the window
-   and follows its size. What only the yard's gates need (scripts of input,
-   holds, dumps) stays in the yard, which runs on the shell where it has a
-   window. *Check: the jailed gate passes unchanged.*
-2. **The template.** `level.toml`, `art/pieces.gltf` (text, no binary),
-   `src/main.rs` of about forty lines, and `atrium.toml` with a window and
-   the scene and no other capability. *Check: the SDK's template tests
-   build it from a checkout; its game played by script ends where it
-   should.*
-3. **Cooking in the build.** A project that has a `level.toml` beside its
-   `atrium.toml` is a game: `cargo atrium run` and `bundle` cook it before
-   they place it, and a level that does not cook fails the build with the
-   cooker's own words. The cooker runs as its own program, `ludus-cook`,
-   found beside `cargo-atrium`: it brings image decoders and a shader
-   compiler that the tool has no other use for, and it reads art files that
-   may come from anyone. It cooks into a new folder that takes the old one's
-   place when it is whole, so a failed cook leaves the last good one.
-   *Check: an edit to the level is in the next bundle; a broken level is
-   refused and the old one kept.*
-4. **Run.** `atrium-run` starts a `dev.` app from its project folder. To
-   settle: whether limend grants a `dev.` app the scene role, and what the
-   person is asked. *Check: in a guest, a project made by the template and
-   started as Artifex's Run starts it shows its scene.*
+**The game's shell is the engine's** (`ludus::play`). `play(&Settings,
+rules)` reads the level at `assets/level` in the bundle, opens the window,
+asks limend for the scene, gives `rules` the opened `Game` to add its
+systems to, and runs by the wall clock until the player closes the window.
+The scene fills the window and follows its size. `Window` and `Player` are
+public beside it: the yard, whose gates need scripts of input, holds and
+dumps, runs its own loop on them and keeps only those. `Player` holds one
+rule worth stating: a button held at the window stays held when a click
+moves the keys to the scene, and is let go when the keys are at neither.
 
-The SDK's registry gains the crates a game links (`ludus`, `ludus-scene`,
-`fresco-3d` and what they reach); each passes the licence audit there as it
-does here.
+**The template** (`sdk/templates/game/`): `level.toml`, `art/pieces.gltf`
+(text, written by `sdk/templates/make-game-pieces.py`), `src/main.rs`,
+`src/rules.rs`, and an `atrium.toml` with a window, the `scene` embed and
+nothing else. A game that derives `Resource` or `Component` names
+`bevy_ecs` in its own `Cargo.toml`, because the derive writes its code for
+the crate the game depends on; the version must be the engine's.
+
+**Cooking** (`cargo-atrium`, `level.rs`). A project with a `level.toml`
+beside its `atrium.toml` has it cooked by `run` and by `bundle` into
+`assets/level/`, which a bundle carries like any asset. The cooker is its
+own program, `ludus-cook`, taken from `$LUDUS_COOK`, else from beside
+`cargo-atrium`, else from `PATH`; the Rust layer ships it there. It cooks
+into `assets/.level.new`, which takes the old level's place when it is
+whole. A level that does not cook fails the build in the cooker's own words
+and leaves the last good one.
+
+**Run** (`portcullisd`, `dev.rs`). Run used to take a project's manifest,
+its programs and their libraries, and no other file, so a game would have
+started without its level. It now takes the project's `assets/` by the rule
+`bundle` has (`portcullis_toml::assets`: plain files, no links, plain names,
+4,096 files, 512 folders, 256 MB; names that start with a dot stay behind).
+This is for every app, not games alone. Each thing is opened once, beneath
+the folder before it, and judged by its descriptor, since the workspace can
+change it meanwhile. No open waits any more: a named pipe where a file
+belongs used to hold the Run until someone wrote to it. One Run is read and
+installed at a time, because each holds its project's files in memory.
+
+The SDK registry offers `ludus`; what it reaches comes along.
+
+**Checks.** On the host, in the M2 gate (26 items): the template's level
+cooks without a remark and its rules, played by script, roll the ball off
+the edge and put it back; and a project is made, built, cooked and handed to
+a stand-in for `atrium-run` by `cargo-atrium` alone. `cargo-atrium`'s own
+tests cover a refused level and a link in place of `assets/`. In a guest,
+`cloud-vm.sh test ludus-launch` puts such a project in a workspace, Runs it
+from the person's command line, and judges the screen: passed 2026-12-28 in
+a cloud guest at `67c20b78d`, 32 checks in the guest and 12 around it. The
+game and its worker each had a jail and a user of their own, limend gave the
+`dev.` app its scene without more being asked, and the ball rolled off the
+far edge and came back while the up arrow was held.
+
+**Left out**: the press that Artifex's Run asks for is not in that check;
+`recipes/org.atrium.system.sdk-tools` does not build `ludus-cook` yet (it is
+pinned to a commit from before the level cooker, and can move once this is
+on main).
 
 ## 10. Where it will not work
 

@@ -13,6 +13,14 @@ at a later frame). The last line printed is `screen ok` or `screen FAIL: why`.
 judges screen-launch.png and geometry-launch.tsv instead: one game, launched
 the ordinary way, standing still with the scene limend bound into its
 window. The last line is `launch ok` or `launch FAIL: why`.
+
+    ludus-screen-verdict.py RUN_DIRECTORY newgame
+
+judges screen-newgame.png and geometry-newgame.tsv: the game of a project
+fresh from the SDK's template, its red ball lying in the middle of its
+scene; and pushed-newgame-N.png, taken while the up arrow was held, one of
+which must show the ball further away, which is higher. The last line is
+`newgame ok` or `newgame FAIL: why`.
 """
 import struct
 import sys
@@ -160,8 +168,59 @@ def launched():
     return None
 
 
+def window_of_the_scene(path):
+    """The one window with a child bound into it: x, y, width, height."""
+    surfaces, bound = {}, set()
+    for line in path.read_text().splitlines()[1:]:
+        f = line.split("\t")
+        if f[0] == "surface" and len(f) == 8:
+            surfaces[f[1]] = tuple(round(float(v)) for v in f[4:8])
+        elif f[0] == "embed" and len(f) == 3:
+            bound.add(f[2])
+    if len(bound) != 1 or not bound <= surfaces.keys():
+        raise ValueError(f"expected one window with a scene bound, found {len(bound)}")
+    return surfaces[bound.pop()]
+
+
+def ball(rows, window):
+    """The red pixels in the window: how many, and their middle's height."""
+    x0, y0, w, h = window
+    ys = [y - y0 for y in range(max(y0, 0), min(y0 + h, len(rows)))
+          for r, g, b in rows[y][max(x0, 0):x0 + w] if r > 60 and r > 1.7 * g and r > 1.7 * b]
+    return len(ys), sum(ys) / len(ys) if ys else None
+
+
+def new_game():
+    run = Path(sys.argv[1])
+    window = window_of_the_scene(run / "geometry-newgame.tsv")
+    screen = png(run / "screen-newgame.png")
+    x0, y0, w, h = window
+    colours = len({p for row in screen[max(y0, 0):y0 + h] for p in row[max(x0, 0):x0 + w]})
+    count, rest = ball(screen, window)
+    print(f"window {window}: {colours} colours; the ball is {count} pixels, its middle at height {rest}")
+    if colours < 50:
+        return "the scene is nearly one colour: not a rendered frame"
+    if count < 40:
+        return "the ball is not on the screen"
+    highest = rest
+    for path in sorted(run.glob("pushed-newgame-*.png")):
+        try:
+            seen, middle = ball(png(path), window)
+        except (ValueError, zlib.error, struct.error) as e:
+            # Copied while the compositor was writing it.
+            print(f"{path.name}: {e}")
+            continue
+        print(f"{path.name}: {seen} pixels at {middle}")
+        if seen >= 10:
+            highest = min(highest, middle)
+    if highest > rest - 4:
+        return "the ball did not roll away while the up arrow was held"
+    return None
+
+
 if __name__ == "__main__":
-    which, judge = ("launch", launched) if sys.argv[2:3] == ["launch"] else ("screen", main)
+    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game)}.get(
+        "".join(sys.argv[2:3]), ("screen", main))
     try:
         why = judge()
     except (OSError, ValueError, IndexError, zlib.error, struct.error) as e:

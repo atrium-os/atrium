@@ -101,6 +101,11 @@ pub fn convert_to_rgba8(
     stride: u32,
     format: PixelFormat,
 ) -> Result<Vec<u8>, BridgeError> {
+    if matches!(format, PixelFormat::R8) {
+        return Err(BridgeError::Invalid(
+            "convert_to_rgba8 does not accept PixelFormat::R8",
+        ));
+    }
     if width == 0 || width > MAX_SURFACE_DIM || height == 0 || height > MAX_SURFACE_DIM {
         return Err(BridgeError::Invalid("surface dimensions out of bounds"));
     }
@@ -182,6 +187,11 @@ pub fn convert_to_rgba8(
                     d[2] = s[2];
                     d[3] = 0xFF;
                 }
+            }
+            PixelFormat::R8 => {
+                return Err(BridgeError::Invalid(
+                    "convert_to_rgba8 does not accept PixelFormat::R8",
+                ));
             }
         }
     }
@@ -275,12 +285,12 @@ pub fn plan_horizontal_bands(
     Ok(bands)
 }
 
-/// Extract a tightly-packed RGBA8 sub-rectangle `[rx, ry, rw, rh]` from a
-/// full `width x height` RGBA8 buffer.
-pub fn extract_subrect_rgba8(
-    rgba: &[u8],
+#[allow(clippy::too_many_arguments)]
+fn extract_subrect_bpp(
+    src: &[u8],
     width: u32,
     height: u32,
+    bpp: usize,
     rx: u32,
     ry: u32,
     rw: u32,
@@ -296,28 +306,28 @@ pub fn extract_subrect_rgba8(
     }
     let full_stride = usize::try_from(width)
         .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(BridgeError::Overflow("width * 4"))?;
+        .and_then(|w| w.checked_mul(bpp))
+        .ok_or(BridgeError::Overflow("width * bpp"))?;
     let expected_total = usize::try_from(height)
         .ok()
         .and_then(|h| h.checked_mul(full_stride))
         .ok_or(BridgeError::Overflow("full surface bytes"))?;
-    if rgba.len() < expected_total {
-        return Err(BridgeError::Invalid("RGBA buffer shorter than width * height * 4"));
+    if src.len() < expected_total {
+        return Err(BridgeError::Invalid("pixel buffer shorter than width * height * bpp"));
     }
 
     let sub_row_bytes = usize::try_from(rw)
         .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(BridgeError::Overflow("rw * 4"))?;
+        .and_then(|w| w.checked_mul(bpp))
+        .ok_or(BridgeError::Overflow("rw * bpp"))?;
     let sub_total = usize::try_from(rh)
         .ok()
         .and_then(|h| h.checked_mul(sub_row_bytes))
-        .ok_or(BridgeError::Overflow("rh * rw * 4"))?;
+        .ok_or(BridgeError::Overflow("rh * rw * bpp"))?;
     let x_off = usize::try_from(rx)
         .ok()
-        .and_then(|x| x.checked_mul(4))
-        .ok_or(BridgeError::Overflow("rx * 4"))?;
+        .and_then(|x| x.checked_mul(bpp))
+        .ok_or(BridgeError::Overflow("rx * bpp"))?;
 
     let mut out = Vec::with_capacity(sub_total);
     for row in 0..rh as usize {
@@ -332,12 +342,40 @@ pub fn extract_subrect_rgba8(
         let end = start
             .checked_add(sub_row_bytes)
             .ok_or(BridgeError::Overflow("subrect end"))?;
-        let slice = rgba
+        let slice = src
             .get(start..end)
             .ok_or(BridgeError::Invalid("subrect slice out of bounds"))?;
         out.extend_from_slice(slice);
     }
     Ok(out)
+}
+
+/// Extract a tightly-packed RGBA8 sub-rectangle `[rx, ry, rw, rh]` from a
+/// full `width x height` RGBA8 buffer.
+pub fn extract_subrect_rgba8(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> Result<Vec<u8>, BridgeError> {
+    extract_subrect_bpp(rgba, width, height, 4, rx, ry, rw, rh)
+}
+
+/// Extract a tightly-packed R8 (1 B/px) sub-rectangle `[rx, ry, rw, rh]` from a
+/// full `width x height` R8 buffer.
+pub fn extract_subrect_r8(
+    r8: &[u8],
+    width: u32,
+    height: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> Result<Vec<u8>, BridgeError> {
+    extract_subrect_bpp(r8, width, height, 1, rx, ry, rw, rh)
 }
 
 #[cfg(test)]
@@ -366,5 +404,13 @@ mod tests {
         let xbgr = [0x10u8, 0x20, 0x30, 0x00, 0xAA, 0xBB, 0xCC, 0x55];
         let xbgr_rgba = convert_to_rgba8(&xbgr, 2, 1, 8, PixelFormat::Xbgr8).unwrap();
         assert_eq!(xbgr_rgba, [0x10, 0x20, 0x30, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF]);
+
+        // R8 is rejected by convert_to_rgba8 and handled at 1 B/px by extract_subrect_r8.
+        assert!(convert_to_rgba8(&[0xAA; 16], 4, 1, 16, PixelFormat::R8).is_err());
+        let r8: Vec<u8> = (0u8..15).collect(); // 5 x 3 odd-width surface
+        let r8_sub = extract_subrect_r8(&r8, 5, 3, 1, 1, 3, 2).unwrap();
+        assert_eq!(r8_sub, [6, 7, 8, 11, 12, 13]);
+        assert!(extract_subrect_r8(&r8, 5, 3, 3, 1, 3, 2).is_err());
+        assert!(extract_subrect_r8(&r8[..10], 5, 3, 0, 0, 1, 1).is_err());
     }
 }

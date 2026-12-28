@@ -14,8 +14,8 @@ use peregrinus_input::hid_to_win;
 use peregrinus_manifest::PeregrinusManifest;
 use peregrinus_wire::{
     appearance_scheme, focus_cause, popup_align, popup_side, Ack, Appearance, FillPaint, FontOpen,
-    FontReply, FrameBegin, GuestMessage, GuestSgSeg, HostMessage, InputEvent, OpRecord,
-    PixelFormat, PopupEvent, PopupOpen, PopupPlace, SceneOp, ShmSurfaceDesc, TextMeasure,
+    FontReply, FrameBegin, GlyphInstance, GuestMessage, GuestSgSeg, HostMessage, InputEvent,
+    OpRecord, PixelFormat, PopupEvent, PopupOpen, PopupPlace, SceneOp, ShmSurfaceDesc, TextMeasure,
     TextMeasureReply, WindowHeader, FEATURE_APPEARANCE, FEATURE_POPUPS, FEATURE_SCENE_V2,
     FEATURE_SHM_SURFACE,
 };
@@ -383,6 +383,82 @@ impl ScenegraphUiFrame {
             points,
         });
         self.place(node_id, parent, order);
+    }
+
+    /// Emit a shaped glyph run (`0x001B NODE_SET_GLYPH_RUN`) and place it under `parent`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glyph_run(
+        &mut self,
+        node_id: u32,
+        parent: Option<u32>,
+        order: u32,
+        x: f32,
+        y: f32,
+        atlas_slot_id: u32,
+        atlas_width: u32,
+        atlas_height: u32,
+        rgba: [u8; 4],
+        glyphs: Vec<GlyphInstance>,
+    ) {
+        self.ops.push(SceneOp::NodeSetGlyphRun {
+            node_id,
+            x,
+            y,
+            atlas_slot_id,
+            atlas_width,
+            atlas_height,
+            rgba,
+            glyphs,
+        });
+        self.place(node_id, parent, order);
+    }
+
+    /// Emit a planar 3x3 projective textured quad (`0x001C NODE_SET_TEXTURE_PERSP`)
+    /// and place it under `parent` at `order`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture_persp(
+        &mut self,
+        node_id: u32,
+        parent: Option<u32>,
+        order: u32,
+        slot_id: u32,
+        homography: [f32; 9],
+        uv_rect: [f32; 4],
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+    ) {
+        self.ops.push(SceneOp::NodeSetTexturePersp {
+            node_id,
+            slot_id,
+            homography,
+            uv_rect,
+            opacity,
+            clip,
+        });
+        self.place(node_id, parent, order);
+    }
+
+    /// Emit an incremental slot region patch (`0x0003 SLOT_UPDATE_REGION`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_slot_region(
+        &mut self,
+        slot_id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        pixels: Vec<u8>,
+    ) {
+        self.ops.push(SceneOp::SlotUpdateRegion {
+            slot_id,
+            x,
+            y,
+            width,
+            height,
+            format,
+            pixels,
+        });
     }
 
     /// Clear a previously installed node (`0x0013 NODE_CLEAR`).
