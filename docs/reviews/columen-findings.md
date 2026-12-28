@@ -7230,7 +7230,11 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   reviewer added: what the objects and the address space must be, a buffer that would be written,
   that it begins after the trap's own checks, a clock that moves at each read, the hardware's calls in
   their order, counts of why it was declined, a store in its first part that does not compile, its
-  code counted, and what a proof would owe.
+  code counted, and what a proof would owe. Built on the branch, wider than agreed (deadlines, named
+  slots, time lent on, a revoke given up), because as agreed not one call of the real cells was
+  the usual one; 92% are now. The comparison found two mistakes in it while it was written (a turn
+  left set, the caller's named slots not cleared). **Owed:** the measurement under KVM that decides
+  whether it stays.
 - **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that
   the short path cut a program's index as the general path does. The general path did not: a slot's
   index out of a register was compared with the CNode's size and used, so a processor that

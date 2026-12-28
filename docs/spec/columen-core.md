@@ -1675,11 +1675,23 @@ what the general path would have made of the same state.* That is tested as it i
   at another moment differs; and what the hardware is told is compared in its order.
   Sixteen forms are counted apart (lent time, time lent on, a listener, a reserve, a deadline
   set and one ended, named slots, a revoke given up, budgets, levels), and each must be met.
+  One difference is let through: where another core's timer was late before the entry, and
+  that core has been asked already, the general path asks it again at every entry and the short
+  path does not.
+- What the walks do not come to has tests of its own (`the_short_path_sees_what_changed_since_the_receive`,
+  `a_short_answer_takes_the_deadlines_of_the_lenders_along`,
+  `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with`), and at every short call
+  the same registers are tried from an address outside the trap page.
 - The first part is given memory that cannot be written (`&self`), so "not this one" has changed
   nothing by its type. That a store in it does not compile is one of the plants.
-- Each condition is taken out in turn (a plant), and a walk must notice.
+- Each condition and each store is taken out in turn (104 plants), and a test must notice. 88 are
+  noticed. The other 16 were read one by one. Fifteen are conditions that other rules of the kernel keep
+  true already: a queue holds only threads that may run, a core's words say what it runs and hold no
+  wait when a trap begins, a Reply object holds only a thread that waits by it. They
+  stay: they are the same questions the general path asks, and a kernel whose state is wrong is to
+  stop there and not be hidden here. The sixteenth is the store that says on which core a lender's
+  deadline stays: the deadline is put on this core a few lines later for every lender.
 - The image's boot test runs with the short path; a build without it runs the same tests.
-
 - How often each condition sent a call away is counted, and the test image prints it: that says
   whether the case is drawn too narrowly for real programs.
 - This is a test and not a proof. If the Verus proofs reach this code, what is owed is: the short path
@@ -1690,6 +1702,11 @@ twice and no revoke in progress. In the cells' boot test not one call of 51,200 
 server names slots for what may come, the memory manager leaves revokes for later, a
 service's own call lends on what was lent to it. With those four taken in, 46,900 of them (92%) go by the short
 path. The counts per condition, which the reviewer asked for, are what showed it.
+
+**What it counts to** (the host's rig, optimised for speed, a client and a server that call and
+answer, both ways): 94,800 instructions a round, against 227,400 on the general path; code met, with
+the rig's own, 944 cache lines against 1,484. The short path's own functions are 14.8 KB. A call of the kernel's
+own never asks for it: its time limit is nought, and that is seen before a name is read.
 
 **When it stays.** It is a second way to do one thing, which is a cost for good. It stays only if
 it takes a quarter or more off a switch between two cells under KVM, measured in turn with a build
