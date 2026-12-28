@@ -1182,8 +1182,8 @@ Two choices that differ from Windows:
    the SSL policy with its host name, a program's own roots. This serves programs that check for
    themselves, and those that bring OpenSSL but read their roots from Windows.
 3. **WinHTTP, then WinINet**, on the same TLS core. Many ordinary Windows programs use only
-   these (updaters, sign-in windows). They are an HTTP client each, so they get their own
-   design and their own decision.
+   these (updaters, development tools). They are an HTTP client each, so they get their own
+   design and their own decision: §10.19.
 
 #### What proves step 1
 
@@ -1271,6 +1271,163 @@ Two choices that differ from Windows:
 - **Open**: once in 50 jailed runs, beside a compiler, the sockets test's `WSAPoll` missed a
   refused connection and SO_ERROR read 0. The test then printed neither the answer nor the
   events; it does now. Not a connection that reached itself: 0 of 7,170 in the guest.
+
+### 10.19 WinHTTP and WinINet (HTTPS step 3: proposal of 2026-12-28, not built)
+
+Status: a proposal, read by the reviewer (2026-12-28; its answers are in the text). Nothing
+here is built, and building it is Shankar's decision.
+
+**The gap.** WinHTTP and WinINet are Windows' own HTTP clients. A program that uses them hands
+Windows an address and gets the answer back; it never opens a socket itself. Today `WinHttpOpen`
+fails and WinINet isn't there, so such a program reports that it is offline.
+
+**Who uses them.** The import tables of 25 published Windows packages (2026-12-28):
+
+| Library | Found in | Calls |
+|---|---|---|
+| WinHTTP, for requests | libgit2, Microsoft's C++ REST SDK, the Azure and AWS C++ SDKs (as pyarrow ships them), Chromium's embedded library, .NET's optional `WinHttpHandler` (wxWidgets too, loaded by name) | the same 12 to 20 calls |
+| WinHTTP, only to ask for the proxy | Qt 6 (two builds) | `WinHttpOpen` and the proxy calls |
+| WinINet | WinSparkle (a common updater), the AWS SDK, the NSIS installer maker | 21 calls between them |
+| urlmon | an Electron installer | `URLDownloadToFileW` |
+
+No package in the sample used WinHTTP's WebSockets or its own cookie calls. The sample is what
+the package registries offer; installers and closed programs are not in it.
+
+**What this does not give.** Sign-in windows (§10.18 named them, wrongly): those are an embedded
+browser (WebView2, MSHTML), which is a separate question. Nor the COM objects over these
+libraries (`WinHttp.WinHttpRequest.5.1`, `MSXML2.XMLHTTP`): they stay "not registered".
+
+**Decision proposed: one small HTTP/1.1 client in the engine, on step 1's TLS core, with WinHTTP
+over it first (3a) and WinINet and `URLDownloadToFile` over it next (3b).**
+
+#### Where it runs
+
+As §10.18: in the engine, in the app's own process and jail. No service sees the traffic. No new
+system call, class, device, mount or service. An app without a network still has none.
+
+- `vaahana-http`: a crate with no unsafe code and no sockets. Bytes go in and out of buffers, as
+  in `vaahana-tls`. It holds addresses, headers, body framing, redirects and cookies. It starts
+  from our own bounded reader in `navigator-fetch/src/http.rs`. The only library it adds is
+  `miniz_oxide` (MIT, Zlib or Apache-2.0), which is in Vaahana's tree already.
+- `rt/win/winhttp.rs` and `rt/win/wininet.rs`: Windows' calls, handles and notices over it.
+
+Rejected: a shared download service (it would hold every app's traffic, and is a new way from
+one app to the next); an existing Rust client (hyper, reqwest, ureq: each brings its own ideas of
+redirects, cookies, connection reuse and threads, where here the program has to see and steer
+each stage).
+
+#### What a program gets
+
+| Windows feature | Behaviour |
+|---|---|
+| Sessions, connections, requests; headers; bodies of known length or in chunks | Works, blocking or with notices (`WINHTTP_FLAG_ASYNC`, `INTERNET_FLAG_ASYNC`) |
+| HTTP version | HTTP/1.1. A program may ask for HTTP/2 or 3, is given HTTP/1.1 and told so, as when a server lacks them. One that insists on HTTP/2 fails |
+| Server certificate | Checked by default in the handshake, by step 1's code against the machine's roots. The certificate can be read afterwards |
+| Turning a check off (`SECURITY_FLAG_IGNORE_*`) | Honoured for that request alone, and only for the fault named: ignoring a wrong name doesn't allow an unknown issuer. One line per process says so. This is what steps 1 and 2 already allow a program to do to itself |
+| "Check for withdrawal" | As step 1's automatic check: not looked up, one line per process says so. A stapled "revoked" is refused |
+| Redirects | Followed, 10 at most, to `http` and `https` only. From `https` down to `http` only if the program asked for that |
+| Compressed answers | gzip and deflate, only if the program asked. Decoded as it reads |
+| Password (Basic) | Sent only once the program sets it and only to the server that asked. Over plain `http` too, as on Windows |
+| Kerberos, NTLM, Digest, "log on as the current user", client certificates, passport | Refused. The program can still read which schemes the server offered. Client keys belong in Arca |
+| Proxy | "No proxy" is the answer to every question about the machine's setting, which is true. So the default, "none" and "automatic" access types of `WinHttpOpen` all go direct. A proxy that the program names itself is **refused** in 3a, never skipped: going direct would undo what the program asked for. It can be added when an app needs it |
+| Automatic proxy (WPAD, PAC) | A question for one is answered "not found". Honouring it means running JavaScript that the network supplied |
+| WebSockets | Refused at first |
+| `ftp:` and `gopher:` | Refused |
+
+WinINet, on top of that:
+
+- **No cache.** Every request goes to the server. "Only from the cache" fails as "not found", and
+  a seek in an answer fails.
+- **Cookies are in memory, one jar per process** (WinHTTP: one per session), gone when it ends.
+  Windows keeps WinINet's on disk for all the user's programs. A program that relies on them to
+  stay signed in asks again after a restart. If that hurts a real app, its jar could be kept in
+  its overlay; no app would ever share another's.
+- **No dialogs.** `InternetErrorDlg` answers "cancelled", so nobody is asked to accept a bad
+  certificate or to type a password into a window that is not the program's.
+
+#### Notices and threads
+
+This is where most of the risk is: the program gives buffers and a callback, then goes on.
+
+- A blocking call does its work on the program's own thread. With notices, one host thread
+  waits on all sockets, and callbacks run on the engine's existing thread pool, never on the host
+  thread. Names are looked up off that thread, eight at a time.
+- One request's notices come in order and one at a time. A call made inside a callback never calls
+  back before it returns.
+- A request has at most one read and one write open; a second is refused. So the queue of notices
+  has a limit by construction, and **none is ever dropped** (the sound code may drop at 4096).
+- Every accepted call ends in exactly one of "complete" or "error", also when the handle is
+  closed under it.
+- A call's notices use the callback and the context value that were set when the call was
+  accepted. Changing either while it runs counts from the next call.
+- `HANDLE_CLOSING` is the last notice, after any that is running. Once it is sent the engine
+  touches neither the program's buffers nor its context value again.
+- A buffer is written only when data is there, on whichever thread, through the checked helpers,
+  with no lock held. If the program has freed it, the call ends in an error; memory it has reused
+  is its own affair, as on Windows.
+
+#### Rules for the code
+
+- Handles are an index and a generation, with their kind. Closing a session makes its
+  connections and requests unusable. Limits: 1024 handles, 256 connections in use, 64 kept idle.
+- **Answers are hostile.** Headers 64 KiB at most in all (Windows' default; a program can lower
+  it, or raise it to 1 MiB). At most 8 interim (1xx) answers. Chunk headers and trailers are
+  bounded. A length is checked before anything is kept, and a body is never kept whole: at most
+  64 KiB waits for the program to read.
+- **One reading of where a body ends.** Both a length and chunks, two different lengths, a
+  folded header, a line that isn't a header, a transfer coding other than `chunked` alone:
+  refused, and the connection is not used again. Interim answers, 204, 304 and answers to HEAD
+  have no body, whatever length they state. A
+  body shorter than announced is an error, never an end. So is an answer without a length on a
+  connection cut without `close_notify`.
+- **A kept connection** is used again only within its session, for the same scheme, host, port
+  and the same set of certificate checks. One made with a check off never serves a request with it on. It must have
+  given its whole answer, after the whole request was sent, and have no spare bytes waiting. If it
+  dies before the first byte of the next answer, GET and HEAD are tried once more on a new
+  connection; nothing else is.
+- **Another host after a redirect** (or another port or scheme) doesn't get the first one's
+  password, `Authorization` or `Cookie` header, even one the program wrote itself, nor its
+  relaxed checks. `Secure` cookies never go to `http`. A 307 or 308 sends the body again only if the engine still has it; else it
+  fails.
+- Control characters in a verb, host, path or header are refused, so that a name from elsewhere
+  can't add a header or a second request. The engine adds `Host`, the length, `Connection` and,
+  when asked, `Accept-Encoding`, and nothing that names Atrium, the machine or the person.
+- Cookies: 50 a host, 1000 in all, 4 KiB each. `Secure` and `HttpOnly` hold. A cookie
+  goes back only to the host that set it, also when it names a wider `Domain`: without a list of
+  public suffixes, `evil.co.uk` could otherwise plant one for `bank.co.uk`. The cost is that
+  `www.` and `api.` of one site don't share cookies. The usual list is MPL-2.0 data, so adding it
+  is a licence decision for later.
+- Decoding writes straight into the program's buffer, so a small answer that unpacks to
+  gigabytes costs time and no memory. Closing the handle stops it.
+- Time limits as Windows' defaults (60 s to connect, 30 s to send and to receive), and each
+  covers the whole step: a server that sends a byte a second can't hold the headers for ever.
+- An option or flag that isn't known fails and logs its number once. None is accepted silently
+  if it asks for more safety than it would get.
+
+#### Steps, each reviewed on its own
+
+1. **3a: `vaahana-http` and WinHTTP**, blocking and with notices.
+2. **3b: WinINet and `URLDownloadToFile`** on the same core.
+
+#### What proves it
+
+- `vaahana-http` alone: each refusal above beside a right answer that passes; every answer cut
+  at every byte; the parser and the redirect code fuzzed.
+- A Windows test program against a hostile test server on the host: the certificate cases of
+  step 1; each `IGNORE` flag allows its own fault and no other; a kept connection made with a
+  check off is not used with it on; no password or cookie reaches the second host.
+- Notices: handles closed at every stage from another thread and from inside that handle's own
+  callback, and callbacks and context values changed in between, 10,000 times, counting one ending for each call and one `HANDLE_CLOSING`, last.
+- Real, unmodified code in its jail, in `scripts/peregrinus-curl-vm-check.sh`'s setting: libgit2
+  clones over HTTPS (blocking), a .NET program with `WinHttpHandler` downloads (notices), and for
+  3b WinSparkle reads its list of updates. Each also refuses once the root is taken out.
+- The checks of steps 1 and 2 as they are. `scripts/licence-audit.py` on the runtime crate.
+
+#### Open
+
+- Microsoft's pages can't be opened from the cloud session. The defaults named here come from
+  search results of those pages and must be read on the page itself before they are built.
+- arm64 stays on its older engine, as in steps 1 and 2.
 
 ## 11. If Columen replaces FreeBSD
 
