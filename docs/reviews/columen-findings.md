@@ -7208,7 +7208,11 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   the most in any walk is 2,138, so the claim no longer hangs on a clock. Its worlds are small;
   the host test above has the longest entry. The plant the reviewer asked for in place of the
   one that could not be seen, a `still_runs` that compares neither the count's words nor the
-  bound context, so that the recorded one is charged on, is found by 14 tests.
+  bound context, so that the recorded one is charged on, is found by 14 tests. Accepted by the
+  reviewer; owed, Low: a lockstep world with the largest step of each kind made by its trap (32
+  callers sent away, the widest scan of a CNode, the largest step of zeroing, the longest round
+  of a revoke), each under the limit; and the calls that walks make on the core directly, not
+  by a trap, are not counted yet.
 - **C-W-4 (Medium, the reviewer's), built:** `SetTrapPage` by its trap has two tests now, each
   in a world with a second address space: in the host's rig the calling thread goes to live
   in it and traps from outside its page, with an entry given and with none; in the lockstep
