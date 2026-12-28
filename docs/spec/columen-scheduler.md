@@ -704,6 +704,13 @@ Slices of 4 ms, a switch of 10 us; until a key's thread runs, and until its work
 
 All keep the weights. It knows nothing of several cores.
 
+**Only turns are checked against a machine; the rest are guesses that give a rough order, not numbers** (from the review). Least virtual time has one
+more check: Laminar's keys took 0.014 ms at the 99th in the long pair, with work of 0.2 ms beside two busy threads, against 0.01 here. The level above
+is checked by `key-above` in the comparison. EEVDF follows the published rule and no version of Linux: a thread wakes with no
+lag (Linux keeps it and lets it decay), the first deadline runs from each wake on (Linux lets the running one go on to its own first,
+`RUN_TO_PARITY`), and the key's thread has its own request of 1 ms (as `sched_setattr` can give it). The first two are in its favour.
+Before EEVDF is an argument for or against anything, Linux itself is to run the same loads in a guest beside the others.
+
 **What follows, proposed:**
 
 1. **The frame stays.** Promises for who declares, budgets and levels in the kernel, the policy in a cell: that is `SCHED_DEADLINE`,
