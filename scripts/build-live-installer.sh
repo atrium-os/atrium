@@ -920,8 +920,10 @@ stage_app_platform() {
         > "$PAYLOAD_TREE/etc/atrium/jaild.policy.toml" 2>/dev/null \
         || die "could not write jaild.policy.toml"
     cp "$ROOT/etc/volumes.policy.toml" "$PAYLOAD_TREE/etc/atrium/volumes.policy.toml"
-    if grep -Eq '^[[:space:]]*plain_app_data[[:space:]]*=[[:space:]]*true' "$PAYLOAD_TREE/etc/atrium/volumes.policy.toml"; then
-        die "etc/volumes.policy.toml sets plain_app_data = true: an installed system must not"
+    # Any mention outside a comment, however it is written, except a plain false.
+    if grep -v '^[[:space:]]*#' "$PAYLOAD_TREE/etc/atrium/volumes.policy.toml" | grep plain_app_data \
+        | grep -Evq '^plain_app_data = false$'; then
+        die "etc/volumes.policy.toml sets plain_app_data: an installed system must not"
     fi
     if [ -n "$TRUST_DIR" ]; then
         cp "$TRUST_DIR/root.toml" "$PAYLOAD_TREE/etc/atrium/opifex/root.toml"

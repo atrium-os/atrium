@@ -311,9 +311,9 @@ platform, say so, and write `app_platform=none` in `STAGING_SUMMARY.txt`. Module
 are named there too. Every file in the payload belongs to root, whoever ran the build.
 
 `conditord` looks at the unpacked base and turns on what is there (`base_parts`): the six services,
-pf, `kld_list="hospes_trap"`, `kern.racct.enable="1"` in `loader.conf` (memory limits need it), and
+pf, `hospes_trap` added to `kld_list`, `kern.racct.enable="1"` in `loader.conf` (memory limits need it), and
 the `_volumes-vk` account. A base with only some of the start scripts, or with the platform and no user
-database, stops the install before the ESP is touched. When jaild is there it loads the devfs rulesets,
+database, or with `_volumes-vk` at a uid other than 65053, stops the install before the ESP is touched. When jaild is there it loads the devfs rulesets,
 so `devfs_load_rulesets` is `NO`.
 
 The trap module is loaded by rc, not by the boot loader: there the kernel checks its signature under
@@ -326,7 +326,8 @@ looks healthy, but no app starts and pf has no rules. Whoever makes the base pay
 `/boot/kernel` with `scripts/sign-kmods.sh --key KEY DIR` (about 770 modules). `conditord` refuses to
 install a base with the platform and `require_sig=1` when `nullfs`, `unionfs`, `pf` or `hospes_trap`
 is a file there without its `.sig` (`check_module_signatures`); it can't check that a signature is
-good, the kernel does.
+good, the kernel does. It reads only `loader.conf`: where something else demands signatures (a kenv, the
+Secure Boot manifest) an unsigned base installs and then starts no app.
 
 `scripts/installer-apps-vm-check.sh` installs such an image on an empty disk, starts that disk alone
 and runs Windows apps on it (peregrinus.md §10.20).
@@ -339,6 +340,9 @@ Still missing from the image, so an installed system is not a desktop yet:
   audio) and the first-party apps. frescod's program is there but nothing starts it.
 - A network address, and the interface group `atrium_egress` that apps' traffic leaves by: both come
   with atrium-net.
+- A refusal by atrium-volumes itself of `plain_app_data = true` on an installed system. Only the image
+  build refuses it; root can still set it later.
+- An arm64 run: that image has only been built as a dry run.
 - A real catalog root, and signatures by the real boot key.
 
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE

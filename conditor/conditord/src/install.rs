@@ -998,7 +998,8 @@ pub fn render_base_parts_rc(parts: BaseParts) -> String {
     if parts.hospes_trap {
         // From rc, not the boot loader: the kernel then checks the module's
         // signature under kern.kld.require_sig=1.
-        out.push_str("kld_list=\"hospes_trap\"\n");
+        // Added to the list, so that a module another part asks for stays.
+        out.push_str("kld_list=\"${kld_list} hospes_trap\"\n");
     }
     if parts.app_platform {
         for (_, name) in APP_PLATFORM_SERVICES {
@@ -1016,7 +1017,12 @@ fn add_platform_accounts(ops: &dyn SystemOps, root: &Path) -> Result<(), String>
     let etc = root.join("etc");
     let etc_s = etc.to_str().ok_or("non-UTF8 etc path")?;
     for (name, uid, comment) in APP_PLATFORM_ACCOUNTS {
-        if passwd.lines().any(|l| l.split(':').next() == Some(name)) {
+        // The daemons know the account by its uid: under another one the
+        // folder keys would belong to whoever has 65053.
+        if let Some(line) = passwd.lines().find(|l| l.split(':').next() == Some(name)) {
+            if line.split(':').nth(2) != Some(uid) {
+                return Err(format!("the base payload has an account {name} whose uid is not {uid}"));
+            }
             continue;
         }
         ops.run_cmd(
@@ -3469,7 +3475,7 @@ mod tests {
             "atrium_portcullisd_daemon_enable=\"YES\"",
             "portcullisd_enable=\"YES\"",
             "atrium_opifexd_enable=\"YES\"",
-            "kld_list=\"hospes_trap\"",
+            "kld_list=\"${kld_list} hospes_trap\"",
             "devfs_load_rulesets=\"NO\"",
             "pf_enable=\"YES\"",
             "pf_rules=\"/usr/local/etc/atrium/pf.conf\"",
@@ -3493,6 +3499,23 @@ mod tests {
         // No module and no pf rules in this base: neither is turned on.
         let rc = ops.written_file("etc/rc.conf").unwrap();
         assert!(!rc.contains("kld_list") && !rc.contains("pf_enable"));
+    }
+
+    #[test]
+    fn an_account_with_another_uid_stops_the_install() {
+        for entry in ["_volumes-vk:*:1001:65053::0:0::/:/sbin/nologin\n", "_volumes-vk\n"] {
+            let (r, ops) = install_with_base(PLATFORM_SCRIPTS, Some(entry));
+            assert!(r.unwrap_err().message.contains("whose uid is not 65053"));
+            assert!(pw_calls(&ops).is_empty() && !ops.touched_esp_or_nvram());
+        }
+    }
+
+    #[test]
+    fn the_trap_module_joins_modules_listed_before_and_after() {
+        let ours = render_base_parts_rc(BaseParts { hospes_trap: true, ..Default::default() });
+        let rc = format!("kld_list=\"first\"\n{ours}kld_list=\"${{kld_list}} last\"\necho $kld_list\n");
+        let out = std::process::Command::new("sh").args(["-eu", "-c", &rc]).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "first hospes_trap last\n");
     }
 
     #[test]

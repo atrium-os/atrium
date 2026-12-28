@@ -31,7 +31,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 16
+gate_begin installer-apps 17
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -103,7 +103,7 @@ check "the image carries the whole app platform" 1 "$(grep -c '^app_platform=sta
 tar -tvf "$B" > "$W/toc" 2>/dev/null
 check "every file in it belongs to root" 0 "$(awk '$2 != "root/wheel"' "$W/toc" | wc -l | tr -d ' ')"
 check "it holds the trap module, its signature, and no setting for unencrypted app data" "1 1 0" \
-    "$(grep -c 'boot/kernel/hospes_trap.ko$' "$W/toc") $(grep -c 'boot/kernel/hospes_trap.ko.sig$' "$W/toc") $(tar -xOf "$B" ./etc/atrium/volumes.policy.toml | grep -c '^plain_app_data')"
+    "$(grep -c 'boot/kernel/hospes_trap.ko$' "$W/toc") $(grep -c 'boot/kernel/hospes_trap.ko.sig$' "$W/toc") $(tar -xOf "$B" ./etc/atrium/volumes.policy.toml | grep -v '^ *#' | grep -c plain_app_data)"
 
 # ── 2. Install it on an empty disk ──────────────────────────────────────────
 G="$W/guest"; rm -rf "$G"; mkdir -p "$G/pay" "$G/zz/etc/atrium" "$G/zz/var/gate"
@@ -192,6 +192,8 @@ got 'cat /etc/rc.conf /boot/loader.conf; kldstat; service -e; dmesg | tail -50; 
 check "the trap module was loaded at boot, its signature accepted" 1 "$(got 'kldstat -n hospes_trap.ko | grep -c hospes_trap')"
 check "the app services run" "0 0 0 0 0 0" \
     "$(got 'for s in atrium-jaild atrium-dispensatord atrium-volumes atrium-portcullisd-daemon portcullisd atrium-opifexd; do service $s status >/dev/null 2>&1; printf "%s " $?; done' | sed 's/ $//')"
+check "the kernel holds the device rules of app jails and of the secret store" "yes yes" \
+    "$(got 'for r in 22 32; do [ -n "$(devfs rule -s $r show)" ] && echo yes || echo no; done' | tr '\n' ' ' | sed 's/ $//')"
 check "the installer made the account the volume service hands its keys to" 65053 "$(got 'id -u _volumes-vk')"
 check "memory limits of apps can be enforced" "1 1" \
     "$(got 'sysctl -n kern.racct.enable') $(got 'grep -c "^allow_rctl = true" /etc/atrium/jaild.policy.toml')"
