@@ -35,6 +35,7 @@ import threading
 import time
 
 PROCESSORS = 4
+TICKS = os.sysconf("SC_CLK_TCK")
 # What is said last, on either side.
 DONE = re.compile(rb"^(COLUMEN-TEST )?loads done\r?$", re.M)
 
@@ -72,8 +73,7 @@ class Guest:
         )
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
-        # What the host says of its processors: how long each waited for a
-        # core, in nanoseconds, first and last.
+        # What the host says of its processors, first and last.
         self.stats, self.first, self.last = [], None, None
 
     def __enter__(self):
@@ -118,21 +118,38 @@ class Guest:
         self.wait(rb"root@[^\n]*[#%$] ", start)
 
     def look(self):
-        """See how long its processors have waited for the host's cores."""
+        """See how long its processors have waited for the host's cores and
+        run outside the guest, in microseconds, and how often they left it."""
+        waited = outside = 0
         try:
-            waited = [int(stat.read_text().split()[1]) for stat in self.stats]
+            for task in self.stats:
+                waited += int((task / "schedstat").read_text().split()[1]) / 1000
+                # After the name: utime, stime and guest_time (proc(5)); the
+                # first has the last in it.
+                ran = (task / "stat").read_text().rpartition(")")[2].split()
+                outside += (int(ran[11]) + int(ran[12]) - int(ran[40])) * 1e6 / TICKS
         except (OSError, IndexError):
             return
-        if waited:
-            self.last = (time.monotonic(), sum(waited))
+        if self.stats:
+            self.last = (time.monotonic(), waited, outside, self.exits())
             self.first = self.first or self.last
 
+    def exits(self):
+        """How often it was left, if this user may see it."""
+        try:
+            kvm = pathlib.Path("/sys/kernel/debug/kvm").glob(f"{self.process.pid}-*/exits")
+            return sum(int(count.read_text()) for count in kvm) or None
+        except OSError:
+            return None
+
     def host(self):
-        """The same as a line for the report, in microseconds of a second."""
+        """The same as a line for the report, for a second of a processor."""
         if not self.first or self.last[0] <= self.first[0]:
             return ""
-        waited, seconds = self.last[1] - self.first[1], self.last[0] - self.first[0]
-        return f"host {waited / 1000 / seconds / PROCESSORS:.1f}\n"
+        over = (self.last[0] - self.first[0]) * PROCESSORS
+        pairs = zip(self.first[1:], self.last[1:])
+        said = ("-" if None in pair else f"{(pair[1] - pair[0]) / over:.1f}" for pair in pairs)
+        return f"host {' '.join(said)}\n"
 
     def do(self, line):
         """A command of the shell, which has to go well."""
@@ -164,7 +181,7 @@ class Guest:
                 names = [(task / "comm").read_text().strip() for task in tasks.iterdir()]
                 raise RuntimeError(f"its processors are not to be found among {names}")
             return
-        self.stats = [tasks / str(task) / "schedstat" for task in held.values()]
+        self.stats = [tasks / str(task) for task in held.values()]
         self.look()
         for number, task in held.items():
             os.sched_setaffinity(task, {onto[number]})

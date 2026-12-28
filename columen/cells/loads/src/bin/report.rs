@@ -40,11 +40,18 @@ const FAR: f64 = 0.05;
 const ROUND: usize = 5;
 /// So many of the windows may have a part that is.
 const FAR_WINDOWS: f64 = 0.01;
+/// What of a window or a second a stall may take, or it says nothing
+/// of the weights.
+const STALLED: f64 = 0.01;
+/// So many of them may be left out for that, or there is no answer.
+const LEFT_OUT: f64 = 0.1;
 /// What of a core the switches may take with the shortest slice.
 const DEAR: f64 = 0.01;
 
 /// The names a load has with each of its slices.
 const SLICES: [&str; 3] = ["key-4ms", "key-2ms", "key-1ms"];
+/// And with the keys' threads a level above the busy ones.
+const ABOVE: &str = "key-above";
 
 /// What one thread noted.
 #[derive(Clone, Default, Debug)]
@@ -134,8 +141,10 @@ struct Sum {
     keys: [Vec<f64>; 2],
     /// The largest distance of a part from its weight, over the whole,
     /// and in what part of the seconds and of the windows it was too
-    /// far.
+    /// far. Nothing if the stalls spoiled too many of them.
     far: Option<[f64; 3]>,
+    /// What part of the windows and of the seconds the stalls spoiled.
+    left_out: Option<[f64; 2]>,
     /// What of the cores was nobody's of the load.
     lost: Option<f64>,
     /// How often a second a thread was put off a core, for each core.
@@ -149,6 +158,11 @@ struct Sum {
     /// ([`HOST`]), its processors by the host: in microseconds of a
     /// second.
     kept_from: Option<f64>,
+    /// How long the guest's processors ran in the host itself, in
+    /// microseconds of a second of each, and how often they went there,
+    /// if the host says it.
+    outside: Option<f64>,
+    exits: Option<f64>,
 }
 
 /// Of `sorted` the one that `part` of them are not beyond.
@@ -292,30 +306,48 @@ fn sum(run: &Run) -> Result<Sum, String> {
     }
     if load.name == WEIGHTS.name {
         // Of these windows, what each of a core's threads ran.
-        let ran = |notes: &Notes, windows: std::ops::Range<usize>| -> f64 {
-            let ran = notes.pairs.get(windows).unwrap_or(&[]);
-            ran.iter().map(|p| p.1).sum::<u64>() as f64
+        let ran = |notes: &Notes, windows: &[usize]| -> f64 {
+            let ran = windows.iter().filter_map(|n| notes.pairs.get(*n));
+            ran.map(|p| p.1).sum::<u64>() as f64
         };
-        let furthest = |windows: std::ops::Range<usize>| {
+        let furthest = |windows: &[usize]| {
             let mut furthest = 0.0f64;
             for core in cores.values() {
                 let weights: u64 = core.iter().map(|notes| notes.weight).sum();
-                let together: f64 = core.iter().map(|notes| ran(notes, windows.clone())).sum();
+                let together: f64 = core.iter().map(|notes| ran(notes, windows)).sum();
                 for notes in core {
-                    let part = ran(notes, windows.clone()) / together.max(1.0);
+                    let part = ran(notes, windows) / together.max(1.0);
                     let wants = notes.weight as f64 / weights as f64;
                     furthest = furthest.max((part - wants).abs());
                 }
             }
             furthest
         };
-        // Of the pieces of so many windows, but for a shorter one last.
-        let too_far = |long: usize| {
-            let pieces = count / long;
-            let far = (0..pieces).filter(|n| furthest(n * long..(n + 1) * long) > FAR);
-            far.count() as f64 / pieces.max(1) as f64
+        // The pieces of so many windows, but for a shorter one last, that
+        // no stall spoiled; and what part of them were.
+        let pieces = |long: usize| {
+            let all = (0..count / long).map(|n| (n * long..(n + 1) * long).collect());
+            let all: Vec<Vec<usize>> = all.collect();
+            let of = all.len().max(1) as f64;
+            let length = long as u64 * window;
+            let whole = |piece: &Vec<usize>| {
+                let at = begins(piece.first().copied().unwrap_or(0));
+                overlap(&stalls, (at, length)) as f64 <= STALLED * length as f64
+            };
+            let left: Vec<Vec<usize>> = all.into_iter().filter(whole).collect();
+            let out = 1.0 - left.len() as f64 / of;
+            (left, out)
         };
-        sum.far = Some([furthest(0..count), too_far(ROUND), too_far(1)]);
+        let too_far = |pieces: &[Vec<usize>]| {
+            let far = pieces.iter().filter(|piece| furthest(piece) > FAR).count();
+            far as f64 / pieces.len().max(1) as f64
+        };
+        let ((seconds, out), (windows, windows_out)) = (pieces(ROUND), pieces(1));
+        sum.left_out = Some([windows_out, out]);
+        if out.max(windows_out) <= LEFT_OUT {
+            let whole = furthest(&windows.concat());
+            sum.far = Some([whole, too_far(&seconds), too_far(&windows)]);
+        }
         (0..count).for_each(|n| {
             both(&(begins(n), window));
         });
@@ -360,9 +392,10 @@ fn far(sum: &Sum) -> bool {
         .is_some_and(|[whole, seconds, _]| whole > FAR || seconds > FAR_WINDOWS)
 }
 
-/// And on the first side alone.
-fn farther(one: &Sum, other: &Sum) -> bool {
-    far(one) && !far(other)
+/// And on the first side alone; nothing if either cannot be said.
+fn farther(one: &Sum, other: &Sum) -> Option<bool> {
+    one.far.and(other.far)?;
+    Some(far(one) && !far(other))
 }
 
 /// Neither is more than so many times the other, or both are nothing.
@@ -376,7 +409,9 @@ fn touched_alike(one: &Sum, other: &Sum) -> bool {
 }
 
 /// The name, among a boot's runs, of what the host says of it: a line
-/// `host` with how long its processors waited for a core of the host's.
+/// `host` with how long its processors waited for a core of the host's,
+/// how long they ran in the host and how often they went there. For
+/// what it could not see it has a `-`.
 const HOST: &str = "host";
 
 /// A side's runs of one boot, by their names.
@@ -406,6 +441,10 @@ struct Decided {
     promise_shown: Option<bool>,
     /// With each of the slices, from the longest: a key is later here.
     keys: [Option<bool>; 3],
+    /// A key a level above the busy threads is later here in all of the
+    /// pairs, and in none.
+    above: Option<bool>,
+    level_does: Option<bool>,
     /// The shortest slice costs too much.
     dear: Option<bool>,
     /// The parts are farther from the weights here.
@@ -430,7 +469,7 @@ impl Decided {
             Some(later(there.get("key")?, there.get("key-free")?))
         });
         let parts_move = each(pairs, |(_, there)| {
-            Some(farther(there.get("weights")?, there.get("weights-free")?))
+            farther(there.get("weights")?, there.get("weights-free")?)
         });
         let alike = each(pairs, |(here, there)| {
             let host = [here, there].map(|side| side.get(HOST).and_then(|sum| sum.kept_from));
@@ -438,6 +477,7 @@ impl Decided {
             let mut alike = close(one?, other?, NOTHING);
             let mut held = vec![("audio", "audio")];
             held.extend(SLICES.map(|name| (name, "key")));
+            held.push((ABOVE, "key"));
             for (one, other) in held {
                 alike &= touched_alike(here.get(one)?, there.get(other)?);
             }
@@ -458,12 +498,16 @@ impl Decided {
                 Some(missed(here, name)? > 0 && missed(there, name)? > 0)
             }),
             keys: [held(long), held(middle), held(short)],
+            above: held(ABOVE),
+            level_does: each(pairs, |(here, there)| {
+                Some(!later(here.get(ABOVE)?, there.get("key")?))
+            }),
             dear: each(pairs, |(here, _)| {
                 let switch = here.get("turns")?.switch?;
                 Some(here.get(short)?.switches * switch / 1e6 > DEAR)
             }),
             weights: each(pairs, |(here, there)| {
-                Some(farther(here.get("weights")?, there.get("weights")?))
+                farther(here.get("weights")?, there.get("weights")?)
             }),
             bad_found: [
                 held("key-bad"),
@@ -485,8 +529,16 @@ impl Decided {
         }
         let [long, middle, short] = self.keys;
         // The shortest slice helps only if it can be paid.
-        let keys = long? && middle? && (short? || self.dear?);
-        Some(keys || self.weights?)
+        let late = long? && middle? && (short? || self.dear?);
+        if self.weights? {
+            return Some(true);
+        }
+        // What a level does already needs no picker, and what it does
+        // only sometimes is not decided.
+        if late && !self.level_does? {
+            return self.above.filter(|so| *so);
+        }
+        Some(false)
     }
 }
 
@@ -535,12 +587,24 @@ fn table(side: &Side) -> String {
                 "    {whole:.1} of 100 from the weights at most, too far in {seconds:.1} of 100 seconds and {windows:.1} of 100 windows"
             ));
         }
+        if let Some([windows, seconds]) = sum.left_out.map(|out| out.map(|part| part * 100.0)) {
+            say(format!(
+                "    left out for a stall: {windows:.1} of 100 windows and {seconds:.1} of 100 seconds"
+            ));
+        }
         if let Some(switch) = sum.switch {
             say(format!("    a switch takes {switch:.2} us"));
         }
         if let Some(kept) = sum.kept_from {
             say(format!(
                 "    kept from its core for {kept:.0} us of a second"
+            ));
+        }
+        if name == HOST {
+            let [outside, exits] = [sum.outside, sum.exits]
+                .map(|so| so.map_or("not known".to_owned(), |so| format!("{so:.0}")));
+            say(format!(
+                "    in the host for {outside} us of a second, exits a second: {exits}"
             ));
         }
     }
@@ -567,16 +631,22 @@ fn side(path: &str) -> Result<Side, String> {
     let mut side = Side::new();
     let host = String::from_utf8_lossy(&text);
     let host = host.lines().filter_map(|line| line.strip_prefix("host "));
-    for kept in host {
-        let kept: f64 = kept.parse().map_err(|_| format!("{path}: host {kept}"))?;
-        let kept_from = Some(kept);
-        side.insert(
-            HOST.to_owned(),
-            Sum {
-                kept_from,
-                ..Sum::default()
-            },
-        );
+    for line in host {
+        let words = line.split(' ').map(|word| match word {
+            "-" => Ok(None),
+            word => word.parse::<f64>().map(Some),
+        });
+        let words: Result<Vec<_>, _> = words.collect();
+        let bad = || format!("{path}: host {line}");
+        let [kept_from, outside, exits] =
+            words.map_err(|_| bad())?.try_into().map_err(|_| bad())?;
+        let sum = Sum {
+            kept_from,
+            outside,
+            exits,
+            ..Sum::default()
+        };
+        side.insert(HOST.to_owned(), sum);
     }
     for run in &runs {
         let sum = sum(run).map_err(|e| format!("{path}: {e}"))?;
@@ -624,6 +694,8 @@ fn report(paths: &[String]) -> Result<(), String> {
     for (name, so) in SLICES.iter().zip(decided.keys) {
         say(&format!("clearly later here, {name}"), so);
     }
+    say("a level above: clearly later here", decided.above);
+    say("a level above: as good in each pair", decided.level_does);
     say("the shortest slice costs too much", decided.dear);
     say("clearly farther from the weights here", decided.weights);
     for (side, so) in ["here", "on Laminar"].iter().zip(decided.bad_found) {

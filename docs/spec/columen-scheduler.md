@@ -599,12 +599,12 @@ python3 scripts/columen-cells-loads.py --image loads.efi --disk atrium.raw \
     --program .../columen-loads-laminar --report .../columen-loads-report --out DIR
 ```
 
-Nine runs of Columen take four and a half minutes, nine of Laminar as long: three pairs are about thirty with the boots.
+Ten runs of Columen take five minutes, nine of Laminar four and a half: three pairs are about thirty with the boots.
 
 ## 19. The short trial, and what it changed (2026-12-28)
 
-One pair with loads of 2 seconds on girivs-ubuntu under KVM. It decides nothing, and the long runs begun after it were
-stopped in the second pair: by the rules of §17 they would have ended in "not known" however long they ran.
+One pair with loads of 2 seconds on girivs-ubuntu under KVM. It decides nothing. By the rules of §17 the long runs would have
+ended in "not known" however long they ran.
 
 | | Columen | Laminar, held |
 |---|---|---|
@@ -616,24 +616,48 @@ stopped in the second pair: by the rules of §17 they would have ended in "not k
 | weights, furthest from them | 0.2 of 100 | 52 of 100 |
 | kept from an idle core, of a second | 2970 us | 957 us |
 
-**These rules and controls are changed after the numbers above were seen**, which is said here so that it can be judged:
+The long runs were stopped in their second pair. Their first pair was whole and was read too: see below.
 
-1. *Alike* asked whether the probe of an idle guest was kept from its core as long on both sides. That mixes the host with
-   the guests' own kernels, whose cost is a part of what is compared. The host is now asked itself: how long each of the
-   guest's processors waited for a core of the host's (`schedstat`), over the whole boot. The rule stays a factor of 2, and
-   the line has to be there. How long the probes were kept is still printed, and has to be explained. It does not see what
-   the host does inside a guest's exit.
-2. *The probe's slice* was 10 ms here, so that its own ends of slices were counted as what others took. It is now a second,
-   put in as the bad slices are.
-3. *Notes touched by a stall* no longer hold the weights back: almost any window of 200 ms is touched by one, on both
-   sides, and the part says nothing there. The rule stays for the delays.
-4. *Laminar's bad slices.* The two settings did not keep a thread that wakes from coming at once. Now all threads of that
-   run are in the realtime class at one priority, where Laminar takes turns by slices and asks nothing else (in its
-   source: `sched_laminar_setpreempt` compares priorities first and leaves out all that are not timeshare). In the software
-   machine, with another scheduler, the middle key went to 168 ms.
-5. *The host's other work* is kept off both threads of the cores the guests are held to, not only off the one.
+**Log of what was changed after numbers were seen.** All of it on 2026-12-28, after the short trial (T) or after that pair and
+the review (P). **Only runs of a commit that has this whole table count. From then on every change of a rule, a load or a control
+is a new line here and voids all runs before it.** The limits (twice and 2 ms, 5 of 100, 1 of 100) are as they were.
 
-The limits themselves (twice and 2 ms, 5 of 100, 1 of 100) are as they were.
+| after | what | why |
+|---|---|---|
+| T | *Alike* is asked of the host: how long each of the guest's processors waited for a core of the host's (`schedstat`), over the whole boot, within a factor of 2. Before, it was how long the idle guest's probe was kept from its core | the probe mixes the host with each guest's kernel, whose cost is a part of what is compared. It is still printed |
+| P | Beside it is said how long each processor ran in the host itself (its time less the guest's, `/proc`), and how many exits there were, if the user may read KVM's counters | `schedstat` does not see the time in an exit. It decides nothing |
+| T | The probe's slice here is a second, put in as the bad slices are; it was 10 ms | the ends of its own slices were counted as what others took: one of 50 to 70 us every 10 ms, on each core |
+| T | Notes touched by a stall hold back only the audio and the keys, not the weights | nearly every window of 200 ms is touched by one |
+| P | Instead, a window or second with stalls of more than 1 of 100 of its length is left out of its side's weights; with more than 10 of 100 of either left out there is no answer | the review: accept it only with a bound |
+| T | Laminar's bad slices: all threads of that run are in the realtime class at one priority, where it takes turns by slices. Before, two settings were to keep a woken thread waiting | the control did not fire: see the first finding |
+| T | The host's other work is kept off both threads of the guests' cores | only the one was kept free |
+| P | A new run, `key-above`: slices of 4 ms, and the keys' threads one level above the shared ones (level 3, 1 ms in 10) | see the second finding |
+| P | A picker is asked for because of the keys only if `key-above` is clearly later than Laminar too, in all pairs. If it is in none, a level is the answer; if in some, it is not known | that is what we would ship |
 
-**Open before the long runs:** why a switch costs 48 us here, since it decides whether the 1 ms slice is too dear and
-brings its 99th over the 2 ms (with the kernel thread); and why Laminar's parts are that far from its weights.
+The new control has to be tried on the real machine before the long runs. If it does not fire there, the verdict stays "not known".
+
+**One whole pair under the old rules** (void for the verdict, and said for what it shows):
+
+| | Columen | Laminar, held |
+|---|---|---|
+| audio, declared: missed of 10,000 | 7, longest 11.0 ms | 3, longest 8.0 ms, all from one delay at the start |
+| audio, not declared | 7284 | 1 |
+| a key, middle and 99th | 1.6 and 2.1 ms, 3.1 and 4.1, 6.1 and 8.1, with slices of 1, 2 and 4 ms | 0.009 and 0.014 ms |
+| nobody's time with those slices | 5.0, 2.6 and 1.4 of 100 | 0.1 of 100 |
+| one switch | 48 us | 11 us |
+| weights, furthest from them | 0.2 of 100 | 58 of 100 |
+
+**What was learnt already.**
+
+1. **Laminar's slices do not govern how long a key waits.** A thread that wakes comes before a busy one at once, whatever
+   their length. It has the credit for it: a thread that slept is put at most `kern.sched.lag_cap`, 1,000,000, behind the
+   others' virtual time, and for `nice` 0 that is about 1000 ticks of 127 in a second, or eight seconds of a core.
+2. **What the shared class here lacks is that,** and not a shorter slice: it goes to the back of the queue. The levels of §16 can
+   give it without a picker, so that is tried first. What a level cannot do: a thread there has a budget, and once it is used waits
+   for its next period although the core may be idle.
+3. **The same credit lets Laminar starve busy threads.** In 20 seconds with three on a core, one had the whole core for the
+   first 8, 10 and 15 seconds, and one on each core had nothing at all from the second second to the end. Reported as a fault of
+   Laminar's; the comparison takes it as it is.
+
+**Open:** the 7 missed periods here, which the promise of §16 excludes, so they are the host's or a fault; and why a switch
+costs 48 us (with the kernel thread).

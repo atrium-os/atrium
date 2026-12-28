@@ -152,6 +152,20 @@ impl Scheduler {
         self.control.configure(k, sched, words, core)
     }
 
+    /// Put a time that it gave at a level it has no class for.
+    ///
+    /// # Errors
+    /// The kernel's.
+    #[cfg(feature = "loads")]
+    pub(crate) fn raise<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        level: u8,
+    ) -> Result<(), Error> {
+        self.control.set_priority(k, sched, (level, level))
+    }
+
     /// Take it down for good, which only a test does.
     ///
     /// # Errors

@@ -47,7 +47,17 @@ struct Way {
     /// The slice is not the scheduler's to give: the root task puts it
     /// into the time behind its back.
     forced: bool,
+    /// The keys' threads are a level above the busy ones, on a budget
+    /// of [`KEYS`]. The scheduler has no such class yet, so this too is
+    /// the root task's.
+    above: bool,
 }
+
+/// The budget and the period of a key's thread that is above the busy
+/// ones, in microseconds: a tenth of its core at most.
+const KEYS: (u64, u64) = (1_000, 10_000);
+/// Its level: the one between the shared threads and the servers.
+const ABOVE: u8 = 3;
 
 const fn way(name: &'static str, load: Load, slice: u64) -> Way {
     Way {
@@ -56,10 +66,11 @@ const fn way(name: &'static str, load: Load, slice: u64) -> Way {
         declared: true,
         slice,
         forced: false,
+        above: false,
     }
 }
 
-const WAYS: [Way; 9] = [
+const WAYS: [Way; 10] = [
     way("audio", AUDIO, 4_000),
     // The control: it has to miss.
     Way {
@@ -69,6 +80,11 @@ const WAYS: [Way; 9] = [
     way("key-4ms", KEY, 4_000),
     way("key-2ms", KEY, 2_000),
     way("key-1ms", KEY, 1_000),
+    // With the longest slice, so that nothing else can be what helps.
+    Way {
+        above: true,
+        ..way("key-above", KEY, 4_000)
+    },
     // The control: the rules have to find these slices.
     Way {
         forced: true,
@@ -193,6 +209,11 @@ fn begin<G: Gate>(root: &Root<'_, Noted<G>>, bench: &Bench, way: &Way) -> Result
         if forced {
             let bench = &bench.scheduler;
             bench.configure(&k, time, (slice, slice), thread.core)?;
+        }
+        if way.above && thread.kind == Kind::Key {
+            let words = (span.counts(KEYS.0), span.counts(KEYS.1));
+            bench.scheduler.configure(&k, time, words, thread.core)?;
+            bench.scheduler.raise(&k, time, ABOVE)?;
         }
 
         let (at, parent) = bench.parent;

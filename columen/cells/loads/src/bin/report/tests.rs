@@ -286,6 +286,50 @@ fn an_unfair_part_is_found() {
 }
 
 #[test]
+fn windows_a_stall_spoiled_say_nothing_of_the_weights() {
+    // Far off in window 7 alone, in the second second.
+    let ran = |weight, window| {
+        if window == 7 {
+            200_000 / 3
+        } else {
+            weight * 200_000 / 7
+        }
+    };
+    let with = |stalls| {
+        Made {
+            name: "weights",
+            ran,
+            stalls,
+            ..PLAIN
+        }
+        .sum()
+    };
+    let hundredths = |sum: &Sum| sum.far.map(|far| far.map(|part| (part * 100.0).round()));
+    // The one second of twenty is far off too, by a fifth of 24 in 100
+    // where the most is wanted.
+    let good = with(&[(7 * WINDOW, 2000)]);
+    assert_eq!(good.left_out, Some([0.0, 0.0]));
+    assert_eq!(hundredths(&good).unwrap()[2], 1.0);
+    // A stall of more than a hundredth of the window leaves that out,
+    // and the second is kept.
+    let one = with(&[(7 * WINDOW, 2001)]);
+    let out = one.left_out.unwrap();
+    assert!(near(out[0], 0.01) && near(out[1], 0.0));
+    assert_eq!(hundredths(&one).unwrap()[2], 0.0);
+    assert!(one.far.unwrap()[0] < 1e-4);
+    // One of more than a hundredth of the second leaves out both.
+    let both = with(&[(7 * WINDOW, 10_001)]);
+    assert!(near(both.left_out.unwrap()[1], 0.05) && !far(&both));
+    // Three seconds of twenty are too many to say anything.
+    let many = with(&[(0, 10_001), (5 * WINDOW, 10_001), (10 * WINDOW, 10_001)]);
+    assert_eq!(many.far, None);
+    let mut pairs = pairs();
+    pairs[1].1.insert("weights".into(), many);
+    let decided = Decided::of(&pairs);
+    assert_eq!((decided.weights, decided.picker()), (None, None));
+}
+
+#[test]
 fn what_is_not_whole_is_refused() {
     let text = Made {
         name: "weights",
@@ -334,6 +378,7 @@ fn pairs() -> Vec<(Side, Side)> {
         one("key-4ms", key),
         one("key-2ms", key),
         one("key-1ms", key),
+        one("key-above", key),
         one("key-bad", late),
         one("weights", same),
         one("turns", same),
@@ -390,13 +435,20 @@ fn late_keys_ask_for_a_picker_only_with_every_slice() {
     late(&mut pairs, "key-4ms");
     late(&mut pairs, "key-2ms");
     assert_eq!(Decided::of(&pairs).picker(), Some(false));
-    // The slice that helps is too dear.
+    // The slice that helps is too dear, and a level does not help.
     let mut dear = pairs.clone();
+    late(&mut dear, "key-above");
     for (here, _) in &mut dear {
         here.get_mut("key-1ms").unwrap().switches = 3400.0;
     }
     assert_eq!(Decided::of(&dear).picker(), Some(true));
     late(&mut pairs, "key-1ms");
+    // A level is the answer, if it is one in every pair.
+    assert_eq!(Decided::of(&pairs).picker(), Some(false));
+    let slow = pairs[0].0["key-4ms"].clone();
+    pairs[0].0.insert("key-above".into(), slow);
+    assert_eq!(Decided::of(&pairs).picker(), None);
+    late(&mut pairs, "key-above");
     assert_eq!(Decided::of(&pairs).picker(), Some(true));
     // In two pairs of three it is chance.
     pairs[1].0.get_mut("key-1ms").unwrap().keys[1] = vec![1000.0; 100];
