@@ -927,3 +927,62 @@ the worst case of all three servers.
 - **Under KVM** (2026-12-28, girivs-ubuntu, b5b12ea1f, one guest at a time, two boots): the smoke is 149 of 149 both times, `deadline-is-kept-beside-busy-ones` among them; the move check has nothing out of place, with at least
   0.73 ms of a round's work done on the other core.
 - **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores and the check above; the smoke is 148 of 148.
+
+## 24. Who says who is in front, and who may be (design, 2026-12-28; not reviewed)
+
+§22 has the call and a bit in the badge for who may make it. This says who gets that badge, how it names an app, and who gets
+the class. There is no compositor and no supervisor on Columen yet, so most of it is for whoever builds those; what can be built now is at the end.
+
+**May: the supervisor, from the signed manifest.** No new key in `atrium.toml`: a cell whose manifest lets it have a window (`graphics` with one of the `fresco` values) gets the
+class `Front` in its scheduler badge, and one without never does. `Shared` and `Background` are for everybody. `Deadline` needs a
+key of its own, with the parts of a core it is for, since it takes something from others for good; that key is not designed here.
+
+**Now: frescod, and nobody else.** It holds the one badge with the choosing bit, which has no class: it can say who is in front and ask for no time with it. For its own threads it has another.
+
+- **Why not Forum.** `forum-wm` names the window that is to have the focus, but frescod decides who gets the keys: a menu that is open, an embedded window that was
+  given them, the lock screen, a window that has just closed (`Compositor::keyboard_window`). Two places that each know most of it would differ now and then. So Forum gets no new capability, and the front is by definition
+  **the owner of the window that gets the keys**.
+- **When.** Whenever that owner changes, after the keys go to the new one, and not at every key. Nobody with a window that takes keys: nought. A lock screen or a system view is a cell with a window like any other.
+- **frescod never waits for it.** The call has a deadline of 1 ms and runs on its own time. If it fails or is late, the newest answer to "who" is said again with the next frame, until one call is
+  answered. An answer of "it will be" (0) is enough. By §22 the last one counts, so nothing is queued.
+- **The first key in a window just chosen** can come within the 10 ms in which the level is not there yet; it is then handled as today, on an ordinary slice. Accepted: the keys that follow are not.
+
+**How it names an app.** frescod knows its clients by their badges at *its* endpoint, and the scheduler by theirs at the scheduler's. The supervisor makes both, so it writes the
+scheduler badge into the client's row of the principal table (atrium-microkernel-system.md §3), which every server reads anyway. Then:
+
+- a badge in that table is a name and no right: without the bit nobody can use it, and with it one can choose who is quick, no more;
+- a cell has one scheduler badge for its whole life, and numbers are never given twice, so the name of a dead one raises nobody. The number in the badge has 32 bits: when they are used up, the
+  supervisor starts no more cells rather than begin again (at ten cells a second that is 13 years);
+- a row marked dead, or one without the class: frescod says nought.
+
+**When frescod ends.** Its way is revoked with it, and the last one in front stays there: an ordinary app with at most 10 of 100 parts first. The supervisor has the scheduler's endpoint
+and says nought when it starts frescod again. This is no hurry and nothing waits for it.
+
+**A helper cell** (a page's engine, a decoder) that works for the window is not in front by that.
+
+- If it is *called*, it works on its caller's time, both contexts of it, and is as quick as the caller. That is the way to build it.
+- An embedded window that has the keys belongs to the helper: then the helper is in front and the app around it is not, which is right for typing into a page.
+- Work handed over without a call is ordinary. A front for a group of cells would need more than one first on a core, or a rule for
+  who of them has it. Not built before something is measured to need it.
+
+**The deadline lane of forum.md §2.5** (the focused window's frames on time) is another thing: a promise with a budget, for a frame clock, asked for as `Deadline` and refused
+when there is no room. The front is a level for the moment after an input and never refused. A game has both.
+
+**What each can do if it is hostile.**
+
+| who | can | can not |
+|---|---|---|
+| an app | be in front while it has the keys, as any app; ask for `Front` times up to its limit | say who is in front; have more than 1 ms in 10 on a core above the shared ones; keep it when the keys go |
+| frescod | keep an app of its choice in front, or change it all the time | break a deadline, take more than 10 of 100 parts of a core, use up the scheduler's reserve (at most 16 levels a request, one change in a period) |
+| Forum | choose who has the focus, as today | reach the scheduler for it |
+
+An app learns nothing new: it is told of the focus already.
+
+**What can be built now,** in the root task, which stands in for the supervisor:
+
+1. One function that gives a cell's scheduler badge from what its manifest says (has a window or not) and its number, and refuses when the numbers are used up, so that the rule stands in
+   one place and is tested: no window, no `Front`; never the choosing bit together with a class.
+2. A boot check with three cells and not the root task alone: one with the choosing badge and nothing else puts one and then the other of two in front by the names it was given; asked for a time, it is refused; and a
+   name of a cell that has ended raises nobody. As plants: the class for a cell without a window, the bit for an app, a number given twice.
+
+The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.
