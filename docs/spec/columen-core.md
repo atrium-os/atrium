@@ -1334,7 +1334,8 @@ Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
 `ready.rs`, `joined.rs`) and here (`lend.rs`, hooks in `wait.rs`,
 `threads.rs`, `ready.rs`, `clock.rs`, `cores.rs`), compared in lockstep.
 
-- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH`. Reply
+- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH` (its low eight bits;
+  the rest is `FORGIVEN`, the counts run past its budgets that nobody owes, C-B-14). Reply
   object: `LENT` (the SchedContext) and `OUTER` (the Reply object below). All
   are cleared by the step that ends the lending, so none outlives the object
   it names; the model keeps birth stamps beside the names and its invariants

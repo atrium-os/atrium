@@ -7170,7 +7170,7 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   stand). 19 are found by the new walk, the lost owner of a revoke among them. **Not found
   by any host test: `SetTrapPage` that forgets the entry it is given.** A page is registered
   once for good, a thread that traps has one, and no world has a second address space with a
-  page to register. Owed.
+  page to register. Owed; built since (C-W-4, below).
 
 ### The bound on what an overrun costs, and cheaper entries (2026-12-28, not reviewed)
 
@@ -7187,10 +7187,26 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   budget ends has the difference for nothing. The longest hold measured is 0.1 ms.
   In the software machine, where the kernel is some twenty times slower, that happens all
   the time, and shares measured there are looser than they were.
-- **C-P-1 (performance, the cells' thread's measurement):** where 48 µs of a switch went, and
+- **C-B-14, what the reviewer asked for after that, built:** the bound is the larger of 150 µs
+  and eight steps of zeroing as the boot measures one, both printed; the invariant is written
+  down (kernel spec §8.2, point 3a) and a test image compares its own shortest hold with a
+  whole step zeroed with the bound, loud if it is longer; what nobody owes is counted for
+  each context too and is the fourth word of `SchedContext.Consumed`.
+- **C-W-4 (Medium, the reviewer's), built:** `SetTrapPage` by its trap has two tests now, each
+  in a world with a second address space: in the host's rig the calling thread goes to live
+  in it and traps from outside its page, with an entry given and with none; in the lockstep
+  the call is made as a trap beside the model. A `SetTrapPage` that forgets the entry is
+  found by both.
+- **C-SW-1 (performance, the cells' thread's measurement):** where 48 µs of a switch went, and
   what was done about it, is in the hardware layer spec, §10zl. `Ram` keeps the range of
   the last access; it is only ever a range of the free list, which does not change, and an
-  answer of no is never taken from it.
+  answer of no is never taken from it. `Ram` holds a `Cell` and so cannot be shared between
+  cores; the only thing that shares it is `Locked`, which gives it out under the lock.
+  `Header::body_of` refuses a header whose kind is not the one asked for, which a freed
+  header's never is (C-MM-1's rule stands). `runs_on` is asked anew in each `requeue`, after
+  the reserve and the lend have changed what they change, and is no part of what is charged:
+  that is the context the core recorded when it took the thread (C-B-2). Both slips
+  planted.
 - **Of the build:** the ordinary kernel image, the one without tests, was over a frame bound
   since before 6966c1c7f, and nothing built it. The bound for `_start` is 44 KiB now and the
   boot test builds that image too. The state the cores share is held to its pages when the image
