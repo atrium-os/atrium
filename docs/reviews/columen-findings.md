@@ -7314,4 +7314,6 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   and no more when the wait goes on, and the next thread on that core, which owes
   the bound for a pause and nothing of the wait. The walks have the rest: calls that come back `Preempted` after a
   wait, and other cores' interrupts in it. A core that waits takes no timer interrupt. Seven plants
-  found.
+  found, six by the comparison and the seventh, one wait counted twice, by the unit test, which is the only one that
+  can reach it. Closed by the reviewer at 8f366e944. Owed at the next KVM slot: the longest wait of a call on
+  as many cores as the machine gives, since it grows with them.
