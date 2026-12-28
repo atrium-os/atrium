@@ -3501,7 +3501,25 @@ in the play. A game that did not wait had both in its play.
   level did not hold when its last mesh came; the worker's log names that
   frame.
   `a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away`
-  holds it, and fails on the renderer before. Not yet timed on the iGPU.
+  holds it, and fails on the renderer before.
+- **Timed on the iGPU** (28 December 2026, `c9228b2ad`; igpu-60's play,
+  module, host and command; evidence `igpu-62`; one run, lit). Every
+  check passed, 13 on the host and 58 in the guest. The executor makes
+  both 4096 maps as the play opens, the worker's log names none made
+  later, and the longest frame after the two settled ones takes 24.7 ms
+  to draw, against a median of 23.1; it took 63.4 in igpu-60. The start
+  costs a little more: the big play's settled frames 0.56 s (0.53 in
+  igpu-60), and a small play's first frame 0.35 to 0.47 s (0.28 to 0.31),
+  since the small yard reaches past 18 m too.
+- **Not explained: this run was slower throughout.** The big play's
+  median frame took 23.6 ms (21.8 in igpu-60, 22.2 and 22.4 in igpu-56
+  and 57) and its scene pass 17.5 (16.2). It drew as many shadow passes as
+  igpu-60 (1,051 and 1,063) with the same shaders. The small plays on the
+  iGPU, which draw nothing into the further map, were 3 to 15% slower than
+  in igpu-60 too, and the one on the CPU was not. So either the GPU ran
+  slower that hour, which no log records, or holding 64 MiB more costs
+  something. The next boot must tell: the same build with and without the
+  map.
 
 ## 10. Where it will not work
 
