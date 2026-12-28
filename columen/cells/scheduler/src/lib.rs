@@ -165,14 +165,25 @@ impl Class {
 /// The bit in a badge of who says which asker is in front.
 const CHOOSES: u8 = 16;
 
+/// The first bit of the parts, of the most times and of the number in
+/// a badge; how wide the first two are.
+const PARTS_AT: u32 = 5;
+const MOST_AT: u32 = 12;
+const NUMBER_AT: u32 = 20;
+const PARTS_MASK: u64 = 0x7f;
+const MOST_MASK: u64 = 0xff;
+/// The largest number there is for an asker. At a thousand cells a
+/// second they last for more than five hundred years.
+pub const LAST_NUMBER: u64 = u64::MAX >> NUMBER_AT;
+
 /// Who asks, and what for at most. All of it is in the badge, so
 /// whoever hands out the way to the scheduler decides it, and the
 /// scheduler has no second list to keep.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Asker {
-    /// Which one, from one on. Two badges with the same number are two
-    /// askers all the same.
-    pub number: u32,
+    /// Which one, from one to [`LAST_NUMBER`]. Two badges with the same
+    /// number are two askers all the same.
+    pub number: u64,
     classes: u8,
     /// Whether it says who is in front.
     chooses: bool,
@@ -183,59 +194,114 @@ pub struct Asker {
     pub parts: u8,
 }
 
-impl Asker {
-    /// An asker that may ask for these classes.
+/// What the signed manifest of a cell says of its time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Manifest {
+    /// Whether it may have a window, so that it can be in front.
+    pub window: bool,
+    /// The parts in 100 of any one core that are for its deadlines.
+    pub deadlines: u8,
+    /// How many times it has at most.
+    pub most: u8,
+}
+
+/// The numbers for askers, each given once and never again.
+#[derive(Debug)]
+pub struct Numbers(u64);
+
+impl Numbers {
+    /// From `first` on.
     #[must_use]
-    pub fn new(number: u32, classes: &[Class], most: u8, parts: u8) -> Asker {
+    pub const fn after(before: u64) -> Numbers {
+        Numbers(before)
+    }
+
+    /// The next one. When there is none left there never is one again,
+    /// and whoever starts cells starts no more.
+    pub fn give(&mut self) -> Option<u64> {
+        let next = self.0.checked_add(1).filter(|n| *n <= LAST_NUMBER)?;
+        self.0 = next;
+        Some(next)
+    }
+}
+
+impl Asker {
+    /// An asker that may ask for these classes. (With a number that is
+    /// too large it is nobody: number nought, whose badge is none.)
+    #[must_use]
+    pub fn new(number: u64, classes: &[Class], most: u8, parts: u8) -> Asker {
         Asker {
-            number,
+            number: if number <= LAST_NUMBER { number } else { 0 },
             classes: classes.iter().fold(0, |all, class| all | class.bit()),
             chooses: false,
             most,
-            parts,
+            parts: parts.min(100),
         }
     }
 
-    /// The same, and it says who is in front ([`calls::FRONT`]).
+    /// The asker that a cell is by its manifest (note §24): the one
+    /// place that turns what is signed into what may be asked for.
+    /// Everybody may share and work in the background; only who may
+    /// have a window can be in front, and only who has parts for them
+    /// has deadlines. None of them says who is in front.
     #[must_use]
-    pub const fn choosing(self) -> Asker {
+    pub fn of_cell(number: u64, manifest: Manifest) -> Asker {
+        let Manifest {
+            window,
+            deadlines,
+            most,
+        } = manifest;
+        let mut classes = Class::Shared.bit() | Class::Background.bit();
+        if window {
+            classes |= Class::Front.bit();
+        }
+        if deadlines != 0 {
+            classes |= Class::Deadline.bit();
+        }
+        Asker {
+            classes,
+            ..Asker::new(number, &[], most, deadlines)
+        }
+    }
+
+    /// The one who says who is in front, and has no time by it.
+    #[must_use]
+    pub fn chooser(number: u64) -> Asker {
         Asker {
             chooses: true,
-            ..self
+            ..Asker::new(number, &[], 0, 0)
         }
     }
 
     /// The badge that says so: the classes in the bits 0 to 3, whether
-    /// it says who is in front in bit 4, the most from bit 8 on, the parts from bit 16 on and the number in
-    /// the upper half. The rest is nought.
+    /// it says who is in front in bit 4, the parts from bit 5 on, the
+    /// most from bit 12 on and the number from bit 20 on. There is
+    /// no bit without a meaning.
     #[must_use]
-    pub const fn badge(self) -> u64 {
-        let n = self.number.to_le_bytes();
+    pub fn badge(self) -> u64 {
         let chooses = if self.chooses { CHOOSES } else { 0 };
-        u64::from_le_bytes([
-            self.classes | chooses,
-            self.most,
-            self.parts,
-            0,
-            n[0],
-            n[1],
-            n[2],
-            n[3],
-        ])
+        u64::from(self.classes | chooses)
+            | u64::from(self.parts) << PARTS_AT
+            | u64::from(self.most) << MOST_AT
+            | self.number << NUMBER_AT
     }
 
     /// The asker with this badge, or none.
     #[must_use]
-    pub const fn from_badge(badge: u64) -> Option<Asker> {
-        let [first, most, parts, rest, a, b, c, d] = badge.to_le_bytes();
-        let number = u32::from_le_bytes([a, b, c, d]);
-        if number == 0 || first & !(15 | CHOOSES) != 0 || rest != 0 {
+    pub fn from_badge(badge: u64) -> Option<Asker> {
+        let [first, ..] = badge.to_le_bytes();
+        let parts = u8::try_from(badge >> PARTS_AT & PARTS_MASK).ok()?;
+        let most = u8::try_from(badge >> MOST_AT & MOST_MASK).ok()?;
+        let number = badge >> NUMBER_AT;
+        let (classes, chooses) = (first & 15, first & CHOOSES != 0);
+        // Who chooses has no time by that badge.
+        if number == 0 || parts > 100 || chooses && (classes, most, parts) != (0, 0, 0) {
             return None;
         }
         Some(Asker {
             number,
-            classes: first & 15,
-            chooses: first & CHOOSES != 0,
+            classes,
+            chooses,
             most,
             parts,
         })

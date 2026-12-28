@@ -34,7 +34,7 @@ use columen_rt::record::Given;
 use columen_rt::slots::Slots;
 use columen_rt::{Error, Gate, Registers};
 use columen_scheduler::client::{No as NoTime, State as Times, Way};
-use columen_scheduler::{levels, Asker as Asks, Class};
+use columen_scheduler::{levels, Asker as Asks, Class, Manifest, Numbers};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A gate that notes which methods and traps the kernel said yes to.
@@ -1248,6 +1248,30 @@ impl Bench {
         Ok(number)
     }
 
+    /// The probe as a cell of this number, with one endpoint and what
+    /// that is for, on the time in slot `time`. One that serves has
+    /// memory for its Reply object, and the time as its reserve.
+    fn start_with<G: Gate>(
+        &self,
+        root: &Root<'_, Noted<G>>,
+        cell: u64,
+        (what, number, slot, rights): (Given, u64, SlotAddr, Rights),
+        parent: Cap<Endpoint>,
+        soon: impl Fn() -> u64,
+    ) -> Result<(), NoCell> {
+        let (k, asker) = (root.k, self.loader.asker);
+        let serves = what == Given::Serves;
+        asker.begin(&k, cell, PROBE_FILE.len(), &NEW, soon())?;
+        asker.file(&k, cell, PROBE_FILE, &soon)?;
+        asker.give(&k, cell, (what, number), (slot, rights), soon())?;
+        if serves {
+            asker.memory(&k, cell, soon())?;
+        }
+        asker.start(&k, cell, (Cap::at(self.time), serves), parent, &soon)?;
+        let deleted = root.own.root.delete(&k, self.time.index());
+        deleted.map_err(NoCell::Call)
+    }
+
     /// The probe's file with byte `at` another, as far as the loader
     /// takes it.
     fn damaged<G: Gate>(
@@ -1407,13 +1431,24 @@ fn loading<G: Gate>(
     said.done("time-taken-in-the-middle", cut);
     let cut = retimed_short(root, &bench, soon);
     said.done("other-time-though-cut-short", cut);
-    let part = to_and_fro(root, &bench, soon);
-    // A quarter, as without a change.
-    // The kernel's own count has one long budget more at most.
-    let (seen, charged) = part.unwrap_or((0, 0));
-    let quarter = (200..340).contains(&seen) && (200..270).contains(&charged);
-    let line = Line::new().text("root to and fro").hex(seen).hex(charged);
-    line.text(" of 3e8").say(k.gate);
+    // A quarter, as without a change. The kernel's own count has one
+    // long budget more at most, in every try. What is seen from here
+    // has whatever else the machine did as well: the least of three.
+    let mut quarter = false;
+    for _ in 0..3 {
+        let part = to_and_fro(root, &bench, soon);
+        let (seen, charged) = part.unwrap_or((0, 0));
+        let line = Line::new().text("root to and fro").hex(seen).hex(charged);
+        line.text(" of 3e8").say(k.gate);
+        quarter = (200..340).contains(&seen);
+        if !(200..270).contains(&charged) {
+            quarter = false;
+            break;
+        }
+        if quarter {
+            break;
+        }
+    }
     said.check("budget-changed-to-and-fro", quarter);
 
     if let Err(e) = giving(root, said, &bench, soon) {
@@ -1644,6 +1679,11 @@ fn giving<G: Gate>(
     );
 
     in_front(said, root, bench, (&it, milli), &soon)?;
+    let chosen = chosen(root, bench, (&it, milli), &soon);
+    if let Err(e) = &chosen {
+        said.why(e);
+    }
+    said.check("only-who-is-chosen-is-in-front", chosen == Ok(true));
 
     // A deadline beside this task, which works without a pause at the
     // level of the programs that share, and calls the loader.
@@ -1740,7 +1780,7 @@ fn in_front<G: Gate>(
 
     // The way of whoever says who is in front, and somebody who is.
     let (slot, at) = root.slots.take().ok_or(Error::NoSlot)?;
-    let says = Asks::new(2, &[], 0, 0).choosing().badge();
+    let says = Asks::chooser(2).badge();
     let other = Asks::new(3, &[Class::Front], 0, 0).badge();
     let ask_rights = Rights::WRITE.union(Rights::GRANT);
     let root_slots = root.own.root;
@@ -1812,6 +1852,194 @@ fn in_front<G: Gate>(
     root_slots.delete(&k, slot)?;
     root.slots.give_back(slot);
     Ok(())
+}
+
+/// Who is in front is said by a cell that has the right to it and to
+/// nothing else, and beside this task, which always has work, only the
+/// one it names is quick (scheduler's note §24): two cells that may have
+/// a window work at a pace, half of it done by a server that both call.
+/// The badges are those their manifests give them. First the name is
+/// one that is gone, then the one, then the other.
+fn chosen<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    bench: &Bench,
+    (it, milli): (&Scheduler, u64),
+    soon: impl Fn() -> u64,
+) -> Result<bool, Error> {
+    /// The cells: the server, the two that call it, who chooses.
+    const SERVER: u64 = 21;
+    const ONE: u64 = 22;
+    const OTHER: u64 = 23;
+    const CHOOSER: u64 = 24;
+    const CELLS: [u64; 4] = [SERVER, ONE, OTHER, CHOOSER];
+    /// How many rounds with each in front.
+    const TRIES: u32 = 6;
+    let (k, here) = (root.k, root.own.core);
+    let ask = Rights::WRITE.union(Rights::GRANT);
+    let slice = milli.saturating_mul(4);
+    let period = milli.saturating_mul(20);
+    let mut numbers = Numbers::after(100);
+    let mut number = || numbers.give().ok_or(Error::NoSlot);
+    let window = Manifest {
+        window: true,
+        deadlines: 0,
+        most: 2,
+    };
+    let [gone, one, other] =
+        [number()?, number()?, number()?].map(|number| Asks::of_cell(number, window).badge());
+    let chooser = Asks::chooser(number()?).badge();
+    // What only the check itself uses: ways to be deleted at the end.
+    let mut mine = [None; 12];
+    let mut free = mine.iter_mut();
+    let mut way = |root: &mut Root<'_, Noted<G>>, of: SlotAddr, badge| {
+        let (slot, at) = root.slots.take().ok_or(Error::NoSlot)?;
+        *free.next().ok_or(Error::NoSlot)? = Some(slot);
+        root.own.root.mint(&k, of, slot, ask, badge)?;
+        Ok::<SlotAddr, Error>(at)
+    };
+    let scheduler = it.endpoint.slot();
+    let quiet: Cap<Endpoint> = bench.memory.make(&k, &mut root.slots, 0)?;
+    let serves: Cap<Endpoint> = bench.memory.make(&k, &mut root.slots, 0)?;
+
+    // One that had a time in front and has ended.
+    let ended = Way(Cap::at(way(root, scheduler, gone)?));
+    let front = (1, Class::Front);
+    let given = ended.time(&k, front, (slice, slice), Some(here), bench.time, soon());
+    given.map_err(no_time)?;
+    ended.end(&k, 1, &soon).map_err(no_time)?;
+
+    for (cell, badge) in CELLS.into_iter().zip([0, one, other, 0]) {
+        // The server's and the chooser's are the root task's.
+        let (time, by) = if badge == 0 {
+            ((cell, Class::Shared), it.way)
+        } else {
+            (front, Way(Cap::at(way(root, scheduler, badge)?)))
+        };
+        let given = by.time(&k, time, (slice, slice), Some(here), bench.time, soon());
+        given.map_err(no_time)?;
+        let service = match cell {
+            SERVER => (Given::Serves, 0, serves.slot(), Rights::READ),
+            CHOOSER => (Given::Service, 6, way(root, scheduler, chooser)?, ask),
+            _ => (Given::Service, 5, serves.slot(), ask),
+        };
+        let parent = way(root, root.endpoint.slot(), cell)?;
+        let started = bench.start_with(root, cell, service, Cap::at(parent), &soon);
+        started.map_err(not)?;
+    }
+
+    // Everybody but the server calls when it is ready for more, and with
+    // each answer goes on.
+    let own = root.own.thread;
+    let round = |root: &mut Root<'_, Noted<G>>, name: Option<u64>| {
+        let begin = counter().saturating_add(period.saturating_mul(2));
+        let work = [milli / 16, period, 1, begin];
+        let mut said = [[0u64; 2]; 3];
+        let mut heard = root.next(None, soon());
+        for n in 0..3 {
+            let Ok(Event::Called(m)) = heard else {
+                return Err(Error::BadAnswer(1));
+            };
+            if m.label != if m.badge == CHOOSER { 6 } else { 7 } {
+                return Err(Error::BadAnswer(4));
+            }
+            let place = m
+                .badge
+                .checked_sub(ONE)
+                .and_then(|n| usize::try_from(n).ok());
+            let [a, b, ..] = m.first;
+            *place
+                .and_then(|n| said.get_mut(n))
+                .ok_or(Error::BadAnswer(2))? = [a, b];
+            let words = if m.badge == CHOOSER {
+                [name.unwrap_or(0), 0, 0, 0]
+            } else {
+                work
+            };
+            // In the end they are all let go: they are ended then.
+            let answer = Message {
+                label: 1,
+                words: &words,
+                caps: &[],
+            };
+            let until = if n == 2 {
+                NO_WAIT.saturating_add(1)
+            } else {
+                soon()
+            };
+            heard = root.next(Some(&answer), until);
+        }
+        if !refused(&heard, Status::TimedOut) {
+            return Err(Error::BadAnswer(3));
+        }
+        // Let the name be said and a period go by, and then work without
+        // a pause for long after the round is to begin, among those that
+        // share.
+        let nothing = Message::empty(0);
+        let _ = ipc::call(&k, quiet, &nothing, begin.saturating_sub(period / 2));
+        own.set_priority(&k, levels::SHARED, own)?;
+        let end = begin.saturating_add(period.saturating_mul(3));
+        while counter() < end {
+            core::hint::spin_loop();
+        }
+        own.set_priority(&k, levels::ROOT, own)?;
+        // Who is slow has rounds left: with this task away they are soon
+        // done, and it hears nobody meanwhile.
+        let rest = counter().saturating_add(period.saturating_mul(2));
+        let _ = ipc::call(&k, quiet, &nothing, rest);
+        Ok(said)
+    };
+    let quick = |longest: u64| longest < period;
+    let slow = |longest: u64| longest > period.saturating_mul(3) / 2;
+    // What a round came to is said at the beginning of the next.
+    let mut last = round(root, Some(gone))?;
+    let refused_time = matches!(last, [_, _, [0, 1]]);
+    let mut fine = refused_time;
+    let mut quicks = [0u32; 3];
+    // Each round alone, some of each: who is not in front is slow every
+    // time. Who is in front is quick in four of five, and two are
+    // asked for, since without the level there is none: with its calls
+    // a round takes a good part of the small budget in the software
+    // machine, and when that is used it waits like the others.
+    for _ in 0..TRIES {
+        for (n, name) in [(0usize, one), (1, other), (2, gone)] {
+            last = round(root, Some(name))?;
+            // Who was in front in the round before this one.
+            let [[a, wrong], [b, odd], [done, refused]] = last;
+            let line = Line::new().text("root chosen");
+            let line = line.hex(u64::try_from(n).unwrap_or(9));
+            line.hex(a).hex(b).say(k.gate);
+            fine = fine && (wrong, odd, done, refused) == (0, 0, 1, 1);
+            let (others, so) = match n {
+                0 => (slow(a) && slow(b), true),
+                1 => (slow(b), quick(a)),
+                _ => (slow(a), quick(b)),
+            };
+            fine = fine && others;
+            if let Some(quicks) = quicks.get_mut(n) {
+                *quicks = quicks.saturating_add(u32::from(so));
+            }
+        }
+    }
+    for cell in CELLS {
+        bench.loader.asker.end(&k, cell, &soon).map_err(not)?;
+    }
+    for slot in mine.into_iter().flatten() {
+        root.own.root.delete(&k, slot)?;
+        root.slots.give_back(slot);
+    }
+    for at in [quiet.slot(), serves.slot()] {
+        root.own.root.delete(&k, at.index())?;
+        root.slots.give_back(at.index());
+    }
+    Ok(fine && quicks.iter().all(|n| *n >= 2))
+}
+
+/// An error of the scheduler's client as one of the runtime's.
+fn no_time(e: NoTime) -> Error {
+    match e {
+        NoTime::Call(e) => e,
+        _ => Error::BadAnswer(0x71),
+    }
 }
 
 /// Say what each server used of its reserve, and how often that ran

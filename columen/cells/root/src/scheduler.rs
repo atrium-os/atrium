@@ -18,7 +18,7 @@ include!(concat!(env!("OUT_DIR"), "/SCHEDULER_IMAGE.rs"));
 /// The scheduler's number among the cells.
 pub const SCHEDULER: u64 = 3;
 /// The root task's number as an asker.
-const ASKER: u32 = 1;
+const ASKER: u64 = 1;
 
 /// The slots of its CNode for what it is started with; from [`FIRST`]
 /// on what is empty. Slot 1 is every cell's way to the root task.

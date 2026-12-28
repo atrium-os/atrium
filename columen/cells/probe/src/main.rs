@@ -16,9 +16,13 @@ mod program {
     use columen_rt::cap::{Cap, Endpoint, Kernel, Reply, Untyped};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};
+    use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
+    use columen_rt::slots::Slots;
     use columen_rt::start::Started;
     use columen_rt::Gate;
+    use columen_scheduler::client::{No, Way};
+    use columen_scheduler::Class;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     cell_entry!(main);
@@ -69,10 +73,18 @@ mod program {
             stop()
         };
         if let Some((serves, _)) = started.record.given(Given::Serves) {
-            let Some((reply, KEEPER)) = started.record.given(Given::Service) else {
-                stop()
+            // Its Reply object, or memory to make one.
+            let reply = match started.record.given(Given::Service) {
+                Some((reply, KEEPER)) => reply,
+                _ => own_reply(&k, &started).unwrap_or_else(|| stop()),
             };
             keeper(&k, Cap::at(serves), Cap::at(reply));
+        }
+        if let Some((way, CHOOSER)) = started.record.given(Given::Service) {
+            choose(&k, Cap::at(parent), &started, Way(Cap::at(way)));
+        }
+        if let Some((server, WORKER)) = started.record.given(Given::Service) {
+            worker(&k, Cap::at(parent), Cap::at(server));
         }
         if let Some((manager, HOG)) = started.record.given(Given::Service) {
             hog(&k, Cap::at(manager));
@@ -113,6 +125,99 @@ mod program {
         stop()
     }
 
+    /// Work until this thread ran so many counts itself: a step of `long`
+    /// or more from one look at the counter to the next is somebody
+    /// else's.
+    fn run(counts: u64, long: u64) {
+        let (mut ran, mut last) = (0u64, counter());
+        while ran < counts {
+            let now = counter();
+            let step = now.saturating_sub(last);
+            if step < long {
+                ran = ran.saturating_add(step);
+            }
+            last = now;
+        }
+    }
+
+    /// The number of a service that is a server to work with, and of the
+    /// way of one who says who is in front.
+    const WORKER: u64 = 5;
+    const CHOOSER: u64 = 6;
+
+    /// A Reply object from the memory it was given, where a slot is
+    /// free.
+    fn own_reply<G: Gate>(k: &Kernel<'_, G>, started: &Started) -> Option<SlotAddr> {
+        let memory: Untypeds = Untypeds::of_record(&started.record, Given::Memory)?;
+        let mut slots: Slots<1> = Slots::of_record(&started.record)?;
+        let reply: Cap<Reply> = memory.make(k, &mut slots, 0).ok()?;
+        Some(reply.slot())
+    }
+
+    /// Say who is in front, as often as it is told a name, and how that
+    /// went with the next call: 1 for done, and in the second word
+    /// whether it was refused a time, which it asks for once.
+    fn choose<G: Gate>(k: &Kernel<'_, G>, parent: Cap<Endpoint>, started: &Started, way: Way) -> ! {
+        let mut slots: Option<Slots<1>> = Slots::of_record(&started.record);
+        let Some((_, free)) = slots.as_mut().and_then(Slots::take) else {
+            stop()
+        };
+        let mine = (1, Class::Shared);
+        let time = way.time(k, mine, (1 << 20, 1 << 20), None, free, FOREVER);
+        let refused = u64::from(time == Err(No::Refused));
+        let mut done = 0u64;
+        loop {
+            let say = Message {
+                label: 6,
+                words: &[done, refused],
+                caps: &[],
+            };
+            let Ok(name) = ipc::call(k, parent, &say, FOREVER) else {
+                stop()
+            };
+            let [name, ..] = name.first;
+            done = u64::from(way.front(k, Some(name), FOREVER).is_ok());
+        }
+    }
+
+    /// Rounds of work, half of it its own and half done by a server it
+    /// calls, whenever it is told how many: the work, the period, the
+    /// rounds and when the first begins. With the next call it says the
+    /// longest a round took from its beginning, and how many went
+    /// wrong.
+    fn worker<G: Gate>(k: &Kernel<'_, G>, parent: Cap<Endpoint>, server: Cap<Endpoint>) -> ! {
+        let (mut longest, mut odd) = (0u64, 0u64);
+        loop {
+            let say = Message {
+                label: 7,
+                words: &[longest, odd],
+                caps: &[],
+            };
+            let Ok(told) = ipc::call(k, parent, &say, FOREVER) else {
+                stop()
+            };
+            let [work, period, rounds, mut begin, ..] = told.first;
+            (longest, odd) = (0, 0);
+            for round in 0..rounds {
+                // Until then: a call that the root task does not hear.
+                let nothing = Message::empty(5);
+                let waited = ipc::call(k, parent, &nothing, begin);
+                let late = Err(columen_rt::Error::Kernel(Error::TimedOut));
+                run(work / 2, period >> 9);
+                let ask = Message {
+                    label: 1,
+                    words: &[round, work / 2],
+                    caps: &[],
+                };
+                let done = ipc::call(k, server, &ask, FOREVER);
+                let fine = done.is_ok_and(|a| a.first.starts_with(&[0, round]));
+                odd = odd.saturating_add(u64::from(!fine || waited != late));
+                longest = longest.max(counter().saturating_sub(begin));
+                begin = begin.saturating_add(period);
+            }
+        }
+    }
+
     /// The label of the answer after which it goes on for ever.
     const STAY: u16 = 9;
     /// The label of the answer after which it works at a pace.
@@ -139,18 +244,8 @@ mod program {
             if !waited.is_err_and(|e| e == columen_rt::Error::Kernel(Error::TimedOut)) {
                 odd = odd.saturating_add(1);
             }
-            // What it ran itself: a longer step from one look to the
-            // next is somebody else's.
-            let (mut ran, mut last) = (0u64, counter());
-            while ran < work {
-                let now = counter();
-                let step = now.saturating_sub(last);
-                if step < period >> 9 {
-                    ran = ran.saturating_add(step);
-                }
-                last = now;
-            }
-            let took = last.saturating_sub(release);
+            run(work, period >> 9);
+            let took = counter().saturating_sub(release);
             longest = longest.max(took);
             if took > period {
                 missed = missed.saturating_add(1);
@@ -213,10 +308,7 @@ mod program {
             odd = odd.saturating_add(u64::from(!is(word)));
             let [asked, counts, ..] = call.first;
             word = keep(asked);
-            let from = counter();
-            while counter().saturating_sub(from) < counts {
-                core::hint::spin_loop();
-            }
+            run(counts, (counts >> 3).max(1));
             odd = odd.saturating_add(u64::from(!is(word)));
             word = keep(!asked);
             let answer = Message {

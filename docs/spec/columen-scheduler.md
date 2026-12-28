@@ -480,6 +480,10 @@ for each other thread is enough. The envelope of a change is safe if all changes
 short calls without a pause on one, a deadline that makes many calls on the other, and what is charged to it grows.
 **Not on `main` before the kernel's step 3,** a period from the moment of being ready: without it the promise is false.
 
+**What does not belong in a deadline's work** (C-SC-6 and C-SC-14): a call that allocates, and a call that can wait for other cores: `Frame.Seal`, `Unmap`, and a `Map` or `Retype` that meets a record, or taking a capability
+away. What such a call waited is owed in full by the thread that made it. Under KVM one wait was 0.6 ms on 3 cores and up to 2.9 ms on 24, mostly the host's, so a deadline can lose most of a budget
+in one call. Do that work before, or in another thread.
+
 ## 17. The comparison with Laminar (design, 2026-12-28, reviewed)
 
 How §8 is done, and what is decided from it, said before there are numbers.
@@ -928,7 +932,7 @@ the worst case of all three servers.
   0.73 ms of a round's work done on the other core.
 - **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores and the check above; the smoke is 148 of 148.
 
-## 24. Who says who is in front, and who may be (design, 2026-12-28; not reviewed)
+## 24. Who says who is in front, and who may be (design, 2026-12-28; reviewed, its points taken in; the root task's part built)
 
 §22 has the call and a bit in the badge for who may make it. This says who gets that badge, how it names an app, and who gets
 the class. There is no compositor and no supervisor on Columen yet, so most of it is for whoever builds those; what can be built now is at the end.
@@ -951,19 +955,32 @@ key of its own, with the parts of a core it is for, since it takes something fro
 scheduler badge into the client's row of the principal table (atrium-microkernel-system.md §3), which every server reads anyway. Then:
 
 - a badge in that table is a name and no right: without the bit nobody can use it, and with it one can choose who is quick, no more;
-- a cell has one scheduler badge for its whole life, and numbers are never given twice, so the name of a dead one raises nobody. The number in the badge has 32 bits: when they are used up, the
-  supervisor starts no more cells rather than begin again (at ten cells a second that is 13 years);
+- **the rule for every server** (from the review; the confused deputy of C-P-1): a badge that comes as a *word* counts only from the holder of a capability made for just that. Here that is the choosing
+  badge. No server does anything "on behalf of badge N" for anybody else;
+- a cell has one scheduler badge for its whole life, and **numbers are never given twice** (C-SC-17, Medium): so the name of a dead one raises nobody. The first design had 32 bits for the number.
+  A system that opens every document in a cell of its own can use those up in months, and then starts no cell. The badge is packed now: 5 bits for classes and choosing, 7 for the parts, 8 for how many times, and
+  **44 for the number**. At a thousand cells a second that is 557 years. After the last one there is none (`Numbers::give`), and a number too large is nobody's;
 - a row marked dead, or one without the class: frescod says nought.
 
-**When frescod ends.** Its way is revoked with it, and the last one in front stays there: an ordinary app with at most 10 of 100 parts first. The supervisor has the scheduler's endpoint
-and says nought when it starts frescod again. This is no hurry and nothing waits for it.
+**When somebody ends** (from the review).
 
-**A helper cell** (a page's engine, a decoder) that works for the window is not in front by that.
+- **frescod:** the supervisor says nought in the same handling in which it takes the fault, before frescod is started again. Else an app that can make frescod fail would stay in front for as
+  long as it can do that. A call that frescod had under way is over by then: its times and its way are taken back first.
+- **The app in front:** the supervisor ends all its times (`END`), and with that nothing of it is above the others. It does not say nought for it: by then frescod
+  may have named the next one, and that would be undone. The name that is left raises nobody, since the number does not come again.
 
-- If it is *called*, it works on its caller's time, both contexts of it, and is as quick as the caller. That is the way to build it.
-- An embedded window that has the keys belongs to the helper: then the helper is in front and the app around it is not, which is right for typing into a page.
-- Work handed over without a call is ordinary. A front for a group of cells would need more than one first on a core, or a rule for
-  who of them has it. Not built before something is measured to need it.
+**An app of several cells** (from the review). Navigator's engines are cells of their own and are fed by rings and notifications, not by calls; an app with workers is the same. If only the cell with the window were in front, the browser would
+be slow though its window is quick. No new mechanism is needed, because **a time is a capability and the asker is the app**:
+
+- One cell of the app, its main one, has the app's way to the scheduler; the others have none and do not need any. It asks for one `Front` time for itself and
+  one for each helper that a person waits for, each on another core, and hands a helper its `SchedContext` when it has it started, or later (`Retime`).
+- All of them are the times of one asker, so `FRONT` with its badge raises all at once, and lowers all.
+- The row of the principal table of a helper cell has the badge of its *app's* asker. So an embedded window that has the keys names the app, and the app stays in front as a whole when the keys go from its own window to the page.
+- A helper cannot take more than it was handed, nor end another's time. The main cell can take each back at any time (`END`), so a page in the background has an ordinary one.
+- **What it costs:** an asker has one `Front` time on a core at most, as before, since only one first is above the shared level on each core. So as many cells of an app are quick
+  as there are cores, and on a machine with two cores the window and one engine are. A third is refused the class there and asks for `Shared`. That the kernel
+  gives each a core of its own is also what one wants of them. One `Front` time counts as two against the most an asker can have, so the supervisor sets that to twice the cores and what else the app needs.
+- A helper that is *called* works on its caller's time and needs nothing. Work handed over without a call to a cell of *another* app is ordinary.
 
 **The deadline lane of forum.md §2.5** (the focused window's frames on time) is another thing: a promise with a budget, for a frame clock, asked for as `Deadline` and refused
 when there is no room. The front is a level for the moment after an input and never refused. A game has both.
@@ -978,11 +995,19 @@ when there is no room. The front is a level for the moment after an input and ne
 
 An app learns nothing new: it is told of the focus already.
 
-**What can be built now,** in the root task, which stands in for the supervisor:
+**As built,** in the root task and the scheduler's crate, which stand in for the supervisor:
 
-1. One function that gives a cell's scheduler badge from what its manifest says (has a window or not) and its number, and refuses when the numbers are used up, so that the rule stands in
-   one place and is tested: no window, no `Front`; never the choosing bit together with a class.
-2. A boot check with three cells and not the root task alone: one with the choosing badge and nothing else puts one and then the other of two in front by the names it was given; asked for a time, it is refused; and a
-   name of a cell that has ended raises nobody. As plants: the class for a cell without a window, the bit for an app, a number given twice.
+- `Asker::of_cell(number, Manifest)` is the one place where a manifest becomes rights: `Front` only with a window, `Deadline` only with parts for it, never the choosing bit. `Asker::chooser(number)` is the other kind, with no class. A badge with
+  both is no badge (`from_badge`).
+- **On a boot** (`only-who-is-chosen-is-in-front`): four cells of the loader's. One has the choosing badge and nothing else; it asks for a time and is refused, and then says each name it is told. Two have the badge of a
+  manifest with a window and a `Front` time each; a fourth is a server that both call for half of their work. The root task always has work meanwhile, among those that share. With one of them in front, its round, the half done by the server included, takes
+  about 1.5 ms in the software machine, and the other's over 60 ms at the same time; then the other way round. With the name of an asker that has ended both are slow.
+  So the one that has the keys and the server it calls are above the others, and nobody else is.
+- In the software machine a round in front is quick in about four of five: the kernel for tests writes a line at every turn, on the thread's own time, and that is most of the 1 ms. Two quick rounds of six are
+  asked for, and *every* round of whoever is not in front has to be slow.
+- **Planted and found:** every `Front` time raised, no name taken, a number given twice (that the first version of the check did not find: it let the slow ones have another try too).
+- `budget-changed-to-and-fro` failed once in some 40 boots: what is seen from outside had a stall of the machine in it (369 of 1000, the kernel's own count 265). It takes the least of three now; the kernel's
+  count has to be right each time.
+- Owed: the check with an app of two cells on two cores on a boot (on a host the books raise all of an asker's times); the same under KVM.
 
 The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.

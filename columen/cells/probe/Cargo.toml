@@ -42,3 +42,4 @@ as_conversions = "deny"
 columen-abi = { path = "../../abi" }
 columen-memory = { path = "../memory" }
 columen-rt = { path = "../rt" }
+columen-scheduler = { path = "../scheduler" }
