@@ -184,7 +184,7 @@ atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 # Its colour is neutral-600 (#5A636C) of the Light look (docs/design/atrium-visual-language.md;
 # grey_text in Vaahana's theme_draw.rs), blended with the surface at the edges.
 menu() { [ "$(pixels "$1" 4 2 200 14 243 244 246 12)" -ge 1000 ] && pixels "$1" 4 2 200 14 96 96 96 94 || echo 0; }
-text() { pixels "$1" 4 22 60 16 0 0 0 150; }
+text() { [ "$(pixels "$1" 4 40 200 100 250 250 252 12)" -ge 10000 ] && pixels "$1" 4 22 60 16 0 0 0 200 || echo 0; }
 # The engine's file dialog: either FEN1 v2 Atrium card (bronze IDOK primary CTA #9E6628
 # at (374,216,86,26) + elevated/surface body) or Atrium Light GDI surface (#F2F4F6 / #EFEFEF).
 dialog_open() {

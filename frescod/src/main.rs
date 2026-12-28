@@ -1977,6 +1977,66 @@ pub(crate) fn fenestra_uids() -> std::io::Result<Vec<u32>> {
     }
 }
 
+/// How long a frame of the single-process mode waits for clients to finish
+/// theirs. A client that never does costs every frame this much, so the
+/// screen is slow then, not stopped (split mode has no such wait).
+const WHOLE_FRAME_WAIT: Duration = Duration::from_secs(1);
+
+/// The scene lock, taken while none of `ids` is between FRAME_BEGIN and
+/// FRAME_END, or after `wait`. In that span a window's old scene is cleared
+/// and its new one incomplete: drawn then, the window is blank or half there.
+/// Split mode's renderers skip such a window and frescod keeps its last frame;
+/// here windows are drawn from the live scene, so the draw waits instead.
+fn lock_at_whole_frames<'a>(frontend: &'a Mutex<EnvelopeFrontend>, ids: &[u32], wait: Duration) -> std::sync::MutexGuard<'a, EnvelopeFrontend> {
+    let until = Instant::now() + wait;
+    loop {
+        let fe = frontend.lock().unwrap();
+        let part = ids.iter().any(|id| fe.window_state(*id).is_some_and(|s| s.in_frame));
+        if !part || Instant::now() >= until {
+            return fe;
+        }
+        drop(fe);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod whole_frame_tests {
+    use super::*;
+    use aqueduct::{Message, MessageKind};
+    use fresco_protocol::{control, encode, SceneFrameBeginPayload, SceneFrameEndPayload};
+
+    #[test]
+    fn a_draw_waits_for_the_end_of_a_client_s_frame_and_not_for_ever() {
+        let scene = Arc::new(Mutex::new(SceneGraph::new()));
+        let slots = Arc::new(Mutex::new(SlotTable::new()));
+        let comp = Arc::new(Mutex::new(Compositor::new_with_window0(scene, slots)));
+        let cas = Arc::new(Mutex::new(CasStore::new()));
+        let fe = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp)));
+        let send = |fe: &Mutex<EnvelopeFrontend>, op, payload| {
+            let m = Message { opcode_class: fresco_protocol::CLASS_DISPLAY, op, flags: 0, kind: MessageKind::Request, payload };
+            fe.lock().unwrap().dispatch(&m, 1).unwrap();
+        };
+        send(&fe, control::OP_SCENE_FRAME_BEGIN, encode(&SceneFrameBeginPayload::default()).unwrap());
+        // Never ended: drawn as it is, after the wait.
+        let t = Instant::now();
+        assert!(lock_at_whole_frames(&fe, &[0], Duration::from_millis(60)).window_state(0).unwrap().in_frame);
+        assert!(t.elapsed() >= Duration::from_millis(60));
+        // Another window's half frame holds nothing up.
+        let t = Instant::now();
+        drop(lock_at_whole_frames(&fe, &[7], Duration::from_secs(20)));
+        assert!(t.elapsed() < Duration::from_secs(10));
+        // Ended meanwhile: the draw sees the whole frame.
+        let fe2 = fe.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            send(&fe2, control::OP_SCENE_FRAME_END, encode(&SceneFrameEndPayload::default()).unwrap());
+        });
+        assert!(!lock_at_whole_frames(&fe, &[0], Duration::from_secs(20)).window_state(0).unwrap().in_frame);
+        h.join().unwrap();
+    }
+}
+
 pub(crate) fn render_one_frame(
     renderer: &mut Backend<'_>,
     frontend: &Arc<Mutex<EnvelopeFrontend>>,
@@ -2035,9 +2095,15 @@ pub(crate) fn render_one_frame(
     let promote = renderer.takes_pixels();
     /* Clients' socket threads wait on this lock to apply their ops, so
      * how long packing holds it is how long frescod stops reading them. */
+    let fe = if split.is_none() {
+        let ids: Vec<u32> = layers.iter().map(|(id, ..)| *id).collect();
+        lock_at_whole_frames(frontend, &ids, WHOLE_FRAME_WAIT)
+    } else {
+        frontend.lock().unwrap()
+    };
     let t_pack = Instant::now();
     {
-        let mut fe = frontend.lock().unwrap();
+        let mut fe = fe;
         /* Declarative animations (pergola.md §4.2) to this frame's time:
          * while any runs, the loop draws again at the next frame. */
         let now = video::monotonic_ns();
