@@ -932,7 +932,7 @@ the worst case of all three servers.
   0.73 ms of a round's work done on the other core.
 - **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores and the check above; the smoke is 148 of 148.
 
-## 24. Who says who is in front, and who may be (design, 2026-12-28; reviewed, its points taken in; the root task's part built)
+## 24. Who says who is in front, and who may be (design, 2026-12-28; reviewed, nothing in the way; the root task's part built)
 
 §22 has the call and a bit in the badge for who may make it. This says who gets that badge, how it names an app, and who gets
 the class. There is no compositor and no supervisor on Columen yet, so most of it is for whoever builds those; what can be built now is at the end.
@@ -957,6 +957,8 @@ scheduler badge into the client's row of the principal table (atrium-microkernel
 - a badge in that table is a name and no right: without the bit nobody can use it, and with it one can choose who is quick, no more;
 - **the rule for every server** (from the review; the confused deputy of C-P-1): a badge that comes as a *word* counts only from the holder of a capability made for just that. Here that is the choosing
   badge. No server does anything "on behalf of badge N" for anybody else;
+- **the scheduler badge is for scheduling and nothing else** (from the review). An app and its helper cells have the same one, and are not the same principal: no server keys a quota, a secret, a setting or
+  anything but time by it. For those each cell has its own principal;
 - a cell has one scheduler badge for its whole life, and **numbers are never given twice** (C-SC-17, Medium): so the name of a dead one raises nobody. The first design had 32 bits for the number.
   A system that opens every document in a cell of its own can use those up in months, and then starts no cell. The badge is packed now: 5 bits for classes and choosing, 7 for the parts, 8 for how many times, and
   **44 for the number**. At a thousand cells a second that is 557 years. After the last one there is none (`Numbers::give`), and a number too large is nobody's;
@@ -977,6 +979,12 @@ be slow though its window is quick. No new mechanism is needed, because **a time
 - All of them are the times of one asker, so `FRONT` with its badge raises all at once, and lowers all.
 - The row of the principal table of a helper cell has the badge of its *app's* asker. So an embedded window that has the keys names the app, and the app stays in front as a whole when the keys go from its own window to the page.
 - A helper cannot take more than it was handed, nor end another's time. The main cell can take each back at any time (`END`), so a page in the background has an ordinary one.
+- **To move it from one helper to another** (the engine of the tab that is shown now) the main cell keeps its copy of the context, with the write right, and does three things: `Retime` of the old helper to an
+  ordinary time, by which the old one loses the first; `Retime` of the new one to the `Front` time; and `CHANGE` of that with the same words. The last is needed because the kernel ends a pair when nobody has the
+  first of it (§22), and without it the new helper would have the small budget and nothing to go on with. In between nobody has more than before. Without this the first helpers to
+  start would keep the front for ever. That a copy is revoked takes no time back from a thread; `Retime` or `END` does.
+- **The front goes to the least trusted cell of the app, by design:** the engine that reads the web is the one a person waits for, and the one most likely to be taken over. It then has at most 1 ms in 10 on one core above
+  the shared ones, for as long as the app has the keys and its main cell leaves it there. That is accepted.
 - **What it costs:** an asker has one `Front` time on a core at most, as before, since only one first is above the shared level on each core. So as many cells of an app are quick
   as there are cores, and on a machine with two cores the window and one engine are. A third is refused the class there and asks for `Shared`. That the kernel
   gives each a core of its own is also what one wants of them. One `Front` time counts as two against the most an asker can have, so the supervisor sets that to twice the cores and what else the app needs.
@@ -1003,9 +1011,11 @@ An app learns nothing new: it is told of the focus already.
   manifest with a window and a `Front` time each; a fourth is a server that both call for half of their work. The root task always has work meanwhile, among those that share. With one of them in front, its round, the half done by the server included, takes
   about 1.5 ms in the software machine, and the other's over 60 ms at the same time; then the other way round. With the name of an asker that has ended both are slow.
   So the one that has the keys and the server it calls are above the others, and nobody else is.
-- In the software machine a round in front is quick in about four of five: the kernel for tests writes a line at every turn, on the thread's own time, and that is most of the 1 ms. Two quick rounds of six are
+- **Then the move:** the first one's asker gives its `Front` time to the second cell by the three steps above. In between the kernel says that there is no pair, and at the end that there is one; with that asker in front the second cell is
+  quick from then on, and the first is slow in every round.
+- In the software machine a round in front is quick in about four of five: the kernel for tests writes a line at every turn, on the thread's own time, and that is most of the 1 ms. Two quick rounds of eight are
   asked for, and *every* round of whoever is not in front has to be slow.
-- **Planted and found:** every `Front` time raised, no name taken, a number given twice (that the first version of the check did not find: it let the slow ones have another try too).
+- **Planted and found:** every `Front` time raised, no name taken, a number given twice (that the first version of the check did not find: it let the slow ones have another try too); a move without its last step.
 - `budget-changed-to-and-fro` failed once in some 40 boots: what is seen from outside had a stall of the machine in it (369 of 1000, the kernel's own count 265). It takes the least of three now; the kernel's
   count has to be right each time.
 - Owed: the check with an app of two cells on two cores on a boot (on a host the books raise all of an asker's times); the same under KVM.

@@ -1859,7 +1859,8 @@ fn in_front<G: Gate>(
 /// one it names is quick (scheduler's note §24): two cells that may have
 /// a window work at a pace, half of it done by a server that both call.
 /// The badges are those their manifests give them. First the name is
-/// one that is gone, then the one, then the other.
+/// one that is gone, then the one, then the other. In the end the one's
+/// asker gives its time to the other cell, as an app of two would.
 fn chosen<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
@@ -1873,7 +1874,7 @@ fn chosen<G: Gate>(
     const CHOOSER: u64 = 24;
     const CELLS: [u64; 4] = [SERVER, ONE, OTHER, CHOOSER];
     /// How many rounds with each in front.
-    const TRIES: u32 = 6;
+    const TRIES: u32 = 8;
     let (k, here) = (root.k, root.own.core);
     let ask = Rights::WRITE.union(Rights::GRANT);
     let slice = milli.saturating_mul(4);
@@ -1883,7 +1884,8 @@ fn chosen<G: Gate>(
     let window = Manifest {
         window: true,
         deadlines: 0,
-        most: 2,
+        // One in front, which counts as two, and one that shares.
+        most: 3,
     };
     let [gone, one, other] =
         [number()?, number()?, number()?].map(|number| Asks::of_cell(number, window).badge());
@@ -1908,6 +1910,9 @@ fn chosen<G: Gate>(
     given.map_err(no_time)?;
     ended.end(&k, 1, &soon).map_err(no_time)?;
 
+    // The time in front of the first, which its asker keeps a copy of.
+    let (kept, kept_at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let mut app = None;
     for (cell, badge) in CELLS.into_iter().zip([0, one, other, 0]) {
         // The server's and the chooser's are the root task's.
         let (time, by) = if badge == 0 {
@@ -1917,6 +1922,11 @@ fn chosen<G: Gate>(
         };
         let given = by.time(&k, time, (slice, slice), Some(here), bench.time, soon());
         given.map_err(no_time)?;
+        if cell == ONE {
+            let change = Rights::READ.union(Rights::WRITE);
+            root.own.root.copy(&k, bench.time, kept, change)?;
+            app = Some(by);
+        }
         let service = match cell {
             SERVER => (Given::Serves, 0, serves.slot(), Rights::READ),
             CHOOSER => (Given::Service, 6, way(root, scheduler, chooser)?, ask),
@@ -2020,6 +2030,38 @@ fn chosen<G: Gate>(
             }
         }
     }
+
+    // An app of two cells moves its time in front from one to the
+    // other: the first is given an ordinary one, by which it loses that;
+    // then the second is given it; and since the kernel ends a pair when
+    // nobody has the first of it, the same words make it one again.
+    let (asker, app) = (bench.loader.asker, app.ok_or(Error::NoSlot)?);
+    let front_time: Cap<Sched> = Cap::at(kept_at);
+    let shared = (2, Class::Shared);
+    let given = app.time(&k, shared, (slice, slice), Some(here), bench.time, soon());
+    given.map_err(no_time)?;
+    asker
+        .retime(&k, ONE, Cap::at(bench.time), soon())
+        .map_err(not)?;
+    root.own.root.delete(&k, bench.time.index())?;
+    asker.retime(&k, OTHER, front_time, soon()).map_err(not)?;
+    let alone = front_time.consumed(&k)?.pair;
+    app.change(&k, 1, (slice, slice), soon()).map_err(no_time)?;
+    let paired = front_time.consumed(&k)?.pair;
+    fine = fine && alone.is_none() && paired == Some(Place::First);
+    round(root, Some(one))?;
+    let mut moved = 0u32;
+    for _ in 0..TRIES {
+        let [[a, wrong], [b, odd], _] = round(root, Some(one))?;
+        let line = Line::new().text("root chosen, moved").hex(a).hex(b);
+        line.say(k.gate);
+        fine = fine && (wrong, odd) == (0, 0) && slow(a);
+        moved = moved.saturating_add(u32::from(quick(b)));
+    }
+    fine = fine && moved >= 2;
+    root.own.root.delete(&k, kept)?;
+    root.slots.give_back(kept);
+
     for cell in CELLS {
         bench.loader.asker.end(&k, cell, &soon).map_err(not)?;
     }
