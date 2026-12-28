@@ -1016,7 +1016,7 @@ impl<M: Mem> Kernel<M> {
 
     // ---- words and links of a slot ----
 
-    fn word(&self, s: SlotAt, n: u64) -> Result<u64, Fault> {
+    pub(crate) fn word(&self, s: SlotAt, n: u64) -> Result<u64, Fault> {
         self.mem
             .load(s.at().word(n).ok_or(Fault::BadAddress(s.at().raw()))?)
     }
@@ -1028,7 +1028,7 @@ impl<M: Mem> Kernel<M> {
         )
     }
 
-    fn link(&self, s: SlotAt, n: u64) -> Result<Link, Fault> {
+    pub(crate) fn link(&self, s: SlotAt, n: u64) -> Result<Link, Fault> {
         let w = self.word(s, n)?;
         let raw = ADDRESS.get(w);
         if raw == 0 {
@@ -1057,11 +1057,11 @@ impl<M: Mem> Kernel<M> {
         self.set_word(s, n, w)
     }
 
-    fn first(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+    pub(crate) fn first(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
         Ok(self.link(s, slot::FIRST_CHILD)?.map(|(to, _)| to))
     }
 
-    fn last(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+    pub(crate) fn last(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
         Ok(self.link(s, slot::LAST_CHILD)?.map(|(to, _)| to))
     }
 
@@ -1406,7 +1406,7 @@ impl<M: Mem> Kernel<M> {
 
     /// Whether the untyped object `h` is the memory `memory` or was
     /// made from it. With no memory named, everything is.
-    fn within(&self, h: Header, memory: Option<Header>) -> Result<bool, Fault> {
+    pub(crate) fn within(&self, h: Header, memory: Option<Header>) -> Result<bool, Fault> {
         let Some(memory) = memory else {
             return Ok(true);
         };

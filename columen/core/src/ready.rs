@@ -46,7 +46,7 @@ impl<M: Mem> Kernel<M> {
             .ok_or(Fault::BadAddress(u64::from(core)))
     }
 
-    fn runs_somewhere(&self, thread: (u64, u64)) -> Result<bool, Fault> {
+    pub(crate) fn runs_somewhere(&self, thread: (u64, u64)) -> Result<bool, Fault> {
         for core in self.telling() {
             let block = self.block(core)?;
             if self.run_thread(block)? == Some(thread) {
@@ -69,7 +69,7 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// The first thread of a core's queue of this level, or the last.
-    fn ready_end(
+    pub(crate) fn ready_end(
         &self,
         block: Phys,
         core: u32,

@@ -28,7 +28,7 @@
 
 use columen_abi::ObjectType;
 use columen_core::{
-    ArrayMem, Boot, CoreMemory, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel, Keys,
+    ArrayMem, Boot, CoreMemory, Count, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel, Keys,
     Mem, MoreMemory, Phys, Published, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX,
     HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
@@ -641,6 +641,10 @@ struct Seen {
 struct World {
     model: S,
     kernel: K,
+    /// Where the headers of the objects made at boot are, and which
+    /// object the next sweep counts for.
+    boot_headers: Vec<Phys>,
+    sweeps: u32,
     /// The kernel's header for each of the model's objects.
     headers: HashMap<u16, Header>,
     /// Header addresses that held an object which is gone.
@@ -1086,6 +1090,7 @@ impl World {
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
         let memory_index = boot.memory_index_of(0);
+        let boot_headers = boot.headers().collect();
         let (kernel, root) = K::boot(mem, KEYS, boot).unwrap();
         let root_slot = kernel
             .slot(SlotName {
@@ -1104,6 +1109,8 @@ impl World {
         let mut w = World {
             model,
             kernel,
+            boot_headers,
+            sweeps: 0,
             headers: HashMap::from([(S::ROOT_CNODE.0, root), (S::BOOT_UNTYPED.0, untyped)]),
             old_headers: HashSet::new(),
             seen: Seen::default(),
@@ -2842,8 +2849,30 @@ impl World {
     }
 
     /// The kernel's memory against the model's state.
+    /// The checking build's own look at its state (core spec §4w)
+    /// finds nothing, and as many objects as the model has. The
+    /// counts that take a walk each are done for one object at a time.
+    fn sweep(&mut self, after: &str) {
+        let boot = self.boot_headers.iter().copied();
+        let swept = match self.kernel.sweep(boot, Count::One(self.sweeps)) {
+            Ok(swept) => swept,
+            Err(broken) => {
+                self.dump();
+                panic!("the sweep found {broken:x?} after {after}");
+            }
+        };
+        self.sweeps = (self.sweeps + 1) % swept.objects.max(1);
+        let objects = (0..OBJS as u16)
+            .map(|id| self.model.obj_view(ObjId(id)).unwrap())
+            // A frame of device memory has no header in the kernel.
+            .filter(|o| o.kind.is_some_and(|k| !o.device || k == Kind::Untyped))
+            .count();
+        assert_eq!(swept.objects as usize, objects, "objects after {after}");
+    }
+
     fn compare(&mut self, after: &str) {
         self.compare_hints(after);
+        self.sweep(after);
         let mem = self.kernel.mem();
         assert_eq!(
             self.kernel.clock(),
