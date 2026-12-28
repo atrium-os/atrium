@@ -416,7 +416,7 @@ pub mod server {
     use std::collections::{HashMap, VecDeque};
     use std::io;
     use std::path::PathBuf;
-    use std::sync::{mpsc, Arc, Condvar, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use aqueduct::{flag, Connection};
@@ -434,6 +434,26 @@ pub mod server {
 
     /// uid → its persona (None: Personal).
     pub type PersonaOf = dyn Fn(u32) -> Option<String> + Send + Sync;
+
+    /// uid → the signed-in person whose shelf it is, if it is one.
+    pub type PersonOfShelf = dyn Fn(u32) -> Option<String> + Send + Sync;
+
+    /// Whose notifications and alarms a shelf shows.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ShelfOf {
+        Everyone,
+        Person(String),
+    }
+
+    impl ShelfOf {
+        /// Whether what is meant for `user` is for this shelf.
+        pub fn shows(&self, user: &str) -> bool {
+            match self {
+                ShelfOf::Everyone => true,
+                ShelfOf::Person(p) => user == p || user == proto::SYSTEM_USER,
+            }
+        }
+    }
 
     /// Per-owner additive Game Mode notification hold (`5–10 s` TTL + `EOF`).
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,8 +499,10 @@ pub mod server {
         persona_of: Box<PersonaOf>,
         /// frescod, to spend an action's press.
         gate: Mutex<Box<dyn Gate>>,
-        /// The uids allowed to subscribe (Forum's).
+        /// The uids allowed to subscribe on a host without a session layer.
         subscribers_allowed: Vec<u32>,
+        /// The person whose shelf a uid is, where the session layer starts one.
+        person_of_shelf: OnceLock<Box<PersonOfShelf>>,
         moderamen_uid: Mutex<Option<u32>>,
         quiet_policy_path: Mutex<Option<PathBuf>>,
         quiet_override: Mutex<Option<QuietPolicy>>,
@@ -512,9 +534,21 @@ pub mod server {
     }
 
     impl Shared {
-        /// The uids allowed to subscribe (Forum): also the alarm shelves.
-        pub fn subscribers(&self) -> Vec<u32> {
-            self.subscribers_allowed.clone()
+        /// Tell which uids are a signed-in person's own shelf.
+        pub fn set_person_of_shelf(&self, f: Box<PersonOfShelf>) {
+            let _ = self.person_of_shelf.set(f);
+        }
+
+        /// Whose notifications and alarms `uid` may see and answer; `None`:
+        /// it is no shelf. Several people can be signed in, each with a
+        /// shelf, so a person's own never sees another's. Only a listed uid
+        /// that is nobody's in the registry sees everyone's.
+        pub fn shelf(&self, uid: u32) -> Option<ShelfOf> {
+            if self.subscribers_allowed.contains(&uid) {
+                let person = (self.resolve)(uid).map(|(u, _)| u).filter(|u| u != proto::SYSTEM_USER);
+                return Some(person.map_or(ShelfOf::Everyone, ShelfOf::Person));
+            }
+            self.person_of_shelf.get().and_then(|f| f(uid)).map(ShelfOf::Person)
         }
 
         pub fn new(resolve: Box<Resolve>, subscribers_allowed: Vec<u32>) -> Arc<Self> {
@@ -523,6 +557,7 @@ pub mod server {
                 persona_of: Box::new(|_| None),
                 gate: Mutex::new(Box::new(tabula::gate::DenyAll)),
                 subscribers_allowed,
+                person_of_shelf: OnceLock::new(),
                 moderamen_uid: Mutex::new(None),
                 quiet_policy_path: Mutex::new(None),
                 quiet_override: Mutex::new(None),
@@ -541,6 +576,7 @@ pub mod server {
                 persona_of,
                 gate: Mutex::new(gate),
                 subscribers_allowed,
+                person_of_shelf: OnceLock::new(),
                 moderamen_uid: Mutex::new(None),
                 quiet_policy_path: Mutex::new(None),
                 quiet_override: Mutex::new(None),
@@ -979,12 +1015,10 @@ pub mod server {
         /// app's uid; it is spent here. `OK`: a listener heard it;
         /// `NOT_RUNNING`: held for the app to start.
         pub fn act(&self, by: u32, a: proto::Act, now: Instant) -> u8 {
-            if !self.subscribers_allowed.contains(&by) {
-                return status::NOT_ALLOWED;
-            }
+            let Some(shelf) = self.shelf(by) else { return status::NOT_ALLOWED };
             let found = {
                 let st = self.state.lock().unwrap();
-                st.history.iter().find(|(_, n)| n.id == a.id).map(|(u, n)| (*u, n.actions.iter().any(|x| x.id == a.action), n.app.clone()))
+                st.history.iter().find(|(_, n)| n.id == a.id && shelf.shows(&n.user)).map(|(u, n)| (*u, n.actions.iter().any(|x| x.id == a.action), n.app.clone()))
             };
             let Some((uid, known, app)) = found else { return status::NOT_YOURS };
             if !known {
@@ -1063,16 +1097,17 @@ pub mod server {
 
         /// A subscriber's stream: the history so far (marking chime-only items), then what comes.
         fn subscribe(&self, uid: u32) -> Option<(Option<String>, Vec<(Notification, bool)>, mpsc::Receiver<Event>)> {
-            if !self.subscribers_allowed.contains(&uid) {
-                return None;
-            }
-            let person = (self.resolve)(uid).map(|(u, _)| u).filter(|u| u != proto::SYSTEM_USER);
+            let shelf = self.shelf(uid)?;
+            let person = match &shelf {
+                ShelfOf::Person(p) => Some(p.clone()),
+                ShelfOf::Everyone => None,
+            };
             let (tx, rx) = mpsc::channel();
             let mut st = self.state.lock().unwrap();
             Self::prune_expired(&mut st, Instant::now());
             st.subscribers.push((person.clone(), tx));
             let history = st.history.iter().map(|(_, n)| (n.clone(), st.chime_only_ids.contains(&n.id)))
-                .filter(|(n, _)| person.as_ref().is_none_or(|p| n.user == *p || n.user == proto::SYSTEM_USER)).collect();
+                .filter(|(n, _)| shelf.shows(&n.user)).collect();
             Some((person, history, rx))
         }
     }
@@ -1153,7 +1188,7 @@ pub mod server {
                     reply(&mut conn, m.op, st, delivered_id)?;
                 }
                 op::SNOOZE_REMINDER => {
-                    let st = if !shared.subscribers_allowed.contains(&uid) {
+                    let st = if shared.shelf(uid).is_none() {
                         status::NOT_ALLOWED
                     } else if m.payload.len() > proto::SNOOZE_REQUEST_MAX {
                         status::MALFORMED
@@ -1185,7 +1220,7 @@ pub mod server {
                     return conn.send_message(proto::CLASS, op::SNOOZED, flag::ASYNC_EVENT, &payload);
                 }
                 op::WAIT_REMINDER => {
-                    let Some(mailbox) = reminders.filter(|_| m.payload.is_empty() && shared.subscribers_allowed.contains(&uid)) else {
+                    let Some(mailbox) = reminders.filter(|_| m.payload.is_empty() && shared.shelf(uid).is_some()) else {
                         return reply(&mut conn, m.op, status::NOT_ALLOWED, 0);
                     };
                     let Some((binding, rx)) = mailbox.wait(uid) else {

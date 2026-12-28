@@ -338,9 +338,9 @@ pub struct EnvelopeFrontend {
     /// it is `reserved_top` (resolution-independence.md §8).
     strip_pt: u32,
     reserved_top: u32,
-    /// Who may open notification surfaces; `None`: anyone (a renderer's
-    /// frontend, which only forwards). Default: no one.
-    notification_uids: Option<Vec<u32>>,
+    /// Who may open notification surfaces, by peer uid; `None`: anyone (a
+    /// renderer's frontend, which only forwards). Default: no one.
+    notification_may: Option<Box<dyn Fn(u32) -> bool + Send>>,
     /// Who may open shell chrome (the Forum bar, `WmRole::Chrome`), which
     /// stacks above apps and their pop-ups, by peer uid; `None`: anyone (a
     /// renderer's frontend, which only forwards). Default: no one.
@@ -410,7 +410,7 @@ impl EnvelopeFrontend {
             display_mode: (0, 0, 0),
             strip_pt: 0,
             reserved_top: 0,
-            notification_uids: Some(Vec::new()),
+            notification_may: Some(Box::new(|_| false)),
             chrome_may: Some(Box::new(|_| false)),
             hud_may: Box::new(|_| false),
             display_modes: fresco_protocol::WmDisplayModesReply { modes: Vec::new(), current: u32::MAX },
@@ -502,13 +502,10 @@ impl EnvelopeFrontend {
         !self.text.read().unwrap().page_needed(font_id, size_px, self.limits.atlas_pages as usize)
     }
 
-    /// Tell the frontend what the display is running at, so clients can ask
-    /// (`OP_DISPLAY_INFO`) instead of assuming. Called by frescod once it has
-    /// read the connector; call it again on a mode change.
-    /// Rows at the top of the screen frescod's own chrome holds (F4d),
-    /// reported over OP_DISPLAY_INFO so the WM lays out below them.
-    pub fn set_notification_uids(&mut self, uids: Option<Vec<u32>>) {
-        self.notification_uids = uids;
+    /// Who may open notification surfaces, by peer uid (`None`: anyone, for
+    /// a renderer, where frescod decides).
+    pub fn set_notification_may(&mut self, may: Option<Box<dyn Fn(u32) -> bool + Send>>) {
+        self.notification_may = may;
     }
 
     /// Who may open `Chrome` windows, by peer uid (`None`: anyone, for a
@@ -2030,9 +2027,9 @@ impl EnvelopeFrontend {
             /* The notification layer (tabula.md §5) only for the uids
              * frescod grants it (None: a renderer, which passes the ask
              * on and frescod decides). */
-            let may_notify = match &self.notification_uids {
+            let may_notify = match &self.notification_may {
                 None => true,
-                Some(u) => uid.is_some_and(|uid| u.contains(&uid)),
+                Some(f) => uid.is_some_and(|uid| f(uid)),
             };
             let may_chrome = match &self.chrome_may {
                 None => true,

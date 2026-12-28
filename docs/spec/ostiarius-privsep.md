@@ -44,7 +44,7 @@ performs the privileged *mechanism* after a cap-check.
 ostiarius does not build jail specs that jaild blindly executes. Instead, the
 session components are **declared** (a session-component registry, the same
 shape as `services.d` manifests but session-scoped — e.g.
-`/etc/atrium/session.d/{vestibulum,forum-wm,forum-bar,forum-dock,choragus}.toml`).
+`/etc/atrium/session.d/{vestibulum,forum-wm,forum-bar,forum-dock,forum-shelf}.toml`).
 Each declares the component's exec path, caps, mounts envelope, and devfs
 ruleset — the trusted, operator-curated definition.
 

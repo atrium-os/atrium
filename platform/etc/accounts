@@ -2,11 +2,16 @@
 # manifests and the daemons name: never change one.
 _frescod 65010 Fresco compositor
 _fresco-render 65011 Fresco window renderer
+_lyra 65016 Lyra audio engine
+_choragus 65017 Choragus audio policy
 _tactus 65018 Tactus input service
+_praeco 65019 Praeco notifications
 _arca 65020 Arca secret store
 _limen 65022 Limen embed broker
 _atrium-lease 65034 atrium-net lease parser
 _atrium-netconf 65036 atrium-net settings front
+_monstrator 65038 Monstrator link opener
+_tabula 65039 Tabula clipboard
 _dispensator-vk 65043 Dispensator volume keys
 _atrium-probe 65048 atrium-net connectivity probe
 _atrium-mdns 65049 atrium-net .local names
