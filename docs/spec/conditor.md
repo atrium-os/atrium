@@ -354,13 +354,16 @@ its modules in one archive. `build-live-installer.sh --freebsd-base FILE` puts t
 `00-freebsd.tar`, first in `MANIFEST.sha256`, so Atrium's own files win over FreeBSD's.
 FreeBSD's prebuilt packages were not used: their base utilities need CDDL libraries (libctf, libnvpair).
 
-- **Licences.** `pack` reads every source file the compiler read (from the build's `.depend` files) and
-  stops at one that is under a copyleft licence only, unless `scripts/freebsd-base-pack.py` names it with
+- **Licences.** `pack` reads every source file the compiler read (from the build's `.depend` files), and the
+  yacc and lex grammars its generated sources came from, 53,895 files in all, each to its end. It stops at
+  one that names a copyleft licence unless its header offers a permissive one by name, or
+  `scripts/freebsd-base-pack.py` names it with
   a reason. Left out for that: ZFS, DTrace, `opensolaris` (CDDL), `linux_ntsync` (a GPL-2.0 header), `atp`
   and `bcm5974` (Apple trackpads) and `snd_emu10k1`/`snd_emu10kx` (their tables come from GPL files), and
   `snd_driver`, which loads all sound drivers at once. ntp stays out too: its programs link three
-  LGPL-only files (`contrib/ntp/sntp/libopts`), so **nothing sets the clock from the network yet**; that is
-  `atrium-time`'s job (service-management.md). A module of ours given with `--ko` is not read.
+  LGPL-only files (`contrib/ntp/sntp/libopts`), so **nothing sets the clock from the network yet**, and
+  certificate dates (Schannel, Navigator) are judged by the machine's own clock; that is `atrium-time`'s job
+  (service-management.md), owed before an install that uses the network ships. A module of ours given with `--ko` is not read.
   Files copied in without compiling (data, scripts, firmware) are not read by it; looked through by hand on
   2026-12-28: none is copyleft-only, and Intel's Wi-Fi firmware may be passed on unmodified. The image does not
   carry a collected list of licence texts yet, which a release needs.
@@ -368,11 +371,17 @@ FreeBSD's prebuilt packages were not used: their base utilities need CDDL librar
 - **Signatures.** Every module is signed with KEY, second names (`if_igb.ko -> if_em.ko`) too, since the
   kernel looks for the signature of the name it was asked for. The public half goes into `loader.conf` with
   `kern.kld.require_sig="1"`. Until there is a real boot key this is a development key.
+- **What may run as root.** `su`, `passwd` and `login` (while there is a console login), `ping`,
+  `traceroute`, and `shutdown` for the empty group `operator`. `pack` stops at any other setuid or setgid
+  program. Left out: at, ppp, dma, crontab, authpf, chpass, lock, quota, wall, write, ssh-keysign,
+  ulog-helper, mksnap_ffs, btsockstat. cron runs `/etc/crontab` only, and nothing on the system sends mail.
 - **Root has no password to log in with.** FreeBSD's own `master.passwd` has an empty one, which lets anyone
-  at the console in as root; `pack` sets it to `*`.
-- Size: 329 MB unpacked (140 MB of it kernel and modules), 740 signed modules.
+  at the console in as root; `pack` sets it to `*`, and conditord refuses any base with an empty password on an
+  account that can log in.
+- Size: 323 MB unpacked (140 MB of it kernel and modules), 740 signed modules.
 - Owners and modes come from the install's own record (`METALOG`), so nobody needs to be root to pack.
-  File flags (`schg`) are dropped. A file with no recorded owner stops it.
+  File flags are dropped, so `libc`, `ld-elf.so.1` and the kernel are not `schg` as on stock FreeBSD: only
+  the read-only `/boot` and module signatures guard them, not a file flag. A file with no recorded owner stops it.
 
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE
 

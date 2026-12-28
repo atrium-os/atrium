@@ -1,7 +1,8 @@
 # The FreeBSD userland an installed Atrium carries (scripts/freebsd-base.sh,
 # docs/spec/conditor.md §5.6). No CDDL code: no ZFS, no DTrace. No compiler,
 # tests, 32-bit libraries, manuals or debug files, and none of the network
-# services Atrium has its own for. No ntp: its daemon links LGPL-only files.
+# services Atrium has its own for. No ntp: its daemon links LGPL-only files. No at,
+# dma or ppp: setuid programs nobody here uses.
 WITHOUT_CDDL=yes
 WITHOUT_CLANG=yes
 WITHOUT_CLANG_BOOTSTRAP=yes
@@ -28,3 +29,6 @@ WITHOUT_LPR=yes
 WITHOUT_NIS=yes
 WITHOUT_TELNET=yes
 WITHOUT_NTP=yes
+WITHOUT_AT=yes
+WITHOUT_PPP=yes
+WITHOUT_DMAGENT=yes
