@@ -582,7 +582,7 @@ interrupts cost, those through the IOMMU too, and is said as that.
   Neither guest speaks to a device during a load, so it should cost nothing then; the idle minute is what shows it.
 - **The verdict is "not known"**, and not "no", if a run is missing, the host treated the guests unlike (§19), or the bad slices were
   not found on both sides.
-- **What was tried in the software machine:** all nine runs of the cells; the processes in a plain FreeBSD guest, whose
+- **What was tried in the software machine:** the runs of the cells; the processes in a plain FreeBSD guest, whose
   scheduler is ULE or 4BSD; the script, and how it makes a disk with another kernel. The bad slices were found on
   this side (180 ms in the middle, against 2 to 7). Laminar's lane, weights and bad slices have run nowhere yet: the first
   thing on the real machine is a short run (`--millis 2000`, one pair) that decides nothing.
@@ -659,5 +659,14 @@ The new control has to be tried on the real machine before the long runs. If it 
    first 8, 10 and 15 seconds, and one on each core had nothing at all from the second second to the end. Reported as a fault of
    Laminar's; the comparison takes it as it is.
 
-**Open:** the 7 missed periods here, which the promise of §16 excludes, so they are the host's or a fault; and why a switch
-costs 48 us (with the kernel thread).
+4. **The 7 missed periods here are one delay of 10.5 ms, most likely 3 ms of the host's made longer by our own rule.** In that window
+   of 200 ms the two busy threads of the core ran 3.3 ms less than in the middle one, the least of all 135, and on the other cores nothing
+   was missing. So the core was gone for about 3 ms and not for 10. If that fell into the audio thread's turn, it was
+   charged to it: about 3 ms more than its budget of 0.8, which is paid back (C-B-11) with the budgets of four periods of
+   2.55 ms, or 10.2. That explains both numbers, but was not seen directly. §16 says that the promise is as good as the
+   host, so it is not broken; but a stall of 3 ms need not cost 10. A thread cannot itself overrun by more than `late`, so
+   what is above that is not its doing. Whether the debt is to have a bound is a question for the kernel thread. On a machine without a
+   hypervisor the firmware's own interrupts can do the same.
+5. **Laminar's 3 missed periods** are one delay of 8 ms at the very start, in which no core lost time.
+
+**Open:** why a switch costs 48 us (with the kernel thread).
