@@ -126,7 +126,23 @@ impl Memory {
     }
 }
 
+/// Where a thread that can run is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    /// Not in a queue: for an answer, or for anything else.
+    Waits(bool),
+    Runs(usize),
+    /// In this core's queues, at this turn.
+    Queued(usize, u64),
+}
+
 std::thread_local! {
+    /// In how many steps a thread waited that has had its turn.
+    static HAD_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Those of them that have the time from another caller.
+    static HAD_TURN_BETWEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How often a thread came before one that was ready before it.
+    static FIRST_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The most work of one entry in this test's worlds, and which.
     static MOST_WORK: std::cell::Cell<(u64, &'static str)> = const { std::cell::Cell::new((0, "")) };
@@ -641,6 +657,11 @@ struct Seen {
 struct World {
     model: S,
     kernel: K,
+    /// For each thread where it was after the last step, and its level.
+    places: std::collections::BTreeMap<u16, (Place, u8)>,
+    /// How often each context (by birth stamp) had been emptied when a
+    /// thread of each level last joined a queue with it.
+    joined: std::collections::BTreeMap<(u64, u8), u64>,
     /// The kernel's header for each of the model's objects.
     headers: HashMap<u16, Header>,
     /// Header addresses that held an object which is gone.
@@ -1106,6 +1127,8 @@ impl World {
             kernel,
             headers: HashMap::from([(S::ROOT_CNODE.0, root), (S::BOOT_UNTYPED.0, untyped)]),
             old_headers: HashSet::new(),
+            places: std::collections::BTreeMap::new(),
+            joined: std::collections::BTreeMap::new(),
             seen: Seen::default(),
             history: Vec::new(),
             untyped_bits,
@@ -7516,6 +7539,7 @@ impl World {
         }
         self.model = self.cored().joined.caps().clone();
         self.compare_cores(what);
+        self.compare_turns(what);
         self.compare(what);
         // With queues a core is given a thread at the end of whatever
         // it did. One that goes on in another address space than the
@@ -7569,6 +7593,74 @@ impl World {
 
     /// What the processors, the IOMMU and the kernel's records hold,
     /// against the joined model.
+    /// An answer puts no caller before others of its level that were
+    /// ready before it, with time whose budget ended since a thread of
+    /// that level last joined a queue with it (review finding C-SC-19):
+    /// asked of the queues themselves, whatever the kernel and the
+    /// model remember of it.
+    fn compare_turns(&mut self, after: &str) {
+        let joined = &self.cored.as_ref().unwrap().joined;
+        let caps = joined.caps();
+        let mut now = std::collections::BTreeMap::new();
+        let mut came = Vec::new();
+        for t in (0..OBJS as u16).map(ObjId) {
+            if caps.obj_view(t).unwrap().kind != Some(Kind::Thread) {
+                continue;
+            }
+            let place = match (0..CORES).find(|c| joined.running(*c) == Some(t)) {
+                Some(core) => Place::Runs(core),
+                None => match caps.turn_of(t) {
+                    Some((core, turn)) => Place::Queued(usize::from(core), turn),
+                    None => Place::Waits(matches!(caps.wait_of(t), Some(Wait::Answering { .. }))),
+                },
+            };
+            let level = caps.priority_of(t).unwrap().0;
+            now.insert(t.0, (place, level));
+            let before = self.places.get(&t.0).map_or(Place::Waits(false), |w| w.0);
+            let (core, turn) = match (before, place) {
+                (Place::Waits(_), Place::Runs(core)) => (core, None),
+                (Place::Waits(_) | Place::Runs(_), Place::Queued(core, turn)) => (core, Some(turn)),
+                _ => continue,
+            };
+            // Of a pair both: whichever it has, it is the pair's turn.
+            let time = caps.sched_of(t);
+            let other = time.and_then(|s| caps.second_of(s)).map(|(o, _, _)| o);
+            for s in time.into_iter().chain(other) {
+                let which = (self.headers[&s.0].born(self.kernel.mem()).unwrap(), level);
+                let answered = before == Place::Waits(true) && Some(s) == time;
+                came.push((t, (core, turn), which, caps.ran_on(s).unwrap().1, answered));
+            }
+        }
+        for (t, (core, turn), which, ended, answered) in &came {
+            // One was ready there before it, and is behind it now.
+            let first = now.iter().any(|(u, (at, level))| {
+                let there = self.places.get(u).is_some_and(|w| {
+                    w.1 == which.1 && matches!(w.0, Place::Queued(on, _) if on == *core)
+                });
+                let behind = match *at {
+                    Place::Queued(on, theirs) if on == *core => turn.map_or_else(
+                        // Its registers may be on a core yet.
+                        || (0..CORES).all(|c| c == *core || joined.registers(c) != Some(ObjId(*u))),
+                        |turn| turn < theirs,
+                    ),
+                    _ => false,
+                };
+                *u != t.0 && *level == which.1 && there && behind
+            });
+            if !(first && *answered) {
+                continue;
+            }
+            if let Some(then) = self.joined.get(which) {
+                FIRST_AGAIN.set(FIRST_AGAIN.get() + 1);
+                assert_eq!(ended, then, "{t:?} goes on with a turn that ended: {after}");
+            }
+        }
+        for (_, _, which, ended, _) in came {
+            self.joined.insert(which, ended);
+        }
+        self.places = now;
+    }
+
     fn compare_cores(&mut self, after: &str) {
         let cored = self.cored();
         let (j, hw) = (&cored.joined, &cored.hw);
@@ -7708,6 +7800,22 @@ impl World {
             wanted.sort_unstable();
             let wanted: Vec<u64> = wanted.into_iter().map(|(_, t)| t).collect();
             assert_eq!(queue, wanted, "the queue of ready threads: {ctx}");
+            for id in (0..OBJS as u16).map(ObjId) {
+                if j.caps().obj_view(id).unwrap().kind == Some(Kind::Thread) {
+                    let had = j.caps().had_turn(id);
+                    let kernels = self.kernel.had_turn(self.headers[&id.0]).unwrap();
+                    assert_eq!(kernels, had, "{id:?} had its turn: {ctx}");
+                    HAD_TURN.set(HAD_TURN.get() + u64::from(had));
+                    // The Reply object it waits at leads on to the one
+                    // through which the time came to it.
+                    if let (true, Some(Wait::Answering { reply, .. })) = (had, j.caps().wait_of(id))
+                    {
+                        let outer = j.caps().lent_through(reply.0).and_then(|(_, o)| o);
+                        let between = u64::from(outer.is_some());
+                        HAD_TURN_BETWEEN.set(HAD_TURN_BETWEEN.get() + between);
+                    }
+                }
+            }
             let level = |t: Option<ObjId>| t.and_then(|t| j.caps().priority_of(t)).map(|p| p.0);
             let head = j.caps().head_of(core as u8);
             if level(j.running(core)) > level(head) && head.is_some() {
@@ -8113,6 +8221,7 @@ impl World {
             panic!("the joined model's invariants broke after {what}: {broken:?}");
         }
         self.compare_cores(what);
+        self.compare_turns(what);
     }
 
     /// A core answers the records that wait for it. Whether any did.
@@ -18878,6 +18987,270 @@ fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
     );
 }
 
+/// A world with queues in which the second thread, with its time on
+/// `core`, has called the first, which has no time of its own and so
+/// runs there on the second's. The call has a deadline. The third
+/// thread's time is on `third`, which runs it.
+fn lent_among_queues(core: u8, third: u8) -> (Box<World>, [SlotRef; 3], SlotRef) {
+    let (mut w, a, _, c, d) = run_world();
+    trap_page(&mut w, a, d, Some(false));
+    w.cored_mut().traps = true;
+    let times = [slot(a, 2), slot(a, 3), slot(c, 4)];
+    for (time, on) in [(times[1], core), (times[2], third)] {
+        w.cored_mut().on = Some(on);
+        let op = Op::Configure(S::sched_control_slot(), time, true);
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    w.cored_mut().on = None;
+    w.keep_queues();
+    let recv = Op::RecvUntil(here(0), here(1), u64::MAX);
+    assert_eq!(by(&mut w, 0, recv), JoinOutcome::Done);
+    let core = usize::from(core);
+    for looks in [0, core, usize::from(third)] {
+        w.take(looks);
+    }
+    assert_eq!(
+        by(&mut w, core, Op::UnbindSched(times[0])),
+        JoinOutcome::Done
+    );
+    let until = w.kernel.now() + 1000;
+    let call = Op::CallUntil(here(0), until);
+    assert_eq!(by(&mut w, core, call), JoinOutcome::Done);
+    let server = object(&w, slot(a, 0));
+    assert_eq!(w.cored().joined.running(core), Some(server));
+    (w, times, slot(c, 3))
+}
+
+/// Give threads their levels, by the most of the thread that has or
+/// lent `time`.
+fn raise(w: &mut World, time: SlotRef, to: &[(SlotRef, u8)]) {
+    let caller = slot(time.cnode, 1);
+    let most = Op::SetSchedPriority(S::sched_control_slot(), time, 0, 63);
+    let levels = to
+        .iter()
+        .map(|(t, level)| Op::SetPriority(*t, *level, caller));
+    for op in std::iter::once(most).chain(levels) {
+        while w.cored().joined.running(0).is_none() {
+            assert!(w.take(0));
+        }
+        assert_eq!(by(w, 0, op), JoinOutcome::Done);
+    }
+}
+
+/// A caller whose budget ends while the server runs on it has had its
+/// turn: when the answer comes it joins behind the others of its
+/// level, or one that calls without a pause would keep the core. One
+/// whose budget goes on goes on with its turn (kernel spec §8.3).
+#[test]
+fn a_budget_that_ends_while_it_is_lent_ends_the_callers_turn() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        // A server of the callers' level goes behind the others there
+        // itself, and that is the turn.
+        let cases = [(5, 5, false), (10, 5, true), (25, 5, true), (10, 0, false)];
+        for (runs, level, ended) in cases {
+            let (mut w, times, third) = lent_among_queues(0, 0);
+            let a = times[0].cnode;
+            let (server, caller) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+            let third = object(&w, third);
+            let on = |w: &mut World, t: ObjId| {
+                for _ in 0..4 {
+                    match w.cored().joined.running(0) {
+                        Some(it) if it == t => return,
+                        Some(_) => assert!(w.yield_core(0)),
+                        None => assert!(w.take(0)),
+                    }
+                }
+                panic!("core 0 never came to the thread");
+            };
+            raise(&mut w, times[1], &[(slot(a, 0), level)]);
+            let words = Op::ConfigureBudget(S::sched_control_slot(), times[1], 10, 10, 0);
+            assert_eq!(by(&mut w, 0, words), JoinOutcome::Done);
+            on(&mut w, server);
+            for _ in 0..runs / 5 {
+                w.advance(5);
+                w.expire(0);
+                on(&mut w, server);
+            }
+            assert_eq!(w.model.had_turn(caller), ended, "after {runs}");
+            let answer = Op::ReplyRecv(here(1), here(0), u64::MAX, None);
+            assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+            if w.cored().joined.running(0).is_none() {
+                assert!(w.take(0));
+            }
+            let next = if ended { third } else { caller };
+            assert_eq!(w.cored().joined.running(0), Some(next), "after {runs}");
+            on(&mut w, caller);
+            assert!(!w.model.had_turn(caller));
+            w.settle();
+        }
+    }
+}
+
+/// Shared time is shared alike, whatever each does with it: one thread
+/// calls a server without a pause, another only computes, each with a
+/// budget as long as its period. Many slices end in the server, and
+/// neither thread is ahead by more than a slice and what the server
+/// takes past the ends of them.
+#[test]
+fn one_that_calls_without_a_pause_gets_no_more_than_one_that_computes() {
+    const SLICE: u64 = 40;
+    for seed in 1..=8u64 {
+        BY_TRAPS.set(seed % 2 == 0);
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, times, third) = lent_among_queues(0, 0);
+        let a = times[0].cnode;
+        let control = S::sched_control_slot();
+        for time in [times[1], times[2]] {
+            let words = Op::ConfigureBudget(control, time, SLICE, SLICE, 0);
+            assert_eq!(by(&mut w, 0, words), JoinOutcome::Done);
+            if w.cored().joined.running(0).is_none() {
+                assert!(w.take(0));
+            }
+        }
+        // Of the callers' level, or above.
+        let level = if seed > 4 { 5 } else { 0 };
+        raise(&mut w, times[1], &[(slot(a, 0), level)]);
+        let (server, caller) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+        let (one, other) = (object(&w, times[1]), object(&w, times[2]));
+        let third = object(&w, third);
+        let ran = |w: &World, s| w.model.ran_on(s).unwrap().0;
+        let start = [one, other].map(|s| ran(&w, s));
+        // The more of the time is the server's, the more slices end there.
+        // An answer is short beside a slice (kernel spec §8.3 point 7).
+        let served = 1 + seed % 2;
+        for step in 0..800 {
+            match w.cored().joined.running(0) {
+                None => assert!(w.take(0)),
+                Some(t) if t == server && rng.below(4) as u64 >= served => {
+                    let answer = Op::ReplyRecv(here(1), here(0), u64::MAX, None);
+                    assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+                }
+                Some(t) if t == caller && rng.chance(80) => {
+                    let call = Op::CallUntil(here(0), u64::MAX);
+                    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+                }
+                Some(t) => {
+                    assert!([server, caller, third].contains(&t));
+                    w.advance(1 + rng.below(3) as u64);
+                    w.expire(0);
+                }
+            }
+            let [its, others] = [(one, 0), (other, 1)].map(|(s, k)| ran(&w, s) - start[k]);
+            // What the server takes past the end of a slice is on top.
+            let most = SLICE + others.max(its) / 4;
+            assert!(
+                its.abs_diff(others) <= most,
+                "step {step}: {its} and {others}"
+            );
+        }
+        assert!(ran(&w, other) - start[1] > 5 * SLICE);
+        w.settle();
+    }
+    // The rule of `compare_turns` was asked, and both ways.
+    assert!(FIRST_AGAIN.get() > 20 && HAD_TURN.get() > 20);
+}
+
+/// The same through two servers: the one in the middle has had its
+/// turn as well, and each joins behind the others of its level when
+/// its own answer comes.
+#[test]
+fn a_budget_that_ends_two_calls_down_ends_both_callers_turns() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        // The levels of the two servers, and who runs after each answer.
+        let cases = [
+            (false, (5, 6), [true, true]),
+            (true, (5, 6), [true, false]),
+            (true, (0, 6), [false, true]),
+            (true, (0, 0), [true, true]),
+        ];
+        for (ended, levels, goes_on) in cases {
+            let (mut w, times, third) = lent_among_queues(0, 0);
+            let (a, c) = (times[0].cnode, third.cnode);
+            let caller = object(&w, slot(a, 1));
+            let middle = object(&w, slot(a, 0));
+            let last = object(&w, third);
+            let on = |w: &mut World, t: ObjId| {
+                for _ in 0..5 {
+                    match w.cored().joined.running(0) {
+                        Some(it) if it == t => return,
+                        Some(_) => assert!(w.yield_core(0)),
+                        None => assert!(w.take(0)),
+                    }
+                }
+                panic!("core 0 never came to the thread");
+            };
+            let done = |w: &mut World, t: ObjId, op: Op| {
+                on(w, t);
+                assert_eq!(by(w, 0, op), JoinOutcome::Done);
+            };
+            // The third thread serves the first at an endpoint of its
+            // own, and gives its time to a fourth.
+            let free: Vec<SlotRef> = (0..8)
+                .map(|i| slot(c, i))
+                .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+                .collect();
+            let (ep, other) = (free[0], free[1]);
+            for (kind, dst) in [(Kind::Endpoint, ep), (Kind::Thread, other)] {
+                let make = Op::Retype {
+                    untyped: S::BOOT_UNTYPED_SLOT,
+                    kind,
+                    bits: 0,
+                    dsts: vec![dst],
+                };
+                done(&mut w, middle, make);
+            }
+            let there = through(3, ep.index);
+            done(&mut w, last, Op::RecvUntil(there, here(2), u64::MAX));
+            for op in [
+                Op::UnbindSched(times[2]),
+                Op::SetSpace(other, slot(a, 4)),
+                Op::SetRoot(other, slot(a, 5), 1000),
+                Op::BindSched(other, times[2]),
+                Op::Resume(other),
+                Op::ConfigureBudget(S::sched_control_slot(), times[1], 10, 10, 0),
+                Op::CallUntil(there, u64::MAX),
+            ] {
+                done(&mut w, middle, op);
+            }
+            let other = object(&w, other);
+            raise(
+                &mut w,
+                times[1],
+                &[(slot(a, 0), levels.0), (third, levels.1)],
+            );
+            on(&mut w, last);
+            assert_eq!(w.model.sched_of(last), Some(object(&w, times[1])));
+            w.advance(5);
+            w.expire(0);
+            if ended {
+                on(&mut w, last);
+                w.advance(5);
+                w.expire(0);
+            }
+            let had = [caller, middle, last].map(|t| w.model.had_turn(t));
+            let [first, second] = [0, levels.0].map(|l| ended && l != levels.1);
+            assert_eq!(had, [first, second, false]);
+            let answers = [
+                (last, here(2), there, middle),
+                (middle, here(1), here(0), caller),
+            ];
+            for ((server, reply, ep, back), goes_on) in answers.into_iter().zip(goes_on) {
+                on(&mut w, server);
+                let answer = Op::ReplyRecv(reply, ep, u64::MAX, None);
+                assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+                if w.cored().joined.running(0).is_none() {
+                    assert!(w.take(0));
+                }
+                let next = if goes_on { back } else { other };
+                assert_eq!(w.cored().joined.running(0), Some(next));
+            }
+            w.settle();
+        }
+    }
+}
+
 /// The walk with receivers bound to a notification, by traps: the
 /// receives, the waits and the signals are traps.
 #[test]
@@ -19061,7 +19434,8 @@ fn pairs_step(w: &mut World, rng: &mut Rng) -> bool {
         of(s).is_some_and(|c| w.model.obj_view(c.obj).is_ok_and(|o| o.sched.is_some()))
     };
     let small = [1, 2, 3, 5][rng.below(4)];
-    let words = (small, small + [2, 5, 9, 25][rng.below(4)]);
+    // Shared time is a budget as long as its period.
+    let words = (small, small + [0, 5, 9, 25][rng.below(4)]);
     let on = w.model.now() as u8 % CORES as u8;
     let op = match rng.below(20) {
         0 => Op::SetSecond(control, first, None),
@@ -20167,7 +20541,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             w.owe_at_most(seed % 4);
             for (k, time) in (0u8..).zip([slot(a, 2), slot(a, 3), slot(c, 4)]) {
                 let core = if (seed / 2) % 2 == 0 { k } else { 0 };
-                let op = Op::ConfigureBudget(S::sched_control_slot(), time, 5, 30, core);
+                let period = if seed % 3 == 0 { 5 } else { 30 };
+                let op = Op::ConfigureBudget(S::sched_control_slot(), time, 5, period, core);
                 assert_eq!(w.apply(&op), Ok(true));
             }
         }
@@ -21435,8 +21810,14 @@ fn pairs_lent_among_three_cores_go_alike_in_both() {
     LEVELS_TOO.set(true);
     deadline_walk(false, false, false, (true, false));
     let seen = PAIRS_SEEN.get();
-    println!("pairs: {seen:?}");
+    println!(
+        "pairs: {seen:?}, had their turn: {}, of them in the middle {}, first again {}",
+        HAD_TURN.get(),
+        HAD_TURN_BETWEEN.get(),
+        FIRST_AGAIN.get()
+    );
     assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
+    assert!(HAD_TURN.get() > 100);
 }
 
 fn budget_walk() {

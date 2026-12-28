@@ -3,9 +3,11 @@
 
 use crate::v2::{
     fill_rule, group_flags, validate_affine_transform, validate_clip, validate_coord,
-    validate_fill_verbs, validate_group_transform, validate_nonneg_coord, validate_opacity,
-    validate_pos_dim, validate_text_params, validate_texture_xf_transform, ByteCursor, FillPaint,
-    MAX_FILL_POINTS, MAX_FILL_VERBS, MAX_TEXT_RUN_BYTES,
+    validate_fill_verbs, validate_glyph_run, validate_group_transform, validate_nonneg_coord,
+    validate_opacity, validate_pos_dim, validate_text_params, validate_texture_persp_homography,
+    validate_texture_xf_transform, validate_uv_rect, ByteCursor, FillPaint, GlyphInstance,
+    GLYPH_INSTANCE_LEN, GLYPH_RUN_HEADER_LEN, MAX_FILL_POINTS, MAX_FILL_VERBS,
+    MAX_GLYPH_RUN_GLYPHS, MAX_TEXT_RUN_BYTES, NODE_SET_TEXTURE_PERSP_LEN,
 };
 use crate::{
     rd_f32, rd_i32, rd_u16, rd_u32, rd_u64, rd_u8, WireError, MAX_CLIPBOARD_BYTES,
@@ -31,6 +33,51 @@ pub mod op {
     pub const NODE_SET_FILL_TRANSFORM: u16 = 0x0018;
     pub const NODE_SET_TEXTURE_XF: u16 = 0x0019;
     pub const NODE_SET_TEXT_RUN: u16 = 0x001A;
+
+    // FEN1 Part 3 scenegraph ops (gated by FEATURE_GLYPH_RUN / FEATURE_TEXTURE_PERSP).
+    pub const NODE_SET_GLYPH_RUN: u16 = 0x001B;
+    pub const NODE_SET_TEXTURE_PERSP: u16 = 0x001C;
+}
+
+/// Fixed header length of `op::SLOT_UPDATE_REGION` inside `tag::OP`
+/// (`op:u16 + slot_id:u32 + x:u32 + y:u32 + width:u32 + height:u32 + format:u8 + plen:u32`).
+const SLOT_UPDATE_REGION_HEADER_LEN: usize = 27;
+
+/// Maximum pixel payload bytes in `op::SLOT_UPDATE_REGION` so the framed `tag::OP` record
+/// (`1 B tag + 27 B header + pixels.len()`) stays within `MAX_RECORD_BYTES` (`16_777_188` B).
+const MAX_SLOT_UPDATE_REGION_PIXELS: usize =
+    MAX_RECORD_BYTES - (1 + SLOT_UPDATE_REGION_HEADER_LEN);
+
+fn validate_slot_update_region_header(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Result<usize, WireError> {
+    let bpp = usize::try_from(format.bytes_per_pixel())
+        .map_err(|_| WireError::Overflow("region bpp"))?;
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|p| p.checked_mul(bpp))
+        .ok_or(WireError::Overflow("region w * h * bpp"))?;
+    if width == 0 || width > MAX_SURFACE_DIM || height == 0 || height > MAX_SURFACE_DIM {
+        return Err(WireError::InvalidField("region dimension out of range"));
+    }
+    let _ = x
+        .checked_add(width)
+        .ok_or(WireError::Overflow("region x + width"))?;
+    let _ = y
+        .checked_add(height)
+        .ok_or(WireError::Overflow("region y + height"))?;
+    if expected > MAX_SLOT_UPDATE_REGION_PIXELS {
+        let record_len = (1usize + SLOT_UPDATE_REGION_HEADER_LEN)
+            .checked_add(expected)
+            .ok_or(WireError::Overflow("SLOT_UPDATE_REGION size"))?;
+        return Err(WireError::RecordLength(record_len));
+    }
+    Ok(expected)
 }
 
 /// Standard pointer shapes named in [`Cursor::hint`].
@@ -46,7 +93,7 @@ pub mod cursor_hint {
     pub const LAST: u8 = NO;
 }
 
-/// Fixed 32-bit uncompressed pixel formats permitted in `ShmSurface` and `SceneOp`.
+/// Uncompressed pixel formats permitted in `SceneOp` (32-bit formats also in `ShmSurface`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PixelFormat {
@@ -54,6 +101,8 @@ pub enum PixelFormat {
     Rgba8 = 2,
     Xrgb8 = 3,
     Xbgr8 = 4,
+    /// Single-channel 8-bit coverage mask (1 B/px; glyph atlases only, rejected on `ShmSurface`).
+    R8 = 5,
 }
 
 impl PixelFormat {
@@ -63,12 +112,16 @@ impl PixelFormat {
             2 => Some(Self::Rgba8),
             3 => Some(Self::Xrgb8),
             4 => Some(Self::Xbgr8),
+            5 => Some(Self::R8),
             _ => None,
         }
     }
 
     pub const fn bytes_per_pixel(self) -> u32 {
-        4
+        match self {
+            Self::Bgra8 | Self::Rgba8 | Self::Xrgb8 | Self::Xbgr8 => 4,
+            Self::R8 => 1,
+        }
     }
 }
 
@@ -201,6 +254,9 @@ pub struct ShmSurfaceDesc {
 
 impl ShmSurfaceDesc {
     pub fn validate(&self) -> Result<usize, WireError> {
+        if matches!(self.format, PixelFormat::R8) {
+            return Err(WireError::InvalidField("unsupported ShmSurface pixel format"));
+        }
         if self.width == 0 || self.width > MAX_SURFACE_DIM {
             return Err(WireError::InvalidField("ShmSurface width out of bounds"));
         }
@@ -314,6 +370,7 @@ impl ShmSurfaceDesc {
         let stride = rd_u32(b, 12)?;
         let fmt_byte = rd_u8(b, 16)?;
         let format = PixelFormat::from_u8(fmt_byte)
+            .filter(|f| !matches!(f, PixelFormat::R8))
             .ok_or(WireError::InvalidField("unsupported ShmSurface pixel format"))?;
         let dmg_x = rd_u32(b, 20)?;
         let dmg_y = rd_u32(b, 24)?;
@@ -483,20 +540,43 @@ pub enum SceneOp {
         rgba: [u8; 4],
         text: String,
     },
+    NodeSetGlyphRun {
+        node_id: u32,
+        x: f32,
+        y: f32,
+        atlas_slot_id: u32,
+        atlas_width: u32,
+        atlas_height: u32,
+        rgba: [u8; 4],
+        glyphs: Vec<GlyphInstance>,
+    },
+    NodeSetTexturePersp {
+        node_id: u32,
+        slot_id: u32,
+        homography: [f32; 9],
+        uv_rect: [f32; 4],
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+    },
 }
 
 impl SceneOp {
     pub fn validate(&self) -> Result<(), WireError> {
         match self {
-            Self::SlotSetBlob { width, height, .. } => {
+            Self::SlotSetBlob {
+                width,
+                height,
+                format,
+                ..
+            } => {
                 if *width == 0 || *width > MAX_SURFACE_DIM || *height == 0 || *height > MAX_SURFACE_DIM
                 {
                     return Err(WireError::InvalidField("blob slot dimension out of range"));
                 }
                 let bytes = u64::from(*width)
                     .checked_mul(u64::from(*height))
-                    .and_then(|p| p.checked_mul(4))
-                    .ok_or(WireError::Overflow("blob slot w * h * 4"))?;
+                    .and_then(|p| p.checked_mul(u64::from(format.bytes_per_pixel())))
+                    .ok_or(WireError::Overflow("blob slot w * h * bpp"))?;
                 let max_bytes = u64::try_from(MAX_SURFACE_BYTES)
                     .map_err(|_| WireError::Overflow("MAX_SURFACE_BYTES"))?;
                 if bytes > max_bytes {
@@ -505,21 +585,17 @@ impl SceneOp {
             }
             Self::SlotClear { .. } | Self::NodeClear { .. } => {}
             Self::SlotUpdateRegion {
+                x,
+                y,
                 width,
                 height,
+                format,
                 pixels,
                 ..
             } => {
-                if *width == 0 || *width > MAX_SURFACE_DIM || *height == 0 || *height > MAX_SURFACE_DIM
-                {
-                    return Err(WireError::InvalidField("region dimension out of range"));
-                }
-                let expected = usize::try_from(*width)
-                    .ok()
-                    .and_then(|w| usize::try_from(*height).ok().and_then(|h| w.checked_mul(h)))
-                    .and_then(|p| p.checked_mul(4))
-                    .ok_or(WireError::Overflow("region w * h * 4"))?;
-                if expected > MAX_RECORD_BYTES || pixels.len() != expected {
+                let expected =
+                    validate_slot_update_region_header(*x, *y, *width, *height, *format)?;
+                if pixels.len() != expected {
                     return Err(WireError::LengthMismatch {
                         expected,
                         actual: pixels.len(),
@@ -622,14 +698,11 @@ impl SceneOp {
                 validate_texture_xf_transform(transform)?;
                 validate_pos_dim(*w, "texture_xf w out of bounds")?;
                 validate_pos_dim(*h, "texture_xf h out of bounds")?;
-                for &u in uv_rect {
-                    if !u.is_finite() || !(0.0..=1.0).contains(&u) {
-                        return Err(WireError::InvalidField("texture_xf uv_rect out of [0, 1]"));
-                    }
-                }
-                if uv_rect[0] > uv_rect[2] || uv_rect[1] > uv_rect[3] {
-                    return Err(WireError::InvalidField("inverted texture_xf uv_rect"));
-                }
+                validate_uv_rect(
+                    uv_rect,
+                    "texture_xf uv_rect out of [0, 1]",
+                    "inverted texture_xf uv_rect",
+                )?;
                 validate_opacity(*opacity)?;
                 validate_clip(*clip)?;
             }
@@ -645,6 +718,32 @@ impl SceneOp {
                 validate_coord(*x, "text run x out of bounds")?;
                 validate_coord(*y, "text run y out of bounds")?;
                 validate_text_params(*font_id, *size_px, *weight, text)?;
+            }
+            Self::NodeSetGlyphRun {
+                x,
+                y,
+                atlas_width,
+                atlas_height,
+                glyphs,
+                ..
+            } => {
+                validate_glyph_run(*x, *y, *atlas_width, *atlas_height, glyphs)?;
+            }
+            Self::NodeSetTexturePersp {
+                homography,
+                uv_rect,
+                opacity,
+                clip,
+                ..
+            } => {
+                validate_texture_persp_homography(homography)?;
+                validate_uv_rect(
+                    uv_rect,
+                    "texture_persp uv_rect out of [0, 1]",
+                    "inverted texture_persp uv_rect",
+                )?;
+                validate_opacity(*opacity)?;
+                validate_clip(*clip)?;
             }
         }
         Ok(())
@@ -684,7 +783,7 @@ impl SceneOp {
                 let plen = u32::try_from(pixels.len())
                     .map_err(|_| WireError::Overflow("region pixel len"))?;
                 let total = 1usize
-                    .checked_add(27)
+                    .checked_add(SLOT_UPDATE_REGION_HEADER_LEN)
                     .and_then(|n| n.checked_add(pixels.len()))
                     .ok_or(WireError::Overflow("SLOT_UPDATE_REGION size"))?;
                 if total > MAX_RECORD_BYTES {
@@ -994,6 +1093,86 @@ impl SceneOp {
                 out.extend_from_slice(&text_len.to_le_bytes());
                 out.extend_from_slice(text.as_bytes());
             }
+            Self::NodeSetGlyphRun {
+                node_id,
+                x,
+                y,
+                atlas_slot_id,
+                atlas_width,
+                atlas_height,
+                rgba,
+                glyphs,
+            } => {
+                let glyph_count = u32::try_from(glyphs.len())
+                    .map_err(|_| WireError::Overflow("glyph run count"))?;
+                let glyph_bytes = glyphs
+                    .len()
+                    .checked_mul(GLYPH_INSTANCE_LEN)
+                    .ok_or(WireError::Overflow("NODE_SET_GLYPH_RUN glyph bytes"))?;
+                let body_len = GLYPH_RUN_HEADER_LEN
+                    .checked_add(glyph_bytes)
+                    .ok_or(WireError::Overflow("NODE_SET_GLYPH_RUN body len"))?;
+                let total = 1usize
+                    .checked_add(body_len)
+                    .ok_or(WireError::Overflow("NODE_SET_GLYPH_RUN record len"))?;
+                if total > MAX_RECORD_BYTES {
+                    return Err(WireError::RecordLength(total));
+                }
+                out.reserve(body_len);
+                out.extend_from_slice(&op::NODE_SET_GLYPH_RUN.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(&atlas_slot_id.to_le_bytes());
+                out.extend_from_slice(&atlas_width.to_le_bytes());
+                out.extend_from_slice(&atlas_height.to_le_bytes());
+                out.extend_from_slice(rgba);
+                out.extend_from_slice(&glyph_count.to_le_bytes());
+                for g in glyphs {
+                    out.extend_from_slice(&g.dx.to_le_bytes());
+                    out.extend_from_slice(&g.dy.to_le_bytes());
+                    out.extend_from_slice(&g.atlas_u.to_le_bytes());
+                    out.extend_from_slice(&g.atlas_v.to_le_bytes());
+                    out.extend_from_slice(&g.atlas_w.to_le_bytes());
+                    out.extend_from_slice(&g.atlas_h.to_le_bytes());
+                    out.extend_from_slice(&g.bearing_x.to_le_bytes());
+                    out.extend_from_slice(&g.bearing_y.to_le_bytes());
+                }
+            }
+            Self::NodeSetTexturePersp {
+                node_id,
+                slot_id,
+                homography,
+                uv_rect,
+                opacity,
+                clip,
+            } => {
+                out.reserve(NODE_SET_TEXTURE_PERSP_LEN);
+                out.extend_from_slice(&op::NODE_SET_TEXTURE_PERSP.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                out.extend_from_slice(&slot_id.to_le_bytes());
+                for v in homography {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in uv_rect {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&opacity.to_le_bytes());
+                match clip {
+                    Some(c) => {
+                        out.push(1);
+                        for v in c {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    None => {
+                        out.push(0);
+                        for _ in 0..4 {
+                            out.extend_from_slice(&0.0f32.to_le_bytes());
+                        }
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -1039,12 +1218,14 @@ impl SceneOp {
                 }
             }
             op::SLOT_UPDATE_REGION => {
-                if b.len() < 27 {
+                if b.len() < SLOT_UPDATE_REGION_HEADER_LEN {
                     return Err(WireError::Truncated {
-                        expected: 27,
+                        expected: SLOT_UPDATE_REGION_HEADER_LEN,
                         actual: b.len(),
                     });
                 }
+                let x = rd_u32(b, 6)?;
+                let y = rd_u32(b, 10)?;
                 let width = rd_u32(b, 14)?;
                 let height = rd_u32(b, 18)?;
                 let fmt_byte = rd_u8(b, 22)?;
@@ -1052,18 +1233,21 @@ impl SceneOp {
                     .ok_or(WireError::InvalidField("invalid pixel format"))?;
                 let plen_u32 = rd_u32(b, 23)?;
                 let plen = usize::try_from(plen_u32).map_err(|_| WireError::Overflow("plen"))?;
-                let expected_pixels = usize::try_from(width)
-                    .ok()
-                    .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-                    .and_then(|p| p.checked_mul(4))
-                    .ok_or(WireError::Overflow("region w * h * 4"))?;
+                let expected_pixels =
+                    validate_slot_update_region_header(x, y, width, height, format)?;
+                if plen > MAX_SLOT_UPDATE_REGION_PIXELS {
+                    let record_len = (1usize + SLOT_UPDATE_REGION_HEADER_LEN)
+                        .checked_add(plen)
+                        .ok_or(WireError::Overflow("SLOT_UPDATE_REGION size"))?;
+                    return Err(WireError::RecordLength(record_len));
+                }
                 if plen != expected_pixels {
                     return Err(WireError::LengthMismatch {
                         expected: expected_pixels,
                         actual: plen,
                     });
                 }
-                let expected_total = 27usize
+                let expected_total = SLOT_UPDATE_REGION_HEADER_LEN
                     .checked_add(plen)
                     .ok_or(WireError::Overflow("SLOT_UPDATE_REGION len"))?;
                 if b.len() != expected_total {
@@ -1073,7 +1257,7 @@ impl SceneOp {
                     });
                 }
                 let pixels = b
-                    .get(27..expected_total)
+                    .get(SLOT_UPDATE_REGION_HEADER_LEN..expected_total)
                     .ok_or(WireError::Truncated {
                         expected: expected_total,
                         actual: b.len(),
@@ -1081,8 +1265,8 @@ impl SceneOp {
                     .to_vec();
                 Self::SlotUpdateRegion {
                     slot_id: rd_u32(b, 2)?,
-                    x: rd_u32(b, 6)?,
-                    y: rd_u32(b, 10)?,
+                    x,
+                    y,
                     width,
                     height,
                     format,
@@ -1465,6 +1649,97 @@ impl SceneOp {
                     y,
                     rgba,
                     text: text_str.to_owned(),
+                }
+            }
+            op::NODE_SET_GLYPH_RUN => {
+                if b.len() < GLYPH_RUN_HEADER_LEN {
+                    return Err(WireError::Truncated {
+                        expected: GLYPH_RUN_HEADER_LEN,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let x = cur.read_f32()?;
+                let y = cur.read_f32()?;
+                let atlas_slot_id = cur.read_u32()?;
+                let atlas_width = cur.read_u32()?;
+                let atlas_height = cur.read_u32()?;
+                let rgba = cur.read_rgba()?;
+                let glyph_count_u32 = cur.read_u32()?;
+                let glyph_count = usize::try_from(glyph_count_u32)
+                    .map_err(|_| WireError::Overflow("glyph run count"))?;
+                if glyph_count > MAX_GLYPH_RUN_GLYPHS {
+                    return Err(WireError::InvalidField(
+                        "glyph count exceeds MAX_GLYPH_RUN_GLYPHS",
+                    ));
+                }
+                let glyph_bytes = glyph_count
+                    .checked_mul(GLYPH_INSTANCE_LEN)
+                    .ok_or(WireError::Overflow("NODE_SET_GLYPH_RUN glyph bytes"))?;
+                let expected = GLYPH_RUN_HEADER_LEN
+                    .checked_add(glyph_bytes)
+                    .ok_or(WireError::Overflow("NODE_SET_GLYPH_RUN len"))?;
+                if b.len() != expected {
+                    return Err(WireError::LengthMismatch {
+                        expected,
+                        actual: b.len(),
+                    });
+                }
+                let mut glyphs = Vec::with_capacity(glyph_count);
+                for _ in 0..glyph_count {
+                    glyphs.push(GlyphInstance {
+                        dx: cur.read_f32()?,
+                        dy: cur.read_f32()?,
+                        atlas_u: cur.read_u32()?,
+                        atlas_v: cur.read_u32()?,
+                        atlas_w: cur.read_u32()?,
+                        atlas_h: cur.read_u32()?,
+                        bearing_x: cur.read_f32()?,
+                        bearing_y: cur.read_f32()?,
+                    });
+                }
+                cur.finish()?;
+                Self::NodeSetGlyphRun {
+                    node_id,
+                    x,
+                    y,
+                    atlas_slot_id,
+                    atlas_width,
+                    atlas_height,
+                    rgba,
+                    glyphs,
+                }
+            }
+            op::NODE_SET_TEXTURE_PERSP => {
+                if b.len() != NODE_SET_TEXTURE_PERSP_LEN {
+                    return Err(WireError::LengthMismatch {
+                        expected: NODE_SET_TEXTURE_PERSP_LEN,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let slot_id = cur.read_u32()?;
+                let homography = cur.read_f32_array::<9>()?;
+                let uv_rect = cur.read_f32_array::<4>()?;
+                let opacity = cur.read_f32()?;
+                let has_clip = cur.read_u8()?;
+                let clip_raw = cur.read_f32_array::<4>()?;
+                if has_clip > 1 {
+                    return Err(WireError::InvalidField("has_clip must be 0 or 1"));
+                }
+                let clip = if has_clip == 1 { Some(clip_raw) } else { None };
+                cur.finish()?;
+                Self::NodeSetTexturePersp {
+                    node_id,
+                    slot_id,
+                    homography,
+                    uv_rect,
+                    opacity,
+                    clip,
                 }
             }
             _ => return Err(WireError::InvalidField("unsupported SceneOp opcode")),

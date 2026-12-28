@@ -1,7 +1,7 @@
 //! FEN1 v2 retained scenegraph translation (`NODE_SET_RECT_ROUNDED`, `NODE_SET_GROUP`,
 //! `NODE_PLACE`, `NODE_SET_FILL`, `NODE_SET_FILL_TRANSFORM`, `NODE_SET_TEXTURE_XF`,
-//! `NODE_SET_TEXT_RUN`), IEC 61966-2-1 sRGB-to-linear conversion, and per-window
-//! retained node/group cap and tree-invariant tracking.
+//! `NODE_SET_TEXT_RUN`, `NODE_SET_GLYPH_RUN`, `NODE_SET_TEXTURE_PERSP`), IEC 61966-2-1
+//! sRGB-to-linear conversion, and per-window retained node/group cap and tree-invariant tracking.
 
 use std::collections::HashMap;
 
@@ -36,7 +36,7 @@ pub fn srgb_byte_to_linear(byte: u8) -> f32 {
 /// Convert sRGB RGBA8 (`[r, g, b, a]`, straight alpha) into Fresco's linear RGB
 /// with straight linear alpha `[r_lin, g_lin, b_lin, a]`.
 ///
-/// Used for `RectParams`, `FillPaint::Solid`, and `TextRunInstallPayload`.
+/// Used for `RectParams`, `FillPaint::Solid`, `TextRunInstallPayload`, and `GlyphRunParams`.
 #[inline]
 pub fn srgb_to_linear_rgba(rgba: [u8; 4]) -> [f32; 4] {
     [
@@ -128,7 +128,9 @@ pub enum NodeKind {
     Rect,
     Fill,
     TextureXf,
+    TexturePersp,
     TextRun,
+    GlyphRun,
     Group,
 }
 

@@ -16,17 +16,24 @@ use peregrinus_bridge::{
 };
 use peregrinus_manifest::{ManifestError, PeregrinusManifest};
 use peregrinus_wire::{
-    FrameBegin, GuestMessage, HostMessage, PixelFormat, SceneOp, WindowHeader, WireError,
-    FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_POPUPS, FEATURE_SCENE_V2,
+    FrameBegin, GlyphInstance as WireGlyphInstance, GuestMessage, HostMessage, PixelFormat,
+    SceneOp, WindowHeader, WireError, COLOR_ATLAS_SLOT_XOR, FEATURE_APPEARANCE, FEATURE_APP_MENU,
+    FEATURE_GLYPH_RUN, FEATURE_POPUPS, FEATURE_SCENE_V2, FEATURE_TEXTURE_PERSP, GLYPH_COLOR_FLAG,
 };
 use sha2::{Digest, Sha256};
 
 use crate::mock_frescod::{DecodedFrescoOp, MockFrescod, MockFrescodConfig, RecordedFrescoOp};
 use crate::tokens::{approx_rgba, is_forbidden_win_blue_f32, token};
 
-/// All four FEN1 v2 feature bits combined.
+/// All four FEN1 v2 feature bits combined (`0x78`).
 pub const ALL_V2_FEATURES: u32 =
     FEATURE_SCENE_V2 | FEATURE_APPEARANCE | FEATURE_APP_MENU | FEATURE_POPUPS;
+
+/// Part 3 FEN1 feature bits (`FEATURE_TEXTURE_PERSP | FEATURE_GLYPH_RUN`, `0x180`).
+pub const PART3_FEATURES: u32 = FEATURE_TEXTURE_PERSP | FEATURE_GLYPH_RUN;
+
+/// All FEN1 v2 + Part 3 feature bits combined (`0x1F8`).
+pub const ALL_V2_PART3_FEATURES: u32 = ALL_V2_FEATURES | PART3_FEATURES;
 
 /// Construct a [`FrescoBridgeConfig`] using struct update syntax so any future
 /// defaulted fields added by Wave 1 never break compilation.
@@ -131,6 +138,204 @@ pub fn make_solid_slot_blob(
         format: PixelFormat::Rgba8,
     };
     (blob, op)
+}
+
+/// Build an R8 (1 B/px) glyph atlas blob with uniform `coverage` and matching `SlotSetBlob`.
+pub fn make_r8_atlas_blob(
+    slot_id: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    coverage: u8,
+) -> (Vec<u8>, SceneOp) {
+    let len = (atlas_w as usize) * (atlas_h as usize);
+    make_r8_atlas_blob_bytes(slot_id, atlas_w, atlas_h, vec![coverage; len])
+}
+
+/// Build an R8 (1 B/px) glyph atlas `SlotSetBlob` from explicit pixel bytes.
+pub fn make_r8_atlas_blob_bytes(
+    slot_id: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    pixels: Vec<u8>,
+) -> (Vec<u8>, SceneOp) {
+    let sha256: [u8; 32] = Sha256::digest(&pixels).into();
+    let op = SceneOp::SlotSetBlob {
+        slot_id,
+        sha256,
+        width: atlas_w,
+        height: atlas_h,
+        format: PixelFormat::R8,
+    };
+    (pixels, op)
+}
+
+/// Build the paired RGBA8 colour-emoji twin slot (`r8_slot_id ^ COLOR_ATLAS_SLOT_XOR`,
+/// dimensions `(r8_w / 2, r8_h / 2)`) for an R8 glyph atlas.
+/// Returns `(color_guest_slot_id, blob_bytes, SlotSetBlob)`.
+pub fn make_paired_color_atlas_blob(
+    r8_slot_id: u32,
+    r8_w: u32,
+    r8_h: u32,
+    rgba: [u8; 4],
+) -> (u32, Vec<u8>, SceneOp) {
+    let color_slot_id = r8_slot_id ^ COLOR_ATLAS_SLOT_XOR;
+    let (blob, op) = make_solid_slot_blob(color_slot_id, r8_w / 2, r8_h / 2, rgba);
+    (color_slot_id, blob, op)
+}
+
+/// Build an incremental `SlotUpdateRegion` op for an R8 (1 B/px) atlas slot.
+pub fn make_r8_slot_update_region(
+    slot_id: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> SceneOp {
+    SceneOp::SlotUpdateRegion {
+        slot_id,
+        x,
+        y,
+        width,
+        height,
+        format: PixelFormat::R8,
+        pixels,
+    }
+}
+
+/// Build an incremental `SlotUpdateRegion` op for an RGBA8 (4 B/px) atlas slot.
+pub fn make_rgba8_slot_update_region(
+    slot_id: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> SceneOp {
+    SceneOp::SlotUpdateRegion {
+        slot_id,
+        x,
+        y,
+        width,
+        height,
+        format: PixelFormat::Rgba8,
+        pixels,
+    }
+}
+
+/// Build a monochrome [`WireGlyphInstance`] (`GLYPH_COLOR_FLAG` clear).
+#[allow(clippy::too_many_arguments)]
+pub fn make_mono_glyph(
+    dx: f32,
+    dy: f32,
+    atlas_u: u32,
+    atlas_v: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    bearing_x: f32,
+    bearing_y: f32,
+) -> WireGlyphInstance {
+    WireGlyphInstance {
+        dx,
+        dy,
+        atlas_u,
+        atlas_v,
+        atlas_w,
+        atlas_h,
+        bearing_x,
+        bearing_y,
+    }
+}
+
+/// Build a colour-emoji [`WireGlyphInstance`] with `GLYPH_COLOR_FLAG` (`0x8000_0000`) set on `atlas_u`.
+#[allow(clippy::too_many_arguments)]
+pub fn make_color_emoji_glyph(
+    dx: f32,
+    dy: f32,
+    atlas_u: u32,
+    atlas_v: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    bearing_x: f32,
+    bearing_y: f32,
+) -> WireGlyphInstance {
+    WireGlyphInstance {
+        dx,
+        dy,
+        atlas_u: atlas_u | GLYPH_COLOR_FLAG,
+        atlas_v,
+        atlas_w,
+        atlas_h,
+        bearing_x,
+        bearing_y,
+    }
+}
+
+/// Build a `SceneOp::NodeSetGlyphRun` (`0x001B`).
+#[allow(clippy::too_many_arguments)]
+pub fn make_glyph_run_op(
+    node_id: u32,
+    x: f32,
+    y: f32,
+    atlas_slot_id: u32,
+    atlas_width: u32,
+    atlas_height: u32,
+    rgba: [u8; 4],
+    glyphs: Vec<WireGlyphInstance>,
+) -> SceneOp {
+    SceneOp::NodeSetGlyphRun {
+        node_id,
+        x,
+        y,
+        atlas_slot_id,
+        atlas_width,
+        atlas_height,
+        rgba,
+        glyphs,
+    }
+}
+
+/// Build an axis-aligned 3x3 homography mapping `[0, 1]^2` to `[x, x + w] x [y, y + h]`.
+pub const fn persp_rect_homography(x: f32, y: f32, w: f32, h: f32) -> [f32; 9] {
+    [w, 0.0, x, 0.0, h, y, 0.0, 0.0, 1.0]
+}
+
+/// Build a CSS `perspective(d) rotateY(deg)` 3x3 forward homography for a quad of size
+/// `(qw, qh)` centred at `(cx, cy)`.
+pub fn persp_rotate_y(cx: f32, cy: f32, qw: f32, qh: f32, d: f32, deg: f32) -> [f32; 9] {
+    let (s, c) = deg.to_radians().sin_cos();
+    let h6 = (qw * s) / d;
+    let h8 = 1.0 - 0.5 * h6;
+    [
+        qw * c + cx * h6,
+        0.0,
+        -0.5 * qw * c + cx * h8,
+        cy * h6,
+        qh,
+        -0.5 * qh + cy * h8,
+        h6,
+        0.0,
+        h8,
+    ]
+}
+
+/// Build a `SceneOp::NodeSetTexturePersp` (`0x001C`).
+pub fn make_texture_persp_op(
+    node_id: u32,
+    slot_id: u32,
+    homography: [f32; 9],
+    uv_rect: [f32; 4],
+    opacity: f32,
+    clip: Option<[f32; 4]>,
+) -> SceneOp {
+    SceneOp::NodeSetTexturePersp {
+        node_id,
+        slot_id,
+        homography,
+        uv_rect,
+        opacity,
+        clip,
+    }
 }
 
 /// Hard upper lifetime bound for a [`StreamBridgeSession`] background thread so
@@ -270,6 +475,24 @@ impl StreamBridgeSession {
         msg.write_to(&mut self.guest)
     }
 
+    /// Write a complete FEN1 frame (`Begin`, blobs, `Op`s, `End`) to the bridge socket.
+    pub fn send_frame(
+        &mut self,
+        begin: FrameBegin,
+        blobs: &[Vec<u8>],
+        ops: &[SceneOp],
+    ) -> Result<(), WireError> {
+        let version = begin.version;
+        self.send(&GuestMessage::Begin(begin))?;
+        for blob in blobs {
+            self.send(&GuestMessage::Blob(blob.clone()))?;
+        }
+        for op in ops {
+            self.send(&GuestMessage::Op(op.to_op_record()?))?;
+        }
+        self.send(&GuestMessage::End { version })
+    }
+
     /// Bounded read of [`HostMessage`] frames until `predicate` returns true or `timeout` expires.
     pub fn read_until<F>(&mut self, timeout: Duration, mut predicate: F) -> Vec<HostMessage>
     where
@@ -301,10 +524,14 @@ impl StreamBridgeSession {
         msgs
     }
 
-    /// Close the guest socket and join the bridge thread cleanly.
+    /// Close the guest write half and join the bridge thread cleanly.
+    ///
+    /// Invariant: half-close only the guest->host write direction (`Shutdown::Write`) so
+    /// `host_r` sees clean EOF while any in-flight host->guest `Ack` / `Appearance` flush
+    /// completes without `BrokenPipe` (`EPIPE`) before `h.join()` returns and `self.guest` drops.
     pub fn finish(mut self) -> Result<u64, BridgeError> {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.guest.shutdown(std::net::Shutdown::Both);
+        let _ = self.guest.shutdown(std::net::Shutdown::Write);
         if let Some(h) = self.handle.take() {
             match h.join() {
                 Ok(res) => res,
@@ -319,7 +546,7 @@ impl StreamBridgeSession {
 impl Drop for StreamBridgeSession {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.guest.shutdown(std::net::Shutdown::Both);
+        let _ = self.guest.shutdown(std::net::Shutdown::Write);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -375,6 +602,13 @@ pub fn assert_zero_forbidden_win_blue(ops: &[RecordedFrescoOp]) {
                     !is_forbidden_win_blue_f32(c),
                     "text run {} emitted forbidden Windows #0078D7 tech-blue: {c:?}",
                     tr.node_id
+                );
+            }
+            DecodedFrescoOp::SceneNodeGlyphRun { node_id, params } => {
+                let c = [params.r, params.g, params.b, params.a];
+                assert!(
+                    !is_forbidden_win_blue_f32(c),
+                    "glyph run node {node_id} emitted forbidden Windows #0078D7 tech-blue: {c:?}"
                 );
             }
             _ => {}

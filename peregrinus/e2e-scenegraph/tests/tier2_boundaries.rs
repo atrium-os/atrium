@@ -1,6 +1,7 @@
-//! Tier 2 — Boundary & Corner Cases (45 opaque-box tests: 5 per Feature Area FA1–FA9).
+//! Tier 2 — Boundary & Corner Cases (51 opaque-box tests: 5 per Feature Area FA1–FA9 + 6 FA11).
 //!
-//! Includes trailing 1-byte smuggling across all 19 v2 record/op types (`t2_fa9_02`)
+//! Includes trailing 1-byte smuggling across all 19 v2 record/op types (`t2_fa9_02`),
+//! Part 3 trailing-byte smuggling & 2,000-case mutation fuzzing (`t2_fa11_06`),
 //! and deterministic >= 5,000-case wire byte-mutation fuzzing (`t2_fa9_05`).
 
 #![forbid(unsafe_code)]
@@ -10,19 +11,25 @@ use std::time::{Duration, Instant};
 
 use fresco_protocol::{
     focus_cause as fresco_focus_cause, popup_align, popup_side, AppearancePayload,
-    FillPaint as FrescoFillPaint, WindowFocusChangedEvent, APPEARANCE_DARK, APPEARANCE_LIGHT,
+    FillPaint as FrescoFillPaint, SlotKind, TextureFormat, TexturePerspParams,
+    WindowFocusChangedEvent, APPEARANCE_DARK, APPEARANCE_LIGHT,
 };
 use peregrinus_bridge::{
-    ForumMenuClient, SliceGuestMemory, MAX_V2_FONTS_PER_CONN, MAX_V2_GROUPS_PER_WINDOW,
-    MAX_V2_GROUP_DEPTH, MAX_V2_NODES_PER_WINDOW, MAX_V2_POPUPS_PER_CONN,
+    convert_to_rgba8, BridgeError, ForumMenuClient, SliceGuestMemory, MAX_BAND_BYTES,
+    MAX_V2_FONTS_PER_CONN, MAX_V2_GROUPS_PER_WINDOW, MAX_V2_GROUP_DEPTH, MAX_V2_NODES_PER_WINDOW,
+    MAX_V2_POPUPS_PER_CONN,
 };
 use peregrinus_e2e_scenegraph::guest::{
-    base_manifest_toml, count_accent_fill_ctas, decode_host_messages, make_solid_slot_blob,
-    parse_manifest_appearance, send_frame_step, spawn_bridge, spawn_bridge_with_forum_menu,
-    StreamBridgeSession,
+    base_manifest_toml, count_accent_fill_ctas, decode_host_messages, make_color_emoji_glyph,
+    make_glyph_run_op, make_mono_glyph, make_r8_atlas_blob, make_r8_atlas_blob_bytes,
+    make_r8_slot_update_region, make_rgba8_slot_update_region, make_solid_slot_blob,
+    make_texture_persp_op, parse_manifest_appearance, persp_rect_homography, persp_rotate_y,
+    send_frame_step, spawn_bridge, spawn_bridge_with_forum_menu, StreamBridgeSession,
 };
 use peregrinus_e2e_scenegraph::mock_forum_status::{MockForumStatusMode, MockForumStatusServer};
-use peregrinus_e2e_scenegraph::mock_frescod::{DecodedFrescoOp, MockFrescodConfig};
+use peregrinus_e2e_scenegraph::mock_frescod::{
+    find_glyph_runs, find_slot_sets, find_slot_updates, DecodedFrescoOp, MockFrescodConfig,
+};
 use peregrinus_e2e_scenegraph::tokens::{
     approx_rgba, font_alias, metrics, radius, srgb8_to_linear_rgba, srgb8_to_srgb_f32,
     srgb_to_linear, token,
@@ -31,13 +38,15 @@ use peregrinus_manifest::{ManifestError, PeregrinusManifest, MAX_MANIFEST_BYTES}
 use peregrinus_wire::{
     appearance_scheme, fill_rule, fill_verb, focus_cause, group_flags, op, tag, Ack, AppMenuItem,
     AppMenuMessage, AppMenuPicked, AppMenuSection, Appearance, FillPaint, FontOpen, FontReply,
-    FrameBegin, GradientStop, GuestMessage, HostMessage, InputEvent, PadState, PopupEvent,
-    PopupOpen, PopupPlace, Record, RecordDecoder, SceneOp, TextMeasure, TextMeasureReply,
-    WireError, FEATURE_APP_MENU, FEATURE_SCENE_V2, MAX_APP_MENU_ITEMS, MAX_APP_MENU_LABEL_BYTES,
-    MAX_APP_MENU_NAME_BYTES, MAX_APP_MENU_SECTIONS, MAX_APP_MENU_TITLE_BYTES, MAX_FILL_STOPS,
-    MAX_FONT_NAME_BYTES, MAX_GROUP_SCALE, MAX_LINEAR_TRANSFORM, MAX_PADS, MAX_RECORD_BYTES,
-    MAX_SCENE_COORD, MAX_SURFACE_DIM, MAX_TEXT_RUN_BYTES, MAX_TEXT_SIZE_MILLI, MAX_TEXT_SIZE_PX,
-    MIN_GROUP_SCALE, MIN_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_PX,
+    FrameBegin, GradientStop, GuestMessage, GuestSgSeg, HostMessage, InputEvent, PadState,
+    PixelFormat, PopupEvent, PopupOpen, PopupPlace, Record, RecordDecoder, SceneOp, ShmSurfaceDesc, TextMeasure, TextMeasureReply, WireError, FEATURE_APP_MENU, FEATURE_GLYPH_RUN,
+    FEATURE_SCENE_V2, FEATURE_TEXTURE_PERSP, GLYPH_INSTANCE_LEN, GLYPH_RUN_HEADER_LEN,
+    MAX_APP_MENU_ITEMS, MAX_APP_MENU_LABEL_BYTES, MAX_APP_MENU_NAME_BYTES, MAX_APP_MENU_SECTIONS,
+    MAX_APP_MENU_TITLE_BYTES, MAX_FILL_STOPS, MAX_FONT_NAME_BYTES, MAX_GLYPH_RUN_GLYPHS,
+    MAX_GROUP_SCALE, MAX_LINEAR_TRANSFORM, MAX_PADS, MAX_RECORD_BYTES, MAX_SCENE_COORD,
+    MAX_SURFACE_DIM, MAX_TEXTURE_PERSP_HOMOG_XY, MAX_TEXTURE_PERSP_PROJ, MAX_TEXT_RUN_BYTES,
+    MAX_TEXT_SIZE_MILLI, MAX_TEXT_SIZE_PX, MIN_GROUP_SCALE, MIN_TEXTURE_PERSP_DET,
+    MIN_TEXTURE_PERSP_W, MIN_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_PX, NODE_SET_TEXTURE_PERSP_LEN,
 };
 
 // ============================================================================
@@ -3248,5 +3257,1095 @@ fn t2_fa9_05_deterministic_5000_case_wire_byte_mutation_fuzzing() {
     assert!(
         guest_ok < 3_000 && host_ok < 2_500,
         "fuzz mutations must exercise rejection paths too (guest_ok={guest_ok}, host_ok={host_ok})"
+    );
+}
+
+// ============================================================================
+// FA11 Boundaries — R8, SLOT_UPDATE_REGION, GLYPH_RUN & TEXTURE_PERSP (6 tests)
+// ============================================================================
+
+#[test]
+fn t2_fa11_01_r8_shm_rejection_max_band_and_slot_update_region_boundaries() {
+    // 1. ShmSurfaceDesc rejects PixelFormat::R8 in both validate() and raw decode().
+    let r8_shm = ShmSurfaceDesc {
+        slot_id: 1,
+        width: 16,
+        height: 16,
+        stride: 16,
+        format: PixelFormat::R8,
+        dmg_x: 0,
+        dmg_y: 0,
+        dmg_w: 16,
+        dmg_h: 16,
+        segments: vec![GuestSgSeg { gpa: 0, len: 256 }],
+    };
+    assert!(matches!(
+        r8_shm.validate(),
+        Err(WireError::InvalidField("unsupported ShmSurface pixel format"))
+    ));
+
+    // Hand-craft raw 40-byte SHM_SURFACE header with format byte = 5 (R8) + 3 pad bytes
+    // and verify decode rejects R8 pre-alloc before inspecting hostile nseg = u32::MAX.
+    let mut raw_shm = Vec::with_capacity(40);
+    raw_shm.extend_from_slice(&1u32.to_le_bytes()); // slot_id
+    raw_shm.extend_from_slice(&16u32.to_le_bytes()); // width
+    raw_shm.extend_from_slice(&16u32.to_le_bytes()); // height
+    raw_shm.extend_from_slice(&16u32.to_le_bytes()); // stride
+    raw_shm.push(5u8); // PixelFormat::R8
+    raw_shm.extend_from_slice(&[0u8; 3]); // 3-byte pad to offset 20
+    raw_shm.extend_from_slice(&0u32.to_le_bytes()); // dmg_x
+    raw_shm.extend_from_slice(&0u32.to_le_bytes()); // dmg_y
+    raw_shm.extend_from_slice(&16u32.to_le_bytes()); // dmg_w
+    raw_shm.extend_from_slice(&16u32.to_le_bytes()); // dmg_h
+    raw_shm.extend_from_slice(&u32::MAX.to_le_bytes()); // hostile seg_count
+    assert_eq!(raw_shm.len(), 40);
+    assert!(matches!(
+        ShmSurfaceDesc::decode(&raw_shm),
+        Err(WireError::InvalidField("unsupported ShmSurface pixel format"))
+    ));
+
+    // 2. convert_to_rgba8 rejects PixelFormat::R8.
+    let conv_err = convert_to_rgba8(&[0x55; 16], 4, 4, 4, PixelFormat::R8).unwrap_err();
+    assert!(matches!(conv_err, BridgeError::Invalid(_)));
+
+    // 3. Exact MAX_BAND_BYTES (4096 x 4095 = 16_773_120 B) succeeds vs 4006 x 4187 = 16_773_122 B rejected.
+    assert_eq!(4096usize * 4095usize, MAX_BAND_BYTES);
+    assert_eq!(4006usize * 4187usize, MAX_BAND_BYTES + 2);
+    let (mock, mut bridge) = spawn_bridge("t2-fa11-01", MockFrescodConfig::default()).unwrap();
+    let mut out = Vec::new();
+
+    // First verify over-band (MAX_BAND_BYTES + 2) is rejected cleanly with 0 budget leak.
+    let (over_blob, over_op) = make_r8_atlas_blob(1, 4006, 4187, 0x33);
+    let over_err = send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        1,
+        1024,
+        768,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+        &[over_blob],
+        &[over_op],
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(over_err, BridgeError::Invalid("R8 atlas exceeds MAX_BAND_BYTES")),
+        "expected R8 MAX_BAND_BYTES rejection, got {over_err:?}"
+    );
+    assert!(!bridge.has_active_frame());
+    assert_eq!(bridge.texture_used_bytes(), 0);
+    let over_leak = mock.snapshot_ops();
+    assert!(
+        !over_leak.iter().any(|o| matches!(
+            o.decoded,
+            DecodedFrescoOp::WindowPresent(_)
+                | DecodedFrescoOp::WindowPresentDamage(_)
+                | DecodedFrescoOp::SlotSet(_)
+        )),
+        "over-band R8 upload must not leak SlotSet or presentation ops"
+    );
+
+    // Exact MAX_BAND_BYTES R8 SlotSetBlob + full SlotUpdateRegion succeeds.
+    out.clear();
+    mock.clear_ops();
+    let (exact_blob, exact_op) = make_r8_atlas_blob(2, 4096, 4095, 0x7F);
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        2,
+        1024,
+        768,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+        &[exact_blob],
+        &[
+            exact_op,
+            make_r8_slot_update_region(2, 0, 0, 4096, 4095, vec![0x88; MAX_BAND_BYTES]),
+        ],
+        &mut out,
+    )
+    .expect("exact MAX_BAND_BYTES R8 SlotSetBlob + SlotUpdateRegion must succeed");
+    let ops = mock.wait_until(Duration::from_secs(2), |ops| {
+        ops.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+    });
+    assert!(
+        ops.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "expected WindowPresent for exact MAX_BAND_BYTES R8 frame"
+    );
+    let r8_sets = find_slot_sets(&ops, Some(TextureFormat::R8Unorm));
+    assert_eq!(r8_sets.len(), 1, "expected exactly 1 R8Unorm SlotSet");
+    let (fwin, ref r8_set) = r8_sets[0];
+    let SlotKind::Texture(r8_desc) = r8_set.kind;
+    assert_eq!((r8_desc.width, r8_desc.height), (4096, 4095));
+    let r8_fslot = r8_set.slot_id;
+    let tracked = mock
+        .bound_slot(fwin, r8_fslot)
+        .expect("exact MAX_BAND_BYTES R8 slot must be tracked on MockFrescod");
+    assert_eq!(tracked.blob_len, Some(MAX_BAND_BYTES));
+    assert_eq!(tracked.update_count, 1);
+    let r8_updates = find_slot_updates(&ops, Some(r8_fslot));
+    assert_eq!(r8_updates.len(), 1, "expected 1 SlotUpdateRegion for R8 slot");
+    let (upd_win, ref upd) = r8_updates[0];
+    assert_eq!(upd_win, fwin);
+    assert_eq!(
+        (upd.dst_x, upd.dst_y, upd.width, upd.height),
+        (0, 0, 4096, 4095)
+    );
+    assert_eq!(upd.bytes.len(), MAX_BAND_BYTES);
+    assert_eq!(bridge.texture_used_bytes(), MAX_BAND_BYTES as u64);
+
+    // 4. Wire SlotUpdateRegion boundary checks (header-only pre-alloc RecordLength, Overflow, dim bounds).
+    let build_hdr = |x: u32, y: u32, w: u32, h: u32, fmt: u8, plen: u32| -> Vec<u8> {
+        let mut b = Vec::with_capacity(27);
+        b.extend_from_slice(&op::SLOT_UPDATE_REGION.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes()); // slot_id
+        b.extend_from_slice(&x.to_le_bytes());
+        b.extend_from_slice(&y.to_le_bytes());
+        b.extend_from_slice(&w.to_le_bytes());
+        b.extend_from_slice(&h.to_le_bytes());
+        b.push(fmt);
+        b.extend_from_slice(&plen.to_le_bytes());
+        b
+    };
+
+    // 3289 * 5101 = 16_777_189 B (exact +1 over MAX_RECORD_BYTES - 28 = 16_777_188).
+    let r8_over_wire = build_hdr(0, 0, 3289, 5101, PixelFormat::R8 as u8, 16_777_189);
+    assert!(matches!(
+        SceneOp::decode(&r8_over_wire),
+        Err(WireError::RecordLength(16_777_217))
+    ));
+
+    // 773 * 5426 * 4 = 16_777_192 B (RGBA8 +4 over MAX_RECORD_BYTES - 28).
+    let rgba_over_wire = build_hdr(0, 0, 773, 5426, PixelFormat::Rgba8 as u8, 16_777_192);
+    assert!(matches!(
+        SceneOp::decode(&rgba_over_wire),
+        Err(WireError::RecordLength(16_777_220))
+    ));
+
+    // x + w and y + h u32 overflow.
+    assert!(matches!(
+        SceneOp::decode(&build_hdr(u32::MAX, 0, 1, 1, PixelFormat::R8 as u8, 1)),
+        Err(WireError::Overflow(_))
+    ));
+    assert!(matches!(
+        SceneOp::decode(&build_hdr(0, u32::MAX, 1, 1, PixelFormat::R8 as u8, 1)),
+        Err(WireError::Overflow(_))
+    ));
+
+    // Dimension bounds: 0 and MAX_SURFACE_DIM + 1 (8193).
+    for (w, h) in [(0, 1), (1, 0), (MAX_SURFACE_DIM + 1, 1), (1, MAX_SURFACE_DIM + 1)] {
+        assert!(
+            matches!(
+                SceneOp::decode(&build_hdr(0, 0, w, h, 5, 0)),
+                Err(WireError::InvalidField(_))
+            ),
+            "expected InvalidField for region dims ({w}, {h})"
+        );
+    }
+}
+
+#[test]
+fn t2_fa11_02_r8_slot_format_mismatch_and_textured_node_rejections() {
+    let (mock, mut bridge) = spawn_bridge("t2-fa11-02", MockFrescodConfig::default()).unwrap();
+    let (r8_blob, r8_op) = make_r8_atlas_blob(1, 64, 64, 0xCC);
+    let (rgba_blob, rgba_op) = make_solid_slot_blob(2, 64, 64, [0x20, 0x40, 0x60, 0xFF]);
+    let mut out = Vec::new();
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        1,
+        320,
+        240,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN | FEATURE_TEXTURE_PERSP,
+        &[r8_blob, rgba_blob],
+        &[r8_op, rgba_op],
+        &mut out,
+    )
+    .expect("bind R8 slot 1 and RGBA8 slot 2");
+    let init_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+    });
+    assert!(
+        init_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "initial bind frame must emit WindowPresent"
+    );
+    assert_eq!(
+        find_slot_sets(&init_ops, Some(TextureFormat::R8Unorm)).len(),
+        1
+    );
+    assert_eq!(
+        find_slot_sets(&init_ops, Some(TextureFormat::Rgba8UnormSrgb)).len(),
+        1
+    );
+    let expected_budget = (64 * 64) + (64 * 64 * 4);
+    assert_eq!(bridge.texture_used_bytes(), expected_budget as u64);
+
+    let rejected_ops: [(&str, SceneOp); 8] = [
+        (
+            "SlotUpdateRegion(Rgba8) on R8 slot",
+            make_rgba8_slot_update_region(1, 0, 0, 4, 4, vec![0xFF; 64]),
+        ),
+        (
+            "SlotUpdateRegion(R8) on RGBA8 slot",
+            make_r8_slot_update_region(2, 0, 0, 4, 4, vec![0xFF; 16]),
+        ),
+        (
+            "SlotUpdateRegion(R8) OOB x+w",
+            make_r8_slot_update_region(1, 60, 0, 5, 4, vec![0xFF; 20]),
+        ),
+        (
+            "SlotUpdateRegion(R8) OOB y+h",
+            make_r8_slot_update_region(1, 0, 60, 4, 5, vec![0xFF; 20]),
+        ),
+        (
+            "SlotUpdateRegion(R8) unbound slot",
+            make_r8_slot_update_region(999, 0, 0, 4, 4, vec![0xFF; 16]),
+        ),
+        (
+            "NodeSetSurface targeting R8 slot",
+            SceneOp::NodeSetSurface {
+                node_id: 10,
+                slot_id: 1,
+                z: 0,
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+        ),
+        (
+            "NodeSetTextureXf targeting R8 slot",
+            SceneOp::NodeSetTextureXf {
+                node_id: 11,
+                slot_id: 1,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                w: 64.0,
+                h: 64.0,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+                clip: None,
+            },
+        ),
+        (
+            "NodeSetTexturePersp targeting R8 slot",
+            make_texture_persp_op(
+                12,
+                1,
+                persp_rect_homography(0.0, 0.0, 64.0, 64.0),
+                [0.0, 0.0, 1.0, 1.0],
+                1.0,
+                None,
+            ),
+        ),
+    ];
+
+    for (idx, (label, op)) in rejected_ops.into_iter().enumerate() {
+        out.clear();
+        mock.clear_ops();
+        let err = send_frame_step(
+            &mut bridge,
+            1,
+            1,
+            2 + idx as u64,
+            320,
+            240,
+            FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN | FEATURE_TEXTURE_PERSP,
+            &[],
+            &[op],
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Invalid(_)),
+            "{label}: expected BridgeError::Invalid, got {err:?}"
+        );
+        assert!(!bridge.has_active_frame(), "{label}: must abort active frame");
+        assert!(out.is_empty(), "{label}: must not emit Ack");
+        assert_eq!(
+            bridge.texture_used_bytes(),
+            expected_budget as u64,
+            "{label}: budget must remain unchanged"
+        );
+        let leak_ops = mock.snapshot_ops();
+        assert!(
+            !leak_ops.iter().any(|o| matches!(
+                o.decoded,
+                DecodedFrescoOp::WindowPresent(_)
+                    | DecodedFrescoOp::WindowPresentDamage(_)
+                    | DecodedFrescoOp::SceneNodeTexturePersp { .. }
+                    | DecodedFrescoOp::SceneNodeTextureXf { .. }
+                    | DecodedFrescoOp::SceneNodeTexture { .. }
+                    | DecodedFrescoOp::SlotUpdateRegion(_)
+                    | DecodedFrescoOp::SlotSet(_)
+            )),
+            "{label}: rejected frame must not leak presentation, slot, or texture ops to MockFrescod, got {leak_ops:?}"
+        );
+    }
+
+    // R8 SlotSetBlob with mismatched blob byte length (short w*h - 1 and oversized w*h * 4).
+    for (mismatch_idx, (label, bad_len)) in [
+        ("R8 SlotSetBlob short blob (w*h - 1)", 64 * 64 - 1),
+        ("R8 SlotSetBlob oversized RGBA-sized blob (w*h * 4)", 64 * 64 * 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        out.clear();
+        mock.clear_ops();
+        let (bad_blob, bad_op) = make_r8_atlas_blob_bytes(3, 64, 64, vec![0xAA; bad_len]);
+        let err = send_frame_step(
+            &mut bridge,
+            1,
+            1,
+            20 + mismatch_idx as u64,
+            320,
+            240,
+            FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN | FEATURE_TEXTURE_PERSP,
+            &[bad_blob],
+            &[bad_op],
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Invalid(_)),
+            "{label}: expected BridgeError::Invalid, got {err:?}"
+        );
+        assert!(!bridge.has_active_frame(), "{label}: must abort active frame");
+        assert!(out.is_empty(), "{label}: must not emit Ack");
+        assert_eq!(
+            bridge.texture_used_bytes(),
+            expected_budget as u64,
+            "{label}: budget must remain unchanged"
+        );
+        let leak_ops = mock.snapshot_ops();
+        assert!(
+            !leak_ops.iter().any(|o| matches!(
+                o.decoded,
+                DecodedFrescoOp::WindowPresent(_)
+                    | DecodedFrescoOp::WindowPresentDamage(_)
+                    | DecodedFrescoOp::SceneNodeTexturePersp { .. }
+                    | DecodedFrescoOp::SceneNodeTextureXf { .. }
+                    | DecodedFrescoOp::SceneNodeTexture { .. }
+                    | DecodedFrescoOp::SlotUpdateRegion(_)
+                    | DecodedFrescoOp::SlotSet(_)
+            )),
+            "{label}: rejected R8 blob-length-mismatch frame must not leak ops to MockFrescod, got {leak_ops:?}"
+        );
+    }
+}
+
+#[test]
+fn t2_fa11_03_glyph_run_max_4096_vs_4097_color_half_dims_and_u32_overflow() {
+    // 1. Exact MAX_GLYPH_RUN_GLYPHS (4096) accepted end-to-end (wire + bridge).
+    assert_eq!(MAX_GLYPH_RUN_GLYPHS, 4096);
+    let max_glyphs: Vec<_> = (0..MAX_GLYPH_RUN_GLYPHS)
+        .map(|i| {
+            let col = (i % 64) as u32;
+            let row = (i / 64) as u32;
+            make_mono_glyph(col as f32 * 4.0, row as f32 * 4.0, col * 2, row * 2, 2, 2, 0.0, 2.0)
+        })
+        .collect();
+    let max_run = make_glyph_run_op(
+        10,
+        0.0,
+        0.0,
+        1,
+        128,
+        128,
+        token("text_primary").light_srgb,
+        max_glyphs.clone(),
+    );
+    let max_rec = max_run.to_op_record().expect("4096 glyphs must encode");
+    assert_eq!(
+        2 + max_rec.payload.len(),
+        GLYPH_RUN_HEADER_LEN + MAX_GLYPH_RUN_GLYPHS * GLYPH_INSTANCE_LEN
+    );
+    assert_eq!(2 + max_rec.payload.len(), 131_106);
+    assert_eq!(max_rec.decode_scene_op().unwrap(), max_run);
+
+    let (mock, mut bridge) = spawn_bridge("t2-fa11-03", MockFrescodConfig::default()).unwrap();
+    let (r8_blob, r8_op) = make_r8_atlas_blob(1, 128, 128, 0xFF);
+    let mut out = Vec::new();
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        1,
+        640,
+        480,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+        &[r8_blob],
+        &[r8_op, max_run],
+        &mut out,
+    )
+    .expect("4096-glyph run must succeed through FrescoBridge");
+    let ops = mock.wait_for_frame_end(1, Duration::from_secs(1));
+    let runs = find_glyph_runs(&ops);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].2.glyphs.len(), 4096);
+
+    // 2. 4097 glyphs rejected by validate() and pre-alloc decode(); u32::MAX rejected pre-alloc.
+    let mut over_glyphs = max_glyphs;
+    over_glyphs.push(make_mono_glyph(0.0, 0.0, 0, 0, 2, 2, 0.0, 2.0));
+    let over_run = make_glyph_run_op(
+        11,
+        0.0,
+        0.0,
+        1,
+        128,
+        128,
+        token("text_primary").light_srgb,
+        over_glyphs,
+    );
+    assert!(matches!(
+        over_run.validate(),
+        Err(WireError::InvalidField("glyph count exceeds MAX_GLYPH_RUN_GLYPHS"))
+    ));
+
+    let make_raw_hdr = |glyph_count: u32| -> Vec<u8> {
+        let mut b = Vec::with_capacity(GLYPH_RUN_HEADER_LEN);
+        b.extend_from_slice(&op::NODE_SET_GLYPH_RUN.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // node_id
+        b.extend_from_slice(&0.0f32.to_le_bytes()); // x
+        b.extend_from_slice(&0.0f32.to_le_bytes()); // y
+        b.extend_from_slice(&1u32.to_le_bytes()); // atlas_slot_id
+        b.extend_from_slice(&64u32.to_le_bytes()); // atlas_width
+        b.extend_from_slice(&64u32.to_le_bytes()); // atlas_height
+        b.extend_from_slice(&[0xFF; 4]); // rgba
+        b.extend_from_slice(&glyph_count.to_le_bytes());
+        b
+    };
+    assert!(matches!(
+        SceneOp::decode(&make_raw_hdr(4097)),
+        Err(WireError::InvalidField("glyph count exceeds MAX_GLYPH_RUN_GLYPHS"))
+    ));
+    assert!(matches!(
+        SceneOp::decode(&make_raw_hdr(u32::MAX)),
+        Err(WireError::InvalidField("glyph count exceeds MAX_GLYPH_RUN_GLYPHS"))
+    ));
+
+    // Truncated < 34 B and trailing +1 B rejected.
+    let mut trunc = make_raw_hdr(0);
+    trunc.pop();
+    assert!(matches!(
+        SceneOp::decode(&trunc),
+        Err(WireError::Truncated {
+            expected: 34,
+            actual: 33
+        })
+    ));
+    let mut extra = make_raw_hdr(0);
+    extra.push(0xAA);
+    assert!(matches!(
+        SceneOp::decode(&extra),
+        Err(WireError::LengthMismatch {
+            expected: 34,
+            actual: 35
+        })
+    ));
+
+    // 3. u32 overflow on atlas_u + atlas_w and atlas_v + atlas_h.
+    for g in [
+        make_mono_glyph(0.0, 0.0, 0x7FFF_FFFF, 0, u32::MAX, 1, 0.0, 0.0),
+        make_mono_glyph(0.0, 0.0, 1, 0, u32::MAX, 1, 0.0, 0.0),
+        make_mono_glyph(0.0, 0.0, 0, 1, 1, u32::MAX, 0.0, 0.0),
+    ] {
+        let op = make_glyph_run_op(1, 0.0, 0.0, 1, 64, 64, [0xFF; 4], vec![g]);
+        assert!(
+            matches!(op.validate(), Err(WireError::Overflow(_))),
+            "expected Overflow for glyph {g:?}"
+        );
+    }
+
+    // 4. Mono OOB vs GLYPH_COLOR_FLAG half-dimensions (64x64 -> color 32x32; 1x1 -> color 0x0).
+    let mono_oob_u = make_glyph_run_op(
+        1,
+        0.0,
+        0.0,
+        1,
+        64,
+        64,
+        [0xFF; 4],
+        vec![make_mono_glyph(0.0, 0.0, 60, 0, 5, 4, 0.0, 0.0)],
+    );
+    let mono_oob_v = make_glyph_run_op(
+        1,
+        0.0,
+        0.0,
+        1,
+        64,
+        64,
+        [0xFF; 4],
+        vec![make_mono_glyph(0.0, 0.0, 0, 60, 4, 5, 0.0, 0.0)],
+    );
+    assert!(matches!(mono_oob_u.validate(), Err(WireError::InvalidField(_))));
+    assert!(matches!(mono_oob_v.validate(), Err(WireError::InvalidField(_))));
+
+    let color_ok = make_glyph_run_op(
+        1,
+        0.0,
+        0.0,
+        1,
+        64,
+        64,
+        [0xFF; 4],
+        vec![make_color_emoji_glyph(0.0, 0.0, 16, 16, 16, 16, 0.0, 0.0)],
+    );
+    assert!(color_ok.validate().is_ok());
+
+    let color_oob_u = make_glyph_run_op(
+        1,
+        0.0,
+        0.0,
+        1,
+        64,
+        64,
+        [0xFF; 4],
+        vec![make_color_emoji_glyph(0.0, 0.0, 17, 16, 16, 16, 0.0, 0.0)],
+    );
+    let color_oob_v = make_glyph_run_op(
+        1,
+        0.0,
+        0.0,
+        1,
+        64,
+        64,
+        [0xFF; 4],
+        vec![make_color_emoji_glyph(0.0, 0.0, 16, 17, 16, 16, 0.0, 0.0)],
+    );
+    assert!(matches!(color_oob_u.validate(), Err(WireError::InvalidField(_))));
+    assert!(matches!(color_oob_v.validate(), Err(WireError::InvalidField(_))));
+
+    // Odd 1x1 atlas -> color half-dims are 0x0, so w=1 is rejected while empty space (w=0,h=0) is accepted.
+    assert!(make_glyph_run_op(
+        1,
+        0.0,
+        0.0,
+        1,
+        1,
+        1,
+        [0xFF; 4],
+        vec![make_color_emoji_glyph(0.0, 0.0, 0, 0, 0, 0, 0.0, 0.0)],
+    )
+    .validate()
+    .is_ok());
+    assert!(matches!(
+        make_glyph_run_op(
+            1,
+            0.0,
+            0.0,
+            1,
+            1,
+            1,
+            [0xFF; 4],
+            vec![make_color_emoji_glyph(0.0, 0.0, 0, 0, 1, 0, 0.0, 0.0)],
+        )
+        .validate(),
+        Err(WireError::InvalidField(_))
+    ));
+
+    // 5. Atlas dimension bounds (0, 8193) and non-finite / out-of-range coordinates.
+    for (aw, ah) in [(0, 64), (64, 0), (MAX_SURFACE_DIM + 1, 64), (64, MAX_SURFACE_DIM + 1)] {
+        assert!(matches!(
+            make_glyph_run_op(1, 0.0, 0.0, 1, aw, ah, [0xFF; 4], vec![]).validate(),
+            Err(WireError::InvalidField(_))
+        ));
+    }
+    for bad_f in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, MAX_SCENE_COORD + 1.0, -(MAX_SCENE_COORD + 1.0)] {
+        assert!(make_glyph_run_op(1, bad_f, 0.0, 1, 64, 64, [0xFF; 4], vec![]).validate().is_err());
+        assert!(make_glyph_run_op(1, 0.0, bad_f, 1, 64, 64, [0xFF; 4], vec![]).validate().is_err());
+        assert!(make_glyph_run_op(
+            1,
+            0.0,
+            0.0,
+            1,
+            64,
+            64,
+            [0xFF; 4],
+            vec![make_mono_glyph(bad_f, 0.0, 0, 0, 4, 4, 0.0, 0.0)],
+        )
+        .validate()
+        .is_err());
+        assert!(make_glyph_run_op(
+            1,
+            0.0,
+            0.0,
+            1,
+            64,
+            64,
+            [0xFF; 4],
+            vec![make_mono_glyph(0.0, bad_f, 0, 0, 4, 4, 0.0, 0.0)],
+        )
+        .validate()
+        .is_err());
+        assert!(make_glyph_run_op(
+            1,
+            0.0,
+            0.0,
+            1,
+            64,
+            64,
+            [0xFF; 4],
+            vec![make_mono_glyph(0.0, 0.0, 0, 0, 4, 4, bad_f, 0.0)],
+        )
+        .validate()
+        .is_err());
+        assert!(make_glyph_run_op(
+            1,
+            0.0,
+            0.0,
+            1,
+            64,
+            64,
+            [0xFF; 4],
+            vec![make_mono_glyph(0.0, 0.0, 0, 0, 4, 4, 0.0, bad_f)],
+        )
+        .validate()
+        .is_err());
+    }
+}
+
+#[test]
+fn t2_fa11_04_glyph_run_bridge_slot_mismatch_unbound_and_rgba8_rejection() {
+    let (mock, mut bridge) = spawn_bridge("t2-fa11-04", MockFrescodConfig::default()).unwrap();
+    let (r8_blob, r8_op) = make_r8_atlas_blob(1, 64, 32, 0xCC);
+    let (rgba_blob, rgba_op) = make_solid_slot_blob(2, 64, 32, [0x10, 0x20, 0x30, 0xFF]);
+    let mut out = Vec::new();
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        1,
+        320,
+        240,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+        &[r8_blob, rgba_blob],
+        &[r8_op, rgba_op],
+        &mut out,
+    )
+    .expect("initial slot bind");
+    let init_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+    });
+    assert!(
+        init_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "initial slot bind frame must emit WindowPresent"
+    );
+    assert_eq!(
+        find_slot_sets(&init_ops, Some(TextureFormat::R8Unorm)).len(),
+        1
+    );
+    assert_eq!(
+        find_slot_sets(&init_ops, Some(TextureFormat::Rgba8UnormSrgb)).len(),
+        1
+    );
+
+    let g = make_mono_glyph(0.0, 0.0, 0, 0, 8, 8, 0.0, 8.0);
+    let cases = [
+        (
+            "unbound atlas_slot_id",
+            make_glyph_run_op(10, 0.0, 0.0, 888, 64, 32, [0xFF; 4], vec![g]),
+        ),
+        (
+            "RGBA8 slot rejected for glyph run",
+            make_glyph_run_op(11, 0.0, 0.0, 2, 64, 32, [0xFF; 4], vec![g]),
+        ),
+        (
+            "mismatched atlas_width",
+            make_glyph_run_op(12, 0.0, 0.0, 1, 128, 32, [0xFF; 4], vec![g]),
+        ),
+        (
+            "mismatched atlas_height",
+            make_glyph_run_op(13, 0.0, 0.0, 1, 64, 64, [0xFF; 4], vec![g]),
+        ),
+    ];
+
+    for (idx, (label, op)) in cases.into_iter().enumerate() {
+        out.clear();
+        mock.clear_ops();
+        let err = send_frame_step(
+            &mut bridge,
+            1,
+            1,
+            2 + idx as u64,
+            320,
+            240,
+            FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+            &[],
+            &[op],
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Invalid(_)),
+            "{label}: expected BridgeError::Invalid, got {err:?}"
+        );
+        assert!(!bridge.has_active_frame(), "{label}: must clear active frame");
+        assert!(out.is_empty());
+        let leak_ops = mock.snapshot_ops();
+        assert!(
+            !leak_ops.iter().any(|o| matches!(
+                o.decoded,
+                DecodedFrescoOp::WindowPresent(_)
+                    | DecodedFrescoOp::WindowPresentDamage(_)
+                    | DecodedFrescoOp::SceneNodeGlyphRun { .. }
+            )),
+            "{label}: rejected glyph run must not leak ops to MockFrescod"
+        );
+    }
+
+    // Clear R8 slot 1, then verify NodeSetGlyphRun referencing cleared slot 1 is rejected.
+    out.clear();
+    mock.clear_ops();
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        10,
+        320,
+        240,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+        &[],
+        &[SceneOp::SlotClear { slot_id: 1 }],
+        &mut out,
+    )
+    .expect("SlotClear R8 slot 1");
+    let clear_ops = mock.wait_until(Duration::from_secs(1), |ops| {
+        ops.iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_)))
+    });
+    assert!(
+        clear_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::SlotClear(_))),
+        "SlotClear R8 slot 1 must emit OP_SLOT_CLEAR"
+    );
+    assert!(
+        clear_ops
+            .iter()
+            .any(|o| matches!(o.decoded, DecodedFrescoOp::WindowPresent(_))),
+        "SlotClear R8 slot 1 frame must emit WindowPresent"
+    );
+
+    out.clear();
+    mock.clear_ops();
+    let err_cleared = send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        11,
+        320,
+        240,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+        &[],
+        &[make_glyph_run_op(14, 0.0, 0.0, 1, 64, 32, [0xFF; 4], vec![g])],
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(matches!(err_cleared, BridgeError::Invalid(_)));
+    assert!(!bridge.has_active_frame());
+    assert!(out.is_empty());
+    let cleared_leak = mock.snapshot_ops();
+    assert!(
+        !cleared_leak.iter().any(|o| matches!(
+            o.decoded,
+            DecodedFrescoOp::WindowPresent(_)
+                | DecodedFrescoOp::WindowPresentDamage(_)
+                | DecodedFrescoOp::SceneNodeGlyphRun { .. }
+        )),
+        "cleared-slot glyph run rejection must not leak ops to MockFrescod"
+    );
+
+    // Bridge stays healthy: re-bind slot 1 and commit a valid glyph run frame.
+    mock.clear_ops();
+    out.clear();
+    let (r8_blob2, r8_op2) = make_r8_atlas_blob(1, 64, 32, 0xEE);
+    send_frame_step(
+        &mut bridge,
+        1,
+        1,
+        12,
+        320,
+        240,
+        FEATURE_SCENE_V2 | FEATURE_GLYPH_RUN,
+        &[r8_blob2],
+        &[
+            r8_op2,
+            make_glyph_run_op(15, 4.0, 8.0, 1, 64, 32, token("text_primary").light_srgb, vec![g]),
+        ],
+        &mut out,
+    )
+    .expect("recovery frame after rejected glyph runs must succeed");
+    let ops = mock.wait_for_frame_end(1, Duration::from_secs(1));
+    assert_eq!(find_glyph_runs(&ops).len(), 1);
+}
+
+#[test]
+fn t2_fa11_05_texture_persp_exact_homography_bounds_and_hostile_wire() {
+    // 1. Raw wire length checks (!= 83) and invalid has_clip (> 1).
+    assert_eq!(NODE_SET_TEXTURE_PERSP_LEN, 83);
+    for bad_len in [2usize, 82, 84] {
+        let mut raw = vec![0u8; bad_len];
+        raw[0..2].copy_from_slice(&op::NODE_SET_TEXTURE_PERSP.to_le_bytes());
+        assert!(
+            matches!(
+                SceneOp::decode(&raw),
+                Err(WireError::LengthMismatch {
+                    expected: 83,
+                    actual
+                }) if actual == bad_len
+            ),
+            "expected LengthMismatch for len {bad_len}"
+        );
+    }
+
+    let valid_op = make_texture_persp_op(
+        1,
+        1,
+        persp_rect_homography(10.0, 20.0, 100.0, 50.0),
+        [0.0, 0.0, 1.0, 1.0],
+        1.0,
+        None,
+    );
+    let valid_bytes = valid_op.encode().unwrap();
+    assert_eq!(valid_bytes.len(), 83);
+    for bad_has_clip in [2u8, 255u8] {
+        let mut bad = valid_bytes.clone();
+        bad[66] = bad_has_clip;
+        assert!(
+            matches!(
+                SceneOp::decode(&bad),
+                Err(WireError::InvalidField("has_clip must be 0 or 1"))
+            ),
+            "has_clip={bad_has_clip} must be rejected"
+        );
+    }
+
+    // 2. Assert exact accept/reject parity between peregrinus_wire and fresco_protocol.
+    let check_parity = |label: &str,
+                        h: [f32; 9],
+                        uv: [f32; 4],
+                        opacity: f32,
+                        clip: Option<[f32; 4]>,
+                        expect_ok: bool| {
+        let wire_op = make_texture_persp_op(1, 1, h, uv, opacity, clip);
+        let proto_p = TexturePerspParams {
+            slot_id: 1,
+            homography: h,
+            uv_rect: uv,
+            opacity,
+            clip,
+        };
+        let wire_res = wire_op.validate();
+        let proto_res = proto_p.validate();
+        assert_eq!(
+            wire_res.is_ok(),
+            expect_ok,
+            "{label}: wire validate expected ok={expect_ok}, got {wire_res:?}"
+        );
+        assert_eq!(
+            proto_res.is_ok(),
+            expect_ok,
+            "{label}: fresco_protocol validate expected ok={expect_ok}, got {proto_res:?}"
+        );
+    };
+
+    // Frozen constants sanity parity.
+    assert_eq!(MAX_TEXTURE_PERSP_PROJ, TexturePerspParams::MAX_PROJ);
+    assert_eq!(MAX_TEXTURE_PERSP_HOMOG_XY, TexturePerspParams::MAX_HOMOG_XY);
+    assert_eq!(MIN_TEXTURE_PERSP_DET, TexturePerspParams::MIN_DET);
+    assert_eq!(MIN_TEXTURE_PERSP_W, TexturePerspParams::W_MIN);
+
+    let full_uv = [0.0, 0.0, 1.0, 1.0];
+
+    // Exact accepted edges.
+    check_parity("W_MIN exact edge", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1e-3], full_uv, 1.0, None, true);
+    check_parity("MIN_DET exact edge", [1.0 / 64.0, 0.0, 0.0, 0.0, 1.0 / 64.0, 0.0, 0.0, 0.0, 1.0], full_uv, 1.0, None, true);
+    check_parity("MAX_HOMOG_XY & MAX_PROJ exact edge", [2_097_152.0, 0.0, 0.0, 0.0, 2_097_152.0, 0.0, 0.0, 0.0, 64.0], full_uv, 1.0, None, true);
+    check_parity("MAX_COORD exact edge", [32_768.0, 0.0, 0.0, 0.0, 32_768.0, 0.0, 0.0, 0.0, 1.0], full_uv, 1.0, None, true);
+    check_parity("realistic 3D keystone", persp_rotate_y(512.0, 320.0, 320.0, 200.0, 600.0, 35.0), full_uv, 0.5, Some([-32_768.0, -32_768.0, 32_768.0, 32_768.0]), true);
+
+    // Exact rejected edges (1 step past bound).
+    check_parity("W < W_MIN", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0009999], full_uv, 1.0, None, false);
+    check_parity("negative corner W", [100.0, 0.0, 0.0, 0.0, 100.0, 0.0, -2.0, 0.0, 1.0], full_uv, 1.0, None, false);
+    check_parity("det < MIN_DET", [1.0 / 64.0, 0.0, 0.0, 0.0, 0.015_624_999, 0.0, 0.0, 0.0, 1.0], full_uv, 1.0, None, false);
+    check_parity("collinear zero-area", [0.0, 0.0, 10.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], full_uv, 1.0, None, false);
+    check_parity("h[0] > MAX_HOMOG_XY", [2_097_152.25, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 64.0], full_uv, 1.0, None, false);
+    check_parity("h[8] > MAX_PROJ", [100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 64.00001], full_uv, 1.0, None, false);
+    check_parity("projective division > MAX_COORD", [400.0, 0.0, 0.0, 0.0, 400.0, 0.0, 0.0, 0.0, 0.01], full_uv, 1.0, None, false);
+    check_parity("NaN entry", [f32::NAN, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], full_uv, 1.0, None, false);
+    check_parity("+Inf entry", [f32::INFINITY, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 1.0], full_uv, 1.0, None, false);
+    check_parity("-Inf entry", [100.0, 0.0, 0.0, 0.0, 100.0, 0.0, f32::NEG_INFINITY, 0.0, 1.0], full_uv, 1.0, None, false);
+    check_parity("inverted uv_rect u", persp_rect_homography(0.0, 0.0, 100.0, 100.0), [0.8, 0.0, 0.2, 1.0], 1.0, None, false);
+    check_parity("uv_rect > 1", persp_rect_homography(0.0, 0.0, 100.0, 100.0), [0.0, 0.0, 1.01, 1.0], 1.0, None, false);
+    check_parity("uv_rect < 0", persp_rect_homography(0.0, 0.0, 100.0, 100.0), [-0.01, 0.0, 1.0, 1.0], 1.0, None, false);
+    check_parity("opacity > 1", persp_rect_homography(0.0, 0.0, 100.0, 100.0), full_uv, 1.01, None, false);
+    check_parity("opacity < 0", persp_rect_homography(0.0, 0.0, 100.0, 100.0), full_uv, -0.01, None, false);
+    check_parity("opacity NaN", persp_rect_homography(0.0, 0.0, 100.0, 100.0), full_uv, f32::NAN, None, false);
+    check_parity("inverted clip", persp_rect_homography(0.0, 0.0, 100.0, 100.0), full_uv, 1.0, Some([50.0, 0.0, 10.0, 100.0]), false);
+    check_parity("clip > MAX_COORD", persp_rect_homography(0.0, 0.0, 100.0, 100.0), full_uv, 1.0, Some([0.0, 0.0, 32_769.0, 100.0]), false);
+}
+
+#[test]
+fn t2_fa11_06_part3_trailing_byte_and_deterministic_mutation_fuzzing() {
+    // 1. Exact trailing 1-byte smuggling rejection across all Part 3 ops.
+    let (_, r8_set_op) = make_r8_atlas_blob(1, 32, 32, 0xAA);
+    let r8_upd_op = make_r8_slot_update_region(1, 2, 3, 4, 5, vec![0xBB; 20]);
+    let glyph_mono_op = make_glyph_run_op(
+        10,
+        10.0,
+        20.0,
+        1,
+        64,
+        64,
+        token("text_primary").light_srgb,
+        vec![make_mono_glyph(0.0, 0.0, 0, 0, 8, 12, 0.0, 10.0)],
+    );
+    let glyph_color_op = make_glyph_run_op(
+        11,
+        10.0,
+        20.0,
+        1,
+        64,
+        64,
+        [0xFF; 4],
+        vec![make_color_emoji_glyph(12.0, 0.0, 8, 8, 16, 16, 0.0, 14.0)],
+    );
+    let persp_unclipped = make_texture_persp_op(
+        12,
+        2,
+        persp_rect_homography(0.0, 0.0, 128.0, 64.0),
+        [0.0, 0.0, 1.0, 1.0],
+        1.0,
+        None,
+    );
+    let persp_clipped = make_texture_persp_op(
+        13,
+        2,
+        persp_rotate_y(256.0, 256.0, 160.0, 120.0, 600.0, 30.0),
+        [0.1, 0.1, 0.9, 0.9],
+        0.8,
+        Some([100.0, 100.0, 400.0, 400.0]),
+    );
+
+    let seeds: Vec<(&str, Vec<u8>)> = [
+        ("R8 SlotSetBlob", r8_set_op),
+        ("R8 SlotUpdateRegion", r8_upd_op),
+        ("NodeSetGlyphRun(mono)", glyph_mono_op),
+        ("NodeSetGlyphRun(color)", glyph_color_op),
+        ("NodeSetTexturePersp(unclipped)", persp_unclipped),
+        ("NodeSetTexturePersp(clipped)", persp_clipped),
+    ]
+    .into_iter()
+    .map(|(name, op)| {
+        let bytes = op.encode().expect("seed must encode");
+        assert_eq!(SceneOp::decode(&bytes).expect("seed must decode"), op);
+        (name, bytes)
+    })
+    .collect();
+
+    for (name, bytes) in &seeds {
+        let mut smuggled = bytes.clone();
+        smuggled.push(0x00);
+        assert!(
+            SceneOp::decode(&smuggled).is_err(),
+            "{name}: trailing +1 byte smuggling MUST be rejected"
+        );
+    }
+
+    // 2. Deterministic 2,000-case Part 3 byte-mutation fuzzer (0 panics, real accept & reject paths).
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_usize(&mut self, bound: usize) -> usize {
+            (self.next_u64() as usize) % bound
+        }
+        fn next_u8(&mut self) -> u8 {
+            self.next_u64() as u8
+        }
+    }
+
+    let mut rng = SplitMix64(0xFA11_2026_1228_0001);
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+
+    for i in 0..2_000usize {
+        let (_, seed) = &seeds[rng.next_usize(seeds.len())];
+        let mut buf = seed.clone();
+        match i % 5 {
+            // Single bit flip inside payload (skipping opcode sometimes, flipping opcode sometimes).
+            0 if !buf.is_empty() => {
+                let idx = rng.next_usize(buf.len());
+                buf[idx] ^= 1u8 << rng.next_usize(8);
+            }
+            // Truncation to arbitrary length.
+            1 => {
+                let new_len = rng.next_usize(buf.len().saturating_add(1));
+                buf.truncate(new_len);
+            }
+            // Append 1..=8 random bytes.
+            2 => {
+                let extra = 1 + rng.next_usize(8);
+                for _ in 0..extra {
+                    buf.push(rng.next_u8());
+                }
+            }
+            // Corrupt a 4-byte chunk with extreme values (NaN / Inf / u32::MAX / 0).
+            3 if buf.len() >= 6 => {
+                let idx = 2 + rng.next_usize(buf.len() - 5);
+                let pattern = match rng.next_usize(4) {
+                    0 => 0xFFFF_FFFFu32,
+                    1 => f32::NAN.to_bits(),
+                    2 => f32::INFINITY.to_bits(),
+                    _ => 0x8000_0000u32,
+                };
+                buf[idx..idx + 4].copy_from_slice(&pattern.to_le_bytes());
+            }
+            // Unmutated or minor byte tweak inside an already-valid byte (e.g. rgba/pixel byte).
+            _ => {
+                if rng.next_usize(4) == 0 {
+                    // Keep exact seed so accepted > 0 is genuinely exercised too.
+                } else if buf.len() > 4 {
+                    let idx = rng.next_usize(buf.len());
+                    buf[idx] = rng.next_u8();
+                }
+            }
+        }
+
+        if let Ok(rec) = Record::new(tag::OP, buf.clone()) {
+            if let Ok(GuestMessage::Op(op_rec)) = GuestMessage::decode_record(rec) {
+                if op_rec.decode_scene_op().is_ok() {
+                    accepted += 1;
+                } else {
+                    rejected += 1;
+                }
+            } else {
+                rejected += 1;
+            }
+        } else {
+            rejected += 1;
+        }
+    }
+
+    assert_eq!(accepted + rejected, 2_000);
+    assert!(
+        accepted > 50 && rejected > 1_000,
+        "Part 3 mutation fuzzer must exercise both accept and reject paths (accepted={accepted}, rejected={rejected})"
     );
 }

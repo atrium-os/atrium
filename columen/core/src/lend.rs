@@ -153,6 +153,26 @@ impl<M: Mem> Kernel<M> {
         self.cut_if_free(s)
     }
 
+    /// Each thread that waits for an answer with this time, the one
+    /// that lent it last first.
+    pub(crate) fn each_lender(
+        &mut self,
+        s: Header,
+        mut f: impl FnMut(&mut Self, Header) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
+        let mut at = s.lent(&self.mem, self.keys)?;
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some(reply) = at else {
+                break;
+            };
+            if let Some(caller) = reply.held(&self.mem, self.keys)? {
+                f(self, caller)?;
+            }
+            at = reply.lent_outer(&self.mem, self.keys)?;
+        }
+        Ok(())
+    }
+
     /// Whether the thread runs on its reserve.
     pub(crate) fn on_reserve(&self, t: Header) -> Result<bool, Fault> {
         let s = t.sched(&self.mem, self.keys)?;

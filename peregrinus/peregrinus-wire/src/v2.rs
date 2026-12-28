@@ -27,6 +27,42 @@ pub const MAX_LINEAR_TRANSFORM: f32 = 64.0;
 /// Minimum `f64` determinant magnitude for `NODE_SET_TEXTURE_XF` (`fresco_protocol::TextureXfParams::MIN_DET`).
 pub const MIN_TEXTURE_XF_DET: f32 = 1.0 / 4096.0;
 
+/// Maximum glyph instances per `NODE_SET_GLYPH_RUN` op (`0x001B`).
+pub const MAX_GLYPH_RUN_GLYPHS: usize = 4096;
+
+/// Bit 31 of `GlyphInstance::atlas_u`: selects the paired RGBA8 colour atlas
+/// (`atlas_slot_id ^ COLOR_ATLAS_SLOT_XOR`, half dimensions; matches `fresco_protocol::GLYPH_COLOR`).
+pub const GLYPH_COLOR_FLAG: u32 = 0x8000_0000;
+
+/// XOR mask pairing an R8 glyph atlas slot with its RGBA8 colour-emoji twin
+/// (matches `fresco_protocol::color_atlas_slot`).
+pub const COLOR_ATLAS_SLOT_XOR: u32 = 0x0800_0000;
+
+/// Fixed header length of `NODE_SET_GLYPH_RUN` (`0x001B`), in bytes.
+pub const GLYPH_RUN_HEADER_LEN: usize = 34;
+
+/// Byte length of one packed [`GlyphInstance`] inside `NODE_SET_GLYPH_RUN`.
+pub const GLYPH_INSTANCE_LEN: usize = 32;
+
+/// Exact byte length of `NODE_SET_TEXTURE_PERSP` (`0x001C`).
+pub const NODE_SET_TEXTURE_PERSP_LEN: usize = 83;
+
+/// Bound on projective row entries `h[6..9]` in `NODE_SET_TEXTURE_PERSP`
+/// (`fresco_protocol::TexturePerspParams::MAX_PROJ`).
+pub const MAX_TEXTURE_PERSP_PROJ: f32 = MAX_LINEAR_TRANSFORM;
+
+/// Bound on homogeneous XY rows `h[0..6]` in `NODE_SET_TEXTURE_PERSP`
+/// (`MAX_SCENE_COORD * MAX_TEXTURE_PERSP_PROJ = 2_097_152.0`).
+pub const MAX_TEXTURE_PERSP_HOMOG_XY: f32 = MAX_SCENE_COORD * MAX_TEXTURE_PERSP_PROJ;
+
+/// Minimum `|det_f64(H)|` for `NODE_SET_TEXTURE_PERSP`
+/// (`fresco_protocol::TexturePerspParams::MIN_DET`).
+pub const MIN_TEXTURE_PERSP_DET: f64 = 1.0 / 4096.0;
+
+/// Minimum corner homogeneous `W` in `f64` for `NODE_SET_TEXTURE_PERSP`
+/// (`fresco_protocol::TexturePerspParams::W_MIN`).
+pub const MIN_TEXTURE_PERSP_W: f64 = 1e-3;
+
 /// Maximum path verbs per `NODE_SET_FILL` op.
 pub const MAX_FILL_VERBS: usize = 65_536;
 
@@ -336,6 +372,144 @@ pub(crate) fn validate_texture_xf_transform(t: &[f32; 6]) -> Result<(), WireErro
         return Err(WireError::InvalidField(
             "texture transform matrix is singular or near-singular",
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_uv_rect(
+    uv_rect: &[f32; 4],
+    msg_range: &'static str,
+    msg_inv: &'static str,
+) -> Result<(), WireError> {
+    for &u in uv_rect {
+        if !u.is_finite() || !(0.0..=1.0).contains(&u) {
+            return Err(WireError::InvalidField(msg_range));
+        }
+    }
+    if uv_rect[0] > uv_rect[2] || uv_rect[1] > uv_rect[3] {
+        return Err(WireError::InvalidField(msg_inv));
+    }
+    Ok(())
+}
+
+/// Validates a row-major 3x3 forward homography `[0, 1]^2 x {1} -> (X, Y, W)`
+/// with bounds bit-for-bit identical to `fresco_protocol::TexturePerspParams::validate()`.
+pub(crate) fn validate_texture_persp_homography(h: &[f32; 9]) -> Result<(), WireError> {
+    if h.iter().any(|v| !v.is_finite()) {
+        return Err(WireError::InvalidField("texture_persp parameter not finite"));
+    }
+    if h[6..9].iter().any(|v| v.abs() > MAX_TEXTURE_PERSP_PROJ) {
+        return Err(WireError::InvalidField(
+            "texture_persp projective row past bound",
+        ));
+    }
+    if h[0..6].iter().any(|v| v.abs() > MAX_TEXTURE_PERSP_HOMOG_XY) {
+        return Err(WireError::InvalidField(
+            "texture_persp homography entry past bound",
+        ));
+    }
+    let m = h.map(f64::from);
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7])
+        - m[1] * (m[3] * m[8] - m[5] * m[6])
+        + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if !det.is_finite() || det.abs() < MIN_TEXTURE_PERSP_DET {
+        return Err(WireError::InvalidField(
+            "texture_persp homography not invertible",
+        ));
+    }
+    let max_coord = f64::from(MAX_SCENE_COORD);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for (qx, qy) in [(0.0f64, 0.0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let w = m[6] * qx + m[7] * qy + m[8];
+        if !w.is_finite() || w < MIN_TEXTURE_PERSP_W {
+            return Err(WireError::InvalidField(
+                "texture_persp corner crosses vanishing plane",
+            ));
+        }
+        let px = (m[0] * qx + m[1] * qy + m[2]) / w;
+        let py = (m[3] * qx + m[4] * qy + m[5]) / w;
+        if !px.is_finite() || !py.is_finite() || px.abs() > max_coord || py.abs() > max_coord {
+            return Err(WireError::InvalidField(
+                "texture_persp projected corner past coordinate bound",
+            ));
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    if !(max_x > min_x && max_y > min_y) {
+        return Err(WireError::InvalidField(
+            "texture_persp projected bounds empty",
+        ));
+    }
+    Ok(())
+}
+
+/// One positioned glyph inside [`crate::scene::SceneOp::NodeSetGlyphRun`] (32 B LE).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphInstance {
+    pub dx: f32,
+    pub dy: f32,
+    /// Atlas X texel origin; bit 31 ([`GLYPH_COLOR_FLAG`]) selects the paired
+    /// RGBA8 colour atlas (`atlas_slot_id ^ COLOR_ATLAS_SLOT_XOR`, half dims).
+    pub atlas_u: u32,
+    pub atlas_v: u32,
+    pub atlas_w: u32,
+    pub atlas_h: u32,
+    pub bearing_x: f32,
+    pub bearing_y: f32,
+}
+
+pub(crate) fn validate_glyph_run(
+    x: f32,
+    y: f32,
+    atlas_width: u32,
+    atlas_height: u32,
+    glyphs: &[GlyphInstance],
+) -> Result<(), WireError> {
+    validate_coord(x, "glyph run x out of bounds")?;
+    validate_coord(y, "glyph run y out of bounds")?;
+    if atlas_width == 0 || atlas_width > MAX_SURFACE_DIM {
+        return Err(WireError::InvalidField("glyph atlas width out of bounds"));
+    }
+    if atlas_height == 0 || atlas_height > MAX_SURFACE_DIM {
+        return Err(WireError::InvalidField("glyph atlas height out of bounds"));
+    }
+    if glyphs.len() > MAX_GLYPH_RUN_GLYPHS {
+        return Err(WireError::InvalidField(
+            "glyph count exceeds MAX_GLYPH_RUN_GLYPHS",
+        ));
+    }
+    for g in glyphs {
+        validate_coord(g.dx, "glyph dx out of bounds")?;
+        validate_coord(g.dy, "glyph dy out of bounds")?;
+        validate_coord(g.bearing_x, "glyph bearing_x out of bounds")?;
+        validate_coord(g.bearing_y, "glyph bearing_y out of bounds")?;
+        let is_color = (g.atlas_u & GLYPH_COLOR_FLAG) != 0;
+        let u = g.atlas_u & !GLYPH_COLOR_FLAG;
+        let (eff_w, eff_h) = if is_color {
+            (atlas_width / 2, atlas_height / 2)
+        } else {
+            (atlas_width, atlas_height)
+        };
+        let u_end = u
+            .checked_add(g.atlas_w)
+            .ok_or(WireError::Overflow("glyph atlas_u + atlas_w"))?;
+        let v_end = g
+            .atlas_v
+            .checked_add(g.atlas_h)
+            .ok_or(WireError::Overflow("glyph atlas_v + atlas_h"))?;
+        if u_end > eff_w || v_end > eff_h {
+            return Err(WireError::InvalidField(
+                "glyph atlas sub-rect exceeds atlas bounds",
+            ));
+        }
     }
     Ok(())
 }

@@ -40,8 +40,8 @@ pub use monstrator::{
     validate_http_url, JAILED_MONSTRATOR_SOCKET, MAX_URL_LEN, MONSTRATOR_SOCKET_ENV,
 };
 pub use pixel::{
-    convert_to_rgba8, extract_subrect_rgba8, plan_horizontal_bands, HorizontalBand, TextureBudget,
-    MAX_BAND_BYTES, MAX_TEXTURE_BYTES,
+    convert_to_rgba8, extract_subrect_r8, extract_subrect_rgba8, plan_horizontal_bands,
+    HorizontalBand, TextureBudget, MAX_BAND_BYTES, MAX_TEXTURE_BYTES,
 };
 pub use shm::{
     validate_shm_fd_metadata, SealedShmBuffer, ShmSlotRing, MAX_RING_BUFFERS, MIN_RING_BUFFERS,

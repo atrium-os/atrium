@@ -5,7 +5,8 @@
 //! `pergola`, `peregrinus-bridge`, and Vaahana stay strictly locked to
 //! `docs/design/atrium-visual-language.md`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use pergola::theme::{
     duration, easing, font, icon, letter_spacing, line_height, palette, radius, shell, size,
@@ -481,6 +482,8 @@ const PALETTE_SPECS: &[(&str, fn() -> Color, &str)] = &[
 enum RustTok {
     Ident(String),
     Punct(char),
+    Str(String),
+    ByteStr(String),
     Literal,
 }
 
@@ -492,12 +495,12 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Tokenize Rust source into identifiers, single-character punctuation, and
-/// opaque literal placeholders while stripping `//` line comments and nested
-/// `/* ... */` block comments. Distinguishes char literals (`'{'`, `'\''`,
-/// `b'}'`, `'\u{1234}'`) from lifetimes (`'a`, `'static`, `'_`) and skips
-/// normal, byte, C, and raw string literals (`"..."`, `b"..."`, `c"..."`,
-/// `r#"..."#`, `br#"..."#`, `cr#"..."#`).
+/// Tokenize Rust source into identifiers, single-character punctuation, decoded
+/// string literals (`Str` for `"..."`/`r#"..."#`, `ByteStr` for `b"..."`/
+/// `br#"..."#`/`c"..."`/`cr#"..."#`), and opaque literal placeholders while
+/// stripping `//` line comments and nested `/* ... */` block comments.
+/// Distinguishes char literals (`'{'`, `'\''`, `b'}'`, `'\u{1234}'`) from
+/// lifetimes (`'a`, `'static`, `'_`).
 fn tokenize_rust(src: &str) -> Vec<RustTok> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -557,6 +560,8 @@ fn tokenize_rust(src: &str) -> Vec<RustTok> {
             }
             if j < len && bytes[j] == b'"' {
                 j += 1;
+                let content_start = j;
+                let mut content_end = j;
                 let mut closed = false;
                 while j < len {
                     if bytes[j] == b'"' {
@@ -565,6 +570,7 @@ fn tokenize_rust(src: &str) -> Vec<RustTok> {
                             k += 1;
                         }
                         if k == hashes {
+                            content_end = j;
                             j += 1 + hashes;
                             closed = true;
                             break;
@@ -573,7 +579,12 @@ fn tokenize_rust(src: &str) -> Vec<RustTok> {
                     j += 1;
                 }
                 assert!(closed, "unterminated raw string literal in Rust source");
-                out.push(RustTok::Literal);
+                let content = src[content_start..content_end].to_owned();
+                if raw_prefix_len == 1 {
+                    out.push(RustTok::Str(content));
+                } else {
+                    out.push(RustTok::ByteStr(content));
+                }
                 i = j;
                 continue;
             }
@@ -590,12 +601,90 @@ fn tokenize_rust(src: &str) -> Vec<RustTok> {
         if str_prefix_len > 0 {
             let mut j = i + str_prefix_len;
             let mut closed = false;
+            let mut val = String::new();
+            let mut seg_start = j;
             while j < len {
                 if bytes[j] == b'\\' {
-                    j = (j + 2).min(len);
+                    val.push_str(&src[seg_start..j]);
+                    j += 1;
+                    assert!(j < len, "unterminated escape in string literal");
+                    match bytes[j] {
+                        b'n' => {
+                            val.push('\n');
+                            j += 1;
+                        }
+                        b'r' => {
+                            val.push('\r');
+                            j += 1;
+                        }
+                        b't' => {
+                            val.push('\t');
+                            j += 1;
+                        }
+                        b'"' => {
+                            val.push('"');
+                            j += 1;
+                        }
+                        b'\'' => {
+                            val.push('\'');
+                            j += 1;
+                        }
+                        b'\\' => {
+                            val.push('\\');
+                            j += 1;
+                        }
+                        b'0' => {
+                            val.push('\0');
+                            j += 1;
+                        }
+                        b'\n' => {
+                            j += 1;
+                            while j < len && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                                j += 1;
+                            }
+                        }
+                        b'\r' if j + 1 < len && bytes[j + 1] == b'\n' => {
+                            j += 2;
+                            while j < len && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                                j += 1;
+                            }
+                        }
+                        b'x' => {
+                            assert!(j + 2 < len, "truncated \\x escape in string literal");
+                            let hex = &src[j + 1..j + 3];
+                            let byte = u8::from_str_radix(hex, 16)
+                                .unwrap_or_else(|e| panic!("invalid \\x escape {hex:?}: {e}"));
+                            val.push(char::from(byte));
+                            j += 3;
+                        }
+                        b'u' if b != b'b' && j + 1 < len && bytes[j + 1] == b'{' => {
+                            let start_hex = j + 2;
+                            let mut end_hex = start_hex;
+                            while end_hex < len && bytes[end_hex] != b'}' {
+                                end_hex += 1;
+                            }
+                            assert!(end_hex < len, "unterminated \\u{{...}} escape");
+                            let hex: String = src[start_hex..end_hex]
+                                .chars()
+                                .filter(|c| *c != '_')
+                                .collect();
+                            let cp = u32::from_str_radix(&hex, 16)
+                                .unwrap_or_else(|e| panic!("invalid \\u escape {hex:?}: {e}"));
+                            let ch = char::from_u32(cp)
+                                .unwrap_or_else(|| panic!("invalid Unicode scalar U+{cp:X}"));
+                            val.push(ch);
+                            j = end_hex + 1;
+                        }
+                        other => {
+                            val.push(char::from(other));
+                            j += 1;
+                        }
+                    }
+                    seg_start = j;
                     continue;
                 }
                 if bytes[j] == b'"' {
+                    val.push_str(&src[seg_start..j]);
                     j += 1;
                     closed = true;
                     break;
@@ -603,7 +692,11 @@ fn tokenize_rust(src: &str) -> Vec<RustTok> {
                 j += 1;
             }
             assert!(closed, "unterminated string literal in Rust source");
-            out.push(RustTok::Literal);
+            if str_prefix_len == 1 {
+                out.push(RustTok::Str(val));
+            } else {
+                out.push(RustTok::ByteStr(val));
+            }
             i = j;
             continue;
         }
@@ -753,7 +846,10 @@ fn scan_direct_pub_fns<'a>(block: &'a [RustTok]) -> Vec<PubFnSig<'a>> {
                         "const" | "async" | "unsafe" => j += 1,
                         "extern" => {
                             j += 1;
-                            if matches!(block.get(j), Some(RustTok::Literal)) {
+                            if matches!(
+                                block.get(j),
+                                Some(RustTok::Literal | RustTok::Str(_))
+                            ) {
                                 j += 1;
                             }
                         }
@@ -1433,6 +1529,921 @@ fn zero_tech_blue_regression_and_warm_bronze_accent_invariant() {
             assert!(
                 c.r > c.g && c.g > c.b,
                 "{mode_name}.{name} must satisfy warm amber-bronze invariant r > g > b, got {c:?}"
+            );
+        }
+    }
+}
+
+struct GtkTokenSpec {
+    const_name: &'static str,
+    light_hex: &'static str,
+    dark_hex: &'static str,
+    light_color: fn() -> Color,
+    dark_color: fn() -> Color,
+}
+
+const GTK_TOKEN_SPECS: &[GtkTokenSpec] = &[
+    GtkTokenSpec {
+        const_name: "BG_WINDOW",
+        light_hex: "#0A808C",
+        dark_hex: "#0E1114",
+        light_color: || Semantic::LIGHT.bg_window(),
+        dark_color: || Semantic::DARK.bg_window(),
+    },
+    GtkTokenSpec {
+        const_name: "BG_CANVAS",
+        light_hex: "#FAFBFC",
+        dark_hex: "#12161A",
+        light_color: || Semantic::LIGHT.bg_canvas(),
+        dark_color: || Semantic::DARK.bg_canvas(),
+    },
+    GtkTokenSpec {
+        const_name: "BG_SURFACE",
+        light_hex: "#F2F4F6",
+        dark_hex: "#181C20",
+        light_color: || Semantic::LIGHT.bg_surface(),
+        dark_color: || Semantic::DARK.bg_surface(),
+    },
+    GtkTokenSpec {
+        const_name: "BG_ELEVATED",
+        light_hex: "#FFFFFF",
+        dark_hex: "#22282E",
+        light_color: || Semantic::LIGHT.bg_elevated(),
+        dark_color: || Semantic::DARK.bg_elevated(),
+    },
+    GtkTokenSpec {
+        const_name: "BORDER_DEFAULT",
+        light_hex: "#E4E8EC",
+        dark_hex: "#2A3137",
+        light_color: || Semantic::LIGHT.border_default(),
+        dark_color: || Semantic::DARK.border_default(),
+    },
+    GtkTokenSpec {
+        const_name: "BORDER_STRONG",
+        light_hex: "#CFD5DA",
+        dark_hex: "#3F484F",
+        light_color: || Semantic::LIGHT.border_strong(),
+        dark_color: || Semantic::DARK.border_strong(),
+    },
+    GtkTokenSpec {
+        const_name: "BORDER_CONTROL",
+        light_hex: "#7C858E",
+        dark_hex: "#7C858E",
+        light_color: || Semantic::LIGHT.border_control(),
+        dark_color: || Semantic::DARK.border_control(),
+    },
+    GtkTokenSpec {
+        const_name: "TEXT_PRIMARY",
+        light_hex: "#181C20",
+        dark_hex: "#FAFBFC",
+        light_color: || Semantic::LIGHT.text_primary(),
+        dark_color: || Semantic::DARK.text_primary(),
+    },
+    GtkTokenSpec {
+        const_name: "TEXT_SECONDARY",
+        light_hex: "#5A636C",
+        dark_hex: "#A8B0B8",
+        light_color: || Semantic::LIGHT.text_secondary(),
+        dark_color: || Semantic::DARK.text_secondary(),
+    },
+    GtkTokenSpec {
+        const_name: "TEXT_TERTIARY",
+        light_hex: "#7C858E",
+        dark_hex: "#7C858E",
+        light_color: || Semantic::LIGHT.text_tertiary(),
+        dark_color: || Semantic::DARK.text_tertiary(),
+    },
+    GtkTokenSpec {
+        const_name: "TEXT_DISABLED",
+        light_hex: "#A8B0B8",
+        dark_hex: "#5A636C",
+        light_color: || Semantic::LIGHT.text_disabled(),
+        dark_color: || Semantic::DARK.text_disabled(),
+    },
+    GtkTokenSpec {
+        const_name: "ACCENT_FG",
+        light_hex: "#7B4F1E",
+        dark_hex: "#D69E5C",
+        light_color: || Semantic::LIGHT.accent_fg(),
+        dark_color: || Semantic::DARK.accent_fg(),
+    },
+    GtkTokenSpec {
+        const_name: "ACCENT_MARK",
+        light_hex: "#BD7F3A",
+        dark_hex: "#D69E5C",
+        light_color: || Semantic::LIGHT.accent_mark(),
+        dark_color: || Semantic::DARK.accent_mark(),
+    },
+    GtkTokenSpec {
+        const_name: "ACCENT_FILL",
+        light_hex: "#9E6628",
+        dark_hex: "#9E6628",
+        light_color: || Semantic::LIGHT.accent_fill(),
+        dark_color: || Semantic::DARK.accent_fill(),
+    },
+    GtkTokenSpec {
+        const_name: "ACCENT_FILL_HOVER",
+        light_hex: "#7B4F1E",
+        dark_hex: "#7B4F1E",
+        light_color: || Semantic::LIGHT.accent_fill_hover(),
+        dark_color: || Semantic::DARK.accent_fill_hover(),
+    },
+    GtkTokenSpec {
+        const_name: "ACCENT_FILL_PRESSED",
+        light_hex: "#4A3212",
+        dark_hex: "#4A3212",
+        light_color: || Semantic::LIGHT.accent_fill_pressed(),
+        dark_color: || Semantic::DARK.accent_fill_pressed(),
+    },
+    GtkTokenSpec {
+        const_name: "ACCENT_BG",
+        light_hex: "#F4DEC0",
+        dark_hex: "#4A3212",
+        light_color: || Semantic::LIGHT.accent_bg(),
+        dark_color: || Semantic::DARK.accent_bg(),
+    },
+    GtkTokenSpec {
+        const_name: "ACCENT_STRONG",
+        light_hex: "#7B4F1E",
+        dark_hex: "#E8BE8C",
+        light_color: || Semantic::LIGHT.accent_strong(),
+        dark_color: || Semantic::DARK.accent_strong(),
+    },
+    GtkTokenSpec {
+        const_name: "FOCUS_RING",
+        light_hex: "#BD7F3A",
+        dark_hex: "#D69E5C",
+        light_color: || Semantic::LIGHT.focus_ring(),
+        dark_color: || Semantic::DARK.focus_ring(),
+    },
+    GtkTokenSpec {
+        const_name: "TEXT_ON_ACCENT",
+        light_hex: "#FAFBFC",
+        dark_hex: "#FAFBFC",
+        light_color: || Semantic::LIGHT.text_on_accent(),
+        dark_color: || Semantic::DARK.text_on_accent(),
+    },
+    GtkTokenSpec {
+        const_name: "SELECTION_BG",
+        light_hex: "#F4DEC0",
+        dark_hex: "#4A3212",
+        light_color: || Semantic::LIGHT.selection_bg(),
+        dark_color: || Semantic::DARK.selection_bg(),
+    },
+    GtkTokenSpec {
+        const_name: "SELECTION_IDLE",
+        light_hex: "#E4E8EC",
+        dark_hex: "#2A3137",
+        light_color: || Semantic::LIGHT.selection_idle(),
+        dark_color: || Semantic::DARK.selection_idle(),
+    },
+    GtkTokenSpec {
+        const_name: "BG_INVERSE",
+        light_hex: "#181C20",
+        dark_hex: "#F2F4F6",
+        light_color: || Semantic::LIGHT.bg_inverse(),
+        dark_color: || Semantic::DARK.bg_inverse(),
+    },
+    GtkTokenSpec {
+        const_name: "TEXT_INVERSE",
+        light_hex: "#FAFBFC",
+        dark_hex: "#181C20",
+        light_color: || Semantic::LIGHT.text_inverse(),
+        dark_color: || Semantic::DARK.text_inverse(),
+    },
+    GtkTokenSpec {
+        const_name: "DANGER_FILL",
+        light_hex: "#B23A3A",
+        dark_hex: "#B23A3A",
+        light_color: || Semantic::LIGHT.danger_fill(),
+        dark_color: || Semantic::DARK.danger_fill(),
+    },
+    GtkTokenSpec {
+        const_name: "DANGER_FG",
+        light_hex: "#962E2E",
+        dark_hex: "#E58A84",
+        light_color: || Semantic::LIGHT.danger_fg(),
+        dark_color: || Semantic::DARK.danger_fg(),
+    },
+    GtkTokenSpec {
+        const_name: "WARNING_FG",
+        light_hex: "#8A5E14",
+        dark_hex: "#E2B45C",
+        light_color: || Semantic::LIGHT.warning_fg(),
+        dark_color: || Semantic::DARK.warning_fg(),
+    },
+    GtkTokenSpec {
+        const_name: "SUCCESS_FG",
+        light_hex: "#226B43",
+        dark_hex: "#5DBE88",
+        light_color: || Semantic::LIGHT.success_fg(),
+        dark_color: || Semantic::DARK.success_fg(),
+    },
+    GtkTokenSpec {
+        const_name: "INFO_FG",
+        light_hex: "#3B6690",
+        dark_hex: "#86AEDA",
+        light_color: || Semantic::LIGHT.info_fg(),
+        dark_color: || Semantic::DARK.info_fg(),
+    },
+    GtkTokenSpec {
+        const_name: "SUCCESS_FILL",
+        light_hex: "#2E8B57",
+        dark_hex: "#2E8B57",
+        light_color: palette::success_500,
+        dark_color: palette::success_500,
+    },
+    GtkTokenSpec {
+        const_name: "WARNING_FILL",
+        light_hex: "#C99030",
+        dark_hex: "#C99030",
+        light_color: palette::warning_500,
+        dark_color: palette::warning_500,
+    },
+];
+
+const FORBIDDEN_GTK_TECH_BLUE_HEXES: &[&str] =
+    &["#0078d7", "#005499", "#007ad9", "#268cff", "#3584e4"];
+
+fn is_strict_upper_hex6(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b))
+}
+
+fn parse_str_type_and_value(tokens: &[RustTok], mut j: usize, ctx: &str) -> (String, usize) {
+    assert_eq!(
+        tokens.get(j),
+        Some(&RustTok::Punct(':')),
+        "{ctx}: expected `:` after const name"
+    );
+    j += 1;
+    assert_eq!(
+        tokens.get(j),
+        Some(&RustTok::Punct('&')),
+        "{ctx}: expected `&str` or `&'static str`"
+    );
+    j += 1;
+    if tokens.get(j) == Some(&RustTok::Punct('\'')) {
+        j += 1;
+        assert!(
+            matches!(tokens.get(j), Some(RustTok::Ident(s)) if s == "static"),
+            "{ctx}: expected `'static` lifetime"
+        );
+        j += 1;
+    }
+    assert!(
+        matches!(tokens.get(j), Some(RustTok::Ident(s)) if s == "str"),
+        "{ctx}: expected `str` type"
+    );
+    j += 1;
+    assert_eq!(
+        tokens.get(j),
+        Some(&RustTok::Punct('=')),
+        "{ctx}: expected `=` in const declaration"
+    );
+    j += 1;
+    let val = match tokens.get(j) {
+        Some(RustTok::Str(s)) => s.clone(),
+        other => panic!("{ctx}: expected string literal value, got {other:?}"),
+    };
+    j += 1;
+    assert_eq!(
+        tokens.get(j),
+        Some(&RustTok::Punct(';')),
+        "{ctx}: expected `;` terminating const declaration"
+    );
+    (val, j + 1)
+}
+
+/// Strictly parse every `pub const <NAME>: &[<'static>] str = "...";` inside
+/// `pub mod <mod_name> { ... }`, failing loudly on any hidden non-`pub` `const`
+/// or unexpected syntax so a constant can never be silently skipped.
+fn parse_pub_str_consts_in_mod(src: &str, mod_name: &str) -> BTreeMap<String, String> {
+    let tokens = tokenize_rust(src);
+    let header = [
+        RustTok::Ident("pub".to_owned()),
+        RustTok::Ident("mod".to_owned()),
+        RustTok::Ident(mod_name.to_owned()),
+    ];
+    let blocks = extract_all_blocks(&tokens, &header);
+    assert_eq!(
+        blocks.len(),
+        1,
+        "expected exactly one `pub mod {mod_name}` block, found {}",
+        blocks.len()
+    );
+    let block = blocks[0];
+    let mut map = BTreeMap::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < block.len() {
+        if brace_depth == 0 {
+            if matches!(&block[i], RustTok::Ident(s) if s == "pub")
+                && matches!(block.get(i + 1), Some(RustTok::Ident(s)) if s == "const")
+            {
+                let name = match block.get(i + 2) {
+                    Some(RustTok::Ident(n)) => n.clone(),
+                    other => panic!("pub mod {mod_name}: expected const name, got {other:?}"),
+                };
+                let ctx = format!("pub mod {mod_name}::const {name}");
+                let (val, next) = parse_str_type_and_value(block, i + 3, &ctx);
+                assert!(
+                    map.insert(name.clone(), val).is_none(),
+                    "duplicate const `{name}` in pub mod {mod_name}"
+                );
+                i = next;
+                continue;
+            }
+            if matches!(&block[i], RustTok::Ident(s) if s == "const") {
+                panic!("unexpected non-pub `const` inside `pub mod {mod_name}` at token {i}");
+            }
+        }
+        match block[i] {
+            RustTok::Punct('{') => brace_depth += 1,
+            RustTok::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    map
+}
+
+/// Extract a top-level `[pub] const <const_name>: &[<'static>] str = "...";`.
+fn parse_const_str_value(tokens: &[RustTok], const_name: &str) -> String {
+    let mut found = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if brace_depth == 0
+            && matches!(&tokens[i], RustTok::Ident(s) if s == "const")
+            && matches!(tokens.get(i + 1), Some(RustTok::Ident(n)) if n == const_name)
+        {
+            let ctx = format!("const {const_name}");
+            let (val, next) = parse_str_type_and_value(tokens, i + 2, &ctx);
+            found.push(val);
+            i = next;
+            continue;
+        }
+        match tokens[i] {
+            RustTok::Punct('{') => brace_depth += 1,
+            RustTok::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    assert_eq!(
+        found.len(),
+        1,
+        "expected exactly one top-level `const {const_name}: &str`, found {}",
+        found.len()
+    );
+    found.pop().unwrap()
+}
+
+/// Parse `const <const_name>: Palette = Palette { ... };`, verifying that every
+/// hex color field binds to `<expected_mod>::<UPPER_FIELD>` and returning
+/// `(hover_overlay, pressed_overlay)`.
+fn parse_palette_overlays(
+    tokens: &[RustTok],
+    const_name: &str,
+    expected_mod: &str,
+) -> (String, String) {
+    let header = [
+        RustTok::Ident("const".to_owned()),
+        RustTok::Ident(const_name.to_owned()),
+        RustTok::Punct(':'),
+        RustTok::Ident("Palette".to_owned()),
+        RustTok::Punct('='),
+        RustTok::Ident("Palette".to_owned()),
+    ];
+    let blocks = extract_all_blocks(tokens, &header);
+    assert_eq!(
+        blocks.len(),
+        1,
+        "expected exactly one `const {const_name}: Palette = Palette {{ ... }}`, found {}",
+        blocks.len()
+    );
+    let body = blocks[0];
+    let mut hover: Option<String> = None;
+    let mut pressed: Option<String> = None;
+    let mut hex_field_count = 0usize;
+    let mut i = 0usize;
+
+    while i < body.len() {
+        let field = match &body[i] {
+            RustTok::Ident(name) => name.as_str(),
+            other => panic!("{const_name}: expected field name, got {other:?}"),
+        };
+        assert_eq!(
+            body.get(i + 1),
+            Some(&RustTok::Punct(':')),
+            "{const_name}.{field}: expected `:`"
+        );
+        i += 2;
+        if field == "hover_overlay" || field == "pressed_overlay" {
+            let val = match body.get(i) {
+                Some(RustTok::Str(s)) => s.clone(),
+                other => panic!("{const_name}.{field}: expected string literal, got {other:?}"),
+            };
+            i += 1;
+            if field == "hover_overlay" {
+                assert!(hover.replace(val).is_none(), "{const_name}: duplicate hover_overlay");
+            } else {
+                assert!(
+                    pressed.replace(val).is_none(),
+                    "{const_name}: duplicate pressed_overlay"
+                );
+            }
+        } else {
+            let expected_const = field.to_ascii_uppercase();
+            assert!(
+                matches!(body.get(i), Some(RustTok::Ident(m)) if m == expected_mod),
+                "{const_name}.{field}: expected `{expected_mod}::{expected_const}`"
+            );
+            assert_eq!(body.get(i + 1), Some(&RustTok::Punct(':')));
+            assert_eq!(body.get(i + 2), Some(&RustTok::Punct(':')));
+            assert!(
+                matches!(body.get(i + 3), Some(RustTok::Ident(c)) if *c == expected_const),
+                "{const_name}.{field}: expected `{expected_mod}::{expected_const}`, got {:?}",
+                body.get(i + 3)
+            );
+            hex_field_count += 1;
+            i += 4;
+        }
+        if body.get(i) == Some(&RustTok::Punct(',')) {
+            i += 1;
+        }
+    }
+
+    assert_eq!(
+        hex_field_count,
+        GTK_TOKEN_SPECS.len(),
+        "{const_name} must bind all {} canonical hex tokens",
+        GTK_TOKEN_SPECS.len()
+    );
+    (
+        hover.unwrap_or_else(|| panic!("{const_name}: missing hover_overlay")),
+        pressed.unwrap_or_else(|| panic!("{const_name}: missing pressed_overlay")),
+    )
+}
+
+/// Extract all `RustTok::Str` values and `RustTok::Ident` names inside the body
+/// of a top-level `[pub] fn <fn_name>(...) [-> ...] { ... }`.
+fn extract_fn_string_literals(tokens: &[RustTok], fn_name: &str) -> (Vec<String>, Vec<String>) {
+    let mut matched = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if brace_depth == 0
+            && matches!(&tokens[i], RustTok::Ident(s) if s == "fn")
+            && matches!(tokens.get(i + 1), Some(RustTok::Ident(n)) if n == fn_name)
+        {
+            let mut j = i + 2;
+            while j < tokens.len() && tokens[j] != RustTok::Punct('{') {
+                j += 1;
+            }
+            assert_eq!(
+                tokens.get(j),
+                Some(&RustTok::Punct('{')),
+                "fn {fn_name}: missing body `{{`"
+            );
+            let body_start = j + 1;
+            let mut depth = 1usize;
+            j = body_start;
+            while j < tokens.len() && depth > 0 {
+                match tokens[j] {
+                    RustTok::Punct('{') => depth += 1,
+                    RustTok::Punct('}') => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            assert_eq!(depth, 0, "fn {fn_name}: unbalanced braces");
+            let body = &tokens[body_start..j - 1];
+            let mut strs = Vec::new();
+            let mut idents = Vec::new();
+            for tok in body {
+                match tok {
+                    RustTok::Str(s) | RustTok::ByteStr(s) => strs.push(s.clone()),
+                    RustTok::Ident(id) => idents.push(id.clone()),
+                    _ => {}
+                }
+            }
+            matched.push((strs, idents));
+            i = j;
+            continue;
+        }
+        match tokens[i] {
+            RustTok::Punct('{') => brace_depth += 1,
+            RustTok::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    assert_eq!(
+        matched.len(),
+        1,
+        "expected exactly one top-level `fn {fn_name}`, found {}",
+        matched.len()
+    );
+    matched.pop().unwrap()
+}
+
+/// Collect all `RustTok::Str` and `RustTok::ByteStr` literals outside `mod tests { ... }`.
+fn collect_production_string_literals(tokens: &[RustTok]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if brace_depth == 0
+            && matches!(&tokens[i], RustTok::Ident(s) if s == "mod")
+            && matches!(tokens.get(i + 1), Some(RustTok::Ident(n)) if n == "tests")
+            && tokens.get(i + 2) == Some(&RustTok::Punct('{'))
+        {
+            let mut depth = 1usize;
+            i += 3;
+            while i < tokens.len() && depth > 0 {
+                match tokens[i] {
+                    RustTok::Punct('{') => depth += 1,
+                    RustTok::Punct('}') => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            assert_eq!(depth, 0, "unbalanced braces in mod tests");
+            continue;
+        }
+
+        match &tokens[i] {
+            RustTok::Str(s) | RustTok::ByteStr(s) => out.push(s.clone()),
+            RustTok::Punct('{') => brace_depth += 1,
+            RustTok::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Strictly parse CSS `"rgba(r, g, b, a)"` into a linear `Color` via
+/// `Color::from_srgb8(r, g, b).with_alpha(a)`.
+fn parse_css_rgba(s: &str) -> Color {
+    let inner = s
+        .strip_prefix("rgba(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("expected CSS `rgba(r, g, b, a)`, got {s:?}"));
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    assert_eq!(
+        parts.len(),
+        4,
+        "expected 4 comma-separated components in {s:?}, got {}",
+        parts.len()
+    );
+    let r: u8 = parts[0]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid red channel in {s:?}: {e}"));
+    let g: u8 = parts[1]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid green channel in {s:?}: {e}"));
+    let b: u8 = parts[2]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid blue channel in {s:?}: {e}"));
+    let a: f32 = parts[3]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid alpha channel in {s:?}: {e}"));
+    assert!(
+        a.is_finite() && (0.0..=1.0).contains(&a),
+        "alpha out of [0.0, 1.0] in {s:?}: {a}"
+    );
+    Color::from_srgb8(r, g, b).with_alpha(a)
+}
+
+fn resolve_vaahana_atrium_theme_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("VAAHANA_ATRIUM_THEME_RS") {
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        manifest.join("../../../girivs82/vaahana/crates/vaahana-agent/src/atrium_theme.rs"),
+        manifest.join("../../vaahana/crates/vaahana-agent/src/atrium_theme.rs"),
+        PathBuf::from("/home/antigravity/girivs82/vaahana/crates/vaahana-agent/src/atrium_theme.rs"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[test]
+fn gtk_atrium_theme_token_parity() {
+    // 1. Parser self-check on synthetic adversarial Rust source (nested block comments,
+    // fake `pub const` inside comments and strings, `&str` + `&'static str`, line continuation,
+    // raw strings `r"..."`/`r#"..."#`, and byte/C strings `b"..."`/`br#"..."#`/`c"..."`/`cr#"..."#`).
+    let synthetic = r###"
+        /* outer /* pub const FAKE_COMMENT: &str = "#0078D7"; */ still comment */
+        // pub const FAKE_LINE_COMMENT: &str = "#0078D7";
+        const DECOY: &str = "pub const FAKE_IN_STR: &str = \"#0078D7\";";
+        const CONTINUATION: &str = "line1\n\
+            line2";
+        const RAW_RULES: &str = r#"box-shadow: none; content: "ok";"#;
+        const RAW_PLAIN: &str = r"filter: none;";
+        pub mod synth {
+            /* pub const SKIPPED: &str = "#000000"; */
+            pub const A: &str = "#112233";
+            pub const B: &'static str = r#"#445566"#;
+        }
+        fn sneaky_literals() {
+            let _r = r#"raw @media #0078D7"#;
+            let _b = b"byte \x230078D7 @media";
+            let _br = br#"raw-byte #0078D7 --window-bg-color"#;
+            let _c = c"cstr \u{0023}0078D7";
+            let _cr = cr#"raw-cstr #0078D7 @media"#;
+        }
+    "###;
+    let parsed_synth = parse_pub_str_consts_in_mod(synthetic, "synth");
+    assert_eq!(parsed_synth.len(), 2);
+    assert_eq!(parsed_synth.get("A").map(String::as_str), Some("#112233"));
+    assert_eq!(parsed_synth.get("B").map(String::as_str), Some("#445566"));
+    let synth_tokens = tokenize_rust(synthetic);
+    assert_eq!(
+        parse_const_str_value(&synth_tokens, "CONTINUATION"),
+        "line1\nline2"
+    );
+    assert_eq!(
+        parse_const_str_value(&synth_tokens, "RAW_RULES"),
+        "box-shadow: none; content: \"ok\";"
+    );
+    assert_eq!(
+        parse_const_str_value(&synth_tokens, "RAW_PLAIN"),
+        "filter: none;"
+    );
+    let synth_prod_strs = collect_production_string_literals(&synth_tokens);
+    let (synth_fn_strs, _) = extract_fn_string_literals(&synth_tokens, "sneaky_literals");
+    for expected_sneaky in [
+        "raw @media #0078D7",
+        "byte #0078D7 @media",
+        "raw-byte #0078D7 --window-bg-color",
+        "cstr #0078D7",
+        "raw-cstr #0078D7 @media",
+    ] {
+        assert!(
+            synth_prod_strs.iter().any(|s| s == expected_sneaky),
+            "collect_production_string_literals missed {expected_sneaky:?}"
+        );
+        assert!(
+            synth_fn_strs.iter().any(|s| s == expected_sneaky),
+            "extract_fn_string_literals missed {expected_sneaky:?}"
+        );
+    }
+    assert!(
+        synth_prod_strs
+            .iter()
+            .any(|s| s == "box-shadow: none; content: \"ok\";"),
+        "collect_production_string_literals missed raw const string"
+    );
+    // Verify byte/C strings remain distinct (`ByteStr`) so `&str` const parsing rejects them.
+    let byte_const_tokens = tokenize_rust(r##"const B: &[u8] = b"#0078D7"; const BR: &[u8] = br#"ok"#;"##);
+    assert!(byte_const_tokens.contains(&RustTok::ByteStr("#0078D7".to_owned())));
+    assert!(byte_const_tokens.contains(&RustTok::ByteStr("ok".to_owned())));
+    assert!(
+        !byte_const_tokens.iter().any(|t| matches!(t, RustTok::Str(_))),
+        "byte strings must tokenize as ByteStr, never Str"
+    );
+
+    // 2. Unconditional canonical Atrium GTK token table (31 Light + 31 Dark tokens),
+    // 4 rgba() state overlays, §14/§17 geometry metrics, and zero tech-blue invariant.
+    assert_eq!(GTK_TOKEN_SPECS.len(), 31);
+    let mut expected_keys = BTreeSet::new();
+    for spec in GTK_TOKEN_SPECS {
+        assert!(
+            expected_keys.insert(spec.const_name.to_owned()),
+            "duplicate key in GTK_TOKEN_SPECS: {}",
+            spec.const_name
+        );
+        for (mode, hex, color_fn) in [
+            ("light", spec.light_hex, spec.light_color),
+            ("dark", spec.dark_hex, spec.dark_color),
+        ] {
+            assert!(
+                is_strict_upper_hex6(hex),
+                "canonical {mode}::{} must be uppercase #RRGGBB, got {hex:?}",
+                spec.const_name
+            );
+            let from_hex = Color::from_hex(hex);
+            let canonical = color_fn();
+            assert_color_bits_eq(
+                &format!("GTK canonical {mode}::{}", spec.const_name),
+                from_hex,
+                canonical,
+            );
+            let r = u8::from_str_radix(&hex[1..3], 16).unwrap();
+            let g = u8::from_str_radix(&hex[3..5], 16).unwrap();
+            let b = u8::from_str_radix(&hex[5..7], 16).unwrap();
+            let manual = Color::rgba(
+                iec_srgb_to_linear(r),
+                iec_srgb_to_linear(g),
+                iec_srgb_to_linear(b),
+                1.0,
+            );
+            assert_color_bits_eq(
+                &format!("GTK IEC sRGB->linear {mode}::{}", spec.const_name),
+                from_hex,
+                manual,
+            );
+            let lower = hex.to_ascii_lowercase();
+            for forbidden in FORBIDDEN_GTK_TECH_BLUE_HEXES {
+                assert_ne!(
+                    lower, *forbidden,
+                    "GTK token {mode}::{} matched forbidden tech-blue {forbidden}",
+                    spec.const_name
+                );
+            }
+        }
+    }
+
+    assert_color_bits_eq(
+        "GTK LIGHT hover_overlay",
+        parse_css_rgba("rgba(24, 28, 32, 0.06)"),
+        Semantic::LIGHT.state_hover(),
+    );
+    assert_color_bits_eq(
+        "GTK LIGHT pressed_overlay",
+        parse_css_rgba("rgba(24, 28, 32, 0.10)"),
+        Semantic::LIGHT.state_pressed(),
+    );
+    assert_color_bits_eq(
+        "GTK DARK hover_overlay",
+        parse_css_rgba("rgba(250, 251, 252, 0.08)"),
+        Semantic::DARK.state_hover(),
+    );
+    assert_color_bits_eq(
+        "GTK DARK pressed_overlay",
+        parse_css_rgba("rgba(250, 251, 252, 0.12)"),
+        Semantic::DARK.state_pressed(),
+    );
+
+    assert_eq!(radius::SM, 6.0);
+    assert_eq!(radius::MD, 8.0);
+    assert_eq!(size::BUTTON_HEIGHT_DEFAULT, 32.0);
+    assert_eq!(size::TOOLBAR, 40.0);
+
+    // 3. Cross-repo sibling verification against Vaahana `atrium_theme.rs` when present.
+    let Some(theme_path) = resolve_vaahana_atrium_theme_path() else {
+        return;
+    };
+    let src = std::fs::read_to_string(&theme_path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read Vaahana atrium_theme.rs at {}: {e}",
+            theme_path.display()
+        )
+    });
+
+    let light_map = parse_pub_str_consts_in_mod(&src, "light");
+    let dark_map = parse_pub_str_consts_in_mod(&src, "dark");
+    assert_eq!(
+        light_map.len(),
+        31,
+        "atrium_theme.rs pub mod light must define exactly 31 tokens"
+    );
+    assert_eq!(
+        dark_map.len(),
+        31,
+        "atrium_theme.rs pub mod dark must define exactly 31 tokens"
+    );
+    let light_keys: BTreeSet<String> = light_map.keys().cloned().collect();
+    let dark_keys: BTreeSet<String> = dark_map.keys().cloned().collect();
+    assert_eq!(
+        light_keys, expected_keys,
+        "atrium_theme.rs pub mod light key set drifted from canonical GTK_TOKEN_SPECS"
+    );
+    assert_eq!(
+        dark_keys, expected_keys,
+        "atrium_theme.rs pub mod dark key set drifted from canonical GTK_TOKEN_SPECS"
+    );
+
+    for spec in GTK_TOKEN_SPECS {
+        let actual_light = &light_map[spec.const_name];
+        let actual_dark = &dark_map[spec.const_name];
+        assert_eq!(
+            actual_light, spec.light_hex,
+            "atrium_theme.rs light::{} drifted from pergola canonical hex",
+            spec.const_name
+        );
+        assert_eq!(
+            actual_dark, spec.dark_hex,
+            "atrium_theme.rs dark::{} drifted from pergola canonical hex",
+            spec.const_name
+        );
+        assert_color_bits_eq(
+            &format!("atrium_theme.rs light::{}", spec.const_name),
+            Color::from_hex(actual_light),
+            (spec.light_color)(),
+        );
+        assert_color_bits_eq(
+            &format!("atrium_theme.rs dark::{}", spec.const_name),
+            Color::from_hex(actual_dark),
+            (spec.dark_color)(),
+        );
+    }
+
+    let tokens = tokenize_rust(&src);
+    let (light_hover, light_pressed) = parse_palette_overlays(&tokens, "LIGHT_PALETTE", "light");
+    let (dark_hover, dark_pressed) = parse_palette_overlays(&tokens, "DARK_PALETTE", "dark");
+    assert_color_bits_eq(
+        "atrium_theme.rs LIGHT_PALETTE.hover_overlay",
+        parse_css_rgba(&light_hover),
+        Semantic::LIGHT.state_hover(),
+    );
+    assert_color_bits_eq(
+        "atrium_theme.rs LIGHT_PALETTE.pressed_overlay",
+        parse_css_rgba(&light_pressed),
+        Semantic::LIGHT.state_pressed(),
+    );
+    assert_color_bits_eq(
+        "atrium_theme.rs DARK_PALETTE.hover_overlay",
+        parse_css_rgba(&dark_hover),
+        Semantic::DARK.state_hover(),
+    );
+    assert_color_bits_eq(
+        "atrium_theme.rs DARK_PALETTE.pressed_overlay",
+        parse_css_rgba(&dark_pressed),
+        Semantic::DARK.state_pressed(),
+    );
+
+    let geom = parse_const_str_value(&tokens, "GTK4_GEOMETRY_RULES");
+    for required_rule in [
+        "box-shadow: none;",
+        "filter: none;",
+        "border-radius: 6px;",
+        "border-radius: 8px;",
+        "min-height: 32px;",
+        "min-height: 40px;",
+    ] {
+        assert!(
+            geom.contains(required_rule),
+            "atrium_theme.rs GTK4_GEOMETRY_RULES missing required rule `{required_rule}`"
+        );
+    }
+
+    let (gtk4_strs, gtk4_idents) = extract_fn_string_literals(&tokens, "gtk4_css");
+    assert!(
+        gtk4_strs
+            .iter()
+            .any(|s| s.contains("@media (prefers-color-scheme: dark)")),
+        "atrium_theme.rs gtk4_css must emit `@media (prefers-color-scheme: dark)`"
+    );
+    for req_ident in ["GTK4_GEOMETRY_RULES", "LIGHT_PALETTE", "DARK_PALETTE"] {
+        assert!(
+            gtk4_idents.iter().any(|id| id == req_ident),
+            "atrium_theme.rs gtk4_css must reference `{req_ident}`"
+        );
+    }
+
+    let (_gtk4_dark_strs, gtk4_dark_idents) = extract_fn_string_literals(&tokens, "gtk4_dark_css");
+    for req_ident in ["GTK4_GEOMETRY_RULES", "DARK_PALETTE"] {
+        assert!(
+            gtk4_dark_idents.iter().any(|id| id == req_ident),
+            "atrium_theme.rs gtk4_dark_css must reference `{req_ident}`"
+        );
+    }
+
+    let (gtk3_strs, _gtk3_idents) = extract_fn_string_literals(&tokens, "gtk3_css_for");
+    let gtk3_joined = gtk3_strs.join("\n");
+    for req_rule in [
+        "box-shadow: none;",
+        "border-radius: 6px;",
+        "border-radius: 8px;",
+    ] {
+        assert!(
+            gtk3_joined.contains(req_rule),
+            "atrium_theme.rs gtk3_css_for missing required rule `{req_rule}`"
+        );
+    }
+    for forbidden_gtk3 in ["@media", "--window-bg-color"] {
+        assert!(
+            !gtk3_joined.contains(forbidden_gtk3),
+            "atrium_theme.rs gtk3_css_for must not contain GTK4-only `{forbidden_gtk3}`"
+        );
+    }
+
+    // Production string-literal scan outside `mod tests`: zero forbidden tech-blue hexes.
+    for prod_str in collect_production_string_literals(&tokens) {
+        let lower = prod_str.to_ascii_lowercase();
+        for forbidden in FORBIDDEN_GTK_TECH_BLUE_HEXES {
+            assert!(
+                !lower.contains(forbidden),
+                "atrium_theme.rs production string literal contains forbidden tech-blue `{forbidden}`"
             );
         }
     }
