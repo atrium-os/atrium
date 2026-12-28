@@ -17,7 +17,7 @@ use crate::kernel::{has, Kernel, SlotName};
 use crate::layout::{core_block as cb, endpoint, sched, thread};
 use crate::mem::{Fault, Mem, Phys};
 use crate::object::Waiting;
-use crate::wait::{Accept, Message};
+use crate::wait::{Accept, Message, MAX_MESSAGE_CAPS};
 use columen_abi::{ObjectType, Rights, SlotAddr, Taking};
 
 /// Which of the conditions of the usual case was not met.
@@ -26,8 +26,8 @@ pub enum NotShort {
     /// The core waits for a record, or does not run the thread with
     /// what it took it with.
     Core,
-    /// The message carries more than registers, or the call has a
-    /// time limit.
+    /// The message carries more than registers, the call has a time
+    /// limit, or a slot named for a capability is not free.
     Message,
     /// A name is not one of the root CNode, or not of what is asked.
     Name,
@@ -92,16 +92,25 @@ struct Now {
     /// Its root CNode, and the word its wait keeps of what it takes.
     root: Header,
     accept: Accept,
+    into: Slots,
+    /// Whether a revoke of its own is not finished: a wait gives that
+    /// up.
+    revokes: bool,
     /// Its SchedContext, and what it ran on it that is not counted.
     time: Header,
     counted: Option<Counted>,
     used: u64,
 }
 
+/// The slots a thread names for the capabilities of a message.
+type Slots = [Option<SlotAddr>; MAX_MESSAGE_CAPS];
+
 /// The thread the core goes on with.
 #[derive(Clone, Copy, Debug)]
 struct Next {
     me: Thread,
+    /// Whether its wait named slots, which are free now.
+    named: bool,
     run: Run,
     top: Header,
     time: Header,
@@ -163,8 +172,7 @@ impl<M: Mem> Kernel<M> {
         let me = Thread { head, body };
         let alive = head.caps(&self.mem)? != 0
             && !head.is_dying(&self.mem)?
-            && self.at(me, thread::STARTED)? == 1
-            && self.at(me, thread::REVOKING)? == 0;
+            && self.at(me, thread::STARTED)? == 1;
         need(alive, NotShort::Partner)?;
         Ok(me)
     }
@@ -248,24 +256,41 @@ impl<M: Mem> Kernel<M> {
             r.sched == Some(self.stamped(time)?) && counted == self.count_of(core, block)?,
             NotShort::Core,
         )?;
-        let accept = match self.buffer_word(head, columen_abi::buffer::TAKING)? {
-            None => Accept::ANY,
-            Some(word) => {
-                let taking = Taking::from_raw(word).ok_or(NotShort::Message)?;
-                need(taking.slots() == 0, NotShort::Message)?;
-                Accept::said(taking)
-            }
-        };
+        let (into, accept) = self.short_taking(head, root)?;
+        let revokes = self.at(me, thread::REVOKING)? != 0;
         Ok(Now {
             core,
             block,
             me,
             root,
             accept,
+            into,
+            revokes,
             time,
             counted,
             used,
         })
+    }
+
+    /// The slots the thread that made the trap names for capabilities
+    /// that may come, which are free, and what it accepts of them.
+    fn short_taking(&self, head: Header, root: Header) -> Result<(Slots, Accept), NotShort> {
+        let mut into = [None; MAX_MESSAGE_CAPS];
+        let Some(word) = self.buffer_word(head, columen_abi::buffer::TAKING)? else {
+            return Ok((into, Accept::ANY));
+        };
+        let taking = Taking::from_raw(word).ok_or(NotShort::Message)?;
+        if taking.slots() != 0 {
+            let count = usize::from(taking.slots());
+            for (n, place) in (0u16..).zip(into.iter_mut()).take(count) {
+                let at = columen_abi::buffer::TAKEN.saturating_add(n);
+                let word = self.buffer_word(head, at)?.ok_or(NotShort::Message)?;
+                *place = Some(SlotAddr::from_raw(word));
+            }
+            self.receiving_slots(Some(root), &into)
+                .map_err(|_| NotShort::Message)?;
+        }
+        Ok((into, Accept::said(taking)))
     }
 
     /// The object of a capability in a slot of the root CNode itself,
@@ -288,6 +313,11 @@ impl<M: Mem> Kernel<M> {
             NotShort::Name,
         )?;
         Ok((cap.object, at.badge(&self.mem)?))
+    }
+
+    /// Whether the wait of the thread names slots for capabilities.
+    fn named_slots(&self, t: Thread) -> Result<bool, Fault> {
+        Ok(thread::INTO_NAMED.get(self.at(t, thread::WAIT_ACCEPT)?) != 0)
     }
 
     /// Whether anybody may begin to wait at the object now.
@@ -318,11 +348,7 @@ impl<M: Mem> Kernel<M> {
                 && thread::FAULT_WAIT.get(self.at(me, thread::FAULTS)?) == 0,
             NotShort::Partner,
         )?;
-        // It named no slots for capabilities that might come.
-        need(
-            thread::INTO_NAMED.get(self.at(me, thread::WAIT_ACCEPT)?) == 0,
-            NotShort::Message,
-        )?;
+        let named = self.named_slots(me)?;
         let space = self.thread_space(me.head)?.ok_or(NotShort::Partner)?;
         let top = space.top(&self.mem, self.keys)?.ok_or(NotShort::Partner)?;
         need(
@@ -337,6 +363,7 @@ impl<M: Mem> Kernel<M> {
         };
         Ok(Next {
             me,
+            named,
             run,
             top,
             time,
@@ -376,7 +403,8 @@ impl<M: Mem> Kernel<M> {
             return Err(NotShort::Odd);
         };
         need(at == endpoint, NotShort::Odd)?;
-        // What it waits by still names both.
+        // What it waits by still names both, and the slots it named
+        // for capabilities that might come are free still.
         let theirs = self.rooted(first)?;
         let by = SlotAddr::from_raw(self.at(me, thread::WAIT_VIA)?);
         let (named, _) = self.short_name(theirs, by, ObjectType::Endpoint, Rights::READ)?;
@@ -384,6 +412,11 @@ impl<M: Mem> Kernel<M> {
         let by = SlotAddr::from_raw(self.at(me, thread::WAIT_BY)?);
         let (named, _) = self.short_name(theirs, by, ObjectType::Reply, Rights::WRITE)?;
         need(named == reply, NotShort::Name)?;
+        if self.named_slots(me)? {
+            let into = self.wait_names(first)?.into;
+            self.receiving_slots(Some(theirs), &into)
+                .map_err(|_| NotShort::Message)?;
+        }
         let (time, lends) = match first.sched(&self.mem, self.keys)? {
             Some(s) => (self.plain_time(core, s, 0)?, false),
             None => {
@@ -507,6 +540,23 @@ impl<M: Mem> Kernel<M> {
         self.put(t, thread::WAIT_ACCEPT, accept)
     }
 
+    /// The slots the thread that made the trap names, which its wait
+    /// keeps: the word for [`thread::WAIT_ACCEPT`]. The words are
+    /// nought for a slot it does not name, as every wait leaves them.
+    fn put_slots(&mut self, now: &Now) -> Result<u64, Fault> {
+        let corrupt = Fault::Corrupt(now.me.body);
+        let mut named = 0u64;
+        for (n, slot) in (0u32..).zip(&now.into) {
+            let Some(slot) = slot else { continue };
+            named |= 1u64.checked_shl(n).ok_or(corrupt)?;
+            let at = thread::WAIT_INTO.checked_add(u64::from(n));
+            self.put(now.me, at.ok_or(corrupt)?, slot.raw())?;
+        }
+        let word = now.accept.word();
+        word.and_then(|w| thread::INTO_NAMED.set(w, named))
+            .ok_or(corrupt)
+    }
+
     /// The meeting of a caller with the receiver it waits for.
     fn meet(
         &mut self,
@@ -532,7 +582,7 @@ impl<M: Mem> Kernel<M> {
             .head
             .set_wait(&mut self.mem, Some(Waiting::Answering(c.reply)))?;
         let root = self.stamped(c.now.root)?;
-        let accept = c.now.accept.word().ok_or(Fault::Corrupt(caller.body))?;
+        let accept = self.put_slots(&c.now)?;
         self.put_names(caller, root, (0, 0), accept)?;
         if below {
             self.below = self.below.saturating_add(1);
@@ -593,7 +643,7 @@ impl<M: Mem> Kernel<M> {
             server.head.set_listens(&mut self.mem, Some(n))?;
         }
         let root = self.stamped(c.now.root)?;
-        let accept = c.now.accept.word().ok_or(Fault::Corrupt(server.body))?;
+        let accept = self.put_slots(&c.now)?;
         self.put_names(server, root, (at.raw(), by.raw()), accept)?;
         self.set_heard(server.head, false)
     }
@@ -613,6 +663,10 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<(), Fault> {
         let (core, block) = (c.now.core, c.now.block);
         let next = c.next;
+        // A thread that waits cannot be relied on to finish a revoke.
+        if c.now.revokes {
+            self.give_up(c.now.me.head)?;
+        }
         let badge = match c.between {
             Between::Call {
                 badge,
@@ -637,6 +691,11 @@ impl<M: Mem> Kernel<M> {
         // The other's wait has ended.
         next.me.head.set_wait(&mut self.mem, None)?;
         self.put_names(next.me, (0, 0), (0, 0), 0)?;
+        if next.named {
+            for n in thread::WAIT_INTO..thread::WAIT_ACCEPT {
+                self.put(next.me, n, 0)?;
+            }
+        }
         self.put(next.me, thread::READY_AT, self.time)?;
         self.put(next.me, thread::JOINED, self.entry)?;
         hw.load_root(&self.mem, core, None);

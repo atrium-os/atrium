@@ -829,7 +829,7 @@ impl<M: Mem> Kernel<M> {
     /// The slots a thread named to receive into, found again now: each
     /// reached with what placing a capability needs, empty, free of a
     /// revoke, and named once.
-    fn receiving_slots(
+    pub(crate) fn receiving_slots(
         &self,
         root: Option<Header>,
         into: &[Option<SlotAddr>; MAX_MESSAGE_CAPS],

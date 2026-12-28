@@ -4449,7 +4449,7 @@ impl columen_kernel::call::Enters for Heard {
 }
 
 /// How many forms of the short path the walks count.
-const SHORT_FORMS: usize = 10;
+const SHORT_FORMS: usize = 13;
 
 /// How the traps that are a `Call` or a `ReplyRecv` went in this
 /// thread's walks: made on the short path, by the forms it has; or
@@ -4518,6 +4518,12 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
                     "an answer of a listener",
                     !calls && form.contains("listens: Some"),
                 ),
+                (
+                    "slots named by who made it",
+                    !form.contains("into: [None, None, None]"),
+                ),
+                ("slots named by the other", form.contains("named: true")),
+                ("a revoke given up", form.contains("revokes: true")),
                 ("time without an end", form.contains("counted: None")),
                 ("time with an end", form.contains("counted: Some")),
             ];
@@ -19159,6 +19165,11 @@ fn usual_calls_made_as_traps_go_alike_on_both_paths() {
     // a thread that is ready before the one a call would go on with.
     LEVELS_TOO.set(true);
     deadline_walk(false, false, false, (true, false));
+    LEVELS_TOO.set(false);
+    // And where slots are named for capabilities that may come, and
+    // some calls are made by a thread in the middle of a revoke.
+    CAPS_TOO.set(true);
+    deadline_walk(true, false, false, (false, false));
     let seen = SHORT_SEEN.with_borrow(Clone::clone);
     println!("short {seen:?}");
     if std::env::var_os("COLUMEN_WORLD").is_none() {
@@ -20486,6 +20497,23 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 continue;
             }
             let core = rng.below(CORES);
+            // One step of a revoke that has more to do: of the frame
+            // that is two threads' message buffer. The thread that
+            // made it calls next, where somebody receives.
+            let receives = |t: &ObjId| matches!(w.model.wait_of(*t), Some(Wait::Receiving { .. }));
+            if usual
+                && caps
+                && seed % 2 == 0
+                && w.threads().iter().any(receives)
+                && !w.cored().joined.is_waiting(core)
+                && rng.chance(6)
+            {
+                w.call_on(core, &Op::Revoke(slot(c, 0), 1));
+                if !w.cored().joined.is_waiting(core) {
+                    w.call_on(core, &Op::CallUntil(ep, u64::MAX));
+                }
+                continue;
+            }
             let waits_before: Vec<(ObjId, Option<Wait>, bool)> = w
                 .threads()
                 .into_iter()
