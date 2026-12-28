@@ -7323,3 +7323,20 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   (2) *One call for words and level*, not built: the scheduler can order the two calls so that nothing between them is
   more than what it has admitted (kernel spec §8.4, "Words and level by two calls"), and what can be done outside
   stays outside. It is open again if a case is found that this does not cover.
+
+### What a method answers, by its trap (2026-12-28, the rest of C-W-2, not reviewed)
+
+The walk of the methods by their traps left eight out: seven whose answer is words and `Mint`. A second
+walk, `what_methods_made_by_their_traps_answer_is_what_the_model_says`, makes them. One word is read from the
+caller's registers with its header (`Reply.Meeting`, `Reply.Lost`, `SchedControl.InterruptTime`); words in the
+message buffer (`ReadFaults`, `Consumed`, `ReadRegisters`) are put into what the harness says every buffer
+holds, so a word too many and a word in another thread's buffer are seen as well; `WriteRegisters` takes them from there
+and what the thread keeps is compared. With that every method there is code for is made by its trap beside
+the model, and the walks say so by name. The time of interrupts is the kernel's own count, since the
+model has no clock for it; the model says who may ask. A caller without a buffer (`NotConfigured`) is the host tests'.
+
+- **No difference between the kernel and the model was found.**
+- **Plants:** 11 slips in the trap code (one question answered as another, words or places changed over, a register
+  left out each way, the wrong register, no header, no badge). 8 were found at first. The other three needed what the walk did
+  not have: a caller held by the Reply object that is asked, interrupts that differ by core, and linked pairs. With those
+  all 11 are found.

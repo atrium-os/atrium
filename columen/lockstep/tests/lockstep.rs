@@ -19553,8 +19553,21 @@ fn method_op(w: &World, rng: &mut Rng, answers: bool) -> Op {
         20 => Op::ReadFaults(thread),
         21 => Op::Consumed(sched),
         22 => Op::Ask(Asked::Interrupts(rng.below(CORES) as u8), control),
-        23 => Op::Ask(Asked::Meeting, slot_of(w, rng, Kind::Reply)),
-        24 => Op::Ask(Asked::Lost, slot_of(w, rng, Kind::Reply)),
+        // Mostly of a Reply object that has something to say.
+        23 | 24 => {
+            let says = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::Reply));
+            let says: Vec<SlotRef> = says
+                .into_iter()
+                .filter(|s| {
+                    let (met, lost) = (w.model.reply_meeting(*s), w.model.reply_lost(*s));
+                    met != lost && met.is_ok()
+                })
+                .collect();
+            let reply = rng.pick(&says);
+            let reply = reply.unwrap_or_else(|| slot_of(w, rng, Kind::Reply));
+            let what = [Asked::Meeting, Asked::Lost][rng.below(2)];
+            Op::Ask(what, reply)
+        }
         25 => Op::Mint(
             slot_of(w, rng, Kind::Endpoint),
             empty_slot(w, rng),
@@ -19686,6 +19699,7 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
 /// what the model says, to whoever asked and nowhere else.
 #[test]
 fn what_methods_made_by_their_traps_answer_is_what_the_model_says() {
+    PAIRS_TOO.set(true);
     methods_by_their_traps(true);
 }
 
@@ -19715,6 +19729,13 @@ fn methods_by_their_traps(answers: bool) {
         for (thread, root) in [(slot(a, 0), S::ROOT_CNODE_SLOT), (slot(a, 1), home)] {
             let op = Op::SetRoot(thread, root, 1000);
             assert_eq!(w.apply(&op), Ok(true));
+        }
+        // Each core has had interrupts of its own.
+        if answers {
+            for core in 0..CORES as u32 {
+                let cost = w.kernel.interrupt_cost(core, None, 7 * u64::from(core) + 5);
+                cost.unwrap();
+            }
         }
         // Some worlds begin with a message buffer for two threads, so
         // that the methods that answer there have one.
