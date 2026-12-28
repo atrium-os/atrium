@@ -16,7 +16,8 @@
 //! Slot id allocation: server-managed slots live in the reserved
 //! range `0xF000_0000..=0xFFFF_FFFF`. Client slot ids stay below.
 //!
-//! Font search path: `/usr/local/share/fonts/`, then
+//! Font search path: `/usr/local/share/fonts/`, the installer's folders
+//! under `/usr/share/fonts/atrium/` (`FONT_DIRS`), then
 //! `$ATRIUM_FONT_PATH` (colon-separated). The POC ships a tiny
 //! built-in registry that maps `"DejaVuSansMono"` and `"system-mono"`
 //! to a single discoverable TTF.
@@ -506,6 +507,18 @@ pub enum PendingAtlasUpload {
     },
 }
 
+/// Where the interface fonts ("system-sans", "system-mono", "system-icons") are looked for, in
+/// order. The `/usr/share/fonts/atrium` ones are where the installer puts them.
+const FONT_DIRS: &[&str] = &[
+    "/usr/local/share/fonts",
+    "/usr/local/share/fonts/ibm-plex",
+    "/usr/local/share/fonts/phosphor",
+    "/usr/local/share/fonts/dejavu",
+    "/usr/share/fonts/atrium/ibm-plex",
+    "/usr/share/fonts/atrium/phosphor",
+    "/mnt/host/test-assets",
+];
+
 pub struct TextEngine {
     next_font_id: u32,
     next_slot_id: u32,
@@ -526,12 +539,7 @@ pub struct TextEngine {
 
 impl TextEngine {
     pub fn new() -> Self {
-        let mut paths: Vec<PathBuf> = vec![
-            PathBuf::from("/usr/local/share/fonts"),
-            PathBuf::from("/usr/local/share/fonts/ibm-plex"),
-            PathBuf::from("/usr/local/share/fonts/dejavu"),
-            PathBuf::from("/mnt/host/test-assets"),
-        ];
+        let mut paths: Vec<PathBuf> = FONT_DIRS.iter().map(PathBuf::from).collect();
         if let Ok(extra) = std::env::var("ATRIUM_FONT_PATH") {
             paths.extend(extra.split(':').map(PathBuf::from));
         }
@@ -1080,6 +1088,20 @@ pub type SharedTextEngine = Arc<RwLock<TextEngine>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every folder the installer copies an interface font to is one that is searched.
+    #[test]
+    fn the_installers_font_folders_are_searched() {
+        let script = include_str!("../../scripts/build-live-installer.sh");
+        let mut found = std::collections::BTreeSet::new();
+        for line in script.lines().filter(|l| l.trim_start().starts_with("cp ")) {
+            let Some((_, to)) = line.split_once("$ROOT_STAGE/usr/share/fonts/atrium/") else { continue };
+            let dir = to.split(['/', '"']).next().unwrap();
+            assert!(FONT_DIRS.contains(&format!("/usr/share/fonts/atrium/{dir}").as_str()), "{dir} is not searched");
+            found.insert(dir);
+        }
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["ibm-plex", "phosphor"]);
+    }
 
     fn plex(t: &mut TextEngine) -> u32 {
         static PLEX: &[u8] = include_bytes!("../../fonts/ibm-plex/IBMPlexSans.ttf");
