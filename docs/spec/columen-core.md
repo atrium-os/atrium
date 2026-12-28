@@ -1617,6 +1617,59 @@ That is why a plant that charges the bound context changes nothing.
   is said for a wait that begins twice or ends without having begun, for a core that takes a
   thread while it waits, and for more waited than the time that is counted with it.
 
+## 4v. Decision C-D9 (proposed, not built): the short path of a call and its answer
+
+**Why.** A switch between two cells costs 18 µs under KVM; 6 of them are the predictor barrier
+and what it leaves cold, and most of the rest is 46 KiB of kernel code met cold (hardware layer
+spec, §10zl). Doing the same steps faster no longer helps. The usual call takes almost none of
+the turns the general path is built for, so it gets a path that has none of them. This is the
+fast path of kernel spec §5.2.
+
+**What it is.** Two functions of the core, one for a `Call` and one for a `ReplyRecv`. Each has
+two parts. The first only reads: it answers "not this one" at the first thing that is not the
+usual case, and the trap goes on to the general path as if nothing had been asked. The second
+only writes, and can fail only as a fault of the kernel. There is no third state: a short path
+that has written has made the whole call.
+
+**The usual case**, all of it, or it is "not this one":
+
+1. Threads are queued by cores; the core has no record to wait for, its idle word is not set,
+   no other core's request is unanswered, and the thread it runs still runs there.
+2. The message is in registers: no capability is sent or named to receive, no word beyond the
+   registers, and the time limit is "for ever".
+3. The names are found in the thread's root CNode itself, with the rights the general path asks for.
+4. `Call`: a receiver waits first in the endpoint's line, has no time limit, was not bound to a
+   notification that has something for it, and its Reply object is there and holds nobody.
+   `ReplyRecv`: the Reply object holds a caller that waits for this answer with no time limit;
+   the line of the endpoint has no caller in it, and no notification of the server's has anything.
+5. The thread that goes on has its time on this core (its own, or, for a server without any,
+   what the caller lends, one deep), neither side is on a reserve, has a second SchedContext or
+   is held at the end of a budget, and the budget of each that is counted has more left than was run.
+6. No thread is ready on this core at the level of the one that goes on, or above it. So the general
+   path would take that thread next, and no fairness is given up.
+7. Neither thread is being stopped, revoked under or moved, and the revoke of neither is under way.
+
+**What it keeps.** Every header, slot and link it uses is proven as the general path proves it,
+and memory is reached through `Mem` alone. No rule of the kernel is checked less; there are only
+fewer questions, because each answer but one leaves the path.
+
+**How it is checked.** The claim is one sentence: *where the short path answers, all of the
+kernel's memory, every register it writes and everything it tells the hardware are, word for word,
+what the general path would have made of the same state.* That is tested as it is said:
+
+- In the lockstep, every `Call` and `ReplyRecv` of every walk is made twice from copies of the same
+  state, with the short path and without it, and the two memories are compared whole. The
+  model is compared with the result as before. A walk fails that never took the short path, and
+  one that never declined for each of the conditions above.
+- The first part is given memory that cannot be written (`&self`), so "not this one" has changed
+  nothing by its type.
+- Each condition is taken out in turn (a plant), and a walk must notice.
+- The image's boot test runs with the short path; a build without it runs the same tests.
+
+**When it stays.** It is a second way to do one thing, which is a cost for good. It stays only if
+it takes a quarter or more off a switch between two cells under KVM, measured in turn with a build
+without it, as C-D8 was. Otherwise it is dropped and the measurement kept.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
