@@ -7237,7 +7237,7 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   code: a header is checked at each use, with nothing remembered.
 - **C-B-15, seen from the host's side in the same eight boots:** the longest hold of all, 887 µs,
   has a wait of 841 µs of its processor's thread in the host's run queue (the host's `schedstat`,
-  read about every millisecond), the only wait of more than 0.2 ms any of them had. Eight
+  read about every millisecond), the only wait of more than 0.2 ms any processor's thread had. Eight
   others, of 159 to 550 µs with 484 to 1,687 accesses each, have none over 20 µs that was seen: what
   held those is not the host's queue, and is not known. The most work done in one hold took 37 to 52 µs in
   every boot, with 7,146 to 7,898 accesses. Owed: the host's trace of what stops the guest (its exits, its

@@ -20855,6 +20855,99 @@ fn a_revoke_goes_on_on_the_second_budget_and_ends_with_it() {
     w.settle();
 }
 
+/// A pair by single steps (kernel spec §8.4): a server that is lent it
+/// goes on with the caller's turn, on whichever of the two it has;
+/// answered when the first has a period again, the caller is back on
+/// that; and neither of the two can be a reserve.
+#[test]
+fn a_turn_is_the_pairs_and_an_answer_brings_the_first_back() {
+    let (mut w, a, _, c, d) = run_world();
+    let free: Vec<SlotRef> = (0..8)
+        .map(|i| slot(c, i))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    let (first, second) = (slot(a, 2), slot(d, 4));
+    for (kind, dst) in [
+        (Kind::Endpoint, free[0]),
+        (Kind::Reply, free[1]),
+        (Kind::SchedContext, second),
+    ] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    w.keep_queues();
+    let (ep, reply) = (through(free[0]), through(free[1]));
+    let (client, server) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+    let on = |w: &mut World, t: ObjId| {
+        for _ in 0..6 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    let control = S::sched_control_slot();
+    let first_words = |budget| Op::ConfigureBudget(control, first, budget, 20, 0);
+    for op in [
+        first_words(9),
+        Op::ConfigureBudget(control, second, 100, 1000, 0),
+        Op::SetSecond(control, first, Some(second)),
+    ] {
+        on(&mut w, client);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    for one in [first, second] {
+        on(&mut w, server);
+        assert_eq!(
+            by(&mut w, 0, Op::SetReserve(slot(c, 3), Some(one))),
+            JoinOutcome::Refused(columen_model::Error::AlreadyMapped)
+        );
+    }
+    let time = |w: &World, t| w.model.sched_of(t);
+    let (one, two) = (object(&w, first), object(&w, second));
+    on(&mut w, client);
+    w.advance(5);
+    assert_eq!(by(&mut w, 0, first_words(5)), JoinOutcome::Done);
+    assert_eq!(time(&w, client), Some(two));
+    on(&mut w, server);
+    let op = Op::RecvUntil(ep, reply, u64::MAX);
+    assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    on(&mut w, client);
+    let op = Op::UnbindSched(slot(a, 3));
+    assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    // The first has a period again: the server has the pair with it,
+    // and runs before the third thread, which was ready first.
+    w.advance(20);
+    let call = Op::CallUntil(ep, u64::MAX);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    assert_eq!(time(&w, server), Some(one));
+    if w.cored().joined.running(0).is_none() {
+        assert!(w.take(0));
+    }
+    assert_eq!(w.cored().joined.running(0), Some(server));
+    // It uses the first up, and answers when that has a period again.
+    w.advance(5);
+    assert!(w.expire(0));
+    assert_eq!(time(&w, server), Some(two));
+    on(&mut w, server);
+    w.advance(20);
+    let answer = Op::Reply(free[1], vec![]);
+    assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+    assert_eq!(time(&w, client), Some(one));
+    w.settle();
+}
+
 /// A budget raised, lowered and raised again while its period runs:
 /// what is left is never above the budget the period began with less
 /// what was used, and the last words count whole from the next period
