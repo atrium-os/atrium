@@ -7317,9 +7317,32 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   found, six by the comparison and the seventh, one wait counted twice, by the unit test, which is the only one that
   can reach it. Closed by the reviewer at 8f366e944. Owed at the next KVM slot: the longest wait of a call on
   as many cores as the machine gives, since it grows with them.
+  **Measured** (KVM, 4.4 GHz, 24 threads, b5b12ea1f, 30 waits in each boot): at most 0.61 ms on 3 cores,
+  0.57 on 8, 0.11 on 16, and 2.7 and 2.9 ms in two boots on 24, where the guest had every thread the host has.
+  So it did not grow with the cores as long as the host had some to spare, and one figure of a boot is mostly how long the host took to run
+  the processor that was asked: 0.08 ms was the longest on 3 in earlier boots. What the kernel's own part
+  is, a longest value under a host does not say. Owed: the sum beside the longest, for a mean, and a run on hardware. The rule
+  of C-SC-14 stands either way: a thread owes what its own call waited, also where that was the host's.
 - **Two requests of the scheduler cell (Low, 2026-12-28).** (1) *A read of the pair*, from its review finding
   C-SC-16, built: the fifth word of `SchedContext.Consumed` says 0, 1 or 2. Compared with the model for both
   contexts after every link made and ended in the walks, by the call in a host test, and in the root cell's tour on a boot.
   (2) *One call for words and level*, not built: the scheduler can order the two calls so that nothing between them is
   more than what it has admitted (kernel spec §8.4, "Words and level by two calls"), and what can be done outside
   stays outside. It is open again if a case is found that this does not cover.
+
+### What a method answers, by its trap (2026-12-28, the rest of C-W-2, not reviewed)
+
+The walk of the methods by their traps left eight out: seven whose answer is words and `Mint`. A second
+walk, `what_methods_made_by_their_traps_answer_is_what_the_model_says`, makes them. One word is read from the
+caller's registers with its header (`Reply.Meeting`, `Reply.Lost`, `SchedControl.InterruptTime`); words in the
+message buffer (`ReadFaults`, `Consumed`, `ReadRegisters`) are put into what the harness says every buffer
+holds, so a word too many and a word in another thread's buffer are seen as well; `WriteRegisters` takes them from there
+and what the thread keeps is compared. With that every method there is code for is made by its trap beside
+the model, and the walks say so by name. The time of interrupts is the kernel's own count, since the
+model has no clock for it; the model says who may ask. A caller without a buffer (`NotConfigured`) is the host tests'.
+
+- **No difference between the kernel and the model was found.**
+- **Plants:** 11 slips in the trap code (one question answered as another, words or places changed over, a register
+  left out each way, the wrong register, no header, no badge). 8 were found at first. The other three needed what the walk did
+  not have: a caller held by the Reply object that is asked, interrupts that differ by core, and linked pairs. With those
+  all 11 are found.

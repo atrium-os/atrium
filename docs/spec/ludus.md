@@ -3511,15 +3511,29 @@ in the play. A game that did not wait had both in its play.
   costs a little more: the big play's settled frames 0.56 s (0.53 in
   igpu-60), and a small play's first frame 0.35 to 0.47 s (0.28 to 0.31),
   since the small yard reaches past 18 m too.
-- **Not explained: this run was slower throughout.** The big play's
-  median frame took 23.6 ms (21.8 in igpu-60, 22.2 and 22.4 in igpu-56
-  and 57) and its scene pass 17.5 (16.2). It drew as many shadow passes as
-  igpu-60 (1,051 and 1,063) with the same shaders. The small plays on the
-  iGPU, which draw nothing into the further map, were 4 to 13% slower than
-  in igpu-60 too, and the one on the CPU was not. So either the GPU ran
-  slower that hour, which no log records, or holding 64 MiB more costs
-  something. The next boot must tell: the same build with and without the
-  map.
+- **That run was slower throughout, and the second map is not why.** The
+  big play's median frame in igpu-62 took 23.6 ms, its scene pass 17.5,
+  and the small plays on the iGPU were 4 to 13% slower than in igpu-60.
+  Two boots on a quiet host the same day compared the same two builds
+  again, 15 minutes apart (igpu-63 with the map made at the start,
+  igpu-64 without; both passed every check, 13 and 58). Medians in
+  milliseconds, one run each:
+
+  | Run | Build | Frame | Scene pass | Small play, launched | Longest later draw |
+  |---|---|---|---|---|---|
+  | igpu-60 | before, `14e0b34e1` | 21.8 | 16.2 | 1.75 | 63.4 |
+  | igpu-62 | map at the start, `c9228b2ad` | 23.6 | 17.5 | 1.98 | 24.7 |
+  | igpu-63 | map at the start, `c9228b2ad` | 22.3 | 16.3 | 1.74 | 23.8 |
+  | igpu-64 | before, `14e0b34e1` | 22.2 | 16.3 | 1.74 | 39.7 |
+
+  The build that was slow in igpu-62 ran at the old build's speed in
+  igpu-63, so the slowdown belonged to that boot. What slowed it is not
+  known: no log records the GPU's clock. The slow frame in the play came
+  back with the old build and stayed away with the new one.
+- **What the map costs is at the start.** The big play's two settled
+  frames take 0.56 s with it (igpu-62 and 63) and 0.53 without (igpu-60
+  and 64). The play on the CPU renderer pays more: its first frame took
+  0.45 and 0.46 s with it, 0.29 and 0.27 without.
 
 ## 10. Where it will not work
 
