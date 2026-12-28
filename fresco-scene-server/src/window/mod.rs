@@ -1119,6 +1119,13 @@ impl Compositor {
     }
 
     pub fn create(&mut self, owner: ClientId, size: (u32, u32)) -> WindowId {
+        self.create_for(owner, 0, size)
+    }
+
+    /// [`Compositor::create`] for a client whose uid is known (0: not yet).
+    /// A lock decides by the uid whether the window is shown, so it has to
+    /// be there from the start.
+    pub fn create_for(&mut self, owner: ClientId, uid: u32, size: (u32, u32)) -> WindowId {
         /* Take the next free id, wrapping past u16::MAX and skipping the
          * screen (0). A saturating counter handed id 65535 to every window
          * after the 65535th, replacing a live window (another client's)
@@ -1129,6 +1136,7 @@ impl Compositor {
         }
         self.next_id = id.checked_add(1).unwrap_or(1);
         let mut w = Window::new(id, owner, (size.0 as f32, size.1 as f32));
+        w.owner_uid = uid;
         w.pos = (0.0, self.popup_top);
         w.z = self.z_order.len() as u32;
         w.scale_milli = self.new_scale_milli;
