@@ -7388,8 +7388,23 @@ that adds up the time, so a level gives one turn up for each end.
   level that was ready before it, with time whose budget ended since a thread of that level last joined a queue with it.
 - **Plant:** the mark left out of the kernel and the model alike: all three tests find it, the last by that rule. The long walk of lent
   pairs does not: with three threads that case is too rare there.
-- **Left, and said in the spec:** a caller is ahead by what its server takes after the end of each slice, and a call that takes
-  several slices on end gives one turn up for all of them.
+- **Left, and said in the spec:** a call that takes several slices on end gives one turn up for all of them.
+
+**The second cause (found by the cells thread, 2026-12-28, after the fix above):** beside three that computed the caller still had 290 to 500 of 1000
+in the software machine, and I had put that down to the machine. The cells thread counted: the caller's slices ended as often
+as each other's, but its turns were 7.2 ms long and theirs 4.0. The period runs with the clock, the budget without what the kernel takes for each
+switch, and a period that had gone by filled the budget whenever a core took the thread, also in the middle of its turn. The reviewer had
+asked for the same load with the model's clock, and there it is plain: with three counts of the kernel's for each switch the
+thread that only computed got none of 1466.
+
+**Fix (kernel spec §8.2 point 4):** a budget as long as its period is a slice, which only its end fills. The cells thread's trial of it in the
+software machine: 248 to 252 of 1000 through one server and 282 to 297 through two.
+
+- **Test:** `one_that_calls_without_a_pause_gets_no_more_than_one_that_computes` now has the kernel's part of each switch, servers of the caller's
+  own level and above, and a caller whose slice is the second of a pair, in 24 runs of 2000 steps; after every step the two are within a slice and a half
+  of each other (two and a half for the pair, which gives up a turn as it goes over to its second). It fails without the fix.
+- **What it costs:** a thread that wakes has what is left of its slice and not a new one, so once in each slice's worth of its running it waits for one turn
+  of the others at its level.
 
 ### The sweep of the checking build (C-D10, 2026-12-28)
 
@@ -7408,6 +7423,10 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
 - **Control on the machine:** an image that changes one bit of the first program's thread stops at the next sweep and names the rule.
 - **The kernel that ships** is built without it: the image does not build with the feature on, and the image script looks for the
   sweep's words in every image.
+- **The review (2026-12-28)** found it sound and asks for two things, owed: a reading of its own for a header and for where a body lies,
+  since a wrong helper is wrong in the kernel and in the sweep alike, compared on the host with what the comparison with the model reads; and a
+  second look at every counter and flag in the list. Owed as well, in this order: a sweep with every core stopped, counts that only grow
+  between two sweeps, a debt no larger than what was late, and worlds in which programs run freely.
 - **Left:** what a core holds without the lock is not looked at (a sweep with every core stopped would see it); what may
   only grow or shrink between two sweeps (counts spent, what a context owes) is not compared; a fault that needs cores to contend
   may hide behind the time a sweep takes.

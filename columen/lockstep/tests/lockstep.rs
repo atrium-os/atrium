@@ -19283,31 +19283,60 @@ fn a_budget_that_ends_while_it_is_lent_ends_the_callers_turn() {
 #[test]
 fn one_that_calls_without_a_pause_gets_no_more_than_one_that_computes() {
     const SLICE: u64 = 40;
-    for seed in 1..=8u64 {
+    for seed in 1..=24u64 {
         BY_TRAPS.set(seed % 2 == 0);
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let (mut w, times, third) = lent_among_queues(0, 0);
         let a = times[0].cnode;
         let control = S::sched_control_slot();
-        for time in [times[1], times[2]] {
-            let words = Op::ConfigureBudget(control, time, SLICE, SLICE, 0);
-            assert_eq!(by(&mut w, 0, words), JoinOutcome::Done);
+        let do_it = |w: &mut World, op| {
+            assert_eq!(by(w, 0, op), JoinOutcome::Done);
             if w.cored().joined.running(0).is_none() {
                 assert!(w.take(0));
             }
+        };
+        for time in [times[1], times[2]] {
+            do_it(&mut w, Op::ConfigureBudget(control, time, SLICE, SLICE, 0));
         }
         // Of the callers' level, or above.
-        let level = if seed > 4 { 5 } else { 0 };
+        let level = if seed % 8 > 3 { 5 } else { 0 };
+        // What the kernel takes for each switch is in nobody's budget, but
+        // the periods go by with it.
+        let switch = if seed > 8 { 3 } else { 0 };
+        // The caller's slice is the second of a pair, whose first has
+        // next to nothing (kernel spec §8.4).
+        let pair = seed > 16;
         raise(&mut w, times[1], &[(slot(a, 0), level)]);
         let (server, caller) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
         let (one, other) = (object(&w, times[1]), object(&w, times[2]));
         let third = object(&w, third);
         let ran = |w: &World, s| w.model.ran_on(s).unwrap().0;
-        let start = [one, other].map(|s| ran(&w, s));
+        let empty = |s: &SlotRef| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none());
+        let mut slots = (0..8).map(|i| slot(times[2].cnode, i));
+        let second = slots.find(empty).unwrap();
+        if pair {
+            for op in [
+                Op::Retype {
+                    untyped: S::BOOT_UNTYPED_SLOT,
+                    kind: Kind::SchedContext,
+                    bits: 0,
+                    dsts: vec![second],
+                },
+                Op::ConfigureBudget(control, second, SLICE, SLICE, 0),
+                Op::ConfigureBudget(control, times[1], 1, 100_000, 0),
+                Op::SetSecond(control, times[1], Some(second)),
+            ] {
+                do_it(&mut w, op);
+            }
+        }
+        let two = pair.then(|| object(&w, second));
+        let its = |w: &World| ran(w, one) + two.map_or(0, |s| ran(w, s));
+        let start = [its(&w), ran(&w, other)];
         // The more of the time is the server's, the more slices end there.
         // An answer is short beside a slice (kernel spec §8.3 point 7).
         let served = 1 + seed % 2;
-        for step in 0..800 {
+        for step in 0..2000 {
+            let on = w.cored().joined.running(0);
             match w.cored().joined.running(0) {
                 None => assert!(w.take(0)),
                 Some(t) if t == server && rng.below(4) as u64 >= served => {
@@ -19324,12 +19353,19 @@ fn one_that_calls_without_a_pause_gets_no_more_than_one_that_computes() {
                     w.expire(0);
                 }
             }
-            let [its, others] = [(one, 0), (other, 1)].map(|(s, k)| ran(&w, s) - start[k]);
-            // What the server takes past the end of a slice is on top.
-            let most = SLICE + others.max(its) / 4;
+            if switch != 0 && on.is_some() && w.cored().joined.running(0) != on {
+                w.advance(switch);
+                if w.cored().joined.running(0).is_some() {
+                    w.uncount(0, switch);
+                }
+            }
+            let (its, others) = (its(&w) - start[0], ran(&w, other) - start[1]);
+            // A slice, and what the server takes past the end of one: it
+            // comes off the next, so that it never adds up.
+            let most = SLICE + SLICE / 2 + if pair { SLICE } else { 0 };
             assert!(
                 its.abs_diff(others) <= most,
-                "step {step}: {its} and {others}"
+                "seed {seed} step {step}: {its} and {others}"
             );
         }
         assert!(ran(&w, other) - start[1] > 5 * SLICE);
