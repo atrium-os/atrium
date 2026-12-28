@@ -1685,7 +1685,7 @@ fn giving<G: Gate>(
         said.why(e);
     }
     said.check("only-who-is-chosen-is-in-front", chosen == Ok(true));
-    let first = by_app(root, bench, (&it, milli, false), &soon);
+    let first = by_app(root, bench, (&it, milli, None), &soon);
     if let Err(e) = &first {
         said.why(e);
     }
@@ -1696,8 +1696,11 @@ fn giving<G: Gate>(
     // Only said, and not judged yet: a slice that ends while a server
     // works on it costs its thread no turn (scheduler's note §26). It is
     // to be 250 of 1000 when the kernel sees to that.
-    if let Err(e) = by_app(root, bench, (&it, milli, true), &soon) {
-        said.why(&e);
+    // The first way needs two servers for a call, the others one.
+    for how in [2, 7, 8] {
+        if let Err(e) = by_app(root, bench, (&it, milli, Some(how)), &soon) {
+            said.why(&e);
+        }
     }
 
     // A deadline beside this task, which works without a pause at the
@@ -2129,20 +2132,18 @@ fn chosen<G: Gate>(
 /// one (scheduler's note §25). What each ran is the kernel's own count.
 ///
 /// Or, with `calls`, four apps with a cell each, of which the first calls
-/// the loader without a pause: a quarter for each. Answers what the first
-/// had, in 1000.
+/// the loader in the way the probe knows by that number: a quarter for
+/// each. Answers what the first had, in 1000.
 fn by_app<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
-    (it, milli, calls): (&Scheduler, u64, bool),
+    (it, milli, calls): (&Scheduler, u64, Option<u64>),
     soon: impl Fn() -> u64,
 ) -> Result<u64, Error> {
     /// The cells: the first is an app, the others are the other.
     const CELLS: [u64; 4] = [31, 32, 33, 34];
-    /// The first as an asker of the loader's, and what the probe calls
-    /// a loader it is to call over and over.
+    /// The first as an asker of the loader's.
     const CALLER: u64 = 78;
-    const PESTER: u64 = 2;
     let (k, here) = (root.k, root.own.core);
     let ask = Rights::WRITE.union(Rights::GRANT);
     let slice = milli.saturating_mul(4);
@@ -2173,7 +2174,11 @@ fn by_app<G: Gate>(
     let to = times.iter_mut().zip(&mut ways);
     for ((cell, alone), (time, its)) in CELLS.into_iter().zip(each).zip(to) {
         let first = cell == CELLS[0];
-        let badge = if first || calls { alone } else { many };
+        let badge = if first || calls.is_some() {
+            alone
+        } else {
+            many
+        };
         let (way, way_at) = take(root)?;
         let scheduler = it.endpoint.slot();
         root.own.root.mint(&k, scheduler, way, ask, badge)?;
@@ -2190,17 +2195,16 @@ fn by_app<G: Gate>(
             .root
             .mint(&k, root.endpoint.slot(), parent, ask, cell)?;
         // A way it has no use for: that makes it the plain probe.
-        let service = if calls && first {
-            (Given::Service, PESTER, caller_at, Rights::WRITE)
-        } else {
-            (Given::Service, 1, nobody.slot(), Rights::WRITE)
+        let service = match calls {
+            Some(how) if first => (Given::Service, how, caller_at, Rights::WRITE),
+            _ => (Given::Service, 1, nobody.slot(), Rights::WRITE),
         };
         let started = bench.start_with(root, cell, service, Cap::at(parent_at), &soon);
         started.map_err(not)?;
     }
     let mut heard = root.next(None, soon());
     // The one that calls says nothing itself.
-    let say = CELLS.len().saturating_sub(usize::from(calls));
+    let say = CELLS.len().saturating_sub(usize::from(calls.is_some()));
     for n in 1..=say {
         let said =
             matches!(&heard, Ok(Event::Called(m)) if m.label == 1 && CELLS.contains(&m.badge));
@@ -2240,23 +2244,27 @@ fn by_app<G: Gate>(
     }
     let all: u64 = parts.iter().fold(0, |sum, part| sum.saturating_add(*part));
     let of = |part: u64| part.saturating_mul(1000).checked_div(all).unwrap_or(0);
-    let what = if calls {
-        "root by caller"
-    } else {
-        "root by app"
+    let line = match calls {
+        Some(how) => Line::new().text("root by caller").hex(how).text(":"),
+        None => Line::new().text("root by app"),
     };
-    let line = Line::new().text(what).hex(of(parts[0]));
+    let line = line.hex(of(parts[0]));
     let line = line.hex(of(parts[1])).hex(of(parts[2])).hex(of(parts[3]));
     let line = line.text(" of 3e8");
     let state = ways[0].ok_or(Error::NoSlot)?.state(&k, here, soon());
     let untold = state.map_err(no_time)?.untold;
-    line.text(" and untold").hex(untold).say(k.gate);
+    let line = if calls.is_none() {
+        line.text(" and untold").hex(untold)
+    } else {
+        line
+    };
+    line.say(k.gate);
     for (cell, way) in CELLS.into_iter().zip(ways) {
         bench.loader.asker.end(&k, cell, &soon).map_err(not)?;
         let way = way.ok_or(Error::NoSlot)?;
         way.end(&k, cell, &soon).map_err(no_time)?;
     }
-    if calls {
+    if calls.is_some() {
         Asker(Cap::at(caller_at)).end(&k, 1, &soon).map_err(not)?;
     }
     for slot in mine.into_iter().flatten() {

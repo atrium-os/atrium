@@ -10,8 +10,8 @@
 #   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
 #                          root task from, for a planted fault; it
 #                          stands where its paths to ../abi hold
-#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (60; it
-#                          takes about five)
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (90; the
+#                          software machine takes 40 to 55)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
 #   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
 #                          time (1; nine before a push)
@@ -210,7 +210,7 @@ LINES
     echo "$whole"
 }
 # One after the other: the first is judged by its times too.
-boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-90}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
@@ -245,7 +245,7 @@ clean=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
-    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-90}" "$RUN/test.log"
     cp "$RUN/test.log" "$LOG.$boot_no"
     paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \

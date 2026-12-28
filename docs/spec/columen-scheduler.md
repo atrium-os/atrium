@@ -1131,7 +1131,17 @@ that calls a server without a pause keeps the core for many slices. §25 does no
 count the caller had 762 to 879 of 1000 in seven boots, where 250 is fair, and each of the others 36 to 86. At one level with slices of 500 ms another thread
 waited up to 16 s for its turn. The loader's reserve was not used at all: with whole slices the caller pays for the server's work and only keeps the turn, so the unpaid step of C-SC-18 does not arise here.
 
+How much depends on how much of its time the caller spends in servers, which is what the cause says. Three boots each, in 1000 for the caller:
+
+| the caller | had |
+|---|---|
+| calls the loader, which calls the memory manager (two servers) | 843, 883, 893 |
+| asks the loader for its state, answered by the loader alone | 528, 455, 466 |
+| the same, with a little work of its own after each answer | 391, 351, 403 |
+
+The reviewer has it as **C-SC-19, High** for the shared class. Deadlines are not concerned. C-SC-18 stays an item of its own, for budgets below the period.
+
 **The way out is the kernel's** (agreed with the kernel thread, being built): when a budget ends, every thread that waits in a call with that time joins the end of its level when it
 goes on. The server still finishes on the new slice, and nobody's reserve pays. A period a little longer than the slice would also pass the turn on, but would put every cut call on the servers' reserves; not done.
 
-**The boot says it** (`root by caller`) and does not judge it yet. When the kernel's change is in, it becomes a check: 250 of 1000 for the caller.
+**The boot says it** (`root by caller`, 2, 7 and 8 for the three rows above) and does not judge it yet. When the kernel's change is in, each becomes a check: 250 of 1000 for the caller.

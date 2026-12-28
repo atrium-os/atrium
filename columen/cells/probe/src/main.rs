@@ -94,6 +94,10 @@ mod program {
             let other = services.find(|(_, number)| *number != PESTER);
             pester(&k, Cap::at(parent), Cap::at(loader), other);
         }
+        if let Some((loader, how @ (ASKS | ASKS_AND_WORKS))) = started.record.given(Given::Service)
+        {
+            asks(&k, Cap::at(loader), how == ASKS_AND_WORKS);
+        }
         if let Some((own, _)) = started.record.given(Given::Account) {
             pages(&k, Cap::at(parent), Account(Cap::at(own)));
         }
@@ -341,6 +345,30 @@ mod program {
                 caps: &[],
             };
             let _ = ipc::call(k, manager, &open, FOREVER);
+        }
+    }
+
+    /// The numbers of a service that is the loader, to be asked for its
+    /// state for ever, which it answers alone: one call right after the
+    /// other, or with a little work of its own in between.
+    const ASKS: u64 = 7;
+    const ASKS_AND_WORKS: u64 = 8;
+
+    /// Ask the loader for its state for ever.
+    fn asks<G: Gate>(k: &Kernel<'_, G>, loader: Cap<Endpoint>, works: bool) -> ! {
+        const STATE: u16 = 7;
+        let state = Message {
+            label: STATE,
+            words: &[],
+            caps: &[],
+        };
+        loop {
+            if ipc::call(k, loader, &state, FOREVER).is_err() {
+                stop()
+            }
+            if works {
+                run(1 << 18, 1 << 17);
+            }
         }
     }
 
