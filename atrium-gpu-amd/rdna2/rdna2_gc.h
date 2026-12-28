@@ -183,26 +183,26 @@
 static inline uint32_t
 gc_r(struct rdna2_softc *sc, uint32_t dw)
 {
-	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4));
+	return (rdna2_gfx_rreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4));
 }
 
 static inline void
 gc_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
 {
-	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4, v);
+	rdna2_gfx_wreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4, v);
 }
 
 /* Segment 1 (RLC). The caller checked sc->ip.gc.nbase >= 2. */
 static inline uint32_t
 gc1_r(struct rdna2_softc *sc, uint32_t dw)
 {
-	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4));
+	return (rdna2_gfx_rreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4));
 }
 
 static inline void
 gc1_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
 {
-	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4, v);
+	rdna2_gfx_wreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4, v);
 }
 
 /*

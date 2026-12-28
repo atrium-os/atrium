@@ -1070,8 +1070,13 @@ on for good, gating off). Work already queued needs no hold: the SMU keeps
 GFX up while the CP is busy, and a doorbell wakes it. The power sample
 (`power_sample=1`) does not wake GFX: while GFXOFF is allowed it prints
 `0xdeadbeef` instead of reading `GRBM_STATUS`. sysctls `gfxoff_allows` and
-`gfxoff_wakes` count the transitions; `gfxoff_probe=1` is a bring-up probe
-that reads `RLC_GPM_STAT` with GFXOFF allowed and nothing holding GFX on.
+`gfxoff_wakes` count the transitions. (`gfxoff_probe=1`, a bring-up probe that
+read `RLC_GPM_STAT` with GFXOFF allowed and nothing holding GFX on, gave the
+values below; it is removed.) Attach sends `DisallowGfxOff` before its first GC
+access, and is refused without an answer; detach and a guest's shutdown send it
+too. While GFX may be down (`gfx_off`), GC register accesses are refused, counted
+(`gfx_refused`) and logged, never put on the bus. If the SMU does not answer a
+hold, the device is given up. (2026-12-28, not run yet.)
 
 What was measured (logs:
 [gfxoff.txt](../igpu-runs/igpu-20261221T080244Z/gfxoff.txt)):

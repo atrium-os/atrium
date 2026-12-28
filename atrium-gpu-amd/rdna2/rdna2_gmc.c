@@ -154,6 +154,7 @@ struct hub {
 	struct rdna2_softc *sc;
 	const struct hub_gen *g;
 	bus_size_t base;	/* byte offset of the hub's segment in BAR5 */
+	bool gc;		/* GFXHUB: its registers are GC's */
 };
 
 /* MMHUB 2.4 (this APU) uses mmhub_v2_3.c, as amdgpu does. */
@@ -171,6 +172,7 @@ hub_open(struct rdna2_softc *sc, bool gc, struct hub *h)
 		return (false);
 	h->sc = sc;
 	h->g = g;
+	h->gc = gc;
 	h->base = (bus_size_t)ip->base[g->seg] * 4;
 	/* Highest register: engine 17's range or context 15's end. */
 	top = MAX(g->inv_range_lo + 17 * g->eng_addr_distance + 1,
@@ -181,13 +183,20 @@ hub_open(struct rdna2_softc *sc, bool gc, struct hub *h)
 static uint32_t
 hr(struct hub *h, uint32_t dw)
 {
-	return (rdna2_rreg(h->sc, h->base + (bus_size_t)dw * 4));
+	const bus_size_t off = h->base + (bus_size_t)dw * 4;
+
+	return (h->gc ? rdna2_gfx_rreg(h->sc, off) : rdna2_rreg(h->sc, off));
 }
 
 static void
 hw(struct hub *h, uint32_t dw, uint32_t v)
 {
-	rdna2_wreg(h->sc, h->base + (bus_size_t)dw * 4, v);
+	const bus_size_t off = h->base + (bus_size_t)dw * 4;
+
+	if (h->gc)
+		rdna2_gfx_wreg(h->sc, off, v);
+	else
+		rdna2_wreg(h->sc, off, v);
 }
 
 static void

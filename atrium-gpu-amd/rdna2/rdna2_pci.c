@@ -796,21 +796,10 @@ gds_word_reg_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 static int
-gfxoff_probe_sysctl(SYSCTL_HANDLER_ARGS)
-{
-	struct rdna2_softc *sc = arg1;
-	int v = 0, err;
-
-	err = sysctl_handle_int(oidp, &v, 0, req);
-	if (err != 0 || req->newptr == NULL || v == 0)
-		return (err);
-	return (rdna2_gfxoff_probe(sc));
-}
-
-static int
 rdna2_detach(device_t dev)
 {
 	struct rdna2_softc *sc = device_get_softc(dev);
+	bool loaded;
 
 	RDNA2_STEP("detach", 0, 0);
 
@@ -820,6 +809,10 @@ rdna2_detach(device_t dev)
 		    "refused\n");
 		return (EBUSY);
 	}
+	/* The reset clears gfx_loaded, so what was up is noted here. */
+	loaded = sc->regs != NULL && sc->gfx_loaded;
+	if (loaded)
+		(void)rdna2_gfxoff_forbid(sc, "detach");
 	if (sc->regs != NULL)
 		rdna2_sdma_stop(sc);
 	if (sc->regs != NULL)
@@ -837,6 +830,8 @@ rdna2_detach(device_t dev)
 	/* Leave GFX as the platform had it, so bring-up can run again. */
 	if (sc->regs != NULL && sc->gfx_loaded)
 		(void)rdna2_gfx_reset(sc, "detach");
+	if (loaded)
+		(void)rdna2_gfxoff_forbid(sc, "after detach's reset");
 	if (sc->doorbell != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, sc->doorbell_rid,
 		    sc->doorbell);
@@ -866,12 +861,22 @@ rdna2_detach(device_t dev)
 	return (0);
 }
 
+/* The guest goes down with us attached: GFXOFF must not stay allowed. */
+static int
+rdna2_shutdown(device_t dev)
+{
+	/* A hold that is never put back, so no allow follows. */
+	rdna2_gfx_get(device_get_softc(dev));
+	return (0);
+}
+
 static int
 rdna2_attach(device_t dev)
 {
 	struct rdna2_softc *sc = device_get_softc(dev);
 
 	sc->dev = dev;
+	sc->gfx_off = true;		/* until the SMU says otherwise */
 	mtx_init(&sc->ind_mtx, "rdna2 indirect", NULL, MTX_DEF);
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
@@ -943,6 +948,11 @@ rdna2_attach(device_t dev)
 	rdna2_indirect_init(sc);
 	device_printf(dev, "indirect pair %s\n",
 	    sc->indirect_ok ? "self-checked" : "not available");
+	/* Before any GC register: an earlier run may have left GFX down. */
+	if (rdna2_gfxoff_forbid(sc, "attach") != 0) {
+		rdna2_detach(dev);
+		return (ENXIO);
+	}
 	rdna2_report_state(sc, "pre-driver");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
@@ -1005,11 +1015,10 @@ rdna2_attach(device_t dev)
 	    gl2_selftest_sysctl, "I", "write 1: move a written page between "
 	    "two VMs and count what GL2 kept (EIO: something was)");
 #endif
-	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
-	    "gfxoff_probe", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
-	    gfxoff_probe_sysctl, "I", "write 1: read a GC register with GFXOFF "
-	    "allowed (bring-up probe; may hang an APU)");
+	    "gfx_refused", CTLFLAG_RD, __DEVOLATILE(u_int *, &sc->gfx_refused),
+	    0, "GC register accesses refused: GFX may have been powered down");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_allows", CTLFLAG_RD, &sc->gfxoff_allows, 0,
@@ -1428,6 +1437,7 @@ static device_method_t rdna2_methods[] = {
 	DEVMETHOD(device_probe,		rdna2_probe),
 	DEVMETHOD(device_attach,	rdna2_attach),
 	DEVMETHOD(device_detach,	rdna2_detach),
+	DEVMETHOD(device_shutdown,	rdna2_shutdown),
 	DEVMETHOD_END
 };
 
