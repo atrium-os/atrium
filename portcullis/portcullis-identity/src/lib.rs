@@ -136,16 +136,39 @@ pub fn load_or_create_secret(path: &Path) -> io::Result<[u8; 32]> {
             if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
             let mut s = [0u8; 32];
             fill_random(&mut s);
-            // create_new: two first-launches racing must not both write — the
-            // loser re-reads the winner's secret.
-            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
-                Ok(mut f) => { f.write_all(&s)?; f.sync_all()?; Ok(s) }
+            // The secret appears under its name whole or not at all: a second
+            // first launch, or a machine that lost power here, must never find
+            // part of one. Whoever links first wins; the others read theirs.
+            let fresh = path.with_extension(format!("{:016x}.new", fresh_name()));
+            let placed = place_whole(&fresh, path, &s);
+            let _ = std::fs::remove_file(&fresh);
+            match placed {
+                Ok(()) => Ok(s),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => load_or_create_secret(path),
                 Err(e) => Err(e),
             }
         }
         Err(e) => Err(e),
     }
+}
+
+/// Write `secret` to `fresh`, a name nobody else uses, and give the finished
+/// file the name `path`. `AlreadyExists` when `path` is taken.
+fn place_whole(fresh: &Path, path: &Path, secret: &[u8; 32]) -> io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(fresh)?;
+    f.write_all(secret)?;
+    f.sync_all()?;
+    std::fs::hard_link(fresh, path)?;
+    match path.parent() {
+        Some(dir) => std::fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+fn fresh_name() -> u64 {
+    let mut name = [0u8; 8];
+    fill_random(&mut name);
+    u64::from_ne_bytes(name)
 }
 
 /// The consent key naming an app's inbound pf tables (network.md §0.1):
@@ -263,6 +286,34 @@ mod tests {
         std::fs::write(&p, [1u8; 32]).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_or_create_secret(&p).is_err());
+    }
+
+    #[test]
+    fn first_launches_at_once_all_get_one_whole_secret() {
+        let dir = std::env::temp_dir().join(format!("host-identity-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..200 {
+            let path = dir.join(format!("{round}.key"));
+            let start = std::sync::Barrier::new(4);
+            let got: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| { start.wait(); load_or_create_secret(&path) })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let kept = std::fs::read(&path).unwrap();
+            assert!(got.iter().any(|g| g.is_ok()));
+            for g in got {
+                match g {
+                    Ok(secret) => assert_eq!(secret[..], kept[..]),
+                    // Not run as root, those who read it refuse its owner,
+                    // but never for being cut short.
+                    Err(e) => assert!(e.to_string().contains("(is 32 bytes") && kept.len() == 32, "round {round}: {e}"),
+                }
+            }
+        }
+        let left = std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().path().extension().unwrap() == "new").count();
+        assert_eq!(left, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
