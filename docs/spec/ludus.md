@@ -3392,14 +3392,19 @@ path a game falls back to where a surface cannot be shared.
   | igpu-58 | unlit | 18.0 (19.6, 20.8) | 17.5 | 0.35 (1.8) | 12.3 |
   | igpu-59 | unlit | 18.5 (19.7, 20.4) | 18.1 | 0.35 (1.9) | 12.8 |
 
-  A frame takes 10 to 11 ms less, lit or not, and M5's 24.9 ms is passed
-  in both yards. Handing a frame over is a copy of 0.31 ms and a message of
-  0.015 (1.4 at the 90th percentile); the worker never waited for an object
-  at the 90th percentile, so the compositor keeps up. Two runs an arm, not
-  three; the commit also holds main's newer shader compiler, and drawing is
-  0.2 to 1 ms slower than before, not told apart. The compositor's own
-  work on a frame is no longer in these times, and how long a frame takes
-  from the worker to the screen was not measured.
+  The worker's frame time is 10 to 11 ms less, lit or not, and under M5's
+  24.9 ms in both yards. That is not like for like with M5: its time held
+  the wait for `frescod` to take the frame, and these no longer hold any of
+  `frescod`'s work. What is on screen depends on `frescod` keeping up, and
+  how long a frame takes from the worker to the screen was not measured.
+  That it keeps up is likely: the worker's own `hand-over-us` line, which
+  gives the 10th percentile, median and 90th (the play's lines give the
+  median, 95th and 99th), has a wait of 0 for a free object at all three.
+  The same line gives a copy of 0.31 ms and messages of 0.015, both
+  medians; the messages take 1.4 at the 90th percentile. Two runs an arm,
+  not three. The commit also holds main's newer shader compiler, and
+  drawing is 0.2 to 1 ms slower than before, not told apart: the next
+  timing boot should run one arm with the old compiler.
 
 ## 10. Where it will not work
 
