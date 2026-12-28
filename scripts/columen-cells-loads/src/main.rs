@@ -58,14 +58,11 @@ const WAYS: [Way; 9] = [
     way("idle", IDLE, true, true),
 ];
 
-/// What makes Laminar bad for whoever sleeps: slices of a tenth of a
-/// second, in ticks of the statistics clock (127 in a second), however
-/// many wait, and nobody who wakes comes before the end of one.
-const BAD: [(&str, &str); 3] = [
-    ("kern.sched.slice", "13"),
-    ("kern.sched.slice_min", "13"),
-    ("kern.sched.local_preempt_cooldown", "1000000000"),
-];
+/// What makes Laminar bad for whoever sleeps, with all of the load in
+/// the realtime class at one priority, where it takes turns and asks
+/// nothing else: slices of a tenth of a second, in ticks of the
+/// statistics clock (127 in a second), however many wait.
+const BAD: [(&str, &str); 2] = [("kern.sched.slice", "13"), ("kern.sched.slice_min", "13")];
 
 /// The `nice` value for a weight, and what Laminar's table
 /// (`laminar_nice_weight` in sched_laminar.c) has for it: the ones
@@ -141,6 +138,10 @@ fn thread(told: &Told) -> Result<(), Error> {
     if told.lane {
         // In a try there may be no right to it.
         went?;
+    }
+    #[cfg(target_os = "freebsd")]
+    if way.bad && thread.kind != Kind::Stall {
+        system::take_turns()?;
     }
     // Open until the end: with it the promise goes.
     let lane = if thread.kind == Kind::Audio && way.declared && told.lane {
@@ -392,6 +393,18 @@ mod system {
     pub fn nice(value: i32) -> io::Result<()> {
         // SAFETY: it takes three numbers; nought is this process.
         went(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, value) })
+    }
+
+    /// Into the realtime class, at the priority all have there.
+    #[cfg(target_os = "freebsd")]
+    pub fn take_turns() -> io::Result<()> {
+        let mut to = libc::rtprio {
+            type_: libc::RTP_PRIO_REALTIME,
+            prio: 10,
+        };
+        // SAFETY: it reads the class and priority it is pointed to, and
+        // nought is this process.
+        went(unsafe { libc::rtprio(libc::RTP_SET, 0, &raw mut to) })
     }
 
     /// `struct lam_lane_req` of sched_laminar.c, in microseconds.

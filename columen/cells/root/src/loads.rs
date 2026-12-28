@@ -26,8 +26,9 @@ const FIRST: u64 = 100;
 /// How long the threads have between the last of them being there and
 /// the start, in microseconds.
 const BEFORE: u64 = 100_000;
-/// The longest slice the scheduler gives, in microseconds.
-const LONGEST: u64 = 10_000;
+/// The slice of the stall probe, in microseconds: longer than any the
+/// scheduler gives.
+const PROBES: u64 = 1_000_000;
 /// How long nothing may be heard, in nanoseconds: longer than a load.
 const SILENCE: u64 = 600_000_000_000;
 /// For how long each load runs instead of its own time, in
@@ -164,15 +165,16 @@ fn begin<G: Gate>(root: &Root<'_, Noted<G>>, bench: &Bench, way: &Way) -> Result
             .say(k.gate);
         let cell = FIRST.saturating_add(n);
         let audio = thread.kind == Kind::Audio && way.declared;
-        // The probe is alone on its core: the end of a slice is to come
-        // as seldom as it can.
-        let alone = thread.kind == Kind::Stall && !way.forced;
-        let slice = if alone { LONGEST } else { way.slice };
+        // The probe is alone on its core and looks for what others take
+        // from it: the end of a slice of its own is to come seldom.
+        let probe = thread.kind == Kind::Stall;
+        let slice = if probe { PROBES } else { way.slice };
+        let forced = way.forced || probe;
         let slice = span.counts(slice.saturating_mul(u64::from(thread.weight)));
         let (class, words) = if audio {
             let words = (span.counts(AUDIO_BUDGET), span.counts(AUDIO_PERIOD));
             (Class::Deadline, words)
-        } else if way.forced {
+        } else if forced {
             let some = span.counts(1_000);
             (Class::Shared, (some, some))
         } else {
@@ -188,7 +190,7 @@ fn begin<G: Gate>(root: &Root<'_, Noted<G>>, bench: &Bench, way: &Way) -> Result
         );
         given.map_err(|_| Error::BadAnswer(3))?;
         let time: Cap<Sched> = Cap::at(bench.time);
-        if way.forced {
+        if forced {
             let bench = &bench.scheduler;
             bench.configure(&k, time, (slice, slice), thread.core)?;
         }

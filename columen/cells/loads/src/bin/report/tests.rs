@@ -350,7 +350,15 @@ fn pairs() -> Vec<(Side, Side)> {
         one("turns", same),
         one("idle", same),
     ];
-    vec![(here.into(), there.into()); 3]
+    let mut pair: (Side, Side) = (here.into(), there.into());
+    for side in [&mut pair.0, &mut pair.1] {
+        let host = Sum {
+            kept_from: Some(0.0),
+            ..Sum::default()
+        };
+        side.insert(HOST.into(), host);
+    }
+    vec![pair; 3]
 }
 
 fn late(pairs: &mut [(Side, Side)], name: &str) {
@@ -439,14 +447,14 @@ fn rules_that_do_not_fire_decide_nothing() {
 }
 
 #[test]
-fn guests_that_are_not_alike_decide_nothing() {
+fn guests_the_host_treats_unlike_decide_nothing() {
     let changed = |change: fn(&mut Side)| {
         let mut pairs = pairs();
         change(&mut pairs[1].1);
         Decided::of(&pairs)
     };
     let idle =
-        |kept: f64| move |side: &mut Side| side.get_mut("idle").unwrap().kept_from = Some(kept);
+        |kept: f64| move |side: &mut Side| side.get_mut(HOST).unwrap().kept_from = Some(kept);
     // As good as nothing, on both.
     let mut some = pairs();
     idle(99.0)(&mut some[0].0);
@@ -458,6 +466,12 @@ fn guests_that_are_not_alike_decide_nothing() {
     assert_eq!(Decided::of(&some).alike, Some(true));
     let touched = changed(|side| side.get_mut("key").unwrap().touched = 0.04);
     assert_eq!((touched.alike, touched.picker()), (Some(false), None));
+    // The windows of the weights are touched all the time.
+    let windows = changed(|side| side.get_mut("weights").unwrap().touched = 1.0);
+    assert_eq!(windows.alike, Some(true));
+    // The host has to have been asked.
+    let unknown = changed(|side| drop(side.remove(HOST)));
+    assert_eq!((unknown.alike, unknown.picker()), (None, None));
     // A tick is to be explained, and forbids nothing.
     let ticks = changed(|side| side.get_mut("idle").unwrap().short = 100.0);
     assert_eq!(

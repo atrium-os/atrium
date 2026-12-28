@@ -561,7 +561,7 @@ well be far from the weights for that alone. So the parts are judged over a seco
 and those over 200 ms are said beside it. If Columen has more short steps in its idle minute, that is what its
 interrupts cost, those through the IOMMU too, and is said as that.
 
-## 18. The comparison's programs (as built, 2026-12-28; nothing measured yet)
+## 18. The comparison's programs (as built, 2026-12-28)
 
 | what | where |
 |---|---|
@@ -580,7 +580,7 @@ interrupts cost, those through the IOMMU too, and is said as that.
   against those numbers and not against 1, 2 and 4.
 - **The IOMMU is not alike.** Columen does not start without one, and FreeBSD's disk driver takes no disk behind one.
   Neither guest speaks to a device during a load, so it should cost nothing then; the idle minute is what shows it.
-- **The verdict is "not known"**, and not "no", if a run is missing, the guests are not alike, or the bad slices were
+- **The verdict is "not known"**, and not "no", if a run is missing, the host treated the guests unlike (§19), or the bad slices were
   not found on both sides.
 - **What was tried in the software machine:** all nine runs of the cells; the processes in a plain FreeBSD guest, whose
   scheduler is ULE or 4BSD; the script, and how it makes a disk with another kernel. The bad slices were found on
@@ -600,3 +600,40 @@ python3 scripts/columen-cells-loads.py --image loads.efi --disk atrium.raw \
 ```
 
 Nine runs of Columen take four and a half minutes, nine of Laminar as long: three pairs are about thirty with the boots.
+
+## 19. The short trial, and what it changed (2026-12-28)
+
+One pair with loads of 2 seconds on girivs-ubuntu under KVM. It decides nothing, and the long runs begun after it were
+stopped in the second pair: by the rules of §17 they would have ended in "not known" however long they ran.
+
+| | Columen | Laminar, held |
+|---|---|---|
+| audio, declared: periods missed of 740 | 0 (longest 0.8 ms) | 4 (longest 10.7 ms) |
+| audio, not declared | 540 | 5 |
+| a key, 99th of 100 | 2.1, 4.1 and 8.1 ms with slices of 1, 2 and 4 ms | 0.016 ms (longest 12.7 ms) |
+| a key with the bad slices, middle | 185 ms | 0.011 ms: the control did not fire |
+| one switch between two threads | 48 us | 13 us |
+| weights, furthest from them | 0.2 of 100 | 52 of 100 |
+| kept from an idle core, of a second | 2970 us | 957 us |
+
+**These rules and controls are changed after the numbers above were seen**, which is said here so that it can be judged:
+
+1. *Alike* asked whether the probe of an idle guest was kept from its core as long on both sides. That mixes the host with
+   the guests' own kernels, whose cost is a part of what is compared. The host is now asked itself: how long each of the
+   guest's processors waited for a core of the host's (`schedstat`), over the whole boot. The rule stays a factor of 2, and
+   the line has to be there. How long the probes were kept is still printed, and has to be explained. It does not see what
+   the host does inside a guest's exit.
+2. *The probe's slice* was 10 ms here, so that its own ends of slices were counted as what others took. It is now a second,
+   put in as the bad slices are.
+3. *Notes touched by a stall* no longer hold the weights back: almost any window of 200 ms is touched by one, on both
+   sides, and the part says nothing there. The rule stays for the delays.
+4. *Laminar's bad slices.* The two settings did not keep a thread that wakes from coming at once. Now all threads of that
+   run are in the realtime class at one priority, where Laminar takes turns by slices and asks nothing else (in its
+   source: `sched_laminar_setpreempt` compares priorities first and leaves out all that are not timeshare). In the software
+   machine, with another scheduler, the middle key went to 168 ms.
+5. *The host's other work* is kept off both threads of the cores the guests are held to, not only off the one.
+
+The limits themselves (twice and 2 ms, 5 of 100, 1 of 100) are as they were.
+
+**Open before the long runs:** why a switch costs 48 us here, since it decides whether the 1 ms slice is too dear and
+brings its 99th over the 2 ms (with the kernel thread); and why Laminar's parts are that far from its weights.

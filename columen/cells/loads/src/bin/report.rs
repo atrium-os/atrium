@@ -22,11 +22,11 @@ use std::process::ExitCode;
 /// The parts of the notes that the host touched may be so far apart
 /// on the two sides.
 const TOUCHED: f64 = 0.03;
-/// What an idle guest is kept from may be so many times the other's.
+/// What the host keeps one guest from may be so many times the other's.
 const ALIKE: f64 = 2.0;
 /// Less than so many microseconds of a second is as good as nothing.
 const NOTHING: f64 = 100.0;
-/// And so are fewer short steps in a second.
+/// And so are fewer short steps in a second of a core.
 const FEW: f64 = 10.0;
 /// The 99th of 100 has to be so many microseconds later, and
 /// [`TIMES`] as late, to be clearly worse.
@@ -145,7 +145,9 @@ struct Sum {
     /// What a switch takes, in microseconds: the middle of them.
     switch: Option<f64>,
     /// How long the probes of an idle guest were kept from their cores,
-    /// in microseconds of a second.
+    /// by its own kernel or the host, or, of the boot as the host saw it
+    /// ([`HOST`]), its processors by the host: in microseconds of a
+    /// second.
     kept_from: Option<f64>,
 }
 
@@ -373,6 +375,10 @@ fn touched_alike(one: &Sum, other: &Sum) -> bool {
     (one.touched - other.touched).abs() <= TOUCHED
 }
 
+/// The name, among a boot's runs, of what the host says of it: a line
+/// `host` with how long its processors waited for a core of the host's.
+const HOST: &str = "host";
+
 /// A side's runs of one boot, by their names.
 type Side = BTreeMap<String, Sum>;
 
@@ -387,9 +393,9 @@ fn each(pairs: &[(Side, Side)], one: impl Fn(&(Side, Side)) -> Option<bool>) -> 
 /// What is decided.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Decided {
-    /// The idle guests were kept from their cores alike, and so were
-    /// the runs that are held against each other. If not, nothing is
-    /// decided.
+    /// The host kept both guests' processors from their cores alike, and
+    /// its stalls touched the delays that are held against each other
+    /// alike. If not, nothing is decided.
     alike: Option<bool>,
     /// The idle guests had as many short steps. If not it is to be
     /// said why: one kernel's own tick is a part of what is compared.
@@ -427,10 +433,10 @@ impl Decided {
             Some(farther(there.get("weights")?, there.get("weights-free")?))
         });
         let alike = each(pairs, |(here, there)| {
-            let idle = [here, there].map(|side| side.get("idle").and_then(|sum| sum.kept_from));
-            let [one, other] = idle;
+            let host = [here, there].map(|side| side.get(HOST).and_then(|sum| sum.kept_from));
+            let [one, other] = host;
             let mut alike = close(one?, other?, NOTHING);
-            let mut held = vec![("audio", "audio"), ("weights", "weights")];
+            let mut held = vec![("audio", "audio")];
             held.extend(SLICES.map(|name| (name, "key")));
             for (one, other) in held {
                 alike &= touched_alike(here.get(one)?, there.get(other)?);
@@ -559,6 +565,19 @@ fn side(path: &str) -> Result<Side, String> {
     let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let runs = runs(&String::from_utf8_lossy(&text)).map_err(|e| format!("{path}: {e}"))?;
     let mut side = Side::new();
+    let host = String::from_utf8_lossy(&text);
+    let host = host.lines().filter_map(|line| line.strip_prefix("host "));
+    for kept in host {
+        let kept: f64 = kept.parse().map_err(|_| format!("{path}: host {kept}"))?;
+        let kept_from = Some(kept);
+        side.insert(
+            HOST.to_owned(),
+            Sum {
+                kept_from,
+                ..Sum::default()
+            },
+        );
+    }
     for run in &runs {
         let sum = sum(run).map_err(|e| format!("{path}: {e}"))?;
         if side.insert(run.name.clone(), sum).is_some() {
@@ -591,7 +610,7 @@ fn report(paths: &[String]) -> Result<(), String> {
         let so = so.map_or("not known", |so| if so { "yes" } else { "no" });
         println!("{what}: {so}");
     };
-    say("the two guests alike", decided.alike);
+    say("the host treated the two guests alike", decided.alike);
     say("as many short steps on both when idle", decided.ticks_alike);
     if trying {
         println!("(a try: the rest as if they were)");

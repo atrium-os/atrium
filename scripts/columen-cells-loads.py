@@ -39,17 +39,23 @@ PROCESSORS = 4
 DONE = re.compile(rb"^(COLUMEN-TEST )?loads done\r?$", re.M)
 
 
+def siblings(cpu):
+    """The threads of the core that `cpu` is a thread of."""
+    path = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    try:
+        parts = pathlib.Path(path).read_text().strip().split(",")
+    except OSError:
+        return {cpu}
+    ends = [[int(n) for n in part.split("-")] for part in parts]
+    return {n for end in ends for n in range(end[0], end[-1] + 1)}
+
+
 def cores():
     """A thread of each core of the host's, but for the first core."""
     seen, found = set(), []
     for cpu in sorted(os.sched_getaffinity(0)):
-        path = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-        try:
-            siblings = pathlib.Path(path).read_text().strip()
-        except OSError:
-            siblings = str(cpu)
-        if siblings not in seen:
-            seen.add(siblings)
+        if cpu not in seen:
+            seen |= siblings(cpu)
             found.append(cpu)
     return found[1:]
 
@@ -66,6 +72,9 @@ class Guest:
         )
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
+        # What the host says of its processors: how long each waited for a
+        # core, in nanoseconds, first and last.
+        self.stats, self.first, self.last = [], None, None
 
     def __enter__(self):
         return self
@@ -89,6 +98,7 @@ class Guest:
     def wait(self, pattern, start=0):
         """Until it says this; where that ends."""
         while time.monotonic() < self.end:
+            self.look()
             over = self.process.poll() is not None
             if over:
                 self.reader.join(5)
@@ -107,6 +117,23 @@ class Guest:
         self.process.stdin.flush()
         self.wait(rb"root@[^\n]*[#%$] ", start)
 
+    def look(self):
+        """See how long its processors have waited for the host's cores."""
+        try:
+            waited = [int(stat.read_text().split()[1]) for stat in self.stats]
+        except (OSError, IndexError):
+            return
+        if waited:
+            self.last = (time.monotonic(), sum(waited))
+            self.first = self.first or self.last
+
+    def host(self):
+        """The same as a line for the report, in microseconds of a second."""
+        if not self.first or self.last[0] <= self.first[0]:
+            return ""
+        waited, seconds = self.last[1] - self.first[1], self.last[0] - self.first[0]
+        return f"host {waited / 1000 / seconds / PROCESSORS:.1f}\n"
+
     def do(self, line):
         """A command of the shell, which has to go well."""
         start = len(self.heard)
@@ -121,7 +148,6 @@ class Guest:
 
     def hold(self, onto, wanted):
         """Hold each of its processors to a core, and all else off them."""
-        rest = os.sched_getaffinity(0) - set(onto)
         tasks = pathlib.Path(f"/proc/{self.process.pid}/task")
         held = {}
         for _ in range(50):
@@ -138,9 +164,8 @@ class Guest:
                 names = [(task / "comm").read_text().strip() for task in tasks.iterdir()]
                 raise RuntimeError(f"its processors are not to be found among {names}")
             return
-        for task in tasks.iterdir():
-            if int(task.name) not in held.values() and rest:
-                os.sched_setaffinity(int(task.name), rest)
+        self.stats = [tasks / str(task) / "schedstat" for task in held.values()]
+        self.look()
         for number, task in held.items():
             os.sched_setaffinity(task, {onto[number]})
             if os.sched_getaffinity(task) != {onto[number]}:
@@ -176,6 +201,11 @@ def main():
     firmware = found("VAAHANA_UEFI_X86", "vaahana_resolve_uefi vaahana-uefi-x86.fd")
     onto = [int(n) for n in told.cores.split(",")] if told.cores else cores()[:PROCESSORS]
     real = told.accel == "kvm"
+    # This program and what it starts keep off those cores, both threads of
+    # each; the guest's processors are put there one by one.
+    rest = os.sched_getaffinity(0) - {n for cpu in onto for n in siblings(cpu)}
+    if rest and not told.prepare:
+        os.sched_setaffinity(0, rest)
     if real and len(set(onto)) != PROCESSORS:
         sys.exit("four cores of the host's are wanted: --cores")
     if real and told.trying:
@@ -208,12 +238,13 @@ def main():
                 guest.hold(onto, real)
                 guest.wait(DONE)
                 said = bytes(guest.heard).replace(b"\r", b"")
+                host = guest.host()
         finally:
             for disk in disks:
                 disk.unlink(missing_ok=True)
         # What the kernel and the firmware say is not a run's.
         lines = [line for line in said.split(b"\n") if line.startswith(b"COLUMEN-TEST ")]
-        (told.out / (name + ".txt")).write_bytes(b"\n".join(lines) + b"\n")
+        (told.out / (name + ".txt")).write_bytes(b"\n".join(lines) + b"\n" + host.encode())
 
     def laminar(name):
         disk, to, back = (told.out / (name + end) for end in (".raw", ".to", ".back"))
@@ -241,12 +272,13 @@ def main():
                 words = " --try" if told.trying else ""
                 words += f" --millis {told.millis}" if told.millis else ""
                 guest.do(f"./loads{words} > said.txt")
+                host = guest.host()
                 guest.do("tar cf /dev/vtbd2 said.txt")
             with tarfile.open(back) as tar:
                 said = tar.extractfile("said.txt").read()
             if not DONE.search(said):
                 raise RuntimeError("the loads did not come to their end")
-            (told.out / (name + ".txt")).write_bytes(said)
+            (told.out / (name + ".txt")).write_bytes(said + host.encode())
         finally:
             for one in (disk, to, back):
                 one.unlink(missing_ok=True)
