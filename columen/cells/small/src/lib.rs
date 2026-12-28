@@ -157,6 +157,8 @@ pub struct Small {
     pub made: Cell<u32>,
     /// Which SchedContext goes on on which (kernel spec §8.4).
     pub pairs: RefCell<BTreeMap<Id, Id>>,
+    /// How many of those were ended by a call that says so.
+    pub parted: Cell<u32>,
 }
 
 /// Whoever answers a `Call` through an endpoint, of which the badge is
@@ -211,6 +213,7 @@ impl Small {
             traps: Cell::new(0),
             made: Cell::new(0),
             pairs: RefCell::default(),
+            parted: Cell::new(0),
         };
         for id in [ROOT, CLIENTS] {
             let cnode = object(ObjectType::CNode, 14, 0, None);
@@ -637,7 +640,9 @@ impl Small {
                     if pairs.values().any(|z| *z == first) {
                         return Err(Status::BadArgument);
                     }
-                    pairs.remove(&first);
+                    if pairs.remove(&first).is_some() {
+                        self.parted.set(self.parted.get() + 1);
+                    }
                     return Ok(());
                 }
                 let second = context(r.words[1])?.object;

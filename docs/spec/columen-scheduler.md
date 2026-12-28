@@ -865,7 +865,8 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - **A `Front` time is for one thread.** Whoever has it can unbind it, or end the cell it ran, and then has the small budget alone. `CHANGE` makes the pair
   again; otherwise the time is ended and another asked for. Whether it is still a pair is asked and not read from an error with several meanings (review finding
   C-SC-16, Medium, closed): `SetSecond` that would end what the *second* is the first of answers `BadArgument` for a context that is some first's second, and nothing for one
-  that is not. Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
+  that is not. It is asked of the second alone: of a first the same call would end the pair, which the tests watch for after every call (planted). A read of the link would be the cleaner
+  question; the ABI has none, and it is asked of the kernel thread (Low). Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
 - **A thread that is late and catches up does not wait,** so it goes on with its second until it is ready again after a real wait.
 - **What a change of front costs the reserve** (review). At most one level is told for each `Front` time of one asker: one for each core, and
   never more than 32, since there are 64 contexts and each takes two. One go tells 16 at most and what is left comes a period later or with the next
@@ -891,7 +892,9 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
   a millisecond of work every 20 ms, beside the root task, which always has work, is done within the period in front (4 to 12 ms at most in the software
   machine, where one step of the loader takes milliseconds) and more than 300 ms late while another is in front. The level comes a period after it is said, with
   no other call, so the receive with a deadline is in it.
-- **Planted faults:** 32, all found: 29 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
+- **Open observation (2026-12-28), not explained:** in one of 27 boots in the software machine `deadline-is-kept-beside-busy-ones` failed: 3 of 16 periods missed, 32 ms at most out of 20.
+  A boot beside it had a delay of 28 ms in another check, so a stall of the host is likely and not proved. The check stays strict and is repeated under KVM.
+- **Planted faults:** 33, all found: 30 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
   a level that is no higher).
 - **The check takes the best of three tries.** In the software machine about one try in fifteen misses. Timed inside the scheduler: it wakes when it should, and its reserve then runs dry
   while it tells the level, once as a rule and five times in the worst (80 ms). Everything takes some twenty times as long there. On a real processor

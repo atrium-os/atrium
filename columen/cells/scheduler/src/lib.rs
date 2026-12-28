@@ -973,7 +973,9 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     /// other row goes on on. The kernel is asked to end what it would be
     /// the first of: it refuses that for a second, and only for one.
     /// (That a pair cannot be made would not say so: the holder of the
-    /// first can have made that a reserve.)
+    /// first can have made that a reserve.) Never of a first: that would
+    /// end its pair. A row says which its second is for as long as it is
+    /// out.
     fn is_paired(&self, second: usize) -> Result<bool, Error> {
         let of: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(second)?));
         let (k, control) = (self.k, self.own.control);

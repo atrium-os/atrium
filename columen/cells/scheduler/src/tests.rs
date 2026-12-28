@@ -253,6 +253,8 @@ impl Bench {
 
     /// The levels, the links and the fronts of each core.
     fn fronts(&mut self) {
+        // It asks whether two are a pair, and must not part them by it.
+        assert_eq!(self.gate.parted.get(), 0);
         let now = self.now.get();
         self.ups.retain(|(_, _, until)| *until > now);
         for (n, row) in self.scheduler.rows.iter().enumerate() {
