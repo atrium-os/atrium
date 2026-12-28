@@ -3676,10 +3676,15 @@ shows every key. The yard is written as one in
   by name and kind: `game.values().number("push")`. One that is missing or of
   another kind is an error that says which, never a number made up.
 - **What is refused:** a key that is not known (a slip in a name would
-  otherwise do nothing), a path out of the level's directory, two things of
-  one name, a change to a material the piece does not have, more lights than
+  otherwise do nothing), a path that climbs out of the level's directory, two
+  things of one name, a change to a material the piece does not have, more lights than
   a scene holds. A mistake in the text is told with its line, one of sense
   with the name of the piece.
+
+**Whose level.** The cooker trusts the level's author with the files it
+runs beside: a symbolic link in the level's directory is followed wherever it
+leads. Before it cooks a level from anyone but the game's author (a mod), it
+must open each file without following links.
 
 **Checked.** The yard written by hand has the same models, meshes,
 materials and stages as its glTF scene, and the same placements, view, sun

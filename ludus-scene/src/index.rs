@@ -950,6 +950,8 @@ mod tests {
         for cut in plain.len()..bytes.len() {
             assert!(Index::decode(&bytes[..cut]).is_err(), "cut at {cut}");
         }
+        let over = [bytes.as_slice(), &[0]].concat();
+        assert_eq!(Index::decode(&over).unwrap_err(), "index has bytes left over");
         for (settings, says) in [
             (vec![("b", Setting::Flag(true)), ("a", Setting::Flag(true))], "order"),
             (vec![("a", Setting::Flag(true)), ("a", Setting::Flag(true))], "order"),

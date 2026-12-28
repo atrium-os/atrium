@@ -279,3 +279,125 @@ fn a_view_straight_down_has_a_top_and_looks_where_it_says() {
         close("ahead", &ahead.to_array(), &(Vec3::from(to) - Vec3::from(from)).normalize().to_array());
     }
 }
+
+/// Two joints that stand at the top of their skeleton, under a node that is
+/// placed, turned and scaled, beside a mesh with a placement of its own;
+/// both are moved by keys. Where the cooked skin and clip put each joint is
+/// held to the glTF file's own tree, worked here with nothing of the
+/// cooker's.
+#[test]
+fn joints_at_the_top_of_a_turned_and_scaled_piece_move_as_the_gltf_tree_says() {
+    use base64::Engine;
+    use serde_json::json;
+    let dir = Dir::new("tops");
+    let source = dir.0.join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    // Buffer: a triangle's positions, joints and weights; two inverse
+    // binds; the key times; and four channels of three keys.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut put = |data: Vec<u8>, component: u32, kind: &str, count: usize, more: serde_json::Value| {
+        let at = bytes.len();
+        views.push(json!({"buffer": 0, "byteOffset": at, "byteLength": data.len()}));
+        bytes.extend(data);
+        let mut accessor = json!({"bufferView": views.len() - 1, "componentType": component, "type": kind, "count": count});
+        for (key, value) in more.as_object().unwrap() {
+            accessor[key] = value.clone();
+        }
+        accessors.push(accessor);
+        accessors.len() - 1
+    };
+    let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let positions = put(
+        floats(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]), 5126, "VEC3", 3, json!({"min": [0, 0, 0], "max": [1, 1, 0]}),
+    );
+    let held = put(vec![0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0], 5121, "VEC4", 3, json!({}));
+    let weights = put(floats(&[1., 0., 0., 0., 1., 0., 0., 0., 0.5, 0.5, 0., 0.]), 5126, "VEC4", 3, json!({}));
+    let binds = [
+        Mat4::from_translation(Vec3::new(-1., 0.5, 0.)),
+        Mat4::from_rotation_y(0.7) * Mat4::from_translation(Vec3::new(0.2, -2., 1.)),
+    ];
+    let bind = put(floats(&binds.iter().flat_map(|m| m.to_cols_array()).collect::<Vec<_>>()), 5126, "MAT4", 2, json!({}));
+    let times = put(floats(&[0., 1., 2.]), 5126, "SCALAR", 3, json!({"min": [0], "max": [2]}));
+    // For each joint, a turn about an axis, a place and a size at each key.
+    let axis = [Vec3::new(1., 2., 0.5).normalize(), Vec3::Z];
+    let angle = [[0.0f32, 0.9, -0.4], [0.3, 0.3, 1.1]];
+    let place = [[Vec3::ZERO, Vec3::new(0., 0.4, 0.1), Vec3::new(1., 0., 0.)], [Vec3::X, Vec3::Y, Vec3::Z]];
+    let size = [[1.0f32, 1.5, 0.5], [1.0, 1.0, 2.0]];
+    let (mut samplers, mut channels) = (Vec::new(), Vec::new());
+    for joint in 0..2 {
+        let turns: Vec<f32> = angle[joint].iter().flat_map(|a| Quat::from_axis_angle(axis[joint], *a).to_array()).collect();
+        let places: Vec<f32> = place[joint].iter().flat_map(|p| p.to_array()).collect();
+        let sizes: Vec<f32> = size[joint].iter().flat_map(|s| [*s; 3]).collect();
+        for (path, kind, values) in [("rotation", "VEC4", turns), ("translation", "VEC3", places), ("scale", "VEC3", sizes)] {
+            let output = put(floats(&values), 5126, kind, 3, json!({}));
+            channels.push(json!({"sampler": samplers.len(), "target": {"node": joint + 2, "path": path}}));
+            samplers.push(json!({"input": times, "output": output}));
+        }
+    }
+    let quarter = 0.5f32.sqrt();
+    let doc = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [
+            // What the piece's node stands under counts for nothing.
+            {"name": "shelf", "translation": [40, 0, 0], "rotation": [quarter, 0, 0, quarter], "children": [1]},
+            {"name": "armature", "translation": [7, 8, 9], "rotation": [0, quarter, 0, quarter], "scale": [1.5, 1.5, 1.5], "children": [2, 4, 5]},
+            {"name": "left"}, {"name": "right"},
+            {"name": "between", "translation": [0, 3, 0], "rotation": [0, 0, quarter, quarter], "scale": [0.5, 0.5, 0.5], "children": [3]},
+            {"name": "mesh", "mesh": 0, "skin": 0, "translation": [9, 9, 9], "scale": [3, 3, 3]}
+        ],
+        "skins": [{"joints": [2, 3], "inverseBindMatrices": bind}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": positions, "JOINTS_0": held, "WEIGHTS_0": weights}}]}],
+        "animations": [{"name": "move", "samplers": samplers, "channels": channels}],
+        "bufferViews": views, "accessors": accessors,
+        "buffers": [{"byteLength": bytes.len(),
+                     "uri": format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))}]
+    });
+    std::fs::write(source.join("tops.gltf"), serde_json::to_vec(&doc).unwrap()).unwrap();
+    let made = level(
+        &dir,
+        "level",
+        "format = 1\n[[piece]]\nname = \"p\"\nfile = \"tops.gltf\"\nnode = \"armature\"\nat = [1, 2, 3]\nturn = [0, 0, 90]\nscale = 2\n",
+    )
+    .unwrap()
+    .index;
+    let model = &made.models[0];
+    assert_eq!((model.translation, model.scale), ([0.; 3], [1.; 3]), "a skinned mesh's own placement counts for nothing");
+    let skin = &made.skins[0];
+    assert!(skin.joints.iter().all(|joint| joint.parent.is_none()));
+    let clip = clip(&dir.0.join("level"), &made, 0, "move");
+
+    let turned = |axis, angle| Mat4::from_axis_angle(axis, angle);
+    let piece = Mat4::from_translation(Vec3::new(1., 2., 3.)) * turned(Vec3::Z, std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::splat(2.));
+    let armature = turned(Vec3::Y, std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::splat(1.5));
+    let between = Mat4::from_translation(Vec3::new(0., 3., 0.)) * turned(Vec3::Z, std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::splat(0.5));
+    let above = [piece * armature, piece * armature * between];
+    for time in [0.0f32, 0.5, 1.0, 1.5, 2.0] {
+        // Straight between the keys on either side.
+        let (from, part) = ((time as usize).min(1), time - (time as usize).min(1) as f32);
+        for joint in 0..2 {
+            let mix = |a: f32, b: f32| a + (b - a) * part;
+            let own = Mat4::from_translation(place[joint][from].lerp(place[joint][from + 1], part))
+                * turned(axis[joint], mix(angle[joint][from], angle[joint][from + 1]))
+                * Mat4::from_scale(Vec3::splat(mix(size[joint][from], size[joint][from + 1])));
+            let want = above[joint] * own * binds[joint];
+
+            let name = ["left", "right"][joint];
+            let at = skin.joints.iter().position(|j| j.name == name).unwrap();
+            let cooked = &skin.joints[at];
+            let sampled = |path, rest: &[f32]| -> Vec<f32> {
+                let track = clip.tracks.iter().find(|t| usize::from(t.joint) == at && t.path == path);
+                track.map_or(rest.to_vec(), |t| t.at(time)[..rest.len()].to_vec())
+            };
+            let translation = sampled(clip::Path::Translation, &cooked.translation);
+            let rotation = sampled(clip::Path::Rotation, &cooked.rotation);
+            let scale = sampled(clip::Path::Scale, &cooked.scale);
+            let rows = cooked.inverse_bind.map(glam::Vec4::from);
+            let inverse = Mat4::from_cols(rows[0], rows[1], rows[2], glam::Vec4::W).transpose();
+            let got = Mat4::from_scale_rotation_translation(Vec3::from_slice(&scale), Quat::from_slice(&rotation), Vec3::from_slice(&translation)) * inverse;
+            let off = (got - want).to_cols_array().iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(off < 1e-4, "{name} at {time} s is {off} off:\n{got}\n{want}");
+        }
+    }
+}
