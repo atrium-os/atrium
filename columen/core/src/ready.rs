@@ -20,7 +20,7 @@ use crate::cores::{Hardware, Run};
 use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
 use crate::layout::{core_block as cb, thread};
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use crate::rank::MOST_LEVEL;
 use crate::wait::Answered;
 
@@ -59,10 +59,9 @@ impl<M: Mem> Kernel<M> {
     /// Which word of a core's block names the first thread of the
     /// queue of this level, or the last.
     fn ready_word(block: Phys, level: u8, last: bool) -> Result<u64, Fault> {
-        if level > MOST_LEVEL {
-            return Err(Fault::Corrupt(block));
-        }
-        u64::from(level)
+        let levels = u64::from(MOST_LEVEL).saturating_add(1);
+        within(u64::from(level), levels)
+            .ok_or(Fault::Corrupt(block))?
             .checked_mul(2)
             .and_then(|n| n.checked_add(cb::READY_ENDS))
             .and_then(|n| n.checked_add(u64::from(last)))
@@ -135,7 +134,7 @@ impl<M: Mem> Kernel<M> {
 
     /// Whether the registers of the thread are loaded on another
     /// core than this one.
-    fn registers_elsewhere(&self, core: u32, t: Header) -> Result<bool, Fault> {
+    pub(crate) fn registers_elsewhere(&self, core: u32, t: Header) -> Result<bool, Fault> {
         let me = self.stamped(t)?;
         for other in self.telling() {
             if other != core && self.registers_of(self.block(other)?)? == Some(me) {
