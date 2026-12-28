@@ -1618,6 +1618,31 @@ That is why a plant that charges the bound context changes nothing.
 - **In the model** the same, with `ready_at` set at the end of a call; every state of the
   walk with budgets is asked that no period starts before the one before it has ended.
 
+## 4u. A second SchedContext (2026-12-28; kernel spec §8.4)
+
+- **Two words, none new.** The link is in `sched::RESERVE` (word 11), the header of the other:
+  a reserve is never one of a pair, and the kind of what the word names says which it is
+  (`Header::reserve`, `Header::second`; both ends are read). Two flags in `sched::TIMER` say
+  which is the first and which rests.
+- **The place.** The one that does not rest is bound, lent and on the timer as any SchedContext;
+  `trade` (`second.rs`) moves all that to the other: the holder's word, the Reply objects of the
+  lend, the depth, the level. No other code asks whether a context is one of two, but where it
+  is bound, unbound, configured, made a reserve or deleted.
+- **When.** `first_again` at every end of a wait, before `requeue`; `go_on` from `runs_out`, which
+  is where a budget ends; and where a held one is given more. A context that rests is on no
+  timer: its budget is filled when it is looked at, if its period has ended.
+- **No way back into itself.** `runs_out` calls `go_on`, which may have to fill the other: it
+  calls `filled`, the books of `fill` without what follows from them, or the calls would make a
+  circle. The check of the image's call graph found the circle as first written.
+- **The turn of a core** (kernel spec §8.3) is the pair's: a thread put off by a higher one goes
+  on with it, whichever of the two it has by then; a budget that ends ends the turn, and the
+  thread joins the tail.
+- **A core that waits in a call is not told** to set its timer: it sets it as it leaves. The
+  model said it was told, at a moment when the kernel did not run; both are without it now.
+- **One that joins a queue, changes level and leaves it in one step** was counted as having
+  joined twice, so an idle core could be told of a thread that was not there. `set_level` counts
+  it once.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

@@ -3554,7 +3554,7 @@ order of every queue and who was told.
 **Not planned here:** moving a thread by load, a picker for the shared class (the
 scheduler's §8 measures first), the time-out endpoint.
 
-### 8.4 A second SchedContext: a design note (2026-12-28; the shape reviewed, points 1 and 3 changed since; not built)
+### 8.4 A second SchedContext (2026-12-28; built)
 
 Asked for by the scheduler cell ([its note](columen-scheduler.md) §20). A thread that
 answers a key or a pointer has a small budget above the shared level. When that is used
@@ -3562,7 +3562,7 @@ it is held until the next period, even beside an idle core. It should go on as a
 shared thread instead. No object type is added.
 
 1. **A SchedContext, the first, can name another, the second.** The link is made and ended
-   with `SchedControl`, by a method that names the first, and the second or none. Not with
+   with `SchedControl.SetSecond`, which names the first, and the second or none. Not with
    the write right on both: a program has that on all its own times, and could link one to
    another before it gives the first back, so that whoever is given the first next would run on
    the program's time (the scheduler cell's finding, its note §22). The link is a word in each, like the
@@ -3571,7 +3571,9 @@ shared thread instead. No object type is added.
    bound to nobody.
 2. **The two are one pair** (review finding C-SC-11). A thread is bound to the pair by its
    first; what is bound, lent, given back and taken is always the pair, whichever of the two
-   is current. The lending stack (§6.2a) names the first alone, so lending and the reserve get
+   is current. What a thread is bound to and what the lending stack (§6.2a) names is the current
+   one, which has the pair's place; the other is nobody's and on no timer. A change between them
+   moves the place, in work the depth of a lend bounds, so lending, the reserve and the timer get
    no new case. Whoever has the pair runs on the current one.
 3. **Which is current** is settled at three moments and at no other:
    - **Whoever has the pair becomes ready after a wait** (an answer counts, and so does a call
@@ -3594,7 +3596,8 @@ shared thread instead. No object type is added.
    the middle of a request goes on on the second when the first is used up, and is not stopped for
    a period. That is shared time spent at a server's level, as with any shared caller today.
 6. **Levels.** A thread bound to the first has the level and the most of the current one; when it is
-   held, those of the first. A server that was lent the pair keeps its own level (§8.3 point
+   held, of the one that is filled first, which has the place. A level set with `Thread.SetPriority`
+   lasts until the next change between them. A server that was lent the pair keeps its own level (§8.3 point
    8). `SchedControl.SetPriority` on the context that is not current is kept for when it is,
    and moves nobody.
 7. **One core.** The second is on the first's core. Another is refused when the link is made,
@@ -3611,8 +3614,10 @@ shared thread instead. No object type is added.
    two are told apart by the budget's word, not by what is left. Only the reserve of a server
    steps in, as today. **Both also end the link** (review finding C-SC-12), so a first that goes to
    another thread or another asker never brings the old one's second along. A `Configure` of
-   either with a budget that is not nought keeps it: that is how a share is changed while it is in
-   use, and nobody new has the context by that.
+   either with a budget that is not nought keeps it while somebody has the pair: that is how a
+   share is changed while it is in use. Of a first that nobody has it ends the link: that one is
+   being handed on, and the link is made after it. The link ends as well when the last thread that
+   had the pair is deleted, or cannot take it back.
 10. **What is refused.** A second that is bound, lent, a reserve, or named already; one
     that names a second itself; a first that is a reserve or is some context's second. There
     are no chains, and a second belongs to one first.
@@ -3623,13 +3628,18 @@ shared thread instead. No object type is added.
     their budgets see nothing new: above the shared level the pair takes what the first alone
     takes.
 
-**To be true in every state of the model:** a core counts a thread's time to the current one of its
+**The errors.** `NotConfigured` if either has no time; `BadArgument` for one context twice, for
+two cores, and for a second named as the first of a link to end; `AlreadyMapped` for everything
+else in point 10, for a `Configure` that would move one of a pair to another core, and where a
+second is to be bound or made a reserve. To end a link that is not there is no error.
+
+**True in every state of the model:** a core counts a thread's time to the current one of its
 pair and to nothing else; no thread is held while something is left of either, unless the first has
 no budget at all; no context is on two sides of a link, or a second and bound, lent or a
 reserve; no core's timer has more places for budgets than it has held threads; the
 counts charged to both add up to what the thread ran.
 
-**Plants to be found:** a chain of servers that stays on a used-up first; an answer that
+**Plants, each found by a test:** a chain of servers that stays on a used-up first; an answer that
 gives back one of the two; a budget of nought for the first that falls back to the second, and
 a used-up one that does not; a timer place for each of the two; a first that is filled and takes
 the thread out of the shared queue; a chain of three; a second that two firsts share; a first that

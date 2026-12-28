@@ -7260,3 +7260,14 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   since before 6966c1c7f, and nothing built it. The bound for `_start` is 44 KiB now and the
   boot test builds that image too. The state the cores share is held to its pages when the image
   is built; one that outgrew them was found only as an image with its start code gone.
+- **C-SC-11, C-SC-12 (the reviewer's, on the design of the second SchedContext), built:** kernel
+  spec §8.4, core spec §4u. The pair is one for binding, lending, giving back and taking; the
+  link ends with `Unbind` of the first, with no time in either, and with a `Configure` of a first
+  that nobody has. Three things in the build are not as the note had them: the lending stack
+  names the current one and not the first; a held thread has the level of the one that is filled
+  first; the link also ends when the last holder is deleted or cannot take the pair back. The
+  walks with pairs, one with every budget small and one where they are lent, found four faults
+  before anything else did: a thread counted as joining a queue twice in one step, a waiting
+  core that the model told of a timer, the model's level read before the caller's wait was
+  written, and the count of what a timer ended in the test itself. The call graph check of the image
+  found a circle of calls.
