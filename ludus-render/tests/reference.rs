@@ -976,8 +976,9 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
 }
 
 /// A level wide only by what lies behind the eye: the first map holds what
-/// is near and fades out, no further map is drawn, and nothing the eye sees
-/// is lit as if it lay past the first.
+/// is near and fades out, the further ones are made empty and nothing is
+/// drawn into them, and nothing the eye sees is lit as if it lay past the
+/// first.
 #[test]
 fn what_lies_far_behind_the_eye_draws_no_further_map_and_changes_nothing_seen() {
     let _alone = common::alone();
