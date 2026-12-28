@@ -232,6 +232,8 @@ enum Op {
     /// The thread and the SchedContext.
     BindSched(SlotRef, SlotRef),
     SetReserve(SlotRef, Option<SlotRef>),
+    /// The SchedContext names the other as its second, or none.
+    SetSecond(SlotRef, SlotRef, Option<SlotRef>),
     /// The level of a thread, on the authority of another.
     SetPriority(SlotRef, u8, SlotRef),
     /// The level and the most that go with a SchedContext, by the
@@ -2044,6 +2046,17 @@ impl World {
                     |()| true,
                 ),
             ),
+            Op::SetSecond(control, first, second) => (
+                from_model(self.model.set_second(*control, *first, *second), |()| true),
+                from_kernel(
+                    self.kernel.set_second(
+                        self.name(*control),
+                        self.name(*first),
+                        second.map(|s| self.name(s)),
+                    ),
+                    |()| true,
+                ),
+            ),
             Op::SetPriority(t, level, authority) => (
                 from_model(self.model.set_priority(*t, *level, *authority), |()| true),
                 from_kernel(
@@ -3242,6 +3255,23 @@ impl World {
                         of.map(|t| self.headers[&t]),
                         "reserve of: {ctx}"
                     );
+                    // The other of its pair, and which of the two is
+                    // what.
+                    let pair = self.model.second_of(ObjId(id));
+                    assert_eq!(
+                        self.kernel.second_of(h).unwrap(),
+                        pair.map(|(s, first, current)| (self.headers[&s.0], first, current)),
+                        "second: {ctx}"
+                    );
+                    if let Some((_, first, true)) = pair {
+                        pairs_seen(usize::from(!first));
+                        if self.model.filled_at(ObjId(id)).is_some() {
+                            pairs_seen(2);
+                        }
+                        if let Some((depth, _)) = lent {
+                            pairs_seen(if depth > 1 { 4 } else { 3 });
+                        }
+                    }
                     self.seen.lent += u64::from(lent.is_some());
                     self.seen.lent_deep += u64::from(lent.is_some_and(|(depth, _)| depth > 1));
                     self.seen.lent_unheld += u64::from(lent.is_some() && o.sched.is_none());
@@ -5170,6 +5200,19 @@ impl World {
                 (
                     KernelCall::SetReserve { thread, sched },
                     Box::new(move |k: &mut K, _: &mut Hw| done(k.set_reserve(t, sc))),
+                    Note::Nothing,
+                )
+            }
+            Op::SetSecond(control, first, second) => {
+                let (c, f) = (self.name(control), self.name(first));
+                let to = second.map(|s| self.name(s));
+                (
+                    KernelCall::SetSecond {
+                        control,
+                        first,
+                        second,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_second(c, f, to))),
                     Note::Nothing,
                 )
             }
@@ -8235,9 +8278,11 @@ impl World {
             .count();
         let (some, more, passed) = OWED.get();
         OWED.set((some, more, passed + (paid + filled - empty.len()) as u64));
-        assert_eq!(
-            usize::from(ended),
-            gone + filled,
+        // (A pair that comes back to its first with the end of a call
+        // is off the timer with no budget filled.)
+        let (ended_or_filled, seen) = (gone + filled, usize::from(ended));
+        assert!(
+            seen == ended_or_filled || PAIRS_TOO.get() && seen >= gone && seen < ended_or_filled,
             "waits the timer ended and budgets it filled"
         );
         cored.seen.filled += filled as u64;
@@ -8729,6 +8774,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SetRoot(..)
             | Op::BindSched(..)
             | Op::SetReserve(..)
+            | Op::SetSecond(..)
             | Op::SetPriority(..)
             | Op::SetSchedPriority(..)
             | Op::UnbindSched(..)
@@ -8814,6 +8860,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::SetRoot(..)
         | Op::BindSched(..)
         | Op::SetReserve(..)
+        | Op::SetSecond(..)
         | Op::SetPriority(..)
         | Op::SetSchedPriority(..)
         | Op::ReplyAsks(..)
@@ -18769,6 +18816,86 @@ fn levels_seen(which: usize) {
     });
 }
 
+std::thread_local! {
+    /// Whether the walk of this test makes pairs of SchedContexts
+    /// (kernel spec §8.4).
+    static PAIRS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// States with a pair on its first, on its second, held with
+    /// nothing left of either, and lent once or deeper; and calls
+    /// that made a link, that ended one, and that were refused.
+    static PAIRS_SEEN: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+}
+
+fn pairs_seen(what: usize) {
+    let mut seen = PAIRS_SEEN.get();
+    seen[what] += 1;
+    PAIRS_SEEN.set(seen);
+}
+
+/// A step of a walk with pairs: towards a link of two SchedContexts,
+/// one of which has to be nobody's and both on one core with a
+/// budget; the link; its end; or any call to make one.
+fn pairs_step(w: &mut World, rng: &mut Rng) -> bool {
+    if !PAIRS_TOO.get() || !rng.chance(14) {
+        return false;
+    }
+    // A core that runs a thread, which makes the call.
+    let able: Vec<usize> = (0..CORES)
+        .filter(|c| w.cored().joined.running(*c).is_some() && !w.cored().joined.is_waiting(*c))
+        .collect();
+    let Some(core) = rng.pick(&able) else {
+        return false;
+    };
+    let control = S::sched_control_slot();
+    let (first, second) = (
+        slot_of(w, rng, Kind::SchedContext),
+        slot_of(w, rng, Kind::SchedContext),
+    );
+    let of = |s: SlotRef| w.model.slot_view(s).ok().and_then(|v| v.cap);
+    let bound = |s: SlotRef| {
+        of(s).is_some_and(|c| w.model.obj_view(c.obj).is_ok_and(|o| o.sched.is_some()))
+    };
+    let small = [1, 2, 3, 5][rng.below(4)];
+    let words = (small, small + [2, 5, 9, 25][rng.below(4)]);
+    let on = w.model.now() as u8 % CORES as u8;
+    let op = match rng.below(20) {
+        0 => Op::SetSecond(control, first, None),
+        1..=4 => Op::SetSecond(control, first, Some(second)),
+        5..=7 => Op::ConfigureBudget(control, first, words.0, words.1, on),
+        8..=10 => Op::ConfigureBudget(control, second, words.0, words.1, on),
+        11..=13 if bound(second) => Op::UnbindSched(second),
+        // One of the kind that can be: found, not waited for.
+        _ => {
+            let times = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::SchedContext));
+            let mut fit = Vec::new();
+            for f in &times {
+                for s in &times {
+                    let (Some(x), Some(y)) = (of(*f), of(*s)) else {
+                        continue;
+                    };
+                    let mut after = w.model.clone();
+                    if x.obj != y.obj && after.set_second(control, *f, Some(*s)).is_ok() {
+                        fit.push((*f, *s));
+                    }
+                }
+            }
+            match rng.pick(&fit) {
+                Some((f, s)) => Op::SetSecond(control, f, Some(s)),
+                None => Op::ConfigureBudget(control, second, words.0, words.1, on),
+            }
+        }
+    };
+    let went = w.call_on(core, &op);
+    match (op, went) {
+        (Op::SetSecond(_, _, to), Some(JoinOutcome::Done)) => {
+            pairs_seen(if to.is_some() { 5 } else { 6 });
+        }
+        (Op::SetSecond(..), _) => pairs_seen(7),
+        _ => {}
+    }
+    true
+}
+
 /// With [`LEVELS_TOO`], now and then: a core sets the level of a
 /// thread, or the level and the most that go with a SchedContext.
 /// Few levels, so that threads share them as well.
@@ -19505,7 +19632,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             (true, _) => 8,
             (_, true) => 4,
             _ => 1,
-        };
+        }
+        * if PAIRS_TOO.get() { 4 } else { 1 };
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -19568,7 +19696,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     let budgets = if passive { (worlds / 3).max(9) } else { 0 };
     for seed in (1..=worlds + more + budgets).filter(|s| only.is_none_or(|o| o == *s)) {
         let less = seed > worlds && seed <= worlds + more;
-        let budgeted = seed > worlds + more;
+        let budgeted = seed > worlds + more || PAIRS_TOO.get();
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
         // Reply objects where the walk with time has its
@@ -19731,7 +19859,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             if w.cnodes().is_empty() {
                 break;
             }
-            if levels_step(&mut w, &mut rng) {
+            if levels_step(&mut w, &mut rng) || pairs_step(&mut w, &mut rng) {
                 continue;
             }
             let core = rng.below(CORES);
@@ -20716,9 +20844,32 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
     budget_walk();
 }
 
+/// The same where SchedContexts are linked in pairs, and threads go
+/// on on the second as the first is used up (kernel spec §8.4).
+#[test]
+fn pairs_of_budgets_go_alike_in_both() {
+    PAIRS_TOO.set(true);
+    LEVELS_TOO.set(true);
+    budget_walk();
+    let seen = PAIRS_SEEN.get();
+    println!("pairs: {seen:?}");
+    assert!([0, 1, 2, 5, 6, 7].iter().all(|n| seen[*n] > 100), "{seen:?}");
+}
+
+/// And where the pairs are lent to servers without time.
+#[test]
+fn pairs_lent_among_three_cores_go_alike_in_both() {
+    PAIRS_TOO.set(true);
+    LEVELS_TOO.set(true);
+    deadline_walk(false, false, false, (true, false));
+    let seen = PAIRS_SEEN.get();
+    println!("pairs: {seen:?}");
+    assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
+}
+
 fn budget_walk() {
     const PER_WORLD: u64 = 300;
-    let worlds = steps() / 8 / PER_WORLD;
+    let worlds = steps() / 8 / PER_WORLD * if PAIRS_TOO.get() { 4 } else { 1 };
     let mut total = CoreSeen::default();
     let (mut out, mut told, mut ran_on_budget) = (0u64, 0u64, 0u64);
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -20757,7 +20908,7 @@ fn budget_walk() {
                     .collect()
             };
             let before = empty(&w);
-            let outcome = if levels_step(&mut w, &mut rng) {
+            let outcome = if levels_step(&mut w, &mut rng) || pairs_step(&mut w, &mut rng) {
                 None
             } else {
                 budget_step(&mut w, &mut rng, &bells)

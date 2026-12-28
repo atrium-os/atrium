@@ -559,16 +559,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             s.emptied = s.emptied.saturating_add(1);
             let end = now.saturating_add(period);
             s.period = Some(end);
-            // One that rests is on no timer.
-            s.until = (!s.rests).then_some((end, number));
+            s.until = None;
+            // One of a pair: the other may have time, or be filled
+            // before it. One that rests is on no timer.
+            if s.second.is_some() {
+                if !s.rests {
+                    self.go_on(sched)?;
+                }
+                return Ok(());
+            }
+            s.until = Some((end, number));
             let bound = s.sched;
             self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
             if let Some((t, _)) = bound {
                 self.give_up(t)?;
-            }
-            // The other of a pair may be filled before that.
-            if !self.obj(sched)?.rests && self.obj(sched)?.second.is_some() {
-                self.go_on(sched)?;
             }
             return Ok(());
         }

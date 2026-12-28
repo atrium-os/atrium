@@ -46,12 +46,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         time: bool,
         core: u8,
     ) -> Result<(), Error> {
+        self.written(control, Kind::SchedControl)?;
         let scap = self.written(sched, Kind::SchedContext)?;
         // Both of a pair stay on their core.
         let s = self.obj(scap.obj)?;
         let had = !s.is_first || s.rests || s.sched.is_some() || s.lent.is_some();
         if time && s.second.is_some() && had && s.core != core {
-            self.written(control, Kind::SchedControl)?;
             return Err(Error::AlreadyMapped);
         }
         self.configure_sched(control, sched, time)?;
@@ -60,11 +60,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// The thread that has the SchedContext, named with the stamp it
-    /// was made with, if one has.
+    /// was made with, if one has; for one of a pair, that has the
+    /// pair.
     pub(crate) fn holder_of(&self, (sched, born): (ObjId, u64)) -> Option<ObjId> {
         let s = self.objs.get(usize::from(sched.0))?;
+        let at = match s.second {
+            Some((other, _)) if s.rests => self.objs.get(usize::from(other.0))?,
+            _ => s,
+        };
         (s.kind == Some(Kind::SchedContext) && s.born == born)
-            .then_some(s.sched)?
+            .then_some(at.sched)?
             .map(|(t, _)| t)
     }
 

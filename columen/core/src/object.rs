@@ -1127,11 +1127,13 @@ impl Header {
             return Ok(None);
         }
         let other = Header::from_link(m, keys, raw)?;
-        let pair = matches!(
-            (self.kind(m)?, other.kind(m)?),
+        let pair = match (self.kind(m)?, other.kind(m)?) {
+            // The other of a pair (`Header::second`), and no reserve.
+            (ObjectType::SchedContext, ObjectType::SchedContext) => return Ok(None),
             (ObjectType::Thread, ObjectType::SchedContext)
-                | (ObjectType::SchedContext, ObjectType::Thread)
-        );
+            | (ObjectType::SchedContext, ObjectType::Thread) => true,
+            _ => false,
+        };
         if !pair || m.load(other.reserve_word(m)?)? != self.at().raw() {
             return Err(corrupt);
         }
@@ -1141,6 +1143,30 @@ impl Header {
     pub(crate) fn set_reserve<M: Mem>(self, m: &mut M, other: Option<Header>) -> Result<(), Fault> {
         let at = self.reserve_word(m)?;
         m.store(at, other.map_or(0, |o| o.at().raw()))
+    }
+
+    /// SchedContext: the other of the pair it is in (kernel spec
+    /// §8.4). Both ends are read: each names the other. The word is
+    /// that of the thread whose reserve it is, which one in a pair is
+    /// not.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is no SchedContext or the two ends
+    /// disagree; `NotAnObject`, `NoMemory`.
+    pub fn second<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        let raw = m.load(self.reserve_word(m)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let other = Header::from_link(m, keys, raw)?;
+        if other.kind(m)? != ObjectType::SchedContext {
+            return Ok(None);
+        }
+        if other == self || m.load(other.reserve_word(m)?)? != self.at().raw() {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Ok(Some(other))
     }
 
     /// Reply: its count of meetings (`answered` false) or of

@@ -227,12 +227,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if !used_up {
                 continue;
             }
-            // One that rested may have its period behind it by now.
-            if o.period.is_some_and(|end| end <= self.now()) {
-                self.fill(id)?;
-            } else {
-                self.on_timer(id)?;
-            }
+            self.on_timer(id)?;
             if let Some((t, _)) = self.obj(id)?.sched {
                 if !self.has_left(id)? {
                     self.give_up(t)?;

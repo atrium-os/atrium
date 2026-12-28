@@ -140,7 +140,7 @@ impl<M: Mem> Kernel<M> {
             self.requeue(holder)?;
         }
         let Some(caller) = caller else {
-            return Ok(());
+            return self.cut_if_free(s);
         };
         if caller.kind(&self.mem)? == ObjectType::Thread
             && caller.caps(&self.mem)? != 0
@@ -150,7 +150,7 @@ impl<M: Mem> Kernel<M> {
             caller.set_sched(&mut self.mem, Some(s))?;
             s.set_sched(&mut self.mem, Some(caller))?;
         }
-        Ok(())
+        self.cut_if_free(s)
     }
 
     /// Whether the thread runs on its reserve.
@@ -215,6 +215,7 @@ impl<M: Mem> Kernel<M> {
             || s.sched(&self.mem, self.keys)?.is_some()
             || s.lent(&self.mem, self.keys)?.is_some()
             || s.reserve(&self.mem, self.keys)?.is_some()
+            || s.second(&self.mem, self.keys)?.is_some()
         {
             return Err(Error::AlreadyMapped.into());
         }

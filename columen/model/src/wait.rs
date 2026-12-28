@@ -864,6 +864,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // receivers away has changed something, so it reports that work
         // and meets its error when it is made again.
         let sent = budget != had;
+        let mut met = None;
         let wait = match found {
             Some((receiver, theirs)) => {
                 let Some(Wait::Receiving {
@@ -893,8 +894,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // A receiver with no time of its own runs on the
                 // caller's (kernel spec §6.2).
                 self.lend(caller, receiver, reply)?;
-                self.first_again(receiver)?;
                 self.woke(receiver)?;
+                met = Some(receiver);
                 Wait::Answering {
                     reply,
                     into,
@@ -919,6 +920,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         c.wait = Some(wait);
         c.answer = None;
         self.wait_has_deadline(caller, until)?;
+        // Whose time it is, is read from the caller's wait.
+        if let Some(receiver) = met {
+            self.first_again(receiver)?;
+        }
         Ok(Progress::Done)
     }
 

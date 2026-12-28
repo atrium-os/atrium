@@ -2409,7 +2409,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // entry, and sets nothing) (one that stays, waiting in its call for
         // the others, sets it when that is over); another whose
         // earliest deadline this step made earlier is told, and sets
-        // its own when it hears.
+        // its own when it hears, unless it waits in a call as well.
         for core in 0..K {
             let want = self.wants(core);
             let stays = self.is_waiting(core);
@@ -2418,7 +2418,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if self.rules.arm_own && !stays {
                     *armed = want;
                 }
-            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a)) && self.rules.tell_timer {
+            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a))
+                && !stays
+                && self.rules.tell_timer
+            {
                 *self.retime.get_mut(core).ok_or(JoinError::Internal)? = true;
             }
         }
