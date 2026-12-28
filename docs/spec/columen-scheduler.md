@@ -778,7 +778,7 @@ Reviewed on 2026-12-28 without objection. The raw notes of Laminar's boots are i
 **Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
 §20; and who is given it.
 
-## 22. The front: a level for who waits for a person (design, 2026-12-28; reviewed, not built)
+## 22. The front: a level for who waits for a person (design, 2026-12-28; reviewed; the books built)
 
 Against the kernel thread's note on a second `SchedContext` (kernel spec §8.4, branch only). Two things are asked to be other there.
 
@@ -854,3 +854,24 @@ share beside three busy ones, which fails with the note's rule; two changes in o
 and given out again has no time but its own.
 
 **Order:** the kernel's note with A and B; the books on a host; then, with the kernel's step, the rest.
+
+**The kernel's answer** (its note §8.4): A and B are in. In one point it differs from A: a server that has the caller's pair and becomes ready after a wait of its
+own goes to the first if that has time, like anybody. Nothing here speaks against it. The link is `SchedControl.SetSecond`; the kernel
+ends it when the first is unbound, when either gets a budget of nought, and when either goes. So `END` has no call for it.
+
+**As built, the books** (`columen/cells/scheduler`; without the link in the kernel, so on a machine a `Front` time is answered `FAILED` until then,
+and no program is given one).
+
+- **The deadlines of a core have 75 less its reserves less 10.** Before it was the smaller of 75 and what the reserves leave. That is
+  35 on the first core, where the three servers' reserves are 30, and 65 on every other; it was 70 and 75.
+- A `Front` time counts as two of the times an asker may have. When it is ended, its first rests for a period, or its asker would
+  have another whole budget by asking again.
+- A time that is asked for by who is in front is up from the start.
+- A level the kernel did not take is told again at the next request, or after a period. Nobody is put up before all others are down, and the period
+  that is waited for begins then.
+- **Tests:** 7 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
+  a period, no link on a context that is free, no copy of a second, deadlines within what is left. 60 runs of 600 random calls with failures.
+- **Planted faults:** 21, of which 19 were found on the host. The two others are in the receive with a deadline, which only a boot can show; that
+  check comes with the kernel's step.
+- The boot has 143 of 143 with the new parts. Its check that a number is given only once asked for less than the least budget, so it was refused
+  for that and proved nothing; repaired.

@@ -14,7 +14,7 @@ use super::*;
 use columen_abi::ObjectType;
 use columen_small::{object, place, Id, Small, Time, CLIENTS};
 use std::boxed::Box;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::vec::Vec;
 use std::{assert, assert_eq, vec};
@@ -29,11 +29,12 @@ const BOUNDS: Bounds = Bounds {
     deadline: 10_000,
     shared: 1000,
     background: 100,
+    front: (100, 1000),
     late: 5,
 };
-/// Two cores: a quarter of the first is out, and half of the second.
-/// There is a third, which does not run.
-const SPOKEN: [u32; 3] = [26, 50, 100];
+/// Two cores: a little of the first is out, and a quarter of the
+/// second. There is a third, which does not run.
+const SPOKEN: [u32; 3] = [1, 25, 100];
 const ROOM: [u32; 2] = [74, 50];
 
 /// Words a context had, from when, and until when if it has them no
@@ -55,6 +56,14 @@ struct Bench {
     whose: BTreeMap<Id, u64>,
     had: Vec<Had>,
     next: u32,
+    /// Which context goes on with which.
+    links: &'static RefCell<BTreeMap<Id, Id>>,
+    /// The how manieth link from now on fails, or nought.
+    link_fails: &'static Cell<u32>,
+    front: [u32; 3],
+    /// When a small budget was above the shared level last: the core,
+    /// the context and until when that counts.
+    ups: Vec<(u32, Id, u64)>,
 }
 
 fn leak<T>(t: T) -> &'static mut T {
@@ -67,6 +76,12 @@ fn asker(number: u32, most: u8, parts: u8) -> u64 {
 
 impl Bench {
     fn new(seed: u64, rows: usize) -> Bench {
+        Bench::with_front(seed, rows, [0; 3])
+    }
+
+    fn with_front(seed: u64, rows: usize, front: [u32; 3]) -> Bench {
+        let links: &'static RefCell<BTreeMap<Id, Id>> = leak(RefCell::new(BTreeMap::new()));
+        let tries: &'static Cell<u32> = leak(Cell::new(0));
         let gate: &'static Small = leak(Small::new(seed));
         gate.root.set(CLIENTS);
         let here = |n| place(CLIENTS, n);
@@ -87,6 +102,23 @@ impl Bench {
             reply: Cap::at(SlotAddr::root(4)),
             first: FIRST,
             spoken: &SPOKEN,
+            front: leak(front),
+            link: leak(move |first: SlotAddr, second: SlotAddr| {
+                let id = |slot: SlotAddr| gate.cap(place(CLIENTS, slot.index())).unwrap().object;
+                let (first, second) = (id(first), id(second));
+                let count = tries.get();
+                tries.set(count.saturating_sub(1));
+                if count == 1 {
+                    return Err(Error::Kernel(Status::NoRights));
+                }
+                // As the kernel's note has it (its spec §8.4).
+                let time = |id| gate.objects.borrow()[&id].time;
+                let (a, z) = (time(first), time(second));
+                assert!(first != second && a.core == z.core);
+                assert!(a.budget != 0 && z.budget != 0 && z.bound == 0);
+                assert!(links.borrow_mut().insert(first, second).is_none());
+                Ok(())
+            }),
             bounds: BOUNDS,
             now: leak(|| now.get()),
         };
@@ -98,6 +130,10 @@ impl Bench {
             whose: BTreeMap::new(),
             had: Vec::new(),
             next: THEIRS,
+            links,
+            link_fails: tries,
+            front,
+            ups: Vec::new(),
         }
     }
 
@@ -119,13 +155,15 @@ impl Bench {
             words,
         });
         if label == ASK && answer.label != REFUSED && answer.label != LIMIT {
-            // Which context it became shows in what changed.
-            let mut news = self.contexts.iter().zip(&before);
-            let new = news.find(|(c, b)| self.time(**c) != **b).map(|(c, _)| *c);
-            if let Some(new) = new {
-                self.whose.remove(&new);
+            // Which contexts it became shows in what changed: two for
+            // one in front, and neither is a deadline's then.
+            for (new, before) in self.contexts.iter().zip(&before) {
+                if self.time(*new) == *before {
+                    continue;
+                }
+                self.whose.remove(new);
                 if said[1] == Class::Deadline.raw() {
-                    self.whose.insert(new, badge);
+                    self.whose.insert(*new, badge);
                 }
             }
         }
@@ -156,6 +194,7 @@ impl Bench {
             let to = place(CLIENTS, self.next);
             self.gate.hang(to, context, 0, false, Some(from));
         }
+        self.cut();
         self.look();
         (answer.label, answer.words().to_vec())
     }
@@ -184,7 +223,8 @@ impl Bench {
         let past = |h: &Had| h.until.is_some_and(|until| until + h.time.period <= now);
         self.had.retain(|h| !past(h));
         for core in 0..2u32 {
-            assert!(self.out(core, None) <= ROOM[core as usize]);
+            let front = self.front[core as usize];
+            assert!(self.out(core, None) <= ROOM[core as usize] - front);
             let (all, _) = self.scheduler.taken(core, 0, None, now);
             assert!(self.out(core, None) <= all, "the books say less");
             for badge in self.whose.values() {
@@ -195,6 +235,7 @@ impl Bench {
         for core in 0..2u32 {
             self.promises(core);
         }
+        self.fronts();
         // What is nobody's has no time, no thread and no copy.
         for (n, row) in self.scheduler.rows.iter().enumerate() {
             if matches!(row.stage, Stage::Free | Stage::Resting) {
@@ -228,6 +269,52 @@ impl Bench {
             let others = others.map(|(_, load)| *load);
             let kept = is_kept(load(had), others, BOUNDS.late, &mut 1_000_000);
             assert!(kept, "{:?} beside {heavy:?}", load(had));
+        }
+    }
+
+    /// What the kernel does by itself: a budget of nought ends a link.
+    fn cut(&self) {
+        let has = |id: &Id| self.time(*id).budget != 0;
+        self.links.borrow_mut().retain(|a, z| has(a) && has(z));
+    }
+
+    /// The levels, the links and the fronts of each core.
+    fn fronts(&mut self) {
+        let now = self.now.get();
+        self.ups.retain(|(_, _, until)| *until > now);
+        for (n, row) in self.scheduler.rows.iter().enumerate() {
+            let (id, time) = (self.contexts[n], self.time(self.contexts[n]));
+            let above = (levels::SHARED + 1..levels::SERVERS).contains(&time.level);
+            // One that was told its words and not its level goes to
+            // nobody.
+            let out = self.copies(n) != 0 || self.links.borrow().values().any(|z| *z == id);
+            if above && time.budget != 0 && out {
+                assert_eq!((time.budget, time.period), BOUNDS.front);
+                // Another's only while the kernel has not taken its level.
+                let front = &self.scheduler.front;
+                assert_eq!(row.class, Class::Front);
+                assert!(row.badge == front.up || (front.unsure && front.from.is_none()));
+                assert!(self.front[time.core as usize] >= 10);
+                self.ups.retain(|(_, had, _)| *had != id);
+                self.ups.push((time.core, id, now + time.period));
+            }
+            match (row.stage, row.other) {
+                (Stage::Live, Some(other)) => {
+                    assert_eq!(self.links.borrow().get(&id), Some(&self.contexts[other]));
+                    assert_eq!(self.scheduler.rows[other].stage, Stage::Second);
+                }
+                // Nobody has a way to it.
+                (Stage::Second, Some(_)) => assert_eq!(self.copies(n), 0),
+                (Stage::Free | Stage::Resting | Stage::Live, _) => {
+                    let links = self.links.borrow();
+                    assert!(links.iter().all(|(a, z)| *a != id && *z != id));
+                }
+                _ => {}
+            }
+        }
+        for core in 0..3 {
+            let up = self.ups.iter().filter(|(on, ..)| *on == core).count();
+            assert!(up <= 1, "two in front of core {core} in one period");
         }
     }
 
@@ -269,13 +356,16 @@ fn a_badge_says_who_and_what_for() {
     assert!(audio.may(Class::Deadline) && !audio.may(Class::Shared));
     assert!(!audio.may(Class::Background));
     // Nobody's number, a class there is not, and bits with no meaning.
-    for wrong in [40 << 16 | 3 << 8 | 1, 7 << 32 | 8, 7 << 32 | 1 << 24] {
+    for wrong in [40 << 16 | 3 << 8 | 1, 7 << 32 | 32, 7 << 32 | 1 << 24] {
         assert_eq!(Asker::from_badge(wrong), None);
     }
     for class in Class::ALL {
         assert_eq!(Class::from_raw(class.raw()), Some(class));
     }
-    assert_eq!(Class::from_raw(3), None);
+    assert_eq!(Class::from_raw(4), None);
+    let shell = audio.choosing();
+    assert_eq!(shell.badge(), audio.badge() | 16);
+    assert_eq!(Asker::from_badge(shell.badge()), Some(shell));
 }
 
 #[test]
@@ -514,13 +604,16 @@ fn what_is_no_call_changes_nothing() {
         (0, ASK, &[1, 0, 100, 1000, 0]),
         (any | 1 << 24, ASK, &[1, 0, 100, 1000, 0]),
         (audio, 0, &[]),
-        (audio, 5, &[1]),
+        (audio, 6, &[1]),
         (audio, ASK, &[2, 0, 100, 1000]),
         (audio, ASK, &[2, 0, 100, 1000, 0, 0]),
         // The number is taken.
         (audio, ASK, &[1, 0, 100, 1000, 0]),
         // No such class, and classes it has no right to.
-        (audio, ASK, &[2, 3, 100, 1000, 0]),
+        (any, ASK, &[2, 4, 100, 100, 0]),
+        (audio, ASK, &[2, 3, 100, 100, 0]),
+        // It does not say who is in front.
+        (any, FRONT, &[any]),
         (audio, ASK, &[2, 1, 100, 100, 0]),
         (audio, ASK, &[2, 2, 100, 100, 0]),
         // No such core, and none by the lower half of the word.
@@ -762,4 +855,285 @@ fn random_calls_and_the_books_are_right() {
     // It did come to all of it.
     std::println!("{done} done, {limited} limited, {failed} failed, {changed} changed");
     assert!(done > 5000 && limited > 1000 && failed > 100 && changed > 300);
+}
+
+/// A core's level for each of the asker's times in front.
+fn level_of(b: &Bench, badge: u64, name: u64) -> u8 {
+    let n = b.scheduler.find(badge, name).unwrap();
+    b.time(b.contexts[n]).level
+}
+
+const ASIDE: [u32; 3] = [10, 10, 10];
+
+fn shell() -> u64 {
+    Asker::new(99, &[], 0, 0).choosing().badge()
+}
+
+#[test]
+fn a_time_in_front_is_a_small_one_and_a_shared_one() {
+    let mut b = Bench::with_front(20, 8, ASIDE);
+    let one = asker(1, 8, 75);
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 1]), (DONE, vec![1, 0]));
+    let [first, second] = [b.contexts[0], b.contexts[1]];
+    let time = |budget, period| Time {
+        budget,
+        period,
+        core: 1,
+        level: levels::SHARED,
+        most: levels::SHARED,
+        bound: 0,
+    };
+    assert_eq!(b.time(first), time(100, 1000));
+    assert_eq!(b.time(second), time(400, 400));
+    assert_eq!(b.links.borrow().get(&first), Some(&second));
+    // Its asker has the first alone.
+    assert_eq!((b.copies(0), b.copies(1)), (1, 0));
+    // Two rows, and ten parts are set aside whoever is in front.
+    assert_eq!(b.say(one, STATE, &[1]), (DONE, vec![0, 40, 2, 6, 3]));
+    // One on a core. On any: where it has none, and then nowhere.
+    assert_eq!(b.say(one, ASK, &[2, 3, 400, 400, 1]).0, LIMIT);
+    assert_eq!(b.say(one, ASK, &[2, 3, 400, 400, ANY]), (DONE, vec![0, 0]));
+    assert_eq!(b.say(one, ASK, &[3, 3, 400, 400, ANY]).0, LIMIT);
+    // Other words are for the second, and the two stay together.
+    assert_eq!(b.say(one, CHANGE, &[1, 200, 200]), (DONE, vec![0]));
+    assert_eq!(b.time(first), time(100, 1000));
+    assert_eq!(b.time(second), time(200, 200));
+    b.end(one, 1);
+    // Not another whole budget at once.
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 1]).0, LIMIT);
+    assert_eq!(b.say(one, STATE, &[1]).1[2..4], [3, 5]);
+    b.now.set(b.now.get() + 1000);
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 1]).0, DONE);
+}
+
+#[test]
+fn a_core_can_have_no_front() {
+    let mut b = Bench::with_front(21, 8, [9, 10, 10]);
+    let one = asker(1, 3, 75);
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, REFUSED);
+    // Of the one that does not run nothing is given either.
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 2]).0, REFUSED);
+    assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, ANY]), (DONE, vec![1, 0]));
+    // It counts as two, and with one more shared the asker is full.
+    let two = asker(2, 2, 75);
+    assert_eq!(b.say(two, ASK, &[1, 1, 100, 100, ANY]), (DONE, vec![0, 0]));
+    assert_eq!(b.say(two, ASK, &[2, 3, 100, 100, 1]).0, LIMIT);
+    b.end(two, 1);
+    assert_eq!(b.say(two, ASK, &[2, 3, 100, 100, 1]).0, DONE);
+}
+
+#[test]
+fn the_front_goes_to_one_after_the_other() {
+    let mut b = Bench::with_front(22, 12, ASIDE);
+    let [one, two, three] = [1, 2, 3].map(|n| asker(n, 4, 75));
+    for badge in [one, two, three] {
+        for core in 0..2 {
+            let asked = b.say(badge, ASK, &[core, 3, 400, 400, core]);
+            assert_eq!(asked, (DONE, vec![core, 0]));
+        }
+    }
+    let up = |b: &Bench| {
+        [one, two, three].map(|badge| {
+            let levels = [0, 1].map(|name| level_of(b, badge, name));
+            assert_eq!(levels[0], levels[1]);
+            levels[0] == levels::FRONT
+        })
+    };
+    assert_eq!(up(&b), [false; 3]);
+    // The first at once, on both cores.
+    assert_eq!(b.say(shell(), FRONT, &[one]), (DONE, vec![1]));
+    assert_eq!(up(&b), [true, false, false]);
+    assert_eq!(b.scheduler.until(), FOREVER);
+    // The next a period later, and of two the last, at the same moment.
+    let begun = b.now.get();
+    assert_eq!(b.say(shell(), FRONT, &[two]), (DONE, vec![0]));
+    assert_eq!(up(&b), [false; 3]);
+    assert_eq!(b.scheduler.until(), begun + 1000);
+    b.now.set(begun + 600);
+    assert_eq!(b.say(shell(), FRONT, &[three]), (DONE, vec![0]));
+    assert_eq!(b.scheduler.until(), begun + 1000);
+    b.now.set(begun + 999);
+    b.scheduler.turn();
+    assert_eq!(up(&b), [false; 3]);
+    // Without anybody asking.
+    b.now.set(begun + 1000);
+    b.scheduler.turn();
+    b.look();
+    assert_eq!(up(&b), [false, false, true]);
+    assert_eq!(b.scheduler.until(), FOREVER);
+    // Or with whatever is asked first.
+    assert_eq!(b.say(shell(), FRONT, &[one]), (DONE, vec![0]));
+    b.now.set(b.now.get() + 1000);
+    b.say(two, STATE, &[0]);
+    assert_eq!(up(&b), [true, false, false]);
+    // To say it again is nothing, and nobody can be in front.
+    assert_eq!(b.say(shell(), FRONT, &[one]), (DONE, vec![1]));
+    assert_eq!(b.say(shell(), FRONT, &[0]).0, DONE);
+    assert_eq!(up(&b), [false; 3]);
+    // What is asked for in front is up from the start.
+    b.end(two, 1);
+    b.now.set(b.now.get() + 1000);
+    assert_eq!(b.say(shell(), FRONT, &[two]), (DONE, vec![1]));
+    assert_eq!(b.say(two, ASK, &[1, 3, 400, 400, 1]).0, DONE);
+    assert_eq!(up(&b), [false, true, false]);
+}
+
+#[test]
+fn only_who_may_says_who_is_in_front() {
+    let mut b = Bench::with_front(23, 8, ASIDE);
+    let one = asker(1, 8, 75);
+    let audio = Asker::new(2, &[Class::Deadline], 4, 75).badge();
+    for (badge, said) in [
+        (one, &[one][..]),
+        (audio, &[one]),
+        (shell(), &[audio]),
+        (shell(), &[1]),
+        (shell(), &[]),
+        (shell(), &[one, 0]),
+    ] {
+        assert_eq!(b.say(badge, FRONT, said), (REFUSED, vec![]));
+        assert_eq!(b.scheduler.front.wish, 0);
+    }
+}
+
+/// A level that is not told stays owed, and nobody is up before all
+/// others are down.
+#[test]
+fn a_level_that_fails_is_told_later() {
+    let mut b = Bench::with_front(24, 12, ASIDE);
+    let [one, two] = [1, 2].map(|n| asker(n, 4, 75));
+    for badge in [one, two] {
+        for core in 0..2 {
+            assert_eq!(b.say(badge, ASK, &[core, 3, 400, 400, core]).0, DONE);
+        }
+    }
+    b.gate.fails.set(Some((1, Status::NoRights)));
+    assert_eq!(b.say(shell(), FRONT, &[one]), (DONE, vec![0]));
+    let now = b.now.get();
+    assert_eq!(b.scheduler.until(), now + 1000);
+    assert_eq!(level_of(&b, one, 1), levels::SHARED);
+    assert_eq!(b.say(shell(), FRONT, &[one]), (DONE, vec![1]));
+    assert_eq!(level_of(&b, one, 1), levels::FRONT);
+    // One that stays up: the period begins when it is down.
+    b.gate.fails.set(Some((0, Status::NoRights)));
+    assert_eq!(b.say(shell(), FRONT, &[two]), (DONE, vec![0]));
+    assert_eq!(level_of(&b, one, 0), levels::FRONT);
+    b.now.set(now + 5000);
+    b.scheduler.turn();
+    assert_eq!(level_of(&b, one, 0), levels::SHARED);
+    assert_eq!(level_of(&b, two, 0), levels::SHARED);
+    assert_eq!(b.scheduler.until(), now + 6000);
+    b.now.set(now + 6000);
+    b.scheduler.turn();
+    assert_eq!(level_of(&b, two, 0), levels::FRONT);
+}
+
+/// Each step on the way in and out of a time in front fails once.
+#[test]
+fn whatever_fails_a_time_in_front_can_be_ended() {
+    let mut failed = 0;
+    for after in 0..20 {
+        let mut b = Bench::with_front(25, 2, ASIDE);
+        let one = asker(1, 2, 75);
+        b.say(shell(), FRONT, &[one]);
+        if after == 19 {
+            b.link_fails.set(1);
+        } else {
+            b.gate.fails.set(Some((after, Status::NoRights)));
+        }
+        let mut worst = DONE;
+        for (label, said) in [
+            (ASK, &[1, 3, 400, 400, 0][..]),
+            (CHANGE, &[1, 300, 300]),
+            (END, &[1]),
+        ] {
+            worst = worst.max(b.say(one, label, said).0);
+        }
+        failed += u32::from(worst == FAILED);
+        b.gate.fails.set(None);
+        if b.scheduler.find(one, 1).is_some() {
+            assert_eq!(b.say(one, CHANGE, &[1, 200, 200]).0, REFUSED);
+            b.end(one, 1);
+        }
+        b.now.set(b.now.get() + 1000);
+        assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 64, 0, 2, 3]));
+        assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, DONE);
+    }
+    // Two times words and level, the link; words and level; nought
+    // twice, and twice the revoke and the unbind.
+    assert_eq!(failed, 13);
+}
+
+#[test]
+fn random_fronts_and_the_books_are_right() {
+    let (mut done, mut fronts, mut ups, mut failed) = (0, 0, 0, 0);
+    for seed in 1..=60u64 {
+        let mut b = Bench::with_front(seed * 6151, 12, ASIDE);
+        let askers = [asker(1, 5, 45), asker(2, 4, 64), asker(3, 9, 30)];
+        for _ in 0..600 {
+            let g = b.gate;
+            b.now
+                .set(b.now.get() + [0, 1, 40, 900][g.random(4) as usize]);
+            if g.random(40) == 0 {
+                g.fails.set(Some((g.random(6) as u32, Status::NoRights)));
+            }
+            if g.random(60) == 0 {
+                b.link_fails.set(1);
+            }
+            if g.random(20) == 0 {
+                g.slow.set((0, g.random(9) as u32));
+            }
+            let badge = askers[g.random(3) as usize];
+            let name = g.random(4);
+            let class = [0, 1, 3, 3][g.random(4) as usize];
+            let period = 100 + g.random(900);
+            let budget = if class == 0 {
+                10 + g.random(40)
+            } else {
+                period
+            };
+            let core = [0, 1, ANY][g.random(3) as usize];
+            let (answer, _) = match g.random(7) {
+                0..=1 => b.say(badge, ASK, &[name, class, budget, period, core]),
+                2 => b.say(badge, CHANGE, &[name, budget, period]),
+                3 => b.say(badge, END, &[name]),
+                4 => b.say(badge, STATE, &[core & 1]),
+                5 => {
+                    fronts += 1;
+                    b.say(shell(), FRONT, &[[0, badge, badge, badge][name as usize]])
+                }
+                _ => {
+                    b.scheduler.turn();
+                    b.look();
+                    (DONE, Vec::new())
+                }
+            };
+            done += u32::from(answer == DONE);
+            failed += u32::from(answer == FAILED);
+            ups += b.ups.len();
+            let n = g.random(12) as usize;
+            if b.copies(n) != 0 {
+                let context = b.contexts[n];
+                let mut objects = g.objects.borrow_mut();
+                objects.get_mut(&context).unwrap().time.bound = g.random(4) as u32;
+            }
+        }
+        b.gate.fails.set(None);
+        b.link_fails.set(0);
+        for badge in askers {
+            for name in 0..4 {
+                if b.scheduler.find(badge, name).is_some() {
+                    b.end(badge, name);
+                }
+            }
+        }
+        b.now.set(b.now.get() + 2000);
+        for (core, room) in ROOM.iter().enumerate() {
+            let state = b.say(askers[0], STATE, &[core as u64]);
+            assert_eq!(state, (DONE, vec![0, u64::from(*room) - 10, 0, 12, 3]));
+        }
+        assert!(b.links.borrow().is_empty());
+    }
+    std::println!("{done} done, {fronts} fronts, {ups} up, {failed} failed");
+    assert!(done > 5000 && fronts > 3000 && ups > 3000 && failed > 100);
 }

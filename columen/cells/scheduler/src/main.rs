@@ -9,7 +9,7 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod program {
-    use columen_abi::FOREVER;
+    use columen_abi::{Error as Status, FOREVER};
     use columen_rt::arch::x86_64::{counter, stop};
     use columen_rt::cap::{Cap, Kernel, Sched};
     use columen_rt::cell_entry;
@@ -19,6 +19,7 @@ mod program {
     use columen_rt::rows::Rows;
     use columen_rt::slots::Slots;
     use columen_rt::start::Started;
+    use columen_rt::Error;
     use columen_scheduler::calls::READY;
     use columen_scheduler::{Bounds, Own, Row, Scheduler, CORES, TIMES};
 
@@ -33,6 +34,8 @@ mod program {
 
     static ROWS: Rows<Row, TIMES> = Rows::new();
     static SPOKEN: Rows<u32, CORES> = Rows::new();
+    /// What is set aside for the front, the same on every core.
+    static SET_ASIDE: [u32; CORES] = [10; CORES];
 
     /// The words that account for its root CNode's slots.
     const WORDS: usize = 2;
@@ -80,6 +83,10 @@ mod program {
             reply,
             first: first?,
             spoken,
+            front: &SET_ASIDE,
+            // The kernel cannot do it yet (kernel spec §8.4): a time in
+            // front is answered `FAILED`, with this.
+            link: &|_, _| Err(Error::Kernel(Status::Unsupported)),
             bounds: Bounds::of(rate),
             now: &counter,
         };

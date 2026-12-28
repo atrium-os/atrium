@@ -11,7 +11,8 @@
 /// ([`crate::Class`]), the budget and the period in counts of the
 /// time counter, and a core or [`ANY`]. Answer: the core, whether
 /// there is a promise (1 or 0, and never one yet), and with it a copy
-/// of the `SchedContext`, which its holder can bind and lend.
+/// of the `SchedContext`, which its holder can bind and lend. An asker
+/// has one of the class [`crate::Class::Front`] on a core at most.
 pub const ASK: u16 = 1;
 /// Other words for it, in its class and on its core. Words: the
 /// number, the budget and the period. Answer: whether there is a
@@ -28,6 +29,14 @@ pub const END: u16 = 3;
 /// deadlines, how many times the asker has on all cores, how many
 /// more there can be in all, and how many cores there are.
 pub const STATE: u16 = 4;
+/// Which asker is in front, so that its times of the class
+/// [`crate::Class::Front`] are above the shared ones for a moment after
+/// each wait, and nobody else's are. Only for whoever's badge says so
+/// ([`crate::Asker::choosing`]). Word: the asker's badge, or nought for
+/// nobody. Answer: 1 if it is so, and 0 if it will be: the one before
+/// is no more in front, and this one is when a period has gone by. Of
+/// several within that time the last counts.
+pub const FRONT: u16 = 5;
 
 /// What the scheduler says to whoever started it, once, in a call: it
 /// is there and serves when that is answered. Word: how many times

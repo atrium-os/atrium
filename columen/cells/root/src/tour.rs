@@ -1383,8 +1383,9 @@ fn giving<G: Gate>(
             cores,
         })
     };
-    // Two eighths and a 32nd of this core are out, each rounded up.
-    let whole = free(0, 70, 0);
+    // Two eighths and a 32nd of this core are out, each rounded up,
+    // and a tenth of every core is the front's: of 75.
+    let whole = free(0, 35, 0);
     let refused_now = root.give_time(Cap::at(bench.time), (0, 0));
     said.check(
         "scheduler-state",
@@ -1409,21 +1410,21 @@ fn giving<G: Gate>(
     };
     let ask = |k: &Kernel<'_, Noted<G>>, n, core| ask_of(&it, k, n, core);
     let given = ask(&k, 1, Some(here));
-    // 45 parts are one more than there are, and a number is given
+    // 10 parts are one more than there are, and a number is given
     // once. Both answers would come into an empty slot.
     let (spare, spare_at) = root.slots.take().ok_or(Error::NoSlot)?;
     let time = |n, budget, core| {
         let deadline = (n, Class::Deadline);
         it.way
-            .time(&k, deadline, (budget, milli), core, spare_at, soon())
+            .time(&k, deadline, (budget, period), core, spare_at, soon())
     };
-    let too_much = time(2, milli.saturating_mul(419) / 1000, Some(here));
-    let twice = time(1, milli / 4, None);
+    let too_much = time(2, milli.saturating_mul(19) / 10, Some(here));
+    let twice = time(1, milli, None);
     root.slots.give_back(spare);
     said.check(
         "time-is-given",
         given == Ok(here)
-            && state(&k, here) == free(26, 44, 1)
+            && state(&k, here) == free(26, 9, 1)
             && twice == Err(NoTime::Refused)
             && too_much == Err(NoTime::Limit),
     );
@@ -1448,7 +1449,7 @@ fn giving<G: Gate>(
     let some = part(&k);
     let changed = it
         .way
-        .change(&k, 1, (milli.saturating_mul(8), period), soon());
+        .change(&k, 1, (milli.saturating_mul(13) / 2, period), soon());
     let more = part(&k);
     let ended = it.way.end(&k, 1, &soon);
     let none = part(&k);
@@ -1460,7 +1461,7 @@ fn giving<G: Gate>(
     said.check("budget-is-kept", stays && (200..340).contains(&some));
     said.check(
         "time-is-changed",
-        changed == Ok(()) && (340..480).contains(&more),
+        changed == Ok(()) && (300..420).contains(&more) && more > some.saturating_add(30),
     );
     said.check("time-is-taken", ended == Ok(()) && none < 50);
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
@@ -1472,8 +1473,8 @@ fn giving<G: Gate>(
     let heard = root.next(None, soon());
     said.check(
         "cell-on-another-core",
-        given.is_ok_and(|core| core != here && state(&k, core) == free(26, 49, 1))
-            && state(&k, here) == free(0, 70, 1)
+        given.is_ok_and(|core| core != here && state(&k, core) == free(26, 39, 1))
+            && state(&k, here) == free(0, 35, 1)
             && whole_probe(root, &heard, LOADED, 0b1110),
     );
     // It is ended by its time alone, before it is answered.
@@ -1567,6 +1568,8 @@ fn giving<G: Gate>(
     );
     // And if this task is above it, it is late, and says so. (A call of
     // this task's would let it run: the servers are below it.)
+    // What the one before had is free when its period is over.
+    let over = quiet(root.next(None, counter().saturating_add(period)));
     let given = ask(5);
     let late = self::paced(root, bench, (milli.saturating_mul(3), period), 63, &soon);
     if let Err(e) = &late {
@@ -1576,7 +1579,7 @@ fn giving<G: Gate>(
     let ended = it.way.end(&k, 5, &soon);
     said.check(
         "a-late-one-is-seen",
-        given == Ok(here)
+        over && given == Ok(here)
             && late.is_ok_and(|(rounds, missed, _)| rounds == ROUNDS && missed > 0)
             && ended == Ok(()),
     );
