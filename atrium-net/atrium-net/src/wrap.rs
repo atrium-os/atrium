@@ -201,10 +201,11 @@ pub fn rs_frame(src_mac: &[u8; 6]) -> Vec<u8> {
 /// and the header's own length. The C struct is padded to 32 bytes, but the
 /// kernel counts only these 26 and then pads so that the packet after the link
 /// header is aligned: an Ethernet record's header is exactly 26 bytes long.
+/// These numbers and the 8-byte alignment are a 64-bit kernel's.
 const BPF_HDR: usize = 26;
 
 /// The frames in one read from a bpf device. Stops at the first record that
-/// does not fit in what was read.
+/// does not fit in what was read, and leaves out a frame the kernel cut short.
 pub fn bpf_frames(b: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut rest = b;
@@ -213,12 +214,17 @@ pub fn bpf_frames(b: &[u8]) -> Vec<Vec<u8>> {
         let hdr = u16::from_ne_bytes([h[24], h[25]]) as usize;
         let Some(end) = hdr.checked_add(cap).filter(|_| hdr >= BPF_HDR) else { break };
         let Some(f) = rest.get(hdr..end) else { break };
-        out.push(f.to_vec());
+        if cap == u32::from_ne_bytes([h[20], h[21], h[22], h[23]]) as usize {
+            out.push(f.to_vec());
+        }
         // The last record has no padding after it.
         rest = rest.get(end.next_multiple_of(8)..).unwrap_or_default();
     }
     out
 }
+
+#[cfg(target_pointer_width = "32")]
+compile_error!("bpf_frames knows only the 64-bit bpf_hdr");
 
 #[cfg(test)]
 mod bpf_tests {
@@ -242,7 +248,10 @@ mod bpf_tests {
         assert_eq!(bpf_frames(&buf), vec![a.clone()]);
         buf.resize(344, 0);
         buf.extend(rec(26, &b, 60));
-        assert_eq!(bpf_frames(&buf), vec![a, b]);
+        assert_eq!(bpf_frames(&buf), vec![a, b.clone()]);
+        // Longer on the wire than what was kept: left out, the next one isn't.
+        buf[20..24].copy_from_slice(&1000u32.to_ne_bytes());
+        assert_eq!(bpf_frames(&buf), vec![b]);
     }
 
     #[test]

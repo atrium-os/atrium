@@ -58,12 +58,19 @@ atrium_platform_jail_files()
 # local-unbound-setup leaves resolv.conf empty when it finds none.
 atrium_platform_resolver()
 {
-	local _c _rc=0
+	local _c _d=/var/unbound _rc=0
+	# unbound may be taken over by what it reads: never write through a link
+	# of its making. Its folders are root's, and the outer one is sticky.
+	if [ -L "$_d" ] || [ -L "$_d/conf.d" ] ||
+	    [ "$(stat -f '%HT %u' "$_d" "$_d/conf.d" 2>/dev/null | sort -u)" != "Directory 0" ]; then
+		warn "$_d or its conf.d is not a folder of root's: unbound's settings are left alone"
+		return 1
+	fi
 	for _c in "$_dir"/unbound/*.conf; do
-		[ ! -f "$_c" ] || install -m 0644 "$_c" /var/unbound/conf.d/ || _rc=1
+		[ ! -f "$_c" ] || install -m 0644 "$_c" "$_d/conf.d/" || _rc=1
 	done
 	[ ! -s /etc/ssl/cert.pem ] ||
-	    install -m 0644 /etc/ssl/cert.pem /var/unbound/atrium-ca.pem || _rc=1
+	    install -m 0644 /etc/ssl/cert.pem "$_d/atrium-ca.pem" || _rc=1
 	grep -qs '^nameserver 127\.0\.0\.1' /etc/resolv.conf ||
 	    printf 'nameserver 127.0.0.1\noptions edns0\n' > /etc/resolv.conf || _rc=1
 	return $_rc

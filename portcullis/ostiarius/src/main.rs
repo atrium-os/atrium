@@ -61,29 +61,38 @@ impl Launcher for AllocLauncher {
 /// restart us every 16 s for as long as frescod was missing (a headless host,
 /// a slow GPU init), a crash loop that fixed nothing (fast-boot.md §2.0).
 /// Once the supervisor binds frescod's socket ahead of time (§5) the first
-/// connect succeeds at once. Says so every minute while it waits.
+/// connect succeeds at once.
 /// $FRESCO_SOCK overrides the path; default is the canonical in-jail socket.
 fn wait_for_frescod() {
     wait_for_service("frescod", &std::env::var("FRESCO_SOCK")
         .unwrap_or_else(|_| "/atrium/sockets/fresco/fresco.sock".into()));
 }
 
-/// Block until `what` answers at `path`.
+/// Block until `what` answers at `path`, however long: without it there is no
+/// login screen to show. Says so every ten seconds.
 fn wait_for_service(what: &str, path: &str) {
-    let start = std::time::Instant::now();
-    // Waits on the socket's directory (fast-boot.md §7), a note a minute.
+    use std::time::{Duration, Instant};
+    const NOTE: Duration = Duration::from_secs(10);
+    let start = Instant::now();
+    let mut noted = start;
+    // Waits on the socket's directory (fast-boot.md §7).
     loop {
-        match atrium_listen::connect(path, Some(std::time::Duration::from_secs(60))) {
+        match atrium_listen::connect(path, Some(NOTE)) {
             Ok(_) => {
                 eprintln!("ostiarius: {what} ready at {path} after {} ms", start.elapsed().as_millis());
                 return;
             }
-            Err(e) => eprintln!("ostiarius: waiting for {what} at {path} ({} s so far): {e}",
-                start.elapsed().as_secs()),
+            Err(e) if noted.elapsed() >= NOTE => {
+                noted = Instant::now();
+                let s = start.elapsed().as_secs();
+                let long = if s >= 120 { ", so there is no login screen" } else { "" };
+                eprintln!("ostiarius: still waiting for {what} at {path} after {s} s{long}: {e}");
+            }
+            Err(_) => {}
         }
         // An error other than "not there yet" comes back at once: a service
         // that has bound its socket but not opened it to others yet.
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 

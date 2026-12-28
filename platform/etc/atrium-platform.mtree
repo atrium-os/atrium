@@ -90,9 +90,10 @@
                 ..
             ..
         ..
-        # unbound writes its root key here, under its own account.
-        unbound         uid=59 gid=59
-            conf.d      uid=59 gid=59
+        # unbound (59) keeps its root key here, and reads the internet's
+        # answers: sticky, so it can't move away what root put beside it.
+        unbound         gid=59 mode=1775
+            conf.d
             ..
         ..
     ..

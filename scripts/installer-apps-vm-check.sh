@@ -33,7 +33,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 24
+gate_begin installer-apps 25
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -218,6 +218,13 @@ PY
 check "the network has an address, through Atrium's own service and resolver" "1 1 yes" \
     "$(got 'ifconfig vtnet0 inet | grep -c "inet "; grep -c "^nameserver 127.0.0.1" /etc/resolv.conf; pgrep -qx atrium-net && echo yes' | tr '\n' ' ' | sed 's/ $//')"
 check "nothing is set to configure that port or start these by hand" 0 "$(got 'cat /etc/rc.conf /etc/rc.conf.local' | grep -Ec '^(ifconfig_|dhclient|frescod_)')"
+
+check "a taken-over name service can't steer where root writes at the next start" "ran kept 0 refused" "$(got '
+  cd /var/unbound; su -m unbound -c "touch ok; mv conf.d gone" 2>/dev/null; [ -f ok ] && echo ran; rm -f ok; [ -d conf.d ] && [ ! -d gone ] && echo kept
+  mv conf.d /var/gate/conf.d; mkdir /var/gate/target; ln -s /var/gate/target conf.d
+  out=$(service atrium-platform start 2>&1); ls /var/gate/target | wc -l
+  echo "$out" | grep -q "left alone" && echo refused
+  rm conf.d; mv /var/gate/conf.d conf.d' | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
 
 P=/var/gate
 got "opifex sync $P/site" > "$W/apps.log"

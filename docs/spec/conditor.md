@@ -397,7 +397,9 @@ hand on a development machine. The image has one place, `platform/`: `etc/accoun
 bring a new service. An account that exists under another uid is reported and left alone: its services then
 refuse, since they know each other by number. It also gives unbound what `atrium-net` needs of it (the two
 settings files, a copy of the certificates, a folder unbound itself can write), because the payload's files all
-belong to root, and a `resolv.conf` that names it (`local-unbound-setup` leaves an empty one when there was none).
+belong to root, and a `resolv.conf` that names it (`local-unbound-setup` leaves an empty one when there was none). That file is fixed,
+so a search domain the network offers is not used. unbound reads what strangers send, so it counts as taken over:
+`/var/unbound` is root's and sticky, `conf.d` is root's, and root refuses to write there through a link.
 jaild makes each jail's root and folders itself, but never a file: `etc/jail-files` lists the empty files that a
 manifest mounts a single file over.
 
