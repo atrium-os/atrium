@@ -777,3 +777,64 @@ Reviewed on 2026-12-28 without objection. The raw notes of Laminar's boots are i
 
 **Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
 §20; and who is given it.
+
+## 22. The front: a level for who waits for a person (design, 2026-12-28; not reviewed, not built)
+
+Against the kernel thread's note on a second `SchedContext` (kernel spec §8.4, branch only). Two things are asked to be other there.
+
+**A. Back to the first only when the thread next becomes ready, not when the first is filled.** The note has it go back at once,
+to the tail of the first's level, and then to the tail of the second's when that is used. A thread that always has work is so taken out of its place among the
+shared ones every period, and with a round longer than the period it never comes to the front there: it has less than one that has
+no first at all. In a simulation of one core (`scripts/columen-cells-second.py`; slices of 4 ms, 1 ms in 10 above; it
+is held against no machine), a thread that never waits, in parts of 100, and the 99th of 100 until 3 ms of work is done:
+
+| beside | fair | back when filled | back when next ready | 3 ms: no first | back when filled | back when next ready |
+|---|---|---|---|---|---|---|
+| 1 busy | 50 | 50.0 | 49.9 | 11.0 | 7.0 | 7.0 ms |
+| 2 busy | 33 | **19.7** | 33.2 | 19.0 | 19.4 | 11.0 ms |
+| 3 busy | 25 | **11.4** | 24.9 | 27.0 | 22.8 | 15.0 ms |
+| 8 busy | 11 | 10.0 | 11.1 | 67.1 | 22.9 | 35.1 ms |
+
+Short work (0.2 ms) is done in 0.2 ms with both. Only beside many busy threads is longer work done sooner with the first rule. The
+second rule also needs no place on the timer for the first while the thread is ready on the second, and it is what the level is
+for: the moment after a key, not a tenth of the core for who computes.
+
+**B. The link is made and ended with the `SchedControl`,** not with the write right on the two contexts. An asker has that right on all its
+times. It could tie the first of one to another of its own; `END` of the first then finds it bound to nobody, and by point 8 of the note the
+link stays: the next asker that is given this context would run on the time of the one before. And there has to be a way to
+end the link that names the first alone, since who takes a time back must not have to know the other end.
+
+**The class.** `Front`, a fourth: a shared time with a little above it. It has two rows of the books, so two contexts, both the scheduler's.
+
+- The asker says budget and period as for `Shared`; those are the second's. The first is always 1 ms in 10. The asker has a copy
+  of the first alone, binds and lends it as any other, and never sees the second.
+- **It does not give the level.** The first is at the shared level until the app is in front, and with rule A the thread is then an
+  ordinary one. In front the first is at level 3. So to be in front or not is one `SetPriority`, with no budget changed, no link made and nothing to admit.
+- The badge says who may ask for the class; it goes out by the program's signed manifest ("has a window or takes input").
+- `CHANGE` changes the second. `END` takes the time of both away, ends the link, revokes the first and unbinds it, and frees the two rows
+  together. What fails on the way in or out leaves both rows `Ending`, as today.
+
+**Who is in front.** One more call, `FRONT`, with the number of an asker or nought for nobody. Only a badge with a bit of its own may make it, which
+goes to the compositor. It takes the level from all `Front` times of the asker before, then gives it to all of the new one's: never two at
+once, at most one step for each row, and the same call again goes on where one failed. A program cannot make it for itself.
+
+**The limits.** An asker has at most one `Front` time on a core, so on each core at most one first is above the shared level: 10 of 100 parts.
+
+- **Those 10 are set aside on every core, always.** Deadlines have at most 65 less the reserves, not 75. Else either a deadline would be refused because
+  of the window that happens to be in front, or an app would come to the front and be slow because of a deadline. The price is 10 parts
+  for deadlines, also where no window is. (The other way is to count them only when given, and refuse.)
+- **At a change of front** the one before may have used its 1 ms in the same period as the new one: 20 parts for one period of 10 ms. The
+  compositor can do that as often as it calls, so a second change within 10 ms is answered `LIMIT`, and it asks again. The shared class has its quarter
+  over any longer time.
+- **Deadlines and servers are above and see nothing of it.** Their promise does not change.
+
+**What it does not do:** a front app's other threads are ordinary; two screens with a person each have one front between them; an
+input that a program makes itself is not the compositor's to judge.
+
+**How it is checked.** On a host: the random calls to the books get the class, `FRONT` and failures, and from what the kernel was told alone no
+core has two firsts above the shared level, no link is left on a context that is free, and no deadline is admitted beyond 65. On a boot: a key's
+thread in front beside two busy ones is quick, and slow when another is in front (the control); a thread in front that always has work keeps its fair
+share beside three busy ones, which fails with the note's rule; an app that calls `FRONT` itself is refused; and a context that was ended
+and given out again has no time but its own.
+
+**Order:** the kernel's note with A and B; the books on a host; then, with the kernel's step, the rest.
