@@ -368,7 +368,16 @@ struct rdna2_softc {
 	 * throwaway job (a NOP) on a queue of its own runs before a GDS job.
 	 */
 	int			hq_try;
-	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */
+	/*
+	 * The SMU may have GFX powered down: true from attach until it has
+	 * answered DisallowGfxOff, and from just before AllowGfxOff is sent
+	 * until the next such answer. A GC register access meanwhile can hang
+	 * the machine (the SMU and fabric are the host CPU's too), so gc_r,
+	 * gc_w and the GFX hub's refuse it (rdna2_gfx_rreg). gfx_sx once
+	 * GFXOFF is on.
+	 */
+	volatile bool		gfx_off;
+	volatile u_int		gfx_refused;	/* accesses refused */
 	u_int			gfx_holds;	/* gfx_sx */
 	struct sx		gfx_sx;
 	struct timeout_task	gfx_allow_task;
@@ -614,7 +623,8 @@ int	rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
-int	rdna2_gfxoff_probe(struct rdna2_softc *sc);
+int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
+void	rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr);
 uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);
 void	rdna2_gfx_put(struct rdna2_softc *sc);
@@ -974,6 +984,30 @@ static inline void
 rdna2_wreg(struct rdna2_softc *sc, bus_size_t off, uint32_t v)
 {
 	bus_write_4(sc->regs, off, v);
+}
+
+/*
+ * GC registers go through these: nothing reaches the bus while GFX may be
+ * powered down. A refused read is all ones, as from a device that is gone.
+ */
+static inline uint32_t
+rdna2_gfx_rreg(struct rdna2_softc *sc, bus_size_t off)
+{
+	if (__predict_false(sc->gfx_off)) {
+		rdna2_gfx_refused_say(sc, off, false);
+		return (0xffffffff);
+	}
+	return (rdna2_rreg(sc, off));
+}
+
+static inline void
+rdna2_gfx_wreg(struct rdna2_softc *sc, bus_size_t off, uint32_t v)
+{
+	if (__predict_false(sc->gfx_off)) {
+		rdna2_gfx_refused_say(sc, off, true);
+		return;
+	}
+	rdna2_wreg(sc, off, v);
 }
 
 #endif

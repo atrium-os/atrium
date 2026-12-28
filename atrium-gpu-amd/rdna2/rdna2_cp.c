@@ -505,8 +505,8 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	mec_report(sc, "before");
 
 	/* gfx_v10_0_kiq_setting: tell RLC which queue is the KIQ. */
-	v = rdna2_rreg(sc, g1 + RLC_CP_SCHEDULERS * 4) & 0xffffff00;
-	rdna2_wreg(sc, g1 + RLC_CP_SCHEDULERS * 4, v | (MEC_ME << 5) |
+	v = rdna2_gfx_rreg(sc, g1 + RLC_CP_SCHEDULERS * 4) & 0xffffff00;
+	rdna2_gfx_wreg(sc, g1 + RLC_CP_SCHEDULERS * 4, v | (MEC_ME << 5) |
 	    (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
 
 	/* gfx_v10_0_kiq_init_register, with the MQD values inline. */
