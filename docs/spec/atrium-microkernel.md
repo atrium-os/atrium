@@ -3649,12 +3649,13 @@ and 9): `SchedContext.Consumed` on either says its place. The answer holds for t
 the call.
 
 **Words and level by two calls.** There is no call that sets a budget and a level in one step,
-because it is not needed for admission: an order in which nothing between the two calls is more
-than both the old and the new always exists where the budget and its share of the period move
-the same way. What goes down goes down first; where both go up, either may be first. Whoever counts
-the heavier of the old and the new until both are through has counted every state between. Where the
-budget goes up and the share goes down, or the other way round, the words go by way of the smaller of
-both, or by a budget of nought.
+because admission does not need it. **A level that goes down goes first; one that goes up goes
+last.** Between the two calls stand the old words at a level below the old one, or the new
+words at a level below the new one: no more to anybody than the old, or than the new, whatever the
+words do. Three things go with it. Whoever keeps books counts the old and the new until
+the *second* call is through, and not the first. If the second fails, the thread has less than the books
+say, which harms nobody else: the call is made again or the first taken back. And no thread is
+given the time between them.
 
 **True in every state of the model:** a core counts a thread's time to the current one of its
 pair and to nothing else; no thread is held while something is left of either, unless the first has
