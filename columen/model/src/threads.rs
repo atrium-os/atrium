@@ -63,6 +63,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(cap)
     }
 
+    /// `SchedControl.InterruptTime`, as far as the model has it: who
+    /// may ask. What it answers is the clock's, which the model has
+    /// not. Needs READ and no more.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn may_ask_interrupts(&self, control: SlotRef) -> Result<(), Error> {
+        let cap = self.cap(control)?.ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::SchedControl {
+            return Err(Error::WrongKind);
+        }
+        if !cap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        Ok(())
+    }
+
     /// Give up the thread's revoke in progress, if it has one.
     pub(crate) fn give_up(&mut self, thread: ObjId) -> Result<(), Error> {
         match self.obj(thread)?.revoking {

@@ -221,6 +221,13 @@ pub enum KernelCall {
         dst: SlotRef,
         mask: Rights,
     },
+    /// `Copy` with a badge.
+    Mint {
+        src: SlotRef,
+        dst: SlotRef,
+        mask: Rights,
+        badge: u64,
+    },
     /// `Copy` that keeps the owner's right if the mask asks for it.
     CopyOwner {
         src: SlotRef,
@@ -508,6 +515,18 @@ pub enum KernelCall {
     /// `SchedContext.Consumed` (kernel spec §8.3).
     Consumed {
         sched: SlotRef,
+    },
+    /// `Reply.Meeting` (kernel spec §6.2c).
+    ReplyMeeting {
+        reply: SlotRef,
+    },
+    /// `Reply.Lost`.
+    ReplyLost {
+        reply: SlotRef,
+    },
+    /// `SchedControl.InterruptTime` of a core there is.
+    InterruptTime {
+        control: SlotRef,
     },
     /// `Thread.Resume`.
     ResumeThread {
@@ -1886,6 +1905,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 dst,
             } => caps.retype_step(untyped, kind, size_bits, &[dst]),
             KernelCall::Copy { src, dst, mask } => done(caps.copy(src, dst, mask)),
+            KernelCall::Mint {
+                src,
+                dst,
+                mask,
+                badge,
+            } => done(caps.mint(src, dst, mask, badge)),
             KernelCall::CopyOwner { src, dst, mask } => done(caps.copy_owner(src, dst, mask)),
             KernelCall::MakeDomain {
                 untyped,
@@ -2095,6 +2120,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             KernelCall::ReadFaults { thread } => done(caps.read_faults(thread).map(|_| ())),
             KernelCall::Consumed { sched } => done(caps.consumed(sched).map(|_| ())),
+            KernelCall::ReplyMeeting { reply } => done(caps.reply_meeting(reply).map(|_| ())),
+            KernelCall::ReplyLost { reply } => done(caps.reply_lost(reply).map(|_| ())),
+            KernelCall::InterruptTime { control } => done(caps.may_ask_interrupts(control)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
