@@ -87,9 +87,35 @@ same `session_launch` grant. This preserves the die-with-holder safety inside th
 TCB and means a crashed/compromised `_ostiarius` can neither leak nor silently
 keep session jails alive.
 
-`AwaitSessionComponent { jail_name }` (same grant) is answered when that component's process has ended, or at
-once if there is none. portcullisd watches the process without a second copy of its descriptor, since the last
-close is what kills it. Ostiarius uses it for the login and lock screen ([lock-screen.md](lock-screen.md) §4.1).
+**Each person's parts have jails of their own.** Two people can be signed in, each with a dock. The jail of a
+person's component is named after the manifest and the uid it runs as (`app-org-atrium-forum-dock-50007`), and so
+is its root folder; that uid is one per person and component, so it stays the same over a restart. portcullisd
+(`session_jail.rs`) makes the name, answers the launch with it, and finds the component and the folder again from
+it; the watch, the teardown and the unmounting all go by that name. A name that belongs to no component is
+refused, and so is a component whose own name ends in a number, which could be taken for a person's. The root
+folder outlives a launch: what portcullisd makes in it (the empty files that single files are mounted over) is
+made without following a link anywhere on the way. The login and lock screen is the machine's, one at a time, and keeps the plain name.
+
+`AwaitSessionComponent { jail_name, pid }` (same grant) is answered when that component's process has ended, or at
+once if there is none or a later launch has the name. portcullisd watches the process without a second copy of its descriptor, since the last
+close is what kills it. Ostiarius uses it for the login and lock screen ([lock-screen.md](lock-screen.md) §4.1)
+and for the parts of a desktop.
+
+**A part that ends is launched again.** The window manager, the bar, the dock and the printing status never end by
+themselves, so when one does, ostiarius clears its jail away and launches it again for the same person, after the
+pauses of lock-screen.md §4.1 (1 s, doubling to 32 s while it keeps ending within a minute). The person's programs
+are left alone, and those that open at sign-in are not opened a second time. This goes on until the person signs
+out, behind the lock screen too. A part that ends while somebody else is in front is cleared away and launched
+when its person is back: a window manager launched before that would take the socket paths of the one in front
+(below). Not launched again: a part that could not be
+launched at the sign-in (a machine without printing has no status program), and a console shell, which ends
+because the person left it. An ostiarius that is itself started again knows of no session, so it no longer
+watches the parts of one.
+
+What comes back with them: the window manager reads its layout, spaces and the bar's and dock's heights from its
+state folder, and places the windows frescod already holds; the bar and the dock ask it for everything else each
+time. A Windows program's menu is published again by its bridge ([peregrinus.md](peregrinus.md) §12). Any other
+program with a status item or a bar menu must connect again itself; none in the installed image has one.
 
 **What a component may ask for** is read from its `atrium.toml` under `/usr/local/share/atrium/apps`, the
 platform's own folder, which no installer writes to. What an app may do is decided by its id, so an id with a

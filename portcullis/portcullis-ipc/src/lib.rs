@@ -444,10 +444,11 @@ pub enum Request {
         for_person: Option<String>,
     },
     /// `_ostiarius` waits for a component it launched to end, so that it can
-    /// open another login screen. Answered `Ok` once `jail_name`'s process has
-    /// ended or was torn down, at once if there is none. Same `session_launch`
-    /// gate; the connection serves nothing else meanwhile.
-    AwaitSessionComponent { jail_name: String },
+    /// launch it again. Answered `Ok` once `jail_name`'s process has ended or
+    /// was torn down, at once if there is none or the name has gone to a later
+    /// process than `pid`. Same `session_launch` gate; the connection serves
+    /// nothing else meanwhile.
+    AwaitSessionComponent { jail_name: String, pid: i32 },
     /// ★ After sign-in: start `owner`'s background apps that they allowed
     /// to open at sign-in (background-apps.md §3.3). Only from a
     /// `session_launch` service, as `LaunchSessionComponent`; portcullisd
@@ -525,8 +526,8 @@ pub enum Request {
 
     /// `_ostiarius` asks portcullisd to tear down a session component it launched
     /// (logout, or the component exited). portcullisd closes the procdesc it holds
-    /// for `jail_name` — killing the persist=0 jail — and RemoveJails it. Same
-    /// `session_launch` gate.
+    /// for `jail_name` — killing the persist=0 jail — and RemoveJails it. A name
+    /// that is no session component's is refused. Same `session_launch` gate.
     TeardownSessionComponent {
         jail_name: String,
     },
