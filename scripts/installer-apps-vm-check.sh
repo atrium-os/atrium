@@ -310,7 +310,9 @@ D=org.atrium.forum-dock; C=/usr/local/share/atrium/apps/$D; A=/var/lib/atrium/ap
 got "opifex install $C 2>&1; mkdir -p $A && sed 's/^app-launch.*/app-launch = false/' $C/atrium.toml > $A/atrium.toml; portcullis launch --no-prompt $D 2>&1" > "$W/planted.log"
 check "no package is installed or launched under the dock's id" "2 yes" \
     "$(grep -c "$D is part of the system" "$W/planted.log") $([ -z "$(got "ls $A/bin 2>/dev/null")" ] && echo yes)"
-got "wc -l < /var/log/portcullisd.log > /var/gate/pl; sleep 12; tail -n +\$(cat /var/gate/pl) /var/log/portcullisd.log; rm -r $A" > "$W/planted-dock.log"
+got "n=\$((\$(wc -l < /var/log/portcullisd.log) + 1)); i=0
+  while [ \$i -lt 20 ] && ! tail -n +\$n /var/log/portcullisd.log | grep -q 'catalog.*$D'; do sleep 2; i=\$((i+1)); done
+  tail -n +\$n /var/log/portcullisd.log; rm -r $A" > "$W/planted-dock.log"
 check "and the running dock keeps its own rights beside one" "yes 0" \
     "$(grep -q "catalog -> $D" "$W/planted-dock.log" && echo yes) $(grep -c "catalog DENIED to $D" "$W/planted-dock.log")"
 M=org.atrium.peregrinus.winmenu
