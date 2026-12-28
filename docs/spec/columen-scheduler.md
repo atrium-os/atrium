@@ -432,7 +432,7 @@ for each other thread is enough. The envelope of a change is safe if all changes
 
 **As built.** `promise.rs` has the formula, `lib.rs` the levels, and the root task sets the servers' level and its own.
 
-- **What it costs in parts.** The seam counts a second budget of every other thread, so equal deadlines do not
+- **What it costs in parts** (known, accepted at the review; a tighter test would be held against the same simulation). The seam counts a second budget of every other thread, so equal deadlines do not
   fill 75 parts: three of 20 in 100 with one period are not promised, three of 18 are. Refills that follow the use of a
   budget (the sporadic rule, kernel spec §8.2 point 4) would give that back. Whether it is needed is for real loads to say.
 - **Tests:** 21 on a host. The formula is held against the simulation for 16,594 sets of two and three small deadlines (in 11,042 the
@@ -443,8 +443,11 @@ for each other thread is enough. The envelope of a change is safe if all changes
   level and loading a program over and over, is done in 3.7 ms at most in sixteen periods; and as a control all sixteen are late if the root task is
   above it and makes no call. A shared cell that always has work gets nothing
   beside the root task, and nearly all of the core once that is at its level. The interrupts' time of each core is said at the end.
-- **Planted faults:** 69 on a host and three on a boot. Two on the host changed nothing that can be seen (a budget above its period, which
-  another line refuses as well, and a room asked for twice, which is gone from the code); the others were found.
+- **Planted faults:** 69 on a host and three on a boot, all found but two that are the same program: without `budget <= period` in
+  `Bounds::hold`, since the shared classes want the two equal there and `Bounds::deadline` refuses a budget above the
+  shorter period; and a change that asks for room for the new parts alone, since the old ones were let in
+  before and nothing was given in their place. The second is how the code is now.
 
-**Owed.** `late`, the time that admission takes and the interrupts, on a real processor; the check with one deadline on each of two cores
-that call at once.
+**Owed.** `late`, the time that admission takes and the interrupts, on a real processor; and a check on two cores for C-SC-7:
+short calls without a pause on one, a deadline that makes many calls on the other, and what is charged to it grows.
+**Not on `main` before the kernel's step 3,** a period from the moment of being ready: without it the promise is false.
