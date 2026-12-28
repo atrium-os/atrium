@@ -179,9 +179,12 @@ look at any for a minute, then two, doubling up to an hour. A right one resets i
 - It counts per store, not per caller, and in arcad: whoever takes over Vestibulum or Ostiarius is held to it.
 - The count is in the store's folder and is raised before a guess is tried. A restart, or a kill in the middle,
   gives no free guess. No wall clock is involved: after a restart the whole wait for that count runs again.
-- An answer that says nothing about the passcode (a fault, the TPM's own lockout) is not counted.
-- If the count can't be written (a full disk), it holds while arcad runs, and arcad says so in its log.
-  Refusing instead would lock the owner out of the machine they need to clean up.
+- What stops a check before the passcode is used is found first and not counted: the TPM isn't ready, the store is
+  an older copy, a change of passcode on a locked store. After that, everything but the right passcode is counted,
+  a fault too: one that can be provoked must not give a free guess.
+- If the count can't be written (a full disk), no passcode is tried. Open: nothing keeps room for that file, so a
+  person whose disk is full can't sign in until something else frees space.
+- The right passcode sets the count back to nothing, and so does a new one set with the recovery key.
 
 The TPM's own lockout (tpm-boot.md §4) applies as well, where the store uses one.
 

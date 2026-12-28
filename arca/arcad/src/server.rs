@@ -2959,19 +2959,57 @@ impl State {
         let tries = matches!(op, op::V_UNLOCK | op::V_VERIFY | op::V_REWRAP) && r.remaining() > 0;
         let dir = self.user_dir(user);
         if !tries || !dir.join("header").exists() {
-            return self.vestibulum_op_counted(op, body);
+            let user = user.to_string();
+            let rep = self.vestibulum_op_counted(op, body);
+            if op == op::V_RECOVER && rep.status == status::OK {
+                self.guesses.right(&user, &dir, std::time::Instant::now());
+            }
+            return rep;
         }
-        if let Err(left) = self.guesses.begin(user, &dir, std::time::Instant::now()) {
-            let secs = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
-            return Reply { status: status::TOO_MANY_GUESSES, body: Body::Plain(secs.to_le_bytes().to_vec()) };
+        if let Err(r) = self.can_try(op, user) {
+            return r;
         }
+        match self.guesses.begin(user, &dir, std::time::Instant::now()) {
+            Ok(()) => {}
+            Err(crate::guess::Refused::Wait(left)) => {
+                let secs = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+                return Reply { status: status::TOO_MANY_GUESSES, body: Body::Plain(secs.to_le_bytes().to_vec()) };
+            }
+            Err(crate::guess::Refused::Unsaved(e)) => {
+                eprintln!("arcad: no passcode of {user}'s is tried: the try can't be counted: {e:?}");
+                return reply(status::INTERNAL);
+            }
+        }
+        // Whatever goes wrong from here on, a fault too, stays counted: the
+        // passcode may have been used by then.
         let rep = self.vestibulum_op_counted(op, body);
-        match rep.status {
-            status::OK => self.guesses.right(user, &dir, std::time::Instant::now()),
-            status::WRONG_ROOT => {}
-            _ => self.guesses.untried(user, &dir),
+        if rep.status == status::OK {
+            self.guesses.right(user, &dir, std::time::Instant::now());
         }
         rep
+    }
+
+    /// What stops a passcode from being looked at, found before it is counted:
+    /// a machine whose TPM is not ready must not use up its owner's tries.
+    fn can_try(&mut self, op: u16, user: &str) -> Result<(), Reply> {
+        let dir = self.user_dir(user);
+        let opened = match self.stores.get(user) {
+            Some(s) if op == op::V_REWRAP && s.state() != LockState::Unlocked => return Err(reply(status::LOCKED)),
+            Some(_) => None,
+            None if op == op::V_REWRAP => return Err(reply(status::LOCKED)),
+            None => Some(Store::open(&dir, user).map_err(map_err)?),
+        };
+        let sealed = dir.join("user.tpm").exists();
+        if !sealed && !opened.as_ref().or(self.stores.get(user)).is_some_and(Store::is_tpm_enrolled) {
+            return Ok(());
+        }
+        if !self.ensure_tpm().map_err(map_err)? || !sealed {
+            return Err(reply(status::INTERNAL));
+        }
+        if let (Some(c), Some(s)) = (self.read_tpm_counter().map_err(map_err)?, opened) {
+            s.check_rollback(c).map_err(map_err)?;
+        }
+        Ok(())
     }
 
     fn vestibulum_op_counted(&mut self, op: u16, body: &[u8]) -> Reply {
