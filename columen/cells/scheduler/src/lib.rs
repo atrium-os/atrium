@@ -229,7 +229,7 @@ pub struct Bounds {
 impl Bounds {
     /// The ones there are, for a time counter of so many counts a
     /// second: no period of a deadline over 100 milliseconds, slices of
-    /// 10 milliseconds at most, or 2 in the background, and [`LATE_MICROS`]
+    /// 10 milliseconds at most, or 2 in the background, and 100 microseconds
     /// that a thread can be late by. No budget is under
     /// twice that: what is overrun is paid back, and more than half of
     /// a budget costs its thread a period.
