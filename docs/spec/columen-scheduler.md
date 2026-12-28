@@ -799,10 +799,17 @@ Short work (0.2 ms) is done in 0.2 ms with both. Only beside many busy threads i
 second rule also needs no place on the timer for the first while the thread is ready on the second, and it is what the level is
 for: the moment after a key, not a tenth of the core for who computes.
 
+- A thread that never waits never comes back to its first. That is meant: it is not one that waits for a person.
+- **A call made on the second stays on the second until its answer,** through every server it goes on to, also when the first is filled
+  meanwhile. The answer makes the caller ready, and there it goes back.
+- It is to be checked in the kernel's own model too, which has the levels and the queues, with "back at the refill" as a planted fault.
+
 **B. The link is made and ended with the `SchedControl`,** not with the write right on the two contexts. An asker has that right on all its
 times. It could tie the first of one to another of its own; `END` of the first then finds it bound to nobody, and by point 8 of the note the
 link stays: the next asker that is given this context would run on the time of the one before. And there has to be a way to
-end the link that names the first alone, since who takes a time back must not have to know the other end.
+end the link that names the first alone, since who takes a time back must not have to know the other end. From the review (C-SC-12, Medium):
+the kernel cuts the link itself wherever a context changes hands, so that nothing rests on the scheduler remembering it. `END` revokes both, and
+that has to be enough. Other words for the second (`CHANGE`) are no change of hands: there the link should stay (asked of the kernel thread).
 
 **The class.** `Front`, a fourth: a shared time with a little above it. It has two rows of the books, so two contexts, both the scheduler's.
 
@@ -822,7 +829,9 @@ once, at most one step for each row, and the same call again goes on where one f
 
 - **Those 10 are set aside on every core, always.** Deadlines have at most 65 less the reserves, not 75. Else either a deadline would be refused because
   of the window that happens to be in front, or an app would come to the front and be slow because of a deadline. The price is 10 parts
-  for deadlines, also where no window is. (The other way is to count them only when given, and refuse.)
+  for deadlines, also where no window is. The review agrees: to refuse the front on a full core would be seen at every change of window.
+  The 10 is a value the scheduler is started with, for each core, so that a machine for audio can have less on purpose; nought
+  means no `Front` time there.
 - **At a change of front** the one before may have used its 1 ms in the same period as the new one: 20 parts for one period of 10 ms. The
   compositor can do that as often as it calls, so a second change within 10 ms is answered `LIMIT`, and it asks again. The shared class has its quarter
   over any longer time.
