@@ -902,7 +902,7 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - The boot's check that a number is given only once asked for less than the least budget, so it was refused
   for that and proved nothing; repaired. A share beside two busy threads is checked in the kernel's own tests and not on a boot here.
 
-## 23. The servers' reserves on different cores (2026-12-28; built, not reviewed)
+## 23. The servers' reserves on different cores (2026-12-28; built and reviewed)
 
 Asked for in the review of §22: all three reserves were on the root task's core, 30 of its 100 parts, which left 35 for deadlines there, and one core carried
 the worst case of all three servers.
@@ -915,4 +915,9 @@ the worst case of all three servers.
   beside the callers and not behind them. The next caller's time brings it back.
 - **What it costs.** In the software machine, two runs of two boots of 21 rounds each way in the order A B B A, the longest call of a round (`scripts/columen-cells-measure.sh`): no kind of call has a
   middle that is clearly higher in both runs, most are up to a tenth lower. A move between cores is dearer on a processor, so it is measured there again.
-- **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores, and the smoke is 147 of 147.
+- **What a server keeps when it moves** (asked for in the review): `moved-in-a-call-and-all-is-kept`. A server with its reserve on the next core is called from the root task's core, the call is given up
+  after a quarter of its work, and the server is called again: at once in every other round of 16. Else the root task, which is above it, spins first, so that work done meanwhile was done on the other core
+  (0.7 ms of the 0.75 left). The server has one word in a vector register and in memory over the way there, and another over the way back; the root task has one of its own in the same
+  register. Faults planted and found: the kernel does not save the vector registers on the other core (16 of 16 rounds), does not load them on the first one, and the reserve stays on the root task's core.
+  Both calls are the root task's own, one after the other. Owed under KVM.
+- **Tests:** on a host for every set of running cores up to six and every core of the root task; on a boot the parts of two cores and the check above; the smoke is 148 of 148.

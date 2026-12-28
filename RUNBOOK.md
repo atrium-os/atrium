@@ -5070,6 +5070,13 @@ work also runs in Linux cloud sessions and on a remote R9700 box. This section
 is how to do that. What each workstream has reached is in
 [docs/STATUS.md](docs/STATUS.md).
 
+**Boots whose times count run one at a time.** A cloud machine has four
+processors. Three emulators at once with three cores each keep each other
+waiting for up to 12 ms, over 120 times a boot, and a check with 2 ms to
+spare then fails now and then with nothing wrong in the guest. For checks
+without times up to three at once are fine
+([docs/spec/columen-scheduler.md](docs/spec/columen-scheduler.md) §22).
+
 ### 13.1 FreeBSD VM under Vaahana (`scripts/cloud-vm.sh` & `scripts/vaahana-mac-gate.sh`)
 
 `scripts/cloud-vm.sh` uses **Vaahana** exclusively (QEMU removed): `vaahana run`
