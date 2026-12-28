@@ -7317,6 +7317,12 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   found, six by the comparison and the seventh, one wait counted twice, by the unit test, which is the only one that
   can reach it. Closed by the reviewer at 8f366e944. Owed at the next KVM slot: the longest wait of a call on
   as many cores as the machine gives, since it grows with them.
+  **Measured** (KVM, 4.4 GHz, 24 threads, b5b12ea1f, 30 waits in each boot): at most 0.61 ms on 3 cores,
+  0.57 on 8, 0.11 on 16, and 2.7 and 2.9 ms in two boots on 24, where the guest had every thread the host has.
+  So it did not grow with the cores as long as the host had some to spare, and one figure of a boot is mostly how long the host took to run
+  the processor that was asked: 0.08 ms was the longest on 3 in earlier boots. What the kernel's own part
+  is, a longest value under a host does not say. Owed: the sum beside the longest, for a mean, and a run on hardware. The rule
+  of C-SC-14 stands either way: a thread owes what its own call waited, also where that was the host's.
 - **Two requests of the scheduler cell (Low, 2026-12-28).** (1) *A read of the pair*, from its review finding
   C-SC-16, built: the fifth word of `SchedContext.Consumed` says 0, 1 or 2. Compared with the model for both
   contexts after every link made and ended in the walks, by the call in a host test, and in the root cell's tour on a boot.
