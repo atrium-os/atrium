@@ -56,11 +56,18 @@ fn login_unlocks_and_logout_locks() {
     assert_eq!(v.verify("alice", b"wrong horse").unwrap(), Some(false));
     assert_eq!(v.state("alice").unwrap(), 2);
     assert_eq!(v.verify("nobody", b"correct horse").unwrap(), None);
+    // What turns a passcode into a key is the same at every ask, kept for
+    // nobody without a store, and it outlasts a restart before the store is made.
+    let kdf = |who: &str| v.kdf_params(who).unwrap().0;
+    let before = kdf("nobody");
+    assert_eq!(kdf("nobody"), before);
+    assert_ne!(kdf("nobodyelse"), before);
     assert!(!d.path().join("db/users/nobody").exists());
     // Nor after a restart, when the store is only on disk.
     let mut fresh = State::new(d.path().join("db")).unwrap();
     fresh.kdf_default = KdfParams::TEST;
     *state.lock().unwrap() = fresh;
+    assert_eq!(kdf("nobody"), before);
     assert_eq!(v.verify("alice", b"wrong horse").unwrap(), Some(false));
     assert_eq!(v.verify("alice", b"correct horse").unwrap(), Some(true));
     assert_eq!(v.state("alice").unwrap(), 0);

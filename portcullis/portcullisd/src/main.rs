@@ -5671,7 +5671,7 @@ mod owner_tests {
         use super::no_arca_store;
         let d = std::env::temp_dir().join(format!("portcullisd-stores-{}", std::process::id()));
         std::fs::create_dir_all(d.join("alice")).unwrap();
-        // arcad leaves a folder for any name it is asked about.
+        // A folder alone is no store.
         assert!(no_arca_store(&d, "alice").is_ok());
         assert!(no_arca_store(&d, "bob").is_ok());
         assert!(no_arca_store(&d.join("none"), "bob").is_ok());
