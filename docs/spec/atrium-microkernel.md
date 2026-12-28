@@ -3509,12 +3509,16 @@ type is added.
    gets less, and a call costs no round of the level each way. A yield and the end of a
    budget end the turn. Two threads that call each other therefore keep a level's turn for
    as long as that budget lasts and no longer. **A budget that ends while it is lent ends
-   the turn of everybody who waits for an answer with it** (review finding C-SC-19): the server
-   that has the time joins the tail of its own level and goes on with the next budget, and
-   each caller, the first and any server between, joins the tail of its level when its own answer
-   comes. Until this was so a thread that called a server without a pause was hardly ever
-   the one that ran at the end of its budget, and kept its level's turn: beside three
-   others that only computed it had about 800 of 1000 counts where 250 is its share.
+   the turn of everybody who waits for an answer with it** (review finding C-SC-19), once for
+   each level: the server that has the time joins the tail of its own level and goes on with
+   the next budget, and a caller of another level, the first or any server between, joins the
+   tail of its level when its answer comes. Until this was so a thread that called a server
+   without a pause was hardly ever the one that ran at the end of its budget, and kept its
+   level's turn: beside three others that only computed it had about 800 of 1000 counts where
+   250 is its share. What the server still takes after the end is on the caller's next
+   budget, and that may be filled again before the caller runs (§8.2: a period goes by while
+   it waits for its turn), so a caller can be ahead by the length of one call for each slice. Calls
+   are to be short beside a slice; one that takes several slices on end gives one turn up for all of them.
 8. **A lend changes no level (C-SC-2).** So a server's level must be at least that of its
    highest client, and whoever starts the server and the scheduler see to it: the kernel
    does not check, because it cannot know who will call, but it counts the calls and

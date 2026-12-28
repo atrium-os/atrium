@@ -176,6 +176,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 break;
             };
             let had = core::mem::take(&mut self.obj_mut(ObjId(id))?.had_turn);
+            if let (true, Some((time, _))) = (had, self.obj(ObjId(id))?.sched) {
+                // Its level's turn, for a caller of that level further
+                // back as well.
+                let level = self.obj(ObjId(id))?.level;
+                for caller in self.lenders(time)?.into_iter().flatten() {
+                    let o = self.obj_mut(caller)?;
+                    o.had_turn &= o.level != level;
+                }
+            }
             let turn = if !had && keeps == Some((core, ObjId(id))) {
                 // Before every other: they all move up by one.
                 for o in &mut self.objs {
@@ -190,6 +199,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.turn = self.turn.checked_add(1).ok_or(Error::Internal)?;
             self.obj_mut(ObjId(id))?.queued = Some((core, turn));
             gained |= 1u64.checked_shl(u32::from(core)).unwrap_or(0);
+        }
+        // Whose wait is over and who cannot run has nothing of it left.
+        for o in &mut self.objs {
+            o.had_turn &= matches!(o.wait, Some(crate::wait::Wait::Answering { .. }));
         }
         self.renumber()?;
         Ok(gained)

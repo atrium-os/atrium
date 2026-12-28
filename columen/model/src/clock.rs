@@ -566,20 +566,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// A budget came to its end: whoever waits in a call with that time
-    /// has had its turn (kernel spec §8.3).
+    /// at another level than who has it, has had its turn (kernel spec
+    /// §8.3).
     pub(crate) fn turns_over(&mut self, sched: ObjId) -> Result<(), Error> {
-        let mut at = self.obj(sched)?.lent;
-        for _ in 0..crate::MAX_LEND_DEPTH {
-            let Some((reply, _)) = at else {
-                break;
-            };
-            let r = *self.obj(reply)?;
-            let (caller, _) = r.holds.ok_or(Error::Internal)?;
-            self.obj_mut(caller)?.had_turn = true;
-            at = r.outer;
+        // Who has the time is behind the others of its level already.
+        let holder = self.obj(sched)?.sched.map(|(t, _)| t);
+        let behind = match holder {
+            Some(t) => Some(self.obj(t)?.level),
+            None => None,
+        };
+        for caller in self.lenders(sched)?.into_iter().flatten() {
+            let o = self.obj_mut(caller)?;
+            o.had_turn = Some(o.level) != behind;
         }
-        // Who has the time is behind the others in any case.
-        if let Some((t, _)) = self.obj(sched)?.sched {
+        if let Some(t) = holder {
             self.obj_mut(t)?.had_turn = false;
         }
         Ok(())

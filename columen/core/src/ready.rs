@@ -21,6 +21,7 @@ use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
 use crate::layout::{core_block as cb, thread};
 use crate::mem::{within, Fault, Mem, Phys};
+use crate::object::Waiting;
 use crate::rank::MOST_LEVEL;
 use crate::wait::Answered;
 
@@ -200,12 +201,21 @@ impl<M: Mem> Kernel<M> {
     /// The thread joins the queue of its level on the core: at the
     /// front if it goes on with the turn of that core, and at the
     /// tail otherwise.
-    /// One whose budget ended while it waited for an answer has had
-    /// its turn, and joins at the tail too.
+    /// One whose level has had its turn, since the budget ended while
+    /// it waited for an answer, joins at the tail too.
     fn ready_join(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let had = self.had_turn(t)?;
         if had {
             self.set_had_turn(t, false)?;
+            // That is this level's turn: a caller of the same level
+            // further back does not give one up as well.
+            let level = self.level_of(t)?;
+            if let Some(s) = t.sched(&self.mem, self.keys)? {
+                self.each_lender(s, |k, caller| {
+                    let still = k.had_turn(caller)? && k.level_of(caller)? != level;
+                    k.set_had_turn(caller, still)
+                })?;
+            }
         }
         let front = match self.turn {
             Some((of, on)) => !had && of == core && self.has_of(t, on)?,
@@ -422,6 +432,14 @@ impl<M: Mem> Kernel<M> {
         if let Some(s) = self.runs_on(t)? {
             if !self.runs_somewhere(self.stamped(t)?)? {
                 want = Some(s.sched_core(&self.mem)?);
+            }
+        }
+        // The wait is over and it cannot run: what it had of a turn is
+        // nothing to go by when it can.
+        if want.is_none() && self.had_turn(t)? {
+            let waits = t.wait(&self.mem, self.keys)?;
+            if !matches!(waits, Some(Waiting::Answering(_))) {
+                self.set_had_turn(t, false)?;
             }
         }
         if now == want {

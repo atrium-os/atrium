@@ -7392,14 +7392,19 @@ and the answer put the caller at the front: it had the time the core ran on, and
 had ended. A caller got 807 to 843 of 1000 counts beside three threads that only computed (250 each is fair), and up
 to 893 through two servers.
 
-**Fix (kernel spec §8.3 point 7):** where a budget ends, every caller along the lend is marked (one flag in the
-thread's word of its level; at most `MAX_LEND_DEPTH`), and a marked thread joins the tail when it next joins a queue. The
-server still finishes on the new budget, so nobody's reserve pays. The same holds where the budget is out of time until
-its period ends, and for a pair of contexts, whichever of the two ends.
+**Fix (kernel spec §8.3 point 7):** where a budget ends, every caller along the lend whose level is not that of the
+server that has the time is marked (one flag in the thread's word of its level; at most `MAX_LEND_DEPTH`), and a marked thread
+joins the tail when it next joins a queue. The server still finishes on the new budget, so nobody's reserve pays. The same holds
+where the budget is out of time until its period ends, and for a pair of contexts, whichever of the two ends.
+A first version marked every caller, and one slice cost a caller two turns where the server had its level: found by the test
+that adds up the time, so a level gives one turn up for each end.
 
 - **Tests:** `a_budget_that_ends_while_it_is_lent_ends_the_callers_turn` and `a_budget_that_ends_two_calls_down_ends_both_callers_turns`
-  (by the calls and by the traps, each with a budget that does not end as the control). In every walk with cores a rule asks
-  the queues themselves, whatever kernel and model remember: nobody comes before a thread of its level that was ready
-  before it, with time whose budget ended since it last joined a queue (the reviewer's). With the mark
-  left out of the kernel and the model alike, both tests and that rule find it.
-
+  (by the calls and by the traps, servers of the callers' level and above, each with a budget that does not end as the control),
+  and `one_that_calls_without_a_pause_gets_no_more_than_one_that_computes`, which adds up the time. In every walk with cores a rule
+  asks the queues themselves, whatever kernel and model remember (the reviewer's): no answer puts a caller before a thread of its
+  level that was ready before it, with time whose budget ended since a thread of that level last joined a queue with it.
+- **Plant:** the mark left out of the kernel and the model alike: all three tests find it, the last by that rule. The long walk of lent
+  pairs does not: with three threads that case is too rare there.
+- **Left, and said in the spec:** a caller is ahead by what its server takes after the end of each slice, and a call that takes
+  several slices on end gives one turn up for all of them.
