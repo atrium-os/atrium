@@ -2097,6 +2097,10 @@ impl<D: Device> Renderer<D> {
                 let fresh = self.far_maps.len() <= slot;
                 if fresh {
                     self.far_maps.push((self.device.create_shadow_target(self.shadow_side)?, Vec::new(), false));
+                    // At most once a map: which slow frame this was.
+                    if !brings {
+                        eprintln!("ludus-render: the sun's further map {} made in frame {}, which brought no mesh", slot + 1, self.frame);
+                    }
                 }
                 let before = if slot == 0 { view.as_ref() } else { further.get(slot - 1) };
                 if seen_to <= fades || before.is_none_or(|before| before.fade == [0.0; 2]) {

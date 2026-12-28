@@ -3493,10 +3493,13 @@ in the play. A game that did not wait had both in its play.
   that brings a mesh to the device, when anything placed does, seen or
   not. It is drawn empty once. A level all within 18 m of the eye still
   has one map, and one that reaches to 54 m has two: 64 MiB each at a
-  side of 4096. A map is now drawn only where the eye sees something past
+  side of 4096. They count against the worker's device memory: three maps
+  and the targets of a 1080p frame are about 260 MiB of the 1 GiB the
+  broker mints with. A map is now drawn only where the eye sees something past
   the map before; until now a thing fallen out of sight was enough. Still
   made in the play: a map for what comes into sight at a distance the
-  level did not hold when its last mesh came.
+  level did not hold when its last mesh came; the worker's log names that
+  frame.
   `a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away`
   holds it, and fails on the renderer before. Not yet timed on the iGPU.
 
