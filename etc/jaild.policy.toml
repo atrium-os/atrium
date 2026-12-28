@@ -172,6 +172,7 @@ rw_paths = [
     "/atrium/sockets/clipboard",
     # The install sheet's: monstratord, for atrium-app: links (L5).
     "/atrium/sockets/opifex-sheet",
+    "/atrium/sockets/opifex",         # the sheet connects to opifexd
     "/atrium/sockets/limen",
     "/atrium/sockets/audio-attribution",
     "/atrium/sockets/audio-gamemode", # choragusd / moderamend audio lease socket

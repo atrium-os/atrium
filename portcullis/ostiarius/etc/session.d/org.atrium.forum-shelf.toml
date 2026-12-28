@@ -13,7 +13,7 @@
 # per-cap mounts are needed; the app's caps are audit metadata, not mounts.
 
 enabled       = true
-name          = "app-org.atrium.forum-shelf"
+name          = "app-org-atrium-forum-shelf"
 app_id        = "org.atrium.forum-shelf"
 path          = "/var/lib/atrium/jails/org.atrium.forum-shelf"
 children_max  = 0
