@@ -19493,8 +19493,12 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     } else {
         0
     };
-    for seed in (1..=worlds + more).filter(|s| only.is_none_or(|o| o == *s)) {
-        let less = seed > worlds;
+    // Where time is lent, worlds more in which it has budgets that are
+    // run out and run past, on lent time and on reserves as well.
+    let budgets = if passive { (worlds / 3).max(9) } else { 0 };
+    for seed in (1..=worlds + more + budgets).filter(|s| only.is_none_or(|o| o == *s)) {
+        let less = seed > worlds && seed <= worlds + more;
+        let budgeted = seed > worlds + more;
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
         // Reply objects where the walk with time has its
@@ -19643,6 +19647,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 assert_eq!(w.apply(&op), Ok(true));
             }
             w.cored_mut().on = None;
+        }
+        if budgeted {
+            // What is run past a budget is owed up to a few counts.
+            w.owe_at_most(seed % 4);
+            for (k, time) in (0u8..).zip([slot(a, 2), slot(a, 3), slot(c, 4)]) {
+                let core = if (seed / 2) % 2 == 0 { k } else { 0 };
+                let op = Op::ConfigureBudget(S::sched_control_slot(), time, 5, 30, core);
+                assert_eq!(w.apply(&op), Ok(true));
+            }
         }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
