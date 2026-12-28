@@ -383,10 +383,10 @@ settled() {
 }
 DESK="for p in forum-wm forum-bar forum-dock; do pgrep -x \$p; done"
 settled "$W/desk-before.png"
-menu_app m3; painted "$W/crash-before.png"
+menu_app m3; painted "$W/crash-before.png"; settled "$W/crash-before.png"
 got "($DESK) > /var/gate/d1; jls jid name | grep winmenu > /var/gate/a1; for i in \$(cat /var/gate/d1); do kill -9 \$i; done; sleep 1"
 await 60 "[ \$($DESK | grep -vxF -f /var/gate/d1 | wc -l) = 3 ] && $FC app-menu 2>/dev/null | grep -q $M"
-painted "$W/crash-after.png"
+painted "$W/crash-after.png"; settled "$W/crash-after.png"
 check "a window manager, bar and dock that crash are started again, once each" "3 0" \
     "$(got "$DESK" > "$W/d2.log"; got 'cat /var/gate/d1' > "$W/d1.log"; wc -l < "$W/d2.log" | tr -d ' ') $(grep -cxF -f "$W/d1.log" "$W/d2.log")"
 check "the program that was open runs on, and its menu is in the bar again" "same Menu test ($M): File Help" \
