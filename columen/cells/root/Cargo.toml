@@ -19,6 +19,9 @@ bench = false
 test-kernel = ["columen-rt/test-kernel"]
 # In place of the checks it measures the servers' longest steps.
 measure = ["test-kernel"]
+# In place of the checks it runs the loads the scheduling is compared
+# with Laminar's by.
+loads = ["test-kernel", "dep:columen-loads"]
 
 # As the runtime's.
 [lints.rust]
@@ -42,6 +45,7 @@ as_conversions = "deny"
 [dependencies]
 columen-abi = { path = "../../abi" }
 columen-loader = { path = "../loader" }
+columen-loads = { path = "../loads", optional = true }
 columen-memory = { path = "../memory" }
 columen-place = { path = "../place" }
 columen-rt = { path = "../rt" }

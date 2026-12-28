@@ -480,14 +480,16 @@ for each other thread is enough. The envelope of a change is safe if all changes
 short calls without a pause on one, a deadline that makes many calls on the other, and what is charged to it grows.
 **Not on `main` before the kernel's step 3,** a period from the moment of being ready: without it the promise is false.
 
-## 17. The comparison with Laminar (design, 2026-12-28)
+## 17. The comparison with Laminar (design, 2026-12-28, reviewed)
 
 How §8 is done, and what is decided from it, said before there are numbers.
 
-**The two sides.** Both are guests of the same Vaahana on the same machine under KVM, with three
-processors each, the guest's memory taken beforehand and nothing else running. On one side Columen
+**The two sides.** Both are guests of the same Vaahana on the same machine under KVM, with four
+processors each, every one held to a core of the host's, the guest's memory taken beforehand and nothing else
+running. The loads are on the first three; the fourth has the stall probe alone. On one side Columen
 with its three servers and its cells; on the other the Atrium kernel with Laminar, whose guest first
-says `kern.sched.name` and its build. Runs go in turn, one side and then the other, three each.
+says `kern.sched.name` and its build. Runs go in the order
+A B B A A B, so three pairs, and never in the software machine.
 
 **One program's logic for both.** A crate `columen/cells/loads` without a system in it holds the loads:
 what each thread does, how it counts, and how the counts become numbers. A cell and a FreeBSD program are
@@ -497,37 +499,89 @@ does it: short steps from one look at the counter to the next are its own, a lon
 | load | threads | what is counted |
 |---|---|---|
 | 1, audio | one with 0.5 ms of work every 2.7 ms, declared (`Deadline`; Laminar's lane); six busy ones | periods not done in time of 10,000; the longest from release to done |
-| 2, a key | on each core one that sleeps 7 to 23 ms, at random from a fixed seed, and works 0.2 ms; beside it two busy ones | from the moment it was to wake to its first step: the middle, the 99th of 100, the longest, of 6,000 |
-| 3, weights | on each core three busy ones with weights 1, 2 and 4, for 20 s | each one's part of its core, and the largest distance from 1/7, 2/7, 4/7 |
+| 2, a key | on each core one that sleeps 7 to 23 ms, at random from a fixed seed, and works 0.2 ms; beside it two busy ones | from the moment it was to wake to its first step: the middle, the 99th of 100 and the longest: of each run (6,000, so 60 are beyond the 99th) and of all three together |
+| 3, weights | on each core three busy ones with weights 1, 2 and 4, for 20 s | each one's part of its core, and the largest distance from 1/7, 2/7, 4/7: over the whole, and over each window of 200 ms, so that a lean that comes and goes is seen |
 
 **What differs, and how it is dealt with.**
 
-- *Cores.* A time here stays on its core; Laminar moves threads. Loads 2 and 3 run on Laminar twice: as it
-  is, and with every thread held to its core. The second is what compares the choice of the next thread, which is
-  the question; the first is said beside it.
+- *Cores.* A time here stays on its core; Laminar moves threads. **Who places them:** one table in the
+  crate, by load and thread, for both. Here it is the core named in `Ask`; on Laminar the set of processors of the
+  thread. Laminar also runs loads 2 and 3 free to move, on the same three processors, which decides nothing about the
+  picker (below).
 - *Weights.* Here a weight is the length of the slice. On Laminar they are the `nice` values whose
   weights in its table come nearest to 1, 2 and 4, and its parts are held against those weights.
 - *The slice.* Load 2 depends on it more than on anything else. It runs here with 4 ms, 2 ms and 1 ms, and
   the number of switches is said for each, since a short slice is paid with them.
-- *The host.* A third thing runs in each guest before the loads: one thread alone, for five seconds, that
-  notes every step longer than 50 microseconds. What it sees is the host's. A run whose guest saw
-  one of a millisecond or more is made again, on either side, twice at most, and that is said.
+- *The host.* The stall probe runs on the fourth processor through every load and notes the moment and length of
+  each step longer than 50 microseconds. A window of 200 ms in which it saw a millisecond or more is left out, on
+  either side, and how many were is said. It does not see a stall of one other processor alone; what is left of
+  that is for the pairs to even out.
 
-**What decides.** Each has to hold in all three runs.
+**What decides.** A side is clearly worse only if it is in each of the three pairs.
 
 - *Load 1:* a period that is missed here is a fault to be found, not a reason for a picker. The
   promise of §16 says there is none.
-- *Load 2 is clearly worse* if the 99th is more than twice that of Laminar held to its cores and more than 4 ms
-  above it, with every one of the three slices. If the 1 ms slice alone is good, the slice is the answer, unless its
-  switches take more than 1 of 100 parts of the core.
-- *Load 3 is clearly worse* if a part is more than 5 of 100 away from its weight here and not on Laminar.
+- *Load 2 is clearly worse* if the 99th is more than twice that of Laminar held to its cores and more than 2 ms
+  above it (a frame at 120 Hz is 8.3), with every one of the three slices. If the 1 ms slice alone is good, the
+  slice is the answer, unless its switches take more than 1 of 100 parts of the core.
+- *Load 3 is clearly worse* if a part is more than 5 of 100 away from its weight here and not on Laminar, over
+  the whole or in more than 1 of 100 windows.
 
 If 2 or 3 is clearly worse, a picker is asked of the kernel thread, with the numbers. If neither
 is, the kernel stays as it is. Nearly equal is not worse.
+
+**Moving** is judged by the same rules between Laminar free and Laminar held. If free is clearly better, moving by load is
+written down as owed (kernel spec §8.3, point 11). It is no reason for a picker.
 
 **With the same boots:** one of the smoke script with `COLUMEN_ACCEL=kvm` (§15, two cut callers at the
 first try), and what §16 owes: `late`, how long admission takes, the interrupts' time.
 
 **Checked before any run on that machine:** the counting on a host, with made up counters whose answer is known, a
 missed period and an unfair part among them; both fronts in the software machine, whose numbers say
-nothing. As a control one run has the audio thread undeclared, on both sides: it has to miss.
+nothing.
+
+**Controls on the machine itself.** The audio thread undeclared, on both sides: it has to miss. And a bad picker on
+purpose, here: the shared threads with slices of 100 ms, which is first come, first served for these loads.
+Load 2 has to come out clearly worse by the rules above, or the rules have not been shown to fire. The
+scheduler gives no such slice (10 ms is its most, §4), and is not to be taught it for a test: the root task,
+which has the right to give time until the scheduler runs and keeps it for its restart, puts the 100 ms into the
+time behind the scheduler's back, in the measuring build alone.
+
+## 18. The comparison's programs (as built, 2026-12-28; nothing measured yet)
+
+| what | where |
+|---|---|
+| the loads, their threads and what they note | `columen/cells/loads`, without unsafe code and without a system |
+| a thread as a cell | `columen-loads`, started by the loader; `root/src/loads.rs`, feature `loads`, tells all of a load the same start and prints what they noted |
+| a thread as a process | `scripts/columen-cells-loads`, on its own because it needs `libc` and unsafe code; it refuses a kernel without Laminar |
+| the numbers and the rules of §17 | `columen-loads-report`, of the loads' crate |
+| both guests in turn, held to cores | `scripts/columen-cells-loads.py` |
+
+- **When all begin.** Each thread is there and waits before the start is named, a tenth of a second ahead (a whole
+  second for processes). One that comes too late fails the run. Whoever is done waits a tenth of a second past the
+  end before it says anything, so that no thread's words are in another's time.
+- **What a thread ran itself.** Steps of up to 20 microseconds from one look at the counter to the next. An
+  interrupt that is shorter counts as its own, on both sides.
+- **Weights on Laminar** are `nice` 0, -3 and -6, which its table has as 1024, 1991 and 3906. The parts are held
+  against those numbers and not against 1, 2 and 4.
+- **A dropped window.** A note is left out if the window it was due in or the one it ended in is.
+- **"Too dear"** (§17, load 2) is taken as: with the 1 ms slice more than 1 of 100 parts of the three cores is nobody's.
+  That has the interrupts in it as well as the switches, so it is the stricter reading.
+- **The verdict is "not known"**, and not "no", if a run is missing or the bad picker was not found.
+- **What was tried in the software machine:** all seven runs of the cells; the processes in a plain FreeBSD guest,
+  whose scheduler is ULE; the script with two pairs. The bad picker was found there (180 ms in the middle, against
+  2 to 7). Laminar's lane and its weights have run nowhere yet: the first thing on the real machine is a
+  short run (`--millis 2000`, one pair) that decides nothing.
+
+To build and run them:
+
+```sh
+sh scripts/columen-cells-measure.sh build-loads loads.efi
+cargo build --release --manifest-path columen/cells/Cargo.toml -p columen-loads --bin columen-loads-report
+# with the FreeBSD linker flags of cloud-vm.sh env (ARCH=amd64):
+cargo build --release --target x86_64-unknown-freebsd --manifest-path scripts/columen-cells-loads/Cargo.toml
+python3 scripts/columen-cells-loads.py --image loads.efi --disk atrium.raw \
+    --program .../columen-loads-laminar --report .../columen-loads-report --out DIR
+```
+
+Seven runs of Columen take three and a half minutes, six of Laminar under three: three pairs are about twenty.

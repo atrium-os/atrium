@@ -135,6 +135,23 @@ impl Scheduler {
         self.control.interrupt_time(k, core)
     }
 
+    /// Put other words into a time that it gave, which it does not
+    /// know of: the bad picker the loads are tried against, whose
+    /// slices it would never give.
+    ///
+    /// # Errors
+    /// The kernel's.
+    #[cfg(feature = "loads")]
+    pub(crate) fn configure<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        words: (u64, u64),
+        core: u32,
+    ) -> Result<(), Error> {
+        self.control.configure(k, sched, words, core)
+    }
+
     /// Take it down for good, which only a test does.
     ///
     /// # Errors
