@@ -188,6 +188,14 @@ look at any for a minute, then two, doubling up to an hour. A right one resets i
 
 The TPM's own lockout (tpm-boot.md §4) applies as well, where the store uses one.
 
+`V_KDF` answers for a name without a store too, and keeps nothing for it: the salt comes from the name and
+random bytes of this machine's (`salt-seed`), so it is the same at the next ask and after a restart. It is
+written beside the store when the store is made. The seed is made and synced at arcad's first start, before it
+answers anything, and never made again: one that is damaged stops new stores, not the ones there. A person
+deleted and made again on one machine gets the same salt, so somebody holding both old and new headers can
+test one guess against the two at once. Before, the first ask made the person's folder, and a store
+brought back by a restore refuses a folder that is there: no restore through a real sign-in could work.
+
 ### 4.3 Three handover classes for bearer secrets, strongest first
 
 1. **courier-attached** (default). The secret goes only into a connection the courier
