@@ -478,7 +478,7 @@ On first boot of the installed OS (`oobe_pending="YES"`):
 - Vestibulum ends only when somebody signed in. Esc and a close request do nothing: nothing would open it again.
   The same goes for a crash of it, which is still open (HANDOFF).
 - Copy, Save and Print on the recovery card say that they can't work before the first sign-in, and to write the
-  key down: no clipboard, drive or printer service runs yet.
+  key down: that screen has no right to the clipboard, and no drive or printer service runs yet.
 
 `scripts/installer-apps-vm-check.sh` does all of it on a new disk, typing on an emulated USB keyboard. Signing in
 opens the store and makes the person's encrypted folders, and the Windows programs of that check run as that person,
