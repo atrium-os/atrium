@@ -35,7 +35,9 @@ command=/usr/sbin/daemon
 pidfile=/var/run/${name}.pid
 procname=/usr/local/bin/portcullisd
 
-command_args="-cf -P ${pidfile} -o ${portcullisd_logfile} \
+# -p, not -P: rc.subr looks for procname under the pid in the file, and -P
+# writes the pid of daemon(8), so status and stop would never find it.
+command_args="-cf -p ${pidfile} -o ${portcullisd_logfile} \
     ${procname} \
     --socket ${portcullisd_socket}"
 
