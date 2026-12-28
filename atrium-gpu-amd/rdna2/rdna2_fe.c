@@ -840,7 +840,7 @@ static void
 fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	uint32_t seq, fence = 0;
-	bool killed = false, live, owed = false, ran;
+	bool killed = false, live, owed = false, ran, beside = false;
 
 	mtx_lock(&sc->hq_mtx);
 	if (q->ended) {
@@ -852,6 +852,9 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_unlock(&sc->hq_mtx);
 	if (live && !fe_vq_wait(sc, q, seq, VQ_CLOSE_MS)) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
+		mtx_lock(&sc->hq_mtx);
+		beside = rdna2_turn_beside(sc, q);
+		mtx_unlock(&sc->hq_mtx);
 		killed = true;
 		if (q->blame != 0 &&
 		    (sc->turn_test & RDNA2_TURN_TEST_STUCK) != 0) {
@@ -872,7 +875,7 @@ fe_vq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		fence = rdna2_hq_landed(q);	/* the old order */
 	mtx_lock(&sc->hq_mtx);
 	if (killed && !owed) {	/* a reset owed is charged by hq_mark_bad */
-		rdna2_kill_note(sc, q);
+		rdna2_kill_note(sc, q, beside);
 		fe_vq_unlatch(sc, q);
 	}
 	q->live = false;
@@ -1830,15 +1833,19 @@ rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 int
 rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
 {
+	bool beside;
 	int err;
 
 	rdna2_turn_drop(sc, q, false);	/* the queue is lost: the rest never runs */
 	FE_GATE(sc);
+	mtx_lock(&sc->hq_mtx);
+	beside = rdna2_turn_beside(sc, q);
+	mtx_unlock(&sc->hq_mtx);
 	err = sc->gpu_dead ? EIO : fe_q_reset(sc, q);
 	/* One that failed owes a GPU reset, which is charged (hq_mark_bad). */
 	if (err == 0) {
 		mtx_lock(&sc->hq_mtx);
-		rdna2_kill_note(sc, q);
+		rdna2_kill_note(sc, q, beside);
 		mtx_unlock(&sc->hq_mtx);
 	}
 	FE_UNGATE(sc);

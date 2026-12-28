@@ -94,7 +94,10 @@ bool
 rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
     uint32_t uid_b)
 {
-	return ((jail_a != 0 && jail_a == jail_b) ||
+	/* 0: the client node's own clients, one account a uid (or none known). */
+	if (jail_a == 0 || jail_b == 0)
+		return (jail_a == jail_b && uid_a == uid_b);
+	return (jail_a == jail_b ||
 	    (uid_a != RDNA2_NO_UID && uid_a == uid_b));
 }
 
@@ -170,10 +173,11 @@ recover_ban_app(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
  * that drops others' work must be charged at once). With turns, a queue the
  * hang check found with others waiting behind it is charged at once
  * (rdna2_turn_charge_now); one killed at its turn's limit is an event like
- * any other, and so is a close that kills. hq_mtx.
+ * any other, and so is a close that kills. `beside`: others' work was on the
+ * hardware just before the kill (rdna2_turn_beside). hq_mtx.
  */
 void
-rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
+rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q, bool beside)
 {
 	const sbintime_t now = sbinuptime();
 	int64_t who = q->blame_uid != RDNA2_NO_UID ? uid_tag(q->blame_uid) :
@@ -182,7 +186,7 @@ rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	bool charge, now_due;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	now_due = rdna2_turn_charge_now(sc, q);
+	now_due = rdna2_turn_charge_now(sc, q, beside);
 	if (q->blame == 0)		/* the kernel's or the client node's */
 		return;
 	/* Its entry, else the one longest without an event (0: a free one). */

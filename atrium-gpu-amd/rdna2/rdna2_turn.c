@@ -306,16 +306,14 @@ rdna2_turn_release(struct rdna2_softc *sc, const struct rdna2_hq *q)
 }
 
 /*
- * Must this kill of `q`'s waves be charged at once, not as one of the free
- * ones? When the hang check found it with others waiting, or their work was
- * on the hardware with it (which turns prevent). A kill at the turn's limit
- * is not: the job may only be slow. hq_mtx.
+ * Is another account's work on the hardware with `q`'s? Asked just before the
+ * kill, never after: once q's job is gone the next account's may be written
+ * before the kill is counted. hq_mtx.
  */
 bool
-rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q)
+rdna2_turn_beside(struct rdna2_softc *sc, const struct rdna2_hq *q)
 {
 	struct rdna2_hq *o;
-	bool foreign = false;
 	u_int i;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
@@ -324,10 +322,26 @@ rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q)
 	for (i = 0; i < nitems(sc->hq_live); i++)
 		if ((o = turn_q(sc, i)) != NULL &&
 		    !turn_is(o, q->owner_kind, q->owner) && rdna2_hq_busy(o))
-			foreign = true;
-	if (foreign)
+			return (true);
+	return (false);
+}
+
+/*
+ * Must this kill of `q`'s waves be charged at once, not as one of the free
+ * ones? When the hang check found it with others waiting, or their work was
+ * on the hardware with it (which turns prevent). A kill at the turn's limit
+ * is not: the job may only be slow. hq_mtx.
+ */
+bool
+rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q,
+    bool beside)
+{
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (!sc->turns)
+		return (false);
+	if (beside)
 		sc->turn_foreign++;
-	return (foreign || q->hung);
+	return (beside || q->hung);
 }
 
 /*

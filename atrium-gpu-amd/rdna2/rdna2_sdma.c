@@ -619,6 +619,11 @@ sdma_void_unlanded(struct rdna2_softc *sc)
 		t->spare = !owes;
 		t->spare_lo = seen + 1;
 		t->spare_hi = t->last;
+		if (t->spare)
+			device_printf(sc->dev, "sdma: uid %d's copies %#x to "
+			    "%#x lost to a reset its account did not owe: "
+			    "ECANCELED\n", (int)t->blame_uid, t->spare_lo,
+			    t->spare_hi);
 		/* An earlier range is widened, never dropped: failed, not done. */
 		if (!t->dead)
 			t->dead_lo = seen + 1;

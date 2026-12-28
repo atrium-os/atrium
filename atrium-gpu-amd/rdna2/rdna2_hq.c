@@ -273,9 +273,9 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 		for (u_int c = 0; c < nitems(sc->hq_live); c++) {
 			struct rdna2_hq *vq = sc->hq_live[c];
 
-			if (vq != NULL && vq->ring == q && (blame == 0 ?
-			    vq->blame == 0 : rdna2_same_account(vq->blame,
-			    vq->blame_uid, blame, uid)))
+			if (vq != NULL && vq->ring == q &&
+			    rdna2_same_account(vq->blame, vq->blame_uid, blame,
+			    uid))
 				vq->owes = true;
 		}
 	/* `clients`: the queue's own work stuck it, so its client owes the reset. */
@@ -1083,8 +1083,14 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 		q->lost = false;
 		if ((int32_t)(q->seq - fence) > 0) {
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
-			if (!q->owes)
+			if (!q->owes) {
 				hq_spare(q, fence + 1, q->seq);
+				device_printf(sc->dev, "hq: %u job(s) of uid "
+				    "%d's %s queue lost to a reset its account "
+				    "did not owe: ECANCELED\n", q->seq - fence,
+				    (int)q->blame_uid, q->gfx ? "graphics" :
+				    "compute");
+			}
 		}
 		q->owes = false;
 	}
@@ -1390,7 +1396,7 @@ void
 rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	uint32_t fence = 0;
-	bool killed = false, settled = true, owed = false;
+	bool killed = false, settled = true, owed = false, beside = false;
 	int err = 0, unmap;
 
 	if (q->live && q->gfx)
@@ -1440,6 +1446,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
+		beside = rdna2_turn_beside(sc, q);
 		killed = true;
 		(void)rdna2_rlc_safe_mode(sc, true);
 		grbm_select(sc, 0, 0, 0, 0);
@@ -1474,7 +1481,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 out:
 	/* A reset owed is charged as one; a kill alone counts by itself. */
 	if (killed && !owed)
-		rdna2_kill_note(sc, q);
+		rdna2_kill_note(sc, q, beside);
 	if (q->gfx && sc->gq_owner == q)
 		sc->gq_owner = NULL;
 	if (sc->hq_live[q->slot] == q)

@@ -824,7 +824,9 @@ bool	rdna2_turn_state(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq, int *state);
 void	rdna2_turn_drop(struct rdna2_softc *sc, struct rdna2_hq *q, bool stop);
 void	rdna2_turn_release(struct rdna2_softc *sc, const struct rdna2_hq *q);
-bool	rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q);
+bool	rdna2_turn_beside(struct rdna2_softc *sc, const struct rdna2_hq *q);
+bool	rdna2_turn_charge_now(struct rdna2_softc *sc, const struct rdna2_hq *q,
+	    bool beside);
 int	rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	    uint32_t dw, u_int vmid, uint32_t *seq);		/* hq_mtx */
 int	rdna2_fe_handover(struct rdna2_softc *sc);
@@ -859,7 +861,8 @@ bool	rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid);
 bool	rdna2_mint_paused(struct rdna2_softc *sc);		/* hq_mtx */
 /* q's waves were killed (a hang, or its close) and no GPU reset is owed for
  * it: counted, and past RDNA2_KILL_FREE a minute charged. hq_mtx. */
-void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q);
+void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q,
+	    bool beside);
 /*
  * A copy queue's work hung the copy engine. Reset (wedged false): charged
  * now to the queue's jail and uid, if minted. Wedged: the GFX reset it
@@ -871,7 +874,7 @@ bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
 /* Of a dead one: dropped by a GPU reset another account (or no one) owed? */
 bool	rdna2_hq_spared(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
-/* One account, as bans see it: the same jail, or the same uid. */
+/* One account, as bans see it: the same jail or uid; jail 0 only by both. */
 bool	rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
 	    uint32_t uid_b);
 bool	rdna2_hq_dropped(struct rdna2_softc *sc, struct rdna2_hq *q,

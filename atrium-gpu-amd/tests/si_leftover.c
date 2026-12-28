@@ -103,6 +103,10 @@
  *          with kenv gfx_share 1: the shared ring's last client);
  *   hangother: a graphics queue closed under an endless job, then another
  *          account's: its job runs and it is not charged;
+ *   copyspare: (kenv copy 1, turns 0, turns_test 8) copies of two accounts in
+ *          flight at a GPU reset the first owes: EIO and ECANCELED;
+ *   stopmany: (turns 0) SI_STOPS closes under an endless compute job; counts
+ *          the stops that did not take;
  *   stuckclose: (inject 0x1000000 or 0x2000000; SI_CLOSE_WANT the
  *          RDNA2_GQCLOSE_* bits, 35 or 37) as hangother, but the close
  *          leaves a GPU reset owed: one reset, charged to A alone. With
@@ -1260,7 +1264,8 @@ ring_fail(void)
 	    "was reset", "gpu_resets %ld -> %ld", r0, r1);
 	check(ra == EIO, "ringfail: A's endless job fails", "%s", ra == 0 ?
 	    "DONE" : strerror(ra));
-	check(rb == EIO, "ringfail: B's job, dropped behind it, fails", "%s",
+	check(rb == ECANCELED, "ringfail: B's job, dropped behind it, fails as "
+	    "another account's doing", "%s",
 	    rb == 0 ? "DONE" : strerror(rb));
 	cl_close(&a);
 	cl_close(&b);
@@ -3711,7 +3716,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -5222,6 +5227,175 @@ turn_abab(void)
 		turn_abab_one(v);
 }
 
+/* A failed syncobj keeps its error: a new one, from 0. 0 or an errno. */
+static int
+cl_fresh_so(struct cl *c)
+{
+	close(c->so);
+	return (cl_new_so(c) != 0 ? errno : 0);
+}
+
+#define CS_BO	(16u << 20)
+#define CS_OPS	16			/* 256 MiB a submission */
+
+/* One submission of fills, or EAGAIN while the queue is full. */
+static int
+cs_fill(struct cl *c, uint64_t va)
+{
+	struct atrium_gpu_copy_op o[CS_OPS];
+	struct atrium_gpu_queue_submit sb;
+	struct atrium_gpu_syncobj_point pt;
+	int i;
+
+	memset(o, 0, sizeof(o));
+	for (i = 0; i < CS_OPS; i++) {
+		o[i].op = ATRIUM_GPU_COPY_OP_FILL;
+		o[i].dst_va = va;
+		o[i].size = CS_BO;
+		o[i].value = 0x1d0d5c71u;
+	}
+	memset(&sb, 0, sizeof(sb));
+	memset(&pt, 0, sizeof(pt));
+	sb.struct_size = sizeof(sb);
+	sb.blob_va = (uint64_t)(uintptr_t)o;
+	sb.blob_size = sizeof(o);
+	pt.syncobj_fd = c->so;
+	pt.value = c->value + 1;
+	sb.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	sb.out_dep_count = 1;
+	if (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &sb) != 0)
+		return (errno);
+	c->value++;
+	return (0);
+}
+
+/*
+ * (kenv copy 1, turns 0, turns_test 8) Copies of two accounts are kept in
+ * flight while an endless compute job of the first is closed and its queue
+ * does not stop: one GPU reset, charged to that account. Its own copies read
+ * EIO (the control), the other's ECANCELED, and the other's queue runs on.
+ */
+static void
+copy_spare(void)
+{
+	const uint32_t uid = UID_T + 210;
+	long r0 = dev_sysctl("gpu_resets"), c0 = dev_sysctl("reset_charges");
+	long s0 = dev_sysctl("spared_jobs"), r1, c1, s1;
+	int bo[2] = { -1, -1 }, e[2] = { -1, -1 }, i, r, x, jn = -1, mb, st = 0;
+	int sent[2] = { 0, 0 }, ok;
+	uint64_t va[2] = { 0, 0 };
+	struct timespec t0;
+	struct cl c[2], n;
+	pid_t child;
+
+	for (i = 0, r = 0; i < 2; i++) {	/* 0: the culprit's, 1: B's */
+		cl_none(&c[i]);
+		if (r == 0 && ((c[i].dev = mint_uid(uid + (uint32_t)i)) < 0 ||
+		    cl_open(&c[i], c[i].dev, ATRIUM_GPU_QUEUE_FAMILY_COPY) != 0 ||
+		    (bo[i] = bo_alloc(c[i].dev, CS_BO)) < 0 ||
+		    vm_bind(c[i].dev, c[i].vm, bo[i], 0, &va[i]) != 0))
+			r = errno != 0 ? errno : EINVAL;
+	}
+	fflush(stdout);
+	if (r == 0 && (child = fork()) == 0) {
+		K = &kinds[2];
+		nwg = 16;
+		tc_family = ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+		if (tc_open(&n, uid) != 0 || cl_endless(&n) != 0)
+			_exit(1);
+		usleep(300000);
+		close(n.q);		/* its stop fails: the reset is owed */
+		_exit(0);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (r == 0 && dev_sysctl("gpu_resets") == r0 && ms_since(&t0) < 15000) {
+		for (i = 0; i < 2; i++)
+			while ((x = cs_fill(&c[i], va[i])) == 0)
+				sent[i]++;
+		usleep(1000);
+	}
+	if (r == 0)
+		(void)waitpid(child, &st, 0);
+	/* A value never submitted: the syncobj's error, if a job was lost. */
+	for (i = 0; i < 2 && r == 0; i++) {
+		uint64_t v = c[i].value;
+
+		c[i].value += 1000000;
+		e[i] = cl_wait(&c[i], 5000);
+		c[i].value = v;
+	}
+	mb = mint_err(uid + 1);
+	if (r == 0 && (jn = cl_fresh_so(&c[1])) == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while ((jn = cs_fill(&c[1], va[1])) == EAGAIN &&
+		    ms_since(&t0) < 5000)
+			usleep(1000);
+		if (jn == 0)
+			jn = cl_wait(&c[1], 5000);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	s1 = dev_sysctl("spared_jobs");
+	printf("RESULT: copyspare: setup %d, child %d; %d and %d submissions "
+	    "sent; the culprit's copies %d, B's %d, B's next on that queue %d; "
+	    "gpu_resets +%ld, reset_charges +%ld, spared_jobs +%ld, B's mint "
+	    "%d\n", r, st, sent[0], sent[1], e[0], e[1], jn, r1 - r0, c1 - c0,
+	    s1 - s0, mb);
+	for (i = 0; i < 2; i++) {
+		if (bo[i] >= 0)
+			close(bo[i]);
+		x = c[i].dev;
+		cl_close(&c[i]);
+		if (x >= 0)
+			close(x);
+	}
+	ok = r == 0 && st == 0 && r1 == r0 + 1 && c1 == c0 + 1 && s1 > s0 &&
+	    dev_sysctl("charge_uid") == (long)uid && e[0] == EIO &&
+	    e[1] == ECANCELED && jn == 0 && mb == 0;
+	check(ok, "copies lost to another account's reset read ECANCELED, the "
+	    "culprit's own EIO", NULL);
+	gate("copyspare", ok);
+}
+
+/*
+ * (turns 0) How often does a compute queue not stop under an endless job?
+ * SI_STOPS closes, each by an account of its own. A count, not a pass: each
+ * failure shows as a GPU reset. Ends early at three.
+ */
+static void
+stop_many(void)
+{
+	const char *e = getenv("SI_STOPS");
+	int n = e != NULL ? atoi(e) : 100, i, r = 0;
+	long r0 = dev_sysctl("gpu_resets"), last = r0, now = r0;
+	struct cl a;
+
+	K = &kinds[2];
+	nwg = 16;
+	tc_family = ATRIUM_GPU_QUEUE_FAMILY_COMPUTE;
+	for (i = 0; i < n && now - r0 < 3; i++) {
+		if ((r = tc_open(&a, UID_T + 1000 + (uint32_t)i)) != 0)
+			break;
+		if ((r = cl_endless(&a)) == 0)
+			usleep(5000);
+		tc_close(&a);
+		if (r != 0)
+			break;
+		if ((now = dev_sysctl("gpu_resets")) != last) {
+			printf("RESULT: stopmany: stop %d did not take: a GPU "
+			    "reset\n", i + 1);
+			last = now;
+		}
+	}
+	usleep(1500000);		/* the last stop's reset, if any */
+	now = dev_sysctl("gpu_resets");
+	printf("RESULT: stopmany: %d stops, %ld GPU resets, error %d\n", i,
+	    now - r0, r);
+	check(r == 0 && r0 >= 0 && (i == n || now - r0 >= 3), "stopmany ran",
+	    NULL);
+	gate("stopmany-ran", r == 0 && r0 >= 0 && (i == n || now - r0 >= 3));
+}
+
 /*
  * Work lost to a reset its account did not owe: ECANCELED, counted, nobody of
  * that account charged or banned, and the same queue takes new work.
@@ -5261,7 +5435,8 @@ turn_inno(int asked)
 		jb = cl_wait(&b, 15000);
 		if (!asked)
 			ja = cl_wait(&a, 5000);
-		jn = cl_pass(&b, 1, 0x7a990002u, 1);
+		if ((jn = cl_fresh_so(&b)) == 0)
+			jn = cl_pass(&b, 1, 0x7a990002u, 1);
 	}
 	r1 = dev_sysctl("gpu_resets");
 	c1 = dev_sysctl("reset_charges");
@@ -5900,6 +6075,10 @@ gfx_turn_modes(const char *mode)
 		turn_ceraw();
 	else if (strcmp(mode, "turnabab") == 0)
 		turn_abab();
+	else if (strcmp(mode, "copyspare") == 0)
+		copy_spare();
+	else if (strcmp(mode, "stopmany") == 0)
+		stop_many();
 	else if (strcmp(mode, "turninno") == 0)
 		turn_inno(0);
 	else if (strcmp(mode, "turnasked") == 0)

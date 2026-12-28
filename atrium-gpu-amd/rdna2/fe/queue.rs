@@ -157,14 +157,10 @@ impl QState {
         match state {
             sys::RDNA2_FE_CQ_DONE => Some(0),
             sys::RDNA2_FE_CQ_SPARED => {
-                // Asked once a job (retire pops it), so this counts jobs.
+                // Asked once a job (retire pops it), so this counts jobs. The reset said
+                // whose they are, one line a queue. A closed queue's ECANCELED is not here.
                 // SAFETY: bumps an atomic counter of our live device.
                 unsafe { sys::rdna2_fe_spared(dev.raw()) };
-                println!(
-                    "atrium_gpu_amd_rdna2: fe: {} queue: work {:#x} failed ECANCELED: lost to a reset its account did not owe; the queue runs on",
-                    if self.copy { "copy" } else { "client" },
-                    seq
-                );
                 Some(bindings::ECANCELED as c_int)
             }
             sys::RDNA2_FE_CQ_DEAD => {

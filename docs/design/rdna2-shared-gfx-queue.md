@@ -759,12 +759,19 @@ reset, but 75 of 81 logged kills needed one kill and 6 needed three (the ones
 read were VM faults), so the repeat is not shown to be what fixed it. With
 0x8000 the kernel's clear of the constant engine's RAM works, and without it B
 reads A's words; from an ordinary client IB nothing reached the engine (3 of 3),
-so main has no gap by that route. The dummy page is still not shown either way:
+so main has no gap by that route, and the clear on main
+(branch rdna2-ce-clear) is defence in depth. The dummy page is still not shown either way:
 B's load brought nothing. The failures:
 - `turnreset` wanted `ECANCELED` for a closed job that its own reset had
   dropped; `EIO` is right.
-- Two were the kit's: a check whose helper was missing, and a rule that read the
-  engines halted after a GPU reset with no graphics queue as a fault.
+- One was the kit's: a check whose helper was missing.
+- "After every run" stopped at a run it misread (the engines are halted after a
+  GPU reset with no graphics queue, which is normal) and so hid a real fault:
+  `turnshare` and `turncomporder` counted `turn_foreign` 1 in 6 of 6 runs. A close that
+  killed looked for others' work after the kill, when the next account's job
+  could be written already, and in the runs read the closer was charged and banned at its
+  first kill instead of its fourth. It is now asked just before the kill
+  (`rdna2_turn_beside`).
 - The kernel job that reads GDS's first word failed in one of three runs right
   after GFXOFF (two of three on next42) and landed later in the same run. The
   cause is not known; the driver now logs the step and the error.
@@ -779,9 +786,12 @@ neither charged nor banned, and its queue is not lost, so the app can submit
 again. `EIO` stays for every queue of the account that owed the reset (the same
 jail or uid, as for a ban). A reset nobody is charged for spares everyone but the
 queue that stuck. When the driver cannot tell any more (more than four such
-ranges on one queue) it says `EIO`. Tests: `turninno` (another account's stuck
+ranges on one queue; a copy queue keeps only the newest) it says `EIO`, never the
+reverse. A closed queue's jobs read `ECANCELED` too, as before; those are not
+counted in `spared_jobs`, and the reset's log line names each queue whose jobs are. Tests: `turninno` (another account's stuck
 job), `turnasked` (a reset root asked for), and `turnlost` as the control (one
-account: `EIO`, nothing counted). The copy queues' half has no test yet.
+account: `EIO`, nothing counted). `copyspare` does the same for
+copies, with turns off, the culprit's own copies as its control.
 Review made this a condition of merging. Before `turns` is on by default,
 measure how often the kill alone is enough (its count is logged) and how often an
 innocent app loses. This part is not compiled or run yet.
