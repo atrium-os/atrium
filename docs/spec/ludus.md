@@ -3754,7 +3754,8 @@ started without its level. It now takes the project's `assets/` by the rule
 This is for every app, not games alone. Each thing is opened once, beneath
 the folder before it, and judged by its descriptor, since the workspace can
 change it meanwhile. No open waits any more: a named pipe where a file
-belongs used to hold the Run until someone wrote to it.
+belongs used to hold the Run until someone wrote to it. One Run is read and
+installed at a time, because each holds its project's files in memory.
 
 The SDK registry offers `ludus`; what it reaches comes along.
 
@@ -3764,7 +3765,11 @@ the edge and put it back; and a project is made, built, cooked and handed to
 a stand-in for `atrium-run` by `cargo-atrium` alone. `cargo-atrium`'s own
 tests cover a refused level and a link in place of `assets/`. In a guest,
 `cloud-vm.sh test ludus-launch` puts such a project in a workspace, Runs it
-from the person's command line, and judges the screen.
+from the person's command line, and judges the screen: passed 2026-12-28 in
+a cloud guest at `67c20b78d`, 32 checks in the guest and 12 around it. The
+game and its worker each had a jail and a user of their own, limend gave the
+`dev.` app its scene without more being asked, and the ball rolled off the
+far edge and came back while the up arrow was held.
 
 **Left out**: the press that Artifex's Run asks for is not in that check;
 `recipes/org.atrium.system.sdk-tools` does not build `ludus-cook` yet (it is

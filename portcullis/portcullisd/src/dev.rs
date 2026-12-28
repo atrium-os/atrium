@@ -158,8 +158,12 @@ const NAMES_MAX: usize = 65536;
 /// The names in the folder `fd`, sorted; `None` if it is no folder.
 fn names_in(fd: &OwnedFd, what: &str) -> Result<Option<Vec<String>>, String> {
     let failed = || format!("{what}: {}", std::io::Error::last_os_error());
-    // SAFETY: fdopendir takes a descriptor of ours (a dup), closedir frees
-    // it; a name is read before the next readdir; errno is this thread's.
+    // SAFETY: `d` is a dup of ours alone, and `dp` owns it once fdopendir
+    // has taken it; if it doesn't, we close it. The loop has no early
+    // return, so closedir is reached on every path and frees `dp` once.
+    // An entry readdir returns is valid until the next readdir on `dp`,
+    // and its name, a NUL-terminated string, is copied before that. errno
+    // is this thread's.
     unsafe {
         let d = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
         if d < 0 {
@@ -313,6 +317,9 @@ pub fn install(p: &Prepared) -> Result<PathBuf, String> {
     let key = dev_key()?;
     let tree = Path::new(APPS_DIR).join(&p.id);
     let tmp = Path::new(APPS_DIR).join(format!(".{}.new", p.id));
+    // Root writes here by path, which is safe because nobody else can put
+    // anything, a link least of all, on it: APPS_DIR is root's alone to
+    // write, and everything under `tmp` is made below.
     let _ = fs::remove_dir_all(&tmp);
     let e = |e: std::io::Error| e.to_string();
     fs::create_dir_all(&tmp).map_err(e)?;

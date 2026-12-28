@@ -1131,6 +1131,7 @@ POLICY
         timeout 300 bin/portcullisd-tests dev::tests --test-threads=1 >"$output/portcullisd-tests.txt" 2>&1 3>&- || tests_rc=$?
         check "portcullisd takes a project's assets for a Run, and no link, pipe or excess" "0 3" \
             "$tests_rc $(grep -c '^test dev::tests::.* ok$' "$output/portcullisd-tests.txt" || true)"
+        grep '^test dev::tests::' "$output/portcullisd-tests.txt" | sed 's/^/    /' || true
         # As the person, from their own command line: no press is asked.
         person() {
             /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \

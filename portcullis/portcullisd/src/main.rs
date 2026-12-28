@@ -4005,6 +4005,11 @@ fn handle_run(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 1
     }
 }
 
+/// One Run is read and installed at a time, whoever asks: each holds a
+/// project's programs, libraries and assets in memory, and descriptors for
+/// its folders, until it is done.
+static RUNS: Mutex<()> = Mutex::new(());
+
 fn run_dev(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 16], mode: RunMode, shared: &Mutex<Tenants>) -> Result<(Response, Option<OwnedFd>), String> {
     let debug = mode == RunMode::Debug;
     let what = match mode { RunMode::Plain => "Run", RunMode::Debug => "Debug", RunMode::Inspect => "Inspect" };
@@ -4013,6 +4018,7 @@ fn run_dev(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 16],
         Ok(a) => a,
         Err(why) => return refuse(why),
     };
+    let _one = RUNS.lock().unwrap_or_else(|e| e.into_inner());
     let p = match dev::prepare(owner, ws, project) {
         Ok(p) => p,
         Err(why) => return refuse(why),

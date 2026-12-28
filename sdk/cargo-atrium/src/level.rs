@@ -45,6 +45,7 @@ fn clear(dir: &Path) -> Result<(), String> {
 fn cook_with(proj: &Path, cooker: &Path) -> Result<String, String> {
     crate::icon::real_dir(&proj.join("assets"), true)?;
     let (cooked, cooking, replaced) = (proj.join(COOKED), proj.join(COOKING), proj.join(REPLACED));
+    let cut_short = [&cooking, &replaced].iter().any(|dir| std::fs::symlink_metadata(dir).is_ok());
     clear(&cooking)?;
     let run = Command::new(cooker).arg(proj.join(SOURCE)).arg(&cooking).output()
         .map_err(|e| format!("{}: {e}", cooker.display()))?;
@@ -65,7 +66,11 @@ fn cook_with(proj: &Path, cooker: &Path) -> Result<String, String> {
     }
     std::fs::rename(&cooking, &cooked).map_err(|e| format!("{}: {e}", cooked.display()))?;
     clear(&replaced)?;
-    Ok(String::from_utf8_lossy(&run.stdout).trim_end().to_string())
+    let said = String::from_utf8_lossy(&run.stdout);
+    Ok(match cut_short {
+        true => format!("an earlier cook of {SOURCE} was cut short; cooked it again\n{}", said.trim_end()),
+        false => said.trim_end().to_string(),
+    })
 }
 
 /// Cook the level of the project in `proj`, if it has one.
@@ -112,9 +117,9 @@ mod tests {
         let proj = d.join("game");
         std::fs::create_dir_all(proj.join("assets/.level.new/assets")).unwrap();
         std::fs::write(proj.join("assets/.level.new/assets/stale"), "x").unwrap();
-        for text in ["one", "two"] {
+        for (text, first) in [("one", "an earlier cook of level.toml was cut short; cooked it again"), ("two", "cooked 1 models")] {
             std::fs::write(proj.join(SOURCE), text).unwrap();
-            assert_eq!(cook_with(&proj, &cooker).unwrap(), "cooked 1 models");
+            assert_eq!(cook_with(&proj, &cooker).unwrap().lines().next(), Some(first));
             assert_eq!(std::fs::read_to_string(proj.join("assets/level/scene.ludus")).unwrap(), text);
         }
         std::fs::write(proj.join(SOURCE), "bad").unwrap();
