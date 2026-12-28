@@ -5878,14 +5878,14 @@ mod first_cell {
         assert_eq!(w.call(own, Method::ThreadReadFaults, &[]), 0);
         assert_eq!(image(&w)[..3], [0, 0, 0xfeed]);
         // How long threads ran on a SchedContext, what is left of its
-        // budget, how often nothing was and what nobody owes: four
-        // words. Nothing has run on this one.
+        // budget, how often nothing was, what nobody owes and its
+        // place in a pair: five words. Nothing has run on this one.
         assert_eq!(
             w.call(own, Method::SchedContextConsumed, &[]),
             error(Error::BadMethod)
         );
         assert_eq!(w.call(sched, Method::SchedContextConsumed, &[]), 0);
-        assert_eq!(image(&w)[..5], [0, 0, 0, 0, 0xfeed]);
+        assert_eq!(image(&w)[..6], [0, 0, 0, 0, 0, 0xfeed]);
         // Nothing to whoever may not read it.
         let deaf = w.free(1)[0];
         let words = [root(sched), u64::from(deaf), send];
@@ -6732,13 +6732,14 @@ mod first_cell {
     #[test]
     fn a_thread_goes_on_on_its_second_budget_when_the_first_ends() {
         use columen_abi::arguments::NO_SLOT;
-        use columen_abi::ObjectType;
+        use columen_abi::{pair, ObjectType};
         use columen_kernel::given;
         let mut w = runs();
         let first = w.cell.thread;
+        let own = w.thread_slot();
         let block = w.cell.from;
-        let slots = w.free(3);
-        let (thread, sched, more) = (slots[0], slots[1], slots[2]);
+        let slots = w.free(4);
+        let (thread, sched, more, page) = (slots[0], slots[1], slots[2], slots[3]);
         let control = (0..1 << 12)
             .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
             .unwrap();
@@ -6748,6 +6749,7 @@ mod first_cell {
             (ObjectType::Thread, thread),
             (ObjectType::SchedContext, sched),
             (ObjectType::SchedContext, more),
+            (ObjectType::Frame, page),
         ] {
             let made = [u64::from(kind.0.raw()), 0, root(kind.1)];
             assert_eq!(w.call(block, Method::UntypedRetype, &made), 0);
@@ -6769,7 +6771,22 @@ mod first_cell {
             assert_eq!(w.call(thread, method, &words), 0);
         }
         assert_eq!(link(&mut w, sched, root(sched)), error(Error::BadArgument));
+        // Which of a pair each is, in the last word of what is said
+        // of its time.
+        assert_eq!(w.call(own, Method::ThreadSetIpcBuffer, &[root(page)]), 0);
+        let places = |w: &mut Runs| {
+            let page = cap(&w.b, page).unwrap().object;
+            let body = page.body(w.b.kernel.mem()).unwrap().raw();
+            let at = body + (u64::from(columen_abi::buffer::MESSAGE) + 4) * 8;
+            [sched, more].map(|slot| {
+                w.m.memory.put_words(at, &[0xfeed]);
+                assert_eq!(w.call(slot, Method::SchedContextConsumed, &[]), 0);
+                w.m.memory.load(at)
+            })
+        };
+        assert_eq!(places(&mut w), [pair::NONE; 2]);
         assert_eq!(link(&mut w, sched, root(more)), 0);
+        assert_eq!(places(&mut w), [pair::FIRST, pair::SECOND]);
         assert_eq!(link(&mut w, more, root(sched)), error(Error::AlreadyMapped));
         assert_eq!(link(&mut w, more, NO_SLOT), error(Error::BadArgument));
         let unbound = w.call(more, Method::SchedContextUnbind, &[]);
@@ -6806,6 +6823,7 @@ mod first_cell {
         assert_eq!(w.b.kernel.sched_of(spins), Ok(Some(times[0])));
         assert_eq!(link(&mut w, sched, NO_SLOT), 0);
         assert_eq!(w.b.kernel.second_of(times[0]), Ok(None));
+        assert_eq!(places(&mut w), [pair::NONE; 2]);
         assert!(w.b.kernel.filled_at(times[1]).unwrap().is_some());
     }
 

@@ -1035,7 +1035,7 @@ Every blocking trap takes a timeout.
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3), `SetSecond` (the SchedContext a thread goes on on when its own is used up, §8.4) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (a level up to the most of a thread that is named beside it, §8.3), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
-| SchedContext | `Consumed` (needs the read right; four words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
+| SchedContext | `Consumed` (needs the read right; five words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | Reply | `Meeting` (the number of the meeting its caller came by, or 0 if it holds none), `Lost` (how many callers it let go without an answer); both need the read right (§6.2c) |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
@@ -3525,12 +3525,13 @@ type is added.
    their own, or takes the calls and answers in its own order.
 10. **What a thread waited for its core puts no later period off** (step 3, review finding
    C-SC-1): a period starts when the thread became ready, §8.2 point 4.
-11. **`SchedContext.Consumed`** (step 4), with the read right, writes four words at the
+11. **`SchedContext.Consumed`** (step 4), with the read right, writes five words at the
    start of the message area of the caller's message buffer (`NotConfigured` without one):
    how many counts of the time counter threads have run on the context since it was made;
    how many are left of its budget now; how many times nothing was left of a budget,
-   because it was run, was owed, or was taken by other words for it; and how many were run
-   past its budgets that nobody owes (§8.2, point 3a). In the first two is
+   because it was run, was owed, or was taken by other words for it; how many were run
+   past its budgets that nobody owes (§8.2, point 3a); and its place in a pair (§8.4): 0 in
+   none, 1 the first, 2 the second. In the first two is
    also what a thread that a core runs on it at this moment has used since that core last
    counted; an interrupt that core is in at that moment comes off again when it is over.
    So a later answer can be less than an earlier one, by what interrupts took on the
@@ -3642,6 +3643,18 @@ shared thread instead. No object type is added.
 two cores, and for a second named as the first of a link to end; `AlreadyMapped` for everything
 else in point 10, for a `Configure` that would move one of a pair to another core, and where a
 second is to be bound or made a reserve. To end a link that is not there is no error.
+
+**Whether two are still a pair** can be asked, since the kernel ends a link by itself (points 8
+and 9): `SchedContext.Consumed` on either says its place. The answer holds for the moment of
+the call.
+
+**Words and level by two calls.** There is no call that sets a budget and a level in one step,
+because it is not needed for admission: an order in which nothing between the two calls is more
+than both the old and the new always exists where the budget and its share of the period move
+the same way. What goes down goes down first; where both go up, either may be first. Whoever counts
+the heavier of the old and the new until both are through has counted every state between. Where the
+budget goes up and the share goes down, or the other way round, the words go by way of the smaller of
+both, or by a budget of nought.
 
 **True in every state of the model:** a core counts a thread's time to the current one of its
 pair and to nothing else; no thread is held while something is left of either, unless the first has

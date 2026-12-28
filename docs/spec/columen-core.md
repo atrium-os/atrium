@@ -1580,7 +1580,8 @@ That is why a plant that charges the bound context changes nothing.
   context whose budget was taken while the thread ran. `sched::EMPTIED` (48 bits of word 13)
   counts in `wait_for_period`, which every way of being out of time goes through, and where a
   budget ends with its period. A SchedContext's 16 words are all used now.
-- **`consumed`** goes through the cores, 64 at most, for those that count on the context.
+- **`consumed`** goes through the cores, 64 at most, for those that count on the context. It also
+  says whether the context is the first or the second of a pair (kernel spec §8.4).
 - **In the model** the same, with `ready_at` set at the end of a call; every state of the
   walk with budgets is asked that no period starts before the one before it has ended.
 

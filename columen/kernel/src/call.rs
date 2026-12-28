@@ -17,7 +17,7 @@ use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
 use columen_abi::x86_64::OUTSIDE_ERROR;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
 use columen_abi::{
-    buffer, fault, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
+    buffer, fault, pair, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
     Transfer, Trap, FAULT_REPORT,
 };
 use columen_core::{
@@ -603,8 +603,13 @@ fn invoke_other<M: Mem, H: Hardware>(
             if k.thread_buffer(caller)?.is_none() {
                 return Err(Error::NotConfigured.into());
             }
-            let (ran, left, emptied, forgiven) = k.consumed(on)?;
-            let words = [ran, left, emptied, forgiven];
+            let (ran, left, emptied, forgiven, first) = k.consumed(on)?;
+            let place = match first {
+                None => pair::NONE,
+                Some(true) => pair::FIRST,
+                Some(false) => pair::SECOND,
+            };
+            let words = [ran, left, emptied, forgiven, place];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }
