@@ -479,3 +479,55 @@ for each other thread is enough. The envelope of a change is safe if all changes
 **Owed.** `late`, the time that admission takes and the interrupts, on a real processor; and a check on two cores for C-SC-7:
 short calls without a pause on one, a deadline that makes many calls on the other, and what is charged to it grows.
 **Not on `main` before the kernel's step 3,** a period from the moment of being ready: without it the promise is false.
+
+## 17. The comparison with Laminar (design, 2026-12-28)
+
+How §8 is done, and what is decided from it, said before there are numbers.
+
+**The two sides.** Both are guests of the same Vaahana on the same machine under KVM, with three
+processors each, the guest's memory taken beforehand and nothing else running. On one side Columen
+with its three servers and its cells; on the other the Atrium kernel with Laminar, whose guest first
+says `kern.sched.name` and its build. Runs go in turn, one side and then the other, three each.
+
+**One program's logic for both.** A crate `columen/cells/loads` without a system in it holds the loads:
+what each thread does, how it counts, and how the counts become numbers. A cell and a FreeBSD program are
+thin fronts to it. Both read the same time counter. A thread's own work is counted as the probe
+does it: short steps from one look at the counter to the next are its own, a long one is somebody else's.
+
+| load | threads | what is counted |
+|---|---|---|
+| 1, audio | one with 0.5 ms of work every 2.7 ms, declared (`Deadline`; Laminar's lane); six busy ones | periods not done in time of 10,000; the longest from release to done |
+| 2, a key | on each core one that sleeps 7 to 23 ms, at random from a fixed seed, and works 0.2 ms; beside it two busy ones | from the moment it was to wake to its first step: the middle, the 99th of 100, the longest, of 6,000 |
+| 3, weights | on each core three busy ones with weights 1, 2 and 4, for 20 s | each one's part of its core, and the largest distance from 1/7, 2/7, 4/7 |
+
+**What differs, and how it is dealt with.**
+
+- *Cores.* A time here stays on its core; Laminar moves threads. Loads 2 and 3 run on Laminar twice: as it
+  is, and with every thread held to its core. The second is what compares the choice of the next thread, which is
+  the question; the first is said beside it.
+- *Weights.* Here a weight is the length of the slice. On Laminar they are the `nice` values whose
+  weights in its table come nearest to 1, 2 and 4, and its parts are held against those weights.
+- *The slice.* Load 2 depends on it more than on anything else. It runs here with 4 ms, 2 ms and 1 ms, and
+  the number of switches is said for each, since a short slice is paid with them.
+- *The host.* A third thing runs in each guest before the loads: one thread alone, for five seconds, that
+  notes every step longer than 50 microseconds. What it sees is the host's. A run whose guest saw
+  one of a millisecond or more is made again, on either side, twice at most, and that is said.
+
+**What decides.** Each has to hold in all three runs.
+
+- *Load 1:* a period that is missed here is a fault to be found, not a reason for a picker. The
+  promise of §16 says there is none.
+- *Load 2 is clearly worse* if the 99th is more than twice that of Laminar held to its cores and more than 4 ms
+  above it, with every one of the three slices. If the 1 ms slice alone is good, the slice is the answer, unless its
+  switches take more than 1 of 100 parts of the core.
+- *Load 3 is clearly worse* if a part is more than 5 of 100 away from its weight here and not on Laminar.
+
+If 2 or 3 is clearly worse, a picker is asked of the kernel thread, with the numbers. If neither
+is, the kernel stays as it is. Nearly equal is not worse.
+
+**With the same boots:** one of the smoke script with `COLUMEN_ACCEL=kvm` (§15, two cut callers at the
+first try), and what §16 owes: `late`, how long admission takes, the interrupts' time.
+
+**Checked before any run on that machine:** the counting on a host, with made up counters whose answer is known, a
+missed period and an unfair part among them; both fronts in the software machine, whose numbers say
+nothing. As a control one run has the audio thread undeclared, on both sides: it has to miss.
