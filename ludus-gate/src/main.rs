@@ -52,7 +52,7 @@ const SCENE_BYTES: u64 = 64 << 20;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const O_DIRECTORY: i32 = 0x0002_0000;
 /// The scene's frame, and where the game's window keeps a place for it, in
-/// the window's points (ludus-yard's `window::SCENE_AT`).
+/// the window's points (`ludus::play`'s margins).
 const SCENE: (u32, u32) = (320, 180);
 const SCENE_AT: [f32; 2] = [16.0, 40.0];
 /// How long the compositor is given to put a held frame on its screen.
