@@ -38,7 +38,6 @@ use columen_model::{
 };
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::ops::RangeInclusive;
 
 /// Slots a user can name in each CNode; the kernel's CNode has one more.
 const CN: usize = 7;
@@ -24254,90 +24253,97 @@ fn a_range_taken_back_among_cores_is_busy_until_all_have_answered_and_then_whole
     assert_eq!(by(&mut w, 1, rest), JoinOutcome::Done);
 }
 
+/// Why, which words from the first of a few to the last, and of what.
+type Unjudged = (&'static str, &'static [(u64, u64)], &'static str);
+
 /// The words of which the sweep does not notice nearly every change,
 /// and why it can't: nothing else in the state says what they should
 /// be, or it says so only in part. The list of the design (core spec
 /// §4w) is this one.
-const UNJUDGED: &[(&str, &[RangeInclusive<u64>], &str)] = &[
+const UNJUDGED: &[Unjudged] = &[
     (
         "a stamp may be any of the past",
-        &[2..=2],
+        &[(2, 2)],
         "untyped header, cnode header, frame header, table header, space header, thread header, \
          context header, handler header, device header, domain header, other header",
     ),
     (
         "that the memory was cleared before is said here alone",
-        &[1..=1],
+        &[(1, 1)],
         "untyped header, cnode header, table header, space header, thread header, \
          context header, handler header, device header, domain header, other header",
     ),
     (
         "a control object has no body, and an untyped object's may begin anywhere",
-        &[0..=0],
+        &[(0, 0)],
         "untyped header, other header, device header",
     ),
-    ("how far the memory is clear", &[4..=4], "untyped header"),
-    ("bits the link has no use for", &[4..=4], "device header"),
+    ("how far the memory is clear", &[(4, 4)], "untyped header"),
+    ("bits the link has no use for", &[(4, 4)], "device header"),
     (
         "a table names what it was in when that has gone",
-        &[4..=5],
+        &[(4, 5)],
         "table header",
     ),
-    ("rights may be fewer than those above", &[0..=0], "slot"),
+    ("rights may be fewer than those above", &[(0, 0)], "slot"),
     (
         "depth may be more than the row above and one",
-        &[6..=6],
+        &[(6, 6)],
         "slot",
     ),
-    ("a stamp may be any between two others", &[7..=7], "slot"),
-    ("the trap page is the hardware layer's", &[0..=2], "space"),
-    ("how many ever joined", &[18..=18], "endpoint"),
-    ("counts what was spent", &[48..=48], "handler"),
+    ("a stamp may be any between two others", &[(7, 7)], "slot"),
+    ("the trap page is the hardware layer's", &[(0, 2)], "space"),
+    ("how many ever joined", &[(18, 18)], "endpoint"),
+    ("counts what was spent", &[(48, 48)], "handler"),
     (
         "arrivals are the device's to say",
-        &[5..=5],
+        &[(5, 5)],
         "handler header",
     ),
-    ("bits a program has sent", &[0..=0], "notification"),
-    ("which meeting it was, by number", &[3..=3], "reply"),
-    ("the stamp of a thread that may be gone", &[6..=6], "reply"),
+    ("bits a program has sent", &[(0, 0)], "notification"),
+    ("which meeting it was, by number", &[(3, 3)], "reply"),
+    ("the stamp of a thread that may be gone", &[(6, 6)], "reply"),
     (
         "what the owner set: a budget, a period, a level",
-        &[0..=1, 12..=13],
+        &[(0, 1), (12, 13)],
         "context",
     ),
     (
         "what time has done to it: what is left, when it ends, what it owes and ran",
-        &[2..=5, 10..=10, 14..=15],
+        &[(2, 5), (10, 10), (14, 15)],
         "context",
     ),
     (
         "what it waits with is read when it is met: names, gifts, the message",
-        &[102..=115, 125..=132],
+        &[(102, 115), (125, 132)],
         "thread",
     ),
     (
         "until when it waits, and the order of two alike",
-        &[118..=119],
+        &[(118, 119)],
         "thread",
     ),
-    ("the core it was on last", &[120..=120], "thread"),
-    ("when it joined a queue", &[124..=124, 139..=139], "thread"),
-    ("started or not is the owner's word", &[98..=98], "thread"),
-    ("its level is one up to its most", &[135..=135], "thread"),
-    ("place in a queue it may have left", &[136..=138], "thread"),
-    ("who has yet to answer", &[0..=2], "core"),
-    ("a yes or a no", &[3..=3, 14..=14, 34..=34], "core"),
+    ("the core it was on last", &[(120, 120)], "thread"),
+    (
+        "when it joined a queue",
+        &[(124, 124), (139, 139)],
+        "thread",
+    ),
+    ("started or not is the owner's word", &[(98, 98)], "thread"),
+    ("its level is one up to its most", &[(135, 135)], "thread"),
+    ("place in a queue it may have left", &[(136, 138)], "thread"),
+    ("who has yet to answer", &[(0, 2)], "core"),
+    ("a yes or a no", &[(3, 3), (14, 14), (34, 34)], "core"),
     (
         "counts and times of the clock",
-        &[13..=13, 18..=18, 21..=23, 25..=33, 37..=38],
+        &[(13, 13), (18, 18), (21, 23), (25, 33), (37, 38)],
         "core",
     ),
-    ("where the next vector is looked for", &[15..=15], "core"),
-    ("where what was taken away had been", &[171..=172], "core"),
+    ("where the next vector is looked for", &[(15, 15)], "core"),
+    ("where what was taken away had been", &[(171, 172)], "core"),
     (
         "a vector's last handler may be gone",
-        &[200..=200, 202..=202],
+        &[(200, 200), (202, 202)],
         "core",
     ),
 ];
@@ -24358,7 +24364,7 @@ fn the_design_lists_the_sweeps_rules_and_what_it_cannot_judge() {
     let words = UNJUDGED.iter().map(|(why, words, whats)| {
         let words: Vec<String> = words
             .iter()
-            .map(|w| match (w.start(), w.end()) {
+            .map(|w| match w {
                 (a, b) if a == b => a.to_string(),
                 (a, b) => format!("{a} to {b}"),
             })
@@ -24415,7 +24421,8 @@ fn a_changed_word_of_the_state_is_noticed_by_the_sweep() {
     for ((what, word), (noticed, missed, bits)) in &seen {
         println!("{what} {word}: {noticed}/{missed} {bits:x}");
         let listed = UNJUDGED.iter().any(|(_, words, whats)| {
-            words.iter().any(|w| w.contains(word)) && whats.split(", ").any(|w| w == *what)
+            words.iter().any(|(a, b)| (a..=b).contains(&word))
+                && whats.split(", ").any(|w| w == *what)
         });
         // One in twenty: a bit that says nothing, or one that says
         // something the state may well be.

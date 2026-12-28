@@ -1776,7 +1776,7 @@ What it asks, by the names in `Rule`:
 
 **How the sweep itself is checked.** The comparison with the model runs it after every step of its
 random walks, where it finds nothing. `a_changed_word_of_the_state_is_noticed_by_the_sweep` changes
-one bit of one word after each step of six of those walks, about 400,000 times, sweeps, and puts the
+one bit of one word after each step of six of those walks, several hundred thousand times, sweeps, and puts the
 word back. Where a header or a slot has a check over its words, half of the changes come with a check
 that goes with them, so that only the rest of the state can tell. Each rule must be the one that
 notices something. A word of which more than one change in twenty goes unnoticed must be in the list
@@ -1785,8 +1785,8 @@ compares this section with both.
 
 | what it can't judge | words | of |
 |---|---|---|
-| a stamp may be any of the past | 2 |  u n t y p e d  h e a d e r ,  c n o d e  h e a d e r ,  f r a m e  h e a d e r ,  t a b l e  h e a d e r ,  s p a c e  h e a d e r ,  t h r e a d  h e a d e r ,   c o n t e x t  h e a d e r ,  h a n d l e r  h e a d e r ,  d e v i c e  h e a d e r ,  d o m a i n  h e a d e r ,  o t h e r  h e a d e r  |
-| that the memory was cleared before is said here alone | 1 |  u n t y p e d  h e a d e r ,  c n o d e  h e a d e r ,  t a b l e  h e a d e r ,  s p a c e  h e a d e r ,  t h r e a d  h e a d e r ,   c o n t e x t  h e a d e r ,  h a n d l e r  h e a d e r ,  d e v i c e  h e a d e r ,  d o m a i n  h e a d e r ,  o t h e r  h e a d e r  |
+| a stamp may be any of the past | 2 | untyped header, cnode header, frame header, table header, space header, thread header, context header, handler header, device header, domain header, other header |
+| that the memory was cleared before is said here alone | 1 | untyped header, cnode header, table header, space header, thread header, context header, handler header, device header, domain header, other header |
 | a control object has no body, and an untyped object's may begin anywhere | 0 | untyped header, other header, device header |
 | how far the memory is clear | 4 | untyped header |
 | bits the link has no use for | 4 | device header |
