@@ -81,6 +81,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-open"
+version = "0.1.0"
+dependencies = [
+ "atrium-fdpass",
+ "libc",
+]
+
+[[package]]
 name = "atrium-types"
 version = "0.1.0"
 
@@ -652,6 +660,7 @@ dependencies = [
  "aqueduct",
  "atrium-chrome",
  "atrium-links",
+ "atrium-open",
  "fresco-client",
  "fresco-protocol",
  "libc",

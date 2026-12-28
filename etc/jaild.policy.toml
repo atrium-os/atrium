@@ -176,6 +176,7 @@ rw_paths = [
     "/atrium/sockets/audio-attribution",
     "/atrium/sockets/audio-gamemode", # choragusd / moderamend audio lease socket
     "/atrium/sockets/notify",         # praecod / moderamend DND deferral socket
+    "/atrium/sockets/praeco-alarm",   # praecod's alarm socket (clock.md §5)
     "/var/run/atrium/fresco-gamemode", # frescod / moderamend keep-screen-on & activity socket
     "/var/run/atrium/fresco-stats",    # frescod atomic stutter.json export directory
     "/var/run/atrium/memfed",         # memfed / moderamend tier-weight lease socket
@@ -758,6 +759,11 @@ allowed_keys = [
     "FRESCOD_PEER_ARCA_UI_UID",
     "FRESCOD_PEER_SIGILLUM_UI_UID",
     "FRESCOD_PEER_PORTCULLIS_UID",
+    # praecod: where its socket and frescod's are, and the system services
+    # that post to everyone's shelf (`uid:name`, tabula.md §5).
+    "PRAECO_SOCKET",
+    "PRAECO_FRESCOD_ACTIVATION",
+    "PRAECO_SYSTEM_POSTERS",
 ]
 allowed_prefixes = [
     "ATRIUM_",        # all Atrium-namespaced vars
@@ -800,6 +806,7 @@ allowed_system_uids = [
     65016,   # _lyra: the audio engine, lyrad (lyra-service.sh creates it)
     65017,   # _choragus: the audio policy daemon, choragusd
     65018,   # _tactus: the input service, tactusd (tactus-service.sh creates it)
+    65019,   # _praeco: the notifications service, praecod (tabula.md §5)
     65020,   # _arca: the secret store (docs/spec/arca.md)
     65022,   # _limen: the embed broker, limend (docs/spec/limen.md); choragusd
              # knows it by this uid (--limen-uid) for embedded players' audio tickets
@@ -831,6 +838,7 @@ allowed_system_uids = [
              # monstrator-service.sh creates it)
     # 65041 = _opifex          (opifexd's archive worker, opifex-check: chroot +
     #                           setuid by opifexd itself, no jail; opifex.md §7.2)
+    65039,   # _tabula: the clipboard, tabulad (tabula.md §3)
     65042,   # _opifexsheet: the install sheet, opifex-sheetd (opifex.md §7.1;
              # opifex-sheet-service.sh creates it)
     65044,   # _egress: a `registries` workspace's proxy, nuntius-egress, one
@@ -868,6 +876,7 @@ allowed_system_gids = [
     65016,   # _lyra
     65017,   # _choragus
     65018,   # _tactus
+    65019,   # _praeco
     65020,   # _arca
     65022,   # _limen
     65023,   # _nuntius
@@ -884,6 +893,7 @@ allowed_system_gids = [
     65035,   # _navpage
     65037,   # _navui
     65038,   # _monstrator
+    65039,   # _tabula
     65042,   # _opifexsheet
     65044,   # _egress
     65045,   # _share

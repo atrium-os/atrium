@@ -454,6 +454,14 @@ pub fn bind_slot(comp: &Mutex<fresco_scene_server::window::Compositor>, b: &fres
     }
 }
 
+/// Whether `uid` is a signed-in person's shelf (tabula.md §5): started as
+/// the declared session component, which an app installed under the same id
+/// never is. It draws notifications, and grants its own window's presses.
+pub fn is_shelf(uid: u32) -> bool {
+    let registry = std::env::var("FRESCOD_APP_REGISTRY").unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
+    portcullis_peer::AppRegistry::load(&registry).is_ok_and(|r| r.person_of_component(uid, "org.atrium.forum-shelf").is_some())
+}
+
 /// Forum's uid: FRESCOD_FORUM_UID, else `_forum`'s.
 pub fn forum_uid() -> Option<u32> {
     if let Some(ids) = launcher_peers() {
@@ -655,7 +663,7 @@ pub fn link_old(new: &std::path::Path, old: &std::path::Path) {
 }
 
 /// Serve the activation socket on `path`: `CONSUME` for the uids in
-/// `allowed`, `GRANT` for Forum's uid only; one aqueduct connection per
+/// `allowed`, `GRANT` for Forum's uid and a person's shelf only; one aqueduct connection per
 /// caller, peer uid checked on connect. `focused(window)` answers from
 /// the compositor's focus.
 pub fn serve(path: &std::path::Path, allowed: Callers, focused: Arc<dyn Fn(u32) -> bool + Send + Sync>, comp: Arc<Mutex<fresco_scene_server::window::Compositor>>) -> std::io::Result<()> {
@@ -677,7 +685,7 @@ pub fn serve(path: &std::path::Path, allowed: Callers, focused: Arc<dyn Fn(u32) 
                 eprintln!("frescod: activation socket: no peer uid");
                 continue;
             };
-            let (focused, may_consume, may_grant) = (focused.clone(), allowed.consumers.get(&uid).cloned(), allowed.forum == Some(uid));
+            let (focused, may_consume, may_grant) = (focused.clone(), allowed.consumers.get(&uid).cloned(), allowed.forum == Some(uid) || is_shelf(uid));
             let binder = allowed.binders.contains(&uid).then(|| comp.clone());
             let binders = allowed.binders.clone();
             let all = comp.clone();

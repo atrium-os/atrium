@@ -76,6 +76,22 @@ atrium_platform_resolver()
 	return $_rc
 }
 
+# lyrad mixes and converts (lyra-v1.md §3): sound(4) hands its samples to the
+# card as they are. Cards already found are told so, later ones by their hint.
+atrium_platform_sound()
+{
+	local _n _rc=0
+	kldload -n sound || return 1
+	sysctl hw.snd.vchans_enable=0 > /dev/null || _rc=1
+	for _n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+		kenv "hint.pcm.$_n.bitperfect=1" > /dev/null || _rc=1
+		! sysctl -N "dev.pcm.$_n.bitperfect" > /dev/null 2>&1 ||
+		    sysctl "dev.pcm.$_n.bitperfect=1" > /dev/null || _rc=1
+	done
+	[ $_rc -eq 0 ] || warn "sound(4) still mixes or converts"
+	return $_rc
+}
+
 # A bundle is installed again when the image brings another one. opifex checks
 # its signature and its files, and completes it with this system's libraries.
 atrium_platform_bundles()
@@ -108,6 +124,7 @@ atrium_platform_start()
 	}
 	atrium_platform_jail_files || _rc=1
 	atrium_platform_resolver || _rc=1
+	atrium_platform_sound || _rc=1
 	atrium_platform_bundles || _rc=1
 	return $_rc
 }

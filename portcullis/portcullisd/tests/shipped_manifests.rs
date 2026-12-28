@@ -34,6 +34,10 @@ const MANIFEST_DIRS: &[&str] = &[
     "frescod/etc/services.d",
     "lyra/etc/services.d",
     "choragus/etc/services.d",
+    "monstrator/etc/services.d",
+    "opifex-sheet/etc/services.d",
+    "praeco/etc/services.d",
+    "tabula/etc/services.d",
     "limen/etc/services.d",
     "arca/arcad/etc/services.d",
     "arca/arca-ssh-agent/etc/services.d",
@@ -170,6 +174,32 @@ fn choragusd_manifest_passes_the_shipped_policy() {
     let m = out.manifests.iter().find(|m| m.name == "atrium-choragusd").expect("atrium-choragusd manifest");
     if let Err(e) = validate_create(&m.to_create_request().unwrap(), &p) {
         panic!("atrium-choragusd: jaild would refuse it: {e:?}");
+    }
+}
+
+/// The services behind the clipboard, notifications and links pass the shipped
+/// policy as they are, under accounts of their own, and none sees the
+/// machine's account files or another service's state.
+#[test]
+fn desktop_service_manifests_pass_the_shipped_policy() {
+    let p = policy();
+    for (dir, name, uid, sockets) in [
+        ("tabula", "atrium-tabulad", 65039, 0),
+        ("praeco", "atrium-praecod", 65019, 2),
+        ("monstrator", "atrium-monstratord", 65038, 0),
+        ("opifex-sheet", "atrium-opifex-sheetd", 65042, 0),
+    ] {
+        let out = load_dir(&repo().join(dir).join("etc/services.d")).unwrap();
+        assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
+        let m = out.manifests.iter().find(|m| m.name == name).expect(name);
+        let req = m.to_create_request().unwrap();
+        if let Err(e) = validate_create(&req, &p) {
+            panic!("{name}: jaild would refuse it: {e:?}");
+        }
+        assert_eq!((m.exec.as_ref().map(|e| e.uid), m.sockets.len()), (Some(uid), sockets), "{name}");
+        for file in ["/etc/passwd", "/etc/pwd.db", "/var/db/arca", "/var/db/choragus", "/atrium/sockets/lyrad"] {
+            assert!(!req.mounts.iter().any(|mount| Path::new(file).starts_with(&mount.source)), "{name} would see {file}");
+        }
     }
 }
 
