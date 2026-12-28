@@ -118,6 +118,10 @@ pub trait Show {
     fn speaks(&self) -> Option<(RawFd, bool)> {
         None
     }
+    /// Whether the window has gone, which the next frame will fail with.
+    fn lost(&self) -> bool {
+        false
+    }
     /// Take what there is of that word, without waiting for more.
     fn listen(&mut self) {}
 }
@@ -350,6 +354,7 @@ pub fn serve_shown<D: Device>(
                 },
                 // A question about the scene, so one that cannot be answered
                 // leaves the scene as it is too.
+                PICK if show.lost() => Err("unavailable"),
                 PICK => {
                     let (width, height) = renderer.device().extent();
                     match p.as_chunks::<4>() {

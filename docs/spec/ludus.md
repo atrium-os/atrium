@@ -3601,7 +3601,12 @@ Now the worker passes them on, and answers what lies at a point.
   a game opens a link or takes a paste from a press in its own window.
 
 What the owner learns is what the player did in a window embedded in its
-own, with its keys. It learns nothing of other windows.
+own, with its keys. It learns nothing of other windows. That holds because a
+worker serves one owner for its whole life and opens one window, for that
+owner: **a worker must never show a window for another owner.** The
+compositor sends a window nothing while the seat is locked; the worker does
+not rely on it, and drops what is typed or clicked while its window is
+hidden, telling the owner *lost*.
 
 The worker now waits on the compositor's connection as well as the owner's,
 so it also follows a new window size while nothing moves. If its window goes
@@ -3615,11 +3620,13 @@ accepted, by the ray and the triangle test of the reference renderer
 (`Session::pick`), with each mesh's box tested first so that one ray needs
 no hierarchy. A cut-out surface is passed through where it is cut away, and
 a blended one where it is wholly clear; elsewhere a pane is what is picked,
-where `primary_at` looks through it, because a person who clicks a window
-means the window. Particles are nothing. On a 4-core cloud host, busy with a
+where `primary_at` looks through it: `primary_at` is what the renderer's
+opaque pass is checked against, and a person who clicks a window pane means
+the pane. Particles are nothing. On a 4-core cloud host, busy with a
 build (not a product number), a pick took 0.7 ms among 10,000 rows of a
 batch and 8 ms, 17 at most, with the ray through 917,504 triangles; the
-worker draws nothing meanwhile, so a pick is for a click. A question that cannot be answered
+worker draws nothing meanwhile, so `Game::pick` refuses a seventeenth pick
+between two frames. A worker whose window has gone answers `unavailable`. A question that cannot be answered
 leaves the scene as it was.
 
 **In the runtime.** `Game::listen` asks, `Game::hear` takes what has come

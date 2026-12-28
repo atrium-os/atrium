@@ -202,6 +202,9 @@ impl Show for Out {
     fn speaks(&self) -> Option<(RawFd, bool)> {
         self.display.as_ref()?.speaks()
     }
+    fn lost(&self) -> bool {
+        self.display.as_ref().is_some_and(Show::lost)
+    }
     fn listen(&mut self) {
         if let Some(display) = self.display.as_mut() {
             display.listen();

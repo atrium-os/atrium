@@ -292,6 +292,22 @@ fn an_owner_that_asks_is_told_what_the_player_does_in_the_frames_pixels_a_batch_
     owner.send(INPUT, 0, &[]);
     assert_eq!(owner.batch().len(), MAX_INPUT_BATCH);
 
+    // While the window is hidden, as it is when the seat is locked, nothing
+    // done there is told; the owner learns that it holds nothing.
+    loop {
+        owner.send(INPUT, 0, &[]);
+        if owner.batch().last() == Some(&key_told(199)) {
+            break;
+        }
+    }
+    let seen = |visible| {
+        let event = fresco_protocol::WindowVisibilityChangedEvent { window_id: WINDOW, visible };
+        (control::EV_WINDOW_VISIBILITY_CHANGED, fresco_protocol::encode(&event).unwrap())
+    };
+    compositor.play(vec![seen(false), key(7), press(1.0, 1.0, true), motion(WINDOW, 1.0, 1.0), seen(true), key(8)]);
+    owner.send(INPUT, 0, &[]);
+    assert_eq!(owner.events(2), [Input::Lost, key_told(8)]);
+
     // The scene was no part of all this.
     owner.place(0.25);
     owner.commit().unwrap();
@@ -312,6 +328,8 @@ fn a_window_that_goes_ends_the_worker_at_its_next_frame_and_not_before() {
         // An owner with nothing to show is served on, and may leave.
         owner.ask(STATS, &[]).unwrap();
         owner.ask(STATS, &[]).unwrap();
+        // A question about the picture hears that there is none any more.
+        assert_eq!(owner.ask(PICK, &[0; 8]), Err("unavailable".into()));
         if frame_after {
             owner.place(0.25);
             owner.commit().unwrap();

@@ -258,6 +258,14 @@ fn a_pick_finds_the_entity_a_level_put_there_and_the_row_of_a_batch() {
     let was = seen_at(&game, Vec3::new(0.0, 3.0, 0.0), 320.0, 180.0);
     assert_eq!(game.pick(was).unwrap(), None);
     assert!(game.pick(Vec2::new(-1.0, 0.0)).is_err(), "a point outside the picture");
+    // So many picks a frame and no more, until the next.
+    game.frame().unwrap();
+    for _ in 0..ludus::MAX_PICKS {
+        game.pick(centre).unwrap();
+    }
+    assert!(game.pick(centre).is_err());
+    game.frame().unwrap();
+    assert!(game.pick(centre).is_ok());
     game.quit().unwrap();
 }
 
@@ -885,7 +893,13 @@ fn a_pick_finds_a_rig_where_its_pose_puts_it() {
     let picks: Vec<bool> = (0..180u16)
         .step_by(6)
         .flat_map(|y| (0..320u16).step_by(4).map(move |x| Vec2::new(f32::from(x) + 0.5, f32::from(y) + 0.5)))
-        .map(|at| game.pick(at).unwrap().is_some_and(|(entity, _)| entity == rig))
+        .enumerate()
+        .map(|(i, at)| {
+            if i % 16 == 0 {
+                game.frame().unwrap();
+            }
+            game.pick(at).unwrap().is_some_and(|(entity, _)| entity == rig)
+        })
         .collect();
     game.quit().unwrap();
     // The worker's own picture of it, at the same pixels.

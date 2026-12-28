@@ -160,9 +160,12 @@ impl Player {
     }
 }
 
+/// The clicks answered in one look; more in a frame are no person's.
+const MAX_CLICKS: usize = 4;
+
 /// Say what the player clicked, by the level's name for it.
 fn say_clicked(game: &mut Game, clicks: &[Vec2]) -> Result<(), String> {
-    for at in clicks {
+    for at in clicks.iter().take(MAX_CLICKS) {
         let on = game.pick(*at).map_err(|e| e.to_string())?.map(|(entity, _)| entity);
         let world = game.app.world();
         let name = match on.map(|on| (world.get::<Name>(on), world.get::<Row>(on))) {
@@ -600,10 +603,10 @@ fn run() -> Result<(), String> {
         // whatever a script holds.
         if let Some(window) = window.as_mut() {
             let (_, clicks, closed) = player.look(&mut game, window)?;
-            say_clicked(&mut game, &clicks)?;
             if closed {
                 break;
             }
+            say_clicked(&mut game, &clicks)?;
             // A worker that is gone cannot be drawn to; limend says so.
             if let Some(parent) = limend.as_mut() {
                 use limen::proto::ParentEvent;

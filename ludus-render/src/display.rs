@@ -77,8 +77,14 @@ pub struct Display {
     /// The window's size in points, which pointer places are in.
     points: (f32, f32),
     input: Queue,
-    /// Some of what the compositor said was left for the next turn, or may
-    /// have been read behind an answer: not to be waited for on the socket.
+    /// The window is not on the screen: another covers it, or the seat is
+    /// locked. What is typed then is not the owner's to hear.
+    hidden: bool,
+    /// Whether to look again without waiting on the socket. Set when the
+    /// display opens, when a turn was cut short at `EVENTS_A_TURN`, and
+    /// when a turn ended with a question to the compositor, whose answer
+    /// may have been read with events behind it. Cleared by a turn that
+    /// found nothing left.
     more: bool,
     /// Why the window went, found while no frame was being shown. The next
     /// frame fails with it; an owner with none to show may still leave in
@@ -151,7 +157,7 @@ impl Display {
             return Err(invalid("the compositor gave an impossible window extent"));
         }
         conn.set_read_timeout(Some(WAIT))?;
-        Ok((Self { conn, window, frame: (width, height), extent, points, input: Queue::default(), more: true, gone: None, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), parts: Default::default() }, token))
+        Ok((Self { conn, window, frame: (width, height), extent, points, input: Queue::default(), hidden: false, more: true, gone: None, installed: false, way: Way::Untried, patience: WAIT, bytes: Vec::new(), parts: Default::default() }, token))
     }
 
     fn texture_node(&mut self) -> io::Result<()> {
@@ -190,6 +196,14 @@ impl Display {
                 self.extent = (buffer_width, buffer_height);
                 self.points = (width, height);
             }
+            Event::VisibilityChanged { window_id, visible } if window_id == self.window => {
+                self.hidden = !visible;
+                if self.hidden {
+                    self.input.note(Input::Lost);
+                }
+            }
+            Event::PointerMotion { .. } | Event::PointerButton { .. } | Event::PointerScroll { .. } | Event::Key { .. }
+                if self.hidden => {}
             // The tokens that come with a press or a key are the window's
             // own, and are not told to the owner.
             Event::PointerMotion { window_id, x, y } if window_id == self.window => {
@@ -417,6 +431,9 @@ impl Show for Display {
     }
     fn speaks(&self) -> Option<(RawFd, bool)> {
         self.gone.is_none().then(|| (self.conn.as_raw_fd(), self.more))
+    }
+    fn lost(&self) -> bool {
+        self.gone.is_some()
     }
     fn listen(&mut self) {
         if let Err(why) = self.events() {

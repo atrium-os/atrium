@@ -35,6 +35,9 @@ use ludus_scene::{Camera, Placement};
 pub use level::Level;
 pub use ludus_scene::index::{self, Index};
 pub use ludus_scene::Scene;
+/// The most [`Game::pick`]s a game may make between two frames: each waits
+/// for the worker, which draws nothing meanwhile.
+pub const MAX_PICKS: u32 = 16;
 /// One thing the player did over the scene.
 pub use ludus_scene::Input as Heard;
 pub use physics::{Body, Physics};
@@ -388,6 +391,8 @@ pub struct Link {
     fault: Option<String>,
     /// Each batch's rows as the worker has them.
     batches: HashMap<ludus_scene::Batch, Vec<ludus_scene::Row>>,
+    /// Picks made since the last frame.
+    picks: u32,
     /// Something is staged that no frame has committed yet.
     staged: bool,
     /// Rows sent, in all.
@@ -604,6 +609,7 @@ impl Game {
             view: None,
             fault: None,
             batches: HashMap::new(),
+            picks: 0,
             staged: false,
             rows: 0,
             joints: 0,
@@ -647,6 +653,7 @@ impl Game {
             self.settle()?;
         }
         self.app.update();
+        self.link_mut().picks = 0;
         link_fault(self.link())
     }
 
@@ -681,10 +688,15 @@ impl Game {
     /// The entity seen at a point of the picture, in pixels, as of the last
     /// frame, and its distance from the eye in metres. A blended surface is
     /// seen where it is not wholly clear; particles are not. The worker is
-    /// asked, and answers before it draws on: for a click, not for every
-    /// frame of a play.
+    /// asked, and answers before it draws on, so past [`MAX_PICKS`] between
+    /// two frames it is an error, and the scene goes on.
     pub fn pick(&mut self, at: Vec2) -> Result<Option<(Entity, f32)>, ludus_scene::Error> {
-        let Some(hit) = self.link_mut().scene.pick(at.x, at.y)? else { return Ok(None) };
+        let link = &mut *self.link_mut();
+        if link.picks >= MAX_PICKS {
+            return Err(ludus_scene::Error::Refused("too many picks in one frame".into()));
+        }
+        link.picks += 1;
+        let Some(hit) = link.scene.pick(at.x, at.y)? else { return Ok(None) };
         let world = self.app.world_mut();
         let mut drawn = world.query::<(Entity, Option<&Drawn>, Option<&Row>, Option<&Rig>)>();
         let found = drawn.iter(world).find(|(_, drawn, row, rig)| {
