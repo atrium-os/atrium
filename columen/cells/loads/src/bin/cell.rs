@@ -94,7 +94,7 @@ mod program {
             core: 0,
             weight: 1,
         };
-        let off = run(&machine, (number, thread), span, &mut notes);
+        let counted = run(&machine, (number, thread), span, &mut notes);
 
         machine.sleep(end.saturating_add(span.counts(AFTER)));
         for some in notes.pairs().chunks(calls::MOST) {
@@ -105,7 +105,7 @@ mod program {
             let words = words.get(..some.len().checked_mul(2)?)?;
             say(calls::NOTES, words)?;
         }
-        say(calls::OVER, &[off, notes.lost()])?;
+        say(calls::OVER, &[counted.off, notes.lost(), counted.short])?;
         // Until it is ended.
         let _ = ipc::call(&k, nobody, &Message::empty(0), FOREVER);
         None

@@ -10,7 +10,9 @@ use crate::tour::{Noted, PROBE_FILE};
 use crate::{Event, Root};
 use columen_abi::{Rights, SlotAddr, FOREVER};
 use columen_loader::client::New;
-use columen_loads::{calls, Kind, Load, Span, AUDIO, AUDIO_BUDGET, AUDIO_PERIOD, KEY, WEIGHTS};
+use columen_loads::{
+    calls, Kind, Load, Span, AUDIO, AUDIO_BUDGET, AUDIO_PERIOD, IDLE, KEY, TURNS, WEIGHTS,
+};
 use columen_rt::arch::x86_64::counter;
 use columen_rt::cap::{Cap, Endpoint, Sched};
 use columen_rt::ipc::{Incoming, Message};
@@ -24,6 +26,8 @@ const FIRST: u64 = 100;
 /// How long the threads have between the last of them being there and
 /// the start, in microseconds.
 const BEFORE: u64 = 100_000;
+/// The longest slice the scheduler gives, in microseconds.
+const LONGEST: u64 = 10_000;
 /// How long nothing may be heard, in nanoseconds: longer than a load.
 const SILENCE: u64 = 600_000_000_000;
 /// For how long each load runs instead of its own time, in
@@ -54,7 +58,7 @@ const fn way(name: &'static str, load: Load, slice: u64) -> Way {
     }
 }
 
-const WAYS: [Way; 7] = [
+const WAYS: [Way; 9] = [
     way("audio", AUDIO, 4_000),
     // The control: it has to miss.
     Way {
@@ -64,12 +68,14 @@ const WAYS: [Way; 7] = [
     way("key-4ms", KEY, 4_000),
     way("key-2ms", KEY, 2_000),
     way("key-1ms", KEY, 1_000),
-    // The control: first come, first served.
+    // The control: the rules have to find these slices.
     Way {
         forced: true,
         ..way("key-bad", KEY, 100_000)
     },
     way("weights", WEIGHTS, 1_000),
+    way("turns", TURNS, 1_000),
+    way("idle", IDLE, 4_000),
 ];
 
 const NEW: New = New {
@@ -116,6 +122,7 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
             .text("run ")
             .text(way.name)
             .hex(bench.rate)
+            .hex(way.load.millis)
             .say(k.gate);
         let begun = begin(root, &bench, &way);
         let heard = begun.and_then(|()| hear(root, &bench, &way.load));
@@ -157,7 +164,11 @@ fn begin<G: Gate>(root: &Root<'_, Noted<G>>, bench: &Bench, way: &Way) -> Result
             .say(k.gate);
         let cell = FIRST.saturating_add(n);
         let audio = thread.kind == Kind::Audio && way.declared;
-        let slice = span.counts(way.slice.saturating_mul(u64::from(thread.weight)));
+        // The probe is alone on its core: the end of a slice is to come
+        // as seldom as it can.
+        let alone = thread.kind == Kind::Stall && !way.forced;
+        let slice = if alone { LONGEST } else { way.slice };
+        let slice = span.counts(slice.saturating_mul(u64::from(thread.weight)));
         let (class, words) = if audio {
             let words = (span.counts(AUDIO_BUDGET), span.counts(AUDIO_PERIOD));
             (Class::Deadline, words)
@@ -258,9 +269,9 @@ fn hear<G: Gate>(root: &mut Root<'_, Noted<G>>, bench: &Bench, load: &Load) -> R
                 Message::empty(0)
             }
             calls::OVER => {
-                let [off, lost, ..] = heard.first;
+                let [off, lost, short, ..] = heard.first;
                 let line = Line::new().text("t").hex(number);
-                line.hex(off).hex(lost).say(k.gate);
+                line.hex(off).hex(lost).hex(short).say(k.gate);
                 over |= 1 << number;
                 Message::empty(0)
             }

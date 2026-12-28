@@ -58,8 +58,8 @@ fn noted(machine: &Made, kind: Kind, end: u64) -> (Vec<(u64, u64)>, u64) {
         start: 1000,
         end: 1000 + end,
     };
-    let off = run(machine, (3, thread(kind, 0, 1)), span, &mut room);
-    assert_eq!(room.lost(), 0);
+    let Counted { off, short } = run(machine, (3, thread(kind, 0, 1)), span, &mut room);
+    assert_eq!((room.lost(), short), (0, 0));
     (room.pairs().to_vec(), off)
 }
 
@@ -129,6 +129,31 @@ fn the_stall_probe_notes_long_steps_alone() {
 }
 
 #[test]
+fn turns_are_noted_from_look_to_look() {
+    let away = [(3000, 3030), (5000, 9000)];
+    let (pairs, off) = noted(&Made::of(0, &away), Kind::Turns, 100_000);
+    assert_eq!(pairs, [(1999, 31), (3999, 4001)]);
+    assert_eq!(off, 2);
+}
+
+#[test]
+fn short_steps_are_counted_and_its_own() {
+    // One of 21 and one of 13; one of 5 is nothing.
+    let away = [(3000, 3019), (5000, 5012), (7000, 7004), (8000, 8030)];
+    let machine = Made::of(0, &away);
+    let mut pairs = [(0, 0); 8];
+    let mut room = Room::over(&mut pairs);
+    let span = Span {
+        rate: 1_000_000,
+        start: 1000,
+        end: 201_000,
+    };
+    let counted = run(&machine, (0, thread(Kind::Busy, 0, 1)), span, &mut room);
+    assert_eq!(counted, Counted { off: 1, short: 2 });
+    assert!(room.pairs()[0].1.abs_diff(200_000 - 31) < 3);
+}
+
+#[test]
 fn what_there_is_no_room_for_is_counted() {
     let mut pairs = [(0, 0); 2];
     let mut room = Room::over(&mut pairs);
@@ -142,13 +167,16 @@ fn what_there_is_no_room_for_is_counted() {
 fn the_loads_have_room_and_leave_the_spare_core() {
     for load in LOADS {
         for t in load.threads {
-            assert_eq!(t.kind == Kind::Stall, t.core == SPARE);
+            assert!(t.kind == Kind::Stall || t.core != SPARE);
+            assert!(t.kind != Kind::Stall || t.core == SPARE || load == IDLE);
         }
         let micros = load.millis * 1000;
         assert_eq!(micros % WINDOW, 0);
         let most = load.threads.iter().map(|t| match t.kind {
             Kind::Audio => micros / AUDIO_PERIOD,
             Kind::Key => micros / KEY_SLEEP.0,
+            // Of the shortest slice there is.
+            Kind::Turns => load.millis,
             Kind::Busy | Kind::Stall => micros / WINDOW,
         });
         assert!(most.max().unwrap() < u64::try_from(MOST_NOTES).unwrap());
@@ -160,6 +188,6 @@ fn the_loads_have_room_and_leave_the_spare_core() {
 fn a_kind_is_its_word() {
     let kinds = (0..100).filter_map(|raw| Kind::from_raw(raw).map(|k| (raw, k)));
     let kinds: Vec<_> = kinds.collect();
-    assert_eq!(kinds.len(), 4);
+    assert_eq!(kinds.len(), 5);
     assert!(kinds.iter().all(|(raw, k)| k.raw() == *raw));
 }

@@ -9,8 +9,8 @@
 //! Laminar, without its lane.
 
 use columen_loads::{
-    AUDIO, AUDIO_BUDGET, AUDIO_PERIOD, KEY, Kind, Load, MOST_NOTES, Machine, Room, SPARE, Span,
-    Thread, WEIGHTS, run,
+    AUDIO, AUDIO_BUDGET, AUDIO_PERIOD, Counted, IDLE, KEY, Kind, Load, MOST_NOTES, Machine, Room,
+    SPARE, Span, TURNS, Thread, WEIGHTS, run,
 };
 use columen_rt::arch::x86_64::counter;
 use std::io::{self, Read as _, Write as _};
@@ -28,6 +28,8 @@ struct Way {
     /// Whether a thread stays on the core the table names; else it is
     /// on any that a load uses.
     held: bool,
+    /// Whether Laminar is told to be bad for it ([`BAD`]).
+    bad: bool,
 }
 
 const fn way(name: &'static str, load: Load, declared: bool, held: bool) -> Way {
@@ -36,16 +38,33 @@ const fn way(name: &'static str, load: Load, declared: bool, held: bool) -> Way 
         load,
         declared,
         held,
+        bad: false,
     }
 }
 
-const WAYS: [Way; 6] = [
+const WAYS: [Way; 9] = [
     way("audio", AUDIO, true, true),
     way("audio-undeclared", AUDIO, false, true),
     way("key", KEY, true, true),
     way("key-free", KEY, true, false),
+    // The control: the rules have to find it.
+    Way {
+        bad: true,
+        ..way("key-bad", KEY, true, true)
+    },
     way("weights", WEIGHTS, true, true),
     way("weights-free", WEIGHTS, true, false),
+    way("turns", TURNS, true, true),
+    way("idle", IDLE, true, true),
+];
+
+/// What makes Laminar bad for whoever sleeps: slices of a tenth of a
+/// second, in ticks of the statistics clock (127 in a second), however
+/// many wait, and nobody who wakes comes before the end of one.
+const BAD: [(&str, &str); 3] = [
+    ("kern.sched.slice", "13"),
+    ("kern.sched.slice_min", "13"),
+    ("kern.sched.local_preempt_cooldown", "1000000000"),
 ];
 
 /// The `nice` value for a weight, and what Laminar's table
@@ -139,7 +158,7 @@ fn thread(told: &Told) -> Result<(), Error> {
         return Err("it is there too late".into());
     }
     let number = u64::try_from(told.number)?;
-    let off = run(&machine, (number, thread), told.span, &mut notes);
+    let Counted { off, short } = run(&machine, (number, thread), told.span, &mut notes);
     drop(lane);
     let after = told.span.counts(AFTER);
     machine.sleep(told.span.end.saturating_add(after));
@@ -149,9 +168,43 @@ fn thread(told: &Told) -> Result<(), Error> {
     for (at, length) in notes.pairs() {
         writeln!(out, "s {number:x} {at:x} {length:x}")?;
     }
-    writeln!(out, "t {number:x} {off:x} {:x}", notes.lost())?;
+    writeln!(out, "t {number:x} {off:x} {:x} {short:x}", notes.lost())?;
     out.flush()?;
     Ok(())
+}
+
+/// Give the kernel a value, and have the one it had.
+fn set(name: &str, value: &str) -> Result<String, Error> {
+    let had = sysctl(name)?;
+    let word = format!("{name}={value}");
+    let went = Command::new("sysctl")
+        .arg(&word)
+        .stdout(Stdio::null())
+        .status()?;
+    if !went.success() || sysctl(name)? != value {
+        return Err(format!("not to be set: {word}").into());
+    }
+    Ok(had)
+}
+
+/// Values of the kernel's that go back to what they were.
+struct Changed(Vec<(&'static str, String)>);
+
+impl Changed {
+    fn to(values: &[(&'static str, &str)]) -> Result<Changed, Error> {
+        let mut changed = Changed(Vec::new());
+        for (name, value) in values {
+            changed.0.push((name, set(name, value)?));
+        }
+        Ok(changed)
+    }
+
+    fn back(&mut self) -> Result<(), Error> {
+        while let Some((name, had)) = self.0.pop() {
+            set(name, &had)?;
+        }
+        Ok(())
+    }
 }
 
 /// Processes that do not outlast this one's interest in them.
@@ -181,7 +234,7 @@ fn load(way: usize, rate: u64, millis: Option<u64>, lane: bool) -> Result<(), Er
     span.end = span
         .start
         .saturating_add(span.counts(long.saturating_mul(1000)));
-    println!("run {} {rate:x}", what.name);
+    println!("run {} {rate:x} {long:x}", what.name);
     let mut children = Children(Vec::new());
     for number in 0..what.load.threads.len() {
         let words = [
@@ -242,21 +295,16 @@ fn all(words: &[String]) -> Result<(), Error> {
     let rate = if lane {
         println!("kernel {}", sysctl("kern.version")?.replace('\n', " "));
         // A sleep ends when it is to, and not with others'.
-        let set = ["kern.timecounter.alloweddeviation=0"];
-        if !Command::new("sysctl")
-            .args(set)
-            .stdout(Stdio::null())
-            .status()?
-            .success()
-        {
-            return Err("the timer's deviation is not to be set: root?".into());
-        }
+        set("kern.timecounter.alloweddeviation", "0")?;
         sysctl("machdep.tsc_freq")?.parse()?
     } else {
         measured()
     };
-    for way in 0..WAYS.len() {
-        load(way, rate, millis, lane)?;
+    for (n, way) in WAYS.iter().enumerate() {
+        let bad = if way.bad && lane { &BAD[..] } else { &[] };
+        let mut changed = Changed::to(bad)?;
+        load(n, rate, millis, lane)?;
+        changed.back()?;
     }
     println!("loads done");
     Ok(())

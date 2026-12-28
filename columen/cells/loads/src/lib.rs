@@ -27,10 +27,13 @@ pub enum Kind {
     Busy,
     /// Alone on a core, it notes each step longer than [`STALL`].
     Stall,
+    /// It always has work, and notes each time it was off its core:
+    /// from its last look at the counter before to its first after.
+    Turns,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [Kind::Audio, Kind::Key, Kind::Busy, Kind::Stall];
+    const ALL: [Kind; 5] = [Kind::Audio, Kind::Key, Kind::Busy, Kind::Stall, Kind::Turns];
 
     /// As a word of a message.
     #[must_use]
@@ -40,6 +43,7 @@ impl Kind {
             Kind::Key => 2,
             Kind::Busy => 3,
             Kind::Stall => 4,
+            Kind::Turns => 5,
         }
     }
 
@@ -86,6 +90,9 @@ pub const STALL: u64 = 50;
 /// A step from one look at the counter to the next that is longer, in
 /// microseconds, is somebody else's.
 const MINE: u64 = 20;
+/// One that is longer than this and not that long is counted: an
+/// interrupt, most likely.
+const SHORT: u64 = 5;
 
 /// A set of threads that run for a while.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,8 +157,32 @@ pub const WEIGHTS: Load = Load {
     millis: 20_000,
 };
 
+/// Two that take turns on one core: what a switch costs.
+pub const TURNS: Load = Load {
+    name: "turns",
+    threads: &[
+        thread(Kind::Turns, 0, 1),
+        thread(Kind::Turns, 0, 1),
+        thread(Kind::Stall, SPARE, 1),
+    ],
+    millis: 8_000,
+};
+
+/// Nothing but a probe on each core: what the guest and its host take
+/// by themselves.
+pub const IDLE: Load = Load {
+    name: "idle",
+    threads: &[
+        thread(Kind::Stall, 0, 1),
+        thread(Kind::Stall, 1, 1),
+        thread(Kind::Stall, 2, 1),
+        thread(Kind::Stall, SPARE, 1),
+    ],
+    millis: 60_000,
+};
+
 /// The loads, by their numbers.
-pub const LOADS: [Load; 3] = [AUDIO, KEY, WEIGHTS];
+pub const LOADS: [Load; 5] = [AUDIO, KEY, WEIGHTS, TURNS, IDLE];
 
 /// When a load runs, on a counter of so many counts a second.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,7 +212,8 @@ pub mod calls {
     /// Some of its notes: the moment and the length of each.
     pub const NOTES: u16 = 2;
     /// It has said all: how often it was off its core while it had
-    /// work, and how many notes there was no room for.
+    /// work, how many notes there was no room for, and its short steps
+    /// ([`super::Counted::short`]).
     pub const OVER: u16 = 3;
     /// Not all of them are there: ask again.
     pub const NOT_YET: u16 = 1;
@@ -246,34 +278,46 @@ impl Notes for Room<'_> {
 /// The most notes one thread makes: an audio thread's periods.
 pub const MOST_NOTES: usize = 10_100;
 
-/// Be thread `number` of a load, from its start to its end. How often
-/// it was put off its core while it had work.
+/// What a thread counts besides its notes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Counted {
+    /// How often it was put off its core while it had work.
+    pub off: u64,
+    /// How many steps were longer than a thread's own mostly are, but
+    /// not long enough to be somebody else's.
+    pub short: u64,
+}
+
+/// Be thread `number` of a load, from its start to its end.
 pub fn run<M: Machine, N: Notes>(
     machine: &M,
     (number, thread): (u64, Thread),
     span: Span,
     notes: &mut N,
-) -> u64 {
+) -> Counted {
     machine.sleep(span.start);
     let mut own = Own {
         machine,
         mine: span.counts(MINE),
-        off: 0,
+        short: span.counts(SHORT),
+        counted: Counted::default(),
     };
     match thread.kind {
         Kind::Audio => audio(&mut own, span, notes),
         Kind::Key => key(&mut own, number, span, notes),
         Kind::Busy => busy(&mut own, span, notes),
-        Kind::Stall => stall(&own, span, notes),
+        Kind::Stall => stall(&mut own, span, notes),
+        Kind::Turns => turns(&mut own, span, notes),
     }
-    own.off
+    own.counted
 }
 
 /// A thread's own work, told from others' by the length of a step.
 struct Own<'a, M> {
     machine: &'a M,
     mine: u64,
-    off: u64,
+    short: u64,
+    counted: Counted,
 }
 
 impl<M: Machine> Own<'_, M> {
@@ -286,13 +330,24 @@ impl<M: Machine> Own<'_, M> {
         last
     }
 
-    /// One step, and how much of it was this thread's.
-    fn step(&mut self, last: &mut u64) -> u64 {
+    /// One step, whoever's it was.
+    fn look(&mut self, last: &mut u64) -> u64 {
         let now = self.machine.now();
         let step = now.saturating_sub(*last);
         *last = now;
+        let Counted { off, short } = &mut self.counted;
         if step > self.mine {
-            self.off = self.off.saturating_add(1);
+            *off = off.saturating_add(1);
+        } else if step > self.short {
+            *short = short.saturating_add(1);
+        }
+        step
+    }
+
+    /// One step, and how much of it was this thread's.
+    fn step(&mut self, last: &mut u64) -> u64 {
+        let step = self.look(last);
+        if step > self.mine {
             0
         } else {
             step
@@ -358,16 +413,23 @@ fn busy<M: Machine, N: Notes>(own: &mut Own<'_, M>, span: Span, notes: &mut N) {
     }
 }
 
-fn stall<M: Machine, N: Notes>(own: &Own<'_, M>, span: Span, notes: &mut N) {
-    let least = span.counts(STALL);
+fn stall<M: Machine, N: Notes>(own: &mut Own<'_, M>, span: Span, notes: &mut N) {
+    longer(own, span, span.counts(STALL), notes);
+}
+
+fn turns<M: Machine, N: Notes>(own: &mut Own<'_, M>, span: Span, notes: &mut N) {
+    longer(own, span, own.mine, notes);
+}
+
+/// Note each step longer than `least`.
+fn longer<M: Machine, N: Notes>(own: &mut Own<'_, M>, span: Span, least: u64, notes: &mut N) {
     let mut last = own.machine.now();
     while last < span.end {
-        let now = own.machine.now();
-        let step = now.saturating_sub(last);
+        let from = last;
+        let step = own.look(&mut last);
         if step > least {
-            notes.note(last.saturating_sub(span.start), step);
+            notes.note(from.saturating_sub(span.start), step);
         }
-        last = now;
     }
 }
 

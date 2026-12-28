@@ -5,13 +5,21 @@ each run the same loads, and have what they counted judged
 
     sh scripts/columen-cells-measure.sh build-loads loads.efi
     (the Laminar program and the report: see section 18 of the note)
+    python3 scripts/columen-cells-loads.py --prepare freebsd.raw --kernel DIR \\
+        --disk atrium.raw
     python3 scripts/columen-cells-loads.py --image loads.efi --disk atrium.raw \\
         --program columen-loads-laminar --report columen-loads-report --out DIR
+
+The first makes the disk of the second: a copy of a FreeBSD image, whose kernel
+is the one in DIR, with its modules, and whose scheduler is Laminar.
 
 The guests are four processors each under Vaahana, every one held to a core
 of the host's, one guest at a time, in the order A B, B A, A B. The Atrium
 disk is copied and the copy removed; its kernel has to have Laminar, and root
-logs in on its serial console without a password.
+logs in on its serial console without a password. Both have the same processor
+flags and three disks, and of FreeBSD nothing runs but the kernel, a shell and
+the loads. The IOMMU is Columen's alone: it does not start without one, and
+FreeBSD has no root disk behind it.
 
 --accel soft with --try is for the software machine, which shows that all of
 it goes through and nothing else.
@@ -92,6 +100,13 @@ class Guest:
             time.sleep(0.2)
         raise RuntimeError(f"the guest did not say {pattern!r}")
 
+    def enter(self):
+        """Log in as root."""
+        start = self.wait(rb"login:")
+        self.process.stdin.write(b"root\r")
+        self.process.stdin.flush()
+        self.wait(rb"root@[^\n]*[#%$] ", start)
+
     def do(self, line):
         """A command of the shell, which has to go well."""
         start = len(self.heard)
@@ -134,14 +149,21 @@ class Guest:
 
 def main():
     ask = argparse.ArgumentParser()
-    for name in ("image", "disk", "program", "report", "out"):
-        ask.add_argument("--" + name, required=True, type=pathlib.Path)
+    for name in ("image", "disk", "program", "report", "out", "prepare", "kernel"):
+        ask.add_argument("--" + name, type=pathlib.Path)
     ask.add_argument("--accel", choices=("kvm", "soft"), default="kvm")
     ask.add_argument("--pairs", type=int, default=3)
     ask.add_argument("--cores", help="four of the host's, as 2,4,6,8")
     ask.add_argument("--millis", type=int, help="for each load on Laminar, instead of its own")
     ask.add_argument("--try", dest="trying", action="store_true")
+    ask.add_argument("--scheduler", default="Laminar", help="with --prepare")
     told = ask.parse_args()
+    wanted = ("prepare", "kernel", "disk")
+    if not told.prepare:
+        wanted = ("image", "disk", "program", "report", "out")
+    for name in wanted:
+        if not getattr(told, name):
+            ask.error(f"--{name} is wanted")
     root = pathlib.Path(__file__).resolve().parent.parent
     find = f'. "{root}/scripts/lib/vaahana-env.sh"; ROOT="{root}"; '
 
@@ -158,22 +180,37 @@ def main():
         sys.exit("four cores of the host's are wanted: --cores")
     if real and told.trying:
         sys.exit("--try is for the software machine")
+    machine = [vaahana, "x86-sys", "--accel", told.accel, "--firmware", firmware]
+    machine += ["--pci", "--smp", str(PROCESSORS), "--mem", "2G", "--serial", "stdio"]
+    machine.append("--cpu=max,-la57")
+    if real:
+        machine.append("--mem-prealloc")
+    if told.prepare:
+        return prepare(told, machine)
+
     told.out.mkdir(parents=True, exist_ok=True)
     if any(told.out.iterdir()):
         sys.exit(f"{told.out} is not empty")
 
-    machine = [vaahana, "x86-sys", "--accel", told.accel, "--firmware", firmware]
-    machine += ["--pci", "--smp", str(PROCESSORS), "--mem", "2G", "--serial", "stdio"]
-    if real:
-        machine.append("--mem-prealloc")
+    def empty(path):
+        path.touch()
+        os.truncate(path, 1 << 26)
 
     def columen(name):
-        command = machine + ["--esp", str(told.image), "--exit-port", "--no-reboot"]
-        command += ["--timeout", "580", "--cpu=max,-la57", "--amd-iommu=pins"]
-        with Guest(command, told.out / (name + ".log"), 600) as guest:
-            guest.hold(onto, real)
-            guest.wait(DONE)
-            said = bytes(guest.heard).replace(b"\r", b"")
+        disks = [told.out / (name + end) for end in (".one", ".two")]
+        try:
+            command = machine + ["--esp", str(told.image), "--exit-port", "--no-reboot"]
+            command += ["--timeout", "580", "--amd-iommu=pins"]
+            for disk in disks:
+                empty(disk)
+                command += ["--disk", str(disk)]
+            with Guest(command, told.out / (name + ".log"), 600) as guest:
+                guest.hold(onto, real)
+                guest.wait(DONE)
+                said = bytes(guest.heard).replace(b"\r", b"")
+        finally:
+            for disk in disks:
+                disk.unlink(missing_ok=True)
         # What the kernel and the firmware say is not a run's.
         lines = [line for line in said.split(b"\n") if line.startswith(b"COLUMEN-TEST ")]
         (told.out / (name + ".txt")).write_bytes(b"\n".join(lines) + b"\n")
@@ -187,18 +224,20 @@ def main():
             with tarfile.open(to, "w") as tar:
                 tar.add(told.program, "loads", filter=runnable)
             os.truncate(to, 1 << 26)
-            back.touch()
-            os.truncate(back, 1 << 26)
+            empty(back)
             command = machine[:]
             for one in (disk, to, back):
                 command += ["--disk", str(one)]
             with Guest(command, told.out / (name + ".log"), 600) as guest:
                 guest.hold(onto, real)
-                start = guest.wait(rb"login:")
-                guest.process.stdin.write(b"root\r")
-                guest.process.stdin.flush()
-                guest.wait(rb"root@[^\n]*[#%$] ", start)
+                guest.enter()
                 guest.do("cd /root && tar xf /dev/vtbd1")
+                # Twice, for what only has init as its parent once the
+                # first are gone. Getty comes back whenever it is stopped.
+                stop = """ps -ax -o pid= -o ppid= -o comm= | awk '$2==1 && $3!="login" && $3!="getty" {print $1}' | xargs kill"""
+                for _ in range(2):
+                    guest.do(f"{stop} 2>/dev/null; sleep 2")
+                guest.do("ps -axo pid,ppid,comm | awk '$2!=0'")
                 words = " --try" if told.trying else ""
                 words += f" --millis {told.millis}" if told.millis else ""
                 guest.do(f"./loads{words} > said.txt")
@@ -225,6 +264,48 @@ def main():
     (told.out / "report.txt").write_text(went.stdout)
     print(went.stdout, end="")
     return went.returncode
+
+
+def prepare(told, machine):
+    """A copy of a FreeBSD disk that boots another kernel."""
+    if told.disk.exists():
+        sys.exit(f"{told.disk} is there already")
+    subprocess.run(
+        ["cp", "--reflink=auto", "--sparse=always", str(told.prepare), str(told.disk)], check=True
+    )
+    log = told.disk.with_suffix(".log")
+    to = told.disk.with_suffix(".to")
+    try:
+        with tarfile.open(to, "w") as tar:
+            for path in sorted(told.kernel.iterdir()):
+                if path.is_file():
+                    tar.add(path, f"boot/kernel.loads/{path.name}", filter=runnable)
+        os.truncate(to, (to.stat().st_size + (1 << 20)) >> 20 << 20)
+        boot = machine + ["--disk", str(told.disk), "--disk", str(to)]
+        with Guest(boot, log, 300) as guest:
+            guest.enter()
+            guest.do("tar xf /dev/vtbd1 -C / && kldxref /boot/kernel.loads")
+            for line in ('kernel="kernel.loads"', f'kern.sched.name="{told.scheduler}"'):
+                guest.do(f"echo '{line}' >> /boot/loader.conf")
+            # The file system is to be whole for every copy.
+            guest.process.stdin.write(b"sync; shutdown -p now\r")
+            guest.process.stdin.flush()
+            guest.process.wait(120)
+        with Guest(machine + ["--disk", str(told.disk)], log, 300) as guest:
+            guest.enter()
+            guest.do("sysctl kern.bootfile kern.ident")
+            guest.do("test `sysctl -n kern.bootfile` = /boot/kernel.loads/kernel")
+            guest.do(f"test `sysctl -n kern.sched.name` = {told.scheduler}")
+            guest.process.stdin.write(b"sync; shutdown -p now\r")
+            guest.process.stdin.flush()
+            guest.process.wait(120)
+    except BaseException:
+        told.disk.unlink()
+        raise
+    finally:
+        to.unlink(missing_ok=True)
+    print(f"{told.disk}: {told.scheduler}, by {log}")
+    return 0
 
 
 def runnable(member):
