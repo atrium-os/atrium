@@ -3643,8 +3643,20 @@ frame being drawn. There is no pointer lock (a view turned by the mouse
 without end) and no pointer shape; both need the compositor.
 
 **Checked** on 2026-12-28 at `5e2165af6`, on the CPU backend of Atrium's
-own driver: M1 33 of 33, M2 23 of 23. The click in the jailed game's scene
-(`cloud-vm.sh test ludus-show`) has not run in a guest yet.
+own driver: M1 33 of 33, M2 23 of 23. The jailed game in a guest
+(`cloud-vm.sh test ludus-show`) passed whole at `ac27a621f`, which has step
+2 in it too: 16 checks in the guest, 10 in all. The second game was told
+`crate-a` for a click in its scene, then the key after it. That guest was on
+software Vaahana in a cloud container, drawn by llvmpipe. No guest on a
+machine with KVM or a GPU has run this step.
+
+**A guest in the cloud** needs four things a ready one has had since
+earlier: the platform (`cloud-vm.sh setup`), `allow_rctl = true` under
+`[resource_control]` in its `/etc/atrium/jaild.policy.toml`, the interface
+fonts (`scripts/vm-fonts.sh`), and `VAAHANA_EXTRA="--cpu max,-avx2"` until
+Vaahana's software processor has the gather instructions llvmpipe uses. The
+jail gate names the second and the third when they are missing. A run takes
+about six minutes on four cores, the platform's build before it ten.
 
 ### 9.36 M6, step 2 as built: the level file
 
