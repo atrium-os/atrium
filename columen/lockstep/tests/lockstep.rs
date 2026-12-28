@@ -110,8 +110,62 @@ fn kernel_entry(i: u64) -> u64 {
 }
 
 type S = State<OBJS, CN>;
-type Memory = ArrayMem<WORDS>;
 type K = Kernel<Memory>;
+
+/// The memory, which counts the words that are read, written and
+/// zeroed in it (review finding C-B-15).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Memory(ArrayMem<WORDS>);
+
+impl Memory {
+    const fn new(base: Phys, fill: u64) -> Self {
+        Memory(ArrayMem::new(base, fill))
+    }
+}
+
+std::thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most work of one entry in this test's worlds, and which.
+    static MOST_WORK: std::cell::Cell<(u64, &'static str)> = const { std::cell::Cell::new((0, "")) };
+}
+
+fn works(words: u64) {
+    WORK.set(WORK.get() + words);
+}
+
+impl Mem for Memory {
+    fn load(&self, at: Phys) -> Result<u64, columen_core::Fault> {
+        works(1);
+        self.0.load(at)
+    }
+
+    fn store(&mut self, at: Phys, word: u64) -> Result<(), columen_core::Fault> {
+        works(1);
+        self.0.store(at, word)
+    }
+
+    fn zero(&mut self, from: Phys, words: u64) -> Result<(), columen_core::Fault> {
+        works(words);
+        self.0.zero(from, words)
+    }
+}
+
+/// What one entry may read, write and zero: a quarter of the words
+/// that the bound on what a run past a budget costs stands for
+/// (kernel spec §8.2, 3a), which is that many steps of zeroing.
+const MOST_ENTRY_WORDS: u64 = columen_kernel::MOST_OWED_STEPS * columen_abi::ZERO_STEP / 8 / 4;
+
+/// Makes one entry of the kernel, whose work is under the bound.
+fn entry<T>(name: &'static str, make: impl FnOnce() -> T) -> T {
+    let before = WORK.get();
+    let made = make();
+    let work = WORK.get() - before;
+    assert!(work <= MOST_ENTRY_WORDS, "{name}: {work} words");
+    if work > MOST_WORK.get().0 {
+        MOST_WORK.set((work, name));
+    }
+    made
+}
 
 const KEYS: Keys = Keys::new(0x0123_4567_89ab_cdef, 0xfeed_face_0bad_beef);
 /// What unwritten memory holds: nothing that reads as zero or as a link.
@@ -5952,14 +6006,16 @@ impl World {
         cored.said = columen_core::Answered::Whole;
         cored.hw.told_answered.clear();
         trap_seen(0);
-        let went = columen_kernel::call::entered(
-            &mut self.kernel,
-            &mut cored.hw,
-            core as u32,
-            CORES as u32,
-            columen_kernel::trap::Entry::Call,
-            |_, _| false,
-        )
+        let went = entry("a trap", || {
+            columen_kernel::call::entered(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                columen_kernel::trap::Entry::Call,
+                |_, _| false,
+            )
+        })
         .map_err(Stop::Fault);
         cored.hw.steps = 0;
         let went = went?;
@@ -6510,8 +6566,10 @@ impl World {
             error: FAULT_ERROR,
             address: FAULT_AT,
         };
-        let told = columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
-            .map_err(Stop::Fault)?;
+        let told = entry("a fault", || {
+            columen_kernel::call::faulted(&mut self.kernel, &mut cored.hw, core as u32, why)
+        })
+        .map_err(Stop::Fault)?;
         use columen_kernel::call::Went;
         assert!(
             matches!(told.went, Went::Back | Went::Idle),
@@ -6653,13 +6711,15 @@ impl World {
         cored.hw.entering = core;
         cored.hw.now = self.kernel.now();
         trap_seen(6);
-        let went = columen_kernel::call::waited(
-            &mut self.kernel,
-            &mut cored.hw,
-            core as u32,
-            CORES as u32,
-            pending,
-        )
+        let went = entry("a trap that waits", || {
+            columen_kernel::call::waited(
+                &mut self.kernel,
+                &mut cored.hw,
+                core as u32,
+                CORES as u32,
+                pending,
+            )
+        })
         .map_err(Stop::Fault)?;
         // It was there when it made the trap that waits.
         self.went(core, went, (thread, base), true)
@@ -7928,7 +7988,9 @@ impl World {
             levels_seen(2);
         }
         let ran = self.kernel.running(core as u32).unwrap().thread;
-        let k = self.kernel.serve(core as u32, &mut cored.hw).unwrap();
+        let k = entry("a request", || {
+            self.kernel.serve(core as u32, &mut cored.hw).unwrap()
+        });
         // With queues the core has taken the next thread already.
         let stopped = ran.is_some() && self.kernel.running(core as u32).unwrap().thread != ran;
         cored.seen.stopped_by_record += u64::from(stopped);
@@ -8100,7 +8162,9 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a look at the queue"),
         };
-        let k = self.kernel.look_again(core as u32, &mut cored.hw).unwrap();
+        let k = entry("a queue", || {
+            self.kernel.look_again(core as u32, &mut cored.hw).unwrap()
+        });
         cored.say(format!("core {core} looks at its queue: {m}"));
         assert_eq!(m, k, "core {core} looks at its queue");
         cored.seen.looked_again += u64::from(m);
@@ -8151,7 +8215,9 @@ impl World {
         // again, and the core is in the kernel now, where it sets it.
         cored.hw.armed[core] = None;
         cored.hw.retime[core] = false;
-        let ended = self.kernel.expire(core as u32, &mut cored.hw).unwrap();
+        let ended = entry("a timer", || {
+            self.kernel.expire(core as u32, &mut cored.hw).unwrap()
+        });
         let gone = before
             .iter()
             .filter(|(t, _)| cored.joined.caps().deadline_of(*t).is_none())
@@ -8380,14 +8446,16 @@ impl World {
             cored.hw.now = self.kernel.now();
             cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
             trap_seen(15);
-            let went = columen_kernel::call::entered(
-                &mut self.kernel,
-                &mut cored.hw,
-                core as u32,
-                CORES as u32,
-                columen_kernel::trap::Entry::Call,
-                |_, _| false,
-            )
+            let went = entry("a trap", || {
+                columen_kernel::call::entered(
+                    &mut self.kernel,
+                    &mut cored.hw,
+                    core as u32,
+                    CORES as u32,
+                    columen_kernel::trap::Entry::Call,
+                    |_, _| false,
+                )
+            })
             .unwrap();
             use columen_kernel::call::Went;
             assert!(
@@ -21595,6 +21663,9 @@ fn ran_together(floor: u64) {
     let (steps, two) = TOGETHER.get();
     println!("steps after which two cores or more ran threads: {two} of {steps}");
     assert!(two * 1000 > steps * floor, "{two} of {steps}");
+    let (most, which) = MOST_WORK.get();
+    println!("the most work of an entry: {most} words, {which}, of {MOST_ENTRY_WORDS}");
+    assert!(most > 100, "{most}");
 }
 
 /// Memory lent and taken back: every object made from `chunk` goes
