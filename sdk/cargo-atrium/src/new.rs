@@ -293,6 +293,9 @@ mod tests {
         let text = |name: &str| &f.iter().find(|x| x.0 == name).unwrap_or_else(|| panic!("no {name}")).1;
         let (findings, _, _) = crate::check::manifest(text("atrium.toml"));
         assert!(findings.is_empty(), "{findings:?}");
+        // limend draws a scene for an app whose manifest asks for one.
+        let man = portcullis_toml::Manifest::from_str(text("atrium.toml")).unwrap();
+        assert_eq!(man.capabilities.embeds.as_deref(), Some(&["scene".to_string()][..]));
         // Every piece's file comes with the project, and git keeps what is cooked out.
         let level: toml::Value = text(crate::level::SOURCE).parse().unwrap();
         for piece in level["piece"].as_array().unwrap() {

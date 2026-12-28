@@ -25,6 +25,10 @@
 //! the right arrow key through the compositor's input socket, so the
 //! game's result is right only if the key reached the game.
 //!
+//! `--keep DIRECTORY NAME` only keeps the screen, for a game the gate runs
+//! some other way; `--push DIRECTORY NAME` holds the up arrow on the topmost
+//! window for a few seconds and keeps what the screen showed meanwhile.
+//!
 //! It mirrors `fresco-3d-gate-host`, which does this for the diagnostic
 //! worker.
 
@@ -57,6 +61,9 @@ const SCENE: (u32, u32) = (320, 180);
 const SCENE_AT: [f32; 2] = [16.0, 40.0];
 /// How long the compositor is given to put a held frame on its screen.
 const SETTLE: Duration = Duration::from_millis(2500);
+/// How often and how many times the screen is looked at while a key is held.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+const LOOKS: usize = 10;
 /// Where the second game's window is on the screen (its bundle's `window`
 /// file), and the right arrow key's HID usage.
 const GAME_B_AT: (u32, u32) = (440, 60);
@@ -107,6 +114,17 @@ impl Screen {
         }
         fs::write(out.join(format!("geometry-{name}.tsv")), rows)?;
         Ok(())
+    }
+    /// Hold the up arrow, and keep the screen again and again meanwhile. The
+    /// key is let go whether or not a picture could be kept.
+    fn push(&self, out: &Path, name: &str) -> Result<()> {
+        self.input(&[format!("KEY {KEY_UP} 1")])?;
+        let kept = (0..LOOKS).try_for_each(|look| {
+            std::thread::sleep(LOOK_EVERY);
+            fs::copy(self.dir.join("screen.png"), out.join(format!("pushed-{name}-{look}.png"))).map(|_| ())
+        });
+        self.input(&[format!("KEY {KEY_UP} 0")])?;
+        Ok(kept?)
     }
 }
 
@@ -379,16 +397,15 @@ fn value(report: &[String], name: &str) -> Result<Vec<f64>> {
 }
 
 fn main() -> Result<()> {
-    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep DIRECTORY NAME")?;
-    if out == "--keep" {
-        // Keep the screen and the window geometry as they are now, for a
-        // gate that runs its games some other way.
+    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep|--push DIRECTORY NAME")?;
+    if out == "--keep" || out == "--push" {
         let mut rest = std::env::args_os().skip(2);
         let (Some(dir), Some(name)) = (rest.next(), rest.next()) else {
-            return Err("usage: ludus-gate-host --keep DIRECTORY NAME".into());
+            return Err("usage: ludus-gate-host --keep|--push DIRECTORY NAME".into());
         };
         let name = name.to_str().filter(|n| n.bytes().all(|b| b.is_ascii_alphanumeric())).ok_or("bad name")?;
-        return Screen::from_env().ok_or("LUDUS_GATE_DISPLAY is not set")?.keep(Path::new(&dir), name);
+        let screen = Screen::from_env().ok_or("LUDUS_GATE_DISPLAY is not set")?;
+        return if out == "--keep" { screen.keep(Path::new(&dir), name) } else { screen.push(Path::new(&dir), name) };
     }
     let out = Path::new(&out);
     fs::DirBuilder::new().mode(0o700).create(out)?;
