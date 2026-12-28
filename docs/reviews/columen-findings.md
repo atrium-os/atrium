@@ -7383,3 +7383,23 @@ on purpose, and are told `NotConfigured`.
   left out each way, the wrong register, no header, no badge). 8 were found at first. The other three needed what the walk did
   not have: a caller held by the Reply object that is asked, interrupts that differ by core, and linked pairs. With those
   all 11 are found.
+
+### A turn that lasted as long as the calls went on (C-SC-19, High, found by the cells thread, 2026-12-28)
+
+Shared time has a budget as long as its period, so where it ends it is filled at once and the thread goes to the
+tail of its level. If a server ran on it by then, the server went to the tail of its own level, where it is mostly alone,
+and the answer put the caller at the front: it had the time the core ran on, and nothing remembered that its budget
+had ended. A caller got 807 to 843 of 1000 counts beside three threads that only computed (250 each is fair), and up
+to 893 through two servers.
+
+**Fix (kernel spec §8.3 point 7):** where a budget ends, every caller along the lend is marked (one flag in the
+thread's word of its level; at most `MAX_LEND_DEPTH`), and a marked thread joins the tail when it next joins a queue. The
+server still finishes on the new budget, so nobody's reserve pays. The same holds where the budget is out of time until
+its period ends, and for a pair of contexts, whichever of the two ends.
+
+- **Tests:** `a_budget_that_ends_while_it_is_lent_ends_the_callers_turn` and `a_budget_that_ends_two_calls_down_ends_both_callers_turns`
+  (by the calls and by the traps, each with a budget that does not end as the control). In every walk with cores a rule asks
+  the queues themselves, whatever kernel and model remember: nobody comes before a thread of its level that was ready
+  before it, with time whose budget ended since it last joined a queue (the reviewer's). With the mark
+  left out of the kernel and the model alike, both tests and that rule find it.
+
