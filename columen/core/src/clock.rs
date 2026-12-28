@@ -31,6 +31,7 @@ use columen_abi::{ObjectType, Rights};
 use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
 use crate::layout::{core_block as cb, sched, thread};
+use crate::lend::MAX_LEND_DEPTH;
 use crate::mem::{Fault, Mem, Phys};
 use crate::tree::{self, Links};
 
@@ -1087,7 +1088,28 @@ impl<M: Mem> Kernel<M> {
 
     /// Nothing is left of a budget of the SchedContext: one time
     /// more. At the most the field holds the count stands still.
+    ///
+    /// Whoever waits in a call with that time has had its turn: it
+    /// does not go on with the turn of the core when the answer comes,
+    /// or one that calls without a pause would never let another of
+    /// its level have the core (kernel spec §8.3).
     pub(crate) fn emptied(&mut self, s: Header) -> Result<(), Fault> {
+        if self.queues() {
+            let mut at = s.lent(&self.mem, self.keys)?;
+            for _ in 0..MAX_LEND_DEPTH {
+                let Some(reply) = at else {
+                    break;
+                };
+                if let Some(caller) = reply.held(&self.mem, self.keys)? {
+                    self.set_had_turn(caller, true)?;
+                }
+                at = reply.lent_outer(&self.mem, self.keys)?;
+            }
+            // Who has the time is behind the others in any case.
+            if let Some(t) = s.sched(&self.mem, self.keys)? {
+                self.set_had_turn(t, false)?;
+            }
+        }
         let word = self.sched_load(s, sched::RANK)?;
         let more = sched::EMPTIED.get(word).saturating_add(1);
         match sched::EMPTIED.set(word, more) {

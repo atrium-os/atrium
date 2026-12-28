@@ -170,6 +170,8 @@ fn body_name(kind: ObjectType) -> &'static str {
 }
 
 std::thread_local! {
+    /// In how many steps a thread waited that has had its turn.
+    static HAD_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DAMAGE: std::cell::RefCell<Option<Damage>> = const { std::cell::RefCell::new(None) };
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The most work of one entry in this test's worlds, and which.
@@ -8181,6 +8183,14 @@ impl World {
             wanted.sort_unstable();
             let wanted: Vec<u64> = wanted.into_iter().map(|(_, t)| t).collect();
             assert_eq!(queue, wanted, "the queue of ready threads: {ctx}");
+            for id in (0..OBJS as u16).map(ObjId) {
+                if j.caps().obj_view(id).unwrap().kind == Some(Kind::Thread) {
+                    let had = j.caps().had_turn(id);
+                    let kernels = self.kernel.had_turn(self.headers[&id.0]).unwrap();
+                    assert_eq!(kernels, had, "{id:?} had its turn: {ctx}");
+                    HAD_TURN.set(HAD_TURN.get() + u64::from(had));
+                }
+            }
             let level = |t: Option<ObjId>| t.and_then(|t| j.caps().priority_of(t)).map(|p| p.0);
             let head = j.caps().head_of(core as u8);
             if level(j.running(core)) > level(head) && head.is_some() {
@@ -19610,6 +19620,52 @@ fn lent_among_queues(core: u8, third: u8) -> (Box<World>, [SlotRef; 3], SlotRef)
     (w, times, slot(c, 3))
 }
 
+/// A caller whose budget ends while the server runs on it has had its
+/// turn: when the answer comes it joins behind the others of its
+/// level, or one that calls without a pause would keep the core. One
+/// whose budget goes on goes on with its turn (kernel spec §8.3).
+#[test]
+fn a_budget_that_ends_while_it_is_lent_ends_the_callers_turn() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        for (runs, ended) in [(5, false), (10, true), (25, true)] {
+            let (mut w, times, third) = lent_among_queues(0, 0);
+            let a = times[0].cnode;
+            let (server, caller) = (object(&w, slot(a, 0)), object(&w, slot(a, 1)));
+            let third = object(&w, third);
+            let on = |w: &mut World, t: ObjId| {
+                for _ in 0..4 {
+                    match w.cored().joined.running(0) {
+                        Some(it) if it == t => return,
+                        Some(_) => assert!(w.yield_core(0)),
+                        None => assert!(w.take(0)),
+                    }
+                }
+                panic!("core 0 never came to the thread");
+            };
+            let words = Op::ConfigureBudget(S::sched_control_slot(), times[1], 10, 10, 0);
+            assert_eq!(by(&mut w, 0, words), JoinOutcome::Done);
+            on(&mut w, server);
+            for _ in 0..runs / 5 {
+                w.advance(5);
+                w.expire(0);
+                on(&mut w, server);
+            }
+            assert_eq!(w.model.had_turn(caller), ended, "after {runs}");
+            let answer = Op::ReplyRecv(here(1), here(0), u64::MAX, None);
+            assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+            if w.cored().joined.running(0).is_none() {
+                assert!(w.take(0));
+            }
+            let next = if ended { third } else { caller };
+            assert_eq!(w.cored().joined.running(0), Some(next), "after {runs}");
+            on(&mut w, caller);
+            assert!(!w.model.had_turn(caller));
+            w.settle();
+        }
+    }
+}
+
 /// An answer on the short path to a thread that runs on time lent to
 /// it, which was put on this core since that thread last ran: the
 /// deadline of who lent it comes along, off the timer of the core
@@ -22354,8 +22410,9 @@ fn pairs_lent_among_three_cores_go_alike_in_both() {
     LEVELS_TOO.set(true);
     deadline_walk(false, false, false, (true, false));
     let seen = PAIRS_SEEN.get();
-    println!("pairs: {seen:?}");
+    println!("pairs: {seen:?}, had their turn: {}", HAD_TURN.get());
     assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
+    assert!(HAD_TURN.get() > 100, "{}", HAD_TURN.get());
 }
 
 fn budget_walk() {

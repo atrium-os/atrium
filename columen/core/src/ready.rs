@@ -200,12 +200,34 @@ impl<M: Mem> Kernel<M> {
     /// The thread joins the queue of its level on the core: at the
     /// front if it goes on with the turn of that core, and at the
     /// tail otherwise.
+    /// One whose budget ended while it waited for an answer has had
+    /// its turn, and joins at the tail too.
     fn ready_join(&mut self, core: u32, t: Header) -> Result<(), Fault> {
+        let had = self.had_turn(t)?;
+        if had {
+            self.set_had_turn(t, false)?;
+        }
         let front = match self.turn {
-            Some((of, on)) => of == core && self.has_of(t, on)?,
+            Some((of, on)) => !had && of == core && self.has_of(t, on)?,
             None => false,
         };
         self.ready_insert(core, t, front)
+    }
+
+    /// Whether a budget ended with which the thread waits in a call.
+    ///
+    /// # Errors
+    /// `Corrupt` if it is no thread; `NoMemory`.
+    pub fn had_turn(&self, t: Header) -> Result<bool, Fault> {
+        Ok(thread::HAD_TURN.get(self.thread_load(t, thread::RANK)?) != 0)
+    }
+
+    pub(crate) fn set_had_turn(&mut self, t: Header, had: bool) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::RANK)?;
+        let word = thread::HAD_TURN
+            .set(word, u64::from(had))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::RANK, word)
     }
 
     fn ready_insert(&mut self, core: u32, t: Header, front: bool) -> Result<(), Fault> {

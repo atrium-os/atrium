@@ -639,6 +639,9 @@ pub(crate) struct Obj {
     /// The counts run past its budgets that nobody owes.
     pub(crate) forgiven: u64,
     pub(crate) emptied: u64,
+    /// Thread: a budget ended with which it waits in a call: its turn is
+    /// over, and it joins the tail of its level when it goes on.
+    pub(crate) had_turn: bool,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -756,6 +759,7 @@ impl Obj {
         ran: 0,
         forgiven: 0,
         emptied: 0,
+        had_turn: false,
         holds: None,
         lent: None,
         outer: None,

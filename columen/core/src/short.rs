@@ -359,6 +359,7 @@ impl<M: Mem> Kernel<M> {
         need(before == Some(0), NotShort::Ready)?;
         need(
             self.at(me, thread::READY)? == 0
+                && thread::HAD_TURN.get(self.at(me, thread::RANK)?) == 0
                 && thread::UNTOLD.get(self.at(me, thread::FAULTS)?) == 0
                 && thread::FAULT_WAIT.get(self.at(me, thread::FAULTS)?) == 0,
             NotShort::Partner,

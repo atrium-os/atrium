@@ -124,7 +124,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// any. Threads that join in the same call do so in the order in
     /// which the call made them able to run. `keeps` is a thread that
     /// goes on with the turn of a core: if it joins that core's queue
-    /// now it joins at the front of its level. Returns the cores whose
+    /// now it joins at the front of its level, unless a budget ended
+    /// while it waited for the answer: then it has had its turn. Returns the cores whose
     /// queues gained a thread, a bit each.
     ///
     /// # Errors
@@ -174,7 +175,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let Some((_, id, core)) = next else {
                 break;
             };
-            let turn = if keeps == Some((core, ObjId(id))) {
+            let had = core::mem::take(&mut self.obj_mut(ObjId(id))?.had_turn);
+            let turn = if !had && keeps == Some((core, ObjId(id))) {
                 // Before every other: they all move up by one.
                 for o in &mut self.objs {
                     if let Some((_, turn)) = o.queued.as_mut() {

@@ -265,6 +265,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
             _ => None,
         };
+        if left == 0 {
+            self.turns_over(scap.obj)?;
+        }
         let s = self.obj_mut(scap.obj)?;
         s.budget = true;
         s.core = core;
@@ -521,6 +524,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if until.is_some() {
             return Ok(true);
         }
+        self.turns_over(sched)?;
         let s = self.obj_mut(sched)?;
         s.emptied = s.emptied.saturating_add(1);
         // Used up before a period began, by a core that still counted
@@ -553,6 +557,34 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(true)
     }
 
+    /// Whether a budget ended with which the thread waits in a call. For
+    /// checkers.
+    #[must_use]
+    pub fn had_turn(&self, thread: ObjId) -> bool {
+        let o = self.objs.get(usize::from(thread.0));
+        o.is_some_and(|o| o.had_turn)
+    }
+
+    /// A budget came to its end: whoever waits in a call with that time
+    /// has had its turn (kernel spec §8.3).
+    pub(crate) fn turns_over(&mut self, sched: ObjId) -> Result<(), Error> {
+        let mut at = self.obj(sched)?.lent;
+        for _ in 0..crate::MAX_LEND_DEPTH {
+            let Some((reply, _)) = at else {
+                break;
+            };
+            let r = *self.obj(reply)?;
+            let (caller, _) = r.holds.ok_or(Error::Internal)?;
+            self.obj_mut(caller)?.had_turn = true;
+            at = r.outer;
+        }
+        // Who has the time is behind the others in any case.
+        if let Some((t, _)) = self.obj(sched)?.sched {
+            self.obj_mut(t)?.had_turn = false;
+        }
+        Ok(())
+    }
+
     /// The SchedContext has its budget again, less what it owes; the
     /// next period starts when its thread is next ready and runs. One that owes more
     /// than half a budget has none of this one: its period starts now
@@ -566,6 +598,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         (s.whole, s.left, s.owes) = repaid(budget, s.owes);
         if s.left == 0 {
+            self.turns_over(sched)?;
+            let s = self.obj_mut(sched)?;
             s.emptied = s.emptied.saturating_add(1);
             let end = now.saturating_add(period);
             s.period = Some(end);
