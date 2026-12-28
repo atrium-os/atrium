@@ -35,7 +35,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 43
+gate_begin installer-apps 45
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -304,6 +304,15 @@ check "the window manager, the bar and the dock each run in a jail, under accoun
 got 'cat /var/log/portcullisd.log' > "$W/dock.log"
 check "the dock is given the list of installed programs" "yes 0" \
     "$(grep -q 'catalog -> org.atrium.forum-dock' "$W/dock.log" && echo yes) $(grep -c 'catalog DENIED to org.atrium.forum-dock' "$W/dock.log")"
+# A package under the dock's id: not installed, and one put there by hand is
+# neither launched nor read for what the running dock may do.
+D=org.atrium.forum-dock; C=/usr/local/share/atrium/apps/$D; A=/var/lib/atrium/apps/$D
+got "opifex install $C 2>&1; mkdir -p $A && sed 's/^app-launch.*/app-launch = false/' $C/atrium.toml > $A/atrium.toml; portcullis launch --no-prompt $D 2>&1" > "$W/planted.log"
+check "no package is installed or launched under the dock's id" "2 yes" \
+    "$(grep -c "$D is part of the system" "$W/planted.log") $([ -z "$(got "ls $A/bin 2>/dev/null")" ] && echo yes)"
+got "wc -l < /var/log/portcullisd.log > /var/gate/pl; sleep 12; tail -n +\$(cat /var/gate/pl) /var/log/portcullisd.log; rm -r $A" > "$W/planted-dock.log"
+check "and the running dock keeps its own rights beside one" "yes 0" \
+    "$(grep -q "catalog -> $D" "$W/planted-dock.log" && echo yes) $(grep -c "catalog DENIED to $D" "$W/planted-dock.log")"
 M=org.atrium.peregrinus.winmenu
 FC='env FORUM_CTL_SOCKET=/atrium/sockets/forum-ctl/forum-ctl.sock /var/gate/forum-ctl'
 menu_app() { got "(su -l atrium -c 'timeout 300 portcullis launch $M' > $P/$1 2>&1 </dev/null &) ; i=0

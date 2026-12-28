@@ -91,9 +91,12 @@ keep session jails alive.
 once if there is none. portcullisd watches the process without a second copy of its descriptor, since the last
 close is what kills it. Ostiarius uses it for the login and lock screen ([lock-screen.md](lock-screen.md) §4.1).
 
-**What a component may ask for** is read from its `atrium.toml` as for an app: the installed one, or, for a
-component that isn't installed as an app, the platform's under `/usr/local/share/atrium/apps`. The dock's
-`app-launch` comes from there on an installed system.
+**What a component may ask for** is read from its `atrium.toml` under `/usr/local/share/atrium/apps`, the
+platform's own folder, which no installer writes to. What an app may do is decided by its id, so an id with a
+manifest there is the platform's alone: `opifex` refuses to install a package under it, the launch gate
+(`portcullis-trust`, which every launch path goes through) refuses to start one however well it is signed, and
+portcullisd never reads one, in lists or for a capability. A component without a manifest there (a development
+machine) is still looked up as an installed app.
 
 **A component's sockets.** A session manifest may list `[[sockets]]` as a service's may
 ([fast-boot.md](fast-boot.md) §5). portcullisd binds them in the host's folders and hands them over, so the
