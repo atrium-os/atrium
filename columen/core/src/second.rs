@@ -120,8 +120,8 @@ impl<M: Mem> Kernel<M> {
     fn look_at(&mut self, s: Header) -> Result<bool, Fault> {
         if self.rests(s)? && self.spent(s)? {
             if let Some((true, end)) = self.period_of(s)? {
-                if end <= self.now() {
-                    self.fill(s)?;
+                if end <= self.now() && !self.filled(s)? {
+                    self.emptied(s)?;
                 }
             }
         }

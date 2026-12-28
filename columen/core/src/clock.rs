@@ -1050,7 +1050,7 @@ impl<M: Mem> Kernel<M> {
 
     /// Nothing is left of a budget of the SchedContext: one time
     /// more. At the most the field holds the count stands still.
-    fn emptied(&mut self, s: Header) -> Result<(), Fault> {
+    pub(crate) fn emptied(&mut self, s: Header) -> Result<(), Fault> {
         let word = self.sched_load(s, sched::RANK)?;
         let more = sched::EMPTIED.get(word).saturating_add(1);
         match sched::EMPTIED.set(word, more) {
@@ -1069,7 +1069,20 @@ impl<M: Mem> Kernel<M> {
     /// next period starts when a thread is next ready to run on it. One that
     /// owes more than half a budget has none of this one: its period
     /// starts now and goes by without the thread.
-    pub(crate) fn fill(&mut self, s: Header) -> Result<(), Fault> {
+    fn fill(&mut self, s: Header) -> Result<(), Fault> {
+        if !self.filled(s)? {
+            return self.runs_out(s);
+        }
+        match s.sched(&self.mem, self.keys)? {
+            Some(t) => self.requeue(t),
+            None => Ok(()),
+        }
+    }
+
+    /// The books of [`Kernel::fill`], and no more: whoever has the
+    /// SchedContext is the caller's matter. Returns whether there is
+    /// anything in the budget; if not, a period of none has begun.
+    pub(crate) fn filled(&mut self, s: Header) -> Result<bool, Fault> {
         let (budget, period) = self.slice_of(s)?.ok_or(Fault::Corrupt(s.at()))?;
         self.timer_remove(s)?;
         let (whole, left, owes) = repaid(budget, self.sched_load(s, sched::OWES)?);
@@ -1078,14 +1091,11 @@ impl<M: Mem> Kernel<M> {
         self.sched_store(s, sched::OWES, owes)?;
         if left == 0 {
             self.period_begins(s, self.time, period)?;
-            return self.runs_out(s);
+            return Ok(false);
         }
         self.sched_store(s, sched::UNTIL_NUMBER, 0)?;
         self.set_sched_flag(s, sched::PERIOD_RUNS, false)?;
-        match s.sched(&self.mem, self.keys)? {
-            Some(t) => self.requeue(t),
-            None => Ok(()),
-        }
+        Ok(true)
     }
 
     /// The SchedContext with a budget that a thread runs on, as a
