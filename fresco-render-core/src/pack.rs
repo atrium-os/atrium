@@ -12,7 +12,7 @@ use fresco_vulkan::{
 };
 
 /// One window's scene for a frame, in the window's own coordinates.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WindowFrame {
     pub id: u32,
     /// Screen position of the window's (0, 0).

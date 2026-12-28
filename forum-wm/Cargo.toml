@@ -36,6 +36,8 @@ lyra-protocol = { path = "../lyra-protocol" }
 # Notices for the user (a span monitor flapping), posted as a system service.
 praeco = { path = "../praeco" }
 libc = "0.2"
+# Its sockets, when the session's launcher bound them (session.d).
+atrium-listen = { path = "../atrium-listen" }
 # forum-ctl admission: resolve a chrome peer's app id (getpeereid → app-registry)
 # and check the owning user's `forum-control` grant.
 portcullis-peer = { path = "../portcullis/portcullis-peer" }

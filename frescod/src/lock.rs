@@ -18,7 +18,8 @@ const POLL: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 const MISSING_DIR_RETRY: Duration = Duration::from_secs(1);
 
-/// The lock screen's app (ostiarius launches it owned by `_login`).
+/// The lock screen's app: a session component ostiarius launches, owned by
+/// `_login`. An ordinary app of that name is not it.
 const LOCK_APP: (&str, &str) = ("_login", "org.atrium.vestibulum");
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -90,19 +91,42 @@ pub fn current() -> Option<Vec<u32>> {
 
 /// [`current`] against the seat file at `seat`, unpolled (tests).
 pub fn read(seat: &str, sheet_uids: &[u32]) -> Option<Vec<u32>> {
+    let registry = std::env::var("FRESCOD_APP_REGISTRY").unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
+    read_with(seat, &registry, sheet_uids)
+}
+
+fn read_with(seat: &str, registry: &str, sheet_uids: &[u32]) -> Option<Vec<u32>> {
     if !portcullis_peer::seat::is_locked_at(seat) {
         return None;
     }
-    let registry = std::env::var("FRESCOD_APP_REGISTRY").unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
-    let reg = portcullis_peer::AppRegistry::load(&registry).unwrap_or_default();
+    let reg = portcullis_peer::AppRegistry::load(registry).unwrap_or_default();
     let mut uids: Vec<u32> = sheet_uids.to_vec();
-    uids.extend(reg.uid_for(LOCK_APP.0, LOCK_APP.1));
+    match reg.uid_for_session(LOCK_APP.0, LOCK_APP.1) {
+        Some(uid) => uids.push(uid),
+        // The screen stays blank then, so say why.
+        None => log::error!("frescod: locked, but {registry} names no uid for the lock screen"),
+    }
     Some(uids)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_screen_is_the_session_component_not_an_app_of_its_name() {
+        let d = std::env::temp_dir().join(format!("frescod-lock-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (seat, reg) = (d.join("active-session"), d.join("app-registry"));
+        let (seat, reg) = (seat.to_str().unwrap(), reg.to_str().unwrap());
+        portcullis_peer::seat::set_active_at(seat, "alice").unwrap();
+        portcullis_peer::seat::set_locked_at(&portcullis_peer::seat::locked_path(seat), Some("alice")).unwrap();
+        portcullis_peer::register(reg, 50007, LOCK_APP.0, LOCK_APP.1).unwrap();
+        assert_eq!(read_with(seat, reg, &[65030]), Some(vec![65030]), "an app of its name is not shown");
+        portcullis_peer::register_session(reg, 50000, LOCK_APP.0, LOCK_APP.1).unwrap();
+        assert_eq!(read_with(seat, reg, &[65030]), Some(vec![65030, 50000]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn the_seat_lock_file_names_who_is_shown() {

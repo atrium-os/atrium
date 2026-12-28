@@ -1427,6 +1427,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             Request::LaunchSessionComponent { .. }
             | Request::VerifyCredential { .. }
             | Request::TeardownSessionComponent { .. }
+            | Request::AwaitSessionComponent { .. }
             | Request::SessionEnded { .. })
         {
             let resp = handle_session(uid, req, &shared);
@@ -5123,8 +5124,9 @@ fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
                 Response::CredentialVerified { user }
             }
         }
-        Request::LaunchSessionComponent { component_id, owner_name } =>
-            launch_session_component(&component_id, &owner_name, shared),
+        Request::LaunchSessionComponent { component_id, owner_name, for_person } =>
+            launch_session_component(&component_id, &owner_name, for_person.as_deref(), shared),
+        Request::AwaitSessionComponent { jail_name } => await_session_component(&jail_name, shared),
         Request::TeardownSessionComponent { jail_name } =>
             teardown_session_component(&jail_name, shared),
         Request::SessionEnded { user, persona } => match persona {
@@ -5244,7 +5246,7 @@ fn persona_ended(user: &str, persona: &str) -> Response {
 /// registry (unknown → refused, so `_ostiarius` is confined to the declared set),
 /// fill the per-session owner uid, forward `CreateJail` to jaild, and HOLD the
 /// returned procdesc in daemon state so the persist=0 jail stays alive.
-fn launch_session_component(component_id: &str, owner_name: &str,
+fn launch_session_component(component_id: &str, owner_name: &str, for_person: Option<&str>,
                             shared: &Mutex<Tenants>) -> Response {
     use portcullisd::{jaild_client::Client, system_services};
     use std::os::fd::FromRawFd;
@@ -5262,6 +5264,13 @@ fn launch_session_component(component_id: &str, owner_name: &str,
         Ok(req) => req,
         Err(e) => return Response::Error { message: format!("{component_id}: {e}") },
     };
+    if let Some(who) = for_person {
+        let option = manifest.exec.as_ref().and_then(|e| e.person_option.clone());
+        match (create.exec.as_mut(), option) {
+            (Some(exec), Some(option)) if plain_segment(who) => exec.argv.extend([option, who.to_string()]),
+            _ => return Response::Error { message: format!("{component_id} is not shown to a named person, or {who:?} is no name") },
+        }
+    }
     // Allocate + register the per-session uid HERE (in the TCB): the registry
     // write to root-owned /var/run/atrium/app-registry stays out of jailed
     // _ostiarius, which only supplied owner_name. Reuse the existing binding for
@@ -5319,11 +5328,21 @@ fn launch_session_component(component_id: &str, owner_name: &str,
     }
     let jail_name = create.name.clone();
 
+    // Its sockets are bound here, as a system service's are, and handed over:
+    // no component can write to /atrium/sockets, and the ones launched after
+    // it can connect before it is up. Our copies close on return, so clients
+    // of a component that ended are refused instead of waiting.
+    let listeners = match portcullisd::listeners::bind_all(&manifest.sockets) {
+        Ok(l) => l,
+        Err(e) => return Response::Error { message: format!("{component_id}: its sockets: {e}") },
+    };
+
     let mut client = match Client::connect(JAILD_SOCK) {
         Ok(c) => c,
         Err(e) => return Response::Error { message: format!("jaild connect: {e}") },
     };
-    match client.send(&jaild::protocol::Request::CreateJail(create)) {
+    let request = jaild::protocol::Request::CreateJail(create);
+    match portcullisd::supervisor::send_create(&mut client, &request, &listeners, None) {
         Ok((jaild::protocol::Response::JailCreated(r), fd)) => {
             if let Some(raw) = fd {
                 // SAFETY: jaild_client just received this procdesc fd via SCM_RIGHTS
@@ -5338,6 +5357,27 @@ fn launch_session_component(component_id: &str, owner_name: &str,
             Response::Error { message: format!("jaild denied [{rule}]: {detail}") },
         Ok((other, _)) => Response::Error { message: format!("jaild: {other:?}") },
         Err(e) => Response::Error { message: format!("jaild send: {e}") },
+    }
+}
+
+/// `AwaitSessionComponent`: see there. The held procdesc is looked at again
+/// every few seconds, since a teardown closes it without waking the watch.
+fn await_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Response {
+    use portcullisd::jaild_jail::ExitWatch;
+    loop {
+        let watch = {
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            match s.session_procdescs.get(jail_name).map(ExitWatch::new) {
+                None => return Response::Ok,
+                Some(Err(e)) => return Response::Error { message: format!("watch {jail_name}: {e}") },
+                Some(Ok(w)) => w,
+            }
+        };
+        match watch.ended(std::time::Duration::from_secs(5)) {
+            Ok(true) => return Response::Ok,
+            Ok(false) => {}
+            Err(e) => return Response::Error { message: format!("watch {jail_name}: {e}") },
+        }
     }
 }
 
@@ -5516,6 +5556,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         Request::LaunchSessionComponent { .. }
         | Request::VerifyCredential { .. }
         | Request::TeardownSessionComponent { .. }
+        | Request::AwaitSessionComponent { .. }
         | Request::SessionEnded { .. }
         | Request::StartBackground { .. }
         | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. }

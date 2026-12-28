@@ -207,6 +207,7 @@ name = "forum-wm"
 version = "0.1.0"
 dependencies = [
  "atrium-fdpass",
+ "atrium-listen",
  "forum-ctl",
  "fresco-client",
  "fresco-protocol",

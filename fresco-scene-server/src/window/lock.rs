@@ -183,6 +183,13 @@ mod tests {
         c.windows.get_mut(&m).unwrap().owner_uid = 500;
         c.set_lock(Some(vec![500]));
         assert!(c.z_order.contains(&m) && c.z_order.contains(&l));
+        // One whose uid is known as it is created is shown at once, and never
+        // told that it is hidden: that could reach its renderer after the
+        // word that it is shown, and it would stay blank.
+        let k = c.create_for(2, 500, (50, 50));
+        assert!(c.z_order.contains(&k) && c.windows[&k].effectively_visible());
+        let j = c.create_for(1, 1001, (50, 50));
+        assert!(!c.z_order.contains(&j));
         // No allowed window: keys go nowhere.
         let mut d = Compositor::new();
         let x = d.create(1, (10, 10));

@@ -55,6 +55,7 @@ dependencies = [
  "columen-abi",
  "columen-memory",
  "columen-rt",
+ "columen-scheduler",
 ]
 
 [[package]]

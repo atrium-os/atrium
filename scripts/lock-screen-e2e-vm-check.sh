@@ -197,7 +197,7 @@ install -d -o _ostiarius -g _ostiarius -m 0755 /atrium/sockets/ostiarius /atrium
 install -d -m 0755 /atrium/sockets/fresco /atrium/sockets/fresco-activation
 
 : > /var/run/atrium/app-registry
-printf '65031 _login org.atrium.vestibulum 1111111111111111111111111111111111111111111111111111111111111111\n' >> /var/run/atrium/app-registry
+printf '65031 _login org.atrium.vestibulum session\n' >> /var/run/atrium/app-registry
 printf '50910 veutest org.atrium.curia 2222222222222222222222222222222222222222222222222222222222222222\n' >> /var/run/atrium/app-registry
 printf '50911 bob org.atrium.curia 2222222222222222222222222222222222222222222222222222222222222222\n' >> /var/run/atrium/app-registry
 chmod 0644 /var/run/atrium/app-registry
