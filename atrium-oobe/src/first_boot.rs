@@ -237,6 +237,22 @@ impl OstiariusEnrollmentBackend {
         }
     }
 
+    /// The machine stopped between making the person's store and removing the
+    /// marker: they have their passcode and saw their recovery key, and a second
+    /// store is refused. Do what was left and answer true.
+    fn finish_interrupted(&self, username: &str, marker: &Path) -> Result<bool, String> {
+        let link = arcad::client::VestibulumLink::new(&self.arca_socket);
+        if !link.has_store(username).map_err(|e| format!("ask Arca about {username}: {e:?}"))? {
+            return Ok(false);
+        }
+        eprintln!("atrium-oobe: {username} already has a passcode: removing the first-boot marker");
+        if let Err(e) = maybe_import_fde_master_key(&self.arca_socket) {
+            eprintln!("atrium-oobe: {e}");
+        }
+        remove_oobe_pending(marker).map_err(|e| format!("remove {}: {e}", marker.display()))?;
+        Ok(true)
+    }
+
     fn make_ostiarius(&self) -> Ostiarius<JaildLauncher> {
         let launcher = JaildLauncher {
             broker_sock: self.broker_socket.clone(),
@@ -474,11 +490,11 @@ pub trait RecoveryActionHooks: Send + Sync {
 }
 
 /// Default production hooks:
-/// - Copy: confirms clipboard readiness (in-jail Tabula bridge when present).
+/// - Copy and Print: neither service runs before the first sign-in, and the
+///   answer says so: a key someone believes they kept is lost with it.
 /// - Save to file: writes a mode `0600`, `O_EXCL`/`O_NOFOLLOW` recovery file
 ///   inside a specified directory (`$ATRIUM_RECOVERY_SAVE_DIR`, never a
 ///   predictable path in `/tmp`).
-/// - Print: queues a clean print notification (Prelum bridge when present).
 pub struct DefaultRecoveryHooks {
     save_dir: Option<PathBuf>,
 }
@@ -501,7 +517,7 @@ impl RecoveryActionHooks for DefaultRecoveryHooks {
         if decode_recovery_code(code).is_err() {
             return Err("cannot copy invalid recovery code".into());
         }
-        Ok("Recovery key ready in clipboard buffer.".into())
+        Ok("There is no clipboard before you sign in. Write the key down.".into())
     }
 
     fn save_code_to_file(&self, username: &str, code: &str) -> Result<String, String> {
@@ -510,7 +526,7 @@ impl RecoveryActionHooks for DefaultRecoveryHooks {
         }
         let Some(dir) = &self.save_dir else {
             return Ok(
-                "Insert a removable USB drive (or set ATRIUM_RECOVERY_SAVE_DIR) to save.".into(),
+                "The key can't be saved to a drive before you sign in. Write it down.".into(),
             );
         };
         let mut nonce = [0u8; 6];
@@ -564,7 +580,7 @@ impl RecoveryActionHooks for DefaultRecoveryHooks {
         if decode_recovery_code(code).is_err() {
             return Err("cannot print invalid recovery code".into());
         }
-        Ok("Recovery key queued for printing.".into())
+        Ok("There is no printer before you sign in. Write the key down.".into())
     }
 }
 
@@ -1357,7 +1373,11 @@ pub fn run_first_boot_oobe(oobe_file: &Path, demo: bool) -> io::Result<()> {
     let backend: Arc<dyn OobeEnrollmentBackend> = if demo {
         Arc::new(DemoEnrollmentBackend::new())
     } else {
-        Arc::new(OstiariusEnrollmentBackend::from_env())
+        let b = OstiariusEnrollmentBackend::from_env();
+        if b.finish_interrupted(&config.username, oobe_file).map_err(io::Error::other)? {
+            return Ok(());
+        }
+        Arc::new(b)
     };
     let hooks: Arc<dyn RecoveryActionHooks> = Arc::new(DefaultRecoveryHooks::from_env());
 

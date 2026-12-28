@@ -1040,7 +1040,9 @@ the volume; `tessera-keyload scrub DIR`) clears all four:
 It costs a write of the whole free space, so atrium-volumes runs it on a
 thread of its own and login doesn't wait. The ask is queued in
 `/var/db/atrium/volumes.scrub` (one directory per line) before the plain
-copy is deleted, so a crash in between still gets its scrub; the queue is
+copy is deleted, so a crash in between still gets its scrub; an empty
+plain folder queues none (2026-12-28: a new person's first sign-in moved one
+in, and the scrub held the file system for about a minute on a small disk); the queue is
 read at start and after each move-in, a failed scrub stays queued, and one
 scrub serves every entry on its volume. Not covered: the metadata zone's
 free sectors (btree nodes: inode records, the registry and indexes, no

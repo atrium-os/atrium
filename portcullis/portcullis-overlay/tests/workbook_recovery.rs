@@ -1,5 +1,6 @@
 //! FreeBSD guest gate. Give this test a new directory on a disposable volume
-//! and a dense native fixture. For UFS use a PATH without mkfs-tessera.
+//! and a dense native fixture. For UFS use a guest without
+//! /usr/local/bin/mkfs-tessera.
 use portcullis_overlay::{mount_recovery, resize_empty_recovery, unmount_recovery, Place, WORKBOOK_RECOVERY_BYTES};
 use std::{env, fs, io, path::PathBuf, process::Command};
 

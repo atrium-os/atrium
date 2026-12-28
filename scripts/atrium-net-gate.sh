@@ -303,12 +303,12 @@ n0)
         ifconfig lo1 >/dev/null 2>&1 || ifconfig lo1 create
         ifconfig lo1 inet 192.0.2.53/32 alias
         printf "server:\n username: \"\"\n chroot: \"\"\n directory: \"%s\"\n pidfile: \"%s/pid\"\n use-syslog: no\n logfile: \"%s/log\"\n interface: 192.0.2.53@853\n tls-port: 853\n tls-service-key: \"%s/srv.key\"\n tls-service-pem: \"%s/chain.pem\"\n access-control: 0.0.0.0/0 allow\n do-ip6: no\n module-config: \"iterator\"\n local-zone: \".\" static\n local-data: \"dot-only.atrium.test. 60 IN A 10.99.0.1\"\n local-data: \"gate.atrium.test. 60 IN A 10.99.0.77\"\nremote-control:\n control-enable: no\n" $D $D $D $D $D > unbound.conf
-        rm -f /var/unbound/conf.d/atrium-tls.conf /var/unbound/atrium-ca.pem
+        rm -f /var/unbound/conf.d/atrium-tls.conf /var/unbound/conf.d/atrium-ca.pem
         service local_unbound restart >/dev/null 2>&1
         /usr/sbin/local-unbound -c $D/unbound.conf'
     r=$(ctl 'dns servers=192.0.2.53 tls=dot.atrium.test')
     echo "$r" | grep -q 'error.*no-tls-bundle' && ok "DNS over TLS refused while unbound has no certificates to check with" || fail "no bundle: $r"
-    "$V" 'cat /etc/ssl/cert.pem /tmp/atrium-net/dot/ca.pem > /var/unbound/atrium-ca.pem; cp /tmp/atrium-net/unbound-atrium-tls.conf /var/unbound/conf.d/atrium-tls.conf; service local_unbound restart >/dev/null 2>&1'
+    "$V" 'cat /etc/ssl/cert.pem /tmp/atrium-net/dot/ca.pem > /var/unbound/conf.d/atrium-ca.pem; cp /tmp/atrium-net/unbound-atrium-tls.conf /var/unbound/conf.d/atrium-tls.conf; service local_unbound restart >/dev/null 2>&1'
     i=0; until look4 gate.atrium.test | grep -q 10.88.0.77; do i=$((i + 1)); [ $i -lt 30 ] || fail "unbound not back"; sleep 1; done
     r=$(ctl 'dns servers=192.0.2.53 tls=dot.atrium.test')
     echo "$r" | grep -q '^ok' || fail "dns over TLS: $r"

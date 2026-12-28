@@ -712,7 +712,7 @@ cross_persona_crossing = false
         let saved_mode = saved_files[0].metadata().unwrap().mode() & 0o777;
         assert_eq!(saved_mode, 0o600, "saved recovery file must be mode 0600");
         ctrl.trigger_print();
-        assert!(ctrl.action_feedback.get_cloned().contains("printing"));
+        assert!(ctrl.action_feedback.get_cloned().contains("Write the key down"));
 
         // MANDATORY CONFIRMATION GATE: before checkbox is checked, clicking Finish MUST NOT seal!
         assert!(!ctrl.is_recovery_confirmed());
