@@ -3553,6 +3553,62 @@ order of every queue and who was told.
 **Not planned here:** moving a thread by load, a picker for the shared class (the
 scheduler's §8 measures first), the time-out endpoint.
 
+### 8.4 A second SchedContext: a design note (2026-12-28; not reviewed, not built)
+
+Asked for by the scheduler cell ([its note](columen-scheduler.md) §20). A thread that
+answers a key or a pointer has a small budget above the shared level. When that is used
+it is held until the next period, even beside an idle core. It should go on as an ordinary
+shared thread instead. No object type is added.
+
+1. **A SchedContext, the first, can name another, the second.** A link kept at both ends, like
+   the reserve's (§6.2b): no slot holds a capability for it. One new method on the first
+   sets it, with the write right on both.
+2. **The two go as one.** A thread is bound to the first and to nothing else; what is bound,
+   lent, given back and taken is always the first. At every moment one of the two is what
+   the thread runs on: the first while anything is left of its budget, otherwise the second
+   while anything is left of that, otherwise neither, and the thread is held until one is
+   filled. So lending (§6.2a) and the reserve get no new case.
+3. **Each keeps its own books.** Budget, period, what is owed, what nobody owes, and
+   `Consumed` are each context's own, by the rules of §8.2. A core counts against the one it
+   took the thread with, and an overrun is owed by that one.
+4. **A change between them is a change of time** (§6.2b, C-B-9): the core counts the old one up to that
+   moment, and the thread goes through the queue. It joins the tail of the second's level when the
+   first is used up, and the tail of the first's when that is filled, which is at once and
+   not when a call ends. Having the higher level it then takes the core at once.
+5. **Levels.** A thread bound to the first has the level and the most of the one it runs on; when it is held, those
+   of the first. A server that was lent the first keeps its own level (§8.3 point 8) and
+   goes on at once on the caller's second in the middle of a request, so it is not stopped for a
+   period.
+6. **One core.** The second is on the first's core. Another is refused when the link is made,
+   and `SchedControl.Configure` refuses to move either while they are linked: whoever moves a
+   thread takes the link away, moves both and sets it again. So a change between them is
+   never told to another core.
+7. **Changing the second alone.** `Configure` with other words reaches a core that runs a thread
+   on it as §8.2 point 6a says. A budget of nought is allowed: the thread is held, or runs,
+   as if there were no second. `SchedContext.Unbind` on the second ends the link and leaves the first alone.
+8. **Taking the first** stops the thread, whatever is left of the second: `Unbind` on the first,
+   or a budget of nought for it, is no time at all, and not a budget that is used up. Only
+   the reserve of a server steps in, as today. The link stays with the first until the second
+   is unbound or either is deleted.
+9. **What is refused.** A second that is bound, lent, a reserve, or named already; one
+   that names a second itself; a first that is a reserve or is some context's second. There
+   are no chains, and a second belongs to one first.
+10. **What it costs others.** The first's place on the timer is what it has today for a
+    thread that is held. For each period of the first, the shared threads of that core
+    see at most one more interrupt and two more switches: up when the first is filled and down when it is
+    used. The threads that are admitted by their budgets see nothing new: above the shared
+    level the pair takes what the first alone takes. Both can be on the timer at once, so a
+    core's timer has at most two places for a thread's time where it had one, and
+    the bound on one look (§8.2 point 5) holds as it is.
+
+**To be true in every state of the model:** a core that runs a thread on a second does so
+only while nothing is left of the first; no context is on two sides of a link, or in one and
+bound, lent or a reserve; the counts charged to both add up to what the thread ran; a thread
+with a second in which something is left is ready whenever it does not wait.
+
+**Open:** whether a thread that comes back to the first should join the front of its level and
+not the tail (one turn in each period; the tail is proposed, as for every change of time).
+
 ## 9. Power
 
 Mechanism in the kernel, policy in the power cell (Moderamen plus Laminar's controller),
