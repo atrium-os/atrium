@@ -37,7 +37,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 63
+gate_begin installer-apps 64
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -417,6 +417,8 @@ check "and so does the desktop once the program is ended from the bar" "1 yes" "
 # ── 5. Sound, notifications, clipboard, links ───────────────────────────────
 check "sound, links, the clipboard and notifications each run in a jail, under accounts of their own" "65016 65017 65038 65039 65019" \
     "$(got 'for p in lyrad choragusd monstratord tabulad praecod; do ps -ax -o uid= -o jid= -o comm= | awk -v p="atrium-$p" "\$2 > 0 && index(p, \$3) == 1 {print \$1; exit}"; done' | tr '\n' ' ' | sed 's/ $//')"
+check "a service that is given another's socket folder can't put a socket of its own there" "0:755 65019:755 65038:755 65039:755" \
+    "$(got 'cd /atrium/sockets && stat -f %u:%Lp portcullis praeco-alarm monstrator clipboard' | tr '\n' ' ' | sed 's/ $//')"
 check "the sound card gets Lyra's mix as it is" "0 1" "$(got 'sysctl -n hw.snd.vchans_enable dev.pcm.0.bitperfect' | tr '\n' ' ' | sed 's/ $//')"
 for a in tone mute chat ping asks mail; do
     got "opifex install $P/native/org.test.$a; su -l atrium -c 'portcullis policy grant org.test.$a'" >> "$W/native.log"

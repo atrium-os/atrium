@@ -83,6 +83,7 @@ atrium_platform_sound()
 	local _n _rc=0
 	kldload -n sound || return 1
 	sysctl hw.snd.vchans_enable=0 > /dev/null || _rc=1
+	# The first sixteen devices; later ones stay as they are (lyra-hires.md §5).
 	for _n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
 		kenv "hint.pcm.$_n.bitperfect=1" > /dev/null || _rc=1
 		! sysctl -N "dev.pcm.$_n.bitperfect" > /dev/null 2>&1 ||

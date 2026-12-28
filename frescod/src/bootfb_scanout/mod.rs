@@ -136,7 +136,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
 
     let redraw = redraw::RedrawSignal::new();
     activation::set_redraw(redraw.clone());
-    lock::watch(comp.clone(), redraw.clone());
+    lock::watch(comp.clone(), redraw.clone(), notify::shown);
     viewed::set_redraw(redraw.clone());
     let _ = socket_server::CHROME_PRESS.set(viewed::press_live);
     route::watch(redraw.clone());

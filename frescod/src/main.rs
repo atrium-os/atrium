@@ -262,7 +262,7 @@ fn main() -> std::io::Result<()> {
      * recomposes on change instead of spinning at TARGET_FPS. */
     let redraw = redraw::RedrawSignal::new();
     activation::set_redraw(redraw.clone());
-    lock::watch(comp.clone(), redraw.clone());
+    lock::watch(comp.clone(), redraw.clone(), notify::shown);
     viewed::set_redraw(redraw.clone());
     let _ = socket_server::CHROME_PRESS.set(viewed::press_live);
     route::watch(redraw.clone());
@@ -1657,7 +1657,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
     let wm_sock = Some(std::env::var("FRESCOD_WM_SOCK").map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/atrium/sockets/fresco-wm/fresco-wm.sock")));
     let redraw2 = redraw::RedrawSignal::new();
-    lock::watch(comp.clone(), redraw2.clone());
+    lock::watch(comp.clone(), redraw2.clone(), notify::shown);
     route::watch(redraw2.clone());
     viewed::set_redraw(redraw2.clone());
     let _ = socket_server::CHROME_PRESS.set(viewed::press_live);
@@ -2065,9 +2065,13 @@ pub(crate) fn render_one_frame(
     /* The lock screen (lock-screen.md §3): while the seat is locked only
      * its windows and Sigillum's sheets are in the z-order. */
     let lock = lock::current();
+    /* Read for every frame: an old answer could show one person's
+     * notification to another, or hide the first one of a new shelf. */
+    let notifiers = notify::shown(&lock::seat_path());
     let layers: Vec<(u32, (f32, f32), (f32, f32))> = {
         let mut g = comp.lock().unwrap();
         g.set_lock(lock);
+        g.set_notifiers(notifiers);
         let mut out = Vec::with_capacity(g.windows.len());
         /* Window 0 first (the WM's background scene), except while
          * locked: the screen behind the lock is blank. */
