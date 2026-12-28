@@ -320,7 +320,7 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	volatile uint32_t *cnt;
 	uint64_t gva;
 	uint32_t seq, gseq;
-	int err;
+	int err, gf;
 
 	if ((sc->inject & RDNA2_INJECT_NO_CLEAN) != 0)
 		return (0);
@@ -347,8 +347,12 @@ rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 * none; the shared ring (gfx_share) runs on across owners.
 	 */
 	mtx_lock(&sc->hq_mtx);
-	if (!q->gfx && q->ring == NULL &&
-	    rdna2_hq_fence(sc, sc->gq_ring, &gva, &gseq)) {
+	gf = rdna2_hq_fence(sc, sc->gq_ring, &gva, &gseq);
+	if (gf == RDNA2_FENCE_REFUSE) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EAGAIN);	/* a GPU reset is owed: not cleaned */
+	}
+	if (!q->gfx && q->ring == NULL && gf == RDNA2_FENCE_WAIT) {
 		ib_put(&ib, PACKET3(PACKET3_WAIT_REG_MEM, 5));
 		ib_put(&ib, 5u | 1u << 4);	/* >=, memory, ME */
 		ib_put(&ib, (uint32_t)gva);

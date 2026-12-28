@@ -746,20 +746,25 @@ rdna2_hq_slots_check(struct rdna2_softc *sc)
 
 /*
  * The address the queue's fences are written to and the last fence's
- * number, for another queue to wait on; false when there is nothing to wait
- * for: not live, all landed, or what had not landed was dropped by a GPU reset
- * (its fence never comes). hq_mtx held.
+ * number, for the cleaner to wait on (RDNA2_FENCE_WAIT). RDNA2_FENCE_NONE:
+ * nothing to wait for: not live, all landed, or what had not landed was dropped
+ * by a GPU reset (its fence never comes). RDNA2_FENCE_REFUSE: a GPU reset is
+ * owed, as in rdna2_hq_skip: waves of the stuck work may still run, so nothing
+ * may be taken as finished before it. hq_mtx held.
  */
-bool
+int
 rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t *va,
     uint32_t *seq)
 {
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (sc->hq_bad != 0 || sc->gq_bad || sc->clean_reset || sc->gpu_dead ||
+	    (q != NULL && q->live && q->lost))
+		return (RDNA2_FENCE_REFUSE);
 	if (q == NULL || !q->live || !rdna2_hq_busy(q))
-		return (false);
+		return (RDNA2_FENCE_NONE);
 	*va = hq_gart(q, HQ_WB) + WB_FENCE;
 	*seq = q->seq;
-	return (true);
+	return (RDNA2_FENCE_WAIT);
 }
 
 /*

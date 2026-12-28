@@ -734,7 +734,9 @@ VGPRS did not reach the next, and the controls did show it. A client's register 
   the shared ring's last fence. A GPU reset that drops work leaves that fence
   unlanded for good, so no clean landed after it, and each failed clean asked
   for another reset, until three in 60 s stopped the handovers. Now
-  `rdna2_hq_fence` names a fence only if work is outstanding.
+  `rdna2_hq_fence` names a fence only if work is outstanding, and while a GPU
+  reset is owed it refuses: stuck waves may still run then, so nothing is cleaned
+  before the reset, and that is not counted as a failed clean.
 - *One kill did not end a client's endless job with another client's job behind
   it on the ring*, so a GPU reset followed (`turnabab`). The cause is not known.
   The kill is now repeated every 20 ms while the job has not landed, as amdgpu's
@@ -749,7 +751,11 @@ VGPRS did not reach the next, and the controls did show it. A client's register 
   the test must open another (`turnswhang`, `turnbase`). A client whose own indirect
   draw reads an unmapped address stops the CP, and that costs a GPU reset, charged to it.
 
-An app behind another's stuck job can still lose its queue to that reset. The
+An app behind another's stuck job can still lose its work, and its queue, to that reset.
+Review: acceptable while `turns` is opt-in, if that app is not charged or banned, gets
+an error of its own (not `EIO`) and is counted. The last two are not written yet. Before
+`turns` is on by default, measure how often the kill alone is enough (its count is
+logged) and how often an innocent app loses. The
 fixes and the new tests above are not compiled or run yet.
 
 *The proposal.* Its microcode is loaded and `gq_me_start` clears its

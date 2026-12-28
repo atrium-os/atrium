@@ -818,7 +818,10 @@ int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
 int	rdna2_hq_submit_locked(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq,
 	    struct rdna2_hq *vq);
-bool	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
+#define RDNA2_FENCE_NONE	0
+#define RDNA2_FENCE_WAIT	1
+#define RDNA2_FENCE_REFUSE	2
+int	rdna2_hq_fence(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint64_t *va, uint32_t *seq);
 void	rdna2_clean_free(struct rdna2_softc *sc);
 int	rdna2_clean_prepare(struct rdna2_softc *sc);

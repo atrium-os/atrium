@@ -814,9 +814,8 @@ fe_vq_kill(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 	for (n = 1; n <= VQ_KILL_MS / VQ_KILL_STEP_MS; n++) {
 		rdna2_hq_kill_vmid(sc, q->vmid);
 		if (fe_vq_wait(sc, q, seq, VQ_KILL_STEP_MS)) {
-			if (n > 1)
-				device_printf(sc->dev, "fe: VMID %u's work "
-				    "ended after %u kills\n", q->vmid, n);
+			device_printf(sc->dev, "fe: VMID %u's work ended after "
+			    "%u kill(s)\n", q->vmid, n);
 			return (true);
 		}
 	}
@@ -1068,6 +1067,15 @@ fe_q_clean(struct rdna2_softc *sc, struct rdna2_hq *q, bool handover)
 			sc->clean_fault_at[i] = 0;
 		mtx_unlock(&sc->hq_mtx);
 		return (0);
+	}
+	if (err == EAGAIN) {
+		/* A GPU reset was owed already: no fault, tried again after it. */
+		device_printf(sc->dev, "clean: refused, a GPU reset is owed\n");
+		mtx_lock(&sc->hq_mtx);
+		sc->clean_owed = true;
+		mtx_unlock(&sc->hq_mtx);
+		rdna2_fe_kick(sc, 0);
+		return (EBUSY);
 	}
 	mtx_lock(&sc->hq_mtx);
 	n = ++sc->clean_faults;
