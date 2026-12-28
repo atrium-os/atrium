@@ -4449,7 +4449,7 @@ impl columen_kernel::call::Enters for Heard {
 }
 
 /// How many forms of the short path the walks count.
-const SHORT_FORMS: usize = 13;
+const SHORT_FORMS: usize = 16;
 
 /// How the traps that are a `Call` or a `ReplyRecv` went in this
 /// thread's walks: made on the short path, by the forms it has; or
@@ -4503,6 +4503,16 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
     };
     SHORT_SEEN.with_borrow_mut(|seen| match &how {
         Ok(form) => {
+            // Lent more than once, before a call or after an answer.
+            let depth = form
+                .split("deep: ")
+                .nth(1)
+                .and_then(|d| d[..1].parse().ok());
+            let deep = match depth.unwrap_or(0) {
+                0 => false,
+                1 => form.contains("lends: true"),
+                _ => form.contains("lends: true") || form.contains("lent: true"),
+            };
             let forms: [(&str, bool); SHORT_FORMS] = [
                 ("a call", calls),
                 ("a call that lends", form.contains("lends: true")),
@@ -4524,6 +4534,12 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
                 ),
                 ("slots named by the other", form.contains("named: true")),
                 ("a revoke given up", form.contains("revokes: true")),
+                (
+                    "a wait with a deadline",
+                    !form.contains(&format!("until: {}", u64::MAX)),
+                ),
+                ("the other's deadline ended", form.contains("timed: true")),
+                ("time lent on", deep),
                 ("time without an end", form.contains("counted: None")),
                 ("time with an end", form.contains("counted: Some")),
             ];
@@ -19150,27 +19166,42 @@ fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
 /// take it is met; `both_paths` compares the two.
 #[test]
 fn usual_calls_made_as_traps_go_alike_on_both_paths() {
-    BY_TRAPS.set(true);
-    USUAL.set(true);
-    for (longs, bound, passive, reserves) in [
+    // Long messages, a bound notification, lent time, reserves.
+    let plain = [
         (false, false, false, false),
         (true, false, false, false),
         (false, true, false, false),
         (false, false, true, false),
         (false, false, true, true),
-    ] {
-        deadline_walk(longs, false, bound, (passive, reserves));
+    ];
+    // With levels a caller may stand above its server, and a thread
+    // may be ready before the one a call would go on with. And slots
+    // are named for capabilities that may come, with some calls made
+    // by a thread in the middle of a revoke.
+    let walks = plain.map(|on| (on, false, false)).into_iter().chain([
+        ((false, false, true, false), true, false),
+        ((true, false, false, false), false, true),
+    ]);
+    let walks = walks.map(|((longs, bound, passive, reserves), levels, caps)| {
+        std::thread::spawn(move || {
+            BY_TRAPS.set(true);
+            USUAL.set(true);
+            LEVELS_TOO.set(levels);
+            CAPS_TOO.set(caps);
+            deadline_walk(longs, false, bound, (passive, reserves));
+            SHORT_SEEN.with_borrow(Clone::clone)
+        })
+    });
+    let mut seen = ShortSeen::default();
+    for walk in walks.collect::<Vec<_>>() {
+        let one = walk.join().unwrap();
+        for (form, n) in one.forms {
+            *seen.forms.entry(form).or_default() += n;
+        }
+        for (sum, n) in seen.not.iter_mut().zip(one.not) {
+            *sum += n;
+        }
     }
-    // And with levels, where a caller may stand above its server and
-    // a thread that is ready before the one a call would go on with.
-    LEVELS_TOO.set(true);
-    deadline_walk(false, false, false, (true, false));
-    LEVELS_TOO.set(false);
-    // And where slots are named for capabilities that may come, and
-    // some calls are made by a thread in the middle of a revoke.
-    CAPS_TOO.set(true);
-    deadline_walk(true, false, false, (false, false));
-    let seen = SHORT_SEEN.with_borrow(Clone::clone);
     println!("short {seen:?}");
     if std::env::var_os("COLUMEN_WORLD").is_none() {
         assert_eq!(seen.forms.len(), SHORT_FORMS, "a form is not met");
@@ -20420,6 +20451,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         // endpoint back.
         let spare = free[2];
         let mut hidden = 0u8;
+        let mut owned = None;
         if longs {
             // Two threads share the frame the world has mapped; the
             // third has one of its own.
@@ -20431,6 +20463,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 dsts: vec![own],
             };
             assert_eq!(w.apply(&make), Ok(true));
+            owned = Some(own);
             let third = (seed % 4 != 0).then_some((slot(c, 3), own));
             let both = [(slot(a, 0), slot(c, 0)), (slot(a, 1), slot(c, 0))];
             for (thread, frame) in both.into_iter().chain(third) {
@@ -20497,19 +20530,38 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 continue;
             }
             let core = rng.below(CORES);
-            // One step of a revoke that has more to do: of the frame
-            // that is two threads' message buffer. The thread that
-            // made it calls next, where somebody receives.
+            // One step of a revoke that has more to do: of a frame
+            // that three copies are made from, in the slots that are
+            // for what travels. The thread that made it calls
+            // next, where somebody receives.
             let receives = |t: &ObjId| matches!(w.model.wait_of(*t), Some(Wait::Receiving { .. }));
             if usual
                 && caps
-                && seed % 2 == 0
                 && w.threads().iter().any(receives)
+                && w.cored().joined.running(core).is_some()
                 && !w.cored().joined.is_waiting(core)
-                && rng.chance(6)
+                && rng.chance(12)
             {
-                w.call_on(core, &Op::Revoke(slot(c, 0), 1));
+                let first = owned.expect("the walk has long messages");
+                let [second, third, fourth] = rooms;
+                for op in [
+                    Op::Delete(second, 1000),
+                    Op::Delete(third, 1000),
+                    Op::Delete(fourth, 1000),
+                    Op::Copy(first, second, Rights::ALL),
+                    Op::Copy(first, third, Rights::ALL),
+                    Op::Copy(first, fourth, Rights::ALL),
+                ] {
+                    if !w.cored().joined.is_waiting(core) {
+                        w.call_on(core, &op);
+                    }
+                }
                 if !w.cored().joined.is_waiting(core) {
+                    // Not as a trap, which has the kernel's own steps
+                    // and would do it all.
+                    w.cored_mut().traps = false;
+                    w.call_on(core, &Op::Revoke(first, 1));
+                    w.cored_mut().traps = true;
                     w.call_on(core, &Op::CallUntil(ep, u64::MAX));
                 }
                 continue;

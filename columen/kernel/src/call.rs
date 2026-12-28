@@ -1268,15 +1268,12 @@ fn short<M: Mem, H: Enters>(
         Some(Trap::ReplyRecv) => false,
         _ => return Ok(false),
     };
-    let usual = MessageInfo::from_raw(register(r, INFO)).filter(|info| {
-        info.caps() == 0
-            && info.words() <= REGISTER_WORDS
-            && register(r, TIMEOUT) == columen_abi::FOREVER
-    });
+    let usual = MessageInfo::from_raw(register(r, INFO))
+        .filter(|info| info.caps() == 0 && info.words() <= REGISTER_WORDS);
     let looked = match usual {
         None => Err(NotShort::Message),
         Some(info) => {
-            let trap = (at, CALL_LENGTH);
+            let trap = ((at, CALL_LENGTH), register(r, TIMEOUT));
             let name = SlotAddr::from_raw(register(r, CAPABILITY));
             if calls {
                 k.short_call(core, trap, name)

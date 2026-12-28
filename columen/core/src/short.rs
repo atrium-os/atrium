@@ -15,6 +15,7 @@ use crate::cores::{Hardware, Run, Trapped};
 use crate::handle::Header;
 use crate::kernel::{has, Kernel, SlotName};
 use crate::layout::{core_block as cb, endpoint, sched, thread};
+use crate::lend::MAX_LEND_DEPTH;
 use crate::mem::{Fault, Mem, Phys};
 use crate::object::Waiting;
 use crate::wait::{Accept, Message, MAX_MESSAGE_CAPS};
@@ -26,8 +27,8 @@ pub enum NotShort {
     /// The core waits for a record, or does not run the thread with
     /// what it took it with.
     Core,
-    /// The message carries more than registers, the call has a time
-    /// limit, or a slot named for a capability is not free.
+    /// The message carries more than registers, the call does not wait,
+    /// or a slot named for a capability is not free.
     Message,
     /// A name is not one of the root CNode, or not of what is asked.
     Name,
@@ -96,10 +97,14 @@ struct Now {
     /// Whether a revoke of its own is not finished: a wait gives that
     /// up.
     revokes: bool,
+    /// When its wait ends without an answer.
+    until: u64,
     /// Its SchedContext, and what it ran on it that is not counted.
     time: Header,
     counted: Option<Counted>,
     used: u64,
+    /// Through how many Reply objects that time was lent to it.
+    deep: u64,
 }
 
 /// The slots a thread names for the capabilities of a message.
@@ -111,6 +116,8 @@ struct Next {
     me: Thread,
     /// Whether its wait named slots, which are free now.
     named: bool,
+    /// Whether that wait has a deadline.
+    timed: bool,
     run: Run,
     top: Header,
     time: Header,
@@ -227,7 +234,7 @@ impl<M: Mem> Kernel<M> {
     fn short_now(
         &self,
         core: u32,
-        (at, length): (u64, u64),
+        ((at, length), until): ((u64, u64), u64),
         (block, r, head, root): (Phys, Run, Header, Header),
     ) -> Result<Now, NotShort> {
         let quiet = self.block_word(block, cb::STARTED)? != 0
@@ -249,6 +256,7 @@ impl<M: Mem> Kernel<M> {
             self.trapped(space, at, length)? == Trapped::Call,
             NotShort::Core,
         )?;
+        need(until > self.time, NotShort::Message)?;
         let used = self.run_since(block)?;
         let time = head.sched(&self.mem, self.keys)?.ok_or(NotShort::Time)?;
         let (time, counted) = self.plain_time(core, time, used)?;
@@ -266,9 +274,11 @@ impl<M: Mem> Kernel<M> {
             accept,
             into,
             revokes,
+            until,
             time,
             counted,
             used,
+            deep: time.lent_depth(&self.mem)?,
         })
     }
 
@@ -343,12 +353,12 @@ impl<M: Mem> Kernel<M> {
         need(before == Some(0), NotShort::Ready)?;
         need(
             self.at(me, thread::READY)? == 0
-                && thread::TIMED.get(self.at(me, thread::TIMER)?) == 0
                 && thread::UNTOLD.get(self.at(me, thread::FAULTS)?) == 0
                 && thread::FAULT_WAIT.get(self.at(me, thread::FAULTS)?) == 0,
             NotShort::Partner,
         )?;
         let named = self.named_slots(me)?;
+        let timed = thread::TIMED.get(self.at(me, thread::TIMER)?) != 0;
         let space = self.thread_space(me.head)?.ok_or(NotShort::Partner)?;
         let top = space.top(&self.mem, self.keys)?.ok_or(NotShort::Partner)?;
         need(
@@ -364,6 +374,7 @@ impl<M: Mem> Kernel<M> {
         Ok(Next {
             me,
             named,
+            timed,
             run,
             top,
             time,
@@ -372,22 +383,22 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// Whether the usual case of a `Call` is what the core's thread
-    /// asks for: `via` names an endpoint, the message is in registers
-    /// and the call has no time limit. `trap` is where the trap
-    /// was made and how long its instruction is.
+    /// asks for: `via` names an endpoint, the message is in registers.
+    /// `trap` is where the trap was made and how long its instruction
+    /// is, `until` the call's deadline.
     ///
     /// # Errors
     /// NotShort not: the general path is to be asked.
     pub fn short_call(
         &self,
         core: u32,
-        trap: (u64, u64),
+        (trap, until): ((u64, u64), u64),
         via: SlotAddr,
     ) -> Result<Short, NotShort> {
         let maker = self.short_maker(core)?;
         let (endpoint, badge) =
             self.short_name(maker.3, via, ObjectType::Endpoint, Rights::WRITE)?;
-        let now = self.short_now(core, trap, maker)?;
+        let now = self.short_now(core, (trap, until), maker)?;
         self.standing(endpoint)?;
         let (first, root, receivers) = endpoint
             .queue(&self.mem, self.keys)?
@@ -420,7 +431,7 @@ impl<M: Mem> Kernel<M> {
         let (time, lends) = match first.sched(&self.mem, self.keys)? {
             Some(s) => (self.plain_time(core, s, 0)?, false),
             None => {
-                need(now.time.lent_depth(&self.mem)? == 0, NotShort::Time)?;
+                need(now.deep < MAX_LEND_DEPTH, NotShort::Time)?;
                 ((now.time, now.counted), true)
             }
         };
@@ -443,19 +454,18 @@ impl<M: Mem> Kernel<M> {
 
     /// Whether the usual case of a `ReplyRecv` is what the core's
     /// thread asks for: `by` names the Reply object that holds the
-    /// caller, `at` the endpoint; the answer is in registers and the
-    /// receive has no time limit.
+    /// caller, `at` the endpoint; the answer is in registers.
     ///
     /// # Errors
     /// NotShort not: the general path is to be asked.
     pub fn short_answer(
         &self,
         core: u32,
-        trap: (u64, u64),
+        (trap, until): ((u64, u64), u64),
         (at, by): (SlotAddr, SlotAddr),
     ) -> Result<Short, NotShort> {
         let maker = self.short_maker(core)?;
-        let now = self.short_now(core, trap, maker)?;
+        let now = self.short_now(core, (trap, until), maker)?;
         let server = now.me.head;
         let (reply, _) = self.short_name(now.root, by, ObjectType::Reply, Rights::WRITE)?;
         let (endpoint, _) = self.short_name(now.root, at, ObjectType::Endpoint, Rights::READ)?;
@@ -480,13 +490,11 @@ impl<M: Mem> Kernel<M> {
         }
         let lent = reply.lent(&self.mem, self.keys)?;
         let time = match lent {
-            // The time the server runs on is the caller's, and
-            // nobody's but through this Reply object.
+            // The time the server runs on is the caller's, and came
+            // to it through this Reply object.
             Some(s) => {
                 let whole = s == now.time
                     && s.lent(&self.mem, self.keys)? == Some(reply)
-                    && s.lent_depth(&self.mem)? == 1
-                    && reply.lent_outer(&self.mem, self.keys)?.is_none()
                     && self.at(me, thread::SCHED)? == 0;
                 need(whole, NotShort::Time)?;
                 (s, now.counted)
@@ -594,8 +602,11 @@ impl<M: Mem> Kernel<M> {
             receiver.head.set_sched(&mut self.mem, Some(s))?;
             s.set_sched(&mut self.mem, Some(receiver.head))?;
             c.reply.set_lent(&mut self.mem, Some(s))?;
+            // Time that was lent to the caller is lent on.
+            let outer = s.lent(&self.mem, self.keys)?;
+            c.reply.set_lent_outer(&mut self.mem, outer)?;
             s.set_lent(&mut self.mem, Some(c.reply))?;
-            s.set_lent_depth(&mut self.mem, 1)?;
+            s.set_lent_depth(&mut self.mem, c.now.deep.saturating_add(1))?;
         }
         Ok(())
     }
@@ -614,8 +625,11 @@ impl<M: Mem> Kernel<M> {
         if lent {
             let s = c.now.time;
             c.reply.set_lent(&mut self.mem, None)?;
-            s.set_lent(&mut self.mem, None)?;
-            s.set_lent_depth(&mut self.mem, 0)?;
+            let outer = c.reply.lent_outer(&self.mem, self.keys)?;
+            c.reply.set_lent_outer(&mut self.mem, None)?;
+            s.set_lent(&mut self.mem, outer)?;
+            let less = c.now.deep.checked_sub(1).ok_or(Fault::Corrupt(s.at()))?;
+            s.set_lent_depth(&mut self.mem, less)?;
             // The server goes on with its reserve in between, if it
             // has one, and that core is where its time was last.
             self.timer_stays(server.head, reserve.unwrap_or(c.now.core))?;
@@ -667,6 +681,9 @@ impl<M: Mem> Kernel<M> {
         if c.now.revokes {
             self.give_up(c.now.me.head)?;
         }
+        if next.timed {
+            self.timer_end(next.me.head)?;
+        }
         let badge = match c.between {
             Between::Call {
                 badge,
@@ -688,6 +705,7 @@ impl<M: Mem> Kernel<M> {
                 0
             }
         };
+        self.timer_begin(c.now.me.head, c.now.until)?;
         // The other's wait has ended.
         next.me.head.set_wait(&mut self.mem, None)?;
         self.put_names(next.me, (0, 0), (0, 0), 0)?;
