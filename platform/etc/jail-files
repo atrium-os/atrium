@@ -3,3 +3,4 @@
 arcad var/run/atrium/app-registry
 arcad var/run/atrium/courier-registry
 frescod var/run/atrium/app-registry
+ostiarius var/run/atrium/app-registry

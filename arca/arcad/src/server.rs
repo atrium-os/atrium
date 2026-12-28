@@ -87,6 +87,8 @@ pub struct State {
     tpm: Option<crate::tpm::TpmRuntime>,
     /// Latched when an enrolled TPM store or pinned key fails validation.
     tpm_failed: bool,
+    /// Wrong passcodes in a row, per store.
+    guesses: crate::guess::Guesses,
 }
 
 fn system_now() -> u64 {
@@ -221,6 +223,7 @@ impl State {
             boot_config_failed: false,
             tpm: None,
             tpm_failed: false,
+            guesses: Default::default(),
         })
     }
 
@@ -2945,7 +2948,33 @@ impl State {
         self.dir.join("users").join(user)
     }
 
+    /// Vestibulum's ops. Those that try a passcode's key against a store are
+    /// counted first ([`crate::guess`]).
     fn vestibulum_op(&mut self, op: u16, body: &[u8]) -> Reply {
+        let mut r = Reader::new(body);
+        let Ok(user) = r.str(caps::USER) else { return malformed() };
+        if !valid_user(user) {
+            return malformed();
+        }
+        let tries = matches!(op, op::V_UNLOCK | op::V_VERIFY | op::V_REWRAP) && r.remaining() > 0;
+        let dir = self.user_dir(user);
+        if !tries || !dir.join("header").exists() {
+            return self.vestibulum_op_counted(op, body);
+        }
+        if let Err(left) = self.guesses.begin(user, &dir, std::time::Instant::now()) {
+            let secs = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+            return Reply { status: status::TOO_MANY_GUESSES, body: Body::Plain(secs.to_le_bytes().to_vec()) };
+        }
+        let rep = self.vestibulum_op_counted(op, body);
+        match rep.status {
+            status::OK => self.guesses.right(user, &dir, std::time::Instant::now()),
+            status::WRONG_ROOT => {}
+            _ => self.guesses.untried(user, &dir),
+        }
+        rep
+    }
+
+    fn vestibulum_op_counted(&mut self, op: u16, body: &[u8]) -> Reply {
         let mut r = Reader::new(body);
         let Ok(user) = r.str(caps::USER) else { return malformed() };
         if !valid_user(user) {
@@ -3130,6 +3159,52 @@ impl State {
                 if let Err(e) = self.purge_deleted(&user) {
                     eprintln!("arcad: purging Recently deleted for {user}: {e:?}");
                 }
+                ok(Vec::new())
+            }
+            op::V_VERIFY => {
+                let user_dir = self.user_dir(&user);
+                if !self.stores.contains_key(&user) && !user_dir.join("header").exists() {
+                    return reply(status::NO_STORE);
+                }
+                if r.remaining() == 0 {
+                    return ok(Vec::new());
+                }
+                let a = match root(&mut r) {
+                    Ok(k) => k,
+                    Err(e) => return e,
+                };
+                if r.end().is_err() {
+                    return malformed();
+                }
+                // Not kept: a check leaves the store as closed as it was.
+                let opened = match self.stores.contains_key(&user) {
+                    true => None,
+                    false => Some(tri!(Store::open(&user_dir, &user))),
+                };
+                // The same refusal as V_UNLOCK's: a store put back from an older
+                // copy would answer for a passcode that was changed since.
+                if let (Some(c), Some(s)) = (tri!(self.read_tpm_counter()), opened.as_ref().or(self.stores.get(&user))) {
+                    tri!(s.check_rollback(c));
+                }
+                let enrolled = opened.as_ref().or(self.stores.get(&user)).is_some_and(Store::is_tpm_enrolled);
+                let key = if enrolled || user_dir.join("user.tpm").exists() {
+                    if !tri!(self.ensure_tpm()) {
+                        return reply(status::INTERNAL);
+                    }
+                    let auth = crate::tpm::derive_user_tpm_auth(&a);
+                    let Some(rt) = self.tpm.as_mut() else { return reply(status::INTERNAL) };
+                    let tpm_s = match rt.unseal_user_secret(&user_dir, &auth) {
+                        Ok(s) => s,
+                        Err(crate::tpm::UserUnsealError::WrongPasscode) => return reply(status::WRONG_ROOT),
+                        Err(crate::tpm::UserUnsealError::Lockout) => return reply(status::TPM_LOCKOUT),
+                        Err(crate::tpm::UserUnsealError::Other(e)) => return map_err(e),
+                    };
+                    tri!(crate::tpm::derive_user_root(&a, &tpm_s, None))
+                } else {
+                    a
+                };
+                let Some(store) = opened.as_ref().or(self.stores.get(&user)) else { return reply(status::INTERNAL) };
+                tri!(store.verify_root(&key));
                 ok(Vec::new())
             }
             op::V_LOCK => {

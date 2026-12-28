@@ -146,6 +146,8 @@ fn session_layer(human: &str, frontend: Frontend) -> Vec<LaunchSpec> {
 /// Seam over `arcad::client::VestibulumLink` so tests can verify Arca
 /// lock/unlock ordering without requiring an external socket daemon.
 pub trait SecretVault {
+    /// Whether `passcode` is `user`'s; `None` for a person without a store.
+    fn verify(&self, user: &str, passcode: &[u8]) -> Result<Option<bool>, arcad::client::ClientError>;
     fn unlock(&self, user: &str, passcode: &[u8]) -> Result<arcad::client::Unlocked, arcad::client::ClientError>;
     fn create_with_recovery(
         &self,
@@ -165,6 +167,9 @@ pub trait SecretVault {
 }
 
 impl SecretVault for arcad::client::VestibulumLink {
+    fn verify(&self, user: &str, passcode: &[u8]) -> Result<Option<bool>, arcad::client::ClientError> {
+        self.verify(user, passcode)
+    }
     fn unlock(&self, user: &str, passcode: &[u8]) -> Result<arcad::client::Unlocked, arcad::client::ClientError> {
         self.unlock(user, passcode)
     }
@@ -192,6 +197,43 @@ impl SecretVault for arcad::client::VestibulumLink {
     }
     fn unlock_persona(&self, user: &str, persona: &str) -> Result<(), arcad::client::ClientError> {
         self.unlock_persona(user, persona)
+    }
+}
+
+/// Who `user` is, if `password` is theirs. A person with an Arca store has one
+/// passcode, the store's: no hash of it is kept anywhere, and on a machine with
+/// a TPM guesses run into the TPM's lockout. The system password (PAM, through
+/// the broker) counts only for a person without a store: an account that was
+/// made by hand. It also counts when no arcad listens at all, so that a
+/// development machine without Arca keeps its logins. Neither opens an installed
+/// system: the account made there has no system password (`pw useradd -w no`).
+pub fn check_passcode(
+    vault: Option<&dyn SecretVault>,
+    user: &str,
+    password: &str,
+    system: impl FnOnce(&str, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    if user.is_empty() || password.is_empty() {
+        return Err("authentication failed".into());
+    }
+    match vault.map(|v| v.verify(user, password.as_bytes())) {
+        Some(Ok(Some(true))) => Ok(user.to_string()),
+        Some(Ok(Some(false))) => Err("authentication failed".into()),
+        Some(Err(arcad::client::ClientError::TooManyGuesses(left))) => {
+            let mins = left.as_secs().div_ceil(60).max(1);
+            Err(format!("too many wrong passcodes: try again in {mins} minute{}", if mins == 1 { "" } else { "s" }))
+        }
+        Some(Err(arcad::client::ClientError::Refused(arcad::proto::status::TPM_LOCKOUT))) => {
+            Err("too many wrong passcodes: this machine's TPM refuses more for a while".into())
+        }
+        Some(Err(arcad::client::ClientError::Io(e)))
+            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) =>
+        {
+            eprintln!("ostiarius: arcad can't be reached ({e}): asking PAM about {user}");
+            system(user, password)
+        }
+        Some(Err(e)) => Err(format!("could not check the passcode with Arca: {e:?}")),
+        Some(Ok(None)) | None => system(user, password),
     }
 }
 
@@ -417,10 +459,9 @@ impl<L: Launcher> Ostiarius<L> {
         self.launcher.launch(&v)
     }
 
-    /// Authenticate a credential → the human user. STUBBED (the pam FFI seam):
-    /// today any non-empty user+password succeeds, matching vestibulum's D2 stub.
-    /// Production: `pam_authenticate` via libpam (a C-ABI lib) in this privileged
-    /// backend — the one place that reads `master.passwd`, privsep'd from the UI.
+    /// Authenticate a credential → the human user ([`check_passcode`]): against
+    /// their Arca store, or for a person without one through PAM, which
+    /// portcullisd runs: it alone reads `master.passwd`.
     ///
     /// SETTLED — we use **only PAM's `auth` + `account` facilities** (verify *who*
     /// the human is and *whether* they may log in — both model-agnostic). We do
@@ -436,11 +477,10 @@ impl<L: Launcher> Ostiarius<L> {
     /// native (insula-logd / Tessera). PAM says *who walked in*; jaild + the seat +
     /// capabilities decide what running as them means.
     pub fn authenticate(&self, user: &str, password: &str) -> Result<String, String> {
-        // Auth runs through the launcher seam: the production JaildLauncher
-        // forwards to the portcullisd broker, which runs PAM as root and reads
-        // shadow — this jailed, non-root ostiarius never can. Demo launchers use
-        // the trait's default stub. See docs/spec/ostiarius-privsep.md.
-        self.launcher.verify_credential(user, password)
+        // The launcher seam: the production JaildLauncher forwards to the
+        // portcullisd broker, demo launchers use the trait's default stub. See
+        // docs/spec/ostiarius-privsep.md.
+        check_passcode(self.arca.as_deref(), user, password, |u, p| self.launcher.verify_credential(u, p))
     }
 
     /// Post-auth: make `human` the active session. Binds the seat to them; if they
@@ -1815,6 +1855,18 @@ mod tests {
     }
 
     impl crate::SecretVault for MockVault {
+        fn verify(&self, user: &str, passcode: &[u8]) -> Result<Option<bool>, arcad::client::ClientError> {
+            use arcad::client::ClientError;
+            match user {
+                "carol" => Ok(Some(passcode == b"stored")),
+                "locked" => Err(ClientError::Refused(arcad::proto::status::TPM_LOCKOUT)),
+                "guessed" => Err(ClientError::TooManyGuesses(std::time::Duration::from_secs(61))),
+                "broken" => Err(ClientError::Refused(arcad::proto::status::INTERNAL)),
+                "cut off" => Err(ClientError::Io(std::io::ErrorKind::PermissionDenied.into())),
+                "unreachable" => Err(ClientError::Io(std::io::ErrorKind::NotFound.into())),
+                _ => Ok(None),
+            }
+        }
         fn unlock(&self, _user: &str, _passcode: &[u8]) -> Result<arcad::client::Unlocked, arcad::client::ClientError> {
             Ok(arcad::client::Unlocked::Existing)
         }
@@ -1840,6 +1892,32 @@ mod tests {
             self.events.lock().unwrap().push(format!("arca.unlock_persona:{user}/{persona}"));
             Ok(())
         }
+    }
+
+    /// One passcode per person: the store's, where there is one.
+    #[test]
+    fn the_store_decides_and_pam_only_without_one() {
+        let vault = MockVault::default();
+        let ask = |user: &str, pw: &str| {
+            let mut pam_asked = false;
+            let r = crate::check_passcode(Some(&vault), user, pw, |u, p| {
+                pam_asked = true;
+                if p == "system" { Ok(u.to_string()) } else { Err("authentication failed".into()) }
+            });
+            (r.is_ok(), pam_asked)
+        };
+        assert_eq!(ask("carol", "stored"), (true, false));
+        // Not even the right system password opens an account with a store.
+        assert_eq!(ask("carol", "system"), (false, false));
+        assert_eq!(ask("carol", ""), (false, false));
+        assert_eq!(ask("locked", "system"), (false, false));
+        assert_eq!(ask("guessed", "system"), (false, false));
+        assert_eq!(ask("broken", "system"), (false, false));
+        assert_eq!(ask("cut off", "system"), (false, false));
+        assert_eq!(ask("bob", "system"), (true, true));
+        assert_eq!(ask("bob", "stored"), (false, true));
+        assert_eq!(ask("unreachable", "system"), (true, true));
+        assert_eq!(ask("unreachable", "stored"), (false, true));
     }
 
     struct SeqLauncher {

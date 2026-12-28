@@ -155,13 +155,15 @@ install -m 0644 ostiarius/45-atrium-ostiarius.toml /etc/atrium/services.d/
 install -d -o _arca -g _arca -m 0700 /var/db/arca
 install -d -o _arca -g _arca -m 0755 /atrium/sockets/arca
 install -d -o _ostiarius -g _ostiarius -m 0755 /atrium/sockets/ostiarius /atrium/sockets/ostiarius-lock
+install -d -m 0755 /var/db/atrium; install -d -o _ostiarius -g _ostiarius -m 0700 /var/db/atrium/oobe
 touch /var/run/atrium/courier-registry
 for d in dev libexec lib usr/lib usr/local/lib usr/local/bin atrium/sockets/arca atrium/sockets/sigillum var/db/arca var/run/atrium; do
   [ -d /var/lib/atrium/jails/arcad/$d ] || install -d /var/lib/atrium/jails/arcad/$d; done
 for f in app-registry courier-registry; do [ -e /var/lib/atrium/jails/arcad/var/run/atrium/$f ] || touch /var/lib/atrium/jails/arcad/var/run/atrium/$f; done
 mkdir -p /usr/local/share/atrium
-for d in dev libexec lib usr/lib usr/local/lib usr/local/bin usr/local/share/atrium atrium/sockets; do
+for d in dev libexec lib usr/lib usr/local/lib usr/local/bin usr/local/share/atrium atrium/sockets var/run/atrium; do
   [ -d /var/lib/atrium/jails/ostiarius/$d ] || install -d /var/lib/atrium/jails/ostiarius/$d; done
+[ -e /var/lib/atrium/jails/ostiarius/var/run/atrium/app-registry ] || touch /var/lib/atrium/jails/ostiarius/var/run/atrium/app-registry
 # portcullisd, the broker whose VerifyCredential runs PAM (as root).
 if ! pgrep -qx portcullisd; then
   install -d -m 0755 /atrium/sockets/portcullis

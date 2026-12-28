@@ -88,6 +88,9 @@ ostiarius forwards the credential it received from vestibulum:
 
     VerifyCredential { user, password }  ->  Ok(user) | Err
 
+It does so only for a person without an Arca store; with one, arcad checks the
+passcode ([arca.md](arca.md) §4.2.1, `ostiarius::check_passcode`).
+
 portcullisd performs the check (PAM, or the dev stub) — it is root and can read
 shadow / drive PAM — and returns only a yes/no plus the canonical username.
 **The shadow hashes never leave portcullisd; `_ostiarius` never reads them.**

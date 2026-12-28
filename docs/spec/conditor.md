@@ -445,6 +445,32 @@ On first boot of the installed OS (`oobe_pending="YES"`):
    - If requested during setup, provisions a **Work** persona (custom name + 8-colour `fresco_protocol::persona` token, cross-persona crossing **OFF** in both directions by default per [personas.md](personas.md) §6) and/or enables the **Scratch** developer workspace ([homes.md](homes.md) §5).
 6. **Handoff to `vestibulum`:** Clears `oobe_pending`, permanently disables `atrium-oobe`, and transitions cleanly to `vestibulum` (or directly into the newly unlocked Forum desktop session).
 
+**As built on an installed system (2026-12-28).** Steps 3 and 6 run with nothing started by hand:
+
+- `atrium-oobe`'s start script runs after `atrium-platform` and before jaild. It makes the account, without a
+  system password (`pw useradd -w no`), and leaves the marker `oobe-pending.toml` in `/var/db/atrium/oobe`,
+  which is Ostiarius's.
+- **Ostiarius opens the screen.** While the marker is there, it runs `atrium-oobe --first-boot` before it shows
+  Vestibulum. The screen runs in Ostiarius's own jail and under its uid: that uid is the one arcad lets make a
+  store, so a jail of its own would hold the same authority. It removes the marker when the store is made. If it
+  ends in any other way, it is opened again. If the machine stopped after the store was made and before the
+  marker was gone, the next start removes the marker and asks nothing.
+- **The passcode chosen there is the one Vestibulum accepts.** A person with an Arca store signs in with the
+  store's passcode ([arca.md](arca.md) §4.2.1). PAM is asked only about an account without a store, or when arcad
+  can't be reached; neither lets anyone into an installed system, whose accounts have no system password, and
+  the PAM service `atrium-login` refuses an empty one.
+- **Ostiarius's jail** may lock memory (the passcode's key is held there on its way to Arca) and sees the app
+  registry, which tells it which uid is Vestibulum. Without either nobody can sign in.
+- Vestibulum ends only when somebody signed in. Esc and a close request do nothing: nothing would open it again.
+  The same goes for a crash of it, which is still open (HANDOFF).
+- Copy, Save and Print on the recovery card say that they can't work before the first sign-in, and to write the
+  key down: no clipboard, drive or printer service runs yet.
+
+`scripts/installer-apps-vm-check.sh` does all of it on a new disk, typing on an emulated USB keyboard. Signing in
+opens the store and makes the person's encrypted folders, and the Windows programs of that check run as that person,
+each with its own volume inside them: the image carries `mkfs-tessera` for that, and without it such an app is
+refused. The desktop itself is not in the image yet.
+
 ---
 
 ## 7. Graphical Wizard UX (`1024×768` & `1280×720`)

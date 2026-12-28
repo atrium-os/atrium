@@ -125,6 +125,9 @@ V 'sysrc -q devfs_load_rulesets=NO >/dev/null' && ok "rc.d/devfs leaves the rule
 # ostiarius's manifest from the tree: it reports ready ([ready] notify, B3).
 put "$ROOT/portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml" /etc/atrium/services.d/45-atrium-ostiarius.toml \
     && ok "ostiarius manifest (readiness)" || bad "ostiarius manifest copy"
+# What that manifest mounts besides folders jaild makes itself.
+V 'install -d -m 0755 /var/db/atrium /var/lib/atrium/jails/ostiarius/var/run/atrium; install -d -o _ostiarius -g _ostiarius -m 0700 /var/db/atrium/oobe
+   touch /var/lib/atrium/jails/ostiarius/var/run/atrium/app-registry' || bad "ostiarius's mount points"
 V 'ls /etc/atrium/services.d/' > "$OUT/services.d.txt"
 # QUIET_WITNESS=1: the dev VM's GENERIC kernel (WITNESS) prints ~1000 lines
 # of vtnet lock backtraces when netif brings vtnet0 up, and the serial console

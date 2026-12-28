@@ -972,6 +972,9 @@ stage_app_platform() {
         stage_bin "$_pbin" "$ROOT/portcullis/target/$RUST_TARGET/release/$_pbin" 1
     done
     stage_bin "atrium-dispensatord" "$ROOT/dispensator/target/$RUST_TARGET/release/atrium-dispensatord" 1
+    # Makes each app its own volume: a person's app folder is encrypted, and
+    # there an app without its own volume is refused.
+    stage_bin "mkfs-tessera" "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/mkfs-tessera" 1
     # The system call trap: without it the Windows and Hospes launchers refuse
     # to start anything (peregrinus.md §10.11).
     stage_kmod "hospes_trap.ko" \
@@ -987,7 +990,7 @@ stage_app_platform() {
     if [ "$MISSING_BINS" != "$_missing_before" ]; then
         printf 'build-live-installer: warning: the installed system gets NO app platform; missing:%s\n' \
             "${MISSING_BINS#"$_missing_before"}" >&2
-        for _pbin in $PLATFORM_BINS atrium-dispensatord; do
+        for _pbin in $PLATFORM_BINS atrium-dispensatord mkfs-tessera; do
             rm -f "$PAYLOAD_TREE/usr/local/bin/$_pbin"
         done
         rm -f "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko" "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko.sig"

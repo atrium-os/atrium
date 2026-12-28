@@ -13,7 +13,7 @@
 //! Usage (in-VM):
 //!   FRESCO_SOCK=/tmp/frescod.sock vestibulum
 //!
-//! Quit: Esc or close button (not in lock mode).
+//! It ends when somebody signed in (or unlocked), never by Esc or a close.
 //!
 //! Lock mode (`vestibulum --lock USER`, launched by ostiarius when the
 //! session locks; docs/spec/lock-screen.md): "Locked", the user's name, the
@@ -27,7 +27,6 @@ use std::sync::Arc;
 use atrium_chrome::{AppMark, APP_MARK_SIZE};
 use fresco_client::Connection;
 use fresco_protocol::WindowHints;
-use pergola::event::{Event, Key, KeyEventKind};
 use pergola::geom::Rect;
 use pergola::input::translate;
 use pergola::node::Node;
@@ -154,14 +153,19 @@ impl View for LoginView {
         if self.lock.is_none() {
             TextField::new(self.username.clone())
                 .placeholder("username")
+                .autofocus(true)
                 .at(FORM_X, FORM_Y + 60.0)
                 .width(FORM_W)
                 .render(ctx);
         }
 
         // Password field — masked.
+        let submit = self.submit();
+        let enter = Arc::clone(&submit);
         TextField::new(self.password.clone())
-            .placeholder("password")
+            .placeholder("passcode")
+            .autofocus(lock)
+            .on_submit(move |_| enter())
             .at(FORM_X, FORM_Y + 60.0 + 48.0)
             .width(FORM_W)
             .render(ctx);
@@ -194,23 +198,10 @@ impl View for LoginView {
         }
 
         if self.lock.is_some() {
-            let password = self.password.clone();
-            let status = self.status.clone();
-            let done = self.done.clone();
             Button::primary("Unlock")
                 .at(FORM_X, FORM_Y + 60.0 + 48.0 * 2.0 + space::MD)
                 .width(FORM_W)
-                .on_click(move || {
-                    let p = password.get_cloned().text().to_string();
-                    if !credentials_non_empty(0, p.len(), true) {
-                        status.set("enter your password".into());
-                        return;
-                    }
-                    match ostiarius(serde_json::json!({ "op": "unlock", "password": p })) {
-                        Ok(_) => done.set(true),
-                        Err(e) => status.set(e),
-                    }
-                })
+                .on_click(move || submit())
                 .render(ctx);
             let key = self.key_requested.clone();
             let status = self.status.clone();
@@ -226,33 +217,60 @@ impl View for LoginView {
         }
 
         // Sign-in button.
-        let username = self.username.clone();
-        let password = self.password.clone();
-        let status = self.status.clone();
-        let done = self.done.clone();
         Button::primary("Sign in")
             .at(FORM_X, FORM_Y + 60.0 + 48.0 * 2.0 + space::MD)
             .width(FORM_W)
-            .on_click(move || {
-                let u = username.get_cloned().text().to_string();
+            .on_click(move || submit())
+            .render(ctx);
+    }
+}
+
+impl LoginView {
+    /// Sign in or unlock with what is in the fields: the button, and Enter in
+    /// the passcode field.
+    fn submit(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let password = self.password.clone();
+        let status = self.status.clone();
+        let done = self.done.clone();
+        if self.lock.is_some() {
+            return Arc::new(move || {
                 let p = password.get_cloned().text().to_string();
-                if !credentials_non_empty(u.len(), p.len(), false) {
-                    status.set("enter both fields".into());
+                if !credentials_non_empty(0, p.len(), true) {
+                    status.set("enter your passcode".into());
                     return;
                 }
-                // Hand the credential to ostiarius (the doorkeeper): it
-                // authenticates and launches the human's jailed session
-                // (Forum + chrome). On success vestibulum hands over the seat
-                // and exits; on failure it shows the error and stays.
-                match session_handoff(&u, &p) {
-                    Ok(active) => {
-                        status.set(format!("welcome, {active}"));
-                        done.set(true);
+                match ostiarius(serde_json::json!({ "op": "unlock", "password": p })) {
+                    Ok(_) => done.set(true),
+                    Err(e) => {
+                        password.set(TextEdit::default().secret(true));
+                        status.set(e);
                     }
-                    Err(e) => status.set(e),
                 }
-            })
-            .render(ctx);
+            });
+        }
+        let username = self.username.clone();
+        Arc::new(move || {
+            let u = username.get_cloned().text().to_string();
+            let p = password.get_cloned().text().to_string();
+            if !credentials_non_empty(u.len(), p.len(), false) {
+                status.set("enter both fields".into());
+                return;
+            }
+            // Hand the credential to ostiarius (the doorkeeper): it
+            // authenticates and launches the human's jailed session
+            // (Forum + chrome). On success vestibulum hands over the seat
+            // and exits; on failure it shows the error and stays.
+            match session_handoff(&u, &p) {
+                Ok(active) => {
+                    status.set(format!("welcome, {active}"));
+                    done.set(true);
+                }
+                Err(e) => {
+                    password.set(TextEdit::default().secret(true));
+                    status.set(e);
+                }
+            }
+        })
     }
 }
 
@@ -371,20 +389,6 @@ fn ostiarius(req: serde_json::Value) -> Result<Option<String>, String> {
     }
 }
 
-/// Whether a window-lifecycle event exits the event loop.
-/// In `--lock` mode, `CloseRequested` and `Esc` (`0x29`) are strictly ignored:
-/// only an `ostiarius` unlock (`status == "ok"`) sets `done = true`.
-fn should_exit_on_event(ev: &fresco_client::Event, locked: bool) -> bool {
-    if locked {
-        return false;
-    }
-    matches!(
-        ev,
-        fresco_client::Event::CloseRequested { .. }
-            | fresco_client::Event::Key { hid_usage: 0x29, pressed: true, .. }
-    )
-}
-
 fn main() -> std::io::Result<()> {
     env_logger::init();
     let mut args = std::env::args().skip(1);
@@ -435,7 +439,7 @@ fn main() -> std::io::Result<()> {
     let dirty = Arc::new(AtomicBool::new(true));
     let username = Mutable::with_dirty(TextEdit::default(), Arc::clone(&dirty));
     let password = Mutable::with_dirty(TextEdit::default().secret(true), Arc::clone(&dirty));
-    let hint = if lock.is_some() { "Enter your password, or use a security key." } else { "Use your local account password." };
+    let hint = if lock.is_some() { "Enter your passcode, or use a security key." } else { "Use your passcode." };
     let status   = Mutable::with_dirty(hint.to_string(), Arc::clone(&dirty));
     let key_requested = Mutable::with_dirty(false, Arc::clone(&dirty));
     let done     = Mutable::with_dirty(false, Arc::clone(&dirty));
@@ -493,31 +497,9 @@ fn main() -> std::io::Result<()> {
             None => continue,
         };
 
-        // Handle window-lifecycle events at the loop level.
-        // The lock screen does not close: only an unlock ends it.
-        if should_exit_on_event(&ev, locked) {
-            match &ev {
-                fresco_client::Event::CloseRequested { .. } => {
-                    log::info!("vestibulum: close requested, exiting");
-                }
-                fresco_client::Event::Key { hid_usage: 0x29, pressed: true, .. } => {
-                    // Esc — quit.
-                    log::info!("vestibulum: Esc pressed, exiting");
-                }
-                _ => {}
-            }
-            break;
-        }
-
-        // Translate + dispatch into Pergola.
+        // Close requests and Esc do nothing: only signing in or unlocking ends
+        // this screen, and nothing would put another in its place.
         if let Some(pergola_ev) = translate(&ev) {
-            // Special case Tab to move focus between username/password.
-            // (Phase-3.5+ Tab navigation lands toolkit-side; here we're
-            // pre-empting it locally for the MVP.)
-            if let Event::Key { kind: KeyEventKind::Down, key: Key::Tab, .. } = &pergola_ev {
-                // No-op for now — focus management isn't yet
-                // sequenced; the user clicks the desired field.
-            }
             app.handle_event(pergola_ev);
         }
 
@@ -551,6 +533,7 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pergola::event::Event;
     use pergola::theme::Semantic;
 
     fn make_app(lock: Option<&str>) -> (App<LoginView>, Mutable<bool>, Mutable<TextEdit>) {
@@ -558,9 +541,9 @@ mod tests {
         let username = Mutable::with_dirty(TextEdit::default(), Arc::clone(&dirty));
         let password = Mutable::with_dirty(TextEdit::default().secret(true), Arc::clone(&dirty));
         let hint = if lock.is_some() {
-            "Enter your password, or use a security key."
+            "Enter your passcode, or use a security key."
         } else {
-            "Use your local account password."
+            "Use your passcode."
         };
         let status = Mutable::with_dirty(hint.to_string(), Arc::clone(&dirty));
         let key_requested = Mutable::with_dirty(false, Arc::clone(&dirty));
@@ -716,7 +699,6 @@ mod tests {
         assert!(!deltas.is_empty());
         assert_chrome_invariants(&app, Semantic::DARK, phosphor::LOCK_SIMPLE, "Locked: alice");
 
-        let close = fresco_client::Event::CloseRequested { window_id: 1 };
         let esc_down = fresco_client::Event::Key {
             window_id: 1,
             hid_usage: 0x29,
@@ -725,30 +707,11 @@ mod tests {
             activation: [0; 16],
             repeat: false,
         };
-        let esc_up = fresco_client::Event::Key {
-            window_id: 1,
-            hid_usage: 0x29,
-            pressed: false,
-            modifiers: 0,
-            activation: [0; 16],
-            repeat: false,
-        };
-
-        // In --lock mode, CloseRequested and Esc MUST be strictly ignored.
-        assert!(!should_exit_on_event(&close, true));
-        assert!(!should_exit_on_event(&esc_down, true));
-        assert!(!should_exit_on_event(&esc_up, true));
-
-        // Dispatching Esc into Pergola in lock mode must also leave done == false.
+        // Esc must leave done == false.
         if let Some(pergola_ev) = translate(&esc_down) {
             app.handle_event(pergola_ev);
         }
         assert!(!done.get(), "Esc must not dismiss lock screen");
-
-        // In login mode (unlocked), CloseRequested and Esc press exit as expected.
-        assert!(should_exit_on_event(&close, false));
-        assert!(should_exit_on_event(&esc_down, false));
-        assert!(!should_exit_on_event(&esc_up, false));
     }
     #[test]
     fn the_lock_screen_shows_a_ringing_alarm_with_stop_and_snooze() {
@@ -800,42 +763,12 @@ mod w23_tests {
         assert!(is_valid_reply_len(1));
         assert!(is_valid_reply_len(MAX_OSTIARIUS_REPLY_BYTES));
         assert!(!is_valid_reply_len(MAX_OSTIARIUS_REPLY_BYTES + 1));
-
-        let esc = fresco_client::Event::Key {
-            window_id: 1,
-            hid_usage: 0x29,
-            pressed: true,
-            modifiers: 0,
-            activation: [0; 16],
-            repeat: false,
-        };
-        assert!(!should_exit_on_event(&esc, true));
-        assert!(should_exit_on_event(&esc, false));
     }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-
-    #[kani::proof]
-    fn verify_locked_mode_never_exits_on_event() {
-        let wid: u32 = kani::any();
-        let pressed: bool = kani::any();
-        let hid_usage: u16 = kani::any();
-        let close = fresco_client::Event::CloseRequested { window_id: wid };
-        let key = fresco_client::Event::Key {
-            window_id: wid,
-            hid_usage,
-            pressed,
-            modifiers: 0,
-            activation: [0; 16],
-            repeat: false,
-        };
-        assert!(!should_exit_on_event(&close, true));
-        assert!(!should_exit_on_event(&key, true));
-        assert_eq!(should_exit_on_event(&key, false), pressed && hid_usage == 0x29);
-    }
 
     #[kani::proof]
     fn verify_credentials_non_empty() {

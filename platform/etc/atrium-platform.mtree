@@ -57,6 +57,9 @@
             arca            uid=65020 gid=65020 mode=0700
             ..
             atrium
+                # The marker of a system nobody has signed in to yet.
+                oobe        uid=50093 gid=50093 mode=0700
+                ..
             ..
         ..
         lib
