@@ -230,8 +230,8 @@ passive on a reserve of a 32nd of a core, and makes its 64 contexts when it star
 
 - **What it is told.** The start record has three new entries: `Control` (the `SchedControl`, with the
   counts of the time counter in a second), `Cores` (how many), and `Spoken` (for a core: the parts out
-  already). The root task works out the last from the three servers' reserves: 13, 13 and 4 parts
-  of its own core, so 70 are left there and 75 on every other. A core that does not run is all out,
+  already). The root task works out the last from the three servers' reserves: 13, 13 and 7 parts (4 until 2026-12-28)
+  of its own core, so 70 were left there and 75 on every other (since §23 they are on different cores). A core that does not run is all out,
   and nothing is given on it.
 - **The bounds,** from that rate: no budget under 20 microseconds, no period of a deadline over 100
   milliseconds, slices of 10 milliseconds at most, or 2 in the background. Guesses, for §8 to correct.
@@ -321,7 +321,13 @@ into a period from the one before (C-B-11):
 |---|---|---|---|
 | memory manager | 1.15 ms | 1.30 ms | 2 ms |
 | loader | 0.91 ms | 1.06 ms | 2 ms |
-| scheduler | 0.12 ms | 0.27 ms | 0.5 ms |
+| scheduler | 0.12 ms | 0.27 ms | 1 ms |
+
+The scheduler's own is one millisecond since the looks of §25 came in. A look is a step of 32 calls of the kernel at
+most, in place of a request and not beside one, so its sum is that step and one `late`. How long such a step takes on a real processor is
+owed; 32 calls of 10 µs would be 0.32 ms, and with `late` 0.47 ms. A step that is overdue is taken on the time of the next caller, whoever that is. **So a call
+of the scheduler's can be longer by one step, and a thread with a deadline that calls it (`Change`) has to count that in or call from another
+thread:** like asking for memory, it is outside of what the deadline's promise covers.
 
 When a later measurement brings a sum near its reserve, the reserve has to grow. By this rule a call whose caller
 goes away ends within one budget, and a second cut in the same period waits for the next. The boot check is
@@ -350,6 +356,9 @@ and ends over several periods; the boot checks pass there.
 the way into the cell and out of it, period after period. Until the kernel took back what a budget is overrun by (C-B-11)
 the overruns hid that. After it the first answer, 0.6 ms of work, came after 0.4 to more than 2 seconds in ten boots,
 and `scheduler-state` gave up on it in half of them. With 0.5 ms in 16 it comes within 51 ms (six boots, all passed).
+
+**It is 1 ms in 16 since the evening of that day,** 7 parts and not 4. The kernel thread saw `scheduler-starts-again` give up in about one cloud boot of eight, with 14 to 110 periods until the first answer. Here it did not come in some 60 boots, but the reserve ran dry 18 to 33 times
+in a boot and does so 3 to 5 times now (nine boots). The longer pair of the same part, 1 ms in 32, was tried and not taken: a dry reserve keeps a change of front waiting for a period, and §25 looks once in a period. On a real processor the smaller one never ran dry, so this is for slow machines and for §25.
 
 `two-cut-callers-wait-a-period` wants one good try of up to eight, since the length of a call varies in the software
 machine: it finds only faults that show every time. Two were planted, a reserve that is not refilled for 64 periods and
@@ -884,7 +893,7 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - **The deadlines of a core have 75 less its reserves less 10.** Before it was the smaller of 75 and what the reserves leave. That is
   35 on the first core, where the three servers' reserves are 30, and 65 on every other; it was 70 and 75.
   The old rule did not keep the limit of §20 (found while building, C-SC-13, fixed). A deadline on any core goes to
-  the one with the most room. The reserves are on different cores since (§23), so it is 61 on the first and 52 on the next two.
+  the one with the most room. The reserves are on different cores since (§23), so it is 61 on the first (58 with the reserve of §15 as it is now) and 52 on the next two.
 - A `Front` time counts as two of the times an asker may have. When it is ended, its first rests for a period, or its asker would
   have another whole budget by asking again.
 - A time that is asked for by who is in front is up from the start.
@@ -916,7 +925,7 @@ Asked for in the review of §22: all three reserves were on the root task's core
 the worst case of all three servers.
 
 - **Where.** The scheduler's reserve, the smallest, stays on the root task's core. The memory manager's goes to the next core that runs and the loader's to the one after that,
-  round and round: on two cores the loader's is back on the first, and on one all are there. Deadlines then have 61, 52 and 52 of the first three cores and 65 of the others.
+  round and round: on two cores the loader's is back on the first, and on one all are there. Deadlines then have 61 (58 now), 52 and 52 of the first three cores and 65 of the others.
 - **When.** At the server's start its first time is on the root task's core as before; its reserve is put on its own core when it says that it is ready. The scheduler is told the parts of
   each core as before, at its start.
 - **What changes for a server.** Nothing while it works on its caller's time, on the caller's core. When its caller goes away in the middle it goes on on its reserve's core,
@@ -1018,6 +1027,95 @@ An app learns nothing new: it is told of the focus already.
 - **Planted and found:** every `Front` time raised, no name taken, a number given twice (that the first version of the check did not find: it let the slow ones have another try too); a move without its last step.
 - `budget-changed-to-and-fro` failed once in some 40 boots: what is seen from outside had a stall of the machine in it (369 of 1000, the kernel's own count 265). It takes the least of three now; the kernel's
   count has to be right each time.
+- **Two checks that could fail by themselves** (found after the push, fixed). (a) This one: when one cell was late with its call, the root task listened for it, heard the call by which another only waits for its time, and gave up
+  (`why answer 4`, 1 of some 30 boots; always with the chooser made 60 ms late on purpose). A cell heard that way is told to wait again now, and a round that was not made ready a period before it begins is not judged.
+  How many rounds in front were quick went with the speed of the machine, 0 to 8 of 8, so it goes on until there are two of each kind, 24 rounds at most; every other round still has to be slow.
+  (b) `deadline-is-kept-beside-busy-ones` missed 4 of 16 periods in 1 of 18 boots, the longest taking 43 ms. A pause of the whole machine by `SIGSTOP` does the same: one of 20 ms gave 3 misses and 44 ms (or 2 and 24), one of 4 or 8 ms none.
+  The budget has 2 ms to spare; what a pause takes beyond that is paid by waiting for the next period. That the one boot had such a pause was not seen, only that it looks the same. The check prints each try and asks for one of three without a miss; a root task above the deadline
+  misses in all three. What this gives up: a fault that misses in one boot of many is a printed line, not a failure. So the smoke script counts them (from the review): `COLUMEN_CELLS_BOOTS=9` boots nine times, and more than one that needed another try
+  fails the run; under KVM none may.
 - Owed: the check with an app of two cells on two cores on a boot (on a host the books raise all of an asker's times); the same under KVM.
 
 The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.
+
+## 25. Shares by app (design, 2026-12-28; reviewed twice; built, the code at the reviewer)
+
+**What is wrong now.** Turns are by thread. An app with eight busy threads on a core gets 88 parts of 100 beside an app with one (§20, point 6). Whoever makes more threads gets more, which a hostile
+app does on purpose and a build does without meaning to.
+
+**The rule:** on each core every *asker* (§24: an app with all its cells is one) has one share of a turn, and its threads that are ready at the same time divide it. The kernel has no part in it: the scheduler tells it shorter slices.
+
+**The hard part is "ready at the same time".** The scheduler sees no queue, only what each time has used (`Consumed`). `scripts/columen-cells-shares.py` simulates one core with a switch of 25 us, shares of 4 ms and a look every 100 ms
+(parts of 100, by app; the fair answer is an equal part, or less for who sleeps):
+
+| load | as now | by count of threads | by use | by turns | by turns, back by halves |
+|---|---|---|---|---|---|
+| 1 busy; 8 busy | 11, 88 | 49, 49 | 48, 49 | 48, 49 | 48, 49 |
+| 1 busy; 1 busy and 9 that sleep | 50, 50 | **88, 11** | 50, 50 | 50, 50 | 50, 50 |
+| 1 busy; 8 of which one is ready at a time, 30 ms each | 53, 46 | **89, 10** | **79, 20** | 53, 46 | 53, 46 |
+| four with 1 busy; 8 together for 0.1 s of every 0.2 | 17 each, 32 | 22, 9 | 17, **32** | 17, **32** | 22, 10 |
+| four with 1 busy; 1 busy and 7 more for 0.1 s of every 0.2 | 14, 42 | 22, 10 | 16, **35** | 16, **35** | 21, 17 |
+| two with 1 busy; 8 busy, each ended and made anew every 50 ms | 10, 78 | 45, 9 | 13, **74** | 11, **78** | 11, **77**; with the number kept 32, 33 |
+| two with 1 busy; 8 asleep for 1 ms before and after each look | 10, 78 | 44, 10 | 33, 32 | 32, 34 | 33, 33 |
+
+- *By count* punishes every app with threads that sleep, which is every app with a window.
+- *By use* (the sum of what its threads used, by the largest) takes a thread that hands over to the next for two at once.
+- **By turns:** the turns a time had are its use by its slice. The one on the core that had the most was ready the longest, and an app's threads ready together are the sum of its turns by that most. It needs only `Consumed.ran`.
+- **Back by halves:** the number for an app goes up at once and comes down by half of the way at each look, and not at all in a look in which the app was ready for less than 9 parts of 10. Without that, an app that is
+  busy in every second look has long slices in just those.
+
+- **The number is the asker's, for a core, and outlasts its times** (from the review). The scheduler keeps a table of its own, one row for each asker and core: the number, and the turns used since the last look, those of times that ended or whose slice changed
+  included, each by the slice it was used with. A new time is handed out with the slice of now. A row without times is forgotten after 1.6 s, so ending everything gains one look in 1.6 s. A full table gives a new time its share by the count of threads.
+
+**Why another's thread is the yardstick** (asked in the review; an app's own use alone is the column "by use", which takes a thread that hands over for two at once and gives that app 20 of 100 for 50). What a hostile thread can do with it:
+
+- *Have fewer turns than it could:* then somebody else's are the most, at worst those of the app itself. That is "by use", never worse. It takes nothing below what that column shows.
+- *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one, but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
+  of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the bound is an app's threads times the least slice and one server's step.
+  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
+  thread: what a reserve spends on finishing a cut call is owed by the context that was cut. The scheduler or the root task is to count it by asker first, for a figure before and after.
+
+**Whose is a server's work on lent time?** The caller's asker, by the context: `Consumed` counts by context and knows no thread.
+
+**As it would be built:**
+
+1. **One core in one period of the scheduler's reserve** (16 ms), round and round, over the cores where two askers have shared times and one of them has two or more; each of those at most every 100 ms. So with more than six such cores a look is later than 100 ms: 0.4 s with 24, 1 s with 64. No other core costs anything.
+   If nothing ran on a core since its last look, the next is after twice as long, up to 1.6 s.
+2. A look reads `Consumed` of the shared times of that core (at most 16, `MOST_ON_CORE`) and tells the kernel the slices that differ by more than an eighth, at most 16 calls. There is **no look in a period with a change of front** or with a level still to be told: it waits for the next. So the
+   reserve has to hold the larger of the two and not the sum. How long the largest look takes and how often the reserve is dry is measured on a boot, as for the front, before it goes to `main`.
+3. The second context of a time in front is a shared time like others and counts. The first is not: its bound is its own (1 ms in 10, one for each core and asker).
+4. No slice under 0.5 ms: at 25 us a switch that is 5 parts of 100 lost. So more than eight busy threads on one core are still more than one share (16 beside 1: 64 of 100, not 94).
+5. **A share is the same for everybody, 4 ms.** Now an asker names its slice up to 10 ms, and so its weight. The bound of the shared class comes down to 4 ms: asking for less gives less, asking for more is refused. An app that may be late has the background class. When weights come
+   they are in the scheduler's books by asker and not in the badge, which stays a name (from the review).
+6. The books of the admission do not change: a shared time has no parts in it. `Change` by an asker says what the slice is divided from, not what is told.
+
+**What it does not do:**
+
+- Nothing across cores. An app with a thread on each of eight cores has a share of each. How many times it may have at all is in its manifest.
+- No credit for sleep. An app that is ready half of the time gets half of its share. Who waits for a person has the front (§22), who has a deadline declares it.
+- For up to one look (100 ms) after eight threads wake for the first time they have eight slices.
+- The simulation is one core with whole turns. It is an argument for the rule, not a number for a product.
+
+**To be checked:** host tests of the rule against the table's loads and of a time that is made, ended or moved between two looks; on a boot, one app with one busy cell beside one with three, on one core, by the kernel's own count: a half each within
+five parts, where it is a quarter and three quarters without the rule; and that a sleeping cell more costs its app nothing. Planted: no division, by count, a number that never comes down. Also planted: a number that ends with its times.
+
+Looks at times that nobody can know (a quarter earlier or later at random) change nothing in the simulation, since a look counts all that was used since the last and not who is ready just then. They are left out.
+
+**As built** (`scheduler/src/shares.rs` has the rule and the table, `lib.rs` the looks):
+
+- A look goes in steps of 32 calls of the kernel at most, one step in 16 ms, on the reserve. With 16 shared times on a core or fewer that is one step; there can be up to 64 on one, and then it takes several, and what is read last had a little longer to run.
+- The times ended, changed or asked for are read then, so what a time ran counts for its asker also when it is gone, and by the slice it had. That is one call of the kernel more in `Ask`, `Change` and `End`, on the caller's time.
+- An asker that never leaves a moment without a request would hold up the looks, which come when nobody asks. One that is overdue by 100 ms is taken before the next request, on that caller's time.
+- A slice that the kernel does not take breaks nothing: the one it has is a slice as well. It is told again at the next look.
+- Only a time that is as it was given can be told a slice, and of a pair only the second, never the first with its small budget. The books say so themselves: a row has the slice that was asked for (`Row::asked`) only while that holds, and loses it in the step that begins its end or in which something of it breaks. A slice told to one that ends would give it time again.
+- How many slices the kernel did not take is counted and said (`State`), and a boot prints it: `root by app ... and untold 0`.
+- An app alone on a core has whole slices. The table remembers an asker without times for 1.6 s.
+- The longest slice of the shared class is 4 ms. The loads of §17 that ask for more, for a weight, are refused now; they belong to that comparison and are not run again without a way to say a weight.
+
+**Checked:** the loads of the table above against the rule itself; the whole scheduler with threads that take turns by the slices the small kernel was told (a time in front among them, two cores, everything ended and asked for again, each kind of failure at each of the first
+twelve calls of a look); the random tests with 3000 seeds each, every time. **On a boot** (`an-app-has-one-share`): one busy cell of one app beside three of another: 473 to 500 of 1000, and about 167 for each of the three, by the kernel's count; without the division each of the four has about 250.
+**Planted and found:** no division (also on a boot), a number that never comes down, one that comes down at once, one that comes down in sleep, one that ends with its times, the use of an ended time lost, a slice for one that ends, for one that broke, for its second, for a first and for a deadline, slices not taken and not counted, a look beside a change of front, a step without a limit, looks held up by requests.
+
+More seeds first showed a promise to a deadline that did not hold, also with the code on `main`. It was the test: it counted a time whose level the kernel had refused, which was answered with `Failed` and which nobody has.
+
+**Owed:** how long the longest step takes on a real processor, and whether the reserve holds it (in the software machine it ran dry 5 to 24 times in a boot, 3 to 5 without the looks); C-SC-18 with its figure by asker.

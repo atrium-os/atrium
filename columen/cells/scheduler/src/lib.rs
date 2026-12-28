@@ -37,10 +37,14 @@ pub mod client;
 pub mod promise;
 #[cfg(test)]
 mod promise_tests;
+pub mod shares;
+#[cfg(test)]
+mod shares_tests;
 #[cfg(test)]
 mod tests;
 
 use promise::{is_kept, Load};
+use shares::{slice, turns, Share, Shares, ONE};
 
 use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, FRONT, LIMIT, REFUSED, STATE};
 use columen_abi::{Error as Status, Rights, SlotAddr, Taking, Transfer, FOREVER};
@@ -94,8 +98,8 @@ pub mod levels {
 /// be on the scheduler's reserve (spec §22): what is left waits for
 /// the next.
 const MOST_LEVELS: u32 = 16;
-/// How many words a request has at most.
-pub const WORDS: usize = 5;
+/// How many words a request or an answer has at most.
+pub const WORDS: usize = 6;
 /// How many steps of a revoke one `END` makes.
 const REVOKE_TRIES: u32 = 4;
 /// How often a context can be taken from a thread before it is
@@ -334,12 +338,22 @@ pub struct Bounds {
     /// leave it there beyond its budget: a hold of its lock, and the
     /// timer's lateness.
     pub late: u64,
+    /// The shortest slice that a share is divided into (§25).
+    pub split: u64,
+    /// How often it looks at what the threads of a core had.
+    pub look: u64,
+    /// How long after one step of a look the next is at the earliest:
+    /// the period of its reserve, which each is to fit in.
+    pub between: u64,
+    /// How long an asker without a time is remembered, and the longest
+    /// between two looks at a core where nobody runs.
+    pub keep: u64,
 }
 
 impl Bounds {
     /// The ones there are, for a time counter of so many counts a
     /// second: no period of a deadline over 100 milliseconds, slices of
-    /// 10 milliseconds at most, or 2 in the background, and 150 microseconds
+    /// 4 milliseconds at most, or 2 in the background, and 150 microseconds
     /// that a thread can be late by. No budget is under
     /// twice that: what is overrun is paid back, and more than half of
     /// a budget costs its thread a period.
@@ -353,10 +367,14 @@ impl Bounds {
         Bounds {
             least: late.saturating_mul(2),
             deadline: micros(100_000),
-            shared: micros(10_000),
+            shared: micros(4_000),
             background: micros(2_000),
             front: (micros(1_000), micros(10_000)),
             late,
+            split: micros(500),
+            look: micros(100_000),
+            between: micros(16_000),
+            keep: micros(1_600_000),
         }
     }
 
@@ -475,6 +493,18 @@ pub struct Row {
     old_load: Load,
     old_period: u64,
     until: u64,
+    /// The slice its asker asked for, which `load` can be less than, for
+    /// a context that takes turns with others and may go on: a shared
+    /// time, or what a time in front goes on with. For every other row,
+    /// also one whose time ends, it is nought, and such a row is never
+    /// told a slice: that would give it time again.
+    asked: u64,
+    /// What its context had run in all when it was last looked at, if
+    /// that is known, and the turns it had since the last whole look.
+    ran: Option<u64>,
+    turns: u64,
+    /// The kernel did not take its last slice.
+    unsure: bool,
 }
 
 impl Row {
@@ -492,6 +522,10 @@ impl Row {
         old_load: NOTHING,
         old_period: 0,
         until: 0,
+        asked: 0,
+        ran: None,
+        turns: 0,
+        unsure: false,
     };
 
     /// What it takes of its core at `now`.
@@ -624,18 +658,58 @@ struct Front {
     unsure: bool,
 }
 
+/// When it looks at a core next.
+#[derive(Clone, Copy, Debug)]
+struct Due {
+    at: u64,
+    /// How long after that the next is.
+    wait: u64,
+}
+
+/// How far it is with a look: the core, and the next row to read or to
+/// tell.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Read(u32, usize),
+    Tell(u32, usize),
+}
+
+/// What it does by itself for the shares by app (§25).
+struct Watch {
+    /// The cores there is anything to look at on.
+    needs: u64,
+    due: [Due; CORES],
+    step: Option<Step>,
+    /// No step before then.
+    next: u64,
+}
+
+/// How many calls of the kernel one step of a look makes: the uses of
+/// 16 times and as many slices.
+const LOOK_CALLS: u32 = 32;
+
 /// The scheduler.
 pub struct Scheduler<'a, G: Gate> {
     k: Kernel<'a, G>,
     own: Own<'a>,
     rows: &'a mut [Row],
     front: Front,
+    shares: Shares<'a>,
+    watch: Watch,
+    /// How many slices the kernel did not take since the start.
+    untold: u64,
 }
 
 impl<'a, G: Gate> Scheduler<'a, G> {
-    /// With a row for each time there can be, all [`Row::EMPTY`].
+    /// With a row for each time there can be, all [`Row::EMPTY`], and
+    /// as many for the askers, all [`Share::EMPTY`].
     #[must_use]
-    pub fn over(k: Kernel<'a, G>, own: Own<'a>, rows: &'a mut [Row]) -> Scheduler<'a, G> {
+    pub fn over(
+        k: Kernel<'a, G>,
+        own: Own<'a>,
+        rows: &'a mut [Row],
+        shares: &'a mut [Share],
+    ) -> Scheduler<'a, G> {
         let front = Front {
             wish: 0,
             up: 0,
@@ -647,6 +721,14 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             own,
             rows,
             front,
+            shares: Shares::over(shares, own.bounds.keep),
+            watch: Watch {
+                needs: 0,
+                due: [Due { at: 0, wait: 0 }; CORES],
+                step: None,
+                next: 0,
+            },
+            untold: 0,
         }
     }
 
@@ -659,6 +741,11 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             }
         }
         self.turn();
+        // Whoever asks without a pause pays for the looks it holds up.
+        let long_ago = now.saturating_sub(self.own.bounds.look);
+        if self.next_look() <= long_ago {
+            self.watch();
+        }
         let done = match Asker::from_badge(request.badge) {
             None => Err(Why::Refused),
             Some(asker) => self.done(asker, request, now),
@@ -681,9 +768,12 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                     failed = 0;
                     answer = request.map(|request| self.handle(&request));
                 }
-                // Nobody asked, and there is a change of front to end. It
-                // runs on its reserve.
-                Err(Error::Kernel(Status::TimedOut)) => self.turn(),
+                // Nobody asked, and there is a change of front to end or
+                // a look to take. It runs on its reserve.
+                Err(Error::Kernel(Status::TimedOut)) => {
+                    self.turn();
+                    self.watch();
+                }
                 Err(e) => {
                     failed = failed.saturating_add(1);
                     if failed >= SERVE_TRIES {
@@ -736,7 +826,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
 
     fn done(&mut self, asker: Asker, request: &Request, now: u64) -> Result<Answer, Why> {
         let badge = request.badge;
-        let [first, second, third, fourth, fifth] = request.words;
+        let [first, second, third, fourth, fifth, _] = request.words;
         match (request.label, request.count) {
             (ASK, 5) => {
                 let class = Class::from_raw(second).ok_or(Why::Refused)?;
@@ -969,6 +1059,13 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             Class::Front => Some(free.next().ok_or(Why::Limit)?),
             _ => None,
         };
+        let asked = load.budget;
+        let mut load = load;
+        if matches!(class, Class::Shared | Class::Front) {
+            let number = self.shares.given(badge, core).unwrap_or(ONE);
+            load = self.cut(load, number);
+            self.watch_core(core, now);
+        }
         // In the books before it is out.
         let row = Row {
             stage: Stage::Live,
@@ -979,6 +1076,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             parts: more,
             load,
             other: second,
+            asked: if class == Class::Shared { asked } else { 0 },
             ..Row::EMPTY
         };
         *self.row(n)? = row;
@@ -986,10 +1084,15 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             *self.row(second)? = Row {
                 stage: Stage::Second,
                 other: Some(n),
+                asked,
                 ..row
             };
+            self.settle(second);
             self.give_front(n, second, load)?;
         } else {
+            if class == Class::Shared {
+                self.settle(n);
+            }
             self.give(n, load, load.level)?;
         }
         let promise = u64::from(class == Class::Deadline);
@@ -1123,6 +1226,195 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         self.front.unsure = !all;
     }
 
+    /// What a time is told that asked for `load` and is one of `number`
+    /// ready together.
+    fn cut(&self, load: Load, number: u32) -> Load {
+        let slice = slice(load.budget, number, self.own.bounds.split);
+        Load {
+            budget: slice,
+            period: slice,
+            ..load
+        }
+    }
+
+    /// Whether row `n` can be told a slice: see [`Row::asked`].
+    fn is_shared(&self, n: usize) -> bool {
+        self.rows.get(n).is_some_and(|row| row.asked != 0)
+    }
+
+    /// Write down the turns that row `n` had since it was last asked,
+    /// each by the slice it has had since. If the kernel does not say,
+    /// it is not known, and counting begins anew.
+    fn settle(&mut self, n: usize) {
+        let k = self.k;
+        let ran = self.slot(n).and_then(|slot| {
+            let of: Cap<Sched> = Cap::at(SlotAddr::root(slot));
+            again(BUSY_TRIES, || of.consumed(&k), || ipc::yield_now(&k))
+        });
+        let ran = ran.ok().map(|has| has.ran);
+        let Some(row) = self.rows.get_mut(n) else {
+            return;
+        };
+        if let (Some(was), Some(ran)) = (row.ran, ran) {
+            let more = turns(ran.saturating_sub(was), row.load.budget);
+            row.turns = row.turns.saturating_add(more);
+            self.shares.had(row.badge, row.core, more, row.turns);
+        }
+        row.ran = ran;
+    }
+
+    /// Somebody has a time more or less on `core`: whether it is to be
+    /// looked at, and from when.
+    fn watch_core(&mut self, core: u32, now: u64) {
+        let bit = 1u64.checked_shl(core).unwrap_or(0);
+        if !self.shares.needs(core) {
+            self.watch.needs &= !bit;
+            return;
+        }
+        if self.watch.needs & bit != 0 {
+            return;
+        }
+        self.watch.needs |= bit;
+        let wait = self.own.bounds.look;
+        let n = usize::try_from(core).unwrap_or(usize::MAX);
+        if let Some(due) = self.watch.due.get_mut(n) {
+            *due = Due {
+                at: now.saturating_add(wait),
+                wait,
+            };
+        }
+    }
+
+    /// The core to look at first, and from when.
+    fn due(&self) -> Option<(u64, u32)> {
+        let needs = |core: u32| self.watch.needs & 1u64.checked_shl(core).unwrap_or(0) != 0;
+        let due = (0u32..).zip(self.watch.due.iter());
+        due.filter(|(core, _)| needs(*core))
+            .map(|(core, due)| (due.at, core))
+            .min()
+    }
+
+    /// When the next step of a look is due.
+    fn next_look(&self) -> u64 {
+        let at = match self.watch.step {
+            Some(_) => 0,
+            None => self.due().map_or(FOREVER, |(at, _)| at),
+        };
+        at.max(self.watch.next)
+    }
+
+    /// The next step of a look, if it is time: read what the times that
+    /// share a core ran, work out how many of each asker's are ready
+    /// together, and tell the kernel the slices that follow. It makes
+    /// [`LOOK_CALLS`] calls at most, and none in a period with a change
+    /// of front: its reserve is to hold the longer of the two and not
+    /// both.
+    fn watch(&mut self) {
+        let now = (self.own.now)();
+        if now < self.next_look() || self.front.unsure || self.front.up != self.front.wish {
+            return;
+        }
+        let begin = || self.due().map(|(_, core)| Step::Read(core, 0));
+        let Some(mut step) = self.watch.step.or_else(begin) else {
+            return;
+        };
+        self.watch.next = now.saturating_add(self.own.bounds.between);
+        let mut calls = 0u32;
+        loop {
+            let (core, n) = match step {
+                Step::Read(core, n) | Step::Tell(core, n) => (core, n),
+            };
+            let Some(row) = self.rows.get(n).copied() else {
+                if matches!(step, Step::Read(..)) {
+                    self.count(core, now);
+                    step = Step::Tell(core, 0);
+                    continue;
+                }
+                self.watch.step = None;
+                return;
+            };
+            let next = n.saturating_add(1);
+            let tells = matches!(step, Step::Tell(..));
+            let told = self.cut(
+                Load {
+                    budget: row.asked,
+                    ..row.load
+                },
+                self.shares.number(row.badge, core),
+            );
+            // An eighth is not worth a call.
+            let far = told.budget.abs_diff(row.load.budget).saturating_mul(8) > row.load.budget;
+            if row.core == core && self.is_shared(n) && (!tells || far || row.unsure) {
+                if calls >= LOOK_CALLS {
+                    self.watch.step = Some(step);
+                    return;
+                }
+                calls = calls.saturating_add(1);
+                if tells {
+                    self.tell_slice(n, told);
+                } else {
+                    self.settle(n);
+                }
+            }
+            step = if tells {
+                Step::Tell(core, next)
+            } else {
+                Step::Read(core, next)
+            };
+        }
+    }
+
+    /// All uses of `core` are read: the numbers anew, and when the next
+    /// look is.
+    fn count(&mut self, core: u32, now: u64) {
+        let ran = self.shares.close(core, now);
+        for row in self.rows.iter_mut().filter(|row| row.core == core) {
+            row.turns = 0;
+        }
+        let bounds = self.own.bounds;
+        let n = usize::try_from(core).unwrap_or(usize::MAX);
+        if let Some(due) = self.watch.due.get_mut(n) {
+            due.wait = if ran {
+                bounds.look
+            } else {
+                due.wait.saturating_mul(2).min(bounds.keep)
+            };
+            due.at = now.saturating_add(due.wait);
+        }
+        if !self.shares.needs(core) {
+            self.watch.needs &= !1u64.checked_shl(core).unwrap_or(0);
+        }
+    }
+
+    /// Another slice for row `n`, which has one. If the kernel does not
+    /// take it, whichever it has is a slice, so nothing is broken by it;
+    /// it is told again at the next look.
+    fn tell_slice(&mut self, n: usize, told: Load) {
+        // Since it was read a moment ago it can have run a little more
+        // with the old one: that is counted by the new.
+        let (k, control) = (self.k, self.own.control);
+        let Some(core) = self.rows.get(n).map(|row| row.core) else {
+            return;
+        };
+        let done = self.slot(n).and_then(|slot| {
+            let of: Cap<Sched> = Cap::at(SlotAddr::root(slot));
+            again(
+                BUSY_TRIES,
+                || control.configure(&k, of, told.budget, told.period, core),
+                || ipc::yield_now(&k),
+            )
+        });
+        if done.is_err() {
+            self.untold = self.untold.saturating_add(1);
+        }
+        if let Some(row) = self.rows.get_mut(n) {
+            row.unsure = done.is_err();
+            if done.is_ok() {
+                row.load = told;
+            }
+        }
+    }
+
     /// Until when it can wait for the next request.
     fn until(&self) -> u64 {
         let Front {
@@ -1132,7 +1424,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             unsure,
         } = self.front;
         if wish == up && !unsure {
-            return FOREVER;
+            return self.next_look();
         }
         let later = (self.own.now)().saturating_add(self.own.bounds.front.1);
         if unsure {
@@ -1187,7 +1479,16 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         let of = row.other.unwrap_or(n);
         let was = self.row(of)?.load.level;
         let was = if of == n { row.load.level } else { was };
-        self.give(of, load, was)?;
+        if matches!(row.class, Class::Shared | Class::Front) {
+            // What it ran so far was with the slice it had.
+            self.settle(of);
+            let told = self.cut(load, self.shares.number(row.badge, row.core));
+            self.give(of, told, was)?;
+            let row = self.row(of)?;
+            (row.load, row.asked, row.unsure) = (told, load.budget, false);
+        } else {
+            self.give(of, load, was)?;
+        }
         if let Some(second) = row.other {
             // Whoever has the first can take it from its thread, which
             // ends the pair. This makes it again.
@@ -1209,8 +1510,14 @@ impl<'a, G: Gate> Scheduler<'a, G> {
 
     /// Take back what row `n` has out: how much is left at least.
     fn end(&mut self, n: usize) -> Result<u64, Why> {
-        self.row(n)?.stage = Stage::Ending;
         let second = self.row(n)?.other;
+        let of = second.unwrap_or(n);
+        if self.is_shared(of) {
+            // What it ran is its asker's also when it is gone.
+            self.settle(of);
+        }
+        self.row(n)?.stage = Stage::Ending;
+        self.row(of)?.asked = 0;
         // First the time: a thread that runs on it stops now. With that
         // the kernel forgets that the two belong together.
         self.configure(n, 0, 0)?;
@@ -1224,6 +1531,13 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             return Ok(1);
         }
         let now = (self.own.now)();
+        let Row {
+            badge, core, class, ..
+        } = *self.row(n)?;
+        if matches!(class, Class::Shared | Class::Front) {
+            self.shares.gone(badge, core, now);
+            self.watch_core(core, now);
+        }
         if let Some(second) = second {
             *self.row(second)? = Row::EMPTY;
             // Else its asker could have another whole small budget by
@@ -1291,6 +1605,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 count(has),
                 count(free.count()),
                 count(self.own.spoken.len()),
+                self.untold,
             ],
         ))
     }
@@ -1350,8 +1665,14 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             Some(row) if row.stage == Stage::Second => row.other.unwrap_or(n),
             _ => n,
         };
+        let mut second = None;
         if let Some(row) = self.rows.get_mut(named) {
             row.stage = Stage::Ending;
+            row.asked = 0;
+            second = row.other;
+        }
+        if let Some(row) = second.and_then(|second| self.rows.get_mut(second)) {
+            row.asked = 0;
         }
     }
 

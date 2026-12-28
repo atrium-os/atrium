@@ -162,8 +162,11 @@ pub struct Small {
     /// How many of those were ended by a call that says so.
     pub parted: Cell<u32>,
     /// The caller's message buffer, for what `SchedContext.Consumed`
-    /// says: of its words only the last, its place in a pair.
+    /// says: of its words only what was run, and the last, its place in
+    /// a pair.
     pub words: [AtomicU64; WORDS],
+    /// What threads ran on each SchedContext.
+    pub ran: RefCell<BTreeMap<Id, u64>>,
     /// Every time a context was told, in the order of the calls, and
     /// how many calls there had been.
     pub told: RefCell<Vec<(Id, Time, u32)>>,
@@ -222,6 +225,7 @@ impl Small {
             made: Cell::new(0),
             pairs: RefCell::default(),
             parted: Cell::new(0),
+            ran: RefCell::default(),
             words: [const { AtomicU64::new(0) }; WORDS],
             told: RefCell::default(),
         };
@@ -687,6 +691,8 @@ impl Small {
                     pair::NONE
                 };
                 let buffer = Buffer::over(&self.words);
+                let ran = self.ran.borrow().get(&sched).copied();
+                buffer.put_word(0, ran.unwrap_or(0)).unwrap();
                 buffer.put_word(4, place).unwrap();
                 Ok(())
             }

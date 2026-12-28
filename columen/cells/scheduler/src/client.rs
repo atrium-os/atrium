@@ -47,6 +47,8 @@ pub struct State {
     pub more: u64,
     /// How many cores there are.
     pub cores: u64,
+    /// How many slices of shared times the kernel did not take.
+    pub untold: u64,
 }
 
 /// An asker's way to the scheduler. A time is named with a number of
@@ -175,13 +177,14 @@ impl Way {
     pub fn state<G: Gate>(self, k: &Kernel<'_, G>, core: u32, deadline: u64) -> Result<State, No> {
         let words = [u64::from(core)];
         let (words, _) = self.ask(k, (calls::STATE, &words), None, deadline)?;
-        let [own, free, times, more, cores, _] = words;
+        let [own, free, times, more, cores, untold] = words;
         Ok(State {
             own,
             free,
             times,
             more,
             cores,
+            untold,
         })
     }
 }

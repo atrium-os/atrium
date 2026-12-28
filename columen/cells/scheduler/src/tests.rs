@@ -32,6 +32,10 @@ const BOUNDS: Bounds = Bounds {
     background: 100,
     front: (100, 1000),
     late: 5,
+    split: 50,
+    look: 20_000,
+    between: 1_600,
+    keep: 320_000,
 };
 /// Two cores: a little of the first is out, and a quarter of the
 /// second. There is a third, which does not run.
@@ -46,6 +50,9 @@ struct Had {
     badge: u64,
     time: Time,
     until: Option<u64>,
+    /// Whether anybody was given it: if the kernel did not take all of
+    /// its words, nobody is, and no thread runs on it.
+    out: bool,
 }
 
 struct Bench {
@@ -108,6 +115,7 @@ impl Bench {
                 Kernel::new(gate).with(Buffer::over(&gate.words)),
                 own,
                 leak(vec![Row::EMPTY; rows]),
+                leak(vec![Share::EMPTY; rows]),
             ),
             contexts,
             whose: BTreeMap::new(),
@@ -128,6 +136,8 @@ impl Bench {
         for (to, from) in words.iter_mut().zip(said) {
             *to = *from;
         }
+        // A look that is due would be taken with the call.
+        self.scheduler.watch();
         let before: Vec<Time> = self.contexts.iter().map(|c| self.time(*c)).collect();
         self.gate.told.borrow_mut().clear();
         let answer = self.scheduler.handle(&Request {
@@ -178,6 +188,7 @@ impl Bench {
                     badge: *badge,
                     time: after,
                     until: None,
+                    out: false,
                 });
             }
         }
@@ -189,6 +200,11 @@ impl Bench {
             self.next += 1;
             let to = place(CLIENTS, self.next);
             self.gate.hang(to, context, 0, false, Some(from));
+        }
+        let given = (0..self.contexts.len()).map(|n| (self.contexts[n], self.copies(n) != 0));
+        let given: BTreeMap<Id, bool> = given.collect();
+        for had in self.had.iter_mut().filter(|h| h.until.is_none()) {
+            had.out |= given[&had.context];
         }
         self.look();
         (answer.label, answer.words().to_vec())
@@ -231,6 +247,7 @@ impl Bench {
             self.promises(core);
         }
         self.fronts();
+        self.slices();
         // What is nobody's has no time, no thread and no copy. What
         // is given and can go on is at the level the books say.
         for (n, row) in self.scheduler.rows.iter().enumerate() {
@@ -254,11 +271,11 @@ impl Bench {
             level: h.time.level,
         };
         let mut heavy: BTreeMap<Id, Load> = BTreeMap::new();
-        for had in self.had.iter().filter(|h| h.time.core == core) {
+        for had in self.had.iter().filter(|h| h.out && h.time.core == core) {
             let all = heavy.entry(had.context).or_insert(load(had));
             *all = all.or(load(had));
         }
-        for had in self.had.iter().filter(|h| h.time.core == core) {
+        for had in self.had.iter().filter(|h| h.out && h.time.core == core) {
             let row = self.contexts.iter().position(|c| *c == had.context);
             let live = self.scheduler.rows[row.unwrap()].stage == Stage::Live;
             if had.until.is_some() || !live {
@@ -313,6 +330,48 @@ impl Bench {
         for core in 0..3 {
             let up = self.ups.iter().filter(|(on, ..)| *on == core).count();
             assert!(up <= 1, "two in front of core {core} in one period");
+        }
+    }
+
+    /// The table of the askers says how many times each has on a core,
+    /// and every slice is one of what was asked for.
+    fn slices(&self) {
+        let mut times: BTreeMap<(u64, u32), u32> = BTreeMap::new();
+        for (n, row) in self.scheduler.rows.iter().enumerate() {
+            let named = !matches!(row.stage, Stage::Free | Stage::Resting | Stage::Second);
+            if named && matches!(row.class, Class::Shared | Class::Front) {
+                *times.entry((row.badge, row.core)).or_insert(0) += 1;
+            }
+            // Only a time that is as it was given is told slices, and of a
+            // pair only the second.
+            let whole = match row.stage {
+                Stage::Live => row.class == Class::Shared,
+                Stage::Second => {
+                    let first = self.scheduler.rows[row.other.unwrap()];
+                    assert_eq!(first.class, Class::Front);
+                    first.stage == Stage::Live
+                }
+                _ => false,
+            };
+            assert_eq!(row.asked != 0, whole, "{row:?}");
+            if whole {
+                let time = self.time(self.contexts[n]);
+                assert_eq!(
+                    (time.budget, time.period),
+                    (row.load.budget, row.load.budget)
+                );
+                assert!(time.budget <= row.asked && time.budget >= row.asked.min(BOUNDS.split));
+            }
+        }
+        for row in self
+            .scheduler
+            .rows
+            .iter()
+            .filter(|r| r.stage != Stage::Free)
+        {
+            let of = (row.badge, row.core);
+            let has = times.get(&of).copied().unwrap_or(0);
+            assert_eq!(self.scheduler.shares.times(of.0, of.1), has, "{row:?}");
         }
     }
 
@@ -433,7 +492,8 @@ fn the_bounds_follow_the_counter() {
         (b.least, b.deadline, b.late),
         (900_000, 300_000_000, 450_000)
     );
-    assert_eq!((b.shared, b.background), (30_000_000, 6_000_000));
+    assert_eq!((b.shared, b.background), (12_000_000, 6_000_000));
+    assert!(b.least <= b.split && b.split < b.shared && b.between < b.look);
     // Whatever rate a counter has, there are times that fit.
     for rate in [1000, 1_000_000, u64::MAX] {
         let b = Bounds::of(rate);
@@ -471,8 +531,8 @@ fn a_time_is_asked_for_changed_and_ended() {
         bound: 0,
     };
     assert_eq!(b.time(first), time(200, 995, level));
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![21, 29, 1, 3, 3]));
-    assert_eq!(b.say(audio, STATE, &[0]), (DONE, vec![0, 74, 1, 3, 3]));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![21, 29, 1, 3, 3, 0]));
+    assert_eq!(b.say(audio, STATE, &[0]), (DONE, vec![0, 74, 1, 3, 3, 0]));
 
     // More counts at once, and less when the old period has gone by.
     assert_eq!(b.say(audio, CHANGE, &[5, 400, 1000]), (DONE, vec![1]));
@@ -504,11 +564,11 @@ fn a_time_is_asked_for_changed_and_ended() {
     assert_eq!(b.say(audio, END, &[5]).0, REFUSED);
     assert_eq!(b.say(audio, CHANGE, &[5, 250, 1000]).0, REFUSED);
     // Its number is free, and what it had is not.
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![26, 24, 1, 3, 3]));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![26, 24, 1, 3, 3, 0]));
     assert_eq!(b.deadline(audio, 5, 200, 1000, 1), DONE);
     assert_eq!(b.deadline(audio, 6, 10, 1000, 0), LIMIT);
     b.now.set(b.now.get() + 1000);
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![21, 29, 1, 3, 3]));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![21, 29, 1, 3, 3, 0]));
 }
 
 /// With the kernel's rule for other words: a period that runs goes on
@@ -844,7 +904,7 @@ fn whatever_fails_the_time_can_be_ended() {
                 b.end(one, 1);
             }
             b.now.set(b.now.get() + 1000);
-            assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 74, 0, 2, 3]));
+            assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 74, 0, 2, 3, 0]));
         }
         let hard = status == Status::NoRights;
         // Told what it has and its level, told others, told none, the
@@ -856,7 +916,7 @@ fn whatever_fails_the_time_can_be_ended() {
 #[test]
 fn random_calls_and_the_books_are_right() {
     let (mut done, mut limited, mut failed, mut changed) = (0, 0, 0, 0);
-    for seed in 1..=60u64 {
+    for seed in 1..=3000u64 {
         let mut b = Bench::new(seed * 7919, 9);
         let askers = [asker(1, 5, 45), asker(2, 4, 70), asker(3, 9, 30)];
         for _ in 0..600 {
@@ -907,7 +967,8 @@ fn random_calls_and_the_books_are_right() {
         b.now.set(b.now.get() + 2000);
         for (core, room) in ROOM.iter().enumerate() {
             let state = b.say(askers[0], STATE, &[core as u64]);
-            assert_eq!(state, (DONE, vec![0, u64::from(*room), 0, 9, 3]));
+            let untold = b.scheduler.untold;
+            assert_eq!(state, (DONE, vec![0, u64::from(*room), 0, 9, 3, untold]));
         }
     }
     // It did come to all of it.
@@ -947,7 +1008,7 @@ fn a_time_in_front_is_a_small_one_and_a_shared_one() {
     // Its asker has the first alone.
     assert_eq!((b.copies(0), b.copies(1)), (1, 0));
     // Two rows, and ten parts are set aside whoever is in front.
-    assert_eq!(b.say(one, STATE, &[1]), (DONE, vec![0, 40, 2, 6, 3]));
+    assert_eq!(b.say(one, STATE, &[1]), (DONE, vec![0, 40, 2, 6, 3, 0]));
     // One on a core. On any: where it has none, and then nowhere.
     assert_eq!(b.say(one, ASK, &[2, 3, 400, 400, 1]).0, LIMIT);
     assert_eq!(b.say(one, ASK, &[2, 3, 400, 400, ANY]), (DONE, vec![0, 0]));
@@ -1110,7 +1171,7 @@ fn whatever_fails_a_time_in_front_can_be_ended() {
             b.end(one, 1);
         }
         b.now.set(b.now.get() + 1000);
-        assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 64, 0, 2, 3]));
+        assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 64, 0, 2, 3, 0]));
         assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, DONE);
     }
     // Two times words and level, the pair; words, level and whether it
@@ -1120,8 +1181,9 @@ fn whatever_fails_a_time_in_front_can_be_ended() {
 
 #[test]
 fn random_fronts_and_the_books_are_right() {
-    let (mut done, mut fronts, mut ups, mut failed) = (0, 0, 0, 0);
-    for seed in 1..=60u64 {
+    let (mut done, mut fronts, mut ups, mut failed, mut looks) = (0, 0, 0, 0, 0);
+    let mut untold_in_all = 0;
+    for seed in 1..=3000u64 {
         let mut b = Bench::with_front(seed * 6151, 12, ASIDE);
         let askers = [asker(1, 5, 45), asker(2, 4, 64), asker(3, 9, 30)];
         for _ in 0..600 {
@@ -1154,7 +1216,13 @@ fn random_fronts_and_the_books_are_right() {
                     b.say(shell(), FRONT, &[[0, badge, badge, badge][name as usize]])
                 }
                 _ => {
+                    b.now.set(b.now.get() + g.random(2) * g.random(30_000));
+                    for context in &b.contexts {
+                        *g.ran.borrow_mut().entry(*context).or_insert(0) += g.random(5000);
+                    }
                     b.scheduler.turn();
+                    b.scheduler.watch();
+                    looks += u32::from(b.scheduler.watch.next > b.now.get());
                     b.look();
                     (DONE, Vec::new())
                 }
@@ -1180,12 +1248,16 @@ fn random_fronts_and_the_books_are_right() {
         b.now.set(b.now.get() + 2000);
         for (core, room) in ROOM.iter().enumerate() {
             let state = b.say(askers[0], STATE, &[core as u64]);
-            assert_eq!(state, (DONE, vec![0, u64::from(*room) - 10, 0, 12, 3]));
+            let untold = b.scheduler.untold;
+            let free = u64::from(*room) - 10;
+            assert_eq!(state, (DONE, vec![0, free, 0, 12, 3, untold]));
+            untold_in_all += untold;
         }
         assert!(b.gate.pairs.borrow().is_empty());
     }
-    std::println!("{done} done, {fronts} fronts, {ups} up, {failed} failed");
-    assert!(done > 5000 && fronts > 3000 && ups > 3000 && failed > 100);
+    std::println!("{done} done, {fronts} fronts, {ups} up, {failed} failed, {looks} looks");
+    assert!(done > 5000 && fronts > 3000 && ups > 3000 && failed > 100 && looks > 300);
+    assert!(untold_in_all > 10, "{untold_in_all}");
 }
 
 /// More cores than levels that are told in one go.
@@ -1198,7 +1270,7 @@ fn a_change_of_front_on_many_cores_is_made_in_steps() {
     let [one, two] = [1, 2].map(|n| asker(n, 40, 75));
     let ask = |b: &mut Bench, badge, core: u32| {
         let core = u64::from(core);
-        let words = [core, Class::Front.raw(), 400, 400, core];
+        let words = [core, Class::Front.raw(), 400, 400, core, 0];
         let answer = b.scheduler.handle(&Request {
             badge,
             label: ASK,
@@ -1216,7 +1288,7 @@ fn a_change_of_front_on_many_cores_is_made_in_steps() {
         (0..CORES).filter(up).count()
     };
     let say = |b: &mut Bench, badge| {
-        let words = [badge, 0, 0, 0, 0];
+        let words = [badge, 0, 0, 0, 0, 0];
         let answer = b.scheduler.handle(&Request {
             badge: shell(),
             label: FRONT,
@@ -1328,4 +1400,246 @@ fn both_words_count_until_the_last_call_is_through() {
             assert!(row.load.period <= to);
         }
     }
+}
+
+/// Threads that always have work, one on each of these times: they take
+/// turns on their cores, each for the slice the kernel was told, and the
+/// scheduler looks when it is time.
+struct Turns {
+    queues: BTreeMap<u32, std::collections::VecDeque<(u64, u64)>>,
+    /// How far each core is.
+    at: BTreeMap<u32, u64>,
+    ran: BTreeMap<(u64, u32), u64>,
+}
+
+impl Turns {
+    fn of(b: &Bench, times: &[(u64, u64)]) -> Turns {
+        let mut turns = Turns {
+            queues: BTreeMap::new(),
+            at: BTreeMap::new(),
+            ran: BTreeMap::new(),
+        };
+        for (badge, name) in times {
+            let n = b.scheduler.find(*badge, *name).unwrap();
+            let core = b.scheduler.rows[n].core;
+            turns
+                .queues
+                .entry(core)
+                .or_default()
+                .push_back((*badge, *name));
+            turns.at.insert(core, b.now.get());
+        }
+        turns
+    }
+
+    /// Go on until then; what each asker ran on each core, in parts of
+    /// 100 of the core.
+    fn go(&mut self, b: &mut Bench, counts: u64) -> BTreeMap<(u64, u32), u64> {
+        self.ran.clear();
+        let end = b.now.get() + counts;
+        while b.now.get() < end {
+            let to = b.now.get() + 500;
+            for (core, queue) in &mut self.queues {
+                let at = self.at.get_mut(core).unwrap();
+                while *at < to {
+                    let (badge, name) = queue.pop_front().unwrap();
+                    let n = b.scheduler.find(badge, name).unwrap();
+                    let context = b.contexts[b.scheduler.rows[n].other.unwrap_or(n)];
+                    let slice = b.time(context).budget;
+                    *at += slice;
+                    *b.gate.ran.borrow_mut().entry(context).or_insert(0) += slice;
+                    *self.ran.entry((badge, *core)).or_insert(0) += slice;
+                    queue.push_back((badge, name));
+                }
+            }
+            b.now.set(to);
+            if b.scheduler.until() <= to {
+                b.scheduler.turn();
+                b.scheduler.watch();
+                b.look();
+            }
+        }
+        self.ran
+            .iter()
+            .map(|(who, ran)| (*who, ran * 100 / counts))
+            .collect()
+    }
+}
+
+#[test]
+fn an_app_has_one_share_of_each_core() {
+    let mut b = Bench::with_front(5, 20, ASIDE);
+    let [one, many] = [asker(1, 9, 0), asker(2, 12, 0)];
+    let mut times = Vec::new();
+    let mut ask = |b: &mut Bench, badge, name, class: Class, core| {
+        let said = [name, class.raw(), 1000, 1000, core];
+        assert_eq!(b.say(badge, ASK, &said).0, DONE);
+        times.push((badge, name));
+    };
+    // The first core: one beside four, of which one can be in front.
+    ask(&mut b, one, 1, Class::Shared, 0);
+    ask(&mut b, many, 1, Class::Front, 0);
+    for name in 2..5 {
+        ask(&mut b, many, name, Class::Shared, 0);
+    }
+    // The second: one beside one.
+    ask(&mut b, one, 2, Class::Shared, 1);
+    ask(&mut b, many, 5, Class::Shared, 1);
+    let mut turns = Turns::of(&b, &times);
+    let _ = turns.go(&mut b, 3 * BOUNDS.look);
+    let had = turns.go(&mut b, 20 * BOUNDS.look);
+    for (who, parts) in &had {
+        assert!((47..=52).contains(parts), "{who:?} {parts} of {had:?}");
+    }
+    let slices = |b: &Bench, badge, name| {
+        let n = b.scheduler.find(badge, name).unwrap();
+        let row = b.scheduler.rows[n];
+        b.time(b.contexts[row.other.unwrap_or(n)]).budget
+    };
+    assert_eq!(slices(&b, many, 2), 250);
+    assert_eq!((slices(&b, one, 1), slices(&b, many, 5)), (1000, 1000));
+
+    // Another slice, and another time: each is a part from the start.
+    assert_eq!(b.say(many, CHANGE, &[3, 600, 600]).0, DONE);
+    assert_eq!(slices(&b, many, 3), 150);
+    assert_eq!(b.say(many, ASK, &[9, 1, 1000, 1000, 0]).0, DONE);
+    assert_eq!(slices(&b, many, 9), 250);
+
+    // All ended and asked for again: still a part.
+    for name in [1, 2, 3, 4, 9] {
+        b.end(many, name);
+    }
+    assert_eq!(b.say(many, ASK, &[1, 1, 1000, 1000, 0]).0, DONE);
+    assert_eq!(slices(&b, many, 1), 250);
+    // With only one of its threads it comes back to the whole.
+    let mut turns = Turns::of(&b, &[(one, 1), (many, 1)]);
+    let _ = turns.go(&mut b, 14 * BOUNDS.look);
+    let had = turns.go(&mut b, 10 * BOUNDS.look);
+    assert!(had.values().all(|p| (47..=52).contains(p)), "{had:?}");
+    assert!(slices(&b, many, 1) > 880);
+}
+
+#[test]
+fn what_ends_is_not_given_a_slice() {
+    let mut b = Bench::with_front(7, 12, ASIDE);
+    let [one, many] = [asker(1, 9, 0), asker(2, 12, 0)];
+    assert_eq!(b.say(one, ASK, &[1, 1, 1000, 1000, 0]).0, DONE);
+    for (name, class) in [(1, Class::Front), (2, Class::Shared), (3, Class::Shared)] {
+        assert_eq!(
+            b.say(many, ASK, &[name, class.raw(), 1000, 1000, 0]).0,
+            DONE
+        );
+    }
+    let first = b.scheduler.find(many, 1).unwrap();
+    let second = b.scheduler.rows[first].other.unwrap();
+    // The revoke of one of the two comes to no end.
+    b.gate.slow.set((0, 1000));
+    assert_eq!(b.say(many, END, &[1]), (DONE, vec![1]));
+    let mut turns = Turns::of(&b, &[(one, 1), (many, 2), (many, 3)]);
+    let _ = turns.go(&mut b, 5 * BOUNDS.look);
+    for n in [first, second] {
+        assert_eq!(b.time(b.contexts[n]).budget, 0);
+    }
+    b.gate.slow.set((0, 0));
+    b.end(many, 1);
+}
+
+#[test]
+fn a_look_is_in_steps_and_not_beside_a_change_of_front() {
+    let mut b = Bench::with_front(9, 60, ASIDE);
+    let [one, many] = [asker(1, 9, 0), asker(2, 60, 0)];
+    assert_eq!(b.say(one, ASK, &[1, 3, 1000, 1000, 0]).0, DONE);
+    let mut times = vec![(one, 1)];
+    for name in 1..=40 {
+        assert_eq!(b.say(many, ASK, &[name, 1, 1000, 1000, 0]).0, DONE);
+        times.push((many, name));
+    }
+    let mut turns = Turns::of(&b, &times);
+    let _ = turns.go(&mut b, BOUNDS.look - 1000);
+    let mut steps = 0;
+    while b.scheduler.watch.step.is_some() || steps == 0 {
+        b.now.set(b.scheduler.next_look());
+        let before = b.gate.made.get();
+        b.scheduler.watch();
+        let calls = b.gate.made.get() - before;
+        assert!(calls != 0 && calls <= LOOK_CALLS, "{calls}");
+        let next = b.gate.made.get();
+        b.scheduler.watch();
+        assert_eq!(b.gate.made.get(), next, "two steps in one period");
+        steps += 1;
+        assert!(steps < 10);
+    }
+    assert!(steps >= 3, "{steps}");
+    let n = b.scheduler.find(many, 40).unwrap();
+    // Some had one turn more than others in so short a time.
+    assert!(b.time(b.contexts[n]).budget <= BOUNDS.split * 5 / 4);
+
+    // While somebody comes to the front there is no look, and then one.
+    b.now.set(b.scheduler.next_look());
+    b.scheduler.front.wish = one;
+    let before = b.gate.made.get();
+    b.scheduler.watch();
+    assert_eq!(b.gate.made.get(), before);
+    b.scheduler.turn();
+    b.now.set(b.scheduler.until());
+    b.scheduler.turn();
+    let before = b.gate.made.get();
+    b.scheduler.watch();
+    assert!(b.gate.made.get() > before);
+}
+
+#[test]
+fn who_asks_without_a_pause_does_not_hold_up_a_look() {
+    let mut b = Bench::new(11, 12);
+    let [one, many] = [asker(1, 9, 0), asker(2, 12, 0)];
+    assert_eq!(b.say(one, ASK, &[1, 1, 1000, 1000, 0]).0, DONE);
+    for name in 1..=4 {
+        assert_eq!(b.say(many, ASK, &[name, 1, 1000, 1000, 0]).0, DONE);
+    }
+    // Requests alone, and never a moment without one.
+    for _ in 0..100 {
+        b.now.set(b.now.get() + BOUNDS.look / 10);
+        for context in b.contexts.iter().take(5) {
+            *b.gate.ran.borrow_mut().entry(*context).or_insert(0) += 5000;
+        }
+        let _ = b.scheduler.handle(&Request {
+            badge: one,
+            label: STATE,
+            count: 1,
+            words: [0; WORDS],
+        });
+    }
+    let n = b.scheduler.find(many, 1).unwrap();
+    assert_eq!(b.time(b.contexts[n]).budget, 250);
+}
+
+#[test]
+fn a_look_that_fails_breaks_nothing() {
+    let mut untold = 0;
+    for (at, status) in (0..12).flat_map(|at| [(at, Status::NoRights), (at, Status::Busy)]) {
+        let mut b = Bench::new(13, 12);
+        let [one, many] = [asker(1, 9, 0), asker(2, 12, 0)];
+        assert_eq!(b.say(one, ASK, &[1, 1, 1000, 1000, 0]).0, DONE);
+        let mut times = vec![(one, 1)];
+        for name in 1..=4 {
+            assert_eq!(b.say(many, ASK, &[name, 1, 1000, 1000, 0]).0, DONE);
+            times.push((many, name));
+        }
+        let mut turns = Turns::of(&b, &times);
+        b.gate.fails.set(Some((at, status)));
+        let _ = turns.go(&mut b, 2 * BOUNDS.look);
+        b.gate.fails.set(None);
+        untold += b.scheduler.untold;
+        let had = turns.go(&mut b, 20 * BOUNDS.look);
+        assert!(
+            had.values().all(|p| (46..=53).contains(p)),
+            "{at} {status:?} {had:?}"
+        );
+        for (badge, name) in times {
+            let n = b.scheduler.find(badge, name).unwrap();
+            assert_eq!(b.scheduler.rows[n].stage, Stage::Live);
+            assert!(!b.scheduler.rows[n].unsure);
+        }
+    }
+    assert!(untold > 0);
 }

@@ -35,11 +35,11 @@ const _: () = assert!(TIMES * 2 == 1 << SLOT_BITS);
 /// and who it serves.
 const OWN_BITS: u8 = 14;
 /// Its time once it is ready, for what nobody lends it any, in
-/// microseconds: a 32nd. Its longest call takes 0.12 milliseconds on
+/// microseconds: a 16th. Its longest call takes 0.12 milliseconds on
 /// a real processor (docs/spec/columen-scheduler.md §15); a budget
 /// that is little more than the way into the cell and out of it gets
 /// nothing done (kernel spec §8.2, point 3a).
-const RESERVE: (u64, u64) = (500, 16_000);
+const RESERVE: (u64, u64) = (1000, 16_000);
 
 /// The scheduler, as the root task has it.
 #[derive(Debug)]
