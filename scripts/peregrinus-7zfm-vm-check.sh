@@ -77,7 +77,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
 "$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
 g() { "$V" "$1" >/dev/null 2>&1; }
 put() { "$V" "cat > $2" < "$1"; }
-. "$ROOT/scripts/vm-fonts.sh"; vm_install_fonts
+. "$ROOT/scripts/vm-fonts.sh"; vm_install_fonts; vm_install_ui_font
 [ "$(got 'ls /usr/share/fonts/atrium/liberation | grep -c ttf')" -gt 0 ] || gate_abort "the font library did not reach the guest"
 
 "$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 frescod peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod 644 fm/*
@@ -154,6 +154,8 @@ except Exception:
 print(sum(1 for i in range(0, len(d), 3) if abs(d[i]-r) <= tol and abs(d[i+1]-g) <= tol and abs(d[i+2]-b) <= tol))
 PY
 }
+# Interface text is thin and dark grey: 96 96 96 94 below is any grey from 2 to 190, which no
+# surface of the Light look is.
 # pixels_any NAME X Y W H TOL R1 G1 B1 [R2 G2 B2 ...]: count pixels matching any target colour.
 pixels_any() {
     _pa_p="$W/screen-$1.png"; shift
@@ -193,7 +195,7 @@ shot empty 1
 t0=$(date +%s); i=0
 while [ $i -lt 20 ]; do
     shot open 1
-    [ "$(pixels open 18 26 22 22 0 255 0)" -ge 100 ] 2>/dev/null && [ "$(pixels open 22 146 82 14 0 0 0 48)" -ge 80 ] 2>/dev/null && break
+    [ "$(pixels open 18 26 22 22 0 255 0)" -ge 100 ] 2>/dev/null && [ "$(pixels open 22 146 82 14 96 96 96 94)" -ge 80 ] 2>/dev/null && break
     i=$((i+1)); sleep 2
 done
 echo "    window complete about $(( $(date +%s) - t0 + 8 )) s after the launch (emulated guest; not a product number)"
@@ -205,7 +207,7 @@ ADD=$(pixels open 18 26 22 22 0 255 0); DEL=$(pixels open 298 26 22 22 255 0 0)
 check "the File Manager's window is on the screen (toolbar pictures; none before the launch)" "1 1 0 0" \
     "$(atleast "$ADD" 100) $(atleast "$DEL" 80) $(pixels empty 18 26 22 22 0 255 0) $(pixels empty 298 26 22 22 255 0 0)"
 check "it draws text with the system font library (menu bar and folder names)" "1 1" \
-    "$(atleast "$(pixels open 4 2 248 14 0 0 0 48)" 60) $(atleast "$(pixels open 22 146 82 14 0 0 0 48)" 80)"
+    "$(atleast "$(pixels open 4 2 248 14 96 96 96 94)" 60) $(atleast "$(pixels open 22 146 82 14 96 96 96 94)" 80)"
 FM=$(got "cat $P/fm.mount")
 check "the font library is in the jail read-only, noexec and nosuid, and holds no symbolic link" "1 1 1 1 0" \
     "$(has "$FM" 'nullfs') $(has "$FM" 'read-only') $(has "$FM" 'noexec') $(has "$FM" 'nosuid') $(got 'find /usr/share/fonts/atrium -type l | wc -l' | tr -d ' ')"
@@ -216,10 +218,10 @@ inject "MOVE 60 153" "BTN 1 1" "BTN 1 0" "BTN 1 1" "BTN 1 0"; sleep 3
 # The picture can be caught while the window is still being drawn again (an emulated guest
 # takes seconds over it), so each picture below is taken again, a bounded number of times,
 # until it shows what is waited for.
-dialog_up() { [ "$(atleast "$(dialog_bg dialog 0 0 384 120)" 20000) $(atleast "$(pixels dialog 12 12 70 12 0 0 0 48)" 20)" = "1 1" ]; }
+dialog_up() { [ "$(atleast "$(dialog_bg dialog 0 0 384 120)" 20000) $(atleast "$(pixels dialog 12 12 70 12 96 96 96 94)" 20)" = "1 1" ]; }
 key 0x40; n=0; while shot dialog 3; ! dialog_up && [ $n -lt 5 ]; do n=$((n+1)); done
 check "a double click opens Documents and F7 brings up the Create Folder dialog" "1 1" \
-    "$(atleast "$(dialog_bg dialog 0 0 384 120)" 20000) $(atleast "$(pixels dialog 12 12 70 12 0 0 0 48)" 20)"
+    "$(atleast "$(dialog_bg dialog 0 0 384 120)" 20000) $(atleast "$(pixels dialog 12 12 70 12 96 96 96 94)" 20)"
 # Type a name after the one it offers and accept: the new folder is selected in the list.
 click 300 42; sleep 1
 key 0x10; key 0x04; key 0x07; key 0x08; sleep 1    # m a d e
@@ -244,7 +246,7 @@ until_procs() { i=0; while [ $i -lt 40 ] && [ "$(procs)" != "$1" ]; do sleep 1; 
 ONE=$(procs)
 click 29 37; shot add 12
 check "Add starts a second program in the same jail, and its Add to Archive dialog is on the screen" "1 2 1 1" \
-    "$ONE $(procs) $(atleast "$(dialog_bg add 0 0 620 500)" 150000) $(atleast "$(pixels add 10 240 180 90 0 0 0 48)" 150)"
+    "$ONE $(procs) $(atleast "$(dialog_bg add 0 0 620 500)" 150000) $(atleast "$(pixels add 10 240 180 90 96 96 96 94)" 150)"
 click 348 480; until_file "-name '$N.7z' -size +0"; until_procs 1
 got "openssl base64 -A -in \"\$(find $D -name '$N.7z' | head -1)\"" | python3 -I -c 'import sys,base64; open(sys.argv[1],"wb").write(base64.b64decode(sys.stdin.read()))' "$W/made.7z"
 check "OK writes the archive into the app's own data, the second program ends, and the archive holds the folder (read on the host)" "1 1 1" \

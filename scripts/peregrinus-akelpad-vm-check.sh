@@ -69,7 +69,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
 "$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
 g() { "$V" "$1" >/dev/null 2>&1; }
 put() { "$V" "cat > $2" < "$1"; }
-. "$ROOT/scripts/vm-fonts.sh"; vm_install_fonts
+. "$ROOT/scripts/vm-fonts.sh"; vm_install_fonts; vm_install_ui_font
 [ "$(got 'ls /usr/share/fonts/atrium/liberation | grep -c ttf')" -gt 0 ] || gate_abort "the font library did not reach the guest"
 
 "$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 frescod peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod -R a+rX fm
@@ -179,8 +179,10 @@ PY
 }
 atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 # Dark pixels in the menu bar, and where the first line of text is drawn (the caret alone is under 30).
-menu() { pixels "$1" 4 2 200 14 0 0 0 60; }
-text() { pixels "$1" 4 22 60 16 0 0 0 60; }
+# Interface text is thin and dark grey: any grey up to 190. A box with no light surface behind it
+# (the empty screen) has no text in it.
+menu() { [ "$(pixels "$1" 4 2 200 14 243 244 246 12)" -ge 1000 ] && pixels "$1" 4 2 200 14 96 96 96 94 || echo 0; }
+text() { pixels "$1" 4 22 60 16 0 0 0 150; }
 # The engine's file dialog: either FEN1 v2 Atrium card (bronze IDOK primary CTA #9E6628
 # at (374,216,86,26) + elevated/surface body) or Atrium Light GDI surface (#F2F4F6 / #EFEFEF).
 dialog_open() {

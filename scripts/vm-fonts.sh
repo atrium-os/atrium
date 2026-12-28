@@ -15,3 +15,12 @@ vm_install_fonts() {
     rm -rf "$_t"
     g "rm -rf /usr/share/fonts/atrium && mkdir -p /usr/share/fonts/atrium && tar -xzf /tmp/atrium-fonts.tgz -C /usr/share/fonts/atrium && chmod -R a+rX,go-w /usr/share/fonts/atrium && echo $_stamp > /usr/share/fonts/atrium/.stamp && rm /tmp/atrium-fonts.tgz"
 }
+
+# The interface fonts, where frescod looks for "system-sans" and "system-mono". Without them it
+# answers "no such font" and apps' labels and menus are left out of the picture.
+vm_install_ui_font() {
+    g "mkdir -p /usr/local/share/fonts/ibm-plex"
+    for _f in "$ROOT"/fonts/ibm-plex/*.ttf; do
+        put "$_f" "/usr/local/share/fonts/ibm-plex/$(basename "$_f")"
+    done
+}

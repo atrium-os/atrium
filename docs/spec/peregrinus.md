@@ -1266,9 +1266,8 @@ Two choices that differ from Windows:
 - **Checked** in the cloud guest (amd64): `scripts/peregrinus-curl-vm-check.sh` 22 checks (its
   own root file accepted, a stranger's refused, the withdrawal question answered "unknown"), and
   three more with `DOTNET_WIN`: a .NET 8 program (source in `scripts/peregrinus-dotnet/`) downloads
-  with its own root and refuses a stranger's and the machine's. Spawn check 28. The
-  7-Zip and AkelPad checks passed (19, 15) before the scenegraph drawing of §12 came in; since then
-  7-Zip has 16 of 19 and AkelPad 10 of 15, with or without this step: no text is drawn. In Vaahana: 112 certificate and 96 TLS checks, `winiocp`, `winseh`.
+  with its own root and refuses a stranger's and the machine's. Spawn check 28,
+  7-Zip 19, AkelPad 15 (with the interface font in the guest, which §12's drawing needs). In Vaahana: 112 certificate and 96 TLS checks, `winiocp`, `winseh`.
 - **Open**: once in 50 jailed runs, beside a compiler, the sockets test's `WSAPoll` missed a
   refused connection and SO_ERROR read 0. The test then printed neither the answer nor the
   events; it does now. Not a connection that reached itself: 0 of 7,170 in the guest.
