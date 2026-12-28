@@ -6991,8 +6991,10 @@ impl World {
             drop(kernel_side);
             self.trapped(core, op, tag)
         } else {
-            self.kernel
-                .run_with(core as u32, &mut cored.hw, kernel_side)
+            entry("a call made directly", || {
+                self.kernel
+                    .run_with(core as u32, &mut cored.hw, kernel_side)
+            })
         };
         let cored = self.cored.as_deref_mut().unwrap();
         // The trap code looks once at a call that waits before it

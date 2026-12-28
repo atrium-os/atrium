@@ -5137,6 +5137,68 @@ mod first_cell {
         );
     }
 
+    /// The longest entries of the other kinds of work made in steps,
+    /// each by its trap: memory zeroed, a CNode of the most slots
+    /// looked through for what is in it, and a revoke with more below
+    /// it than one entry takes away. None reads and writes more than
+    /// a quarter of the words the bound on what a run past a budget
+    /// costs stands for (review finding C-B-15).
+    #[test]
+    fn no_entry_of_work_made_in_steps_is_near_the_bound() {
+        use columen_abi::{ObjectType, MAX_CNODE_SLOTS, ZERO_STEP};
+        const BELOW: usize = 40;
+        let mut w = runs();
+        let blocks = &w.b.told.memory[..w.b.told.memory_count];
+        let block = blocks.iter().max_by_key(|m| m.bits).unwrap().slot;
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        let slots = w.free(3 + BELOW);
+        let (frame, wide, part) = (slots[0], slots[1], slots[2]);
+        // The call made again until it is done: how often it was, and
+        // the most words one entry read and wrote.
+        let made = |w: &mut Runs, slot: u32, method: Method, words: &[u64]| {
+            let touched =
+                |w: &Runs| w.m.memory.loads.get() + w.m.memory.stores.borrow().len() as u64;
+            let mut most = 0;
+            for entries in 1..=4096u32 {
+                let before = touched(w);
+                let answer = w.call(slot, method, words);
+                most = most.max(touched(w) - before);
+                if answer != error(Error::Preempted) {
+                    assert_eq!(answer, 0, "{method:?}");
+                    return (entries, most);
+                }
+            }
+            panic!("{method:?} is never done");
+        };
+        let retype = |kind: ObjectType, bits: u32, to: u32| {
+            [u64::from(kind.raw()), u64::from(bits), root(to)]
+        };
+        let bound = columen_kernel::MOST_OWED_STEPS * ZERO_STEP / 8;
+
+        let words = retype(ObjectType::Frame, 21, frame);
+        let zeroed = made(&mut w, block, Method::UntypedRetype, &words);
+        assert!(zeroed.0 >= 32 && zeroed.1 >= ZERO_STEP / 8, "{zeroed:?}");
+
+        let words = retype(ObjectType::CNode, MAX_CNODE_SLOTS.ilog2(), wide);
+        made(&mut w, block, Method::UntypedRetype, &words);
+        let scanned = made(&mut w, cnode, Method::CNodeDelete, &[u64::from(wide)]);
+
+        let words = retype(ObjectType::Untyped, 20, part);
+        made(&mut w, block, Method::UntypedRetype, &words);
+        for to in &slots[3..] {
+            let words = retype(ObjectType::Thread, 0, *to);
+            made(&mut w, part, Method::UntypedRetype, &words);
+        }
+        let revoked = made(&mut w, cnode, Method::CNodeRevoke, &[u64::from(part)]);
+        assert!(slots[3..].iter().all(|s| cap(&w.b, *s).is_none()));
+        assert!(revoked.0 > 1, "{revoked:?}");
+
+        println!("entries, most words: zeroing {zeroed:?}, a CNode {scanned:?}, a revoke {revoked:?}; {bound} in the bound");
+        for (_, most) in [zeroed, scanned, revoked] {
+            assert!(most > 0 && most < bound / 4, "{most} of {bound}");
+        }
+    }
+
     /// A receive on the reserve that is cut short, through the traps
     /// (kernel spec §6.2b, finding C-L-3): 33 callers that can no
     /// longer be served wait before one that can, one more than an

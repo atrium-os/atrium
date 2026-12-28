@@ -7203,16 +7203,16 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   is (17,000 accesses, a host test's figure), so the bound is sixteen steps and not eight. The
   cells' boot test never had its memory given to it beforehand, which the kernel's has
   under KVM; it takes `COLUMEN_VAAHANA_EXTRA` now. On the reviewer's suggestion the lockstep
-  counts the words read, written and zeroed in every trap, fault, timer, request and look at a
+  counts the words read, written and zeroed in every trap, call, fault, timer, request and look at a
   queue of its several-core worlds, and stops at one above a quarter of the bound's 131,000:
-  the most in any walk is 2,138, so the claim no longer hangs on a clock. Its worlds are small;
+  the most of a trap in any walk is 2,138, so the claim no longer hangs on a clock. Its worlds are small;
   the host test above has the longest entry. The plant the reviewer asked for in place of the
   one that could not be seen, a `still_runs` that compares neither the count's words nor the
-  bound context, so that the recorded one is charged on, is found by 14 tests. Accepted by the
-  reviewer; owed, Low: a lockstep world with the largest step of each kind made by its trap (32
-  callers sent away, the widest scan of a CNode, the largest step of zeroing, the longest round
-  of a revoke), each under the limit; and the calls that walks make on the core directly, not
-  by a trap, are not counted yet.
+  bound context, so that the recorded one is charged on, is found by 14 tests. Its last two
+  points, Low, built: the calls that walks make on the core directly are counted too (3,843
+  at the most), and the longest entry of each other kind of work made in steps has a host test
+  by its trap: 8,694 words for a step of zeroing, 1,740 for a CNode of the most slots, 6,620
+  for a round of a revoke that takes threads away. The receive's 17,000 stay the most.
 - **C-W-4 (Medium, the reviewer's), built:** `SetTrapPage` by its trap has two tests now, each
   in a world with a second address space: in the host's rig the calling thread goes to live
   in it and traps from outside its page, with an entry given and with none; in the lockstep
