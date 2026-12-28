@@ -280,13 +280,14 @@ struct Local {
     /// The first of those: which entries, for how long, and how
     /// often the kernel read or wrote its memory in each. One with
     /// the work of a short hold was not long by the kernel's doing
-    /// (review finding C-B-15).
+    /// (review finding C-B-15). And the count at its end, to look
+    /// for what the host did then.
     #[cfg(feature = "test")]
-    over: [(By, u64, u64); 6],
+    over: [(By, u64, u64, u64); 6],
     /// The same of the hold with the most such work, how long it was
     /// aside.
     #[cfg(feature = "test")]
-    busiest: (By, u64, u64),
+    busiest: (By, u64, u64, u64),
     /// The trap and the message header of the entry that zeroed
     /// nothing and held the lock longest.
     #[cfg(feature = "test")]
@@ -356,16 +357,17 @@ impl Local {
     /// budget costs.
     #[cfg(feature = "test")]
     fn weigh(&mut self, by: By, (zeroed, touched): (u64, u64), held: u64, most: u64) {
+        let ended = self.hw.cpu().time();
         if zeroed >= columen_abi::ZERO_STEP / 8 {
             self.step_least = self.step_least.min(held);
         }
         if touched > self.busiest.2 {
-            self.busiest = (by, held, touched);
+            self.busiest = (by, held, touched, ended);
         }
         if held > most {
             let n = usize::try_from(self.held_over).unwrap_or(usize::MAX);
             if let Some(place) = self.over.get_mut(n) {
-                *place = (by, held, touched);
+                *place = (by, held, touched, ended);
             }
             self.held_over = self.held_over.saturating_add(1);
         }
@@ -934,9 +936,9 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     #[cfg(feature = "test")]
                     held_over: 0,
                     #[cfg(feature = "test")]
-                    over: [(By::Trap(0, 0), 0, 0); 6],
+                    over: [(By::Trap(0, 0), 0, 0, 0); 6],
                     #[cfg(feature = "test")]
-                    busiest: (By::Trap(0, 0), 0, 0),
+                    busiest: (By::Trap(0, 0), 0, 0, 0),
                     #[cfg(feature = "test")]
                     held_idle_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
@@ -1764,9 +1766,9 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_over: 0,
                 #[cfg(feature = "test")]
-                over: [(By::Trap(0, 0), 0, 0); 6],
+                over: [(By::Trap(0, 0), 0, 0, 0); 6],
                 #[cfg(feature = "test")]
-                busiest: (By::Trap(0, 0), 0, 0),
+                busiest: (By::Trap(0, 0), 0, 0, 0),
                 #[cfg(feature = "test")]
                 held_idle_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
@@ -2697,7 +2699,7 @@ fn finish(local: &mut Local) -> ! {
             .iter()
             .take(usize::try_from(local.held_over).unwrap_or(0))
             .map(|of| ("a hold longer than that", of));
-        for (what, (by, held, touched)) in
+        for (what, (by, held, touched, ended)) in
             core::iter::once(("the most work in one hold", &local.busiest)).chain(told)
         {
             serial.text("columen: TEST ");
@@ -2708,7 +2710,9 @@ fn finish(local: &mut Local) -> ! {
             serial.decimal(*touched);
             serial.text(" accesses in ");
             serial.decimal(*held);
-            serial.text(" counts\n");
+            serial.text(" counts, up to the count ");
+            serial.decimal(*ended);
+            serial.text("\n");
         }
         serial.text("columen: TEST the one that zeroed nothing was ");
         local.held_idle_by.say(&mut serial);
