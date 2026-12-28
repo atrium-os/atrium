@@ -203,6 +203,19 @@ fn desktop_service_manifests_pass_the_shipped_policy() {
     }
 }
 
+/// Every part of the desktop is named after its app id: the launch refuses a
+/// manifest whose name is anything else, and the part never starts.
+#[test]
+fn session_manifests_are_named_after_their_app_id() {
+    let out = load_dir(&repo().join("portcullis/ostiarius/etc/session.d")).unwrap();
+    assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
+    assert!(out.manifests.len() >= 6, "only {} session manifests", out.manifests.len());
+    for m in &out.manifests {
+        let id = m.app_id.as_deref().unwrap_or_else(|| panic!("{} names no app", m.name));
+        assert_eq!(m.name, format!("app-{}", id.replace('.', "-")));
+    }
+}
+
 /// limend's manifest (limen.md §1) passes the shipped policy: its socket is
 /// supervisor-bound under its own rw mount, it runs as _limen, and it has no
 /// network.
