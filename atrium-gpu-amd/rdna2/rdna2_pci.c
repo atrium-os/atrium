@@ -1124,6 +1124,12 @@ rdna2_attach(device_t dev)
 	    "accounts charged a GPU reset");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "spared_jobs", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->spared_jobs, 0,
+	    priv_uint_sysctl, "IU",
+	    "jobs failed ECANCELED: lost to a reset their account did not owe");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "charge_uid", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->charge_uid, 0,
 	    priv_uint_sysctl, "IU",

@@ -17,8 +17,10 @@
  *
  * What clients keep: their VMs (the page tables are in the carve-out,
  * which the reset leaves alone), BOs and queues. What they lose: every
- * submission that had not landed, which fails with EIO (each queue's dead
- * range). The queues take new work at once.
+ * submission that had not landed, which fails (each queue's dead range): with
+ * EIO if its account owed the reset, else with ECANCELED, counted
+ * (spared_jobs), and that account is neither charged nor banned. The queues
+ * take new work at once.
  *
  * Every client entry point that touches the GPU holds reset_sx shared
  * (rdna2_fe.c); the reset holds it exclusive, so no ioctl is half way
@@ -86,6 +88,14 @@ rdna2_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid)
 {
 	return ((jail != 0 && ban_has(sc, jail)) ||
 	    (uid != RDNA2_NO_UID && ban_has(sc, uid_tag(uid))));
+}
+
+bool
+rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
+    uint32_t uid_b)
+{
+	return ((jail_a != 0 && jail_a == jail_b) ||
+	    (uid_a != RDNA2_NO_UID && uid_a == uid_b));
 }
 
 /* Are mints paused (too many charged resets in the last minute)? hq_mtx. */
@@ -345,6 +355,9 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	struct timeval t0, t1;
 	bool sdma_was;
 	u_int i, recent = 0, queues = 0;
+	int32_t jail[nitems(sc->culprit)];
+	uint32_t uid[nitems(sc->culprit)];
+	u_int k, owed = 0;
 	bool charged, driver;
 	int err, err2, ms;
 
@@ -370,6 +383,21 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		device_printf(sc->dev, "recover: %d charged resets in %d s: "
 		    "minting paused for %d s\n", RDNA2_CHARGED_MAX, RDNA2_BAN_S,
 		    RDNA2_BAN_S);
+	/*
+	 * Every queue of an account that is charged: its dropped work reads
+	 * failed by its own doing, and nobody else's does. They are banned, so
+	 * they make no queue before the reset.
+	 */
+	for (k = 0; charged && k < sc->nculprits; k++) {
+		jail[k] = sc->culprit[k].jail;
+		uid[k] = sc->culprit[k].uid;
+		owed++;
+		for (i = 0; i < nitems(sc->hq_live); i++)
+			if (sc->hq_live[i] != NULL &&
+			    rdna2_same_account(sc->hq_live[i]->blame,
+			    sc->hq_live[i]->blame_uid, jail[k], uid[k]))
+				sc->hq_live[i]->owes = true;
+	}
 	sc->nculprits = 0;
 	sc->culprits_more = false;
 	sc->sdma_charged = sc->sdma_anon = false;
@@ -378,6 +406,14 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	driver = sc->recover_driver;
 	sc->recover_driver = false;
 	mtx_unlock(&sc->hq_mtx);
+	mtx_lock(&sc->sdma_mtx);
+	for (k = 0; k < owed; k++)
+		for (i = 0; i < nitems(sc->cq_live); i++)
+			if (sc->cq_live[i] != NULL &&
+			    rdna2_same_account(sc->cq_live[i]->blame,
+			    sc->cq_live[i]->blame_uid, jail[k], uid[k]))
+				sc->cq_live[i]->owes = true;
+	mtx_unlock(&sc->sdma_mtx);
 	for (i = 0; !charged && !driver && i < nitems(sc->reset_at); i++)
 		if (RDNA2_RECENT(sbinuptime(), sc->reset_at[i],
 		    RECOVER_WINDOW_S))
@@ -464,7 +500,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	device_printf(sc->dev, "recover: %s in %d ms (reset %u)%s; %s\n",
 	    err == 0 ? "done" : "FAILED", ms, sc->gpu_resets,
 	    err2 != 0 ? ", a queue would not take" : "",
-	    err == 0 ? "unlanded work fails with EIO, queues run on" :
+	    err == 0 ? "unlanded work fails (EIO, or "
+	    "ECANCELED where its account did not owe this), queues run on" :
 	    "client work fails until detach");
 	return (err);
 }

@@ -1406,6 +1406,8 @@ fe_cq_new(struct rdna2_softc *sc, void *vm, int32_t blame, uint32_t uid,
 	q->vm = vm;
 	q->blame = blame;	/* no work runs before it is returned */
 	q->blame_uid = uid;
+	q->t.blame = blame;
+	q->t.blame_uid = uid;
 	mtx_lock(&sc->sdma_mtx);
 	for (slot = 0; slot < RDNA2_FE_CQ_MAX; slot++)
 		if ((sc->cq_slots & (1u << slot)) == 0)
@@ -1547,13 +1549,15 @@ int
 rdna2_fe_cq_state(struct rdna2_softc *sc, void *p, uint32_t seq)
 {
 	struct rdna2_cq *q = p;
-	bool dead;
+	bool dead, spared;
 
 	mtx_lock(&sc->sdma_mtx);
 	dead = cq_dead(&q->t, seq);
+	spared = q->t.spare && (int32_t)(seq - q->t.spare_lo) >= 0 &&
+	    (int32_t)(q->t.spare_hi - seq) >= 0;
 	mtx_unlock(&sc->sdma_mtx);
 	if (dead)
-		return (RDNA2_FE_CQ_DEAD);
+		return (spared ? RDNA2_FE_CQ_SPARED : RDNA2_FE_CQ_DEAD);
 	return (rdna2_sdma_seen(sc, seq) ? RDNA2_FE_CQ_DONE :
 	    RDNA2_FE_CQ_PENDING);
 }
@@ -1578,8 +1582,12 @@ cq_idle(struct rdna2_softc *sc, struct rdna2_cq *q)
 static void
 cq_reset_charged(struct rdna2_softc *sc, struct rdna2_cq *q)
 {
-	bool wedged = rdna2_sdma_reset(sc) != 0;
+	bool wedged;
 
+	mtx_lock(&sc->sdma_mtx);
+	q->t.owes = true;	/* the others' copies are lost to this one's */
+	mtx_unlock(&sc->sdma_mtx);
+	wedged = rdna2_sdma_reset(sc) != 0;
 	if (wedged)
 		rdna2_sdma_wedge(sc);
 	rdna2_charge_copy(sc, q->blame, q->blame_uid, wedged);
@@ -1858,6 +1866,12 @@ rdna2_fe_gfx_on(struct rdna2_softc *sc)
 	return (sc->gfx_offer);
 }
 
+void
+rdna2_fe_spared(struct rdna2_softc *sc)
+{
+	atomic_add_int(&sc->spared_jobs, 1);
+}
+
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {
@@ -1878,7 +1892,8 @@ rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 	 */
 	done = rdna2_hq_done(hw, seq);
 	if (rdna2_hq_dead(sc, hw, seq))
-		return (RDNA2_FE_CQ_DEAD);
+		return (rdna2_hq_spared(sc, hw, seq) ? RDNA2_FE_CQ_SPARED :
+		    RDNA2_FE_CQ_DEAD);
 	if (!done)
 		return (RDNA2_FE_CQ_PENDING);
 	return (rdna2_hq_killed(sc, q, seq) ? RDNA2_FE_CQ_DEAD :

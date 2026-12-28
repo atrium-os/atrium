@@ -323,6 +323,10 @@ struct atrium_gpu_vm_unbind {
  * address space; FILL writes `value` as dwords (dst_va and size multiples
  * of 4). The ops run in order; the out dependency is signalled after the
  * last. A copy that faults fails with EIO.
+ *
+ * Any queue (the RDNA2 module): work a GPU or engine reset dropped fails with
+ * EIO if this client's own account caused the reset, and with ECANCELED if it
+ * did not. In that case the queue is not lost and takes new work: submit again.
  */
 #define ATRIUM_GPU_QUEUE_FAMILY_COPY	2u
 #define ATRIUM_GPU_COPY_OP_COPY		1u

@@ -95,6 +95,15 @@ struct rdna2_cq_track {
 	bool		any;		/* `last` is set */
 	bool		dead;		/* [dead_lo, dead_hi] is set */
 	uint32_t	dead_lo, dead_hi;
+	/*
+	 * `owes`: the next reset is this queue's own account's doing. The
+	 * newest reset that was not dropped [spare_lo, spare_hi], which reads
+	 * RDNA2_FE_CQ_SPARED, not DEAD.
+	 */
+	int32_t		blame;		/* the queue's, fixed when made */
+	uint32_t	blame_uid;
+	bool		owes, spare;
+	uint32_t	spare_lo, spare_hi;
 };
 
 /*
@@ -383,6 +392,7 @@ struct rdna2_softc {
 	u_int			fault_other;	/* another VMID's, left to fe_task */
 	u_int			kill_charges;	/* charged: past the free ones */
 	u_int			reset_charges;	/* accounts charged a GPU reset */
+	u_int			spared_jobs;	/* failed ECANCELED: another's reset */
 	uint32_t		charge_uid;	/* the last of either's uid */
 	u_int			gq_close;	/* RDNA2_GQCLOSE_* */
 	sbintime_t		mint_paused_at;	/* 0: not paused */
@@ -696,6 +706,16 @@ struct rdna2_hq {
 	u_int		ndead;
 	struct rdna2_hq_range dead[RDNA2_HQ_DEAD_N];
 	/*
+	 * Of those, the ones a GPU reset dropped that this queue's account did
+	 * not owe: they read SPARED, not DEAD (rdna2_fe.h). Past
+	 * RDNA2_HQ_DEAD_N ranges the oldest is forgotten and reads DEAD, never
+	 * the reverse. owes: the next GPU reset is this account's doing.
+	 * hq_mtx.
+	 */
+	u_int		nspared;
+	struct rdna2_hq_range spared[RDNA2_HQ_DEAD_N];
+	bool		owes;
+	/*
 	 * Submissions not finished when another queue's stop or reset killed
 	 * the waves of their VMID: their fences still land, and then they read
 	 * failed, never done. Not before: until its fence lands the GPU may
@@ -848,6 +868,12 @@ void	rdna2_kill_note(struct rdna2_softc *sc, const struct rdna2_hq *q);
 void	rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 	    bool wedged);
 bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
+/* Of a dead one: dropped by a GPU reset another account (or no one) owed? */
+bool	rdna2_hq_spared(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    uint32_t seq);
+/* One account, as bans see it: the same jail, or the same uid. */
+bool	rdna2_same_account(int32_t jail_a, uint32_t uid_a, int32_t jail_b,
+	    uint32_t uid_b);
 bool	rdna2_hq_dropped(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    uint32_t seq);
 int	rdna2_hq_restore(struct rdna2_softc *sc);

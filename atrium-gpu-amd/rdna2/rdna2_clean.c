@@ -465,6 +465,7 @@ gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 	struct rdna2_hq *q;
 	uint32_t seq;
 	u_int slot;
+	const char *at = "create";
 	int err;
 
 	sx_assert(&sc->gds_sx, SX_XLOCKED);
@@ -475,9 +476,21 @@ gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
 	err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
 	    slot / RDNA2_HQ_PIPES);
-	if (err == 0 &&
-	    (err = rdna2_hq_submit(sc, q, ib->w, ib->n, &seq)) == 0)
+	if (err == 0) {
+		at = "submit";
+		err = rdna2_hq_submit(sc, q, ib->w, ib->n, &seq);
+	}
+	if (err == 0) {
+		at = "wait";
 		err = rdna2_hq_wait(sc, q, seq, CLEAN_MS);
+	}
+	if (err != 0) {
+		device_printf(sc->dev, "gds: job on pipe %u queue %u failed at "
+		    "its %s (%d)\n", slot % RDNA2_HQ_PIPES,
+		    slot / RDNA2_HQ_PIPES, at, err);
+		if (at[0] == 'w')
+			rdna2_hq_report(sc, q, "with a GDS job that did not land");
+	}
 	rdna2_hq_stop(sc, q);		/* no-op when it was not made */
 	rdna2_hq_free(q);
 	free(q, M_DEVBUF);

@@ -2120,7 +2120,8 @@ turn_wrong(const char *how, uint32_t uid)
 	snprintf(tok, sizeof(tok), "turn%s-b", how);
 	gate(tok, ok);
 	ok = r == 0 && r0 >= 0 && r1 - r0 == wreset &&
-	    ja == (limit || comp || fault || hang || ring ? EIO : ECANCELED);
+	    ja == (limit || comp || fault || hang || ring || reset ? EIO :
+	    ECANCELED);	/* reset: its own reset dropped it before the close did */
 	check(ok, "turns: A's job fails, never done, with the GPU resets meant",
 	    "%s: %d, +%ld", how, ja, r1 - r0);
 	snprintf(tok, sizeof(tok), "turn%s-a", how);
@@ -3710,7 +3711,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -5222,13 +5223,74 @@ turn_abab(void)
 }
 
 /*
+ * Work lost to a reset its account did not owe: ECANCELED, counted, nobody of
+ * that account charged or banned, and the same queue takes new work.
+ * turninno (inject 8, turns_test 1): B's job is written behind A's endless one,
+ * whose kill does not help; A reads EIO and is charged. turnasked: root asks
+ * for a reset under one endless job; no one is charged.
+ */
+static void
+turn_inno(int asked)
+{
+	const uint32_t uid = UID_T + 200 + 2 * (uint32_t)asked;
+	long r0 = dev_sysctl("gpu_resets"), c0 = dev_sysctl("reset_charges");
+	long s0 = dev_sysctl("spared_jobs"), r1, c1, s1;
+	int r, ja = -1, jb = -1, jn = -1, ma, mb, one = 1, ok;
+	struct cl a, b;
+
+	K = &kinds[2];
+	nwg = 16;
+	cl_none(&a);
+	r = tc_open(&b, uid + 1);
+	if (asked) {
+		if (r == 0 && (r = cl_endless(&b)) == 0) {
+			usleep(20000);
+			if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.recover",
+			    NULL, NULL, &one, sizeof(one)) != 0)
+				r = errno;
+		}
+	} else {
+		if (r == 0)
+			r = tc_open(&a, uid);
+		if (r == 0 && (r = cl_endless(&a)) == 0) {
+			usleep(20000);
+			r = cl_pass(&b, 1, 0x7a990001u, 0);
+		}
+	}
+	if (r == 0) {
+		jb = cl_wait(&b, 15000);
+		if (!asked)
+			ja = cl_wait(&a, 5000);
+		jn = cl_pass(&b, 1, 0x7a990002u, 1);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("reset_charges");
+	s1 = dev_sysctl("spared_jobs");
+	ma = mint_err(uid);
+	mb = mint_err(uid + 1);
+	tc_close(&a);
+	tc_close(&b);
+	printf("RESULT: %s: setup %d; A's job %d, B's %d, B's next on that queue "
+	    "%d; gpu_resets +%ld, reset_charges +%ld, spared_jobs +%ld; A's mint "
+	    "%d, B's %d\n", asked ? "turnasked" : "turninno", r, ja, jb, jn,
+	    r1 - r0, c1 - c0, s1 - s0, ma, mb);
+	ok = r == 0 && r0 >= 0 && s0 >= 0 && jb == ECANCELED && jn == 0 &&
+	    r1 == r0 + 1 && s1 == s0 + 1 && mb == 0 && (asked ? c1 == c0 :
+	    ja == EIO && c1 == c0 + 1 && ma == EBUSY &&
+	    dev_sysctl("charge_uid") == (long)uid);
+	check(ok, "a job lost to a reset its account did not owe reads ECANCELED "
+	    "and costs its account nothing else", NULL);
+	gate(asked ? "turnasked" : "turninno", ok);
+}
+
+/*
  * (inject 8) turnabab's ring, stuck: the kill leaves the waves. The job behind
  * the endless one never ran, so it reads EIO after the GPU reset, never done.
  */
 static void
 turn_lost(void)
 {
-	long r0 = dev_sysctl("gpu_resets"), r1;
+	long r0 = dev_sysctl("gpu_resets"), s0 = dev_sysctl("spared_jobs"), r1;
 	int d, r, ja = -1, jb = -1, ok;
 	struct timespec t0;
 	struct cl a, b;
@@ -5258,7 +5320,8 @@ turn_lost(void)
 		close(d);
 	printf("RESULT: turnlost: setup %d, the endless job %d, the one behind "
 	    "it %d, gpu_resets +%ld\n", r, ja, jb, r1 - r0);
-	ok = r == 0 && ja == EIO && jb == EIO && r1 == r0 + 1;
+	ok = r == 0 && ja == EIO && jb == EIO && r1 == r0 + 1 &&
+	    s0 >= 0 && dev_sysctl("spared_jobs") == s0;	/* one account */
 	check(ok, "turnlost: a job the stuck ring dropped reads EIO", NULL);
 	gate("turnlost", ok);
 }
@@ -5837,6 +5900,10 @@ gfx_turn_modes(const char *mode)
 		turn_ceraw();
 	else if (strcmp(mode, "turnabab") == 0)
 		turn_abab();
+	else if (strcmp(mode, "turninno") == 0)
+		turn_inno(0);
+	else if (strcmp(mode, "turnasked") == 0)
+		turn_inno(1);
 	else if (strcmp(mode, "turnlost") == 0)
 		turn_lost();
 	else if (strcmp(mode, "turnfree") == 0)

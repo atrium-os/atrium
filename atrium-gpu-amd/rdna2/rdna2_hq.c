@@ -262,6 +262,22 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
 			}
 		}
 	}
+	/*
+	 * Whose unlanded work reads failed by its own doing, not by another's:
+	 * this queue's, or on the shared ring that account's queues. Also when
+	 * nobody is charged (the client node's own hang).
+	 */
+	if (clients && q->own == NULL)
+		q->owes = true;
+	else if (clients)
+		for (u_int c = 0; c < nitems(sc->hq_live); c++) {
+			struct rdna2_hq *vq = sc->hq_live[c];
+
+			if (vq != NULL && vq->ring == q && (blame == 0 ?
+			    vq->blame == 0 : rdna2_same_account(vq->blame,
+			    vq->blame_uid, blame, uid)))
+				vq->owes = true;
+		}
 	/* `clients`: the queue's own work stuck it, so its client owes the reset. */
 	if (!clients || blame == 0 ||
 	    (sc->inject & RDNA2_INJECT_NO_CHARGE) != 0)
@@ -951,6 +967,38 @@ rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
 }
 
 /*
+ * Work that reads dead: did a GPU reset drop it that its account did not owe?
+ * On a ring that is stuck now, the reset still to come.
+ */
+bool
+rdna2_hq_spared(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
+{
+	bool spared;
+
+	mtx_lock(&sc->hq_mtx);
+	if (q->lost && (int32_t)(seq - q->lost_lo) > 0 &&
+	    (int32_t)(q->lost_hi - seq) >= 0)
+		spared = !q->owes;
+	else
+		spared = hq_range_has(q->nspared, q->spared, seq);
+	mtx_unlock(&sc->hq_mtx);
+	return (spared);
+}
+
+/* [lo, hi], just made dead, was lost to a reset q's account did not owe. */
+static void
+hq_spare(struct rdna2_hq *q, uint32_t lo, uint32_t hi)
+{
+	/* Forget the oldest, not merge: a merge could take in q's own fault. */
+	if (q->nspared == RDNA2_HQ_DEAD_N) {
+		q->nspared--;
+		memmove(&q->spared[0], &q->spared[1],
+		    q->nspared * sizeof(q->spared[0]));
+	}
+	hq_range_add(&q->nspared, q->spared, lo, hi);
+}
+
+/*
  * Is `seq` in a dead range: dropped by a reset that is over? (Work lost to
  * a queue reset that failed is not, until the GPU reset: a close still
  * waits for it and asks for that reset.)
@@ -1033,8 +1081,12 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 		if (q->lost && (int32_t)(fence - q->lost_lo) > 0)
 			fence = q->lost_lo;
 		q->lost = false;
-		if ((int32_t)(q->seq - fence) > 0)
+		if ((int32_t)(q->seq - fence) > 0) {
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
+			if (!q->owes)
+				hq_spare(q, fence + 1, q->seq);
+		}
+		q->owes = false;
 	}
 	rdna2_mec_enable(sc);
 	for (i = 0; i < nitems(sc->hq_live); i++) {
@@ -1234,6 +1286,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			rdna2_hq_fault_unlatch(sc, q->vmid);
 		} else {
 			hq_mark_bad(sc, q, "is stuck", true);
+			q->owes = true;
 			hq_lost(q, fence);
 			/*
 			 * The shared ring's clients lose what has not landed
@@ -1277,8 +1330,10 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			rdna2_hq_dead_add(sc, q, fence + 1, q->seq);
 		hq_wb(q)[WB_FENCE / 4] = q->seq;
 		err = hq_program(sc, q);
-	} else
+	} else {
+		q->owes = true;		/* its own reset failed */
 		hq_lost(q, fence);
+	}
 	mtx_unlock(&sc->hq_mtx);
 	q->resets++;
 	return (err);

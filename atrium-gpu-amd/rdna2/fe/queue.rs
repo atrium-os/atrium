@@ -141,7 +141,8 @@ fn hang_ticks() -> c_int {
 impl QState {
     /// Has submission `seq` landed: Some(0), or Some(EIO) for work a reset dropped (an
     /// engine reset for copy work, a GPU reset for any) or a wave kill took; None while it
-    /// is pending. Only retire() may call this, oldest first under the queue's state lock:
+    /// is pending. ECANCELED instead of EIO where the reset was not this queue's account's
+    /// doing. Only retire() may call this, oldest first under the queue's state lock:
     /// rdna2_hq_killed drops the marks older than `seq`, so asking about an earlier one after
     /// a later one could read killed work as done.
     fn landed(&self, dev: Dev, seq: u32) -> Option<c_int> {
@@ -155,6 +156,17 @@ impl QState {
         };
         match state {
             sys::RDNA2_FE_CQ_DONE => Some(0),
+            sys::RDNA2_FE_CQ_SPARED => {
+                // Asked once a job (retire pops it), so this counts jobs.
+                // SAFETY: bumps an atomic counter of our live device.
+                unsafe { sys::rdna2_fe_spared(dev.raw()) };
+                println!(
+                    "atrium_gpu_amd_rdna2: fe: {} queue: work {:#x} failed ECANCELED: lost to a reset its account did not owe; the queue runs on",
+                    if self.copy { "copy" } else { "client" },
+                    seq
+                );
+                Some(bindings::ECANCELED as c_int)
+            }
             sys::RDNA2_FE_CQ_DEAD => {
                 // The one EIO no other line names: a reset dropped this work, or a wave
                 // kill for another queue of its VM took it.

@@ -751,12 +751,40 @@ VGPRS did not reach the next, and the controls did show it. A client's register 
   the test must open another (`turnswhang`, `turnbase`). A client whose own indirect
   draw reads an unmapped address stops the CP, and that costs a GPU reset, charged to it.
 
-An app behind another's stuck job can still lose its work, and its queue, to that reset.
-Review: acceptable while `turns` is opt-in, if that app is not charged or banned, gets
-an error of its own (not `EIO`) and is counted. The last two are not written yet: a condition of merging this. Before
-`turns` is on by default, measure how often the kill alone is enough (its count is
-logged) and how often an innocent app loses. The
-fixes and the new tests above are not compiled or run yet.
+**Boot next43 (2026-12-28, run igpu-20261228T074033Z-vgq): 38 of 42 checks.**
+The reset storms are gone: an owed reset, a stuck ring, a hanging switch and the
+constant engine's waits each cost at most one GPU reset, charged to its owner, and the next
+client's work landed (3 of 3 each). `turnabab` passed in all three shapes with no
+reset, but 75 of 81 logged kills needed one kill and 6 needed three (the ones
+read were VM faults), so the repeat is not shown to be what fixed it. With
+0x8000 the kernel's clear of the constant engine's RAM works, and without it B
+reads A's words; from an ordinary client IB nothing reached the engine (3 of 3),
+so main has no gap by that route. The dummy page is still not shown either way:
+B's load brought nothing. The failures:
+- `turnreset` wanted `ECANCELED` for a closed job that its own reset had
+  dropped; `EIO` is right.
+- Two were the kit's: a check whose helper was missing, and a rule that read the
+  engines halted after a GPU reset with no graphics queue as a fault.
+- The kernel job that reads GDS's first word failed in one of three runs right
+  after GFXOFF (two of three on next42) and landed later in the same run. The
+  cause is not known; the driver now logs the step and the error.
+
+Seen besides: 1 of 67 forced stops of a compute queue timed out, with turns off,
+and cost its account one GPU reset.
+
+**Work lost to a reset its account did not owe.** An app behind another's stuck
+job, or with copies in flight, can still lose work to that reset. Such a job
+fails with `ECANCELED`, not `EIO`; it is counted (`spared_jobs`), its account is
+neither charged nor banned, and its queue is not lost, so the app can submit
+again. `EIO` stays for every queue of the account that owed the reset (the same
+jail or uid, as for a ban). A reset nobody is charged for spares everyone but the
+queue that stuck. When the driver cannot tell any more (more than four such
+ranges on one queue) it says `EIO`. Tests: `turninno` (another account's stuck
+job), `turnasked` (a reset root asked for), and `turnlost` as the control (one
+account: `EIO`, nothing counted). The copy queues' half has no test yet.
+Review made this a condition of merging. Before `turns` is on by default,
+measure how often the kill alone is enough (its count is logged) and how often an
+innocent app loses. This part is not compiled or run yet.
 
 *The proposal.* Its microcode is loaded and `gq_me_start` clears its
 halt bit, so it runs, and "it cannot run here" (section 3, way 1) is not true
