@@ -5072,6 +5072,23 @@ fn session_launcher(uid: u32) -> Result<(), Response> {
     Ok(())
 }
 
+/// arcad's stores, one folder per person.
+const ARCA_USERS: &str = "/var/db/arca/users";
+
+/// Whether `user` has no Arca store. A person who has one signs in with its
+/// passcode alone, which arcad checks and limits (arca.md §4.2.1). Read from
+/// disk as root: nothing arcad or the asker says is part of it.
+fn no_arca_store(users: &Path, user: &str) -> Result<(), String> {
+    if user.is_empty() || user.starts_with('.') || user.contains(['/', '\0']) {
+        return Err("not a user name".into());
+    }
+    match std::fs::symlink_metadata(users.join(user).join("header")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("they have an Arca store".into()),
+        Err(e) => Err(format!("can't tell if they have an Arca store: {e}")),
+    }
+}
+
 fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
     if let Err(r) = session_launcher(uid) {
         return r;
@@ -5085,6 +5102,12 @@ fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
             // pam this runs the real /etc/pam.d/atrium-login stack; without it,
             // the dev stub (any non-empty credential).
             if user.is_empty() || password.is_empty() {
+                return Response::Error { message: "authentication failed".into() };
+            }
+            // Asked while arcad is down, too: then this is what keeps the
+            // system password from opening an account that has a passcode.
+            if let Err(why) = no_arca_store(Path::new(ARCA_USERS), &user) {
+                eprintln!("portcullisd: the system password of {user:?} is not asked for: {why}");
                 return Response::Error { message: "authentication failed".into() };
             }
             #[cfg(feature = "pam")]
@@ -5643,6 +5666,26 @@ mod owner_tests {
     use super::launch_owner;
 
     /// A human at the CLI owns their own launches — nothing to inherit.
+    #[test]
+    fn the_system_password_is_for_people_without_a_store() {
+        use super::no_arca_store;
+        let d = std::env::temp_dir().join(format!("portcullisd-stores-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("alice")).unwrap();
+        // arcad leaves a folder for any name it is asked about.
+        assert!(no_arca_store(&d, "alice").is_ok());
+        assert!(no_arca_store(&d, "bob").is_ok());
+        assert!(no_arca_store(&d.join("none"), "bob").is_ok());
+        std::fs::write(d.join("alice/header"), b"").unwrap();
+        assert!(no_arca_store(&d, "alice").is_err());
+        // Can't tell: refused.
+        std::fs::write(d.join("carol"), b"").unwrap();
+        assert!(no_arca_store(&d, "carol").is_err());
+        for name in ["", "..", "../alice", "alice/", "a\0b"] {
+            assert!(no_arca_store(&d, name).is_err(), "{name:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_human_owns_their_own_launches() {
         assert_eq!(launch_owner("alice", None), "alice");

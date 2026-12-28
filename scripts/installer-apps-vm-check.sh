@@ -34,7 +34,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 31
+gate_begin installer-apps 32
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -305,5 +305,11 @@ check "without the module the Windows program does not start" "0 0" "$(has "$R" 
 got 'service kld restart' > /dev/null
 R=$(raw)
 check "the system's own start script loads the signed one again, and the program runs" "1 1" "$(has "$R" '^PASS rawsys') $(has "$R" '^rc=0$')"
+# The login service again from its start: what the first start opened stays shut.
+got 'grep -c "opening the first-boot screen" /var/log/atrium/atrium-ostiarius.log > /var/gate/opened; pkill -x atrium-ostiarius; sleep 3'
+await 90 'pgrep -qx vestibulum && pgrep -qx atrium-ostiarius'
+check "once somebody has a passcode, the login service starts again without the passcode screen" "gone 0 1 same" \
+    "$(got "[ -e /var/db/atrium/oobe/oobe-pending.toml ] || echo gone; $FIRST; pgrep -x vestibulum | wc -l
+      [ \$(grep -c 'opening the first-boot screen' /var/log/atrium/atrium-ostiarius.log) = \$(cat /var/gate/opened) ] && echo same" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
 VAAHANA_DISK=$DISK vm down
 gate_end

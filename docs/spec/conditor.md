@@ -456,9 +456,9 @@ On first boot of the installed OS (`oobe_pending="YES"`):
   ends in any other way, it is opened again. If the machine stopped after the store was made and before the
   marker was gone, the next start removes the marker and asks nothing.
 - **The passcode chosen there is the one Vestibulum accepts.** A person with an Arca store signs in with the
-  store's passcode ([arca.md](arca.md) §4.2.1). PAM is asked only about an account without a store, or when arcad
-  can't be reached; neither lets anyone into an installed system, whose accounts have no system password, and
-  the PAM service `atrium-login` refuses an empty one.
+  store's passcode ([arca.md](arca.md) §4.2.1). PAM is asked only about an account without a store: portcullisd,
+  which runs it, checks that on disk, also while arcad is down. That lets nobody into an installed system, whose
+  accounts have no system password, and the PAM service `atrium-login` refuses an empty one.
 - **Ostiarius's jail** may lock memory (the passcode's key is held there on its way to Arca) and sees the app
   registry, which tells it which uid is Vestibulum. Without either nobody can sign in.
 - Vestibulum ends only when somebody signed in. Esc and a close request do nothing: nothing would open it again.

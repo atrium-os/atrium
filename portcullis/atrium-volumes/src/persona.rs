@@ -412,6 +412,8 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                         return error(format!("queueing a scrub of {}: {err}", probe.display()));
                     }
                     scrub = true;
+                } else {
+                    info!("persona folders: {} was empty: no scrub", p.display());
                 }
                 if let Err(err) = fs::remove_dir_all(&p) {
                     return error(format!("{}: {err}", p.display()));

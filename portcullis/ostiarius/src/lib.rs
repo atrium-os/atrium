@@ -204,9 +204,10 @@ impl SecretVault for arcad::client::VestibulumLink {
 /// passcode, the store's: no hash of it is kept anywhere, and on a machine with
 /// a TPM guesses run into the TPM's lockout. The system password (PAM, through
 /// the broker) counts only for a person without a store: an account that was
-/// made by hand. It also counts when no arcad listens at all, so that a
-/// development machine without Arca keeps its logins. Neither opens an installed
-/// system: the account made there has no system password (`pw useradd -w no`).
+/// made by hand. When no arcad listens at all the broker is asked as well, so
+/// that a development machine without Arca keeps its logins: it looks on disk
+/// and refuses anyone who has a store. Neither opens an installed system: the
+/// account made there has no system password (`pw useradd -w no`).
 pub fn check_passcode(
     vault: Option<&dyn SecretVault>,
     user: &str,
@@ -455,6 +456,9 @@ impl<L: Launcher> Ostiarius<L> {
 
     /// Boot: request jaild to launch the login UI (vestibulum). No session yet.
     pub fn boot(&mut self) -> Result<i32, String> {
+        // One from before this process was started again: its jail ended with
+        // the sign-in, or still runs, and its mounts are in the way either way.
+        let _ = self.launcher.teardown("org.atrium.vestibulum");
         let v = spec("org.atrium.vestibulum", "_login", "vestibulum", &[], vec!["graphics"]);
         self.launcher.launch(&v)
     }
@@ -1207,6 +1211,7 @@ mod tests {
         assert!(o.active_human().is_none(), "no session at boot");
         assert_eq!(o.launcher.launched.len(), 1);
         assert_eq!(o.launcher.launched[0].app_id, "org.atrium.vestibulum");
+        assert_eq!(o.launcher.torn_down, ["org.atrium.vestibulum"], "one left from before goes first");
         assert!(!o.launcher.launched[0].caps.contains(&"window-management"));
     }
 
