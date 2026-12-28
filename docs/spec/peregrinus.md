@@ -1422,7 +1422,7 @@ This is where most of the risk is: the program gives buffers and a callback, the
   3b WinSparkle reads its list of updates. Each also refuses once the root is taken out.
 - The checks of steps 1 and 2 as they are. `scripts/licence-audit.py` on the runtime crate.
 
-#### As built: 3a (Vaahana PR 183)
+#### As built: 3a (Vaahana PR 183, main `2488cc77`)
 
 `crates/vaahana-http`, and in `rt/win/`: `http.rs` (connections and requests), `http_io.rs`
 (handles, calls, notices) and `winhttp.rs` (about 40 calls). WinINet is to use the first three.
