@@ -170,6 +170,7 @@ struct rdna2_softc {
 	u_int			ih_sdma_traps;	/* SDMA0 TRAP entries seen */
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
+	u_int			safe_depth;	/* rdna2_rlc_safe_mode; hq_mtx */
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
 	struct rdna2_hq		*hq_live[RDNA2_HQ_ALL];
 	/*
@@ -361,7 +362,9 @@ struct rdna2_softc {
 	 * first fence is sometimes lost after GFXOFF (next45). Programming an
 	 * HQD: 1 in RLC safe mode (no clock or power gating meanwhile); 2 with
 	 * the end-of-pipe fetcher reset (RESET_FETCHER) before it starts. 4: a
-	 * GDS job runs in RLC safe mode from its queue's start to its fence.
+	 * GDS job runs in RLC safe mode from its queue's start to its fence. 8:
+	 * kenv gfxoff turns on clock gating alone (GFXOFF never allowed). 16: a
+	 * throwaway job (a NOP) on a queue of its own runs before a GDS job.
 	 */
 	int			hq_try;
 	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */

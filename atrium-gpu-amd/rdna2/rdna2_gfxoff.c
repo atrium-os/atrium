@@ -182,7 +182,7 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 		gc1_w(sc, RLC_SRM_CNTL, gc1_r(sc, RLC_SRM_CNTL) |
 		    RLC_SRM_CNTL_ENABLE | RLC_SRM_CNTL_AUTO_INCR);
 	pg = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_SMU_HANDSHAKE_OFF;
-	pg = on ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
+	pg = on && (sc->hq_try & 8) == 0 ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
 	    pg & ~RLC_PG_CNTL_GFX_PG_ENABLE;
 	gc1_w(sc, RLC_PG_CNTL, pg);
 	if (on)
@@ -201,6 +201,7 @@ gfx_allow(void *arg, int pending __unused)
 
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_allowed &&
+	    (sc->hq_try & 8) == 0 &&
 	    gfx_msg(sc, PPSMC_MSG_AllowGfxOff) == 0) {
 		sc->gfx_allowed = true;
 		sc->gfxoff_allows++;

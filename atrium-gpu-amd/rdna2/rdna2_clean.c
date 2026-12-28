@@ -457,14 +457,31 @@ gds_get(struct clean_ib *ib, uint32_t from, uint32_t off, uint32_t bytes)
 	ib_put(ib, DMA_DATA_RAW_WAIT | bytes);
 }
 
-/* Run a GDS job on a compute queue of its own and wait. gds_sx held. */
+/* hq_try 4: hold or let go of safe mode; how deep it was held before. */
+static u_int
+gds_safe(struct rdna2_softc *sc, bool on)
+{
+	u_int depth;
+	int err;
+
+	mtx_lock(&sc->hq_mtx);
+	depth = sc->safe_depth;
+	if ((err = rdna2_rlc_safe_mode(sc, on)) != 0)
+		device_printf(sc->dev, "hq_try: safe mode %s: no answer\n",
+		    on ? "on" : "off");
+	mtx_unlock(&sc->hq_mtx);
+	return (depth);
+}
+
+/* Run a kernel job on a compute queue of its own and wait. gds_sx held. */
 static int
-gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
+gds_job_run(struct rdna2_softc *sc, struct clean_ib *ib, const char *what)
 {
 	const u_int n = RDNA2_HQ_PIPES * rdna2_hq_queues(sc);
+	const bool safe = (sc->hq_try & 4) != 0;
 	struct rdna2_hq *q;
 	uint32_t seq;
-	u_int slot;
+	u_int slot, sent = 0, due;
 	const char *at = "create";
 	int err;
 
@@ -474,29 +491,29 @@ gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 	if ((slot = clean_slot(sc)) == n)
 		return (EBUSY);
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
-	if ((sc->hq_try & 4) != 0) {
-		mtx_lock(&sc->hq_mtx);
-		(void)rdna2_rlc_safe_mode(sc, true);
-		mtx_unlock(&sc->hq_mtx);
-	}
+	if (safe)
+		(void)gds_safe(sc, true);
 	err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
 	    slot / RDNA2_HQ_PIPES);
 	if (err == 0) {
 		at = "submit";
+		mtx_lock(&sc->hq_mtx);
+		sent = sc->safe_depth;
+		mtx_unlock(&sc->hq_mtx);
 		err = rdna2_hq_submit(sc, q, ib->w, ib->n, &seq);
 	}
 	if (err == 0) {
 		at = "wait";
 		err = rdna2_hq_wait(sc, q, seq, CLEAN_MS);
 	}
-	if ((sc->hq_try & 4) != 0) {
-		mtx_lock(&sc->hq_mtx);
-		(void)rdna2_rlc_safe_mode(sc, false);
-		mtx_unlock(&sc->hq_mtx);
+	if (safe) {
+		due = gds_safe(sc, false);
+		device_printf(sc->dev, "hq_try: safe mode depth %u at the "
+		    "submit, %u at the fence\n", sent, due);
 	}
 	if (err != 0) {
-		device_printf(sc->dev, "gds: job on pipe %u queue %u failed at "
-		    "its %s (%d)\n", slot % RDNA2_HQ_PIPES,
+		device_printf(sc->dev, "gds: %s on pipe %u queue %u failed at "
+		    "its %s (%d)\n", what, slot % RDNA2_HQ_PIPES,
 		    slot / RDNA2_HQ_PIPES, at, err);
 		if (at[0] == 'w') {
 			rdna2_hq_report(sc, q, "with a GDS job that did not land");
@@ -513,6 +530,21 @@ gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
 	mtx_unlock(&sc->hq_mtx);
 	rmb();
 	return (err);
+}
+
+static int
+gds_job(struct rdna2_softc *sc, struct clean_ib *ib)
+{
+	struct clean_ib nop;
+
+	if ((sc->hq_try & 16) != 0) {
+		memset(&nop, 0, sizeof(nop));
+		ib_put(&nop, PACKET3(PACKET3_NOP, 0));
+		ib_put(&nop, 0);
+		device_printf(sc->dev, "hq_try: the throwaway job: %d\n",
+		    gds_job_run(sc, &nop, "throwaway"));
+	}
+	return (gds_job_run(sc, ib, "job"));
 }
 
 /*

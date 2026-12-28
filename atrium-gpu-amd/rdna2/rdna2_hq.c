@@ -70,12 +70,24 @@ hq_wb(const struct rdna2_hq *q)
  * the RLC has taken the message it can still write GRBM_GFX_CNTL, and a
  * queue programmed right after another queue's reset read back all zero
  * with the select gone to 0 (two clients at once, 2026-12-21).
+ *
+ * Counted: the first in enters, the last out leaves. hq_mtx held.
  */
 int
 rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on)
 {
 	int us;
 
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (on) {
+		if (sc->safe_depth++ != 0)
+			return (0);
+	} else {
+		KASSERT(sc->safe_depth != 0, ("rdna2: RLC safe mode left "
+		    "without being entered"));
+		if (--sc->safe_depth != 0)
+			return (0);
+	}
 	gc1_w(sc, RLC_SAFE_MODE, on ? 0x3 : 0x1);	/* CMD | MESSAGE */
 	for (us = 0; us < 100000; us++) {
 		if ((gc1_r(sc, RLC_SAFE_MODE) & 1) == 0)
@@ -1081,6 +1093,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->mec_on = false;
 	sc->db_on = false;
 	sc->wptr_poll_on = false;
+	sc->safe_depth = 0;		/* the RLC started afresh */
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
 	sc->gq_bad = false;
