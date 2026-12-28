@@ -594,6 +594,9 @@ pub(crate) struct Obj {
     /// off a core). Threads that join a queue at the end of one call
     /// join in this order.
     pub(crate) woken: u64,
+    /// Thread: since when it can run and no core runs it: the time
+    /// at the end of the call that made it so.
+    pub(crate) ready_at: Option<u64>,
     /// Thread: the slot of its revoke in progress.
     pub(crate) revoking: Option<SlotRef>,
     /// Thread: what it is blocked in.
@@ -627,6 +630,13 @@ pub(crate) struct Obj {
     /// period ends that its thread is running in or last ran in.
     /// `None` when the next period starts as the thread next runs.
     pub(crate) period: Option<u64>,
+    /// And then: the count at which the last one ended, before which
+    /// the next one does not start (0 where there was none).
+    pub(crate) ended: u64,
+    /// How many counts threads have run on it since it was made, and
+    /// how many times nothing was left of its budget.
+    pub(crate) ran: u64,
+    pub(crate) emptied: u64,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -723,6 +733,7 @@ impl Obj {
         level: 0,
         most: 0,
         woken: 0,
+        ready_at: None,
         revoking: None,
         wait: None,
         answer: None,
@@ -733,6 +744,9 @@ impl Obj {
         whole: 0,
         owes: 0,
         period: None,
+        ended: 0,
+        ran: 0,
+        emptied: 0,
         holds: None,
         lent: None,
         outer: None,

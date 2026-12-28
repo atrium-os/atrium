@@ -505,6 +505,10 @@ pub enum KernelCall {
     ReadFaults {
         thread: SlotRef,
     },
+    /// `SchedContext.Consumed` (kernel spec §8.3).
+    Consumed {
+        sched: SlotRef,
+    },
     /// `Thread.Resume`.
     ResumeThread {
         thread: SlotRef,
@@ -1472,6 +1476,29 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.told.get(core).copied().unwrap_or(false)
     }
 
+    /// In how many steps of its own a core that was told to look has
+    /// looked: it goes to sleep if it was about to, and takes the
+    /// interrupt. Nought for one that was not told; `None` if it can
+    /// make neither step, or has them behind it and is still told: a
+    /// core that never hears, which [`Joined::check`] excuses for as
+    /// long as it is told.
+    #[must_use]
+    pub fn hears_in(&self, core: usize) -> Option<usize> {
+        let mut m = self.clone();
+        for steps in 0..=2 {
+            if !m.is_told(core) {
+                return Some(steps);
+            }
+            let next = if m.is_idle(core) && !m.is_halted(core) {
+                JoinStep::Halt { core }
+            } else {
+                JoinStep::Serve { core }
+            };
+            m.step(next).ok()?;
+        }
+        None
+    }
+
     /// From here on one `Retype` zeroes at most `bytes`, as
     /// [`State::with_zero_step`] has it for a state alone.
     ///
@@ -2045,6 +2072,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 done(caps.write_registers(thread).map(|_| ()))
             }
             KernelCall::ReadFaults { thread } => done(caps.read_faults(thread).map(|_| ())),
+            KernelCall::Consumed { sched } => done(caps.consumed(sched).map(|_| ())),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
@@ -3830,6 +3858,29 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let slice = caps.slice_of(sched)?;
         let core = caps.objs.get(usize::from(sched.0))?.core;
         Some((sched, born, slice, core))
+    }
+
+    /// What `SchedContext.Consumed` says of this SchedContext now
+    /// ([`State::consumed`]): with what the threads that cores run on
+    /// it have used since those cores last counted.
+    #[must_use]
+    pub fn consumed(&self, sched: ObjId) -> Option<(u64, u64, u64)> {
+        let born = self.caps.objs.get(usize::from(sched.0))?.born;
+        let (ran, emptied) = self.caps.ran_on(sched)?;
+        let since: u64 = (0..K)
+            .filter(|c| self.counting.get(*c).copied().flatten() == Some((sched, born)))
+            .map(|c| {
+                let since = self.since.get(c).copied().unwrap_or(0);
+                let time = self.caps.now().saturating_sub(since);
+                time.saturating_sub(self.uncounted(c))
+            })
+            .sum();
+        let left = self.caps.left_of(sched).unwrap_or(0);
+        Some((
+            ran.saturating_add(since),
+            left.saturating_sub(since),
+            emptied,
+        ))
     }
 
     /// Of the time since the core last counted, the counts that are

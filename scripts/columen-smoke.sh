@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 260; else gate_begin columen-smoke 254; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 261; else gate_begin columen-smoke 255; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -303,7 +303,7 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch retype-largest-frame \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
     same-core-yield-wait higher-thread-takes-the-core other-core-wakes-a-higher other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own wait-deadline-passed \
-    signal-before-deadline other-core-times-out budget-ends other-core-budget call-answered long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered passive-call-answered other-core-passive-call-answered reserve-serves-a-message other-core-reserve-serves-a-message \
+    signal-before-deadline other-core-times-out budget-ends other-core-budget call-answered lower-server-answers long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered passive-call-answered other-core-passive-call-answered reserve-serves-a-message other-core-reserve-serves-a-message \
     fault-mended fault-never-answered fault-nowhere fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted receive-hears-bits receive-woken-by-signal receive-unbound endpoint-deleted notification-deleted \
     last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
@@ -325,10 +325,11 @@ check "the kernel says how threads get a core" 1,1 \
 # took away in between.
 check "time without an end is counted for each core, and only the program's own is left" 1 \
     "$(has '^columen: TEST time without an end is in 1 on core 0; no more$')"
-# No server of the test has a level below its caller's, and the kernel
-# counts the calls that meet one (kernel spec 8.3).
-check "calls that met a server below their own level are counted, and there is none" 1 \
-    "$(has '^columen: TEST calls that met a server of a lower level: 0$')"
+# One call of the test is made to a server of a level below its
+# caller's, and the kernel counts the calls that meet one (kernel spec
+# 8.3): it, and no other.
+check "calls that met a server below their own level are counted, the one there is" 1 \
+    "$(has '^columen: TEST calls that met a server of a lower level: 1$')"
 # Under a hypervisor a timer may come a little before its count, and
 # the kernel sets it again; early by a part of the wait is a timer
 # that runs at another rate than the kernel believes.

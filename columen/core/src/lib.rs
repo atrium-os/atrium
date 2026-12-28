@@ -36,6 +36,7 @@ mod irq;
 mod kernel;
 mod layout;
 mod lend;
+mod line;
 mod mem;
 mod notify;
 mod object;

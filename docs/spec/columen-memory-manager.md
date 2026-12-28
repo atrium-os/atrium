@@ -513,3 +513,61 @@ instruction.
   2 MiB frame does not fit in a chunk.
 - *Machines whose memory belongs to different processors.* An account would prefer blocks
   near the core its cell runs on. The boot information does not say which those are yet.
+
+## 13. What became of an answer, on the next caller's time (design, 2026-12-28)
+
+**C-MM-4, Medium, open.** Behind an answer that hands a capability over (`Open`, `Allow`) the
+manager goes back to its own reserve to learn whether it was taken. In the software machine a
+row of 321 `Allow`s left the reserve empty 56 times, and whoever asked then waited for up to a period
+(16 ms). Not measured on a real processor.
+
+**Who can do it.** Only who has an opener's way in: the root task and the loader. `Get`, `LetGo`
+and `Held`, which are all that a cell's own way in allows, hand nothing over and are answered by a
+plain `ReplyRecv` already. A cell reaches `Open` and `Allow` only by asking the loader for cells.
+
+**The change.** The answer with its capability goes by the same `ReplyRecv` as every other. That
+trap ends when the next request is there, on the time of the one who asks, and its marks say what
+became of the answer before (`CAPS_KEPT`, `ANSWER_LOST`; with neither, and no error, it went whole;
+with an error, `REPLIED` says it went). The manager then does, in this order:
+
+1. copy the request out of the registers;
+2. settle the answer before, exactly as today: nothing if it was taken; else the chunk goes
+   back to the account's row, or the account nobody heard of is ended;
+3. handle the request.
+
+`Nobody` and `hand_over` are no longer used by the manager. The root task keeps them: it runs on
+its own time.
+
+**What holds.**
+
+- *Nobody sees the state in between.* Everything that reads the books is a request, and step 2
+  is before each. A fault report or a notification, which is no request, settles too.
+- *An error of the receive settles as well*, by its marks, and before the receive is made again:
+  the marks come once.
+- *An error in settling does not lose the request.* What did not go stays the account's, and
+  the next `Open` or `Allow` empties the slot or says why not, as today.
+- *What waits for long.* With no next caller the chunk nobody took stays in the hand-over slot,
+  counted as its account's, which is where it was before the answer.
+
+**The price.** Whoever comes next pays for settling the answer before: nothing where it was taken
+(the ordinary case), one `Delete` for a chunk, two steps and a `Delete` for an account. An opener
+that names no place for what it asks for can make each next caller pay that. It is bounded per
+request, and only openers can. If the payer's time ends in the middle, the
+reserve ends the step, as for every request (§4).
+
+**What stays.** A caller whose own time ends in the middle of a request is finished on the reserve. A
+cell with a tiny budget can do that on purpose, once per period without anybody waiting and
+twice with (scheduler note §15). That is the rule C-L-3 and not changed here.
+
+**Checks.**
+
+- Host: the marks to the three outcomes, one table with the errors beside them; the model test
+  settles at the *next* request, so that every pair of an answer not taken and what follows it comes up,
+  closing the same account included.
+- Boot: the row of all chunks leaves the count of empty reserves as it was. That is the
+  assertion "empty only from a cut" where it can be made exactly. The checks that cut callers count apart.
+- Boot, hostile: a cell with an opener's way in asks for accounts without a place for them,
+  without a pause, while the root task times its own calls. None may wait for a period, and all
+  is free afterwards.
+- Planted: settle left out; settle after the request; taken and not taken exchanged; marks of an error
+  passed over; the old way with `hand_over` (the row must fail).

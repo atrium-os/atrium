@@ -34,7 +34,7 @@ use columen_rt::record::Given;
 use columen_rt::slots::Slots;
 use columen_rt::{Error, Gate, Registers};
 use columen_scheduler::client::{No as NoTime, State as Times};
-use columen_scheduler::Class;
+use columen_scheduler::{levels, Class};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A gate that notes which methods and traps the kernel said yes to.
@@ -695,11 +695,15 @@ fn memory<G: Gate>(
         had == all && end == Err(No::Limit) && full.free == 0 && ended && after == whole,
     );
 
+    // Before and after what takes a reserve away on purpose.
+    reserves(root);
     said.check("served-when-its-time-ran-out", dry(root, &it, way, soon)?);
     said.check(
         "two-cut-callers-wait-a-period",
         (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
     );
+
+    reserves(root);
 
     taken_from(root, said, &it, way, soon)?;
     let after = opener.state(&k, soon()).map_err(no)?;
@@ -965,6 +969,8 @@ include!(concat!(env!("OUT_DIR"), "/PROBE_FILE.rs"));
 const LOADED: u64 = 6;
 /// The answer after which the probe goes on for ever.
 const STAY: u16 = 9;
+/// The label of the answer after which it works at a pace.
+const PACE: u16 = 7;
 /// What the loader is told of each.
 const NEW: New = New {
     limit: 2,
@@ -1186,13 +1192,13 @@ fn loading<G: Gate>(
     let cut = retimed_short(root, &bench, soon);
     said.done("other-time-though-cut-short", cut);
     let part = to_and_fro(root, &bench, soon);
-    if let Some(part) = said.done("budget-changed-to-and-fro", part) {
-        Line::new()
-            .text("root to and fro")
-            .hex(part)
-            .text(" of 3e8")
-            .say(k.gate);
-    }
+    // A quarter, as without a change.
+    // The kernel's own count has one long budget more at most.
+    let (seen, charged) = part.unwrap_or((0, 0));
+    let quarter = (200..340).contains(&seen) && (200..270).contains(&charged);
+    let line = Line::new().text("root to and fro").hex(seen).hex(charged);
+    line.text(" of 3e8").say(k.gate);
+    said.check("budget-changed-to-and-fro", quarter);
 
     if let Err(e) = giving(root, said, &bench, soon) {
         said.why(&e);
@@ -1283,7 +1289,7 @@ fn giving<G: Gate>(
     };
     let ask = |k: &Kernel<'_, Noted<G>>, n, core| ask_of(&it, k, n, core);
     let given = ask(&k, 1, Some(here));
-    // 46 parts are one more than there are, and a number is given
+    // 45 parts are one more than there are, and a number is given
     // once. Both answers would come into an empty slot.
     let (spare, spare_at) = root.slots.take().ok_or(Error::NoSlot)?;
     let time = |n, budget, core| {
@@ -1291,13 +1297,13 @@ fn giving<G: Gate>(
         it.way
             .time(&k, deadline, (budget, milli), core, spare_at, soon())
     };
-    let too_much = time(2, milli.saturating_mul(451) / 1000, Some(here));
-    let twice = time(1, milli / 10, None);
+    let too_much = time(2, milli.saturating_mul(419) / 1000, Some(here));
+    let twice = time(1, milli / 4, None);
     root.slots.give_back(spare);
     said.check(
         "time-is-given",
         given == Ok(here)
-            && state(&k, here) == free(25, 45, 1)
+            && state(&k, here) == free(26, 44, 1)
             && twice == Err(NoTime::Refused)
             && too_much == Err(NoTime::Limit),
     );
@@ -1313,8 +1319,8 @@ fn giving<G: Gate>(
     // after it.
     // The least of three: a machine that has something else to do
     // meanwhile only adds to it. The upper limits are wide for that.
-    // Open (review finding C-SC-5): what the kernel charged is not
-    // asked for here, as it has no `SchedContext.Consumed` yet.
+    // What the kernel charged (review finding C-SC-5) is asked for in
+    // `to_and_fro`: here the context is the scheduler's.
     let part = |k: &Kernel<'_, Noted<G>>| {
         let once = || away(k, milli.saturating_mul(200), milli / 2);
         once().min(once()).min(once())
@@ -1346,7 +1352,7 @@ fn giving<G: Gate>(
     let heard = root.next(None, soon());
     said.check(
         "cell-on-another-core",
-        given.is_ok_and(|core| core != here && state(&k, core) == free(25, 50, 1))
+        given.is_ok_and(|core| core != here && state(&k, core) == free(26, 49, 1))
             && state(&k, here) == free(0, 70, 1)
             && whole_probe(root, &heard, LOADED, 0b1110),
     );
@@ -1390,7 +1396,147 @@ fn giving<G: Gate>(
         given == Ok(here) && retimed == Ok(()) && (200..340).contains(&back),
     );
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    let ended = it.way.end(&k, 1, &soon);
+    said.check("time-ends-with-the-cell", ended == Ok(()));
+
+    // One that shares, and always has work, waits for this task, and
+    // takes the core when it is no higher.
+    let slice = milli.saturating_mul(5);
+    let shared = (3, Class::Shared);
+    let given = it
+        .way
+        .time(&k, shared, (slice, slice), Some(here), bench.time, soon());
+    bench.start_on(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    let whole_one = whole_probe(root, &heard, LOADED, 0b1110);
+    let stays = quiet(root.next(Some(&Message::empty(STAY)), NO_WAIT.saturating_add(1)));
+    let own = root.own.thread;
+    let above = part(&k);
+    own.set_priority(&k, levels::SHARED, own)?;
+    let beside = part(&k);
+    own.set_priority(&k, levels::ROOT, own)?;
+    parts(above, beside, 0);
+    bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    let ended = it.way.end(&k, 3, &soon);
+    said.check(
+        "who-shares-waits-for-the-root-task",
+        given == Ok(here) && whole_one && stays && above < 50 && beside > 500 && ended == Ok(()),
+    );
+
+    // A deadline beside this task, which works without a pause at the
+    // level of the programs that share, and calls the loader.
+    let ask = |n| ask_of(&it, &k, n, Some(here));
+    let kept = |[rounds, missed, longest, odd, ..]: [u64; 6]| {
+        let line = Line::new().text("root paced").hex(rounds).hex(missed);
+        line.hex(longest).text(" of").hex(period).say(k.gate);
+        (rounds, missed, odd)
+    };
+    let given = ask(4);
+    let paced = paced(
+        root,
+        bench,
+        (milli.saturating_mul(3), period),
+        levels::SHARED,
+        &soon,
+    );
+    let paced = paced.map(kept);
+    let ended = it.way.end(&k, 4, &soon);
+    said.check(
+        "deadline-is-kept-beside-busy-ones",
+        given == Ok(here) && paced == Ok((ROUNDS, 0, 0)) && ended == Ok(()),
+    );
+    // And if this task is above it, it is late, and says so. (A call of
+    // this task's would let it run: the servers are below it.)
+    let given = ask(5);
+    let late = self::paced(root, bench, (milli.saturating_mul(3), period), 63, &soon);
+    let late = late.map(kept);
+    let ended = it.way.end(&k, 5, &soon);
+    said.check(
+        "a-late-one-is-seen",
+        given == Ok(here)
+            && late.is_ok_and(|(rounds, missed, _)| rounds == ROUNDS && missed > 0)
+            && ended == Ok(()),
+    );
+    for core in 0..root.cores.count {
+        let spent = it.interrupt_time(&k, core).unwrap_or(u64::MAX);
+        let line = Line::new().text("root interrupts").hex(u64::from(core));
+        line.hex(spent).text(" of").hex(counter()).say(k.gate);
+    }
+    reserves(root);
     it.down(root)
+}
+
+/// Say what each server used of its reserve, and how often that ran
+/// dry.
+fn reserves<G: Gate>(root: &Root<'_, Noted<G>>) {
+    let k = root.k;
+    for number in [MANAGER, LOADER, SCHEDULER] {
+        let has = root.cell(number).map(|cell| cell.sched.consumed(&k));
+        if let Some(Ok(has)) = has {
+            let line = Line::new().text("root reserve").hex(number).hex(has.ran);
+            line.text(" dry").hex(has.emptied).say(k.gate);
+        }
+    }
+}
+
+/// The number of a cell that is begun and never runs.
+const OTHER: u64 = LOADED + 1;
+/// How many periods [`paced`] looks at.
+const ROUNDS: u64 = 16;
+
+/// The probe on the time in the bench's slot, with so much work in
+/// every period, for [`ROUNDS`] of them, while this task works without a pause
+/// at `level`, and below the deadlines calls the loader as well: what
+/// the probe says of it.
+fn paced<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    bench: &Bench,
+    (work, period): (u64, u64),
+    level: u8,
+    soon: impl Fn() -> u64,
+) -> Result<[u64; 6], Error> {
+    let k = root.k;
+    bench.start_on(root, false, &soon).map_err(not)?;
+    let heard = root.next(None, soon());
+    if !whole_probe(root, &heard, LOADED, 0b1110) {
+        return Err(Error::BadAnswer(1));
+    }
+    let pace = Message {
+        label: PACE,
+        words: &[work, period, ROUNDS],
+        caps: &[],
+    };
+    match root.next(Some(&pace), NO_WAIT.saturating_add(1)) {
+        Err(Error::Kernel(Status::TimedOut)) => {}
+        _ => return Err(Error::BadAnswer(2)),
+    }
+    let own = root.own.thread;
+    own.set_priority(&k, level, own)?;
+    let mut busy = true;
+    let end = counter().saturating_add(period.saturating_mul(ROUNDS.saturating_add(2)));
+    while counter() < end {
+        if level > levels::HIGHEST {
+            continue;
+        }
+        // Some of the loader's longest steps, on this task's time.
+        let (asker, len) = (bench.loader.asker, PROBE_FILE.len());
+        let begun = asker.begin(&k, OTHER, len, &NEW, soon());
+        let filled = begun.and_then(|_| asker.file(&k, OTHER, PROBE_FILE, &soon));
+        let ended = asker.end(&k, OTHER, &soon);
+        busy = busy && filled.is_ok() && ended.is_ok();
+    }
+    own.set_priority(&k, levels::ROOT, own)?;
+    let heard = root.next(None, soon());
+    let said = match heard {
+        Ok(Event::Called(m)) if m.badge == LOADED && m.label == 4 && m.words == 4 => Ok(m.first),
+        _ => Err(Error::BadAnswer(3)),
+    };
+    bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    if busy {
+        said
+    } else {
+        Err(Error::BadAnswer(4))
+    }
 }
 
 /// How many parts in 1000 of the next `counts` this core does not run
@@ -1579,13 +1725,14 @@ fn retimed_short<G: Gate>(
 
 /// What a cell gets of the core whose time is changed to and fro
 /// between a quarter of a short period and a quarter of one four times as
-/// long: in 1000. To the long one as soon as a short one has begun, and
+/// long: in 1000, as seen from here and as the kernel charged it. To
+/// the long one as soon as a short one has begun, and
 /// back when the long one's budget is used up.
 fn to_and_fro<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
     soon: impl Fn() -> u64,
-) -> Result<u64, Error> {
+) -> Result<(u64, u64), Error> {
     const SHORT: (u64, u64) = (1250, 5000);
     const LONG: (u64, u64) = (5000, 20_000);
     let k = root.k;
@@ -1603,6 +1750,7 @@ fn to_and_fro<G: Gate>(
     let stays = refused(&stays, Status::TimedOut);
     let begun = counter();
     let end = begun.saturating_add(milli.saturating_mul(500));
+    let before = time.consumed(&k)?;
     let (mut last, mut ran, mut away) = (begun, begun, 0u64);
     let mut is_long = false;
     while last < end {
@@ -1623,6 +1771,7 @@ fn to_and_fro<G: Gate>(
             is_long = false;
         }
     }
+    let charged = time.consumed(&k)?.ran.saturating_sub(before.ran);
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     let at = time.slot().index();
     cnode.revoke(&k, at)?;
@@ -1632,7 +1781,8 @@ fn to_and_fro<G: Gate>(
     if !whole || !stays {
         return Err(Error::BadAnswer(LOADED));
     }
-    Ok(away.saturating_mul(1000).checked_div(all).unwrap_or(0))
+    let part = |counts: u64| counts.saturating_mul(1000).checked_div(all).unwrap_or(0);
+    Ok((part(away), part(charged)))
 }
 
 /// Where the first program header has its flags, and all of them.
@@ -1751,6 +1901,12 @@ fn tour<G: Gate>(
         "thread-reserve",
         root.give_time(reserve, (1 << 20, 1 << 21))
             .and_then(|()| thread.set_reserve(&k, reserve)),
+    );
+    // It has all of that left.
+    let consumed = reserve.consumed(&k);
+    said.check(
+        "nobody-ran-on-it",
+        consumed.is_ok_and(|c| (c.ran, c.left, c.emptied) == (0, 1 << 20, 0)),
     );
     // Its level goes with that time, and it sets its own up to the
     // most the time gives.

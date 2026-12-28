@@ -423,103 +423,6 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
-    /// The thread that has waited longest at the endpoint, and whether
-    /// it is a receiver. Checked at both ends: it names the endpoint,
-    /// waits as the endpoint says its threads do, and has nothing
-    /// before it.
-    ///
-    /// # Errors
-    /// `Corrupt` if the ends disagree or `endpoint` is not an
-    /// endpoint; `NotAnObject`, `NoMemory`.
-    pub fn first_waiter(&self, endpoint: Header) -> Result<Option<(Header, bool)>, Fault> {
-        let Some((first, _, receivers)) = endpoint.queue(&self.mem, self.keys)? else {
-            return Ok(None);
-        };
-        let fits = match first.wait(&self.mem, self.keys)? {
-            Some(Waiting::Calling(e)) => e == endpoint && !receivers,
-            Some(Waiting::Receiving(e, _)) => e == endpoint && receivers,
-            _ => false,
-        };
-        if !fits || first.queued_beside(&self.mem, self.keys, false)?.is_some() {
-            return Err(Fault::Corrupt(endpoint.at()));
-        }
-        Ok(Some((first, receivers)))
-    }
-
-    /// Put the thread at the end of the endpoint's queue.
-    fn enqueue(&mut self, endpoint: Header, t: Header, receivers: bool) -> Result<(), Fault> {
-        let corrupt = Fault::Corrupt(endpoint.at());
-        // The two words that link it here link a ready thread into
-        // its core's queue. The thread that waits is the one that
-        // made the call: it runs, and is in no such queue.
-        if t.ready_on(&self.mem)?.is_some() {
-            return Err(corrupt);
-        }
-        let ends = match endpoint.queue(&self.mem, self.keys)? {
-            None => (t, None),
-            // One kind at a time: the other kind is served or sent
-            // away before anything joins.
-            Some((_, _, kind)) if kind != receivers => return Err(corrupt),
-            Some((first, last, _)) => {
-                if last.queued_beside(&self.mem, self.keys, true)?.is_some() || last == t {
-                    return Err(corrupt);
-                }
-                (first, Some(last))
-            }
-        };
-        let (first, last) = ends;
-        if let Some(last) = last {
-            last.set_queued_beside(&mut self.mem, true, Some(t))?;
-        }
-        t.set_queued_beside(&mut self.mem, false, last)?;
-        t.set_queued_beside(&mut self.mem, true, None)?;
-        endpoint.set_queue(&mut self.mem, Some((first, t, receivers)))
-    }
-
-    /// Take the thread out of the endpoint's queue, wherever in it the
-    /// thread is. Everything is read, and each link checked against
-    /// its other end, before anything is written.
-    fn dequeue(&mut self, endpoint: Header, t: Header) -> Result<(), Fault> {
-        let corrupt = Fault::Corrupt(endpoint.at());
-        let (first, last, kind) = endpoint.queue(&self.mem, self.keys)?.ok_or(corrupt)?;
-        let before = t.queued_beside(&self.mem, self.keys, false)?;
-        let after = t.queued_beside(&self.mem, self.keys, true)?;
-        let ok_before = match before {
-            Some(b) => b.queued_beside(&self.mem, self.keys, true)? == Some(t),
-            None => first == t,
-        };
-        let ok_after = match after {
-            Some(a) => a.queued_beside(&self.mem, self.keys, false)? == Some(t),
-            None => last == t,
-        };
-        // And the ends are ends: nothing before the first, nothing
-        // after the last.
-        if !ok_before
-            || !ok_after
-            || first.queued_beside(&self.mem, self.keys, false)?.is_some()
-            || last.queued_beside(&self.mem, self.keys, true)?.is_some()
-        {
-            return Err(corrupt);
-        }
-        let ends = match (
-            before.map_or(after, |_| Some(first)),
-            after.map_or(before, |_| Some(last)),
-        ) {
-            (Some(f), Some(l)) => Some((f, l, kind)),
-            (None, None) => None,
-            _ => return Err(corrupt),
-        };
-        if let Some(b) = before {
-            b.set_queued_beside(&mut self.mem, true, after)?;
-        }
-        if let Some(a) = after {
-            a.set_queued_beside(&mut self.mem, false, before)?;
-        }
-        t.set_queued_beside(&mut self.mem, false, None)?;
-        t.set_queued_beside(&mut self.mem, true, None)?;
-        endpoint.set_queue(&mut self.mem, ends)
-    }
-
     /// The thread stops waiting: it leaves its queue, the Reply object
     /// that held it holds nothing, and its words say nothing. How the
     /// wait ended is for the caller to write.
@@ -534,7 +437,9 @@ impl<M: Mem> Kernel<M> {
     /// wait is [`Kernel::leave`].
     fn leave_place(&mut self, t: Header, wait: Waiting) -> Result<(), Fault> {
         match wait {
-            Waiting::Calling(endpoint) => self.dequeue(endpoint, t)?,
+            Waiting::Calling(endpoint) => {
+                self.dequeue(endpoint, t)?;
+            }
             Waiting::Receiving(endpoint, reply) => {
                 self.stop_listening(t)?;
                 self.dequeue(endpoint, t)?;
@@ -1976,7 +1881,7 @@ mod tests {
         assert_eq!(t1.wait(&w.k.mem, KEYS), Ok(None));
     }
 
-    /// A queue is two ends in the endpoint and two links in each
+    /// A queue is two names in the endpoint and three links in each
     /// thread, and a Reply object and the thread it holds name each
     /// other. Each is followed only if its other end agrees.
     #[test]
@@ -1991,24 +1896,45 @@ mod tests {
             );
         }
         let held = w.object(REPLY);
-        assert_eq!(ep.queue(&w.k.mem, KEYS), Ok(Some((t1, t2, true))));
+        assert_eq!(ep.queue(&w.k.mem, KEYS), Ok(Some((t1, t1, true))));
         assert_eq!(w.k.first_waiter(ep), Ok(Some((t1, true))));
         assert_eq!(w.k.can_run(t1), Ok(false));
         let good = w.k.clone();
         let corrupt = |at: Header| Fault::Corrupt(at.at());
 
-        // The second thread says nothing is before it: taking it out
-        // finds that the first names it and it does not name the first.
-        t2.set_queued_beside(&mut w.k.mem, false, None).unwrap();
+        // The second thread says nothing is above it: taking it out
+        // finds that it is not the root.
+        w.k.thread_store(t2, thread::QUEUE_UP, 0).unwrap();
         assert_eq!(w.k.cancel_wait(t2, Error::Cancelled), Err(corrupt(ep)));
         w.k = good.clone();
-        // The endpoint says the first thread is also the last.
-        ep.set_queue(&mut w.k.mem, Some((t1, t1, true))).unwrap();
+        // The first says so of the second, which hangs from it: neither
+        // is taken out.
+        t1.set_queued_beside(&mut w.k.mem, true, None).unwrap();
         assert_eq!(w.k.cancel_wait(t2, Error::Cancelled), Err(corrupt(ep)));
+        w.k = good.clone();
+        w.k.thread_store(t2, thread::QUEUE_UP, t2.at().raw())
+            .unwrap();
         assert_eq!(w.k.cancel_wait(t1, Error::Cancelled), Err(corrupt(ep)));
         w.k = good.clone();
+        // The endpoint says the second is first.
+        ep.set_first(&mut w.k.mem, Some((t2, true))).unwrap();
+        assert_eq!(w.k.first_waiter(ep), Err(corrupt(ep)));
+        assert_eq!(w.k.cancel_wait(t1, Error::Cancelled), Err(corrupt(ep)));
+        w.k = good.clone();
+        // And that one says nothing is above it: it is not the root.
+        ep.set_first(&mut w.k.mem, Some((t2, true))).unwrap();
+        w.k.thread_store(t2, thread::QUEUE_UP, 0).unwrap();
+        assert_eq!(w.k.first_waiter(ep), Err(corrupt(ep)));
+        w.k = good.clone();
+        // A caller joins no receivers, and a thread that is in a queue
+        // of ready ones joins nobody: the same two words link it there.
+        assert_eq!(w.k.cancel_wait(t2, Error::Cancelled), Ok(()));
+        assert_eq!(w.k.enqueue(ep, t2, false), Err(corrupt(ep)));
+        t2.set_ready_on(&mut w.k.mem, Some(0)).unwrap();
+        assert_eq!(w.k.enqueue(ep, t2, true), Err(corrupt(ep)));
+        w.k = good.clone();
         // The endpoint says its threads are callers.
-        ep.set_queue(&mut w.k.mem, Some((t1, t2, false))).unwrap();
+        ep.set_first(&mut w.k.mem, Some((t1, false))).unwrap();
         assert_eq!(w.k.first_waiter(ep), Err(corrupt(ep)));
         w.k = good.clone();
         // The Reply object names the other thread: neither end is

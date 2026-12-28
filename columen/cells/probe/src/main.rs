@@ -12,7 +12,7 @@ fn main() {}
 mod program {
     use columen_abi::{Error, ObjectType, Rights, SlotAddr, Transfer, FOREVER};
     use columen_memory::client::Account;
-    use columen_rt::arch::x86_64::{nought_then, stop, touch};
+    use columen_rt::arch::x86_64::{counter, nought_then, stop, touch};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Untyped};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message};
@@ -93,6 +93,11 @@ mod program {
         // The answer says it was heard, and whether it is to go on
         // for ever. Else a fault of its own ends it.
         let answer = ipc::call(&k, Cap::at(parent), &say, FOREVER);
+        if let Ok(a) = answer.as_ref() {
+            if a.label == PACE {
+                pace(&k, Cap::at(parent), a.first);
+            }
+        }
         while answer.is_ok_and(|a| a.label == STAY) {
             core::hint::spin_loop();
         }
@@ -101,6 +106,56 @@ mod program {
 
     /// The label of the answer after which it goes on for ever.
     const STAY: u16 = 9;
+    /// The label of the answer after which it works at a pace.
+    const PACE: u16 = 7;
+
+    /// So many counts of work in every period, so many times, and how
+    /// often that was not done within it, and the longest it took. It
+    /// waits for each period with a call that nobody hears, until its
+    /// deadline.
+    fn pace<G: Gate>(
+        k: &Kernel<'_, G>,
+        parent: Cap<Endpoint>,
+        [work, period, rounds, ..]: [u64; 6],
+    ) -> ! {
+        let mut release = counter().saturating_add(period);
+        let (mut missed, mut longest, mut odd) = (0u64, 0u64, 0u64);
+        for _ in 0..rounds {
+            let nothing = Message {
+                label: 5,
+                words: &[],
+                caps: &[],
+            };
+            let waited = ipc::call(k, parent, &nothing, release);
+            if !waited.is_err_and(|e| e == columen_rt::Error::Kernel(Error::TimedOut)) {
+                odd = odd.saturating_add(1);
+            }
+            // What it ran itself: a longer step from one look to the
+            // next is somebody else's.
+            let (mut ran, mut last) = (0u64, counter());
+            while ran < work {
+                let now = counter();
+                let step = now.saturating_sub(last);
+                if step < period >> 9 {
+                    ran = ran.saturating_add(step);
+                }
+                last = now;
+            }
+            let took = last.saturating_sub(release);
+            longest = longest.max(took);
+            if took > period {
+                missed = missed.saturating_add(1);
+            }
+            release = release.saturating_add(period);
+        }
+        let say = Message {
+            label: 4,
+            words: &[rounds, missed, longest, odd],
+            caps: &[],
+        };
+        let _ = ipc::call(k, parent, &say, FOREVER);
+        stop()
+    }
 
     /// Which of the first 64 slots of its CNode have something in
     /// them, a bit for each: what is asked of each is refused, and

@@ -489,6 +489,7 @@ fn explore(rules: JoinRules, depth: usize) -> (usize, Option<JoinBroken>) {
     let first = started(rules);
     let mut seen = HashSet::from([key(&first)]);
     let mut level = vec![first];
+    let mut told = [0u32; 3];
     for _ in 0..depth {
         let mut next = Vec::new();
         for m in &level {
@@ -500,6 +501,13 @@ fn explore(rules: JoinRules, depth: usize) -> (usize, Option<JoinBroken>) {
                 if let Err(broken) = n.check() {
                     return (seen.len(), Some(broken));
                 }
+                if rules == JoinRules::SPEC {
+                    for core in 0..2 {
+                        let steps = n.hears_in(core);
+                        assert!(steps.is_some(), "core {core} never hears, after {step:?}");
+                        told[steps.unwrap()] += 1;
+                    }
+                }
                 if seen.insert(key(&n)) {
                     next.push(n);
                 }
@@ -507,6 +515,7 @@ fn explore(rules: JoinRules, depth: usize) -> (usize, Option<JoinBroken>) {
         }
         level = next;
     }
+    assert!(rules != JoinRules::SPEC || told[1] > 0, "{told:?}");
     (seen.len(), None)
 }
 

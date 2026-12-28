@@ -1084,10 +1084,10 @@ Two things it showed:
   relative file name on its command line is not found there. On Windows a shortcut usually
   starts a program in its own folder.
 
-### 10.18 HTTPS for programs that leave it to Windows (step 1 built 2026-12-27)
+### 10.18 HTTPS for programs that leave it to Windows (steps 1 and 2 built 2026-12-27)
 
-Status: designed, reviewed and accepted by Shankar on 2026-12-27. Step 1 is built; what was
-built and how it was checked is at the end of this section. Steps 2 and 3 are not.
+Status: designed, reviewed and accepted by Shankar on 2026-12-27. Steps 1 and 2 are
+built; what was built and how it was checked is at the end of this section. Step 3 is not.
 
 **The gap.** Windows programs get TLS in one of three ways: they bring a library of their own
 (OpenSSL, NSS), they call Windows' TLS package (Schannel, through SSPI), or they call a Windows
@@ -1241,6 +1241,37 @@ Two choices that differ from Windows:
   reached only through a cloud gateway that signs with its own root: refused in the guest, as
   it should be, and downloaded on Linux with that root in the store.
 - **Limits**: curl's `-w`, `--cacert` and `-k`, and .NET's HTTPS, wait for step 2. No post-quantum key exchange with `ring` (TLS.md gap 6). arm64 stays on its older engine.
+
+#### Step 2 as built
+
+- **Engine** (Vaahana main `2f658652`, PR 181; `rt/win/certs.rs` over `vaahana-tls`): stores in memory, from a
+  file or a blob; the machine's ROOT store, which can be read and not changed; certificates,
+  their names, extensions and properties; `CertGetCertificateChain` and the SSL policy with its
+  host name. Every certificate, chain and store a program gets is a copy: what it writes there
+  changes no answer, and an address it makes up is only a key that isn't in a table.
+- **A program's own roots** count for the chains it asks for with them, and nowhere else. The
+  machine's store, automatic checking and other programs don't see them.
+- **Withdrawn certificates**: a program that asks gets "unknown, offline". curl then refuses
+  unless told `--ssl-no-revoke` or `--ssl-revoke-best-effort`; .NET doesn't ask by default.
+- **Manual checking** is allowed, per credential or per connection. The server's handshake
+  signature is still verified and a stapled "revoked" still refused, a session is never resumed
+  into another check, and one line per process says that the program checks for itself.
+- **.NET 8** (a self-contained program) runs and does HTTPS with its default check, a callback
+  or its own root. It needed more than certificates: managed libraries loaded as data; the
+  unwinder telling where registers were saved, which its garbage collector writes to; handlers
+  left by a jump of the program's own; and overlapped sockets with completion ports, which
+  were missing (such calls used to block). Known gap: for an exception nothing catches it
+  prints "Stack overflow." and not the exception.
+- No new system call, class, device, mount or service.
+- **Checked** in the cloud guest (amd64): `scripts/peregrinus-curl-vm-check.sh` 22 checks (its
+  own root file accepted, a stranger's refused, the withdrawal question answered "unknown"), and
+  three more with `DOTNET_WIN`: a .NET 8 program (source in `scripts/peregrinus-dotnet/`) downloads
+  with its own root and refuses a stranger's and the machine's. Spawn check 28. The
+  7-Zip and AkelPad checks passed (19, 15) before the scenegraph drawing of §12 came in; since then
+  7-Zip has 16 of 19 and AkelPad 10 of 15, with or without this step: no text is drawn. In Vaahana: 112 certificate and 96 TLS checks, `winiocp`, `winseh`.
+- **Open**: once in 50 jailed runs, beside a compiler, the sockets test's `WSAPoll` missed a
+  refused connection and SO_ERROR read 0. The test then printed neither the answer nor the
+  events; it does now. Not a connection that reached itself: 0 of 7,170 in the guest.
 
 ## 11. If Columen replaces FreeBSD
 

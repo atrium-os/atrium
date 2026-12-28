@@ -9,7 +9,7 @@
 )]
 
 use columen_model::{
-    Error, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait, Waited, FOREVER,
+    Accept, Error, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait, Waited, FOREVER,
     MOST_EXPIRED,
 };
 
@@ -32,6 +32,9 @@ const BOX: u16 = 6;
 const TIMES: [u16; 3] = [1, 2, 3];
 const BELLS: [u16; 3] = [4, 5, 6];
 const RINGS: [u16; 3] = [7, 8, 9];
+// And an endpoint and a Reply object.
+const DOOR: u16 = 10;
+const CARD: u16 = 11;
 
 struct W {
     s: S,
@@ -69,6 +72,8 @@ fn world() -> W {
     let at = |index: u16| SlotRef { cnode: bx, index };
     s.retype(U, Kind::SchedContext, 0, &TIMES.map(at)).unwrap();
     s.retype(U, Kind::Notification, 0, &BELLS.map(at)).unwrap();
+    s.retype(U, Kind::Endpoint, 0, &[at(DOOR)]).unwrap();
+    s.retype(U, Kind::Reply, 0, &[at(CARD)]).unwrap();
     for i in 0..3 {
         s.set_space(root(THREADS[i]), root(SPACE)).unwrap();
         s.set_root(root(THREADS[i]), root(BOX), 64).unwrap();
@@ -352,10 +357,90 @@ fn other_words_after_the_period_forgive_nothing_owed() {
 /// more is run than their budgets and the longest overrun.
 #[test]
 fn over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun() {
+    windows(false);
+}
+
+/// The same while the time goes from hand to hand between the turns:
+/// taken from its thread and given to that one or another, made a
+/// thread's reserve and cleared, lent over a call, and brought back by
+/// the answer or called back. The budget, its period and what is owed
+/// are the context's: no way round begins a period or forgives a debt
+/// (review finding C-B-13).
+#[test]
+fn time_that_goes_from_hand_to_hand_is_no_new_budget() {
+    windows(true);
+}
+
+/// What the time went through in [`hand_on`].
+#[derive(Default, Debug)]
+struct Hands {
+    bound: u32,
+    reserve: u32,
+    lent: u32,
+    answered: u32,
+    called_back: u32,
+    owing: u32,
+    within: u32,
+}
+
+/// The first SchedContext goes to another hand than it is in.
+fn hand_on(w: &mut W, how: u64, to: usize, hands: &mut Hands) {
+    let (s, time) = (w.time(0), w.at(TIMES[0]));
+    let holder = holder(w);
+    hands.owing += u32::from(w.s.owes(s) > Some(0));
+    hands.within += u32::from(w.s.period_of(s).is_some_and(|(runs, _)| runs));
+    if w.s.lent_of(s).is_some() {
+        if how == 0 {
+            // The server answers.
+            let server = w.t[holder.unwrap()];
+            w.s.reply(w.at(CARD), &[]).unwrap();
+            assert!(!w.s.can_run(server));
+            hands.answered += 1;
+        } else {
+            w.s.unbind_sched(time).unwrap();
+            hands.called_back += 1;
+        }
+        return;
+    }
+    // One that can run calls another.
+    let calls = holder
+        .filter(|h| *h != to && w.s.can_run(w.t[*h]) && w.s.reserve_of(w.t[*h]).is_none())
+        .filter(|_| how == 0);
+    if let Some(caller) = calls {
+        let (caller, server) = (w.t[caller], w.t[to]);
+        w.s.recv(server, w.at(DOOR), w.at(CARD), &[], Accept::ANY, 9)
+            .unwrap();
+        w.s.call(caller, w.at(DOOR), &[], &[], Accept::ANY, 9)
+            .unwrap();
+        assert_eq!(w.s.sched_of(server), Some(s));
+        hands.lent += 1;
+        return;
+    }
+    if holder.is_some() {
+        w.s.unbind_sched(time).unwrap();
+    }
+    let thread = root(THREADS[to]);
+    if how == 1 {
+        w.s.set_reserve(thread, Some(time)).unwrap();
+        hands.reserve += 1;
+    } else {
+        w.s.bind_sched(thread, time).unwrap();
+        hands.bound += 1;
+    }
+}
+
+/// Which thread has the first SchedContext.
+fn holder(w: &W) -> Option<usize> {
+    let s = w.time(0);
+    (0..3).find(|i| w.s.sched_of(w.t[*i]) == Some(s))
+}
+
+fn windows(handed: bool) {
     const BUDGET: u64 = 4;
     const PERIOD: u64 = 10;
     let mut worst = 0;
     let mut skipped = 0;
+    let mut hands = Hands::default();
     for seed in 1..=400u64 {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut pick = |n: u64| {
@@ -365,13 +450,27 @@ fn over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun() {
             x % n
         };
         let mut w = world();
-        let (t, s) = (w.t[0], w.time(0));
+        let s = w.time(0);
+        if handed {
+            for who in [1, 2] {
+                w.s.unbind_sched(w.at(TIMES[who])).unwrap();
+            }
+        }
         w.configure(0, BUDGET, PERIOD, 0).unwrap();
+        // In every other world nobody runs over, so that no overrun
+        // hides a budget given twice.
+        let exact = seed % 2 == 0;
         let (mut now, mut ran, mut most) = (0u64, 0u64, 0u64);
         // For each period: when it began and what had been run.
         let mut starts: Vec<(u64, u64)> = Vec::new();
         for _ in 0..60 {
-            if w.s.can_run(t) {
+            if handed && pick(3) == 0 {
+                let to = usize::try_from(pick(3)).unwrap();
+                hand_on(&mut w, pick(3), to, &mut hands);
+                w.s.check().unwrap();
+            }
+            let t = holder(&w).map(|i| w.t[i]);
+            if let Some(t) = t.filter(|t| w.s.can_run(*t)) {
                 // It runs, by itself a little, or to its budget's end
                 // and past it.
                 let left = w.s.left_of(s).unwrap();
@@ -385,6 +484,7 @@ fn over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun() {
                 let runs = match pick(3) {
                     0 => 1 + pick(BUDGET),
                     1 => begun,
+                    _ if exact => begun,
                     _ => begun + pick(9),
                 };
                 now += runs;
@@ -417,6 +517,17 @@ fn over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun() {
         }
     }
     assert!(worst > 0 && skipped > 50, "{worst} {skipped}");
+    let Hands {
+        bound,
+        reserve,
+        lent,
+        answered,
+        called_back,
+        owing,
+        within,
+    } = hands;
+    let least = [bound, reserve, lent, answered, called_back, owing, within];
+    assert!(!handed || least.iter().all(|n| *n > 100), "{hands:?}");
 }
 
 /// A thread that did not run through several periods has one budget

@@ -89,6 +89,10 @@ pub struct Time {
     pub period: u64,
     /// The core they are on.
     pub core: u32,
+    /// The level it gives a thread, and the highest that one may have.
+    pub level: u8,
+    /// See `level`.
+    pub most: u8,
     /// From how many threads it is still to be taken.
     pub bound: u32,
 }
@@ -591,6 +595,18 @@ impl Small {
                 let time = &mut objects.get_mut(&sched.object).unwrap().time;
                 (time.budget, time.period) = (budget, period);
                 time.core = r.words[3] as u32;
+                Ok(())
+            }
+            Method::SchedControlSetPriority => {
+                self.of_kind(at, ObjectType::SchedControl)?;
+                let sched = self.of_kind(self.resolve(r.words[0])?, ObjectType::SchedContext)?;
+                let (level, most) = (r.words[1], r.words[2]);
+                if level > 63 || most > 63 {
+                    return Err(Status::BadArgument);
+                }
+                let mut objects = self.objects.borrow_mut();
+                let time = &mut objects.get_mut(&sched.object).unwrap().time;
+                (time.level, time.most) = (level as u8, most as u8);
                 Ok(())
             }
             Method::SchedContextUnbind => {

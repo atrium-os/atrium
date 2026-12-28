@@ -29,6 +29,7 @@ const BOUNDS: Bounds = Bounds {
     deadline: 10_000,
     shared: 1000,
     background: 100,
+    late: 5,
 };
 /// Two cores: a quarter of the first is out, and half of the second.
 /// There is a third, which does not run.
@@ -130,6 +131,7 @@ impl Bench {
         }
         for (context, before) in self.contexts.iter().zip(before) {
             let after = self.time(*context);
+            assert_eq!(after.level, after.most);
             if (after.budget, after.period) == (before.budget, before.period) {
                 continue;
             }
@@ -159,7 +161,8 @@ impl Bench {
     }
 
     /// The parts of a core that are out, and were within the last
-    /// period of what had them: of one asker, or of all.
+    /// period of what had them: of one asker, or of all. A context
+    /// that had several within it has the most of them.
     fn out(&self, core: u32, badge: Option<u64>) -> u32 {
         let now = self.now.get();
         let counts = |h: &&Had| {
@@ -168,7 +171,12 @@ impl Bench {
                 && h.until.is_none_or(|until| until + h.time.period > now)
         };
         let of = |h: &Had| (h.time.budget * 100).div_ceil(h.time.period) as u32;
-        self.had.iter().filter(counts).map(of).sum()
+        let mut most = BTreeMap::new();
+        for had in self.had.iter().filter(counts) {
+            let parts = most.entry((had.context, had.badge)).or_insert(0);
+            *parts = of(had).max(*parts);
+        }
+        most.values().sum()
     }
 
     fn look(&mut self) {
@@ -177,12 +185,15 @@ impl Bench {
         self.had.retain(|h| !past(h));
         for core in 0..2u32 {
             assert!(self.out(core, None) <= ROOM[core as usize]);
-            let (all, _) = self.scheduler.taken(core, 0, now);
+            let (all, _) = self.scheduler.taken(core, 0, None, now);
             assert!(self.out(core, None) <= all, "the books say less");
             for badge in self.whose.values() {
                 let most = Asker::from_badge(*badge).unwrap().parts;
                 assert!(self.out(core, Some(*badge)) <= u32::from(most));
             }
+        }
+        for core in 0..2u32 {
+            self.promises(core);
         }
         // What is nobody's has no time, no thread and no copy.
         for (n, row) in self.scheduler.rows.iter().enumerate() {
@@ -191,6 +202,32 @@ impl Bench {
                 assert_eq!((time.budget, time.bound), (0, 0));
                 assert_eq!(self.copies(n), 0);
             }
+        }
+    }
+
+    /// Every deadline of the core is kept, beside all that the kernel
+    /// was told of the others within their last periods.
+    fn promises(&self, core: u32) {
+        let load = |h: &Had| Load {
+            budget: h.time.budget,
+            period: h.time.period,
+            level: h.time.level,
+        };
+        let mut heavy: BTreeMap<Id, Load> = BTreeMap::new();
+        for had in self.had.iter().filter(|h| h.time.core == core) {
+            let all = heavy.entry(had.context).or_insert(load(had));
+            *all = all.or(load(had));
+        }
+        for had in self.had.iter().filter(|h| h.time.core == core) {
+            let row = self.contexts.iter().position(|c| *c == had.context);
+            let live = self.scheduler.rows[row.unwrap()].stage == Stage::Live;
+            if had.until.is_some() || !live {
+                continue;
+            }
+            let others = heavy.iter().filter(|(id, _)| **id != had.context);
+            let others = others.map(|(_, load)| *load);
+            let kept = is_kept(load(had), others, BOUNDS.late, &mut 1_000_000);
+            assert!(kept, "{:?} beside {heavy:?}", load(had));
         }
     }
 
@@ -244,10 +281,13 @@ fn a_badge_says_who_and_what_for() {
 #[test]
 fn the_bounds_follow_the_counter() {
     let b = Bounds::of(3_000_000_000);
-    assert_eq!((b.least, b.deadline), (60_000, 300_000_000));
+    assert_eq!(
+        (b.least, b.deadline, b.late),
+        (900_000, 300_000_000, 450_000)
+    );
     assert_eq!((b.shared, b.background), (30_000_000, 6_000_000));
-    // Whatever rate is told, there are times that fit.
-    for rate in [1, 1000, u64::MAX] {
+    // Whatever rate a counter has, there are times that fit.
+    for rate in [1000, 1_000_000, u64::MAX] {
         let b = Bounds::of(rate);
         assert!(b.least != 0 && b.hold(Class::Background, b.least, b.least));
     }
@@ -270,27 +310,36 @@ fn a_time_is_asked_for_changed_and_ended() {
     let mut b = Bench::new(1, 4);
     let audio = asker(1, 2, 60);
     let asked = b.say(audio, ASK, &[5, 0, 200, 1000, 1]);
-    assert_eq!(asked, (DONE, vec![1, 0]));
+    assert_eq!(asked, (DONE, vec![1, 1]));
     let first = b.contexts[0];
-    let time = |budget, period, core, bound| Time {
+    // 10,000 is 13 doublings and a quarter of one, 995 is 9 and three.
+    let level = levels::DEADLINE + (13 * 4 - 9 * 4) - 3;
+    let time = |budget, period, level| Time {
         budget,
         period,
-        core,
-        bound,
+        core: 1,
+        level,
+        most: level,
+        bound: 0,
     };
-    assert_eq!(b.time(first), time(200, 1000, 1, 0));
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![20, 30, 1, 3, 3]));
+    assert_eq!(b.time(first), time(200, 995, level));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![21, 29, 1, 3, 3]));
     assert_eq!(b.say(audio, STATE, &[0]), (DONE, vec![0, 74, 1, 3, 3]));
 
-    // The old one counts until its period has gone by.
-    assert_eq!(b.say(audio, CHANGE, &[5, 250, 1000]), (DONE, vec![0]));
-    assert_eq!(b.time(first), time(250, 1000, 1, 0));
-    assert_eq!(b.parts(audio, 1), [45, 5]);
-    assert_eq!(b.say(audio, CHANGE, &[5, 10, 1000]).0, LIMIT);
-    b.now.set(b.now.get() + 999);
-    assert_eq!(b.parts(audio, 1), [45, 5]);
+    // More counts at once, and less when the old period has gone by.
+    assert_eq!(b.say(audio, CHANGE, &[5, 400, 1000]), (DONE, vec![1]));
+    assert_eq!(b.time(first), time(400, 995, level));
+    assert_eq!(b.parts(audio, 1), [41, 9]);
+    assert_eq!(b.say(audio, CHANGE, &[5, 100, 500]), (DONE, vec![1]));
+    assert_eq!(b.time(first), time(100, 495, level + 4));
+    assert_eq!(b.parts(audio, 1), [41, 9]);
+    // Two changes, and the longest period of the three.
+    b.now.set(b.now.get() + 10);
+    assert_eq!(b.say(audio, CHANGE, &[5, 250, 1000]), (DONE, vec![1]));
+    b.now.set(b.now.get() + 984);
+    assert_eq!(b.parts(audio, 1), [41, 9]);
     b.now.set(b.now.get() + 1);
-    assert_eq!(b.parts(audio, 1), [25, 25]);
+    assert_eq!(b.parts(audio, 1), [26, 24]);
 
     // It is bound to one thread and lent to another, and copied on.
     b.gate
@@ -307,40 +356,151 @@ fn a_time_is_asked_for_changed_and_ended() {
     assert_eq!(b.say(audio, END, &[5]).0, REFUSED);
     assert_eq!(b.say(audio, CHANGE, &[5, 250, 1000]).0, REFUSED);
     // Its number is free, and what it had is not.
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![25, 25, 1, 3, 3]));
-    assert_eq!(b.deadline(audio, 5, 250, 1000, 1), DONE);
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![26, 24, 1, 3, 3]));
+    assert_eq!(b.deadline(audio, 5, 200, 1000, 1), DONE);
     assert_eq!(b.deadline(audio, 6, 10, 1000, 0), LIMIT);
     b.now.set(b.now.get() + 1000);
-    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![25, 25, 1, 3, 3]));
+    assert_eq!(b.say(audio, STATE, &[1]), (DONE, vec![21, 29, 1, 3, 3]));
 }
 
-/// The kernel gives a whole budget whenever the words change.
+/// With the kernel's rule for other words: a period that runs goes on
+/// to its end, and gives no more than any budget it had meanwhile.
 #[test]
 fn nobody_gets_more_by_asking_again_and_again() {
+    #[derive(Clone, Copy, Default)]
+    struct Runs {
+        most: u64,
+        used: u64,
+        until: u64,
+    }
     let mut b = Bench::new(2, 8);
-    let audio = asker(1, 8, 60);
-    let mut whole = 0;
+    let audio = asker(1, 8, 30);
+    let mut runs = [Runs::default(); 8];
+    let (mut whole, mut changes) = (0, 0);
     let begun = b.now.get();
-    let mut had = Time::default();
-    for n in 0..4000u64 {
+    for n in 0..8000u64 {
         b.now.set(b.now.get() + 10);
-        b.deadline(audio, 1, 300, 1000, 0);
-        b.say(audio, CHANGE, &[1, 299 + n % 2, 1000]);
-        for context in b.contexts.clone() {
-            let time = b.time(context);
-            if time.budget != 0 && time != had {
-                whole += time.budget;
-                had = time;
-            }
-        }
-        if n % 7 == 0 && b.scheduler.find(audio, 1).is_some() {
+        // A quarter of a short period, and of one four times as long.
+        let words = [(125, 505), (500, 2005)][(n / 3 % 2) as usize];
+        b.deadline(audio, 1, words.0, words.1, 0);
+        changes += u32::from(b.say(audio, CHANGE, &[1, words.0, words.1]).0 == DONE);
+        if n % 997 == 0 && b.scheduler.find(audio, 1).is_some() {
             b.end(audio, 1);
-            had = Time::default();
+        }
+        // Whoever has it always has work.
+        for (runs, context) in runs.iter_mut().zip(&b.contexts) {
+            let time = b.time(*context);
+            if time.budget == 0 {
+                *runs = Runs::default();
+                continue;
+            }
+            if runs.until <= b.now.get() {
+                *runs = Runs {
+                    most: time.budget,
+                    used: 0,
+                    until: b.now.get() + time.period,
+                };
+            }
+            runs.most = runs.most.min(time.budget);
+            let more = runs.most.saturating_sub(runs.used);
+            runs.used += more;
+            whole += more;
         }
     }
     let gone = b.now.get() - begun;
+    assert!(changes > 5000, "{changes}");
     assert!(whole >= gone / 5, "{whole} of {gone}: nothing was tried");
-    assert!(whole <= gone * 60 / 100 + 600, "{whole} of {gone}");
+    assert!(whole <= gone * 30 / 100 + 600, "{whole} of {gone}");
+}
+
+/// What is given is kept, and what was given before still is.
+#[test]
+fn a_deadline_that_would_break_a_promise_is_not_given() {
+    let mut b = Bench::new(9, 40);
+    let one = asker(1, 40, 75);
+    // Two of the same kind. A third is done in time itself, after 115
+    // and twice 2 * 90 + 5, and the two would not be: 95, 185 and 225.
+    assert_eq!(b.deadline(one, 1, 90, 505, 0), DONE);
+    assert_eq!(b.deadline(one, 2, 90, 505, 0), DONE);
+    assert_eq!(b.deadline(one, 3, 110, 505, 0), LIMIT);
+    assert_eq!(b.deadline(one, 3, 108, 505, 0), LIMIT);
+    assert_eq!(b.parts(one, 0)[1], 38);
+    // Neither may one that is there grow into it.
+    assert_eq!(b.deadline(one, 4, 100, 5005, 0), DONE);
+    assert_eq!(b.say(one, CHANGE, &[4, 108, 505]).0, LIMIT);
+    assert_eq!(b.say(one, CHANGE, &[4, 90, 5005]).0, DONE);
+    b.end(one, 4);
+    b.now.set(b.now.get() + 5000);
+    // On any core it goes to the one with less room, where it is kept.
+    assert_eq!(b.deadline(one, 5, 1250, 5005, 1), DONE);
+    let (label, words) = b.say(one, ASK, &[3, 0, 110, 505, ANY]);
+    assert_eq!((label, words), (DONE, vec![1, 1]));
+    // To the count.
+    assert_eq!(b.deadline(one, 6, 107, 505, 0), DONE);
+}
+
+/// What is changed and ended at once was heavy a moment ago, and its
+/// last words do not say so.
+#[test]
+fn what_rests_is_as_heavy_as_it_was() {
+    let mut b = Bench::new(12, 8);
+    let one = asker(1, 8, 75);
+    assert_eq!(b.deadline(one, 1, 100, 505, 0), DONE);
+    assert_eq!(b.deadline(one, 2, 100, 505, 0), DONE);
+    assert_eq!(b.say(one, CHANGE, &[1, 10, 5005]).0, DONE);
+    b.end(one, 1);
+    // 105 and twice 205 are more than 500. The parts are there.
+    assert_eq!(b.parts(one, 0)[1], 34);
+    assert_eq!(b.deadline(one, 3, 100, 505, 0), LIMIT);
+    b.now.set(b.now.get() + 5000);
+    assert_eq!(b.deadline(one, 3, 100, 505, 0), DONE);
+}
+
+/// As many as there can be on a core, each of them tiny.
+#[test]
+fn there_is_an_end_to_the_deadlines_of_a_core() {
+    let mut b = Bench::new(10, 40);
+    let one = asker(1, 40, 75);
+    for name in 0..16 {
+        assert_eq!(b.deadline(one, name, 10, 10_000 - name * 100, 0), DONE);
+    }
+    assert_eq!(b.deadline(one, 20, 10, 10_000, 0), LIMIT);
+    assert_eq!(b.say(one, CHANGE, &[3, 11, 10_000]).0, DONE);
+    b.end(one, 3);
+    assert_eq!(b.deadline(one, 20, 10, 10_000, 0), LIMIT);
+    b.now.set(b.now.get() + 10_000);
+    assert_eq!(b.deadline(one, 20, 10, 10_000, 0), DONE);
+}
+
+#[test]
+fn a_level_follows_from_the_class_and_the_period() {
+    let bounds = Bounds::of(3_000_000_000);
+    let micros = |n: u64| n * 3000;
+    let level = |class, budget, period| {
+        let load = bounds.load(class, (micros(budget), micros(period)));
+        load.unwrap().level
+    };
+    assert_eq!(level(Class::Shared, 5000, 5000), levels::SHARED);
+    assert_eq!(level(Class::Background, 2000, 2000), levels::BACKGROUND);
+    let mut last = levels::DEADLINE;
+    for period in (450..=100_000).rev() {
+        let level = level(Class::Deadline, 300, period);
+        assert!((last..=last + 1).contains(&level), "{period}: {level}");
+        last = level;
+    }
+    assert!(last <= levels::HIGHEST && last > 40);
+    const {
+        assert!(levels::BACKGROUND < levels::SHARED && levels::SHARED < levels::SERVERS);
+        assert!(levels::SERVERS < levels::ROOT && levels::ROOT < levels::DEADLINE);
+    }
+    // Its period is shorter than what was asked for by what a release
+    // can be late.
+    let load = bounds.load(Class::Deadline, (micros(300), micros(1000)));
+    assert_eq!(load.unwrap().period, micros(850));
+    assert_eq!(
+        bounds.load(Class::Deadline, (micros(851), micros(1000))),
+        None
+    );
 }
 
 #[test]
@@ -394,7 +554,7 @@ fn what_is_no_call_changes_nothing() {
         assert_eq!(b.say(*badge, *label, said), (REFUSED, vec![]), "{said:?}");
     }
     assert_eq!(b.gate.traps.get(), traps);
-    assert_eq!(b.parts(audio, 0), [10, 64]);
+    assert_eq!(b.parts(audio, 0), [11, 63]);
 }
 
 #[test]
@@ -402,16 +562,16 @@ fn there_is_an_end_to_a_core_an_asker_and_the_rows() {
     let mut b = Bench::new(4, 5);
     let (one, two) = (asker(1, 3, 40), asker(2, 9, 75));
     // The asker's own part, which is of each core.
-    assert_eq!(b.deadline(one, 1, 410, 1000, 0), LIMIT);
-    assert_eq!(b.deadline(one, 1, 400, 1000, 0), DONE);
-    assert_eq!(b.deadline(one, 2, 10, 1000, 0), LIMIT);
-    assert_eq!(b.deadline(one, 2, 10, 1000, 1), DONE);
+    assert_eq!(b.deadline(one, 1, 410, 1005, 0), LIMIT);
+    assert_eq!(b.deadline(one, 1, 400, 1005, 0), DONE);
+    assert_eq!(b.deadline(one, 2, 10, 1005, 0), LIMIT);
+    assert_eq!(b.deadline(one, 2, 10, 1005, 1), DONE);
     // The core's: 74 of the first, 50 of the second.
-    assert_eq!(b.deadline(two, 1, 350, 1000, 0), LIMIT);
-    assert_eq!(b.deadline(two, 1, 340, 1000, 0), DONE);
-    assert_eq!(b.deadline(two, 2, 500, 1000, 1), LIMIT);
-    assert_eq!(b.deadline(two, 2, 500, 1000, ANY), LIMIT);
-    assert_eq!(b.say(two, CHANGE, &[1, 350, 1000]).0, LIMIT);
+    assert_eq!(b.deadline(two, 1, 1750, 5005, 0), LIMIT);
+    assert_eq!(b.deadline(two, 1, 1700, 5005, 0), DONE);
+    assert_eq!(b.deadline(two, 2, 2500, 5005, 1), LIMIT);
+    assert_eq!(b.deadline(two, 2, 2500, 5005, ANY), LIMIT);
+    assert_eq!(b.say(two, CHANGE, &[1, 1750, 5005]).0, LIMIT);
     // How many it has, of whatever class.
     assert_eq!(b.say(one, ASK, &[3, 1, 100, 100, ANY]).0, DONE);
     assert_eq!(b.say(one, ASK, &[4, 1, 100, 100, ANY]).0, LIMIT);
@@ -428,12 +588,12 @@ fn any_core_is_the_one_with_the_most_room() {
     let one = asker(1, 12, 75);
     let mut cores = Vec::new();
     for name in 0..5 {
-        let (label, words) = b.say(one, ASK, &[name, 0, 200, 1000, ANY]);
+        let (label, words) = b.say(one, ASK, &[name, 0, 100, 1000, ANY]);
         assert_eq!(label, DONE);
         cores.push(words[0]);
     }
-    // 74 and 50 are free: then 54, 34, and the two in turn.
-    assert_eq!(cores, [0, 0, 1, 0, 1]);
+    // 74 and 50 are free, and each has 11.
+    assert_eq!(cores, [0, 0, 0, 1, 0]);
     // Of the others, the core with the fewest of the class.
     let mut cores = Vec::new();
     for (name, class) in [(10, 1), (11, 1), (12, 2), (13, 1)] {
@@ -446,7 +606,7 @@ fn any_core_is_the_one_with_the_most_room() {
 fn a_long_revoke_is_ended_in_steps() {
     let mut b = Bench::new(6, 2);
     let one = asker(1, 2, 75);
-    assert_eq!(b.deadline(one, 1, 500, 1000, 0), DONE);
+    assert_eq!(b.deadline(one, 1, 500, 1005, 0), DONE);
     let from = place(CLIENTS, b.next);
     for n in 0..500 {
         let to = place(CLIENTS, 6000 + n);
@@ -471,7 +631,7 @@ fn a_long_revoke_is_ended_in_steps() {
 fn a_context_is_free_only_when_the_kernel_says_so() {
     let mut b = Bench::new(8, 2);
     let one = asker(1, 2, 75);
-    assert_eq!(b.deadline(one, 1, 500, 1000, 0), DONE);
+    assert_eq!(b.deadline(one, 1, 300, 1000, 0), DONE);
     let context = b.contexts[0];
     b.gate
         .objects
@@ -499,7 +659,7 @@ fn a_context_is_free_only_when_the_kernel_says_so() {
         assert_eq!(b.say(one, END, &[2]), (DONE, vec![1]));
         b.now.set(b.now.get() + 1000);
     }
-    assert_eq!(b.parts(one, 0), [20, 54]);
+    assert_eq!(b.parts(one, 0), [21, 53]);
     assert_eq!(b.deadline(one, 2, 200, 1000, 0), REFUSED);
 }
 
@@ -536,9 +696,9 @@ fn whatever_fails_the_time_can_be_ended() {
             assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 74, 0, 2, 3]));
         }
         let hard = status == Status::NoRights;
-        // Told what it has, told other words, told none, the revoke
-        // and the unbind.
-        assert_eq!(failed, if hard { 5 } else { 0 });
+        // Told what it has and its level, told others, told none, the
+        // revoke and the unbind.
+        assert_eq!(failed, if hard { 7 } else { 0 });
     }
 }
 

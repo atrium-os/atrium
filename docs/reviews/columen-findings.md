@@ -7048,6 +7048,51 @@ Kernel spec §8.3 as built, core spec §4q, hal spec §10zk. The design note's r
   `over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun` states the rule; the
   comparison's walks with budgets assert that they meet debts below a budget, above one, and
   periods that go by for them.
+- **C-B-12 (Medium, the reviewer's, on C-B-11), written down:** a budget below twice the
+  longest overrun can lose every other period, and a debt of a little over half a budget
+  costs a whole one. The guarantee is stated for budgets of at least twice that (kernel spec
+  §8.2, point 3a), and the scheduler that gives budgets out holds to it. It was met the
+  same day: the scheduler cell's own reserve of 250 µs is below it in the software machine,
+  and the cells' boot test failed there in half the runs on main 6966c1c7f, pushed on one
+  run that passed. The reserve is 500 µs in 16 ms now, the same part of the core. Not taken: giving
+  half a budget and carrying the rest of the debt. A context would then owe and have time
+  left at once, and the start of a period, `Configure` and a budget made smaller would each
+  need a rule for that; what it saves is at most half a budget for one long overrun.
+- **From the same review, built 2026-12-28:** (a) a core that was told to look hears it within
+  two steps of its own (going to sleep, if it was about to, and the interrupt), stated in the
+  joined model (`Joined::hears_in`) for every state the two walks of queues and levels
+  reach. Three planted cores that never hear were found. That a told core of the kernel is
+  one the model has told is compared at every step already; (b) one call of the boot test is
+  made to a server of a lower level (`lower-server-answers`), and the count of such calls is
+  1 there and not 0.
+
+## Priorities, step 2 (2026-12-27)
+
+Kernel spec §8.3 point 9, core spec §4s: callers and receivers wait at an endpoint by level,
+then by arrival. As the design note the reviewer accepted, with these choices for review:
+
+- the number that orders equals is the endpoint's own count, kept when a level changes, so
+  a thread raised to a level is placed among those of it by when it came to the endpoint
+  and not by when it was raised;
+- the endpoint's destruction still wakes one waiter a step, now the highest first;
+- a queue whose links are damaged is refused where it is met, not looked for: the first
+  thread, the threads next to one that leaves, and those gone through on the way.
+
+## Priorities, steps 3 and 4 (2026-12-27)
+
+Kernel spec §8.2 point 4 and §8.3 points 10 and 11, core spec §4t. For review:
+
+- **C-SC-1 (Medium), built:** a period starts when the thread became ready. Written down as
+  the thread joins its queue and used as a core takes it, so that nothing is counted for a
+  thread that is made ready and stopped again before it runs.
+- **Not in the design note:** the end of the last period is kept after the budget is filled
+  and through `Configure`. A thread that has been ready on its reserve since before its own
+  context was filled would otherwise start that context's next period before the last had
+  ended.
+- **The design note's claim was too strong:** a thread that is released a little early finds
+  not a whole budget but the rest of the old one until the old period ends. Said in §8.2.
+- **`Consumed`:** the third word counts times, not periods: other words for a budget can
+  take what is left of it twice in one period.
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)
 
@@ -7060,3 +7105,27 @@ in the kernel spec §7.2a by one mechanism, the *exposed* mark on untyped memory
 (a window frame can be sealed and made executable, then changed by the device) and
 N-2 (the window's life depended on a cell counting right). Nothing is built; the
 mark is not in the model. The standing reviewer has not yet looked at §7.2a.
+
+## Priorities, steps 2 to 4: the review (2026-12-28)
+
+On 04a01d528, no High. C-B-12 as built is accepted.
+
+- **C-B-13 (Medium until shown), shown:** can a context get a fresh period, or lose its debt,
+  by going from hand to hand? No: `Unbind`, `Bind`, `SetReserve` and a lend touch none of the
+  words of its budget. The model's test of the window rule did not see that, though: it never
+  rebound, and its allowance for one overrun would have hidden a budget given twice. Its walk
+  now also takes the time away, gives it to another thread, makes it a reserve, lends it and
+  calls it back, and nobody runs over in every other world. Five faults were planted (a fresh
+  period at `Bind`, at `SetReserve` and at a lend; the debt forgotten at `Bind` and at
+  `SetReserve`): all found, two of them only since the worlds without overruns.
+- **`Consumed`, built:** the count of emptied budgets has 48 bits (two thousand years at a
+  period of 250 µs) and not 32. A later answer can be less than an earlier one: an interrupt
+  the other core is in counts as its thread's until it is over. The difference is what
+  interrupts took since and never more; that is written in the kernel spec (§8.3, point 11),
+  shown by a test, and the cells take differences with `Consumed::since`, which does not go
+  below nought. Not taken: the largest answer kept in the kernel. The object has no word left
+  and would double in size for it.
+- **The number that orders alike waiters** has 64 bits and never wraps: at a thousand million
+  waits a second it lasts 580 years.
+- **Damaged links in an endpoint's line that no call passes** are for the periodic sweep of
+  the checking build (kernel spec §11), which is not built.
