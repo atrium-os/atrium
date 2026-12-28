@@ -3642,6 +3642,10 @@ record. The worker reads input between frames, so an event waits for the
 frame being drawn. There is no pointer lock (a view turned by the mouse
 without end) and no pointer shape; both need the compositor.
 
+**Checked** on 2026-12-28 at `5e2165af6`, on the CPU backend of Atrium's
+own driver: M1 33 of 33, M2 23 of 23. The click in the jailed game's scene
+(`cloud-vm.sh test ludus-show`) has not run in a guest yet.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
