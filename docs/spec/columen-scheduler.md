@@ -326,9 +326,11 @@ reserve, writes down whether it was taken and goes back to its receive, since th
 machine, where all of it takes some twenty times as long, 56 of the memory manager's 67 empty reserves
 come from giving out all 321 chunks of the machine in one row (a third of a millisecond each), two from its start, nine from the
 checks that empty it on purpose, and none from the 300 accounts opened and ended one after the other. Whoever asks
-then waits for up to a period. On the real processor that did not happen in 105 rounds of calls without a pause, two
-of each round handing something over: the longest took 1.15 ms, and a wait for the period would be up to 14. A longer row was not
-tried there. The way out is to write it down on the time of the next caller; it is the memory manager's next step, with a note of its own. The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
+then waits for up to a period. Whether a cell can bring that
+about on a real processor is not known: the measurement above was made with the reserves of before, whose period was too short for
+such a wait to stand out. The way out is to write it down on the time of the next caller; it is the memory manager's next step, with a note of its own.
+
+The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
 admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long
 and ends over several periods; the boot checks pass there.
 
