@@ -1246,6 +1246,19 @@ POLICY
         # is the screen's.
         click() { printf 'MOVE %s %s\nBTN 1 1\nBTN 1 0\n' "$1" "$2" | nc -N -U "$display/inject.sock"; }
         keep() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" "$1" >>"$output/keep-editor.txt" 2>&1 || true; }
+        # The first mark makes the worker build a shader, which takes seconds
+        # where the processor is emulated, and nothing here says that its
+        # frame has come. So wait until the screen has stood still a while.
+        still() {
+            last='' same=0 waited=0
+            while [ "$same" -lt 25 ] && [ "$waited" -lt 180 ]; do
+                sleep 1
+                waited=$((waited + 1))
+                now=$(cksum <"$display/screen.png" 2>/dev/null || true)
+                [ "$now" = "$last" ] && same=$((same + 1)) || same=0
+                last=$now
+            done
+        }
         says 'strip=\[[^]]*Level' 120 || true
         # The view's button in the strip down the left: 42 points apart.
         nth=$(said | sed 's/.* strip=\[\([^]]*\)\].*/\1/' | tr ',' '\n' | grep -n '^Level$' | cut -d: -f1)
@@ -1270,6 +1283,7 @@ POLICY
             $3 == "ludus-worker" { wj = $1; wu = $2; workers++ }
             $3 == "artifex" { aj = $1; au = $2; ides++ }
             END { print (workers == 1 && ides == 1 && wj > 0 && aj > 0 && wj != aj && wu != au && wu != 0 && au != 0) ? "ok" : "workers " workers " artifex " ides " jails " wj " " aj " uids " wu " " au }' "$output/processes-editor.txt")"
+        still
         keep level
         # The ball, where the level's view has it in the picture, which
         # lies right of the strip and the list and under two bars.
@@ -1277,6 +1291,7 @@ POLICY
         says 'Shown, Some\("ball"\), None\)\)$' 60 || true
         check "a click on the ball in the picture chooses it" 'Some("ball")' \
             "$(said | sed -n 's/.*Shown, \(.*\), None))$/\1/p')"
+        still
         keep levelball
         # A piece whose node the art lacks, and the button Cook again.
         cp "$level" "$work/level.toml"
@@ -1285,6 +1300,7 @@ POLICY
         says 'has no node' 120 || true
         check "a level gone wrong is told in the cooker's words, and the last picture stays" "Shown 1" \
             "$(said | sed -n 's/.*level=Some((5, false, \([A-Za-z]*\),.*/\1/p') $(said | grep -c 'art/pieces.gltf has no node' || true)"
+        still
         keep levelwrong
         check "the screens were kept" 3 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
         pkill -x artifex || true

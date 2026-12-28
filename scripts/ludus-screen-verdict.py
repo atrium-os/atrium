@@ -37,6 +37,9 @@ from pathlib import Path
 
 SCENE = (320, 180)
 SCENE_AT = (16, 40)
+# Where Artifex, over a whole screen of 1280 by 720, has a level's picture:
+# right of its strip and list, under its two bars, over its line of status.
+LEVEL = (348, 88, 932, 608)
 MAX_PNG = 64 << 20
 
 
@@ -228,14 +231,15 @@ def new_game():
 
 def level():
     run = Path(sys.argv[1])
-    window = window_of_the_scene(run / "geometry-level.tsv")
-    x0, y0, w, h = window
+    if window_of_the_scene(run / "geometry-level.tsv") != (0, 0, 1280, 720):
+        return "Artifex is not over the whole screen"
+    x0, y0, w, h = LEVEL
     before, after, wrong = (png(run / f"screen-{name}.png") for name in ("level", "levelball", "levelwrong"))
     inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(before))) for x in range(max(x0, 0), min(x0 + w, len(before[0])))]
     colours = len({before[y][x] for x, y in inside})
-    count, height = ball(before, window)
+    count, height = ball(before, LEVEL)
     marked = [(x - x0, y - y0) for x, y in inside if before[y][x] != after[y][x]]
-    print(f"window {window}: {colours} colours; the ball is {count} pixels, its middle at height {height}; "
+    print(f"picture {LEVEL}: {colours} colours; the ball is {count} pixels, its middle at height {height}; "
           f"{len(marked)} pixels marked")
     if len(inside) != w * h:
         return "the picture is not whole on the screen"
