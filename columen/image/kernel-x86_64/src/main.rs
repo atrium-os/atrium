@@ -219,6 +219,11 @@ struct Shared {
     /// last asked.
     #[cfg(feature = "test")]
     measured: test::Measured,
+    /// By the kind of entry ([`KINDS`]): how many, and the sums of
+    /// the wait for the lock, the way in, the kernel proper and the
+    /// way out.
+    #[cfg(feature = "test")]
+    kinds: [[u64; 5]; 8],
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -1436,6 +1441,21 @@ impl Stop for Halt {
     }
 }
 
+/// The kinds of entry [`Shared::kinds`] counts apart: a trap, the
+/// core's timer, another core's asking and the rest, each by whether
+/// the core goes back to the thread it came from.
+#[cfg(feature = "test")]
+const KINDS: [&str; 8] = [
+    "trap, same thread",
+    "trap, another",
+    "timer, same thread",
+    "timer, another",
+    "asked, same thread",
+    "asked, another",
+    "other, same thread",
+    "other, another",
+];
+
 /// The line when a core would leave the kernel with its lock.
 const HELD: &str = "the core would leave the kernel with the kernel's lock held";
 
@@ -1643,6 +1663,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 answered: [0; 64],
                 #[cfg(feature = "test")]
                 measured: test::Measured::NONE,
+                #[cfg(feature = "test")]
+                kinds: [[0; 5]; 8],
             }),
         )
     };
@@ -2064,6 +2086,13 @@ fn user(
         Entry::Interrupt(vector) => By::Interrupt(u64::from(vector)),
     };
     local.hw.arrive(taken);
+    #[cfg(feature = "test")]
+    let ran_before = shared
+        .booted
+        .kernel
+        .running(local.number)
+        .ok()
+        .and_then(|r| r.thread);
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     // An interrupt that asks this core may only have been to wake
     // it, sent while its idle word was still set and taken after
@@ -2104,6 +2133,10 @@ fn user(
             |_, _| false,
         )
     };
+    #[cfg(feature = "test")]
+    let done_at = local.hw.cpu().time();
+    #[cfg(feature = "test")]
+    let straight = !matches!(went, Ok(Went::Waiting(_)));
     #[cfg(feature = "test")]
     if of_device {
         let answered = local.hw.cpu().time();
@@ -2294,6 +2327,34 @@ fn user(
     }
     #[cfg(feature = "test")]
     let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
+    #[cfg(feature = "test")]
+    if straight && zeroed == 0 {
+        let runs = shared
+            .booted
+            .kernel
+            .running(local.number)
+            .ok()
+            .and_then(|r| r.thread);
+        let base = match entry {
+            Entry::Call => 0,
+            Entry::Interrupt(columen_hal::x86_64::TIMER_VECTOR) => 2,
+            Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) => 4,
+            _ => 6,
+        };
+        let out = local.hw.cpu().time();
+        let parts = [
+            1,
+            since.wrapping_sub(came),
+            asked_at.wrapping_sub(since),
+            done_at.wrapping_sub(asked_at),
+            out.wrapping_sub(done_at),
+        ];
+        if let Some(sums) = shared.kinds.get_mut(base + usize::from(runs != ran_before)) {
+            for (sum, part) in sums.iter_mut().zip(parts) {
+                *sum = sum.wrapping_add(part);
+            }
+        }
+    }
     drop(shared);
     // The hold ends here, before a test image writes what it
     // measured: those lines took the serial line's time, not the
@@ -2390,6 +2451,8 @@ fn finish(local: &mut Local) -> ! {
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
+    #[cfg(feature = "test")]
+    let kinds = local.lock().ok().map(|shared| shared.kinds);
     // How many calls met a server of a lower level than their own.
     #[cfg(feature = "test")]
     let below = local
@@ -2440,6 +2503,22 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
+        for (name, k) in KINDS.iter().zip(kinds.unwrap_or([[0; 5]; 8])) {
+            let each = |sum: u64| sum.checked_div(k[0]).unwrap_or(0);
+            serial.text("columen: TEST entries: ");
+            serial.text(name);
+            for (what, n) in [
+                (": count ", k[0]),
+                (", each on average waited ", each(k[1])),
+                (", way in ", each(k[2])),
+                (", kernel ", each(k[3])),
+                (", way out ", each(k[4])),
+            ] {
+                serial.text(what);
+                serial.decimal(n);
+            }
+            serial.text("\n");
+        }
         serial.text("columen: TEST the kernel's lock was held for at most ");
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
