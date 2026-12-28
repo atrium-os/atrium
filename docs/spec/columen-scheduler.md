@@ -768,5 +768,12 @@ debts, so this agrees with point 4 there and does not prove it.
 - Nothing about moving threads between cores: all were held here. Laminar free was not clearly better than held.
 - Laminar's shares are what its fault makes of them (§19). With that repaired its numbers have to be taken again before they are used for anything else.
 
+**Who says that a thread waits for a person** (open, with a proposal; without it an app that the scheduler does not know of still
+waits 2 to 8 ms, and "a level is enough" holds for nobody): the program's signed manifest says that it has a window or takes input,
+which makes it one that *may* have the level; the compositor, which knows what input goes where, says which one has it *now*; the scheduler cell gives
+it within the limits of §20. A program cannot ask for itself. The fallback (C-SC-10) belongs to the answer too and is not designed yet.
+
+Reviewed on 2026-12-28 without objection. The raw notes of Laminar's boots are in `~/atrium-vm/columen-loads/run2/laminar-{1,2,3}.txt` on girivs-ubuntu.
+
 **Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
 §20; and who is given it.
