@@ -371,8 +371,18 @@ n = sum(1 for p in ImageChops.difference(a, b).convert("L").getdata() if p > 24)
 print("yes" if n < 40 else f"no, {n} pixels differ")
 PY
 }
+# settled FILE: a picture of the screen once it has stopped changing.
+settled() {
+    picture "$1"; _still=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        sleep 3; picture "$1.next"
+        if [ "$(same "$1" "$1.next" 2>/dev/null)" = yes ]; then _still=$((_still+1)); else _still=0; fi
+        mv "$1.next" "$1"
+        [ $_still -ge 2 ] && return
+    done
+}
 DESK="for p in forum-wm forum-bar forum-dock; do pgrep -x \$p; done"
-picture "$W/desk-before.png"
+settled "$W/desk-before.png"
 menu_app m3; painted "$W/crash-before.png"
 got "($DESK) > /var/gate/d1; jls jid name | grep winmenu > /var/gate/a1; for i in \$(cat /var/gate/d1); do kill -9 \$i; done; sleep 1"
 await 60 "[ \$($DESK | grep -vxF -f /var/gate/d1 | wc -l) = 3 ] && $FC app-menu 2>/dev/null | grep -q $M"
@@ -382,7 +392,7 @@ check "a window manager, bar and dock that crash are started again, once each" "
 check "the program that was open runs on, and its menu is in the bar again" "same Menu test ($M): File Help" \
     "$(got "jls jid name | grep winmenu | cmp -s - /var/gate/a1 && [ \$(grep -c '^END' $P/m3) = 0 ] && echo same" | tr '\n' ' ')$(got "$FC app-menu")"
 check "the screen looks as it did" yes "$(same "$W/crash-before.png" "$W/crash-after.png")"
-got "$FC app-menu-pick $M 0 2; sleep 5" > /dev/null; picture "$W/desk-after.png"
+got "$FC app-menu-pick $M 0 2; sleep 5" > /dev/null; settled "$W/desk-after.png"
 check "and so does the desktop once the program is ended from the bar" "1 yes" "$(got "cat $P/m3" | grep -c '^END') $(same "$W/desk-before.png" "$W/desk-after.png")"
 
 # The lock screen, and the login service's watch over it. The window manager
@@ -392,10 +402,10 @@ LOCKED="\$(ps -ax -o jid= -o command= | awk '\$1 > 0 && /vestibulum --lock atriu
 got 'printf "{\"op\":\"lock\"}\n" | nc -U -w 20 /atrium/sockets/ostiarius-lock/lock.sock' > "$W/lock.log"
 await 40 "[ $LOCKED = 1 ]"
 check "Lock opens the lock screen, for the person whose session it is" "1 atrium" "$(got "echo $LOCKED; cat $LOCKFILE" | tr '\n' ' ' | sed 's/ $//')"
-picture "$W/lock-before.png"
+settled "$W/lock-before.png"
 got 'pgrep -x vestibulum > /var/gate/v1; pgrep -x forum-wm > /var/gate/w1; pkill -9 -x vestibulum; pkill -9 -x forum-wm; sleep 1'
 await 40 "[ $LOCKED = 1 ] && pgrep -qx forum-wm"
-picture "$W/lock-after.png"
+settled "$W/lock-after.png"
 check "a lock screen that crashes comes back as one, and the session stays locked" "1 new atrium" \
     "$(got "echo $LOCKED; [ \$(pgrep -x vestibulum) != \$(cat /var/gate/v1) ] && echo new; cat $LOCKFILE" | tr '\n' ' ' | sed 's/ $//')"
 check "and shows itself alone, with a window manager that was started again behind it" "1 new yes" \
