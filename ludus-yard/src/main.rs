@@ -45,18 +45,21 @@ use ludus::Index;
 
 /// The largest index or input script the game will read.
 const MAX_FILE: u64 = 16 << 20;
-/// How hard a held direction pushes the ball each step, in newton seconds.
+/// How hard a held direction pushes the ball each step, in newton seconds,
+/// in a level that has no value `push`.
 const PUSH: f32 = 0.05;
 
 /// The yard's one rule: the held direction pushes the ball.
-fn steer(input: Res<Input>, mut physics: ResMut<Physics>, bodies: Query<(&Body, &Name)>) {
-    let push = Vec3::new(input.axis(Button::LEFT, Button::RIGHT), 0.0, input.axis(Button::UP, Button::DOWN));
-    if push == Vec3::ZERO {
-        return;
-    }
-    for (body, name) in &bodies {
-        if name.as_str() == "ball" {
-            physics.push(*body, push * PUSH);
+fn steer(hard: f32) -> impl FnMut(Res<Input>, ResMut<Physics>, Query<(&Body, &Name)>) {
+    move |input, mut physics, bodies| {
+        let push = Vec3::new(input.axis(Button::LEFT, Button::RIGHT), 0.0, input.axis(Button::UP, Button::DOWN));
+        if push == Vec3::ZERO {
+            return;
+        }
+        for (body, name) in &bodies {
+            if name.as_str() == "ball" {
+                physics.push(*body, push * hard);
+            }
         }
     }
 }
@@ -411,7 +414,8 @@ fn run() -> Result<(), String> {
 
     let clock = if frames.is_some() { Clock::Stepped } else { Clock::Wall };
     let mut game = Game::open(scene, &index, clock).map_err(|e| e.to_string())?;
-    game.app.add_systems(FixedUpdate, steer.in_set(Simulate::Control));
+    let push = if game.values().has("push") { game.values().number("push")? as f32 } else { PUSH };
+    game.app.add_systems(FixedUpdate, steer(push).in_set(Simulate::Control));
     match options.get("--camera").copied() {
         None | Some("fixed") => {}
         Some("follow") => {

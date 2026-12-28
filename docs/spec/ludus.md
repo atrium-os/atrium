@@ -3646,6 +3646,53 @@ without end) and no pointer shape; both need the compositor.
 own driver: M1 33 of 33, M2 23 of 23. The click in the jailed game's scene
 (`cloud-vm.sh test ludus-show`) has not run in a guest yet.
 
+### 9.36 M6, step 2 as built: the level file
+
+A level is `level.toml`, read by the crate `ludus-level` and cooked by
+`ludus-cook LEVEL.toml OUT` into the bundle of §4.4. The crate's own page
+shows every key. The yard is written as one in
+`ludus-cook/fixtures/yard.toml`.
+
+- **A piece** has a name, a glTF file beside the level, and a node of it.
+  The node keeps the turn and the size it has in its file, so it looks as it
+  does in Blender; the level's `scale`, then its `turn`, are done to that,
+  and its origin is put at `at`. Where it stood in its file counts for
+  nothing, so a file can hold a shelf of parts. Without a node the piece is
+  the file's whole scene. The game finds the piece by its name; what stands
+  under the node is `piece/its own name`.
+- **Bodies** come from the file's extras unless the level says one, or
+  `body = "none"`. **Materials** are changed by their names in the file,
+  for one piece; pieces with the same change share the material.
+- **A skeleton** is placed with its piece: each piece of a rig has a skin
+  of its own, and its clips are cooked for where it stands. The skeleton and
+  its mesh must be under the node named, as Blender's armature has them.
+- **The view, the sky and the sun are the level's.** A camera or a sun in a
+  piece's file is left out, and the report says so. A lamp in a piece comes
+  with it.
+- **Angles are degrees, light is watts,** lengths are metres. A turn is
+  about z first, then x, then y: tilt, then heading.
+- **`[values]`** are numbers, true or false, text, or two to four numbers.
+  They go into the index after the lights (flag 64), and the game reads them
+  by name and kind: `game.values().number("push")`. One that is missing or of
+  another kind is an error that says which, never a number made up.
+- **What is refused:** a key that is not known (a slip in a name would
+  otherwise do nothing), a path out of the level's directory, two things of
+  one name, a change to a material the piece does not have, more lights than
+  a scene holds. A mistake in the text is told with its line, one of sense
+  with the name of the piece.
+
+**Checked.** The yard written by hand has the same models, meshes,
+materials and stages as its glTF scene, and the same placements, view, sun
+and lights to rounding; played, the ball ends in the same place and no pixel
+of the last frame differs (llvmpipe). A glTF scene cooks to the same bytes
+as before this step (four fixtures). No game links the level's reader (M2
+gate, 24 items).
+
+**Not in it.** A piece cannot stand in another piece, and there are no
+values for one piece alone; both can be added to the format when the editor
+(steps 4 to 6) or a game needs them. `cargo atrium` does not cook a level
+yet: step 3.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

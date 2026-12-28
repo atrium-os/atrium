@@ -81,7 +81,17 @@ const FLAG_ALPHAS: u32 = 16;
 /// limits and, as every number of an index, to [`MAX_NUMBER`]. A reader
 /// from before lights refuses the flag.
 const FLAG_LIGHTS: u32 = 32;
-/// No number of an index is further from zero: a light's power in a file
+/// After the lights: `u32 settings` (1 to [`MAX_SETTINGS`]), then each in
+/// the order of their names, no two the same: u8 name length (1 to
+/// [`MAX_NAME`]), name, u8 kind and what it is: 0 a number f64; 1 a flag
+/// u8 (0 or 1); 2 text, u16 length (at most [`MAX_TEXT`]) and the text;
+/// 3 numbers, u8 how many (2 to 4) and as many f64. Every number is
+/// finite. A reader from before settings refuses the flag.
+const FLAG_SETTINGS: u32 = 64;
+pub const MAX_SETTINGS: usize = 1024;
+/// The longest text of a setting, in bytes.
+pub const MAX_TEXT: usize = 1024;
+/// No number of an index, but for a setting's, is further from zero: a light's power in a file
 /// is at most this many watts.
 pub const MAX_NUMBER: f32 = 1e6;
 /// The bytes of one light.
@@ -187,6 +197,16 @@ impl Finish {
     }
 }
 
+/// A value the level gives the game's code by name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Number(f64),
+    Flag(bool),
+    Text(String),
+    /// Two to four numbers.
+    Numbers(Vec<f64>),
+}
+
 /// One joint of a skin.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joint {
@@ -256,6 +276,8 @@ pub struct Index {
     pub finishes: Vec<Finish>,
     /// The scene's point lights and spots.
     pub lights: Vec<fresco_3d::LightParams>,
+    /// What the game's code reads by name, in the order of the names.
+    pub settings: Vec<(String, Setting)>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -280,6 +302,10 @@ impl<'a> Reader<'a> {
         } else {
             Err("index holds a number out of range")
         }
+    }
+    fn f64(&mut self) -> Result<f64, &'static str> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| "index is cut short")?;
+        Some(f64::from_le_bytes(bytes)).filter(|x| x.is_finite()).ok_or("index holds a number out of range")
     }
     fn floats<const N: usize>(&mut self) -> Result<[f32; N], &'static str> {
         let mut out = [0.0; N];
@@ -325,7 +351,7 @@ impl Index {
         }
         let (geometries, textures, materials, models) = (r.count()?, r.count()?, r.count()?, r.count()?);
         let flags = r.u32()?;
-        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES | FLAG_ALPHAS | FLAG_LIGHTS) != 0 {
+        if flags & !(FLAG_CAMERA | FLAG_SUN | FLAG_LOOKS | FLAG_FINISHES | FLAG_ALPHAS | FLAG_LIGHTS | FLAG_SETTINGS) != 0 {
             return Err("scene index flags are not known");
         }
         let environment: [f32; 3] = r.floats()?;
@@ -376,6 +402,7 @@ impl Index {
             looks: Vec::new(),
             finishes: Vec::new(),
             lights: Vec::new(),
+            settings: Vec::new(),
         };
         for _ in 0..geometries {
             out.geometries.push(r.hash()?);
@@ -609,6 +636,47 @@ impl Index {
                 out.lights.push(light);
             }
         }
+        if flags & FLAG_SETTINGS != 0 {
+            let settings = r.u32()? as usize;
+            if settings == 0 || settings > MAX_SETTINGS {
+                return Err("index holds too many settings, or none under their flag");
+            }
+            for _ in 0..settings {
+                let len = usize::from(r.u8()?);
+                if len == 0 || len > MAX_NAME {
+                    return Err("setting has no name, or one too long");
+                }
+                let name = std::str::from_utf8(r.take(len)?).map_err(|_| "setting name is not text")?;
+                if out.settings.last().is_some_and(|(before, _)| before.as_str() >= name) {
+                    return Err("settings are not in the order of their names");
+                }
+                let value = match r.u8()? {
+                    0 => Setting::Number(r.f64()?),
+                    1 => match r.u8()? {
+                        0 => Setting::Flag(false),
+                        1 => Setting::Flag(true),
+                        _ => return Err("a flag is 0 or 1"),
+                    },
+                    2 => {
+                        let len: [u8; 2] = r.take(2)?.try_into().map_err(|_| "index is cut short")?;
+                        let len = usize::from(u16::from_le_bytes(len));
+                        if len > MAX_TEXT {
+                            return Err("a setting's text is too long");
+                        }
+                        Setting::Text(std::str::from_utf8(r.take(len)?).map_err(|_| "a setting's text is not text")?.to_owned())
+                    }
+                    3 => {
+                        let many = r.u8()?;
+                        if !(2..=4).contains(&many) {
+                            return Err("a setting holds two to four numbers");
+                        }
+                        Setting::Numbers((0..many).map(|_| r.f64()).collect::<Result<_, _>>()?)
+                    }
+                    _ => return Err("setting kind is not known"),
+                };
+                out.settings.push((name.to_owned(), value));
+            }
+        }
         if !r.0.is_empty() {
             return Err("index has bytes left over");
         }
@@ -638,7 +706,8 @@ impl Index {
             | if self.looks.is_empty() { 0 } else { FLAG_LOOKS }
             | if self.finishes.is_empty() { 0 } else { FLAG_FINISHES }
             | if self.finishes.iter().any(Finish::has_alpha) { FLAG_ALPHAS } else { 0 }
-            | if self.lights.is_empty() { 0 } else { FLAG_LIGHTS };
+            | if self.lights.is_empty() { 0 } else { FLAG_LIGHTS }
+            | if self.settings.is_empty() { 0 } else { FLAG_SETTINGS };
         out.extend_from_slice(&flags.to_le_bytes());
         floats(&mut out, &self.environment);
         match &self.camera {
@@ -766,6 +835,31 @@ impl Index {
                 out.extend_from_slice(&light.shadow.to_le_bytes());
             }
         }
+        if !self.settings.is_empty() {
+            out.extend_from_slice(&count(self.settings.len())?.to_le_bytes());
+            for (name, value) in &self.settings {
+                out.push(u8::try_from(name.len()).map_err(|_| "setting name is too long")?);
+                out.extend_from_slice(name.as_bytes());
+                match value {
+                    Setting::Number(x) => {
+                        out.push(0);
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                    Setting::Flag(x) => out.extend_from_slice(&[1, u8::from(*x)]),
+                    Setting::Text(text) => {
+                        out.push(2);
+                        out.extend_from_slice(&u16::try_from(text.len()).map_err(|_| "a setting's text is too long")?.to_le_bytes());
+                        out.extend_from_slice(text.as_bytes());
+                    }
+                    Setting::Numbers(numbers) => {
+                        out.extend_from_slice(&[3, u8::try_from(numbers.len()).map_err(|_| "a setting holds two to four numbers")?]);
+                        for x in numbers {
+                            out.extend_from_slice(&x.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
         Self::decode(&out)?;
         Ok(out)
     }
@@ -796,6 +890,7 @@ mod tests {
             looks: Vec::new(),
             finishes: Vec::new(),
             lights: Vec::new(),
+            settings: Vec::new(),
             models: vec![
                 Model {
                     name: "ground".into(),
@@ -835,6 +930,48 @@ mod tests {
     }
 
     /// The sample with an arm of two joints, and a model drawn under it.
+    #[test]
+    fn settings_read_back_in_order_and_none_out_of_order_or_range_is_taken() {
+        let of = |settings: Vec<(&str, Setting)>| Index {
+            settings: settings.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
+            ..sample()
+        };
+        let all = of(vec![
+            ("night", Setting::Flag(true)),
+            ("push", Setting::Number(-6.5e9)),
+            ("start", Setting::Numbers(vec![0.0, 3.0])),
+            ("title", Setting::Text("Der Hof \u{fc}ber".into())),
+        ]);
+        let bytes = all.encode().unwrap();
+        assert_eq!(Index::decode(&bytes).unwrap(), all);
+        // A scene without them is written as before them.
+        let plain = sample().encode().unwrap();
+        assert_eq!(plain[28] & 64, 0);
+        for cut in plain.len()..bytes.len() {
+            assert!(Index::decode(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        for (settings, says) in [
+            (vec![("b", Setting::Flag(true)), ("a", Setting::Flag(true))], "order"),
+            (vec![("a", Setting::Flag(true)), ("a", Setting::Flag(true))], "order"),
+            (vec![("", Setting::Flag(true))], "name"),
+            (vec![("a", Setting::Number(f64::NAN))], "range"),
+            (vec![("a", Setting::Numbers(vec![1.0]))], "two to four"),
+            (vec![("a", Setting::Numbers(vec![1.0; 5]))], "two to four"),
+            (vec![("a", Setting::Text("x".repeat(MAX_TEXT + 1)))], "too long"),
+        ] {
+            let why = of(settings).encode().unwrap_err();
+            assert!(why.contains(says), "{says}: {why}");
+        }
+        // One flag, at the end: its byte, its kind, and how many there are.
+        let one = of(vec![("a", Setting::Flag(true))]).encode().unwrap();
+        for (back, byte, says) in [(1, 2, "0 or 1"), (2, 4, "kind"), (8, 0, "none under"), (8, 2, "cut short")] {
+            let mut bad = one.clone();
+            let at = bad.len() - back;
+            bad[at] = byte;
+            assert!(Index::decode(&bad).unwrap_err().contains(says), "{says}");
+        }
+    }
+
     fn skinned() -> Index {
         let mut index = sample();
         let joint = |name: &str, parent| Joint {

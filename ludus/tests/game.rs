@@ -73,6 +73,7 @@ fn level(geometry: [u8; 32]) -> Index {
         looks: vec![],
         finishes: vec![],
         lights: vec![],
+        settings: vec![],
         materials: vec![
             Material { base_colour: [0.6; 3], texture: None },
             Material { base_colour: [0.8, 0.1, 0.1], texture: None },
@@ -772,6 +773,7 @@ fn arm_level(geometry: [u8; 32], skinned: bool) -> Index {
         looks: vec![],
         finishes: vec![],
         lights: vec![],
+        settings: vec![],
         models: vec![Model {
             name: "arm".into(),
             geometry: 0,

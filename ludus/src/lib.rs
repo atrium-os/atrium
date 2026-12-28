@@ -22,6 +22,7 @@ pub mod sound;
 pub mod system;
 mod level;
 mod physics;
+mod values;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -41,6 +42,7 @@ pub const MAX_PICKS: u32 = 16;
 /// One thing the player did over the scene.
 pub use ludus_scene::Input as Heard;
 pub use physics::{Body, Physics};
+pub use values::Values;
 
 /// What a game needs in scope.
 pub mod prelude {
@@ -621,6 +623,7 @@ impl Game {
             commits: 0,
             last_bytes: 0,
         };
+        app.insert_resource(Values::new(&index.settings));
         let mut physics = Physics::default();
         Level::build(index, &mut link.scene, &mut physics, app.world_mut())?;
         link.view = app.world().get_resource::<View>().copied();
@@ -657,6 +660,10 @@ impl Game {
         link_fault(self.link())
     }
 
+    /// The level's values. A system takes them as `Res<Values>`.
+    pub fn values(&self) -> &Values {
+        self.app.world().resource::<Values>()
+    }
     pub fn link(&self) -> &Link {
         self.app.world().resource::<Link>()
     }
