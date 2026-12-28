@@ -190,19 +190,12 @@ answer; there is no program yet. What was decided on the way:
   asker's books and its most. So
   the scheduler keeps no list of askers, and whoever hands out the way decides. Two badges are two
   askers, also with the same number.
-- **What was given back is not free at once.** The kernel fills a budget whenever its words change.
-  An asker that toggled between two budgets, or ended its time and asked again, would have a whole one
-  each time, and with it the core. So what a time had stays taken, from the core and from its asker,
-  until its period has gone by: after `End`, and after `Change`, when old and new both count and a
-  second `Change` is told `Limit`. **The cost:** on a full core a time cannot be made smaller in place.
-  **Since 21884a154 the kernel does part of that** (C-B-10): other words keep the end of the period that runs, and
-  what was used. That is not enough to count only the new one. A time of 25 in 100 that is changed from 6 1/4 of 25 as its period
-  starts can use all of those 25, then 25 of the next 100: 50 of 125, and it can do that again and again. In
-  general `2p / (1 + p)` of the core for a part `p`: 40 of 100 here. **Tried on a boot** (`budget-changed-to-and-fro`, 1.25 ms of 5
-  and 5 of 20): 43 of 100 as seen from outside, where 25 without a change are seen as 26 to 28. The check only says the number
-  until the kernel's change is in, and wants the 25 from then on. If a change left the smaller of what was left and what the new
-  words leave until that period ends, a larger budget would begin with the next period, and the double
-  count could go. The kernel thread was told; until then both count.
+- **What was given back is not free at once.** An asker that ended its time and asked again would have a
+  whole budget each time, and with it the core. So what a time had stays taken, from the core and from its
+  asker, until its period has gone by. For `Change` too both old and new counted as a sum at first, as the
+  kernel filled a budget whenever its words changed: 43 of 100 for a quarter that was changed to and fro. Since the kernel gives in the
+  period that runs no more than either budget allows (6966c1c7f), the heavier of the two counts (§16), and the
+  same boot check wants a quarter and sees 27 of 100 from outside.
 - **`Change`, both ways.** Since old and new both count from before the kernel is told, the order of
   §5 is one order. If the kernel fails, which of the two is out is not known: both stay counted and the
   time can only be ended.
@@ -360,7 +353,7 @@ expected. Where they go is not known yet: it can be the kernel's test build, the
 barrier, or the hypervisor. It is a floor under every call to a server, and to be found before §8's loads
 are compared.
 
-## 16. Stage 2, what is to be built (2026-12-28, for review)
+## 16. Stage 2, levels and a promise (2026-12-28, reviewed; built)
 
 On the kernel's steps 1 to 3 (kernel spec §8.3: levels go with the `SchedContext`; a changed budget
 keeps the smaller one until the running period ends; what is overrun is paid back; a period starts when
@@ -385,6 +378,15 @@ the thread becomes ready).
   one of these three.** Such a call goes on at level 4, after every deadline of the core, though before every shared
   thread. A thread with a deadline allocates and loads before it begins, as audio code does today. A
   server that deadlines do need in their work (the audio or compositor service) runs on a deadline time itself.
+- **Page faults (review finding C-SC-6).** The memory manager is where a page would come from. Today every page an account gets
+  is there and mapped before the answer, none is ever taken from a cell that has it but by its asker's own call, there is no swap and no copy on
+  write; a thread that touches anything else has a fault, stops, and whoever started it is told, so it is not silent.
+  **The rule for when the memory manager learns more than that:** the memory of a thread with a deadline is there and stays
+  before the time is asked for, in an account that says so, and the memory manager refuses to take it back. Without such an account there is
+  no promise. That goes into the memory manager's note with the first page that is not there from the start.
+- **A request of a shared thread** runs at level 4 on its asker's budget, above every other shared thread for as long as
+  that lasts. The servers' reserves are a fixed load above the shared class, and the deadlines have the smaller
+  of 75 parts and what the reserves leave (§12).
 
 **Admission.** For each deadline `j` of the core that a new one can delay, and for the new one,
 
@@ -400,7 +402,11 @@ back later (C-B-11). The parts of §6 stay as a second limit: 75 of 100, less th
 - **The least budget is twice `late`** (C-B-12), or a thread that is overrun loses every other period.
 - **`late` is 50 microseconds until it is measured** on a real processor; the longest hold seen under KVM
   is about 30. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
-- **Interrupts are not in the sum.** Their time is in nobody's budget, and nothing bounds how often other cores wake a
+- **Waiting for the kernel's lock is the waiting thread's own time (C-SC-7),** also when another core holds it. The kernel reads the
+  counter for what it leaves out only when it has the lock (`began` in `kernel/src/call.rs`), so the wait
+  is charged to the thread that runs, and it is within its budget: `C_j` has to be asked for with one longest hold for each call it
+  makes and for each interrupt that comes meanwhile. For the others it is within their `C_i`. No term is missing in the sum.
+- **Interrupts are not in the sum.** The 25 parts that never go to deadlines are what covers them until they are measured. Their time is in nobody's budget, and nothing bounds how often other cores wake a
   thread here. The kernel counts it (`InterruptTime`). It is to be measured in §8, and is a stated hole until then.
 - **Bounded work:** at most 16 deadlines on a core, and one count of steps for the whole call; when it is used up the
   answer is `Limit`. For any core, the three with the most room are tried.
@@ -408,9 +414,10 @@ back later (C-B-11). The parts of §6 stay as a second limit: 75 of 100, less th
 
 **A change** (this ends the double count of §12). In the period that runs a thread gets no more than either
 budget allows, and the new words hold from the next. So of a core it has the larger of old and new parts, not their sum,
-until the old period has gone by; and in the analysis it counts, until then, with the larger budget, the
+until the old period has gone by. After several changes it has the most of all that still count. And in the analysis it counts, until then, with the larger budget, the
 shorter period and the higher level. A time can then be made smaller in place on a full core, and a second change need
-not wait for the first. The promise for the new words starts when the old period has gone by. An `End` stays as it is: another
+not wait for the first. Both must fit: the heavier one beside the others, and the new words for itself. The level is another at once in the
+kernel, up or down; down costs only the thread that is changed. The promise for the new words starts when the old period has gone by. An `End` stays as it is: another
 context is another budget, so what was given back rests for its period.
 
 **How it is checked.** The formula against a simulation of one core, count by count, with the kernel's rules
@@ -420,5 +427,24 @@ ones. Nothing admitted is ever late; and as a control, admission without the sea
 must be caught. On a boot: a deadline among busy shared cells is never late by the counter; a shared cell cannot
 raise itself; `budget-changed-to-and-fro` asserts 25 and the seam.
 
-**Questions.** (1) Do the servers belong below the deadlines? (2) Is one `late` for each other thread enough for overruns
-paid back? (3) Is the envelope of a change (larger budget, shorter period, higher level) safe for the others, whenever it comes?
+**The review's answers (2026-12-28).** The servers belong below the deadlines, with C-SC-6 written down. One `late`
+for each other thread is enough. The envelope of a change is safe if all changes that still count are in it.
+
+**As built.** `promise.rs` has the formula, `lib.rs` the levels, and the root task sets the servers' level and its own.
+
+- **What it costs in parts.** The seam counts a second budget of every other thread, so equal deadlines do not
+  fill 75 parts: three of 20 in 100 with one period are not promised, three of 18 are. Refills that follow the use of a
+  budget (the sporadic rule, kernel spec §8.2 point 4) would give that back. Whether it is needed is for real loads to say.
+- **Tests:** 21 on a host. The formula is held against the simulation for 16,594 sets of two and three small deadlines (in 11,042 the
+  worst case is met to the count), 3,663 random ones of up to five, and 4,708 whose others are given other words
+  meanwhile; none was late. Without the seam 237 of 3,000 were, and without `late` 23. The random calls to the books now also work out, from
+  what the kernel was told alone, that every deadline that is out is still kept.
+- **Boot checks:** the to and fro of §12; a deadline of 3 ms of work in 20, beside the root task working without a pause at the shared
+  level and loading a program over and over, is done in 3.7 ms at most in sixteen periods; and as a control all sixteen are late if the root task is
+  above it and makes no call. A shared cell that always has work gets nothing
+  beside the root task, and nearly all of the core once that is at its level. The interrupts' time of each core is said at the end.
+- **Planted faults:** 69 on a host and three on a boot. Two on the host changed nothing that can be seen (a budget above its period, which
+  another line refuses as well, and a room asked for twice, which is gone from the code); the others were found.
+
+**Owed.** `late`, the time that admission takes and the interrupts, on a real processor; the check with one deadline on each of two cores
+that call at once.

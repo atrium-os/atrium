@@ -11,7 +11,7 @@ use columen_rt::record::{Entry, Given, MOST_GIVEN};
 use columen_rt::{Error, Gate};
 use columen_scheduler::calls::READY;
 use columen_scheduler::client::Way;
-use columen_scheduler::{parts, Asker, Class, CORES, MOST_DEADLINE, TIMES, WHOLE};
+use columen_scheduler::{levels, parts, Asker, Class, CORES, MOST_DEADLINE, TIMES, WHOLE};
 
 include!(concat!(env!("OUT_DIR"), "/SCHEDULER_IMAGE.rs"));
 
@@ -87,7 +87,6 @@ impl Control {
     }
 
     /// As the call of this name.
-    #[cfg(feature = "test-kernel")]
     pub(crate) fn set_priority<G: Gate>(
         &self,
         k: &Kernel<'_, G>,
@@ -121,6 +120,19 @@ impl Scheduler {
         }
     }
 
+    /// How long `core` was with interrupts, which is in nobody's time.
+    ///
+    /// # Errors
+    /// The kernel's.
+    #[cfg(feature = "test-kernel")]
+    pub(crate) fn interrupt_time<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        core: u32,
+    ) -> Result<u64, Error> {
+        self.control.interrupt_time(k, core)
+    }
+
     /// Take it down for good, which only a test does.
     ///
     /// # Errors
@@ -129,6 +141,7 @@ impl Scheduler {
     pub fn down<G: Gate>(self, root: &mut Root<'_, G>) -> Result<(), Error> {
         let slots = [self.way.0.slot(), self.endpoint.slot()];
         self.stopped(root)?;
+        root.own.thread.set_priority(&root.k, 0, root.own.thread)?;
         for slot in slots {
             root.own.root.delete(&root.k, slot.index())?;
             root.slots.give_back(slot.index());
@@ -162,6 +175,10 @@ impl<G: Gate> Root<'_, G> {
 
     fn run_scheduler(&mut self, endpoint: Cap<Endpoint>, way: Way) -> Result<Scheduler, Error> {
         let k = self.k;
+        // It hears of faults and starts what stopped: above the cells
+        // that get their time from here on, but for the deadlines.
+        let own = self.own.thread;
+        own.set_priority(&k, levels::ROOT, own)?;
         let short = Error::Kernel(Status::NoMemory);
         let bytes = bytes_for(&SCHEDULER_IMAGE, SLOT_BITS, STACK_BITS).ok_or(short)?;
         let bytes = bytes.checked_add(1 << OWN_BITS).ok_or(short)?;

@@ -11,11 +11,17 @@
 //! can be bound and lent and no more, so nobody can destroy one behind
 //! its back, and `END` takes every copy.
 //!
-//! **What is given back is not free at once.** The kernel fills a
-//! budget whenever its words change. An asker that changed or ended
-//! its time and asked again would have a whole budget each time, and
-//! with it the core. So what a time had of a core stays taken until
-//! its period has gone by.
+//! **What is given back is not free at once.** An asker that ended its
+//! time and asked again would have a whole budget each time, and with
+//! it the core. So what a time had of a core stays taken until its
+//! period has gone by. What is changed counts until then as the
+//! heavier of what it was and what it is: in the period that runs
+//! the kernel gives no more than either budget allows.
+//!
+//! **A deadline that is given is a promise** ([`promise`]): a thread
+//! that is ready at most once in a period, and does no more than its
+//! budget, is done within the period, beside all that was given before
+//! and will be given after.
 //!
 //! In its root CNode the scheduler has one slot for each row of its
 //! books, with the context in it.
@@ -23,8 +29,13 @@
 
 pub mod calls;
 pub mod client;
+pub mod promise;
+#[cfg(test)]
+mod promise_tests;
 #[cfg(test)]
 mod tests;
+
+use promise::{is_kept, Load};
 
 use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, LIMIT, REFUSED, STATE};
 use columen_abi::{Error as Status, Rights, SlotAddr, Taking, Transfer, FOREVER};
@@ -41,6 +52,30 @@ pub const MOST_DEADLINE: u32 = 75;
 pub const TIMES: usize = 64;
 /// How many cores there are at most.
 pub const CORES: usize = 64;
+/// How many deadlines there are on a core at most, with those that
+/// rest: what is worked out for one more grows with it.
+pub const MOST_ON_CORE: usize = 16;
+/// How many cores are tried for a deadline that can be on any.
+const TRIES: u32 = 3;
+/// How often one call looks at one deadline for the sake of another.
+const PROMISE_STEPS: u32 = 16_000;
+/// The levels (spec §16): the higher runs first. What is not named
+/// here has nought.
+pub mod levels {
+    /// Of the background class.
+    pub const BACKGROUND: u8 = 1;
+    /// Of the shared class.
+    pub const SHARED: u8 = 2;
+    /// Of the servers every program calls: above all programs that
+    /// share, and below the deadlines, which they never keep waiting.
+    pub const SERVERS: u8 = 4;
+    /// Of the root task, which hears of faults.
+    pub const ROOT: u8 = 5;
+    /// The lowest of a deadline, for the longest period there is.
+    pub const DEADLINE: u8 = 8;
+    /// The highest, for the shortest.
+    pub const HIGHEST: u8 = 59;
+}
 /// How many words a request has at most.
 pub const WORDS: usize = 5;
 /// How many steps of a revoke one `END` makes.
@@ -180,13 +215,19 @@ pub struct Bounds {
     pub shared: u64,
     /// The longest slice in the background.
     pub background: u64,
+    /// The longest that the kernel can keep a thread from its core or
+    /// leave it there beyond its budget: a hold of its lock, and the
+    /// timer's lateness.
+    pub late: u64,
 }
 
 impl Bounds {
     /// The ones there are, for a time counter of so many counts a
-    /// second: no budget under 20 microseconds, no period of a
-    /// deadline over 100 milliseconds, and slices of 10 milliseconds
-    /// at most, or 2 in the background.
+    /// second: no period of a deadline over 100 milliseconds, slices of
+    /// 10 milliseconds at most, or 2 in the background, and 50
+    /// microseconds that a thread can be late by. No budget is under
+    /// twice that: what is overrun is paid back, and more than half of
+    /// a budget costs its thread a period.
     #[must_use]
     pub fn of(counts_in_a_second: u64) -> Bounds {
         let micros = |n: u64| {
@@ -194,11 +235,42 @@ impl Bounds {
             u64::try_from(counts.div_ceil(1_000_000)).unwrap_or(u64::MAX)
         };
         Bounds {
-            least: micros(20),
+            least: micros(100),
             deadline: micros(100_000),
             shared: micros(10_000),
             background: micros(2_000),
+            late: micros(50),
         }
+    }
+
+    /// What the kernel is told for a deadline of so much: a period
+    /// that is shorter by what a release can be late, so that the next
+    /// one on time finds a whole budget; and its level, from the period
+    /// alone, four for each doubling of it. None if the budget does not fit in it.
+    fn deadline(&self, budget: u64, period: u64) -> Option<Load> {
+        let period = period.checked_sub(self.late).filter(|p| budget <= *p)?;
+        let below = quarters(self.deadline).saturating_sub(quarters(period));
+        let level = u32::from(levels::DEADLINE).saturating_add(below);
+        let level = u8::try_from(level).unwrap_or(u8::MAX).min(levels::HIGHEST);
+        Some(Load {
+            budget,
+            period,
+            level,
+        })
+    }
+
+    /// The same for a time of any class.
+    fn load(&self, class: Class, (budget, period): (u64, u64)) -> Option<Load> {
+        let level = match class {
+            Class::Deadline => return self.deadline(budget, period),
+            Class::Shared => levels::SHARED,
+            Class::Background => levels::BACKGROUND,
+        };
+        Some(Load {
+            budget,
+            period,
+            level,
+        })
     }
 
     /// Whether these are words for the class.
@@ -214,6 +286,16 @@ impl Bounds {
             && period <= longest
             && (budget == period || !whole)
     }
+}
+
+/// A number that grows by four with each doubling of `n`, and in
+/// between with the two bits after its first.
+fn quarters(n: u64) -> u32 {
+    let doublings = n.checked_ilog2().unwrap_or(0);
+    let next = n.checked_shl(64u32.saturating_sub(doublings)).unwrap_or(0) >> 62;
+    doublings
+        .saturating_mul(4)
+        .saturating_add(u32::try_from(next).unwrap_or(0))
 }
 
 /// The parts of a core that `budget` counts of every `period` are,
@@ -244,6 +326,13 @@ enum Stage {
     Resting,
 }
 
+/// No load at all: with another it is the other ([`Load::or`]).
+const NOTHING: Load = Load {
+    budget: 0,
+    period: u64::MAX,
+    level: 0,
+};
+
 /// One time: a row of the books, and the context that goes with it.
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
@@ -255,9 +344,12 @@ pub struct Row {
     core: u32,
     /// What it has of the core, if it is a deadline.
     parts: u32,
-    period: u64,
-    /// The same before its last change. It counts until `until`.
+    /// What the kernel was told.
+    load: Load,
+    /// What it had before it was changed, the most of each if that was
+    /// more than once. It counts until `until`.
     old_parts: u32,
+    old_load: Load,
     old_period: u64,
     until: u64,
 }
@@ -271,8 +363,9 @@ impl Row {
         class: Class::Background,
         core: 0,
         parts: 0,
-        period: 0,
+        load: NOTHING,
         old_parts: 0,
+        old_load: NOTHING,
         old_period: 0,
         until: 0,
     };
@@ -280,7 +373,16 @@ impl Row {
     /// What it takes of its core at `now`.
     fn taken(&self, now: u64) -> u32 {
         let old = if self.changed(now) { self.old_parts } else { 0 };
-        self.parts.saturating_add(old)
+        self.parts.max(old)
+    }
+
+    /// What it is to the others of its core at `now`.
+    fn load(&self, now: u64) -> Load {
+        if self.changed(now) {
+            self.load.or(self.old_load)
+        } else {
+            self.load
+        }
     }
 
     /// Whether what it was before its last change still counts.
@@ -506,11 +608,13 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     }
 
     /// The parts of `core` taken for deadlines, and those of them that
-    /// are the asker's.
-    fn taken(&self, core: u32, badge: u64, now: u64) -> (u32, u32) {
+    /// are the asker's; without those of row `but`.
+    fn taken(&self, core: u32, badge: u64, but: Option<usize>, now: u64) -> (u32, u32) {
         let mut taken = (0u32, 0u32);
-        let here = |row: &&Row| row.stage != Stage::Free && row.core == core;
-        for row in self.rows.iter().filter(here) {
+        for (n, row) in self.rows.iter().enumerate() {
+            if row.stage == Stage::Free || row.core != core || Some(n) == but {
+                continue;
+            }
             let parts = row.taken(now);
             taken.0 = taken.0.saturating_add(parts);
             if row.badge == badge {
@@ -530,28 +634,85 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         Some(WHOLE.saturating_sub(*spoken).min(MOST_DEADLINE))
     }
 
-    /// Whether `more` parts of `core` are there for the asker: how
-    /// many are free after it.
-    fn room(&self, asker: Asker, core: u32, more: u32, now: u64) -> Option<u32> {
-        let (all, own) = self.taken(core, asker.badge(), now);
+    /// Whether `more` parts of `core` are there for the asker, with
+    /// what row `but` has given back: how many are free after it.
+    fn room(
+        &self,
+        asker: Asker,
+        core: u32,
+        more: u32,
+        but: Option<usize>,
+        now: u64,
+    ) -> Option<u32> {
+        let (all, own) = self.taken(core, asker.badge(), but, now);
         if own.saturating_add(more) > u32::from(asker.parts) {
             return None;
         }
         self.most(core)?.checked_sub(all.saturating_add(more))
     }
 
-    /// The core for a time that can be on any: for a deadline the one
-    /// with the most room, for others the one with the fewest of their
-    /// class.
-    fn choose(&self, asker: Asker, class: Class, more: u32, now: u64) -> Option<u32> {
-        let cores = u32::try_from(self.own.spoken.len()).unwrap_or(u32::MAX);
-        if class == Class::Deadline {
-            let rooms = (0..cores).filter_map(|c| Some((self.room(asker, c, more, now)?, c)));
-            // The first of those with as much.
-            return rooms
-                .min_by_key(|(room, _)| WHOLE.saturating_sub(*room))
-                .map(|(_, c)| c);
+    /// Whether a deadline that has `load` on `core`, and counts as
+    /// `heavy` for the others there, is kept, and whether theirs still
+    /// are. It is that of row `but`, or a new one.
+    fn fits(
+        &self,
+        core: u32,
+        (load, heavy): (Load, Load),
+        but: Option<usize>,
+        now: u64,
+        steps: &mut u32,
+    ) -> bool {
+        let there = |(n, row): &(usize, &Row)| {
+            row.stage != Stage::Free
+                && row.class == Class::Deadline
+                && row.core == core
+                && Some(*n) != but
+        };
+        let others = self.rows.iter().enumerate().filter(there);
+        if others.clone().count() >= MOST_ON_CORE {
+            return false;
         }
+        let late = self.own.bounds.late;
+        let loads = others.clone().map(|(_, row)| row.load(now));
+        if !is_kept(load, loads, late, steps) {
+            return false;
+        }
+        // Nothing was promised to one that ends, and those above are not
+        // kept waiting.
+        let below =
+            |(_, row): &(usize, &Row)| row.stage == Stage::Live && row.load.level <= heavy.level;
+        others.clone().filter(below).all(|(n, row)| {
+            let rest = others.clone().filter(|(m, _)| *m != n);
+            let loads = rest.map(|(_, row)| row.load(now));
+            is_kept(row.load, loads.chain([heavy]), late, steps)
+        })
+    }
+
+    /// The core for a deadline that can be on any: the one with the
+    /// most room, if it is kept there, or one of the next.
+    fn choose_for(&self, asker: Asker, load: Load, more: u32, now: u64) -> Option<u32> {
+        let cores = u32::try_from(self.own.spoken.len()).unwrap_or(u32::MAX);
+        let mut steps = PROMISE_STEPS;
+        let mut tried = 0u64;
+        for _ in 0..TRIES {
+            let bit = |core: u32| 1u64.checked_shl(core).unwrap_or(0);
+            let rooms = (0..cores)
+                .filter(|core| tried & bit(*core) == 0)
+                .filter_map(|core| Some((self.room(asker, core, more, None, now)?, core)));
+            // The first of those with as much.
+            let (_, core) = rooms.min_by_key(|(room, _)| WHOLE.saturating_sub(*room))?;
+            if self.fits(core, (load, load), None, now, &mut steps) {
+                return Some(core);
+            }
+            tried |= bit(core);
+        }
+        None
+    }
+
+    /// The core for another time that can be on any: the one with the
+    /// fewest of its class.
+    fn choose(&self, class: Class) -> Option<u32> {
+        let cores = u32::try_from(self.own.spoken.len()).unwrap_or(u32::MAX);
         let here = |core| {
             let same = |row: &&Row| {
                 let out = matches!(row.stage, Stage::Live | Stage::Ending);
@@ -579,21 +740,31 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         {
             return Err(Why::Refused);
         }
+        let load = self.own.bounds.load(class, (budget, period));
+        let load = load.ok_or(Why::Refused)?;
         let has = self.rows.iter().filter(|row| is_of(row, badge)).count();
         if has >= usize::from(asker.most) {
             return Err(Why::Limit);
         }
         let more = match class {
-            Class::Deadline => parts(budget, period),
+            Class::Deadline => parts(load.budget, load.period),
             Class::Shared | Class::Background => 0,
         };
         let core = if core == ANY {
-            self.choose(asker, class, more, now).ok_or(Why::Limit)?
+            let found = match class {
+                Class::Deadline => self.choose_for(asker, load, more, now),
+                Class::Shared | Class::Background => self.choose(class),
+            };
+            found.ok_or(Why::Limit)?
         } else {
             let core = u32::try_from(core).map_err(|_| Why::Refused)?;
             self.most(core).ok_or(Why::Refused)?;
             if class == Class::Deadline {
-                self.room(asker, core, more, now).ok_or(Why::Limit)?;
+                self.room(asker, core, more, None, now).ok_or(Why::Limit)?;
+                let mut steps = PROMISE_STEPS;
+                if !self.fits(core, (load, load), None, now, &mut steps) {
+                    return Err(Why::Limit);
+                }
             }
             core
         };
@@ -607,11 +778,12 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             class,
             core,
             parts: more,
-            period,
+            load,
             ..Row::EMPTY
         };
-        self.configure(n, budget, period)?;
-        let mut answer = Answer::new(DONE, &[u64::from(core), 0]);
+        self.give(n, load)?;
+        let promise = u64::from(class == Class::Deadline);
+        let mut answer = Answer::new(DONE, &[u64::from(core), promise]);
         answer.gift = Some(SlotAddr::root(self.slot(n)?));
         Ok(answer)
     }
@@ -628,30 +800,40 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         if row.stage != Stage::Live || !bounds.hold(row.class, budget, period) {
             return Err(Why::Refused);
         }
-        if row.class == Class::Deadline {
-            // Only one old one is kept.
-            if row.changed(now) {
+        let load = bounds.load(row.class, (budget, period));
+        let load = load.ok_or(Why::Refused)?;
+        let promise = row.class == Class::Deadline;
+        let old_until = if row.changed(now) { row.until } else { 0 };
+        if promise {
+            // What it has had, back to the first change that still
+            // counts, and what it is to have.
+            let old = row.load(now);
+            let more = parts(load.budget, load.period);
+            // What it has had there is room for.
+            self.room(asker, row.core, more, Some(n), now)
+                .ok_or(Why::Limit)?;
+            let mut steps = PROMISE_STEPS;
+            if !self.fits(row.core, (load, load.or(old)), Some(n), now, &mut steps) {
                 return Err(Why::Limit);
             }
-            let more = parts(budget, period);
-            self.room(asker, row.core, more, now).ok_or(Why::Limit)?;
+            let old_period = if row.changed(now) { row.old_period } else { 0 };
             // Both count, from before the kernel is told.
             *self.row(n)? = Row {
                 parts: more,
-                period,
-                old_parts: row.parts,
-                old_period: row.period,
+                load,
+                old_parts: row.taken(now),
+                old_load: old,
+                old_period: old_period.max(row.load.period),
                 until: u64::MAX,
                 ..row
             };
         }
-        self.configure(n, budget, period)?;
-        let after = (self.own.now)().saturating_add(row.period);
-        let changed = self.row(n)?;
-        if changed.class == Class::Deadline {
-            changed.until = after;
+        self.give(n, load)?;
+        let after = (self.own.now)().saturating_add(row.load.period);
+        if promise {
+            self.row(n)?.until = after.max(old_until);
         }
-        Ok(Answer::new(DONE, &[0]))
+        Ok(Answer::new(DONE, &[u64::from(promise)]))
     }
 
     /// Take back what row `n` has out: how much is left at least.
@@ -690,8 +872,11 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             // From here on it is nobody's, and still taken.
             let old = if row.changed(now) { row.old_period } else { 0 };
             row.parts = row.taken(now);
+            let until = now.saturating_add(row.load.period.max(old));
+            row.load = row.load(now);
+            row.until = until;
             row.old_parts = 0;
-            row.until = now.saturating_add(row.period.max(old));
+            row.old_load = NOTHING;
             row.stage = Stage::Resting;
         } else {
             *row = Row::EMPTY;
@@ -703,7 +888,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         let core = u32::try_from(core).map_err(|_| Why::Refused)?;
         let most = self.most(core).ok_or(Why::Refused)?;
         let badge = asker.badge();
-        let (all, own) = self.taken(core, badge, now);
+        let (all, own) = self.taken(core, badge, None, now);
         let has = self.rows.iter().filter(|row| is_of(row, badge)).count();
         let free = self.rows.iter().filter(|row| row.stage == Stage::Free);
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
@@ -723,7 +908,30 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         self.rows.get_mut(n).ok_or(Error::NoSlot)
     }
 
-    /// Tell the kernel what the context of row `n` has. If that fails,
+    /// Tell the kernel what the context of row `n` has, and its level.
+    /// Its thread can be given none higher. If one of them fails, it
+    /// can only be ended.
+    fn give(&mut self, n: usize, load: Load) -> Result<(), Error> {
+        // Such a one could lose every other period.
+        if load.budget < self.own.bounds.least {
+            self.row(n)?.stage = Stage::Ending;
+            return Err(Error::Kernel(Status::BadArgument));
+        }
+        self.configure(n, load.budget, load.period)?;
+        let context: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(n)?));
+        let (k, control) = (self.k, self.own.control);
+        let told = again(
+            BUSY_TRIES,
+            || control.set_priority(&k, context, load.level, load.level),
+            || ipc::yield_now(&k),
+        );
+        if told.is_err() {
+            self.row(n)?.stage = Stage::Ending;
+        }
+        told
+    }
+
+    /// Tell the kernel what time the context of row `n` has. If that fails,
     /// which of the two it has is not known, and it can only be ended.
     fn configure(&mut self, n: usize, budget: u64, period: u64) -> Result<(), Error> {
         let context: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(n)?));

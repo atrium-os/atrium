@@ -13,6 +13,7 @@ use columen_rt::cap::{Cap, Endpoint};
 use columen_rt::ipc::Message;
 use columen_rt::record::{Entry, Given, MOST_GIVEN};
 use columen_rt::{Error, Gate};
+use columen_scheduler::levels;
 
 include!(concat!(env!("OUT_DIR"), "/MEMORY.rs"));
 
@@ -216,6 +217,10 @@ impl<G: Gate> Root<'_, G> {
             _ => return Err(gone),
         };
         let sched = self.cell(number).ok_or(gone)?.sched;
+        // Above every program that shares, and below the deadlines.
+        let control = self.control.as_ref();
+        let control = control.ok_or(Error::Kernel(Status::NoRights))?;
+        control.set_priority(&self.k, sched, (levels::SERVERS, levels::SERVERS))?;
         self.give_time(sched, self.counts(reserve))?;
         match self.next(Some(&Message::empty(label)), NO_WAIT) {
             Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => Ok(said),

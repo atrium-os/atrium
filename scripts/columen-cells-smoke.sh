@@ -39,7 +39,7 @@ loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and
 other-time-though-cut-short budget-changed-to-and-fro
 scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-given-time budget-is-kept time-is-changed time-is-taken time-is-free-again
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
-cell-goes-on-with-another-time
+cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-root-task deadline-is-kept-beside-busy-ones a-late-one-is-seen
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
