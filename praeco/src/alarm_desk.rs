@@ -14,6 +14,7 @@ use aqueduct::{flag, Connection};
 
 use crate::alarms::{Act, AlarmAnswer, AlarmPost, Alarms, Answer, Card, Poster, Refused, PENDING, POST_MAX, SNOOZED};
 use crate::proto::{self, op, status};
+use crate::server::ShelfOf;
 
 /// The alarm socket inside a jail holding `alarms`, and on the host.
 pub const SOCKET: &str = "/atrium/sockets/praeco-alarm/praeco-alarm.sock";
@@ -217,8 +218,8 @@ fn reply(conn: &mut Connection, o: u16, st: u8, id: u64) -> io::Result<()> {
 /// What a connection on the alarm socket is served with.
 pub struct Ctx<'a> {
     pub desk: &'a Desk,
-    /// Uids allowed to listen for the cards and answer them (Forum).
-    pub shelves: &'a [u32],
+    /// The shelf a uid is, which listens for the cards it shows and answers them.
+    pub shelf: &'a dyn Fn(u32) -> Option<ShelfOf>,
     /// The poster behind a uid, from the launch registry.
     pub poster: &'a dyn Fn(u32) -> Option<Poster>,
     /// Whether that owner is on the active seat (locked or not).
@@ -234,18 +235,29 @@ pub struct Ctx<'a> {
 }
 
 /// Who answers cards on a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Surface {
-    /// Forum's shelf: every card, with labels; each answer needs a press.
-    Shelf,
+    /// Forum's shelf: the cards it is for, with labels; each answer needs a press.
+    Shelf(ShelfOf),
     /// The lock screen: only locked owners' cards, without labels; frescod
     /// routes input only to it while the seat is locked, so no press.
     Lock,
 }
 
+impl Surface {
+    /// Whether an alarm of `owner` is any business of this surface. One that
+    /// is gone has no owner, and is nobody's.
+    fn may_see(&self, owner: Option<&str>) -> bool {
+        match self {
+            Surface::Shelf(s) => owner.is_none_or(|o| s.shows(o)),
+            Surface::Lock => true,
+        }
+    }
+}
+
 /// Whether `uid` is a surface (a shelf or the lock screen), for [`Slots::take`].
 pub fn is_surface(uid: u32, ctx: &Ctx) -> bool {
-    ctx.shelves.contains(&uid) || (ctx.lock_surface)(uid)
+    (ctx.shelf)(uid).is_some() || (ctx.lock_surface)(uid)
 }
 
 /// Serve one connection on the alarm socket from `uid` (peer creds). The
@@ -253,8 +265,8 @@ pub fn is_surface(uid: u32, ctx: &Ctx) -> bool {
 /// [`FIRST_MESSAGE`] on the stream; the timeout is lifted once the first
 /// message is in.
 pub fn serve(conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
-    if ctx.shelves.contains(&uid) {
-        serve_shelf(conn, uid, Surface::Shelf, ctx)
+    if let Some(shelf) = (ctx.shelf)(uid) {
+        serve_shelf(conn, uid, Surface::Shelf(shelf), ctx)
     } else if (ctx.lock_surface)(uid) {
         serve_shelf(conn, uid, Surface::Lock, ctx)
     } else {
@@ -281,11 +293,14 @@ fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> i
                     reply(&mut conn, m.op, status::MALFORMED, 0)?;
                     continue;
                 };
-                let allowed = match surface {
-                    Surface::Shelf => (ctx.pressed)(a.press, uid),
-                    Surface::Lock => ctx.desk.owner_of(a.token).is_some_and(|o| (ctx.locked)(&o)),
+                let owner = ctx.desk.owner_of(a.token);
+                let allowed = match &surface {
+                    Surface::Shelf(_) => (ctx.pressed)(a.press, uid),
+                    Surface::Lock => owner.as_ref().is_some_and(|o| (ctx.locked)(o)),
                 };
-                let st = if !allowed {
+                let st = if !surface.may_see(owner.as_deref()) {
+                    status::NOT_YOURS
+                } else if !allowed {
                     status::NO_PRESS
                 } else if ctx.desk.act(a, (ctx.now)()) {
                     status::OK
@@ -295,12 +310,12 @@ fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> i
                 eprintln!("praecod: alarm {} {} from {surface:?} uid {uid}: status {st}", a.token, if a.snooze { "snooze" } else { "stop" });
                 reply(&mut conn, m.op, st, a.token)?;
             }
-            op::ALARM_UNHEARD if surface == Surface::Shelf => {
+            op::ALARM_UNHEARD if surface != Surface::Lock => {
                 let Some(t) = m.payload.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes).filter(|_| m.payload.len() == 8) else {
                     reply(&mut conn, m.op, status::MALFORMED, 0)?;
                     continue;
                 };
-                let st = if ctx.desk.unheard(t) { status::OK } else { status::NOT_YOURS };
+                let st = if surface.may_see(ctx.desk.owner_of(t).as_deref()) && ctx.desk.unheard(t) { status::OK } else { status::NOT_YOURS };
                 eprintln!("praecod: alarm {t} unheard on the shelf: status {st}");
                 reply(&mut conn, m.op, st, t)?;
             }
@@ -317,7 +332,7 @@ fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> i
                     // Only the cards of the person at the seat; the lock
                     // screen's only while locked. Locked, no surface
                     // shows a label (the shelf still sounds the alarm).
-                    cards.retain(|c| (ctx.on_seat)(&c.owner) && (surface == Surface::Shelf || (ctx.locked)(&c.owner)));
+                    cards.retain(|c| (ctx.on_seat)(&c.owner) && surface.may_see(Some(&c.owner)) && (surface != Surface::Lock || (ctx.locked)(&c.owner)));
                     for c in cards.iter_mut().filter(|c| (ctx.locked)(&c.owner)) {
                         c.label.clear();
                     }

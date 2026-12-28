@@ -103,6 +103,9 @@ Each of these was found by reading the code, not the spec.
   components) see the whole socket tree. Recording later needs
   `microphone`, and tapping the mix needs `audio-monitor` (architecture §9). v1 is playback;
   the grant bits are checked at the door as they are now.
+- A part of the desktop (the bar's volume, the shelf's alarm sound) is in no person's policy: nobody approves it.
+  Its registry line marks it as a session component, and it gets what its own manifest in
+  `/usr/local/share/atrium/apps/<id>/` says, which only root writes. An app under the same id has no such line.
 - **Seat:** a stream whose user is not the active session is held at silence, as now.
 - **Embedded players.** limend already has a connection that choragusd can trust (its peer
   uid is `_limen`, the only uid served on `/atrium/sockets/audio-attribution/`; choragusd

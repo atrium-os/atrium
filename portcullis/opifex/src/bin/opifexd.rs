@@ -14,7 +14,7 @@
 //! `OPIFEX_FETCH` (how to start the fetcher, `portcullis launch --no-prompt
 //! org.atrium.opifex.fetch`), `OPIFEX_CATALOG_URL` (the first sync's base),
 //! `OPIFEX_FONTS` (/usr/share/fonts/atrium-extra), `OPIFEX_SYSTEM` (/, where
-//! drivers and firmware go), `PRAECO_SOCKET` (/var/run/atrium/praecod.sock, for the notice about
+//! drivers and firmware go), `PRAECO_SOCKET` (`praeco::client::socket`'s, for the notice about
 //! waiting updates; `none` turns it off), `OPIFEX_DAILY` (`0` turns off the
 //! daily round of §8: sync, background updates, one notice).
 //!
@@ -264,8 +264,8 @@ fn main() {
         app_registry: env("OPIFEX_APP_REGISTRY", portcullis_peer::DEFAULT_REGISTRY),
         praeco: match std::env::var("PRAECO_SOCKET").ok().as_deref() {
             Some("none") => None,
-            Some(p) => Some(p.into()),
-            None => Some("/var/run/atrium/praecod.sock".into()),
+            // Looked up at each notice: praecod may start after opifexd.
+            _ => Some(Box::new(praeco::client::socket)),
         },
         lock: Mutex::new(()),
     });

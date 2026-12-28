@@ -1,0 +1,62 @@
+# /etc/atrium/services.d/43-atrium-tabulad.toml
+#
+# The jailed launch of tabulad, the clipboard (docs/spec/tabula.md §3).
+# atrium-portcullisd-bootstrap reads this, asks jaild to create the jail and
+# supervises tabulad inside it.
+#
+# tabulad runs NON-ROOT (_tabula) with no devices (ruleset 4), no network and
+# none of anyone's files. It holds the one copied entry in memory. It asks
+# frescod whether each copy and paste was a press of the person's (frescod
+# takes that from _tabula only), and reads who an app is from the launch
+# registry and a person's switch between personas from their policy.
+#
+# REQUIRES (platform/etc on an installed system):
+#   1. The _tabula (65039) system user, in jaild.policy's allowed_system_uids.
+#   2. /atrium/sockets/clipboard, owned _tabula, 0755.
+#   3. An empty file <path>/var/run/atrium/app-registry for the single-file mount.
+
+enabled       = true
+name          = "atrium-tabulad"
+class         = "idle"                          # boot class (fast-boot.md §6.3): nobody copies before someone is logged in
+path          = "/var/lib/atrium/jails/tabulad"
+children_max  = 0
+devfs_ruleset = 4                                # devfsrules_jail: no devices
+
+[[mounts]]
+source = "/libexec"
+dest   = "libexec"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/lib"
+dest   = "lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/lib"
+dest   = "usr/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/bin"
+dest   = "usr/local/bin"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/clipboard"                # rw: its own socket is bound here
+dest   = "atrium/sockets/clipboard"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/atrium/sockets/fresco-activation"        # rw: asks frescod about each press
+dest   = "atrium/sockets/fresco-activation"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/app-registry"             # ro: who each app uid is (one file)
+dest   = "var/run/atrium/app-registry"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/db/atrium"                           # ro: people's policies (0644): paste between personas
+dest   = "var/db/atrium"
+kind   = "ro_nullfs"
+
+[exec]
+path = "/usr/local/bin/atrium-tabulad"
+argv = ["atrium-tabulad"]
+uid  = 65039   # _tabula
+gid  = 65039

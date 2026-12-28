@@ -895,13 +895,18 @@ APP_PLATFORM="none"
 LOGIN_SCREEN="none"
 KMODS_UNSIGNED=""
 # The programs of the login screen, the desktop behind it (Forum: windows, bar,
-# dock) and the network, as "installed path, cargo target directory, program".
+# dock, notifications), sound, clipboard, links and the network, as "installed path, cargo target directory, program".
 LOGIN_BINS="usr/local/bin/atrium-portcullisd-bootstrap portcullis atrium-portcullisd-bootstrap
 usr/local/bin/atrium-ostiarius portcullis ostiarius
 usr/local/bin/atrium-frescod frescod frescod
 usr/local/bin/atrium-tactusd tactus tactusd
 usr/local/sbin/atrium-tactus-console tactus tactus-console
 usr/local/bin/atrium-arcad arca/arcad arcad
+usr/local/bin/atrium-lyrad lyra lyrad
+usr/local/bin/atrium-choragusd choragus choragusd
+usr/local/bin/atrium-monstratord monstrator monstratord
+usr/local/bin/atrium-tabulad tabula tabulad
+usr/local/bin/atrium-praecod praeco praecod
 usr/local/bin/atrium-net atrium-net atrium-net
 usr/local/bin/atrium-netconf atrium-net atrium-netconf
 usr/local/bin/atrium-netctl atrium-net atrium-netctl
@@ -911,7 +916,8 @@ usr/local/libexec/atrium-mdns atrium-net atrium-mdns
 usr/local/share/atrium/apps/org.atrium.vestibulum/bin/vestibulum vestibulum vestibulum
 usr/local/share/atrium/apps/org.atrium.forum-wm/bin/forum-wm forum-wm forum-wm
 usr/local/share/atrium/apps/org.atrium.forum-bar/bin/forum-bar forum-bar forum-bar
-usr/local/share/atrium/apps/org.atrium.forum-dock/bin/forum-dock forum-dock forum-dock"
+usr/local/share/atrium/apps/org.atrium.forum-dock/bin/forum-dock forum-dock forum-dock
+usr/local/share/atrium/apps/org.atrium.forum-shelf/bin/forum-shelf forum-shelf forum-shelf"
 
 # Vestibulum, and what starts, draws and signs in for it (conditor.md §5.8).
 stage_login_screen() {
@@ -943,23 +949,26 @@ EOF
 $LOGIN_BINS
 EOF
     _la="$PAYLOAD_TREE/usr/local/share/atrium"
-    for _c in vestibulum forum-wm forum-bar forum-dock; do
+    for _c in vestibulum forum-wm forum-bar forum-dock forum-shelf; do
         cp "$ROOT/$_c/atrium.toml" "$_la/apps/org.atrium.$_c/atrium.toml"
     done
     # frescod's own copy of the kernels its renderer bundle carries.
     cp -R "$_renderer/usr/local/share/fresco-kernels" "$_la/fresco-kernels"
     mkdir -p "$PAYLOAD_TREE/etc/atrium/session.d" "$PAYLOAD_TREE/usr/local/etc/pam.d" \
         "$_la/platform/unbound"
-    for _f in tactus/etc/services.d/38-atrium-tactusd.toml frescod/etc/services.d/40-atrium-frescod.toml \
+    for _f in lyra/etc/services.d/35-atrium-lyrad.toml choragus/etc/services.d/36-atrium-choragusd.toml \
+              monstrator/etc/services.d/38-atrium-monstratord.toml \
+              tabula/etc/services.d/43-atrium-tabulad.toml praeco/etc/services.d/44-atrium-praecod.toml \
+              tactus/etc/services.d/38-atrium-tactusd.toml frescod/etc/services.d/40-atrium-frescod.toml \
               arca/arcad/etc/services.d/42-atrium-arcad.toml \
               portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml; do
         cp "$ROOT/$_f" "$PAYLOAD_TREE/etc/atrium/services.d/"
     done
-    for _c in vestibulum forum-wm forum-bar forum-dock; do
+    for _c in vestibulum forum-wm forum-bar forum-dock forum-shelf; do
         cp "$ROOT/portcullis/ostiarius/etc/session.d/org.atrium.$_c.toml" "$PAYLOAD_TREE/etc/atrium/session.d/"
     done
     cp "$ROOT/portcullis/ostiarius/etc/pam.d/atrium-login" "$PAYLOAD_TREE/usr/local/etc/pam.d/"
-    cp "$ROOT/tactus/etc/devices.d/30-tactus.toml" "$PAYLOAD_TREE/usr/local/etc/atrium/devices.d/"
+    cp "$ROOT/tactus/etc/devices.d/30-tactus.toml" "$ROOT/lyra/etc/devices.d/35-lyra.toml" "$PAYLOAD_TREE/usr/local/etc/atrium/devices.d/"
     cp "$ROOT/etc/policy.toml" "$PAYLOAD_TREE/etc/atrium/policy.toml"
     cp "$ROOT/atrium-net/etc/unbound-atrium-tls.conf" "$_la/platform/unbound/atrium-tls.conf"
     cp "$ROOT/atrium-net/etc/unbound-atrium-local.conf" "$_la/platform/unbound/atrium-local.conf"
