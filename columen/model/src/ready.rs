@@ -132,7 +132,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let home = self
                 .home_of(id)
                 .filter(|_| self.can_run(id) && !running(id));
-            let now = self.obj(id)?.queued.map(|(core, _)| core);
+            let time = self.time;
+            let o = self.obj_mut(id)?;
+            o.ready_at = home.map(|_| o.ready_at.unwrap_or(time));
+            let now = o.queued.map(|(core, _)| core);
             if now.is_some() && now != home {
                 self.obj_mut(id)?.queued = None;
             }

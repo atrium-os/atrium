@@ -698,6 +698,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.whole = 0;
         s.owes = 0;
         s.period = None;
+        s.ended = 0;
         s.until = None;
         if let (true, Some((t, _))) = (time, bound) {
             self.woke(t)?;

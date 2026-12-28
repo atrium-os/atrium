@@ -5596,6 +5596,10 @@ mod first_cell {
             w.call(own, Method::ThreadReadFaults, &[]),
             error(Error::NotConfigured)
         );
+        assert_eq!(
+            w.call(sched, Method::SchedContextConsumed, &[]),
+            error(Error::NotConfigured)
+        );
         for (on, method, words) in [
             (
                 control,
@@ -5699,6 +5703,24 @@ mod first_cell {
         );
         assert_eq!(w.call(own, Method::ThreadReadFaults, &[]), 0);
         assert_eq!(image(&w)[..3], [0, 0, 0xfeed]);
+        // How long threads ran on a SchedContext, what is left of its
+        // budget and how often nothing was: three words. Nothing has
+        // run on this one.
+        assert_eq!(
+            w.call(own, Method::SchedContextConsumed, &[]),
+            error(Error::BadMethod)
+        );
+        assert_eq!(w.call(sched, Method::SchedContextConsumed, &[]), 0);
+        assert_eq!(image(&w)[..4], [0, 0, 0, 0xfeed]);
+        // Nothing to whoever may not read it.
+        let deaf = w.free(1)[0];
+        let words = [root(sched), u64::from(deaf), send];
+        assert_eq!(w.call(cnode, Method::CNodeCopy, &words), 0);
+        assert_eq!(
+            w.call(deaf, Method::SchedContextConsumed, &[]),
+            error(Error::NoRights)
+        );
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(deaf)]), 0);
         assert_eq!(
             w.call(own, Method::ThreadSetFaultEndpoint, &[root(nine)]),
             0
@@ -6633,7 +6655,8 @@ mod first_cell {
         assert_eq!(timer(&w), 1550);
         // The timer at that count: the budget is spent, the thread
         // has lost the core to the first, and the timer stands at the
-        // end of the period, which began when the thread first ran.
+        // end of the period, which began when the thread became ready,
+        // at the count 0, and not when it first ran.
         // The interrupt is answered 7 counts after that count, and
         // the budget was run past its end by as much, which is owed.
         assert_eq!(w.b.kernel.overrun(0), Ok(0));
@@ -6645,9 +6668,9 @@ mod first_cell {
         assert_eq!(w.b.kernel.can_run(spins), Ok(false));
         assert_eq!(w.b.kernel.left_of(time), Ok(Some(0)));
         assert_eq!(w.b.kernel.owes(time), Ok(Some(7)));
-        assert_eq!(w.b.kernel.filled_at(time), Ok(Some(3000)));
-        assert_eq!(w.b.kernel.armed(0), Ok(Some(3000)));
-        assert_eq!(timer(&w), 3000);
+        assert_eq!(w.b.kernel.filled_at(time), Ok(Some(2000)));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(2000)));
+        assert_eq!(timer(&w), 2000);
         // A yield meanwhile finds nobody else to run.
         assert_eq!(
             w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!()).0,
@@ -6658,7 +6681,7 @@ mod first_cell {
         // less the 7 counts it ran too long (review finding C-B-11),
         // and is ready behind the one that runs, whose time has no
         // end: it runs when that one yields.
-        NOW.with(|now| now.set(3000));
+        NOW.with(|now| now.set(2000));
         let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(first));

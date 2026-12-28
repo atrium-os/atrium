@@ -4908,6 +4908,10 @@ step of its own (`Step::SetPriority`, `first.rs`).
   interrupted for a thread above it that another core signals), and the count of calls
   that met a server below their level, which is none.
 
+`SchedContext.Consumed` (kernel spec §8.3 point 11) writes into the caller's message buffer
+as `Thread.ReadFaults` does. The order at an endpoint and the start of a period are the
+core's alone: nothing here changed for them.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

@@ -49,6 +49,8 @@
 //! - **A waiting thread has no revoke in progress**: blocking gives it
 //!   up, as suspending does.
 
+use core::cmp::Reverse;
+
 use crate::clock::FOREVER;
 use crate::ipc::{Accept, Give, Items, Slots, MAX_MESSAGE_CAPS};
 use crate::state::{Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
@@ -94,7 +96,8 @@ pub enum Wait {
     Calling {
         /// The endpoint, and when it was made.
         ep: (ObjId, u64),
-        /// Its place in the queue: earlier is served first.
+        /// Its place in the queue: of one level, earlier is served
+        /// first.
         since: u64,
         /// The caller's endpoint capability; `None` for the thread's
         /// own, through which its faults are reported.
@@ -324,18 +327,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .count()
     }
 
-    /// The thread that has waited longest at the endpoint: a receiver,
-    /// or a caller.
+    /// The thread to be served first at the endpoint, a receiver or a
+    /// caller: of those of the highest level, whoever has waited
+    /// longest (kernel spec §8.3). The level is the one it has now.
     fn first_waiter(&self, endpoint: (ObjId, u64), receiver: bool) -> Result<Option<ObjId>, Error> {
-        let mut best: Option<(u64, usize)> = None;
+        let mut best: Option<((Reverse<u8>, u64), usize)> = None;
         for (i, t) in self.objs.iter().enumerate() {
             let since = match t.wait {
                 Some(Wait::Calling { ep, since, .. }) if !receiver && ep == endpoint => since,
                 Some(Wait::Receiving { ep, since, .. }) if receiver && ep == endpoint => since,
                 _ => continue,
             };
-            if best.is_none_or(|(s, _)| since < s) {
-                best = Some((since, i));
+            let place = (Reverse(t.level), since);
+            if best.is_none_or(|(p, _)| place < p) {
+                best = Some((place, i));
             }
         }
         match best {

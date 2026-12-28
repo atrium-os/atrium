@@ -195,7 +195,7 @@ answer; there is no program yet. What was decided on the way:
   asker, until its period has gone by. For `Change` too both old and new counted as a sum at first, as the
   kernel filled a budget whenever its words changed: 43 of 100 for a quarter that was changed to and fro. Since the kernel gives in the
   period that runs no more than either budget allows (6966c1c7f), the heavier of the two counts (§16), and the
-  same boot check wants a quarter and sees 27 of 100 from outside.
+  same boot check wants a quarter and sees 27 of 100 from outside; charged were 24.
 - **`Change`, both ways.** Since old and new both count from before the kernel is told, the order of
   §5 is one order. If the kernel fails, which of the two is out is not known: both stay counted and the
   time can only be ended.
@@ -252,7 +252,7 @@ passive on a reserve of a 32nd of a core, and makes its 64 contexts when it star
   like any other.
 
 Boot checks, fourteen, on the software machine with three cores: it starts, and has room; its state is what the
-reserves leave; a time is given, 46 parts where 45 are free are not, and neither is a number twice;
+reserves leave; a time is given, more parts than are free are not, and neither is a number twice;
 a cell the loader starts runs on it; with 25 parts it gets 26 to 28 of 100 (measured from outside,
 which counts the kernel's own work with it), changed to 40 it gets 41, and none after `End`; the parts are free
 again; a cell with a time on any core runs on another, where there is most room; what was given goes
@@ -314,15 +314,19 @@ load of 0.7. The middle of the five boots' middles, and the most of all 105 roun
 | `State` | 51 | 69 | | | |
 
 **The reserves from it,** in microseconds now and not in counts, which stand for another time on every
-processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.25 ms in 8. Each budget is
+processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.5 ms in 16. Each budget is
 more than one and a half times the longest call, so that a call whose caller goes away ends within one
 budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
 `two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun).
 One and a half times is thin for the memory manager, so these numbers are owed again on hardware without a
-hypervisor; and how often a reserve ran dry is to be counted, for which the scheduler needs something of the kernel's
-(`SchedContext.Consumed` or beside it). The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
+hypervisor; how often each server's reserve ran dry is said at the end of a boot (`root reserve`). The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
 admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long
 and ends over several periods; the boot checks pass there.
+
+**The scheduler's was 0.25 ms in 8 until 2026-12-28,** the same part. In the software machine nearly all of 250 µs went on
+the way into the cell and out of it, period after period. Until the kernel took back what a budget is overrun by (C-B-11)
+the overruns hid that. After it the first answer, 0.6 ms of work, came after 0.4 to more than 2 seconds in ten boots,
+and `scheduler-state` gave up on it in half of them. With 0.5 ms in 16 it comes within 51 ms (six boots, all passed).
 
 `two-cut-callers-wait-a-period` wants one good try of up to eight, since the length of a call varies in the software
 machine: it finds only faults that show every time. Two were planted, a reserve that is not refilled for 64 periods and
@@ -342,11 +346,11 @@ one that holds four calls; both were found, an unchanged copy passed. **Under KV
   with the 324 was not seen again, so for that one this is the likely cause, not a shown one.
 - About 10 of 1000 at 20 ms, and some 35 at the short period, are charged to nobody: the way in and out of the kernel
   and the interrupts, which it leaves out on purpose, and the asking thread's own calls.
-- **Open, the kernel's:** what a thread runs past its budget is charged and then forgotten; the next period begins with a
-  whole budget. In the software machine that is some 5 of 1000 at 20 ms and 15 to 25 at the short period. How much a
-  cell can gain by it on purpose, with a long call begun just before its budget ends, is not measured.
+- What a thread ran past its budget was charged and then forgotten: some 5 of 1000 at 20 ms and 15 to 25 at the short
+  period. Since 6966c1c7f the kernel takes it off the next budgets (C-B-11).
 
-The boot checks keep 340 as their upper limit until `SchedContext.Consumed` lets them ask for what was charged.
+The boot checks keep 340 as their upper limit for what is seen from outside. Where the root task has the context itself
+(`budget-changed-to-and-fro`), the check also asks the kernel what was charged (`Consumed`) and wants that below 270.
 
 **What stands out:** `State` does next to nothing, and the call and its answer take 51 microseconds. A few would be
 expected. Where they go is not known yet: it can be the kernel's test build, the change of address space with its
@@ -400,8 +404,9 @@ back later (C-B-11). The parts of §6 stay as a second limit: 75 of 100, less th
 - **`T` is shorter than what was asked for by `late`** (§14), for the kernel and in the books, so that a release that is late by that much
   and the next one on time find a whole budget.
 - **The least budget is twice `late`** (C-B-12), or a thread that is overrun loses every other period.
-- **`late` is 50 microseconds until it is measured** on a real processor; the longest hold seen under KVM
-  is about 30. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
+- **`late` is 100 microseconds until it is measured** without a hypervisor. The kernel thread's figures under KVM on a
+  quiet host: 26 to 36 for the longest hold (up to 110 in the boots with an IOMMU), and 2 to 19 for a budget run past its end. So no budget is
+  below 200. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
 - **Waiting for the kernel's lock is the waiting thread's own time (C-SC-7),** also when another core holds it. The kernel reads the
   counter for what it leaves out only when it has the lock (`began` in `kernel/src/call.rs`), so the wait
   is charged to the thread that runs, and it is within its budget: `C_j` has to be asked for with one longest hold for each call it
@@ -440,7 +445,7 @@ for each other thread is enough. The envelope of a change is safe if all changes
   meanwhile; none was late. Without the seam 237 of 3,000 were, and without `late` 23. The random calls to the books now also work out, from
   what the kernel was told alone, that every deadline that is out is still kept.
 - **Boot checks:** the to and fro of §12; a deadline of 3 ms of work in 20, beside the root task working without a pause at the shared
-  level and loading a program over and over, is done in 3.7 ms at most in sixteen periods; and as a control all sixteen are late if the root task is
+  level and loading a program over and over, is done in 3.8 ms at most in sixteen periods; and as a control all sixteen are late if the root task is
   above it and makes no call. A shared cell that always has work gets nothing
   beside the root task, and nearly all of the core once that is at its level. The interrupts' time of each core is said at the end.
 - **Planted faults:** 69 on a host and three on a boot, all found but two that are the same program: without `budget <= period` in

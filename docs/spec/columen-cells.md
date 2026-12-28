@@ -35,8 +35,8 @@ Checked in the tree:
 - A program reaches the kernel only by a `call` into its trap page, which holds
   `syscall; ret` at offset 0 (`columen_hal::syscall::TRAP_PAGE_CODE`).
 - Methods without an argument row answer `Unsupported` (`columen_abi::arguments`):
-  among them `MapBatch`, `Thread.Configure`, `SetTimeoutEndpoint`,
-  `SchedContext.Consumed` and `YieldTo`. Nothing in slices 1 and 2 needs them.
+  among them `MapBatch`, `Thread.Configure`, `SetTimeoutEndpoint` and
+  `SchedContext.YieldTo`. Nothing in slices 1 and 2 needs them.
 - An ordinary kernel gives a program no way to say anything: the `SAY` trap exists only
   in a test image's kernel (`columen_abi::test_image`), and x86 serial ports are I/O
   ports, for which there is no object.

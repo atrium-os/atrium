@@ -251,6 +251,14 @@ fn every_wrapper_writes_what_the_table_says() {
     check(&gate, Method::ThreadReadFaults, &[]);
 
     let sc: Cap<cap::Sched> = Cap::at(on);
+    words[2].store(9, Ordering::Relaxed);
+    let consumed = cap::Consumed {
+        ran: 3,
+        left: 2,
+        emptied: 9,
+    };
+    assert_eq!(sc.consumed(&k), Ok(consumed));
+    check(&gate, Method::SchedContextConsumed, &[]);
     sc.unbind(&k).unwrap();
     check(&gate, Method::SchedContextUnbind, &[]);
     let ctl: Cap<cap::SchedControl> = Cap::at(on);
@@ -400,6 +408,8 @@ fn words_beyond_the_registers_need_the_buffer() {
     assert_eq!(t.read_registers(&k), Err(Error::NoBuffer));
     assert_eq!(t.write_registers(&k, &[0; 20]), Err(Error::NoBuffer));
     assert_eq!(t.read_faults(&k), Err(Error::NoBuffer));
+    let sc: Cap<cap::Sched> = Cap::at(s(1));
+    assert_eq!(sc.consumed(&k), Err(Error::NoBuffer));
     assert_eq!(gate.count(), 1);
 }
 

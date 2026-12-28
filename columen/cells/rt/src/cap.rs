@@ -575,7 +575,35 @@ impl Cap<Thread> {
     }
 }
 
+/// What [`Cap::consumed`] says of a SchedContext.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Consumed {
+    /// How many counts of the time counter threads have run on it since
+    /// it was made.
+    pub ran: u64,
+    /// How many are left of its budget now.
+    pub left: u64,
+    /// How many times none were left of a budget. Stands still at the
+    /// most 32 bits hold.
+    pub emptied: u64,
+}
+
 impl Cap<Sched> {
+    /// `SchedContext.Consumed`, through the caller's message buffer.
+    ///
+    /// # Errors
+    /// [`Error::NoBuffer`] without a buffer, before any trap; the
+    /// kernel's.
+    pub fn consumed<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Consumed, Error> {
+        let buffer = k.buffer.ok_or(Error::NoBuffer)?;
+        k.done(self.slot, Method::SchedContextConsumed, &[])?;
+        Ok(Consumed {
+            ran: buffer.word(0),
+            left: buffer.word(1),
+            emptied: buffer.word(2),
+        })
+    }
+
     /// `SchedContext.Unbind`: take the context from the thread it is
     /// bound or lent to.
     ///
@@ -1005,6 +1033,7 @@ pub const OFFERED: &[Method] = &[
     Method::ThreadWriteRegisters,
     Method::ThreadSetRoot,
     Method::ThreadReadFaults,
+    Method::SchedContextConsumed,
     Method::ThreadSetReserve,
     Method::ThreadSetPriority,
     Method::SchedContextUnbind,

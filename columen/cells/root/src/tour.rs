@@ -1189,9 +1189,10 @@ fn loading<G: Gate>(
     said.done("other-time-though-cut-short", cut);
     let part = to_and_fro(root, &bench, soon);
     // A quarter, as without a change.
-    let quarter = part.as_ref().is_ok_and(|part| (200..340).contains(part));
-    let part = part.unwrap_or(0);
-    let line = Line::new().text("root to and fro").hex(part);
+    // The kernel's own count has one long budget more at most.
+    let (seen, charged) = part.unwrap_or((0, 0));
+    let quarter = (200..340).contains(&seen) && (200..270).contains(&charged);
+    let line = Line::new().text("root to and fro").hex(seen).hex(charged);
     line.text(" of 3e8").say(k.gate);
     said.check("budget-changed-to-and-fro", quarter);
 
@@ -1293,7 +1294,7 @@ fn giving<G: Gate>(
             .time(&k, deadline, (budget, milli), core, spare_at, soon())
     };
     let too_much = time(2, milli.saturating_mul(419) / 1000, Some(here));
-    let twice = time(1, milli / 10, None);
+    let twice = time(1, milli / 4, None);
     root.slots.give_back(spare);
     said.check(
         "time-is-given",
@@ -1314,8 +1315,8 @@ fn giving<G: Gate>(
     // after it.
     // The least of three: a machine that has something else to do
     // meanwhile only adds to it. The upper limits are wide for that.
-    // Open (review finding C-SC-5): what the kernel charged is not
-    // asked for here, as it has no `SchedContext.Consumed` yet.
+    // What the kernel charged (review finding C-SC-5) is asked for in
+    // `to_and_fro`: here the context is the scheduler's.
     let part = |k: &Kernel<'_, Noted<G>>| {
         let once = || away(k, milli.saturating_mul(200), milli / 2);
         once().min(once()).min(once())
@@ -1456,6 +1457,14 @@ fn giving<G: Gate>(
         let spent = it.interrupt_time(&k, core).unwrap_or(u64::MAX);
         let line = Line::new().text("root interrupts").hex(u64::from(core));
         line.hex(spent).text(" of").hex(counter()).say(k.gate);
+    }
+    // What each server used of its reserve, and how often it ran dry.
+    for number in [MANAGER, LOADER, SCHEDULER] {
+        let has = root.cell(number).map(|cell| cell.sched.consumed(&k));
+        if let Some(Ok(has)) = has {
+            let line = Line::new().text("root reserve").hex(number).hex(has.ran);
+            line.text(" dry").hex(has.emptied).say(k.gate);
+        }
     }
     it.down(root)
 }
@@ -1706,13 +1715,14 @@ fn retimed_short<G: Gate>(
 
 /// What a cell gets of the core whose time is changed to and fro
 /// between a quarter of a short period and a quarter of one four times as
-/// long: in 1000. To the long one as soon as a short one has begun, and
+/// long: in 1000, as seen from here and as the kernel charged it. To
+/// the long one as soon as a short one has begun, and
 /// back when the long one's budget is used up.
 fn to_and_fro<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
     soon: impl Fn() -> u64,
-) -> Result<u64, Error> {
+) -> Result<(u64, u64), Error> {
     const SHORT: (u64, u64) = (1250, 5000);
     const LONG: (u64, u64) = (5000, 20_000);
     let k = root.k;
@@ -1730,6 +1740,7 @@ fn to_and_fro<G: Gate>(
     let stays = refused(&stays, Status::TimedOut);
     let begun = counter();
     let end = begun.saturating_add(milli.saturating_mul(500));
+    let before = time.consumed(&k)?;
     let (mut last, mut ran, mut away) = (begun, begun, 0u64);
     let mut is_long = false;
     while last < end {
@@ -1750,6 +1761,7 @@ fn to_and_fro<G: Gate>(
             is_long = false;
         }
     }
+    let charged = time.consumed(&k)?.ran.saturating_sub(before.ran);
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     let at = time.slot().index();
     cnode.revoke(&k, at)?;
@@ -1759,7 +1771,8 @@ fn to_and_fro<G: Gate>(
     if !whole || !stays {
         return Err(Error::BadAnswer(LOADED));
     }
-    Ok(away.saturating_mul(1000).checked_div(all).unwrap_or(0))
+    let part = |counts: u64| counts.saturating_mul(1000).checked_div(all).unwrap_or(0);
+    Ok((part(away), part(charged)))
 }
 
 /// Where the first program header has its flags, and all of them.
@@ -1878,6 +1891,12 @@ fn tour<G: Gate>(
         "thread-reserve",
         root.give_time(reserve, (1 << 20, 1 << 21))
             .and_then(|()| thread.set_reserve(&k, reserve)),
+    );
+    // It has all of that left.
+    let consumed = reserve.consumed(&k);
+    said.check(
+        "nobody-ran-on-it",
+        consumed.is_ok_and(|c| (c.ran, c.left, c.emptied) == (0, 1 << 20, 0)),
     );
     // Its level goes with that time, and it sets its own up to the
     // most the time gives.

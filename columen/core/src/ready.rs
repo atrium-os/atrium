@@ -308,8 +308,9 @@ impl<M: Mem> Kernel<M> {
         Ok(*n == 0)
     }
 
-    /// The thread is of this level from now on: one in a queue goes
-    /// to the tail of the new level's, and a core that runs it looks
+    /// The thread is of this level from now on: one in a queue of
+    /// ready threads goes to the tail of the new level's, one that
+    /// waits at an endpoint to its place in that queue, and a core that runs it looks
     /// whether another is above it now.
     pub(crate) fn set_level(&mut self, t: Header, level: u8) -> Result<(), Fault> {
         if self.level_of(t)? == level {
@@ -323,11 +324,15 @@ impl<M: Mem> Kernel<M> {
         if let Some(core) = queued {
             self.ready_remove(core, t)?;
         }
+        let waits = self.unline(t)?;
         let word = self.thread_load(t, thread::RANK)?;
         let word = thread::LEVEL
             .set(word, u64::from(level))
             .ok_or(Fault::Corrupt(t.at()))?;
         self.thread_store(t, thread::RANK, word)?;
+        if let Some((endpoint, receivers)) = waits {
+            self.line_up(endpoint, t, receivers)?;
+        }
         match queued {
             Some(core) => self.ready_join(core, t),
             None => self.runner_lowered(t),
@@ -392,8 +397,9 @@ impl<M: Mem> Kernel<M> {
         if now == want {
             return Ok(());
         }
-        if let Some(core) = now {
-            self.ready_remove(core, t)?;
+        match now {
+            Some(core) => self.ready_remove(core, t)?,
+            None => self.thread_store(t, thread::READY_AT, self.time)?,
         }
         if let Some(core) = want {
             self.ready_join(core, t)?;
@@ -513,10 +519,10 @@ impl<M: Mem> Kernel<M> {
                 sched: self.bound_to(t)?,
             };
             self.set_run(block, run)?;
-            // A period of its budget starts, if none runs, and the
+            // A period of its budget has started, if none ran, and the
             // core counts from now, by the words it reads here.
             if let Some(s) = t.sched(&self.mem, self.keys)? {
-                self.begins(s)?;
+                self.begins(t, s)?;
                 // Time that is lent: its lenders' deadlines are kept
                 // on the core that runs the thread that has it, so
                 // that the timer which ends a lender's call fires
