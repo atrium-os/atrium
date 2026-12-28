@@ -88,9 +88,11 @@ fn started(rules: JoinRules) -> J<2> {
     m
 }
 
+#[track_caller]
 fn step<const K: usize>(m: &mut J<K>, step: JoinStep) -> JoinOutcome {
     m.step(step).unwrap()
 }
+#[track_caller]
 fn call<const K: usize>(m: &mut J<K>, core: usize, call: Call) -> JoinOutcome {
     step(m, JoinStep::Call { core, call })
 }
@@ -236,13 +238,13 @@ fn threads_woken_by_one_call_join_in_the_order_they_were_woken() {
     for time in [TIME_A, TIME_B] {
         s.configure_sched(control, root(time), false).unwrap();
     }
-    s.make_ready(|_| false).unwrap();
+    s.make_ready(|_| false, None).unwrap();
     let [a, b, c] = ids(&s);
     assert_eq!((s.head_of(0), s.head_of(1)), (None, Some(c)));
     for time in [TIME_B, TIME_A] {
         s.configure_sched(control, root(time), true).unwrap();
     }
-    s.make_ready(|_| false).unwrap();
+    s.make_ready(|_| false, None).unwrap();
     assert_eq!(s.head_of(0), Some(b));
     assert!(s.turn_of(b).unwrap().1 < s.turn_of(a).unwrap().1);
     // The turns are counted from nought again each time.
@@ -506,4 +508,77 @@ fn no_order_of_waits_signals_and_stops_loses_a_wake_up() {
         7,
     );
     assert_eq!(broken, Some(JoinBroken::LostWakeUp));
+}
+
+/// The first thread in a core's queue cannot be taken while another
+/// core still has its registers, one that waits in a call of its own:
+/// the core takes the next one, which waits for nothing. It used to
+/// set its idle word with that one in its queue, and slept on when the
+/// first was then stopped: nobody told it (review finding C-P-3).
+#[test]
+fn a_core_passes_over_a_thread_whose_registers_are_elsewhere() {
+    let mut s = world();
+    let control = S::sched_control_slot();
+    // A on core 0, B on core 1 and stopped, C on core 2; a table in
+    // a device's domain, for a call that waits for the IOMMU.
+    let table = root(13);
+    s.retype(S::BOOT_UNTYPED_SLOT, Kind::PageTable, 0, &[table])
+        .unwrap();
+    let domain = root(14);
+    s.make_dma_domain(S::BOOT_UNTYPED_SLOT, S::iommu_control_slot(), domain)
+        .unwrap();
+    s.map_table(table, domain).unwrap();
+    for (time, core) in [(TIME_B, 1), (TIME_C, 2)] {
+        s.configure_sched_on(control, root(time), true, core)
+            .unwrap();
+    }
+    s.suspend(root(B)).unwrap();
+    let mut m = J::<3>::new(s, JoinRules::SPEC).with_queues();
+    let [a, b, _] = ids(m.caps());
+    for core in 0..3 {
+        step(&mut m, JoinStep::Take { core });
+    }
+    step(&mut m, JoinStep::Halt { core: 1 });
+    // A's time goes to core 1, and A waits in a call that the
+    // IOMMU has yet to answer.
+    let moved = Call::ConfigureOn {
+        control,
+        sched: root(TIME_A),
+        time: true,
+        core: 1,
+    };
+    assert_eq!(call(&mut m, 0, moved), JoinOutcome::Done);
+    let unmap = Call::UnmapTable { table };
+    assert_eq!(call(&mut m, 0, unmap), JoinOutcome::Waiting);
+    // It is stopped there and started again: its registers stay on
+    // core 0 for as long as that call waits.
+    let stop = Call::Suspend { thread: root(A) };
+    assert_eq!(call(&mut m, 2, stop), JoinOutcome::Waiting);
+    for core in [0, 1, 2] {
+        step(&mut m, JoinStep::Serve { core });
+    }
+    step(&mut m, JoinStep::Halt { core: 1 });
+    step(&mut m, JoinStep::Resume { core: 2 });
+    let start = |thread| Call::ResumeThread {
+        thread: root(thread),
+    };
+    assert_eq!(call(&mut m, 2, start(A)), JoinOutcome::Done);
+    m.check().unwrap();
+    assert_eq!(m.caps().head_of(1), Some(a));
+    assert_eq!(m.registers(0), Some(a));
+    step(&mut m, JoinStep::Serve { core: 1 });
+    assert!(m.is_idle(1));
+    step(&mut m, JoinStep::Halt { core: 1 });
+    // B joins behind it, and is taken; A keeps its place.
+    assert_eq!(call(&mut m, 2, start(B)), JoinOutcome::Done);
+    step(&mut m, JoinStep::Serve { core: 1 });
+    m.check().unwrap();
+    let slept = m.is_idle(1);
+    if slept {
+        step(&mut m, JoinStep::Halt { core: 1 });
+    }
+    assert_eq!(call(&mut m, 2, stop), JoinOutcome::Done);
+    m.check().unwrap();
+    assert!(!slept);
+    assert_eq!(m.running(1), Some(b));
 }

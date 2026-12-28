@@ -592,6 +592,10 @@ fn invoke_other<M: Mem, H: Hardware>(
         Method::ThreadBindNotification => k
             .bind_notification(on, m.slot_or_none(k, root, 0)?)
             .map(done),
+        Method::ThreadSetPriority => {
+            let authority = m.slot(k, root, 1)?;
+            k.set_priority(on, m.small(0)?, authority).map(done)
+        }
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadSetReserve => k.set_reserve(on, Some(m.slot(k, root, 0)?)).map(done),
         Method::ThreadResume => k.resume(on).map(done),
@@ -664,6 +668,11 @@ fn invoke_other<M: Mem, H: Hardware>(
                 _ => k.configure_budget(on, sched, budget, period, core),
             }
             .map(done)
+        }
+        Method::SchedControlSetPriority => {
+            let (level, most) = (m.small(1)?, m.small(2)?);
+            let sched = m.slot(k, root, 0)?;
+            k.set_sched_priority(on, sched, level, most).map(done)
         }
         Method::IrqControlIssueHandler => {
             let (untyped, device) = (m.slot(k, root, 0)?, m.slot(k, root, 1)?);

@@ -7016,6 +7016,38 @@ Review of 2de36fe (no High). Asked for and built:
   In the harness only: a thread deleted by another core just before its trap has
   no saved registers to look at.
 
+- **C-B-10, revised with the reviewer:** as first built, a budget raised, lowered and
+  raised within one period could still give more than either. The context keeps the
+  budget its period began with, and what was used is counted against the smaller of that
+  and the new one. So a lower budget holds at once and a higher one from the next period,
+  as does a new length (kernel spec §8.2, choice 3). Tests in the model and the
+  comparison (`a_budget_raised_lowered_and_raised_in_one_period_gives_no_more_alike_in_both`).
+
+## Priorities, step 1 (2026-12-27)
+
+Kernel spec §8.3 as built, core spec §4q, hal spec §10zk. The design note's review:
+
+- **C-P-1 (Medium), built:** `Thread.SetPriority` was to use the caller's own most, so a
+  server that sets levels for others could be talked into using its own. The authority is
+  a thread the call names.
+- **C-P-2 (Medium), built:** a level set on a thread outlived the guaranteed time it was
+  given for. Level and most go with the SchedContext, in both directions.
+- **C-P-3 (Medium, found while building; older than priorities), built:** a core whose
+  first ready thread still had its registers on another core took the next one, or idled,
+  and in one order of steps nobody told it when the first could run: an idle core slept
+  with a ready thread in its queue. Such a thread keeps its place, and the core that lets
+  go of its registers tells the core it waits on.
+- **A caller above its server (Low, the reviewer's), built:** counted, `Kernel::met_below`.
+- **C-B-11 (Medium, the reviewer's, from the scheduler cell's analysis), built:** what a
+  thread ran past the end of its budget was forgotten, so a thread that is overrun in every
+  period had more than its share for good. It is owed now and comes off the next periods'
+  budgets (kernel spec §8.2, point 3a; core spec §4r). Built first so that any rest of the
+  budget was given, however small; on a boot of the cells the scheduler's server then came
+  to its first receive after two seconds, and once not in time. Its thread runs with at
+  least half a budget now, or not in that period. The model's walk
+  `over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun` states the rule; the
+  comparison's walks with budgets assert that they meet debts below a budget, above one, and
+  periods that go by for them.
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)
 

@@ -1503,6 +1503,35 @@ compare both words of every Reply object with the model's after every step.
   written tests: memory that held data through a reset and through a smaller
   untyped object, and the gap.
 
+## 4q. Levels (2026-12-27; kernel spec §8.3, step 1)
+
+- **Words.** `thread::RANK` (135) holds the level and the most, `sched::RANK` (13) the two
+  a SchedContext gives; `sched::WHOLE` (12) the budget its running period began with
+  (C-B-10). A core's block has one word with a bit for each level that has a ready thread
+  and the two ends of 64 lists; a thread's own links are as before.
+- **Which context a thread has them from** is worked out (`rank.rs`, `ranks_by`): its own,
+  the one it has lent, its reserve. `ranks` is called wherever that answer can change:
+  binding, taking away, setting and clearing a reserve, and `SetPriority` on the context.
+- **`settle`** runs at the end of every step a core makes, whatever it was. It puts off the
+  core's thread if a higher one it can run waits, takes the first one it can run, and
+  puts in `woken` the cores that have gained a thread above the one they run, or whose own
+  was lowered. A call that waits for other cores settles as it leaves.
+- **The turn** (`Kernel::turn`) is the SchedContext the core ran on as its step began.
+  `turn_ended` puts whoever has it at the step's end at the front of its level; a yield
+  and a budget's end clear it.
+- `met_below` counts the meetings of a call or a fault with a lower receiver. It is a
+  counter only: the model has none.
+
+## 4r. What a budget is overrun by (2026-12-27; kernel spec §8.2 point 3a)
+
+`sched::OWES` (14) is nought unless `LEFT` is. `charge` adds to it what it took more
+than was left; `fill` takes it off the budget it puts in (`repaid`), and where that is
+more than half of it leaves nothing, begins a period at once and puts the context back
+on the timer; `Configure` carries it, and where a budget was filled and no period runs
+yet it carries what came off that. A period that begins no longer makes the budget whole
+if it was filled already: what a core that still counted on the context took from it in
+between stays taken.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

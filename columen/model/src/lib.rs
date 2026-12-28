@@ -112,6 +112,7 @@ pub use state::{
     MAX_DEPTH, MAX_FRAME_BITS, MAX_RETYPE, MAX_TABLE_LEVELS, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS,
     NOTIFICATION_BITS, PAGE_TABLE_BITS, REPLY_BITS, SCHED_CONTEXT_BITS, THREAD_BITS, ZERO_STEP,
 };
+pub use threads::MOST_LEVEL;
 pub use view::{ObjView, SlotView};
 pub use wait::{Answered, Named, Wait};
 

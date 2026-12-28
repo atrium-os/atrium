@@ -1752,6 +1752,19 @@ fn tour<G: Gate>(
         root.give_time(reserve, (1 << 20, 1 << 21))
             .and_then(|()| thread.set_reserve(&k, reserve)),
     );
+    // Its level goes with that time, and it sets its own up to the
+    // most the time gives.
+    let level = |to| {
+        let control = root.control.as_ref().ok_or(Error::NoSlot)?;
+        control.set_priority(&k, reserve, to)
+    };
+    said.check(
+        "levels-up-to-the-most",
+        level((3, 9)) == Ok(())
+            && thread.set_priority(&k, 9, thread) == Ok(())
+            && refused(&thread.set_priority(&k, 10, thread), Status::NoRights)
+            && refused(&level((9, 3)), Status::BadArgument),
+    );
     let mut image = [0u64; columen_rt::buffer::IMAGE];
     for (n, word) in image.iter_mut().enumerate().take(16) {
         *word = u64::try_from(n).unwrap_or(0).wrapping_add(0x100);

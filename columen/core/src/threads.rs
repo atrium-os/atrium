@@ -151,6 +151,12 @@ impl<M: Mem> Kernel<M> {
     /// since none of the slots ever holds a thread.
     pub(crate) fn detach_thread(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
+        // Who has a level from this SchedContext has it no longer.
+        let ranked = if kind == ObjectType::SchedContext {
+            self.ranked_by(h)?
+        } else {
+            None
+        };
         // A SchedContext that is lent comes back first.
         if kind == ObjectType::SchedContext {
             self.recall(h)?;
@@ -208,6 +214,10 @@ impl<M: Mem> Kernel<M> {
             // joined for a moment has gained nothing.
             (_, Some(t)) => self.out_of_time(t),
             _ => Ok(()),
+        }?;
+        match ranked {
+            Some(t) => self.ranks(t),
+            None => Ok(()),
         }
     }
 
@@ -550,6 +560,7 @@ impl<M: Mem> Kernel<M> {
         }
         t.set_sched(&mut self.mem, Some(s))?;
         s.set_sched(&mut self.mem, Some(t))?;
+        self.ranks(t)?;
         self.requeue(t)?;
         Ok(())
     }

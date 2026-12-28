@@ -468,8 +468,14 @@ pub(crate) mod thread {
     /// The SchedContext that is its reserve, by header (0 for none):
     /// that SchedContext names the thread back (kernel spec §6.2b).
     pub(crate) const RESERVE: u64 = 134;
+    /// Its level, which queue of its core it joins, and its most, the
+    /// highest level its authority gives (kernel spec §8.3). A
+    /// SchedContext has the same two in a word of the same form.
+    pub(crate) const RANK: u64 = 135;
+    pub(crate) const LEVEL: Field = Field::new(0, 8);
+    pub(crate) const MOST: Field = Field::new(8, 8);
     const _: () =
-        assert!(MESSAGE + 6 == FAULTS && (RESERVE + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+        assert!(MESSAGE + 6 == FAULTS && (RANK + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(SCHED == 6 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS
@@ -514,6 +520,17 @@ pub(crate) mod sched {
     pub(crate) const DEPTH: u64 = 10;
     /// The thread whose reserve it is, by header (0 for none).
     pub(crate) const RESERVE: u64 = 11;
+    /// The budget the period that runs counts by. `BUDGET` may have
+    /// been changed since: a larger one counts from the next period
+    /// on, a smaller one at once (review finding C-B-10).
+    pub(crate) const WHOLE: u64 = 12;
+    /// The level and the most that go to the thread it is given to:
+    /// the fields are those of a thread's word of the same name.
+    pub(crate) const RANK: u64 = 13;
+    /// What threads ran on it past the end of its budget, as far as
+    /// it has not come off a later one: nought unless `LEFT` is
+    /// (review finding C-B-11).
+    pub(crate) const OWES: u64 = 14;
     /// A node of the tree is a thread or a SchedContext: the words
     /// are these many apart, in the same order.
     const _: () = assert!(
@@ -523,7 +540,7 @@ pub(crate) mod sched {
             && thread::TIMER_RIGHT - thread::UNTIL == TIMER_RIGHT - UNTIL
             && thread::TIMER_UP - thread::UNTIL == TIMER_UP - UNTIL
     );
-    const _: () = assert!((RESERVE + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
+    const _: () = assert!((OWES + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
     const _: () = assert!(thread::LAST_CORE.end() <= 32);
 }
 
@@ -597,12 +614,11 @@ pub(crate) mod core_block {
     pub(crate) const RUN_SPACE: u64 = 6;
     pub(crate) const RUN_ROOT: u64 = 8;
     pub(crate) const REGISTERS: u64 = 10;
-    /// Words 12 to 15, which stay as well: the first and the last
-    /// thread of the core's queue of ready threads, by header (0 for
-    /// none), and whether the core has set its idle word: it runs
-    /// nothing, found nothing to run and is to be told when there is.
-    pub(crate) const READY_HEAD: u64 = 12;
-    pub(crate) const READY_TAIL: u64 = 13;
+    /// Words 12 and 14, which stay as well: the levels at which the
+    /// core has ready threads, a bit each, and whether the core has
+    /// set its idle word: it runs nothing, found nothing it could run
+    /// and is to be told when there is. (Word 13 is spare.)
+    pub(crate) const READY_LEVELS: u64 = 12;
     pub(crate) const IDLE: u64 = 14;
     /// Word 15, which stays too: the vector the core's next interrupt
     /// handler is looked for from.
@@ -675,7 +691,11 @@ pub(crate) mod core_block {
     /// core runs was bound to when the core took it, by header and
     /// birth stamp, with a budget or without (0 for none).
     pub(crate) const RUN_SCHED: u64 = 35;
-    pub(crate) const FIRST_ENTRY: u64 = 37;
+    /// Words 37 to 164, which stay: for each level the first and the
+    /// last thread of the core's queue of ready threads of that
+    /// level, by header (0 for none).
+    pub(crate) const READY_ENDS: u64 = 37;
+    pub(crate) const FIRST_ENTRY: u64 = 165;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -716,7 +736,8 @@ pub(crate) mod core_block {
     pub(crate) const DEVICE_PLACE: u64 = 5;
     const _: () = assert!(ADDRESS.end() <= 52 && HOLDS.end() <= 64 && SIZE_BITS.end() <= 64);
     const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < STARTED && STARTED < RUN_THREAD);
-    const _: () = assert!(REGISTERS + 2 == READY_HEAD && IDLE < FIRST_ENTRY && THREADS.end() <= 64);
+    const _: () =
+        assert!(REGISTERS + 2 == READY_LEVELS && IDLE < VECTOR_TURN && THREADS.end() <= 64);
     const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
     const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < ENDLESS);
     const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FLOOR && EARLY < INTERRUPTS);
@@ -727,7 +748,9 @@ pub(crate) mod core_block {
             && LATE_BY < OVERRUN
             && OVERRUN < ASKED
             && ASKED < RUN_SCHED
-            && RUN_SCHED + 2 == FIRST_ENTRY
+            && RUN_SCHED + 2 == READY_ENDS
+            && crate::rank::MOST_LEVEL == 63
+            && READY_ENDS + 2 * 64 == FIRST_ENTRY
     );
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);

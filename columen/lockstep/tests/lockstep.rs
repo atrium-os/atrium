@@ -82,7 +82,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (37 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (165 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -177,6 +177,11 @@ enum Op {
     /// The thread and the SchedContext.
     BindSched(SlotRef, SlotRef),
     SetReserve(SlotRef, Option<SlotRef>),
+    /// The level of a thread, on the authority of another.
+    SetPriority(SlotRef, u8, SlotRef),
+    /// The level and the most that go with a SchedContext, by the
+    /// SchedControl.
+    SetSchedPriority(SlotRef, SlotRef, u8, u8),
     /// What the Reply object says of its caller: both questions.
     ReplyAsks(SlotRef),
     UnbindSched(SlotRef),
@@ -1956,6 +1961,29 @@ impl World {
                     |()| true,
                 ),
             ),
+            Op::SetPriority(t, level, authority) => (
+                from_model(self.model.set_priority(*t, *level, *authority), |()| true),
+                from_kernel(
+                    self.kernel
+                        .set_priority(self.name(*t), *level, self.name(*authority)),
+                    |()| true,
+                ),
+            ),
+            Op::SetSchedPriority(control, sc, level, most) => (
+                from_model(
+                    self.model.set_sched_priority(*control, *sc, *level, *most),
+                    |()| true,
+                ),
+                from_kernel(
+                    self.kernel.set_sched_priority(
+                        self.name(*control),
+                        self.name(*sc),
+                        *level,
+                        *most,
+                    ),
+                    |()| true,
+                ),
+            ),
             Op::ReplyAsks(r) => {
                 let name = self.name(*r);
                 let m = self
@@ -3156,6 +3184,11 @@ impl World {
                         let behind = queued && timed.is_some() && timed.map(usize::from) != home;
                         self.seen.lent_behind += u64::from(behind);
                     }
+                    assert_eq!(
+                        Some(self.kernel.priority_of(h).unwrap()),
+                        self.model.priority_of(ObjId(id)),
+                        "the level and most it gives: {ctx}"
+                    );
                     // Its budget and period, what is left of the
                     // budget, and until when it is out of time.
                     let id = ObjId(id);
@@ -3169,6 +3202,13 @@ impl World {
                         self.model.left_of(id),
                         "left of the budget: {ctx}"
                     );
+                    let owes = self.model.owes(id);
+                    assert_eq!(self.kernel.owes(h).unwrap(), owes, "owed: {ctx}");
+                    if let (Some(owes @ 1..), Some((budget, _))) = (owes, self.model.slice_of(id)) {
+                        let (some, more, passed) = OWED.get();
+                        let whole = u64::from(owes >= budget);
+                        OWED.set((some + 1 - whole, more + whole, passed));
+                    }
                     assert_eq!(
                         self.kernel.filled_at(h).unwrap(),
                         self.model.filled_at(id),
@@ -3711,6 +3751,11 @@ impl World {
         assert_eq!(h.listens(mem, KEYS).unwrap(), listens, "listens: {ctx}");
         // Whether its faults go anywhere (where, its slots say), how
         // many it has had, and whether the wait it is in is a fault's.
+        assert_eq!(
+            Some(self.kernel.priority_of(h).unwrap()),
+            self.model.priority_of(id),
+            "level and most: {ctx}"
+        );
         assert_eq!(
             self.kernel.faults_of(h).unwrap(),
             self.model.faults_of(id).unwrap(),
@@ -4727,6 +4772,9 @@ struct CoreSeen {
     looked_again: u64,
     halted: u64,
     woken: u64,
+    /// Interrupts to a core that ran a thread, for one of a higher
+    /// level.
+    told_higher: u64,
     /// Interrupts: read from a table and sent, refused by the table,
     /// sent by what the IOMMU remembered of an entry that no longer
     /// said so; and what became of those that arrived.
@@ -5002,6 +5050,33 @@ impl World {
                 (
                     KernelCall::SetReserve { thread, sched },
                     Box::new(move |k: &mut K, _: &mut Hw| done(k.set_reserve(t, sc))),
+                    Note::Nothing,
+                )
+            }
+            Op::SetPriority(thread, level, authority) => {
+                let (t, a) = (self.name(thread), self.name(authority));
+                (
+                    KernelCall::SetPriority {
+                        thread,
+                        level,
+                        authority,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_priority(t, level, a))),
+                    Note::Nothing,
+                )
+            }
+            Op::SetSchedPriority(control, sched, level, most) => {
+                let (c, sc) = (self.name(control), self.name(sched));
+                (
+                    KernelCall::SetSchedPriority {
+                        control,
+                        sched,
+                        level,
+                        most,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.set_sched_priority(c, sc, level, most))
+                    }),
                     Note::Nothing,
                 )
             }
@@ -6027,6 +6102,7 @@ impl World {
             Op::BindNotification(t, n) => Op::BindNotification(swap(t)?, n),
             Op::BindSched(t, s) => Op::BindSched(swap(t)?, s),
             Op::SetReserve(t, s) => Op::SetReserve(swap(t)?, s),
+            Op::SetPriority(t, level, by) => Op::SetPriority(swap(t)?, level, by),
             _ => return None,
         };
         self.cored.as_deref_mut()?.probe.chance(50).then_some(op)
@@ -7003,10 +7079,12 @@ impl World {
                 queue.push(t.at().raw());
                 next = self.kernel.ready_after(t).unwrap();
             }
-            let mut wanted: Vec<(u64, u64)> = (0..OBJS as u16)
+            let mut wanted: Vec<_> = (0..OBJS as u16)
                 .filter_map(|id| match j.caps().turn_of(ObjId(id)) {
                     Some((at, turn)) if usize::from(at) == core => {
-                        Some((turn, self.headers[&id].at().raw()))
+                        let (level, _) = j.caps().priority_of(ObjId(id)).unwrap();
+                        let first = (std::cmp::Reverse(level), turn);
+                        Some((first, self.headers[&id].at().raw()))
                     }
                     _ => None,
                 })
@@ -7014,6 +7092,14 @@ impl World {
             wanted.sort_unstable();
             let wanted: Vec<u64> = wanted.into_iter().map(|(_, t)| t).collect();
             assert_eq!(queue, wanted, "the queue of ready threads: {ctx}");
+            let level = |t: Option<ObjId>| t.and_then(|t| j.caps().priority_of(t)).map(|p| p.0);
+            let head = j.caps().head_of(core as u8);
+            if level(j.running(core)) > level(head) && head.is_some() {
+                levels_seen(0);
+            }
+            if j.is_idle(core) && head.is_some() && !j.is_told(core) {
+                levels_seen(1);
+            }
             assert_eq!(
                 self.kernel.is_idle(core as u32).unwrap(),
                 j.is_idle(core),
@@ -7523,10 +7609,13 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a serve"),
         };
-        // The interrupt that told it to look at its queue has come.
-        if idle {
-            cored.seen.woken += u64::from(cored.hw.told[core]);
-            cored.hw.told[core] = false;
+        // The interrupt that told it to look at its queue has come: it
+        // was idle, or ran a thread below one that waited.
+        let told = std::mem::take(&mut cored.hw.told[core]);
+        cored.seen.woken += u64::from(idle && told);
+        cored.seen.told_higher += u64::from(!idle && told);
+        if !idle && told {
+            levels_seen(2);
         }
         let ran = self.kernel.running(core as u32).unwrap().thread;
         let k = self.kernel.serve(core as u32, &mut cored.hw).unwrap();
@@ -7534,7 +7623,12 @@ impl World {
         let stopped = ran.is_some() && self.kernel.running(core as u32).unwrap().thread != ran;
         cored.seen.stopped_by_record += u64::from(stopped);
         cored.say(format!("core {core} serves: {m}"));
-        assert_eq!(m, k, "core {core} serves");
+        // A core that comes back with another thread says that it
+        // did something.
+        assert!(k || !stopped, "core {core} serves and says nothing");
+        // What it was told of may have gone since, or wait until the
+        // core leaves its call.
+        assert!(m == k || (told && !idle && m), "core {core} serves");
         cored.seen.served += u64::from(m);
         self.after_step(&format!("core {core} served"));
         m
@@ -7621,6 +7715,9 @@ impl World {
             Ok(JoinOutcome::Stepped) | Err(JoinError::NotEnabled) => {}
             other => panic!("{other:?} from a serve"),
         }
+        // An interrupt to look at its queue is spent here: it looks
+        // as it leaves the call.
+        cored.hw.told[core] = false;
         let m = match cored.joined.step(JoinStep::Resume { core }) {
             Ok(o @ (JoinOutcome::Done | JoinOutcome::Preempted)) => o,
             Err(JoinError::NotEnabled) => JoinOutcome::Waiting,
@@ -7724,9 +7821,9 @@ impl World {
             .filter(|t| cored.joined.caps().timer_core(*t) == Some(core as u8))
             .filter_map(|t| Some((t, cored.joined.caps().deadline_of(t)?)))
             .collect();
-        let empty: Vec<ObjId> = (0..OBJS as u16)
+        let empty: Vec<(ObjId, u64)> = (0..OBJS as u16)
             .map(ObjId)
-            .filter(|s| cored.joined.caps().filled_at(*s).is_some())
+            .filter_map(|s| Some((s, cored.joined.caps().filled_at(s)?)))
             .collect();
         match cored.joined.step(JoinStep::Expire { core }) {
             Ok(JoinOutcome::Stepped) => {}
@@ -7749,8 +7846,15 @@ impl World {
             .count();
         let filled = empty
             .iter()
-            .filter(|s| cored.joined.caps().filled_at(**s).is_none())
+            .filter(|(s, until)| cored.joined.caps().filled_at(*s) != Some(*until))
             .count();
+        // Filled, and all of it went to what was owed.
+        let paid = empty
+            .iter()
+            .filter(|(s, _)| cored.joined.caps().filled_at(*s).is_some())
+            .count();
+        let (some, more, passed) = OWED.get();
+        OWED.set((some, more, passed + (paid + filled - empty.len()) as u64));
         assert_eq!(
             usize::from(ended),
             gone + filled,
@@ -8243,6 +8347,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SetRoot(..)
             | Op::BindSched(..)
             | Op::SetReserve(..)
+            | Op::SetPriority(..)
+            | Op::SetSchedPriority(..)
             | Op::UnbindSched(..)
             | Op::Configure(..)
             | Op::ConfigureBudget(..)
@@ -8325,6 +8431,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::SetRoot(..)
         | Op::BindSched(..)
         | Op::SetReserve(..)
+        | Op::SetPriority(..)
+        | Op::SetSchedPriority(..)
         | Op::ReplyAsks(..)
         | Op::UnbindSched(..)
         | Op::Configure(..)
@@ -13559,7 +13667,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
 #[test]
 fn three_cores_remove_wait_and_answer_alike_in_both() {
     three_cores_remove(None);
-    named_dead(&[("core's block", 39)]);
+    named_dead(&[("core's block", 167)]);
 }
 
 /// The same among three cores where a `Retype` zeroes an eighth of a
@@ -18176,9 +18284,9 @@ const STAMPED: &[(&str, u64)] = &[
     ("Reply", 5),
     ("core's block", 19),
     ("core's block", 35),
-    ("core's block", 39),
-    ("core's block", 45),
-    ("core's block", 51),
+    ("core's block", 167),
+    ("core's block", 173),
+    ("core's block", 179),
 ];
 
 /// Names that outlived their object were there to be looked at.
@@ -18253,6 +18361,228 @@ thread_local! {
     /// Whether the walk with faults also reads and writes the
     /// registers of threads that wait with a fault report.
     static REGISTERS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Whether the walks also set the levels of threads and what goes
+    /// with their time (kernel spec §8.3).
+    static LEVELS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// States in which a core runs a thread of a higher level than
+    /// the first in its queue; in which an idle core waits for the
+    /// registers of all it has ready; interrupts to a core that ran
+    /// a thread below one that had become ready; and calls: the level
+    /// of a thread set, and refused, of a SchedContext set, and
+    /// refused, of one that was lent.
+    static LEVELS_SEEN: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+}
+
+fn levels_seen(which: usize) {
+    LEVELS_SEEN.with(|seen| {
+        let mut all = seen.get();
+        all[which] += 1;
+        seen.set(all);
+    });
+}
+
+/// With [`LEVELS_TOO`], now and then: a core sets the level of a
+/// thread, or the level and the most that go with a SchedContext.
+/// Few levels, so that threads share them as well.
+fn levels_step(w: &mut World, rng: &mut Rng) -> bool {
+    if !LEVELS_TOO.get() || !rng.chance(15) {
+        return false;
+    }
+    let core = rng.below(CORES);
+    if w.cored().joined.is_waiting(core) {
+        return false;
+    }
+    let some = |rng: &mut Rng| [0, 1, 2, 63, 1, 2, 64][rng.below(7)];
+    let mut lent = false;
+    let op = if rng.chance(50) {
+        let level = some(rng);
+        Op::SetPriority(
+            slot_of(w, rng, Kind::Thread),
+            level,
+            slot_of(w, rng, Kind::Thread),
+        )
+    } else {
+        let sched = slot_of(w, rng, Kind::SchedContext);
+        let cap = w.model.slot_view(sched).ok().and_then(|v| v.cap);
+        lent = cap.is_some_and(|c| w.model.lent_of(c.obj).is_some());
+        let level = some(rng);
+        let most = [63, 63, 2, level][rng.below(4)];
+        Op::SetSchedPriority(S::sched_control_slot(), sched, level, most)
+    };
+    let thread = matches!(op, Op::SetPriority(..));
+    let went = w.call_on(core, &op);
+    let base = if thread { 3 } else { 5 };
+    levels_seen(base + usize::from(went != Some(JoinOutcome::Done)));
+    if lent && went == Some(JoinOutcome::Done) {
+        levels_seen(7);
+    }
+    true
+}
+
+/// The walk's levels were set and did something.
+fn levels_were_seen() {
+    let seen = LEVELS_SEEN.get();
+    println!("levels (a lower one waits, all registers elsewhere, told of a higher, thread set, refused, time set, refused, lent time set): {seen:?}");
+    assert!([0, 2, 3, 4, 5, 6].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
+/// The walks among three cores again, with levels set at random:
+/// the order of every queue, who runs, who is told and every
+/// thread's level and most after each step are the model's (kernel
+/// spec §8.3).
+#[test]
+fn levels_among_three_cores_go_alike_in_both() {
+    LEVELS_TOO.set(true);
+    deadline_walk(false, false, false, (false, false));
+    levels_were_seen();
+}
+
+/// A higher thread is ready on a core and cannot run there yet,
+/// because its registers are still on another core, which waits in a
+/// call. The next in the queue is of the level of the thread that
+/// runs, which keeps the core: an equal one takes no turn from it.
+#[test]
+fn an_equal_behind_a_higher_one_that_cannot_run_takes_no_core_alike_in_both() {
+    let (mut w, a, _, c, _) = run_world();
+    let control = S::sched_control_slot();
+    let (first, second, third) = (slot(a, 0), slot(a, 1), slot(c, 3));
+    let on = |w: &mut World, time, core| {
+        w.cored_mut().on = Some(core);
+        Op::Configure(control, time, true)
+    };
+    for (time, core) in [(slot(a, 3), 1), (slot(c, 4), 2)] {
+        let op = on(&mut w, time, core);
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    w.keep_queues();
+    let runs = |w: &World| (0..CORES).map(|n| w.cored().joined.running(n)).collect();
+    let ids = [first, second, third].map(|t| Some(object(&w, t)));
+    for core in 1..CORES {
+        assert!(w.take(core));
+    }
+    let all: Vec<_> = runs(&w);
+    assert_eq!(all, ids);
+    // The first gets the higher level, and its time goes to core 1.
+    let raise = Op::SetSchedPriority(control, slot(a, 2), 2, 63);
+    assert_eq!(by(&mut w, 2, raise), JoinOutcome::Done);
+    let moved = on(&mut w, slot(a, 2), 1);
+    assert_eq!(by(&mut w, 0, moved), JoinOutcome::Done);
+    // It waits in a call, is stopped in it and started again.
+    let unmap = Op::Unmap(slot(c, 0));
+    assert_eq!(by(&mut w, 0, unmap), JoinOutcome::Waiting);
+    assert_eq!(by(&mut w, 2, Op::Suspend(first)), JoinOutcome::Waiting);
+    for core in 0..CORES {
+        w.serve(core);
+    }
+    assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+    assert_eq!(by(&mut w, 2, Op::Resume(first)), JoinOutcome::Done);
+    w.serve(1);
+    assert_eq!(w.cored().joined.running(1), ids[1]);
+    // The third joins behind it.
+    let moved = on(&mut w, slot(c, 4), 1);
+    assert_eq!(by(&mut w, 2, moved), JoinOutcome::Done);
+    assert!(w.yield_core(2));
+    w.serve(1);
+    let all: Vec<_> = runs(&w);
+    assert_eq!(all, [None, ids[1], None]);
+    // The call is over: the first takes core 1 at once.
+    assert!(w.retire(0).is_some());
+    w.serve(1);
+    let all: Vec<_> = runs(&w);
+    assert_eq!(all, [None, ids[0], None]);
+}
+
+/// A budget ends on a core that still counted on it, after it was
+/// given to another thread that waits its turn on another core: that
+/// thread has had no turn there that could end, and keeps its place.
+#[test]
+fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
+    let (mut w, a, _, c, d) = run_world();
+    let control = S::sched_control_slot();
+    let (fourth, fifth) = (slot(d, 4), slot(d, 5));
+    let last = slot(d, 6);
+    for (kind, dsts) in [
+        (Kind::Thread, vec![fourth, fifth]),
+        (Kind::SchedContext, vec![last]),
+    ] {
+        let op = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts,
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    for op in [
+        Op::SetSpace(fourth, slot(a, 4)),
+        Op::SetRoot(fourth, slot(a, 5), 1000),
+        Op::Resume(fourth),
+        Op::SetSpace(fifth, slot(a, 4)),
+        Op::SetRoot(fifth, slot(a, 5), 1000),
+        Op::BindSched(fifth, last),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    let given = slot(a, 3);
+    let words = |w: &mut World, time, budget, core| {
+        w.cored_mut().on = Some(core);
+        match budget {
+            0 => Op::Configure(control, time, true),
+            _ => Op::ConfigureBudget(control, time, budget, 5, core),
+        }
+    };
+    for (time, budget, core) in [(given, 4, 1), (slot(c, 4), 0, 2), (last, 0, 2)] {
+        let op = words(&mut w, time, budget, core);
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    w.keep_queues();
+    assert!(w.take(1) && w.take(2));
+    let runs = |w: &World, core| w.cored().joined.running(core);
+    let id = |w: &World, r| Some(object(w, r));
+    assert_eq!(runs(&w, 1), id(&w, slot(a, 1)));
+    assert_eq!(runs(&w, 2), id(&w, slot(c, 3)));
+    // Its time goes to another thread, on core 2 and behind nobody,
+    // and core 1 has yet to hear.
+    let unbind = Op::UnbindSched(given);
+    assert_eq!(by(&mut w, 0, unbind), JoinOutcome::Waiting);
+    assert_eq!(
+        by(&mut w, 2, Op::BindSched(fourth, given)),
+        JoinOutcome::Done
+    );
+    let moved = words(&mut w, given, 4, 2);
+    assert_eq!(by(&mut w, 2, moved), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 2, Op::Resume(fifth)), JoinOutcome::Done);
+    let line = |w: &World| [fourth, fifth].map(|t| w.model.turn_of(object(w, t)).unwrap());
+    let before = line(&w);
+    assert!(before[0] < before[1] && before.map(|t| t.0) == [2, 2]);
+    // Core 1 ran on it for all of its period, and says so as it stops.
+    w.advance(5);
+    assert!(w.serve(1));
+    assert_eq!(w.model.left_of(object(&w, given)), Some(3));
+    assert_eq!(line(&w), before);
+}
+
+/// The same where servers run on their callers' time and on
+/// reserves: a lend changes no level, and the time that is handed on
+/// keeps its turn.
+#[test]
+fn levels_of_passive_servers_go_alike_in_both() {
+    LEVELS_TOO.set(true);
+    deadline_walk(false, false, false, (true, true));
+    levels_were_seen();
+    assert!(LEVELS_SEEN.get()[7] > 0, "{:?}", LEVELS_SEEN.get());
+}
+
+/// The same with budgets that end: a turn ends with its budget, and
+/// not when a higher thread takes the core.
+#[test]
+fn levels_and_budgets_go_alike_in_both() {
+    LEVELS_TOO.set(true);
+    budget_walk();
+    levels_were_seen();
 }
 
 fn registers_seen(which: usize) {
@@ -18578,6 +18908,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
+            }
+            if levels_step(&mut w, &mut rng) {
+                continue;
             }
             let core = rng.below(CORES);
             let waits_before: Vec<(ObjId, Option<Wait>, bool)> = w
@@ -19256,7 +19589,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 && lent.2 > 0
                 && moved > 0
                 && away > 0
-                && behind > 0
+                && (behind > 0 || faults)
                 && forgot_pages > 0,
             "{lent:?}, moved {moved}, away {away}, behind {behind}, forgotten {forgot_pages}"
         );
@@ -19299,7 +19632,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // of them then waits with no time of its own.
     if only.is_none() {
         assert!(both.0 > 0 && both.1 > 0, "{both:?}");
-        assert!(!passive || both.2 > 0, "{both:?}");
+        // (The walk with faults spends its steps on those.)
+        assert!(!passive || faults || both.2 > 0, "{both:?}");
     }
     // (The walk with a notification has no Reply object to spare.)
     // (Nor does the walk with faults come to it every time.)
@@ -19327,6 +19661,9 @@ thread_local! {
     /// And how often other words went on with what was used of a
     /// budget: with some of it left, and with none.
     static WENT_ON: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// States in which a SchedContext owed less than a budget, and
+    /// more; and periods that went by to pay for it.
+    static OWED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// A step of the walk with budgets: `SchedControl.Configure` with
@@ -19494,6 +19831,51 @@ fn a_budget_made_less_than_was_used_ends_the_threads_revoke() {
     w.settle();
 }
 
+/// A budget raised, lowered and raised again while its period runs:
+/// what is left is never above the budget the period began with less
+/// what was used, and the last words count whole from the next period
+/// (review finding C-B-10).
+#[test]
+fn a_budget_raised_lowered_and_raised_in_one_period_gives_no_more_alike_in_both() {
+    let (mut w, a, ..) = run_world();
+    w.keep_queues();
+    let time = slot(a, 2);
+    let words = |budget| Op::ConfigureBudget(S::sched_control_slot(), time, budget, 1000, 0);
+    let t = object(&w, slot(a, 0));
+    let on = |w: &mut World| {
+        for _ in 0..4 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    on(&mut w);
+    assert_eq!(by(&mut w, 0, words(20)), JoinOutcome::Done);
+    on(&mut w);
+    let left = |w: &World| w.model.left_of(object(w, time)).unwrap();
+    // Each count is one more used of the 20 the period began with.
+    let mut used = 0;
+    for (budget, leaves) in [(500, 19), (18, 16), (600, 15), (6, 2), (900, 1)] {
+        on(&mut w);
+        w.advance(1);
+        used += 1;
+        assert_eq!(by(&mut w, 0, words(budget)), JoinOutcome::Done);
+        assert_eq!(left(&w), leaves, "{budget}");
+        assert!(left(&w) <= 20 - used);
+    }
+    on(&mut w);
+    w.advance(1);
+    assert!(w.expire(0));
+    assert_eq!(left(&w), 0);
+    w.advance(1000);
+    assert!(w.expire(0));
+    assert_eq!(left(&w), 900);
+    w.settle();
+}
+
 /// Budgets beside threads that run from their cores' queues (kernel
 /// spec §8.2): contexts are given budgets, periods and cores while
 /// their threads run, wait and are stopped; cores charge what their
@@ -19505,6 +19887,10 @@ fn a_budget_made_less_than_was_used_ends_the_threads_revoke() {
 /// runs and who is ready are the model's.
 #[test]
 fn budgets_and_threads_on_queues_go_alike_in_both() {
+    budget_walk();
+}
+
+fn budget_walk() {
     const PER_WORLD: u64 = 300;
     let worlds = steps() / 8 / PER_WORLD;
     let mut total = CoreSeen::default();
@@ -19534,7 +19920,11 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
                     .collect()
             };
             let before = empty(&w);
-            let outcome = budget_step(&mut w, &mut rng, &bells);
+            let outcome = if levels_step(&mut w, &mut rng) {
+                None
+            } else {
+                budget_step(&mut w, &mut rng, &bells)
+            };
             told += u64::from(outcome == Some(JoinOutcome::Waiting));
             let after = empty(&w);
             out += before
@@ -19565,7 +19955,9 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
         assert!(told > 0 && ran_on_budget > worlds, "{told} {ran_on_budget}");
         assert!(total.timed_out > 0 && total.expired_idle > 0, "{total:?}");
         // Counts were left out of a budget's charge.
-        assert!(total.uncounted > worlds / 10, "{total:?}");
+        // (With levels fewer steps are left for it.)
+        let least = if LEVELS_TOO.get() { 0 } else { worlds / 10 };
+        assert!(total.uncounted > least, "{total:?}");
     }
     ran_together(35);
     let again = SAME_AGAIN.get();
@@ -19574,6 +19966,9 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
     let (some, none) = WENT_ON.get();
     println!("other words for a budget partly used, with some left: {some}, with none: {none}");
     assert!(only.is_some() || (some > worlds / 8 && none > worlds / 8));
+    let (part, whole, passed) = OWED.get();
+    println!("owed less than a budget: {part}, more: {whole}, periods gone by for it: {passed}");
+    assert!(only.is_some() || (part.min(whole) > worlds / 8 && passed > worlds / 8));
     named_dead(&[("core's block", 35)]);
 }
 

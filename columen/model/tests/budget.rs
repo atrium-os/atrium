@@ -100,7 +100,8 @@ impl W {
 
 /// Other words are no new budget (review finding C-B-10): a budget
 /// changed to and fro is used up once a period, whatever core it is
-/// moved to, and one made less than what was used is used up at once.
+/// moved to; more counts from the next period on; and one made less
+/// than what was used is used up at once.
 #[test]
 fn a_budget_that_is_changed_goes_on_with_what_was_used_of_it() {
     let mut w = world();
@@ -122,17 +123,10 @@ fn a_budget_that_is_changed_goes_on_with_what_was_used_of_it() {
     }
     assert!((9..=11).contains(&ran), "{ran}");
     assert_eq!(w.s.filled_at(w.time(0)), Some(40));
-    // More than was used: the rest, at once and in the same period.
-    w.configure(0, 15, 100, 1).unwrap();
-    assert!(w.s.can_run(w.t[0]));
-    let left = w.s.left_of(w.time(0)).unwrap();
-    assert!((4..=5).contains(&left), "{left}");
-    assert_eq!((w.s.timer_of(0), w.s.timer_of(1)), (None, None));
-    // Less than was used: none, until that period ends, on the timer
+    // More, with none left: none until that period ends, on the timer
     // of the core the time is on now.
-    w.configure(0, 3, 100, 1).unwrap();
+    w.configure(0, 15, 100, 1).unwrap();
     assert!(!w.s.can_run(w.t[0]));
-    assert_eq!(w.s.left_of(w.time(0)), Some(0));
     assert_eq!((w.s.timer_of(0), w.s.timer_of(1)), (None, Some(40)));
     w.s.check().unwrap();
     // The period has ended, looked at or not: a budget is whole.
@@ -140,6 +134,45 @@ fn a_budget_that_is_changed_goes_on_with_what_was_used_of_it() {
     w.configure(0, 4, 100, 1).unwrap();
     assert_eq!(w.s.left_of(w.time(0)), Some(4));
     assert_eq!(w.s.timer_of(1), None);
+    w.s.check().unwrap();
+}
+
+/// What was used is counted against the smaller of the budget the
+/// period began with and the new one: a larger one gives nothing
+/// before the next period, so one budget and the next side by side
+/// are never more than the earlier words and the new ones say.
+#[test]
+fn a_larger_budget_counts_from_the_next_period_and_a_smaller_at_once() {
+    let mut w = world();
+    let time = w.time(0);
+    w.configure(0, 10, 40, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 4), Ok(false));
+    w.configure(0, 100, 400, 0).unwrap();
+    assert_eq!(w.s.left_of(time), Some(6));
+    // What the larger one would have given is not taken for used.
+    w.configure(0, 50, 400, 0).unwrap();
+    assert_eq!(w.s.left_of(time), Some(6));
+    w.configure(0, 7, 40, 0).unwrap();
+    assert_eq!(w.s.left_of(time), Some(3));
+    w.configure(0, 100, 400, 0).unwrap();
+    assert_eq!(w.s.left_of(time), Some(3));
+    // No more than was used: none, there and then.
+    w.configure(0, 4, 40, 0).unwrap();
+    assert_eq!(
+        (w.s.left_of(time), w.s.filled_at(time)),
+        (Some(0), Some(40))
+    );
+    assert!(!w.s.can_run(w.t[0]));
+    w.configure(0, 100, 400, 0).unwrap();
+    assert_eq!(w.s.filled_at(time), Some(40));
+    w.s.check().unwrap();
+    // The next period is the new words' whole.
+    w.s.advance(40).unwrap();
+    assert_eq!(w.s.expire(0), Ok(1));
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.left_of(time), Some(100));
+    assert_eq!(w.s.charge(w.t[0], 99), Ok(false));
     w.s.check().unwrap();
 }
 
@@ -230,12 +263,160 @@ fn a_budget_that_ends_with_its_period_is_whole_again_at_once() {
     assert!(w.s.can_run(w.t[0]));
     assert_eq!(w.s.left_of(w.time(0)), Some(10));
     assert_eq!(w.s.timer_of(0), None);
-    // More than was left is no debt.
-    w.s.begins(w.t[0]).unwrap();
-    w.s.advance(100).unwrap();
-    assert_eq!(w.s.charge(w.t[0], 90), Ok(true));
-    assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    assert_eq!(w.s.owes(w.time(0)), Some(0));
     w.s.check().unwrap();
+}
+
+/// What a thread runs past the end of its budget comes off the
+/// next periods' (review finding C-B-11): part of a budget makes the
+/// next one smaller, and what is a budget or more is paid by whole
+/// periods in which it does not run.
+#[test]
+fn what_is_run_past_a_budget_comes_off_the_next_ones() {
+    let mut w = world();
+    let s = w.time(0);
+    w.configure(0, 10, 40, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    w.s.advance(13).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 13), Ok(true));
+    assert_eq!((w.s.left_of(s), w.s.owes(s)), (Some(0), Some(3)));
+    w.s.advance(40).unwrap();
+    assert_eq!(w.s.expire(0), Ok(1));
+    assert_eq!((w.s.left_of(s), w.s.owes(s)), (Some(7), Some(0)));
+    // The period starts with what the budget was filled to, and what
+    // was owed counts as used of it if the budget is changed.
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.left_of(s), Some(7));
+    w.configure(0, 5, 40, 0).unwrap();
+    assert_eq!(w.s.left_of(s), Some(2));
+    w.configure(0, 10, 40, 0).unwrap();
+    assert_eq!(w.s.left_of(s), Some(2));
+    // 23 too many, noticed when the period (40 to 80) has ended: the
+    // next two go by, and the third has 7.
+    w.s.advance(100).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 25), Ok(true));
+    assert_eq!((w.s.left_of(s), w.s.owes(s)), (Some(0), Some(13)));
+    assert_eq!(w.s.filled_at(s), Some(140));
+    assert!(!w.s.can_run(w.t[0]));
+    w.s.check().unwrap();
+    w.s.advance(140).unwrap();
+    assert_eq!(w.s.expire(0), Ok(1));
+    assert_eq!((w.s.owes(s), w.s.filled_at(s)), (Some(3), Some(180)));
+    // Other words forgive nothing: a budget of 20 has 17 in the next.
+    w.configure(0, 20, 40, 0).unwrap();
+    assert_eq!((w.s.left_of(s), w.s.owes(s)), (Some(0), Some(3)));
+    w.s.advance(180).unwrap();
+    assert_eq!(w.s.expire(0), Ok(1));
+    assert_eq!((w.s.left_of(s), w.s.owes(s)), (Some(17), Some(0)));
+    // Nor where no period runs, and before anything has looked.
+    w.configure(0, 10, 40, 0).unwrap();
+    assert_eq!(w.s.left_of(s), Some(7));
+    w.configure(0, 3, 40, 0).unwrap();
+    assert_eq!((w.s.left_of(s), w.s.owes(s)), (Some(0), Some(0)));
+    assert_eq!(w.s.filled_at(s), Some(220));
+    w.s.check().unwrap();
+    // Taking the time forgets it, as it forgets the period.
+    w.s.advance(230).unwrap();
+    assert_eq!(w.s.expire(0), Ok(1));
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 8), Ok(true));
+    assert_eq!(w.s.owes(s), Some(5));
+    w.configure(0, 0, 0, 0).unwrap();
+    assert_eq!(w.s.owes(s), Some(0));
+    w.configure(0, 3, 40, 0).unwrap();
+    assert_eq!(w.s.left_of(s), Some(3));
+    w.s.check().unwrap();
+}
+
+/// Other words given after a period has ended and before anything
+/// looked at the timer: what was owed is owed.
+#[test]
+fn other_words_after_the_period_forgive_nothing_owed() {
+    let mut w = world();
+    let s = w.time(0);
+    w.configure(0, 10, 40, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    w.s.advance(14).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 14), Ok(true));
+    w.s.advance(41).unwrap();
+    w.configure(0, 9, 40, 0).unwrap();
+    assert_eq!((w.s.left_of(s), w.s.owes(s)), (Some(5), Some(0)));
+    assert!(w.s.can_run(w.t[0]));
+    w.s.check().unwrap();
+}
+
+/// In every order of running, resting, looking late and running over:
+/// at each count all that was run since the first period began is at
+/// most a budget for each period, with what is owed; the periods
+/// begin at least a period apart; and so between any two of them no
+/// more is run than their budgets and the longest overrun.
+#[test]
+fn over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun() {
+    const BUDGET: u64 = 4;
+    const PERIOD: u64 = 10;
+    let mut worst = 0;
+    let mut skipped = 0;
+    for seed in 1..=400u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut pick = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut w = world();
+        let (t, s) = (w.t[0], w.time(0));
+        w.configure(0, BUDGET, PERIOD, 0).unwrap();
+        let (mut now, mut ran, mut most) = (0u64, 0u64, 0u64);
+        // For each period: when it began and what had been run.
+        let mut starts: Vec<(u64, u64)> = Vec::new();
+        for _ in 0..60 {
+            if w.s.can_run(t) {
+                // It runs, by itself a little, or to its budget's end
+                // and past it.
+                let left = w.s.left_of(s).unwrap();
+                w.s.begins(t).unwrap();
+                let begun = w.s.left_of(s).unwrap();
+                let whole = starts.last().is_none_or(|l| now >= l.0 + PERIOD);
+                assert!(!whole || begun >= BUDGET / 2, "{begun}");
+                if starts.last().is_none_or(|l| now >= l.0 + PERIOD) {
+                    starts.push((now, ran));
+                }
+                let runs = match pick(3) {
+                    0 => 1 + pick(BUDGET),
+                    1 => begun,
+                    _ => begun + pick(9),
+                };
+                now += runs;
+                w.s.advance(now).unwrap();
+                w.s.charge(t, runs).unwrap();
+                ran += runs;
+                most = most.max(runs.saturating_sub(begun));
+                assert!(left > 0);
+            } else {
+                now += 1 + pick(4);
+                w.s.advance(now).unwrap();
+                let before = w.s.owes(s).unwrap();
+                w.s.expire(0).unwrap();
+                skipped += u64::from(before >= BUDGET && w.s.filled_at(s) > Some(now));
+            }
+            if pick(4) == 0 {
+                now += pick(15);
+                w.s.advance(now).unwrap();
+            }
+            w.s.check().unwrap();
+        }
+        for (i, a) in starts.iter().enumerate() {
+            for (n, b) in (1u64..).zip(&starts[i + 1..]) {
+                assert!(b.0 - a.0 >= n * PERIOD);
+                let time = b.0 - a.0;
+                let over = (b.1 - a.1).saturating_sub(n.max(time / PERIOD) * BUDGET);
+                assert!(over <= most, "world {seed}: {starts:?}");
+                worst = worst.max(over);
+            }
+        }
+    }
+    assert!(worst > 0 && skipped > 50, "{worst} {skipped}");
 }
 
 /// A thread that did not run through several periods has one budget

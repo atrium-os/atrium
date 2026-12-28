@@ -85,6 +85,17 @@ impl Control {
     ) -> Result<u64, Error> {
         self.0.interrupt_time(k, core)
     }
+
+    /// As the call of this name.
+    #[cfg(feature = "test-kernel")]
+    pub(crate) fn set_priority<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        (level, most): (u8, u8),
+    ) -> Result<(), Error> {
+        self.0.set_priority(k, sched, level, most)
+    }
 }
 
 impl Scheduler {

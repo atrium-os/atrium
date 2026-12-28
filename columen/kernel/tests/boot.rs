@@ -3357,8 +3357,18 @@ mod first_cell {
             (seed, Method::FrameMap, 2, Error::BadArgument),
             (seed, Method::FrameMap, 4, Error::BadArgument),
             // A method whose arguments are not laid out yet.
-            (thread, Method::ThreadSetPriority, 0, Error::Unsupported),
-            (thread, Method::ThreadSetPriority, 3, Error::Unsupported),
+            (
+                thread,
+                Method::ThreadSetTimeoutEndpoint,
+                0,
+                Error::Unsupported,
+            ),
+            (
+                thread,
+                Method::ThreadSetTimeoutEndpoint,
+                3,
+                Error::Unsupported,
+            ),
             // No capability there, and no slot.
             (free, Method::FrameUnmap, 0, Error::EmptySlot),
             (1 << 20, Method::FrameUnmap, 0, Error::InvalidSlot),
@@ -4827,7 +4837,18 @@ mod first_cell {
         // Its time is taken while it waits: it is passive.
         assert_eq!(w.call(sched, Method::SchedContextUnbind, &[]), 0);
         assert_eq!(time(&w, server), None);
+        let mine = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.object == client))
+            .unwrap();
         for round in 0..3 {
+            // The client goes up a level before the second call, and
+            // the server before the third: the kernel counts the one
+            // call that met a server below its caller.
+            if let Some(raised) = [None, Some(mine), Some(thread)][round as usize] {
+                let words = [1, root(mine)];
+                assert_eq!(w.call(raised, Method::ThreadSetPriority, &words), 0);
+            }
+            assert_eq!(w.b.kernel.met_below(), round / 2);
             // The call meets it: the client's time is the server's,
             // and the server has the core.
             trap(&mut w, Trap::Call, (nine, 0), &[round]);
@@ -4851,6 +4872,7 @@ mod first_cell {
             assert_eq!(w.b.kernel.can_run(server), Ok(false));
             assert_eq!(w.b.kernel.held_by(held), Ok(Some(server)));
         }
+        assert_eq!(w.b.kernel.met_below(), 1);
 
         // Lent once more, and unbound by the server that has it: the
         // client's call ends with `Cancelled`, and neither has time.
@@ -6613,7 +6635,7 @@ mod first_cell {
         // has lost the core to the first, and the timer stands at the
         // end of the period, which began when the thread first ran.
         // The interrupt is answered 7 counts after that count, and
-        // the budget was run past its end by as much.
+        // the budget was run past its end by as much, which is owed.
         assert_eq!(w.b.kernel.overrun(0), Ok(0));
         NOW.with(|now| now.set(1557));
         let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
@@ -6622,6 +6644,7 @@ mod first_cell {
         assert_eq!(on(&w), Some(first));
         assert_eq!(w.b.kernel.can_run(spins), Ok(false));
         assert_eq!(w.b.kernel.left_of(time), Ok(Some(0)));
+        assert_eq!(w.b.kernel.owes(time), Ok(Some(7)));
         assert_eq!(w.b.kernel.filled_at(time), Ok(Some(3000)));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(3000)));
         assert_eq!(timer(&w), 3000);
@@ -6631,7 +6654,8 @@ mod first_cell {
             Went::Back
         );
         assert_eq!(on(&w), Some(first));
-        // At the end of the period the thread has its budget again
+        // At the end of the period the thread has its budget again,
+        // less the 7 counts it ran too long (review finding C-B-11),
         // and is ready behind the one that runs, whose time has no
         // end: it runs when that one yields.
         NOW.with(|now| now.set(3000));
@@ -6639,7 +6663,8 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(first));
         assert_eq!(w.b.kernel.can_run(spins), Ok(true));
-        assert_eq!(w.b.kernel.left_of(time), Ok(Some(500)));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(493)));
+        assert_eq!(w.b.kernel.owes(time), Ok(Some(0)));
         assert_eq!(w.b.kernel.armed(0), Ok(None));
         NOW.with(|now| now.set(3200));
         assert_eq!(
@@ -6647,7 +6672,7 @@ mod first_cell {
             Went::Back
         );
         assert_eq!(on(&w), Some(spins));
-        assert_eq!(w.b.kernel.armed(0), Ok(Some(3700)));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(3693)));
         assert_eq!(w.b.kernel.filled_at(time), Ok(None));
     }
 
@@ -7035,6 +7060,154 @@ mod first_cell {
         assert_eq!(w.b.kernel.thread_on(1), Ok(Some(helper)));
         let status = other.registers_mut().unwrap().general[usize::from(TRAP.raw())];
         assert_eq!(status, error(Error::NotReady) | REPLIED);
+        assert_eq!((w.hw.broken(), other.broken()), (None, None));
+    }
+
+    /// Levels by the traps (kernel spec §8.3): the first cell's
+    /// thread begins at the lowest and may give every one. The one
+    /// it raises takes the core before the call is over for it, and
+    /// its status is there when it goes on; a thread sets levels up
+    /// to the most of the authority it names; and a core that runs a
+    /// lower thread is sent the interrupt that wakes an idle one.
+    #[test]
+    fn a_thread_that_is_raised_takes_the_core_by_the_traps() {
+        use columen_abi::ObjectType;
+        use columen_hal::x86_64::SERVE_VECTOR;
+        let Pair {
+            mut w,
+            mut other,
+            threads: [client, server, helper],
+            slots: [thread, sched, ..],
+            ..
+        } = two_cores();
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let mine = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.object == client))
+            .unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let level = |w: &Runs, t: Header| w.b.kernel.priority_of(t).unwrap();
+        assert_eq!(level(&w, client), (0, columen_core::MOST_LEVEL));
+        assert_eq!(level(&w, server), (0, 0));
+        // Refused: above the most, a most there is not, and more than
+        // the authority may give.
+        for (at, method, words, how) in [
+            (
+                control,
+                Method::SchedControlSetPriority,
+                vec![root(sched), 3, 2],
+                Error::BadArgument,
+            ),
+            (
+                control,
+                Method::SchedControlSetPriority,
+                vec![root(sched), 3, 64],
+                Error::BadArgument,
+            ),
+            (
+                control,
+                Method::SchedControlSetPriority,
+                vec![root(sched), 256, 3],
+                Error::BadArgument,
+            ),
+            (
+                thread,
+                Method::ThreadSetPriority,
+                vec![1, root(thread)],
+                Error::NoRights,
+            ),
+            (
+                thread,
+                Method::ThreadSetPriority,
+                vec![64, root(mine)],
+                Error::BadArgument,
+            ),
+            (
+                thread,
+                Method::ThreadSetPriority,
+                vec![1, root(sched)],
+                Error::WrongKind,
+            ),
+        ] {
+            assert_eq!(w.call(at, method, &words), error(how), "{words:?}");
+        }
+        // Nor by capabilities that only read.
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        let spare = w.free(2);
+        let read = u64::from(columen_abi::Rights::READ.raw());
+        for (from, to) in [(control, spare[0]), (mine, spare[1])] {
+            let words = [root(from), u64::from(to), read];
+            assert_eq!(w.call(cnode, Method::CNodeCopy, &words), 0);
+        }
+        for (at, method, words) in [
+            (
+                spare[0],
+                Method::SchedControlSetPriority,
+                vec![root(sched), 3, 3],
+            ),
+            (thread, Method::ThreadSetPriority, vec![0, root(spare[1])]),
+            (spare[1], Method::ThreadSetPriority, vec![0, root(mine)]),
+        ] {
+            assert_eq!(w.call(at, method, &words), error(Error::NoRights));
+        }
+        assert_eq!((on(&w), level(&w, server)), (Some(client), (0, 0)));
+        // The caller is put off, and has its status.
+        let status = |w: &Runs, t: Header| {
+            let mem = w.b.kernel.mem();
+            let r = registers::read(mem, registers::area(mem, t).unwrap()).unwrap();
+            r.general[usize::from(TRAP.raw())]
+        };
+        w.call(
+            control,
+            Method::SchedControlSetPriority,
+            &[root(sched), 5, 9],
+        );
+        assert_eq!((on(&w), level(&w, server)), (Some(server), (5, 9)));
+        assert_eq!(status(&w, client), 0);
+        assert_eq!(w.b.kernel.can_run(client), Ok(true));
+        // The raised thread calls now: up to its own most on its own
+        // authority, and a yield finds nobody of its level.
+        let own = |level: u64| [level, root(thread)];
+        let set = Method::ThreadSetPriority;
+        assert_eq!(w.call(thread, set, &own(10)), error(Error::NoRights));
+        assert_eq!(w.call(thread, set, &own(9)), 0);
+        assert_eq!(w.call(thread, Method::ThreadResume, &[]), 0);
+        let yields = [(TRAP, Trap::Yield.raw()), (CAPABILITY, 0), (TIMEOUT, 0)];
+        w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
+        assert_eq!((on(&w), level(&w, server)), (Some(server), (9, 9)));
+        // At the other's level it keeps the core until it yields.
+        assert_eq!(w.call(thread, set, &own(0)), 0);
+        assert_eq!(on(&w), Some(server));
+        w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
+        assert_eq!(on(&w), Some(client));
+        // Its time goes to core 1, which runs a thread of the lowest
+        // level: at that level too, nobody is told.
+        let before = w.hw.cpu().msrs.len();
+        let there = [root(sched), columen_abi::ENDLESS, 0, 1];
+        assert_eq!(w.call(control, Method::SchedControlConfigure, &there), 0);
+        assert_eq!(w.hw.cpu().msrs[before..], []);
+        // Raised, core 1 is told, and takes it.
+        assert_eq!(w.call(thread, set, &[1, root(mine)]), 0);
+        assert_eq!(
+            w.hw.cpu().msrs[before..],
+            [(0x830, 1 << 32 | u64::from(SERVE_VECTOR))]
+        );
+        assert_eq!(w.b.kernel.thread_on(1), Ok(Some(helper)));
+        let went = {
+            let k = &mut w.b.kernel;
+            call::entered(
+                k,
+                &mut other,
+                1,
+                3,
+                Entry::Interrupt(SERVE_VECTOR),
+                |_, _| panic!(),
+            )
+        };
+        assert_eq!(went, Ok(Went::Back));
+        assert_eq!(w.b.kernel.thread_on(1), Ok(Some(server)));
+        assert_eq!(w.b.kernel.can_run(helper), Ok(true));
         assert_eq!((w.hw.broken(), other.broken()), (None, None));
     }
 

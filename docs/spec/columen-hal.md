@@ -4164,7 +4164,8 @@ layer gives it the time and one timer for each core.
   to be built from. That hold is finding C-T-11: its measure ended after the test
   image's own lines were written to the serial line, outside the lock, which is
   put right. A second word,
-  `Kernel::overrun`, keeps by how much a charge ran past what a budget had left.
+  `Kernel::overrun`, keeps by how much a charge ran past what a budget had left
+  (which comes off the next budget since C-B-11).
   *Under KVM again* (e15fc6f, five runs, 183 of 183 each; `committed-e15fc6f/`):
   the 10 ms was the test image's own `MEASURE` trap writing its lines. The longest
   hold by one entry is 0.12 to 0.18 ms in 24 of 25 boots and is `Untyped.Retype`
@@ -4890,6 +4891,22 @@ Kernel spec §4.3a, core spec §4j.
   with it behind (the Vaahana thread's run at 08de14f7). The smoke image that
   shows a left-out processor now plants a shift of a hundredth of a second
   in that processor's readings in place of a made-up reason.
+
+### 10zk. As built (levels of threads by the traps, 2026-12-27)
+
+Kernel spec §8.3, core spec §4q. Nothing new for a processor: a core with a higher thread
+to run is sent the interrupt that wakes an idle one, whose entry already ends in "take
+what is to run". The first cell's SchedContext is given level nought and a most of 63 by a
+step of its own (`Step::SetPriority`, `first.rs`).
+
+- Host test `a_thread_that_is_raised_takes_the_core_by_the_traps`: both calls and their
+  refusals; the caller is put off by the thread it raises and has its status when it is
+  back; an equal level takes no core; another core is told only for a higher thread.
+- On a booted machine: `higher-thread-takes-the-core` (raised, a second thread runs before
+  the call that raised it returns, and again at each signal, with no yield; lowered, it is
+  ready and no more), `other-core-wakes-a-higher` (a program that makes no call is
+  interrupted for a thread above it that another core signals), and the count of calls
+  that met a server below their level, which is none.
 
 ## 11. How it is checked
 

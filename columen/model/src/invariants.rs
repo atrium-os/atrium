@@ -982,6 +982,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !is_thread && (o.started || o.revoking.is_some()) {
             return bad;
         }
+        let ranks = is_thread || is_sched;
+        if o.level.max(o.most) > crate::MOST_LEVEL || (!ranks && o.level.max(o.most) != 0) {
+            return bad;
+        }
+        // A thread's most is that of the time it has its level from,
+        // and none is left over (review finding C-P-2).
+        if is_thread && o.caps != 0 && !o.dying {
+            let given = self.ranks_by(id).ok().flatten();
+            let given = given.and_then(|s| self.objs.get(usize::from(s.0)));
+            if o.most != given.map_or(0, |s| s.most) {
+                return bad;
+            }
+        }
         if (!is_sched && o.budget) || (!is_thread && !is_sched && o.sched.is_some()) {
             return bad;
         }
@@ -1019,10 +1032,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if !whole || (out && (filled.is_none() || filled != o.period)) {
                 return bad;
             }
+            // Something is owed only where nothing is left.
+            if o.owes != 0 && !out {
+                return bad;
+            }
             if o.slice.is_none() && (o.left != 0 || o.period.is_some()) {
                 return bad;
             }
-        } else if o.slice.is_some() || o.left != 0 || o.period.is_some() {
+        } else if o.slice.is_some() || o.left != 0 || o.owes != 0 || o.period.is_some() {
             return bad;
         }
         // A thread being destroyed is one no longer: all that is left of

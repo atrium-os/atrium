@@ -2057,7 +2057,10 @@ mod test {
         // The time such a thread has: without an end, until a test
         // says a budget and a period.
         let time = core::cell::Cell::new((columen_abi::ENDLESS, 0u64));
+        // And the two slots it and its time are made in.
+        let places = core::cell::Cell::new((thread, sched));
         let begin = |kernel: Kernel, core: u64, code: u64, words: &[AtomicU64; 16]| {
+            let (thread, sched) = places.get();
             let (budget, period) = time.get();
             let stack = words
                 .get(8)
@@ -2091,6 +2094,7 @@ mod test {
             made.iter().all(|status| ok(*status))
         };
         let end = |kernel: Kernel| {
+            let (thread, sched) = places.get();
             [
                 kernel.method(thread, Method::ThreadSuspend),
                 kernel.call(root, Method::CNodeDelete, &[u64::from(thread)]),
@@ -2126,7 +2130,62 @@ mod test {
                 && [before, waiting, ready, woken] == [0, 0, 0, 1],
             [first << 8 | rung << 4 | second, ready, woken],
         );
+        // The same with the second thread at a level above this one's
+        // (kernel spec §8.3): it takes the core in the call that
+        // raises it, and at every signal, with no yield. Its own
+        // level set back to this one's, it is ready and no more.
+        count.store(0, Ordering::Relaxed);
+        let words = block_of(0);
+        let begun = begin(kernel, here, begins_at(columen_test_waits), &words);
+        let level = |kernel: Kernel, level: u64| {
+            let words = [at(sched), level, level];
+            kernel.call(control, Method::SchedControlSetPriority, &words)
+        };
+        let raised = level(kernel, 1);
+        let rung = signal(kernel);
+        let at_once = count.load(Ordering::Relaxed);
+        let lowered = level(kernel, 0);
+        let again = signal(kernel);
+        let ready = count.load(Ordering::Relaxed);
+        let yielded = yields(kernel);
+        let woken = count.load(Ordering::Relaxed);
+        let ended = end(kernel);
+        result(
+            kernel,
+            "higher-thread-takes-the-core",
+            begun
+                && ended
+                && [raised, rung, lowered, again, yielded] == [0; 5]
+                && [at_once, ready, woken] == [1, 1, 2],
+            [at_once, ready, woken],
+        );
         if let Some(core) = other {
+            // This thread runs on, with no call and no clock, and one
+            // of a higher level waits on its core. A thread on
+            // another core signals: this core is interrupted, and
+            // the higher one counts the bit.
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_waits), &words);
+            let raised = level(kernel, 1);
+            let before = count.load(Ordering::Relaxed);
+            let rings = block_of(BEFORE_SIGNAL);
+            let said = AtomicU64::new(0);
+            let told = core::ptr::from_ref(&said).expose_provenance();
+            rings[10].store(u64::try_from(told).unwrap_or(0), Ordering::Relaxed);
+            places.set((free.wrapping_add(3), free.wrapping_add(4)));
+            let ringing = begin(kernel, core, begins_at(columen_test_signals), &rings);
+            let (moved, last) = moves(&count, 0);
+            let silent = end(kernel);
+            places.set((thread, sched));
+            let ended = end(kernel);
+            result(
+                kernel,
+                "other-core-wakes-a-higher",
+                [begun, ringing, moved, silent, ended] == [true; 5]
+                    && [raised, before, last] == [0, 0, 1],
+                [raised, before, last],
+            );
             // A thread on another core that waits: each signal from
             // here wakes that core for it, and it counts the bit.
             count.store(0, Ordering::Relaxed);
@@ -2162,6 +2221,9 @@ mod test {
         } else {
             Line::new()
                 .text("other-core-waits none-to-run-on")
+                .say(kernel);
+            Line::new()
+                .text("other-core-wakes-a-higher none-to-run-on")
                 .say(kernel);
         }
         // A wait with a deadline (kernel spec §8.1). Nobody signals:

@@ -47,6 +47,9 @@ use crate::wait::Answered;
 /// the frame that is its message buffer.
 pub(crate) const THREAD_SLOTS: u16 = 5;
 
+/// The highest level a thread can have (kernel spec §8.3).
+pub const MOST_LEVEL: u8 = 63;
+
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The capability in `slot`, which must be of `kind` and carry WRITE.
     pub(crate) fn written(&self, slot: SlotRef, kind: Kind) -> Result<Cap, Error> {
@@ -71,6 +74,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The last capability to a thread or a SchedContext is gone: the two
     /// let go of each other, and the thread's revoke is given up.
     pub(crate) fn detach_thread(&mut self, id: ObjId) -> Result<(), Error> {
+        // Who has a level from this SchedContext has it no longer.
+        let ranked = match self.obj(id)?.kind {
+            Some(Kind::SchedContext) => self.ranked_by(id)?,
+            _ => None,
+        };
         // A SchedContext that is lent comes back first.
         if self.obj(id)?.kind == Some(Kind::SchedContext) {
             self.recall(id)?;
@@ -127,7 +135,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 self.reserve_fits(t)?;
             }
         }
-        Ok(())
+        match ranked {
+            Some(t) => self.ranks(t),
+            None => Ok(()),
+        }
     }
 
     /// The slot inside a thread that holds its address-space capability.
@@ -630,6 +641,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.sched = Some((tcap.obj, t.born));
+        self.ranks(tcap.obj)?;
         self.woke(tcap.obj)?;
         Ok(())
     }
@@ -683,12 +695,148 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // Time without an end: nothing is counted or filled again.
         s.slice = None;
         s.left = 0;
+        s.whole = 0;
+        s.owes = 0;
         s.period = None;
         s.until = None;
         if let (true, Some((t, _))) = (time, bound) {
             self.woke(t)?;
         }
         Ok(())
+    }
+
+    /// `Thread.SetPriority`: the thread's level, until the time it has
+    /// its level from is another or is given another. Needs WRITE on
+    /// the thread and on `authority`, a thread whose most bounds the
+    /// level: whoever sets levels for others says on whose behalf, and
+    /// is not talked into using its own (review finding C-P-1). The
+    /// thread's own most stays what its time gave it.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`, also for a
+    /// level above the authority's most; `BadArgument` for one there
+    /// is not.
+    pub fn set_priority(
+        &mut self,
+        thread: SlotRef,
+        level: u8,
+        authority: SlotRef,
+    ) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        let acap = self.written(authority, Kind::Thread)?;
+        if level > MOST_LEVEL {
+            return Err(Error::BadArgument);
+        }
+        if level > self.obj(acap.obj)?.most {
+            return Err(Error::NoRights);
+        }
+        self.has_level(tcap.obj, level)
+    }
+
+    /// `SchedControl.SetPriority`: the level and the most that go with
+    /// the SchedContext. Whoever is given that time is given them with
+    /// it: [`State::bind_sched`] and [`State::set_reserve`] hand them
+    /// to the thread, and a thread that has the time already has them
+    /// at once. Of time that is lent that is the caller it was first
+    /// lent by: a lend changes no level. Needs WRITE on both.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`,
+    /// `BadArgument`.
+    pub fn set_sched_priority(
+        &mut self,
+        control: SlotRef,
+        sched: SlotRef,
+        level: u8,
+        most: u8,
+    ) -> Result<(), Error> {
+        self.written(control, Kind::SchedControl)?;
+        let scap = self.written(sched, Kind::SchedContext)?;
+        if level > most || most > MOST_LEVEL {
+            return Err(Error::BadArgument);
+        }
+        let s = self.obj_mut(scap.obj)?;
+        s.level = level;
+        s.most = most;
+        match self.ranked_by(scap.obj)? {
+            Some(t) => self.ranks(t),
+            None => Ok(()),
+        }
+    }
+
+    /// The SchedContext a thread has its level and its most from: the
+    /// one it was bound to, also while that is lent; without one its
+    /// reserve; `None` for neither.
+    pub(crate) fn ranks_by(&self, thread: ObjId) -> Result<Option<ObjId>, Error> {
+        let t = self.obj(thread)?;
+        let reserve = t.reserve.map(|(r, _)| r);
+        // Time it holds of its own, not lent to it.
+        if let Some((s, _)) = t.sched.filter(|(s, _)| Some(*s) != reserve) {
+            if self.obj(s)?.lent.is_none() {
+                return Ok(Some(s));
+            }
+        }
+        // Time of its own that it has lent.
+        if let Some(crate::wait::Wait::Answering { reply, .. }) = t.wait {
+            if let Some((s, _)) = self.obj(reply.0)?.lent {
+                if self.first_lender(s)? == Some(thread) {
+                    return Ok(Some(s));
+                }
+            }
+        }
+        Ok(reserve)
+    }
+
+    /// The thread that has its level and its most from the
+    /// SchedContext, if one has.
+    pub(crate) fn ranked_by(&self, sched: ObjId) -> Result<Option<ObjId>, Error> {
+        let s = self.obj(sched)?;
+        let had = match self.first_lender(sched)? {
+            Some(caller) => Some(caller),
+            None => s.reserve.or(s.sched).map(|(t, _)| t),
+        };
+        match had {
+            Some(t) if self.ranks_by(t)? == Some(sched) => Ok(Some(t)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The thread has the level and the most of the SchedContext it
+    /// has them from, which is another now or has others: nought and
+    /// nought without one, so that none is left over (review finding
+    /// C-P-2).
+    pub(crate) fn ranks(&mut self, thread: ObjId) -> Result<(), Error> {
+        let (level, most) = match self.ranks_by(thread)? {
+            Some(s) => {
+                let s = self.obj(s)?;
+                (s.level, s.most)
+            }
+            None => (0, 0),
+        };
+        self.obj_mut(thread)?.most = most;
+        self.has_level(thread, level)
+    }
+
+    /// The thread has the level from now on. In a queue it joins the
+    /// tail of the new level's.
+    fn has_level(&mut self, thread: ObjId, level: u8) -> Result<(), Error> {
+        let t = self.obj_mut(thread)?;
+        if t.level == level {
+            return Ok(());
+        }
+        t.level = level;
+        t.queued = None;
+        self.stamp_woken(thread)
+    }
+
+    /// The level and the most of a thread, or those a SchedContext
+    /// gives. For checkers.
+    #[must_use]
+    pub fn priority_of(&self, id: ObjId) -> Option<(u8, u8)> {
+        self.objs
+            .get(usize::from(id.0))
+            .filter(|t| matches!(t.kind, Some(Kind::Thread | Kind::SchedContext)))
+            .map(|t| (t.level, t.most))
     }
 
     /// `Thread.Resume`. Needs WRITE.
