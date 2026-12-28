@@ -5401,6 +5401,9 @@ impl World {
                         let (live, still) = CONSUMED.get();
                         let more = u64::from(charged.is_some_and(|c| said.0 > c.0));
                         CONSUMED.set((live + more, still + 1 - more));
+                        if let Some(first) = said.4 {
+                            pairs_seen(8 + usize::from(first));
+                        }
                         Ok(CP::Done)
                     }),
                     Note::Nothing,
@@ -18831,8 +18834,9 @@ std::thread_local! {
     static PAIRS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// States with a pair on its first, on its second, held with
     /// nothing left of either, and lent once or deeper; and calls
-    /// that made a link, that ended one, and that were refused.
-    static PAIRS_SEEN: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+    /// that made a link, that ended one, and that were refused; and
+    /// answers that a context is a second, and that it is a first.
+    static PAIRS_SEEN: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
 }
 
 fn pairs_seen(what: usize) {
@@ -18896,8 +18900,14 @@ fn pairs_step(w: &mut World, rng: &mut Rng) -> bool {
     };
     let went = w.call_on(core, &op);
     match (op, went) {
-        (Op::SetSecond(_, _, to), Some(JoinOutcome::Done)) => {
+        (Op::SetSecond(_, first, to), Some(JoinOutcome::Done)) => {
             pairs_seen(if to.is_some() { 5 } else { 6 });
+            // Each says which of the two it is now.
+            for sched in [Some(first), to].into_iter().flatten() {
+                if !w.cored().joined.is_waiting(core) {
+                    w.call_on(core, &Op::Consumed(sched));
+                }
+            }
         }
         (Op::SetSecond(..), _) => pairs_seen(7),
         _ => {}
@@ -19242,11 +19252,11 @@ fn time_read_while_it_runs_is_less_by_an_interrupt_and_no_more() {
         assert_eq!(by(w, 2, Op::Consumed(given)), JoinOutcome::Done);
         w.cored().joined.consumed(s).unwrap()
     };
-    assert_eq!(read(&mut w), (0, 40, 0, 0));
+    assert_eq!(read(&mut w), (0, 40, 0, 0, None));
     w.advance(10);
-    assert_eq!(read(&mut w), (10, 30, 0, 0));
+    assert_eq!(read(&mut w), (10, 30, 0, 0, None));
     w.uncount(1, 3);
-    assert_eq!(read(&mut w), (7, 33, 0, 0));
+    assert_eq!(read(&mut w), (7, 33, 0, 0, None));
     assert_eq!(w.model.ran_on(s), Some((0, 0)));
     // The thread is stopped, and its core says what it ran.
     assert_eq!(by(&mut w, 2, Op::UnbindSched(given)), JoinOutcome::Waiting);
@@ -21117,7 +21127,7 @@ fn pairs_of_budgets_go_alike_in_both() {
     let seen = PAIRS_SEEN.get();
     println!("pairs: {seen:?}");
     assert!(
-        [0, 1, 2, 5, 6, 7].iter().all(|n| seen[*n] > 100),
+        [0, 1, 2, 5, 6, 7, 8, 9].iter().all(|n| seen[*n] > 100),
         "{seen:?}"
     );
 }

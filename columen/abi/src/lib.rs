@@ -393,7 +393,8 @@ numbered! {
         /// and how many were run past its budgets that no later
         /// budget pays for: time that something below the kernel took
         /// from the processor. Whoever admits threads by their
-        /// budgets adds the last to what it takes to be used. Read while a thread runs on it on another core, the
+        /// budgets adds that to what it takes to be used. The fifth
+        /// word is its place in a pair ([`pair`]). Read while a thread runs on it on another core, the
         /// first can be more than a later answer, by up to the
         /// interrupt that core is in: take no difference below nought.
         /// Needs the read right.
@@ -1346,6 +1347,18 @@ impl BatchEntry {
 /// How many entries one `MapBatch` call can carry: one word names the
 /// CNode, the rest are entries.
 pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;
+
+/// The place of a SchedContext in a pair
+/// ([`Method::SchedControlSetSecond`]), as
+/// [`Method::SchedContextConsumed`] says it.
+pub mod pair {
+    /// It is in none.
+    pub const NONE: u64 = 0;
+    /// It is the first: the one that is bound and lent.
+    pub const FIRST: u64 = 1;
+    /// It is the second: what the first's thread goes on on.
+    pub const SECOND: u64 = 2;
+}
 
 pub mod arguments;
 pub mod boot;

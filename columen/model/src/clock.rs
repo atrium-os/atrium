@@ -365,11 +365,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `SchedContext.Consumed` (kernel spec §8.3): how many counts
     /// threads have run on it, what is left of its budget, how many
     /// times nothing was, and how many were run past its budgets that
-    /// nobody owes, as far as the cores have counted. Needs READ.
+    /// nobody owes, as far as the cores have counted; then whether it
+    /// is the first of a pair, `None` if it is in none. Needs READ.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u64, u64), Error> {
+    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u64, u64, Option<bool>), Error> {
         let cap = self.cap(sched)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::SchedContext {
             return Err(Error::WrongKind);
@@ -379,7 +380,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let (ran, emptied) = self.ran_on(cap.obj).ok_or(Error::Internal)?;
         let forgiven = self.forgiven_on(cap.obj).unwrap_or(0);
-        Ok((ran, self.left_of(cap.obj).unwrap_or(0), emptied, forgiven))
+        let left = self.left_of(cap.obj).unwrap_or(0);
+        let first = self.second_of(cap.obj).map(|(_, first, _)| first);
+        Ok((ran, left, emptied, forgiven, first))
     }
 
     /// The count at which the period of the SchedContext that runs
