@@ -97,6 +97,17 @@ impl Control {
     ) -> Result<(), Error> {
         self.0.set_priority(k, sched, level, most)
     }
+
+    /// As the call of this name.
+    #[cfg(feature = "test-kernel")]
+    pub(crate) fn set_second<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        first: Cap<Sched>,
+        second: Option<Cap<Sched>>,
+    ) -> Result<(), Error> {
+        self.0.set_second(k, first, second)
+    }
 }
 
 impl Scheduler {
