@@ -7283,3 +7283,5 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   Plants: 7 in the model and 26 in the core. The walks found all but four, for which there are two tests by
   single steps now: a held thread that keeps its revoke, a turn that is not the pair's, an answer that
   leaves the caller on the second, and a reserve that is one of a pair.
+  Under KVM at 4a7cb33d8, one boot of the kernel's test and two of the cells': 259 of 259, 145 of 145
+  twice; a trap on to another thread 80,100 counts, as before the change (79,500).
