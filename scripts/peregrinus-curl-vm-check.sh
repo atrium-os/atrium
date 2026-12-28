@@ -15,6 +15,10 @@
 # 3.5.10 (Library/bin of each; curl, Zlib, BSD, MIT, Apache licences). They are the program
 # under test, fetched by whoever runs this, and not part of the tree or an image.
 #
+# DOTNET_WIN, if given, adds one app and three checks with a .NET program that checks its
+# HTTPS server itself: the folder made on any machine with the .NET 8 SDK by
+#   dotnet publish -c Release -o <folder> scripts/peregrinus-dotnet
+#
 # The host needs root, python3, curl, openssl, sshd and the ssh client tools: it runs a web
 # server, an HTTPS server and an SFTP server on its own loopback for the run, which the guest reaches at the test network's
 # gateway (FETCH_GW). The guest holds a key to the SFTP server, so that server is closed to all
@@ -25,10 +29,13 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin peregrinus-curl 19
+if [ -n "${DOTNET_WIN:-}" ]; then WANT=25; NAPPS=13; else WANT=22; NAPPS=12; fi
+gate_begin peregrinus-curl $WANT
+[ $WANT = 25 ] || echo "  (DOTNET_WIN is not set: the three .NET checks are not run)"
 : "${CURL_WIN:?the folder with curl.exe and its libraries}" "${HOSPES_TRAP_KO:?hospes_trap.ko}"
 DLLS="libcurl.dll zlib.dll libssh2.dll psl-5.dll icuuc79.dll icudt79.dll libcrypto-3-x64.dll libssl-3-x64.dll"
 for f in curl.exe $DLLS; do [ -s "$CURL_WIN/$f" ] || gate_abort "no $f in $CURL_WIN"; done
+[ $WANT = 22 ] || [ -s "$DOTNET_WIN/net.exe" ] || gate_abort "no net.exe in $DOTNET_WIN"
 SSHD="${SSHD:-/usr/sbin/sshd}"; [ -x "$SSHD" ] || gate_abort "the host needs sshd ($SSHD)"
 [ "$(id -u)" = 0 ] || gate_abort "run as root: the SFTP server's chroot needs it"
 V="$ROOT/scripts/vssh"
@@ -59,7 +66,7 @@ clean_host() {
 untrust() { got "[ ! -f /etc/ssl/cert.pem.pgcu ] || mv -f /etc/ssl/cert.pem.pgcu /etc/ssl/cert.pem" >/dev/null; }
 clean_guest() {
     untrust
-    got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_cu | cut -d\" \" -f1); do pkill -9 -j \$j; done; rm -rf $P/web $P/state $P/win $P/k $P/s.tgz /var/lib/atrium/apps/$IDP*" >/dev/null 2>&1
+    got "rm -f /etc/atrium/publishers/peregrinus-gate.pem; pkill -x opifexd; for j in \$(jls -h jid name | grep peregrinus_cu | cut -d\" \" -f1); do pkill -9 -j \$j; done; rm -rf $P/web $P/state $P/win $P/netwin $P/k $P/s.tgz /var/lib/atrium/apps/$IDP*" >/dev/null 2>&1
 }
 trap 'clean_host; clean_guest' EXIT
 trap 'exit 1' HUP INT TERM
@@ -108,7 +115,7 @@ python3 -I -m http.server "$WEB_PORT" --bind 127.0.0.1 --directory "$W/web" >"$W
 mkdir "$J/tls"; chmod 700 "$J/tls"
 (cd "$J/tls" && openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=pgcu root $IDP" -keyout root.key -out root.pem \
     && openssl req -newkey rsa:2048 -nodes -subj /CN=good.pgcu.test -keyout srv.key -out srv.csr \
-    && printf 'subjectAltName=DNS:good.pgcu.test\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > ext \
+    && printf 'subjectAltName=DNS:good.pgcu.test,IP:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$FETCH_GW" > ext \
     && openssl x509 -req -in srv.csr -CA root.pem -CAkey root.key -CAcreateserial -days 2 -extfile ext -out srv.pem) >"$W/tls.log" 2>&1 \
     || gate_abort "no certificates ($W/tls.log)"
 cat > "$J/tls/server.py" <<'EOF'
@@ -160,6 +167,13 @@ for f in curl.exe $DLLS; do cp "$CURL_WIN/$f" "$S/win/"; done
 cp "$J/user" "$S/win/user.key"; cp "$J/user.pub" "$S/win/user.pub"
 cp "$HOSPES_TRAP_KO" "$S/hospes_trap.ko"; cp "$ROOT/etc/jaild.policy.toml" "$S/jaild.policy.toml"
 cp "$J/tls/root.pem" "$S/root.pem"
+# For the program's own check: the run's root in its folder, and one that vouches for nothing.
+cp "$J/tls/root.pem" "$S/win/own.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=pgcu stranger" -keyout /dev/null -out "$S/win/stranger.pem" 2>/dev/null \
+    || gate_abort "no second root certificate"
+if [ $WANT = 25 ]; then
+    cp -r "$DOTNET_WIN" "$S/netwin"; cp "$S/win/own.pem" "$S/win/stranger.pem" "$S/netwin/"
+fi
 # One app per line: id suffix, network capability, curl's arguments. An app starts in the root
 # of its bundle; the program's own folder is /guest there.
 HTTP="http://$FETCH_GW:$WEB_PORT/body.txt"
@@ -170,13 +184,18 @@ APPS="version none -V
 https full $HTTPS https://good.pgcu.test:$TLS_PORT/body.txt
 othername full $HTTPS https://other.pgcu.test:$TLS_PORT/body.txt
 public full https://pypi.org/simple/pip/
+ownroot full $HTTPS --ssl-no-revoke --cacert /guest/own.pem https://good.pgcu.test:$TLS_PORT/body.txt
+stranger full $HTTPS --ssl-no-revoke --cacert /guest/stranger.pem https://good.pgcu.test:$TLS_PORT/body.txt
+revoke full $HTTPS --cacert /guest/own.pem https://good.pgcu.test:$TLS_PORT/body.txt
 http full $HTTP
 sftp full --hostpubsha256 $HOSTFP $SFTPARGS
 wronghost full --hostpubsha256 $OTHERFP $SFTPARGS
 self full --connect-timeout 5 http://$GUEST_IP:22/
 loop loopback --connect-timeout 5 $HTTP"
+[ $WANT = 22 ] || APPS="$APPS
+net full https://$FETCH_GW:$TLS_PORT/body.txt /guest/own.pem /guest/stranger.pem machine"
 printf '%s\n' "$APPS" | while read -r name net args; do
-    opts="--network $net"; [ "$name" = version ] || args="-sS -m 60 $args"
+    opts="--network $net"; case "$name" in version|net) ;; *) args="-sS -m 60 $args" ;; esac
     for a in $args; do opts="$opts --arg $a"; done
     printf '%s %s\n' "$name" "$opts"
 done > "$S/apps.txt"
@@ -184,6 +203,7 @@ tar -C "$S" -czf "$W/stage.tgz" .
 "$V" "rm -rf $P && mkdir -p $P && cat > $P/s.tgz" < "$W/stage.tgz"
 
 "$V" "set -e; cd $P; tar xzf s.tgz; rm s.tgz; chmod 755 peregrinus-pack launch opifex opifexd opifex-check opifex-fetch; chmod 644 win/*
+  [ ! -d netwin ] || chmod 644 netwin/*
   kldstat -q -n hospes_trap && kldunload hospes_trap; kldload ./hospes_trap.ko
   # This tree's policy, keeping the machine's own answer on resource limits.
   r=\$(grep -c '^allow_rctl = true' /etc/atrium/jaild.policy.toml || true); cp jaild.policy.toml /etc/atrium/jaild.policy.toml
@@ -201,15 +221,18 @@ tar -C "$S" -czf "$W/stage.tgz" .
   ./peregrinus-pack runtime --lib libperegrinus.so.1 --out rt --arch amd64 --archive rt.insula --sign k/platform
   mkdir -p web/gate.invalid
   ./opifex catalog add site rt --arch amd64 --archive rt.insula --url https://gate.invalid/rt.insula
-  cp rt.insula web/gate.invalid/
+  mv rt.insula web/gate.invalid/; rm -rf rt libperegrinus.so.1
   while read -r name opts; do
+      case \$name in net) dir=netwin exe=net.exe ;; *) dir=win exe=curl.exe ;; esac
       ./peregrinus-pack app --id $IDP\$name --name Curl-\$name --launch $P/launch \
-          --target windows-x86_64 --mode cli --native-lane --entrypoint guest/curl.exe \
-          --guest $P/win \$opts --out app-\$name --archive app-\$name.insula --sign k/platform
+          --target windows-x86_64 --mode cli --native-lane --entrypoint guest/\$exe \
+          --guest $P/\$dir \$opts --out app-\$name --archive app-\$name.insula --sign k/platform
       ./opifex catalog add site app-\$name --arch amd64 --archive app-\$name.insula --url https://gate.invalid/app-\$name.insula
       # The libraries are big and the guest's disk is not: keep only the archive and the manifest.
-      mv app-\$name.insula web/gate.invalid/; rm -rf app-\$name/guest
+      mv app-\$name.insula web/gate.invalid/; rm -rf app-\$name/guest app-\$name/bin
   done < apps.txt
+  # The key stays: the last checks look for it, and then for its absence.
+  rm -rf netwin win/*.dll win/*.exe
   ./opifex catalog head site --key k/catalog
   openssl ec -in k/platform -pubout -out /etc/atrium/publishers/peregrinus-gate.pem 2>/dev/null
   pkill -x opifexd || true; sleep 1
@@ -221,7 +244,9 @@ tar -C "$S" -czf "$W/stage.tgz" .
   OPIFEX_SOCKET=$P/opifex.sock ./opifex sync $P/site
   dmesg -c >/dev/null" > "$W/install.log" 2>&1 \
     || gate_abort "setup failed in the guest: $(tail -2 "$W/install.log" | tr '\n' ' ')"
-ok "module loaded, runtime and nine curl apps published in a signed catalog"
+FREE=$(got "df -m / | awk 'NR == 2 { print \$4 }'")
+[ "${FREE:-0}" -ge 200 ] || gate_abort "the guest has $FREE MB free on its disk, this needs 200: clear old /var/tmp/pg* and test apps"
+ok "module loaded, runtime and $NAPPS apps published in a signed catalog"
 
 ask() { got "printf '%s\n' '$1' | nc -U -w 180 $P/opifex.sock"; }
 A=/var/lib/atrium/apps/$IDP
@@ -281,15 +306,34 @@ R=$(launch1 https); printf '%s\n' "$R" | head -3 | sed 's/^/    root taken out: 
 check "and the first site is refused from the next start on, before any request" "1 0 1" \
     "$(has "$R" '^rc=60$') $(size https) $(gets)"
 got "rm -rf ${A}https $P/web/gate.invalid/app-https.insula" >/dev/null
+# The machine doesn't vouch for the server now. curl checks it itself against a root in its own
+# folder (HTTPS through Windows' calls still, the certificate handed over).
+R=$(launch ownroot); printf '%s\n' "$R" | head -3 | sed 's/^/    own root: /'
+check "with that root in its own folder curl checks the server itself and downloads the file" "1 $SUM 2" \
+    "$(has "$R" '^rc=0$') $(sum ownroot) $(gets)"
+R=$(launch stranger); printf '%s\n' "$R" | head -3 | sed 's/^/    a stranger as the root: /'
+check "with another root there it refuses, before any request" "1 0 2" \
+    "$(has "$R" '^rc=60$') $(size stranger) $(gets)"
+R=$(launch revoke); printf '%s\n' "$R" | head -3 | sed 's/^/    withdrawal asked for: /'
+check "asked whether the certificate was withdrawn, the answer is unknown and curl refuses" "1 0 2 1" \
+    "$(has "$R" '^rc=60$') $(size revoke) $(gets) $(has "$R" 'revocation status is unknown')"
+if [ $WANT = 25 ]; then
+    R=$(launch net); O=$(got "cat $P/net.out"); printf '%s\n' "$R" "$O" | head -7 | cut -c1-200 | sed 's/^/    .NET: /'
+    check "a .NET program with that root as its own checks the server and downloads the file" "1 1" \
+        "$(has "$R" '^rc=0$') $(has "$O" "^own: got $SUM")"
+    check "with another root, and by the machine's, which lack this one, it refuses" "1 1" \
+        "$(has "$O" '^stranger: refused, AuthenticationException') $(has "$O" '^machine: refused, AuthenticationException')"
+    check "and the server saw only the first of its three requests" 3 "$(gets)"
+fi
 D=$(got "dmesg | grep 'sysfil:.*denied'"); printf '%s\n' "$D" | grep . | sort | uniq -c | head -4 | sed 's/^/    /'
-check "every one of them was installed by the package daemon" 9 "$(grep -c '"answer":"done"' "$W/install.log")"
+check "every one of them was installed by the package daemon" $NAPPS "$(grep -c '"answer":"done"' "$W/install.log")"
 check "no call of any of them was refused by the filter" 0 "$(printf '%s' "$D" | grep -c denied)"
 
 # The key goes with the run. The search is tried first while the key is still there.
 keys() { got "find /var /tmp /atrium -type f -size -64k -print0 | xargs -0 grep -lF '$KEYLINE' | wc -l" | tr -d ' '; }
 K0=$(keys); PID=$(cat "$J/sshd.pid"); J0=$J; clean_host; clean_guest; wait "$PID" 2>/dev/null
 check "the guest holds no copy of the key any more, packed or not" "found 0 0" \
-    "$([ "${K0:-0}" -gt 0 ] && echo found) $(keys) $(got "ls -d $P/web $P/state $P/win /var/lib/atrium/apps/$IDP* 2>/dev/null | wc -l" | tr -d ' ')"
+    "$([ "${K0:-0}" -gt 0 ] && echo found) $(keys) $(got "ls -d $P/web $P/state $P/win $P/netwin /var/lib/atrium/apps/$IDP* 2>/dev/null | wc -l" | tr -d ' ')"
 check "and the SFTP server, its folder and its keys are gone from the host" "stopped 0" \
     "$(kill -0 "$PID" 2>/dev/null || echo stopped) $(ls -d "$J0" "$W/stage" "$W/stage.tgz" 2>/dev/null | wc -l)"
 gate_end
