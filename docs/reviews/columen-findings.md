@@ -7301,7 +7301,17 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   changed there was only the model's claim. Plants, all found: a wait forgiven, one that goes on not
   counted, the next thread owing the last one's, waits kept after a count, and for C-SC-13 a
   reserve in either place of a link and a Reply object left with the old context. The boot tests print the
-  longest such wait.
+  longest such wait: 0.08 ms under KVM on three cores (three boots at 7913420be, 259 of 259 and 145
+  of 145 twice), so within the bound of 0.15 ms there; it grows with the cores.
   Open (Low): what an entry waits for the lock itself is in the overrun but under the
   bound; with many cores that queue for it, it could be longer than the bound. Under KVM the mean is 0.04 µs with
   the few cores the tests have.
+- **C-SC-15 (Medium until shown, the reviewer's), built:** the word for what a call waited meant the count
+  it waited from while the wait ran, and the counts waited after. Read as the other it would be
+  a debt of the machine's whole time, or none. Two words now, and the kernel says `Corrupt`
+  where they do not fit (core spec §4u). Tests: a wait looked at five times is counted once (unit test); by single
+  steps beside the model, a thread stopped by another core in the middle of its call's wait, which owes what it had waited
+  and no more when the wait goes on, and the next thread on that core, which owes
+  the bound for a pause and nothing of the wait. The walks have the rest: calls that come back `Preempted` after a
+  wait, and other cores' interrupts in it. A core that waits takes no timer interrupt. Seven plants
+  found.

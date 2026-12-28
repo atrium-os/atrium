@@ -2241,24 +2241,27 @@ impl<M: Mem> Kernel<M> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 mod tests {
-    use super::CoreMemory;
+    use super::{cb, CoreMemory};
     use crate::check::Keys;
     use crate::kernel::{Boot, DeviceMemory, Kernel};
     use crate::mem::{ArrayMem, Phys};
 
-    /// The cores' blocks lie in no memory that an object is, or can be
-    /// made of: boot refuses a region that overlaps the untyped
-    /// memory, device memory, the root CNode or a header handed over.
-    #[test]
-    fn boot_refuses_blocks_that_overlap_anything() {
-        const BASE: u64 = 0x10_0000;
-        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
-        let devices = [DeviceMemory {
+    const BASE: u64 = 0x10_0000;
+
+    fn at(offset: u64) -> Phys {
+        Phys::new(BASE + offset).unwrap()
+    }
+
+    fn devices() -> [DeviceMemory; 1] {
+        [DeviceMemory {
             header: at(0x88c0),
             base: at(0x10000),
             bits: 14,
-        }];
-        let boot = |cores: u64| Boot {
+        }]
+    }
+
+    fn boot(devices: &[DeviceMemory], cores: u64) -> Boot<'_> {
+        Boot {
             root_header: at(0x8800),
             root_body: at(0x8000),
             root_slot_bits: 4,
@@ -2267,7 +2270,7 @@ mod tests {
             untyped_bits: 15,
             controls: None,
             sched_control: Some(at(0x8880)),
-            devices: &devices,
+            devices,
             cores: Some(CoreMemory {
                 base: at(cores),
                 cores: 2,
@@ -2280,18 +2283,53 @@ mod tests {
             groups: None,
             owned: &[],
             more: &[],
-        };
+        }
+    }
+
+    /// The cores' blocks lie in no memory that an object is, or can be
+    /// made of: boot refuses a region that overlaps the untyped
+    /// memory, device memory, the root CNode or a header handed over.
+    #[test]
+    fn boot_refuses_blocks_that_overlap_anything() {
+        let devices = devices();
         let keys = Keys::new(1, 2);
-        let try_at =
-            |cores: u64| Kernel::boot(ArrayMem::<5000>::new(at(0), 0), keys, boot(cores)).is_ok();
+        let try_at = |cores: u64| {
+            Kernel::boot(ArrayMem::<5000>::new(at(0), 0), keys, boot(&devices, cores)).is_ok()
+        };
         assert!(try_at(0x8900));
         // In the untyped memory, at its end, in the root CNode, on each
         // header, on the last word before the device memory and in it.
         for inside in [0, 0x7ff8, 0x8000, 0x87f8, 0x8800, 0x8840, 0x8880, 0x88c0] {
             assert!(!try_at(inside), "{inside:#x}");
         }
-        let words = boot(0).cores.unwrap().words();
+        let words = boot(&devices, 0).cores.unwrap().words();
         assert!(!try_at(0x10000 - 8 * words + 8));
         assert!(!try_at(0x10000));
+    }
+
+    /// What a core waited in a call is counted once, however often the
+    /// wait is looked at; a wait begins once and ends once, also at the
+    /// count nought; and one that would be longer than what is counted
+    /// with it is no debt but a fault (review finding C-SC-15).
+    #[test]
+    fn a_wait_is_counted_once_however_often_it_is_looked_at() {
+        let devices = devices();
+        let boot = boot(&devices, 0x8900);
+        let mem = ArrayMem::<5000>::new(at(0), 0);
+        let (mut k, _) = Kernel::boot(mem, Keys::new(1, 2), boot).unwrap();
+        let block = k.block(0).unwrap();
+        let waited = |k: &Kernel<_>| k.block_word(block, cb::WAITED).unwrap();
+        assert!(k.count_wait(block, false).is_err());
+        k.wait_begins(block).unwrap();
+        assert!(k.wait_begins(block).is_err());
+        for (now, sum) in [(0, 0), (30, 30), (30, 30), (70, 70)] {
+            k.advance(now);
+            k.count_wait(block, true).unwrap();
+            assert_eq!(waited(&k), sum);
+        }
+        k.advance(75);
+        k.count_wait(block, false).unwrap();
+        assert_eq!(waited(&k), 75);
+        assert!(k.count_wait(block, false).is_err());
     }
 }
