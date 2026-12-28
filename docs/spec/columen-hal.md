@@ -97,6 +97,12 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   faults of its family (SRSO, Retbleed) read at boot: mitigated by the microcode and
   settings above, or the boot is refused with the reason on the serial port. SMT stays
   as kernel spec §5.3 has it. What is still not claimed is in that section too.
+- **A program's number and the processor's guesses** (C-SP-1). An index out of a program's
+  registers is compared with its table's size, and a processor may read with it before it knows how
+  the comparison ends. So where the kernel turns such a number into a place (a slot of a CNode,
+  an entry of a page table, a core, a vector, a group of devices, a level) the index is also
+  cut by arithmetic (`within`, `columen-core/src/mem.rs`): a guess past the comparison reads the
+  table's first place and nothing else. A test holds that list of functions.
 - PAT: entry 3 is uncached, for device frames (C30-3); the model's `Mapping.uncached`
   selects it. The PAT MSR value is one constant, the same on every core.
 - arm64 is not designed here. The traits are meant to fit it (the `Hardware` trait has

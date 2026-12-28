@@ -55,7 +55,7 @@
 use crate::handle::{CapWord, Header, MapRecord};
 use crate::kernel::{Budget, GroupSet, Halt, Kernel, Progress, Stop};
 use crate::layout::{core_block as cb, slot, ADDRESS, MAX_CORES};
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use crate::object::Irq;
 use crate::object::TrapPage;
 use crate::pte;
@@ -397,12 +397,10 @@ impl<M: Mem> Kernel<M> {
     pub(crate) fn block(&self, core: u32) -> Result<Phys, Fault> {
         let bad = Fault::BadAddress(u64::from(core));
         let config = self.cores.ok_or(bad)?;
-        if core >= u32::from(config.cores) {
-            return Err(bad);
-        }
+        let core = within(u64::from(core), u64::from(config.cores)).ok_or(bad)?;
         config
             .block_words()
-            .checked_mul(u64::from(core))
+            .checked_mul(core)
             .and_then(|words| config.base.word(words))
             .ok_or(bad)
     }
@@ -640,10 +638,8 @@ impl<M: Mem> Kernel<M> {
         let block = self.block(core)?;
         let bad = Fault::BadAddress(u64::from(vector));
         let config = self.cores.ok_or(bad)?;
-        if vector >= config.vectors {
-            return Err(bad);
-        }
-        u64::from(vector)
+        within(u64::from(vector), u64::from(config.vectors))
+            .ok_or(bad)?
             .checked_mul(cb::VECTOR_WORDS)
             .and_then(|n| n.checked_add(config.first_vector()))
             .and_then(|n| block.word(n))
@@ -1621,6 +1617,11 @@ impl<M: Mem> Kernel<M> {
         let run = self.run_of(block)?.ok_or(corrupt)?;
         let space =
             Header::lookup(&self.mem, self.keys, run.space.0, run.space.1)?.ok_or(corrupt)?;
+        self.trapped(space, at, length)
+    }
+
+    /// The same for a program that runs in `space`.
+    pub(crate) fn trapped(&self, space: Header, at: u64, length: u64) -> Result<Trapped, Fault> {
         let Some(page) = space.trap_page(&self.mem)? else {
             return Ok(Trapped::Fault);
         };

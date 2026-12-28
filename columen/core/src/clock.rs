@@ -436,6 +436,31 @@ impl<M: Mem> Kernel<M> {
         self.thread_store(t, thread::TIMER, w)
     }
 
+    /// The core's own timer is set for `want`, one more than the count
+    /// or nought for none, if it is set for something else.
+    pub(crate) fn arm<H: Hardware>(
+        &mut self,
+        core: u32,
+        block: Phys,
+        want: u64,
+        hw: &mut H,
+    ) -> Result<(), Fault> {
+        if self.block_word(block, cb::ARMED)? == want {
+            return Ok(());
+        }
+        self.set_block_word(block, cb::ARMED, want)?;
+        // An interrupt of a timer set earlier may be on its way
+        // still: the earliest it was set for since it fired is what
+        // "early" is judged by.
+        let floor = self.block_word(block, cb::FLOOR)?;
+        if want != 0 && (floor == 0 || want < floor) {
+            self.set_block_word(block, cb::FLOOR, want)?;
+            self.set_block_word(block, cb::FLOOR_SET, self.time)?;
+        }
+        hw.timer(core, want.checked_sub(1));
+        Ok(())
+    }
+
     /// The end of everything a core does under the lock, for the
     /// timers: the core that was in the kernel and leaves it sets
     /// its own for the earliest deadline it keeps, and every other
@@ -458,17 +483,8 @@ impl<M: Mem> Kernel<M> {
             if actor == Some(core) {
                 // A core that stays in the kernel, waiting in its
                 // call for the others, sets its timer when it leaves.
-                if armed != want && !self.has_record(block)? {
-                    self.set_block_word(block, cb::ARMED, want)?;
-                    // An interrupt of a timer set earlier may be on
-                    // its way still: the earliest it was set for
-                    // since it fired is what "early" is judged by.
-                    let floor = self.block_word(block, cb::FLOOR)?;
-                    if want != 0 && (floor == 0 || want < floor) {
-                        self.set_block_word(block, cb::FLOOR, want)?;
-                        self.set_block_word(block, cb::FLOOR_SET, self.time)?;
-                    }
-                    hw.timer(core, want.checked_sub(1));
+                if !self.has_record(block)? {
+                    self.arm(core, block, want, hw)?;
                 }
             } else if want != 0 && (armed == 0 || want < armed) && !self.has_record(block)? {
                 retime |= 1u64
@@ -693,7 +709,7 @@ impl<M: Mem> Kernel<M> {
 
     /// What the core's thread has run since the core last counted,
     /// less what was left out.
-    fn run_since(&self, block: Phys) -> Result<u64, Fault> {
+    pub(crate) fn run_since(&self, block: Phys) -> Result<u64, Fault> {
         let since = self.block_word(block, cb::SINCE)?;
         let spent = self.block_word(block, cb::UNCOUNTED)?;
         Ok(self.time.saturating_sub(since).saturating_sub(spent))
@@ -938,6 +954,20 @@ impl<M: Mem> Kernel<M> {
         self.period_begins(s, if over { self.time } else { from }, period)
     }
 
+    /// `used` counts more were run on the SchedContext, ever.
+    fn ran_more(&mut self, s: Header, used: u64) -> Result<(), Fault> {
+        let ran = self.sched_load(s, sched::RAN)?.saturating_add(used);
+        self.sched_store(s, sched::RAN, ran)
+    }
+
+    /// `used` counts of a budget that has more than that left.
+    pub(crate) fn spend(&mut self, s: Header, used: u64) -> Result<(), Fault> {
+        self.ran_more(s, used)?;
+        let left = self.sched_load(s, sched::LEFT)?;
+        let left = left.checked_sub(used).filter(|left| *left != 0);
+        self.sched_store(s, sched::LEFT, left.ok_or(Fault::Corrupt(s.at()))?)
+    }
+
     /// A core ran a thread for `used` counts on the SchedContext it
     /// read when it took the thread, whatever the thread is bound to
     /// by now (review finding C-B-2). The counts are taken from what
@@ -962,8 +992,7 @@ impl<M: Mem> Kernel<M> {
         if s.kind(&self.mem)? != ObjectType::SchedContext {
             return Ok(false);
         }
-        let ran = self.sched_load(s, sched::RAN)?.saturating_add(used);
-        self.sched_store(s, sched::RAN, ran)?;
+        self.ran_more(s, used)?;
         // A budget of nought: its time was taken while the thread ran.
         let Some((_, period)) = self.slice_of(s)?.filter(|(budget, _)| *budget != 0) else {
             return Ok(false);

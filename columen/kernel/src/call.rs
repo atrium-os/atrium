@@ -18,11 +18,11 @@ use columen_abi::x86_64::OUTSIDE_ERROR;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
 use columen_abi::{
     buffer, fault, pair, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
-    Transfer, Trap, FAULT_REPORT,
+    Transfer, Trap, FAULT_REPORT, REGISTER_WORDS,
 };
 use columen_core::{
-    Accept, Answered, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach,
-    SlotName, Stop, Trapped,
+    Accept, Answered, Fault, Give, Hardware, Header, Kernel, Mem, NotShort, Progress, Ran, Reach,
+    Short, SlotName, Stop, Trapped,
 };
 use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
@@ -62,6 +62,15 @@ pub trait Enters: Hardware {
     fn steps(&self) -> u32 {
         STEPS
     }
+    /// Whether the usual call and the usual answer are made on the
+    /// short path (core spec §4v). Only a test's hardware says no, to
+    /// see what the general path makes of the same.
+    fn short_paths(&self) -> bool {
+        true
+    }
+    /// A `Call` or a `ReplyRecv` was made on the short path, or was
+    /// not, and why: for a test image to count.
+    fn went_short(&mut self, _: Result<&Short, NotShort>) {}
 }
 
 impl<C: Cpu> Enters for Machine<C> {
@@ -817,18 +826,7 @@ fn taken<M: Mem>(k: &Kernel<M>, thread: Header) -> Result<([SlotAddr; CAPS], usi
         let word = k.buffer_word(thread, at)?.ok_or(Error::NotConfigured)?;
         *slot = SlotAddr::from_raw(word);
     }
-    let mut kinds = Kinds::NONE;
-    for kind in (0..=u8::MAX).filter_map(ObjectType::from_raw) {
-        if taking.kind(kind) {
-            kinds = kinds.with(kind);
-        }
-    }
-    let accept = Accept {
-        moved: taking.given(),
-        owner: taking.owner(),
-        kinds,
-    };
-    Ok((slots, count, accept))
+    Ok((slots, count, Accept::said(taking)))
 }
 
 /// [`given`], with each slot looked up from the thread's root CNode
@@ -1194,6 +1192,9 @@ pub fn entered<M: Mem, H: Enters>(
     let Some(registers) = hw.registers_mut().map(|r| *r) else {
         return Ok(Went::Unbuilt("a call with no registers of the caller"));
     };
+    if hw.short_paths() && short(k, hw, core, at, &registers)? {
+        return Ok(Went::Back);
+    }
     let mut judged = Trapped::Call;
     let (mut unknown, mut yields, mut answered, mut late) = (None, false, None, None);
     let mut word = None;
@@ -1233,6 +1234,57 @@ pub fn entered<M: Mem, H: Enters>(
         Ok(Ran::Waiting) => waited(k, hw, core, cores, pending),
         ran => answer(k, hw, core, ran, pending),
     }
+}
+
+/// The usual `Call` and `ReplyRecv`, on the kernel proper's short path
+/// (core spec §4v): `false`, with nothing changed, if this trap is
+/// neither, and the general path makes it. A `true` leaves the core
+/// with the thread that was called or answered.
+fn short<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    core: u32,
+    at: u64,
+    r: &Registers,
+) -> Result<bool, Fault> {
+    let calls = match Trap::from_raw(register(r, TRAP)) {
+        Some(Trap::Call) => true,
+        Some(Trap::ReplyRecv) => false,
+        _ => return Ok(false),
+    };
+    let usual = MessageInfo::from_raw(register(r, INFO)).filter(|info| {
+        info.caps() == 0
+            && info.words() <= REGISTER_WORDS
+            && register(r, TIMEOUT) == columen_abi::FOREVER
+    });
+    let looked = match usual {
+        None => Err(NotShort::Message),
+        Some(info) => {
+            let trap = (at, CALL_LENGTH);
+            let name = SlotAddr::from_raw(register(r, CAPABILITY));
+            if calls {
+                k.short_call(core, trap, name)
+            } else {
+                k.short_answer(core, trap, (SlotAddr::from_raw(register(r, SECOND)), name))
+            }
+            .map(|c| (c, carried(info, r)))
+        }
+    };
+    hw.went_short(looked.as_ref().map(|(c, _)| c).map_err(|why| *why));
+    let Ok((c, message)) = looked else {
+        return Ok(false);
+    };
+    // The call was made: said where its number was, before the
+    // registers leave the core with the thread. How it ends is said
+    // there when the thread goes on.
+    let status = hw
+        .registers_mut()
+        .and_then(|r| r.general.get_mut(usize::from(TRAP.raw())));
+    if let Some(word) = status {
+        *word = 0;
+    }
+    k.short_go(hw, &c, message)?;
+    Ok(true)
 }
 
 /// Where an interrupt that the kernel has handled leaves the core.

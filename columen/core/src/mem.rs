@@ -3,6 +3,30 @@
 use crate::kernel::Owned;
 use crate::layout::MAX_PHYS_BITS;
 
+/// `index`, if it is below `size`; and where the processor only
+/// guesses that it is, nought.
+///
+/// A processor goes on past a comparison before it knows how that ends.
+/// An index out of a program's registers that is beyond its table would
+/// then be read with all the same, and what is found there, which may
+/// be anything of the direct map, leaves its trace in the caches
+/// (review finding C-SP-1). So the index is also cut by arithmetic,
+/// which nothing guesses at: all its bits stay if `index - size` is
+/// below nought, and none otherwise. Every place in a table that a
+/// program can choose is made here.
+#[inline]
+pub(crate) fn within(index: u64, size: u64) -> Option<u64> {
+    if index >= size {
+        return None;
+    }
+    // The compiler knows the comparison's outcome here and would leave
+    // the cut out; it does not know this copy of the size. Sizes are
+    // far below 2^63, so the top bit is the sign.
+    let size = core::hint::black_box(size);
+    let below = index.wrapping_sub(size) >> 63;
+    Some(index & 0u64.wrapping_sub(below))
+}
+
 /// The address of an aligned 64-bit word of physical memory.
 ///
 /// Having one says nothing about what is there: it is a number that
@@ -236,7 +260,31 @@ impl<M: Mem> Mem for Fenced<'_, M> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{ArrayMem, Fault, Fenced, Mem, Owned, Phys};
+    use super::{within, ArrayMem, Fault, Fenced, Mem, Owned, Phys};
+
+    /// An index below the size is itself, any other is none: the cut
+    /// that is there for the processor's guesses takes nothing from
+    /// an index that is good.
+    #[test]
+    fn an_index_is_whole_inside_its_table_and_none_outside() {
+        for size in [0, 1, 2, 3, 64, 512, 1 << 14, 1 << 32] {
+            for index in [
+                0,
+                1,
+                2,
+                63,
+                64,
+                511,
+                512,
+                (1 << 14) - 1,
+                1 << 14,
+                u64::MAX >> 1,
+                u64::MAX,
+            ] {
+                assert_eq!(within(index, size), (index < size).then_some(index));
+            }
+        }
+    }
 
     /// The kernel's own ranges are not memory to the kernel proper:
     /// reading, writing and zeroing are refused for every word of

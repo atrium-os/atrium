@@ -32,7 +32,7 @@ use crate::kernel::PAGE_BITS;
 use crate::layout::{
     handler, header, slot, thread, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS,
 };
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use columen_abi::{Access, ObjectType, Rights, MAX_FRAME_BITS};
 
 #[inline]
@@ -477,14 +477,14 @@ impl SlotAt {
             ObjectType::IrqHandler => u64::from(handler::SLOTS),
             _ => return Err(corrupt),
         };
-        if u64::from(index) >= slots {
+        let Some(index) = within(u64::from(index), slots) else {
             return Ok(None);
-        }
+        };
         let body = cnode.body(m)?;
         if !body.aligned(u32::from(SLOT_BITS)) {
             return Err(corrupt);
         }
-        u64::from(index)
+        index
             .checked_mul(SLOT_WORDS)
             .and_then(|words| body.word(words))
             .map(|at| Some(SlotAt(at)))

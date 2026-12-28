@@ -1617,7 +1617,7 @@ That is why a plant that charges the bound context changes nothing.
   is said for a wait that begins twice or ends without having begun, for a core that takes a
   thread while it waits, and for more waited than the time that is counted with it.
 
-## 4v. Decision C-D9 (proposed, not built): the short path of a call and its answer
+## 4v. Decision C-D9 (agreed with the reviewer, being built): the short path of a call and its answer
 
 **Why.** A switch between two cells costs 18 µs under KVM; 6 of them are the predictor barrier
 and what it leaves cold, and most of the rest is 46 KiB of kernel code met cold (hardware layer
@@ -1630,6 +1630,9 @@ two parts. The first only reads: it answers "not this one" at the first thing th
 usual case, and the trap goes on to the general path as if nothing had been asked. The second
 only writes, and can fail only as a fault of the kernel. There is no third state: a short path
 that has written has made the whole call.
+
+**Where it begins.** After what every trap is asked first: whether the counter stands, whether the
+address of the trap is one the program may trap from, whether the thread still runs. It replaces none of that.
 
 **The usual case**, all of it, or it is "not this one":
 
@@ -1647,11 +1650,16 @@ that has written has made the whole call.
    is held at the end of a budget, and the budget of each that is counted has more left than was run.
 6. No thread is ready on this core at the level of the one that goes on, or above it. So the general
    path would take that thread next, and no fairness is given up.
-7. Neither thread is being stopped, revoked under or moved, and the revoke of neither is under way.
+7. Neither thread is being stopped or moved, and the revoke of neither is under way. The endpoint, the
+   Reply object and the address space the core goes to are live, none is being taken back or
+   destroyed, and none is held by a record.
+8. The general path would write nothing into a message buffer for this message.
 
 **What it keeps.** Every header, slot and link it uses is proven as the general path proves it,
 and memory is reached through `Mem` alone. No rule of the kernel is checked less; there are only
-fewer questions, because each answer but one leaves the path.
+fewer questions, because each answer but one leaves the path. A number out of a register reaches a
+table through the same function as on the general path, the one that cuts it (hardware layer spec,
+§3, C-SP-1): the first part reads before anything is decided, on every call.
 
 **How it is checked.** The claim is one sentence: *where the short path answers, all of the
 kernel's memory, every register it writes and everything it tells the hardware are, word for word,
@@ -1661,14 +1669,22 @@ what the general path would have made of the same state.* That is tested as it i
   state, with the short path and without it, and the two memories are compared whole. The
   model is compared with the result as before. A walk fails that never took the short path, and
   one that never declined for each of the conditions above.
+- In that comparison the clock moves on at each time it is read, so a path that reads it once more or
+  at another moment differs; and what the hardware is told is compared in its order.
 - The first part is given memory that cannot be written (`&self`), so "not this one" has changed
-  nothing by its type.
+  nothing by its type. That a store in it does not compile is one of the plants.
 - Each condition is taken out in turn (a plant), and a walk must notice.
 - The image's boot test runs with the short path; a build without it runs the same tests.
 
+- How often each condition sent a call away is counted, and the test image prints it: that says
+  whether the case is drawn too narrowly for real programs.
+- This is a test and not a proof. If the Verus proofs reach this code, what is owed is: the short path
+  refines the general one.
+
 **When it stays.** It is a second way to do one thing, which is a cost for good. It stays only if
 it takes a quarter or more off a switch between two cells under KVM, measured in turn with a build
-without it, as C-D8 was. Otherwise it is dropped and the measurement kept.
+without it, as C-D8 was, and its code is counted beside it (bytes, and cache lines met), so the reason
+is seen and not only the time. Otherwise it is dropped and the measurement kept.
 
 ## 5. Order of building
 

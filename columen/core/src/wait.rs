@@ -39,7 +39,7 @@ use crate::kernel::{has, Halt, Kernel, Progress, SlotName, Stop};
 use crate::layout::thread;
 use crate::mem::{Fault, Mem};
 use crate::object::Waiting;
-use columen_abi::{Error, ObjectType, Rights, SlotAddr};
+use columen_abi::{Error, ObjectType, Rights, SlotAddr, Taking};
 
 /// How many capabilities one message carries at most.
 pub const MAX_MESSAGE_CAPS: usize = 3;
@@ -99,6 +99,18 @@ impl Kinds {
     pub const NONE: Kinds = Kinds(0);
     /// Every kind.
     pub const ALL: Kinds = Kinds((1 << KIND_BITS) - 1);
+
+    /// A bit for each kind of object there is.
+    const KNOWN: u64 = {
+        let (mut known, mut n) = (0, 0u8);
+        while n < u8::MAX {
+            if let Some(kind) = ObjectType::from_raw(n) {
+                known |= Kinds::bit(kind);
+            }
+            n = n.wrapping_add(1);
+        }
+        known
+    };
 
     const fn bit(kind: ObjectType) -> u64 {
         let n = u32::from_le_bytes([kind.raw(), 0, 0, 0]);
@@ -162,6 +174,24 @@ impl Accept {
             .without(ObjectType::CNode)
             .without(ObjectType::Endpoint),
     };
+
+    /// What a thread's message buffer says it accepts.
+    #[must_use]
+    pub const fn said(taking: Taking) -> Accept {
+        Accept {
+            moved: taking.given(),
+            owner: taking.owner(),
+            kinds: Kinds((taking.raw() >> 8) & Kinds::KNOWN),
+        }
+    }
+
+    /// The word a wait keeps it in, with no slot named to receive.
+    pub(crate) fn word(self) -> Option<u64> {
+        thread::ACCEPT_MOVED
+            .set(0, u64::from(self.moved))
+            .and_then(|w| thread::ACCEPT_OWNER.set(w, u64::from(self.owner)))
+            .and_then(|w| thread::ACCEPT_KINDS.set(w, self.kinds.0))
+    }
 
     fn takes(self, rights: Rights, kind: ObjectType, give: Give) -> bool {
         let moved = give == Give::Move;
@@ -370,11 +400,9 @@ impl<M: Mem> Kernel<M> {
                 slot.map_or(0, SlotAddr::raw),
             )?;
         }
-        let word = thread::INTO_NAMED
-            .set(0, named)
-            .and_then(|w| thread::ACCEPT_MOVED.set(w, u64::from(accept.moved)))
-            .and_then(|w| thread::ACCEPT_OWNER.set(w, u64::from(accept.owner)))
-            .and_then(|w| thread::ACCEPT_KINDS.set(w, accept.kinds.0))
+        let word = accept
+            .word()
+            .and_then(|w| thread::INTO_NAMED.set(w, named))
             .ok_or(corrupt)?;
         self.thread_store(t, thread::WAIT_ACCEPT, word)
     }
@@ -580,7 +608,7 @@ impl<M: Mem> Kernel<M> {
         t.set_untold(&mut self.mem, answered)
     }
 
-    fn set_heard(&mut self, t: Header, heard: bool) -> Result<(), Fault> {
+    pub(crate) fn set_heard(&mut self, t: Header, heard: bool) -> Result<(), Fault> {
         let word = self.thread_load(t, thread::FAULTS)?;
         let word = thread::HEARD
             .set(word, u64::from(heard))

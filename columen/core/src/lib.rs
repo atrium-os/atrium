@@ -44,6 +44,7 @@ mod pte;
 mod rank;
 mod ready;
 mod second;
+mod short;
 mod tables;
 mod threads;
 mod tree;
@@ -83,4 +84,5 @@ pub use ready::MOST_STOOD_DOWN;
 /// that this is `false`.
 pub const FREE_DISPATCH: bool = cfg!(any(test, feature = "free-dispatch"));
 pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
+pub use short::{NotShort, Short};
 pub use wait::{Accept, Answered, Give, Kinds, Message, Names, MAX_MESSAGE_CAPS, MESSAGE_WORDS};

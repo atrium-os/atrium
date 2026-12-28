@@ -4311,6 +4311,265 @@ struct Hw {
     steps: u32,
 }
 
+/// What the hardware of one core is told in one entry, in order: for
+/// the comparison of the short path with the general one. The clock
+/// moves on each time it is read, so a path that reads it once more
+/// or later is another.
+#[derive(Clone, PartialEq, Debug)]
+struct Heard {
+    short: bool,
+    now: std::cell::Cell<u64>,
+    registers: Option<columen_hal::registers::Registers>,
+    all: Vec<Tell>,
+    went: Option<Result<String, columen_core::NotShort>>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Tell {
+    Root(u32, Option<u64>),
+    Load(u32, u64),
+    Unload(u32, Option<u64>, Option<columen_hal::registers::Registers>),
+    Deliver(
+        (u32, u64),
+        Result<u64, columen_abi::Error>,
+        columen_core::Answered,
+        Option<columen_core::Message>,
+    ),
+    Timer(u32, Option<u64>),
+    Cores(&'static str, u64),
+    /// What a call with nothing taken away never tells.
+    Other(&'static str),
+}
+
+impl Hardware for Heard {
+    fn interrupt(&mut self, cores: u64) {
+        self.all.push(Tell::Cores("interrupt", cores));
+    }
+    fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {
+        self.all.push(Tell::Other("forget"));
+    }
+    fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {
+        self.all.push(Tell::Other("forget space"));
+    }
+    fn device_forget<M: Mem>(
+        &mut self,
+        _: &M,
+        _: Header,
+        _: &columen_core::GroupSet,
+        _: u64,
+        _: u8,
+    ) {
+        self.all.push(Tell::Other("device forget"));
+    }
+    fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &columen_core::GroupSet) {
+        self.all.push(Tell::Other("device forget domain"));
+    }
+    fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {
+        self.all.push(Tell::Other("device set"));
+    }
+    fn device_wait(&mut self, _: u64) {
+        self.all.push(Tell::Other("device wait"));
+    }
+    fn load_root<M: Mem>(&mut self, _: &M, core: u32, root: Option<Header>) {
+        self.all.push(Tell::Root(core, root.map(|r| r.at().raw())));
+    }
+    fn load_registers<M: Mem>(&mut self, _: &M, core: u32, thread: Header) {
+        self.registers = None;
+        self.all.push(Tell::Load(core, thread.at().raw()));
+    }
+    fn unload_registers<M: Mem>(&mut self, _: &M, core: u32, into: Option<Header>) {
+        let general = self.registers.take();
+        self.all
+            .push(Tell::Unload(core, into.map(|t| t.at().raw()), general));
+    }
+    fn wake(&mut self, cores: u64) {
+        self.all.push(Tell::Cores("wake", cores));
+    }
+    fn deliver<M: Mem>(
+        &mut self,
+        mem: &M,
+        core: u32,
+        thread: Header,
+        answer: Result<u64, columen_abi::Error>,
+    ) {
+        self.all.push(Tell::Deliver(
+            (core, thread.at().raw()),
+            answer,
+            thread.untold(mem).unwrap(),
+            thread.message(mem).unwrap(),
+        ));
+    }
+    fn timer(&mut self, core: u32, at: Option<u64>) {
+        self.all.push(Tell::Timer(core, at));
+    }
+    fn retime(&mut self, cores: u64) {
+        self.all.push(Tell::Cores("retime", cores));
+    }
+    fn registers_ok(_: &[u64]) -> bool {
+        true
+    }
+    fn irq_set(&mut self, _: &columen_core::Irq, _: bool) {
+        self.all.push(Tell::Other("irq set"));
+    }
+    fn irq_forget(&mut self, _: &columen_core::Irq) {
+        self.all.push(Tell::Other("irq forget"));
+    }
+}
+
+impl columen_kernel::call::Enters for Heard {
+    fn time(&self) -> u64 {
+        let now = self.now.get();
+        self.now.set(now + 1);
+        now
+    }
+    fn counter_stands(&mut self) -> bool {
+        true
+    }
+    fn registers_mut(&mut self) -> Option<&mut columen_hal::registers::Registers> {
+        self.registers.as_mut()
+    }
+    fn handled(&mut self) {
+        self.all.push(Tell::Other("handled"));
+    }
+    fn path_stands(&mut self, _: u16) -> bool {
+        true
+    }
+    fn answered(&self) -> u64 {
+        0
+    }
+    fn steps(&self) -> u32 {
+        4
+    }
+    fn short_paths(&self) -> bool {
+        self.short
+    }
+    fn went_short(&mut self, went: Result<&columen_core::Short, columen_core::NotShort>) {
+        self.went = Some(went.map(|c| format!("{c:?}")));
+    }
+}
+
+/// How many forms of the short path the walks count.
+const SHORT_FORMS: usize = 10;
+
+/// How the traps that are a `Call` or a `ReplyRecv` went in this
+/// thread's walks: made on the short path, by the forms it has; or
+/// not, by why.
+#[derive(Default, Debug, Clone)]
+struct ShortSeen {
+    forms: std::collections::BTreeMap<&'static str, u64>,
+    not: [u64; columen_core::NotShort::COUNT],
+}
+
+std::thread_local! {
+    static SHORT_SEEN: std::cell::RefCell<ShortSeen> = std::cell::RefCell::default();
+}
+
+/// The trap that `core` is about to make, made on two copies of the
+/// kernel, one that may take the short path (core spec §4v) and one
+/// that may not. Where the short path is taken the two are the same
+/// after it in every word of the memory, in the kernel itself, in
+/// what the hardware was told and in its order.
+fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Registers) {
+    use columen_abi::{x86_64::TRAP, Trap};
+    let trap = Trap::from_raw(registers.general[usize::from(TRAP.raw())]);
+    let calls = match trap {
+        Some(Trap::Call) => true,
+        Some(Trap::ReplyRecv) => false,
+        _ => return,
+    };
+    let made = |short: bool| {
+        let mut k = Box::new(kernel.clone());
+        let mut told = Heard {
+            short,
+            // Some time went by since the kernel last looked.
+            now: std::cell::Cell::new(kernel.now() + 3),
+            registers: Some(registers),
+            all: Vec::new(),
+            went: None,
+        };
+        let went = columen_kernel::call::entered(
+            &mut k,
+            &mut told,
+            core,
+            CORES as u32,
+            columen_kernel::trap::Entry::Call,
+            |_, _| false,
+        );
+        (k, told, format!("{went:?}"))
+    };
+    let (one, told, went) = made(true);
+    let Some(how) = told.went.clone() else {
+        return;
+    };
+    SHORT_SEEN.with_borrow_mut(|seen| match &how {
+        Ok(form) => {
+            let forms: [(&str, bool); SHORT_FORMS] = [
+                ("a call", calls),
+                ("a call that lends", form.contains("lends: true")),
+                ("a call from above", form.contains("below: true")),
+                (
+                    "a call to a listener",
+                    calls && form.contains("listens: Some"),
+                ),
+                ("an answer", !calls),
+                ("an answer on lent time", form.contains("lent: true")),
+                ("an answer with a reserve", form.contains("reserve: Some")),
+                (
+                    "an answer of a listener",
+                    !calls && form.contains("listens: Some"),
+                ),
+                ("time without an end", form.contains("counted: None")),
+                ("time with an end", form.contains("counted: Some")),
+            ];
+            for (form, _) in forms.into_iter().filter(|(_, is)| *is) {
+                *seen.forms.entry(form).or_default() += 1;
+            }
+        }
+        Err(why) => {
+            let place = columen_core::NotShort::ALL.iter().position(|w| w == why);
+            seen.not[place.unwrap()] += 1;
+        }
+    });
+    if how.is_err() {
+        return;
+    }
+    let (other, mut plain, went_other) = made(false);
+    plain.went = told.went.clone();
+    plain.short = told.short;
+    // Another core whose timer is late was asked to set it before this
+    // entry and has not come to it: the general path asks again at
+    // every entry, the short one leaves it at that.
+    let late = (0..CORES as u32).filter(|c| *c != core).fold(0, |all, c| {
+        let (want, armed) = (kernel.wants(c).unwrap(), kernel.armed(c).unwrap());
+        let late = want.is_some_and(|w| armed.is_none_or(|a| w < a));
+        all | u64::from(late) << c
+    });
+    if plain.all.last() == Some(&Tell::Cores("retime", late)) && told.all.last() != plain.all.last()
+    {
+        plain.all.pop();
+    }
+    assert_eq!(went, went_other);
+    assert_eq!(told, plain, "what the hardware is told, {trap:?}");
+    if one != other {
+        let base = Phys::new(BASE).unwrap();
+        for n in 0..WORDS as u64 {
+            let at = base.word(n).unwrap();
+            let (a, b) = (one.mem().load(at), other.mem().load(at));
+            if a != b {
+                println!("{:#x}: short {a:x?}, general {b:x?}", at.raw());
+            }
+        }
+        // And what the kernel holds beside its memory.
+        let beside = |k: &K| {
+            let all = format!("{k:?}");
+            all[all.find(" keys: ").unwrap_or(0)..].to_owned()
+        };
+        println!("short {}", beside(&one));
+        println!("general {}", beside(&other));
+        panic!("the short path of {trap:?} leaves another kernel");
+    }
+}
+
 /// What the trap code asks of a core's hardware. The registers of
 /// the thread that entered are the hardware layer's own machine's,
 /// which is told everything the kernel says here.
@@ -6122,6 +6381,7 @@ impl World {
         cored.said = columen_core::Answered::Whole;
         cored.hw.told_answered.clear();
         trap_seen(0);
+        both_paths(&self.kernel, core as u32, r);
         let went = entry("a trap", || {
             columen_kernel::call::entered(
                 &mut self.kernel,
@@ -18878,6 +19138,37 @@ fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
     );
 }
 
+/// The short path beside the general one (core spec §4v): walks whose
+/// calls are mostly the usual ones, in every world the walks know.
+/// Every form the short path has is taken, and each reason not to
+/// take it is met; `both_paths` compares the two.
+#[test]
+fn usual_calls_made_as_traps_go_alike_on_both_paths() {
+    BY_TRAPS.set(true);
+    USUAL.set(true);
+    for (longs, bound, passive, reserves) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, true, true),
+    ] {
+        deadline_walk(longs, false, bound, (passive, reserves));
+    }
+    // And with levels, where a caller may stand above its server and
+    // a thread that is ready before the one a call would go on with.
+    LEVELS_TOO.set(true);
+    deadline_walk(false, false, false, (true, false));
+    let seen = SHORT_SEEN.with_borrow(Clone::clone);
+    println!("short {seen:?}");
+    if std::env::var_os("COLUMEN_WORLD").is_none() {
+        assert_eq!(seen.forms.len(), SHORT_FORMS, "a form is not met");
+        // The last is a kernel whose own state is wrong.
+        let (odd, not) = seen.not.split_last().unwrap();
+        assert!(not.iter().all(|n| *n > 0) && *odd == 0, "{seen:?}");
+    }
+}
+
 /// The walk with receivers bound to a notification, by traps: the
 /// receives, the waits and the signals are traps.
 #[test]
@@ -18981,6 +19272,9 @@ const FAULT_AT: u64 = 0x1234_5000;
 const FAULT_ERROR: u64 = 4;
 
 thread_local! {
+    /// Whether the walk's calls are mostly the usual ones, which the
+    /// short path makes: by names in the root CNode, with no deadline.
+    static USUAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the walk with long messages also makes the calls that
     /// carry capabilities.
     static CAPS_TOO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -20009,7 +20303,11 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     };
     // Where time is lent, worlds more in which it has budgets that are
     // run out and run past, on lent time and on reserves as well.
-    let budgets = if passive { (worlds / 3).max(9) } else { 0 };
+    let budgets = if passive || USUAL.get() {
+        (worlds / 3).max(9)
+    } else {
+        0
+    };
     for seed in (1..=worlds + more + budgets).filter(|s| only.is_none_or(|o| o == *s)) {
         let less = seed > worlds && seed <= worlds + more;
         let budgeted = seed > worlds + more || PAIRS_TOO.get();
@@ -20053,7 +20351,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         // the endpoint and a Reply object the world has in its root
         // CNode, and the three slots stay free for what travels.
         let caps = CAPS_TOO.get();
-        let free = if caps {
+        let usual = USUAL.get();
+        let free = if caps || usual {
             [slot(b, 0), slot(b, 1), near[near.len() - 1]]
         } else {
             [far[0], far[1], near[near.len() - 1]]
@@ -20074,6 +20373,14 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         }
         if caps {
             made.clear();
+        }
+        // The usual calls use the endpoint and the Reply object of the
+        // world's root as well, and a Reply object that is made.
+        if usual {
+            made = vec![(Kind::Reply, vec![free[2]])];
+            if bound {
+                made.clear();
+            }
         }
         // One notification, which the walk's waits and signals then
         // do find, most of the time.
@@ -20618,6 +20925,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
             } else if rng.chance(45) && !w.cored().joined.is_waiting(core) {
                 let now = w.model.now();
                 let soon = |rng: &mut Rng| match rng.below(10) {
+                    _ if usual && rng.chance(85) => u64::MAX,
                     0 => 0,
                     1 => u64::MAX,
                     _ => now + rng.below(6) as u64,
@@ -20625,7 +20933,18 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                 // Where callers wait, a receive only looks more often
                 // than not: one that cannot be met is sent away by a
                 // receive that then has nobody.
-                let op = match rng.below(10) {
+                // A server that has a caller most often answers and
+                // receives in one, where the calls are the usual ones.
+                let serves = usual
+                    && w.cored().joined.running(core).is_some_and(|t| {
+                        let time = w.model.sched_of(t);
+                        time.is_some_and(|sc| w.model.lent_of(sc).is_some())
+                    });
+                let roll = match rng.below(10) {
+                    _ if serves && rng.chance(60) => 8,
+                    n => n,
+                };
+                let op = match roll {
                     0..=3 if hidden != 2 => Op::CallUntil(ep, soon(&mut rng)),
                     0..=7 => {
                         let reply = through(replies[rng.below(2)]);
@@ -20644,7 +20963,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     // as a server makes them.
                     // Mostly through a Reply object that holds a
                     // caller, where there is one.
-                    8 | 9 if passive || rng.chance(50) => {
+                    8 | 9 if passive || usual || rng.chance(50) => {
                         let holds = |r: &&SlotRef| {
                             let cap = w.model.slot_view(**r).ok().and_then(|v| v.cap);
                             cap.is_some_and(|c| w.model.held_by(c.obj).is_some())
@@ -20848,6 +21167,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     if only.is_none() {
         ran_together(25);
     }
+    // What the walk of the usual calls is to meet its test says.
+    let whole = only.is_none() && !USUAL.get();
     if only.is_none() && passive && !reserves {
         assert!(
             lent.0 > 0
@@ -20861,33 +21182,33 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         );
     }
     // (With faults the walk spends its steps on those.)
-    if only.is_none() && reserves && !faults {
+    if whole && reserves && !faults {
         assert!(
             reserve.0 > 0 && reserve.1.iter().all(|n| *n > 0) && lent.0 > 0,
             "{reserve:?} {lent:?}"
         );
     }
-    if only.is_none() && bound {
+    if whole && bound {
         assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");
         assert!(heard.0 > 0 && heard.1 > 0 && heard.2 > 0, "{heard:?}");
         assert!(heard.3 > 0 && heard.4 > 0 && heard.5 > 0, "{heard:?}");
     }
-    if only.is_none() && faults && passive {
+    if whole && faults && passive {
         let [on_lent, lent_on, reserved, elsewhere, here, timed] = fault_lent;
         assert!(on_lent > 0 && lent_on > 0 && here > 0, "{fault_lent:?}");
         assert!(!reserves || reserved > 0, "{fault_lent:?}");
         assert_eq!(elsewhere, 0, "{fault_lent:?}");
         assert!(reserves || timed > 0, "{fault_lent:?}");
     }
-    if only.is_none() && faults {
+    if whole && faults {
         assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
         assert!(gave_up > 0 && forgot > 0, "{gave_up} {forgot}");
     }
-    if only.is_none() && CAPS_TOO.get() {
+    if whole && CAPS_TOO.get() {
         assert!(answered_with.iter().all(|n| *n > 0), "{answered_with:?}");
     }
     // (With capabilities the walk spends its steps on those.)
-    if only.is_none() && longs && !CAPS_TOO.get() {
+    if whole && longs && !CAPS_TOO.get() {
         assert!(2 * long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
@@ -20896,19 +21217,19 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     }
     // Every walk answers and receives in one; with passive servers one
     // of them then waits with no time of its own.
-    if only.is_none() {
+    if whole {
         assert!(both.0 > 0 && both.1 > 0, "{both:?}");
         // (The walk with faults spends its steps on those.)
         assert!(!passive || faults || both.2 > 0, "{both:?}");
     }
     // (The walk with a notification has no Reply object to spare.)
     // (Nor does the walk with faults come to it every time.)
-    if only.is_none() && !bound && !faults && !CAPS_TOO.get() {
+    if whole && !bound && !faults && !CAPS_TOO.get() {
         assert!(looked > 0, "no receive that only looked sent a caller away");
     }
     // (The walk with faults spends its steps on those: the two
     // walks before it are held to these counts.)
-    if only.is_none() && !faults && !bound && !passive && !CAPS_TOO.get() {
+    if whole && !faults && !bound && !passive && !CAPS_TOO.get() {
         // Answers reached registers with the words of the caller met
         // or of the answer, checked one by one (C-IPC-2 among cores).
         assert!(words > worlds, "{words}");

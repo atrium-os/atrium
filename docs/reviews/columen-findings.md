@@ -7226,6 +7226,17 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   in it and traps from outside its page, with an entry given and with none; in the lockstep
   the call is made as a trap beside the model. A `SetTrapPage` that forgets the entry is
   found by both.
+- **C-D9 (performance), agreed:** the short path of a call and its answer, core spec §4v. The
+  reviewer added: what the objects and the address space must be, a buffer that would be written,
+  that it begins after the trap's own checks, a clock that moves at each read, the hardware's calls in
+  their order, counts of why it was declined, a store in its first part that does not compile, its
+  code counted, and what a proof would owe.
+- **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that
+  the short path cut a program's index as the general path does. The general path did not: a slot's
+  index out of a register was compared with the CNode's size and used, so a processor that
+  guessed the comparison wrong could read a slot's words anywhere the direct map reaches and leave a
+  trace of them. `within` cuts it by arithmetic at the one place slots are found, and at the five others
+  where a program's number becomes a place (hardware layer spec, §3).
 - **C-D8 (performance, the design thread's), measured and dropped (2026-12-28):** prove a header
   once in a hold of the lock, and remember it until the kernel stores into it. Built with the
   reviewer's conditions and its plants, on the understanding that it stays only if it takes 5%

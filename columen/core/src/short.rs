@@ -1,0 +1,672 @@
+//! The short path of a call and its answer (core spec §4v, C-D9): the
+//! usual `Call` and `ReplyRecv`, made with few questions.
+//!
+//! Each has two parts. [`Kernel::short_call`] and
+//! [`Kernel::short_answer`] only read, and say "not this one" at the
+//! first thing that is not the usual case: the general path is then
+//! asked as if nothing had been. [`Kernel::short_go`] only writes.
+//! What it leaves is word for word what the general path leaves of
+//! the same state, in the kernel's memory, in the kernel itself and in
+//! what the hardware is told, in its order. The lockstep holds it to
+//! that at every trap of its walks.
+
+use crate::clock::Counted;
+use crate::cores::{Hardware, Run, Trapped};
+use crate::handle::Header;
+use crate::kernel::{has, Kernel, SlotName};
+use crate::layout::{core_block as cb, endpoint, sched, thread};
+use crate::mem::{Fault, Mem, Phys};
+use crate::object::Waiting;
+use crate::wait::{Accept, Message};
+use columen_abi::{ObjectType, Rights, SlotAddr, Taking};
+
+/// Which of the conditions of the usual case was not met.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotShort {
+    /// The core waits for a record, or does not run the thread with
+    /// what it took it with.
+    Core,
+    /// The message carries more than registers, or the call has a
+    /// time limit.
+    Message,
+    /// A name is not one of the root CNode, or not of what is asked.
+    Name,
+    /// Nobody waits as the usual case has it.
+    Partner,
+    /// The time of one of the two is not the usual.
+    Time,
+    /// Another thread is ready at the level of the next, or above.
+    Ready,
+    /// Memory that is being taken back.
+    Memory,
+    /// Something of the kernel's own did not verify: the general path
+    /// finds it again and says so.
+    Odd,
+}
+
+impl NotShort {
+    /// How many there are.
+    pub const COUNT: usize = 8;
+
+    /// Each in its place.
+    pub const ALL: [NotShort; NotShort::COUNT] = [
+        NotShort::Core,
+        NotShort::Message,
+        NotShort::Name,
+        NotShort::Partner,
+        NotShort::Time,
+        NotShort::Ready,
+        NotShort::Memory,
+        NotShort::Odd,
+    ];
+}
+
+impl From<Fault> for NotShort {
+    fn from(_: Fault) -> NotShort {
+        NotShort::Odd
+    }
+}
+
+/// `yes`, or why not.
+fn need(yes: bool, why: NotShort) -> Result<(), NotShort> {
+    if yes {
+        Ok(())
+    } else {
+        Err(why)
+    }
+}
+
+/// A thread that verified, and where its body is.
+#[derive(Clone, Copy, Debug)]
+struct Thread {
+    head: Header,
+    body: Phys,
+}
+
+/// The thread the core runs, which made the trap.
+#[derive(Clone, Copy, Debug)]
+struct Now {
+    core: u32,
+    block: Phys,
+    me: Thread,
+    /// Its root CNode, and the word its wait keeps of what it takes.
+    root: Header,
+    accept: Accept,
+    /// Its SchedContext, and what it ran on it that is not counted.
+    time: Header,
+    counted: Option<Counted>,
+    used: u64,
+}
+
+/// The thread the core goes on with.
+#[derive(Clone, Copy, Debug)]
+struct Next {
+    me: Thread,
+    run: Run,
+    top: Header,
+    time: Header,
+    counted: Option<Counted>,
+}
+
+/// What the two are to each other.
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    /// The one that ran calls the one that goes on.
+    Call {
+        badge: u64,
+        lends: bool,
+        listens: Option<Header>,
+        below: bool,
+    },
+    /// The one that ran answers the one that goes on, and receives.
+    Answer {
+        at: SlotAddr,
+        by: SlotAddr,
+        lent: bool,
+        reserve: Option<u32>,
+        listens: Option<Header>,
+    },
+}
+
+/// A call that the short path can make: all that was read for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Short {
+    now: Now,
+    next: Next,
+    endpoint: Header,
+    reply: Header,
+    between: Between,
+}
+
+impl<M: Mem> Kernel<M> {
+    fn at(&self, t: Thread, n: u64) -> Result<u64, Fault> {
+        self.mem.load(t.body.word(n).ok_or(Fault::Corrupt(t.body))?)
+    }
+
+    fn put(&mut self, t: Thread, n: u64, word: u64) -> Result<(), Fault> {
+        let at = t.body.word(n).ok_or(Fault::Corrupt(t.body))?;
+        self.mem.store(at, word)
+    }
+
+    /// A thread that could run but for a wait and its time.
+    fn alive(&self, head: Header) -> Result<Thread, NotShort> {
+        need(head.kind(&self.mem)? == ObjectType::Thread, NotShort::Odd)?;
+        let body = head.body(&self.mem)?;
+        let me = Thread { head, body };
+        let alive = head.caps(&self.mem)? != 0
+            && !head.is_dying(&self.mem)?
+            && self.at(me, thread::STARTED)? == 1
+            && self.at(me, thread::REVOKING)? == 0;
+        need(alive, NotShort::Partner)?;
+        Ok(me)
+    }
+
+    /// The time of a thread, if it is time on this core that is
+    /// neither a reserve nor one of a pair and has something left
+    /// beyond `used`.
+    fn plain_time(
+        &self,
+        core: u32,
+        s: Header,
+        used: u64,
+    ) -> Result<(Header, Option<Counted>), NotShort> {
+        need(
+            s.has_time(&self.mem)?
+                && s.sched_core(&self.mem)? == core
+                && self.sched_load(s, sched::RESERVE)? == 0,
+            NotShort::Time,
+        )?;
+        let Some((budget, period)) = self.slice_of(s)? else {
+            return Ok((s, None));
+        };
+        need(
+            budget != 0 && self.sched_load(s, sched::LEFT)? > used,
+            NotShort::Time,
+        )?;
+        let sched = self.stamped(s)?;
+        let counted = Counted {
+            sched,
+            budget,
+            period,
+            core,
+        };
+        Ok((s, Some(counted)))
+    }
+
+    /// What the core runs and the root CNode of that thread: enough
+    /// to see what a trap names, which most often says already that it
+    /// is a call of the kernel's own.
+    fn short_maker(&self, core: u32) -> Result<(Phys, Run, Header, Header), NotShort> {
+        need(self.queues(), NotShort::Core)?;
+        let block = self.block(core)?;
+        let r = self.run_of(block)?.ok_or(NotShort::Core)?;
+        let head =
+            Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?.ok_or(NotShort::Core)?;
+        let root = self.thread_root(head)?.ok_or(NotShort::Name)?;
+        Ok((block, r, head, root))
+    }
+
+    /// The thread the core runs, if it can make this trap: what
+    /// [`Kernel::run_unsettled`] and [`Kernel::judge_trap`] ask.
+    fn short_now(
+        &self,
+        core: u32,
+        (at, length): (u64, u64),
+        (block, r, head, root): (Phys, Run, Header, Header),
+    ) -> Result<Now, NotShort> {
+        let quiet = self.block_word(block, cb::STARTED)? != 0
+            && !self.has_record(block)?
+            && self.block_word(block, cb::IDLE)? == 0
+            && self.block_word(block, cb::WAITS_FROM)? == 0
+            && self.block_word(block, cb::WAITED)? == 0;
+        need(quiet, NotShort::Core)?;
+        need(self.registers_of(block)? == Some(r.thread), NotShort::Core)?;
+        let me = self.alive(head)?;
+        need(self.at(me, thread::WAIT)? == 0, NotShort::Core)?;
+        let space = self.thread_space(head)?.ok_or(NotShort::Core)?;
+        let top = space.top(&self.mem, self.keys)?.ok_or(NotShort::Core)?;
+        need(
+            self.stamped(space)? == r.space && self.stamped(top)? == r.root,
+            NotShort::Core,
+        )?;
+        need(
+            self.trapped(space, at, length)? == Trapped::Call,
+            NotShort::Core,
+        )?;
+        let used = self.run_since(block)?;
+        let time = head.sched(&self.mem, self.keys)?.ok_or(NotShort::Time)?;
+        let (time, counted) = self.plain_time(core, time, used)?;
+        need(
+            r.sched == Some(self.stamped(time)?) && counted == self.count_of(core, block)?,
+            NotShort::Core,
+        )?;
+        let accept = match self.buffer_word(head, columen_abi::buffer::TAKING)? {
+            None => Accept::ANY,
+            Some(word) => {
+                let taking = Taking::from_raw(word).ok_or(NotShort::Message)?;
+                need(taking.slots() == 0, NotShort::Message)?;
+                Accept::said(taking)
+            }
+        };
+        Ok(Now {
+            core,
+            block,
+            me,
+            root,
+            accept,
+            time,
+            counted,
+            used,
+        })
+    }
+
+    /// The object of a capability in a slot of the root CNode itself,
+    /// with the slot's badge.
+    fn short_name(
+        &self,
+        root: Header,
+        name: SlotAddr,
+        kind: ObjectType,
+        right: Rights,
+    ) -> Result<(Header, u64), NotShort> {
+        need(name.cnode().is_none(), NotShort::Name)?;
+        let index = name.index();
+        let at = self
+            .validate(SlotName { cnode: root, index })
+            .map_err(|_| NotShort::Name)?;
+        let cap = self.cap(at)?.ok_or(NotShort::Name)?;
+        need(
+            !cap.zombie && cap.kind == kind && has(cap.rights, right),
+            NotShort::Name,
+        )?;
+        Ok((cap.object, at.badge(&self.mem)?))
+    }
+
+    /// Whether anybody may begin to wait at the object now.
+    fn standing(&self, h: Header) -> Result<(), NotShort> {
+        match h.parent(&self.mem, self.keys)? {
+            Some(memory) if self.blocked(memory)? => Err(NotShort::Memory),
+            _ => Ok(()),
+        }
+    }
+
+    /// The core can go on with `me` on `time`, and nobody else is
+    /// before it.
+    fn short_next(
+        &self,
+        now: &Now,
+        me: Thread,
+        (time, counted): (Header, Option<Counted>),
+    ) -> Result<Next, NotShort> {
+        let level = u32::from(self.level_of(me.head)?);
+        let before = self
+            .block_word(now.block, cb::READY_LEVELS)?
+            .checked_shr(level);
+        need(before == Some(0), NotShort::Ready)?;
+        need(
+            self.at(me, thread::READY)? == 0
+                && thread::TIMED.get(self.at(me, thread::TIMER)?) == 0
+                && thread::UNTOLD.get(self.at(me, thread::FAULTS)?) == 0
+                && thread::FAULT_WAIT.get(self.at(me, thread::FAULTS)?) == 0,
+            NotShort::Partner,
+        )?;
+        // It named no slots for capabilities that might come.
+        need(
+            thread::INTO_NAMED.get(self.at(me, thread::WAIT_ACCEPT)?) == 0,
+            NotShort::Message,
+        )?;
+        let space = self.thread_space(me.head)?.ok_or(NotShort::Partner)?;
+        let top = space.top(&self.mem, self.keys)?.ok_or(NotShort::Partner)?;
+        need(
+            !self.registers_elsewhere(now.core, me.head)?,
+            NotShort::Partner,
+        )?;
+        let run = Run {
+            thread: self.stamped(me.head)?,
+            space: self.stamped(space)?,
+            root: self.stamped(top)?,
+            sched: Some(self.stamped(time)?),
+        };
+        Ok(Next {
+            me,
+            run,
+            top,
+            time,
+            counted,
+        })
+    }
+
+    /// Whether the usual case of a `Call` is what the core's thread
+    /// asks for: `via` names an endpoint, the message is in registers
+    /// and the call has no time limit. `trap` is where the trap
+    /// was made and how long its instruction is.
+    ///
+    /// # Errors
+    /// NotShort not: the general path is to be asked.
+    pub fn short_call(
+        &self,
+        core: u32,
+        trap: (u64, u64),
+        via: SlotAddr,
+    ) -> Result<Short, NotShort> {
+        let maker = self.short_maker(core)?;
+        let (endpoint, badge) =
+            self.short_name(maker.3, via, ObjectType::Endpoint, Rights::WRITE)?;
+        let now = self.short_now(core, trap, maker)?;
+        self.standing(endpoint)?;
+        let (first, root, receivers) = endpoint
+            .queue(&self.mem, self.keys)?
+            .ok_or(NotShort::Partner)?;
+        need(receivers && first == root, NotShort::Partner)?;
+        let me = self.alive(first)?;
+        // Alone in the line: no thread beside it or above.
+        let alone = self.at(me, thread::QUEUE_PREV)? == 0
+            && self.at(me, thread::QUEUE_NEXT)? == 0
+            && self.at(me, thread::QUEUE_UP)? == 0;
+        need(alone, NotShort::Partner)?;
+        let Some(Waiting::Receiving(at, reply)) = first.wait(&self.mem, self.keys)? else {
+            return Err(NotShort::Odd);
+        };
+        need(at == endpoint, NotShort::Odd)?;
+        // What it waits by still names both.
+        let theirs = self.rooted(first)?;
+        let by = SlotAddr::from_raw(self.at(me, thread::WAIT_VIA)?);
+        let (named, _) = self.short_name(theirs, by, ObjectType::Endpoint, Rights::READ)?;
+        need(named == endpoint, NotShort::Name)?;
+        let by = SlotAddr::from_raw(self.at(me, thread::WAIT_BY)?);
+        let (named, _) = self.short_name(theirs, by, ObjectType::Reply, Rights::WRITE)?;
+        need(named == reply, NotShort::Name)?;
+        let (time, lends) = match first.sched(&self.mem, self.keys)? {
+            Some(s) => (self.plain_time(core, s, 0)?, false),
+            None => {
+                need(now.time.lent_depth(&self.mem)? == 0, NotShort::Time)?;
+                ((now.time, now.counted), true)
+            }
+        };
+        let next = self.short_next(&now, me, time)?;
+        let below = self.level_of(now.me.head)? > self.level_of(first)?;
+        let between = Between::Call {
+            badge,
+            lends,
+            listens: first.listens(&self.mem, self.keys)?,
+            below,
+        };
+        Ok(Short {
+            now,
+            next,
+            endpoint,
+            reply,
+            between,
+        })
+    }
+
+    /// Whether the usual case of a `ReplyRecv` is what the core's
+    /// thread asks for: `by` names the Reply object that holds the
+    /// caller, `at` the endpoint; the answer is in registers and the
+    /// receive has no time limit.
+    ///
+    /// # Errors
+    /// NotShort not: the general path is to be asked.
+    pub fn short_answer(
+        &self,
+        core: u32,
+        trap: (u64, u64),
+        (at, by): (SlotAddr, SlotAddr),
+    ) -> Result<Short, NotShort> {
+        let maker = self.short_maker(core)?;
+        let now = self.short_now(core, trap, maker)?;
+        let server = now.me.head;
+        let (reply, _) = self.short_name(now.root, by, ObjectType::Reply, Rights::WRITE)?;
+        let (endpoint, _) = self.short_name(now.root, at, ObjectType::Endpoint, Rights::READ)?;
+        self.standing(endpoint)?;
+        need(
+            endpoint.queue(&self.mem, self.keys)?.is_none(),
+            NotShort::Partner,
+        )?;
+        let caller = reply.held(&self.mem, self.keys)?.ok_or(NotShort::Partner)?;
+        need(
+            caller.wait(&self.mem, self.keys)? == Some(Waiting::Answering(reply)),
+            NotShort::Partner,
+        )?;
+        let me = self.alive(caller)?;
+        let listens = self.bound_of(server)?;
+        if let Some(n) = listens {
+            need(
+                n.signalled(&self.mem)? == 0 && n.waiter(&self.mem, self.keys)?.is_none(),
+                NotShort::Partner,
+            )?;
+            self.standing(n)?;
+        }
+        let lent = reply.lent(&self.mem, self.keys)?;
+        let time = match lent {
+            // The time the server runs on is the caller's, and
+            // nobody's but through this Reply object.
+            Some(s) => {
+                let whole = s == now.time
+                    && s.lent(&self.mem, self.keys)? == Some(reply)
+                    && s.lent_depth(&self.mem)? == 1
+                    && reply.lent_outer(&self.mem, self.keys)?.is_none()
+                    && self.at(me, thread::SCHED)? == 0;
+                need(whole, NotShort::Time)?;
+                (s, now.counted)
+            }
+            None => {
+                let s = caller.sched(&self.mem, self.keys)?.ok_or(NotShort::Time)?;
+                self.plain_time(core, s, 0)?
+            }
+        };
+        let reserve = match (lent, server.reserve(&self.mem, self.keys)?) {
+            (Some(_), Some(r)) => {
+                need(r.sched(&self.mem, self.keys)?.is_none(), NotShort::Odd)?;
+                Some(r.sched_core(&self.mem)?)
+            }
+            _ => None,
+        };
+        let next = self.short_next(&now, me, time)?;
+        let between = Between::Answer {
+            at,
+            by,
+            lent: lent.is_some(),
+            reserve,
+            listens,
+        };
+        Ok(Short {
+            now,
+            next,
+            endpoint,
+            reply,
+            between,
+        })
+    }
+
+    fn put_line(&mut self, e: Header, n: u64, word: u64) -> Result<(), Fault> {
+        let at = e.endpoint_word(&self.mem, n)?;
+        self.mem.store(at, word)
+    }
+
+    /// What a wait keeps of the names it was made with.
+    fn put_names(
+        &mut self,
+        t: Thread,
+        root: (u64, u64),
+        (via, by): (u64, u64),
+        accept: u64,
+    ) -> Result<(), Fault> {
+        self.put(t, thread::WAIT_ROOT, root.0)?;
+        self.put(t, thread::WAIT_ROOT_BORN, root.1)?;
+        self.put(t, thread::WAIT_VIA, via)?;
+        self.put(t, thread::WAIT_BY, by)?;
+        self.put(t, thread::WAIT_ACCEPT, accept)
+    }
+
+    /// The meeting of a caller with the receiver it waits for.
+    fn meet(
+        &mut self,
+        c: &Short,
+        lends: bool,
+        listens: Option<Header>,
+        below: bool,
+    ) -> Result<(), Fault> {
+        let (caller, receiver) = (c.now.me, c.next.me);
+        // The receiver leaves the line and the notification.
+        self.put_line(c.endpoint, endpoint::HEAD, 0)?;
+        self.put_line(c.endpoint, endpoint::ROOT, 0)?;
+        self.put(receiver, thread::QUEUE_HEIGHT, 0)?;
+        if let Some(n) = listens {
+            n.set_waiter(&mut self.mem, None)?;
+            receiver.head.set_listens(&mut self.mem, None)?;
+        }
+        // The Reply object holds the caller.
+        c.reply.set_held(&mut self.mem, Some(caller.head))?;
+        c.reply.count_one(&mut self.mem, false)?;
+        c.reply.set_taker(&mut self.mem, Some(c.next.run.thread))?;
+        caller
+            .head
+            .set_wait(&mut self.mem, Some(Waiting::Answering(c.reply)))?;
+        let root = self.stamped(c.now.root)?;
+        let accept = c.now.accept.word().ok_or(Fault::Corrupt(caller.body))?;
+        self.put_names(caller, root, (0, 0), accept)?;
+        if below {
+            self.below = self.below.saturating_add(1);
+        }
+        if lends {
+            let s = c.now.time;
+            self.timer_stays(caller.head, c.now.core)?;
+            caller.head.set_sched(&mut self.mem, None)?;
+            receiver.head.set_sched(&mut self.mem, Some(s))?;
+            s.set_sched(&mut self.mem, Some(receiver.head))?;
+            c.reply.set_lent(&mut self.mem, Some(s))?;
+            s.set_lent(&mut self.mem, Some(c.reply))?;
+            s.set_lent_depth(&mut self.mem, 1)?;
+        }
+        Ok(())
+    }
+
+    /// The answer to a caller, and the server's next receive.
+    fn part(
+        &mut self,
+        c: &Short,
+        (at, by): (SlotAddr, SlotAddr),
+        (lent, reserve): (bool, Option<u32>),
+        listens: Option<Header>,
+    ) -> Result<(), Fault> {
+        let (server, caller) = (c.now.me, c.next.me);
+        c.reply.set_taker(&mut self.mem, None)?;
+        c.reply.count_one(&mut self.mem, true)?;
+        if lent {
+            let s = c.now.time;
+            c.reply.set_lent(&mut self.mem, None)?;
+            s.set_lent(&mut self.mem, None)?;
+            s.set_lent_depth(&mut self.mem, 0)?;
+            // The server goes on with its reserve in between, if it
+            // has one, and that core is where its time was last.
+            self.timer_stays(server.head, reserve.unwrap_or(c.now.core))?;
+            server.head.set_sched(&mut self.mem, None)?;
+            caller.head.set_sched(&mut self.mem, Some(s))?;
+            s.set_sched(&mut self.mem, Some(caller.head))?;
+        }
+        // The server comes to the end of an empty line.
+        self.stamp()?;
+        let line = c.endpoint.endpoint_word(&self.mem, endpoint::JOINED)?;
+        let number = self.mem.load(line)?;
+        let more = number.checked_add(1).ok_or(Fault::Corrupt(line))?;
+        self.mem.store(line, more)?;
+        self.put(server, thread::QUEUE_NUMBER, number)?;
+        self.put(server, thread::QUEUE_HEIGHT, 1)?;
+        let raw = server.head.at().raw();
+        self.put_line(c.endpoint, endpoint::ROOT, raw)?;
+        c.endpoint
+            .set_first(&mut self.mem, Some((server.head, true)))?;
+        c.reply.set_held(&mut self.mem, Some(server.head))?;
+        let wait = Waiting::Receiving(c.endpoint, c.reply);
+        server.head.set_wait(&mut self.mem, Some(wait))?;
+        if let Some(n) = listens {
+            n.set_waiter(&mut self.mem, Some(server.head))?;
+            server.head.set_listens(&mut self.mem, Some(n))?;
+        }
+        let root = self.stamped(c.now.root)?;
+        let accept = c.now.accept.word().ok_or(Fault::Corrupt(server.body))?;
+        self.put_names(server, root, (at.raw(), by.raw()), accept)?;
+        self.set_heard(server.head, false)
+    }
+
+    /// Make the call that [`Kernel::short_call`] or
+    /// [`Kernel::short_answer`] found to be the usual case, with its
+    /// message, and go on with the other thread. Nothing of the
+    /// kernel may have changed in between.
+    ///
+    /// # Errors
+    /// A fault of the kernel's own: the machine stops.
+    pub fn short_go<H: Hardware>(
+        &mut self,
+        hw: &mut H,
+        c: &Short,
+        message: Message,
+    ) -> Result<(), Fault> {
+        let (core, block) = (c.now.core, c.now.block);
+        let next = c.next;
+        let badge = match c.between {
+            Between::Call {
+                badge,
+                lends,
+                listens,
+                below,
+            } => {
+                self.meet(c, lends, listens, below)?;
+                badge
+            }
+            Between::Answer {
+                at,
+                by,
+                lent,
+                reserve,
+                listens,
+            } => {
+                self.part(c, (at, by), (lent, reserve), listens)?;
+                0
+            }
+        };
+        // The other's wait has ended.
+        next.me.head.set_wait(&mut self.mem, None)?;
+        self.put_names(next.me, (0, 0), (0, 0), 0)?;
+        self.put(next.me, thread::READY_AT, self.time)?;
+        self.put(next.me, thread::JOINED, self.entry)?;
+        hw.load_root(&self.mem, core, None);
+        // What the one ran is counted, and the core counts for the
+        // other from now.
+        if c.now.counted.is_some() {
+            self.spend(c.now.time, c.now.used)?;
+            self.set_block_word(block, cb::UNCOUNTED, 0)?;
+        }
+        self.set_run(block, next.run)?;
+        self.begins(next.me.head, next.time)?;
+        self.lenders_follow(next.time, core)?;
+        self.set_count(block, next.counted)?;
+        self.set_block_word(block, cb::SINCE, self.time)?;
+        hw.unload_registers(&self.mem, core, Some(c.now.me.head));
+        hw.load_registers(&self.mem, core, next.me.head);
+        self.set_registers(block, Some(next.run.thread))?;
+        hw.load_root(&self.mem, core, Some(next.top));
+        next.me.head.set_message(&mut self.mem, Some(message))?;
+        hw.deliver(&self.mem, core, next.me.head, Ok(badge));
+        next.me.head.set_message(&mut self.mem, None)?;
+        self.turn = None;
+        self.entry = self.entry.checked_add(1).ok_or(Fault::BadAddress(0))?;
+        let ends = match next.counted {
+            Some(_) => Some(
+                self.time
+                    .saturating_add(self.sched_load(next.time, sched::LEFT)?),
+            ),
+            None => None,
+        };
+        let want = match (self.timer_of(core)?, ends) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let want = match want {
+            Some(at) => at.checked_add(1).ok_or(Fault::Corrupt(block))?,
+            None => 0,
+        };
+        self.arm(core, block, want, hw)
+    }
+}
