@@ -28,6 +28,8 @@
 #   --root-image <PATH>     Prebuilt root filesystem image (required with --root-fs tessera)
 #   --loader <PATH>         Override path to loader_lua.efi / loader.efi
 #   --payload-tar <PATH>    Use prebuilt base OS tarball for /atrium/install-payload
+#   --trust-dir <DIR>       Package trust for the installed system: DIR/root.toml (the catalog's
+#                           root) and DIR/publishers/*.pem. Without it no catalog is trusted
 #   --fabrica-bins <DIR>    Stage Fabrica-built userspace binaries from DIR (env: FABRICA_BINS)
 #   --build-fabrica         Build recipes/sets/live-installer.toml via Fabrica and stage from it
 #   -h, --help              Show this help text
@@ -57,6 +59,7 @@ ROOT_IMAGE=""
 LOADER_PATH="${LOADER_PATH:-}"
 PAYLOAD_TAR="${PAYLOAD_TAR:-}"
 PAYLOAD_TAR_SET=0
+TRUST_DIR=""
 FABRICA_BINS="${FABRICA_BINS:-}"
 FABRICA_BINS_FLAG_SET=0
 BUILD_FABRICA=0
@@ -162,6 +165,12 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || die "--payload-tar requires a file path"
             PAYLOAD_TAR="$2"
             PAYLOAD_TAR_SET=1
+            shift
+            ;;
+        --trust-dir)
+            [ "$#" -ge 2 ] || die "--trust-dir requires a directory path"
+            [ -f "$2/root.toml" ] || die "--trust-dir: no $2/root.toml"
+            TRUST_DIR="$2"
             shift
             ;;
         --fabrica-bins)
@@ -744,6 +753,11 @@ verify_staged_elf_arch() {
     fi
 }
 
+# Where stage_bin and stage_kmod put files: the live root, or the installed
+# system's tree while the app platform is staged (section 7).
+BIN_DEST="$ROOT_STAGE/usr/local/bin"
+KMOD_DEST="$ROOT_STAGE/boot/kernel"
+
 stage_bin() {
     _name="$1"
     _legacy_src="$2"
@@ -782,8 +796,8 @@ stage_bin() {
         if [ "$_from_fabrica" -eq 1 ]; then
             verify_staged_elf_arch "$_chosen" "$_src_label"
         fi
-        cp "$_chosen" "$ROOT_STAGE/usr/local/bin/$_name"
-        chmod 0755 "$ROOT_STAGE/usr/local/bin/$_name"
+        cp "$_chosen" "$BIN_DEST/$_name"
+        chmod 0755 "$BIN_DEST/$_name"
         STAGED_BINS=$((STAGED_BINS + 1))
         if [ "$_from_fabrica" -eq 1 ]; then
             STAGED_FABRICA_BINS=$((STAGED_FABRICA_BINS + 1))
@@ -822,8 +836,14 @@ stage_kmod() {
     shift
     for _cand in "$@"; do
         if [ -f "$_cand" ]; then
-            cp "$_cand" "$ROOT_STAGE/boot/kernel/$_ko"
-            chmod 0555 "$ROOT_STAGE/boot/kernel/$_ko"
+            cp "$_cand" "$KMOD_DEST/$_ko"
+            chmod 0555 "$KMOD_DEST/$_ko"
+            # The signature the kernel asks for under kern.kld.require_sig=1
+            # (bootless-updates.md §S5.1), made with `atrium-klp sign --kind kmod`.
+            if [ -f "$_cand.sig" ]; then
+                cp "$_cand.sig" "$KMOD_DEST/$_ko.sig"
+                chmod 0444 "$KMOD_DEST/$_ko.sig"
+            fi
             return 0
         fi
     done
@@ -843,6 +863,81 @@ stage_kmod "tessera_fs.ko" \
 stage_kmod "atrium_ksig.ko" \
     "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${KLP_MACH_ARCH}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
     "$ROOT/atrium-ksig/kmod/atrium_ksig.ko"
+
+# The app platform of the installed system (conditor.md §5.5 step 3): what makes
+# it able to install and run an app. All of it or none: a system with some of
+# these services would boot and then refuse every launch.
+PLATFORM_BINS="atrium-jaild atrium-volumes atrium-volumes-cli atrium-portcullisd-daemon portcullisd portcullis opifex opifexd opifex-check"
+APP_PLATFORM="none"
+KMODS_UNSIGNED=""
+stage_app_platform() {
+    BIN_DEST="$PAYLOAD_TREE/usr/local/bin"
+    KMOD_DEST="$PAYLOAD_TREE/boot/kernel"
+    _missing_before="$MISSING_BINS"
+    for _pbin in $PLATFORM_BINS; do
+        stage_bin "$_pbin" "$ROOT/portcullis/target/$RUST_TARGET/release/$_pbin" 1
+    done
+    stage_bin "atrium-dispensatord" "$ROOT/dispensator/target/$RUST_TARGET/release/atrium-dispensatord" 1
+    # The system call trap: without it the Windows and Hospes launchers refuse
+    # to start anything (peregrinus.md §10.11).
+    stage_kmod "hospes_trap.ko" \
+        "${HOSPES_TRAP_KO:-$ROOT/hospes/kmod/out/${ARCH}-ATRIUM-NODEBUG/hospes_trap.ko}"
+    BIN_DEST="$ROOT_STAGE/usr/local/bin"
+    KMOD_DEST="$ROOT_STAGE/boot/kernel"
+
+    if [ ! -f "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko" ]; then
+        MISSING_BINS="${MISSING_BINS} hospes_trap.ko"
+        [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ] \
+            || die "missing hospes_trap.ko for $ARCH (TARGET=$ARCH sh scripts/hospes-kmod.sh, or HOSPES_TRAP_KO)"
+    fi
+    if [ "$MISSING_BINS" != "$_missing_before" ]; then
+        printf 'build-live-installer: warning: the installed system gets NO app platform; missing:%s\n' \
+            "${MISSING_BINS#"$_missing_before"}" >&2
+        for _pbin in $PLATFORM_BINS atrium-dispensatord; do
+            rm -f "$PAYLOAD_TREE/usr/local/bin/$_pbin"
+        done
+        rm -f "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko" "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko.sig"
+        return 0
+    fi
+
+    mkdir -p "$PAYLOAD_TREE/usr/local/etc/rc.d" "$PAYLOAD_TREE/usr/local/libexec" \
+        "$PAYLOAD_TREE/usr/local/etc/atrium/devices.d" "$PAYLOAD_TREE/etc/atrium/services.d" \
+        "$PAYLOAD_TREE/etc/atrium/publishers" "$PAYLOAD_TREE/etc/atrium/opifex"
+    mv "$PAYLOAD_TREE/usr/local/bin/opifex-check" "$PAYLOAD_TREE/usr/local/libexec/opifex-check"
+    for _prc in portcullis/jaild/etc/atrium-jaild \
+                portcullis/atrium-volumes/etc/atrium-volumes \
+                portcullis/portcullisd/etc/atrium-portcullisd-daemon \
+                portcullis/portcullisd/install/portcullisd \
+                portcullis/opifex/etc/atrium-opifexd \
+                dispensator/etc/atrium-dispensatord; do
+        cp "$ROOT/$_prc" "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+        chmod 0755 "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+    done
+    cp "$ROOT/etc/atrium.pf" "$PAYLOAD_TREE/usr/local/etc/atrium/pf.conf"
+    # jaild enforces memory limits here: an app that may start other programs
+    # is refused without one (jail-sysfil.md §5.4).
+    ALLOW_RCTL=true sh "$ROOT/scripts/jaild-policy-merge.sh" "$ROOT/etc/jaild.policy.toml" - \
+        > "$PAYLOAD_TREE/etc/atrium/jaild.policy.toml" 2>/dev/null \
+        || die "could not write jaild.policy.toml"
+    cp "$ROOT/etc/volumes.policy.toml" "$PAYLOAD_TREE/etc/atrium/volumes.policy.toml"
+    if grep -Eq '^[[:space:]]*plain_app_data[[:space:]]*=[[:space:]]*true' "$PAYLOAD_TREE/etc/atrium/volumes.policy.toml"; then
+        die "etc/volumes.policy.toml sets plain_app_data = true: an installed system must not"
+    fi
+    if [ -n "$TRUST_DIR" ]; then
+        cp "$TRUST_DIR/root.toml" "$PAYLOAD_TREE/etc/atrium/opifex/root.toml"
+        for _pem in "$TRUST_DIR"/publishers/*.pem; do
+            [ -f "$_pem" ] || continue
+            cp "$_pem" "$PAYLOAD_TREE/etc/atrium/publishers/"
+        done
+    fi
+    find "$PAYLOAD_TREE/etc/atrium" "$PAYLOAD_TREE/usr/local/etc/atrium" -type f -exec chmod 0644 {} +
+    for _pko in "$PAYLOAD_TREE"/boot/kernel/*.ko; do
+        [ -f "$_pko.sig" ] || KMODS_UNSIGNED="$KMODS_UNSIGNED $(basename "$_pko")"
+    done
+    [ -z "$KMODS_UNSIGNED" ] || printf 'build-live-installer: warning: modules without a signature (refused under kern.kld.require_sig=1):%s\n' \
+        "$KMODS_UNSIGNED" >&2
+    APP_PLATFORM="staged"
+}
 
 # ── 7. Stage verifiable base OS payload + MANIFEST.sha256 ──
 # Target payload strictly excludes conditord and /etc/atrium/live-media* markers!
@@ -916,6 +1011,10 @@ else
             cp "$ROOT_STAGE/boot/kernel/$target_kmod" "$PAYLOAD_TREE/boot/kernel/$target_kmod"
             chmod 0555 "$PAYLOAD_TREE/boot/kernel/$target_kmod"
         fi
+        if [ -f "$ROOT_STAGE/boot/kernel/$target_kmod.sig" ]; then
+            cp "$ROOT_STAGE/boot/kernel/$target_kmod.sig" "$PAYLOAD_TREE/boot/kernel/$target_kmod.sig"
+            chmod 0444 "$PAYLOAD_TREE/boot/kernel/$target_kmod.sig"
+        fi
     done
     for target_bin in atrium-oobe frescod tactusd atrium-liveupd klpctl atrium-tpm arcad arca-probe; do
         if [ -f "$ROOT_STAGE/usr/local/bin/$target_bin" ]; then
@@ -924,11 +1023,17 @@ else
         fi
     done
 
-    if [ "$(uname -s)" = "Darwin" ]; then
-        COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
-    else
-        tar -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
-    fi
+    stage_app_platform
+
+    # Root's files, whoever builds the image: the services refuse a policy
+    # that another uid owns, and the installer unpacks owners as they are here.
+    case "$(tar --version 2>/dev/null)" in
+        *GNU*) _own="--owner=root:0 --group=wheel:0" ;;
+        *)     _own="--uid 0 --gid 0 --uname root --gname wheel" ;;
+    esac
+    [ "$(uname -s)" != "Darwin" ] || _own="$_own --no-xattrs --no-mac-metadata"
+    # shellcheck disable=SC2086
+    COPYFILE_DISABLE=1 tar $_own -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
     chmod 0644 "$PAYLOAD_STAGE/$PAYLOAD_NAME"
 fi
 
@@ -1034,6 +1139,8 @@ staged_fabrica_binaries=${STAGED_FABRICA_BINS}
 staged_legacy_binaries=${STAGED_LEGACY_BINS}
 fabrica_bins_source=${FABRICA_BINS_SOURCE}
 missing_binaries=${MISSING_BINS:-none}
+app_platform=${APP_PLATFORM}
+unsigned_kmods=${KMODS_UNSIGNED:-none}
 payload=${PAYLOAD_NAME}
 payload_sha256=${PAYLOAD_SHA}
 EOF
@@ -1049,6 +1156,7 @@ if [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
     printf '  Payload:         %s (sha256=%s, verified)\n' "$PAYLOAD_NAME" "$PAYLOAD_SHA"
     printf '  Binaries staged: %s (fabrica=%s, legacy=%s, source=%s, missing:%s)\n' \
         "$STAGED_BINS" "$STAGED_FABRICA_BINS" "$STAGED_LEGACY_BINS" "$FABRICA_BINS_SOURCE" "${MISSING_BINS:- none}"
+    printf '  App platform:    %s\n' "$APP_PLATFORM"
     if [ -n "$STAGE_DIR" ]; then
         printf '  Stage directory: %s\n' "$STAGE"
     fi
