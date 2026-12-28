@@ -21,6 +21,14 @@ fresh from the SDK's template, its red ball lying in the middle of its
 scene; and pushed-newgame-N.png, taken while the up arrow was held, one of
 which must show the ball further away, which is higher. The last line is
 `newgame ok` or `newgame FAIL: why`.
+
+    ludus-screen-verdict.py RUN_DIRECTORY level
+
+judges screen-level.png, screen-levelball.png and screen-levelwrong.png with
+geometry-level.tsv: the same project's level in Artifex, before its ball was
+chosen and after, and with a level that no longer cooks. Of the picture only
+the marks round the ball may change. The last line is `level ok` or
+`level FAIL: why`.
 """
 import struct
 import sys
@@ -218,8 +226,40 @@ def new_game():
     return None
 
 
+def level():
+    run = Path(sys.argv[1])
+    window = window_of_the_scene(run / "geometry-level.tsv")
+    x0, y0, w, h = window
+    before, after, wrong = (png(run / f"screen-{name}.png") for name in ("level", "levelball", "levelwrong"))
+    inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(before))) for x in range(max(x0, 0), min(x0 + w, len(before[0])))]
+    colours = len({before[y][x] for x, y in inside})
+    count, height = ball(before, window)
+    marked = [(x - x0, y - y0) for x, y in inside if before[y][x] != after[y][x]]
+    print(f"window {window}: {colours} colours; the ball is {count} pixels, its middle at height {height}; "
+          f"{len(marked)} pixels marked")
+    if len(inside) != w * h:
+        return "the picture is not whole on the screen"
+    if colours < 50:
+        return "the picture is nearly one colour: not a rendered frame"
+    if count < 200:
+        return "the ball is not in the picture"
+    if len(marked) < 100:
+        return "nothing marks the chosen ball"
+    left, right = min(x for x, _ in marked), max(x for x, _ in marked)
+    top, bottom = min(y for _, y in marked), max(y for _, y in marked)
+    print(f"the marks lie in {left}..{right} by {top}..{bottom}")
+    # The ball is two metres up over the middle; its box is a metre wide.
+    if not (left < w / 2 < right and top < height < bottom):
+        return "the marks are not round the ball"
+    if right - left > w / 4 or bottom - top > h / 3:
+        return "more than the marks changed"
+    if any(after[y][x] != wrong[y][x] for x, y in inside):
+        return "the picture changed when the level no longer cooked"
+    return None
+
+
 if __name__ == "__main__":
-    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game)}.get(
+    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "level": ("level", level)}.get(
         "".join(sys.argv[2:3]), ("screen", main))
     try:
         why = judge()

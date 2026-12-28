@@ -144,13 +144,26 @@ fn main() {
         if !limen_tried {
             if let Some(token) = win.embed_token() {
                 limen_tried = true;
+                let mut slots = artifex::level::Slots { plugins: None, level: None };
                 match artifex::plugins::LimenLink::connect(token) {
                     Ok((link, binder)) => {
-                        win.set_slot_binder(binder);
+                        slots.plugins = Some(binder);
                         engine.set_plugin_link(Box::new(link));
                     }
                     Err(e) => eprintln!("artifex: plugins: limend: {e}"),
                 }
+                // Levels taken out of workspaces are kept in Artifex's own
+                // home; without one there is no Level picture.
+                let own = std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache/artifex/level"));
+                match own.map(|own| artifex::level::Link::start(token, own)) {
+                    Some(Ok(link)) => {
+                        slots.level = Some(link.tell.clone());
+                        engine.set_level_link(link);
+                    }
+                    Some(Err(e)) => eprintln!("artifex: level: {e}"),
+                    None => eprintln!("artifex: level: no HOME"),
+                }
+                win.set_slot_binder(Box::new(slots));
             }
         }
         engine.tick(&mut s);
@@ -163,7 +176,7 @@ fn main() {
         }
         if trace {
             let strip: Vec<&str> = artifex::ui::strip(&s).into_iter().map(|v| v.0).collect();
-            let line = format!("choose={} [{}] ws={:?} rows=[{}] tabs=[{}] active={:?} caret={:?} running={:?} problems={} git={:?} lsp={:?} diags={} note={:?} ask={:?} comp={:?} templates={} dbg={:?} bps={:?} fuzz={:?} moving={} panel={:?} view={:?} assets={:?} icon={:?} inspect={:?} menu={:?} tip={:?} refs={} rename={:?} palette={:?} strip=[{}] plugins=[{}] ptops=[{}] ppanels=[{}] pkg={:?} dmsgs=[{}]",
+            let line = format!("choose={} [{}] ws={:?} rows=[{}] tabs=[{}] active={:?} caret={:?} running={:?} problems={} git={:?} lsp={:?} diags={} note={:?} ask={:?} comp={:?} templates={} dbg={:?} bps={:?} fuzz={:?} moving={} panel={:?} view={:?} assets={:?} icon={:?} inspect={:?} menu={:?} tip={:?} refs={} rename={:?} palette={:?} strip=[{}] plugins=[{}] ptops=[{}] ppanels=[{}] pkg={:?} dmsgs=[{}] level={:?}",
                 s.choosing || (s.ws.is_none() && s.listed), s.workspaces.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(","),
                 s.ws, s.rows.iter().map(|r| r.rel.as_str()).collect::<Vec<_>>().join(","), s.tabs.iter().map(|t| format!("{}{}", t.rel, if t.dirty { "*" } else { "" })).collect::<Vec<_>>().join(","),
                 s.active, s.caret, s.running, s.problems.len(), s.git.as_ref().and_then(|g| g.branch.clone()), s.lsp, s.diags.len(),
@@ -220,7 +233,9 @@ fn main() {
                         artifex::package::Build::Failed(e) => format!("failed {e}") },
                     format!("{:?}", p.tried))),
                 // The active file's marks: line and message.
-                s.diags.iter().map(|d| format!("{}:{}", d.0 + 1, d.2.chars().take(80).collect::<String>())).collect::<Vec<_>>().join("|"));
+                s.diags.iter().map(|d| format!("{}:{}", d.0 + 1, d.2.chars().take(80).collect::<String>())).collect::<Vec<_>>().join("|"),
+                // The Level view: (things, cooking, picture, chosen, error).
+                s.level.as_ref().map(|v| (v.things.len(), v.cooking, &v.picture, &v.chosen, &v.error)));
             if line != traced {
                 eprintln!("artifex: {line}");
                 traced = line;

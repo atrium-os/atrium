@@ -258,6 +258,21 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         built=$(sed -n -E 's/.*"name":"portcullisd".*"executable":"([^"]+)".*/\1/p' "$evidence/build-portcullisd-tests.json" | tail -1)
         [ -n "$built" ] && [ -x "$built" ] || gate_abort "portcullisd's tests were not built"
         cp "$built" "$stage/jail/bin/portcullisd-tests"
+        # Artifex, for that project's level in its Level view, and what the
+        # workspace cooks it with.
+        # Its grammars are C, built by a clang that knows the guest.
+        guest_cc=${CC:-$(command -v clang-19 || command -v clang || true)}
+        [ -n "$guest_cc" ] || gate_abort "no clang to cross-build Artifex's grammars"
+        under=$(printf %s "$target" | tr - _)
+        for build in "artifex artifex artifex" "sdk cargo-atrium cargo-atrium" "ludus-cook ludus-cook ludus-cook"; do
+            set -- $build
+            (cd "$root/$1" && env "CC_$under=$guest_cc" "CFLAGS_$under=--target=$target --sysroot=$S" RUSTFLAGS="$cross" \
+                nice -n 19 cargo build --locked --release -j "$jobs" --target "$target" -p "$2" --bin "$3") \
+                >"$evidence/build-guest-$3.log" 2>&1 || { tail -20 "$evidence/build-guest-$3.log"; gate_abort "$3 did not cross-build"; }
+            cp "$root/$1/target/$target/release/$3" "$stage/jail/bin/"
+        done
+        cp "$root/artifex/app/atrium.toml" "$stage/jail/artifex.toml"
+        cp -R "$stage/new-game/art" "$stage/jail/new-game/"
     fi
     # With LUDUS_GUEST_SOUND=1 too (the guest booted with a sound device,
     # `--hda none`), the audio service for the launched game.
@@ -276,7 +291,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # driver's CPU backend, so frames are slow and the gate is given longer.
     own=0
     # Longer on a guest whose processor is emulated (LUDUS_GATE_SECONDS).
-    gate_seconds=${LUDUS_GATE_SECONDS:-$((700 + 300 * newgame))}
+    gate_seconds=${LUDUS_GATE_SECONDS:-$((700 + 600 * newgame))}
     if [ "${LUDUS_GUEST_DRIVER:-}" = atrium ] || [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
         own=1
         gate_seconds=2400
@@ -493,7 +508,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 6 * newgame + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 13 * newgame + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -512,7 +527,10 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" newgame 2>&1 | tee "$evidence/newgame-verdict.txt" | tail -1)
             cat "$evidence/newgame-verdict.txt"
             check "the new project's game is on the screen, and its ball rolls away while the up arrow is held" "newgame ok" "$verdict"
-            GATE_EXPECT=$((GATE_EXPECT + 1))
+            verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" level 2>&1 | tee "$evidence/level-verdict.txt" | tail -1)
+            cat "$evidence/level-verdict.txt"
+            check "the level is on the screen in Artifex, and the ball is marked when it is chosen" "level ok" "$verdict"
+            GATE_EXPECT=$((GATE_EXPECT + 2))
         fi
         if [ "$sound" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-sound-verdict.py" "$evidence/jail-evidence/lyra-mix.raw" \

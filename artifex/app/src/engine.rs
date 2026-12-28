@@ -88,6 +88,8 @@ enum Job {
     PackageKey { project: String },
     /// `cargo atrium bundle --sign --json` or `make bundle`.
     PackageBuild { project: String },
+    /// `cargo atrium level` (the Level view).
+    LevelCook { project: String },
 }
 
 /// Files that make a folder a project (its tasks, its composition).
@@ -108,6 +110,10 @@ pub struct Engine {
     crash_miss: Option<(String, Instant)>,
     /// The thread that decodes previews (made when the Assets view opens).
     pictures: Option<(std::sync::mpsc::Sender<crate::assets::Request>, std::sync::mpsc::Receiver<crate::assets::Answer>)>,
+    /// The thread that shows a level, once the window has a name.
+    level: Option<crate::level::Link>,
+    /// It was asked for a picture since the Level view was opened.
+    level_shown: bool,
     servers: HashMap<&'static str, Server>,
     /// Servers that failed to start: not tried again this session.
     no_server: Vec<&'static str>,
@@ -208,6 +214,8 @@ impl Engine {
             remote_root: None,
             crash_miss: None,
             pictures: None,
+            level: None,
+            level_shown: false,
             servers: HashMap::new(),
             no_server: Vec::new(),
             lsp_status: HashMap::new(),
@@ -284,7 +292,7 @@ impl Engine {
         let before = self.active;
         // What goes to a file, or opens a panel under the code, shows the code.
         if matches!(a, Act::Open(_) | Act::Tab(_) | Act::Problem(_) | Act::Crash(_) | Act::Frame(_) | Act::Definition | Act::References | Act::Reference(_)
-            | Act::ReplayCrash(_) | Act::Debug | Act::Panel(_) | Act::Task(_) | Act::Run | Act::CycleTab(_)) {
+            | Act::LevelLine(_) | Act::ReplayCrash(_) | Act::Debug | Act::Panel(_) | Act::Task(_) | Act::Run | Act::CycleTab(_)) {
             s.view = Main::Code;
         }
         match a {
@@ -298,6 +306,9 @@ impl Engine {
                 }
                 if v == Main::Package {
                     self.load_package(s);
+                }
+                if v == Main::Level {
+                    self.cook_level(s);
                 }
                 if v == Main::Plugins {
                     if let Err(e) = self.plugins.refresh() {
@@ -434,6 +445,26 @@ impl Engine {
                 if let Some((who, path, line, _, c)) = self.synced(s, false) {
                     if let Some(client) = self.client_of(who) {
                         client.references(&path, line, c);
+                    }
+                }
+            }
+            Act::LevelReload => self.cook_level(s),
+            Act::LevelChoose(name) => {
+                if let Some(v) = s.level.as_mut() {
+                    v.choose(name);
+                    let name = v.chosen.clone();
+                    self.tell_level(crate::level::Tell::Choose(name));
+                }
+            }
+            Act::LevelFrame => self.tell_level(crate::level::Tell::Frame),
+            Act::LevelHome => self.tell_level(crate::level::Tell::Home),
+            Act::LevelLine(name) => {
+                let line = s.level.as_ref().and_then(|v| v.things.iter().find(|t| t.name == name)).map(|t| t.line);
+                if let Some(line) = line {
+                    let rel = level_rel(&s.project);
+                    self.open(&rel, s);
+                    if self.active.and_then(|i| self.docs.get(i)).is_some_and(|d| d.rel == rel) {
+                        self.goto(line, Some(0), None);
                     }
                 }
             }
@@ -884,6 +915,115 @@ impl Engine {
         if s.project.is_empty() { self.root.clone() } else { self.root.join(&s.project) }
     }
 
+    /// Say something to the thread that shows the level, if there is one.
+    fn tell_level(&mut self, tell: crate::level::Tell) {
+        if let Some(link) = &self.level {
+            // One that is gone is noticed where its answers are read.
+            let _ = link.tell.send(tell);
+        }
+    }
+
+    /// Read the project's level for the list, and have the workspace cook it
+    /// for the picture.
+    fn cook_level(&mut self, s: &mut State) {
+        let (dir, rel) = (self.project_dir(s), level_rel(&s.project));
+        let unsaved = self.docs.iter().any(|d| d.rel == rel && d.cells.buffer.get_cloned().is_dirty());
+        let Some(v) = s.level.as_mut() else { return };
+        v.unsaved = unsaved;
+        self.list_level(&dir, v);
+        if v.cooking || v.error.is_some() {
+            return;
+        }
+        v.cooking = true;
+        let project = v.project.clone();
+        if !self.start_job(Job::LevelCook { project: project.clone() }, &crate::level::cook_argv(), &project, s) {
+            if let Some(v) = s.level.as_mut() {
+                v.cooking = false;
+                v.error = Some("Can't run cargo atrium level".into());
+            }
+        }
+    }
+
+    /// The list of `level.toml` as it is now, and the level it says. One
+    /// that can't be read leaves the last list and says why.
+    fn list_level(&mut self, dir: &Path, v: &mut crate::level::LevelView) -> Option<ludus_level::Level> {
+        match crate::level::read(dir) {
+            Ok((level, things)) => {
+                v.things = things;
+                v.error = None;
+                if v.chosen.is_some() && v.chosen().is_none() {
+                    v.chosen = None;
+                    self.tell_level(crate::level::Tell::Choose(None));
+                }
+                Some(level)
+            }
+            Err(e) => {
+                v.error = Some(e);
+                None
+            }
+        }
+    }
+
+    /// `cargo atrium level` answered: show what it cooked.
+    fn level_cooked(&mut self, project: &str, buf: &[u8], s: &mut State) {
+        let dir = self.project_dir(s);
+        let on_show = s.view == Main::Level;
+        let Some(v) = s.level.as_mut().filter(|v| v.project == project) else { return };
+        v.cooking = false;
+        if let Err(e) = crate::level::read_cook(buf) {
+            v.error = Some(e);
+            return;
+        }
+        // Read again: the file may have changed since the cook was asked for.
+        let Some(level) = self.list_level(&dir, v) else { return };
+        if !on_show {
+            return;
+        }
+        if self.level.is_none() {
+            v.picture = crate::level::Picture::Failed("the system's scene service isn't reachable".into());
+            return;
+        }
+        v.picture = crate::level::Picture::Starting;
+        self.level_shown = true;
+        self.tell_level(crate::level::Tell::Show { project: dir, level: Box::new(level) });
+    }
+
+    /// What the level's thread answered; and end the picture when its view
+    /// is left.
+    fn read_level(&mut self, s: &mut State) {
+        use crate::level::{Picture, Told};
+        if self.level_shown && (s.view != Main::Level || s.level.is_none()) {
+            self.level_shown = false;
+            self.tell_level(crate::level::Tell::Close);
+            if let Some(v) = s.level.as_mut() {
+                v.picture = Picture::None;
+            }
+        }
+        let Some(link) = &self.level else { return };
+        loop {
+            let told = match link.told.try_recv() {
+                Ok(told) => told,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            // Said before the thread heard that the view was left.
+            let Some(v) = s.level.as_mut().filter(|_| self.level_shown) else { continue };
+            match told {
+                Told::Shown => v.picture = Picture::Shown,
+                Told::Failed(e) => v.picture = Picture::Failed(e),
+                Told::Chose(name) => v.choose(name),
+            }
+        }
+        self.level = None;
+        if let Some(v) = s.level.as_mut() {
+            v.picture = Picture::Failed("Artifex's own part that shows levels stopped; open Artifex again".into());
+        }
+    }
+
+    pub fn set_level_link(&mut self, link: crate::level::Link) {
+        self.level = Some(link);
+    }
+
     /// List the project's assets again, keeping the one shown (or showing
     /// `select`).
     fn refresh_assets(&mut self, select: Option<&str>, s: &mut State) {
@@ -1062,6 +1202,17 @@ impl Engine {
         }
         let dir = if p.is_empty() { self.root.clone() } else { self.root.join(p) };
         s.tasks = tasks::detect(&dir, p);
+        if !crate::level::has(&dir) {
+            s.level = None;
+            if s.view == Main::Level {
+                s.view = Main::Code;
+            }
+        } else if s.level.as_ref().is_none_or(|v| v.project != p) {
+            s.level = Some(crate::level::LevelView { project: p.to_string(), ..Default::default() });
+            if s.view == Main::Level {
+                self.cook_level(s);
+            }
+        }
         self.load_composition(s);
     }
 
@@ -1528,6 +1679,7 @@ impl Engine {
         s.git = None;
         s.creating = false;
         s.templates.clear();
+        s.level = None;
         self.set_project("", s);
         s.problems.clear();
         s.output.clear();
@@ -2500,6 +2652,7 @@ impl Engine {
             }
         }
         self.read_jobs(s);
+        self.read_level(s);
         self.read_servers(s);
         self.plugin_panels(s);
         if s.view == Main::Plugins || !s.plugin_rows.is_empty() {
@@ -2695,6 +2848,7 @@ impl Engine {
                     }
                     self.tree.refresh();
                 }
+                Job::LevelCook { project } => self.level_cooked(&project, &buf, s),
                 Job::IconCheck { project, rel } => {
                     if let Some(a) = s.assets.as_mut().filter(|a| a.project == project) {
                         if a.selected().is_some_and(|f| f.rel == rel) {
@@ -3062,6 +3216,11 @@ impl Engine {
     }
 }
 
+/// `level.toml` of a project, in work.
+fn level_rel(project: &str) -> String {
+    if project.is_empty() { crate::level::SOURCE.into() } else { format!("{project}/{}", crate::level::SOURCE) }
+}
+
 fn placeholder() -> Doc {
     Doc {
         cells: DocCells {
@@ -3314,6 +3473,90 @@ mod tests {
         std::fs::write(p.join("atrium.toml"), "[app]\nid = \"dev.hi\"\nversion = \"1\"\n").unwrap();
         e.act(Act::View(Main::Package), &mut s);
         assert!(!s.package.as_ref().unwrap().ready());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_games_level_is_listed_cooked_and_shown_and_its_thread_heard() {
+        use crate::level::{Link, Picture, Tell, Told};
+        let (d, mut e, mut s) = setup("level");
+        let p = d.join("proj/game");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("atrium.toml"), "[app]\nid = \"dev.game\"\nname = \"Game\"\nversion = \"0.1.0\"\nentry = \"bin/game\"\n").unwrap();
+        std::fs::write(p.join("notes.md"), "# Game\n").unwrap();
+        let level = "format = 1\n\n[[piece]]\nname = \"crate\"\nfile = \"a.glb\"\n\n[[light]]\nname = \"lamp\"\nat = [0, 3, 0]\npower = [9, 9, 9]\nrange = 5\n";
+        e.act(Act::Use("proj".into()), &mut s);
+        e.act(Act::Open("game/notes.md".into()), &mut s);
+        e.wait_jobs(&mut s);
+        let has = |s: &State| crate::ui::strip(s).iter().any(|v| v.0 == "Level");
+        assert!(!has(&s), "no level.toml, no Level view");
+        std::fs::write(p.join("level.toml"), level).unwrap();
+        e.set_project("", &mut s);
+        e.set_project("game", &mut s);
+        assert!(has(&s));
+
+        let (tell, tells) = std::sync::mpsc::channel();
+        let (answer, told) = std::sync::mpsc::channel();
+        e.set_level_link(Link { tell, told });
+        e.act(Act::View(Main::Level), &mut s);
+        let v = s.level.clone().unwrap();
+        assert_eq!((v.things.len(), v.cooking, v.picture), (2, true, Picture::None));
+        e.wait_jobs(&mut s);
+        // No cargo atrium in this folder's workspace: its own words, and
+        // nothing is shown.
+        let v = s.level.clone().unwrap();
+        assert!(!v.cooking && v.error.is_some() && tells.try_recv().is_err(), "{v:?}");
+        // As it answers when it cooked.
+        e.level_cooked("game", b"{\"ok\":true,\"said\":\"cooked 1 models\"}\n", &mut s);
+        let shown = tells.try_recv().unwrap();
+        assert!(matches!(&shown, Tell::Show { project, level } if *project == p && level.pieces.len() == 1), "{shown:?}");
+        let v = s.level.clone().unwrap();
+        assert_eq!((v.picture, v.error), (Picture::Starting, None));
+        answer.send(Told::Shown).unwrap();
+        answer.send(Told::Chose(Some("lamp".into()))).unwrap();
+        e.tick(&mut s);
+        let v = s.level.clone().unwrap();
+        assert_eq!((v.picture, v.chosen.as_deref()), (Picture::Shown, Some("lamp")));
+        e.act(Act::LevelChoose(Some("crate".into())), &mut s);
+        e.act(Act::LevelFrame, &mut s);
+        assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Choose(Some("crate".into())), Tell::Frame]);
+        // Its line in the file, in the code view; which ends the picture.
+        e.act(Act::LevelLine("lamp".into()), &mut s);
+        e.tick(&mut s);
+        assert_eq!((s.view, s.caret.0, s.tabs.last().unwrap().rel.as_str()), (Main::Code, 8, "game/level.toml"));
+        assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Close]);
+        // An answer that was under way when the view was left says nothing.
+        answer.send(Told::Failed("late".into())).unwrap();
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().picture, Picture::None);
+
+        // Unsaved changes are told of; a piece that is gone isn't chosen.
+        let doc = e.active_doc().unwrap();
+        let mut b = doc.buffer.get_cloned();
+        b.insert("# ");
+        doc.buffer.set(b);
+        e.act(Act::View(Main::Level), &mut s);
+        assert!(s.level.as_ref().unwrap().unsaved);
+        std::fs::write(p.join("level.toml"), level.replace("crate", "box")).unwrap();
+        e.wait_jobs(&mut s);
+        e.act(Act::LevelReload, &mut s);
+        assert_eq!(s.level.as_ref().unwrap().chosen, None);
+        assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Choose(None)]);
+        e.wait_jobs(&mut s);
+        // One that is wrong is told in the reader's words and not cooked.
+        std::fs::write(p.join("level.toml"), "format = 9").unwrap();
+        e.act(Act::LevelReload, &mut s);
+        let v = s.level.clone().unwrap();
+        assert!(!v.cooking && v.error.as_ref().unwrap().contains("format") && v.things.len() == 2, "{v:?}");
+        // The thread's end is noticed.
+        drop(answer);
+        e.tick(&mut s);
+        assert!(matches!(&s.level.as_ref().unwrap().picture, Picture::Failed(_)));
+        // The file gone, the view goes.
+        std::fs::remove_file(p.join("level.toml")).unwrap();
+        e.set_project("", &mut s);
+        e.set_project("game", &mut s);
+        assert!(!has(&s) && s.view == Main::Code);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -3761,8 +4004,16 @@ mod tests {
         assert_eq!(s.caret, (3, 1));
 
         // The app ends: its last tree stays, marked so.
+        // A program another test is just starting may hold a copy of the
+        // socket until it runs.
         drop(app);
-        e.tick(&mut s);
+        for _ in 0..200 {
+            e.tick(&mut s);
+            if !s.inspect.as_ref().unwrap().live {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let v = s.inspect.as_ref().unwrap();
         assert!(!v.live && v.rows.len() == 3);
         let _ = std::fs::remove_dir_all(&d);

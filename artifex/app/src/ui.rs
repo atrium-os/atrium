@@ -197,6 +197,15 @@ pub enum Act {
     PackageBuild,
     /// Ask the install sheet to install the bundle made.
     PackageTry,
+    /// The Level view: choose a piece or a light by name, or nothing.
+    LevelChoose(Option<String>),
+    /// Look at the whole of what is chosen, or back from the level's view.
+    LevelFrame,
+    LevelHome,
+    /// Cook the level again.
+    LevelReload,
+    /// Show the line of `level.toml` that names this.
+    LevelLine(String),
 }
 
 /// The debugger as the window shows it.
@@ -358,6 +367,8 @@ pub struct State {
     pub plugin_rows: Vec<PluginRow>,
     /// The Package view's project.
     pub package: Option<crate::package::Package>,
+    /// The Level view: `Some` when the project has a `level.toml`.
+    pub level: Option<crate::level::LevelView>,
 }
 
 /// An installed plugin as the Plugins view shows it.
@@ -628,6 +639,9 @@ pub fn strip(s: &State) -> Vec<(&'static str, char, Act, bool, usize)> {
     if s.composition.is_some() {
         views.push(("Assets", phosphor::IMAGE, Act::View(Main::Assets), s.view == Main::Assets, 0));
         views.push(("Package", phosphor::PACKAGE, Act::View(Main::Package), s.view == Main::Package, 0));
+    }
+    if s.level.is_some() {
+        views.push(("Level", phosphor::CUBE, Act::View(Main::Level), s.view == Main::Level, 0));
     }
     let stopped = s.plugin_rows.iter().filter(|r| r.stopped).count();
     views.push(("Plugins", phosphor::PUZZLE_PIECE, Act::View(Main::Plugins), s.view == Main::Plugins, stopped));
@@ -976,6 +990,7 @@ impl View for ArtifexView {
                 Main::Inspect => crate::views::inspect(ctx, &s, q, area),
                 Main::Plugins => crate::views::plugins(ctx, &s, q, area),
                 Main::Package => crate::views::package(ctx, &s, q, area),
+                Main::Level => crate::views::level(ctx, &s, &self.state, q, area, modal_scrim),
                 Main::Code => {}
             }
             ctx.pop();
@@ -2093,6 +2108,46 @@ mod tests {
             let (app, _, _, _, _) = make_headless(s, (1280.0, 720.0), theme);
             assert!(count_accent_fill(app.tree(), theme) <= 1, "{name} Inspect view exceeded 1 CTA");
         }
+    }
+
+    #[test]
+    fn the_level_view_lists_its_things_and_gives_the_picture_way_to_what_covers_it() {
+        use crate::level::{LevelView, Picture, Thing, SLOT};
+        let thing = |name: &str, light| Thing { name: name.into(), light, line: 0, about: vec!["At 0, 0, 0".into()] };
+        let mut v = LevelView { project: "game".into(), picture: Picture::Shown, ..Default::default() };
+        v.things = (0..60).map(|i| thing(&format!("crate-{i}"), false)).chain([thing("lamp", true)]).collect();
+        v.choose(Some("crate-40".into()));
+        let mut s = sample_state();
+        s.view = Main::Level;
+        s.panel_open = false;
+        s.level = Some(v);
+        let shows = |app: &pergola::App<ArtifexView>, what: &str| app.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == what));
+        for (name, theme) in [("Light", pergola::theme::Semantic::LIGHT), ("Dark", pergola::theme::Semantic::DARK)] {
+            for size in [(1280.0, 720.0), (1024.0, 640.0)] {
+                let (app, state, _, queue, _) = make_headless(s.clone(), size, theme);
+                assert!(count_accent_fill(app.tree(), theme) <= 1, "{name}: more than Run");
+                assert_chrome_atlas_budget(app.tree(), name);
+                // The chosen one is in the list's view, though far down it.
+                assert!(shows(&app, "crate-40") && !shows(&app, "crate-0") && shows(&app, "Show in level.toml"));
+                let area = Rect::new(strip_w(), bar_h(), size.0 - strip_w(), size.1 - status_h() - bar_h());
+                assert_eq!(app.slot_rect(SLOT), Some(crate::views::level_picture(area)));
+                drop((state, queue));
+            }
+        }
+        // The palette, over the view: the picture is away, and back after.
+        let (mut app, state, ..) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        state.set(State { palette: Some((String::new(), vec![])), ..s.clone() });
+        app.tick();
+        assert_eq!(app.slot_rect(SLOT), None);
+        state.set(s.clone());
+        app.tick();
+        assert!(app.slot_rect(SLOT).is_some());
+        // What went wrong is in words.
+        let v = s.level.as_mut().unwrap();
+        v.picture = Picture::Failed("no worker".into());
+        v.error = Some("piece \"ball\": no node".into());
+        let (app, ..) = make_headless(s, (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        assert!(shows(&app, "The level can't be shown: no worker") && shows(&app, "piece \"ball\": no node"));
     }
 
     #[test]

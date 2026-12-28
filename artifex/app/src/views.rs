@@ -28,6 +28,8 @@ pub enum Main {
     Plugins,
     /// The project made into a signed bundle, tried, described (§3.9).
     Package,
+    /// A game's level: its pieces and lights, and its picture.
+    Level,
 }
 
 /// The preview pane's width (Move into a worker).
@@ -671,6 +673,112 @@ fn report_line(r: &crate::assets::IconReport) -> (String, bool) {
 
 /// The Assets view: the project's `assets/` on the left, the chosen one
 /// (or an import) on the right.
+/// Where the level's picture goes in the Level view's `area`.
+pub fn level_picture(area: Rect) -> Rect {
+    let (lw, bar) = (fuzz_list_w(), em(44.0));
+    Rect::new(area.x() + lw, area.y() + bar, area.w() - lw, area.h() - bar)
+}
+
+/// The Level view: what `level.toml` has on the left with what it says of
+/// the chosen one, and the level's picture on the right, which the
+/// system's scene worker draws. `covered`: something of Artifex's own is
+/// over the view, and the picture, which would lie over that, is away.
+pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queue, area: Rect, covered: bool) {
+    use crate::level::Picture;
+    let t = ctx.theme;
+    let Some(v) = &s.level else { return };
+    let (x0, y0, y1) = (area.x(), area.y(), area.y() + area.h());
+    let lw = fuzz_list_w();
+    ctx.add(Node::Rect { rect: Rect::new(x0, y0, lw, area.h()), fill: t.bg_surface(), radius: 0.0 });
+    ctx.add(Node::Rect { rect: Rect::new(x0 + lw - 1.0, y0, 1.0, area.h()), fill: t.border_default(), radius: 0.0 });
+    text(ctx, x0 + em(16.0), y0 + em(26.0), "Level", type_size::MD, Weight::Semibold, t.text_primary());
+    let mut y = y0 + em(52.0);
+    if let Some(e) = &v.error {
+        icon(ctx, x0 + em(16.0), y + em(8.0), phosphor::WARNING, 14.0, t.warning_fg());
+        y += para(ctx, x0 + em(36.0), y + em(8.0), e, lw - em(52.0), type_size::SM, Weight::Regular, t.text_primary(), 6) + em(8.0);
+    }
+    if v.unsaved {
+        y += para(ctx, x0 + em(16.0), y + em(8.0), "level.toml has changes that aren't saved: this is the saved level.",
+                  lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(8.0);
+    }
+
+    // What the file says of the chosen one, at the foot.
+    let foot = v.chosen().map_or(0.0, |c| em(78.0) + c.about.len() as f32 * em(18.0));
+    if let Some(c) = v.chosen() {
+        let fy = y1 - foot;
+        ctx.add(Node::Rect { rect: Rect::new(x0, fy, lw - 1.0, 1.0), fill: t.border_default(), radius: 0.0 });
+        text(ctx, x0 + em(16.0), fy + em(18.0), &fit(&c.name, lw - em(32.0), type_size::SM), type_size::SM, Weight::Semibold, t.text_primary());
+        for (i, a) in c.about.iter().enumerate() {
+            text(ctx, x0 + em(16.0), fy + em(38.0) + i as f32 * em(18.0), &fit(a, lw - em(32.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
+        }
+        ctx.key(8905);
+        Button::secondary("Show in level.toml").at(x0 + em(16.0), y1 - em(42.0)).width(em(170.0))
+            .on_click(plain(q, Act::LevelLine(c.name.clone()))).render(ctx);
+    }
+
+    // The list, which the wheel scrolls.
+    let room = (y1 - foot - y - em(4.0)).max(0.0);
+    let fits = (room / em(28.0)).floor() as usize;
+    ctx.key(8900);
+    let list = ctx.push(Node::Rect { rect: Rect::new(x0, y, lw - 1.0, room), fill: Color::TRANSPARENT, radius: 0.0 });
+    if v.things.is_empty() && v.error.is_none() {
+        para(ctx, x0 + em(16.0), y + em(10.0), "No pieces yet. A [[piece]] in level.toml places a node of a glTF file.",
+             lw - em(32.0), type_size::SM, Weight::Regular, t.text_secondary(), 3);
+    }
+    for (i, thing) in v.things.iter().enumerate().skip(v.top).take(fits) {
+        ctx.key(9000 + i as u64);
+        let r = Rect::new(x0 + em(8.0), y + (i - v.top) as f32 * em(28.0), lw - em(16.0), em(26.0));
+        let chosen = v.chosen.as_deref() == Some(thing.name.as_str());
+        row(ctx, r, chosen, t, q, Act::LevelChoose((!chosen).then(|| thing.name.clone())));
+        icon(ctx, r.x() + em(8.0), r.y() + em(13.0), if thing.light { phosphor::SUN } else { phosphor::CUBE }, 14.0, t.text_secondary());
+        text(ctx, r.x() + em(30.0), r.y() + em(13.0), &fit(&thing.name, r.w() - em(38.0), type_size::SM), type_size::SM, Weight::Regular, t.text_primary());
+        ctx.pop();
+    }
+    let st = state.clone();
+    ctx.on_scroll(list, move |input| {
+        let pergola::interaction::ScrollKind::Wheel { dy, .. } = input.kind else { return };
+        let mut s = st.get_cloned();
+        if let Some(v) = s.level.as_mut() {
+            let most = v.things.len().saturating_sub(fits) as isize;
+            v.top = (v.top as isize + (dy / em(28.0)).round() as isize).clamp(0, most) as usize;
+        }
+        st.set(s);
+    });
+    ctx.pop();
+
+    // The picture, under its own bar.
+    let p = level_picture(area);
+    let mid = y0 + (p.y() - y0) / 2.0;
+    let mut x = p.x() + em(10.0);
+    for (key, label, w, a) in [(8901, "Whole level", 104.0, Act::LevelFrame), (8902, "Level's view", 104.0, Act::LevelHome), (8903, "Cook again", 104.0, Act::LevelReload)] {
+        let label = if key == 8901 && v.chosen.is_some() { "Look at it" } else { label };
+        ctx.key(key);
+        Button::secondary(label).at(x, mid - em(14.0)).width(em(w)).on_click(plain(q, a)).render(ctx);
+        x += em(w) + em(8.0);
+    }
+    let hint = "Drag: right turns, middle slides. Wheel: nearer.";
+    let say = if v.cooking { "Cooking the level\u{2026}" } else { hint };
+    text(ctx, x + em(8.0), mid, &fit(say, (p.x() + p.w() - x - em(20.0)).max(0.0), type_size::XS), type_size::XS, Weight::Regular, t.text_tertiary());
+    ctx.add(Node::Rect { rect: Rect::new(p.x(), p.y() - 1.0, p.w(), 1.0), fill: t.border_default(), radius: 0.0 });
+    ctx.key(8904);
+    let place = ctx.add(Node::Rect { rect: p, fill: t.bg_canvas(), radius: 0.0 });
+    if !covered {
+        ctx.slot(place, crate::level::SLOT);
+    }
+    // What stands there until the picture does; the picture covers it.
+    let (cx, cy) = (p.x() + em(24.0), p.y() + em(30.0));
+    match &v.picture {
+        Picture::Shown => {}
+        Picture::Failed(e) => {
+            icon(ctx, cx, cy, phosphor::WARNING, 14.0, t.warning_fg());
+            para(ctx, cx + em(22.0), cy, &format!("The level can't be shown: {e}"), p.w() - em(70.0), type_size::SM, Weight::Regular, t.text_primary(), 4);
+        }
+        Picture::Starting => { text(ctx, cx, cy, "Starting the picture\u{2026}", type_size::SM, Weight::Regular, t.text_secondary()); }
+        Picture::None if v.cooking => { text(ctx, cx, cy, "Cooking the level\u{2026}", type_size::SM, Weight::Regular, t.text_secondary()); }
+        Picture::None => {}
+    }
+}
+
 /// The Plugins view (dev-tools.md §3.8): each installed plugin with what it
 /// asks for, its switch for this workspace, and why it stopped.
 pub fn plugins(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
