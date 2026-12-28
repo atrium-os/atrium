@@ -16,6 +16,7 @@ use crate::handle::{Header, SlotAt};
 use crate::kernel::Kernel;
 use crate::mem::{Fault, Mem, Phys};
 
+mod blank;
 mod counts;
 mod memory;
 mod slots;
@@ -70,6 +71,9 @@ pub enum Rule {
     Ready,
     /// Each core's tree of deadlines holds those that have one.
     Timer,
+    /// What an object's kind or state gives no meaning to is zero, and
+    /// a page table has no entry that nothing put there.
+    Blank,
     /// A level is that of the time it comes from.
     Level,
     /// A budget's words agree.
@@ -87,7 +91,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every rule.
-    pub const ALL: [Rule; 25] = [
+    pub const ALL: [Rule; 26] = [
         Rule::Reads,
         Rule::Header,
         Rule::Place,
@@ -107,6 +111,7 @@ impl Rule {
         Rule::Line,
         Rule::Ready,
         Rule::Timer,
+        Rule::Blank,
         Rule::Level,
         Rule::Budget,
         Rule::Pair,
@@ -232,6 +237,7 @@ impl<M: Mem> Kernel<M> {
 
     fn sweep_object(&self, h: Header, swept: &mut Swept) -> Check {
         must(h.born(&self.mem)? < self.clock(), Rule::Stamp, h.at())?;
+        self.sweep_blank_header(h)?;
         self.sweep_slots(h, swept)?;
         self.sweep_destruction(h, swept)?;
         match h.kind(&self.mem)? {

@@ -49,6 +49,8 @@ impl<M: Mem> Kernel<M> {
             add(&mut swept.timed, 1);
             self.sweep_timed(t, self.timer_core(t)?)?;
         }
+        let queues = matches!(wait, Some(Waiting::Calling(_) | Waiting::Receiving(..)));
+        self.sweep_blank_thread(t, timed, queues || queued.is_some())?;
         let (_, most) = self.priority_of(t)?;
         let from = match self.ranks_by(t)? {
             Some(s) => self.priority_of(s)?.1,
@@ -98,6 +100,7 @@ impl<M: Mem> Kernel<M> {
             add(&mut swept.timed, 1);
             self.sweep_timed(s, s.sched_core(&self.mem)?)?;
         }
+        self.sweep_blank_sched(s, timed)?;
         must(named || bound.is_none(), Rule::Pair, s.at())?;
         let lent = s.lent(&self.mem, self.keys)?;
         if let Some(t) = s.reserve(&self.mem, self.keys)? {
@@ -163,6 +166,12 @@ impl<M: Mem> Kernel<M> {
             Rule::Wait,
             r.at(),
         )?;
+        if let Some((_, born)) = r.taker(&self.mem)? {
+            must(born < self.clock(), Rule::Stamp, r.at())?;
+        }
+        // One caller at a time: only the one it holds has no answer yet.
+        let answered = r.counted(&self.mem, true)?;
+        must(answered <= r.counted(&self.mem, false)?, Rule::Wait, r.at())?;
         let Some(s) = r.lent(&self.mem, self.keys)? else {
             return must(
                 r.lent_outer(&self.mem, self.keys)?.is_none(),

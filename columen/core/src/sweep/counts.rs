@@ -19,6 +19,8 @@ struct Found {
     dma_writers: u32,
     runners: u32,
     entries: u32,
+    /// Of those, the entries they have in it.
+    pages: u32,
     tables: u32,
     devices: u32,
     /// Holds on what was made from it and on itself.
@@ -49,6 +51,9 @@ impl<M: Mem> Kernel<M> {
                 if let Some(r) = mapping {
                     let there = (r.table, r.table_born) == me;
                     add(&mut n.entries, u32::from(there));
+                    if there {
+                        add(&mut n.pages, self.pages_of(&cap)?);
+                    }
                 }
                 if cap.object != h {
                     return Ok(());
@@ -89,7 +94,10 @@ impl<M: Mem> Kernel<M> {
                     && n.dma_writers == h.dma_writers(mem)?
                     && n.runners == h.executors(mem)?
             }
-            ObjectType::PageTable => n.entries == h.entries(mem)? && n.tables == h.tables(mem)?,
+            ObjectType::PageTable => {
+                self.sweep_entries(h, n.pages, n.tables)?;
+                n.entries == h.entries(mem)? && n.tables == h.tables(mem)?
+            }
             ObjectType::DmaDomain => n.devices == h.devices(mem)?,
             _ => true,
         };

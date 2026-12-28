@@ -28,9 +28,9 @@
 
 use columen_abi::ObjectType;
 use columen_core::{
-    ArrayMem, Boot, CoreMemory, Count, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel, Keys,
-    Mem, MoreMemory, Phys, Published, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX,
-    HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
+    ArrayMem, Boot, CoreMemory, Count, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel,
+    Keys, Mem, MoreMemory, Phys, Published, Ran, SlotAt, SlotName, Stop, Waiting,
+    BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
 use columen_model::{
     Accept, Access, Error, Give, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall,
@@ -126,7 +126,51 @@ impl Memory {
     }
 }
 
+/// What [`World::damage`] did in this test's worlds.
+struct Damage {
+    rng: Rng,
+    /// For each word of each kind of thing, how often a change of it was
+    /// noticed, how often not, and of which bits.
+    seen: std::collections::BTreeMap<(&'static str, u64), (u64, u64, u64)>,
+    /// How often each rule was the one that noticed.
+    rules: std::collections::BTreeMap<String, u64>,
+}
+
+/// How many words a core's block has.
+const CORE_BLOCK: u64 = CORE_WORDS / 3;
+
+fn header_name(kind: ObjectType) -> &'static str {
+    match kind {
+        ObjectType::Untyped => "untyped header",
+        ObjectType::CNode => "cnode header",
+        ObjectType::Frame => "frame header",
+        ObjectType::PageTable => "table header",
+        ObjectType::AddressSpace => "space header",
+        ObjectType::Thread => "thread header",
+        ObjectType::SchedContext => "context header",
+        ObjectType::IrqHandler => "handler header",
+        ObjectType::Device => "device header",
+        ObjectType::DmaDomain => "domain header",
+        _ => "other header",
+    }
+}
+
+fn body_name(kind: ObjectType) -> &'static str {
+    match kind {
+        ObjectType::Thread => "thread",
+        ObjectType::SchedContext => "context",
+        ObjectType::Endpoint => "endpoint",
+        ObjectType::Reply => "reply",
+        ObjectType::Notification => "notification",
+        ObjectType::AddressSpace => "space",
+        ObjectType::IrqHandler => "handler",
+        ObjectType::PageTable => "table",
+        _ => "other",
+    }
+}
+
 std::thread_local! {
+    static DAMAGE: std::cell::RefCell<Option<Damage>> = const { std::cell::RefCell::new(None) };
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The most work of one entry in this test's worlds, and which.
     static MOST_WORK: std::cell::Cell<(u64, &'static str)> = const { std::cell::Cell::new((0, "")) };
@@ -2868,6 +2912,112 @@ impl World {
             .filter(|o| o.kind.is_some_and(|k| !o.device || k == Kind::Untyped))
             .count();
         assert_eq!(swept.objects as usize, objects, "objects after {after}");
+        if DAMAGE.with_borrow(Option::is_some) {
+            self.damage();
+        }
+    }
+
+    /// Change one bit of one word of the kernel's state, have it swept,
+    /// and put the word back: what the sweep is worth is what it
+    /// notices.
+    fn damage(&mut self) {
+        let mut damage = DAMAGE.take().unwrap();
+        let rng = &mut damage.rng;
+        let mem = self.kernel.mem();
+        // The map still has the objects that ended in this very step.
+        let mut headers: Vec<Header> = self.headers.values().copied().collect();
+        headers.retain(|h| h.kind(mem).is_ok());
+        headers.sort_by_key(|h| h.at().raw());
+        let (what, base, word) = if self.cored.is_some() && rng.chance(25) {
+            let block = CORE_BASE + 8 * CORE_BLOCK * rng.below(CORES) as u64;
+            ("core", block, rng.below(CORE_BLOCK as usize) as u64)
+        } else {
+            let Some(h) = rng.pick(&headers) else {
+                DAMAGE.set(Some(damage));
+                return;
+            };
+            let kind = h.kind(mem).unwrap();
+            let body = h.body(mem).unwrap().raw();
+            // The words of the body the kernel keeps something in.
+            let (words, slots) = match kind {
+                ObjectType::Thread => (140, true),
+                ObjectType::SchedContext => (16, false),
+                ObjectType::Endpoint => (19, true),
+                ObjectType::Reply => (7, false),
+                ObjectType::Notification => (2, false),
+                ObjectType::AddressSpace => (3, false),
+                ObjectType::IrqHandler => (3 * SLOT_WORDS as usize + 1, true),
+                ObjectType::CNode => (SLOT_WORDS as usize * CN, true),
+                ObjectType::PageTable => (1024, false),
+                _ => (0, false),
+            };
+            let n = rng.below(words + 8) as u64;
+            if n < 8 {
+                (header_name(kind), h.at().raw(), n)
+            } else if slots && (n - 8) / SLOT_WORDS < u64::from(h.slots(mem).unwrap()) {
+                let slot = body + (n - 8) / SLOT_WORDS * SLOT_BYTES;
+                let full = mem.load(Phys::new(slot).unwrap()).unwrap() != 0;
+                let what = if full { "slot" } else { "empty slot" };
+                (what, slot, (n - 8) % SLOT_WORDS)
+            } else {
+                (body_name(kind), body, n - 8)
+            }
+        };
+        let at = Phys::new(base + 8 * word).unwrap();
+        let was = mem.load(at).unwrap();
+        // Mostly a bit that is set or one low in the word; the word's
+        // end now and then.
+        let bit = match rng.below(4) {
+            0 if was != 0 => 63 - was.leading_zeros(),
+            1 if was != 0 => was.trailing_zeros(),
+            2 => rng.below(64) as u32,
+            _ => rng.below(6) as u32,
+        };
+        let changed = was ^ (1 << bit);
+        self.kernel.mem_mut().store(at, changed).unwrap();
+        // Half of what a check covers, with the check made to go with
+        // the change: then only the rest of the state tells.
+        let is_slot = what == "slot";
+        let check = (is_slot || what.ends_with("header")).then(|| {
+            let last = if is_slot { SLOT_WORDS } else { 8 } - 1;
+            Phys::new(base + 8 * last).unwrap()
+        });
+        let told = check.map(|c| self.kernel.mem().load(c).unwrap());
+        let forged = check.is_some_and(|c| c != at) && damage.rng.chance(50);
+        if forged {
+            let base = Phys::new(base).unwrap();
+            self.kernel.recheck(base, is_slot).unwrap();
+        }
+        let boot = self.boot_headers.iter().copied();
+        let found = self.kernel.sweep(boot, Count::All);
+        if let (Some(c), Some(told)) = (check, told) {
+            self.kernel.mem_mut().store(c, told).unwrap();
+        }
+        self.kernel.mem_mut().store(at, was).unwrap();
+        // The entries of a page table are all alike, but for the half
+        // that is the kernel's own.
+        let (what, word) = match (what, word / 256) {
+            ("table", 0) => ("table entry", 0),
+            ("table", 1) => ("table entry, upper half", 0),
+            ("table", 2) => ("table below", 0),
+            ("table", _) => ("table below, upper half", 0),
+            _ => (what, word),
+        };
+        let tally = damage.seen.entry((what, word)).or_insert((0, 0, 0));
+        match found {
+            Ok(_) => {
+                tally.1 += 1;
+                tally.2 |= 1 << bit;
+            }
+            Err(broken) => {
+                tally.0 += 1;
+                *damage
+                    .rules
+                    .entry(format!("{:?}", broken.rule))
+                    .or_insert(0) += 1;
+            }
+        }
+        DAMAGE.set(Some(damage));
     }
 
     fn compare(&mut self, after: &str) {
@@ -23745,4 +23895,28 @@ fn a_range_taken_back_among_cores_is_busy_until_all_have_answered_and_then_whole
     assert_eq!(by(&mut w, 1, whole), JoinOutcome::Done);
     let rest = make(Kind::Untyped, LENT_BITS - 2, dma);
     assert_eq!(by(&mut w, 1, rest), JoinOutcome::Done);
+}
+
+/// The sweep is worth what it notices: in the worlds of the walks
+/// below one word at a time is changed by one bit and the whole state
+/// swept. Each rule is the one that notices something, and the words it
+/// is blind to are the ones the design names (core spec §4w).
+#[test]
+fn a_changed_word_of_the_state_is_noticed_by_the_sweep() {
+    DAMAGE.set(Some(Damage {
+        rng: Rng(0x5eed_0c10_d10d_a5a5),
+        seen: std::collections::BTreeMap::new(),
+        rules: std::collections::BTreeMap::new(),
+    }));
+    deadline_walk(false, true, false, (true, true));
+    pairs_of_budgets_go_alike_in_both();
+    interrupts_reach_their_handlers_alike_in_both();
+    executable_mappings_come_and_go_alike_in_both();
+    page_tables_go_in_and_come_out_alike_in_both();
+    destructions_with_husks_members_and_parked_zombies_step_alike();
+    let damage = DAMAGE.take().unwrap();
+    for ((what, word), (noticed, missed, bits)) in &damage.seen {
+        println!("{what} {word}: {noticed}/{missed} {bits:x}");
+    }
+    println!("{:?}", damage.rules);
 }

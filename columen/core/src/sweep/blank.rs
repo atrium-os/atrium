@@ -1,0 +1,174 @@
+//! Words that say nothing hold nothing: what an object's kind or state
+//! gives no meaning to is zero, so that nothing is left there of what
+//! was, and no entry of a page table leads to memory no mapping is of.
+
+use columen_abi::ObjectType;
+
+use super::{add, must, Check, Rule};
+use crate::frames::shape;
+use crate::handle::{CapWord, Header, SlotAt};
+use crate::kernel::Kernel;
+use crate::layout::{header, sched, slot, thread, MAX_PHYS_BITS};
+use crate::mem::{Fault, Mem, Phys};
+use crate::pte::{KERNEL_HALF, TABLE_ENTRIES, USED};
+
+/// The bits of a link that are the address.
+const ADDRESS_MASK: u64 = (1 << MAX_PHYS_BITS) - 1;
+
+impl<M: Mem> Kernel<M> {
+    /// The word `n` of the header or slot at `at`.
+    fn word_at(&self, at: Phys, n: u64) -> Result<u64, Fault> {
+        self.mem
+            .load(at.word(n).ok_or(Fault::BadAddress(at.raw()))?)
+    }
+
+    /// The words of a header that its kind needs for nothing, and the
+    /// marks only another kind or state has.
+    pub(super) fn sweep_blank_header(&self, h: Header) -> Check {
+        let kind = h.kind(&self.mem)?;
+        let dying = h.is_dying(&self.mem)?;
+        let word = |n| self.word_at(h.at(), n);
+        let (a, b, c) = (
+            word(header::KIND_A)?,
+            word(header::KIND_B)?,
+            word(header::KIND_C)?,
+        );
+        let blank = match kind {
+            // The list it is on or the root of, while it is destroyed.
+            ObjectType::CNode | ObjectType::Thread | ObjectType::Endpoint => {
+                dying || (a, b, c) == (0, 0, 0)
+            }
+            ObjectType::Reply | ObjectType::Notification => (a, b, c) == (0, 0, 0),
+            ObjectType::SchedContext => (b, c) == (0, 0),
+            ObjectType::AddressSpace | ObjectType::Device => c == 0 && (a != 0 || b == 0),
+            ObjectType::DmaDomain => a != 0 || b == 0,
+            ObjectType::Frame => {
+                let published = header::PUBLISHED.get(b);
+                header::PUBLISHED.set(header::EXECUTORS.get(b), published) == Some(b) && c == 0
+            }
+            ObjectType::IrqHandler => c == 0,
+            ObjectType::Untyped => !h.is_device(&self.mem)? || b == 0,
+            ObjectType::PageTable => true,
+            // The control objects, which are only names.
+            _ => (a, b, c) == (0, 0, 0),
+        };
+        let marks = word(header::PARENT)?;
+        let parked = header::PARKED.get(marks) != 0;
+        let sealed = header::SEALED.get(marks) != 0;
+        must(
+            blank && (dying || !parked) && (kind == ObjectType::Frame || !sealed),
+            Rule::Blank,
+            h.at(),
+        )
+    }
+
+    /// The words of an occupied slot that its capability needs for
+    /// nothing: those of a mapping it has not made, of a grant it does
+    /// not have, of the husk beside what is not being destroyed.
+    pub(super) fn sweep_blank_slot(&self, s: SlotAt, cap: &CapWord) -> Check {
+        let word = |n| self.word_at(s.at(), n);
+        let used = if s.holder(&self.mem, self.keys)?.is_some() {
+            1
+        } else {
+            match cap.kind {
+                ObjectType::Frame if s.mapping(&self.mem)?.is_some() => 4,
+                ObjectType::ExecGrant if s.grant(&self.mem)?.is_some() => 2,
+                _ => 0,
+            }
+        };
+        let mut left = 0;
+        for n in slot::KIND_A.saturating_add(used)..slot::PEER {
+            left |= word(n)?;
+        }
+        // A link ends at the address, but for the mark of one that
+        // leads up.
+        let mut beside = 0;
+        for n in slot::PREV..=slot::LAST_CHILD {
+            beside |= slot::IS_PARENT.set(word(n)?, 0).unwrap_or(u64::MAX) & !ADDRESS_MASK;
+        }
+        // Nobody revokes here, and it is no root's husk.
+        let idle = cap.zombie || cap.revoking || word(slot::REVOKER)? == 0;
+        let ends = matches!(cap.kind, ObjectType::Frame | ObjectType::ExecGrant);
+        must(
+            (left, beside) == (0, 0)
+                && idle
+                && (ends || cap.device.is_some() || word(slot::PEER)? == 0),
+            Rule::Blank,
+            s.at(),
+        )
+    }
+
+    /// The links of a queue or a tree it is not in.
+    pub(super) fn sweep_blank_thread(&self, t: Header, timed: bool, linked: bool) -> Check {
+        let mut left = 0;
+        if !timed {
+            for n in [thread::TIMER_LEFT, thread::TIMER_RIGHT, thread::TIMER_UP] {
+                left |= self.thread_load(t, n)?;
+            }
+            left |= thread::TIMER_HEIGHT.get(self.thread_load(t, thread::TIMER)?);
+        }
+        if !linked {
+            for n in [thread::QUEUE_PREV, thread::QUEUE_NEXT, thread::QUEUE_UP] {
+                left |= self.thread_load(t, n)?;
+            }
+        }
+        must(left == 0, Rule::Blank, t.at())
+    }
+
+    /// The links of the tree of deadlines it is not in.
+    pub(super) fn sweep_blank_sched(&self, s: Header, timed: bool) -> Check {
+        let mut left = 0;
+        if !timed {
+            for n in [sched::TIMER_LEFT, sched::TIMER_RIGHT, sched::TIMER_UP] {
+                left |= self.sched_load(s, n)?;
+            }
+            left |= thread::TIMER_HEIGHT.get(self.sched_load(s, sched::TIMER)?);
+        }
+        must(left == 0, Rule::Blank, s.at())
+    }
+
+    /// A table has an entry for each page a mapping put there and for
+    /// each table installed in it, and for nothing else but the
+    /// kernel's own half: each of those is compared with its mapping,
+    /// so that as many entries are the same ones.
+    pub(super) fn sweep_entries(&self, h: Header, pages: u32, tables: u32) -> Check {
+        let half = h.has_kernel_half(&self.mem)?;
+        let end = if half { KERNEL_HALF } else { TABLE_ENTRIES };
+        // Beside the kernel's entries only the first word says anything.
+        for n in 1..if half { KERNEL_HALF } else { 0 } {
+            let i = n.saturating_add(KERNEL_HALF);
+            must(h.below(&self.mem, i)? == 0, Rule::Blank, h.at())?;
+        }
+        for n in 0..if half { KERNEL_HALF } else { 0 } {
+            // The one the hardware layer made at boot, but for what the
+            // processor marks in either.
+            let boot = match self.kernel_half {
+                Some(half) => self.word_at(half, n)?,
+                None => 0,
+            };
+            let entry = h.entry(&self.mem, n.saturating_add(KERNEL_HALF))?;
+            must((entry ^ boot) & !USED == 0, Rule::Mapping, h.at())?;
+        }
+        let (mut entries, mut below) = (0, 0);
+        for n in 0..end {
+            add(&mut entries, u32::from(h.entry(&self.mem, n)? != 0));
+            add(&mut below, u32::from(h.below(&self.mem, n)? != 0));
+        }
+        must(
+            below == tables && Some(entries) == pages.checked_add(tables),
+            Rule::Blank,
+            h.at(),
+        )
+    }
+
+    /// How many entries a mapping made through this capability has.
+    pub(super) fn pages_of(&self, cap: &CapWord) -> Result<u32, Fault> {
+        let bits = match cap.device {
+            None => cap.object.bits(&self.mem)?,
+            Some(place) => place.bits,
+        };
+        let corrupt = Fault::Corrupt(cap.object.at());
+        let (_, pages) = shape(bits).ok_or(corrupt)?;
+        u32::try_from(pages).map_err(|_| corrupt)
+    }
+}

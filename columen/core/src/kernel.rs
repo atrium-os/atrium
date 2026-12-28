@@ -978,6 +978,22 @@ impl<M: Mem> Kernel<M> {
         &mut self.mem
     }
 
+    /// Make the check of the header at `at`, or of the slot, go with
+    /// the words as they are now, so that a word changed there is not
+    /// found by its check but by what the rest of the state says. For
+    /// the test of the sweep.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    #[cfg(feature = "test-memory")]
+    pub fn recheck(&mut self, at: Phys, is_slot: bool) -> Result<(), Fault> {
+        if is_slot {
+            SlotAt::recheck(&mut self.mem, self.keys, at)
+        } else {
+            Header::recheck(&mut self.mem, self.keys, at)
+        }
+    }
+
     /// The stamp the next capability or object gets.
     pub fn clock(&self) -> u64 {
         self.clock

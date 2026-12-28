@@ -128,6 +128,30 @@ impl<M: Mem> Kernel<M> {
     /// runs or has the registers of; if it can no longer run there, the
     /// core has been told, or finds it at its next look.
     fn sweep_run(&self, core: u32, block: Phys) -> Check {
+        // Names are written and taken away whole.
+        let runs = self.block_word(block, cb::RUN_THREAD)? != 0;
+        for n in [
+            cb::RUN_THREAD,
+            cb::RUN_SPACE,
+            cb::RUN_ROOT,
+            cb::RUN_SCHED,
+            cb::REGISTERS,
+            cb::COUNT_SCHED,
+        ] {
+            let at = self.block_word(block, n)?;
+            let born = self.block_word(block, n.saturating_add(1))?;
+            let of_run = !matches!(n, cb::REGISTERS | cb::COUNT_SCHED);
+            must(
+                (at == 0) == (born == 0) && born < self.clock() && (runs || !of_run || at == 0),
+                Rule::Core,
+                block,
+            )?;
+        }
+        must(
+            self.block_word(block, cb::SERIAL)? <= self.posted,
+            Rule::Core,
+            block,
+        )?;
         let owner = self.registers_of(block)?;
         if let Some(r) = self.run_of(block)? {
             let t = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?;

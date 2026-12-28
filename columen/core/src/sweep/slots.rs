@@ -1,7 +1,7 @@
 //! Capabilities: the rows and the levels of the derivation tree, what
 //! a slot holds, mappings, and destructions in progress.
 
-use columen_abi::{Access, ObjectType, Rights};
+use columen_abi::{Access, ObjectType, Rights, MAX_TABLE_LEVELS};
 
 use super::{add, must, Check, Rule, Swept};
 use crate::frames::shape;
@@ -9,16 +9,17 @@ use crate::handle::{CapWord, GrantFor, Header, SlotAt};
 use crate::kernel::{has, Kernel, MAX_DEPTH, PAGE_BITS};
 use crate::layout::{handler, slot, thread, SLOT_WORDS};
 use crate::mem::{Fault, Mem};
-use crate::pte::Format;
+use crate::pte::{Format, USED};
 
 impl<M: Mem> Kernel<M> {
     pub(super) fn sweep_slots(&self, h: Header, swept: &mut Swept) -> Check {
         self.each_slot(h, &mut |index, s| match self.cap(s)? {
-            None => self.sweep_empty(s, index),
+            None => self.sweep_empty(h, s, index),
             Some(cap) => {
                 add(&mut swept.caps, 1);
                 self.sweep_place(h, index, s, &cap)?;
                 self.sweep_cap(s, &cap)?;
+                self.sweep_blank_slot(s, &cap)?;
                 self.sweep_row(s, &cap, swept)?;
                 self.sweep_mapping(s, &cap)
             }
@@ -26,10 +27,12 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// Nothing is left of what a slot held, but for the husk, which is
-    /// a word of the kernel's own slot while that is empty.
-    fn sweep_empty(&self, s: SlotAt, index: u32) -> Check {
+    /// a word of the kernel's own slot while that is empty and its
+    /// object is being destroyed.
+    fn sweep_empty(&self, h: Header, s: SlotAt, index: u32) -> Check {
+        let dying = h.is_dying(&self.mem)?;
         for n in 0..SLOT_WORDS {
-            let husk = index == 0 && n == slot::HUSK;
+            let husk = dying && index == 0 && n == slot::HUSK;
             must(husk || self.word(s, n)? == 0, Rule::Slot, s.at())?;
         }
         Ok(())
@@ -258,10 +261,42 @@ impl<M: Mem> Kernel<M> {
             Rule::Mapping,
             s.at(),
         )?;
+        must(
+            r.table_born < self.clock() && r.space_born < self.clock(),
+            Rule::Stamp,
+            s.at(),
+        )?;
+        // The space is of the kind the mapping says.
+        let space = Header::lookup(&self.mem, self.keys, r.space, r.space_born)?;
+        if let Some(space) = space {
+            let kind = space.kind(&self.mem)?;
+            must(
+                (kind == ObjectType::DmaDomain) == r.dma
+                    && (kind == ObjectType::AddressSpace) != r.dma,
+                Rule::Mapping,
+                s.at(),
+            )?;
+        }
         // The table still has what was put there.
         let Some(t) = Header::lookup(&self.mem, self.keys, r.table, r.table_born)? else {
             return Ok(());
         };
+        // The way up from the table, if it is whole, ends at that space.
+        let mut on = t;
+        for _ in 0..MAX_TABLE_LEVELS {
+            let Some((up, place)) = self.above(on)? else {
+                break;
+            };
+            on = up;
+            if place.level == 1 {
+                must(
+                    self.stamped(up)? == (r.space, r.space_born),
+                    Rule::Mapping,
+                    s.at(),
+                )?;
+                break;
+            }
+        }
         let f = cap.object;
         let (bits, offset) = match cap.device {
             None => (f.bits(&self.mem)?, 0),
@@ -287,7 +322,8 @@ impl<M: Mem> Kernel<M> {
                 r.uncached,
             );
             let index = r.index.checked_add(k).ok_or(corrupt)?;
-            must(t.entry(&self.mem, index)? == entry, Rule::Mapping, s.at())?;
+            let there = t.entry(&self.mem, index)? & !USED;
+            must(there == entry, Rule::Mapping, s.at())?;
         }
         Ok(())
     }
@@ -312,6 +348,13 @@ impl<M: Mem> Kernel<M> {
     /// the entry its record says.
     pub(super) fn sweep_table(&self, h: Header) -> Check {
         if h.kind(&self.mem)? != ObjectType::PageTable {
+            if let Some(p) = h.trap_page(&self.mem)? {
+                must(
+                    p.frame != 0 && p.frame_born < self.clock(),
+                    Rule::Stamp,
+                    h.at(),
+                )?;
+            }
             let Some(top) = h.top(&self.mem, self.keys)? else {
                 return Ok(());
             };
@@ -328,7 +371,14 @@ impl<M: Mem> Kernel<M> {
         let there = if p.level == 1 {
             up.top(&self.mem, self.keys)? == Some(h)
         } else {
-            up.below(&self.mem, p.index)? == h.at().raw() && up.entry(&self.mem, p.index)? != 0
+            {
+                let entry = up.entry(&self.mem, p.index)? & !USED;
+                let page = h.body(&self.mem)?;
+                up.below(&self.mem, p.index)? == h.at().raw()
+                    && [Format::Cpu, Format::Iommu]
+                        .iter()
+                        .any(|f| f.table_entry(page, p.level) == Some(entry))
+            }
         };
         must(there && h.caps(&self.mem)? != 0, Rule::Mapping, h.at())
     }
@@ -339,7 +389,16 @@ impl<M: Mem> Kernel<M> {
         if !h.is_dying(&self.mem)? {
             return Ok(());
         }
+        // What its destruction has passed is empty, but for its own
+        // zombie, which goes last.
         let kind = h.kind(&self.mem)?;
+        if matches!(kind, ObjectType::CNode | ObjectType::Thread) {
+            for index in 1..=h.scan(&self.mem)? {
+                let s = SlotAt::holding(&self.mem, h, index)?.ok_or(Fault::Corrupt(h.at()))?;
+                let last = self.cap(s)?.is_none_or(|c| c.zombie);
+                must(last, Rule::Zombie, s.at())?;
+            }
+        }
         must(
             matches!(
                 kind,
