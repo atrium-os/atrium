@@ -11,6 +11,8 @@ ludus-scene    = { path = "../ludus-scene" }
 aqueduct       = { path = "../aqueduct" }
 atrium-fdpass  = { path = "../atrium-fdpass" }
 limen          = { path = "../limen" }
+fresco-client  = { path = "../fresco-client" }
+fresco-protocol = { path = "../fresco-protocol" }
 lyra-protocol  = { path = "../lyra-protocol" }
 bevy_app       = { version = "0.20", default-features = false, features = ["std"] }
 bevy_ecs       = { version = "0.20", default-features = false, features = ["std"] }
@@ -20,6 +22,5 @@ bevy_transform = { version = "0.20", default-features = false, features = ["std"
 rapier3d       = "0.36"
 
 [dev-dependencies]
-fresco-protocol = { path = "../fresco-protocol" }
 fresco-3d    = { path = "../fresco-3d" }
 ludus-render = { path = "../ludus-render" }

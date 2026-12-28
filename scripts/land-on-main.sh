@@ -9,7 +9,7 @@
 # under one of the PATHs given (a file, or a directory with or without a
 # trailing slash) and must be a file that a commit of the branch's own
 # changed, not only a merge; any other difference is main's own work about
-# to be lost, and the script stops. A listed file still needs your eye
+# to be lost, and the script stops; so does a conflict marker left in a file. A listed file still needs your eye
 # where main changed it too: a merge resolved the wrong way there passes. DRY=1 does everything but the push.
 set -eu
 
@@ -65,6 +65,17 @@ strangers=$(
 if [ -n "$strangers" ]; then
     printf '%s\n' "$strangers" | sed 's/^/  not in your list: /' >&2
     die "these differ from main at $(git rev-parse --short "$main"); name them or find out why"
+fi
+
+# A merge committed before its conflicts were settled is a clean tree to git.
+# Only lines the branch adds are judged, so a file that shows such lines on
+# purpose is no obstacle once it is on main.
+marked=$(git diff --no-renames --no-ext-diff --no-color -U0 "$main" "$head" | awk '
+    /^\+\+\+ / { file = substr($0, 7) }
+    /^\+(<<<<<<<|>>>>>>>)( |$)/ { print file }' | sort -u)
+if [ -n "$marked" ]; then
+    printf '%s\n' "$marked" | sed 's/^/  conflict markers in: /' >&2
+    die "settle these conflicts first"
 fi
 
 git diff --stat "$main" "$head"

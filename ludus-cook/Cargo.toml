@@ -9,6 +9,7 @@ description = "Ludus asset cooker: glTF and images in, cooked blobs named by has
 [dependencies]
 aqueduct    = { path = "../aqueduct" }
 fresco-3d   = { path = "../fresco-3d" }
+ludus-level = { path = "../ludus-level" }
 ludus-scene = { path = "../ludus-scene" }
 base64      = "0.22"
 glam        = "0.30"

@@ -231,6 +231,34 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             >"$evidence/build-limend.log" 2>&1 || gate_abort "limend did not cross-build"
         cp "$root/limen/target/$target/release/limend" "$stage/jail/bin/"
     fi
+    # And, where the packaged Vulkan draws, a project fresh from the SDK's
+    # game template for the gate to Run from a workspace: made, built, its
+    # level cooked and bundled by cargo-atrium, with the tree's portcullisd,
+    # which carries a project's assets, and that program's own tests.
+    newgame=0
+    [ "$launch" = 1 ] && [ -z "${LUDUS_GUEST_DRIVER:-}" ] && newgame=1
+    if [ "$newgame" = 1 ]; then
+        # The project is outside the tree, and so is told its toolchain.
+        toolchain=$(cd "$root" && rustup show active-toolchain | awk '{ print $1 }')
+        (cd "$root/sdk" && nice -n 19 cargo build --locked -j "$jobs" -p cargo-atrium &&
+            cd "$stage" && "$root/sdk/target/debug/cargo-atrium" atrium new new-game --template game --sdk-path "$root" &&
+            cd new-game && sed -i.bak 's/size: (1280, 720)/size: (480, 270)/' src/main.rs && ! cmp -s src/main.rs src/main.rs.bak &&
+            LUDUS_COOK="$root/ludus-cook/target/release/ludus-cook" CARGO_BUILD_JOBS="$jobs" RUSTUP_TOOLCHAIN="$toolchain" RUSTFLAGS= nice -n 19 \
+                "$root/sdk/target/debug/cargo-atrium" atrium bundle --arch "${target%%-*}" --sysroot "$S" --out "$stage/new-game-bundle") \
+            >"$evidence/build-new-game.log" 2>&1 || { tail -20 "$evidence/build-new-game.log"; gate_abort "the new game project did not build"; }
+        mkdir -p "$stage/jail/new-game/bin"
+        cp "$stage/new-game/atrium.toml" "$stage/new-game/level.toml" "$stage/jail/new-game/"
+        cp -R "$stage/new-game/assets" "$stage/jail/new-game/"
+        cp "$stage/new-game-bundle/bin/new-game" "$stage/jail/new-game/bin/"
+        (cd "$root/portcullis/portcullisd" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin portcullisd &&
+            RUSTFLAGS="$cross" nice -n 19 cargo test --release -j "$jobs" --target "$target" --bin portcullisd --no-run --message-format=json \
+                >"$evidence/build-portcullisd-tests.json") \
+            >"$evidence/build-portcullisd.log" 2>&1 || { tail -20 "$evidence/build-portcullisd.log"; gate_abort "portcullisd did not cross-build"; }
+        cp "$root/portcullis/target/$target/release/portcullisd" "$stage/jail/bin/"
+        built=$(sed -n -E 's/.*"name":"portcullisd".*"executable":"([^"]+)".*/\1/p' "$evidence/build-portcullisd-tests.json" | tail -1)
+        [ -n "$built" ] && [ -x "$built" ] || gate_abort "portcullisd's tests were not built"
+        cp "$built" "$stage/jail/bin/portcullisd-tests"
+    fi
     # With LUDUS_GUEST_SOUND=1 too (the guest booted with a sound device,
     # `--hda none`), the audio service for the launched game.
     sound=0
@@ -247,7 +275,8 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     # (broker and executor) and the shader compiler. The executor is the
     # driver's CPU backend, so frames are slow and the gate is given longer.
     own=0
-    gate_seconds=700
+    # Longer on a guest whose processor is emulated (LUDUS_GATE_SECONDS).
+    gate_seconds=${LUDUS_GATE_SECONDS:-$((700 + 300 * newgame))}
     if [ "${LUDUS_GUEST_DRIVER:-}" = atrium ] || [ "${LUDUS_GUEST_DRIVER:-}" = igpu ]; then
         own=1
         gate_seconds=2400
@@ -464,7 +493,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 10 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 6 * newgame + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -479,13 +508,19 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             check "the launched game's scene is on the screen in its window" "launch ok" "$verdict"
             GATE_EXPECT=11
         fi
+        if [ "$newgame" = 1 ]; then
+            verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" newgame 2>&1 | tee "$evidence/newgame-verdict.txt" | tail -1)
+            cat "$evidence/newgame-verdict.txt"
+            check "the new project's game is on the screen, and its ball rolls away while the up arrow is held" "newgame ok" "$verdict"
+            GATE_EXPECT=$((GATE_EXPECT + 1))
+        fi
         if [ "$sound" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-sound-verdict.py" "$evidence/jail-evidence/lyra-mix.raw" \
                 "$(cat "$evidence/jail-evidence/sound-before-bytes.txt" 2>/dev/null || echo 0)" 2>&1 |
                 tee "$evidence/sound-verdict.txt" | tail -1)
             cat "$evidence/sound-verdict.txt"
             check "what reached the sound device is silence before the game and its knock after" "sound ok" "$verdict"
-            GATE_EXPECT=12
+            GATE_EXPECT=$((GATE_EXPECT + 1))
         fi
     fi
     if [ "$old_driver" = 1 ]; then

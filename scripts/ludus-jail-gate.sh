@@ -110,6 +110,11 @@ show=0
 # asking limend, which runs as its own user (ludus.md §9.8).
 launch=0
 [ "$show" = 1 ] && [ -x bin/limend ] && [ "${LUDUS_GATE_LAUNCH:-0}" = 1 ] && launch=1
+# With new-game/ in the kit, a project fresh from the SDK's game template
+# with its level cooked, and the tree's portcullisd and its tests, that
+# project is then put in a workspace and Run (ludus.md §9.37).
+newgame=0
+[ "$launch" = 1 ] && [ -d new-game ] && [ -x bin/portcullisd ] && [ -x bin/portcullisd-tests ] && newgame=1
 # With LUDUS_GATE_SOUND=1 too, bin/lyrad and bin/choragusd in the kit and a
 # sound device in the guest, the audio service runs for that game, and what
 # reached the device is kept (LYRA_DUMP) for the host to judge.
@@ -238,7 +243,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 4 * show + 10 * launch + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -373,9 +378,13 @@ need user-_frescod 'test "$(id -u _frescod)" = 65010'
 need user-_fresco-render 'test "$(id -u _fresco-render)" = 65011'
 need policy 'test -f /etc/atrium/policy.toml'
 need publishers 'test -d /etc/atrium/publishers'
+# Without it jaild refuses every jail that has a memory limit.
+need allow_rctl "awk '/^\\[/ { on = \$0 == \"[resource_control]\" } on && /^allow_rctl *= *true/ { found = 1 } END { exit !found }' /etc/atrium/jaild.policy.toml"
 need openssl 'command -v openssl'
 need vulkan-loader 'test -f /usr/local/lib/libvulkan.so.1'
 [ "$own" = 1 ] || need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
+# frescod's "system-sans" (scripts/vm-fonts.sh, vm_install_ui_font).
+[ "$show" = 0 ] || need interface-font 'ls /usr/local/share/fonts/ibm-plex/*.ttf || ls /usr/share/fonts/atrium/ibm-plex/*.ttf'
 [ "$show" = 0 ] || need compositor 'test -S /atrium/sockets/fresco/fresco.sock && test -S "$display/activation.sock" && pgrep -x frescod'
 for name in ludus-worker ludus-yard ludus-gate-host; do
     need "kit-$name" "file bin/$name | grep -E 'ELF 64-bit LSB.*FreeBSD'"
@@ -730,6 +739,7 @@ if [ "$(said 'all four jails are gone')" != 1 ]; then
 fi
 if [ "$show" = 1 ]; then
     check "each scene was bound into its game's window" 1 "$(said 'both scenes bound')"
+    check "a click in the second game's scene told it which crate, and the key after it came the same way" 1 "$(said 'the second game was told of a click in its scene')"
     check "a key was pressed at the compositor for the second game" 1 "$(said 'a key was pressed')"
     check "the screen was kept with both games showing" 1 "$(ls "$output/run/screen-both.png" 2>/dev/null | wc -l | tr -d ' ')"
     check "the screen was kept after one game was killed" 1 "$(ls "$output/run/screen-after.png" 2>/dev/null | wc -l | tr -d ' ')"
@@ -1115,6 +1125,71 @@ POLICY
         sleep 1
         waited=$((waited + 1))
     done
+    if [ "$newgame" = 1 ]; then
+        # What a Run takes from a project, by portcullisd's own tests.
+        tests_rc=0
+        timeout 300 bin/portcullisd-tests dev::tests --test-threads=1 >"$output/portcullisd-tests.txt" 2>&1 3>&- || tests_rc=$?
+        check "portcullisd takes a project's assets for a Run, and no link, pipe or excess" "0 3" \
+            "$tests_rc $(grep -c '^test dev::tests::.* ok$' "$output/portcullisd-tests.txt" || true)"
+        grep '^test dev::tests::' "$output/portcullisd-tests.txt" | sed 's/^/    /' || true
+        # As the person, from their own command line: no press is asked.
+        person() {
+            /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+                HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+                timeout 120 /usr/local/bin/portcullis "$@" </dev/null 3>&-
+        }
+        person workspace new games --network none >"$output/newgame-workspace.txt" 2>&1 || true
+        games=/home/atriumdev/.atrium/workspaces/games/work
+        if [ -d "$games" ]; then
+            rm -rf "$games/new-game"
+            cp -R new-game "$games/new-game"
+            # Half of a cook that was cut short: it must not go along.
+            mkdir -p "$games/new-game/assets/.level.new"
+            echo half >"$games/new-game/assets/.level.new/scene.ludus"
+            chown -R "$(stat -f %u:%g "$games")" "$games/new-game"
+        fi
+        person workspace run games new-game >"$output/newgame-run.txt" 2>&1 || true
+        dev_id=dev.atriumdev.games.org.example.new-game
+        check "a new project is Run from its workspace" 1 "$(grep -c "^$dev_id" "$output/newgame-run.txt" || true)"
+        find "/var/lib/atrium/apps/$dev_id/assets" -exec ls -ld {} + >"$output/newgame-assets.txt" 2>&1 || true
+        check "its bundle holds the cooked level, byte for byte and nobody's but root's, and nothing half cooked" "same 0" \
+            "$(diff -r new-game/assets "/var/lib/atrium/apps/$dev_id/assets" >"$output/newgame-diff.txt" 2>&1 && echo same) $(find "/var/lib/atrium/apps/$dev_id/assets" \( ! -user root -o -perm +022 \) 2>/dev/null | wc -l | tr -d ' ')"
+        waited=0
+        while ! { pgrep -x new-game && pgrep -x ludus-worker; } >/dev/null 2>&1 && [ "$waited" -lt 90 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        # The level opens and the ball comes to rest; how fast depends on
+        # what draws, so the screen is judged later and by itself.
+        sleep 20
+        ps -axo jid,uid,ucomm >"$output/processes-newgame.txt"
+        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" newgame >"$output/keep-newgame.txt" 2>&1 || true
+        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --push "$output/run" newgame >>"$output/keep-newgame.txt" 2>&1 || true
+        check "the game and the worker limend started for it are in jails of their own, as users of their own" ok "$(awk -v limen="$limen_uid" '
+            $3 == "ludus-worker" { wj = $1; wu = $2; workers++ }
+            $3 == "new-game" { gj = $1; gu = $2; games++ }
+            END {
+                if (workers == 1 && games == 1 && wj > 0 && gj > 0 && wj != gj && wu != gu && wu != 0 && gu != 0 && wu != limen)
+                    print "ok"
+                else
+                    print "workers " workers " games " games " jails " wj " " gj " uids " wu " " gu
+            }' "$output/processes-newgame.txt")"
+        check "the screen was kept while it stood and while a key was held" "1 10" \
+            "$(ls "$output/run/screen-newgame.png" 2>/dev/null | wc -l | tr -d ' ') $(ls "$output"/run/pushed-newgame-*.png 2>/dev/null | wc -l | tr -d ' ')"
+        pkill -x new-game || true
+        waited=0
+        while pgrep -x 'ludus-worker|new-game' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "with the game gone, its worker went too" 0 "$(pgrep -x 'ludus-worker|new-game' 2>/dev/null | wc -l | tr -d ' ')"
+        [ "$GATE_FAILS" = 0 ] || {
+            tail -25 "$output/portcullisd-tests.txt"
+            cat "$output/newgame-workspace.txt" "$output/newgame-run.txt" "$output/newgame-diff.txt" "$output/keep-newgame.txt"
+            tail -15 "$display/limend.log"
+            tail -25 /var/log/atrium/portcullisd-ludus.log
+        } 2>/dev/null || true
+    fi
     if [ "$mode" = 1 ]; then
         # Game Mode, switched on the way a person's desktop does it: the
         # window manager sees the game it trusts go full screen and asks

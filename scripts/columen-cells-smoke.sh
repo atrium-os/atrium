@@ -13,6 +13,8 @@
 #   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (60; it
 #                          takes about five)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
+#   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
+#                          time (1; nine before a push)
 #   COLUMEN_CELLS_LOG      where the serial port's lines go
 #
 # The kernel and the loader are the tree's, unchanged: a test image's
@@ -41,7 +43,7 @@ other-time-though-cut-short budget-changed-to-and-fro
 scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-given-time budget-is-kept time-is-changed time-is-taken time-is-free-again
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
 cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-root-task
-goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front
+goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front an-app-has-one-share
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
@@ -57,7 +59,7 @@ handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=17; else MORE=16; fi
+if [ "$ACCEL" = kvm ]; then MORE=18; else MORE=17; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -201,10 +203,21 @@ $(sed -n 's/^COLUMEN-TEST root cut waits [0-9a-f]* \([0-9a-f]*\) of \([0-9a-f]*\
 LINES
     echo "$tries,$short"
 }
-boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log" &
-OTHER=$!
+# How many of the tries gave a cell the quarter of the core it has, by the
+# kernel's count.
+quarters() { # log
+    whole=0
+    while read -r part; do
+        [ -n "$part" ] || continue
+        if [ $((0x$part)) -ge 200 ] && [ $((0x$part)) -lt 270 ]; then whole=$((whole + 1)); fi
+    done << LINES
+$(sed -n 's/^COLUMEN-TEST root away [0-9a-f]* \([0-9a-f]*\) of 3e8$/\1/p' "$1")
+LINES
+    echo "$whole"
+}
+# One after the other: the first is judged by its times too.
 boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
-wait "$OTHER"
+boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
 cp "$RUN/ordinary.log" "$LOG.ordinary"
@@ -225,10 +238,35 @@ if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no ot
 # call that ran long in the software machine. A processor needs one.
 if [ "$ACCEL" = kvm ]; then
     check "the second of two cut callers waits for one period, at the first try" 1,1 "$(cut_waits "$LOG")"
+    # The boot is content with one whole quarter in three tries, since the
+    # software machine can take time away. Here none may be lost.
+    check "a cell whose time was changed by cut calls has a whole quarter, three times of three" 3 "$(quarters "$LOG")"
 fi
 check "what the short path takes for granted was so at every call" 1 \
     "$(grep -a -c "^columen: TEST short path: no: the kernel's own 0\$" "$LOG" || true)"
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
+# A miss of a deadline can be a pause of the machine, and the boot tries
+# again. One boot of a run may do so in the software machine, and none
+# on a processor. The last of the lines is of the check after it.
+BOOTS="${COLUMEN_CELLS_BOOTS:-1}"
+clean=0
+again=0
+boot_no=1
+while [ "$boot_no" -le "$BOOTS" ]; do
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+    cp "$RUN/test.log" "$LOG.$boot_no"
+    paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
+    if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \
+        && [ "$(cat "$RUN/test.log.code")" = 33 ]; then clean=$((clean + 1)); fi
+    if [ "$paced" -gt 2 ]; then again=$((again + 1)); fi
+    boot_no=$((boot_no + 1))
+done
+if [ "$ACCEL" = kvm ]; then allowed=0; else allowed=1; fi
+if [ "$clean" -eq "$BOOTS" ] && [ "$again" -le "$allowed" ]; then
+    ok "each of $BOOTS boots is clean, and $again tried a deadline again (at most $allowed)"
+else
+    bad "$clean of $BOOTS boots are clean, and $again tried a deadline again (at most $allowed)"
+fi
 # The root task to run starts the memory manager and the loader, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
 # were it to leave its core, the run would end through the exit port.

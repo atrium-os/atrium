@@ -2,7 +2,7 @@
 # Pack the Rust layer trees that build-rust-layer.sh left in $WORK/layer
 # (dev-tools-plan.md M3d): manifest, content index, signature (SIGN_KEY),
 # LICENSES.md, then OUT/rust-<version>-<arch>.tar.xz with a .sha256 beside it.
-# The SDK's own tools, cargo-atrium and atrium-schema, go into each tree's
+# The SDK's own tools, cargo-atrium, atrium-schema and ludus-cook, go into each tree's
 # bin/ first, cross-built for its arch with `cargo atrium cross` (aarch64
 # with -Zbuild-std, so the tree's rust-toolchain.toml nightly and the SDK
 # sysroots in ~/.atrium/sysroot/<arch> are needed). NO_SDK_TOOLS=1 skips it.
@@ -34,6 +34,9 @@ for a in amd64 aarch64; do
         for b in cargo-atrium atrium-schema; do
             install -m 0755 "$ROOT/sdk/target/$t/release/$b" "$L/bin/$b"
         done
+        # The level cooker, which cargo-atrium looks for beside itself.
+        (cd "$ROOT/ludus-cook" && RUSTFLAGS= "$CA" atrium cross "$a" -q --release $z --bin ludus-cook >/dev/null)
+        install -m 0755 "$ROOT/ludus-cook/target/$t/release/ludus-cook" "$L/bin/ludus-cook"
     fi
     NAME="rust-$VERSION-$a"
     cat > "$L/LICENSES.md" <<T
@@ -47,7 +50,8 @@ MIT OR Apache-2.0: see LICENSE-MIT, LICENSE-APACHE and COPYRIGHT (which
 lists the bundled LLVM and other third-party licences).
 
 bin/cargo-atrium and bin/atrium-schema are the Atrium SDK's own tools
-(MIT OR Apache-2.0), built from the Atrium tree's sdk/.
+(MIT OR Apache-2.0), built from the Atrium tree's sdk/, and bin/ludus-cook
+is the level cooker for games (MIT OR Apache-2.0), from its ludus-cook/.
 T
     cat > "$OUT/$NAME.toml" <<T
 kind = "layer"

@@ -40,23 +40,27 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ludus::host::{spawn_worker, WorkerOptions};
+use ludus::play::{Opening, Player, Window};
 use ludus::prelude::*;
 use ludus::Index;
 
 /// The largest index or input script the game will read.
 const MAX_FILE: u64 = 16 << 20;
-/// How hard a held direction pushes the ball each step, in newton seconds.
+/// How hard a held direction pushes the ball each step, in newton seconds,
+/// in a level that has no value `push`.
 const PUSH: f32 = 0.05;
 
 /// The yard's one rule: the held direction pushes the ball.
-fn steer(input: Res<Input>, mut physics: ResMut<Physics>, bodies: Query<(&Body, &Name)>) {
-    let push = Vec3::new(input.axis(Button::LEFT, Button::RIGHT), 0.0, input.axis(Button::UP, Button::DOWN));
-    if push == Vec3::ZERO {
-        return;
-    }
-    for (body, name) in &bodies {
-        if name.as_str() == "ball" {
-            physics.push(*body, push * PUSH);
+fn steer(hard: f32) -> impl FnMut(Res<Input>, ResMut<Physics>, Query<(&Body, &Name)>) {
+    move |input, mut physics, bodies| {
+        let push = Vec3::new(input.axis(Button::LEFT, Button::RIGHT), 0.0, input.axis(Button::UP, Button::DOWN));
+        if push == Vec3::ZERO {
+            return;
+        }
+        for (body, name) in &bodies {
+            if name.as_str() == "ball" {
+                physics.push(*body, push * hard);
+            }
         }
     }
 }
@@ -108,6 +112,52 @@ struct Stops {
 
 /// The longest a script may have the game stand still at one frame.
 const MAX_PAUSE_MS: u64 = 60_000;
+
+/// Take what the player did into the game's input. How many buttons went
+/// down, the places clicked in the scene, and whether the window was closed.
+fn look(player: &mut Player, game: &mut Game, window: &mut Window) -> Result<(usize, Vec<Vec2>, bool), String> {
+    let happened = window.happened()?;
+    game.hear().map_err(|e| e.to_string())?;
+    let mut input = game.input();
+    let downs = player.take(&mut input, &happened);
+    let clicks = input.happened().iter().filter_map(|event| match *event {
+        ludus::Heard::Button { x, y, pressed: true, .. } => Some(Vec2::new(x, y)),
+        _ => None,
+    });
+    Ok((downs, clicks.collect(), happened.closed))
+}
+
+/// Open the window described by the bundle's `window` file, "SCENE_WIDTH
+/// SCENE_HEIGHT X Y" in logical points.
+fn open_window(text: &str) -> Result<Window, String> {
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    let [w, h, x, y] = words.as_slice() else {
+        return Err("window: expected `WIDTH HEIGHT X Y`".into());
+    };
+    let number = |s: &str, most: u16| s.parse::<u16>().ok().filter(|n| *n <= most).ok_or("window: bad number".to_string());
+    let scene = (number(w, 4096)?.into(), number(h, 4096)?.into());
+    let at = (number(x, 16_384)?.into(), number(y, 16_384)?.into());
+    Window::open(&Opening { title: "Ludus yard", scene, line: true, at: Some(at) })
+}
+
+/// The clicks answered in one look; more in a frame are no person's.
+const MAX_CLICKS: usize = 4;
+
+/// Say what the player clicked, by the level's name for it.
+fn say_clicked(game: &mut Game, clicks: &[Vec2]) -> Result<(), String> {
+    for at in clicks.iter().take(MAX_CLICKS) {
+        let on = game.pick(*at).map_err(|e| e.to_string())?.map(|(entity, _)| entity);
+        let world = game.app.world();
+        let name = match on.map(|on| (world.get::<Name>(on), world.get::<Row>(on))) {
+            None => "nothing".into(),
+            Some((Some(name), _)) => name.to_string(),
+            Some((None, Some(row))) => format!("crate {}", row.row()),
+            Some((None, None)) => "something".into(),
+        };
+        println!("clicked {:.1} {:.1} {name}", at.x, at.y);
+    }
+    Ok(())
+}
 
 /// The input script: frame number to the changes made before that frame.
 fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Stops), String> {
@@ -163,7 +213,7 @@ fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Stops), Str
 /// output, and wait there for an answer. Standard output is then a socket:
 /// this is how a gate holds a game still while it inspects its jail. `GO`
 /// lets the game go on (`false`); `K?` asks it to stay until a key has gone
-/// down in its window and to say so (`true`), after which the gate answers
+/// down in its window or over the scene in it, and to say so (`true`), after which the gate answers
 /// again without a new announcement.
 fn hold(frame: u64, announce: bool) -> Result<bool, String> {
     use std::io::{Read, Write};
@@ -182,8 +232,6 @@ fn hold(frame: u64, announce: bool) -> Result<bool, String> {
         _ => Err("hold: expected GO or K?".into()),
     }
 }
-
-mod window;
 
 /// The change of speed in one step that counts as a knock, in metres a second.
 const KNOCK: f32 = 1.0;
@@ -263,12 +311,10 @@ fn run() -> Result<(), String> {
     // A bundle that carries `window` opens the game's own window before
     // anything else and says its embed token, so that whoever started the
     // game can have the scene's picture placed inside it.
-    let mut window_token = None;
     let mut window = match std::fs::read_to_string(bundle.join("window")) {
         Ok(text) => {
-            let (window, token) = window::open(&text)?;
-            println!("window {token:032x}");
-            window_token = Some(token.to_be_bytes());
+            let window = open_window(&text)?;
+            println!("window {:032x}", u128::from_be_bytes(window.token()));
             Some(window)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -304,14 +350,12 @@ fn run() -> Result<(), String> {
         // Launched the ordinary way: limend starts the worker, binds its
         // window into the game's, and pairs the two with a private channel.
         Some("system") => {
-            let (Some(token), Some(window)) = (window_token, window.as_ref()) else {
-                return Err("a scene from the system needs the game's window".into());
-            };
+            let window = window.as_ref().ok_or("a scene from the system needs the game's window")?;
             let mut parent = limen::client::Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
             let granted = ludus::system::scene(
                 &mut parent,
                 &ludus::system::Ask {
-                    window: token,
+                    window: window.token(),
                     assets: Some(&bundle.join("assets")),
                     extent: window.scene(),
                     scene_limit: 64 << 20,
@@ -341,7 +385,8 @@ fn run() -> Result<(), String> {
 
     let clock = if frames.is_some() { Clock::Stepped } else { Clock::Wall };
     let mut game = Game::open(scene, &index, clock).map_err(|e| e.to_string())?;
-    game.app.add_systems(FixedUpdate, steer.in_set(Simulate::Control));
+    let push = if game.values().has("push") { game.values().number("push")? as f32 } else { PUSH };
+    game.app.add_systems(FixedUpdate, steer(push).in_set(Simulate::Control));
     match options.get("--camera").copied() {
         None | Some("fixed") => {}
         Some("follow") => {
@@ -488,6 +533,11 @@ fn run() -> Result<(), String> {
     let mut best = saves.as_ref().and_then(|saves| saves.read(BEST).ok().flatten()).and_then(|b| best_from(&b));
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
+    let mut player = Player::default();
+    if window.is_some() {
+        let picture = game.listen().map_err(|e| e.to_string())?;
+        eprintln!("ludus-yard: input over the scene: {picture:?}");
+    }
     for frame in 0..last {
         if holds.contains(&frame) {
             let mut announce = true;
@@ -500,14 +550,9 @@ fn run() -> Result<(), String> {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 let mut seen = false;
                 while !seen {
-                    for (press, button) in window.happened()?.buttons {
-                        if press {
-                            game.input().press(button);
-                            seen = true;
-                        } else {
-                            game.input().release(button);
-                        }
-                    }
+                    let (downs, clicks, _) = look(&mut player, &mut game, window)?;
+                    say_clicked(&mut game, &clicks)?;
+                    seen = downs > 0;
                     if !seen {
                         if std::time::Instant::now() >= deadline {
                             return Err("hold: no key reached the window".into());
@@ -532,17 +577,11 @@ fn run() -> Result<(), String> {
         // The player's keys, where the game has a window: they add to
         // whatever a script holds.
         if let Some(window) = window.as_mut() {
-            let happened = window.happened()?;
-            for (press, button) in happened.buttons {
-                if press {
-                    game.input().press(button);
-                } else {
-                    game.input().release(button);
-                }
-            }
-            if happened.closed {
+            let (_, clicks, closed) = look(&mut player, &mut game, window)?;
+            if closed {
                 break;
             }
+            say_clicked(&mut game, &clicks)?;
             // A worker that is gone cannot be drawn to; limend says so.
             if let Some(parent) = limend.as_mut() {
                 use limen::proto::ParentEvent;
@@ -563,7 +602,7 @@ fn run() -> Result<(), String> {
                         (None, None) => String::new(),
                     };
                     let kept = best.map_or(String::new(), |steps| format!("   best {:.1} s", seconds(steps)));
-                    window.hud(&format!("Ludus yard   ball {:+.1} m{time}{kept}", at.translation.x))?;
+                    window.line(&format!("Ludus yard   ball {:+.1} m{time}{kept}", at.translation.x))?;
                 }
             }
         }

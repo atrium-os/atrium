@@ -1,6 +1,6 @@
 # Native Atrium Graphics & Compute Stack
 
-**Status:** revised draft architecture & Stage 1 measurement plan (2026-12-28, updated from adversarial review). No code changed yet.
+**Status:** **D1–D8 accepted (2026-12-28, Shankar)** after adversarial review close-out (`1dd2cf9`). Stage 1 teamwork execution plan: [`native-graphics-stage1-teamwork-plan.md`](native-graphics-stage1-teamwork-plan.md).
 **Scope:** Atrium's long-term native (non-Vulkan) primary graphics architecture (`fresco-compute`, `fresco-3d` / Ludus), its strict security boundaries, and an isolated four-step Stage 1 measurement plan on today's GPU ABI. Four large subsystems referenced in the overview are explicitly carved out into their own dedicated follow-on specs (§7).
 
 > **Terminology note:** This stack is **Native** (Atrium-first), not "cleanroom" in the legal sense — Atrium intentionally reuses MIT-licensed AMD machine-readable ISA XML and open hardware trap-handler definitions (`cwsr_trap_handler_gfx12.asm`, Linux MIT register headers) where permitted by [`docs/LICENSING-POLICY.md`](../LICENSING-POLICY.md).
@@ -19,19 +19,19 @@
 
 Atrium's 2D desktop (`fresco-compute`) already bypasses Vulkan completely on native hardware: a 152-line `Arch`/`Stream` trait drives `atrium-gir` → `atrium-rdna4-compiler` → PM4 directly over `'A'` ABI v2. By contrast, Atrium's native 3D path (Ludus) still routes a retained scene graph through **~74k LOC of Vulkan translation** (`ludus-render/src/vulkan.rs` → Khronos loader → `atrium-vk-icd` [44k LOC] → Unix socket `FrameOp`s → `aqueduct-gpu-direct-worker` [27k LOC]) to reach a kernel driver, compiler, and PM4 command builder that Atrium already owns.
 
-**Be honest about performance:** Today's RDNA2 iGPU measurements ([`ludus.md` §9.30–§9.33](../spec/ludus.md#L3267-L3534)) show that **Vulkan is NOT the dominant frame-time bottleneck on the current lit 1080p yard**:
-- Total lit 1080p frame: **`22.3 ms` median** (`igpu-56..64`).
+**Be honest about performance:** Today's RDNA2 iGPU measurements ([`ludus.md` §9.30–§9.33](../spec/ludus.md#L3272-L3539)) show that **Vulkan is NOT the dominant frame-time bottleneck on the current lit 1080p yard**:
+- Total lit 1080p frame: **`22.3 ms` median** (`igpu-63`; the lit runs `igpu-56..64` range from `21.8` to `23.6 ms`, so one run is not a baseline).
 - Scene pass (CPU-timed from recording through fence wait): **`16.3 ms`**; shadow passes: **`~2.3 ms`**; fragment VGPRs after §9.31 are **84 / 100 / 112** (down from 108 / 124 / 126).
 - Everything outside the scene + shadow passes (copy, readback, renderer CPU, and Vulkan) totals **`≤ 3.7 ms`** (`< 17%`). A `320×180` frame on the exact same Vulkan path takes `1.74 ms`, showing fixed per-frame Vulkan overhead is small on simple scenes.
 - The `0.53–0.56 s` startup (`0.35–0.47 s` on small levels) is two full startup frames of the large test level including shadow-map creation — not solely a cold pipeline compile stall, and install-time shader caching ([`gpu-placement.md` §7](../spec/gpu-placement.md#L347-L360)) benefits *both* Vulkan and native paths.
 - Finally, the ~74k LOC Vulkan stack **does not disappear** — Godot, Unreal, and Peregrinus (Road 2) still need it.
 
-**Therefore, the motivation is architectural soundness and Atrium-native purity — not an unproven claim that removing Vulkan will dramatically speed up today's fragment-bound yard.** This explicitly supersedes [`ludus.md` §6](../spec/ludus.md#L308-L310)'s earlier "build a direct backend only if Vulkan costs frame time or memory that matters" rule:
+**Therefore, the motivation is architectural soundness and Atrium-native purity — not an unproven claim that removing Vulkan will dramatically speed up today's fragment-bound yard.** This explicitly supersedes [`ludus.md` §6](../spec/ludus.md)'s earlier "build a direct backend only if Vulkan costs frame time or memory that matters" rule:
 1. **Native primary stack, Vulkan as Road 2 compatibility:** Native 2D (`fresco-compute`), native 3D (`fresco-3d` / Ludus), and future pure compute (`atrium-compute`) share one native non-Vulkan HAL directly over Atrium's `'A'` ABI, eliminating the Vulkan state-machine detour from Atrium's own native stack while keeping `atrium-vk-icd` cleanly isolated as a Road 2 compatibility client.
 2. **Preserve strict Atrium privilege separation:** Removing Vulkan must **never** weaken isolation. The process that parses untrusted game scene edits (`fresco-3d`) stays separate from the jailed executor that holds the minted `device_fd` (§1.1).
-3. **Measure before changing algorithms or freezing ABI v3:** Stage 1 runs on **today's existing GPU ABI** and changes **one variable at a time** — (1) GPU timestamps + depth pre-pass overdraw check, (2) precompiled shader cache at launch, (3) direct native backend behind [`ludus-render/src/device.rs`](../../ludus-render/src/device.rs), (4) visibility-buffer + compute shading *only if* Step 1 shows meaningful overdraw. ABI v3 is frozen *after* Stage 1 tells us what native 3D actually needs.
+3. **Measure before changing algorithms or freezing ABI v3:** Stage 1 runs on **today's existing GPU ABI** and changes **one variable at a time** — (1) GPU timestamps + depth pre-pass overdraw check, (2) precompiled shader cache at launch, (3) direct native backend behind [`ludus-render/src/device.rs`](../../ludus-render/src/device.rs), (4) visibility-buffer + compute shading *only if* Step 1.1 finds that hidden fragments cost `≥ 25%` of the scene pass. ABI v3 is frozen *after* Stage 1 tells us what native 3D actually needs.
 4. **Honest, falsifiable go/no-go bars:**
-   - The native direct backend (Step 1.3) is justified on architectural soundness and must hit **zero regression** (`≤ 0%` median frame-time regression vs. Vulkan, matching the CPU reference within tolerance, with identical isolation guarantees).
+   - The native direct backend (Step 1.3) is justified on architectural soundness and must show **no measurable regression** (median frame time at most `3%` slower than Vulkan, measured as D8 says, because equal builds already differ by more than that between boots; matching the CPU reference within tolerance, with identical isolation guarantees).
    - Visibility-buffer + compute shading (Step 1.4) adds real renderer complexity and must earn its keep on silicon with a hard performance bar (**`≥ 25%` faster scene pass**).
 
 ---
@@ -61,8 +61,8 @@ Atrium's 2D desktop (`fresco-compute`) already bypasses Vulkan completely on nat
   │                     │  ┌───────────────────────────────────────────────────────┐
   │                     │  │ Native GPU Executor Jail (1 per app/generation)       │
   │                     │  │ • Holds minted device_fd charged to app (jail, uid)   │
-  │                     │  │ • Compiles/loads AOT GIR kernels (Capsicum sandbox)   │
-  │                     │  │ • Emits PM4 via atrium-rdna4-cmd, enforces bounds     │
+  │                     │  │ • Loads compiled kernels; never compiles them (§1.1)  │
+  │                     │  │ • Checks every worker op as hostile, then emits PM4   │
   │                     │  │ • Exports read-only share_fd frames to frescod        │
   │                     │  └──────────────────────────┬────────────────────────────┘
   │                     │                             │
@@ -90,12 +90,14 @@ Atrium's 2D desktop (`fresco-compute`) already bypasses Vulkan completely on nat
 ### 1.1 Non-negotiable security invariants
 
 1. **Keep the parser / GPU-executor privilege split:** `fresco-3d` parses untrusted game scene edits and streaming metadata; it **never** holds a GPU `device_fd`. A separate minimal native GPU executor jail (one per app/generation, charged to the app's `(jail_id, owner_uid)`) holds the minted `device_fd` and translates compact typed `ComputeArch`/`Gpu3dArch` commands into PM4. A parsing bug in `fresco-3d` therefore cannot reach raw GPU command submission or kernel ioctls.
+   - **The executor treats the worker as hostile.** The split only helps if a compromised `fresco-3d` gains nothing, so the executor copies each worker message into its own memory first and then checks it: op codes, handles, counts, offsets, sizes, resource states and shader identity. A bad message ends that worker's session. This protocol gets its own fuzz test (Step 1.3).
+   - **No shader is compiled in the process that holds the `device_fd`.** An app's own shaders are untrusted compiler input. A one-shot jail with no GPU fd and no network compiles them and hands back a bounded binary plus its manifest; the executor checks both and loads the binary under GPU W^X. System kernels are compiled at build time.
 2. **Copy-first, validate-second on all shared memory rings (no TOCTOU):** Whenever a game jail writes to a shared-memory edit ring or `memfd`/`MapFile` asset streaming ring, `fresco-3d` **must copy** the bounded slice into worker-private memory *before* validating headers, counts, bounds, or indices and *before* forwarding validated buffers to the executor for SDMA upload. Validating shared memory in place while the game can still mutate it is forbidden.
 3. **No cross-app / cross-persona content-hash deduplication oracle:** Per [`tessera-encryption.md`](../spec/tessera-encryption.md), deduplicating GPU assets across unrelated apps or personas by content hash leaks what other apps/personas have loaded. Immutable `BO_SEAL` / `BIND_READONLY` sharing is strictly restricted to:
    - **Signed system or Opifex catalog blobs** (public verified content, with explicit quota attribution to the system/catalog cache), or
    - **Apps within the same persona's key group** (charged to that persona's quota domain).
 4. **No user-mode doorbells on turn-managed GPUs:** On GPUs where isolation depends on kernel-serialized turns (e.g., RDNA2 `rdna2-vgq`), clients must never ring hardware doorbells directly. User-mode doorbells remain out of scope until a dedicated spec covers hardware/firmware-scheduled queues without breaking turn isolation.
-5. **Conservative LeftoverLocals isolation until proven on silicon:** Compute-unit masks (`COMPUTE_STATIC_THREAD_MGMT_SE*`) are writable by userspace command streams unless hardware/firmware overrides them, and do not cover graphics queues. Until `si_leftover` proves otherwise on R9700 silicon (including graphics queues), RDNA4 uses the same conservative model as RDNA2: **serialized per-jail turns + kernel cleaner** between accounts.
+5. **Conservative LeftoverLocals isolation until proven on silicon:** Compute-unit masks (`COMPUTE_STATIC_THREAD_MGMT_SE*`) are writable by userspace command streams unless hardware/firmware overrides them, and do not cover graphics queues. Until `si_leftover` proves otherwise on R9700 silicon (including graphics queues), RDNA4 must use the same conservative model as RDNA2: **serialized per-jail turns + kernel cleaner** between accounts. RDNA4 has neither today, so untrusted apps stay off it until they are built and proven.
 
 ### 1.2 Explicit non-goals & target scope
 
@@ -117,7 +119,8 @@ Today [`atrium-gpu-amd/`](../../atrium-gpu-amd/) carries two separate Rust front
 | GPU W^X (`BIND_EXEC` requires `BIND_READONLY`) | Implemented (`rs/bo.rs:348`) | Implemented (`rdna2/fe/vm.rs:767`) | **Mandatory security floor** |
 | `FEAT_ACCOUNT_PER_JAIL`, `FEAT_RESET_CHARGED` | Partial (needs R9700 silicon proof) | Implemented & tested | **Mandatory security floor** |
 | `FEAT_CACHE_ISOLATED` (`si_leftover` cleaner) | Unproven on R9700 silicon | Implemented & tested (`rdna2_clean.c`) | **Mandatory security floor** |
-| Read-only `BO_IMPORT_SHARE` + VRAM zero-scrub | Partial (verify RO bind parity) | Implemented & tested | **Mandatory security floor** |
+| Read-only `BO_IMPORT_SHARE` | Partial (`rs/bo.rs` refuses a writable bind only for sealed BOs, not for every import) | Implemented & tested | **Mandatory security floor** |
+| Memory zero-scrub before reuse | Implemented & run on the R9700 ([`gpu-security-model.md`](../spec/gpu-security-model.md) §4) | Implemented & tested | **Mandatory security floor** |
 | `BO_SEAL` (immutable read-only BO) | Implemented & tested (`rs/bo.rs:566`, `si_client_test.c:4237`) | Missing (`EOPNOTSUPP`) | Shared ABI feature (add to RDNA2) |
 | GPU hardware timestamps (`CAPS_GPU_QUERIES`) | Implemented in executor/ICD (`timestamp_valid_bits = 64`) | Offered by executor/ICD (`target.rs`); **unverified on iGPU silicon** | Verify in Stage 1.1 |
 | `COPY` (SDMA) typed queue | Missing on RDNA4 | Implemented (`rdna2_sdma.c`, off by default on APU) | Capability-gated |
@@ -134,7 +137,7 @@ Full 1:1 ioctl parity between RDNA2 and RDNA4 is the wrong gate: RDNA2 does not 
 - **Every production GPU must pass the mandatory security floor:** GPU W^X, per-jail accounting & quotas, reset charging & 60 s ban, read-only share import, memory zero-scrubbing, and silicon-proven `si_leftover` isolation.
 - **Hardware-dependent controls are capability-gated** via `QUERY_CAPS` TLVs (firmware scheduling, discrete `VRAM_EVICT`, CWSR/`LONG_RUNNING`, SDMA `COPY`, BVH8/BVH4 RT, VCN video).
 - **Consolidation timing (D4):** Extracting a shared `atrium-gpu-fe` crate and freezing `'A'` ABI v3 happens *after* Stage 1 completes, RDNA2 `rdna2-vgq` (turns + `gfxoff=1` fix) merges, and a dedicated R9700 test card is available — specified in its own follow-on spec (`docs/spec/atrium-gpu-abi-v3.md`).
-- **`LONG_RUNNING` vs. turns:** On GPUs with hardware wave preemption (RDNA4 CWSR), `LONG_RUNNING` compute queues run at low priority with heartbeat liveness and yield cleanly to `frescod`. On non-preemptible turn-managed GPUs (RDNA2, where jobs are stopped after 250 ms for another account or 100 ms for the compositor), `LONG_RUNNING` is **refused**; long compute workloads must execute as bounded sub-steps yielding at pass boundaries.
+- **`LONG_RUNNING` vs. turns:** On GPUs with hardware wave preemption (RDNA4 CWSR), `LONG_RUNNING` compute queues run at low priority with heartbeat liveness and yield cleanly to `frescod`. This conflicts with §1.1's turns, so the ABI v3 spec must say how leftover registers, LDS and caches are cleaned when a job is preempted mid-run. On non-preemptible turn-managed GPUs (RDNA2, where jobs are stopped after 250 ms for another account or 100 ms for the compositor), `LONG_RUNNING` is **refused**; long compute workloads must execute as bounded sub-steps yielding at pass boundaries.
 
 ---
 
@@ -164,6 +167,7 @@ Modeled on 2D's 152-line [`fresco-compute/src/gpu.rs`](../../fresco-compute/src/
   - Initially implements the exact small set of raster operations behind [`ludus-render/src/device.rs`](../../ludus-render/src/device.rs) (Step 1.3), using GFX10/GFX12 direct & indirect draws (`draw_indexed_indirect` added to GFX10 in `atrium-rdna4-cmd/src/graphics/gfx10.rs`) and unified vertex pulling.
   - If Step 1.4 passes its performance gate, narrows the raster surface to ~5–6 fixed passes (`vis_opaque`, `vis_cutout`, `shadow_opaque`, `shadow_cutout`, `water_refractive`, `blend_forward`) over logical transient attachments.
 - **Deterministic host CI without Vulkan:** Compute passes run via `atrium-gir`'s wave32 CPU interpreter, Tier-2 CPU backend, and `gpusim`; if Step 1.4 is adopted, a ~300-line deterministic CPU visibility/depth rasterizer covers host CI without `llvmpipe`.
+- **Ludus's Vulkan backend stays, for development only:** `ludus-render/src/vulkan.rs` remains the backend for Linux and macOS development hosts and for the software test gates. Once Step 1.3 passes, Atrium itself runs only the native backend and the Vulkan one gets no feature of its own. Both sit behind `device.rs` and must pass the same reference tests, so a new renderer feature lands in both. It is retired only when the native backend can run those gates without a GPU.
 
 ---
 
@@ -204,7 +208,7 @@ Custom shaders are **standalone GIR-linked functions** (retiring [`ludus.md` §9
 - **Geometry Deformer (`(Vertex, own, time) -> (pos, normal, tangent)`):** Runs in Stage 0 compute so shadows, visibility, motion vectors, and RT BLAS refit see deformed geometry automatically.
 - **Compute Render Layer (Stage 4) & View Post-Process (Stage 5):** Bounded compute passes for volumetrics, SDFs, Gaussian splats, or object-ID outlines/grading.
 - **Retained `ComputeGraph` (simulations & FSI):** Declarative DAG of `ComputeKernel` dispatches over `DataBuffer`/`DataGrid` + bounded `Repeat` loops (`SimClock::PerFrame` or `SimClock::FixedStep`), supporting both bounded async CPU `SIM_RESULT` readbacks and in-GPU two-way fluid-structure interaction (e.g., stiff rigid-body integration inside a wave CFD step) plus clamped GPU-generated indirect geometry. On non-preemptible GPUs, `FixedStep` graphs are bounded per pass to respect turn time caps (§2.2).
-- **Two-tier trust & reset resilience:** Signed Insula titles may ship bounded `ComputeGraph`s and GIR stages (compiled in a Capsicum sandbox into `READONLY|EXEC` code inside the title's executor VMID); untrusted runtime UGC/mods are restricted to statically loop-free declarative Material Node Graphs and bounded Deformers. Mutable sim buffers declare `Persistence::Transient` or `Persistence::Checkpointed` (`SIM_STATE_LOST(gen)` on VRAM loss).
+- **Two-tier trust & reset resilience:** Signed Insula titles may ship bounded `ComputeGraph`s and GIR stages (compiled in the one-shot compile jail of §1.1 into `READONLY|EXEC` code inside the title's executor VMID); untrusted runtime UGC/mods are restricted to statically loop-free declarative Material Node Graphs and bounded Deformers. Mutable sim buffers declare `Persistence::Transient` or `Persistence::Checkpointed` (`SIM_STATE_LOST(gen)` on VRAM loss).
 
 ---
 
@@ -227,10 +231,10 @@ Stage 1 runs entirely on **today's existing `'A'` ABI** (no kernel ABI v3 freeze
 
 | Step | What changes (one variable) | What we measure & exit condition |
 |---|---|---|
-| **1.1 Measure current renderer** | Add hardware GPU timestamp queries to `ludus-render` (verifying `CAPS_GPU_QUERIES` on the iGPU) + run an A/B depth pre-pass experiment on the 1080p lit yard. | Separates true GPU execution time from CPU/Vulkan/IPC submission time in the `22.3 ms` frame, and measures actual pixel overdraw so we know whether Step 1.4 has headroom to win back. |
+| **1.1 Measure current renderer** | Add hardware GPU timestamp queries to `ludus-render` (verifying `CAPS_GPU_QUERIES` on the iGPU) + run an A/B depth pre-pass experiment on the 1080p lit yard. | Separates true GPU execution time from CPU/Vulkan/IPC submission time in the `22.3 ms` frame, and measures what hidden fragments cost: the scene pass without a pre-pass, against the colour pass alone when depth is already filled in. **Step 1.4 runs only if that difference is `≥ 25%` of the scene pass.** If the pre-pass pays for itself, it joins the forward renderer. |
 | **1.2 Precompiled shader cache at launch** | Persist compiled AOT shader binaries on disk per [`gpu-placement.md` §7](../spec/gpu-placement.md#L347-L360) inside executor-owned storage (helps both Vulkan and native roads). | Measures exact warm-launch reduction vs. the `0.53–0.56 s` two-frame startup (`0.35–0.47 s` small levels) without changing the renderer. |
-| **1.3 Native direct backend behind `ludus-render/src/device.rs`** | Swap **only** the backend: keep the two-process parser/executor split (`fresco-3d` holds no GPU fd; minimal native executor jail holds minted `device_fd`) and keep Ludus's exact forward rendering passes. Replace `vulkan.rs` → `atrium-vk-icd` → Vulkan wire with compact native `ComputeArch`/`Gpu3dArch` ops on today's `'A'` ABI. | **Go/no-go (D8, architecture-led bar):**<br>• Matches `fresco-3d` CPU reference within published tolerance.<br>• Preserves parser/executor split; `si_quota`/`si_privreg`/`si_leftover` pass.<br>• **≤ 0% median frame-time regression** vs. Vulkan on 1080p lit yard (≥ 3 runs/arm). Records exact frame time, CPU time, and memory delta honestly. |
-| **1.4 Visibility buffer + tile compute shading (conditional)** | Run **only if** Step 1.1 shows meaningful overdraw, on whichever backend won Step 1.3. Add GFX10 `draw_indexed_indirect` (`atrium-rdna4-cmd/src/graphics/gfx10.rs`) and test the 2-pass visibility + tile-classified compute shading path against the forward pass. | **Go/no-go (D8, strict perf bar):**<br>• Matches CPU reference within published tolerance.<br>• **≥ 25% faster scene pass** on silicon (≥ 3 runs/arm). Otherwise Ludus stays on forward rendering (on the native backend if 1.3 passed). |
+| **1.3 Native direct backend behind `ludus-render/src/device.rs`** | Swap **only** the backend: keep the two-process parser/executor split (`fresco-3d` holds no GPU fd; minimal native executor jail holds minted `device_fd`) and keep Ludus's exact forward rendering passes. Replace `vulkan.rs` → `atrium-vk-icd` → Vulkan wire with compact native `ComputeArch`/`Gpu3dArch` ops on today's `'A'` ABI. | **Go/no-go (D8, architecture-led bar):**<br>• Matches `fresco-3d` CPU reference within published tolerance.<br>• Preserves parser/executor split; `si_quota`/`si_privreg`/`si_leftover` pass.<br>• The worker-to-executor protocol passes its own fuzz test (those three test the driver, not this protocol).<br>• **Median frame time at most `3%` slower** than Vulkan on the 1080p lit yard, both arms alternating in one boot, ≥ 3 runs/arm; p95 and p99 reported. Records exact frame time, CPU time, and memory delta honestly. |
+| **1.4 Visibility buffer + tile compute shading (conditional)** | Run **only if** Step 1.1 finds hidden fragments cost `≥ 25%` of the scene pass, on whichever backend won Step 1.3. Add GFX10 `draw_indexed_indirect` (`atrium-rdna4-cmd/src/graphics/gfx10.rs`) and test the 2-pass visibility + tile-classified compute shading path against the best forward pass (with the depth pre-pass, if 1.1 kept it). | **Go/no-go (D8, strict perf bar):**<br>• Matches CPU reference within published tolerance.<br>• **≥ 25% faster scene pass** on silicon (≥ 3 runs/arm). Otherwise Ludus stays on forward rendering (on the native backend if 1.3 passed). |
 
 ---
 
@@ -247,15 +251,15 @@ Rather than signing off five large subsystems as one monolith, each major backen
 
 ---
 
-## 8. Decisions for sign-off (D1–D8, revised)
+## 8. Decisions (D1–D8 — Accepted 2026-12-28, Shankar)
 
-| # | Subject | Proposed Decision |
+| # | Subject | Accepted Decision |
 |---|---|---|
-| **D1** | Native stack as primary, Vulkan as Road 2 compat | **Adopt as architectural north star** (explicitly superseding [`ludus.md` §6](../spec/ludus.md#L308-L310)'s perf-only rule); keep `atrium-vk-icd` strictly as Road 2 compat. Flip Ludus's default backend only after Step 1.3 passes D8. |
+| **D1** | Native stack as primary, Vulkan as Road 2 compat | **Adopt as architectural north star** (replacing [`ludus.md` §6](../spec/ludus.md)'s earlier perf-only rule); keep `atrium-vk-icd` strictly as Road 2 compat. Flip Ludus's default backend only after Step 1.3 passes D8; its Vulkan backend then stays for development hosts and software test gates only (§3.2). |
 | **D2** | Order of work | **Run Stage 1 (Steps 1.1–1.4) on today's existing ABI first**; freeze `'A'` ABI v3 and write `atrium-gpu-abi-v3.md` *after* Stage 1 measurements are in. |
-| **D3** | Visibility buffer & compute shading | **Treat as a gated experiment (Step 1.4)** contingent on Step 1.1's measured overdraw and Step 1.4's silicon performance bar. |
+| **D3** | Visibility buffer & compute shading | **Treat as a gated experiment (Step 1.4)** contingent on hidden fragments costing `≥ 25%` of the scene pass in Step 1.1, and Step 1.4's silicon performance bar. |
 | **D4** | Shared kernel front-end (`atrium-gpu-fe`) | **Accept, start after `rdna2-vgq` merges and a dedicated R9700 test card is named.** Govern by a mandatory per-GPU security floor + capability-gated feature matrix (not blanket RDNA2/RDNA4 parity). |
 | **D5** | Single `gpu-brokerd` daemon | **Accept, via its own spec (`docs/spec/gpu-brokerd.md`)** covering start order, broker crash/recovery, kernel compositor authentication, and OS federation wiring. |
 | **D6** | LeftoverLocals on RDNA4 | **Measure `si_leftover` on R9700 first; default to serialized per-jail turns + kernel cleaner** until hardware/firmware CU-mask confinement (for both compute and graphics) is proven. |
 | **D7** | Pure compute & AI | **Accept the exclusions now** (no CUDA binary translation, no Linux ROCm/KFD port); defer the `atrium-compute` runtime & kernel library to its own spec paired with a concrete first user. |
-| **D8** | Stage 1 go/no-go bars (≥ 3 runs/arm, quiet host, same scene) | **Hard falsifiable bars (no escape hatch):**<br>• **Step 1.3 (native direct backend):** matches CPU reference within tolerance, preserves parser/executor split & isolation gates, and **≤ 0% median frame-time regression** vs. Vulkan on 1080p lit yard.<br>• **Step 1.4 (visibility buffer):** matches CPU reference within tolerance and **≥ 25% faster scene pass** on silicon (otherwise stay on forward rendering). |
+| **D8** | Stage 1 go/no-go bars (≥ 3 runs/arm, quiet host, same scene) | **Hard falsifiable bars (no escape hatch):**<br>• **Step 1.3 (native direct backend):** matches CPU reference within tolerance, preserves parser/executor split & isolation gates, passes the executor protocol fuzz test, and has a **median frame time at most `3%` slower** than Vulkan on the 1080p lit yard, with both arms alternating in one boot.<br>• **Step 1.4 (visibility buffer):** matches CPU reference within tolerance and **≥ 25% faster scene pass** on silicon than the best forward renderer (otherwise stay on forward rendering). |

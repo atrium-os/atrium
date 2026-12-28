@@ -1,6 +1,6 @@
 #!/bin/sh
 # peregrinus-e2e-runner.sh — Opaque-box 4-tier E2E suite runner for Peregrinus
-# Windows Native Scenegraph, Atrium Look-and-Feel & Custom Canvas Recording (F13).
+# Native Scenegraph, Atrium Look-and-Feel, Custom Canvas & GTK4 GSK (F11: 129 tests).
 #
 # Usage:
 #   sh scripts/peregrinus-e2e-runner.sh [--tier 1|2|3|4|all] [--compile-only] [-h|--help]
@@ -17,7 +17,7 @@ usage() {
     cat <<'EOF'
 Usage: sh scripts/peregrinus-e2e-runner.sh [OPTIONS]
 
-Run the opaque-box 4-tier E2E suite for Peregrinus Windows Native Scenegraph.
+Run the opaque-box 4-tier E2E suite for Peregrinus Native Scenegraph & GTK4 GSK (F11, 129 tests).
 
 Options:
   --tier 1|2|3|4|all   Select tier to run sequentially (default: all)
@@ -125,25 +125,30 @@ run_tier() {
     fi
 }
 
+MIN_T1=51
+MIN_T2=51
+MIN_T3=15
+MIN_T4=12
+
 if [ "$COMPILE_ONLY" -eq 0 ]; then
     case "$TIER" in
         1)
-            run_tier "tier1" "tier1_features" 45
+            run_tier "tier1" "tier1_features" "$MIN_T1"
             ;;
         2)
-            run_tier "tier2" "tier2_boundaries" 45
+            run_tier "tier2" "tier2_boundaries" "$MIN_T2"
             ;;
         3)
-            run_tier "tier3" "tier3_pairwise" 12
+            run_tier "tier3" "tier3_pairwise" "$MIN_T3"
             ;;
         4)
-            run_tier "tier4" "tier4_scenarios" 9
+            run_tier "tier4" "tier4_scenarios" "$MIN_T4"
             ;;
         all)
-            run_tier "tier1" "tier1_features" 45
-            run_tier "tier2" "tier2_boundaries" 45
-            run_tier "tier3" "tier3_pairwise" 12
-            run_tier "tier4" "tier4_scenarios" 9
+            run_tier "tier1" "tier1_features" "$MIN_T1"
+            run_tier "tier2" "tier2_boundaries" "$MIN_T2"
+            run_tier "tier3" "tier3_pairwise" "$MIN_T3"
+            run_tier "tier4" "tier4_scenarios" "$MIN_T4"
             ;;
     esac
 fi

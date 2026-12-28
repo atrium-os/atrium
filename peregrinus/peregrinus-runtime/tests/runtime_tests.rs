@@ -25,8 +25,8 @@ use peregrinus_bridge::{ForumMenuClient, FrescoBridgeConfig};
 use peregrinus_manifest::AppearancePolicy;
 use peregrinus_wire::{
     appearance_scheme, op, tag, Ack, FrameBegin, GuestMessage, HostMessage, OpRecord, PixelFormat,
-    SceneOp, WindowHeader, FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_POPUPS, FEATURE_SCENE_V2,
-    MAX_RECORD_BYTES, WINDOW_MAGIC,
+    SceneOp, WindowHeader, FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_GLYPH_RUN, FEATURE_POPUPS,
+    FEATURE_SCENE_V2, FEATURE_TEXTURE_PERSP, MAX_RECORD_BYTES, WINDOW_MAGIC,
 };
 use sha2::{Digest, Sha256};
 
@@ -488,7 +488,11 @@ fn bridge_server_accepts_raw_win_fenestra_stream_and_replies_with_ack() {
             assert_eq!(ap.scheme, appearance_scheme::LIGHT);
             assert_eq!(
                 ap.host_features,
-                FEATURE_SCENE_V2 | FEATURE_APPEARANCE | FEATURE_POPUPS
+                FEATURE_SCENE_V2
+                    | FEATURE_APPEARANCE
+                    | FEATURE_POPUPS
+                    | FEATURE_TEXTURE_PERSP
+                    | FEATURE_GLYPH_RUN
             );
         }
         other => panic!("expected initial HostMessage::Appearance before Ack, got {other:?}"),
@@ -1022,7 +1026,11 @@ fn fenestra_bridge_server_pushes_initial_appearance_and_host_features_on_connect
                 assert_eq!(ap.text_size_milli, 1250);
                 assert_eq!(
                     ap.host_features,
-                    FEATURE_SCENE_V2 | FEATURE_APPEARANCE | FEATURE_POPUPS
+                    FEATURE_SCENE_V2
+                        | FEATURE_APPEARANCE
+                        | FEATURE_POPUPS
+                        | FEATURE_TEXTURE_PERSP
+                        | FEATURE_GLYPH_RUN
                 );
                 assert_eq!(ap.host_features & FEATURE_APP_MENU, 0);
             }

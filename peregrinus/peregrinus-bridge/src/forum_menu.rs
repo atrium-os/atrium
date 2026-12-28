@@ -50,7 +50,9 @@ pub fn default_socket_path() -> PathBuf {
 #[derive(Debug)]
 pub struct ForumMenuClient {
     stream: UnixStream,
+    path: PathBuf,
     available: bool,
+    denied: bool,
     read_state: ReadState,
 }
 
@@ -67,7 +69,9 @@ impl ForumMenuClient {
         stream.set_nonblocking(true).ok()?;
         Some(Self {
             stream,
+            path: path.to_path_buf(),
             available: true,
+            denied: false,
             read_state: ReadState::Header {
                 buf: [0; 4],
                 filled: 0,
@@ -78,6 +82,12 @@ impl ForumMenuClient {
     /// Whether the status socket is still connected and accepted by `forum-wm`.
     pub fn is_available(&self) -> bool {
         self.available
+    }
+
+    /// The socket to try again once this connection is lost, as when
+    /// `forum-wm` is started again; `None` after a denial, which stands.
+    pub fn retry_path(self) -> Option<PathBuf> {
+        (!self.denied).then_some(self.path)
     }
 
     /// Publish or replace the focused app's top-level menus in `forum-bar`.
@@ -118,6 +128,7 @@ impl ForumMenuClient {
                         }
                         Ok(FromStatus::Denied { message }) => {
                             log::warn!("peregrinus-bridge: forum-status denied app menu: {message}");
+                            self.denied = true;
                             self.mark_unavailable();
                             break;
                         }

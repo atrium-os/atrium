@@ -32,7 +32,7 @@ while [ "$attempt" -lt 120 ]; do
     attempt=$((attempt+1))
 done
 if [ -e /etc/atrium/vaahana-desktop-owner ]; then
-    bar_jid=$(jls -j app-org-atrium-forum-bar jid)
+    bar_jid=$(jls jid name | awk '$2 ~ /^app-org-atrium-forum-bar-[0-9]+$/ {print $1; exit}')
     if ps -ax -o jid= -o uid= -o ruid= -o ucomm= | awk -v j="$bar_jid" '
         NR==FNR {if ($2=="atriumdev" && $3=="org.atrium.forum-bar" && $4=="session") marked[$1]=1; next}
         $4=="forum-bar" {n++; if (j+0<1 || $1!=j || $2!=$3 || !marked[$2]) bad=1}

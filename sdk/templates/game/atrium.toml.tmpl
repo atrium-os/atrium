@@ -1,0 +1,14 @@
+# {{name}}: made by `cargo atrium new` (template: game).
+# The id is yours to choose: reverse DNS of a domain you control.
+[app]
+id = "{{id}}"
+name = "{{title}}"
+version = "0.1.0"
+entry = "bin/{{name}}"
+
+# A window, with the 3D scene in it. The system draws the scene in a jail
+# of its own, so a game asks for no GPU.
+[capabilities]
+graphics = "fresco"
+embeds = ["scene"]
+network = "none"

@@ -199,9 +199,13 @@ mod program {
             let [work, period, rounds, mut begin, ..] = told.first;
             (longest, odd) = (0, 0);
             for round in 0..rounds {
-                // Until then: a call that the root task does not hear.
+                // Until then: a call that the root task does not hear, or
+                // answers at once when it listens for somebody else.
                 let nothing = Message::empty(5);
-                let waited = ipc::call(k, parent, &nothing, begin);
+                let mut waited = ipc::call(k, parent, &nothing, begin);
+                while waited.is_ok() && counter() < begin {
+                    waited = ipc::call(k, parent, &nothing, begin);
+                }
                 let late = Err(columen_rt::Error::Kernel(Error::TimedOut));
                 run(work / 2, period >> 9);
                 let ask = Message {

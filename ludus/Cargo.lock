@@ -1132,6 +1132,7 @@ dependencies = [
  "bevy_time",
  "bevy_transform",
  "fresco-3d",
+ "fresco-client",
  "fresco-protocol",
  "limen",
  "ludus-render",
@@ -1161,6 +1162,7 @@ dependencies = [
  "aqueduct",
  "fresco-3d",
  "fresco-protocol",
+ "libc",
  "serde",
 ]
 

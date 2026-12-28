@@ -26,14 +26,17 @@ pub use v2::{
     app_menu_flags, appearance_scheme, fill_rule, fill_verb, font_close_decode, font_close_encode,
     group_flags, popup_align, popup_close_decode, popup_close_encode, popup_dismiss, popup_side,
     AppMenuItem, AppMenuMessage, AppMenuPicked, AppMenuSection, Appearance, FillPaint, FontOpen,
-    FontReply, GradientStop, PopupEvent, PopupOpen, PopupPlace, TextMeasure, TextMeasureReply,
-    APPEARANCE_LEN, APP_MENU_PICKED_LEN, FONT_CLOSE_LEN, FONT_REPLY_LEN, MAX_APP_MENU_ITEMS,
+    FontReply, GlyphInstance, GradientStop, PopupEvent, PopupOpen, PopupPlace, TextMeasure,
+    TextMeasureReply, APPEARANCE_LEN, APP_MENU_PICKED_LEN, COLOR_ATLAS_SLOT_XOR, FONT_CLOSE_LEN,
+    FONT_REPLY_LEN, GLYPH_COLOR_FLAG, GLYPH_INSTANCE_LEN, GLYPH_RUN_HEADER_LEN, MAX_APP_MENU_ITEMS,
     MAX_APP_MENU_LABEL_BYTES, MAX_APP_MENU_NAME_BYTES, MAX_APP_MENU_SECTIONS,
     MAX_APP_MENU_TITLE_BYTES, MAX_FILL_POINTS, MAX_FILL_STOPS, MAX_FILL_VERBS,
-    MAX_FONT_NAME_BYTES, MAX_GROUP_SCALE, MAX_LINEAR_TRANSFORM, MAX_SCENE_COORD,
-    MAX_TEXT_RUN_BYTES, MAX_TEXT_SIZE_MILLI, MAX_TEXT_SIZE_PX, MIN_GROUP_SCALE,
-    MIN_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_PX, MIN_TEXTURE_XF_DET, POPUP_CLOSE_LEN, POPUP_EVENT_LEN,
-    POPUP_OPEN_LEN, POPUP_PLACE_LEN, TEXT_MEASURE_REPLY_LEN,
+    MAX_FONT_NAME_BYTES, MAX_GLYPH_RUN_GLYPHS, MAX_GROUP_SCALE, MAX_LINEAR_TRANSFORM,
+    MAX_SCENE_COORD, MAX_TEXTURE_PERSP_HOMOG_XY, MAX_TEXTURE_PERSP_PROJ, MAX_TEXT_RUN_BYTES,
+    MAX_TEXT_SIZE_MILLI, MAX_TEXT_SIZE_PX, MIN_GROUP_SCALE, MIN_TEXTURE_PERSP_DET,
+    MIN_TEXTURE_PERSP_W, MIN_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_PX, MIN_TEXTURE_XF_DET,
+    NODE_SET_TEXTURE_PERSP_LEN, POPUP_CLOSE_LEN, POPUP_EVENT_LEN, POPUP_OPEN_LEN, POPUP_PLACE_LEN,
+    TEXT_MEASURE_REPLY_LEN,
 };
 
 /// Maximum record length (`1 + body.len()`): 16 MiB.
@@ -74,6 +77,10 @@ pub const FEATURE_APPEARANCE: u32 = 1 << 4;
 pub const FEATURE_APP_MENU: u32 = 1 << 5;
 /// `BEGIN.features` flag: FEN1 v2 compositor-placed popups (`TAG_POPUP_*` <-> `TAG_POPUP_EVENT`).
 pub const FEATURE_POPUPS: u32 = 1 << 6;
+/// `BEGIN.features` flag: projective 3x3 homography textured quads (`NODE_SET_TEXTURE_PERSP`, `0x001C`).
+pub const FEATURE_TEXTURE_PERSP: u32 = 1 << 7;
+/// `BEGIN.features` flag: R8 glyph atlas format (`PixelFormat::R8`) and shaped glyph runs (`NODE_SET_GLYPH_RUN`, `0x001B`).
+pub const FEATURE_GLYPH_RUN: u32 = 1 << 8;
 
 /// FEN1 record tags (`len: u32 LE | tag: u8 | body`).
 pub mod tag {

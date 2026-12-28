@@ -99,6 +99,17 @@ const SERVER: &[File] = &[
     ("cargo-config.toml.tmpl", ".cargo/config.toml", include_str!("../../templates/server/cargo-config.toml.tmpl")),
 ];
 
+const GAME: &[File] = &[
+    ("Cargo.toml.tmpl", "Cargo.toml", include_str!("../../templates/game/Cargo.toml.tmpl")),
+    ("atrium.toml.tmpl", "atrium.toml", include_str!("../../templates/game/atrium.toml.tmpl")),
+    ("level.toml", "level.toml", include_str!("../../templates/game/level.toml")),
+    ("art/pieces.gltf", "art/pieces.gltf", include_str!("../../templates/game/art/pieces.gltf")),
+    ("src/main.rs", "src/main.rs", include_str!("../../templates/game/src/main.rs")),
+    ("src/rules.rs", "src/rules.rs", include_str!("../../templates/game/src/rules.rs")),
+    ("gitignore.tmpl", ".gitignore", include_str!("../../templates/game/gitignore.tmpl")),
+    ("cargo-config.toml.tmpl", ".cargo/config.toml", include_str!("../../templates/game/cargo-config.toml.tmpl")),
+];
+
 /// (template, what it is, its files).
 pub const TEMPLATES: &[(&str, &str, &[File])] = &[
     ("app", "a window and nothing else: start here for an app that opens no files and uses no network", APP),
@@ -110,6 +121,7 @@ pub const TEMPLATES: &[(&str, &str, &[File])] = &[
     ("service", "provides a role to other apps: a share target that keeps the text people share to it", SERVICE),
     ("status-item", "an item in the bar with a menu and no window, opened at sign-in if the person allows it", STATUS_ITEM),
     ("server", "a windowless HTTP server on port 8080 that devices on the person's network may reach, if they allow it", SERVER),
+    ("game", "a 3D game on Ludus: a level in level.toml, pieces from glTF files, and rules that push a ball about", GAME),
 ];
 
 /// Where an SDK crate is in an Atrium checkout.
@@ -271,6 +283,28 @@ mod tests {
         let (findings, consent, _) = crate::check::manifest(m);
         assert!(findings.is_empty(), "{findings:?}");
         assert!(!consent.is_empty());
+    }
+
+    #[test]
+    fn game() {
+        let o = Opts { name: "my-game", template: "game", id: None, sdk_path: None, registry: REGISTRY };
+        let f = render(&o).unwrap();
+        assert!(f.iter().all(|x| !x.1.contains("{{")), "unfilled placeholder");
+        let text = |name: &str| &f.iter().find(|x| x.0 == name).unwrap_or_else(|| panic!("no {name}")).1;
+        let (findings, _, _) = crate::check::manifest(text("atrium.toml"));
+        assert!(findings.is_empty(), "{findings:?}");
+        // limend draws a scene for an app whose manifest asks for one.
+        let man = portcullis_toml::Manifest::from_str(text("atrium.toml")).unwrap();
+        assert_eq!(man.capabilities.embeds.as_deref(), Some(&["scene".to_string()][..]));
+        // Every piece's file comes with the project, and git keeps what is cooked out.
+        let level: toml::Value = text(crate::level::SOURCE).parse().unwrap();
+        for piece in level["piece"].as_array().unwrap() {
+            let art: serde_json::Value = serde_json::from_str(text(piece["file"].as_str().unwrap())).unwrap();
+            assert!(art["nodes"].as_array().unwrap().iter().any(|n| n["name"].as_str() == piece["node"].as_str()), "{piece}");
+        }
+        assert!(text(".gitignore").contains(&format!("/{}\n", crate::level::COOKED)));
+        let f = render(&Opts { sdk_path: Some(Path::new("/src/atrium")), ..o }).unwrap();
+        assert!(f.iter().any(|x| x.0 == "Cargo.toml" && x.1.contains("ludus = { path = \"/src/atrium/ludus\" }")));
     }
 
     #[test]
