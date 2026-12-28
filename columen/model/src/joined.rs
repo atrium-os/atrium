@@ -1115,7 +1115,8 @@ struct Record<const O: usize, const K: usize> {
     asked_iommu: bool,
     /// What the call returns when the wait is over.
     then: Progress,
-    /// The count at which it was posted: its core waits from then on.
+    /// The count from which on its core's wait has yet to be counted:
+    /// the one at which it was posted, or the last count since.
     at: u64,
     /// Which record this is, of all that were ever posted.
     serial: u64,
@@ -2312,8 +2313,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // What the call waited is the thread's own doing, also
                 // what it has waited by now of a wait that goes on.
                 let waited = self.waited.get_mut(core).ok_or(JoinError::Internal)?;
-                let still = self.records.get(core).copied().flatten();
-                let still = still.map_or(0, |r| now.saturating_sub(r.at));
+                let record = self.records.get_mut(core).and_then(Option::as_mut);
+                let still = record.map_or(0, |r| {
+                    let more = now.saturating_sub(r.at);
+                    r.at = now;
+                    more
+                });
                 let own = waited.saturating_add(still);
                 *waited = 0;
                 let ended = self

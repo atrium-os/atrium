@@ -1223,11 +1223,19 @@ impl<M: Mem> Kernel<M> {
             return Ok(None);
         };
         let used = self.run_since(block)?;
+        let since = self.block_word(block, cb::SINCE)?;
+        let whole = self.time.saturating_sub(since);
         self.set_block_word(block, cb::SINCE, self.time)?;
         self.set_block_word(block, cb::UNCOUNTED, 0)?;
-        let mut waited = self.block_word(block, cb::WAITED)?;
-        if self.has_record(block)? {
-            waited = self.time.saturating_sub(waited);
+        // What the thread's call waited, also of a wait that goes on.
+        // It lies in the time that is counted here: a number that does
+        // not would be a debt nobody made (review finding C-SC-15).
+        if self.block_word(block, cb::WAITS_FROM)? != 0 {
+            self.count_wait(block, true)?;
+        }
+        let waited = self.block_word(block, cb::WAITED)?;
+        if waited > whole {
+            return Err(Fault::Corrupt(block));
         }
         self.set_block_word(block, cb::WAITED, 0)?;
         if !self.charge(c.sched, used, waited)? {

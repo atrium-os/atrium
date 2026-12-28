@@ -1351,11 +1351,31 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
-    /// The core's wait for the others in a call begins or ends: the
-    /// word is a count from which on it waits, or the counts waited.
-    fn waits(&mut self, block: Phys) -> Result<(), Fault> {
-        let was = self.block_word(block, cb::WAITED)?;
-        self.set_block_word(block, cb::WAITED, self.time.saturating_sub(was))
+    /// The core's wait for the others in a call of its thread begins.
+    /// It waits in one call at a time.
+    fn wait_begins(&mut self, block: Phys) -> Result<(), Fault> {
+        if self.block_word(block, cb::WAITS_FROM)? != 0 {
+            return Err(Fault::Corrupt(block));
+        }
+        let from = self.time.saturating_add(1);
+        self.set_block_word(block, cb::WAITS_FROM, from)
+    }
+
+    /// The wait that runs is counted as far as it has come, and goes on
+    /// from here if it does.
+    pub(crate) fn count_wait(&mut self, block: Phys, goes_on: bool) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(block);
+        let from = self.block_word(block, cb::WAITS_FROM)?;
+        let from = from.checked_sub(1).ok_or(corrupt)?;
+        let more = self.time.checked_sub(from).ok_or(corrupt)?;
+        let waited = self.block_word(block, cb::WAITED)?.saturating_add(more);
+        self.set_block_word(block, cb::WAITED, waited)?;
+        let next = if goes_on {
+            self.time.saturating_add(1)
+        } else {
+            0
+        };
+        self.set_block_word(block, cb::WAITS_FROM, next)
     }
 
     pub(crate) fn has_record(&self, block: Phys) -> Result<bool, Fault> {
@@ -1788,7 +1808,7 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, cb::STATE, cb::THEN.set(state, then).ok_or(corrupt)?)?;
         self.posted = self.posted.checked_add(1).ok_or(corrupt)?;
         self.set_block_word(block, cb::SERIAL, self.posted)?;
-        self.waits(block)?;
+        self.wait_begins(block)?;
         // What each group whose attachment the call changed is
         // attached to now, before anything of a domain is forgotten:
         // a device that is blocked first brings nothing back.
@@ -2189,7 +2209,7 @@ impl<M: Mem> Kernel<M> {
         if self.block_word(block, cb::WAITING)? != 0 {
             return Ok(Ran::Waiting);
         }
-        self.waits(block)?;
+        self.count_wait(block, false)?;
         // No scan reads this record any more: no party is waited for
         // and no call is writing it.
         for i in 0..self.entries(block)? {

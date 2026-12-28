@@ -82,8 +82,11 @@ const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BITS);
 const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
-const CORE_WORDS: u64 =
-    3 * (166 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+/// Where in a core's block the entries of its record begin
+/// (`FIRST_ENTRY` in `layout.rs`).
+const CORE_FIRST_ENTRY: u64 = 167;
+const CORE_WORDS: u64 = 3
+    * (CORE_FIRST_ENTRY + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -14103,7 +14106,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
 #[test]
 fn three_cores_remove_wait_and_answer_alike_in_both() {
     three_cores_remove(None);
-    named_dead(&[("core's block", 167)]);
+    named_dead(&[("core's block", CORE_FIRST_ENTRY + 2)]);
 }
 
 /// The same among three cores where a `Retype` zeroes an eighth of a
@@ -18721,9 +18724,9 @@ const STAMPED: &[(&str, u64)] = &[
     ("Reply", 5),
     ("core's block", 19),
     ("core's block", 35),
-    ("core's block", 167),
-    ("core's block", 173),
-    ("core's block", 179),
+    ("core's block", CORE_FIRST_ENTRY + 2),
+    ("core's block", CORE_FIRST_ENTRY + 8),
+    ("core's block", CORE_FIRST_ENTRY + 14),
 ];
 
 /// Names that outlived their object were there to be looked at.
@@ -20883,8 +20886,13 @@ fn a_wait_in_a_threads_own_call_is_owed_in_full() {
         let moved = Op::Configure(S::sched_control_slot(), slot(c, 4), true);
         assert_eq!(by(&mut w, 0, moved), JoinOutcome::Done);
         assert!(w.take(2));
-        on(&mut w);
-        assert_eq!(by(&mut w, 0, words), JoinOutcome::Done);
+        let next = slot(a, 3);
+        let control = S::sched_control_slot();
+        let others = Op::ConfigureBudget(control, next, 10, 1000, 0);
+        for op in [others, words] {
+            on(&mut w);
+            assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        }
         w.owe_at_most(3);
         on(&mut w);
         w.advance(4);
@@ -20893,9 +20901,12 @@ fn a_wait_in_a_threads_own_call_is_owed_in_full() {
         if stopped {
             let stop = Op::Suspend(slot(a, 0));
             assert_eq!(by(&mut w, 2, stop), JoinOutcome::Waiting);
-            // Core 0 answers in the middle of its call.
+            // Core 0 answers in the middle of its call, and its
+            // timer has nothing to say while it waits.
             assert!(w.serve(0));
             assert_eq!(w.model.owes(object(&w, time)), Some(24));
+            assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+            w.advance(70);
         }
         assert!(w.serve(1) && w.serve(2));
         assert_eq!(w.retire(0), Some(JoinOutcome::Done));
@@ -20904,6 +20915,17 @@ fn a_wait_in_a_threads_own_call_is_owed_in_full() {
         if stopped {
             assert_eq!(w.retire(2), Some(JoinOutcome::Done));
         }
+        // The next thread there pays for nothing of it: a pause while
+        // it runs costs it the bound.
+        let other = Some(object(&w, slot(a, 1)));
+        if w.cored().joined.running(0) != other {
+            assert!(w.take(0));
+        }
+        assert_eq!(w.cored().joined.running(0), other);
+        w.advance(50);
+        assert!(w.expire(0));
+        assert_eq!(w.model.owes(object(&w, next)), Some(3));
+        assert_eq!(w.model.owes(object(&w, time)), Some(24));
         w.settle();
     }
 }

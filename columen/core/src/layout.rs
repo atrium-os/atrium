@@ -735,16 +735,18 @@ pub(crate) mod core_block {
     /// core runs was bound to when the core took it, by header and
     /// birth stamp, with a budget or without (0 for none).
     pub(crate) const RUN_SCHED: u64 = 35;
-    /// Word 37, which stays: of the counts since `SINCE`, those for
-    /// which the core waited in a call of its thread for the other
-    /// cores. While it waits, the count it waits from, less what it
-    /// waited before (review finding C-SC-14).
-    pub(crate) const WAITED: u64 = 37;
-    /// Words 38 to 165, which stay: for each level the first and the
+    /// Words 37 and 38, which stay. While the core waits in a call for
+    /// the other cores: one more than the count from which on the
+    /// wait has yet to be counted; 0 while it waits for nobody. And
+    /// of the counts since `SINCE`, those it waited, as far as they are
+    /// counted (review findings C-SC-14 and C-SC-15).
+    pub(crate) const WAITS_FROM: u64 = 37;
+    pub(crate) const WAITED: u64 = 38;
+    /// Words 39 to 166, which stay: for each level the first and the
     /// last thread of the core's queue of ready threads of that
     /// level, by header (0 for none).
-    pub(crate) const READY_ENDS: u64 = 38;
-    pub(crate) const FIRST_ENTRY: u64 = 166;
+    pub(crate) const READY_ENDS: u64 = 39;
+    pub(crate) const FIRST_ENTRY: u64 = 167;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -802,7 +804,8 @@ pub(crate) mod core_block {
             && LATE_BY < OVERRUN
             && OVERRUN < ASKED
             && ASKED < RUN_SCHED
-            && RUN_SCHED + 2 == WAITED
+            && RUN_SCHED + 2 == WAITS_FROM
+            && WAITS_FROM + 1 == WAITED
             && WAITED + 1 == READY_ENDS
             && crate::rank::MOST_LEVEL == 63
             && READY_ENDS + 2 * 64 == FIRST_ENTRY

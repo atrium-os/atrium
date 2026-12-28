@@ -544,6 +544,9 @@ impl<M: Mem> Kernel<M> {
             self.set_block_word(block, cb::SINCE, self.time)?;
             // What the core waited for was another thread's call, or
             // this one's before it had this budget.
+            if self.block_word(block, cb::WAITS_FROM)? != 0 {
+                return Err(Fault::Corrupt(block));
+            }
             self.set_block_word(block, cb::WAITED, 0)?;
             // A core counts before it takes (`settle`), and a count
             // leaves nothing left out: counts left out here would be
