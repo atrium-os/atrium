@@ -1026,3 +1026,51 @@ An app learns nothing new: it is told of the focus already.
 - Owed: the check with an app of two cells on two cores on a boot (on a host the books raise all of an asker's times); the same under KVM.
 
 The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.
+
+## 25. Shares by app (design, 2026-12-28; at the reviewer, nothing built)
+
+**What is wrong now.** Turns are by thread. An app with eight busy threads on a core gets 88 parts of 100 beside an app with one (§20, point 6). Whoever makes more threads gets more, which a hostile
+app does on purpose and a build does without meaning to.
+
+**The rule:** on each core every *asker* (§24: an app with all its cells is one) has one share of a turn, and its threads that are ready at the same time divide it. The kernel has no part in it: the scheduler tells it shorter slices.
+
+**The hard part is "ready at the same time".** The scheduler sees no queue, only what each time has used (`Consumed`). `scripts/columen-cells-shares.py` simulates one core with a switch of 25 us, shares of 4 ms and a look every 100 ms
+(parts of 100, by app; the fair answer is an equal part, or less for who sleeps):
+
+| load | as now | by count of threads | by use | by turns | by turns, back by halves |
+|---|---|---|---|---|---|
+| 1 busy; 8 busy | 11, 88 | 49, 49 | 48, 49 | 48, 49 | 48, 49 |
+| 1 busy; 1 busy and 9 that sleep | 50, 50 | **88, 11** | 50, 50 | 50, 50 | 50, 50 |
+| 1 busy; 8 of which one is ready at a time, 30 ms each | 53, 46 | **89, 10** | **79, 20** | 53, 46 | 53, 46 |
+| four with 1 busy; 8 together for 0.1 s of every 0.2 | 17 each, 32 | 22, 9 | 17, **32** | 17, **32** | 22, 10 |
+| four with 1 busy; 1 busy and 7 more for 0.1 s of every 0.2 | 14, 42 | 22, 10 | 16, **35** | 16, **35** | 21, 17 |
+
+- *By count* punishes every app with threads that sleep, which is every app with a window.
+- *By use* (the sum of what its threads used, by the largest) takes a thread that hands over to the next for two at once.
+- **By turns:** the turns a time had are its use by its slice. The one on the core that had the most was ready the longest, and an app's threads ready together are the sum of its turns by that most. It needs only `Consumed.ran`.
+- **Back by halves:** the number for an app goes up at once and comes down by half of the way at each look, and not at all in a look in which the app was ready for less than 9 parts of 10. Without that, an app that is
+  busy in every second look has long slices in just those.
+
+**As it would be built:**
+
+1. A look at one core at a time, each core every 100 ms, and only at cores where two askers have shared times and one of them has two or more. No other core costs anything. If nothing ran there since the last look, the next is after twice as long, up to 1.6 s.
+2. A look reads `Consumed` of the shared times of that core (at most 16, `MOST_ON_CORE`) and tells the kernel the slices that differ by more than an eighth, at most 16 calls. It runs on the scheduler's reserve (0.5 ms in 16), after requests.
+   Only one look in a period of the reserve.
+3. The second context of a time in front is a shared time like others and counts. The first is not: its bound is its own (1 ms in 10, one for each core and asker).
+4. No slice under 0.5 ms: at 25 us a switch that is 5 parts of 100 lost. So more than eight busy threads on one core are still more than one share (16 beside 1: 64 of 100, not 94).
+5. **A share is the same for everybody, 4 ms.** Now an asker names its slice up to 10 ms, and so its weight. The bound of the shared class comes down to 4 ms: asking for less gives less, asking for more is refused. An app that may be late has the background class. A real weight is
+   the supervisor's to give, not the app's, and is not designed: the badge has no bit left.
+6. The books do not change: a shared time has no parts in the admission. `Change` by an asker says what the slice is divided from, not what is told.
+
+**What it does not do:**
+
+- Nothing across cores. An app with a thread on each of eight cores has a share of each. How many times it may have at all is in its manifest.
+- No credit for sleep. An app that is ready half of the time gets half of its share. Who waits for a person has the front (§22), who has a deadline declares it.
+- For up to one look (100 ms) after eight threads wake for the first time they have eight slices.
+- The simulation is one core with whole turns. It is an argument for the rule, not a number for a product.
+
+**To be checked:** host tests of the rule against the table's loads and of a time that is made, ended or moved between two looks; on a boot, one app with one busy cell beside one with three, on one core, by the kernel's own count: a half each within
+five parts, where it is a quarter and three quarters without the rule; and that a sleeping cell more costs its app nothing. Planted: no division, by count, a number that never comes down.
+
+**Asked of the reviewer:** (a) an app that can hold more than its share by any pattern of readiness for longer than a look; (b) one that can make the number of *another* app wrong (the most turns on a core may be a hostile thread's: it had them because it was ready, so it can
+only be right, but a slice changed between two looks makes turns that are not whole); (c) whether 4 ms for everybody is right without weights.
