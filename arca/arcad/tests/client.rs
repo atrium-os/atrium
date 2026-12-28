@@ -97,3 +97,30 @@ fn login_unlocks_and_logout_locks() {
     let b = std::fs::read(d.path().join("db/users/bob/kdf")).unwrap();
     assert_ne!(a[..16], b[..16]);
 }
+
+/// A damaged seed never turns into another one: the salt answered for a name
+/// would change under a store being made with it.
+#[test]
+fn a_damaged_salt_seed_stops_new_stores_and_not_old_ones() {
+    let d = tempfile::tempdir().unwrap();
+    let kdf = |s: &mut State, who: &str| {
+        let mut b = arca_store::codec::Writer::new();
+        b.str(who);
+        s.handle(&arcad::label::Label::Vestibulum, arcad::proto::op::V_KDF, &b.buf).status
+    };
+    let create = |s: &mut State, who: &str| {
+        let mut b = arca_store::codec::Writer::new();
+        b.str(who);
+        b.raw(&[1; 32]);
+        s.handle(&arcad::label::Label::Vestibulum, arcad::proto::op::V_CREATE, &b.buf).status
+    };
+    let mut s = State::new(d.path().into()).unwrap();
+    assert_eq!(create(&mut s, "alice"), status::OK);
+    std::fs::write(d.path().join("salt-seed"), b"short").unwrap();
+    let mut s = State::new(d.path().into()).unwrap();
+    assert_eq!(kdf(&mut s, "alice"), status::OK);
+    assert_ne!(kdf(&mut s, "bob"), status::OK);
+    assert_ne!(create(&mut s, "bob"), status::OK);
+    assert!(!d.path().join("users/bob").exists());
+    assert_eq!(std::fs::read(d.path().join("salt-seed")).unwrap(), b"short");
+}
