@@ -36,9 +36,12 @@ pub fn seat_path() -> String {
 /// Follow the lock files on a thread: on a change, apply it to the
 /// compositor and the input routing at once and redraw, so a lock takes
 /// effect immediately even on a screen that is not otherwise redrawn.
-pub fn watch(comp: std::sync::Arc<Mutex<fresco_scene_server::window::Compositor>>, redraw: crate::redraw::Redraw) {
+/// `notifiers` says whose notifications the seat file puts on screen
+/// (`notify::shown`); a hand-over of the seat is applied the same way.
+pub fn watch(comp: std::sync::Arc<Mutex<fresco_scene_server::window::Compositor>>, redraw: crate::redraw::Redraw, notifiers: fn(&str) -> Vec<u32>) {
     let _ = std::thread::Builder::new().name("frescod-lock".into()).spawn(move || {
         let mut last: Option<Vec<u32>> = None;
+        let mut shown: Option<Vec<u32>> = None;
         #[cfg(any(target_os = "freebsd", target_os = "macos"))]
         let mut watcher: Option<portcullis_peer::seat::SeatWatch> = None;
         loop {
@@ -49,6 +52,13 @@ pub fn watch(comp: std::sync::Arc<Mutex<fresco_scene_server::window::Compositor>
                 None => watcher = portcullis_peer::seat::SeatWatch::new(&seat).ok(),
             }
             let v = read(&seat, crate::activation::sheet_uids());
+            // Every frame asks again; this one makes a hand-over redraw.
+            let n = notifiers(&seat);
+            if shown.as_ref() != Some(&n) {
+                comp.lock().unwrap().set_notifiers(n.clone());
+                shown = Some(n);
+                redraw.wake();
+            }
             if v != last {
                 // Routing first: from here no input reaches a session window or the WM.
                 LOCKED.store(v.is_some(), Ordering::Relaxed);

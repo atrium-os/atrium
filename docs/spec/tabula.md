@@ -158,6 +158,7 @@ comma-separated `uid=purpose+purpose` entries, purposes by name or number (`0=op
 - An expired token answers `EXPIRED`, then `UNKNOWN` once it has been dropped.
 - `GRANT` spends a `BUTTON` press in one of Forum's own windows. It mints a `GRANTED` token for
   `for_uid` that can be spent on that one purpose (`PASTE`, `SHARE` or `ACTION`) within 1 s.
+  A person's shelf (§5.1) may grant too, only to a uid the launch registry lists under the same person.
 
 Tests are the table's unit tests in frescod and `atrium-activation-probe` (atrium-test-client).
 The probe runs end to end over the real sockets, in direct and split mode, and checks:
@@ -395,8 +396,10 @@ one for each signed-in person, after the dock. On an installed system `atrium-pr
 `WmRole::Notification` is appended to fresco-protocol's roles. In split mode it is `Role::Notification`
 (5). frescod grants it only to a signed-in person's shelf (§5.1), and to the uids in
 `FRESCOD_NOTIFY_UIDS` (tests; the default is none). Any other client asking for the role gets `Document`. Every frame, before
-anything is drawn or sent to renderers, frescod applies two rules:
+anything is drawn or sent to renderers, frescod applies three rules:
 
+- **Person:** a shelf's windows are on screen only while the seat file names its person. With two people signed in,
+  the other one's stay hidden, whatever that shelf asks for (2026-12-28).
 - **Order:** notification windows sit above every other window, but stay below frescod's own
   strip. The same holds after a WM layout, a raise or a new window. Hit testing follows the same
   order.
