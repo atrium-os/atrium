@@ -563,7 +563,7 @@ recorded here because it is what makes "jump into libc's `execve`" an exit from 
 the overlay `noexec` for the Windows classes, which closes fork plus `execve` of a freshly
 written program. Also open: a Windows app that also needs the network (a
 manifest's class replaces `networked`, so the two do not combine yet); loading
-`hospes_trap.ko` at boot in the image; arm64.
+arm64. (`hospes_trap.ko` at boot in the image: done, §10.20.)
 
 ### 10.12 The window program on x86-64 (as built 2026-12-26; R3's second half)
 
@@ -1486,6 +1486,29 @@ the root is taken out. Its installing of an update was not tried.
 
 - 3b.
 - arm64 stays on its older engine, as in steps 1 and 2.
+
+### 10.20 Windows apps on an installed system (built 2026-12-28)
+
+Shankar picked this on 2026-12-28. The image now carries the trap module and the services that install
+and start apps, and the installer turns them on (conditor.md §5.6). Before that, no app of any kind
+could start on an installed system.
+
+`scripts/installer-apps-vm-check.sh` (cloud amd64 guest) proves it from the image on:
+
+1. The image builder makes the payload, FreeBSD included (conditor.md §5.7); every module carries a
+   signature by a throwaway boot key. Nothing on the installed disk comes from a test machine.
+2. `conditord` installs it on an empty disk.
+3. That disk boots alone with `kern.kld.require_sig=1`. The module is loaded, the six services run, and
+   the pf rules and memory accounting are on.
+4. A Windows console program and a Windows window program install from a signed catalog and run in
+   enforcing jails.
+5. A copy of the module without its signature doesn't load, and without the module the Windows program
+   doesn't start. The system's own start script then loads the signed one again.
+
+What the check still adds itself is listed in its header. The ones that matter: frescod is started by
+the check, because the desktop's services are not in the image, and `plain_app_data` is on, because
+nobody logs in and so no key group is open. An app with its data sealed after a real login on an
+installed system is not covered yet.
 
 ## 11. If Columen replaces FreeBSD
 

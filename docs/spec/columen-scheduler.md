@@ -479,3 +479,301 @@ for each other thread is enough. The envelope of a change is safe if all changes
 **Owed.** `late`, the time that admission takes and the interrupts, on a real processor; and a check on two cores for C-SC-7:
 short calls without a pause on one, a deadline that makes many calls on the other, and what is charged to it grows.
 **Not on `main` before the kernel's step 3,** a period from the moment of being ready: without it the promise is false.
+
+## 17. The comparison with Laminar (design, 2026-12-28, reviewed)
+
+How §8 is done, and what is decided from it, said before there are numbers.
+
+**The two sides.** Both are guests of the same Vaahana on the same machine under KVM, with four
+processors each, every one held to a core of the host's, the guest's memory taken beforehand and nothing else
+running. The loads are on the first three; the fourth has the stall probe alone. On one side Columen
+with its three servers and its cells; on the other the Atrium kernel with Laminar, whose guest first
+says `kern.sched.name` and its build. Runs go in the order
+A B B A A B, so three pairs, and never in the software machine.
+
+**One program's logic for both.** A crate `columen/cells/loads` without a system in it holds the loads:
+what each thread does, how it counts, and how the counts become numbers. A cell and a FreeBSD program are
+thin fronts to it. Both read the same time counter. A thread's own work is counted as the probe
+does it: short steps from one look at the counter to the next are its own, a long one is somebody else's.
+
+| load | threads | what is counted |
+|---|---|---|
+| 1, audio | one with 0.5 ms of work every 2.7 ms, declared (`Deadline`; Laminar's lane); six busy ones | periods not done in time of 10,000; the longest from release to done |
+| 2, a key | on each core one that sleeps 7 to 23 ms, at random from a fixed seed, and works 0.2 ms; beside it two busy ones | from the moment it was to wake to its first step: the middle, the 99th of 100 and the longest: of each run (6,000, so 60 are beyond the 99th) and of all three together |
+| 3, weights | on each core three busy ones with weights 1, 2 and 4, for 20 s | each one's part of its core, and the largest distance from 1/7, 2/7, 4/7: over the whole, and over each window of 200 ms, so that a lean that comes and goes is seen |
+
+**What differs, and how it is dealt with.**
+
+- *Cores.* A time here stays on its core; Laminar moves threads. **Who places them:** one table in the
+  crate, by load and thread, for both. Here it is the core named in `Ask`; on Laminar the set of processors of the
+  thread. Laminar also runs loads 2 and 3 free to move, on the same three processors, which decides nothing about the
+  picker (below).
+- *Weights.* Here a weight is the length of the slice. On Laminar they are the `nice` values whose
+  weights in its table come nearest to 1, 2 and 4, and its parts are held against those weights.
+- *The slice.* Load 2 depends on it more than on anything else. It runs here with 4 ms, 2 ms and 1 ms, and
+  the number of switches is said for each, since a short slice is paid with them.
+- *The host.* The stall probe runs on the fourth processor through every load and notes the moment and length of
+  each step longer than 50 microseconds. No note is left out for it (a long delay would have more chances to be than
+  a short one, C-SC-9): what the probe was kept from is taken off each delay it overlaps, and both numbers are said. So is the part
+  of the notes that a stall touched; if it differs by more than 3 of 100 between two runs held against each other, nothing
+  is decided. It does not see a stall of one other processor alone; what is left of that is for the pairs to even out.
+- *The guests themselves.* The same processors, memory, processor flags and number of disks, and of FreeBSD nothing runs but
+  the kernel, a shell and the loads. In each boot a probe runs on every core for a minute with nothing else; if
+  one guest is kept from its cores more than twice as long as the other, nothing is decided. Steps of 5 to 20 microseconds are counted
+  too, but a difference there is only to be explained: most of them will be FreeBSD's clock tick, and that is a part of
+  what is compared.
+
+**What decides.** A side is clearly worse only if it is in each of the three pairs.
+
+- *Load 1:* a period that is missed here is a fault to be found, not a reason for a picker. The
+  promise of §16 says there is none.
+- *Load 2 is clearly worse* if the 99th is more than twice that of Laminar held to its cores and more than 2 ms
+  above it (a frame at 120 Hz is 8.3), with every one of the three slices. If the 1 ms slice alone is good, the
+  slice is the answer, unless its switches take more than 1 of 100 parts of the core: their number, times what one costs as
+  measured by itself (two threads that take turns, from one's last look at the counter to the other's first).
+- *Load 3 is clearly worse* if a part is more than 5 of 100 away from its weight here and not on Laminar, over
+  the whole or in more than 1 of 100 pieces of a second. (In 20 seconds that is any one of them.)
+
+If 2 or 3 is clearly worse, a picker is asked of the kernel thread, with the numbers. If neither
+is, the kernel stays as it is. Nearly equal is not worse.
+
+**Moving** is judged by the same rules between Laminar free and Laminar held. If free is clearly better, moving by load is
+written down as owed (kernel spec §8.3, point 11). It is no reason for a picker.
+
+**With the same boots:** one of the smoke script with `COLUMEN_ACCEL=kvm` (§15, two cut callers at the
+first try), and what §16 owes: `late`, how long admission takes, the interrupts' time.
+
+**Checked before any run on that machine:** the counting on a host, with made up counters whose answer is known, a
+missed period and an unfair part among them; both fronts in the software machine, whose numbers say
+nothing.
+
+**Controls on the machine itself.** The audio thread undeclared, on both sides: it has to miss. And a bad picker on
+purpose, here: the shared threads with slices of 100 ms, which is first come, first served for these loads.
+Load 2 has to come out clearly worse by the rules above, or the rules have not been shown to fire. The
+scheduler gives no such slice (10 ms is its most, §4), and is not to be taught it for a test: the root task,
+which has the right to give time until the scheduler runs and keeps it for its restart, puts the 100 ms into the
+time behind the scheduler's back, in the measuring build alone. That shows that the rules fire, and says nothing of a
+picker. On Laminar the same: its slices are set to a tenth of a second and a thread that wakes is kept from coming
+before their end, and the rules have to find that clearly worse than Laminar as it is.
+
+**Known beforehand.** Laminar's own slices are 94 ms, and 16 ms from three threads on a core. Over a window of 200 ms its parts may
+well be far from the weights for that alone. So the parts are judged over a second, which holds a whole round of such slices,
+and those over 200 ms are said beside it. If Columen has more short steps in its idle minute, that is what its
+interrupts cost, those through the IOMMU too, and is said as that.
+
+## 18. The comparison's programs (as built, 2026-12-28)
+
+| what | where |
+|---|---|
+| the loads, their threads and what they note | `columen/cells/loads`, without unsafe code and without a system |
+| a thread as a cell | `columen-loads`, started by the loader; `root/src/loads.rs`, feature `loads`, tells all of a load the same start and prints what they noted |
+| a thread as a process | `scripts/columen-cells-loads`, on its own because it needs `libc` and unsafe code; it refuses a kernel without Laminar |
+| the numbers and the rules of §17 | `columen-loads-report`, of the loads' crate |
+| both guests in turn, held to cores | `scripts/columen-cells-loads.py` |
+
+- **When all begin.** Each thread is there and waits before the start is named, a tenth of a second ahead (a whole
+  second for processes). One that comes too late fails the run. Whoever is done waits a tenth of a second past the
+  end before it says anything, so that no thread's words are in another's time.
+- **What a thread ran itself.** Steps of up to 20 microseconds from one look at the counter to the next. An
+  interrupt that is shorter counts as its own, on both sides.
+- **Weights on Laminar** are `nice` 0, -3 and -6, which its table has as 1024, 1991 and 3906. The parts are held
+  against those numbers and not against 1, 2 and 4.
+- **The IOMMU is not alike.** Columen does not start without one, and FreeBSD's disk driver takes no disk behind one.
+  Neither guest speaks to a device during a load, so it should cost nothing then; the idle minute is what shows it.
+- **The verdict is "not known"**, and not "no", if a run is missing, the host treated the guests unlike (§19), or the bad slices were
+  not found on both sides.
+- **What was tried in the software machine:** the runs of the cells; the processes in a plain FreeBSD guest, whose
+  scheduler is ULE or 4BSD; the script, and how it makes a disk with another kernel. The bad slices were found on
+  this side (180 ms in the middle, against 2 to 7). Laminar's lane, weights and bad slices have run nowhere yet: the first
+  thing on the real machine is a short run (`--millis 2000`, one pair) that decides nothing.
+
+To build and run them:
+
+```sh
+sh scripts/columen-cells-measure.sh build-loads loads.efi
+cargo build --release --manifest-path columen/cells/Cargo.toml -p columen-loads --bin columen-loads-report
+# with the FreeBSD linker flags of cloud-vm.sh env (ARCH=amd64):
+cargo build --release --target x86_64-unknown-freebsd --manifest-path scripts/columen-cells-loads/Cargo.toml
+python3 scripts/columen-cells-loads.py --prepare freebsd.raw --kernel DIR-OF-ATRIUM-NODEBUG --disk atrium.raw
+python3 scripts/columen-cells-loads.py --image loads.efi --disk atrium.raw \
+    --program .../columen-loads-laminar --report .../columen-loads-report --out DIR
+```
+
+Ten runs of Columen take five minutes, nine of Laminar four and a half: three pairs are about thirty with the boots.
+
+## 19. The short trial, and what it changed (2026-12-28)
+
+One pair with loads of 2 seconds on girivs-ubuntu under KVM. It decides nothing. By the rules of §17 the long runs would have
+ended in "not known" however long they ran.
+
+| | Columen | Laminar, held |
+|---|---|---|
+| audio, declared: periods missed of 740 | 0 (longest 0.8 ms) | 4 (longest 10.7 ms) |
+| audio, not declared | 540 | 5 |
+| a key, 99th of 100 | 2.1, 4.1 and 8.1 ms with slices of 1, 2 and 4 ms | 0.016 ms (longest 12.7 ms) |
+| a key with the bad slices, middle | 185 ms | 0.011 ms: the control did not fire |
+| one switch between two threads | 48 us | 13 us |
+| weights, furthest from them | 0.2 of 100 | 52 of 100 |
+| kept from an idle core, of a second | 2970 us | 957 us |
+
+The long runs were stopped in their second pair. Their first pair was whole and was read too: see below.
+
+**Log of what was changed after numbers were seen.** All of it on 2026-12-28, after the short trial (T) or after that pair and
+the review (P). **Only runs of a commit that has this whole table count. From then on every change of a rule, a load or a control
+is a new line here and voids all runs before it.** The limits (twice and 2 ms, 5 of 100, 1 of 100) are as they were.
+
+| after | what | why |
+|---|---|---|
+| T | *Alike* is asked of the host: how long each of the guest's processors waited for a core of the host's (`schedstat`), over the whole boot, within a factor of 2. Before, it was how long the idle guest's probe was kept from its core | the probe mixes the host with each guest's kernel, whose cost is a part of what is compared. It is still printed |
+| P | Beside it is said how long each processor ran in the host itself (its time less the guest's, `/proc`), and how many exits there were, if the user may read KVM's counters | `schedstat` does not see the time in an exit. It decides nothing |
+| T | The probe's slice here is a second, put in as the bad slices are; it was 10 ms | the ends of its own slices were counted as what others took: one of 50 to 70 us every 10 ms, on each core |
+| T | Notes touched by a stall hold back only the audio and the keys, not the weights | nearly every window of 200 ms is touched by one |
+| P | Instead, a window or second with stalls of more than 1 of 100 of its length is left out of its side's weights; with more than 10 of 100 of either left out there is no answer | the review: accept it only with a bound |
+| T | Laminar's bad slices: all threads of that run are in the realtime class at one priority, where it takes turns by slices. Before, two settings were to keep a woken thread waiting | the control did not fire: see the first finding |
+| T | The host's other work is kept off both threads of the guests' cores | only the one was kept free |
+| P | A new run, `key-above`: slices of 4 ms, and the keys' threads one level above the shared ones (level 3, 1 ms in 10) | see the second finding |
+| P | A picker is asked for because of the keys only if `key-above` is clearly later than Laminar too, in all pairs. If it is in none, a level is the answer; if in some, it is not known | that is what we would ship |
+
+The new control has to be tried on the real machine before the long runs. If it does not fire there, the verdict stays "not known".
+
+**One whole pair under the old rules** (void for the verdict, and said for what it shows):
+
+| | Columen | Laminar, held |
+|---|---|---|
+| audio, declared: missed of 10,000 | 7, longest 11.0 ms | 3, longest 8.0 ms, all from one delay at the start |
+| audio, not declared | 7284 | 1 |
+| a key, middle and 99th | 1.6 and 2.1 ms, 3.1 and 4.1, 6.1 and 8.1, with slices of 1, 2 and 4 ms | 0.009 and 0.014 ms |
+| nobody's time with those slices | 5.0, 2.6 and 1.4 of 100 | 0.1 of 100 |
+| one switch | 48 us | 11 us |
+| weights, furthest from them | 0.2 of 100 | 58 of 100 |
+
+**What was learnt already.**
+
+1. **Laminar's slices do not govern how long a key waits.** A thread that wakes comes before a busy one at once, whatever
+   their length. It has the credit for it: a thread that slept is put at most `kern.sched.lag_cap`, 1,000,000, behind the
+   others' virtual time, and for `nice` 0 that is about 1000 ticks of 127 in a second, or eight seconds of a core.
+2. **What the shared class here lacks is that,** and not a shorter slice: it goes to the back of the queue. The levels of §16 can
+   give it without a picker, so that is tried first. What a level cannot do: a thread there has a budget, and once it is used waits
+   for its next period although the core may be idle.
+3. **The same credit lets Laminar starve busy threads.** In 20 seconds with three on a core, one had the whole core for the
+   first 8, 10 and 15 seconds, and one on each core had nothing at all from the second second to the end. By its
+   source this is a fault and not meant: the queue's floor is set to the winner's virtual time, so it falls when a sleeper
+   with credit wins, and the next one's credit is counted from there. The credits add up. A simulation of those rules gives the same
+   pattern, and right shares once the floor cannot fall. No kernel has been tried with that. The comparison takes Laminar as it is.
+
+4. **The 7 missed periods here are one delay of 10.5 ms, most likely 3 ms of the host's made longer by our own rule.** In that window
+   of 200 ms the two busy threads of the core ran 3.3 ms less than in the middle one, the least of all 135, and on the other cores nothing
+   was missing. So the core was gone for about 3 ms and not for 10. If that fell into the audio thread's turn, it was
+   charged to it: about 3 ms more than its budget of 0.8, which is paid back (C-B-11) with the budgets of four periods of
+   2.55 ms, or 10.2. That explains both numbers, but was not seen directly. §16 says that the promise is as good as the
+   host, so it is not broken; but a stall of 3 ms need not cost 10. A thread cannot itself overrun by more than `late`, so
+   what is above that is not its doing. Whether the debt is to have a bound is a question for the kernel thread. On a machine without a
+   hypervisor the firmware's own interrupts can do the same.
+5. **Laminar's 3 missed periods** are one delay of 8 ms at the very start, in which no core lost time.
+
+**Open:** why a switch costs 48 us (with the kernel thread).
+
+## 20. What others do, and what fits here (2026-12-28; a study, nothing built)
+
+Asked for by Shankar on 2026-12-28. Read: the source of the BSDs, and of Linux and XNU only the documentation (Linux is GPL: ideas, no code).
+Of Fuchsia and of the two papers only summaries could be read from the cloud.
+
+| system | how it picks | what is good | what is not |
+|---|---|---|---|
+| FreeBSD ULE (`sched_ule.c`) | guesses who is interactive from its sleep against its running, and lets that go first | quick for who sleeps much, nothing to declare | a guess that a program can play. ["The Battle of the Schedulers"](https://www.usenix.org/conference/atc18/presentation/bouron) (ATC 2018) found that it can starve threads |
+| OpenBSD (`sched_bsd.c`), NetBSD `4BSD` | priority falls with the time used and comes back with time; OpenBSD changes between equals every 100 ms | small | slow to react, no real weights |
+| NetBSD `M2` (`sched_m2.c`) | slices of 20 to 150 ms by priority | simple | its own list still has "fair share queue" to do |
+| DragonFly (`usched_dfly.c`) | time used, and seven weights for where to run | keeps two that talk close to each other | its source calls one of the weights "ridiculously sensitive" |
+| Linux CFS ([doc](https://docs.kernel.org/scheduler/sched-design-CFS.html)), Fuchsia's fair class | least virtual time, or first virtual finish | fair by weight, a sleeper goes first, no guess | needs a rule for the credit of a sleeper, which is where Laminar's fault was. CFS's floor "is a monotonic increasing value" |
+| Linux EEVDF ([doc](https://docs.kernel.org/scheduler/sched-eevdf.html)), since 6.6 | of those who are owed time the one with the first virtual deadline; a short request gives an early one | quick and fair apart from each other | more to get right: there were [reports of slower databases](https://patchew.org/linux/20241017052000.99200-1-cpru@amazon.com/20241017052000.99200-2-cpru@amazon.com) and the rules for credit were changed since |
+| Linux `SCHED_DEADLINE` ([doc](https://docs.kernel.org/scheduler/sched-deadline.html)) | budget in a period, first deadline first, admission; can hand out what others leave | a real promise | only for who knows its needs |
+| Linux `sched_ext` ([doc](https://docs.kernel.org/scheduler/sched-ext.html)) | the policy is a program that can be changed; if a ready task stalls, the kernel goes back to its own | the policy outside, and a watch over it | |
+| macOS (XNU [Clutch](https://github.com/apple-oss-distributions/xnu/blob/main/doc/scheduler/sched_clutch_edge.md)) | shares between groups of threads, not threads; each class has a longest wait (0 to 250 ms) and a "warp" of 1 to 8 ms by which a higher one may go first | an app gets no more by having more threads; the advantage is bounded | three layers, many constants |
+| seL4 MCS ([doc](https://docs.sel4.systems/Tutorials/mcs.html)) | the kernel has budgets and priorities, the policy is a program | what Columen has | its answer for ordinary programs is the program's to find |
+
+**In a simulation of one core** (`scripts/columen-cells-schedulers.py`; for turns it gives what was measured to within 0.03 ms).
+Slices of 4 ms, a switch of 10 us; until a key's thread runs, and until its work is done, the 99th in ms:
+
+| | 0.2 ms of work, two busy | 0.2 ms, weights 1, 2, 4 | 3 ms, two busy | 3 ms, eight busy |
+|---|---|---|---|---|
+| turns, as now | 8.0, 8.2 | 27.9, 28.1 | 8.0, 11.0 | 32.0, 35.0 |
+| a level above, 1 ms in 10, held when it is used | 0.01, 0.2 | 0.01, 0.2 | 4.9, **32.0** | 4.9, 32.0 |
+| the same, but one of the others when it is used | 0.01, 0.2 | 0.01, 0.2 | 0.01, 11.0 | 4.9, 32.0 |
+| least virtual time first | 0.01, 0.2 | 0.01, 0.2 | 0.01, 3.0 | 24.1, 27.1 |
+| EEVDF, the key's thread asks for 1 ms | 0.9, 1.1 | 5.8, 6.0 | 0.9, 9.0 | 8.0, 27.1 |
+
+All keep the weights. It knows nothing of several cores.
+
+**Only turns are checked against a machine; the rest are guesses that give a rough order, not numbers** (from the review). Least virtual time has one
+more check: Laminar's keys took 0.014 ms at the 99th in the long pair, with work of 0.2 ms beside two busy threads, against 0.01 here. The level above
+is checked by `key-above` in the comparison. EEVDF follows the published rule and no version of Linux: a thread wakes with no
+lag (Linux keeps it and lets it decay), the first deadline runs from each wake on (Linux lets the running one go on to its own first,
+`RUN_TO_PARITY`), and the key's thread has its own request of 1 ms (as `sched_setattr` can give it). The first two are in its favour.
+Before EEVDF is an argument for or against anything, Linux itself is to run the same loads in a guest beside the others.
+
+**What follows, proposed:**
+
+1. **The frame stays.** Promises for who declares, budgets and levels in the kernel, the policy in a cell: that is `SCHED_DEADLINE`,
+   seL4 and `sched_ext` together, and nothing read here speaks against it.
+2. **No guessing** (ULE, 4BSD). A program that is hostile plays it, and every client here is to be taken as hostile.
+3. **A level above the shared one for who waits for a person,** with a small budget, given by the scheduler cell and not taken: the bounded advantage of
+   XNU's warp. For short work it is as quick as a fair picker. That is `key-above` in the comparison.
+4. **One thing is missing for it in the kernel:** a thread there whose budget is used is held until the next period, even beside an idle core,
+   and longer work takes three times as long as with turns. It should go on at the shared level instead. A second level
+   in one `SchedContext` would not do (review finding C-SC-10, Medium): what is lent to a server runs at the server's level, so an empty
+   context that goes on would give its thread that level without a bound; and its debt, its refill and what counts as having a budget
+   would all need a rule more. Instead **a context may name a second one, of the shared class,** and a thread whose first is
+   used up runs on that as if it were bound to it, until the first is filled again. Charge, debt, lending and level are then
+   each context's own, by the rules there are. It costs a slot for a capability. To be asked of the kernel thread if `key-above` is good
+   in the comparison, with where the thread joins its queue each time.
+5. **A fair picker stays the second choice.** It is better in one case, longer work beside few others, and costs the most in the kernel:
+   an ordered queue, and the rules for credit that went wrong in Laminar and were changed again in Linux. If it is needed, then with a floor that never
+   falls and a credit of a slice at most.
+6. **Shares by app, not by thread** (XNU). Here a cell with more threads gets more of a core. The scheduler cell can divide a cell's weight among its
+   times; the kernel has no part in it.
+7. **A watch for who waits too long** (`sched_ext`). The longest wait of a ready thread, by core, would have shown Laminar's fault at once.
+   First as a check in the tests.
+
+**The limit for point 3** (from the review): on each core the deadlines, the reserves and the budgets above together at most 75 of 100
+parts, those budgets alone at most 10, and one of them at most 1 ms in 10. The shared class keeps a quarter of every core. What does not fit is
+refused with an answer, never made smaller silently. The deadlines' own admission does not change: all of this is below them.
+
+Who is given that level is open: the shell knows which app a person is using.
+
+## 21. The comparison's answer (2026-12-28): no picker, a level
+
+Three pairs of whole runs on girivs-ubuntu under KVM, 06:49 to 07:20 UTC, by the rules of §17 with the log of §19 and none changed since. Measured:
+`78cdd21be` with the kernel of `0a814e95a` (on `main` as `bc793b5dc`, which differs in one bound that is the same there), against
+Laminar in `ATRIUM-NODEBUG`. The host kept each guest's processors for 20 to 26 and 58 to 70 us of a second: alike by the rule. Both
+controls were found on both sides. Three pairs, or their range:
+
+| | Columen | Laminar, held |
+|---|---|---|
+| audio, declared: missed of 30,000 | **0**, longest 0.84 ms | 14, in one delay of 8 to 16 ms at each start |
+| audio, not declared: missed of 10,000 | 7269 to 7271 | 3 and 8, and 7196 in the second pair |
+| a key, 99th of 100: slices of 1, 2, 4 ms | 2.1, 4.1, 8.0 ms | 0.015 ms, longest 14.8 |
+| **a key a level above, slices of 4 ms** | **0.029 ms, longest 0.26** | |
+| one switch | 25.5 us | 11 to 13 us (118 ms in the second pair, where the two did not take turns) |
+| furthest from the weights, of 100 | 0.0 to 0.1 | 71 to 85 |
+
+**By the rules:** a key among the shared threads is clearly later than Laminar's with every slice. A level above it is not, in any pair. The weights are right
+here. So **no picker is asked of the kernel.** The 7 missed periods of §19 did not come back; that run had the older rule for
+debts, so this agrees with point 4 there and does not prove it.
+
+**What it does not say:**
+
+- The level helps only who is given it. A program that says nothing waits its turn, and audio that is not declared misses most of its
+  periods, where Laminar is mostly in time without being told. So the scheduler has to give the level without each program asking (§20, point 3).
+- The key's work was 0.2 ms, within the budget. Longer work is held when the budget is used, which is what the second context of §20, point 4 is for.
+- Nothing about moving threads between cores: all were held here. Laminar free was not clearly better than held.
+- Laminar's shares are what its fault makes of them (§19). With that repaired its numbers have to be taken again before they are used for anything else.
+
+**Who says that a thread waits for a person** (open, with a proposal; without it an app that the scheduler does not know of still
+waits 2 to 8 ms, and "a level is enough" holds for nobody): the program's signed manifest says that it has a window or takes input,
+which makes it one that *may* have the level; the compositor, which knows what input goes where, says which one has it *now*; the scheduler cell gives
+it within the limits of §20. A program cannot ask for itself. The fallback (C-SC-10) belongs to the answer too and is not designed yet.
+
+Reviewed on 2026-12-28 without objection. The raw notes of Laminar's boots are in `~/atrium-vm/columen-loads/run2/laminar-{1,2,3}.txt` on girivs-ubuntu.
+
+**Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
+§20; and who is given it.

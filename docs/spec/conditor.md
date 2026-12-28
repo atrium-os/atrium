@@ -280,7 +280,7 @@ Per [atrium-zram-v2.md](atrium-zram-v2.md) §4.5:
    - Mount target Tessera root (and `/boot` on BIOS) under a root-only (`0700`) staging mountpoint.
    - Unpack base userland, Atrium Laminar kernel, matched fork kmods (`tessera_fs`, `nullfs`, `unionfs`, `tmpfs`, `fdescfs`, `fusefs`, `atrium_zram`, `tpm`, `atrium_bootfb`, plus matched hardware kmods), and SPIR-V bundles (`bundles/atrium-{core,text}`).
    - Install `/usr/local/etc/atrium/{devfs.rules,pf.conf}` and `/etc/atrium/{jaild.policy.toml,volumes.policy.toml,services.d/,session.d/,opifex/root.toml,hardware.toml}` — explicitly omitting `plain_app_data = true` from `volumes.policy.toml`.
-   - Provision required system accounts (`_atrium`, `_volumes-vk` 65053, `_dispensator-vk` 65043, `_fresco-render` 65011, `_ostiarius`, etc.), write `/etc/fstab` (unique GPT label, no plain disk swap), write `/etc/rc.conf` (`atrium_zram_enable="YES"`, `atrium_gpu_trial_enable="YES"`, `dumpdev="NO"`, `oobe_pending="YES"`, optional `atrium_zram_backing` for GELI one-time `.eli` backing only, and `conditord` absent/never enabled), write staged OOBE preferences (timezone, hostname, keymap, optional Work persona & Scratch flags), and arm `/var/db/atrium/gpu-trial.state` if eligible.
+   - Provision required system accounts (as built: `_volumes-vk`, §5.6; the others come with their services: `_atrium`, `_volumes-vk` 65053, `_dispensator-vk` 65043, `_fresco-render` 65011, `_ostiarius`, etc.), write `/etc/fstab` (unique GPT label, no plain disk swap), write `/etc/rc.conf` (`atrium_zram_enable="YES"`, `atrium_gpu_trial_enable="YES"`, `dumpdev="NO"`, `oobe_pending="YES"`, optional `atrium_zram_backing` for GELI one-time `.eli` backing only, and `conditord` absent/never enabled), write staged OOBE preferences (timezone, hostname, keymap, optional Work persona & Scratch flags), and arm `/var/db/atrium/gpu-trial.state` if eligible.
    - Explicitly set target `/` permissions to **`0755`** (avoiding Portcullis rejecting policy ancestors under `0775`, [x86_64-port.md](x86_64-port.md)).
    - Run `kldxref <target>/boot/kernel` and `opifex refresh-base` ([opifex.md](opifex.md) decision 12).
 4. **Sync, unmount & offline `tessera-fsck`:** `sync`, cleanly `umount` target root (and `/boot`), and execute offline **`tessera-fsck`** against the target partition. Any error aborts the install cleanly without modifying the ESP or NVRAM.
@@ -290,6 +290,98 @@ Per [atrium-zram-v2.md](atrium-zram-v2.md) §4.5:
 6. **NVRAM registration (UEFI):** Register `\EFI\atrium\loader.efi` via `efibootmgr` last (preserving existing entries; optional `BootNext` on dual-boot). Emit `InstallEvent::Completed`.
 
 ---
+
+### 5.6 The app platform in the base payload (as built 2026-12-28)
+
+Until 2026-12-28 the payload held no service that can install or start an app, and the installer gates
+didn't notice: they add what they need by hand. `build-live-installer.sh` (`stage_app_platform`) now
+puts these in `base-os.tar`, all of them or none:
+
+| What | Where on the target |
+| --- | --- |
+| `atrium-jaild`, `atrium-volumes`(`-cli`), `atrium-portcullisd-daemon`, `portcullisd`, `portcullis`, `opifex`, `opifexd`, `atrium-dispensatord` | `/usr/local/bin`, `opifex-check` in `/usr/local/libexec` |
+| their start scripts (`atrium-opifexd` is new) | `/usr/local/etc/rc.d` |
+| `jaild.policy.toml` with `allow_rctl = true`; `volumes.policy.toml` without `plain_app_data` (the build stops if it is there) | `/etc/atrium` |
+| `pf.conf` | `/usr/local/etc/atrium` |
+| `hospes_trap.ko`, and `hospes_trap.ko.sig` when it lies beside the module | `/boot/kernel` |
+| with `--trust-dir`: the catalog's `root.toml` and `publishers/*.pem` | `/etc/atrium` |
+
+A full image build stops when one of them is missing. `--stage-only` and `--dry-run` go on without the
+platform, say so, and write `app_platform=none` in `STAGING_SUMMARY.txt`. Modules without a signature
+are named there too. Every file in the payload belongs to root, whoever ran the build.
+
+`conditord` looks at the unpacked base and turns on what is there (`base_parts`): the six services,
+pf, `hospes_trap` added to `kld_list`, `kern.racct.enable="1"` in `loader.conf` (memory limits need it), and
+the `_volumes-vk` account. A base with only some of the start scripts, or with the platform and no user
+database, or with `_volumes-vk` at a uid other than 65053, stops the install before the ESP is touched. When jaild is there it loads the devfs rulesets,
+so `devfs_load_rulesets` is `NO`.
+
+The trap module is loaded by rc, not by the boot loader: there the kernel checks its signature under
+`kern.kld.require_sig=1`. On a Secure Boot machine the signed boot manifest has to allow the
+`kern.racct.enable` tunable.
+
+**Every module needs a signature, FreeBSD's own too.** With `kern.kld.require_sig=1` the kernel also
+refuses an unsigned `nullfs`, `unionfs` or `pf`, and `devmatch`'s drivers. The system then boots and
+looks healthy, but no app starts and pf has no rules. Whoever makes the base payload signs its whole
+`/boot/kernel` with `scripts/sign-kmods.sh --key KEY DIR` (about 770 modules). `conditord` refuses to
+install a base with the platform and `require_sig=1` when `nullfs`, `unionfs`, `pf` or `hospes_trap`
+is a file there without its `.sig` (`check_module_signatures`); it can't check that a signature is
+good, the kernel does. It reads only `loader.conf`: where something else demands signatures (a kenv, the
+Secure Boot manifest) an unsigned base installs and then starts no app.
+
+`scripts/installer-apps-vm-check.sh` installs such an image on an empty disk, starts that disk alone
+and runs Windows apps on it (peregrinus.md §10.20).
+
+Still missing from the image, so an installed system is not a desktop yet:
+
+- The live medium's own FreeBSD: the payload carries one (§5.7), the medium that runs the installer
+  does not yet, so the check runs the installer in a test guest.
+- The login and desktop services (Ostiarius, frescod's and Forum's service manifests, atrium-net,
+  audio) and the first-party apps. frescod's program is there but nothing starts it.
+- A network address, and the interface group `atrium_egress` that apps' traffic leaves by: both come
+  with atrium-net.
+- A refusal by atrium-volumes itself of `plain_app_data = true` on an installed system. Only the image
+  build refuses it; root can still set it later.
+- An arm64 run: that image has only been built as a dry run.
+- A real catalog root, and signatures by the real boot key.
+
+### 5.7 FreeBSD in the base payload (as built 2026-12-28)
+
+`scripts/freebsd-base.sh` makes the FreeBSD an installed Atrium carries, from our own fork:
+`build` compiles the userland with `etc/src.conf.atrium-base` on a Linux host, and
+`pack --key KEY --out FILE --ko tessera_fs.ko --ko atrium_ksig.ko` puts the userland, the Atrium kernel and
+its modules in one archive. `build-live-installer.sh --freebsd-base FILE` puts that in the image as
+`00-freebsd.tar`, first in `MANIFEST.sha256`, so Atrium's own files win over FreeBSD's.
+FreeBSD's prebuilt packages were not used: their base utilities need CDDL libraries (libctf, libnvpair).
+
+- **Licences.** `pack` reads every source file the compiler read (from the build's `.depend` files), and the
+  yacc and lex grammars its generated sources came from, 53,895 files in all, each to its end. It stops at
+  one that names a copyleft licence unless its header offers a permissive one by name, or
+  `scripts/freebsd-base-pack.py` names it with
+  a reason. Left out for that: ZFS, DTrace, `opensolaris` (CDDL), `linux_ntsync` (a GPL-2.0 header), `atp`
+  and `bcm5974` (Apple trackpads) and `snd_emu10k1`/`snd_emu10kx` (their tables come from GPL files), and
+  `snd_driver`, which loads all sound drivers at once. ntp stays out too: its programs link three
+  LGPL-only files (`contrib/ntp/sntp/libopts`), so **nothing sets the clock from the network yet**, and
+  certificate dates (Schannel, Navigator) are judged by the machine's own clock; that is `atrium-time`'s job
+  (service-management.md), owed before an install that uses the network ships. A module of ours given with `--ko` is not read.
+  Files copied in without compiling (data, scripts, firmware) are not read by it; looked through by hand on
+  2026-12-28: none is copyleft-only, and Intel's Wi-Fi firmware may be passed on unmodified. The image does not
+  carry a collected list of licence texts yet, which a release needs.
+  `scripts/freebsd-base-pack-test.sh` shows on made-up files that the check stops where it should.
+- **Signatures.** Every module is signed with KEY, second names (`if_igb.ko -> if_em.ko`) too, since the
+  kernel looks for the signature of the name it was asked for. The public half goes into `loader.conf` with
+  `kern.kld.require_sig="1"`. Until there is a real boot key this is a development key.
+- **What may run as root.** `su`, `passwd` and `login` (while there is a console login), `ping`,
+  `traceroute`, and `shutdown` for the empty group `operator`. `pack` stops at any other setuid or setgid
+  program. Left out: at, ppp, dma, crontab, authpf, chpass, lock, quota, wall, write, ssh-keysign,
+  ulog-helper, mksnap_ffs, btsockstat. cron runs `/etc/crontab` only, and nothing on the system sends mail.
+- **Root has no password to log in with.** FreeBSD's own `master.passwd` has an empty one, which lets anyone
+  at the console in as root; `pack` sets it to `*`, and conditord refuses any base with an empty password on an
+  account that can log in.
+- Size: 323 MB unpacked (140 MB of it kernel and modules), 740 signed modules.
+- Owners and modes come from the install's own record (`METALOG`), so nobody needs to be root to pack.
+  File flags are dropped, so `libc`, `ld-elf.so.1` and the kernel are not `schg` as on stock FreeBSD: only
+  the read-only `/boot` and module signatures guard them, not a file flag. A file with no recorded owner stops it.
 
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE
 

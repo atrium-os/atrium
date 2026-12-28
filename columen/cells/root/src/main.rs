@@ -48,6 +48,19 @@ mod program {
         stop_saying(3, root.serve().word())
     }
 
+    /// What a root task that is built for something else than the
+    /// checks does in their place.
+    #[cfg(feature = "test-kernel")]
+    fn instead<G: columen_rt::Gate>(
+        root: &mut Root<'_, columen_root_task::tour::Noted<G>>,
+    ) -> Option<Result<(), columen_rt::Error>> {
+        #[cfg(feature = "loads")]
+        let does = columen_root_task::loads::run;
+        #[cfg(not(feature = "loads"))]
+        let does = columen_root_task::measure::run;
+        (cfg!(feature = "loads") || cfg!(feature = "measure")).then(|| does(root))
+    }
+
     #[cfg(feature = "test-kernel")]
     fn main(boot: Boot) -> ! {
         use columen_abi::boot::{Function, Object};
@@ -75,9 +88,9 @@ mod program {
             })
             .say(&gate);
         if let Ok(mut root) = root {
-            if cfg!(feature = "measure") {
-                if let Err(e) = columen_root_task::measure::run(&mut root) {
-                    Line::new().text("not measured").hex(e.word()).say(&gate);
+            if let Some(went) = instead(&mut root) {
+                if let Err(e) = went {
+                    Line::new().text("not run").hex(e.word()).say(&gate);
                 }
                 root.leave();
                 stop()
