@@ -7200,9 +7200,14 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   short call, while the busiest hold, 8,000 accesses, took a third less than the bound: those
   were first times of an entry, which that machine translates then. The claim that a step of
   zeroing is the longest work was wrong all the same: a receive that sends 32 callers away
-  is (17,000 accesses, a host test's figure), so the bound is sixteen steps and not eight. The
-  cells' boot test never had its memory given to it beforehand, which the kernel's has
-  under KVM; it takes `COLUMEN_VAAHANA_EXTRA` now. On the reviewer's suggestion the lockstep
+  is (17,000 accesses, a host test's figure), so the bound is sixteen steps and not eight. Under
+  KVM (057d1d305, girivs-ubuntu, all checks passed): in one boot of the cells' test two holds
+  were too long, 596 accesses in 828,960 counts (a `Yield`) and 1,793 in 946,528, beside the
+  busiest hold of that boot with 7,898 in 178,992; in the next boot, and in the kernel's own,
+  none. So a hold is long by chance and not by its work: the processor was taken away. The
+  author's guess, that the host gave memory at its first use, was wrong: the boot with the two
+  long holds had all its memory given beforehand (`COLUMEN_VAAHANA_EXTRA`, which the cells'
+  script takes now), and the one without had none. On the reviewer's suggestion the lockstep
   counts the words read, written and zeroed in every trap, call, fault, timer, request and look at a
   queue of its several-core worlds, and stops at one above a quarter of the bound's 131,000:
   the most of a trap in any walk is 2,138, so the claim no longer hangs on a clock. Its worlds are small;
