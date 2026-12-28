@@ -34,9 +34,10 @@ const _: () = assert!(TIMES * 2 == 1 << SLOT_BITS);
 /// The memory for what it makes itself: every context there can be,
 /// and who it serves.
 const OWN_BITS: u8 = 14;
-/// Its time once it is ready, for what nobody lends it any: a 32nd.
-/// Its longest step is a small part of the memory manager's.
-const RESERVE: (u64, u64) = (1 << 20, 1 << 25);
+/// Its time once it is ready, for what nobody lends it any, in
+/// microseconds: a 32nd. Its longest call takes 0.12 milliseconds on
+/// a real processor (docs/spec/columen-scheduler.md §15).
+const RESERVE: (u64, u64) = (250, 8000);
 
 /// The scheduler, as the root task has it.
 #[derive(Debug)]
@@ -83,6 +84,17 @@ impl Control {
         core: u32,
     ) -> Result<u64, Error> {
         self.0.interrupt_time(k, core)
+    }
+
+    /// As the call of this name.
+    #[cfg(feature = "test-kernel")]
+    pub(crate) fn set_priority<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        (level, most): (u8, u8),
+    ) -> Result<(), Error> {
+        self.0.set_priority(k, sched, level, most)
     }
 }
 
@@ -158,8 +170,7 @@ impl<G: Gate> Root<'_, G> {
             return Err(short);
         }
         let memory_bits = u8::try_from(whole.trailing_zeros()).map_err(|_| short)?;
-        let rate = self.clock.as_ref().and_then(|c| c.rate());
-        let rate = rate.map_or(1_000_000_000, |rate| rate.hz);
+        let rate = self.hz();
         let control = self.control.as_ref();
         let control = control.ok_or(Error::Kernel(Status::NoRights))?.0;
 
@@ -216,7 +227,7 @@ impl<G: Gate> Root<'_, G> {
                 memory_bits,
                 stack_bits: STACK_BITS,
                 slot_bits: SLOT_BITS,
-                time: START,
+                time: root.reserve(START),
                 given,
             };
             root.fill(new, &plan)

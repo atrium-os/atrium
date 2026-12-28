@@ -11,6 +11,8 @@ extern crate std;
 
 pub mod grants;
 pub mod loader;
+#[cfg(feature = "test-kernel")]
+pub mod measure;
 pub mod memory;
 pub mod scheduler;
 #[cfg(feature = "test-kernel")]

@@ -17,6 +17,8 @@ bench = false
 # its own that faults on purpose, makes every call the runtime offers,
 # says how each went and leaves the core. Never in a system to run.
 test-kernel = ["columen-rt/test-kernel"]
+# In place of the checks it measures the servers' longest steps.
+measure = ["test-kernel"]
 
 # As the runtime's.
 [lints.rust]

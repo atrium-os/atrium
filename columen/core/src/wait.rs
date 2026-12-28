@@ -633,18 +633,14 @@ impl<M: Mem> Kernel<M> {
         Ok(lost)
     }
 
-    /// The address of the notification the thread is bound to
-    /// (kernel spec §6.3a).
+    /// The notification the thread is bound to (kernel spec §6.3a),
+    /// by its own capability.
     ///
     /// # Errors
-    /// `NoMemory`.
-    pub fn bound_of(&self, t: Header) -> Result<Option<SlotAddr>, Fault> {
-        if thread::BOUND_SET.get(self.thread_load(t, thread::FAULTS)?) == 0 {
-            return Ok(None);
-        }
-        Ok(Some(SlotAddr::from_raw(
-            self.thread_load(t, thread::BOUND_AT)?,
-        )))
+    /// `Corrupt` if `t` is not a thread's header; `NoMemory`.
+    pub fn bound_of(&self, t: Header) -> Result<Option<Header>, Fault> {
+        let own = SlotAt::in_thread(&self.mem, t, thread::BOUND)?;
+        Ok(self.cap(own)?.map(|c| c.object))
     }
 
     /// Whether the thread's last receive was answered at once by the
@@ -704,51 +700,14 @@ impl<M: Mem> Kernel<M> {
         Ok(true)
     }
 
-    pub(crate) fn bind_at(&mut self, t: Header, at: Option<SlotAddr>) -> Result<(), Fault> {
-        let word = self.thread_load(t, thread::FAULTS)?;
-        let word = thread::BOUND_SET
-            .set(word, u64::from(at.is_some()))
-            .ok_or(Fault::Corrupt(t.at()))?;
-        self.thread_store(t, thread::FAULTS, word)?;
-        self.thread_store(t, thread::BOUND_AT, at.map_or(0, SlotAddr::raw))
-    }
-
-    /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
-    /// while the thread waits to receive at an endpoint it also has
-    /// the waiter's place at the notification this address from its
-    /// root CNode leads to, and a signal there ends the receive;
-    /// `None` for none. Needs the write right on the thread. Nothing
-    /// is looked up now. A receive the thread waits in listens to no
-    /// notification from this call on: the place it had is free, in
-    /// this one step.
-    ///
-    /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn bind_notification(
-        &mut self,
-        thread: SlotName,
-        at: Option<SlotAddr>,
-    ) -> Result<(), Stop> {
-        let t = self.written(thread, ObjectType::Thread)?.object;
-        self.stop_listening(t)?;
-        self.bind_at(t, at)?;
-        Ok(())
-    }
-
-    /// The notification a receiver listens to, by the address it was
-    /// bound with: the capability must be a notification's with the
-    /// read right, and with no bits there its memory not being taken
-    /// back and its one place not another thread's that can still be
-    /// served.
-    fn listens_at(&self, root: Header, addr: SlotAddr) -> Result<Header, Stop> {
-        let (_, cap) = self.named_cap(self.resolve(root, addr, Reach::Use)?)?;
-        if cap.kind != ObjectType::Notification {
-            return Err(Error::WrongKind.into());
-        }
-        if !has(cap.rights, Rights::READ) {
-            return Err(Error::NoRights.into());
-        }
-        let notification = cap.object;
+    /// The notification a receiver listens to, which it has a
+    /// capability of its own to: with no bits there its memory must
+    /// not be being taken back, and its one place not be another
+    /// thread's that can still be served.
+    fn listens_to(&self, receiver: Header) -> Result<Option<Header>, Stop> {
+        let Some(notification) = self.bound_of(receiver)? else {
+            return Ok(None);
+        };
         if notification.signalled(&self.mem)? == 0 {
             self.may_wait_at(notification)?;
             if let Some(other) = notification.waiter(&self.mem, self.keys)? {
@@ -759,7 +718,7 @@ impl<M: Mem> Kernel<M> {
                 }
             }
         }
-        Ok(notification)
+        Ok(Some(notification))
     }
 
     /// End the thread's wait, if it has one, from outside. One step.
@@ -1471,7 +1430,7 @@ impl<M: Mem> Kernel<M> {
         let endpoint = rcap.object;
         self.may_wait_at(endpoint)?;
         // The notification the receiver also listens to (kernel spec
-        // §6.3a) is found by its address now. Bits that are there
+        // §6.3a) is the one it has a capability of its own to. Bits that are there
         // are the answer before any caller, under the kernel's mark
         // in the header, and nothing else changes; but not twice
         // running: after such an answer a caller that waits is met
@@ -1479,10 +1438,7 @@ impl<M: Mem> Kernel<M> {
         // (review finding C-N-3). The flag stands through a
         // receive that is preempted, which so looks at the callers
         // again.
-        let listens = match self.bound_of(receiver)? {
-            Some(addr) => Some(self.listens_at(root, addr)?),
-            None => None,
-        };
+        let listens = self.listens_to(receiver)?;
         if !self.heard_last(receiver)? && self.hears_bits(receiver, listens)? {
             return Ok(Progress::Done);
         }

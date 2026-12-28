@@ -75,6 +75,13 @@ mod program {
             })
             .say(&gate);
         if let Ok(mut root) = root {
+            if cfg!(feature = "measure") {
+                if let Err(e) = columen_root_task::measure::run(&mut root) {
+                    Line::new().text("not measured").hex(e.word()).say(&gate);
+                }
+                root.leave();
+                stop()
+            }
             let failed = run(&mut root, &objects, device);
             Line::new().text("root failed").hex(failed).say(&gate);
             // The run ends when the first program's thread has left

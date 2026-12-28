@@ -1,7 +1,8 @@
 //! The queues of threads that are ready to run (design §4d, note S-1).
 //!
-//! Each core has one queue, first in first out, linked through the
-//! threads. A thread's core is the core of its SchedContext. The rule
+//! Each core has a queue for each level, first in first out, linked
+//! through the threads; the head of the highest that is not empty runs
+//! next (kernel spec §8.3). A thread's core is the core of its SchedContext. The rule
 //! the rest of the kernel keeps: **a thread that can run is running
 //! or in exactly its core's queue, and a thread in a queue can run
 //! and is not running.** Whatever changes one of the things
@@ -9,9 +10,9 @@
 //! [`Kernel::requeue`] for that thread, in the order in which it
 //! happened: that is the order in which threads join.
 //!
-//! No policy is here: the head of a core's queue runs next on that
-//! core, nothing is weighed and nothing is taken from another core's
-//! queue.
+//! No policy is here: nothing is weighed, nothing is taken from
+//! another core's queue, and who has which level is its holders' to
+//! say (`rank`).
 
 use columen_abi::{Error, ObjectType};
 
@@ -20,6 +21,7 @@ use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
 use crate::layout::{core_block as cb, thread};
 use crate::mem::{Fault, Mem, Phys};
+use crate::rank::MOST_LEVEL;
 use crate::wait::Answered;
 
 /// How many threads with nowhere to run one look at a queue stops:
@@ -54,31 +56,65 @@ impl<M: Mem> Kernel<M> {
         Ok(false)
     }
 
-    /// The first thread of a core's queue, or the last.
-    fn ready_end(&self, block: Phys, core: u32, last: bool) -> Result<Option<Header>, Fault> {
-        let n = if last { cb::READY_TAIL } else { cb::READY_HEAD };
-        let raw = self.block_word(block, n)?;
+    /// Which word of a core's block names the first thread of the
+    /// queue of this level, or the last.
+    fn ready_word(block: Phys, level: u8, last: bool) -> Result<u64, Fault> {
+        if level > MOST_LEVEL {
+            return Err(Fault::Corrupt(block));
+        }
+        u64::from(level)
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(cb::READY_ENDS))
+            .and_then(|n| n.checked_add(u64::from(last)))
+            .ok_or(Fault::Corrupt(block))
+    }
+
+    /// The first thread of a core's queue of this level, or the last.
+    fn ready_end(
+        &self,
+        block: Phys,
+        core: u32,
+        level: u8,
+        last: bool,
+    ) -> Result<Option<Header>, Fault> {
+        let raw = self.block_word(block, Self::ready_word(block, level, last)?)?;
         if raw == 0 {
             return Ok(None);
         }
         let t = Header::from_link(&self.mem, self.keys, raw)?;
         // Both ends say so: the thread names this core's queue.
-        if t.ready_on(&self.mem)? != Some(core) {
+        if t.ready_on(&self.mem)? != Some(core) || self.level_of(t)? != level {
             return Err(Fault::Corrupt(block));
         }
         Ok(Some(t))
     }
 
-    /// The thread that runs next on a core, if any is ready.
+    /// The first ready thread of the highest level at which the core
+    /// has any, of the levels in `among` (a bit each).
+    fn ready_highest(&self, block: Phys, core: u32, among: u64) -> Result<Option<Header>, Fault> {
+        let Some(level) = (self.block_word(block, cb::READY_LEVELS)? & among).checked_ilog2()
+        else {
+            return Ok(None);
+        };
+        let level = u8::try_from(level).map_err(|_| Fault::Corrupt(block))?;
+        // A level that is marked has a thread.
+        self.ready_end(block, core, level, false)?
+            .map(Some)
+            .ok_or(Fault::Corrupt(block))
+    }
+
+    /// The first of a core's ready threads in the order in which they
+    /// are to run, if any is ready: the highest level first, and
+    /// within a level in the order in which they joined.
     ///
     /// # Errors
     /// A fault if there is no such core or a link does not verify.
     pub fn ready_head(&self, core: u32) -> Result<Option<Header>, Fault> {
         let block = self.block(core)?;
-        self.ready_end(block, core, false)
+        self.ready_highest(block, core, u64::MAX)
     }
 
-    /// The thread behind this one in the queue it is in.
+    /// The ready thread behind this one in that order.
     ///
     /// # Errors
     /// A fault if a link does not verify.
@@ -86,13 +122,71 @@ impl<M: Mem> Kernel<M> {
         let Some(core) = thread.ready_on(&self.mem)? else {
             return Ok(None);
         };
-        let next = thread.queued_beside(&self.mem, self.keys, true)?;
-        if let Some(n) = next {
-            if n.ready_on(&self.mem)? != Some(core) {
+        let level = self.level_of(thread)?;
+        if let Some(n) = thread.queued_beside(&self.mem, self.keys, true)? {
+            if n.ready_on(&self.mem)? != Some(core) || self.level_of(n)? != level {
                 return Err(Fault::Corrupt(thread.at()));
             }
+            return Ok(Some(n));
         }
-        Ok(next)
+        let below = Self::bit(u32::from(level))?.saturating_sub(1);
+        self.ready_highest(self.block(core)?, core, below)
+    }
+
+    /// Whether the registers of the thread are loaded on another
+    /// core than this one.
+    fn registers_elsewhere(&self, core: u32, t: Header) -> Result<bool, Fault> {
+        let me = self.stamped(t)?;
+        for other in self.telling() {
+            if other != core && self.registers_of(self.block(other)?)? == Some(me) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The thread the core takes next: the first of its ready
+    /// threads, passing over those whose registers are still on the
+    /// core they last ran on, which tells this one when it has saved
+    /// them. They keep their places. A core has one thread's
+    /// registers at most, so no more are passed over than there are
+    /// other cores.
+    fn ready_next(&self, core: u32) -> Result<Option<Header>, Fault> {
+        let mut at = self.ready_head(core)?;
+        for _ in self.telling() {
+            match at {
+                Some(t) if self.registers_elsewhere(core, t)? => at = self.ready_after(t)?,
+                _ => return Ok(at),
+            }
+        }
+        match at {
+            Some(t) => Err(Fault::Corrupt(t.at())),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the core runs a thread of a lower level than the one
+    /// it would take next.
+    pub(crate) fn outranked(&self, core: u32, block: Phys) -> Result<bool, Fault> {
+        let Some(r) = self.run_of(block)? else {
+            return Ok(false);
+        };
+        let t = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?
+            .ok_or(Fault::Corrupt(block))?;
+        let level = self.level_of(t)?;
+        // Most often no higher level has any, and no thread is read.
+        let above = self
+            .block_word(block, cb::READY_LEVELS)?
+            .checked_shr(u32::from(level))
+            .ok_or(Fault::Corrupt(block))?
+            > 1;
+        if !above {
+            return Ok(false);
+        }
+        match self.ready_next(core)? {
+            Some(next) => Ok(self.level_of(next)? > level),
+            None => Ok(false),
+        }
     }
 
     /// Whether a core has set its idle word.
@@ -104,17 +198,34 @@ impl<M: Mem> Kernel<M> {
         Ok(self.block_word(block, cb::IDLE)? != 0)
     }
 
-    fn ready_append(&mut self, core: u32, t: Header) -> Result<(), Fault> {
+    /// The thread joins the queue of its level on the core: at the
+    /// front if it goes on with the turn of that core, and at the
+    /// tail otherwise.
+    fn ready_join(&mut self, core: u32, t: Header) -> Result<(), Fault> {
+        let front = match self.turn {
+            Some((of, on)) => of == core && self.bound_to(t)? == Some(on),
+            None => false,
+        };
+        self.ready_insert(core, t, front)
+    }
+
+    fn ready_insert(&mut self, core: u32, t: Header, front: bool) -> Result<(), Fault> {
         let block = self.block(core)?;
+        let level = self.level_of(t)?;
         let raw = t.at().raw();
-        match self.ready_end(block, core, true)? {
-            None => self.set_block_word(block, cb::READY_HEAD, raw)?,
-            Some(last) => {
-                last.set_queued_beside(&mut self.mem, true, Some(t))?;
-                t.set_queued_beside(&mut self.mem, false, Some(last))?;
+        match self.ready_end(block, core, level, !front)? {
+            None => {
+                self.set_block_word(block, Self::ready_word(block, level, front)?, raw)?;
+                let levels = self.block_word(block, cb::READY_LEVELS)?;
+                let levels = levels | Self::bit(u32::from(level))?;
+                self.set_block_word(block, cb::READY_LEVELS, levels)?;
+            }
+            Some(end) => {
+                end.set_queued_beside(&mut self.mem, !front, Some(t))?;
+                t.set_queued_beside(&mut self.mem, front, Some(end))?;
             }
         }
-        self.set_block_word(block, cb::READY_TAIL, raw)?;
+        self.set_block_word(block, Self::ready_word(block, level, !front)?, raw)?;
         t.set_ready_on(&mut self.mem, Some(core))?;
         self.thread_store(t, thread::JOINED, self.entry)?;
         let n = self
@@ -128,23 +239,117 @@ impl<M: Mem> Kernel<M> {
 
     fn ready_remove(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
+        let level = self.level_of(t)?;
         let before = t.queued_beside(&self.mem, self.keys, false)?;
         let after = t.queued_beside(&self.mem, self.keys, true)?;
+        let raw = |t: Option<Header>| t.map_or(0, |t| t.at().raw());
         match before {
             Some(b) => b.set_queued_beside(&mut self.mem, true, after)?,
             None => {
-                self.set_block_word(block, cb::READY_HEAD, after.map_or(0, |a| a.at().raw()))?
+                self.set_block_word(block, Self::ready_word(block, level, false)?, raw(after))?
             }
         }
         match after {
             Some(a) => a.set_queued_beside(&mut self.mem, false, before)?,
             None => {
-                self.set_block_word(block, cb::READY_TAIL, before.map_or(0, |b| b.at().raw()))?;
+                self.set_block_word(block, Self::ready_word(block, level, true)?, raw(before))?
             }
+        }
+        if before.is_none() && after.is_none() {
+            let levels = self.block_word(block, cb::READY_LEVELS)?;
+            let levels = levels & !Self::bit(u32::from(level))?;
+            self.set_block_word(block, cb::READY_LEVELS, levels)?;
         }
         t.set_queued_beside(&mut self.mem, false, None)?;
         t.set_queued_beside(&mut self.mem, true, None)?;
         t.set_ready_on(&mut self.mem, None)
+    }
+
+    /// A step of the core begins: whoever has the time the core runs
+    /// on when the step ends goes on with its turn.
+    pub(crate) fn turn_begins(&mut self, core: u32, block: Phys) -> Result<(), Fault> {
+        if self.queues() {
+            let on = self.run_of(block)?.and_then(|r| r.sched);
+            self.turn = on.map(|on| (core, on));
+        }
+        Ok(())
+    }
+
+    /// The budget the core ran on has ended, and the turn with it:
+    /// the thread that has that time by now, if it joined a queue in
+    /// this step, joins it behind whatever else did.
+    pub(crate) fn turn_ended(&mut self, on: (u64, u64)) -> Result<(), Fault> {
+        if !self.queues() {
+            return Ok(());
+        }
+        let Some(s) = Header::lookup(&self.mem, self.keys, on.0, on.1)? else {
+            return Ok(());
+        };
+        let Some(t) = s.sched(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        match t.ready_on(&self.mem)? {
+            Some(core) if self.thread_load(t, thread::JOINED)? == self.entry => {
+                self.ready_remove(core, t)?;
+                self.ready_insert(core, t, false)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// One thread fewer joined the core's queues in this step than
+    /// was counted. Returns whether none did.
+    fn unjoined(&mut self, core: u32) -> Result<bool, Fault> {
+        let n = usize::try_from(core)
+            .ok()
+            .and_then(|c| self.joined.get_mut(c))
+            .ok_or(Fault::BadAddress(u64::from(core)))?;
+        *n = n.saturating_sub(1);
+        Ok(*n == 0)
+    }
+
+    /// The thread is of this level from now on: one in a queue goes
+    /// to the tail of the new level's, and a core that runs it looks
+    /// whether another is above it now.
+    pub(crate) fn set_level(&mut self, t: Header, level: u8) -> Result<(), Fault> {
+        if self.level_of(t)? == level {
+            return Ok(());
+        }
+        let queued = if self.queues() {
+            t.ready_on(&self.mem)?
+        } else {
+            None
+        };
+        if let Some(core) = queued {
+            self.ready_remove(core, t)?;
+        }
+        let word = self.thread_load(t, thread::RANK)?;
+        let word = thread::LEVEL
+            .set(word, u64::from(level))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::RANK, word)?;
+        match queued {
+            Some(core) => self.ready_join(core, t),
+            None => self.runner_lowered(t),
+        }
+    }
+
+    /// A core that runs the thread has it looked at whether one in
+    /// its queue is above it now.
+    fn runner_lowered(&mut self, t: Header) -> Result<(), Fault> {
+        if !self.queues() {
+            return Ok(());
+        }
+        let me = self.stamped(t)?;
+        for core in self.telling() {
+            if self
+                .run_of(self.block(core)?)?
+                .is_some_and(|r| r.thread == me)
+            {
+                self.lowered |= Self::bit(core)?;
+            }
+        }
+        Ok(())
     }
 
     /// The thread is going: it is in no queue from here on, whatever
@@ -160,10 +365,11 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// Something the thread's readiness is read from has changed, or
-    /// a core began or stopped running it: it joins the tail of its
-    /// core's queue if it can run and no core runs it, leaves the
-    /// queue it is in if it cannot or its core is another now, and
-    /// stays where it is otherwise.
+    /// a core began or stopped running it: it joins its core's queue
+    /// of its level if it can run and no core runs it (at the tail,
+    /// or at the front if it goes on with the turn of the core whose
+    /// step this is), leaves the queue it is in if it cannot or its
+    /// core is another now, and stays where it is otherwise.
     pub(crate) fn requeue(&mut self, t: Header) -> Result<(), Fault> {
         if t.kind(&self.mem)? != ObjectType::Thread {
             return Ok(());
@@ -190,7 +396,7 @@ impl<M: Mem> Kernel<M> {
             self.ready_remove(core, t)?;
         }
         if let Some(core) = want {
-            self.ready_append(core, t)?;
+            self.ready_join(core, t)?;
         }
         Ok(())
     }
@@ -213,12 +419,7 @@ impl<M: Mem> Kernel<M> {
         // which may be another core's.
         let left = t.ready_on(&self.mem)? != was;
         if let (Some(core), true, true) = (was, fresh, left) {
-            let n = usize::try_from(core)
-                .ok()
-                .and_then(|c| self.joined.get_mut(c))
-                .ok_or(Fault::BadAddress(u64::from(core)))?;
-            *n = n.saturating_sub(1);
-            if *n == 0 {
+            if self.unjoined(core)? {
                 self.gained &= !Self::bit(core)?;
             }
         }
@@ -272,23 +473,23 @@ impl<M: Mem> Kernel<M> {
         if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
             return Err(Error::BadArgument.into());
         }
+        self.time_stays(s, time)?;
         let was = self.endless_of(s)?;
         s.set_sched_core(&mut self.mem, core)?;
         self.sched_time(s, time)?;
         Ok(self.endless_moved(s, was)?)
     }
 
-    /// A core that runs nothing looks at its queue. The thread at the
-    /// head runs. One with nowhere to run (no address space, or one
+    /// A core that runs nothing looks at its queues. The first thread
+    /// whose registers are on no other core runs. One with nowhere to run (no address space, or one
     /// with no top table) is stopped as `Suspend` stops one, and the
     /// next is looked at, [`MOST_STOOD_DOWN`] at most: then the core
-    /// stays as it is and looks again. With nothing to run, or with
-    /// the head's registers still on another core, the core lets go
-    /// of the registers it has and sets its idle word.
+    /// stays as it is and looks again. With nothing it can run the
+    /// core lets go of the registers it has and sets its idle word.
     fn take<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut stood_down = 0u8;
-        while let Some(t) = self.ready_end(block, core, false)? {
+        while let Some(t) = self.ready_next(core)? {
             if stood_down >= MOST_STOOD_DOWN {
                 return Ok(());
             }
@@ -305,16 +506,6 @@ impl<M: Mem> Kernel<M> {
                 continue;
             };
             let me = self.stamped(t)?;
-            let mut elsewhere = false;
-            for other in self.telling() {
-                if other != core && self.registers_of(self.block(other)?)? == Some(me) {
-                    elsewhere = true;
-                }
-            }
-            // That core tells this one when it has saved them.
-            if elsewhere {
-                break;
-            }
             let run = Run {
                 thread: me,
                 space: self.stamped(space)?,
@@ -383,6 +574,16 @@ impl<M: Mem> Kernel<M> {
         if let Some(core) = actor {
             let block = self.block(core)?;
             self.count(core, hw)?;
+            // One of a higher level takes the core at once. The
+            // thread that is put off has not ended its turn, and goes
+            // on with it when the core is its level's again.
+            if !self.has_record(block)? && self.outranked(core, block)? {
+                self.turn_begins(core, block)?;
+                if let Some(r) = self.run_of(block)? {
+                    self.set_count(block, None)?;
+                    self.stand_down(core, hw, r)?;
+                }
+            }
             if self.block_word(block, cb::IDLE)? == 0
                 && self.run_of(block)?.is_none()
                 && !self.has_record(block)?
@@ -407,13 +608,24 @@ impl<M: Mem> Kernel<M> {
             }
         }
         let gained = self.gained;
+        let lowered = self.lowered;
         self.gained = 0;
+        self.lowered = 0;
         self.joined = [0; 64];
+        self.turn = None;
         self.entry = self.entry.checked_add(1).ok_or(Fault::BadAddress(0))?;
         let mut wake = 0u64;
         for core in self.telling() {
             let bit = Self::bit(core)?;
-            if gained & bit != 0 && self.block_word(self.block(core)?, cb::IDLE)? != 0 {
+            if (gained | lowered) & bit == 0 {
+                continue;
+            }
+            let block = self.block(core)?;
+            // A core that waits in a call of its own looks when it
+            // leaves it.
+            if (gained & bit != 0 && self.block_word(block, cb::IDLE)? != 0)
+                || (!self.has_record(block)? && self.outranked(core, block)?)
+            {
                 wake |= bit;
             }
         }

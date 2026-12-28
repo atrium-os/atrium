@@ -33,6 +33,15 @@
 //! period is out of time: its thread cannot run, and the count at
 //! which the period ends is on its core's timer beside the waits'
 //! deadlines; the look that finds it fills the budget.
+//!
+//! A core takes a thread off a moment after its budget ended, or
+//! long after where the core was kept from looking. What a thread ran
+//! past its budget the context owes ([`State::owes`]): it comes off
+//! the budget of the next period, or, where it is more than half of
+//! that, whole periods go by in which the thread does not run (review
+//! finding C-B-11). So whatever a budget is overrun by, all that was run
+//! since the first period began is never more than a budget for each
+//! period, what is owed added.
 
 use crate::state::{Error, Kind, ObjId, SlotRef, State};
 
@@ -42,6 +51,19 @@ pub const FOREVER: u64 = u64::MAX;
 /// The longest period of a budget, in counts: a period's end is a
 /// count that is reached.
 pub const MOST_PERIOD: u64 = 1 << 62;
+
+/// A period's budget where `owed` was run too much before it: the
+/// budget, what is left of it, and what is owed still. Where more
+/// than half of it would go the period goes by, and the thread has
+/// none: with a sliver of time it could lose its core again before it
+/// did anything, and never do anything.
+const fn repaid(budget: u64, owed: u64) -> (u64, u64, u64) {
+    if owed > budget / 2 {
+        (budget, 0, owed.saturating_sub(budget))
+    } else {
+        (budget, budget.saturating_sub(owed), 0)
+    }
+}
 
 /// How many waits one look at a core's timer ends at most.
 pub const MOST_EXPIRED: usize = 2;
@@ -160,10 +182,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// `SchedControl.Configure` with a budget (kernel spec §8.2): the
     /// SchedContext has `budget` counts of every `period` on `core`.
-    /// Nought takes its time. The budget is whole and no period runs
-    /// afterwards; the same words again change nothing, so that a
-    /// call cannot be used to keep a budget from running down
-    /// without the core that runs the thread hearing of it.
+    /// Nought takes its time. The same words again change nothing.
+    /// Other words are no new budget: a period that runs goes on to
+    /// where it was to end. A larger budget and another length count
+    /// from the next period on; of a smaller budget what was used is
+    /// taken at once, and with none of it left (it is no more than
+    /// what was used) the context is out of time until that end
+    /// (review finding C-B-10). Where no period
+    /// runs the budget is whole: also after its time was taken, which
+    /// forgets the period, or where it had no end.
     ///
     /// # Errors
     /// As [`State::configure_sched`]; `BadArgument` for a budget
@@ -186,11 +213,58 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if same {
             return Ok(());
         }
-        self.configure_sched(control, sched, budget != 0)?;
+        if budget == 0 {
+            self.configure_sched(control, sched, false)?;
+            let s = self.obj_mut(scap.obj)?;
+            s.core = core;
+            s.slice = Some((0, period));
+            return Ok(());
+        }
+        let mut runs = s.period.filter(|end| self.time < *end);
+        let used = s.whole.saturating_sub(s.left);
+        // What was used of the running period is counted against the
+        // smaller of the budget it began with and the new one. Where
+        // none runs only what is owed is counted.
+        let (whole, left, owes) = match (s.slice, runs, s.period) {
+            (Some(_), Some(_), _) => {
+                let whole = s.whole.min(budget);
+                (whole, whole.saturating_sub(used), s.owes)
+            }
+            // Taken from the budget as that was filled, or since.
+            (Some(_), None, None) => repaid(budget, used),
+            // The period has ended, and nothing has looked yet.
+            (Some(_), None, Some(_)) => repaid(budget, s.owes),
+            (None, _, _) => (budget, budget, 0),
+        };
+        if left == 0 && runs.is_none() {
+            runs = Some(self.time.saturating_add(period));
+        }
+        let bound = s.sched;
+        let until = match runs {
+            Some(end) if left == 0 => {
+                let number = self.timed_waits;
+                self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
+                // Out of time as one whose budget ended while it ran
+                // (review finding C-B-3).
+                if let Some((t, _)) = bound {
+                    self.give_up(t)?;
+                }
+                Some((end, number))
+            }
+            _ => None,
+        };
         let s = self.obj_mut(scap.obj)?;
+        s.budget = true;
         s.core = core;
         s.slice = Some((budget, period));
-        s.left = budget;
+        s.left = left;
+        s.whole = whole;
+        s.owes = owes;
+        s.period = runs;
+        s.until = until;
+        if let Some((t, _)) = bound {
+            self.woke(t)?;
+        }
         Ok(())
     }
 
@@ -225,6 +299,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.objs.get(usize::from(sched.0)).map(|s| s.left)
     }
 
+    /// How much more than its budget threads have run on the
+    /// SchedContext, as far as no later budget has been cut by it
+    /// yet. `None` for one without a budget.
+    #[must_use]
+    pub fn owes(&self, sched: ObjId) -> Option<u64> {
+        self.slice_of(sched)?;
+        self.objs.get(usize::from(sched.0)).map(|s| s.owes)
+    }
+
     /// The count at which the SchedContext, which is out of time, has
     /// its budget again.
     #[must_use]
@@ -251,8 +334,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// A core begins to run the thread. Where no period of its
     /// SchedContext runs, or the one that ran has ended, a period
-    /// starts now with the whole budget: a thread that did not run
-    /// through periods has one budget, never theirs summed.
+    /// starts now with one budget, less what was owed as it was
+    /// filled: a thread that did not run through periods never has
+    /// theirs summed.
     ///
     /// # Errors
     /// `Internal` if the counts run out.
@@ -265,10 +349,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let Some((budget, period)) = s.slice else {
             return Ok(());
         };
-        if s.period.is_none_or(|end| now >= end) {
-            s.left = budget;
-            s.period = Some(now.saturating_add(period));
+        match s.period {
+            Some(end) if now < end => return Ok(()),
+            Some(_) => {
+                s.left = budget;
+                s.whole = budget;
+            }
+            None => {}
         }
+        s.period = Some(now.saturating_add(period));
         Ok(())
     }
 
@@ -290,9 +379,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// which is the one the core read when it took the thread,
     /// whatever the thread is bound to by now: a thread unbound from
     /// its time while it runs has not run for nothing. The counts are
-    /// taken from what is left of the budget. Returns whether the
+    /// taken from what is left of the budget, and what is more than
+    /// that is owed. Returns whether the
     /// budget has ended, and the thread is to leave the core. If the
-    /// period has ended as well the budget is whole again and the
+    /// period has ended as well the budget is filled and the
     /// next period starts when a thread next runs on it; otherwise
     /// the context is out of time until the period ends, on its
     /// core's timer. Nothing is done for a context that is gone or
@@ -309,6 +399,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let now = self.time;
         let s = self.obj_mut(sched)?;
+        // A budget of nought: its time was taken while the thread ran.
+        let Some((_, period)) = s.slice.filter(|(budget, _)| *budget != 0) else {
+            return Ok(false);
+        };
+        s.owes = s.owes.saturating_add(used.saturating_sub(s.left));
         s.left = s.left.saturating_sub(used);
         if s.left != 0 {
             return Ok(false);
@@ -317,8 +412,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if s.until.is_some() {
             return Ok(true);
         }
-        match s.period {
-            Some(end) if now < end => {
+        // Used up before a period began, by a core that still counted
+        // on it: one begins, and it is out of time for that.
+        let end = *s.period.get_or_insert(now.saturating_add(period));
+        match end {
+            end if now < end => {
                 let number = self.timed_waits;
                 self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
                 self.obj_mut(sched)?.until = Some((end, number));
@@ -336,14 +434,29 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(true)
     }
 
-    /// The SchedContext has its budget again; the next period starts
-    /// when its thread next runs.
+    /// The SchedContext has its budget again, less what it owes; the
+    /// next period starts when its thread next runs. One that owes more
+    /// than half a budget has none of this one: its period starts now
+    /// and goes by without the thread.
     fn fill(&mut self, sched: ObjId) -> Result<(), Error> {
+        let now = self.time;
+        let number = self.timed_waits;
         let s = self.obj_mut(sched)?;
-        let Some((budget, _)) = s.slice else {
+        let Some((budget, period)) = s.slice else {
             return Err(Error::Internal);
         };
-        s.left = budget;
+        (s.whole, s.left, s.owes) = repaid(budget, s.owes);
+        if s.left == 0 {
+            let end = now.saturating_add(period);
+            s.period = Some(end);
+            s.until = Some((end, number));
+            let bound = s.sched;
+            self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
+            if let Some((t, _)) = bound {
+                self.give_up(t)?;
+            }
+            return Ok(());
+        }
         s.period = None;
         s.until = None;
         if let Some((t, _)) = s.sched {

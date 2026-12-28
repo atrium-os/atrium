@@ -6969,6 +6969,43 @@ Review of 2de36fe (no High). Asked for and built:
   (used up, and with no time in it at all), which fails without the change. A
   thread that has used up time of its own needs nothing: a core counts at the
   end of the call.
+- **C-T-18 (Low, found by the cells' thread in its boots), built:** the test image
+  sometimes said that a timer came early, by up to the whole of a two-second wait.
+  A core's timer is set, then set again for a later count; if both counts pass
+  before the core looks, two interrupts come. The first look forgot both counts, so
+  the second interrupt was judged against the next deadline. Nothing but the count
+  of early interrupts was wrong. `expire` keeps the later count now until the
+  interrupt after. The host test (`two_threads_of_one_core_take_turns_by_yield_wait_and_signal`)
+  fails without it, and still counts an interrupt nothing was set for. On boots in
+  the software machine: none in eight with it, one in nine without, which shows little.
+- **C-F-5 accepted by the reviewer** (2026-12-27); it asked for the state of a thread
+  whose queued report ends as the slot is emptied, which the model test asserts: it
+  runs its instruction again, faults, finds no endpoint and stops, counted.
+- **C-L-16 (from the reviewer's look at C-L-15), built:** a budget of nought makes a
+  reserve that is never filled, and a server left on one stands still for good with
+  the caller it holds. `Thread.SetReserve` refuses a SchedContext with no time
+  (`NotConfigured`), and `SchedControl.Configure` refuses to take the time of
+  one that is a reserve (`AlreadyBound`). `may_receive` is as it was: a server
+  refused there would have nobody to tell and nothing to run on. The model's
+  checker asks it of every state.
+- **The bound notification is the thread's own (Low, asked for with C-F-5), built:** it
+  was an address in the thread's own root CNode, which its program could empty.
+  `Thread.BindNotification` names a slot of its caller's now, and the thread keeps a
+  child copy with the read right (kernel spec §6.3a, core spec §4k). A receive that
+  listens there ends with `PeerGone` when the copy is revoked.
+  A server that does not wait in such a receive as that happens is not told; its next
+  receive listens to nothing. Planted faults for this, C-L-16, C-B-10 and C-T-18: 26. Five
+  were not found at first and have tests now (one of them showed a line the kernel did
+  not need, which is gone), and one changes nothing: a SchedContext remembers whose timer it is on, so the
+  order of two steps does not matter.
+- **C-B-10 (Low, the reviewer's; the cells' thread asked for it too, for its
+  scheduler), built:** `SchedControl.Configure` with other words made the budget whole,
+  so changing a guaranteed budget from 300 to 301 of 1,000 and back gave its thread
+  nearly the whole core. Now a period that runs goes on, and what was used stays used
+  (kernel spec §8.2, choice 3), in the kernel and the model. Model test
+  `a_budget_that_is_changed_goes_on_with_what_was_used_of_it`; the walk with budgets
+  counts such changes, with some of the budget left and with none. To shorten a period
+  does not end the one that runs, else two calls would again be a new budget.
 - **Two things the longer reserves walk found** (it has eight times the worlds of
   a plain walk now, as the new calls shifted its rolls and one case was met no
   more). (i) In the kernel, older than C-F-5 and harmless: a lender whose time is
@@ -6979,6 +7016,38 @@ Review of 2de36fe (no High). Asked for and built:
   In the harness only: a thread deleted by another core just before its trap has
   no saved registers to look at.
 
+- **C-B-10, revised with the reviewer:** as first built, a budget raised, lowered and
+  raised within one period could still give more than either. The context keeps the
+  budget its period began with, and what was used is counted against the smaller of that
+  and the new one. So a lower budget holds at once and a higher one from the next period,
+  as does a new length (kernel spec §8.2, choice 3). Tests in the model and the
+  comparison (`a_budget_raised_lowered_and_raised_in_one_period_gives_no_more_alike_in_both`).
+
+## Priorities, step 1 (2026-12-27)
+
+Kernel spec §8.3 as built, core spec §4q, hal spec §10zk. The design note's review:
+
+- **C-P-1 (Medium), built:** `Thread.SetPriority` was to use the caller's own most, so a
+  server that sets levels for others could be talked into using its own. The authority is
+  a thread the call names.
+- **C-P-2 (Medium), built:** a level set on a thread outlived the guaranteed time it was
+  given for. Level and most go with the SchedContext, in both directions.
+- **C-P-3 (Medium, found while building; older than priorities), built:** a core whose
+  first ready thread still had its registers on another core took the next one, or idled,
+  and in one order of steps nobody told it when the first could run: an idle core slept
+  with a ready thread in its queue. Such a thread keeps its place, and the core that lets
+  go of its registers tells the core it waits on.
+- **A caller above its server (Low, the reviewer's), built:** counted, `Kernel::met_below`.
+- **C-B-11 (Medium, the reviewer's, from the scheduler cell's analysis), built:** what a
+  thread ran past the end of its budget was forgotten, so a thread that is overrun in every
+  period had more than its share for good. It is owed now and comes off the next periods'
+  budgets (kernel spec §8.2, point 3a; core spec §4r). Built first so that any rest of the
+  budget was given, however small; on a boot of the cells the scheduler's server then came
+  to its first receive after two seconds, and once not in time. Its thread runs with at
+  least half a budget now, or not in that period. The model's walk
+  `over_any_periods_no_more_is_run_than_their_budgets_and_one_overrun` states the rule; the
+  comparison's walks with budgets assert that they meet debts below a budget, above one, and
+  periods that go by for them.
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)
 

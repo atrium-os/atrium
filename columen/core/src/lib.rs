@@ -40,6 +40,7 @@ mod mem;
 mod notify;
 mod object;
 mod pte;
+mod rank;
 mod ready;
 mod tables;
 mod threads;
@@ -70,6 +71,7 @@ pub use lend::MAX_LEND_DEPTH;
 pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
 pub use notify::{Signalled, Waited};
 pub use object::{Irq, IrqState, Place, TrapPage, Waiting};
+pub use rank::MOST_LEVEL;
 pub use ready::MOST_STOOD_DOWN;
 
 /// Whether this build has the calls that put a thread a caller

@@ -568,10 +568,6 @@ pub(crate) struct Obj {
     /// Thread: how many faults it has had that were reported or stopped
     /// it (kernel spec §4.3a).
     pub(crate) faults: u32,
-    /// Thread: the notification it also listens to while it waits to
-    /// receive at an endpoint, as an address from its root CNode
-    /// (kernel spec §6.3a).
-    pub(crate) bound_at: Option<crate::SlotAddr>,
     /// Its last receive was answered at once by the bits of its
     /// bound notification: the next takes a caller that waits first
     /// (kernel spec §6.3a, review finding C-N-3).
@@ -588,6 +584,11 @@ pub(crate) struct Obj {
     /// Thread: the queue of ready threads it is in, by its core, and
     /// its turn there (smaller is earlier).
     pub(crate) queued: Option<(u8, u64)>,
+    /// Thread: its level, which queue of its core it joins, and its
+    /// most, the highest level its authority gives. SchedContext: the
+    /// two that go to the thread with it (kernel spec §8.3).
+    pub(crate) level: u8,
+    pub(crate) most: u8,
     /// Thread: when something last happened that can make it able to
     /// run (a wait ended, resumed, time given, bound to time, taken
     /// off a core). Threads that join a queue at the end of one call
@@ -614,6 +615,14 @@ pub(crate) struct Obj {
     /// nought the context is out of time, and `until` says when it
     /// is filled again.
     pub(crate) left: u64,
+    /// Of a SchedContext with a budget: the budget the period that
+    /// runs counts by. The words may have been changed since: a
+    /// larger budget counts from the next period on, a smaller one at
+    /// once (review finding C-B-10).
+    pub(crate) whole: u64,
+    /// What threads ran on it past the end of its budget, as far as
+    /// it has not come off a later one.
+    pub(crate) owes: u64,
     /// Of a SchedContext with a budget: the count at which the
     /// period ends that its thread is running in or last ran in.
     /// `None` when the next period starts as the thread next runs.
@@ -706,12 +715,13 @@ impl Obj {
         sched: None,
         started: false,
         faults: 0,
-        bound_at: None,
         heard: false,
         untold: crate::wait::Answered::Whole,
         budget: false,
         core: 0,
         queued: None,
+        level: 0,
+        most: 0,
         woken: 0,
         revoking: None,
         wait: None,
@@ -720,6 +730,8 @@ impl Obj {
         timed: 0,
         slice: None,
         left: 0,
+        whole: 0,
+        owes: 0,
         period: None,
         holds: None,
         lent: None,

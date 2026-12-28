@@ -2458,7 +2458,7 @@ The review of part 1 found nothing High; its three points are built here.
 Then the part the step is named for.
 
 - **The thread object is two pages** (`THREAD_BITS` 13, model and kernel), with two
-  places the kernel zeroes and never reads: general registers at byte 1024
+  places the kernel zeroes and never reads: general registers at byte 2048
   (`THREAD_REGISTERS`) and the extended state at byte 4096 (`THREAD_EXTENDED`).
 - **`Hardware` methods are given the kernel's memory** (`mem: &M`) with every object
   they are given. The layer reads where a table or a thread's save area is through it
@@ -4164,7 +4164,8 @@ layer gives it the time and one timer for each core.
   to be built from. That hold is finding C-T-11: its measure ended after the test
   image's own lines were written to the serial line, outside the lock, which is
   put right. A second word,
-  `Kernel::overrun`, keeps by how much a charge ran past what a budget had left.
+  `Kernel::overrun`, keeps by how much a charge ran past what a budget had left
+  (which comes off the next budget since C-B-11).
   *Under KVM again* (e15fc6f, five runs, 183 of 183 each; `committed-e15fc6f/`):
   the 10 ms was the test image's own `MEASURE` trap writing its lines. The longest
   hold by one entry is 0.12 to 0.18 ms in 24 of 25 boots and is `Untyped.Retype`
@@ -4700,7 +4701,7 @@ Kernel spec §4.3a, core spec §4j.
 ### 10zf. As built (a receiver bound to a notification, 2026-12-25)
 
 - Kernel spec §6.3a, core spec §4k. In the entries: `invoke` hands
-  `Thread.BindNotification` to the kernel proper (one word, the address or
+  `Thread.BindNotification` to the kernel proper (one word, the slot or
   all ones). The traps needed nothing: a receive answered by a notification
   leaves an answer and a message in the thread as a meeting does, and the way
   out writes status, badge register and header as for any message.
@@ -4890,6 +4891,22 @@ Kernel spec §4.3a, core spec §4j.
   with it behind (the Vaahana thread's run at 08de14f7). The smoke image that
   shows a left-out processor now plants a shift of a hundredth of a second
   in that processor's readings in place of a made-up reason.
+
+### 10zk. As built (levels of threads by the traps, 2026-12-27)
+
+Kernel spec §8.3, core spec §4q. Nothing new for a processor: a core with a higher thread
+to run is sent the interrupt that wakes an idle one, whose entry already ends in "take
+what is to run". The first cell's SchedContext is given level nought and a most of 63 by a
+step of its own (`Step::SetPriority`, `first.rs`).
+
+- Host test `a_thread_that_is_raised_takes_the_core_by_the_traps`: both calls and their
+  refusals; the caller is put off by the thread it raises and has its status when it is
+  back; an equal level takes no core; another core is told only for a higher thread.
+- On a booted machine: `higher-thread-takes-the-core` (raised, a second thread runs before
+  the call that raised it returns, and again at each signal, with no yield; lowered, it is
+  ready and no more), `other-core-wakes-a-higher` (a program that makes no call is
+  interrupted for a thread above it that another core signals), and the count of calls
+  that met a server below their level, which is none.
 
 ## 11. How it is checked
 

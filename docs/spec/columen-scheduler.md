@@ -195,7 +195,14 @@ answer; there is no program yet. What was decided on the way:
   each time, and with it the core. So what a time had stays taken, from the core and from its asker,
   until its period has gone by: after `End`, and after `Change`, when old and new both count and a
   second `Change` is told `Limit`. **The cost:** on a full core a time cannot be made smaller in place.
-  If the kernel took what was used of the old budget off the new one, that would go; it was told.
+  **Since 21884a154 the kernel does part of that** (C-B-10): other words keep the end of the period that runs, and
+  what was used. That is not enough to count only the new one. A time of 25 in 100 that is changed from 6 1/4 of 25 as its period
+  starts can use all of those 25, then 25 of the next 100: 50 of 125, and it can do that again and again. In
+  general `2p / (1 + p)` of the core for a part `p`: 40 of 100 here. **Tried on a boot** (`budget-changed-to-and-fro`, 1.25 ms of 5
+  and 5 of 20): 43 of 100 as seen from outside, where 25 without a change are seen as 26 to 28. The check only says the number
+  until the kernel's change is in, and wants the 25 from then on. If a change left the smaller of what was left and what the new
+  words leave until that period ends, a larger budget would begin with the next period, and the double
+  count could go. The kernel thread was told; until then both count.
 - **`Change`, both ways.** Since old and new both count from before the kernel is told, the order of
   §5 is one order. If the kernel fails, which of the two is out is not known: both stay counted and the
   time can only be ended.
@@ -265,3 +272,90 @@ that cannot be bound, an answer without its context, bounds from a wrong rate, a
 of the last run, a root task that keeps its right, and one core only.
 
 Not in yet: promises (stage 2), and the measurements.
+
+## 14. Stage 2 against the kernel's note on priorities
+
+Kernel spec §8.3 (2026-12-27, not built), read for what §3, §4 and §6 need:
+
+- **Its point 7 is enough:** a server's level is at least its highest client's, seen to by whoever starts
+  it, and one term in the analysis for the longest request.
+- **Its point 8 is enough,** with one care of the scheduler's: a release that comes a little late, and the next on time, are
+  less than a period apart, and a thread that uses its whole budget then waits for that little, at every
+  release from then on. So the period the kernel is told is shorter than the one that was asked for by the most a release can
+  be late, and admission counts the shorter one.
+- **Its point 2 is not enough as it stands:** a level set through any capability to a thread, with no right, says nothing about
+  whose thread it is. An asker could name a thread of another cell and have it put in the background. What
+  the scheduler can vouch for is the context, which it owns. So it asks for a level that is said with
+  the time: named by the `SchedContext`, for the thread that is bound to it or has it as a reserve.
+
+The kernel thread agreed to that (2026-12-27; it stands unless the review of §8.3 objects): `SchedControl.SetPriority` names a `SchedContext`, which keeps
+the level and the most and hands them to the thread whenever it is bound or made its reserve. It also
+agreed that a change of words leaves the smaller budget until the running period ends (§12); both come with its first
+step, and the double count goes then.
+
+## 15. The servers' reserves, to be measured
+
+The reserves of the memory manager, the loader and the scheduler are guesses from the software machine.
+`scripts/columen-cells-measure.sh build IMAGE` builds a root task that starts the three and then calls
+them for 21 rounds: accounts with 256 pages at a time, a program of 640 KiB loaded and ended, times given,
+changed and ended. `run IMAGE BOOTS` boots it and says, for each kind of call, the longest of a round in
+microseconds: the least of the rounds, the middle one and the most. It is what the caller waits, so a
+call of the loader's has the memory manager's part in it.
+
+On the real processor: under KVM with the guest's memory taken beforehand
+(`COLUMEN_ACCEL=kvm COLUMEN_MEASURE_ARGS=--mem-prealloc`), nothing else running, five boots, and the load of
+the host written beside the numbers.
+
+**Measured 2026-12-27** on 31fa65040, on a Ryzen 9 9900X (time counter 4.4 GHz), in a test image under KVM, at a
+load of 0.7. The middle of the five boots' middles, and the most of all 105 rounds, in microseconds:
+
+| call | middle | most | call | middle | most |
+|---|---|---|---|---|---|
+| memory `Open` | 67 | 114 | loader `Begin` | 621 | 673 |
+| `Allow` | 85 | 121 | `File`, one part | 139 | 306 |
+| `Get`, 256 pages | 469 | 632 | `File`, the last | 101 | 117 |
+| `LetGo`, 256 pages | 766 | 1151 | `Start` | 75 | 85 |
+| `Close`, one step | 147 | 195 | `Step` | 646 | 782 |
+| scheduler `Time` | 61 | 76 | `End`, one step | 766 | 910 |
+| `Change` | 57 | 79 | `End` | 96 | 121 |
+| `State` | 51 | 69 | | | |
+
+**The reserves from it,** in microseconds now and not in counts, which stand for another time on every
+processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.25 ms in 8. Each budget is
+more than one and a half times the longest call, so that a call whose caller goes away ends within one
+budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
+`two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun).
+One and a half times is thin for the memory manager, so these numbers are owed again on hardware without a
+hypervisor; and how often a reserve ran dry is to be counted, for which the scheduler needs something of the kernel's
+(`SchedContext.Consumed` or beside it). The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
+admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long
+and ends over several periods; the boot checks pass there.
+
+`two-cut-callers-wait-a-period` wants one good try of up to eight, since the length of a call varies in the software
+machine: it finds only faults that show every time. Two were planted, a reserve that is not refilled for 64 periods and
+one that holds four calls; both were found, an unchanged copy passed. **Under KVM it is to come out at a single try.**
+
+**A part measured from outside is more than the part charged (review finding C-SC-5).** One boot of six showed 324 of
+1000 where 250 are given. A throwaway kernel that says what it charges, nine boots, three at a time:
+
+| Of 1000, 250 given | Seen from outside | Charged | Of that within the budget |
+|---|---|---|---|
+| Most windows, 5 ms of 20 | 260 to 266 | 251 to 257 | 247 to 249 |
+| The largest | 323 | 274 | 249 |
+| Most windows, a quarter of a 4 194 304 count period | 290 to 304 | 252 to 267 | 234 to 242 |
+| No cell with a time at all | up to 63 | 0 | 0 |
+
+- The outliers are the machine's: single gaps of up to 9 ms, and the last row has them with no cell to run. The boot
+  with the 324 was not seen again, so for that one this is the likely cause, not a shown one.
+- About 10 of 1000 at 20 ms, and some 35 at the short period, are charged to nobody: the way in and out of the kernel
+  and the interrupts, which it leaves out on purpose, and the asking thread's own calls.
+- **Open, the kernel's:** what a thread runs past its budget is charged and then forgotten; the next period begins with a
+  whole budget. In the software machine that is some 5 of 1000 at 20 ms and 15 to 25 at the short period. How much a
+  cell can gain by it on purpose, with a long call begun just before its budget ends, is not measured.
+
+The boot checks keep 340 as their upper limit until `SchedContext.Consumed` lets them ask for what was charged.
+
+**What stands out:** `State` does next to nothing, and the call and its answer take 51 microseconds. A few would be
+expected. Where they go is not known yet: it can be the kernel's test build, the change of address space with its
+barrier, or the hypervisor. It is a floor under every call to a server, and to be found before §8's loads
+are compared.

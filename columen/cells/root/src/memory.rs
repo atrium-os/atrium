@@ -34,10 +34,12 @@ const BLOCKS: usize = MOST_GIVEN - 5;
 const READY_WITHIN: u64 = 5_000_000_000;
 /// Its stack.
 pub(crate) const STACK_BITS: u8 = 16;
-/// Its time until it is ready: every other count.
-pub(crate) const START: Time = Time::Reserve(1 << 21, 1 << 22);
-/// Its time from then on, for what nobody lends it any: an eighth.
-pub(crate) const RESERVE: (u64, u64) = (1 << 20, 1 << 23);
+/// A server's time until it is ready, in microseconds: half of them.
+pub(crate) const START: (u64, u64) = (2000, 4000);
+/// Its time from then on, for what nobody lends it any, in
+/// microseconds: an eighth. The longest call takes 1.2 milliseconds on
+/// a real processor (docs/spec/columen-scheduler.md §15).
+pub(crate) const RESERVE: (u64, u64) = (2000, 16_000);
 
 /// The memory manager, as the root task has it.
 #[derive(Clone, Copy, Debug)]
@@ -145,7 +147,7 @@ impl<G: Gate> Root<'_, G> {
                 memory_bits,
                 stack_bits: STACK_BITS,
                 slot_bits: needs.slot_bits,
-                time: START,
+                time: root.reserve(START),
                 // The CNode, its memory, the endpoint, what is empty,
                 // and the blocks: one less than the next slot.
                 given: given.get(..count.saturating_sub(1)).ok_or(Error::NoSlot)?,
@@ -163,9 +165,33 @@ impl<G: Gate> Root<'_, G> {
         })
     }
 
+    /// A budget and a period in counts of the time counter, from
+    /// microseconds.
+    pub(crate) fn counts(&self, (budget, period): (u64, u64)) -> (u64, u64) {
+        let rate = self.hz();
+        let of = |micros: u64| {
+            let counts = u128::from(rate).saturating_mul(u128::from(micros));
+            u64::try_from(counts / 1_000_000).unwrap_or(u64::MAX)
+        };
+        (of(budget), of(period))
+    }
+
+    /// The same as a reserve.
+    pub(crate) fn reserve(&self, micros: (u64, u64)) -> Time {
+        let (budget, period) = self.counts(micros);
+        Time::Reserve(budget, period)
+    }
+
+    /// How many counts the time counter has in a second: where nobody
+    /// knows, as many as the software machine's.
+    pub(crate) fn hz(&self) -> u64 {
+        let rate = self.clock.as_ref().and_then(|c| c.rate());
+        rate.map_or(1_000_000_000, |rate| rate.hz)
+    }
+
     /// Wait until server `number`, which was just started, says with
     /// `label` and so many words that it is ready; then it has only
-    /// its reserve, and is answered.
+    /// its reserve, in microseconds, and is answered.
     ///
     /// # Errors
     /// The kernel's, `TimedOut` among them; `PeerGone` if it stopped,
@@ -190,7 +216,7 @@ impl<G: Gate> Root<'_, G> {
             _ => return Err(gone),
         };
         let sched = self.cell(number).ok_or(gone)?.sched;
-        self.give_time(sched, reserve)?;
+        self.give_time(sched, self.counts(reserve))?;
         match self.next(Some(&Message::empty(label)), NO_WAIT) {
             Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => Ok(said),
             Ok(_) => Err(gone),

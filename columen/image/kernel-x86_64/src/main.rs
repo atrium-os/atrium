@@ -1300,7 +1300,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 match frame {
                     Some(Ok(_)) if behind || moved => {}
                     Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
-                        #[cfg(feature = "test")]
+                        #[cfg(feature = "turns")]
                         {
                             serial.text("columen: TEST core ");
                             serial.decimal(u64::from(local.number));
@@ -2349,7 +2349,7 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
     if local.number == local.facts.core && ended {
         finish(local)
     }
-    #[cfg(feature = "test")]
+    #[cfg(feature = "turns")]
     {
         serial.text("columen: TEST core ");
         serial.decimal(u64::from(local.number));
@@ -2390,6 +2390,12 @@ fn finish(local: &mut Local) -> ! {
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
+    // How many calls met a server of a lower level than their own.
+    #[cfg(feature = "test")]
+    let below = local
+        .lock()
+        .ok()
+        .map(|shared| shared.booted.kernel.met_below());
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
@@ -2488,6 +2494,13 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(";");
             }
             serial.text(" no more\n");
+        }
+        if let Some(below) = below {
+            // Such a call waits behind every thread of a level
+            // between the two (kernel spec §8.3).
+            serial.text("columen: TEST calls that met a server of a lower level: ");
+            serial.decimal(below);
+            serial.text("\n");
         }
         if let Some(back) = back {
             let most = local

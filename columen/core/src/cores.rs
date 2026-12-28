@@ -192,9 +192,9 @@ pub trait Hardware {
     /// thread is gone).
     fn unload_registers<M: Mem>(&mut self, mem: &M, core: u32, into: Option<Header>);
     /// Interrupt each core whose bit is set, so that it looks at its
-    /// queue of ready threads: it has set its idle word and its queue
-    /// has gained a thread, or the registers of the thread at its
-    /// queue's head have left another core.
+    /// queues of ready threads: one has gained a thread, or the
+    /// registers of a thread in one have left another core, and the
+    /// core has set its idle word or runs a thread of a lower level.
     fn wake(&mut self, cores: u64);
     /// The thread is put on the core with the answer to the call it
     /// waited in: a badge or a word of bits, or the error the wait
@@ -1428,8 +1428,9 @@ impl<M: Mem> Kernel<M> {
         let Some(r) = self.run_of(block)? else {
             return Ok(false);
         };
-        // To the tail of its queue; the head runs, which may be the
-        // same thread.
+        // It gives its turn up: to the tail of its level's queue. The
+        // head runs, which may be the same thread.
+        self.turn = None;
         self.stand_down(core, hw, r)?;
         self.settle(Some(core), hw)?;
         Ok(true)
@@ -1670,6 +1671,7 @@ impl<M: Mem> Kernel<M> {
         if self.has_record(block)? || self.block_word(block, cb::IDLE)? != 0 {
             return Err(Fault::Corrupt(block).into());
         }
+        self.turn_begins(core, block)?;
         // At entry: a thread that a call already made has stopped
         // makes no call of its own. The core stops running it, which
         // is what it was asked to do (review finding C41-1).
@@ -1950,8 +1952,8 @@ impl<M: Mem> Kernel<M> {
 
     /// [`Kernel::serve`], saying the two things apart: whether there
     /// was a record to answer or registers were asked for, and whether
-    /// the core had set its idle word and looked at its queue of ready
-    /// threads again.
+    /// the core looked at its queues of ready threads: it had set its
+    /// idle word, or one of a higher level waited than the one it ran.
     ///
     /// # Errors
     /// As [`Kernel::serve`].
@@ -1969,6 +1971,7 @@ impl<M: Mem> Kernel<M> {
         if idle {
             self.set_block_word(own, cb::IDLE, 0)?;
         }
+        self.turn_begins(core, own)?;
         let any = self.answer(core, hw)?;
         // Another core's call asked for the registers this one has
         // loaded: if it runs no thread they are no thread's in use,
@@ -1988,10 +1991,13 @@ impl<M: Mem> Kernel<M> {
                 }
             }
         }
-        if any || idle || asked {
+        // Or it came because a thread of a higher level than the one
+        // the core runs has joined the core's queue.
+        let higher = self.queues() && !self.has_record(own)? && self.outranked(core, own)?;
+        if any || idle || asked || higher {
             self.settle(Some(core), hw)?;
         }
-        Ok((any || asked, idle))
+        Ok((any || asked, idle || higher))
     }
 
     /// Hand the kernel what its cores run from now on
@@ -2166,6 +2172,7 @@ impl<M: Mem> Kernel<M> {
             _ => return Err(corrupt),
         };
         self.serve(core, hw)?;
+        self.turn_begins(core, block)?;
         if self.block_word(block, cb::WAITING)? != 0 {
             return Ok(Ran::Waiting);
         }

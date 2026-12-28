@@ -222,9 +222,12 @@ pub const LAYOUTS: &[Layout] = &[
     // faults through, or all ones for none.
     row(Method::ThreadSetFaultEndpoint, Use, &[SlotOrNone(Use)]),
     not_yet(Method::ThreadSetTimeoutEndpoint),
-    not_yet(Method::ThreadSetPriority),
+    // The level; the thread whose most it may not be above.
+    row(Method::ThreadSetPriority, Use, &[Value, Slot(Use)]),
     row(Method::ThreadBindSchedContext, Use, &[Slot(Use)]),
-    row(Method::ThreadBindNotification, Use, &[Value]),
+    // The notification the thread gets a copy of to listen to while it
+    // receives, or all ones for none.
+    row(Method::ThreadBindNotification, Use, &[SlotOrNone(Use)]),
     row(Method::ThreadResume, Use, &[]),
     row(Method::ThreadSuspend, Use, &[]),
     // No words: the registers are the first words of the caller's
@@ -309,6 +312,12 @@ pub const LAYOUTS: &[Layout] = &[
     ),
     // The core.
     row(Method::SchedControlInterruptTime, Use, &[Value]),
+    // The SchedContext; the level; the most.
+    row(
+        Method::SchedControlSetPriority,
+        Use,
+        &[Slot(Use), Value, Value],
+    ),
 ];
 
 /// How `method` is called.

@@ -332,13 +332,13 @@ pub(crate) mod slot {
 
 /// A thread's body: the kernel's own slot, the slot of its address
 /// space, the slot of its root CNode, the slot of its message buffer
-/// and the slot of its fault endpoint, as the first five slots of a
-/// CNode would lie; then the words below. The rest is for the saved
+/// the slot of its fault endpoint and that of its bound notification, as
+/// the first six slots of a CNode would lie; then the words below. The rest is for the saved
 /// registers, which come with the hardware layer.
 pub(crate) mod thread {
     use super::{flag, Field, SLOT_WORDS};
     /// The slots a thread has, the kernel's own included.
-    pub(crate) const SLOTS: u32 = 5;
+    pub(crate) const SLOTS: u32 = 6;
     /// The index of the slot that holds its address space.
     pub(crate) const SPACE: u32 = 1;
     /// The index of the slot that holds its root CNode.
@@ -349,15 +349,18 @@ pub(crate) mod thread {
     /// The index of the slot that holds the endpoint its faults are
     /// reported at (kernel spec §4.3a).
     pub(crate) const FAULT: u32 = 4;
+    /// The index of the slot that holds the notification it also
+    /// listens to while it waits to receive (kernel spec §6.3a).
+    pub(crate) const BOUND: u32 = 5;
     /// The header of its SchedContext.
-    pub(crate) const SCHED: u64 = 80;
+    pub(crate) const SCHED: u64 = 96;
     /// The slot of its revoke in progress.
-    pub(crate) const REVOKING: u64 = 81;
+    pub(crate) const REVOKING: u64 = 97;
     /// Whether it has been resumed and not suspended since.
-    pub(crate) const STARTED: u64 = 82;
+    pub(crate) const STARTED: u64 = 98;
     /// What it waits in (0 for nothing), and the header of the
     /// endpoint in whose queue it is.
-    pub(crate) const WAIT: u64 = 83;
+    pub(crate) const WAIT: u64 = 99;
     pub(crate) const WAIT_STATE: Field = Field::new(52, 3);
     pub(crate) const CALLING: u64 = 1;
     pub(crate) const RECEIVING: u64 = 2;
@@ -365,95 +368,91 @@ pub(crate) mod thread {
     /// At a notification: the word's address is the notification's.
     pub(crate) const NOTIFIED: u64 = 4;
     /// The thread before it and the thread after it in that queue.
-    pub(crate) const QUEUE_PREV: u64 = 84;
-    pub(crate) const QUEUE_NEXT: u64 = 85;
+    pub(crate) const QUEUE_PREV: u64 = 100;
+    pub(crate) const QUEUE_NEXT: u64 = 101;
     /// Its root CNode when it began to wait, by header and birth
     /// stamp. Every name below is an address from there.
-    pub(crate) const WAIT_ROOT: u64 = 86;
-    pub(crate) const WAIT_ROOT_BORN: u64 = 87;
+    pub(crate) const WAIT_ROOT: u64 = 102;
+    pub(crate) const WAIT_ROOT_BORN: u64 = 103;
     /// The address of its endpoint capability.
-    pub(crate) const WAIT_VIA: u64 = 88;
+    pub(crate) const WAIT_VIA: u64 = 104;
     /// Receiving: the address of its capability to the Reply object.
-    pub(crate) const WAIT_BY: u64 = 89;
+    pub(crate) const WAIT_BY: u64 = 105;
     /// Calling: the addresses of the capabilities offered.
-    pub(crate) const WAIT_ITEMS: u64 = 90;
+    pub(crate) const WAIT_ITEMS: u64 = 106;
     /// What it does with each: eight bits an item, from the lowest.
-    pub(crate) const WAIT_GIVES: u64 = 93;
+    pub(crate) const WAIT_GIVES: u64 = 109;
     pub(crate) const GIVE_BITS: u32 = 8;
     pub(crate) const GIVEN: Field = flag(0);
     pub(crate) const GIVE_MOVE: Field = flag(1);
     pub(crate) const GIVE_RIGHTS: Field = Field::new(2, 4);
     /// The addresses of the slots it receives into.
-    pub(crate) const WAIT_INTO: u64 = 94;
+    pub(crate) const WAIT_INTO: u64 = 110;
     /// Which of those it named, and what it accepts.
-    pub(crate) const WAIT_ACCEPT: u64 = 97;
+    pub(crate) const WAIT_ACCEPT: u64 = 113;
     pub(crate) const INTO_NAMED: Field = Field::new(0, 3);
     pub(crate) const ACCEPT_MOVED: Field = flag(3);
     pub(crate) const ACCEPT_OWNER: Field = flag(4);
     pub(crate) const ACCEPT_KINDS: Field = Field::new(8, 56);
     /// How its last wait ended: nothing yet, a message or an answer
     /// (the badge is in the next word), or an error.
-    pub(crate) const ANSWER: u64 = 98;
+    pub(crate) const ANSWER: u64 = 114;
     pub(crate) const ANSWER_STATE: Field = Field::new(0, 2);
     pub(crate) const ANSWER_OK: u64 = 1;
     pub(crate) const ANSWER_ERROR: u64 = 2;
     pub(crate) const ANSWER_CODE: Field = Field::new(8, 16);
-    pub(crate) const ANSWER_BADGE: u64 = 99;
+    pub(crate) const ANSWER_BADGE: u64 = 115;
     /// Receiving or answering: the header of the Reply object that
     /// holds it.
-    pub(crate) const REPLY: u64 = 100;
+    pub(crate) const REPLY: u64 = 116;
     /// Whether it is in a core's queue of ready threads, and which
     /// core's. While it is, the two queue words above link it there:
     /// a thread that is ready waits in nothing.
-    pub(crate) const READY: u64 = 101;
+    pub(crate) const READY: u64 = 117;
     pub(crate) const QUEUED: Field = flag(0);
     pub(crate) const READY_CORE: Field = Field::new(8, 6);
     /// The deadline of the wait it is in, and the number of that wait
     /// among all that ever had a deadline, which orders two deadlines
     /// that are alike. Both 0 for a wait with none and for no wait.
-    pub(crate) const UNTIL: u64 = 102;
-    pub(crate) const UNTIL_NUMBER: u64 = 103;
+    pub(crate) const UNTIL: u64 = 118;
+    pub(crate) const UNTIL_NUMBER: u64 = 119;
     /// Whether it is in a core's tree of deadlines, and which core's;
     /// how high the tree below and with it is; and the core its time
     /// was on when it last lost its SchedContext, where the deadline
     /// of a thread with none is kept.
-    pub(crate) const TIMER: u64 = 104;
+    pub(crate) const TIMER: u64 = 120;
     pub(crate) const TIMED: Field = flag(0);
     pub(crate) const TIMER_CORE: Field = Field::new(8, 6);
     pub(crate) const TIMER_HEIGHT: Field = Field::new(16, 8);
     pub(crate) const LAST_CORE: Field = Field::new(24, 6);
     /// In that tree: the thread to its left, the thread to its right
     /// and the thread above it, by header (0 for none).
-    pub(crate) const TIMER_LEFT: u64 = 105;
-    pub(crate) const TIMER_RIGHT: u64 = 106;
-    pub(crate) const TIMER_UP: u64 = 107;
+    pub(crate) const TIMER_LEFT: u64 = 121;
+    pub(crate) const TIMER_RIGHT: u64 = 122;
+    pub(crate) const TIMER_UP: u64 = 123;
     /// The number of the kernel entry in which it last joined a
     /// queue of ready threads: a thread that joins as its core stops
     /// running it and whose budget is found ended at the end of that
     /// entry gives the queue's core nothing to look at.
-    pub(crate) const JOINED: u64 = 108;
+    pub(crate) const JOINED: u64 = 124;
     /// The message it carries: of a caller in an endpoint's queue,
     /// what it sends; of a thread a message or an answer was
     /// delivered to, what it has not taken into its registers yet.
     /// The header with the mark that there is one, then the words
     /// that travel in registers.
-    pub(crate) const MESSAGE_INFO: u64 = 109;
+    pub(crate) const MESSAGE_INFO: u64 = 125;
     pub(crate) const MESSAGE_THERE: Field = flag(63);
     /// In that header, as the ABI has it: how many words the message
     /// has, those in registers included.
     pub(crate) const MESSAGE_COUNT: Field = Field::new(16, 8);
-    pub(crate) const MESSAGE: u64 = 110;
+    pub(crate) const MESSAGE: u64 = 126;
     /// How many faults it has had that were reported or stopped it
     /// (kernel spec §4.3a), and whether the wait it is in is a
     /// fault's, which no end of gives an answer.
-    pub(crate) const FAULTS: u64 = 116;
+    pub(crate) const FAULTS: u64 = 132;
     pub(crate) const FAULT_COUNT: Field = Field::new(0, 32);
     pub(crate) const FAULT_WAIT: Field = flag(62);
-    /// In the same word: whether it is bound to a notification, by
-    /// the address in `BOUND_AT` from its root CNode (kernel spec
-    /// §6.3a).
-    pub(crate) const BOUND_SET: Field = flag(61);
-    /// And whether its last receive was answered at once by that
+    /// In the same word: whether its last receive was answered at once by that
     /// notification's bits (review finding C-N-3).
     pub(crate) const HEARD: Field = flag(60);
     /// And how the answer of its last `ReplyRecv` went, where the
@@ -462,17 +461,22 @@ pub(crate) mod thread {
     /// receive ends, and not kept after (review findings C-IPC-5,
     /// C-IPC-8).
     pub(crate) const UNTOLD: Field = Field::new(58, 2);
-    pub(crate) const BOUND_AT: u64 = 117;
     /// The notification it listens to while it waits to receive at
     /// an endpoint, by header (0 for none): that notification names
     /// the thread back as its one waiter.
-    pub(crate) const LISTENS: u64 = 118;
+    pub(crate) const LISTENS: u64 = 133;
     /// The SchedContext that is its reserve, by header (0 for none):
     /// that SchedContext names the thread back (kernel spec §6.2b).
-    pub(crate) const RESERVE: u64 = 119;
+    pub(crate) const RESERVE: u64 = 134;
+    /// Its level, which queue of its core it joins, and its most, the
+    /// highest level its authority gives (kernel spec §8.3). A
+    /// SchedContext has the same two in a word of the same form.
+    pub(crate) const RANK: u64 = 135;
+    pub(crate) const LEVEL: Field = Field::new(0, 8);
+    pub(crate) const MOST: Field = Field::new(8, 8);
     const _: () =
-        assert!(MESSAGE + 6 == FAULTS && (RESERVE + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
-    const _: () = assert!(SCHED == 5 * SLOT_WORDS && REVOKING < STARTED);
+        assert!(MESSAGE + 6 == FAULTS && (RANK + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+    const _: () = assert!(SCHED == 6 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS
     );
@@ -516,6 +520,17 @@ pub(crate) mod sched {
     pub(crate) const DEPTH: u64 = 10;
     /// The thread whose reserve it is, by header (0 for none).
     pub(crate) const RESERVE: u64 = 11;
+    /// The budget the period that runs counts by. `BUDGET` may have
+    /// been changed since: a larger one counts from the next period
+    /// on, a smaller one at once (review finding C-B-10).
+    pub(crate) const WHOLE: u64 = 12;
+    /// The level and the most that go to the thread it is given to:
+    /// the fields are those of a thread's word of the same name.
+    pub(crate) const RANK: u64 = 13;
+    /// What threads ran on it past the end of its budget, as far as
+    /// it has not come off a later one: nought unless `LEFT` is
+    /// (review finding C-B-11).
+    pub(crate) const OWES: u64 = 14;
     /// A node of the tree is a thread or a SchedContext: the words
     /// are these many apart, in the same order.
     const _: () = assert!(
@@ -525,7 +540,7 @@ pub(crate) mod sched {
             && thread::TIMER_RIGHT - thread::UNTIL == TIMER_RIGHT - UNTIL
             && thread::TIMER_UP - thread::UNTIL == TIMER_UP - UNTIL
     );
-    const _: () = assert!((RESERVE + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
+    const _: () = assert!((OWES + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
     const _: () = assert!(thread::LAST_CORE.end() <= 32);
 }
 
@@ -599,12 +614,11 @@ pub(crate) mod core_block {
     pub(crate) const RUN_SPACE: u64 = 6;
     pub(crate) const RUN_ROOT: u64 = 8;
     pub(crate) const REGISTERS: u64 = 10;
-    /// Words 12 to 15, which stay as well: the first and the last
-    /// thread of the core's queue of ready threads, by header (0 for
-    /// none), and whether the core has set its idle word: it runs
-    /// nothing, found nothing to run and is to be told when there is.
-    pub(crate) const READY_HEAD: u64 = 12;
-    pub(crate) const READY_TAIL: u64 = 13;
+    /// Words 12 and 14, which stay as well: the levels at which the
+    /// core has ready threads, a bit each, and whether the core has
+    /// set its idle word: it runs nothing, found nothing it could run
+    /// and is to be told when there is. (Word 13 is spare.)
+    pub(crate) const READY_LEVELS: u64 = 12;
     pub(crate) const IDLE: u64 = 14;
     /// Word 15, which stays too: the vector the core's next interrupt
     /// handler is looked for from.
@@ -677,7 +691,11 @@ pub(crate) mod core_block {
     /// core runs was bound to when the core took it, by header and
     /// birth stamp, with a budget or without (0 for none).
     pub(crate) const RUN_SCHED: u64 = 35;
-    pub(crate) const FIRST_ENTRY: u64 = 37;
+    /// Words 37 to 164, which stay: for each level the first and the
+    /// last thread of the core's queue of ready threads of that
+    /// level, by header (0 for none).
+    pub(crate) const READY_ENDS: u64 = 37;
+    pub(crate) const FIRST_ENTRY: u64 = 165;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -718,7 +736,8 @@ pub(crate) mod core_block {
     pub(crate) const DEVICE_PLACE: u64 = 5;
     const _: () = assert!(ADDRESS.end() <= 52 && HOLDS.end() <= 64 && SIZE_BITS.end() <= 64);
     const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < STARTED && STARTED < RUN_THREAD);
-    const _: () = assert!(REGISTERS + 2 == READY_HEAD && IDLE < FIRST_ENTRY && THREADS.end() <= 64);
+    const _: () =
+        assert!(REGISTERS + 2 == READY_LEVELS && IDLE < VECTOR_TURN && THREADS.end() <= 64);
     const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
     const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < ENDLESS);
     const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FLOOR && EARLY < INTERRUPTS);
@@ -729,7 +748,9 @@ pub(crate) mod core_block {
             && LATE_BY < OVERRUN
             && OVERRUN < ASKED
             && ASKED < RUN_SCHED
-            && RUN_SCHED + 2 == FIRST_ENTRY
+            && RUN_SCHED + 2 == READY_ENDS
+            && crate::rank::MOST_LEVEL == 63
+            && READY_ENDS + 2 * 64 == FIRST_ENTRY
     );
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);

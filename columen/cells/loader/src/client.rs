@@ -207,10 +207,33 @@ impl Asker {
         self,
         k: &Kernel<'_, G>,
         cell: u64,
-        (time, reserve): (Cap<Sched>, bool),
+        time: (Cap<Sched>, bool),
         parent: Cap<Endpoint>,
         until: impl Fn() -> u64,
     ) -> Result<(), No> {
+        let mut left = self.first(k, cell, time, parent, until())?;
+        for _ in 0..STEPS {
+            if left == 0 {
+                return Ok(());
+            }
+            left = self.step(k, cell, until())?;
+        }
+        Err(No::NoEnd)
+    }
+
+    /// The first call of [`Asker::start`]: how much is left to do at
+    /// least.
+    ///
+    /// # Errors
+    /// The loader's.
+    pub fn first<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        cell: u64,
+        (time, reserve): (Cap<Sched>, bool),
+        parent: Cap<Endpoint>,
+        deadline: u64,
+    ) -> Result<u64, No> {
         let message = Message {
             label: calls::START,
             words: &[cell, u64::from(reserve)],
@@ -222,14 +245,26 @@ impl Asker {
                 (parent.slot(), Transfer::Copy(Rights::WRITE)),
             ],
         };
-        let mut left = self.ask(k, &message, until()).map(|[left, ..]| left)?;
-        for _ in 0..STEPS {
-            if left == 0 {
-                return Ok(());
-            }
-            [left, ..] = self.plain(k, calls::STEP, &[cell], until())?;
-        }
-        Err(No::NoEnd)
+        self.ask(k, &message, deadline).map(|[left, ..]| left)
+    }
+
+    /// Any other call of it: how much is left at least, nought when the
+    /// cell runs.
+    ///
+    /// # Errors
+    /// The loader's.
+    pub fn step<G: Gate>(self, k: &Kernel<'_, G>, cell: u64, deadline: u64) -> Result<u64, No> {
+        self.plain(k, calls::STEP, &[cell], deadline)
+            .map(|[left, ..]| left)
+    }
+
+    /// One call of [`Asker::end`]: how much is left at least.
+    ///
+    /// # Errors
+    /// The loader's.
+    pub fn end_step<G: Gate>(self, k: &Kernel<'_, G>, cell: u64, deadline: u64) -> Result<u64, No> {
+        self.plain(k, calls::END, &[cell], deadline)
+            .map(|[left, ..]| left)
     }
 
     /// Other time for a cell that runs, as [`Asker::start`] has it. It is
@@ -266,8 +301,7 @@ impl Asker {
         until: impl Fn() -> u64,
     ) -> Result<(), No> {
         for _ in 0..STEPS {
-            let [left, ..] = self.plain(k, calls::END, &[cell], until())?;
-            if left == 0 {
+            if self.end_step(k, cell, until())? == 0 {
                 return Ok(());
             }
         }

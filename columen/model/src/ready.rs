@@ -1,9 +1,11 @@
 //! The queues of threads that are ready to run (kernel code design
 //! §4d, note S-1).
 //!
-//! Each core has one queue, first in first out. A thread's core is
-//! the core of the SchedContext it is bound to: time is handed out
-//! for a core, and nothing else decides where a thread runs.
+//! Each core has a queue for each level, first in first out, and the
+//! head of the highest that is not empty runs next (kernel spec
+//! §8.3). A thread's core is the core of the SchedContext it is bound
+//! to: time is handed out for a core, and nothing else decides where
+//! a thread runs.
 //!
 //! - **A thread that can run is running or in exactly its core's
 //!   queue; a thread in a queue can run and is not running.** That is
@@ -13,9 +15,10 @@
 //!   every thread, has to bring it about where it changes a thread.
 //! - **Who is running is not this module's to know**: the cores are
 //!   in the joined model, which says so when it settles.
-//! - **No policy.** The head of a core's queue runs next on that
-//!   core; nothing is weighed and nothing is taken from another
-//!   core's queue.
+//! - **No policy.** The highest level is run first and within a level
+//!   threads take turns; nothing is weighed, nothing is taken from
+//!   another core's queue, and who has which level is its holders' to
+//!   say ([`State::set_priority`]).
 
 use crate::state::{Error, Kind, ObjId, SlotRef, State};
 use crate::wait::Answered;
@@ -47,6 +50,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let scap = self.written(sched, Kind::SchedContext)?;
         self.obj_mut(scap.obj)?.core = core;
         Ok(())
+    }
+
+    /// The thread that has the SchedContext, named with the stamp it
+    /// was made with, if one has.
+    pub(crate) fn holder_of(&self, (sched, born): (ObjId, u64)) -> Option<ObjId> {
+        let s = self.objs.get(usize::from(sched.0))?;
+        (s.kind == Some(Kind::SchedContext) && s.born == born)
+            .then_some(s.sched)?
+            .map(|(t, _)| t)
     }
 
     /// The core whose queue the thread joins when it is ready: the
@@ -98,12 +110,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// running (`running` says which are) is in its core's queue, at
     /// the tail if it was not there before, and no other thread is in
     /// any. Threads that join in the same call do so in the order in
-    /// which the call made them able to run. Returns the cores whose
+    /// which the call made them able to run. `keeps` is a thread that
+    /// goes on with the turn of a core: if it joins that core's queue
+    /// now it joins at the front of its level. Returns the cores whose
     /// queues gained a thread, a bit each.
     ///
     /// # Errors
     /// `Internal` if the turns run out.
-    pub fn make_ready(&mut self, running: impl Fn(ObjId) -> bool) -> Result<u64, Error> {
+    pub fn make_ready(
+        &mut self,
+        running: impl Fn(ObjId) -> bool,
+        keeps: Option<(u8, ObjId)>,
+    ) -> Result<u64, Error> {
         let mut gained = 0u64;
         // Those that leave, and those that stay where they are.
         for i in 0..OBJS {
@@ -141,8 +159,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let Some((_, id, core)) = next else {
                 break;
             };
-            let turn = self.turn;
-            self.turn = turn.checked_add(1).ok_or(Error::Internal)?;
+            let turn = if keeps == Some((core, ObjId(id))) {
+                // Before every other: they all move up by one.
+                for o in &mut self.objs {
+                    if let Some((_, turn)) = o.queued.as_mut() {
+                        *turn = turn.checked_add(1).ok_or(Error::Internal)?;
+                    }
+                }
+                0
+            } else {
+                self.turn
+            };
+            self.turn = self.turn.checked_add(1).ok_or(Error::Internal)?;
             self.obj_mut(ObjId(id))?.queued = Some((core, turn));
             gained |= 1u64.checked_shl(u32::from(core)).unwrap_or(0);
         }
@@ -183,18 +211,31 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// The thread that runs next on `core`, if any is ready: the one
-    /// that has been in that core's queue longest.
+    /// The thread that runs next on `core`, if any is ready: of those
+    /// of the highest level the one that has been in that core's
+    /// queue longest.
     #[must_use]
     pub fn head_of(&self, core: u8) -> Option<ObjId> {
+        self.first_of(core, |_| true)
+    }
+
+    /// The first thread in `core`'s queue, in the order in which they
+    /// run, that `may` says may be taken.
+    pub(crate) fn first_of(&self, core: u8, may: impl Fn(ObjId) -> bool) -> Option<ObjId> {
         (0..OBJS)
             .filter_map(|i| u16::try_from(i).ok().map(ObjId))
-            .filter_map(|id| match self.objs.get(usize::from(id.0))?.queued {
-                Some((at, turn)) if at == core => Some((turn, id.0)),
-                _ => None,
+            .filter(|id| may(*id))
+            .filter_map(|id| {
+                let t = self.objs.get(usize::from(id.0))?;
+                match t.queued {
+                    Some((at, turn)) if at == core => {
+                        Some((core::cmp::Reverse(t.level), turn, id.0))
+                    }
+                    _ => None,
+                }
             })
             .min()
-            .map(|(_, id)| ObjId(id))
+            .map(|(_, _, id)| ObjId(id))
     }
 
     /// The kernel's doing, not a call: a thread at the head of a

@@ -473,21 +473,40 @@ impl Cap<Thread> {
         )
     }
 
-    /// `Thread.BindNotification`: the address, in the thread's own
-    /// root CNode, of the notification it also listens to in a
-    /// receive, or none.
+    /// `Thread.SetPriority`: the thread's level, 0 to 63, until it is
+    /// given its time anew. No higher than the most of `authority`,
+    /// the thread on whose behalf this is asked.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_priority<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        level: u8,
+        authority: Cap<Thread>,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::ThreadSetPriority,
+            &[Arg::Value(u64::from(level)), Arg::Slot(authority.slot)],
+        )
+    }
+
+    /// `Thread.BindNotification`: the notification the thread also
+    /// listens to in a receive, or none. The thread gets a copy of its
+    /// own, to take bits with.
     ///
     /// # Errors
     /// The kernel's.
     pub fn bind_notification<G: Gate>(
         self,
         k: &Kernel<'_, G>,
-        theirs: Option<SlotAddr>,
+        notification: Option<Cap<Notification>>,
     ) -> Result<(), Error> {
         k.done(
             self.slot,
             Method::ThreadBindNotification,
-            &[Arg::Value(theirs.map_or(NO_SLOT, SlotAddr::raw))],
+            &[Arg::SlotOrNone(notification.map(|n| n.slot))],
         )
     }
 
@@ -590,6 +609,31 @@ impl Cap<SchedControl> {
                 Arg::Value(budget),
                 Arg::Value(period),
                 Arg::Value(u64::from(core)),
+            ],
+        )
+    }
+
+    /// `SchedControl.SetPriority`: the level and the most that go to
+    /// a thread with `sched`, 0 to 63 both: which of the ready threads
+    /// of its core runs first, and the highest level that may be set
+    /// on its authority ([`Cap::set_priority`]).
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_priority<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        level: u8,
+        most: u8,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::SchedControlSetPriority,
+            &[
+                Arg::Slot(sched.slot),
+                Arg::Value(u64::from(level)),
+                Arg::Value(u64::from(most)),
             ],
         )
     }
@@ -962,6 +1006,7 @@ pub const OFFERED: &[Method] = &[
     Method::ThreadSetRoot,
     Method::ThreadReadFaults,
     Method::ThreadSetReserve,
+    Method::ThreadSetPriority,
     Method::SchedContextUnbind,
     Method::ReplyMeeting,
     Method::ReplyLost,
@@ -984,4 +1029,5 @@ pub const OFFERED: &[Method] = &[
     Method::IrqControlIssueHandler,
     Method::SchedControlConfigure,
     Method::SchedControlInterruptTime,
+    Method::SchedControlSetPriority,
 ];

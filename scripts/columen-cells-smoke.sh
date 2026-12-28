@@ -33,10 +33,10 @@ gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-ha
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
 memory-started memory-has-room memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
 pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
-account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
+account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out two-cut-callers-wait-a-period cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
 loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
-other-time-though-cut-short
+other-time-though-cut-short budget-changed-to-and-fro
 scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-given-time budget-is-kept time-is-changed time-is-taken time-is-free-again
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
 cell-goes-on-with-another-time
@@ -47,7 +47,7 @@ frame-unmap frame-seal sealed-is-not-written table-unmap
 no-table-no-map map-with-tables copy-owner mint no-second-badge move copy signal wait
 wait-is-over a-copy-owns-nothing revoke revoked delete deleted
 send-to-nobody reply-holds-nobody thread-space thread-root
-thread-listens thread-reserve thread-registers thread-registers-read
+thread-listens reserve-needs-time thread-reserve levels-up-to-the-most thread-registers thread-registers-read
 thread-had-no-fault grant-bind interrupt-time domain-made
 device-issued domain-table device-attached device-detached
 handler-issued handler-bell handler-ack tour-taken-back every-method
@@ -77,9 +77,9 @@ mkdir "$LOCK" 2>/dev/null || gate_abort "another run holds $LOCK (remove it if n
 RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-cells-smoke.XXXXXX")"
 trap 'rm -rf "$RUN"; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
-COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test > /dev/null 2> "$RUN/image.log" \
+COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test-cells > /dev/null 2> "$RUN/image.log" \
     || { cat "$RUN/image.log" >&2; gate_abort "the kernel's test image did not build"; }
-KERNEL="$CARGO_TARGET_DIR/columen-kernel-test.inside"
+KERNEL="$CARGO_TARGET_DIR/columen-kernel-test-cells.inside"
 [ -f "$KERNEL" ] || gate_abort "no kernel at $KERNEL"
 
 cd "$RUN"

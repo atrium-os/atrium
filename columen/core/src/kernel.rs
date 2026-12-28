@@ -65,7 +65,7 @@ pub const THREAD_BITS: u8 = 13;
 /// general registers while it does not run: bytes from the start of
 /// the object's body. The kernel zeroes them with the object and
 /// never reads or writes them otherwise.
-pub const THREAD_REGISTERS: u64 = 1024;
+pub const THREAD_REGISTERS: u64 = 2048;
 /// Where in a thread object the hardware layer keeps the thread's
 /// floating-point and vector registers: bytes from the start of the
 /// body, a page, at a multiple of 64 bytes as processors ask.
@@ -552,18 +552,31 @@ pub struct Kernel<M: Mem> {
     /// has given something to look at, a bit each. Not state: empty
     /// between steps.
     pub(crate) gained: u64,
+    /// The cores whose running thread the step in progress gave a
+    /// lower level, a bit each. Not state: empty between steps.
+    pub(crate) lowered: u64,
     /// For each core, how many threads joined its queue in the step
     /// in progress and are still in it; and the number of that step,
     /// which the threads that join are marked with. The first is
     /// not state: nought between steps.
     pub(crate) joined: [u8; 64],
     pub(crate) entry: u64,
+    /// The core whose step is in progress and the SchedContext it
+    /// ran on as the step began: the thread that has that time goes
+    /// on with the core's turn ([`Kernel::requeue`]). None for a
+    /// core that ran nothing, gave its turn up or whose budget has
+    /// ended, and in the step of a device's interrupt, which hands
+    /// nobody any time. Not state: nothing between steps.
+    pub(crate) turn: Option<(u32, (u64, u64))>,
     /// The count of the time counter the kernel was last told.
     pub(crate) time: u64,
     /// By how much at most a count the kernel was told lay below
     /// one it was told before ([`Kernel::went_back`]). Not state
     /// the model has: what the machine's counters did.
     pub(crate) back: u64,
+    /// How many callers met a receiver of a lower level than their
+    /// own ([`Kernel::met_below`]). Not state the model has.
+    pub(crate) below: u64,
     /// How many waits ever had a deadline.
     pub(crate) timed_waits: u64,
     /// Whether the kernel is handed what its cores run.
@@ -891,10 +904,13 @@ impl<M: Mem> Kernel<M> {
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
                 gained: 0,
+                lowered: 0,
                 joined: [0; 64],
                 entry: 1,
+                turn: None,
                 time: 0,
                 back: 0,
+                below: 0,
                 timed_waits: 0,
                 #[cfg(any(test, feature = "test-memory"))]
                 zero_step: columen_abi::ZERO_STEP,

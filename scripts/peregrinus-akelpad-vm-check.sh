@@ -150,12 +150,49 @@ except Exception:
 print(sum(1 for i in range(0, len(d), 3) if abs(d[i]-r) <= tol and abs(d[i+1]-g) <= tol and abs(d[i+2]-b) <= tol))
 PY
 }
+# pixels_any NAME X Y W H TOL R1 G1 B1 [R2 G2 B2 ...]: count pixels matching any target colour.
+pixels_any() {
+    _pa_p="$W/screen-$1.png"; shift
+    python3 -I - "$_pa_p" "$@" <<'PY'
+import sys
+from PIL import Image
+p = sys.argv[1]
+nums = list(map(int, sys.argv[2:]))
+x, y, w, h, tol = nums[:5]
+rest = nums[5:]
+if len(rest) < 3 or len(rest) % 3 != 0:
+    print(-1); raise SystemExit
+targets = [(rest[i], rest[i + 1], rest[i + 2]) for i in range(0, len(rest), 3)]
+try:
+    d = Image.open(p).convert('RGB').crop((x, y, x + w, y + h)).tobytes()
+except Exception:
+    print(-1); raise SystemExit
+n = 0
+for i in range(0, len(d), 3):
+    r, g, b = d[i], d[i + 1], d[i + 2]
+    for tr, tg, tb in targets:
+        if abs(r - tr) <= tol and abs(g - tg) <= tol and abs(b - tb) <= tol:
+            n += 1
+            break
+print(n)
+PY
+}
 atleast() { [ "$1" -ge "$2" ] 2>/dev/null && echo 1 || echo 0; }
 # Dark pixels in the menu bar, and where the first line of text is drawn (the caret alone is under 30).
 menu() { pixels "$1" 4 2 200 14 0 0 0 60; }
 text() { pixels "$1" 4 22 60 16 0 0 0 60; }
-# The engine's file dialog: its grey body below the buttons.
-dialog() { pixels "$1" 10 285 440 30 239 239 239 6; }
+# The engine's file dialog: either FEN1 v2 Atrium card (bronze IDOK primary CTA #9E6628
+# at (374,216,86,26) + elevated/surface body) or Atrium Light GDI surface (#F2F4F6 / #EFEFEF).
+dialog_open() {
+    if [ "$(pixels "$1" 368 210 98 38 158 102 40 24)" -ge 800 ] 2>/dev/null \
+        && [ "$(pixels_any "$1" 10 285 440 30 6 255 255 255 242 244 246)" -ge 8000 ] 2>/dev/null; then
+        echo 1
+    elif [ "$(pixels_any "$1" 10 285 440 30 4 242 244 246 239 239 239)" -ge 8000 ] 2>/dev/null; then
+        echo 1
+    else
+        echo 0
+    fi
+}
 # start OUT: launch the app; it runs until it is told to exit.
 start() { "$V" "cd $P; rm -f $1; (timeout 600 portcullis launch --no-prompt $ID > $1 2>&1 < /dev/null; echo \"rc=\$?\" >> $1) >/dev/null 2>&1 &
   sleep 14; for j in \$(jls -h jid | tail -n +2); do echo \"mode=\$(jls -j \$j -h sysfil.mode 2>/dev/null | tail -1) \$(jls -j \$j -h name | tail -1)\"; done | grep peregrinus_ak > fm.jail" >/dev/null 2>&1; }
@@ -187,7 +224,7 @@ check "typed keys appear as text" 1 "$(atleast "$(text typed)" 45)"
 # Ctrl+S: the engine's Save dialog. The program names no folder and its own is read-only, so
 # the dialog starts in the app's Documents: a bare name typed there must land in it.
 ctrl 0x16; shot save 4
-check "Save brings up the file dialog" "1 0" "$(atleast "$(dialog save)" 8000) $(dialog typed)"
+check "Save brings up the file dialog" "1 0" "$(dialog_open save) $(dialog_open typed)"
 note; key 0x28; shot saved 4
 F=$(got "find / -name 'note.txt' -newer $P/fm.jail -not -path '/proc/*' 2>/dev/null")
 D=$(got "ls -d /root/.atrium/apps/$ID/*/Documents/note.txt 2>/dev/null")
@@ -209,7 +246,7 @@ shot again 1
 ctrl 0x12; shot opendlg 7
 typestr 'c:\users\user\documents\note.txt'; key 0x28; shot reopened 5
 check "after a relaunch, Open shows the saved file's text again (no text before, the dialog, then the text with the dialog gone)" "0 1 1 1 0" \
-    "$(atleast "$(text again)" 45) $(atleast "$(dialog opendlg)" 8000) $(atleast "$(text reopened)" 45) $(atleast "$(menu reopened)" 150) $(dialog reopened)"
+    "$(atleast "$(text again)" 45) $(dialog_open opendlg) $(atleast "$(text reopened)" 45) $(atleast "$(menu reopened)" 150) $(dialog_open reopened)"
 key 0x29   # Esc is Exit in this editor
 R=$(ended run2.out)
 check "Esc, the editor's own key for Exit, ends the second run with exit code 0" 1 "$(has "$R" '^rc=0$')"

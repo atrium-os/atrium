@@ -93,6 +93,7 @@ impl TextureBudget {
 /// - `PixelFormat::Rgba8`: `[R, G, B, A]` copied directly.
 /// - `PixelFormat::Bgra8`: `[B, G, R, A]` swizzled to `[R, G, B, A]`.
 /// - `PixelFormat::Xrgb8`: little-endian `0xXXRRGGBB` (`[B, G, R, X]`) swizzled to `[R, G, B, 0xFF]`.
+/// - `PixelFormat::Xbgr8`: `[R, G, B, X]` copied with opaque alpha `[R, G, B, 0xFF]`.
 pub fn convert_to_rgba8(
     src: &[u8],
     width: u32,
@@ -144,7 +145,12 @@ pub fn convert_to_rgba8(
         match format {
             PixelFormat::Rgba8 => dst_row.copy_from_slice(src_row),
             PixelFormat::Bgra8 => {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -152,10 +158,28 @@ pub fn convert_to_rgba8(
                 }
             }
             PixelFormat::Xrgb8 => {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
+                    d[3] = 0xFF;
+                }
+            }
+            PixelFormat::Xbgr8 => {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
                     d[3] = 0xFF;
                 }
             }
@@ -338,5 +362,9 @@ mod tests {
         assert_eq!(rgba, [0x33, 0x22, 0x11, 0x44, 0x77, 0x66, 0x55, 0x88]);
         let sub = extract_subrect_rgba8(&rgba, 2, 1, 1, 0, 1, 1).unwrap();
         assert_eq!(sub, [0x77, 0x66, 0x55, 0x88]);
+
+        let xbgr = [0x10u8, 0x20, 0x30, 0x00, 0xAA, 0xBB, 0xCC, 0x55];
+        let xbgr_rgba = convert_to_rgba8(&xbgr, 2, 1, 8, PixelFormat::Xbgr8).unwrap();
+        assert_eq!(xbgr_rgba, [0x10, 0x20, 0x30, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF]);
     }
 }

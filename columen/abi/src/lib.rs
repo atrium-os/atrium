@@ -348,7 +348,13 @@ numbered! {
         ThreadSetFaultEndpoint = 0x0403, "SetFaultEndpoint";
         /// Set where the thread's budget overruns are sent.
         ThreadSetTimeoutEndpoint = 0x0404, "SetTimeoutEndpoint";
-        /// Set the priority, up to the caller's ceiling.
+        /// Set the thread's level, 0 to 63: on its core a ready thread
+        /// runs before every one of a lower level, and takes the core
+        /// from one at once. No higher than the most of the thread
+        /// named beside it, on whose behalf this is asked
+        /// ([`Error::NoRights`] above that). It holds until the thread
+        /// is given its time anew: the level it begins with comes with
+        /// its SchedContext ([`Method::SchedControlSetPriority`]).
         ThreadSetPriority = 0x0405, "SetPriority";
         /// Give the thread a scheduling context.
         ThreadBindSchedContext = 0x0406, "BindSchedContext";
@@ -487,7 +493,10 @@ numbered! {
         /// the budget in every period and is taken off its core when
         /// the budget ends. A budget of nought takes the time away. A
         /// budget of [`ENDLESS`], with a period of nought, is time
-        /// without an end: the thread is never preempted.
+        /// without an end: the thread is never preempted. In a period
+        /// that runs, what was used stays used: a lower budget holds at
+        /// once, and gives nothing more if that much was used, and a
+        /// higher budget and a new period hold from the next one.
         SchedControlConfigure = 0x2600, "Configure";
         /// The counts of the time counter the kernel has spent on
         /// interrupts on a core since it started, while it held its
@@ -497,6 +506,15 @@ numbered! {
         /// the threads there did not get. Needs the read right and no
         /// more.
         SchedControlInterruptTime = 0x2601, "InterruptTime";
+        /// Set the level and the most that go with a SchedContext: the
+        /// level the thread it is given to has from then on, and the
+        /// highest level that may be set on that thread's authority.
+        /// A thread that has it already has both at once; of a
+        /// SchedContext that is lent that is the caller that lent it
+        /// first, and no server's level changes. A thread without a
+        /// SchedContext of its own has those of its reserve, and
+        /// nought and nought without that.
+        SchedControlSetPriority = 0x2602, "SetPriority";
     }
 }
 
@@ -563,9 +581,9 @@ impl Method {
                 ObjectType::IommuControl
             }
             Method::IrqControlIssueHandler => ObjectType::IrqControl,
-            Method::SchedControlConfigure | Method::SchedControlInterruptTime => {
-                ObjectType::SchedControl
-            }
+            Method::SchedControlConfigure
+            | Method::SchedControlInterruptTime
+            | Method::SchedControlSetPriority => ObjectType::SchedControl,
         }
     }
 }

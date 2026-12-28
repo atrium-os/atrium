@@ -232,8 +232,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `AlreadyMapped` if the thread has a reserve, or the
-    /// SchedContext is bound, lent or a reserve; `NotMapped` when
-    /// there is none to clear.
+    /// SchedContext is bound, lent or a reserve; `NotConfigured` for
+    /// one that has no time; `NotMapped` when there is none to clear.
     pub fn set_reserve(&mut self, thread: SlotRef, sched: Option<SlotRef>) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
         let t = *self.obj(tcap.obj)?;
@@ -245,8 +245,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if t.reserve.is_some() || s.sched.is_some() || s.lent.is_some() || s.reserve.is_some() {
             return Err(Error::AlreadyMapped);
         }
+        // A reserve without time would leave its thread where it is
+        // for good, with the caller it holds (review finding C-L-16).
+        if !s.budget {
+            return Err(Error::NotConfigured);
+        }
         self.obj_mut(tcap.obj)?.reserve = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.reserve = Some((tcap.obj, t.born));
+        if self.ranked_by(scap.obj)? == Some(tcap.obj) {
+            self.ranks(tcap.obj)?;
+        }
         self.reserve_fits(tcap.obj)
     }
 
@@ -254,12 +262,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// no time (and gives up its revoke, as at an unbinding).
     pub(crate) fn clear_reserve(&mut self, thread: ObjId) -> Result<(), Error> {
         let (reserve, _) = self.obj(thread)?.reserve.ok_or(Error::NotMapped)?;
+        let ranked = self.ranked_by(reserve)?.is_some();
         if self.on_reserve(thread)? {
             self.give_up(thread)?;
             self.reserve_rests(thread)?;
         }
         self.obj_mut(reserve)?.reserve = None;
         self.obj_mut(thread)?.reserve = None;
+        if ranked {
+            self.ranks(thread)?;
+        }
         Ok(())
     }
 
@@ -275,6 +287,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// A lent SchedContext is called back: the call of the thread it
     /// was first lent by ends with `Cancelled`, which returns it.
     pub(crate) fn recall(&mut self, sched: ObjId) -> Result<(), Error> {
+        let Some(owner) = self.first_lender(sched)? else {
+            return Ok(());
+        };
+        self.cancel_wait(owner, Error::Cancelled)?;
+        if self.obj(sched)?.lent.is_some() {
+            return Err(Error::Internal);
+        }
+        Ok(())
+    }
+
+    /// The thread the SchedContext was first lent by, if it is lent.
+    pub(crate) fn first_lender(&self, sched: ObjId) -> Result<Option<ObjId>, Error> {
         let mut at = self.obj(sched)?.lent;
         let mut first = None;
         for _ in 0..MAX_LEND_DEPTH {
@@ -285,14 +309,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             at = self.obj(reply)?.outer;
         }
         let Some(first) = first else {
-            return Ok(());
+            return Ok(None);
         };
         let (owner, _) = self.obj(first)?.holds.ok_or(Error::Internal)?;
-        self.cancel_wait(owner, Error::Cancelled)?;
-        if self.obj(sched)?.lent.is_some() {
-            return Err(Error::Internal);
-        }
-        Ok(())
+        Ok(Some(owner))
     }
 
     /// The time of a lent SchedContext is on `core` from now on: the

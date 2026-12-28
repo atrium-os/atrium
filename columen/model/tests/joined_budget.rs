@@ -180,14 +180,15 @@ fn a_thread_is_charged_at_its_own_calls_and_leaves_when_nothing_is_left() {
     to(&mut m, 10);
     step(&mut m, JoinStep::Expire { core: 0 });
     m.check().unwrap();
-    assert_eq!(m.caps().left_of(time), Some(4));
+    // It ran two counts too long, which come off this budget.
+    assert_eq!(m.caps().left_of(time), Some(2));
     assert_eq!(m.caps().queued_on(a), Some(0));
     assert_eq!((m.running(0), m.armed(0)), (Some(b), None));
     // A's next period starts when it runs again, at 15.
     to(&mut m, 15);
     step(&mut m, JoinStep::Yield { core: 0 });
     m.check().unwrap();
-    assert_eq!((m.running(0), m.armed(0)), (Some(a), Some(19)));
+    assert_eq!((m.running(0), m.armed(0)), (Some(a), Some(17)));
 }
 
 /// What a thread ran is charged to that thread, also by the call in
@@ -335,6 +336,16 @@ fn two_cores_that_count_on_one_context_run_two_budgets_at_most() {
     assert_ne!(m.running(2), Some(d));
     assert!(!m.caps().can_run(d) && !m.caps().can_run(c));
     assert_eq!(m.caps().filled_at(time), Some(20));
+    // The second budget is owed: the next period goes by for it
+    // (review finding C-B-11), and so two are the most in any two.
+    assert_eq!(m.caps().owes(time), Some(4));
+    m.step(JoinStep::Advance { to: 20 }).unwrap();
+    m.check().unwrap();
+    m.step(JoinStep::Expire { core: 2 }).unwrap();
+    m.check().unwrap();
+    assert!(!m.caps().can_run(d));
+    assert_eq!(m.caps().filled_at(time), Some(40));
+    assert_eq!(m.caps().owes(time), Some(0));
 }
 
 /// The only thread of a core, out of time: the core halts and its

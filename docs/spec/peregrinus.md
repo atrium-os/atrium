@@ -1,6 +1,6 @@
 # Peregrinus — Windows & Linux Foreign-App Runtime on Atrium
 
-Status: proposed design specification (2026-12-06); **revision 2 accepted 2026-12-26** (Shankar; §10). Where §10 and an earlier section differ, §10 wins.
+Status: proposed design specification (2026-12-06); **revision 2 accepted 2026-12-26** (Shankar; §10). Where §10 and an earlier section differ, §10 wins. Section 12 (2026-12-27) supersedes §1's pixel-only UI non-goal for opt-in Windows Fresco scenegraph translation while preserving §10.1 Invariants I1–I6 in full.
 
 Applies to:
 - Atrium integration layer (`~/src/bsd/peregrinus/`): `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-input`, `peregrinus-bridge`, `peregrinus-runtime` (`libperegrinus.so.1`), `peregrinus-launch`, `peregrinus-pack`, `peregrinus-wrap`
@@ -1079,10 +1079,168 @@ Two things it showed:
 
 - **HTTPS does not work with this build.** It leaves TLS to Windows (Schannel), and the
   engine answers that there are no credentials (`sspi.rs`). Programs that bring their own
-  TLS library are not affected by that. A Schannel in the engine is not designed yet.
+  TLS library are not affected by that. §10.18 adds it.
 - An app starts in the root of its bundle, not in the program's folder (`/guest`), so a
   relative file name on its command line is not found there. On Windows a shortcut usually
   starts a program in its own folder.
+
+### 10.18 HTTPS for programs that leave it to Windows (step 1 built 2026-12-27)
+
+Status: designed, reviewed and accepted by Shankar on 2026-12-27. Step 1 is built; what was
+built and how it was checked is at the end of this section. Steps 2 and 3 are not.
+
+**The gap.** Windows programs get TLS in one of three ways: they bring a library of their own
+(OpenSSL, NSS), they call Windows' TLS package (Schannel, through SSPI), or they call a Windows
+HTTP client (WinHTTP, WinINet) that does it for them. Today only the first can work. Schannel
+answers "no credentials" (`sspi.rs`), WinHTTP can't open a session, the certificate stores are
+empty (`trust.rs`). All of them fail closed, and that must stay true at every step.
+
+**Decision proposed: the engine implements Schannel's client side on rustls with `ring`**, the
+one TLS stack Atrium uses ([../TLS.md](../TLS.md)), from its published interface.
+
+#### Where it runs
+
+In the engine library, so in the app's own process and jail. No service sees an app's traffic,
+its keys or its list of sites, and a fault in the TLS code gives an attacker what that app
+already had. It needs no new syscall, socket, device or class. The session keys are the app's
+own, as with a program that brings OpenSSL; Arca is not involved.
+
+Rejected: a shared TLS service (it would hold every app's plaintext, and is a new way from one
+app to the next); `webpki-roots` built into the engine (it goes stale with the runtime and
+ignores a root the machine has removed).
+
+#### Whose trust store
+
+The machine's: `/etc/ssl/cert.pem`, which `certctl` makes and TLS.md names as the one system
+store. An app jail doesn't have that file today; each native bundle ships a copy of its own.
+
+Proposed: every app jail with `network = "full"` gets that one file mounted read-only at
+`/etc/ssl/cert.pem`, unless the signed bundle has an `etc/ssl` of its own. It comes with the
+network and is not a capability: the file is public, so there is nothing to consent to. This is
+not for Windows alone: it is the "one system root store" step of TLS.md (gap 4) for all apps.
+
+- A mount and not a copy in the overlay, so that a root the machine removes is gone at the
+  app's next start, and nothing the app can write is read as the machine's trust.
+- `cert.pem` may be a link (a package can provide it). The resolved file is what gets mounted;
+  it must be a regular file that only root can write, and jaild's mount list decides which
+  resolved places are allowed.
+- The engine caps the file's size and the number of roots before it parses. If it is missing,
+  empty, unreadable or over the cap, every verification fails. No fallback list.
+- A program can trust more for itself (its own CA file, a store in memory). That widens its
+  own trust only. `CertAddCertificateContextToStore` on the machine's stores is refused.
+
+#### What a program gets
+
+| Windows call | Behaviour |
+|---|---|
+| `AcquireCredentialsHandle` for Schannel, client side | Works with `SCH_CREDENTIALS` and the older `SCHANNEL_CRED`. TLS 1.2 and 1.3 only. A program that allows only older versions, or only ciphers rustls lacks, is refused |
+| `InitializeSecurityContext`, `EncryptMessage`, `DecryptMessage`, `QueryContextAttributes`, shutdown | The full client flow with ALPN and server name. Records may arrive in any split |
+| Server certificate, automatic checking (Schannel's default) | Chain, dates, purpose and host name are checked inside the handshake, by rustls-webpki against the machine's roots. A failure ends the handshake with Windows' code for it |
+| Server certificate, manual checking (the program asked to do it) | Refused in step 1, when the program asks for its credentials (`SEC_E_UNSUPPORTED_FUNCTION`), so no handshake completes unchecked. Step 2 allows it, once the calls such a program checks with are real. Until then .NET's HTTPS, `curl --cacert` and `curl -k` don't work |
+| Server side, client certificates, Kerberos, NTLM | Refused, as today. Client keys belong in Arca and need a design of their own |
+
+Two choices that differ from Windows:
+
+- **No host name given, automatic checking: refused.** Windows then checks the chain and not
+  the name.
+- **Revocation is not looked up, even for a program that insists.** Atrium has no revocation
+  service yet (TLS.md gap 1), for any app, so nothing can answer. Windows fails when a program
+  asks for the check without allowing it to be skipped and it can't be done. The reviewer
+  suggested refusing such programs, or saying why not. Why not: that is how curl asks by
+  default (its "best effort" mode is an option one has to turn on), so refusing would refuse
+  every site to a plain `curl https://...`. Step 1 goes on and logs one line per process. In
+  step 2 the chain calls say "revocation status unknown", which is the truth, and the program
+  decides. When Atrium gets a revocation source, both use it.
+- **A stapled answer counts.** If the server itself sends an OCSP answer that marks its
+  certificate revoked, the handshake is refused. The answer is read under a size limit, and is
+  used only to refuse, never as a reason to accept.
+
+#### Rules for the code
+
+- Everything from the program (buffer lists, lengths, handles) and from the server is hostile.
+  Handles are an index and a generation in a table, never a pointer. Buffer lists are bounded.
+  Guest memory is read and written only through the checked helpers.
+- The engine cuts the stream into records itself and gives rustls one whole record at a time. A
+  declared length above the protocol's limit is refused before anything is buffered.
+- Plaintext reaches the program only from a record that rustls has authenticated. A broken
+  record ends the context, and every later call on it fails.
+- One lock per context; a context used from two threads can't mix up its records.
+- A connection cut without `close_notify` is never reported as a clean end.
+- rustls may owe a small message of its own (a key update). `SecPkgContext_StreamSizes`
+  reserves room for it in the trailer, so `EncryptMessage` never writes past what it announced.
+- No key log, no early data, no session tickets on disk. No path answers "verified" without a
+  verification. A certificate call that isn't implemented fails, and also writes a failing
+  result (`CERT_E_UNTRUSTEDROOT`) into the caller's status structure: many programs clear
+  `dwError` first and look only there, so a failure that leaves it alone would read as "fine".
+- rustls 0.23.49 or later (0.23.46 fixed four advisories) and rustls-webpki 0.103.17 or later,
+  behind an engine feature. `scripts/licence-audit.py` must pass on the runtime crate.
+
+#### Steps, each reviewed on its own
+
+1. **Schannel with automatic checking, and the trust store mount.** curl's HTTPS works.
+2. **The certificate calls**: open and list the machine's ROOT store, build and judge a chain,
+   the SSL policy with its host name, a program's own roots. This serves programs that check for
+   themselves, and those that bring OpenSSL but read their roots from Windows.
+3. **WinHTTP, then WinINet**, on the same TLS core. Many ordinary Windows programs use only
+   these (updaters, sign-in windows). They are an HTTP client each, so they get their own
+   design and their own decision.
+
+#### What proves step 1
+
+- A Windows test program against a test server on the host: the wrong name, an expired
+  certificate, an unknown issuer, a self-signed one, a certificate not meant for servers, and
+  TLS 1.1 only are each refused, with the code Windows gives. A right one passes beside each.
+- The stream arriving one byte at a time and several records in one read; a changed byte in a
+  record; an oversized record; a cut without `close_notify`; a key update from the server;
+  random buffer lists and stale handles. The record cutter is fuzzed.
+- With the trust store absent, empty or over the size cap, a site with a good certificate is
+  refused. With `cert.pem` a link, the jail sees the resolved file.
+- Names: the server name is sent; an address against a certificate for a name and the reverse;
+  `*.a.b` fits neither `a.b` nor `x.y.a.b`; name constraints hold. A program that turns the
+  name check off gets that, for itself only, and it is logged.
+- Weak chains: SHA-1 signatures, RSA of 1024 bits and a chain over the depth limit are refused.
+- The server asks to renegotiate, asks for a client certificate, or cuts the connection in the
+  middle of the handshake: each ends in a clean error. So does a context used after
+  `DeleteSecurityContext`.
+- Manual checking is refused, and every certificate call that fails leaves a failing status in
+  a structure the test cleared first. A stapled "revoked" is refused.
+- In the jail, the curl check gains HTTPS: a page byte for byte from a server whose root the
+  guest trusts, and a refusal once that root is taken out. A real public site is one more check,
+  shown but not counted, since it depends on the network.
+- An app can't write to the mounted store; an app without a network doesn't have it; a bundle
+  with its own `etc/ssl` keeps it.
+
+#### Step 1 as built
+
+- **Engine** (Vaahana PR 180, merged as 842db8c8; feature `win-tls`): crate `vaahana-tls` (no unsafe code) holds
+  the TLS session, the record cutter, the roots under their caps (4 MiB, 2000 certificates) and
+  the reading of a stapled answer. `rt/win/schannel.rs` puts Windows' calls over it. `trust.rs`:
+  the chain and policy calls fail and write a failing status.
+- **The program can't choose the store**: the engine as a library always reads the machine's
+  file (`VAAHANA_CA_FILE` is for the `vaahana-x86` test program, taken before the guest runs).
+  At most 1024 contexts are open at once.
+- **TLS 1.3 needs `SCH_CREDENTIALS`**, as on Windows; the older `SCHANNEL_CRED` gets TLS 1.2.
+- **Trust store**: `portcullis-mounts`, `trust_store.rs`, for apps (their setup run too) and
+  one-shot workers with `network = "full"`. The machine's file must be root's, writable by root
+  alone, at most 4 MiB and, with links resolved, either `/etc/ssl/cert.pem` or
+  `/usr/local/share/certs/ca-root-nss.crt`. Otherwise the app starts without a store and
+  portcullisd logs it, and the published copy goes too, so running apps lose it as well. A
+  store that is missing, empty or cut short is read a second time 200 ms later first, so that a
+  tool rewriting it in place doesn't cause that.
+- **A folder is mounted, not the file** (a change from the design above). A jail's root is a
+  unionfs, which makes a new vnode for a file at every lookup, so a mount on a file there is
+  listed and never crossed: the app read the empty placeholder. portcullisd keeps
+  `/var/run/atrium/ssl`, root's, with only `cert.pem` in it, compares it with the machine's
+  file before each launch with a network, and replaces it whole when they differ. That folder
+  is mounted read-only at `/etc/ssl`, and is the one place added to jaild's mount list. An app
+  that is running sees a changed store once another such app starts.
+- **Checks**: the test program `tests/windows/winschan.c` with `schan_check.py`, and the
+  session tests, in Vaahana, on Linux. Here `scripts/trust-store-vm-check.sh` (13, the mount
+  with native apps) and `scripts/peregrinus-curl-vm-check.sh` (19, the unmodified curl for
+  Windows over HTTPS in its jail: right, wrong name, root taken out). A real public site was
+  reached only through a cloud gateway that signs with its own root: refused in the guest, as
+  it should be, and downloaded on Linux with that root in the store.
+- **Limits**: curl's `-w`, `--cacert` and `-k`, and .NET's HTTPS, wait for step 2. No post-quantum key exchange with `ring` (TLS.md gap 6). arm64 stays on its older engine.
 
 ## 11. If Columen replaces FreeBSD
 
@@ -1180,3 +1338,74 @@ What the answers add to the rules above:
 8. **Count faults that change registers.** Each costs four kernel entries on Columen
    until C4 is settled. Windows exception dispatch and thread suspension are the two
    users; neither should grow new fault-driven tricks in the native lane.
+
+---
+
+## 12. Windows Native Scenegraph & Atrium Look-and-Feel
+
+### 12.1 Scope & Supersession of §1
+
+Section 1's pixel-only UI non-goal ("No Pergola translation of foreign UIs") is superseded specifically for Windows PE32+ GUI applications running under Vaahana's user-mode Windows runtime (`vaahana-x86-user/src/rt/win/`).
+
+- **No in-guest Pergola synthesis:** Peregrinus still does not embed Pergola inside the guest or synthesize Win32/GTK/Qt Pergola widget trees. Instead, `vaahana-x86-user` emits native **Fresco scenegraph operations** over opt-in **FEN1 v2** wire extensions, styled with Atrium Visual Language (`docs/design/atrium-visual-language.md` §14, §17) Light and Dark `Semantic` tokens.
+- **Zero privileged-daemon churn:** Every extension stays inside `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-bridge`, `peregrinus-runtime`, and `vaahana-x86-user`. Zero changes are made to `portcullisd`, `jaild`, `frescod`, or `forum-wm`.
+- **Invariants preserved:** §10.1 Invariants I1–I6 hold unchanged (see §12.7).
+
+### 12.2 FEN1 v2 Feature Gating & Backward Compatibility
+
+FEN1 v2 extends `BEGIN.features` (`u32`) behind explicit opt-in bits alongside the existing v1/Vaahana feature flags:
+
+| Bit | Constant | Meaning |
+| --- | --- | --- |
+| `1 << 0` | `FEATURE_MESH_VIEW` | Existing retained 2D/3D triangle mesh nodes (`0x0012`) |
+| `1 << 1` | `FEATURE_SHM_SURFACE` | Existing local-VM scatter-gather `ShmSurface` (`tag = 7`) |
+| `1 << 2` | `FEATURE_GPU_RESOURCE` | Existing zero-copy exported host GPU blob (`tag = 13`, reserved in `peregrinus-wire`) |
+| `1 << 3` | `FEATURE_SCENE_V2` | Scene ops `0x0014..=0x001A` and font/text RPC tags `16..=18`, `0x85..=0x86` |
+| `1 << 4` | `FEATURE_APPEARANCE` | Host→guest `TAG_APPEARANCE` (`0x84`) live scheme/contrast/accent/text-scale updates |
+| `1 << 5` | `FEATURE_APP_MENU` | Top-level `HMENU` lifting via `TAG_APP_MENU` (`22`) ↔ `TAG_APP_MENU_PICKED` (`0x88`) |
+| `1 << 6` | `FEATURE_POPUPS` | Fresco-placed popups via `TAG_POPUP_OPEN/PLACE/CLOSE` (`19..=21`) ↔ `TAG_POPUP_EVENT` (`0x87`) |
+
+Exact byte-offset tables, sizes, and validation rules for scene ops `0x0014..=0x001A`, guest→host tags `16..=22`, host→guest tags `0x84..=0x88`, and the backward-compatible 7th byte of `TAG_INPUT` `Focus` (`kind = 5`) are specified in `vaahana/docs/fenestra-wire-vaahana.md` and enforced in `peregrinus/peregrinus-wire`.
+
+**Host-gated activation rule:** `vaahana-virt/src/fenestra.rs` rejects unknown tags and scene ops and is intentionally left untouched. `vaahana-x86-user` therefore stays on FEN1 v1 by default and enables each FEN1 v2 feature bit only after receiving `TAG_APPEARANCE` (`0x84`) from `peregrinus-bridge` whose `host_features` bitmask advertises that feature bit (or under an explicit test override such as `VAAHANA_FENESTRA_SCENE_V2=1`).
+
+### 12.3 Hybrid `Win.z` Compositing & `TEXTURE_XF` Fallback
+
+- **Single compositing chokepoint (`user.rs::flush`):** `vaahana-x86-user/src/rt/win/user.rs::flush` snapshots the window and child `HWND` hierarchy under `st()`, releases `st()`, snapshots control state without nesting locks, and walks the tree in back-to-front `Win.z` order (`scene.rs`) to emit Fresco `GROUP` (`0x0015`) and `PLACE` (`0x0016`) records with zero locks held.
+- **Native vector controls:** Standard `user32` controls (`BUTTON`, `STATIC`, `EDIT`, `LISTBOX`, `COMBOBOX`, `SCROLLBAR`, `#32770` dialogs) and `comctl32` controls (`SysListView32`, `SysTreeView32`, `SysTabControl32`, `ToolbarWindow32`, `SysHeader32`, `msctls_statusbar32`, `msctls_progress32`, `msctls_trackbar32`, `msctls_updown32`, `tooltips_class32`, `ReBarWindow32`, `SysDateTimePick32`/`SysMonthCal32`) emit native rounded rects (`0x0014`), filled paths (`0x0017`/`0x0018`), and server-shaped text runs (`0x001A` backed by `FONT_OPEN` / `TEXT_MEASURE`).
+- **Automatic `TEXTURE_XF` fallback:** Any custom-painted (`WM_PAINT` / `custom_painted`) or owner-drawn (`BS_OWNERDRAW`, `LBS_OWNERDRAW*`, `CBS_OWNERDRAW*`, `MFT_OWNERDRAW`, `NM_CUSTOMDRAW`) `HWND` continues to rasterize into `w.surface` and is composited at its exact `Win.z` position above or below native controls via `NODE_SET_TEXTURE_XF` (`0x0019`) referencing a normalized `uv_rect` slice of the base surface slot (zero extra pixel buffers). `ToolbarWindow32` and `ImageList` icons use `NODE_SET_TEXTURE_XF` the same way.
+- **Frame bracketing & geometry conventions:** `peregrinus-bridge` brackets FEN1 v2 scene frames with explicit `scene_frame_begin` / `scene_frame_end` calls on `fresco-client`. All clip rectangles (`0x0015`, `0x0017`, `0x0018`, `0x0019`) use half-open `[x0, y0, x1, y1)` corners matching `fresco-protocol` (with `x0 <= x1`, `y0 <= y1`, `|c[i]| <= 32768.0`). `NODE_SET_TEXTURE_XF` enforces `fresco-protocol::TextureXfParams` transform limits (`MAX_LINEAR = 64.0`, `MAX_COORD = 32768.0`, `|det| >= MIN_DET = 1.0 / 4096.0` in `f64`).
+
+### 12.4 Color Space & Atrium Token Parity
+
+- **Wire sRGB RGBA8, Fresco linear RGBA `f32`:** Every `[u8; 4]` color on the FEN1 v2 wire is straight-alpha **sRGB RGBA8**. When translating into `fresco-client`, `peregrinus-bridge` converts `[r, g, b]` through the IEC 61966-2-1 transfer function (`srgb_to_linear`, matching `pergola/src/color.rs`: `v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055)^2.4`, alpha `a / 255.0`) for `RectParams`, `FillPaint::Solid`, and `TextRunInstallPayload`.
+- **`GradientStop` sRGB exception:** `fresco-protocol` interpolates linear and radial gradient stops in sRGB space; `peregrinus-bridge` therefore maps `GradientStop.rgba` via `channel / 255.0` without linearization.
+- **Token & metric parity:** Vaahana's Atrium Light/Dark palette (`theme_draw.rs`, `scene.rs`) pins exact `Semantic` tokens from `pergola/src/theme/tokens.rs` and §14 control metrics (`4/6/8/12/9999` radii, `1px` borders, `1.5px` `accent-fg` caret, `<= 1` `accent_fill` CTA per window, disabled controls drawn with dedicated muted tokens rather than whole-control alpha fade), verified by an automated parity test against `pergola`.
+
+### 12.5 Popups, Top-Level `HMENU` Lifting & Coordinate Consistency
+
+- **Popups in parent logical points:** `POPUP_OPEN` (`19`), `POPUP_PLACE` (`20`), and `POPUP_CLOSE` (`21`) translate to `fresco-client` `popup_create`, `popup_place`, and `window_destroy`. `anchor = [x, y, w, h]` (zero `w, h` permitted for pointer-anchored context menus) and `(width, height)` travel in **parent logical points**. `peregrinus-bridge` preserves `default_window` across `popup_create` and forwards `Event::PopupPlaced` / `Event::PopupDismissed` back to the guest via `TAG_POPUP_EVENT` (`0x87`).
+- **Top-level `HMENU` lifting:** `ForumMenuClient` (`peregrinus-bridge/src/forum_menu.rs`) connects to `forum_ctl::status_socket_path()` (`/atrium/sockets/forum-status/forum-status.sock`) using a persistent stream (`ToStatus::SetAppMenu` ↔ `FromStatus::AppMenuPicked`). `peregrinus-bridge` sets `FEATURE_APP_MENU` in `TAG_APPEARANCE.host_features` only when that connection is open and accepted (requires `status-item = true` in the bundle's `atrium.toml`).
+- **Graceful fallback:** When `forum-status.sock` is absent (`ENOENT`), returns `Denied`, or a Win32 menu contains nested cascading submenus that exceed flat `AppMenuSection`s (`<= 8` sections, `<= 32` items), the guest falls back seamlessly to an Atrium-styled in-window menu bar plus Fresco popups.
+- **Coordinate invariant:** Whenever a top-level `HMENU` is lifted to `forum-bar`, `user.rs::menu_h(hwnd)` MUST return `0` so `GetClientRect`, `WM_SIZE`, rendering, and pointer hit-testing agree; when the in-window fallback bar is active, `menu_h(hwnd)` returns the in-window bar height uniformly.
+
+### 12.6 Live Appearance, Manifest Override & Keyboard-Only Focus Rings
+
+- **Live appearance push:** On guest connection, `peregrinus-bridge` queries `fresco.appearance()` and immediately sends `TAG_APPEARANCE` (`0x84`) carrying `scheme`, `high_contrast`, `accent`, `text_size_milli`, and `host_features`. Subsequent `Event::Appearance` updates from `frescod` are forwarded live as `TAG_APPEARANCE`; `vaahana-x86-user` updates its live `ThemeMode` and broadcasts `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`, and `WM_SETTINGCHANGE` to top-level windows.
+- **Manifest `appearance` override:** `peregrinus.toml` (`peregrinus-manifest`) accepts an optional top-level key preserving `#[serde(deny_unknown_fields)]`:
+  - `appearance = "follow-system"` (default when omitted) — follows `frescod` `OP_APPEARANCE` live.
+  - `appearance = "light-only"` — clamps reported `scheme` to `APPEARANCE_LIGHT` (`0`) for legacy Windows apps that assume a light canvas.
+  - `PEREGRINUS_THEME` remains supported strictly as a test/debug override.
+- **Keyboard-only focus rings (§14.1):** `peregrinus-bridge` forwards `Event::FocusChanged.cause` to the guest on the backward-compatible 7th byte of `TAG_INPUT` `Focus` (`kind = 5`, `focus_cause::KEYBOARD = 2`; omitted when `cause == 0` so legacy 6-byte parsers stay compatible). `vaahana-x86-user` tracks `UISF_HIDEFOCUS` (`WM_CHANGEUISTATE` / `WM_UPDATEUISTATE`) and emits the Atrium `+1px focus-ring` / `+3px accent-bg` halo strictly on keyboard focus (`cause == KEYBOARD` or Tab/mnemonic navigation), never on pointer clicks.
+
+### 12.7 Bounds & Invariants I1–I6 Verification Table
+
+| Invariant (§10.1) | How §12 Preserves It |
+| --- | --- |
+| **I1** (No capability outside manifest) | Runtime holds only manifest-granted sockets (`frescod`, plus optional `forum-status.sock` only when `atrium.toml` grants `status-item = true`); `forum-wm` denies unauthorized callers via `getpeereid(2)`. |
+| **I2** (No security boundary in-process; server enforces authority) | Wire & bridge caps (`MAX_V2_NODES_PER_WINDOW = 16_384`, `MAX_V2_GROUPS_PER_WINDOW = 4_096`, `MAX_V2_GROUP_DEPTH = 32`, `MAX_V2_FONTS_PER_CONN = 64`, `MAX_V2_POPUPS_PER_CONN = 16`, `MAX_FILL_VERBS = 65_536`, `MAX_TEXT_RUN_BYTES = 16_384`) are convenience guards; `fresco-scene-server` (`MAX_NODES = 262_144`, `GROUP_MAX_COUNT = 4_096`, `GROUP_MAX_DEPTH = 32`, `FILL_MAX_VERBS = 262_144`, `MAX_ATLAS_PAGES = 32`, `POPUP_MAX_DEPTH = 8`) and `forum-wm` (`APP_MENU_MAX_MENUS = 8`, `APP_MENU_MAX_ITEMS = 32`) enforce authority server-side. |
+| **I3** (Zero app-specific code in `portcullisd`/`jaild`) | Zero lines modified in `portcullisd`, `jaild`, `jaild.policy.toml`, or `portcullis-toml`. |
+| **I4** (Strict per-(persona, app) isolation) | Scene state, font/measure caches, and `ForumMenuClient` live inside each jailed app's private process/connection with zero cross-app writable sharing. |
+| **I5** (Persona data stays in persona key group) | Zero new on-disk persistence; all scenegraph, font, appearance, and menu state is in-memory only. |
+| **I6** (No new kernel ABI / syscalls) | Zero kernel or kmod changes; operates purely over existing AF_UNIX / Aqueduct IPC. |
+

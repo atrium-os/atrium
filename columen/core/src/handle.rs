@@ -462,9 +462,10 @@ impl SlotAt {
                 .checked_sub(SLOT_BITS)
                 .and_then(|bits| 1u64.checked_shl(u32::from(bits)))
                 .ok_or(corrupt)?,
-            // A thread's body begins like a CNode of five slots: the
+            // A thread's body begins like a CNode of six slots: the
             // kernel's own, its address space, its root CNode, its
-            // message buffer, its fault endpoint.
+            // message buffer, its fault endpoint, its bound
+            // notification.
             ObjectType::Thread => u64::from(thread::SLOTS),
             // An endpoint's body begins with the kernel's own slot and
             // has no other.
@@ -489,7 +490,8 @@ impl SlotAt {
     }
 
     /// One of a thread's own slots: `thread::SPACE`, `thread::ROOT`,
-    /// `thread::BUFFER` or `thread::FAULT`. The index is the kernel's, never a user's.
+    /// `thread::BUFFER`, `thread::FAULT` or `thread::BOUND`. The index is
+    /// the kernel's, never a user's.
     ///
     /// # Errors
     /// `Corrupt` if `thread` is not a thread's header or has no such
@@ -1013,6 +1015,7 @@ impl SlotAt {
             || is(ObjectType::CNode)
             || is(ObjectType::Endpoint)
             || buffer;
+        // (Of a thread's kinds the last is a handler's as well.)
         let of_handler = is(ObjectType::Device) || is(ObjectType::Notification);
         if cap == 0 || !(of_thread || of_handler) {
             return Ok(None);
@@ -1026,6 +1029,7 @@ impl SlotAt {
             ObjectType::Thread if is(ObjectType::AddressSpace) => thread::SPACE,
             ObjectType::Thread if is(ObjectType::CNode) => thread::ROOT,
             ObjectType::Thread if is(ObjectType::Endpoint) => thread::FAULT,
+            ObjectType::Thread if is(ObjectType::Notification) => thread::BOUND,
             ObjectType::IrqHandler if is(ObjectType::Device) => handler::DEVICE,
             ObjectType::IrqHandler if is(ObjectType::Notification) => handler::NOTIFICATION,
             _ => return Err(corrupt),

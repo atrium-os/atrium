@@ -1,6 +1,12 @@
 //! Guest-to-host FEN1 records: `BEGIN`, `OP`, `END`, `SHM_SURFACE`, `WINDOW_CLOSE`,
 //! `CLIPBOARD`, `CURSOR`, `POINTER_LOCK`, `RUMBLE`.
 
+use crate::v2::{
+    fill_rule, group_flags, validate_affine_transform, validate_clip, validate_coord,
+    validate_fill_verbs, validate_group_transform, validate_nonneg_coord, validate_opacity,
+    validate_pos_dim, validate_text_params, validate_texture_xf_transform, ByteCursor, FillPaint,
+    MAX_FILL_POINTS, MAX_FILL_VERBS, MAX_TEXT_RUN_BYTES,
+};
 use crate::{
     rd_f32, rd_i32, rd_u16, rd_u32, rd_u64, rd_u8, WireError, MAX_CLIPBOARD_BYTES,
     MAX_CURSOR_SIDE, MAX_MESH_TRIANGLES, MAX_PADS, MAX_RECORD_BYTES, MAX_SG_SEGMENTS,
@@ -16,6 +22,15 @@ pub mod op {
     pub const NODE_SET_SURFACE: u16 = 0x0011;
     pub const NODE_SET_MESH: u16 = 0x0012;
     pub const NODE_CLEAR: u16 = 0x0013;
+
+    // FEN1 v2 retained scenegraph ops (gated by FEATURE_SCENE_V2).
+    pub const NODE_SET_RECT_ROUNDED: u16 = 0x0014;
+    pub const NODE_SET_GROUP: u16 = 0x0015;
+    pub const NODE_PLACE: u16 = 0x0016;
+    pub const NODE_SET_FILL: u16 = 0x0017;
+    pub const NODE_SET_FILL_TRANSFORM: u16 = 0x0018;
+    pub const NODE_SET_TEXTURE_XF: u16 = 0x0019;
+    pub const NODE_SET_TEXT_RUN: u16 = 0x001A;
 }
 
 /// Standard pointer shapes named in [`Cursor::hint`].
@@ -38,6 +53,7 @@ pub enum PixelFormat {
     Bgra8 = 1,
     Rgba8 = 2,
     Xrgb8 = 3,
+    Xbgr8 = 4,
 }
 
 impl PixelFormat {
@@ -46,6 +62,7 @@ impl PixelFormat {
             1 => Some(Self::Bgra8),
             2 => Some(Self::Rgba8),
             3 => Some(Self::Xrgb8),
+            4 => Some(Self::Xbgr8),
             _ => None,
         }
     }
@@ -406,6 +423,66 @@ pub enum SceneOp {
     NodeClear {
         node_id: u32,
     },
+    NodeSetRectRounded {
+        node_id: u32,
+        z: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        rgba: [u8; 4],
+    },
+    NodeSetGroup {
+        node_id: u32,
+        parent: Option<u32>,
+        order: u32,
+        transform: [f32; 6],
+        clip: Option<[f32; 4]>,
+        opacity: f32,
+        flags: u32,
+    },
+    NodePlace {
+        node_id: u32,
+        parent: Option<u32>,
+        order: u32,
+    },
+    NodeSetFill {
+        node_id: u32,
+        rule: u8,
+        transform: [f32; 6],
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+        paint: FillPaint,
+        verbs: Vec<u8>,
+        points: Vec<[f32; 2]>,
+    },
+    NodeSetFillTransform {
+        node_id: u32,
+        transform: [f32; 6],
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+    },
+    NodeSetTextureXf {
+        node_id: u32,
+        slot_id: u32,
+        transform: [f32; 6],
+        w: f32,
+        h: f32,
+        uv_rect: [f32; 4],
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+    },
+    NodeSetTextRun {
+        node_id: u32,
+        font_id: u32,
+        size_px: f32,
+        weight: u16,
+        x: f32,
+        y: f32,
+        rgba: [u8; 4],
+        text: String,
+    },
 }
 
 impl SceneOp {
@@ -470,6 +547,104 @@ impl SceneOp {
                         return Err(WireError::InvalidField("non-finite mesh vertex coordinate"));
                     }
                 }
+            }
+            Self::NodeSetRectRounded {
+                x, y, w, h, radius, ..
+            } => {
+                validate_coord(*x, "rounded rect x out of bounds")?;
+                validate_coord(*y, "rounded rect y out of bounds")?;
+                validate_pos_dim(*w, "rounded rect w out of bounds")?;
+                validate_pos_dim(*h, "rounded rect h out of bounds")?;
+                validate_nonneg_coord(*radius, "rounded rect radius out of bounds")?;
+            }
+            Self::NodeSetGroup {
+                transform,
+                clip,
+                opacity,
+                flags,
+                ..
+            } => {
+                validate_group_transform(transform)?;
+                validate_clip(*clip)?;
+                validate_opacity(*opacity)?;
+                if (*flags & !group_flags::KNOWN) != 0 {
+                    return Err(WireError::InvalidField("unknown group flags"));
+                }
+            }
+            Self::NodePlace { .. } => {}
+            Self::NodeSetFill {
+                rule,
+                transform,
+                opacity,
+                clip,
+                paint,
+                verbs,
+                points,
+                ..
+            } => {
+                if *rule != fill_rule::NONZERO && *rule != fill_rule::EVEN_ODD {
+                    return Err(WireError::InvalidField("unknown fill rule"));
+                }
+                validate_affine_transform(transform)?;
+                validate_opacity(*opacity)?;
+                validate_clip(*clip)?;
+                paint.validate()?;
+                let needed_points = validate_fill_verbs(verbs)?;
+                if points.len() != needed_points {
+                    return Err(WireError::InvalidField(
+                        "fill point count does not match path verbs",
+                    ));
+                }
+                for p in points {
+                    validate_coord(p[0], "fill point x out of bounds")?;
+                    validate_coord(p[1], "fill point y out of bounds")?;
+                }
+            }
+            Self::NodeSetFillTransform {
+                transform,
+                opacity,
+                clip,
+                ..
+            } => {
+                validate_affine_transform(transform)?;
+                validate_opacity(*opacity)?;
+                validate_clip(*clip)?;
+            }
+            Self::NodeSetTextureXf {
+                transform,
+                w,
+                h,
+                uv_rect,
+                opacity,
+                clip,
+                ..
+            } => {
+                validate_texture_xf_transform(transform)?;
+                validate_pos_dim(*w, "texture_xf w out of bounds")?;
+                validate_pos_dim(*h, "texture_xf h out of bounds")?;
+                for &u in uv_rect {
+                    if !u.is_finite() || !(0.0..=1.0).contains(&u) {
+                        return Err(WireError::InvalidField("texture_xf uv_rect out of [0, 1]"));
+                    }
+                }
+                if uv_rect[0] > uv_rect[2] || uv_rect[1] > uv_rect[3] {
+                    return Err(WireError::InvalidField("inverted texture_xf uv_rect"));
+                }
+                validate_opacity(*opacity)?;
+                validate_clip(*clip)?;
+            }
+            Self::NodeSetTextRun {
+                font_id,
+                size_px,
+                weight,
+                x,
+                y,
+                text,
+                ..
+            } => {
+                validate_coord(*x, "text run x out of bounds")?;
+                validate_coord(*y, "text run y out of bounds")?;
+                validate_text_params(*font_id, *size_px, *weight, text)?;
             }
         }
         Ok(())
@@ -585,6 +760,239 @@ impl SceneOp {
             Self::NodeClear { node_id } => {
                 out.extend_from_slice(&op::NODE_CLEAR.to_le_bytes());
                 out.extend_from_slice(&node_id.to_le_bytes());
+            }
+            Self::NodeSetRectRounded {
+                node_id,
+                z,
+                x,
+                y,
+                w,
+                h,
+                radius,
+                rgba,
+            } => {
+                out.reserve(34);
+                out.extend_from_slice(&op::NODE_SET_RECT_ROUNDED.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                out.extend_from_slice(&z.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(&w.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+                out.extend_from_slice(&radius.to_le_bytes());
+                out.extend_from_slice(rgba);
+            }
+            Self::NodeSetGroup {
+                node_id,
+                parent,
+                order,
+                transform,
+                clip,
+                opacity,
+                flags,
+            } => {
+                out.reserve(64);
+                out.extend_from_slice(&op::NODE_SET_GROUP.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                match parent {
+                    Some(pid) => {
+                        out.push(1);
+                        out.extend_from_slice(&pid.to_le_bytes());
+                    }
+                    None => {
+                        out.push(0);
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                    }
+                }
+                out.extend_from_slice(&order.to_le_bytes());
+                for v in transform {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                match clip {
+                    Some(c) => {
+                        out.push(1);
+                        for v in c {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    None => {
+                        out.push(0);
+                        for _ in 0..4 {
+                            out.extend_from_slice(&0.0f32.to_le_bytes());
+                        }
+                    }
+                }
+                out.extend_from_slice(&opacity.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+            }
+            Self::NodePlace {
+                node_id,
+                parent,
+                order,
+            } => {
+                out.reserve(15);
+                out.extend_from_slice(&op::NODE_PLACE.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                match parent {
+                    Some(pid) => {
+                        out.push(1);
+                        out.extend_from_slice(&pid.to_le_bytes());
+                    }
+                    None => {
+                        out.push(0);
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                    }
+                }
+                out.extend_from_slice(&order.to_le_bytes());
+            }
+            Self::NodeSetFill {
+                node_id,
+                rule,
+                transform,
+                opacity,
+                clip,
+                paint,
+                verbs,
+                points,
+            } => {
+                let verb_count = u32::try_from(verbs.len())
+                    .map_err(|_| WireError::Overflow("fill verb_count"))?;
+                let point_count = u32::try_from(points.len())
+                    .map_err(|_| WireError::Overflow("fill point_count"))?;
+                out.extend_from_slice(&op::NODE_SET_FILL.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                out.push(*rule);
+                for v in transform {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&opacity.to_le_bytes());
+                match clip {
+                    Some(c) => {
+                        out.push(1);
+                        for v in c {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    None => {
+                        out.push(0);
+                        for _ in 0..4 {
+                            out.extend_from_slice(&0.0f32.to_le_bytes());
+                        }
+                    }
+                }
+                paint.encode_into(&mut out)?;
+                out.extend_from_slice(&verb_count.to_le_bytes());
+                out.extend_from_slice(verbs);
+                out.extend_from_slice(&point_count.to_le_bytes());
+                for p in points {
+                    out.extend_from_slice(&p[0].to_le_bytes());
+                    out.extend_from_slice(&p[1].to_le_bytes());
+                }
+                let total = 1usize
+                    .checked_add(out.len())
+                    .ok_or(WireError::Overflow("NODE_SET_FILL record size"))?;
+                if total > MAX_RECORD_BYTES {
+                    return Err(WireError::RecordLength(total));
+                }
+            }
+            Self::NodeSetFillTransform {
+                node_id,
+                transform,
+                opacity,
+                clip,
+            } => {
+                out.reserve(51);
+                out.extend_from_slice(&op::NODE_SET_FILL_TRANSFORM.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                for v in transform {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&opacity.to_le_bytes());
+                match clip {
+                    Some(c) => {
+                        out.push(1);
+                        for v in c {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    None => {
+                        out.push(0);
+                        for _ in 0..4 {
+                            out.extend_from_slice(&0.0f32.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            Self::NodeSetTextureXf {
+                node_id,
+                slot_id,
+                transform,
+                w,
+                h,
+                uv_rect,
+                opacity,
+                clip,
+            } => {
+                out.reserve(79);
+                out.extend_from_slice(&op::NODE_SET_TEXTURE_XF.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                out.extend_from_slice(&slot_id.to_le_bytes());
+                for v in transform {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&w.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+                for v in uv_rect {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&opacity.to_le_bytes());
+                match clip {
+                    Some(c) => {
+                        out.push(1);
+                        for v in c {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    None => {
+                        out.push(0);
+                        for _ in 0..4 {
+                            out.extend_from_slice(&0.0f32.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            Self::NodeSetTextRun {
+                node_id,
+                font_id,
+                size_px,
+                weight,
+                x,
+                y,
+                rgba,
+                text,
+            } => {
+                let text_len = u32::try_from(text.len())
+                    .map_err(|_| WireError::Overflow("text run len"))?;
+                let body_len = 32usize
+                    .checked_add(text.len())
+                    .ok_or(WireError::Overflow("NODE_SET_TEXT_RUN body len"))?;
+                let total = 1usize
+                    .checked_add(body_len)
+                    .ok_or(WireError::Overflow("NODE_SET_TEXT_RUN record len"))?;
+                if total > MAX_RECORD_BYTES {
+                    return Err(WireError::RecordLength(total));
+                }
+                out.reserve(body_len);
+                out.extend_from_slice(&op::NODE_SET_TEXT_RUN.to_le_bytes());
+                out.extend_from_slice(&node_id.to_le_bytes());
+                out.extend_from_slice(&font_id.to_le_bytes());
+                out.extend_from_slice(&size_px.to_le_bytes());
+                out.extend_from_slice(&weight.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(rgba);
+                out.extend_from_slice(&text_len.to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
             }
         }
         Ok(out)
@@ -774,6 +1182,289 @@ impl SceneOp {
                 }
                 Self::NodeClear {
                     node_id: rd_u32(b, 2)?,
+                }
+            }
+            op::NODE_SET_RECT_ROUNDED => {
+                if b.len() != 34 {
+                    return Err(WireError::LengthMismatch {
+                        expected: 34,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let z = cur.read_i32()?;
+                let x = cur.read_f32()?;
+                let y = cur.read_f32()?;
+                let w = cur.read_f32()?;
+                let h = cur.read_f32()?;
+                let radius = cur.read_f32()?;
+                let rgba = cur.read_rgba()?;
+                cur.finish()?;
+                Self::NodeSetRectRounded {
+                    node_id,
+                    z,
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    rgba,
+                }
+            }
+            op::NODE_SET_GROUP => {
+                if b.len() != 64 {
+                    return Err(WireError::LengthMismatch {
+                        expected: 64,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let has_parent = cur.read_u8()?;
+                let parent_id = cur.read_u32()?;
+                if has_parent > 1 {
+                    return Err(WireError::InvalidField("has_parent must be 0 or 1"));
+                }
+                let parent = if has_parent == 1 {
+                    Some(parent_id)
+                } else {
+                    None
+                };
+                let order = cur.read_u32()?;
+                let transform = cur.read_f32_array::<6>()?;
+                let has_clip = cur.read_u8()?;
+                let clip_raw = cur.read_f32_array::<4>()?;
+                if has_clip > 1 {
+                    return Err(WireError::InvalidField("has_clip must be 0 or 1"));
+                }
+                let clip = if has_clip == 1 { Some(clip_raw) } else { None };
+                let opacity = cur.read_f32()?;
+                let flags = cur.read_u32()?;
+                cur.finish()?;
+                Self::NodeSetGroup {
+                    node_id,
+                    parent,
+                    order,
+                    transform,
+                    clip,
+                    opacity,
+                    flags,
+                }
+            }
+            op::NODE_PLACE => {
+                if b.len() != 15 {
+                    return Err(WireError::LengthMismatch {
+                        expected: 15,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let has_parent = cur.read_u8()?;
+                let parent_id = cur.read_u32()?;
+                if has_parent > 1 {
+                    return Err(WireError::InvalidField("has_parent must be 0 or 1"));
+                }
+                let parent = if has_parent == 1 {
+                    Some(parent_id)
+                } else {
+                    None
+                };
+                let order = cur.read_u32()?;
+                cur.finish()?;
+                Self::NodePlace {
+                    node_id,
+                    parent,
+                    order,
+                }
+            }
+            op::NODE_SET_FILL => {
+                if b.len() < 53 {
+                    return Err(WireError::Truncated {
+                        expected: 53,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let rule = cur.read_u8()?;
+                let transform = cur.read_f32_array::<6>()?;
+                let opacity = cur.read_f32()?;
+                let has_clip = cur.read_u8()?;
+                let clip_raw = cur.read_f32_array::<4>()?;
+                if has_clip > 1 {
+                    return Err(WireError::InvalidField("has_clip must be 0 or 1"));
+                }
+                let clip = if has_clip == 1 { Some(clip_raw) } else { None };
+                let paint = FillPaint::decode_from(&mut cur)?;
+
+                let verb_count_u32 = cur.read_u32()?;
+                let verb_count = usize::try_from(verb_count_u32)
+                    .map_err(|_| WireError::Overflow("fill verb_count"))?;
+                if verb_count > MAX_FILL_VERBS {
+                    return Err(WireError::InvalidField(
+                        "fill verb count exceeds MAX_FILL_VERBS",
+                    ));
+                }
+                let verb_slice = cur.read_bytes(verb_count)?;
+                let needed_points = validate_fill_verbs(verb_slice)?;
+
+                let point_count_u32 = cur.read_u32()?;
+                let point_count = usize::try_from(point_count_u32)
+                    .map_err(|_| WireError::Overflow("fill point_count"))?;
+                if point_count > MAX_FILL_POINTS {
+                    return Err(WireError::InvalidField(
+                        "fill point count exceeds MAX_FILL_POINTS",
+                    ));
+                }
+                if point_count != needed_points {
+                    return Err(WireError::InvalidField(
+                        "fill point count does not match path verbs",
+                    ));
+                }
+                let point_bytes = point_count
+                    .checked_mul(8)
+                    .ok_or(WireError::Overflow("fill point bytes"))?;
+                let expected_end = cur
+                    .pos()
+                    .checked_add(point_bytes)
+                    .ok_or(WireError::Overflow("NODE_SET_FILL end"))?;
+                if b.len() != expected_end {
+                    return Err(WireError::LengthMismatch {
+                        expected: expected_end,
+                        actual: b.len(),
+                    });
+                }
+
+                let verbs = verb_slice.to_vec();
+                let mut points = Vec::with_capacity(point_count);
+                for _ in 0..point_count {
+                    let px = cur.read_f32()?;
+                    let py = cur.read_f32()?;
+                    points.push([px, py]);
+                }
+                cur.finish()?;
+                Self::NodeSetFill {
+                    node_id,
+                    rule,
+                    transform,
+                    opacity,
+                    clip,
+                    paint,
+                    verbs,
+                    points,
+                }
+            }
+            op::NODE_SET_FILL_TRANSFORM => {
+                if b.len() != 51 {
+                    return Err(WireError::LengthMismatch {
+                        expected: 51,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let transform = cur.read_f32_array::<6>()?;
+                let opacity = cur.read_f32()?;
+                let has_clip = cur.read_u8()?;
+                let clip_raw = cur.read_f32_array::<4>()?;
+                if has_clip > 1 {
+                    return Err(WireError::InvalidField("has_clip must be 0 or 1"));
+                }
+                let clip = if has_clip == 1 { Some(clip_raw) } else { None };
+                cur.finish()?;
+                Self::NodeSetFillTransform {
+                    node_id,
+                    transform,
+                    opacity,
+                    clip,
+                }
+            }
+            op::NODE_SET_TEXTURE_XF => {
+                if b.len() != 79 {
+                    return Err(WireError::LengthMismatch {
+                        expected: 79,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let slot_id = cur.read_u32()?;
+                let transform = cur.read_f32_array::<6>()?;
+                let w = cur.read_f32()?;
+                let h = cur.read_f32()?;
+                let uv_rect = cur.read_f32_array::<4>()?;
+                let opacity = cur.read_f32()?;
+                let has_clip = cur.read_u8()?;
+                let clip_raw = cur.read_f32_array::<4>()?;
+                if has_clip > 1 {
+                    return Err(WireError::InvalidField("has_clip must be 0 or 1"));
+                }
+                let clip = if has_clip == 1 { Some(clip_raw) } else { None };
+                cur.finish()?;
+                Self::NodeSetTextureXf {
+                    node_id,
+                    slot_id,
+                    transform,
+                    w,
+                    h,
+                    uv_rect,
+                    opacity,
+                    clip,
+                }
+            }
+            op::NODE_SET_TEXT_RUN => {
+                if b.len() < 32 {
+                    return Err(WireError::Truncated {
+                        expected: 32,
+                        actual: b.len(),
+                    });
+                }
+                let mut cur = ByteCursor::new(b);
+                let _op = cur.read_u16()?;
+                let node_id = cur.read_u32()?;
+                let font_id = cur.read_u32()?;
+                let size_px = cur.read_f32()?;
+                let weight = cur.read_u16()?;
+                let x = cur.read_f32()?;
+                let y = cur.read_f32()?;
+                let rgba = cur.read_rgba()?;
+                let text_len_u32 = cur.read_u32()?;
+                let text_len = usize::try_from(text_len_u32)
+                    .map_err(|_| WireError::Overflow("text run text_len"))?;
+                if text_len > MAX_TEXT_RUN_BYTES {
+                    return Err(WireError::InvalidField(
+                        "text exceeds MAX_TEXT_RUN_BYTES",
+                    ));
+                }
+                let expected = 32usize
+                    .checked_add(text_len)
+                    .ok_or(WireError::Overflow("NODE_SET_TEXT_RUN len"))?;
+                if b.len() != expected {
+                    return Err(WireError::LengthMismatch {
+                        expected,
+                        actual: b.len(),
+                    });
+                }
+                let raw = cur.read_bytes(text_len)?;
+                let text_str = std::str::from_utf8(raw).map_err(|_| WireError::InvalidUtf8)?;
+                cur.finish()?;
+                Self::NodeSetTextRun {
+                    node_id,
+                    font_id,
+                    size_px,
+                    weight,
+                    x,
+                    y,
+                    rgba,
+                    text: text_str.to_owned(),
                 }
             }
             _ => return Err(WireError::InvalidField("unsupported SceneOp opcode")),

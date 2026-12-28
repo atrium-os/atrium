@@ -20,7 +20,7 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// The core stops running the thread it runs. The thread goes
-    /// to where it belongs (a queue's tail, or nowhere). A core that
+    /// to where it belongs (its queue, or nowhere). A core that
     /// has a record of its own open counts here and counts for
     /// nothing from then on: it would count only when its call is
     /// over, and the rest of that call is no thread's time, while the
@@ -39,9 +39,15 @@ impl<M: Mem> Kernel<M> {
         // queue. (`charge` also takes a thread out of time out of
         // its queue, `out_of_time`: each alone would do here, and
         // neither is to go because the other is there.)
-        if self.has_record(block)? {
-            self.count_out(core, block)?;
+        let ended = if self.has_record(block)? {
+            self.count_out(core, block)?
+        } else {
+            None
+        };
+        self.left_core(ran.thread)?;
+        match ended {
+            Some(on) => self.turn_ended(on),
+            None => Ok(()),
         }
-        self.left_core(ran.thread)
     }
 }
