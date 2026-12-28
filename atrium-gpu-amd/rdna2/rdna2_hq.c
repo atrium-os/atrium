@@ -71,7 +71,9 @@ hq_wb(const struct rdna2_hq *q)
  * queue programmed right after another queue's reset read back all zero
  * with the select gone to 0 (two clients at once, 2026-12-21).
  *
- * Counted: the first in enters, the last out leaves. hq_mtx held.
+ * Counted: the first in enters, the last out leaves. hq_mtx held. A GPU reset
+ * zeroes the count (rdna2_hq_restore): a caller that drops hq_mtx between its
+ * enter and its leave must not leave once safe_gen has moved.
  */
 int
 rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on)
@@ -1094,6 +1096,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->db_on = false;
 	sc->wptr_poll_on = false;
 	sc->safe_depth = 0;		/* the RLC started afresh */
+	sc->safe_gen++;
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
 	sc->gq_bad = false;

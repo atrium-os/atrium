@@ -457,14 +457,24 @@ gds_get(struct clean_ib *ib, uint32_t from, uint32_t off, uint32_t bytes)
 	ib_put(ib, DMA_DATA_RAW_WAIT | bytes);
 }
 
-/* hq_try 4: hold or let go of safe mode; how deep it was held before. */
+/*
+ * hq_try 4: hold or let go of safe mode; how deep it was held before. *gen is
+ * set on the way in; a GPU reset since then has let go of it already.
+ */
 static u_int
-gds_safe(struct rdna2_softc *sc, bool on)
+gds_safe(struct rdna2_softc *sc, bool on, u_int *gen)
 {
 	u_int depth;
 	int err;
 
 	mtx_lock(&sc->hq_mtx);
+	if (on)
+		*gen = sc->safe_gen;
+	else if (*gen != sc->safe_gen) {
+		mtx_unlock(&sc->hq_mtx);
+		device_printf(sc->dev, "hq_try: a GPU reset ended safe mode\n");
+		return (0);
+	}
 	depth = sc->safe_depth;
 	if ((err = rdna2_rlc_safe_mode(sc, on)) != 0)
 		device_printf(sc->dev, "hq_try: safe mode %s: no answer\n",
@@ -481,7 +491,7 @@ gds_job_run(struct rdna2_softc *sc, struct clean_ib *ib, const char *what)
 	const bool safe = (sc->hq_try & 4) != 0;
 	struct rdna2_hq *q;
 	uint32_t seq;
-	u_int slot, sent = 0, due;
+	u_int slot, sent = 0, due, gen = 0;
 	const char *at = "create";
 	int err;
 
@@ -492,7 +502,7 @@ gds_job_run(struct rdna2_softc *sc, struct clean_ib *ib, const char *what)
 		return (EBUSY);
 	q = malloc(sizeof(*q), M_DEVBUF, M_WAITOK | M_ZERO);
 	if (safe)
-		(void)gds_safe(sc, true);
+		(void)gds_safe(sc, true, &gen);
 	err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
 	    slot / RDNA2_HQ_PIPES);
 	if (err == 0) {
@@ -507,7 +517,7 @@ gds_job_run(struct rdna2_softc *sc, struct clean_ib *ib, const char *what)
 		err = rdna2_hq_wait(sc, q, seq, CLEAN_MS);
 	}
 	if (safe) {
-		due = gds_safe(sc, false);
+		due = gds_safe(sc, false, &gen);
 		device_printf(sc->dev, "hq_try: safe mode depth %u at the "
 		    "submit, %u at the fence\n", sent, due);
 	}
