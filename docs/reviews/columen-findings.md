@@ -7321,7 +7321,7 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   0.57 on 8, 0.11 on 16, and 2.7 and 2.9 ms in two boots on 24, where the guest had every thread the host has.
   So it did not grow with the cores as long as the host had some to spare, and one figure of a boot is mostly how long the host took to run
   the processor that was asked: 0.08 ms was the longest on 3 in earlier boots. What the kernel's own part
-  is, a longest value under a host does not say. Owed: the sum beside the longest, for a mean, and a run on hardware. The rule
+  is, a longest value under a host does not say. The boot line has the sum beside the longest now, for a mean; owed: a run on hardware. The rule
   of C-SC-14 stands either way: a thread owes what its own call waited, also where that was the host's.
 - **Two requests of the scheduler cell (Low, 2026-12-28).** (1) *A read of the pair*, from its review finding
   C-SC-16, built: the fifth word of `SchedContext.Consumed` says 0, 1 or 2. Compared with the model for both
@@ -7339,7 +7339,15 @@ message buffer (`ReadFaults`, `Consumed`, `ReadRegisters`) are put into what the
 holds, so a word too many and a word in another thread's buffer are seen as well; `WriteRegisters` takes them from there
 and what the thread keeps is compared. With that every method there is code for is made by its trap beside
 the model, and the walks say so by name. The time of interrupts is the kernel's own count, since the
-model has no clock for it; the model says who may ask. A caller without a buffer (`NotConfigured`) is the host tests'.
+model has no clock for it; the model says who may ask. A caller without a buffer (`NotConfigured`) is the host tests' at first.
+
+Closed by the reviewer at afdc511ec, with three Lows, all answered: (1) that the interrupts' time is not compared with itself alone
+has its control in the host tests: an interrupt the kernel is made to take 50 counts over is counted as 50, exactly,
+for its core and taken off nobody's budget (`a_thread_that_never_yields_loses_the_core_when_its_budget_ends`). (2) That
+`ReadRegisters` is compared with the area the kernel keeps has its end-to-end check on a boot: the cells'
+`moved-in-a-call-and-all-is-kept`, where a thread that goes on on another core finds its registers as they were. (3)
+Threads without a message buffer ask the four methods that need one in the walk too, by the traps that are wrong
+on purpose, and are told `NotConfigured`.
 
 - **No difference between the kernel and the model was found.**
 - **Plants:** 11 slips in the trap code (one question answered as another, words or places changed over, a register

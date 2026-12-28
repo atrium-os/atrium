@@ -301,6 +301,9 @@ struct Local {
     /// forget what it took away, from when it first let the lock go.
     #[cfg(feature = "test")]
     most_waited: u64,
+    /// All such waits together.
+    #[cfg(feature = "test")]
+    all_waited: u64,
     /// The entries from the program that it made with its flag for
     /// reaching program memory set: calls, faults, interrupts.
     #[cfg(feature = "test")]
@@ -944,6 +947,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     most_zeroed: 0,
                     #[cfg(feature = "test")]
                     most_waited: 0,
+                    #[cfg(feature = "test")]
+                    all_waited: 0,
                     #[cfg(feature = "test")]
                     open: [0; 3],
                     #[cfg(feature = "test")]
@@ -1777,6 +1782,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 most_waited: 0,
                 #[cfg(feature = "test")]
+                all_waited: 0,
+                #[cfg(feature = "test")]
                 open: [0; 3],
                 #[cfg(feature = "test")]
                 expected: None,
@@ -2305,6 +2312,7 @@ fn user(
     if let Some(at) = let_go_at {
         let waited = local.hw.cpu().time().wrapping_sub(at);
         local.most_waited = local.most_waited.max(waited);
+        local.all_waited = local.all_waited.saturating_add(waited);
     }
     if local.hw.broken() == Some(columen_hal::x86_64::Broken::CounterMoved) {
         return Err(MOVED);
@@ -2741,6 +2749,9 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(" times");
             }
             serial.text("\n");
+            serial.text("columen: TEST all those waits together were ");
+            serial.decimal(local.all_waited);
+            serial.text(" counts\n");
         }
         if let Some(endless) = endless {
             serial.text("columen: TEST time without an end is in");

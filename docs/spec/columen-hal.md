@@ -4949,6 +4949,14 @@ Under KVM on a Ryzen 9 9900X (4.4 GHz, load below 1), means over the cells' boot
   whose threads share an address space and so meet no barrier, a switching trap takes
   4.9 µs. The least of one between cells is 9.6 µs. So most of what is left is the kernel's code and data met
   cold after the barrier and another cell, not work done twice.
+- **How much code that is** (counted in the host's rig, at the image's optimisation level,
+  2026-12-28): a call and its answer run 17,000 different instructions in 1,484 cache lines,
+  93 KiB, almost all of them in every round: 46 KiB a switch, where the processor's first
+  instruction cache holds 32. A yield to another thread runs 43 KiB. The 227,000
+  instructions of a round are repeats of these, and repeats are nearly free: remembering
+  proven headers took 13% of them away and 0.5% of the time (C-D8). So the general path is not
+  tuned further for a switch. What makes one cheaper is a path that meets less code: the
+  fast path for `Call` and `ReplyRecv` (kernel spec §5.2), which is the next step.
 - **The storm in the boot test** (`device-interrupt`) made its 512 calls before the
   emulated device had begun to interrupt, once the calls took half as long: five checks
   failed under KVM. The program now begins to measure when the first of the storm's
