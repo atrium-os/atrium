@@ -134,10 +134,12 @@ mv "$G/$(basename "$LOADER_EFI")" "$G/loader.efi"
 # The gate's own additions, in a payload file of their own.
 mkdir -p "$G/zz/etc/atrium/services.d"
 { cat "$ROOT/frescod/etc/services.d/40-atrium-frescod.toml"
-  printf '\n[[exec.env]]\nkey = "FRESCOD_HEADLESS_PNG"\nvalue = "/var/run/atrium/fresco-stats/screen"\n'; } > "$G/zz/etc/atrium/services.d/40-atrium-frescod.toml"
+  printf '\n[[exec.env]]\nkey = "FRESCOD_HEADLESS_PNG"\nvalue = "/var/run/atrium/fresco-stats/screen"\n'
+  # A software machine takes longer than a second from a key press to the app's answer to it.
+  printf '\n[[exec.env]]\nkey = "FRESCOD_TOKEN_LIFE_MS"\nvalue = "15000"\n'; } > "$G/zz/etc/atrium/services.d/40-atrium-frescod.toml"
 tar -xOf "$PAY/base-os.tar" ./etc/atrium/jaild.policy.toml > "$W/image-policy.toml"
-# The picture is the gate's: an installed system's policy doesn't allow the key.
-sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_HEADLESS_PNG",/' "$W/image-policy.toml" > "$G/zz/etc/atrium/jaild.policy.toml"
+# The picture and the longer life of a press are the gate's: an installed system's policy allows neither key.
+sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_HEADLESS_PNG",\n    "FRESCOD_TOKEN_LIFE_MS",/' "$W/image-policy.toml" > "$G/zz/etc/atrium/jaild.policy.toml"
 grep -q FRESCOD_HEADLESS_PNG "$G/zz/etc/atrium/jaild.policy.toml" || { echo "jaild.policy.toml: no place for the gate's key"; exit 1; }
 cp -R "$S" "$G/zz/var/gate/site"
 mkdir -p "$G/zz/var/gate/web/gate.invalid"
@@ -155,6 +157,7 @@ native() {
 native tone "lyra/target/$T/release/lyra-play" 'audio = true\n'
 native mute "lyra/target/$T/release/lyra-play" ''
 native chat "forum-shelf/target/$T/release/praeco-demo" 'graphics = "fresco"\nnotify = true\n'
+native ping "forum-shelf/target/$T/release/praeco-demo" 'notify = true\n'
 native asks "monstrator/target/$T/release/examples/link-probe" 'graphics = "fresco"\nopen-uri = true\nclipboard = true\n'
 echo 'mailto:ana@atlas.example' > "$G/zz/var/gate/native/org.test.asks/link-probe.url"
 native mail "monstrator/target/$T/release/examples/link-probe" 'graphics = "fresco"\nclipboard = true\n' '[[links]]\nschemes = ["mailto"]\n'
@@ -415,7 +418,7 @@ check "and so does the desktop once the program is ended from the bar" "1 yes" "
 check "sound, links, the clipboard and notifications each run in a jail, under accounts of their own" "65016 65017 65038 65039 65019" \
     "$(got 'for p in lyrad choragusd monstratord tabulad praecod; do ps -ax -o uid= -o jid= -o comm= | awk -v p="atrium-$p" "\$2 > 0 && index(p, \$3) == 1 {print \$1; exit}"; done' | tr '\n' ' ' | sed 's/ $//')"
 check "the sound card gets Lyra's mix as it is" "0 1" "$(got 'sysctl -n hw.snd.vchans_enable dev.pcm.0.bitperfect' | tr '\n' ' ' | sed 's/ $//')"
-for a in tone mute chat asks mail; do
+for a in tone mute chat ping asks mail; do
     got "opifex install $P/native/org.test.$a; su -l atrium -c 'portcullis policy grant org.test.$a'" >> "$W/native.log"
 done
 # app NAME: starts it as the person; its output is in $P/NAME.
@@ -426,10 +429,10 @@ app tone; await 60 "! pgrep -qf 'bin/tone' && grep -q 'lyra-play: stream' $P/ton
 # heard: how much of the loudest second of what the card played is a 500 Hz tone.
 heard() { python3 -I - "$W/sound.wav" <<'PY'
 import array, math, sys
-d = open(sys.argv[1], "rb").read()[44:]
-a = array.array("h"); a.frombytes(d[: len(d) // 4 * 4]); left = a[::2]
+d = open(sys.argv[1], "rb").read()
+R, wide = int.from_bytes(d[24:28], "little"), int.from_bytes(d[34:36], "little") // 8
+a = array.array("i" if wide == 4 else "h"); a.frombytes(d[44 : 44 + (len(d) - 44) // (2 * wide) * 2 * wide]); left = a[::2]
 if not left: sys.exit(print("nothing"))
-R = 48000
 best = max((left[i : i + R] for i in range(0, max(1, len(left) - R + 1), R // 4)), key=lambda s: sum(x * x for x in s))
 e = sum(x * x for x in best) or 1; n = len(best)
 c = sum(x * math.cos(2 * math.pi * 500 * i / R) for i, x in enumerate(best)); s = sum(x * math.sin(2 * math.pi * 500 * i / R) for i, x in enumerate(best))
@@ -460,7 +463,7 @@ PY
 settled "$W/toast-before.png"
 app chat; await 90 "grep -q 'chat posted' $P/chat"; sleep 5; picture "$W/toast.png"
 check "an app's notification is shown on its person's screen" yes "$(toast "$W/toast-before.png" "$W/toast.png")"
-pointer "${REPLY_X:-1057}" "${REPLY_Y:-127}"; await 30 "grep -q 'chat raised its window' $P/chat"
+pointer "${REPLY_X:-1057}" "${REPLY_Y:-121}"; await 30 "grep -q 'chat raised its window' $P/chat"
 check "a click on its Reply reaches the app, which may then bring its window forward" "1 1" "$(said chat 'chat heard "reply"') $(said chat 'chat raised its window')"
 got 'pkill -f bin/chat; sleep 2' > /dev/null
 
@@ -514,10 +517,9 @@ signin $OTHER $OPASS > /dev/null
 await 60 "$G; [ \$(parts $OTHER | wc -l) = 4 ]"
 check "a second person signs in beside the first, each with a desktop in jails of their own" "$OTHER same 4 8" \
     "$(got "cat $SEAT") $(got "$G; parts atrium" | cmp -s - "$W/one.log" && echo same) $(got "$G; parts $OTHER | wc -l; { jails atrium; jails $OTHER; } | sort -u | wc -l" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
-settled "$W/two-before.png"; got "rm -f $P/chat"
-app chat; await 90 "grep -q 'chat posted' $P/chat"; sleep 5; picture "$W/two-toast.png"
-check "a notification for the one who is away is not shown to the one in front" "1 no" "$(said chat 'chat posted') $(toast "$W/two-before.png" "$W/two-toast.png")"
-got 'pkill -f bin/chat; sleep 2' > /dev/null
+settled "$W/two-before.png"
+app ping; await 90 "grep -q 'ping exits' $P/ping"; sleep 5; picture "$W/two-toast.png"
+check "a notification for the one who is away is not shown to the one in front" "1 no" "$(said ping 'ping posted') $(toast "$W/two-before.png" "$W/two-toast.png")"
 got "$G; parts $OTHER" > "$W/two-other.log"
 got "$G; kill -9 \$(pids atrium forum-dock)" > /dev/null
 await 30 "grep -q 'forum-dock of atrium.s session ended.*when they are back' /var/log/atrium/atrium-ostiarius.log"
