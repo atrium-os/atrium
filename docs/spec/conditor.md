@@ -361,6 +361,9 @@ FreeBSD's prebuilt packages were not used: their base utilities need CDDL librar
   `snd_driver`, which loads all sound drivers at once. ntp stays out too: its programs link three
   LGPL-only files (`contrib/ntp/sntp/libopts`), so **nothing sets the clock from the network yet**; that is
   `atrium-time`'s job (service-management.md). A module of ours given with `--ko` is not read.
+  Files copied in without compiling (data, scripts, firmware) are not read by it; looked through by hand on
+  2026-12-28: none is copyleft-only, and Intel's Wi-Fi firmware may be passed on unmodified. The image does not
+  carry a collected list of licence texts yet, which a release needs.
   `scripts/freebsd-base-pack-test.sh` shows on made-up files that the check stops where it should.
 - **Signatures.** Every module is signed with KEY, second names (`if_igb.ko -> if_em.ko`) too, since the
   kernel looks for the signature of the name it was asked for. The public half goes into `loader.conf` with
