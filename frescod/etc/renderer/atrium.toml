@@ -1,0 +1,16 @@
+# Fresco's window renderer (docs/spec/fresco-f4-split.md F4b), one jail per
+# client. No capabilities: no network, no GPU or HID node, none of the host's
+# files. Its memory cap covers its windows' frame slots (F3).
+[app]
+id = "org.atrium.fresco.renderer"
+name = "Fresco window renderer"
+version = "1"
+entry = "bin/fresco-renderer"
+
+[resources]
+memory = "512M"
+cpu = 100
+
+[resources.pool]
+weight = 1.0
+floor = "64M"

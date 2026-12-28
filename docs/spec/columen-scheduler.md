@@ -777,3 +777,127 @@ Reviewed on 2026-12-28 without objection. The raw notes of Laminar's boots are i
 
 **Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
 §20; and who is given it.
+
+## 22. The front: a level for who waits for a person (design, 2026-12-28; reviewed; built)
+
+Against the kernel thread's note on a second `SchedContext` (kernel spec §8.4, branch only). Two things are asked to be other there.
+
+**A. Back to the first only when the thread next becomes ready, not when the first is filled.** The note has it go back at once,
+to the tail of the first's level, and then to the tail of the second's when that is used. A thread that always has work is so taken out of its place among the
+shared ones every period, and with a round longer than the period it never comes to the front there: it has less than one that has
+no first at all. In a simulation of one core (`scripts/columen-cells-second.py`; slices of 4 ms, 1 ms in 10 above; it
+is held against no machine), a thread that never waits, in parts of 100, and the 99th of 100 until 3 ms of work is done:
+
+| beside | fair | back when filled | back when next ready | 3 ms: no first | back when filled | back when next ready |
+|---|---|---|---|---|---|---|
+| 1 busy | 50 | 50.0 | 49.9 | 11.0 | 7.0 | 7.0 ms |
+| 2 busy | 33 | **19.7** | 33.2 | 19.0 | 19.4 | 11.0 ms |
+| 3 busy | 25 | **11.4** | 24.9 | 27.0 | 22.8 | 15.0 ms |
+| 8 busy | 11 | 10.0 | 11.1 | 67.1 | 22.9 | 35.1 ms |
+
+Short work (0.2 ms) is done in 0.2 ms with both. Only beside many busy threads is longer work done sooner with the first rule. The
+second rule also needs no place on the timer for the first while the thread is ready on the second, and it is what the level is
+for: the moment after a key, not a tenth of the core for who computes.
+
+- A thread that never waits never comes back to its first. That is meant: it is not one that waits for a person.
+- **A call made on the second stays on the second until its answer,** through every server it goes on to, also when the first is filled
+  meanwhile. The answer makes the caller ready, and there it goes back.
+- It is to be checked in the kernel's own model too, which has the levels and the queues, with "back at the refill" as a planted fault.
+
+**B. The link is made and ended with the `SchedControl`,** not with the write right on the two contexts. An asker has that right on all its
+times. It could tie the first of one to another of its own; `END` of the first then finds it bound to nobody, and by point 8 of the note the
+link stays: the next asker that is given this context would run on the time of the one before. And there has to be a way to
+end the link that names the first alone, since who takes a time back must not have to know the other end. From the review (C-SC-12, Medium):
+the kernel cuts the link itself wherever a context changes hands, so that nothing rests on the scheduler remembering it. `END` revokes both, and
+that has to be enough. Other words for the second (`CHANGE`) are no change of hands: there the link should stay (asked of the kernel thread).
+
+**The class.** `Front`, a fourth: a shared time with a little above it. It has two rows of the books, so two contexts, both the scheduler's.
+
+- The asker says budget and period as for `Shared`; those are the second's. The first is always 1 ms in 10. The asker has a copy
+  of the first alone, binds and lends it as any other, and never sees the second.
+- **It does not give the level.** The first is at the shared level until the app is in front, and with rule A the thread is then an
+  ordinary one. In front the first is at level 3. So to be in front or not is one `SetPriority`, with no budget changed, no link made and nothing to admit.
+- The badge says who may ask for the class; it goes out by the program's signed manifest ("has a window or takes input").
+- `CHANGE` changes the second. `END` takes the time of both away, ends the link, revokes the first and unbinds it, and frees the two rows
+  together. What fails on the way in or out leaves both rows `Ending`, as today.
+
+**Who is in front.** One more call, `FRONT`, with the badge of an asker or nought for nobody. Only a badge with a bit of its own may make it, which
+goes to the compositor. A program cannot make it for itself.
+
+- **The badge, not the number in it** (from the review). To the scheduler an asker is its badge: two cells with one badge share their times and can end each
+  other's already, so the front adds no new way to be taken for another. Only who holds the endpoint without a badge can make one: the root task, which
+  gives every asker another number.
+- **The level is taken from the one before at once,** and given to the new one when a period has gone by since: up to 10 ms at a change of window. So no core has more
+  than one first above the shared level in any period. If nobody had it, it is given at once.
+- **The last change wins.** One that comes within the 10 ms only puts another name in place of the one that waits, and the moment stays. So
+  there is no `LIMIT`, a caller that never stops cannot put it off, and it is given to at most one asker in a period.
+- **Who does it when the moment comes:** the scheduler's own receive ends then (it has a deadline while a change waits), and it runs on its reserve for
+  that; or the next request does it, if one comes first. It is at most one `SetPriority` for each core, and what failed is done again
+  at the next round.
+
+**The limits.** An asker has at most one `Front` time on a core, so on each core at most one first is above the shared level: 10 of 100 parts.
+
+- **Those 10 are set aside on every core, always.** Deadlines have at most 65 less the reserves, not 75. Else either a deadline would be refused because
+  of the window that happens to be in front, or an app would come to the front and be slow because of a deadline. The price is 10 parts
+  for deadlines, also where no window is. The review agrees: to refuse the front on a full core would be seen at every change of window.
+  The 10 is a value the scheduler is started with, for each core, so that a machine for audio can have less on purpose; nought
+  means no `Front` time there.
+- **Deadlines and servers are above and see nothing of it.** Their promise does not change.
+
+**What it does not do:** a front app's other threads are ordinary; two screens with a person each have one front between them; an
+input that a program makes itself is not the compositor's to judge.
+
+**How it is checked.** On a host: the random calls to the books get the class, `FRONT` and failures, and from what the kernel was told alone no
+core has two firsts above the shared level, no link is left on a context that is free, and no deadline is admitted beyond 65. On a boot: a key's
+thread in front beside two busy ones is quick, and slow when another is in front (the control); a thread in front that always has work keeps its fair
+share beside three busy ones, which fails with the note's rule; two changes in one period leave the last one in front, and only that one; an app that calls `FRONT` itself is refused; and a context that was ended
+and given out again has no time but its own.
+
+**Order:** the kernel's note with A and B; the books on a host; then, with the kernel's step, the rest.
+
+**The kernel's answer** (its spec §8.4, on `main` as `14569b32a`): A and B are in. In one point it differs from A: a server that has the caller's pair and becomes ready after a wait of its
+own goes to the first if that has time, like anybody. Nothing here speaks against it.
+
+**As built** (`columen/cells/scheduler`, on the kernel's `SchedControl.SetSecond`).
+
+- **The pair is made last,** after both have their words and levels, since the kernel ends it when a first that nobody has gets words. It ends
+  it too when the first is unbound, when either gets a budget of nought, and when the last thread that had it goes. So `END` has no call for it.
+- **A `Front` time is for one thread.** Whoever has it can unbind it, or end the cell it ran, and then has the small budget alone. `CHANGE` makes the pair
+  again; otherwise the time is ended and another asked for. Whether it is still a pair is asked and not read from an error with several meanings (review finding
+  C-SC-16, Medium, closed): `SetSecond` that would end what the *second* is the first of answers `BadArgument` for a context that is some first's second, and nothing for one
+  that is not. It is asked of the second alone: of a first the same call would end the pair, which the tests watch for after every call (planted). A read of the link would be the cleaner
+  question; the ABI has none, and it is asked of the kernel thread (Low). Only the scheduler makes pairs, so it is this one's. A pair that cannot be made is `FAILED`.
+- **A thread that is late and catches up does not wait,** so it goes on with its second until it is ready again after a real wait.
+- **What a change of front costs the reserve** (review). At most one level is told for each `Front` time of one asker: one for each core, and
+  never more than 32, since there are 64 contexts and each takes two. One go tells 16 at most and what is left comes a period later or with the next
+  request. By the rule of §15 the reserve has 500 less 150 = 350 us for one call; 16 at 5 us, an estimate from the measured system calls, are 80. So
+  it holds for as many cores as there can be (64); a change on more than 16 takes a period longer for each step.
+- **Nobody has a way to a context before its level is told,** which the tests assert after every call. An `ASK` that fails gives nothing out; a
+  `CHANGE` that fails leaves a time that can only be ended, and the books count the heavier of both levels until then.
+- **The deadlines of a core have 75 less its reserves less 10.** Before it was the smaller of 75 and what the reserves leave. That is
+  35 on the first core, where the three servers' reserves are 30, and 65 on every other; it was 70 and 75.
+  The old rule did not keep the limit of §20 (found while building, C-SC-13, fixed). A deadline on any core goes to
+  the one with the most room, so the first is the last to be used. **Owed, a step of its own:** the reserves on different cores (from the review), so that no core
+  carries all three servers' worst cases. A server that falls back to its reserve then goes on on another core than its callers, which has to be measured first.
+- A `Front` time counts as two of the times an asker may have. When it is ended, its first rests for a period, or its asker would
+  have another whole budget by asking again.
+- A time that is asked for by who is in front is up from the start.
+- A level the kernel did not take is told again at the next request, or after a period. Nobody is put up before all others are down, and the period
+  that is waited for begins then.
+- **What is set aside is a number for each core** and not a count of times: ten askers that could be in front on one core take nothing from its deadlines, and neither
+  does the one that is.
+- **Tests:** 11 more on a host. After every call each core is looked at from what the kernel was told: no second budget above the shared level within
+  a period, no pair in which one is free, no copy of a second, deadlines within what is left. 60 runs of 600 random calls with failures.
+- **On a boot,** 3 checks more, 147 of 147 in all, and 12 more boots of 12: a cell that always has work goes on past its small budget; nobody puts itself in front; and a quarter of
+  a millisecond of work every 20 ms, beside the root task, which always has work, is done within the period in front (4 to 12 ms at most in the software
+  machine, where one step of the loader takes milliseconds) and more than 300 ms late while another is in front. The level comes a period after it is said, with
+  no other call, so the receive with a deadline is in it.
+- **Open observation (2026-12-28), not explained:** in one of 27 boots in the software machine `deadline-is-kept-beside-busy-ones` failed: 3 of 16 periods missed, 32 ms at most out of 20.
+  A boot beside it had a delay of 28 ms in another check, so a stall of the host is likely and not proved. The check stays strict and is repeated under KVM.
+- **Planted faults:** 33, all found: 30 on the host, and 4 on a boot, one of them on both (it waits for ever; a wait that ends is taken for a failure; no pair;
+  a level that is no higher).
+- **The check takes the best of three tries.** In the software machine about one try in fifteen misses. Timed inside the scheduler: it wakes when it should, and its reserve then runs dry
+  while it tells the level, once as a rule and five times in the worst (80 ms). Everything takes some twenty times as long there. On a real processor
+  it is owed with the next run there, with one try, and the boot says how often the reserve ran dry meanwhile: if it does once, the sum above is wrong and the reserve too small.
+- The boot's check that a number is given only once asked for less than the least budget, so it was refused
+  for that and proved nothing; repaired. A share beside two busy threads is checked in the kernel's own tests and not on a boot here.

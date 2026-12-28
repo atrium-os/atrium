@@ -887,6 +887,8 @@ pub fn render_rc_conf(
 /// rc.conf name each is enabled by. `build-live-installer.sh` puts all of them
 /// in the base payload or none.
 pub const APP_PLATFORM_SERVICES: &[(&str, &str)] = &[
+    // The services' accounts and folders, at every boot (platform/README.md).
+    ("atrium-platform", "atrium_platform"),
     ("atrium-jaild", "atrium_jaild"),
     ("atrium-dispensatord", "atrium_dispensatord"),
     ("atrium-volumes", "atrium_volumes"),
@@ -895,10 +897,15 @@ pub const APP_PLATFORM_SERVICES: &[(&str, &str)] = &[
     ("atrium-opifexd", "atrium_opifexd"),
 ];
 
-/// Accounts the app platform's daemons drop to: `(name, uid, comment)`.
-/// The uids are the ones `etc/jaild.policy.toml` and the daemons name.
-pub const APP_PLATFORM_ACCOUNTS: &[(&str, &str, &str)] =
-    &[("_volumes-vk", "65053", "atrium-volumes folder keys")];
+/// What the login screen and the network need besides, listed the same way:
+/// the starter of the jailed services in `/etc/atrium/services.d` (display,
+/// input, secrets, login), the network, and the console's keyboard.
+pub const LOGIN_SCREEN_SERVICES: &[(&str, &str)] = &[
+    ("atrium-portcullisd-bootstrap", "atrium_portcullisd_bootstrap"),
+    ("atrium-net", "atrium_net"),
+    ("atrium-netconf", "atrium_netconf"),
+    ("atrium_tactus_console", "atrium_tactus_console"),
+];
 
 /// What the unpacked base carries that `/etc/rc.conf` has to turn on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -906,6 +913,8 @@ pub struct BaseParts {
     pub devfs_rules: bool,
     /// jaild and the services that install and start apps.
     pub app_platform: bool,
+    /// Display, input, secrets, login and network.
+    pub login_screen: bool,
     pub pf_rules: bool,
     /// `hospes_trap.ko`: Windows apps and Hospes start only while it is loaded.
     pub hospes_trap: bool,
@@ -915,17 +924,23 @@ pub struct BaseParts {
 /// services is refused: it would boot and then fail every app launch.
 fn base_parts(ops: &dyn SystemOps, root: &Path) -> Result<BaseParts, String> {
     let rc_d = root.join("usr/local/etc/rc.d");
-    let missing: Vec<&str> = APP_PLATFORM_SERVICES
-        .iter()
-        .map(|(script, _)| *script)
-        .filter(|script| !ops.path_exists(&rc_d.join(script)))
-        .collect();
-    if !missing.is_empty() && missing.len() != APP_PLATFORM_SERVICES.len() {
-        return Err(format!("the base payload has an incomplete app platform, without: {}", missing.join(", ")));
+    let all_or_none = |what: &str, services: &[(&str, &str)]| -> Result<bool, String> {
+        let missing: Vec<&str> =
+            services.iter().map(|(script, _)| *script).filter(|script| !ops.path_exists(&rc_d.join(script))).collect();
+        if !missing.is_empty() && missing.len() != services.len() {
+            return Err(format!("the base payload has an incomplete {what}, without: {}", missing.join(", ")));
+        }
+        Ok(missing.is_empty())
+    };
+    let app_platform = all_or_none("app platform", APP_PLATFORM_SERVICES)?;
+    let login_screen = all_or_none("login screen", LOGIN_SCREEN_SERVICES)?;
+    if login_screen && !app_platform {
+        return Err("the base payload has a login screen but no app platform to start it".into());
     }
     Ok(BaseParts {
         devfs_rules: ops.path_exists(&root.join("usr/local/etc/atrium/devfs.rules")),
-        app_platform: missing.is_empty(),
+        app_platform,
+        login_screen,
         pf_rules: ops.path_exists(&root.join("usr/local/etc/atrium/pf.conf")),
         hospes_trap: ops.path_exists(&root.join("boot/kernel/hospes_trap.ko")),
     })
@@ -940,6 +955,9 @@ fn app_platform_modules(parts: BaseParts) -> Vec<&'static str> {
     }
     if parts.hospes_trap {
         m.push("hospes_trap");
+    }
+    if parts.login_screen {
+        m.push("hidraw");
     }
     m
 }
@@ -1021,31 +1039,14 @@ pub fn render_base_parts_rc(parts: BaseParts) -> String {
             out.push_str(&format!("{name}_enable=\"YES\"\n"));
         }
     }
-    out
-}
-
-/// The app platform's accounts, in the installed system's own user database.
-fn add_platform_accounts(ops: &dyn SystemOps, root: &Path) -> Result<(), String> {
-    let passwd = ops
-        .read_file_optional(&root.join("etc/master.passwd"))?
-        .ok_or("the base payload has an app platform but no /etc/master.passwd")?;
-    let etc = root.join("etc");
-    let etc_s = etc.to_str().ok_or("non-UTF8 etc path")?;
-    for (name, uid, comment) in APP_PLATFORM_ACCOUNTS {
-        // The daemons know the account by its uid: under another one the
-        // folder keys would belong to whoever has 65053.
-        if let Some(line) = passwd.lines().find(|l| l.split(':').next() == Some(name)) {
-            if line.split(':').nth(2) != Some(uid) {
-                return Err(format!("the base payload has an account {name} whose uid is not {uid}"));
-            }
-            continue;
+    if parts.login_screen {
+        for (_, name) in LOGIN_SCREEN_SERVICES {
+            out.push_str(&format!("{name}_enable=\"YES\"\n"));
         }
-        ops.run_cmd(
-            "/usr/sbin/pw",
-            &["-V", etc_s, "useradd", name, "-u", uid, "-d", "/nonexistent", "-s", "/usr/sbin/nologin", "-c", comment],
-        )?;
+        // The resolver atrium-net sets, and the keyboards and mice Tactus reads.
+        out.push_str("local_unbound_enable=\"YES\"\nkld_list=\"${kld_list} hidraw\"\n");
     }
-    Ok(())
+    out
 }
 
 pub fn render_loader_conf(validation: &PlanValidation, dev: &str) -> String {
@@ -1783,9 +1784,6 @@ where
         check_no_empty_password(ops, &stage_dir)?;
         let parts = base_parts(ops, &stage_dir)?;
         rc_conf.push_str(&render_base_parts_rc(parts));
-        if parts.app_platform {
-            add_platform_accounts(ops, &stage_dir)?;
-        }
         ops.write_file_atomic(&stage_dir.join("etc/rc.conf"), rc_conf.as_bytes(), 0o644)?;
 
         // Write /boot/loader.conf (preserve allowlisted base boot-trust/console tunables + Tessera root)
@@ -3455,6 +3453,7 @@ mod tests {
     }
 
     const PLATFORM_SCRIPTS: &[&str] = &[
+        "usr/local/etc/rc.d/atrium-platform",
         "usr/local/etc/rc.d/atrium-jaild",
         "usr/local/etc/rc.d/atrium-dispensatord",
         "usr/local/etc/rc.d/atrium-volumes",
@@ -3462,16 +3461,6 @@ mod tests {
         "usr/local/etc/rc.d/portcullisd",
         "usr/local/etc/rc.d/atrium-opifexd",
     ];
-
-    fn pw_calls(ops: &MockSystemOps) -> Vec<Vec<String>> {
-        ops.recorded_ops()
-            .into_iter()
-            .filter_map(|op| match op {
-                RecordedOp::Cmd(p, args) if p == "/usr/sbin/pw" => Some(args),
-                _ => None,
-            })
-            .collect()
-    }
 
     #[test]
     fn a_base_with_the_app_platform_starts_it_at_boot() {
@@ -3501,28 +3490,32 @@ mod tests {
         let loader = ops.written_file("boot/loader.conf").unwrap();
         assert!(loader.contains("kern.racct.enable=\"1\"\n"));
         assert!(!loader.contains("hospes_trap"), "the module is loaded where its signature is checked");
-        let pw = pw_calls(&ops);
-        assert_eq!(pw.len(), 1);
-        assert_eq!(pw[0][..5], ["-V", "/mock/stage/root-0/etc", "useradd", "_volumes-vk", "-u"]);
-        assert_eq!(pw[0][5], "65053");
     }
 
     #[test]
-    fn an_account_the_base_already_has_is_kept() {
-        let (r, ops) = install_with_base(PLATFORM_SCRIPTS, Some("_volumes-vk:*:65053:65053::0:0::/nonexistent:/usr/sbin/nologin\n"));
+    fn a_base_with_the_login_screen_starts_it_at_boot() {
+        let login: Vec<String> = LOGIN_SCREEN_SERVICES.iter().map(|(f, _)| format!("usr/local/etc/rc.d/{f}")).collect();
+        let mut paths = PLATFORM_SCRIPTS.to_vec();
+        paths.extend(login.iter().map(String::as_str));
+        let (r, ops) = install_with_base(&paths, None);
         r.unwrap();
-        assert!(pw_calls(&ops).is_empty());
-        // No module and no pf rules in this base: neither is turned on.
         let rc = ops.written_file("etc/rc.conf").unwrap();
-        assert!(!rc.contains("kld_list") && !rc.contains("pf_enable"));
-    }
-
-    #[test]
-    fn an_account_with_another_uid_stops_the_install() {
-        for entry in ["_volumes-vk:*:1001:65053::0:0::/:/sbin/nologin\n", "_volumes-vk\n"] {
-            let (r, ops) = install_with_base(PLATFORM_SCRIPTS, Some(entry));
-            assert!(r.unwrap_err().message.contains("whose uid is not 65053"));
-            assert!(pw_calls(&ops).is_empty() && !ops.touched_esp_or_nvram());
+        for line in [
+            "atrium_platform_enable=\"YES\"",
+            "atrium_portcullisd_bootstrap_enable=\"YES\"",
+            "atrium_net_enable=\"YES\"",
+            "atrium_netconf_enable=\"YES\"",
+            "atrium_tactus_console_enable=\"YES\"",
+            "local_unbound_enable=\"YES\"",
+            "kld_list=\"${kld_list} hidraw\"",
+        ] {
+            assert_eq!(rc.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+        // Half of it, or without what starts it: refused before the disk boots.
+        for bad in [&paths[..paths.len() - 1], &paths[PLATFORM_SCRIPTS.len()..]] {
+            let (r, ops) = install_with_base(bad, None);
+            assert!(r.unwrap_err().message.contains("login screen"));
+            assert!(!ops.touched_esp_or_nvram());
         }
     }
 
@@ -3541,13 +3534,12 @@ mod tests {
         let rc = ops.written_file("etc/rc.conf").unwrap();
         assert!(!rc.contains("jaild") && !rc.contains("opifexd") && !rc.contains("kld_list"));
         assert!(!ops.written_file("boot/loader.conf").unwrap().contains("racct"));
-        assert!(pw_calls(&ops).is_empty());
     }
 
     #[test]
     fn a_base_that_wants_signed_modules_must_carry_the_signatures_apps_need() {
         let root = Path::new("/mock/stage/root-0");
-        let parts = BaseParts { devfs_rules: true, app_platform: true, pf_rules: true, hospes_trap: true };
+        let parts = BaseParts { devfs_rules: true, app_platform: true, pf_rules: true, hospes_trap: true, login_screen: false };
         let want = "kern.kld.require_sig=\"1\"\n";
         let kos = ["nullfs", "pf", "hospes_trap"]; // unionfs built into the kernel
         let bare = kos.iter().fold(MockSystemOps::new(), |o, m| o.with_existing_path(format!("boot/kernel/{m}.ko")));
@@ -3585,13 +3577,10 @@ mod tests {
     }
 
     #[test]
-    fn half_an_app_platform_or_no_user_database_stops_the_install_before_the_esp() {
-        let (r, ops) = install_with_base(&PLATFORM_SCRIPTS[..5], Some("root:*:0:0::0:0::/root:/bin/sh\n"));
+    fn half_an_app_platform_stops_the_install_before_the_esp() {
+        let (r, ops) = install_with_base(&PLATFORM_SCRIPTS[..6], Some("root:*:0:0::0:0::/root:/bin/sh\n"));
         let e = r.unwrap_err();
         assert!(e.message.contains("atrium-opifexd"), "{}", e.message);
-        assert!(!ops.touched_esp_or_nvram());
-        let (r, ops) = install_with_base(PLATFORM_SCRIPTS, None);
-        assert!(r.unwrap_err().message.contains("master.passwd"));
         assert!(!ops.touched_esp_or_nvram());
     }
 

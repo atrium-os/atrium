@@ -25,6 +25,8 @@ pub enum ClientError {
     Io(io::Error),
     /// arcad answered with this status.
     Refused(u8),
+    /// Too many wrong passcodes in a row: none is looked at for this long.
+    TooManyGuesses(Duration),
     Derive,
 }
 
@@ -47,7 +49,12 @@ impl VestibulumLink {
         let mut s = UnixStream::connect(&self.socket)?;
         s.set_read_timeout(Some(Duration::from_secs(10)))?;
         proto::write_request(&mut s, opc, body)?;
-        Ok(proto::read_reply(&mut s)?)
+        let (st, b) = proto::read_reply(&mut s)?;
+        if st == status::TOO_MANY_GUESSES {
+            let secs = Reader::new(b.as_ref()).u32().unwrap_or(0);
+            return Err(ClientError::TooManyGuesses(Duration::from_secs(secs.into())));
+        }
+        Ok((st, b))
     }
 
     fn user_body(user: &str) -> Vec<u8> {
@@ -99,6 +106,31 @@ impl VestibulumLink {
                 status::OK => Ok(Unlocked::Created),
                 st => Err(ClientError::Refused(st)),
             },
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Whether `user` has a store.
+    pub fn has_store(&self, user: &str) -> Result<bool, ClientError> {
+        match self.call(op::V_VERIFY, &Self::user_body(user))?.0 {
+            status::OK => Ok(true),
+            status::NO_STORE => Ok(false),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Whether `passcode` is `user`'s, for a person who has a store: `Ok(None)`
+    /// says they have none. Unlocks nothing.
+    pub fn verify(&self, user: &str, passcode: &[u8]) -> Result<Option<bool>, ClientError> {
+        if !self.has_store(user)? {
+            return Ok(None);
+        }
+        let root = self.derive_user_auth(user, passcode)?;
+        let req = Self::user_key_body(user, root.as_bytes(), None)?;
+        match self.call(op::V_VERIFY, req.as_ref())?.0 {
+            status::OK => Ok(Some(true)),
+            status::WRONG_ROOT => Ok(Some(false)),
+            status::NO_STORE => Ok(None),
             st => Err(ClientError::Refused(st)),
         }
     }

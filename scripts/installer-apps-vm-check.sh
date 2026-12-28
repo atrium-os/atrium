@@ -1,7 +1,9 @@
 #!/bin/sh
-# installer-apps-vm-check.sh: an installed Atrium runs Windows apps with
-# nothing loaded or started by hand (docs/spec/conditor.md §5.6,
-# docs/spec/peregrinus.md §10.20).
+# installer-apps-vm-check.sh: an installed Atrium comes up to its login screen
+# with a network address, lets its person choose a passcode and sign in with it,
+# and runs Windows apps, with nothing loaded or started by hand
+# (docs/spec/conditor.md §5.6-§5.8, §6.2, docs/spec/peregrinus.md §10.20). What
+# a person does there is typed on an emulated USB keyboard.
 #
 # The image builder makes the base payload, conditord installs it on an empty
 # disk, that disk boots alone, and a Windows program starts on it. The kernel
@@ -12,9 +14,10 @@
 #
 # It starts and stops its own two guests on cloud-vm.sh's disk: none may be
 # running. Needs, built for x86_64-unknown-freebsd (release):
-#   conditor, atrium-oobe, portcullis, dispensator, frescod, atrium-tessera/rs
-#   tools, peregrinus launch and libperegrinus.so; for the host: atrium-klp,
-#   HOST_OPIFEX and HOST_PACK (opifex, peregrinus-pack); tessera_fs.ko
+#   conditor, atrium-oobe, portcullis, dispensator, frescod, vestibulum,
+#   tactus, arca/arcad, atrium-net, atrium-tessera/rs tools, peregrinus launch and libperegrinus.so; for the host: atrium-klp,
+#   HOST_OPIFEX and HOST_PACK (opifex, peregrinus-pack), HOST_SEED
+#   (fresco-compute's seed_kernels example); tessera_fs.ko
 #   (tessera-kmod-rust.sh), hospes_trap.ko (hospes-kmod.sh), KSIG_KO (its Rust
 #   part built with atrium-ksig/.cargo/config.toml's flags: an RUSTFLAGS in the
 #   environment, even an empty one, replaces them and the module does not link),
@@ -25,14 +28,13 @@
 #   WINGUI     the window program of peregrinus-window-vm-check.sh
 #
 # Nothing of the installed system comes from the guest that installs it. What
-# the check adds to the image, as its own payload file: a serial console, ssh
-# and a network address to look inside, `plain_app_data = true` (no person logs in here, so
-# no key group is open), and a catalog with throwaway keys. The desktop is
-# not part of the image yet: frescod, which is, is started by the check.
+# the check adds to the image, as its own payload file: a serial console and
+# ssh to look inside, a catalog with throwaway keys, and one line that makes
+# frescod draw to a picture: a software machine has no display.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 19
+gate_begin installer-apps 32
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -41,6 +43,8 @@ V="$ROOT/scripts/vssh"
 T=x86_64-unknown-freebsd
 VMDIR="${VMDIR:-$HOME/atrium-vm-amd64}"; export VMDIR
 HOST_OPIFEX="${HOST_OPIFEX:-$ROOT/portcullis/target/release/opifex}"
+HOST_SEED="${HOST_SEED:-$ROOT/fresco-compute/target/release/examples/seed_kernels}"
+RENDERER="$ROOT/frescod/target/$T/release/fresco-renderer"
 HOST_PACK="${HOST_PACK:-$ROOT/peregrinus/peregrinus-pack/target/release/peregrinus-pack}"
 KLP="${KLP:-$ROOT/atrium-klp/target/release/atrium-klp}"
 TRAP_KO="${HOSPES_TRAP_KO:-$ROOT/hospes/kmod/out/amd64-ATRIUM-NODEBUG/hospes_trap.ko}"
@@ -50,7 +54,7 @@ PLIB="${PEREGRINUS_LIB_DIR:-$ROOT/peregrinus/peregrinus-runtime/target/$T/releas
 LAUNCH="$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch"
 CB="$ROOT/conditor/target/$T/release"
 TB="$ROOT/atrium-tessera/rs/target/$T/release"
-for f in "$HOST_OPIFEX" "$HOST_PACK" "$KLP" "$TRAP_KO" "$TESSERA_KO" "$KSIG_KO" "$LOADER_EFI" "$PLIB" "$LAUNCH" \
+for f in "$HOST_OPIFEX" "$HOST_PACK" "$HOST_SEED" "$RENDERER" "$KLP" "$TRAP_KO" "$TESSERA_KO" "$KSIG_KO" "$LOADER_EFI" "$PLIB" "$LAUNCH" \
          "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$WINRAWSYS" "$WINGUI"; do
     [ -f "$f" ] || gate_abort "missing $f"
 done
@@ -94,8 +98,11 @@ S="$W/site"
 cp "$S/root.toml" "$W/trust/root.toml"
 openssl ec -in "$W/k/platform" -pubout -out "$W/trust/publishers/installer-gate.pem" 2>/dev/null
 
+HOST_OPIFEX="$HOST_OPIFEX" HOST_SEED="$HOST_SEED" sh "$ROOT/scripts/fresco-renderer-image-bundle.sh" \
+    amd64 "$RENDERER" "$W/k/platform" "$W/fr" > "$W/renderer.log" 2>&1 || gate_abort "the renderer's bundle: $(tail -1 "$W/renderer.log")"
 HOSPES_TRAP_KO="$W/ko/hospes_trap.ko" sh "$ROOT/scripts/build-live-installer.sh" --arch amd64 --stage-only \
-    --stage-dir "$W/live" --loader "$LOADER_EFI" --trust-dir "$W/trust" --freebsd-base "$W/freebsd.tar" > "$W/image.log" 2>&1 \
+    --stage-dir "$W/live" --loader "$LOADER_EFI" --trust-dir "$W/trust" --freebsd-base "$W/freebsd.tar" \
+    --bundle "$W/fr/org.atrium.fresco.renderer" > "$W/image.log" 2>&1 \
     || gate_abort "the image builder: $(tail -2 "$W/image.log" | tr '\n' ' ')"
 PAY="$W/live/root/atrium/install-payload"
 B="$PAY/base-os.tar"
@@ -104,7 +111,8 @@ check "the image carries FreeBSD, and none of the parts under licences we do not
     "$(grep -c '^freebsd_base=00-freebsd.tar$' "$W/live/STAGING_SUMMARY.txt") $(grep -Ec '/(zfs|zpool|dtrace|libzfs[^/]*|libctf[^/]*|libnvpair[^/]*|opensolaris\.ko|zfs\.ko|dtrace\.ko)$' "$W/btoc")"
 check "every module in it is signed, and no account has an empty password" "yes 0" \
     "$([ "$(grep -c '\.ko$' "$W/btoc")" -gt 100 ] && [ "$(grep -c '\.ko$' "$W/btoc")" = "$(grep -c '\.ko\.sig$' "$W/btoc")" ] && echo yes) $(tar -xOf "$PAY/00-freebsd.tar" ./etc/master.passwd | grep -v '^#' | awk -F: '$2 == ""' | wc -l | tr -d ' ')"
-check "the image carries the whole app platform" 1 "$(grep -c '^app_platform=staged$' "$W/live/STAGING_SUMMARY.txt")"
+check "the image carries the whole app platform and the login screen" "1 1" \
+    "$(grep -c '^app_platform=staged$' "$W/live/STAGING_SUMMARY.txt") $(grep -c '^login_screen=staged$' "$W/live/STAGING_SUMMARY.txt")"
 tar -tvf "$B" > "$W/toc" 2>/dev/null
 check "every file in it belongs to root" 0 "$(awk '$2 != "root/wheel"' "$W/toc" | wc -l | tr -d ' ')"
 check "it holds the trap module, its signature, and no setting for unencrypted app data" "1 1 0" \
@@ -116,13 +124,18 @@ cp "$PAY/00-freebsd.tar" "$PAY/base-os.tar" "$PAY/MANIFEST.sha256" "$G/pay/"
 cp "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$LOADER_EFI" "$TESSERA_KO" "$G/"
 mv "$G/$(basename "$LOADER_EFI")" "$G/loader.efi"
 # The gate's own additions, in a payload file of their own.
-{ printf 'plain_app_data = true\n'; cat "$ROOT/etc/volumes.policy.toml"; } > "$G/zz/etc/atrium/volumes.policy.toml"
+mkdir -p "$G/zz/etc/atrium/services.d"
+{ cat "$ROOT/frescod/etc/services.d/40-atrium-frescod.toml"
+  printf '\n[[exec.env]]\nkey = "FRESCOD_HEADLESS_PNG"\nvalue = "/var/run/atrium/fresco-stats/screen"\n'; } > "$G/zz/etc/atrium/services.d/40-atrium-frescod.toml"
+tar -xOf "$PAY/base-os.tar" ./etc/atrium/jaild.policy.toml > "$W/image-policy.toml"
+# The picture is the gate's: an installed system's policy doesn't allow the key.
+sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_HEADLESS_PNG",/' "$W/image-policy.toml" > "$G/zz/etc/atrium/jaild.policy.toml"
+grep -q FRESCOD_HEADLESS_PNG "$G/zz/etc/atrium/jaild.policy.toml" || { echo "jaild.policy.toml: no place for the gate's key"; exit 1; }
 cp -R "$S" "$G/zz/var/gate/site"
 mkdir -p "$G/zz/var/gate/web/gate.invalid"
 cp "$W/rt.insula" "$W/wg.insula" "$W/wr.insula" "$G/zz/var/gate/web/gate.invalid/"
 cp "$ROOT/portcullis/target/$T/release/opifex-fetch" "$G/zz/var/gate/opifex-fetch"; chmod 755 "$G/zz/var/gate/opifex-fetch"
 cat > "$G/zz/etc/rc.conf.local" <<'RC'
-ifconfig_vtnet0="DHCP"
 sshd_enable="YES"
 atrium_opifexd_env="OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none OPIFEX_FETCH='/var/gate/opifex-fetch --dir /var/gate/web'"
 RC
@@ -170,7 +183,7 @@ grep -q '^INSTALL_RC=0' "$W/install.log" || { got 'cat /mnt/ia/install.log /mnt/
 VAAHANA_EXTRA="--disk $DISK" vm down
 
 # ── 3. Start from that disk alone; nothing is loaded or started by hand ─────
-VAAHANA_DISK="$DISK" vm up
+VAAHANA_EXTRA="--xhci --usb hid:kbd" VAAHANA_DISK="$DISK" vm up
 check "the installed system starts from its own disk" "tessera /boot/kernel/kernel 1" \
     "$(got 'echo $(mount -p | awk "\$2 == \"/\" {print \$3}") $(sysctl -n kern.bootfile) $(sysctl -n kern.kld.require_sig)')"
 got 'cat /etc/rc.conf /boot/loader.conf; kldstat; service -e; dmesg | tail -50; cat /var/log/atrium/*.log' > "$W/system.log"
@@ -179,36 +192,104 @@ check "the app services run" "0 0 0 0 0 0" \
     "$(got 'for s in atrium-jaild atrium-dispensatord atrium-volumes atrium-portcullisd-daemon portcullisd atrium-opifexd; do service $s status >/dev/null 2>&1; printf "%s " $?; done' | sed 's/ $//')"
 check "the kernel holds the device rules of app jails and of the secret store" "yes yes" \
     "$(got 'for r in 22 32; do [ -n "$(devfs rule -s $r show)" ] && echo yes || echo no; done' | tr '\n' ' ' | sed 's/ $//')"
-check "the installer made the account the volume service hands its keys to" 65053 "$(got 'id -u _volumes-vk')"
+check "the services' accounts are there, under the numbers the services know" 0 \
+    "$(got 'while read -r n u _; do case "$n" in ""|"#"*) continue ;; esac; [ "$(id -u "$n" 2>/dev/null)" = "$u" ] || echo "$n"; done < /usr/local/share/atrium/platform/accounts | wc -l' | tr -d ' ')"
 check "memory limits of apps can be enforced" "1 1" \
     "$(got 'sysctl -n kern.racct.enable') $(got 'grep -c "^allow_rctl = true" /etc/atrium/jaild.policy.toml')"
 check "the network rules that keep apps from the host are loaded" 1 "$(got 'pfctl -s rules 2>/dev/null | grep -c "block drop in quick on atrium inet from any to (self)"')"
+
+# Types on the guest's USB keyboard: key names, or text:... for a word.
+keys() { python3 -I - "$VMDIR/ctl.sock" "$@" <<'PY'
+import socket, sys, time
+def key(k):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1])
+    s.sendall(f"sendkey {k}\n".encode()); a = s.recv(200); s.close()
+    if not a.startswith(b"ok"): sys.exit(f"sendkey {k}: {a!r}")
+    time.sleep(0.15)
+for a in sys.argv[2:]:
+    for c in a[5:] if a.startswith("text:") else [a]:
+        key({"-": "minus"}.get(c, "shift-" + c.lower() if len(c) == 1 and c.isupper() else c))
+PY
+}
+# shown FILE: the picture has text and fields in its middle.
+shown() { python3 -I - "$1" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("L"); w, h = im.size
+lo, hi = im.crop((w // 4, h // 5, 3 * w // 4, 4 * h // 5)).getextrema()
+print("yes" if hi - lo > 100 else "no")
+PY
+}
+picture() { "$V" 'cat /var/run/atrium/fresco-stats/screen.png' > "$1" 2>/dev/null; }
+# await SECONDS CONDITION: in the guest.
+await() { got "i=0; while [ \$i -lt $1 ] && ! { $2; }; do sleep 1; i=\$((i+1)); done; sleep 5"; }
+
+# The first start: the person's passcode. A software machine needs a while.
+FIRST='ps -ax -o uid= -o jid= -o command= | awk "\$1 == 50093 && \$2 > 0 && /atrium-oobe --first-boot/" | wc -l | tr -d " "'
+await 90 "[ \$($FIRST) = 1 ] && [ -s /var/run/atrium/fresco-stats/screen.png ]"
+picture "$W/passcode.png"
+check "the first start opens the passcode screen by itself, and no login screen before it" "1 0 yes" \
+    "$(got "$FIRST") $(got 'pgrep -x vestibulum | wc -l' | tr -d ' ') $(shown "$W/passcode.png")"
+PASS=Marble-Lantern-42
+keys "text:$PASS" tab "text:$PASS" tab ret; sleep 6
+# The recovery key: show it, past Copy, Save and Print to the box, Finish.
+keys tab ret; sleep 4; picture "$W/recovery.png"
+keys tab tab tab tab spc tab tab ret
+await 60 'pgrep -qx vestibulum'
+check "the passcode makes the person's store, and it is the only one: the system account has none" "yes gone *" \
+    "$(got '[ -s /var/db/arca/users/atrium/header ] && echo yes; [ -e /var/db/atrium/oobe/oobe-pending.toml ] || echo gone; pw usershow atrium | cut -d: -f2' | tr '\n' ' ' | sed 's/ $//')"
+
+got 'cat /var/log/atrium/portcullisd-bootstrap.log /var/log/portcullisd.log /var/log/atrium/platform.log /var/log/atrium/atrium-ostiarius.log; ps -axo uid,jid,command; jls; ifconfig; cat /etc/resolv.conf /var/log/atrium/atrium-net*.log; ls -lR /atrium /var/run/atrium' > "$W/login.log"
+check "display, input, secrets and login each run in a jail, under their own accounts" "65010 65018 65020 50093" \
+    "$(got 'for p in frescod tactusd arcad ostiarius; do ps -ax -o uid= -o jid= -o comm= | awk -v p="atrium-$p" "\$2 > 0 && \$3 == p {print \$1; exit}"; done' | tr '\n' ' ' | sed 's/ $//')"
+check "Vestibulum runs in a jail, and its window is drawn by a renderer of its own" "1 1" \
+    "$(got 'ps -ax -o jid= -o comm= | awk "\$1 > 0 && \$2 == \"vestibulum\"" | wc -l' | tr -d ' ') $(got 'ps -ax -o uid= -o jid= -o comm= | awk "\$1 == 65011 && \$2 > 0 && /fresco-renderer/" | wc -l' | tr -d ' ')"
+picture "$W/login.png"
+check "the login screen is on the picture" "yes" "$(shown "$W/login.png")"
+SEAT=/atrium/sockets/ostiarius/active-session
+keys esc text:atrium tab text:Wrong-Lantern-42 ret; sleep 10; picture "$W/refused.png"
+check "Esc leaves the login screen there, and a wrong passcode signs nobody in" "1 1 none" \
+    "$(got "pgrep -x vestibulum | wc -l; od -An -tu4 /var/db/arca/users/atrium/guesses; cat $SEAT 2>/dev/null | grep . || echo none" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+keys "text:$PASS" ret
+await 60 "[ -s $SEAT ]"
+got 'cat /var/log/atrium/atrium-ostiarius.log /var/log/portcullisd.log; mount -p' > "$W/signin.log"
+check "the passcode chosen on the first start signs the person in, and opens their store" "atrium 1 0" \
+    "$(got "cat $SEAT") $(grep -c 'arca unlocked for atrium' "$W/signin.log") $(got 'ls /var/db/arca/users/atrium/guesses 2>/dev/null | wc -l' | tr -d ' ')"
+check "the network has an address, through Atrium's own service and resolver" "1 1 yes" \
+    "$(got 'ifconfig vtnet0 inet | grep -c "inet "; grep -c "^nameserver 127.0.0.1" /etc/resolv.conf; pgrep -qx atrium-net && echo yes' | tr '\n' ' ' | sed 's/ $//')"
+check "nothing is set to configure that port or start these by hand" 0 "$(got 'cat /etc/rc.conf /etc/rc.conf.local' | grep -Ec '^(ifconfig_|dhclient|frescod_)')"
+
+check "a taken-over name service can't steer where root writes at the next start" "ran kept 0 refused" "$(got '
+  cd /var/unbound; su -m unbound -c "touch ok; mv conf.d gone" 2>/dev/null; [ -f ok ] && echo ran; rm -f ok; [ -d conf.d ] && [ ! -d gone ] && echo kept
+  mv conf.d /var/gate/conf.d; mkdir /var/gate/target; ln -s /var/gate/target conf.d
+  out=$(service atrium-platform start 2>&1); ls /var/gate/target | wc -l
+  echo "$out" | grep -q "left alone" && echo refused
+  rm conf.d; mv /var/gate/conf.d conf.d' | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
 
 P=/var/gate
 got "opifex sync $P/site" > "$W/apps.log"
 ask() { got "printf '%s\n' '$1' | nc -U -w 180 /atrium/sockets/opifex/opifex.sock"; }
 for id in org.atrium.peregrinus.wingui org.atrium.peregrinus.winraw; do
     sha=$(ask "{\"op\":\"describe\",\"id\":\"$id\"}" | sed -n 's/.*"manifest_sha256":"\([0-9a-f]*\)".*/\1/p')
-    ask "{\"op\":\"install_approved\",\"id\":\"$id\",\"manifest_sha256\":\"$sha\",\"for_uid\":0}" >> "$W/apps.log"
-    got "portcullis policy grant $id" >> "$W/apps.log"
+    ask "{\"op\":\"install_approved\",\"id\":\"$id\",\"manifest_sha256\":\"$sha\",\"for_uid\":$(got 'id -u atrium')}" >> "$W/apps.log"
+    got "su -l atrium -c 'portcullis policy grant $id'" >> "$W/apps.log"
 done
 check "both Windows apps install from the trusted catalog" 2 "$(grep -c '"answer":"done"' "$W/apps.log")"
-raw() { got "timeout 120 portcullis launch --no-prompt org.atrium.peregrinus.winraw 2>&1 </dev/null; echo rc=\$?"; }
+# As the person who signed in, with what they granted.
+raw() { got "su -l atrium -c 'timeout 120 portcullis launch org.atrium.peregrinus.winraw' 2>&1 </dev/null; echo rc=\$?"; }
 R=$(raw); printf '%s\n' "$R" > "$W/raw.log"
 check "a Windows program runs, and its raw system call is refused" "1 1" "$(has "$R" '^PASS rawsys') $(has "$R" '^rc=0$')"
 
-"$V" "mkdir -p $P/gui /atrium/sockets/fresco /atrium/sockets/fresco-activation
-  env FRESCOD_SPLIT=0 FRESCOD_RENDERER=compute FRESCOD_HEADLESS_PNG=$P/gui/screen FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock \
-      FRESCOD_WM_SOCK=$P/gui/wm.sock FRESCOD_INPUT_SOCK=$P/gui/inject.sock FRESCOD_ACTIVATION_SOCK=/atrium/sockets/fresco-activation/fresco-activation.sock \
-      daemon -f -o $P/gui/frescod.log /usr/local/bin/frescod </dev/null
-  i=0; while [ \$i -lt 80 ] && ! test -S /atrium/sockets/fresco/fresco.sock; do sleep 0.5; i=\$((i+1)); done
-  chmod 666 /atrium/sockets/fresco/fresco.sock" > /dev/null 2>&1
-got "(timeout 60 portcullis launch --no-prompt org.atrium.peregrinus.wingui > $P/g1 2>&1 </dev/null; echo rc=\$? >> $P/g1) &
+got "(su -l atrium -c 'timeout 60 portcullis launch org.atrium.peregrinus.wingui' > $P/g1 2>&1 </dev/null; echo rc=\$? >> $P/g1) &
   i=0; while [ \$i -lt 100 ]; do grep -q 'PAINT_OK\|^rc=' $P/g1 2>/dev/null && break; sleep 0.5; i=\$((i+1)); done
   for j in \$(jls -h jid | tail -n +2); do echo mode=\$(jls -j \$j -h sysfil.mode | tail -1) \$(jls -j \$j -h name | tail -1); done
-  cat $P/g1; pkill -f win-x64-gui; pkill -x frescod; tail -5 $P/gui/frescod.log" > "$W/gui.log"
+  cat $P/g1; pkill -f win-x64-gui" > "$W/gui.log"
 check "a Windows program opens a window and paints it, in a jail with the filter on" "1 1" \
     "$(grep -c '^WIN_X64_GUI_PAINT_OK' "$W/gui.log") $(grep -c '^mode=2 .*wingui' "$W/gui.log")"
+got 'mount -p; cat /var/log/portcullisd.log /var/log/atrium/atrium-volumes.log' > "$W/data.log"
+check "each app has its own volume, in the person's encrypted folder" "2 1 0" \
+    "$(grep -c '^/dev/md[0-9]*[[:space:]]*/home/atrium/.atrium/apps/org.atrium.peregrinus.*tessera' "$W/data.log") $(grep -c "atrium's personal has key group" "$W/data.log") $(grep -c 'PLAIN\|not encrypted\|stays a plain' "$W/data.log")"
+check "a first sign-in does not write the whole free disk over" 0 "$(grep -c 'scrub: .*zeroed' "$W/data.log")"
 
 # ── 4. Controls ─────────────────────────────────────────────────────────────
 # /boot is mounted read-only, so the unsigned module is a copy elsewhere. The
@@ -224,5 +305,11 @@ check "without the module the Windows program does not start" "0 0" "$(has "$R" 
 got 'service kld restart' > /dev/null
 R=$(raw)
 check "the system's own start script loads the signed one again, and the program runs" "1 1" "$(has "$R" '^PASS rawsys') $(has "$R" '^rc=0$')"
+# The login service again from its start: what the first start opened stays shut.
+got 'grep -c "opening the first-boot screen" /var/log/atrium/atrium-ostiarius.log > /var/gate/opened; pkill -x atrium-ostiarius; sleep 3'
+await 90 'pgrep -qx vestibulum && pgrep -qx atrium-ostiarius'
+check "once somebody has a passcode, the login service starts again without the passcode screen" "gone 0 1 same" \
+    "$(got "[ -e /var/db/atrium/oobe/oobe-pending.toml ] || echo gone; $FIRST; pgrep -x vestibulum | wc -l
+      [ \$(grep -c 'opening the first-boot screen' /var/log/atrium/atrium-ostiarius.log) = \$(cat /var/gate/opened) ] && echo same" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
 VAAHANA_DISK=$DISK vm down
 gate_end

@@ -30,6 +30,9 @@
 #   --payload-tar <PATH>    Use prebuilt base OS tarball for /atrium/install-payload
 #   --freebsd-base <TAR>    FreeBSD for the installed system (scripts/freebsd-base.sh pack): userland,
 #                           kernel and signed modules. Without it the payload has none
+#   --bundle <DIR>          A signed bundle the installed system installs at its first boot; may be
+#                           given again. Without org.atrium.fresco.renderer
+#                           (scripts/fresco-renderer-image-bundle.sh) it gets no login screen.
 #   --trust-dir <DIR>       Package trust for the installed system: DIR/root.toml (the catalog's
 #                           root) and DIR/publishers/*.pem. Without it no catalog is trusted
 #   --fabrica-bins <DIR>    Stage Fabrica-built userspace binaries from DIR (env: FABRICA_BINS)
@@ -63,6 +66,7 @@ PAYLOAD_TAR="${PAYLOAD_TAR:-}"
 PAYLOAD_TAR_SET=0
 TRUST_DIR=""
 FREEBSD_BASE=""
+BUNDLES=""
 FABRICA_BINS="${FABRICA_BINS:-}"
 FABRICA_BINS_FLAG_SET=0
 BUILD_FABRICA=0
@@ -176,6 +180,13 @@ while [ "$#" -gt 0 ]; do
             FREEBSD_BASE="$2"
             shift
             ;;
+        --bundle)
+            [ $# -ge 2 ] || die "--bundle requires a packed, signed bundle directory"
+            [ -f "$2/atrium.toml.sig" ] || die "--bundle: not a signed bundle: $2"
+            BUNDLES="$BUNDLES
+$2"
+            shift
+            ;;
         --trust-dir)
             [ "$#" -ge 2 ] || die "--trust-dir requires a directory path"
             [ -f "$2/root.toml" ] || die "--trust-dir: no $2/root.toml"
@@ -228,6 +239,7 @@ if [ "$FROM_STAGE_SET" -eq 1 ]; then
         || die "--from-stage cannot be combined with --payload-tar"
     [ -z "$FREEBSD_BASE" ] \
         || die "--from-stage cannot be combined with --freebsd-base"
+    [ -z "$BUNDLES" ] || die "--from-stage cannot be combined with --bundle"
     [ "$BUILD_FABRICA" -eq 0 ] \
         || die "--from-stage cannot be combined with --build-fabrica"
     [ "$FABRICA_BINS_FLAG_SET" -eq 0 ] \
@@ -880,7 +892,78 @@ stage_kmod "atrium_ksig.ko" \
 # these services would boot and then refuse every launch.
 PLATFORM_BINS="atrium-jaild atrium-volumes atrium-volumes-cli atrium-portcullisd-daemon portcullisd portcullis opifex opifexd opifex-check"
 APP_PLATFORM="none"
+LOGIN_SCREEN="none"
 KMODS_UNSIGNED=""
+# The programs of the login screen and the network, as "installed path, cargo
+# target directory, program".
+LOGIN_BINS="usr/local/bin/atrium-portcullisd-bootstrap portcullis atrium-portcullisd-bootstrap
+usr/local/bin/atrium-ostiarius portcullis ostiarius
+usr/local/bin/atrium-frescod frescod frescod
+usr/local/bin/atrium-tactusd tactus tactusd
+usr/local/sbin/atrium-tactus-console tactus tactus-console
+usr/local/bin/atrium-arcad arca/arcad arcad
+usr/local/bin/atrium-net atrium-net atrium-net
+usr/local/bin/atrium-netconf atrium-net atrium-netconf
+usr/local/bin/atrium-netctl atrium-net atrium-netctl
+usr/local/libexec/atrium-lease atrium-net atrium-lease
+usr/local/libexec/atrium-probe atrium-net atrium-probe
+usr/local/libexec/atrium-mdns atrium-net atrium-mdns
+usr/local/share/atrium/apps/org.atrium.vestibulum/bin/vestibulum vestibulum vestibulum"
+
+# Vestibulum, and what starts, draws and signs in for it (conditor.md §5.8).
+stage_login_screen() {
+    _missing=""
+    while read -r _dest _crate _prog; do
+        [ -f "$ROOT/$_crate/target/$RUST_TARGET/release/$_prog" ] || _missing="$_missing $_prog"
+    done <<EOF
+$LOGIN_BINS
+EOF
+    _renderer=""
+    _ifs="$IFS"; IFS='
+'
+    for _b in $BUNDLES; do
+        [ "$(basename "$_b")" != org.atrium.fresco.renderer ] || _renderer="$_b"
+    done
+    IFS="$_ifs"
+    # frescod draws an app's window only through this bundle.
+    [ -n "$_renderer" ] || _missing="$_missing org.atrium.fresco.renderer(--bundle)"
+    if [ -n "$_missing" ]; then
+        printf 'build-live-installer: warning: the installed system gets NO login screen; missing:%s\n' "$_missing" >&2
+        [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ] || die "missing parts of the login screen for $ARCH"
+        return 0
+    fi
+    while read -r _dest _crate _prog; do
+        mkdir -p "$PAYLOAD_TREE/$(dirname "$_dest")"
+        cp "$ROOT/$_crate/target/$RUST_TARGET/release/$_prog" "$PAYLOAD_TREE/$_dest"
+        chmod 0755 "$PAYLOAD_TREE/$_dest"
+    done <<EOF
+$LOGIN_BINS
+EOF
+    _la="$PAYLOAD_TREE/usr/local/share/atrium"
+    cp "$ROOT/vestibulum/atrium.toml" "$_la/apps/org.atrium.vestibulum/atrium.toml"
+    # frescod's own copy of the kernels its renderer bundle carries.
+    cp -R "$_renderer/usr/local/share/fresco-kernels" "$_la/fresco-kernels"
+    mkdir -p "$PAYLOAD_TREE/etc/atrium/session.d" "$PAYLOAD_TREE/usr/local/etc/pam.d" \
+        "$_la/platform/unbound"
+    for _f in tactus/etc/services.d/38-atrium-tactusd.toml frescod/etc/services.d/40-atrium-frescod.toml \
+              arca/arcad/etc/services.d/42-atrium-arcad.toml \
+              portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml; do
+        cp "$ROOT/$_f" "$PAYLOAD_TREE/etc/atrium/services.d/"
+    done
+    cp "$ROOT/portcullis/ostiarius/etc/session.d/org.atrium.vestibulum.toml" "$PAYLOAD_TREE/etc/atrium/session.d/"
+    cp "$ROOT/portcullis/ostiarius/etc/pam.d/atrium-login" "$PAYLOAD_TREE/usr/local/etc/pam.d/"
+    cp "$ROOT/tactus/etc/devices.d/30-tactus.toml" "$PAYLOAD_TREE/usr/local/etc/atrium/devices.d/"
+    cp "$ROOT/etc/policy.toml" "$PAYLOAD_TREE/etc/atrium/policy.toml"
+    cp "$ROOT/atrium-net/etc/unbound-atrium-tls.conf" "$_la/platform/unbound/atrium-tls.conf"
+    cp "$ROOT/atrium-net/etc/unbound-atrium-local.conf" "$_la/platform/unbound/atrium-local.conf"
+    for _prc in portcullis/portcullisd/etc/atrium-portcullisd-bootstrap atrium-net/etc/atrium-net \
+                atrium-net/etc/atrium-netconf tactus/etc/rc.d/atrium_tactus_console; do
+        cp "$ROOT/$_prc" "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+        chmod 0755 "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
+    done
+    LOGIN_SCREEN="staged"
+}
+
 stage_app_platform() {
     BIN_DEST="$PAYLOAD_TREE/usr/local/bin"
     KMOD_DEST="$PAYLOAD_TREE/boot/kernel"
@@ -889,6 +972,9 @@ stage_app_platform() {
         stage_bin "$_pbin" "$ROOT/portcullis/target/$RUST_TARGET/release/$_pbin" 1
     done
     stage_bin "atrium-dispensatord" "$ROOT/dispensator/target/$RUST_TARGET/release/atrium-dispensatord" 1
+    # Makes each app its own volume: a person's app folder is encrypted, and
+    # there an app without its own volume is refused.
+    stage_bin "mkfs-tessera" "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/mkfs-tessera" 1
     # The system call trap: without it the Windows and Hospes launchers refuse
     # to start anything (peregrinus.md §10.11).
     stage_kmod "hospes_trap.ko" \
@@ -904,7 +990,7 @@ stage_app_platform() {
     if [ "$MISSING_BINS" != "$_missing_before" ]; then
         printf 'build-live-installer: warning: the installed system gets NO app platform; missing:%s\n' \
             "${MISSING_BINS#"$_missing_before"}" >&2
-        for _pbin in $PLATFORM_BINS atrium-dispensatord; do
+        for _pbin in $PLATFORM_BINS atrium-dispensatord mkfs-tessera; do
             rm -f "$PAYLOAD_TREE/usr/local/bin/$_pbin"
         done
         rm -f "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko" "$PAYLOAD_TREE/boot/kernel/hospes_trap.ko.sig"
@@ -920,10 +1006,20 @@ stage_app_platform() {
                 portcullis/portcullisd/etc/atrium-portcullisd-daemon \
                 portcullis/portcullisd/install/portcullisd \
                 portcullis/opifex/etc/atrium-opifexd \
-                dispensator/etc/atrium-dispensatord; do
+                dispensator/etc/atrium-dispensatord \
+                platform/etc/rc.d/atrium-platform; do
         cp "$ROOT/$_prc" "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
         chmod 0755 "$PAYLOAD_TREE/usr/local/etc/rc.d/$(basename "$_prc")"
     done
+    # The services' accounts and folders, and the signed bundles the image
+    # brings: applied at every boot (platform/README.md).
+    _pl="$PAYLOAD_TREE/usr/local/share/atrium/platform"
+    mkdir -p "$_pl/bundles"
+    cp "$ROOT/platform/etc/accounts" "$ROOT/platform/etc/jail-files" "$ROOT/platform/etc/atrium-platform.mtree" "$_pl/"
+    printf '%s\n' "$BUNDLES" | while IFS= read -r _b; do
+        [ -z "$_b" ] || cp -R "$_b" "$_pl/bundles/"
+    done
+    stage_login_screen
     cp "$ROOT/etc/atrium.pf" "$PAYLOAD_TREE/usr/local/etc/atrium/pf.conf"
     # jaild enforces memory limits here: an app that may start other programs
     # is refused without one (jail-sysfil.md §5.4).
@@ -943,7 +1039,10 @@ stage_app_platform() {
             cp "$_pem" "$PAYLOAD_TREE/etc/atrium/publishers/"
         done
     fi
-    find "$PAYLOAD_TREE/etc/atrium" "$PAYLOAD_TREE/usr/local/etc/atrium" -type f -exec chmod 0644 {} +
+    find "$PAYLOAD_TREE/etc/atrium" "$PAYLOAD_TREE/usr/local/etc/atrium" "$_pl/unbound" -type f \
+        -exec chmod 0644 {} + 2>/dev/null || :
+    find "$_pl/accounts" "$_pl/jail-files" "$_pl/atrium-platform.mtree" "$_pl/../fresco-kernels" "$PAYLOAD_TREE/usr/local/etc/pam.d" \
+        -type f -exec chmod 0644 {} + 2>/dev/null || :
     for _pko in "$PAYLOAD_TREE"/boot/kernel/*.ko; do
         [ -f "$_pko.sig" ] || KMODS_UNSIGNED="$KMODS_UNSIGNED $(basename "$_pko")"
     done
@@ -1165,6 +1264,7 @@ staged_legacy_binaries=${STAGED_LEGACY_BINS}
 fabrica_bins_source=${FABRICA_BINS_SOURCE}
 missing_binaries=${MISSING_BINS:-none}
 app_platform=${APP_PLATFORM}
+login_screen=$LOGIN_SCREEN
 freebsd_base=$( [ -n "$FREEBSD_BASE" ] && printf '00-freebsd.tar' || printf 'none' )
 unsigned_kmods=${KMODS_UNSIGNED:-none}
 payload=${PAYLOAD_NAME}
@@ -1183,6 +1283,7 @@ if [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
     printf '  Binaries staged: %s (fabrica=%s, legacy=%s, source=%s, missing:%s)\n' \
         "$STAGED_BINS" "$STAGED_FABRICA_BINS" "$STAGED_LEGACY_BINS" "$FABRICA_BINS_SOURCE" "${MISSING_BINS:- none}"
     printf '  App platform:    %s\n' "$APP_PLATFORM"
+    printf '  Login screen:    %s\n' "$LOGIN_SCREEN"
     printf '  FreeBSD base:    %s\n' "$( [ -n "$FREEBSD_BASE" ] && printf 'staged' || printf 'none (the installed system would not start)' )"
     if [ -n "$STAGE_DIR" ]; then
         printf '  Stage directory: %s\n' "$STAGE"

@@ -33,6 +33,8 @@ mod program {
 
     static ROWS: Rows<Row, TIMES> = Rows::new();
     static SPOKEN: Rows<u32, CORES> = Rows::new();
+    /// What is set aside for the front, the same on every core.
+    static SET_ASIDE: [u32; CORES] = [10; CORES];
 
     /// The words that account for its root CNode's slots.
     const WORDS: usize = 2;
@@ -80,6 +82,7 @@ mod program {
             reply,
             first: first?,
             spoken,
+            front: &SET_ASIDE,
             bounds: Bounds::of(rate),
             now: &counter,
         };

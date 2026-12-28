@@ -310,10 +310,10 @@ A full image build stops when one of them is missing. `--stage-only` and `--dry-
 platform, say so, and write `app_platform=none` in `STAGING_SUMMARY.txt`. Modules without a signature
 are named there too. Every file in the payload belongs to root, whoever ran the build.
 
-`conditord` looks at the unpacked base and turns on what is there (`base_parts`): the six services,
-pf, `hospes_trap` added to `kld_list`, `kern.racct.enable="1"` in `loader.conf` (memory limits need it), and
-the `_volumes-vk` account. A base with only some of the start scripts, or with the platform and no user
-database, or with `_volumes-vk` at a uid other than 65053, stops the install before the ESP is touched. When jaild is there it loads the devfs rulesets,
+`conditord` looks at the unpacked base and turns on what is there (`base_parts`): the services,
+pf, `hospes_trap` added to `kld_list`, and `kern.racct.enable="1"` in `loader.conf` (memory limits need it).
+A base with only some of the start scripts stops the install before the ESP is touched. The accounts and
+folders come at boot (§5.8). When jaild is there it loads the devfs rulesets,
 so `devfs_load_rulesets` is `NO`.
 
 The trap module is loaded by rc, not by the boot loader: there the kernel checks its signature under
@@ -336,10 +336,9 @@ Still missing from the image, so an installed system is not a desktop yet:
 
 - The live medium's own FreeBSD: the payload carries one (§5.7), the medium that runs the installer
   does not yet, so the check runs the installer in a test guest.
-- The login and desktop services (Ostiarius, frescod's and Forum's service manifests, atrium-net,
-  audio) and the first-party apps. frescod's program is there but nothing starts it.
-- A network address, and the interface group `atrium_egress` that apps' traffic leaves by: both come
-  with atrium-net.
+- A way to make the first account at the first boot (`atrium-oobe --first-boot` is opened by nothing), and
+  the desktop behind the login screen: Forum, audio, notifications, clipboard, links. The first-party apps
+  stay out (Shankar, 2026-12-28); they come as packages.
 - A refusal by atrium-volumes itself of `plain_app_data = true` on an installed system. Only the image
   build refuses it; root can still set it later.
 - An arm64 run: that image has only been built as a dry run.
@@ -383,6 +382,39 @@ FreeBSD's prebuilt packages were not used: their base utilities need CDDL librar
   File flags are dropped, so `libc`, `ld-elf.so.1` and the kernel are not `schg` as on stock FreeBSD: only
   the read-only `/boot` and module signatures guard them, not a file flag. A file with no recorded owner stops it.
 
+### 5.8 The login screen and the network in the base payload (as built 2026-12-28)
+
+`build-live-installer.sh` (`stage_login_screen`) adds, all of it or none, what an installed system needs to come
+up to Vestibulum with a network address: the service starter (`atrium-portcullisd-bootstrap`), `atrium-tactusd`,
+`atrium-frescod`, `atrium-arcad`, `atrium-ostiarius` with their manifests in `/etc/atrium/services.d`,
+Vestibulum itself, `atrium-net` with `atrium-netconf`, the console keyboard's hand-over, and the system
+policy (`etc/policy.toml`). `conditord` turns their start scripts on, `local_unbound`, and `hidraw`.
+
+**One list of accounts and folders.** Each service's setup used to live in a script of its own that was run by
+hand on a development machine. The image has one place, `platform/`: `etc/accounts` (name, uid), and
+`etc/atrium-platform.mtree` (folders with owner and mode, in `mtree(8)`'s own format). The start script
+`atrium-platform` applies both at every boot, before jaild, because `/var/run` starts empty and an update may
+bring a new service. An account that exists under another uid is reported and left alone: its services then
+refuse, since they know each other by number. It also gives unbound what `atrium-net` needs of it (the two
+settings files, a copy of the certificates, a folder unbound itself can write), because the payload's files all
+belong to root, and a `resolv.conf` that names it (`local-unbound-setup` leaves an empty one when there was none). That file is fixed,
+so a search domain the network offers is not used. unbound reads what strangers send, so it counts as taken over:
+`/var/unbound` is root's and sticky, `conf.d` is root's, and root refuses to write there through a link.
+jaild makes each jail's root and folders itself, but never a file: `etc/jail-files` lists the empty files that a
+manifest mounts a single file over.
+
+**Order.** Ostiarius starts early, with Fresco, and shows Vestibulum through portcullisd, which starts after the
+network. It waits for portcullisd as it does for Fresco.
+
+**Signed bundles in the image.** Fresco draws each client's window in a jail of its own, from the signed bundle
+`org.atrium.fresco.renderer`. `scripts/fresco-renderer-image-bundle.sh` makes it on the build host, with the
+fonts and the drawing kernels (compiled by `fresco-compute`'s `seed_kernels` example: x86-64-v3 code, the
+same on every machine). `--bundle DIR` puts it in the image, and `atrium-platform` installs it with
+`opifex install` when its signature file changed. `opifex` checks the signature against
+`/etc/atrium/publishers`, so an image without `--trust-dir` draws no windows.
+
+`scripts/installer-apps-vm-check.sh` checks it from an empty disk.
+
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE
 
 ### 6.1 Encryption Architecture
@@ -412,6 +444,32 @@ On first boot of the installed OS (`oobe_pending="YES"`):
    - `ostiarius` unlocks the newly enrolled store and invokes `portcullisd::home::ensure_person`: creates `files-<person>`, initializes **Personal**'s encrypted Tessera key group domains and `~/.atrium`.
    - If requested during setup, provisions a **Work** persona (custom name + 8-colour `fresco_protocol::persona` token, cross-persona crossing **OFF** in both directions by default per [personas.md](personas.md) §6) and/or enables the **Scratch** developer workspace ([homes.md](homes.md) §5).
 6. **Handoff to `vestibulum`:** Clears `oobe_pending`, permanently disables `atrium-oobe`, and transitions cleanly to `vestibulum` (or directly into the newly unlocked Forum desktop session).
+
+**As built on an installed system (2026-12-28).** Steps 3 and 6 run with nothing started by hand:
+
+- `atrium-oobe`'s start script runs after `atrium-platform` and before jaild. It makes the account, without a
+  system password (`pw useradd -w no`), and leaves the marker `oobe-pending.toml` in `/var/db/atrium/oobe`,
+  which is Ostiarius's.
+- **Ostiarius opens the screen.** While the marker is there, it runs `atrium-oobe --first-boot` before it shows
+  Vestibulum. The screen runs in Ostiarius's own jail and under its uid: that uid is the one arcad lets make a
+  store, so a jail of its own would hold the same authority. It removes the marker when the store is made. If it
+  ends in any other way, it is opened again. If the machine stopped after the store was made and before the
+  marker was gone, the next start removes the marker and asks nothing.
+- **The passcode chosen there is the one Vestibulum accepts.** A person with an Arca store signs in with the
+  store's passcode ([arca.md](arca.md) §4.2.1). PAM is asked only about an account without a store: portcullisd,
+  which runs it, checks that on disk, also while arcad is down. That lets nobody into an installed system, whose
+  accounts have no system password, and the PAM service `atrium-login` refuses an empty one.
+- **Ostiarius's jail** may lock memory (the passcode's key is held there on its way to Arca) and sees the app
+  registry, which tells it which uid is Vestibulum. Without either nobody can sign in.
+- Vestibulum ends only when somebody signed in. Esc and a close request do nothing: nothing would open it again.
+  The same goes for a crash of it, which is still open (HANDOFF).
+- Copy, Save and Print on the recovery card say that they can't work before the first sign-in, and to write the
+  key down: no clipboard, drive or printer service runs yet.
+
+`scripts/installer-apps-vm-check.sh` does all of it on a new disk, typing on an emulated USB keyboard. Signing in
+opens the store and makes the person's encrypted folders, and the Windows programs of that check run as that person,
+each with its own volume inside them: the image carries `mkfs-tessera` for that, and without it such an app is
+refused. The desktop itself is not in the image yet.
 
 ---
 

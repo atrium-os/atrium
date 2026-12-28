@@ -49,6 +49,8 @@ pub struct Scheduler {
     /// Its endpoint, without a badge and with the owner's right: other
     /// askers' ways are made from it.
     pub endpoint: Cap<Endpoint>,
+    /// The badge of `way`: the root task as an asker.
+    pub badge: u64,
     /// How many times there can be.
     pub times: u64,
     control: Control,
@@ -108,6 +110,14 @@ impl Control {
     ) -> Result<(), Error> {
         self.0.set_second(k, first, second)
     }
+}
+
+/// The root task as an asker: any class, all times and all there is of
+/// a core. It does not say who is in front.
+fn own_badge() -> u64 {
+    let most = u8::try_from(TIMES).unwrap_or(u8::MAX);
+    let all = u8::try_from(MOST_DEADLINE).unwrap_or(0);
+    Asker::new(ASKER, &Class::ALL, most, all).badge()
 }
 
 impl Scheduler {
@@ -210,10 +220,9 @@ impl<G: Gate> Root<'_, G> {
         let endpoint: Cap<Endpoint> = self.memory.make(&k, &mut self.slots, 0)?;
         let (way, way_at) = self.slots.take().ok_or(Error::NoSlot)?;
         let ask = Rights::WRITE.union(Rights::GRANT);
-        let most = u8::try_from(TIMES).unwrap_or(u8::MAX);
-        let all = u8::try_from(MOST_DEADLINE).unwrap_or(0);
-        let badge = Asker::new(ASKER, &Class::ALL, most, all).badge();
-        self.own.root.mint(&k, endpoint.slot(), way, ask, badge)?;
+        self.own
+            .root
+            .mint(&k, endpoint.slot(), way, ask, own_badge())?;
         self.run_scheduler(endpoint, Way(Cap::at(way_at)))
     }
 
@@ -299,6 +308,7 @@ impl<G: Gate> Root<'_, G> {
         Ok(Scheduler {
             way,
             endpoint,
+            badge: own_badge(),
             times,
             control,
         })

@@ -142,6 +142,9 @@ rw_paths = [
     # socket tree.
     "/var/db/arca",
     "/atrium/sockets/arca",
+    # The first-boot marker (0700 _ostiarius): Ostiarius shows the passcode
+    # screen while it is there, and removes it (conditor.md §6.2).
+    "/var/db/atrium/oobe",
     # arcad's setup socket dir (backup.md §15.8); [arca_setup] keeps every
     # other jail from mounting it or a directory above it.
     "/var/run/arca-setup",
@@ -892,9 +895,11 @@ allowed_system_gids = [
 # Memory locking (allow.mlock), allowlisted per jail. Arca keeps every
 # clear secret in mlocked memory so none reaches swap or the zram
 # compressor (docs/spec/arca.md §6.3), and refuses to serve without it.
+# Ostiarius and the first-boot screen it runs hold the passcode's key the same
+# way while they hand it to Arca, and can't sign anyone in without it.
 # ---------------------------------------------------------------
 [mlock]
-allow_jails = ["atrium-arcad", "atrium-ssh-agent"]
+allow_jails = ["atrium-arcad", "atrium-ssh-agent", "atrium-ostiarius"]
 
 
 # ---------------------------------------------------------------

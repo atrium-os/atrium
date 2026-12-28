@@ -8,8 +8,9 @@
 # ostiarius runs NON-ROOT (_ostiarius). It needs no root: it asks the portcullisd
 # BROKER to launch/teardown session components (registry-bounded — it can launch
 # only the declared session.d set, never an arbitrary jail) and the broker does
-# the privileged uid-alloc + CreateJail + procdesc-hold. Auth is the dev stub
-# (no privilege); the VerifyCredential broker path is ready for when PAM lands.
+# the privileged uid-alloc + CreateJail + procdesc-hold. A passcode is checked by
+# arcad against the person's store, or by portcullisd (PAM) for an account
+# without one.
 # See docs/spec/ostiarius-privsep.md.
 #
 # REQUIRES (commission once):
@@ -19,7 +20,9 @@
 #      `mkdir -p /atrium/sockets/ostiarius && chown _ostiarius:_ostiarius
 #       /atrium/sockets/ostiarius`, and the same for /atrium/sockets/ostiarius-lock
 #      (the lock-only socket Forum's bar reaches, docs/spec/lock-screen.md §2).
-#   3. The rootfs mountpoint dirs under <path>.
+#      And /var/db/atrium/oobe, owned by _ostiarius, 0700 (empty is fine).
+#   3. The rootfs mountpoint dirs under <path>, and an empty file
+#      <path>/var/run/atrium/app-registry (a nullfs file mount point).
 #   4. Disable the old root rc.d: `sysrc atrium_ostiarius_enable=NO`.
 #   5. ostiarius installed as /usr/local/bin/atrium-ostiarius (the atrium- prefix
 #      the exec_paths allow-list permits).
@@ -30,6 +33,7 @@ class         = "login"                          # boot class (fast-boot.md §6.
 path          = "/var/lib/atrium/jails/ostiarius"
 children_max  = 0
 devfs_ruleset = 35
+allow_mlock   = true                              # the passcode's key, in locked memory (jaild policy [mlock])
 
 
 # Ready once vestibulum (the login screen) is launched: idle-class services
@@ -67,6 +71,14 @@ kind   = "ro_nullfs"
 source = "/atrium/sockets"                        # rw: bind its control socket + reach broker/frescod
 dest   = "atrium/sockets"
 kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/db/atrium/oobe"                    # the first-boot marker (conditor.md §6.2)
+dest   = "var/db/atrium/oobe"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/app-registry"           # ro: which uid is Vestibulum (one file)
+dest   = "var/run/atrium/app-registry"
+kind   = "ro_nullfs"
 
 [exec]
 path = "/usr/local/bin/atrium-ostiarius"
