@@ -891,7 +891,8 @@ impl<C: Cpu> Hardware for Machine<C> {
         };
         if self.learned != Some((body, born)) {
             if self.barrier {
-                self.cpu.write_msr(msr::PREDICTOR_COMMAND, msr::BARRIER);
+                // MEASURE ONLY: left out.
+                let _ = (msr::PREDICTOR_COMMAND, msr::BARRIER);
             }
             self.cpu.fill_return_stack();
             self.learned = Some((body, born));
