@@ -3553,78 +3553,84 @@ order of every queue and who was told.
 **Not planned here:** moving a thread by load, a picker for the shared class (the
 scheduler's §8 measures first), the time-out endpoint.
 
-### 8.4 A second SchedContext: a design note (2026-12-28; reviewed; not built)
+### 8.4 A second SchedContext: a design note (2026-12-28; the shape reviewed, points 1 and 3 changed since; not built)
 
 Asked for by the scheduler cell ([its note](columen-scheduler.md) §20). A thread that
 answers a key or a pointer has a small budget above the shared level. When that is used
 it is held until the next period, even beside an idle core. It should go on as an ordinary
 shared thread instead. No object type is added.
 
-1. **A SchedContext, the first, can name another, the second.** A link kept at both ends, like
-   the reserve's (§6.2b): no slot holds a capability for it. One new method on the first
-   sets it, with the write right on both. As with the reserve, revoking a copy of the capability the
-   link was made with does not end it: whoever has the write right on the second ends it with
-   `SchedContext.Unbind`, and so does the last capability to either going. Each has the
-   other's name with its birth stamp.
+1. **A SchedContext, the first, can name another, the second.** The link is made and ended
+   with `SchedControl`, by a method that names the first, and the second or none. Not with
+   the write right on both: a program has that on all its own times, and could link one to
+   another before it gives the first back, so that whoever is given the first next would run on
+   the program's time (the scheduler cell's finding, its note §22). The link is a word in each, like the
+   reserve's (§6.2b), with the birth stamp; no slot holds a capability for it. It ends too
+   when either context goes. `SchedContext.Unbind` on a second answers `NotMapped`: it is
+   bound to nobody.
 2. **The two are one pair** (review finding C-SC-11). A thread is bound to the pair by its
    first; what is bound, lent, given back and taken is always the pair, whichever of the two
-   is current. The current one is the first while anything is left of its budget, otherwise
-   the second while anything is left of that, otherwise neither, and whoever has the pair is held until
-   one is filled. So a call made on the second lends the pair with the second current; when
-   the first is filled while a server has the pair, that server goes on to the first through
-   the queue; when the first is used up at the end of a chain of servers, the last of them
-   goes on on the second; and an answer gives the pair back as it then is. The lending stack
-   (§6.2a) names the first alone, so lending and the reserve get no new case.
-3. **Each keeps its own books.** Budget, period, what is owed, what nobody owes, and
+   is current. The lending stack (§6.2a) names the first alone, so lending and the reserve get
+   no new case. Whoever has the pair runs on the current one.
+3. **Which is current** is settled at three moments and at no other:
+   - **Whoever has the pair becomes ready after a wait** (an answer counts, and so does a call
+     that lends the pair to a server): the first, if anything is left of its budget or a new period of
+     it can start; else the second, by the same test; else neither, and it is held.
+   - **The current one is used up.** The first: the second becomes current, or neither. The second:
+     the first if there is time in it by now, or neither. A context whose period
+     ends with its budget (a plain slice) is not used up, it is filled, and stays current.
+   - **It is held and one of the two is filled**: that one.
+
+   **The first being filled changes nothing by itself** while the thread is ready on the second.
+   Otherwise a thread that always has work would be taken out of its place in the shared queue in
+   every period and might never reach the front of it: in the scheduler cell's simulation
+   19.7 parts of 100 beside two busy threads instead of 33.
+4. **Each keeps its own books.** Budget, period, what is owed, what nobody owes, and
    `Consumed` are each context's own, by the rules of §8.2. A core counts against the one it
    took the thread with, and an overrun is owed by that one.
-4. **A change between them is a change of time** (§6.2b, C-B-9): the core counts the old one up to that
-   moment, and the thread goes through the queue. It joins the tail of the second's level when the
-   first is used up, and the tail of the first's when that is filled, which is at once and
-   not when a call ends. Having the higher level it then takes the core at once.
-5. **Levels.** A thread bound to the first has the level and the most of the one it runs on; when it is held, those
-   of the first. A server that was lent the first keeps its own level (§8.3 point 8) and
-   goes on at once on the caller's second in the middle of a request, so it is not stopped for a
-   period. That is shared time spent at a server's level, as with any shared caller today.
-6. **One core.** The second is on the first's core. Another is refused when the link is made,
+5. **A change between them is a change of time** (§6.2b, C-B-9): the core counts the old one up to
+   that moment, and the thread joins the tail of the new one's level. So a server that has the pair in
+   the middle of a request goes on on the second when the first is used up, and is not stopped for
+   a period. That is shared time spent at a server's level, as with any shared caller today.
+6. **Levels.** A thread bound to the first has the level and the most of the current one; when it is
+   held, those of the first. A server that was lent the pair keeps its own level (§8.3 point
+   8). `SchedControl.SetPriority` on the context that is not current is kept for when it is,
+   and moves nobody.
+7. **One core.** The second is on the first's core. Another is refused when the link is made,
    and `SchedControl.Configure` refuses to move either while they are linked: whoever moves a
-   thread suspends it, takes the link away, moves both, sets it again and resumes the thread.
-   A change between them is so never told to another core. The kernel does not refuse a resume before the
-   link is there again: it sees two contexts and a thread with no second, which is allowed.
-7. **Changing the second alone.** `Configure` with other words reaches a core that runs a thread
+   thread suspends it, ends the link, moves both, links them again and resumes the thread.
+   A change between them is so never told to another core. The kernel does not refuse a
+   resume before the link is there again: it sees two contexts and a thread with no second, which
+   is allowed and gives less time, never more.
+8. **Changing the second alone.** `Configure` with other words reaches a core that runs a thread
    on it as §8.2 point 6a says. A budget of nought is allowed: the thread is held, or runs,
-   as if there were no second. `SchedContext.Unbind` on the second ends the link and leaves the first alone.
-8. **Taking the first** stops the thread, whatever is left of the second: `Unbind` on the first,
+   as if there were no second. Ending the link while the second is current is the same: held,
+   unless there is time in the first.
+9. **Taking the first** stops the thread, whatever is left of the second: `Unbind` on the first,
    or a budget of nought for it, is no time at all, and never a budget that is used up. The
-   two are told apart by the budget's word, not by what is left. Only
-   the reserve of a server steps in, as today. The link stays with the first until the second
-   is unbound or either is deleted.
-9. **What is refused.** A second that is bound, lent, a reserve, or named already; one
-   that names a second itself; a first that is a reserve or is some context's second. There
-   are no chains, and a second belongs to one first.
-10. **What it costs others.** The first's place on the timer is what it has today for a
-    thread that is held. For each period of the first, the shared threads of that core
-    see at most one more interrupt and two more switches: up when the first is filled and down when it is
-    used. The threads that are admitted by their budgets see nothing new: above the shared
-    level the pair takes what the first alone takes. A pair has one place
-    on its core's timer at most: the first's end of period while whoever has the pair runs or is ready on the
-    second, the earlier of the two while both are used up, and none while it waits, since a
-    period that has ended is seen when the thread becomes ready. So the bound on one look
-    (§8.2 point 5) counts threads, as it does now.
+   two are told apart by the budget's word, not by what is left. Only the reserve of a server
+   steps in, as today. `Unbind` on the first does not end the link; the scheduler does, before it
+   gives either to somebody else.
+10. **What is refused.** A second that is bound, lent, a reserve, or named already; one
+    that names a second itself; a first that is a reserve or is some context's second. There
+    are no chains, and a second belongs to one first.
+11. **What it costs others.** At most one switch down for each period of the first, and one up when the
+    thread wakes, as any thread of that level does. A pair has one place on its core's timer at most,
+    the earlier end of period of the two, and only while it is held. So the bound on
+    one look (§8.2 point 5) counts threads, as it does now. The threads that are admitted by
+    their budgets see nothing new: above the shared level the pair takes what the first alone
+    takes.
 
-**To be true in every state of the model:** a core that runs a thread on a second does so
-only while nothing is left of the first; no context is on two sides of a link, or in one and
-bound, lent or a reserve; no core's timer has more places for budgets than threads that
-could run but for them or run on a second; the counts charged to both add up to what the thread ran; a thread
-with a second in which something is left is ready whenever it does not wait.
+**To be true in every state of the model:** a core counts a thread's time to the current one of its
+pair and to nothing else; no thread is held while something is left of either, unless the first has
+no budget at all; no context is on two sides of a link, or a second and bound, lent or a
+reserve; no core's timer has more places for budgets than it has held threads; the
+counts charged to both add up to what the thread ran.
 
 **Plants to be found:** a chain of servers that stays on a used-up first; an answer that
 gives back one of the two; a budget of nought for the first that falls back to the second, and
-a used-up one that does not; a timer place for each of the two; a chain of three; a second
-that two firsts share.
-
-**Open:** whether a thread that comes back to the first should join the front of its level and
-not the tail (one turn in each period; the tail is proposed, as for every change of time).
+a used-up one that does not; a timer place for each of the two; a first that is filled and takes
+the thread out of the shared queue; a chain of three; a second that two firsts share.
 
 ## 9. Power
 
