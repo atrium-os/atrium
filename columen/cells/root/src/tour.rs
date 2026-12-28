@@ -888,7 +888,9 @@ fn hogged<G: Gate>(
 /// period has begun, as whoever comes after them sees. What the first
 /// ran past the budget is owed, and with a budget as small as this a
 /// little of that costs a whole period more (findings C-B-11 and
-/// C-B-12): two are the most here.
+/// C-B-12). So two are the most in the software machine, where a call
+/// can run long, and one is expected on a processor:
+/// `scripts/columen-cells-smoke.sh` holds a boot under KVM to that.
 ///
 /// A machine with something else to do takes longer for the same call
 /// from one time to the next: one try of a few has to come out so.

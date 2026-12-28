@@ -318,7 +318,8 @@ processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.5
 more than one and a half times the longest call, so that a call whose caller goes away ends within one
 budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
 `two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun, or the one after it: what the first ran past the budget is owed,
-and in that check the budget is one call, which is below what C-B-12 asks).
+and in that check the budget is one call, which is below what C-B-12 asks). On a processor one period is expected, and the script holds a boot under KVM to that
+at the first try; that boot is owed.
 One and a half times is thin for the memory manager, so these numbers are owed again on hardware without a
 hypervisor; how often each server's reserve ran dry is said in every boot (`root reserve`: the counts used, and how often nothing was left).
 **Calls that are cut are not all that uses it.** Behind an answer that hands a capability over the server ran on its
