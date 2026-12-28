@@ -1705,14 +1705,20 @@ fn giving<G: Gate>(
         "an-app-has-one-share",
         first.is_ok_and(|part| (440..=560).contains(&part)),
     );
-    // Only said, and not judged yet: a slice that ends while a server
-    // works on it costs its thread no turn (scheduler's note §26). It is
-    // to be 250 of 1000 when the kernel sees to that.
-    // The first way needs two servers for a call, the others one.
-    for how in [2, 7, 8] {
-        if let Err(e) = by_app(root, bench, (&it, milli, Some(how)), &soon) {
-            said.why(&e);
+    // One of four that calls a server without a pause has a quarter as
+    // well: a slice that ends while the server works on it ends the turn
+    // too (scheduler's note §26). A call through two servers can take
+    // more than a slice, and gives one turn up for all of them.
+    for (how, most, name) in [
+        (2, 340, "who-calls-two-servers-has-its-share"),
+        (7, 280, "who-calls-a-server-has-its-share"),
+        (8, 280, "who-calls-and-works-has-its-share"),
+    ] {
+        let part = by_app(root, bench, (&it, milli, Some(how)), &soon);
+        if let Err(e) = &part {
+            said.why(e);
         }
+        said.check(name, part.is_ok_and(|part| (220..=most).contains(&part)));
     }
 
     // A deadline beside this task, which works without a pause at the

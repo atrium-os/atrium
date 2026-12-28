@@ -7089,6 +7089,21 @@ mod first_cell {
         assert_eq!(w.b.kernel.thread_on(0), Ok(Some(first)));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(9000)));
         assert_eq!(w.hw.cpu().msrs.last(), Some(&(0x6e0, 9000)));
+        // The core has what the kernel wrote down, and says so when
+        // it has not: another count, a timer that fired before its
+        // count, another table.
+        assert_eq!(w.hw.agrees(&w.b.kernel), Ok(()));
+        for (set, now, right) in [(8999, 100, false), (0, 100, false), (0, 9000, true)] {
+            w.hw.cpu_mut().msrs.push((0x6e0, set));
+            NOW.with(|n| n.set(now));
+            assert_eq!(w.hw.agrees(&w.b.kernel).is_ok(), right, "{set} at {now}");
+            w.hw.cpu_mut().msrs.pop();
+        }
+        NOW.with(|now| now.set(100));
+        w.hw.cpu_mut().roots.push(KERNEL_ROOT);
+        assert!(w.hw.agrees(&w.b.kernel).is_err());
+        w.hw.cpu_mut().roots.pop();
+        assert_eq!(w.hw.agrees(&w.b.kernel), Ok(()));
         // The waiting thread's time is moved to core 1 by the first:
         // core 0 has no count any more, and core 1 is interrupted.
         let before = w.hw.cpu().msrs.len();

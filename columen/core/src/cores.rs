@@ -62,6 +62,8 @@ use crate::pte;
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
 mod stand;
+#[cfg(any(test, feature = "checking"))]
+mod sweep;
 
 /// The most entries one step of a call, or a call that is not made in
 /// steps, adds to its record: a message gives away three mapped
@@ -1580,6 +1582,23 @@ impl<M: Mem> Kernel<M> {
             root: run.map(|r| r.root.0),
             registers: self.registers_of(block)?.map(|(t, _)| t),
         })
+    }
+
+    /// Where the top table is that a core loaded for what it runs,
+    /// to read from outside; none where it runs nothing.
+    ///
+    /// # Errors
+    /// `BadAddress` if there is no such core, `Corrupt` if the table is
+    /// no longer the one it was.
+    pub fn loaded_root(&self, core: u32) -> Result<Option<Phys>, Fault> {
+        let block = self.block(core)?;
+        let Some(run) = self.run_of(block)? else {
+            return Ok(None);
+        };
+        Header::lookup(&self.mem, self.keys, run.root.0, run.root.1)?
+            .ok_or(Fault::Corrupt(block))?
+            .body_of(&self.mem, ObjectType::PageTable)
+            .map(Some)
     }
 
     /// The header of thread `i` of those a core's record names, to

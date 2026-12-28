@@ -114,7 +114,7 @@ impl<M: Mem> Kernel<M> {
     /// The SchedContext a thread has its level and its most from: the
     /// one it was bound to, also while that is lent; without one its
     /// reserve; `None` for neither.
-    fn ranks_by(&self, t: Header) -> Result<Option<Header>, Fault> {
+    pub(crate) fn ranks_by(&self, t: Header) -> Result<Option<Header>, Fault> {
         let reserve = t.reserve(&self.mem, self.keys)?;
         // Time it holds of its own, not lent to it.
         if let Some(s) = t

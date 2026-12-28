@@ -3294,6 +3294,13 @@ it is built; §8.1's timer is what it runs on.
    to back, so twice the budget within one period's length at the seam, and never
    more. The sporadic rule (several refills, each a period after the time it was used)
    comes with audio, and fits these words without a change of the call.
+   **A budget as long as its period has none of this: it is a slice**, and only its end
+   gives the next one, with a turn for the others (review finding C-SC-19). The period goes
+   by with all that happens, and the budget only with what is the thread's: what the kernel
+   takes for a switch is in nobody's (point 2). So a thread that calls without a pause came to the
+   end of the period with some of its slice left, and had a whole new one in the middle of
+   its turn, time and again. A thread that wakes has what is left of its slice, so once in
+   each slice's worth of what it runs it waits for a turn of the others, however long it slept.
 5. **Bounds.** A look at the timer ends at most `MOST_EXPIRED` waits and fills at most
    that many budgets. Contexts out of time are in the same per-core structure as the
    waits, linked through their own words, so the bound of C-T-1 covers them.
@@ -3516,8 +3523,7 @@ type is added.
    without a pause was hardly ever the one that ran at the end of its budget, and kept its
    level's turn: beside three others that only computed it had about 800 of 1000 counts where
    250 is its share. What the server still takes after the end is on the caller's next
-   budget, and that may be filled again before the caller runs (§8.2: a period goes by while
-   it waits for its turn), so a caller can be ahead by the length of one call for each slice. Calls
+   budget, which is not filled before it is used up (§8.2 point 4), so it never adds up. Calls
    are to be short beside a slice; one that takes several slices on end gives one turn up for all of them.
 8. **A lend changes no level (C-SC-2).** So a server's level must be at least that of its
    highest client, and whoever starts the server and the scheduler see to it: the kernel

@@ -106,13 +106,15 @@ pub const MOST_PAGES_BITS: u8 = 5;
 pub trait Cpu {
     /// Load the root register.
     fn write_root(&mut self, table: TopTable);
+    /// What the root register holds.
+    fn read_root(&self) -> u64;
     /// Forget the translation of the page at this address (`invlpg`).
     fn forget_page(&mut self, vaddr: u64);
     /// Write a model-specific register.
     fn write_msr(&mut self, msr: u32, value: u64);
     /// Read one. The machine asks only for the registers of the
-    /// interrupt controller that say what is in service, and for
-    /// [`COUNTER_ADJUST`] where it was told the processor has it.
+    /// interrupt controller that say what is in service, for the
+    /// deadline of its timer, and for [`COUNTER_ADJUST`] where it was told the processor has it.
     fn read_msr(&self, msr: u32) -> u64;
     /// The processor's count of time (`rdtsc`).
     fn time(&self) -> u64;
@@ -399,6 +401,37 @@ impl<C: Cpu> Machine<C> {
     fn kernel_only(&mut self) {
         self.loaded = None;
         self.cpu.write_root(self.kernel_root);
+    }
+
+    /// Whether this core has what the kernel wrote down for it: the
+    /// top table of what it runs, and its timer set for the count
+    /// that is kept, or fired since. No sweep of the memory sees that.
+    /// A timer that counts down says nothing of the count that was
+    /// meant.
+    ///
+    /// # Errors
+    /// What it has otherwise.
+    pub fn agrees<M: Mem>(&self, kernel: &columen_core::Kernel<M>) -> Result<(), &'static str> {
+        const LOST: &str = "the kernel does not know what this core runs";
+        let root = kernel.loaded_root(self.core).map_err(|_| LOST)?;
+        if root.is_some_and(|root| root.raw() != self.cpu.read_root()) {
+            return Err("this core has another top table than the kernel wrote down");
+        }
+        if self.once.is_some() {
+            return Ok(());
+        }
+        let set = self.cpu.read_msr(crate::apic::msr::DEADLINE);
+        let right = match kernel.armed(self.core).map_err(|_| LOST)? {
+            None => set == 0,
+            Some(at) => {
+                let fired = set == 0 && self.time() >= at;
+                fired || set == at.saturating_sub(self.offset).max(1)
+            }
+        };
+        if !right {
+            return Err("this core's timer is set for another count than the kernel wrote down");
+        }
+        Ok(())
     }
 
     /// Load the state a thread starts in. If the processor refuses
@@ -1235,6 +1268,9 @@ mod tests {
     impl Cpu for Recorder {
         fn write_root(&mut self, table: TopTable) {
             self.did.push(Did::Root(table.address()));
+        }
+        fn read_root(&self) -> u64 {
+            0
         }
         fn forget_page(&mut self, vaddr: u64) {
             self.did.push(Did::Page(vaddr));

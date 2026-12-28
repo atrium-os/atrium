@@ -44,6 +44,7 @@ scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-giv
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
 cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-root-task
 goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front an-app-has-one-share
+who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
@@ -59,7 +60,7 @@ handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=15; else MORE=14; fi
+if [ "$ACCEL" = kvm ]; then MORE=17; else MORE=16; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -86,6 +87,11 @@ COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test
     || { cat "$RUN/image.log" >&2; gate_abort "the kernel's test image did not build"; }
 KERNEL="$CARGO_TARGET_DIR/columen-kernel-test-cells.inside"
 [ -f "$KERNEL" ] || gate_abort "no kernel at $KERNEL"
+# And one that asks of its whole state, as it runs, whether it is whole.
+COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test-cells-sweep > /dev/null 2> "$RUN/image.log" \
+    || { cat "$RUN/image.log" >&2; gate_abort "the checking kernel did not build"; }
+SWEEPS="$CARGO_TARGET_DIR/columen-kernel-test-cells-sweep.inside"
+[ -f "$SWEEPS" ] || gate_abort "no kernel at $SWEEPS"
 
 cd "$RUN"
 columen_toolchain || gate_abort "no toolchain"
@@ -154,8 +160,8 @@ check "the root task to run cannot say a line, and the one here can" 0,1 "$(says
 check "no part of it is both written and run" 0 \
     "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
-loader() { # root task, where to
-    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$1" \
+loader() { # root task, where to, kernel
+    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="${3:-$KERNEL}" COLUMEN_ROOT="$1" \
         cargo build --quiet --release --manifest-path "$ROOT/columen/image/Cargo.toml" \
         -p columen-image-boot-x86_64 --target x86_64-unknown-uefi >&2 \
         || gate_abort "the loader did not build"
@@ -164,6 +170,7 @@ loader() { # root task, where to
 loader "$RUN/ordinary" "$RUN/ordinary.efi"
 loader "$RUN/test" "$RUN/test.efi"
 for how in late silent stops; do loader "$RUN/root-$how" "$RUN/$how.efi"; done
+loader "$RUN/test" "$RUN/swept.efi" "$SWEEPS"
 # The loader's build wrote down what it took in.
 held=0
 for pair in "$KERNEL $RUN/test.efi" "$RUN/test $RUN/test.efi" "$KERNEL $RUN/ordinary.efi" "$RUN/ordinary $RUN/ordinary.efi"; do
@@ -269,6 +276,16 @@ check "the root task to run, with nobody to serve, waits" 124,1,0 \
 # not go on without it.
 for how in late silent stops; do boot "$RUN/$how.efi" 12 "$RUN/$how.log" & done
 wait
+# The kernel that checks itself takes its time over it, so of this run
+# only the kernel is asked: that it went to its end, and that every
+# sweep on the way and the last one found the state whole.
+boot "$RUN/swept.efi" "${COLUMEN_CELLS_SWEPT_TIMEOUT:-150}" "$RUN/swept.log"
+cp "$RUN/swept.log" "$LOG.swept"
+grep -a '^columen: TEST the state was swept' "$RUN/swept.log" || true
+swept=$(sed -n 's/^columen: TEST the state was swept \([0-9]*\) times and is whole: .*/\1/p' "$RUN/swept.log")
+check "with a kernel that checks its whole state the run ends as well, and no sweep finds a fault" 33,0,0 \
+    "$(cat "$RUN/swept.log.code"),$(grep -a -c '^columen: the sweep found' "$RUN/swept.log" || true),$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$RUN/swept.log" || true)"
+check "it was swept more than a thousand times" 1 "$([ "${swept:-0}" -gt 1000 ] && echo 1 || echo 0)"
 cp "$RUN/silent.log" "$LOG.silent"
 cp "$RUN/stops.log" "$LOG.stops"
 says_that() { grep -a -c "$2" "$RUN/$1.log" || true; }

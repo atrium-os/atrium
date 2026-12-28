@@ -1070,7 +1070,7 @@ app does on purpose and a build does without meaning to.
 **Why another's thread is the yardstick** (asked in the review; an app's own use alone is the column "by use", which takes a thread that hands over for two at once and gives that app 20 of 100 for 50). What a hostile thread can do with it:
 
 - *Have fewer turns than it could:* then somebody else's are the most, at worst those of the app itself. That is "by use", never worse. It takes nothing below what that column shows.
-- *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one, but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
+- *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one (that was not so before the changes of §26), but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
   of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the bound is an app's threads times the least slice and one server's step.
   The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
   thread: what a reserve spends on finishing a cut call is owed by the context that was cut. The scheduler or the root task is to count it by asker first, for a figure before and after.
@@ -1120,7 +1120,7 @@ More seeds first showed a promise to a deadline that did not hold, also with the
 
 **Owed:** how long the longest step takes on a real processor, and whether the reserve holds it (in the software machine it ran dry 5 to 24 times in a boot, 3 to 5 without the looks); C-SC-18 with its figure by asker.
 
-## 26. Who calls a server keeps the core (found 2026-12-28, open, waits for the kernel)
+## 26. Who calls a server kept the core (C-SC-19, found and fixed 2026-12-28)
 
 Found while counting C-SC-18. A shared time has as much budget as period, so the kernel fills its slice again at once when it ends. If that
 happens while a server works on the time, the server goes to the end of its own level, where it is alone, and goes on; and its answer puts the caller
@@ -1141,7 +1141,7 @@ How much depends on how much of its time the caller spends in servers, which is 
 
 The reviewer has it as **C-SC-19, High** for the shared class. Deadlines are not concerned. C-SC-18 stays an item of its own, for budgets below the period.
 
-**The way out is the kernel's** (agreed with the kernel thread, being built): when a budget ends, every thread that waits in a call with that time joins the end of its level when it
+**The way out is the kernel's**: when a budget ends, every thread that waits in a call with that time joins the end of its level when it
 goes on. The server still finishes on the new slice, and nobody's reserve pays. A period a little longer than the slice would also pass the turn on, but would put every cut call on the servers' reserves; not done.
 
 **With the kernel's change** (`1246198d6`, kernel spec §8.3 point 7) the turns are even: 40 slices ended for the caller and 40 for each of the others in the same time. But each of the
@@ -1154,4 +1154,7 @@ kernel's own part of each switch. So with a switch every moment a 4 ms period en
 **Tried** in a scratch copy of the kernel: where the budget is as long as the period, `begins` leaves the slice as it is, and it is filled only when it is used up. Four boots, all checks good: 248 to 251 with one server, 248 to 252 with a little work, 282 to 297 with two
 (there a call is long, and one that takes several slices gives up one turn for all of them). Leaving the slice but beginning a new period is wrong: a slice that ends then has to wait for the period, and calls are cut (`who-takes-nothing-holds-nobody-up` failed in both boots). Handed to the kernel thread.
 
-**The boot says it** (`root by caller`, 2, 7 and 8 for the three rows above) and does not judge it yet. When the kernel's change is in, each becomes a check: 250 of 1000 for the caller.
+**Fixed** in the kernel in two steps, `1246198d6` (the turn ends with a budget that ends while it is lent) and `6abd02c01` (a budget as long as its period is filled only by its end; kernel spec §8.2 point 4 and §8.3 point 7). The price
+of the second: a thread that wakes has what is left of its slice and not a new one, so it waits one round of its level once for each slice it runs.
+
+**The boot checks it:** `who-calls-a-server-has-its-share` and `who-calls-and-works-has-its-share` allow 220 to 280 of 1000, `who-calls-two-servers-has-its-share` 220 to 340 for its long calls. **Owed:** the three under KVM, where the last should come near 250 as well.
