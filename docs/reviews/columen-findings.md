@@ -7226,6 +7226,17 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   in it and traps from outside its page, with an entry given and with none; in the lockstep
   the call is made as a trap beside the model. A `SetTrapPage` that forgets the entry is
   found by both.
+- **C-D8 (performance, the design thread's), built:** a header is proved once in a hold of the
+  lock (core spec §4.1). Accepted by the reviewer before it was built, with conditions: the
+  gap written beside the check's purpose; machine check and non-maskable interrupt (both stop
+  the machine: nothing to forget); the stores that do not go through `Ram` named (none is
+  into a header); its plants. Plants: a store that does not take a header out, a zeroing
+  that does not, a store to the published mark that does not, the lock's forgetting left out,
+  a wrong check word remembered, the place compared and not the address (which is also a
+  reused place and two live headers of one place): each found by one test or more. That the
+  image forgets at the lock, and so after a wait, is a line of the boot test (`headers proved
+  in one hold of the lock and forgotten at the next`), since no host test runs that function;
+  it is the only one that takes the lock.
 - **C-SW-1 (performance, the cells' thread's measurement):** where 48 µs of a switch went, and
   what was done about it, is in the hardware layer spec, §10zl. `Ram` keeps the range of
   the last access; it is only ever a range of the free list, which does not change, and an
