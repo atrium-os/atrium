@@ -3515,7 +3515,7 @@ in the play. A game that did not wait had both in its play.
   median frame took 23.6 ms (21.8 in igpu-60, 22.2 and 22.4 in igpu-56
   and 57) and its scene pass 17.5 (16.2). It drew as many shadow passes as
   igpu-60 (1,051 and 1,063) with the same shaders. The small plays on the
-  iGPU, which draw nothing into the further map, were 3 to 15% slower than
+  iGPU, which draw nothing into the further map, were 4 to 13% slower than
   in igpu-60 too, and the one on the CPU was not. So either the GPU ran
   slower that hour, which no log records, or holding 64 MiB more costs
   something. The next boot must tell: the same build with and without the
