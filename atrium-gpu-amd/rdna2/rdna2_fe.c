@@ -1585,10 +1585,17 @@ cq_idle(struct rdna2_softc *sc, struct rdna2_cq *q)
 static void
 cq_reset_charged(struct rdna2_softc *sc, struct rdna2_cq *q)
 {
+	struct rdna2_cq_track *t;
 	bool wedged;
+	u_int i;
 
+	/* Lost by its account's own doing, on each of its copy queues. */
 	mtx_lock(&sc->sdma_mtx);
-	q->t.owes = true;	/* the others' copies are lost to this one's */
+	q->t.owes = true;
+	for (i = 0; i < nitems(sc->cq_live); i++)
+		if ((t = sc->cq_live[i]) != NULL && rdna2_same_account(t->blame,
+		    t->blame_uid, q->blame, q->blame_uid))
+			t->owes = true;
 	mtx_unlock(&sc->sdma_mtx);
 	wedged = rdna2_sdma_reset(sc) != 0;
 	if (wedged)

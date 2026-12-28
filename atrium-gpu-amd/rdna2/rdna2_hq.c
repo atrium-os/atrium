@@ -1301,10 +1301,19 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 			 */
 			for (i = 0; i < nitems(sc->hq_live); i++) {
 				struct rdna2_hq *vq = sc->hq_live[i];
+				uint32_t upto;
 
-				if (vq != NULL && vq->ring == q &&
-				    rdna2_hq_busy(vq))
-					hq_lost(vq, rdna2_hq_landed(vq));
+				if (vq == NULL || vq->ring != q ||
+				    !rdna2_hq_busy(vq))
+					continue;
+				upto = rdna2_hq_landed(vq);
+				/* Tests: its fence moves on before the reset. */
+				if ((sc->inject & RDNA2_INJECT_DEAD_RACE) != 0)
+					atomic_store_rel_32(
+					    &hq_wb(vq)[WB_FENCE / 4], vq->seq);
+				if ((sc->inject & RDNA2_INJECT_DEAD_LATE) != 0)
+					upto = rdna2_hq_landed(vq);
+				hq_lost(vq, upto);
 			}
 			err = ETIMEDOUT;
 		}

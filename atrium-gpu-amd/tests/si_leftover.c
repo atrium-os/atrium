@@ -105,6 +105,11 @@
  *          account's: its job runs and it is not charged;
  *   copyspare: (kenv copy 1, turns 0, turns_test 8) copies of two accounts in
  *          flight at a GPU reset the first owes: EIO and ECANCELED;
+ *   copyhang: (kenv copy 1, inject 16) the same for a hung copy engine, with
+ *          the culprit's copies as the control: EIO;
+ *   killbusy: (turns 0) SI_STOPS busy apps killed; counts the stops that did
+ *          not take; wakejob: (kenv gfxoff 1) counts first jobs that fail
+ *          after GFX was off;
  *   stopmany: (turns 0) SI_STOPS closes under an endless compute job; counts
  *          the stops that did not take;
  *   stuckclose: (inject 0x1000000 or 0x2000000; SI_CLOSE_WANT the
@@ -1227,9 +1232,9 @@ hang_close(int fd, uint32_t family, const char *what)
 /*
  * kenv excl=0 gfx_share=1, inject 0x400008: A's endless job on the shared
  * ring, B's behind it, both minted. A's hang resets the ring; that fails
- * too, and the fence was pushed past both jobs just before the wave
- * kill (0x400000). B's job never ran, so it must read EIO, not done, after
- * the GPU reset. The control 0xc00008 takes the fence from after the kill:
+ * too, and each fence is pushed past the jobs before the GPU reset
+ * (0x400000). B's job never ran, so it must read ECANCELED, not done, after
+ * that reset. The control 0xc00008 takes the fences from after the push:
  * there B's job reads done.
  */
 static int
@@ -3716,7 +3721,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -5272,8 +5277,10 @@ cs_fill(struct cl *c, uint64_t va)
 /*
  * (kenv copy 1, turns 0, turns_test 8) Copies of two accounts are kept in
  * flight while an endless compute job of the first is closed and its queue
- * does not stop: one GPU reset, charged to that account. Its own copies read
- * EIO (the control), the other's ECANCELED, and the other's queue runs on.
+ * does not stop: one GPU reset, charged to that account. The other's copies
+ * read ECANCELED and its queue runs on. The culprit's read EIO, or have no
+ * error: it is banned before the reset, and what it had sent may finish until
+ * then. copyhang is the case where the culprit's are sure to be lost.
  */
 static void
 copy_spare(void)
@@ -5350,11 +5357,191 @@ copy_spare(void)
 			close(x);
 	}
 	ok = r == 0 && st == 0 && r1 == r0 + 1 && c1 == c0 + 1 && s1 > s0 &&
-	    dev_sysctl("charge_uid") == (long)uid && e[0] == EIO &&
-	    e[1] == ECANCELED && jn == 0 && mb == 0;
-	check(ok, "copies lost to another account's reset read ECANCELED, the "
-	    "culprit's own EIO", NULL);
+	    dev_sysctl("charge_uid") == (long)uid && (e[0] == EIO ||
+	    e[0] == ETIMEDOUT) && e[1] == ECANCELED && jn == 0 && mb == 0;
+	check(ok, "copies lost to another account's reset read ECANCELED, never "
+	    "the culprit's own", NULL);
 	gate("copyspare", ok);
+}
+
+/* One fill of 4 KiB at va; `value` RDNA2_INJECT_SDMA_MARK hangs with inject 16. */
+static int
+cs_one(struct cl *c, uint64_t va, uint32_t value)
+{
+	struct atrium_gpu_copy_op o;
+	struct atrium_gpu_queue_submit sb;
+	struct atrium_gpu_syncobj_point pt;
+
+	memset(&o, 0, sizeof(o));
+	o.op = ATRIUM_GPU_COPY_OP_FILL;
+	o.dst_va = va;
+	o.size = 4096;
+	o.value = value;
+	memset(&sb, 0, sizeof(sb));
+	memset(&pt, 0, sizeof(pt));
+	sb.struct_size = sizeof(sb);
+	sb.blob_va = (uint64_t)(uintptr_t)&o;
+	sb.blob_size = sizeof(o);
+	pt.syncobj_fd = c->so;
+	pt.value = ++c->value;
+	sb.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+	sb.out_dep_count = 1;
+	return (ioctl(c->q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &sb) != 0 ? errno : 0);
+}
+
+/*
+ * (kenv copy 1, inject 16) A's copy hangs the engine; behind it wait a copy of
+ * another client of A's uid and one of B's. The engine alone is reset, charged
+ * to A: both of A's read EIO, B's ECANCELED, and B's queue runs on.
+ */
+static void
+copy_hang(void)
+{
+	const uint32_t uid = UID_T + 220;
+	long r0 = dev_sysctl("gpu_resets"), s0 = dev_sysctl("spared_jobs"), r1, s1;
+	long c0 = dev_sysctl("copy_charges"), c1;
+	int e[3] = { -1, -1, -1 }, i, r = 0, jn = -1, mb, ok;
+	struct cl c[3];			/* A, A's other client, B */
+
+	tc_family = ATRIUM_GPU_QUEUE_FAMILY_COPY;
+	for (i = 0; i < 3; i++) {
+		cl_none(&c[i]);
+		if (r == 0)
+			r = tc_open(&c[i], uid + (i == 2));
+	}
+	for (i = 0; i < 3 && r == 0; i++)
+		r = cs_one(&c[i], c[i].dst_va, i == 0 ? 0x4a4e4721u : 0x55u);
+	for (i = 0; i < 3 && r == 0; i++)
+		e[i] = cl_wait(&c[i], 15000);
+	mb = mint_err(uid + 1);
+	if (r == 0 && (jn = cl_fresh_so(&c[2])) == 0 &&
+	    (jn = cs_one(&c[2], c[2].dst_va, 0x56u)) == 0)
+		jn = cl_wait(&c[2], 5000);
+	r1 = dev_sysctl("gpu_resets");
+	c1 = dev_sysctl("copy_charges");
+	s1 = dev_sysctl("spared_jobs");
+	for (i = 0; i < 3; i++)
+		tc_close(&c[i]);
+	printf("RESULT: copyhang: setup %d; A's hung copy %d, its other client's "
+	    "%d, B's %d, B's next on that queue %d; gpu_resets +%ld, "
+	    "copy_charges +%ld, spared_jobs +%ld, B's mint %d\n", r, e[0], e[1],
+	    e[2], jn, r1 - r0, c1 - c0, s1 - s0, mb);
+	ok = r == 0 && r0 >= 0 && r1 == r0 && c1 == c0 + 1 && s1 == s0 + 1 &&
+	    e[0] == EIO && e[1] == EIO && e[2] == ECANCELED && jn == 0 && mb == 0;
+	check(ok, "a copy lost to another account's engine reset reads "
+	    "ECANCELED, every one of the culprit's account EIO", NULL);
+	gate("copyhang", ok);
+}
+
+/*
+ * (turns 0) excl's last step many times: an app with 16 passes in flight is
+ * killed. How often does its queue not stop? A count, as stopmany.
+ */
+static void
+kill_busy(void)
+{
+	const char *e = getenv("SI_STOPS");
+	int n = e != NULL ? atoi(e) : 40, i, r = 0, st, pfd[2];
+	long r0 = dev_sysctl("gpu_resets"), last = r0, now = r0;
+	pid_t child;
+	char go;
+
+	for (i = 0; i < n && now - r0 < 3; i++) {
+		if (pipe(pfd) != 0) {
+			r = errno;
+			break;
+		}
+		if ((child = fork()) == 0) {
+			struct cl a;
+			int d = mint_uid(UID_T + 2000 + (uint32_t)i);
+
+			close(pfd[0]);
+			if (d < 0 || cl_open(&a, d,
+			    ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+				_exit(2);
+			for (int k = 0; k < 16; k++)
+				(void)cl_pass(&a, 1, 0x1ecc0000u, 0);
+			(void)write(pfd[1], "g", 1);
+			for (;;)
+				pause();
+		}
+		close(pfd[1]);
+		r = child < 0 ? errno : read(pfd[0], &go, 1) == 1 ? 0 : ECHILD;
+		close(pfd[0]);
+		if (child > 0) {
+			kill(child, SIGKILL);
+			(void)waitpid(child, &st, 0);
+		}
+		if (r != 0)
+			break;
+		usleep(400000);		/* the stop, and a reset if it is owed */
+		if ((now = dev_sysctl("gpu_resets")) != last) {
+			printf("RESULT: killbusy: kill %d: the queue did not "
+			    "stop, a GPU reset\n", i + 1);
+			last = now;
+			usleep(500000);
+		}
+	}
+	printf("RESULT: killbusy: %d kills, %ld GPU resets, error %d\n", i,
+	    now - r0, r);
+	check(r == 0 && r0 >= 0 && (i == n || now - r0 >= 3), "killbusy ran",
+	    NULL);
+	gate("killbusy-ran", r == 0 && r0 >= 0 && (i == n || now - r0 >= 3));
+}
+
+/*
+ * (kenv gfxoff 1) The first job after GFX was let off for a second: an
+ * ordinary client's, and the driver's own GDS read (sysctl gds_word), by
+ * turns. Counts, no pass: next43 and next44 saw the GDS read not land.
+ */
+static void
+wake_job(void)
+{
+	int i, k, r, setup = 0, bad_c = 0, bad_g = 0, nc = 0, ng = 0;
+	long a0;
+	uint32_t v;
+	size_t len;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	if (cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0)
+		setup = errno;
+	for (i = 0; i < 20 && setup == 0; i++) {
+		a0 = dev_sysctl("gfxoff_allows");
+		(void)dev_sysctl("me_cntl");	/* a hold: off is allowed anew */
+		for (k = 0; dev_sysctl("gfxoff_allows") == a0 && k < 50; k++)
+			usleep(100000);
+		if (k == 50) {
+			setup = ETIMEDOUT;
+			break;
+		}
+		usleep(1000000);
+		if (i % 2 == 0) {
+			nc++;
+			if ((r = cl_pass(&c, 1, 0x1ecc0000u, 1)) != 0) {
+				bad_c++;
+				printf("RESULT: wakejob: client job %d: %d\n",
+				    nc, r);
+				break;	/* its queue may be lost */
+			}
+		} else {
+			ng++;
+			len = sizeof(v);
+			if (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.gds_word",
+			    &v, &len, NULL, 0) != 0) {
+				bad_g++;
+				printf("RESULT: wakejob: GDS read %d: %d\n", ng,
+				    errno);
+			}
+		}
+	}
+	cl_close(&c);
+	printf("RESULT: wakejob: setup %d; first jobs after GFX was off that "
+	    "failed: %d of %d client jobs, %d of %d GDS reads\n", setup, bad_c,
+	    nc, bad_g, ng);
+	check(setup == 0, "wakejob ran", NULL);
+	gate("wakejob-ran", setup == 0);
 }
 
 /*
@@ -6077,6 +6264,12 @@ gfx_turn_modes(const char *mode)
 		turn_abab();
 	else if (strcmp(mode, "copyspare") == 0)
 		copy_spare();
+	else if (strcmp(mode, "copyhang") == 0)
+		copy_hang();
+	else if (strcmp(mode, "killbusy") == 0)
+		kill_busy();
+	else if (strcmp(mode, "wakejob") == 0)
+		wake_job();
 	else if (strcmp(mode, "stopmany") == 0)
 		stop_many();
 	else if (strcmp(mode, "turninno") == 0)
