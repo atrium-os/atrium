@@ -1684,13 +1684,23 @@ what the general path would have made of the same state.* That is tested as it i
   the same registers are tried from an address outside the trap page.
 - The first part is given memory that cannot be written (`&self`), so "not this one" has changed
   nothing by its type. That a store in it does not compile is one of the plants.
-- Each condition and each store is taken out in turn (104 plants), and a test must notice. 88 are
-  noticed. The other 16 were read one by one. Fifteen are conditions that other rules of the kernel keep
-  true already: a queue holds only threads that may run, a core's words say what it runs and hold no
-  wait when a trap begins, a Reply object holds only a thread that waits by it. They
-  stay: they are the same questions the general path asks, and a kernel whose state is wrong is to
-  stop there and not be hidden here. The sixteenth is the store that says on which core a lender's
+- Each condition and each store is taken out in turn (103 plants), and a test must notice. 90 are
+  noticed. The depth limit is noticed by the kernel's `lending_ends_at_the_depth_limit_in_the_kernel`, a revoke
+  that is not given up by the walk (its form "a revoke given up").
+- Of the other 13, ten ask what the other rules of the kernel keep true already: whoever makes a
+  trap waits for nothing and has its registers on this core, a line has no thread above its only
+  one, what a Reply object holds is a thread that waits by it and has no time if that is lent, a
+  reserve rests while its server is on lent time. They stay, and each that fails answers `Odd`: every walk
+  that makes calls as traps fails at one `Odd`, so a change elsewhere that ends such a rule is found, and
+  the test image counts them ("the kernel's own"). Two more: that threads are queued by cores, which only a
+  test's kernel does not do; and the address space of a caller that another core changed, which the
+  question for its trap page finds as well. The last is the store that says on which core a lender's
   deadline stays: the deadline is put on this core a few lines later for every lender.
+- That a pair which only calls and answers is stopped at the end of its budget (review finding C-D9-2)
+  has a test: `a_pair_that_only_takes_the_short_path_is_stopped_at_the_end_of_its_budget`. The short path sets the
+  timer of its own core at every call, for the earliest of the core's deadlines and the end of what
+  the next thread has left, and does not begin with a budget that is used up. What it leaves out is only
+  the second word to **another** core whose timer was late already.
 - The image's boot test runs with the short path; a build without it runs the same tests.
 - How often each condition sent a call away is counted, and the test image prints it: that says
   whether the case is drawn too narrowly for real programs.

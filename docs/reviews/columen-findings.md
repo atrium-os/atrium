@@ -7233,7 +7233,16 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   code counted, and what a proof would owe. Built on the branch, wider than agreed (deadlines, named
   slots, time lent on, a revoke given up), because as agreed not one call of the real cells was
   the usual one; 92% are now. The comparison found two mistakes in it while it was written (a turn
-  left set, the caller's named slots not cleared). **Owed:** the measurement under KVM that decides
+  left set, the caller's named slots not cleared).
+- **C-D9-2 (the reviewer's, High until shown otherwise), answered:** the comparison lets one difference
+  through, a second word to a core whose timer is late. That is never the core that makes the call:
+  the short path sets its own core's timer at every call. A test has a pair that takes no other path stopped at
+  the end of its budget; without that line it fails.
+- **C-D9-3 (the reviewer's), built:** what the short path takes for granted is asked and answers
+  `Odd`, and a walk fails at one. Sorting them so showed that three of the "cannot happen" conditions do happen: a
+  caller that another core stopped, or whose time or address space it changed, and whose own core
+  has not heard yet. The conditions were there; tests are now too.
+- **C-D9, owed:** the measurement under KVM that decides
   whether it stays.
 - **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that
   the short path cut a program's index as the general path does. The general path did not: a slot's

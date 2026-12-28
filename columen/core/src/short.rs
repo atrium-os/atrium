@@ -172,15 +172,16 @@ impl<M: Mem> Kernel<M> {
         self.mem.store(at, word)
     }
 
-    /// A thread that could run but for a wait and its time.
-    fn alive(&self, head: Header) -> Result<Thread, NotShort> {
+    /// A thread that could run but for a wait and its time, or `why`
+    /// not.
+    fn alive(&self, head: Header, why: NotShort) -> Result<Thread, NotShort> {
         need(head.kind(&self.mem)? == ObjectType::Thread, NotShort::Odd)?;
         let body = head.body(&self.mem)?;
         let me = Thread { head, body };
         let alive = head.caps(&self.mem)? != 0
             && !head.is_dying(&self.mem)?
             && self.at(me, thread::STARTED)? == 1;
-        need(alive, NotShort::Partner)?;
+        need(alive, why)?;
         Ok(me)
     }
 
@@ -239,13 +240,18 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<Now, NotShort> {
         let quiet = self.block_word(block, cb::STARTED)? != 0
             && !self.has_record(block)?
-            && self.block_word(block, cb::IDLE)? == 0
-            && self.block_word(block, cb::WAITS_FROM)? == 0
             && self.block_word(block, cb::WAITED)? == 0;
         need(quiet, NotShort::Core)?;
-        need(self.registers_of(block)? == Some(r.thread), NotShort::Core)?;
-        let me = self.alive(head)?;
-        need(self.at(me, thread::WAIT)? == 0, NotShort::Core)?;
+        // A thread that made a trap runs, on this core, in the address
+        // space the core has loaded.
+        let runs = self.block_word(block, cb::IDLE)? == 0
+            && self.block_word(block, cb::WAITS_FROM)? == 0
+            && self.registers_of(block)? == Some(r.thread);
+        need(runs, NotShort::Odd)?;
+        // Another core may have stopped it or changed what it runs
+        // with, and this one not have heard.
+        let me = self.alive(head, NotShort::Core)?;
+        need(self.at(me, thread::WAIT)? == 0, NotShort::Odd)?;
         let space = self.thread_space(head)?.ok_or(NotShort::Core)?;
         let top = space.top(&self.mem, self.keys)?.ok_or(NotShort::Core)?;
         need(
@@ -404,12 +410,12 @@ impl<M: Mem> Kernel<M> {
             .queue(&self.mem, self.keys)?
             .ok_or(NotShort::Partner)?;
         need(receivers && first == root, NotShort::Partner)?;
-        let me = self.alive(first)?;
+        // Nobody who was stopped waits.
+        let me = self.alive(first, NotShort::Odd)?;
         // Alone in the line: no thread beside it or above.
-        let alone = self.at(me, thread::QUEUE_PREV)? == 0
-            && self.at(me, thread::QUEUE_NEXT)? == 0
-            && self.at(me, thread::QUEUE_UP)? == 0;
+        let alone = self.at(me, thread::QUEUE_PREV)? == 0 && self.at(me, thread::QUEUE_NEXT)? == 0;
         need(alone, NotShort::Partner)?;
+        need(self.at(me, thread::QUEUE_UP)? == 0, NotShort::Odd)?;
         let Some(Waiting::Receiving(at, reply)) = first.wait(&self.mem, self.keys)? else {
             return Err(NotShort::Odd);
         };
@@ -477,9 +483,9 @@ impl<M: Mem> Kernel<M> {
         let caller = reply.held(&self.mem, self.keys)?.ok_or(NotShort::Partner)?;
         need(
             caller.wait(&self.mem, self.keys)? == Some(Waiting::Answering(reply)),
-            NotShort::Partner,
+            NotShort::Odd,
         )?;
-        let me = self.alive(caller)?;
+        let me = self.alive(caller, NotShort::Odd)?;
         let listens = self.bound_of(server)?;
         if let Some(n) = listens {
             need(
@@ -493,10 +499,9 @@ impl<M: Mem> Kernel<M> {
             // The time the server runs on is the caller's, and came
             // to it through this Reply object.
             Some(s) => {
-                let whole = s == now.time
-                    && s.lent(&self.mem, self.keys)? == Some(reply)
-                    && self.at(me, thread::SCHED)? == 0;
+                let whole = s == now.time && s.lent(&self.mem, self.keys)? == Some(reply);
                 need(whole, NotShort::Time)?;
+                need(self.at(me, thread::SCHED)? == 0, NotShort::Odd)?;
                 (s, now.counted)
             }
             None => {

@@ -4561,6 +4561,9 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
             seen.not[place.unwrap()] += 1;
         }
     });
+    // What the short path takes for granted of a kernel whose state is
+    // right, and asks all the same (core spec §4v).
+    assert_ne!(how, Err(columen_core::NotShort::Odd), "{trap:?}");
     if how.is_err() {
         return;
     }
@@ -19223,6 +19226,8 @@ fn usual_calls_made_as_traps_go_alike_on_both_paths() {
 /// What the walks hardly come to: between a receive and the call that
 /// would meet it, a name the receiver waits by comes to be another's.
 /// The short path sees that and leaves the call to the general one. It
+/// leaves one as well whose maker was stopped or changed by another
+/// core that this one has not heard yet. It
 /// makes the call if nothing changed, if the caller's time got other
 /// words while it ran and some of the run is not counted, and if the time it lends, with a deadline, is on
 /// another core than the caller's was before. (That a trap from elsewhere is not one it makes,
@@ -19237,6 +19242,9 @@ fn the_short_path_sees_what_changed_since_the_receive() {
         ("the Reply object's name", Some(NotShort::Name)),
         ("the caller's time", None),
         ("the core of time that is lent", None),
+        ("the caller, stopped by another core", Some(NotShort::Core)),
+        ("the caller's time, by another core", Some(NotShort::Core)),
+        ("the caller's space, by another core", Some(NotShort::Core)),
     ] {
         SHORT_SEEN.take();
         let (mut w, a, b, c, d) = run_world();
@@ -19247,8 +19255,16 @@ fn the_short_path_sees_what_changed_since_the_receive() {
             .rfind(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
             .expect("an empty slot in the root");
         // The server receives by a copy, and by the first Reply object.
-        // The third thread is out of the way.
-        assert_eq!(w.apply(&Op::Suspend(slot(c, 3))), Ok(true));
+        // The third thread is out of the way, or on another core.
+        let another = what.ends_with("by another core");
+        if another {
+            w.cored_mut().on = Some(1);
+            let op = Op::Configure(S::sched_control_slot(), slot(c, 4), true);
+            assert_eq!(w.apply(&op), Ok(true));
+            w.cored_mut().on = None;
+        } else {
+            assert_eq!(w.apply(&Op::Suspend(slot(c, 3))), Ok(true));
+        }
         assert_eq!(w.apply(&Op::Copy(slot(b, 0), spare, Rights::ALL)), Ok(true));
         let lends = what == "the core of time that is lent";
         let core = usize::from(lends);
@@ -19304,6 +19320,33 @@ fn the_short_path_sees_what_changed_since_the_receive() {
                 w.advance(9);
                 w.uncount(0, 4);
             }
+            // The core that runs the caller has not heard of these yet.
+            _ if another => {
+                w.take(1);
+                let client = slot(a, 1);
+                let op = match what {
+                    "the caller, stopped by another core" => Op::Suspend(client),
+                    "the caller's time, by another core" => {
+                        Op::ConfigureBudget(S::sched_control_slot(), slot(a, 3), 500, 3000, 0)
+                    }
+                    _ => {
+                        let other = slot(b, 2);
+                        for op in [
+                            Op::Delete(other, 64),
+                            Op::Retype {
+                                untyped: S::BOOT_UNTYPED_SLOT,
+                                kind: Kind::AddressSpace,
+                                bits: 0,
+                                dsts: vec![other],
+                            },
+                        ] {
+                            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+                        }
+                        Op::SetSpace(client, other)
+                    }
+                };
+                assert_eq!(by(&mut w, 1, op), JoinOutcome::Waiting);
+            }
             _ => {}
         }
         let until = if lends {
@@ -19311,7 +19354,29 @@ fn the_short_path_sees_what_changed_since_the_receive() {
         } else {
             u64::MAX
         };
-        by(&mut w, core, Op::CallUntil(here(0), until));
+        if what == "the caller's space, by another core" {
+            // The new space has no trap page, so the harness makes no
+            // trap there; the thread is in the old one still.
+            use columen_abi::x86_64::{CAPABILITY, INFO, TIMEOUT, TRAP};
+            let mut r = columen_hal::registers::Registers {
+                general: [0; 16],
+                instruction: w.trap_base(0) + 2,
+                flags: 2,
+                fs_base: 0,
+                gs_base: 0,
+            };
+            for (which, word) in [
+                (TRAP, columen_abi::Trap::Call.raw()),
+                (CAPABILITY, addr(here(0)).raw()),
+                (INFO, 0),
+                (TIMEOUT, until),
+            ] {
+                r.general[usize::from(which.raw())] = word;
+            }
+            both_paths(&w.kernel, 0, r);
+        } else {
+            by(&mut w, core, Op::CallUntil(here(0), until));
+        }
         let seen = SHORT_SEEN.take();
         println!("{what}: {seen:?}");
         let short = seen.forms.get("a call").copied().unwrap_or(0);
@@ -19393,6 +19458,65 @@ fn a_short_answer_takes_the_deadlines_of_the_lenders_along() {
     assert_eq!(seen.forms.get("an answer"), Some(&1), "{seen:?}");
     assert_eq!(w.kernel.timer_of(0), Ok(None));
     assert!(w.kernel.timer_of(1).unwrap().is_some());
+}
+
+/// Two threads that only call and answer each other, all on the short
+/// path, so that nothing on the core goes the general way for as long
+/// as they like (review finding C-D9-2). The core's timer is set at
+/// every step for the end of what the one that goes on has left, and
+/// it stops the first of the two to use its budget up, no later than
+/// one step past the end.
+#[test]
+fn a_pair_that_only_takes_the_short_path_is_stopped_at_the_end_of_its_budget() {
+    // (`both_paths` looks three counts later: with these there is
+    // more left than that at every trap.)
+    const BUDGET: u64 = 54;
+    const STEP: u64 = 7;
+    BY_TRAPS.set(true);
+    let (mut w, a, _, c, d) = run_world();
+    trap_page(&mut w, a, d, Some(false));
+    w.cored_mut().traps = true;
+    let times = [slot(a, 2), slot(a, 3)];
+    for time in times {
+        let op = Op::ConfigureBudget(S::sched_control_slot(), time, BUDGET, 3000, 0);
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    assert_eq!(w.apply(&Op::Suspend(slot(c, 3))), Ok(true));
+    w.keep_queues();
+    let recv = Op::RecvUntil(here(0), here(1), u64::MAX);
+    assert_eq!(by(&mut w, 0, recv), JoinOutcome::Done);
+    let client = object(&w, slot(a, 1));
+    let times = times.map(|time| w.headers[&object(&w, time).0]);
+    let left = |w: &World| times.map(|s| w.kernel.left_of(s).unwrap().unwrap());
+    SHORT_SEEN.take();
+    let mut made = 0;
+    loop {
+        // Never set for later than the end of what is left.
+        let runner = usize::from(w.cored().joined.running(0) == Some(client));
+        let end = w.kernel.now() + left(&w)[runner];
+        assert_eq!(w.kernel.armed(0), Ok(Some(end)));
+        w.advance(STEP);
+        if w.kernel.now() >= end {
+            assert!(w.expire(0));
+            assert!(w.kernel.running(0).unwrap().thread.is_none());
+            assert_eq!(left(&w)[runner], 0);
+            break;
+        }
+        let op = match runner {
+            1 => Op::CallUntil(here(0), u64::MAX),
+            _ => Op::ReplyRecv(here(1), here(0), u64::MAX, None),
+        };
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        made += 1;
+        assert!(made < 2 * BUDGET / STEP + 2, "nothing stops them");
+    }
+    let seen = SHORT_SEEN.take();
+    // The harness tries calls with a header that is none beside these.
+    for (why, n) in columen_core::NotShort::ALL.iter().zip(seen.not) {
+        assert!(n == 0 || *why == columen_core::NotShort::Message, "{why:?}");
+    }
+    assert_eq!(seen.forms["a call"] + seen.forms["an answer"], made);
+    assert!(made >= 2 * (BUDGET / STEP - 1));
 }
 
 /// A thread whose own trap waits for another core still has its
