@@ -7,7 +7,7 @@ use super::{add, must, Check, Rule, Swept};
 use crate::frames::shape;
 use crate::handle::{CapWord, GrantFor, Header, SlotAt};
 use crate::kernel::{has, Kernel, MAX_DEPTH, PAGE_BITS};
-use crate::layout::{handler, slot, thread, SLOT_WORDS};
+use crate::layout::{handler, header, slot, thread, SLOT_WORDS};
 use crate::mem::{Fault, Mem};
 use crate::pte::{Format, USED};
 
@@ -160,7 +160,7 @@ impl<M: Mem> Kernel<M> {
         first: SlotAt,
         parent: Option<SlotAt>,
         swept: &mut Swept,
-        each: &mut dyn FnMut(SlotAt, &CapWord) -> Check,
+        each: &mut impl FnMut(SlotAt, &CapWord) -> Check,
     ) -> Result<SlotAt, super::Broken> {
         let mut at = first;
         loop {
@@ -366,7 +366,15 @@ impl<M: Mem> Kernel<M> {
             );
         }
         let Some((up, p)) = self.table_place(h)? else {
-            return Ok(());
+            // It is installed nowhere, or what it was installed in is
+            // gone.
+            let left =
+                self.word_at(h.at(), header::PLACE)? | self.word_at(h.at(), header::ABOVE_BORN)?;
+            return must(
+                h.place(&self.mem)?.is_some() || left == 0,
+                Rule::Blank,
+                h.at(),
+            );
         };
         let there = if p.level == 1 {
             up.top(&self.mem, self.keys)? == Some(h)

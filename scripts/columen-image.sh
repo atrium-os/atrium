@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --test-cells | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once]
+# Usage: sh scripts/columen-image.sh [--test | --test-cells | --test-cells-sweep | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged]
 #   --test-cells  the same without the lines a core says at every
 #            turn of a thread, one of them on that thread's time: for
 #            programs with budgets of their own.
@@ -83,7 +83,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -103,6 +103,11 @@ for arg in "$@"; do
             FEATURES="--features test"
             NAME="test-cells"
             ;;
+        --test-cells-sweep)
+            # The same, and it checks its own state as it runs.
+            FEATURES="--features sweep"
+            NAME="test-cells-sweep"
+            ;;
         --test-pins)
             # The test image whose boot unmasks the pins of PCI
             # devices once the IOMMUs are on: for the test of a pin
@@ -115,7 +120,7 @@ for arg in "$@"; do
             FEATURES="--features no-iommu,turns"
             NAME="test-no-iommu"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --test-cells | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --test-cells | --test-cells-sweep | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-overflow-other | --smoke-overflow-own | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-back | --smoke-forward | --smoke-forward-adjust | --smoke-open | --smoke-once | --smoke-sweep | --smoke-sweep-damaged]" >&2; exit 2 ;;
     esac
 done
 
@@ -195,10 +200,20 @@ tested=$(grep -a -c 'TEST IMAGE, never a kernel to run' "$KERNEL" || true)
 bare=$(grep -a -c 'IMAGE FOR A MACHINE WITHOUT AN IOMMU' "$KERNEL" || true)
 case "$NAME" in
     "") want_marked=0; want_tested=0; want_bare=0 ;;
-    test | test-cells | test-pins) want_marked=0; want_tested=1; want_bare=0 ;;
+    test | test-cells | test-cells-sweep | test-pins) want_marked=0; want_tested=1; want_bare=0 ;;
     test-no-iommu) want_marked=0; want_tested=1; want_bare=1 ;;
     *) want_marked=1; want_tested=1; want_bare=1 ;;
 esac
+# Only an image that is for it checks its own state (core design §4w).
+swept=$(grep -a -c "the kernel's state is not whole" "$KERNEL" || true)
+case "$NAME" in
+    *-sweep | *-sweep-damaged) want_swept=1 ;;
+    *) want_swept=0 ;;
+esac
+if [ "$( [ "$swept" = 0 ] && echo 0 || echo 1 )" != "$want_swept" ]; then
+    echo "the image at $KERNEL checks its own state and is not for it, or the other way round" >&2
+    exit 1
+fi
 if [ "$( [ "$marked" = 0 ] && echo 0 || echo 1 )" != "$want_marked" ] \
     || [ "$( [ "$tested" = 0 ] && echo 0 || echo 1 )" != "$want_tested" ] \
     || [ "$( [ "$bare" = 0 ] && echo 0 || echo 1 )" != "$want_bare" ]; then
@@ -280,7 +295,7 @@ bytes() { od -An -v -tx1 "$KERNEL" | tr '\n' ' ' | tr -s ' ' | grep -c -- "$1" |
 compacted=$(bytes ' 48 0f c7 1f ')
 standard=$(bytes ' 48 0f ae 2f ')
 case "$NAME" in
-    "" | test | test-cells | test-pins | test-no-iommu) want_compacted=1; want_standard=0 ;;
+    "" | test | test-cells | test-cells-sweep | test-pins | test-no-iommu) want_compacted=1; want_standard=0 ;;
     *) want_compacted=0; want_standard=1 ;;
 esac
 if [ "$( [ "$compacted" = 0 ] && echo 0 || echo 1 )" != "$want_compacted" ] \

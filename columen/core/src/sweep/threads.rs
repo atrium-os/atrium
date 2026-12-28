@@ -25,13 +25,12 @@ impl<M: Mem> Kernel<M> {
             let still = wait.is_some() || time.is_some() || listens.is_some() || queued.is_some();
             return must(!still && !timed, Rule::Wait, t.at());
         }
+        let started = t.is_started(&self.mem)?;
+        // Its slot names it back, or this is no revoke.
+        let revoking = t.revoking(&self.mem, self.keys)?;
         if let Some(wait) = wait {
             add(&mut swept.waiting, 1);
-            must(
-                t.is_started(&self.mem)? && t.revoking(&self.mem, self.keys)?.is_none(),
-                Rule::Wait,
-                t.at(),
-            )?;
+            must(started && revoking.is_none(), Rule::Wait, t.at())?;
             self.sweep_wait(t, wait)?;
         }
         let receives = matches!(wait, Some(Waiting::Receiving(..)));
@@ -56,7 +55,13 @@ impl<M: Mem> Kernel<M> {
             Some(s) => self.priority_of(s)?.1,
             None => 0,
         };
-        must(most == from, Rule::Level, t.at())?;
+        // A turn that is over is one of a caller's that still waits.
+        let answered = matches!(wait, Some(Waiting::Answering(_)));
+        must(
+            most == from && (answered || !self.had_turn(t)?),
+            Rule::Level,
+            t.at(),
+        )?;
         // With a reserve it is never left with no time and no wait,
         // and it does not wait to receive on it (kernel spec §6.2b).
         if t.reserve(&self.mem, self.keys)?.is_some() {

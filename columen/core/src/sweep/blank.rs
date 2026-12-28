@@ -8,16 +8,16 @@ use super::{add, must, Check, Rule};
 use crate::frames::shape;
 use crate::handle::{CapWord, Header, SlotAt};
 use crate::kernel::Kernel;
-use crate::layout::{header, sched, slot, thread, MAX_PHYS_BITS};
+use crate::layout::{header, sched, slot, thread, Field, MAX_PHYS_BITS};
 use crate::mem::{Fault, Mem, Phys};
-use crate::pte::{KERNEL_HALF, TABLE_ENTRIES, USED};
+use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES, USED};
 
 /// The bits of a link that are the address.
 const ADDRESS_MASK: u64 = (1 << MAX_PHYS_BITS) - 1;
 
 impl<M: Mem> Kernel<M> {
     /// The word `n` of the header or slot at `at`.
-    fn word_at(&self, at: Phys, n: u64) -> Result<u64, Fault> {
+    pub(super) fn word_at(&self, at: Phys, n: u64) -> Result<u64, Fault> {
         self.mem
             .load(at.word(n).ok_or(Fault::BadAddress(at.raw()))?)
     }
@@ -105,12 +105,32 @@ impl<M: Mem> Kernel<M> {
             for n in [thread::TIMER_LEFT, thread::TIMER_RIGHT, thread::TIMER_UP] {
                 left |= self.thread_load(t, n)?;
             }
-            left |= thread::TIMER_HEIGHT.get(self.thread_load(t, thread::TIMER)?);
+            let word = self.thread_load(t, thread::TIMER)?;
+            left |= thread::TIMER_HEIGHT.get(word) | thread::TIMER_CORE.get(word);
         }
         if !linked {
             for n in [thread::QUEUE_PREV, thread::QUEUE_NEXT, thread::QUEUE_UP] {
                 left |= self.thread_load(t, n)?;
             }
+        }
+        let had = [
+            (
+                thread::RANK,
+                &[thread::LEVEL, thread::MOST, thread::HAD_TURN][..],
+            ),
+            (
+                thread::TIMER,
+                &[
+                    thread::TIMED,
+                    thread::TIMER_CORE,
+                    thread::TIMER_HEIGHT,
+                    thread::LAST_CORE,
+                ],
+            ),
+            (thread::READY, &[thread::QUEUED, thread::READY_CORE]),
+        ];
+        for (n, fields) in had {
+            left |= spare(self.thread_load(t, n)?, fields);
         }
         must(left == 0, Rule::Blank, t.at())
     }
@@ -122,8 +142,20 @@ impl<M: Mem> Kernel<M> {
             for n in [sched::TIMER_LEFT, sched::TIMER_RIGHT, sched::TIMER_UP] {
                 left |= self.sched_load(s, n)?;
             }
-            left |= thread::TIMER_HEIGHT.get(self.sched_load(s, sched::TIMER)?);
+            let word = self.sched_load(s, sched::TIMER)?;
+            left |= thread::TIMER_HEIGHT.get(word) | thread::TIMER_CORE.get(word);
         }
+        let word = self.sched_load(s, sched::TIMER)?;
+        let fields = [
+            sched::TIMED,
+            thread::TIMER_CORE,
+            thread::TIMER_HEIGHT,
+            sched::SLICED,
+            sched::PERIOD_RUNS,
+            sched::FIRST,
+            sched::RESTS,
+        ];
+        left |= spare(word, &fields);
         must(left == 0, Rule::Blank, s.at())
     }
 
@@ -132,7 +164,12 @@ impl<M: Mem> Kernel<M> {
     /// kernel's own half: each of those is compared with its mapping,
     /// so that as many entries are the same ones.
     pub(super) fn sweep_entries(&self, h: Header, pages: u32, tables: u32) -> Check {
-        let half = h.has_kernel_half(&self.mem)?;
+        // The word beside entry 256 is a link in a table that lies below
+        // another: only a top table, or one that is in none, has the
+        // half.
+        let half = h.below(&self.mem, KERNEL_HALF)? == KERNEL_HALF_MARK;
+        let lower = h.place(&self.mem)?.is_some_and(|p| p.level != 1);
+        must(!(half && lower), Rule::Blank, h.at())?;
         let end = if half { KERNEL_HALF } else { TABLE_ENTRIES };
         // Beside the kernel's entries only the first word says anything.
         for n in 1..if half { KERNEL_HALF } else { 0 } {
@@ -171,4 +208,11 @@ impl<M: Mem> Kernel<M> {
         let (_, pages) = shape(bits).ok_or(corrupt)?;
         u32::try_from(pages).map_err(|_| corrupt)
     }
+}
+
+/// What a word has in none of these fields.
+fn spare(word: u64, fields: &[Field]) -> u64 {
+    fields
+        .iter()
+        .fold(word, |word, f| f.set(word, 0).unwrap_or(word))
 }

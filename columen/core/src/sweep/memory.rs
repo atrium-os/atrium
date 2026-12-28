@@ -52,7 +52,7 @@ impl<M: Mem> Kernel<M> {
     pub(crate) fn each_object(
         &self,
         boot: impl Iterator<Item = Phys>,
-        f: &mut dyn FnMut(Header) -> Check,
+        f: &mut impl FnMut(Header) -> Check,
     ) -> Check {
         for at in boot {
             let Some(root) = self.header_or_none(at)? else {
@@ -74,7 +74,7 @@ impl<M: Mem> Kernel<M> {
     /// [`Kernel::next_made`] has compared with where the header lies.
     /// An untyped object is smaller than the one it was made from, so
     /// the way down ends.
-    fn each_within(&self, root: Header, f: &mut dyn FnMut(Header) -> Check) -> Check {
+    fn each_within(&self, root: Header, f: &mut impl FnMut(Header) -> Check) -> Check {
         let mut at = root;
         loop {
             let within = self.sweep_untyped(at)?;

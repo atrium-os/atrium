@@ -49,6 +49,15 @@ smoke-undefined = ["smoke"]
 # own: the first tables of the image take the fault.
 smoke-early = ["smoke"]
 smoke-overflow = ["smoke"]
+# The kernel asks of its whole state whether it is whole (core design
+# §4w), at every so many entries from a program and once before the
+# machine ends the run, and says how often and how long it took. Its
+# times are not those of the kernel.
+sweep = ["test", "columen-kernel/checking"]
+smoke-sweep = ["smoke", "sweep"]
+# The same, with one bit of the first program's thread changed on the
+# way: the sweep after it must stop the machine.
+smoke-sweep-damaged = ["smoke-sweep", "columen-core/test-memory"]
 # The boot core keeps the kernel's lock when it leaves for the first
 # program: the check on the way out stops the machine.
 smoke-held = ["smoke"]

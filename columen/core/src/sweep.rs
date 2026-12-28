@@ -210,11 +210,18 @@ impl<M: Mem> Kernel<M> {
         self.each_object(boot.clone(), &mut |h| {
             let number = swept.objects;
             add(&mut swept.objects, 1);
-            self.sweep_object(h, &mut swept)?;
-            if count == Count::All || count == Count::One(number) {
-                self.sweep_counts(boot.clone(), h)?;
+            let mut found = self.sweep_object(h, &mut swept);
+            if found.is_ok() && (count == Count::All || count == Count::One(number)) {
+                found = self.sweep_counts(boot.clone(), h);
             }
-            Ok(())
+            // A fault says where it was; this says on whose behalf.
+            found.map_err(|broken| match broken.at {
+                0 => Broken {
+                    at: h.at().raw(),
+                    ..broken
+                },
+                _ => broken,
+            })
         })?;
         let nowhere = Broken {
             rule: Rule::Row,
@@ -256,7 +263,7 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// Each slot of an object that has any, the kernel's own first.
-    fn each_slot(&self, h: Header, f: &mut dyn FnMut(u32, SlotAt) -> Check) -> Check {
+    fn each_slot(&self, h: Header, f: &mut impl FnMut(u32, SlotAt) -> Check) -> Check {
         let slots = match h.kind(&self.mem)? {
             ObjectType::CNode
             | ObjectType::Thread

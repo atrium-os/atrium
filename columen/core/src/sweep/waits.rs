@@ -125,7 +125,7 @@ impl<M: Mem> Kernel<M> {
         t: Header,
         root: u64,
         rule: Rule,
-        read: &dyn Fn(Header) -> Result<Node, Broken>,
+        read: &impl Fn(Header) -> Result<Node, Broken>,
     ) -> Check {
         let me = read(t)?;
         let mut heights = [0u64; 2];

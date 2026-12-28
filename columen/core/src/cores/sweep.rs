@@ -24,6 +24,7 @@ impl<M: Mem> Kernel<M> {
             let block = self.block(core)?;
             self.sweep_queues(core, block, &mut ready)?;
             self.sweep_run(core, block)?;
+            self.sweep_record(block)?;
             self.sweep_vectors(core, block)?;
             timed = timed.saturating_add(self.sweep_timer(core, block)?);
             // Time without an end on this core.
@@ -183,6 +184,39 @@ impl<M: Mem> Kernel<M> {
             Rule::Core,
             block,
         )
+    }
+
+    /// The record waits for parties there are and says nothing past
+    /// its entries and its names; without one, nothing at all. What is
+    /// a yes or a no is one of the two, and an idle core runs nothing.
+    fn sweep_record(&self, block: Phys) -> Check {
+        let config = self.cores.ok_or(Fault::Corrupt(block))?;
+        let state = self.block_word(block, cb::STATE)?;
+        let parties = 1u64
+            .checked_shl(u32::from(config.cores))
+            .map_or(u64::MAX, |n| n.saturating_sub(1));
+        let waiting = self.block_word(block, cb::WAITING)?;
+        let none = !self.has_record(block)?;
+        must(
+            cb::IOMMU.set(waiting, 0).unwrap_or(waiting) & !parties == 0
+                && (!none || self.block_word(block, cb::SERIAL)? == 0),
+            Rule::Core,
+            block,
+        )?;
+        let entries = cb::ENTRIES.get(state).saturating_mul(cb::ENTRY_WORDS);
+        let names = cb::THREADS.get(state).saturating_mul(cb::NAME_WORDS);
+        let past_entries = cb::FIRST_ENTRY.saturating_add(entries)..config.first_name();
+        let past_names = config.first_name().saturating_add(names)..config.first_vector();
+        let mut left = 0;
+        for n in past_entries.chain(past_names) {
+            left |= self.block_word(block, n)?;
+        }
+        for n in [cb::STARTED, cb::IDLE, cb::ASKED] {
+            left |= self.block_word(block, n)? & !1;
+        }
+        let idle = self.block_word(block, cb::IDLE)? != 0;
+        let runs = self.block_word(block, cb::RUN_THREAD)? != 0;
+        must(left == 0 && !(idle && runs), Rule::Core, block)
     }
 
     /// A handler a vector names is bound to that vector of this core.

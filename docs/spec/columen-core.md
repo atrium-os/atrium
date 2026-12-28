@@ -1723,48 +1723,103 @@ it takes a quarter or more off a switch between two cells under KVM, measured in
 without it, as C-D8 was, and its code is counted beside it (bytes, and cache lines met), so the reason
 is seen and not only the time. Otherwise it is dropped and the measurement kept.
 
-## 4w. Proposal C-D10 (for the review, nothing built): the sweep of the checking build
+## 4w. The sweep of the checking build (C-D10)
 
 Kernel spec §11 has a build that checks its own state. A call finds a damaged link only where it
-passes, and the comparison with the model runs on a host, over an array, never on the image's own
-memory with real cores. What is proposed is the full sweep; checking the objects of each call is
-what the handles do already, at every load.
+passes, and the comparison with the model runs on a host, over an array. The sweep asks of the whole
+state whether it is whole.
 
-- **What it is:** `Kernel::sweep(&self) -> Result<Swept, Fault>`, in a module of its own that
-  exists with the feature `checking` only. The image that ships is built without it and asserts
-  so, as it does for `free-dispatch`. It takes the kernel by shared reference, so it cannot repair
-  or change anything, and it is one walk in one hold of the lock: nothing to resume, no cursor
-  that a call could pull a slot out from under.
-- **The walk:** the derivation tree from the root task's first capabilities, by the links in the
-  slots, with no recursion and no allocation. It is bounded by the number of slots all CNodes have
-  between them, which the walk itself counts: a tree with more is a cycle.
-- **What it checks at each slot:** the links lead back both ways; first and last child are the ends
-  of one row; the depth is the parent's and one; the rights are no more than the parent's; the
-  object verifies and the capability's birth is the object's.
-- **At each object** (at each of its capabilities whose parent names another object: nearly always
-  one, and a second look at the same object is harmless): an endpoint's queue (order, heights, both ways, each waiter's
-  level, each waits here), a thread's place in its core's queue of ready threads, its deadline in the
-  core's tree, thread and SchedContext naming each other, a lent SchedContext's stack of Reply
-  objects and its depth, a CNode's count of occupied slots, a table's count of entries.
-- **Counts that belong to the whole** (how many capabilities name an object, a frame's writers and
-  runners) need one more walk for each object. The sweep does that for one object each time, the
-  next in the walk's order, and so comes round to all of them. The place it has reached is a number
-  the image keeps, not a pointer.
-- **When:** in the test image, at each `n`th entry from a program and once before the machine is
-  stopped, after the entry's own work and with the other cores as they are, since all of this
-  is state under the lock. What a core holds without the lock is not looked at. The time of a sweep
-  is left out of the figures for the longest hold and is said beside them. Test runs that measure
-  time are made without it.
-- **On a fault** the machine stops as it does for any `Corrupt`, with the slot or object and the
-  number of the rule.
-- **How the sweep itself is checked:** the comparison with the model runs it after every step of its
-  random walks, where it must find nothing. For each rule a test damages that one word in the array
-  and the sweep must name that rule. A rule no damage can reach is taken out.
+- **What it is:** `Kernel::sweep(&self, boot, count) -> Result<Swept, Broken>`, in `core/src/sweep.rs`
+  and the files below it, there with the feature `checking` only. It takes the kernel by shared
+  reference, so it repairs and changes nothing, needs no memory of its own and does not recurse. It
+  is one walk in one hold of the lock: nothing to resume, no cursor that a call could pull a slot out
+  from under. What it finds is a rule and the header or slot at which the rule does not hold.
+- **The walk** begins at the memory and not at a capability: in each untyped object the headers lie in
+  the order in which they were made, so every object is found whether or not anything leads to it,
+  and one that nothing accounts for is a leak.
+- **Counts that belong to the whole** (capabilities, revokes, holds, writers, runners, entries, tables,
+  devices) need one more walk for each object. A caller asks for them of all, or of the object
+  the walk comes to as number `n`, and so comes round to all with one more walk each time.
 - **What it does not show:** that the state is the *right* one, only that it is whole. That is the
   model's part.
 
-**Questions to the review:** is one walk in one hold acceptable for a test image, given that it hides
-faults that only show when cores contend; and is there a rule above that the handles make pointless?
+What it asks, by the names in `Rule`:
+
+| rule | what holds |
+|---|---|
+| `Reads` | Everything read along the way verifies. |
+| `Header` | A header's place holds a header or nothing. |
+| `Place` | An object lies in the part of its untyped object that was handed out, on its size, behind the one made before it. |
+| `Marks` | The marks of an untyped object leave room for each other. |
+| `Children` | An untyped object counts what was made from it. |
+| `Leak` | Each object is accounted for: a capability, a record, a destruction, or something made from it. |
+| `Slot` | An empty slot is empty, and a slot holds what its place may. |
+| `Row` | The rows of the derivation tree link both ways, and every capability is in one. |
+| `Derived` | A capability gives no more than the one above it. |
+| `Stamp` | Birth stamps lie in the past, a child's behind its parent's, and depth grows downwards. |
+| `Zombie` | A zombie and the object that is being destroyed name each other, and every member of a destruction is on a list. |
+| `Revoke` | A revoke, its slot and its thread name each other. |
+| `Frame` | No frame can be written and run, and a sealed one not written. |
+| `Mapping` | A mapping is one its capability allows, and the table says it. |
+| `Ticket` | A ticket is for a sealed frame. |
+| `Wait` | A thread that waits is one that may, where it says it does. |
+| `Line` | The queue at an endpoint is a tree in order. |
+| `Ready` | A thread that can run is run or in its core's queue, and the queues link both ways. |
+| `Timer` | Each core's tree of deadlines holds those that have one. |
+| `Blank` | What an object's kind or state gives no meaning to is zero, and a page table has no entry that nothing put there. |
+| `Level` | A level is that of the time it comes from. |
+| `Budget` | A budget's words agree. |
+| `Pair` | A reserve and its thread, and a pair of contexts. |
+| `Lent` | Lent time and the Reply objects it went through. |
+| `Core` | What a core says it runs, and its handlers, are there. |
+| `Counts` | The counts of one object, or of all: capabilities, revokes, holds, writers, runners, entries, tables, devices. |
+
+**How the sweep itself is checked.** The comparison with the model runs it after every step of its
+random walks, where it finds nothing. `a_changed_word_of_the_state_is_noticed_by_the_sweep` changes
+one bit of one word after each step of six of those walks, about 400,000 times, sweeps, and puts the
+word back. Where a header or a slot has a check over its words, half of the changes come with a check
+that goes with them, so that only the rest of the state can tell. Each rule must be the one that
+notices something. A word of which more than one change in twenty goes unnoticed must be in the list
+below, and one in the list must be missed at times: the test has the same list, and another test
+compares this section with both.
+
+| what it can't judge | words | of |
+|---|---|---|
+| a stamp may be any of the past | 2 |  u n t y p e d  h e a d e r ,  c n o d e  h e a d e r ,  f r a m e  h e a d e r ,  t a b l e  h e a d e r ,  s p a c e  h e a d e r ,  t h r e a d  h e a d e r ,   c o n t e x t  h e a d e r ,  h a n d l e r  h e a d e r ,  d e v i c e  h e a d e r ,  d o m a i n  h e a d e r ,  o t h e r  h e a d e r  |
+| that the memory was cleared before is said here alone | 1 |  u n t y p e d  h e a d e r ,  c n o d e  h e a d e r ,  t a b l e  h e a d e r ,  s p a c e  h e a d e r ,  t h r e a d  h e a d e r ,   c o n t e x t  h e a d e r ,  h a n d l e r  h e a d e r ,  d e v i c e  h e a d e r ,  d o m a i n  h e a d e r ,  o t h e r  h e a d e r  |
+| a control object has no body, and an untyped object's may begin anywhere | 0 | untyped header, other header, device header |
+| how far the memory is clear | 4 | untyped header |
+| bits the link has no use for | 4 | device header |
+| a table names what it was in when that has gone | 4 to 5 | table header |
+| rights may be fewer than those above | 0 | slot |
+| depth may be more than the row above and one | 6 | slot |
+| a stamp may be any between two others | 7 | slot |
+| the trap page is the hardware layer's | 0 to 2 | space |
+| how many ever joined | 18 | endpoint |
+| counts what was spent | 48 | handler |
+| arrivals are the device's to say | 5 | handler header |
+| bits a program has sent | 0 | notification |
+| which meeting it was, by number | 3 | reply |
+| the stamp of a thread that may be gone | 6 | reply |
+| what the owner set: a budget, a period, a level | 0 to 1, 12 to 13 | context |
+| what time has done to it: what is left, when it ends, what it owes and ran | 2 to 5, 10, 14 to 15 | context |
+| what it waits with is read when it is met: names, gifts, the message | 102 to 115, 125 to 132 | thread |
+| until when it waits, and the order of two alike | 118 to 119 | thread |
+| the core it was on last | 120 | thread |
+| when it joined a queue | 124, 139 | thread |
+| started or not is the owner's word | 98 | thread |
+| its level is one up to its most | 135 | thread |
+| place in a queue it may have left | 136 to 138 | thread |
+| who has yet to answer | 0 to 2 | core |
+| a yes or a no | 3, 14, 34 | core |
+| counts and times of the clock | 13, 18, 21 to 23, 25 to 33, 37 to 38 | core |
+| where the next vector is looked for | 15 | core |
+| where what was taken away had been | 171 to 172 | core |
+| a vector's last handler may be gone | 200, 202 | core |
+
+Most of these say what a program or the clock put there, and any value is a state the kernel can be in;
+the model knows which. The words of a wait are read only when it is met. A stamp or a mark that is
+wrong by a little is a state that another order of calls could have made.
 
 ## 5. Order of building
 
