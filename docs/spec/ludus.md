@@ -3063,8 +3063,8 @@ Not yet run: it needs the iGPU.
   the driver side's own boot showed fail without that fix and pass with
   it, three times each way), blend, rows and skin 2 of 2 each. The lit
   big play at 1920x1080 with 500 crates: lights 2, shadowed 1, 473
-  frames, frame median 42.5 ms (draw 29.9, show 13.1; p10 40.0, p90
-  45.2); by the worker's own parts, the scene pass 23.5 ms and a shadow
+  frames, frame median 40.0 ms (95th percentile 42.5, with draw 29.9
+  and show 13.1; 99th 45.2); by the worker's own parts, the scene pass 23.5 ms and a shadow
   pass 0.97 ms (p90 1.6), 1,027 passes in 473 frames, so a little over
   two a frame and about 2 ms a frame for all shadows; copy 2.2 ms, read
   0.9 ms. One run, so not yet a measurement: step 7's closing boots
@@ -3090,18 +3090,27 @@ the big play at 1920x1080 with 500 crates, the waver, the fountain and
 the toon ball, frames read back as shown and the worker timing its
 parts (`LUDUS_READBACK_COMPARE=2`). Every boot passed every check (13
 on the host; 61, 57 or 56 in the guest by what was on). Times in
-milliseconds, medians of about 470 frames a play; evidence
+milliseconds, of about 470 frames a play; evidence
 `~/atrium-vm/evidence/ludus-2026-12-27/igpu-43` to `igpu-48`, each with
 its command and, from igpu-46 on, the host's load every ten seconds.
 
-| Boot | Yard | Frame (p10, p90) | Draw | Show | Scene pass | Shadow pass, passes | Counts |
+| Boot | Yard | Frame, median (95th, 99th) | Draw, 95th | Show, 95th | Scene pass | Shadow pass, passes | Counts |
 |---|---|---|---|---|---|---|---|
-| igpu-43 | lit | 42.5 (40.0, 45.2) | 29.9 | 13.1 | 23.5 | 0.97, 1,027 | yes |
-| igpu-44 | lit | 42.5 (40.1, 52.2) | 29.8 | 13.3 | 23.5 | 0.97, 1,023 | yes |
-| igpu-45 | lit | 44.0 (42.0, 53.2) | 31.5 | 12.8 | 24.8 | 1.10, 1,023 | no |
-| igpu-46 | unlit | 34.2 (32.3, 37.2) | 21.9 | 12.7 | 15.9 | 1.61, 547 | yes |
-| igpu-47 | unlit | 34.1 (32.2, 35.4) | 22.1 | 12.5 | 16.0 | 1.63, 558 | yes |
-| igpu-48 | unlit | 34.0 (32.3, 35.8) | 21.7 | 12.8 | 16.0 | 1.61, 557 | yes |
+| igpu-43 | lit | 40.0 (42.5, 45.2) | 29.9 | 13.1 | 23.5 | 0.97, 1,027 | yes |
+| igpu-44 | lit | 40.1 (42.5, 52.2) | 29.8 | 13.3 | 23.5 | 0.97, 1,023 | yes |
+| igpu-45 | lit | 42.0 (44.0, 53.2) | 31.5 | 12.8 | 24.8 | 1.10, 1,023 | no |
+| igpu-46 | unlit | 32.3 (34.2, 37.2) | 21.9 | 12.7 | 15.9 | 1.61, 547 | yes |
+| igpu-47 | unlit | 32.2 (34.1, 35.4) | 22.1 | 12.5 | 16.0 | 1.63, 558 | yes |
+| igpu-48 | unlit | 32.3 (34.0, 35.8) | 21.7 | 12.8 | 16.0 | 1.61, 557 | yes |
+
+**Corrected on 28 December 2026.** Until then this section and §9.31
+gave the 95th percentile of a frame, of its drawing and of its showing as
+their medians, and the median and 99th as the 10th and 90th: the play's
+`frame-us`, `draw-us` and `show-us` lines are count, median, 95th, 99th,
+longest, and were read as the worker's own lines are, 10th, median, 90th.
+Both sides of each comparison here were read alike, so the differences
+stand within about a millisecond; the comparison with M5's 24.9 ms, a true
+median, was 2 ms too unkind. The scene and shadow passes were read right.
 
 - **igpu-45 is not counted, by a rule set after it ran.** Its result
   is in the table in full, for a reader who would rule otherwise.
@@ -3118,7 +3127,7 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   1.1 to 1.8 during the big plays, where only the guest itself was
   above 20% of a processor).
 - **What the lights cost.** The lamp and the spot that casts shadows
-  add about 8 to 8.5 ms a frame at 1080p: the difference between the
+  add about 7.8 ms a frame at 1080p: the difference between the
   medians of two lit runs and of three unlit ones. Roughly 7.5 ms of
   it is in the scene pass, which reads the clusters and the spot's map
   for every pixel, and the rest in the spot's shadow pass, about one
@@ -3132,13 +3141,14 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   it is estimated at about 5 ms or less from one pass's time here, and
   the measurement is owed (§9.28); it needs a level with all three
   maps active.
-- **Beside M5.** M5 closed at 24.9 ms for this play unlit. It is 34.1
+- **Beside M5.** M5 closed at 24.9 ms for this play unlit. It is 32.3
   now: the finish every material became in step 2 is most of it (32 ms
   measured then), and the wider light block and the sun's further maps
   the rest. A cheaper finish shader is the first thing owed after
   M5.1; the scene pass, 16 ms unlit and 23.5 lit, is where the time
   is.
-- **Showing a frame** costs 12.5 to 13.3 ms in every run, lit or not:
+- **Showing a frame** costs about 11.4 ms in every run (13 at the 95th
+  percentile), lit or not:
   2.2 ms to copy, 0.9 to read, 5.2 to write to the compositor and 4.9
   waiting for its answer. That is M5's shared-surface work, not M5.1's.
 - **Still owed from §9.22's list:** M4's play at 1080p three times;
@@ -3261,19 +3271,19 @@ picture as it was, which the reference tests hold it to.
   the play, module, host and command of §9.30; evidence `igpu-50` to
   `igpu-54`). Every boot passed every check, and in igpu-50 all 36
   reference tests ran on the iGPU, the first time cuts two and three
-  drew there. Milliseconds, medians of about 475 frames:
+  drew there. Milliseconds, of about 475 frames a play:
 
-  | Boot | Yard | Frame (p10, p90) | Draw | Show | Scene pass | Shadow pass, passes |
+  | Boot | Yard | Frame, median (95th, 99th) | Draw, 95th | Show, 95th | Scene pass | Shadow pass, passes |
   |---|---|---|---|---|---|---|
-  | igpu-50 | lit | 36.2 (33.9, 45.3) | 23.5 | 12.9 | 17.0 | 1.03, 1,036 |
-  | igpu-51 | lit | 34.7 (33.0, 36.3) | 22.4 | 12.7 | 16.2 | 0.97, 1,030 |
-  | igpu-52 | lit | 34.7 (33.0, 37.3) | 22.5 | 12.8 | 16.2 | 0.96, 1,045 |
-  | igpu-53 | unlit | 30.2 (28.4, 32.4) | 18.0 | 12.6 | 12.1 | 1.63, 552 |
-  | igpu-54 | unlit | 30.6 (28.4, 34.6) | 18.0 | 12.7 | 12.1 | 1.63, 553 |
+  | igpu-50 | lit | 33.9 (36.2, 45.3) | 23.5 | 12.9 | 17.0 | 1.03, 1,036 |
+  | igpu-51 | lit | 33.0 (34.7, 36.3) | 22.4 | 12.7 | 16.2 | 0.97, 1,030 |
+  | igpu-52 | lit | 33.0 (34.7, 37.3) | 22.5 | 12.8 | 16.2 | 0.96, 1,045 |
+  | igpu-53 | unlit | 28.4 (30.2, 32.4) | 18.0 | 12.6 | 12.1 | 1.63, 552 |
+  | igpu-54 | unlit | 28.4 (30.6, 34.6) | 18.0 | 12.7 | 12.1 | 1.63, 553 |
 
-  Lit, a frame went from 42.5 to 34.7 ms and the scene pass from 23.5
-  to 16.2; unlit, from 34.1 to 30.4 and from 16.0 to 12.1. The lights
-  now add about 4 ms a frame where they added 8. What each cut gave is
+  Lit, a median frame went from 40.0 to 33.0 ms and the scene pass from
+  23.5 to 16.2; unlit, from 32.3 to 28.4 and from 16.0 to 12.1. The lights
+  now add about 4.6 ms a frame where they added 7.8. What each cut gave is
   not told apart: they were timed together, as what a player gets.
 - **What the timing lacks.** The unlit arm has two runs, not three:
   igpu-55 was not booted, since the host's load stayed above 1.0. That
@@ -3285,14 +3295,14 @@ picture as it was, which the reference tests hold it to.
   tests, not on this play. The module is not main's driver.
 - **One frame got worse.** The longest frame of a play is 718 to 739 ms
   where it was 543 to 563 (igpu-44, igpu-46 to 48), all of it in the
-  draw. That is most likely the first frame shown, which now makes the
-  pipelines that keep one target beside those that keep three; which
-  frame it was is not recorded. Owed: make pipelines while a level
-  loads, not in a frame, which would take off the older half second too.
-- **Where the time is now.** Of 30.4 ms unlit: the scene pass 12.1, the
-  shadow passes about 1.9, and showing the frame 12.6, which no shader
-  touches. M5's 24.9 ms is not reached; the largest piece left is the
-  hand-over to the compositor (§9.30, "Showing a frame").
+  draw. igpu-56 to 59 (§9.32) name it with the worker's `longest-draws`
+  line: a play's first frame takes 694 to 704 ms and makes 12 pipelines,
+  and its second 120 to 126 ms and makes the 9 that keep one target; no
+  later frame makes any. Owed: make pipelines while a level loads, not in
+  a frame, and none that is never drawn with.
+- **Where the time is now.** Of 28.4 ms unlit: the scene pass 12.1, the
+  shadow passes about 1.9, and showing the frame 11.3, which no shader
+  touches (§9.32).
 - `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
   fragment shader's machine code size and registers a pixel for the
   iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no
@@ -3303,6 +3313,98 @@ picture as it was, which the reference tests hold it to.
   116; no encoding 5,235 and 116; no sun maps 4,981 and 124; no textures
   4,384 and 124. All 111 stages, the probe's 84 among them, are taken by
   the iGPU's compiler.
+
+### 9.32 Showing a frame through shared memory
+
+Of 28.4 ms a frame unlit at 1080p on the iGPU, 11.3 went to handing it to
+the compositor: 1.1 copying the 8.3 MB twice in the worker, 5.2 writing
+them down the socket, 4.9 waiting for the compositor to have taken them.
+The end of this road is the shared GPU surface
+([igpu-frame-readback.md](../design/igpu-frame-readback.md), Option A),
+where no pixel crosses the processor. It needs work in the executor, the
+driver's client library and `frescod`, and `frescod` drawing on the same
+GPU. This step needs none of that, helps on every device, and is the
+path a game falls back to where a surface cannot be shared.
+
+- **The worker** (`ludus-render::shared`, `display`) makes two memory
+  objects of a frame's size, sealed against shrinking, growing and any
+  further seal (not against writing: they are written again), and maps
+  each once. A frame is written into the one the compositor does not
+  have, and its number, not its bytes, goes down the socket
+  (`OP_SLOT_SET_SHM`). The worker then draws the next frame at once. It
+  waits only when both objects are out, at most `WAIT` (10 s), and then
+  gives the window up. Never more than two frames are on their way, so a
+  slow compositor still slows the worker.
+- **One copy is left in the worker**, from the device's read into the
+  object. Writing the read straight there would save about half a
+  millisecond and needs `Device::read_shown` to take a slice.
+- **The compositor's answer to the first frame decides the way.** It gives
+  the object back before it answers what was sent after it. If it did not,
+  or no such memory can be made here, frames go down the socket as they
+  did before. The worker's log says once which way it took.
+- **`frescod`** checks size and seals as before, copies the frame into its
+  own memory, and then gives the object back. If this client already has
+  this slot bound in this window with the same size and format, the copy
+  replaces the texture's texels (`EnvelopeFrontend::update_whole_slot`):
+  no hash and nothing kept. Anything else sets the texture the old way.
+  Peregrinus's shared frames
+  will gain the same once a runtime turns them on
+  (`FrescoBridge::set_shm_slots`; only its tests do today).
+- **Nothing is shared by hash after that.** Renderers keep textures by slot
+  number and use a hash only to find a blob's bytes at upload, so
+  replacing a slot's texels cannot change another slot that was set from
+  the same blob. A build that records (`fenestra-record`) sends every
+  shared frame the old way, so a recording holds all of them.
+- **Slot numbers are one client's.** Below the frontend a texture is known
+  by its slot number alone, without a window. The shipped `frescod` gives
+  each client connection a renderer, and so a frontend, of its own
+  ([fresco-f4-split.md](fresco-f4-split.md)), so one client's numbers never
+  meet another's. They do meet between clients drawn in `frescod` itself:
+  every client in the development modes a shipped `frescod` refuses, and
+  those on the window manager's own socket. Two windows of one client share
+  its numbers.
+- **Only the newest waits.** A whole texture drops the updates of its slot
+  not yet drawn, and `FRESCOD_FRAME_STATS` counts them (`passed-over`).
+  Setting a texture now drops them too: before, an update sent before a
+  new texture was drawn over it.
+- **What a jailed worker may do** does not change: `shm_open2` is in the
+  base system-call class and descriptors already cross this connection.
+- **Held to:** a frame is never written into an object the compositor has
+  not given back; giving back a frame never sent, twice, or for another
+  slot ends the window; so does a compositor that gives none back; memory
+  of the wrong size or without its seals is refused, for the first frame
+  and for later ones. The jailed gate has a check that both launched plays
+  used shared memory (one more than before: 57 in the guest unlit, 58 lit,
+  without the reference tests).
+- **Timed on the iGPU** (28 December 2026, `82eddd25`; the play, module,
+  host and command of §9.31; evidence
+  `~/atrium-vm/evidence/ludus-2026-12-28/igpu-56` to `igpu-59`). Every boot
+  passed every check, 13 on the host and 58 lit or 57 unlit in the guest,
+  and every worker used shared memory. The host's load before a boot was
+  0.30 to 0.66. Milliseconds, of about 475 frames a play:
+
+  | Boot | Yard | Frame, median (95th, 99th) | Draw, median | Show, median (95th) | Scene pass |
+  |---|---|---|---|---|---|
+  | igpu-51, before | lit | 33.0 (34.7, 36.3) | 21.5 | 11.4 (12.7) | 16.2 |
+  | igpu-56 | lit | 22.2 (23.5, 24.3) | 21.7 | 0.35 (1.8) | 16.4 |
+  | igpu-57 | lit | 22.4 (23.7, 24.3) | 21.9 | 0.35 (1.8) | 16.4 |
+  | igpu-53, before | unlit | 28.4 (30.2, 32.4) | 17.0 | 11.3 (12.6) | 12.1 |
+  | igpu-58 | unlit | 18.0 (19.6, 20.8) | 17.5 | 0.35 (1.8) | 12.3 |
+  | igpu-59 | unlit | 18.5 (19.7, 20.4) | 18.1 | 0.35 (1.9) | 12.8 |
+
+  The worker's frame time is 10 to 11 ms less, lit or not, and under M5's
+  24.9 ms in both yards. That is not like for like with M5: its time held
+  the wait for `frescod` to take the frame, and these no longer hold any of
+  `frescod`'s work. What is on screen depends on `frescod` keeping up, and
+  how long a frame takes from the worker to the screen was not measured.
+  That it keeps up is likely: the worker's own `hand-over-us` line, which
+  gives the 10th percentile, median and 90th (the play's lines give the
+  median, 95th and 99th), has a wait of 0 for a free object at all three.
+  The same line gives a copy of 0.31 ms and messages of 0.015, both
+  medians; the messages take 1.4 at the 90th percentile. Two runs an arm,
+  not three. The commit also holds main's newer shader compiler, and
+  drawing is 0.2 to 1 ms slower than before, not told apart: the next
+  timing boot should run one arm with the old compiler.
 
 ## 10. Where it will not work
 
