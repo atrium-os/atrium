@@ -110,6 +110,8 @@
  *   killbusy: (turns 0) SI_STOPS busy apps killed; counts the stops that did
  *          not take; wakejob: (kenv gfxoff 1) counts first jobs that fail
  *          after GFX was off;
+ *   gdsblock: (turns 0, turns_test 0x1000) a GDS that is never zeroed, with
+ *          the clients' ranges closed, or open (inject 0x2000);
  *   stopmany: (turns 0) SI_STOPS closes under an endless compute job; counts
  *          the stops that did not take;
  *   stuckclose: (inject 0x1000000 or 0x2000000; SI_CLOSE_WANT the
@@ -3721,7 +3723,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -5581,6 +5583,53 @@ wake_job(void)
 }
 
 /*
+ * (turns 0, turns_test 0x1000: GDS is never zeroed) An owner, then another.
+ * SI_GDS_WANT=blocked (inject 0x2000: a client may have a range): the second
+ * gets no queue in 3 s. Not set (ranges closed): it gets one and runs.
+ */
+static void
+gds_block(void)
+{
+	const char *e = getenv("SI_GDS_WANT");
+	int want = e != NULL && strcmp(e, "blocked") == 0, first, r, last = 0;
+	int got = 0, d, ok;
+	long z0 = dev_sysctl("gds_zero_failed");
+	struct timespec t0;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	first = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? errno :
+	    cl_pass(&c, 1, 0x1ecc0000u, 1);
+	cl_close(&c);
+	if ((d = mint_uid(UID_T + 230)) < 0)
+		last = errno;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (d >= 0 && !got && ms_since(&t0) < 3000) {
+		r = cl_open(&c, d, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+		    errno : 0;
+		if (r == 0) {
+			got = 1;
+			r = cl_pass(&c, 1, 0x1ecc0000u, 1);
+		}
+		last = r;
+		cl_close(&c);
+		usleep(50000);
+	}
+	if (d >= 0)
+		close(d);
+	printf("RESULT: gdsblock: want %s; first owner %d; second %s, last "
+	    "error %d; gds_zero_failed %ld -> %ld\n", want ? "blocked" : "made",
+	    first, got ? "made" : "not made", last, z0,
+	    dev_sysctl("gds_zero_failed"));
+	ok = d >= 0 && z0 >= 1 && dev_sysctl("gds_zero_failed") > z0 &&
+	    (want ? !got && last != 0 : got && last == 0);
+	check(ok, "GDS that could not be zeroed holds up the next owner only "
+	    "where a client may read it", NULL);
+	gate("gdsblock", ok);
+}
+
+/*
  * (turns 0) How often does a compute queue not stop under an endless job?
  * SI_STOPS closes, each by an account of its own. A count, not a pass: each
  * failure shows as a GPU reset. Ends early at three.
@@ -6324,6 +6373,8 @@ gfx_turn_modes(const char *mode)
 		turn_dummy();
 	else if (strcmp(mode, "drawexcl") == 0)
 		draw_excl();
+	else if (strcmp(mode, "gdsblock") == 0)
+		gds_block();
 	else if (strcmp(mode, "gdsreg") == 0)
 		gds_reg();
 	else if (strcmp(mode, "perfleft") == 0)

@@ -191,6 +191,10 @@ rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid)
  * owner put there the next would read. At attach and after every GPU reset,
  * before a client can run. A range that does not read back closed fails the
  * caller. The registers are not selected by GRBM_GFX_CNTL.
+ *
+ * gds_reach says whether a client may have a range. Whoever gives one out
+ * must go through rdna2_gds_open: while it is set, no owner follows another
+ * until GDS has been zeroed (rdna2_gds_retry).
  */
 int
 rdna2_gds_close(struct rdna2_softc *sc)
@@ -202,6 +206,7 @@ rdna2_gds_close(struct rdna2_softc *sc)
 	if ((sc->inject & RDNA2_INJECT_GDS_OPEN) != 0) {
 		device_printf(sc->dev, "gds: inject: clients' ranges left as "
 		    "the reset gave them\n");
+		sc->gds_reach = true;
 		return (0);
 	}
 	for (v = 1; v < 16; v++) {
@@ -221,6 +226,7 @@ rdna2_gds_close(struct rdna2_softc *sc)
 		    "size %#x gws %#x oa %#x\n", v, base, size, gws, oa);
 		err = EIO;
 	}
+	sc->gds_reach = err != 0;
 	return (err);
 }
 
@@ -230,6 +236,7 @@ rdna2_gds_open(struct rdna2_softc *sc, u_int vmids)
 {
 	u_int v;
 
+	sc->gds_reach = true;
 	for (v = 1; v < 16; v++) {
 		if ((vmids & (1u << v)) == 0)
 			continue;

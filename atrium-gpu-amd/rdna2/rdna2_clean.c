@@ -613,25 +613,30 @@ rdna2_gds_zero(struct rdna2_softc *sc, const char *when)
 
 /*
  * At a handover, before its clean, when the above failed. With clean_gds the
- * clean itself zeroes GDS, or fails. Without, this second try is the last, and
- * the handover goes on whatever comes of it.
+ * clean itself zeroes GDS, or fails. Without, and with every client's range
+ * closed (rdna2_gds_close), no client can read it: this second try is the last,
+ * and the handover goes on whatever comes of it (0). Where a client may have a
+ * range (gds_reach) a failure is returned: no handover until a GPU reset and a
+ * try that works.
  */
-void
+int
 rdna2_gds_retry(struct rdna2_softc *sc)
 {
 	uint32_t was;
+	bool reach = sc->gds_reach;
 	int err;
 
-	if (!sc->gds_owed || sc->clean_gds)
-		return;
-	sc->gds_owed = false;
-	if ((err = gds_zero_run(sc, &was)) != 0) {
-		sc->gds_zero_bad = true;
+	if (sc->clean_gds || (!sc->gds_owed && !(sc->gds_zero_bad && reach)))
+		return (0);
+	if ((err = gds_zero_run(sc, &was)) != 0)
 		sc->gds_zero_failed++;
-	}
+	sc->gds_owed = err != 0 && reach;
+	sc->gds_zero_bad = err != 0 && !reach;
 	device_printf(sc->dev, "gds: second try: %s (%d)\n", err == 0 ?
-	    "zeroed" : "NOT ZEROED, not tried again: it keeps what it held",
+	    "zeroed" : reach ? "NOT ZEROED, and a client may read it: no "
+	    "handover" : "NOT ZEROED, not tried again: it keeps what it held",
 	    err);
+	return (reach ? err : 0);
 }
 
 /*

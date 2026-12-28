@@ -219,10 +219,12 @@ struct rdna2_softc {
 	 * GDS holds what was there before attach or a GPU reset, because the job
 	 * that zeroes it failed (gds_owed). With clean_gds the next clean does
 	 * it, or fails. Without, the job is tried once more at the next handover,
-	 * and after a second failure never again (gds_zero_bad).
+	 * and after a second failure never again (gds_zero_bad), unless a client
+	 * may have a range (gds_reach): then no handover until it works.
 	 */
 	bool			gds_owed;
 	bool			gds_zero_bad;
+	bool			gds_reach;	/* a client VMID may have a GDS range */
 	u_int			gds_zero_failed;
 	/*
 	 * One owner on the shader cores at a time (rdna2_fe.c, sysctl excl, on
@@ -778,7 +780,7 @@ bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,
 int	rdna2_clean_run(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_clean_handover(struct rdna2_softc *sc);
 void	rdna2_gds_zero(struct rdna2_softc *sc, const char *when);
-void	rdna2_gds_retry(struct rdna2_softc *sc);
+int	rdna2_gds_retry(struct rdna2_softc *sc);
 int	rdna2_gds_word(struct rdna2_softc *sc, uint32_t *v, bool set);
 /*
  * With turns on two MEC slots are set aside: the cleaner's (pipe 3 queue 3),

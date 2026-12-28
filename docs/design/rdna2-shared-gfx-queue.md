@@ -678,7 +678,7 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   before and after) and its buffer registers zeroed (`clean_counters`, by
   register access, turns on or off). *Open:* which counters are selected stays
   readable by the next owner; the trace part has no test but its log line.
-- *GDS by its registers* (compiled, not run yet). `GDS_RD_ADDR`, `GDS_WR_DATA` and
+- *GDS by its registers* (next42: not reached). `GDS_RD_ADDR`, `GDS_WR_DATA` and
   their pairs are uconfig registers with no VMID in them, so a client's IB may
   reach GDS past its closed range, from a compute queue too. `si_leftover
   gdsreg` probes it. The kernel puts nothing in GDS: no kernel job or register
@@ -690,7 +690,12 @@ As built (`rdna2_switch.c`, same branch, compiled, not run yet):
   `gds_word_reg` the registers. A failure is logged and counted (`gds_zero_failed`) and
   tried once more at the next handover; if that fails too, GDS keeps what it held
   and work goes on (controls: `turns_test` 0x1000, and
-  0x2000, where only the first try fails). With `clean_gds` on, the
+  0x2000, where only the first try fails). The zeroing is defence in depth
+  behind the closed ranges, which next42 showed to hold on this path (a client's
+  reads gave 0 and its writes did not land, on both queue families). If a client may have a
+  range (`gds_reach`: `rdna2_gds_open`, or inject 0x2000), a failed zeroing
+  stops every handover until a GPU reset and a try that works; `si_leftover
+  gdsblock` tests both. Every kit that changes how GDS is handled runs `gdsreg`. With `clean_gds` on, the
   handover's clean must zero it, or nobody gets the GPU. The remedy
   between owners, kenv `clean_gds` (off until it has run): the cleaner zeroes
   all 64 KiB from VMID 0 with `DMA_DATA` at every handover. It goes on by
