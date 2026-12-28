@@ -310,10 +310,10 @@ A full image build stops when one of them is missing. `--stage-only` and `--dry-
 platform, say so, and write `app_platform=none` in `STAGING_SUMMARY.txt`. Modules without a signature
 are named there too. Every file in the payload belongs to root, whoever ran the build.
 
-`conditord` looks at the unpacked base and turns on what is there (`base_parts`): the six services,
-pf, `hospes_trap` added to `kld_list`, `kern.racct.enable="1"` in `loader.conf` (memory limits need it), and
-the `_volumes-vk` account. A base with only some of the start scripts, or with the platform and no user
-database, or with `_volumes-vk` at a uid other than 65053, stops the install before the ESP is touched. When jaild is there it loads the devfs rulesets,
+`conditord` looks at the unpacked base and turns on what is there (`base_parts`): the services,
+pf, `hospes_trap` added to `kld_list`, and `kern.racct.enable="1"` in `loader.conf` (memory limits need it).
+A base with only some of the start scripts stops the install before the ESP is touched. The accounts and
+folders come at boot (§5.8). When jaild is there it loads the devfs rulesets,
 so `devfs_load_rulesets` is `NO`.
 
 The trap module is loaded by rc, not by the boot loader: there the kernel checks its signature under
@@ -336,10 +336,9 @@ Still missing from the image, so an installed system is not a desktop yet:
 
 - The live medium's own FreeBSD: the payload carries one (§5.7), the medium that runs the installer
   does not yet, so the check runs the installer in a test guest.
-- The login and desktop services (Ostiarius, frescod's and Forum's service manifests, atrium-net,
-  audio) and the first-party apps. frescod's program is there but nothing starts it.
-- A network address, and the interface group `atrium_egress` that apps' traffic leaves by: both come
-  with atrium-net.
+- A way to make the first account at the first boot (`atrium-oobe --first-boot` is opened by nothing), and
+  the desktop behind the login screen: Forum, audio, notifications, clipboard, links. The first-party apps
+  stay out (Shankar, 2026-12-28); they come as packages.
 - A refusal by atrium-volumes itself of `plain_app_data = true` on an installed system. Only the image
   build refuses it; root can still set it later.
 - An arm64 run: that image has only been built as a dry run.
@@ -382,6 +381,37 @@ FreeBSD's prebuilt packages were not used: their base utilities need CDDL librar
 - Owners and modes come from the install's own record (`METALOG`), so nobody needs to be root to pack.
   File flags are dropped, so `libc`, `ld-elf.so.1` and the kernel are not `schg` as on stock FreeBSD: only
   the read-only `/boot` and module signatures guard them, not a file flag. A file with no recorded owner stops it.
+
+### 5.8 The login screen and the network in the base payload (as built 2026-12-28)
+
+`build-live-installer.sh` (`stage_login_screen`) adds, all of it or none, what an installed system needs to come
+up to Vestibulum with a network address: the service starter (`atrium-portcullisd-bootstrap`), `atrium-tactusd`,
+`atrium-frescod`, `atrium-arcad`, `atrium-ostiarius` with their manifests in `/etc/atrium/services.d`,
+Vestibulum itself, `atrium-net` with `atrium-netconf`, the console keyboard's hand-over, and the system
+policy (`etc/policy.toml`). `conditord` turns their start scripts on, `local_unbound`, and `hidraw`.
+
+**One list of accounts and folders.** Each service's setup used to live in a script of its own that was run by
+hand on a development machine. The image has one place, `platform/`: `etc/accounts` (name, uid), and
+`etc/atrium-platform.mtree` (folders with owner and mode, in `mtree(8)`'s own format). The start script
+`atrium-platform` applies both at every boot, before jaild, because `/var/run` starts empty and an update may
+bring a new service. An account that exists under another uid is reported and left alone: its services then
+refuse, since they know each other by number. It also gives unbound what `atrium-net` needs of it (the two
+settings files, a copy of the certificates, a folder unbound itself can write), because the payload's files all
+belong to root, and a `resolv.conf` that names it (`local-unbound-setup` leaves an empty one when there was none).
+jaild makes each jail's root and folders itself, but never a file: `etc/jail-files` lists the empty files that a
+manifest mounts a single file over.
+
+**Order.** Ostiarius starts early, with Fresco, and shows Vestibulum through portcullisd, which starts after the
+network. It waits for portcullisd as it does for Fresco.
+
+**Signed bundles in the image.** Fresco draws each client's window in a jail of its own, from the signed bundle
+`org.atrium.fresco.renderer`. `scripts/fresco-renderer-image-bundle.sh` makes it on the build host, with the
+fonts and the drawing kernels (compiled by `fresco-compute`'s `seed_kernels` example: x86-64-v3 code, the
+same on every machine). `--bundle DIR` puts it in the image, and `atrium-platform` installs it with
+`opifex install` when its signature file changed. `opifex` checks the signature against
+`/etc/atrium/publishers`, so an image without `--trust-dir` draws no windows.
+
+`scripts/installer-apps-vm-check.sh` checks it from an empty disk.
 
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE
 

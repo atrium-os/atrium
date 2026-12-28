@@ -64,19 +64,26 @@ impl Launcher for AllocLauncher {
 /// connect succeeds at once. Says so every minute while it waits.
 /// $FRESCO_SOCK overrides the path; default is the canonical in-jail socket.
 fn wait_for_frescod() {
-    let path = std::env::var("FRESCO_SOCK")
-        .unwrap_or_else(|_| "/atrium/sockets/fresco/fresco.sock".into());
+    wait_for_service("frescod", &std::env::var("FRESCO_SOCK")
+        .unwrap_or_else(|_| "/atrium/sockets/fresco/fresco.sock".into()));
+}
+
+/// Block until `what` answers at `path`.
+fn wait_for_service(what: &str, path: &str) {
     let start = std::time::Instant::now();
     // Waits on the socket's directory (fast-boot.md §7), a note a minute.
     loop {
-        match atrium_listen::connect(&path, Some(std::time::Duration::from_secs(60))) {
+        match atrium_listen::connect(path, Some(std::time::Duration::from_secs(60))) {
             Ok(_) => {
-                eprintln!("ostiarius: frescod ready at {path} after {} ms", start.elapsed().as_millis());
+                eprintln!("ostiarius: {what} ready at {path} after {} ms", start.elapsed().as_millis());
                 return;
             }
-            Err(e) => eprintln!("ostiarius: waiting for frescod at {path} ({} s so far): {e}",
+            Err(e) => eprintln!("ostiarius: waiting for {what} at {path} ({} s so far): {e}",
                 start.elapsed().as_secs()),
         }
+        // An error other than "not there yet" comes back at once: a service
+        // that has bound its socket but not opened it to others yet.
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -160,7 +167,8 @@ fn main() {
         let mut launcher = JaildLauncher::default();
         // De-rooted: ostiarius launches via the portcullisd broker, not jaild.
         if let Ok(b) = std::env::var("BROKER_SOCK") { launcher.broker_sock = b; }
-        spawn_verify(launcher.broker_sock.clone());
+        let broker = launcher.broker_sock.clone();
+        spawn_verify(broker.clone());
         spawn_lock(&sock);
         let arca = std::env::var("ARCA_SOCKET")
             .unwrap_or_else(|_| "/atrium/sockets/arca/arcad.sock".into());
@@ -170,6 +178,9 @@ fn main() {
         // a doomed vestibulum into a not-yet-up frescod. It waits, however
         // long; the verify and lock sockets above already answer meanwhile.
         wait_for_frescod();
+        // portcullisd, which launches it, starts after the network and so
+        // often after this.
+        wait_for_service("portcullisd", &broker);
         // Boot the login UI (vestibulum) first, like the real daemon — so this is
         // a complete boot-to-vestibulum path (jailed), minus PAM. OSTIARIUS_NO_BOOT
         // skips it (e.g. driving login by hand against an already-running UI).
