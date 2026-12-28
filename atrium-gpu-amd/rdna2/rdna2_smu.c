@@ -107,11 +107,7 @@ rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 bool
 rdna2_rlc_running(struct rdna2_softc *sc)
 {
-	uint64_t byte;
-	uint32_t v;
-
-	return (rdna2_reg(&sc->ip.gc, 1, GC103_RLC_CNTL, &byte) &&
-	    rdna2_read_any(sc, byte, &v) && v != 0);
+	return (sc->ip.gc.nbase >= 2 && gc1_r(sc, GC103_RLC_CNTL) != 0);
 }
 
 /*
@@ -122,7 +118,6 @@ rdna2_rlc_running(struct rdna2_softc *sc)
 int
 rdna2_gfx_reset(struct rdna2_softc *sc, const char *why)
 {
-	uint64_t cntl_b, boot_b;
 	uint32_t resp, cntl = 0, boot = 0;
 	int err;
 
@@ -132,10 +127,10 @@ rdna2_gfx_reset(struct rdna2_softc *sc, const char *why)
 	sx_xunlock(&sc->smu_sx);
 	if (err == 0 && resp != PPSMC_RESULT_OK)
 		err = EIO;
-	if (rdna2_reg(&sc->ip.gc, 1, GC103_RLC_CNTL, &cntl_b))
-		(void)rdna2_read_any(sc, cntl_b, &cntl);
-	if (rdna2_reg(&sc->ip.gc, 1, GC103_RLC_BOOTLOAD_STATUS, &boot_b))
-		(void)rdna2_read_any(sc, boot_b, &boot);
+	if (sc->ip.gc.nbase >= 2) {
+		cntl = gc1_r(sc, GC103_RLC_CNTL);
+		boot = gc1_r(sc, GC103_RLC_BOOTLOAD_STATUS);
+	}
 	device_printf(sc->dev, "smu: mode-2 reset (%s): %s, response %#x; "
 	    "RLC_CNTL %#x, RLC bootload %#x\n", why, err == 0 ? "done" :
 	    "failed", resp, cntl, boot);

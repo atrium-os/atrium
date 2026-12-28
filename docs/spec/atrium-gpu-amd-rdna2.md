@@ -1075,8 +1075,11 @@ read `RLC_GPM_STAT` with GFXOFF allowed and nothing holding GFX on, gave the
 values below; it is removed.) Attach sends `DisallowGfxOff` before its first GC
 access, and is refused without an answer; detach and a guest's shutdown send it
 too. While GFX may be down (`gfx_off`), GC register accesses are refused, counted
-(`gfx_refused`) and logged, never put on the bus. If the SMU does not answer a
-hold, the device is given up. (2026-12-28, not run yet.)
+(`gfx_refused`) and logged, and the first one gives the device up, as does a hold
+the SMU does not answer. A refusal in a log is a bug to find (a path without a
+hold), not the guard working: a path that looks just before GFXOFF is allowed
+still reaches the bus after GFX went down. Only holds close that. (2026-12-28,
+not run yet.)
 
 What was measured (logs:
 [gfxoff.txt](../igpu-runs/igpu-20261221T080244Z/gfxoff.txt)):

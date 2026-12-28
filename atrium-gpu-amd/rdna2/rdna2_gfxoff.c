@@ -65,21 +65,35 @@ rdna2_smuio_gfx_misc(struct rdna2_softc *sc)
 	return (v);
 }
 
+/* EIO: the SMU answered, but not OK. Any other error: no answer. */
 static int
-gfx_msg(struct rdna2_softc *sc, uint32_t msg)
+gfx_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t *resp)
 {
-	uint32_t resp;
 	int err;
 
 	sx_xlock(&sc->smu_sx);
-	err = rdna2_smu_msg(sc, msg, 0, &resp);
+	err = rdna2_smu_msg(sc, msg, 0, resp);
 	sx_xunlock(&sc->smu_sx);
-	if (err == 0 && resp != PPSMC_RESULT_OK)
+	if (err == 0 && *resp != PPSMC_RESULT_OK)
 		err = EIO;
 	if (err != 0)
-		device_printf(sc->dev, "gfxoff: SMU message %u: %d (response "
-		    "%#x)\n", msg, err, resp);
+		device_printf(sc->dev, "gfxoff: SMU message %u: %s (%d, "
+		    "response %#x)\n", msg, err == EIO ? "answered, not OK" :
+		    "no answer", err, *resp);
 	return (err);
+}
+
+/* As recover_dead: no DMA, then the flag. Any context. */
+static void
+gfx_give_up(struct rdna2_softc *sc)
+{
+	if (sc->gpu_dead)
+		return;
+	pci_disable_busmaster(sc->dev);
+	atomic_thread_fence_rel();
+	sc->gpu_dead = true;
+	device_printf(sc->dev, "gfxoff: the device is given up: client work "
+	    "fails until detach\n");
 }
 
 /*
@@ -91,9 +105,14 @@ gfx_msg(struct rdna2_softc *sc, uint32_t msg)
 int
 rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when)
 {
+	uint32_t resp;
 	int err;
 
-	if ((err = gfx_msg(sc, PPSMC_MSG_DisallowGfxOff)) == 0)
+	err = gfx_msg(sc, PPSMC_MSG_DisallowGfxOff, &resp);
+	if (!sc->gfxoff_on)		/* not at every hold */
+		device_printf(sc->dev, "gfxoff: %s: DisallowGfxOff: response "
+		    "%#x (%d)\n", when, resp, err);
+	if (err == 0)
 		sc->gfx_off = false;
 	else
 		device_printf(sc->dev, "gfxoff: %s: DisallowGfxOff failed (%d); "
@@ -102,7 +121,12 @@ rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when)
 	return (err);
 }
 
-/* Any context: the first few are said, all are counted. */
+/*
+ * A GC register access with GFX possibly down: a missing hold, so a bug to
+ * find. Its caller would act on all ones, so the device is given up. This does
+ * not make a missing hold safe: one that looked just before GFXOFF was allowed
+ * still reaches the bus. Any context: the first few are said, all counted.
+ */
 void
 rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr)
 {
@@ -110,6 +134,7 @@ rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr)
 		device_printf(sc->dev, "gfxoff: a GC register %s at %#jx was "
 		    "REFUSED: GFX may be powered down\n", wr ? "write" : "read",
 		    (uintmax_t)off);
+	gfx_give_up(sc);
 }
 
 /* GFX clock gating (gfx_v10_0_update_gfx_clock_gating), GC 10.3.6. */
@@ -228,13 +253,14 @@ static void
 gfx_allow(void *arg, int pending __unused)
 {
 	struct rdna2_softc *sc = arg;
+	uint32_t resp;
 
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
 	    (sc->hq_try & 8) == 0) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
-		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff) == 0)
+		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)
 			sc->gfxoff_allows++;
 	}
 	sx_xunlock(&sc->gfx_sx);
@@ -255,12 +281,8 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
 		if (rdna2_gfxoff_forbid(sc, "a hold") == 0)
 			sc->gfxoff_wakes++;
-		else if (!sc->gpu_dead) {
-			/* As recover_dead: no DMA, then the flag. */
-			pci_disable_busmaster(sc->dev);
-			atomic_thread_fence_rel();
-			sc->gpu_dead = true;
-		}
+		else
+			gfx_give_up(sc);
 	}
 	sx_xunlock(&sc->gfx_sx);
 }
