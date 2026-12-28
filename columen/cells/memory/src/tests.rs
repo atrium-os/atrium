@@ -54,6 +54,11 @@ struct Bench<'a> {
     /// How often each label was answered with each, and a few things
     /// more: a run that never came to something shows nothing of it.
     came: BTreeMap<(u16, u16), u32>,
+    /// The answer before, and whether it was taken: the manager hears
+    /// of it with the next request.
+    before: Option<(Answer, bool)>,
+    /// The most calls to the kernel settling took in one request.
+    dearest: u32,
 }
 
 /// In `came`: a part of what was asked for; two page chunks at once;
@@ -119,6 +124,8 @@ impl Stage {
             clients: Vec::new(),
             next_slot: 1,
             came: BTreeMap::new(),
+            before: None,
+            dearest: 0,
         };
         (bench, beyond)
     }
@@ -158,7 +165,7 @@ impl Stage {
             .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
             .collect();
         let record = Record::read(&words).unwrap();
-        let (manager, _, beyond) = Manager::begin(
+        let (manager, beyond) = Manager::begin(
             Kernel::new(gate),
             Cap::at(SlotAddr::root(2)),
             Cap::at(SlotAddr::root(4)),
@@ -176,6 +183,8 @@ impl Stage {
             clients: Vec::new(),
             next_slot: 1,
             came: BTreeMap::new(),
+            before: None,
+            dearest: 0,
         };
         (bench, beyond)
     }
@@ -183,18 +192,38 @@ impl Stage {
 
 impl Bench<'_> {
     fn ask(&mut self, badge: u64, label: u16, words: &[u64]) -> Answer {
-        let request = Request {
-            badge,
-            label,
-            count: words.len() as u8,
-            word: words.first().copied().unwrap_or(0),
-            took: self
-                .gate
-                .caps
-                .borrow()
-                .contains_key(&place(ROOT, self.manager.own.landing)),
+        let landed = self
+            .gate
+            .caps
+            .borrow()
+            .contains_key(&place(ROOT, self.manager.own.landing));
+        let (before, taken) = match self.before.take() {
+            Some((answer, taken)) => (Some(answer), taken),
+            None => (None, true),
         };
-        let answer = self.manager.handle(&request);
+        let kept = !taken && self.gate.random(2) == 0;
+        let served = Served {
+            heard: Ok(Heard::Message(Incoming {
+                badge,
+                label,
+                words: words.len() as u8,
+                caps: u8::from(landed),
+                first: std::array::from_fn(|n| words.get(n).copied().unwrap_or(0)),
+            })),
+            replied: false,
+            caps_kept: kept,
+            answer_lost: !taken && !kept,
+        };
+        // What the answer before costs whoever asks now.
+        let made = self.gate.made.get();
+        let request = self.manager.heard(before.as_ref(), &served);
+        let made = self.gate.made.get() - made;
+        assert!(made <= SETTLE_CALLS, "{made}");
+        self.dearest = self.dearest.max(made);
+        if self.manager.unsettled.is_some() {
+            self.count(UNHEARD);
+        }
+        let answer = self.manager.handle(&request.unwrap().unwrap());
         self.count((label, answer.label));
         answer
     }
@@ -263,15 +292,15 @@ impl Bench<'_> {
             }
             to = Some(slot);
         }
-        // What the kernel puts off is asked for until it is done.
-        for _ in 0..100 {
-            if self.manager.settle(answer, taken).is_ok() {
-                self.count(if taken { (0, 0) } else { NOT_TAKEN });
-                return to;
-            }
-            self.count(UNHEARD);
-        }
-        panic!("not settled");
+        self.count(if taken { (0, 0) } else { NOT_TAKEN });
+        self.before = Some((*answer, taken));
+        to
+    }
+
+    /// What was not taken and is not taken back yet.
+    fn limbo(&self) -> Option<Gift> {
+        let before = self.before.filter(|(_, taken)| !taken);
+        self.manager.unsettled.or(before.and_then(|(a, _)| a.gift))
     }
 
     fn give_space(&mut self, c: usize) -> Answer {
@@ -332,8 +361,12 @@ impl Bench<'_> {
 
     fn close_step(&mut self, c: usize) -> bool {
         let (opener, number) = (self.clients[c].opener, self.clients[c].number);
-        self.clients[c].closing = true;
         let answer = self.ask(opener, CLOSE, &[number]);
+        if answer.label == LATER {
+            assert!(self.manager.unsettled.is_some());
+            return false;
+        }
+        self.clients[c].closing = true;
         assert_eq!(answer.label, DONE);
         if answer.words() == [0] {
             self.clients.swap_remove(c);
@@ -367,6 +400,13 @@ impl Bench<'_> {
             }
             assert_eq!((count, pages), (account.held, account.pages));
             assert_eq!(account.home == NONE, pages == 0);
+            let limbo = self.limbo();
+            if limbo == Some(Gift::Account(a)) {
+                assert_eq!((account.held, account.space), (0, false));
+                continue;
+            }
+            // It is still that account's, not free.
+            let more = u32::from(matches!(limbo, Some(Gift::Chunk(of, _)) if of == a));
             let client = self.clients.iter().find(|c| c.number == account.number);
             let client = client.expect("an account of nobody's");
             assert_eq!(client.closing, account.closing);
@@ -375,7 +415,7 @@ impl Bench<'_> {
                 continue;
             }
             // Its allowance is the chunks it took.
-            assert_eq!(account.held - account.pages, client.allowed);
+            assert_eq!(account.held - account.pages, client.allowed + more);
             // Its pages are what it got, and no more.
             if let Some(space) = client.space {
                 let mut want = 0;
@@ -1044,4 +1084,100 @@ fn a_thousand_accounts_leave_nothing() {
     let one_chunk = 7;
     assert!(b.gate.caps.borrow().len() <= caps + 1000 + one_chunk);
     assert_eq!(b.manager.state().free, 7);
+}
+
+/// What the kernel says of an answer beside an error of the receive is
+/// said once: it is settled then, and not with the next request.
+#[test]
+fn an_error_of_the_receive_settles_the_answer_too() {
+    let refused = Err(Error::Kernel(Status::NotConfigured));
+    // What it says, and whether the caller has the capability.
+    for (heard, replied, caps_kept, answer_lost, taken) in [
+        (refused, true, false, false, true),
+        (refused, true, true, false, false),
+        (refused, false, false, true, false),
+        (refused, false, false, false, false),
+        (Ok(Heard::Notified(1)), false, false, false, true),
+        (Ok(Heard::Notified(1)), false, true, false, false),
+        (Ok(Heard::Notified(1)), false, false, true, false),
+    ] {
+        let mut stage = Stage::new(1, &[24], 100);
+        let (mut b, _) = stage.bench();
+        let c = b.open(MASTER, 3, true).unwrap();
+        let number = b.clients[c].number;
+        let served = Served {
+            heard,
+            replied,
+            caps_kept,
+            answer_lost,
+        };
+        let answer = b.ask(MASTER, ALLOW, &[number]);
+        assert_eq!(b.manager.state().free, 6);
+        let after = b.manager.heard(Some(&answer), &served);
+        assert_eq!(after, heard.map(|_| None));
+        assert_eq!(b.manager.state().free, 7 - u32::from(taken));
+        // An account the same.
+        b.manager.empty_handout().unwrap();
+        let answer = b.ask(MASTER, OPEN, &[2]);
+        assert_eq!(b.manager.state().promised, 5);
+        let _ = b.manager.heard(Some(&answer), &served);
+        assert_eq!(b.manager.state().promised, 3 + 2 * u32::from(taken));
+    }
+}
+
+/// Settling that is put off goes on with the next request, whoever
+/// makes it, for as long as it takes. Until then nothing is handed over,
+/// and what was not taken is its account's and not free.
+#[test]
+fn settling_goes_on_where_it_stopped() {
+    let mut stage = Stage::new(1, &[24], 100);
+    let (mut b, _) = stage.bench();
+    let c = b.open(OPENERS[1], 3, true).unwrap();
+    let other = b.open(OPENERS[2], 1, true).unwrap();
+    let (number, others) = (b.clients[c].number, b.clients[other].number);
+    b.check();
+    let answer = b.ask(OPENERS[1], ALLOW, &[number]);
+    b.gift(&answer, false);
+    // Put off for two whole requests, and a try of the third.
+    b.gate.undeleted.set((0, 2 * SOON + 1));
+    assert_eq!(b.ask(OPENERS[2], ALLOW, &[others]).label, LATER);
+    assert_eq!(b.manager.state().free, 6);
+    assert_eq!(b.ask(number, HELD, &[]).words()[0], 1);
+    b.check();
+    assert_eq!(b.ask(others, HELD, &[]).words()[0], 0);
+    assert_eq!(b.manager.state().free, 7);
+    assert_eq!(b.ask(number, HELD, &[]).words()[0], 0);
+    b.check();
+
+    // An account stops in the middle as well: its way in is gone, and
+    // the next request does not begin again.
+    let answer = b.ask(OPENERS[1], OPEN, &[2]);
+    b.gift(&answer, false);
+    b.gate.undeleted.set((1, 1));
+    assert_eq!(b.ask(OPENERS[2], CLOSE, &[others]).label, LATER);
+    assert_eq!(b.manager.state().promised, 6);
+    let made = b.gate.made.get();
+    assert_eq!(b.ask(others, HELD, &[]).label, DONE);
+    assert_eq!(b.manager.state().promised, 4);
+    // It looks at the slot, and only the row was left.
+    assert_eq!(b.gate.made.get() - made, 1);
+    b.check();
+}
+
+/// What whoever asks next pays for the answer before: with a kernel
+/// that puts most things off it comes to the bound, and not beyond it
+/// (`Bench::ask` looks at each).
+#[test]
+fn settling_costs_the_next_no_more_than_said() {
+    let mut stage = Stage::new(5, &[24], 100);
+    let (mut b, _) = stage.bench();
+    b.gate.trouble.set(40);
+    for _ in 0..20_000 {
+        b.open(OPENERS[1], 1, false);
+    }
+    assert_eq!(b.dearest, SETTLE_CALLS);
+    b.gate.trouble.set(0);
+    b.open(OPENERS[1], 1, true).unwrap();
+    assert_eq!(b.manager.state().promised, 1);
+    b.check();
 }

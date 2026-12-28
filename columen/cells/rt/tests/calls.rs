@@ -906,3 +906,29 @@ fn a_thread_begins_as_a_called_function() {
         );
     }
 }
+
+/// What a `ReplyRecv` says of its answer, with an error of the receive
+/// and with something heard.
+#[test]
+fn what_became_of_the_answer_before_comes_with_the_next_request() {
+    let header = MessageInfo::new(1, 0, 0).unwrap().raw();
+    let timeless = u64::from(Refusal::NotConfigured.raw());
+    for (status, became) in [
+        (0, Some(HandedOver::Whole)),
+        (CAPS_KEPT, Some(HandedOver::Kept)),
+        (ANSWER_LOST, Some(HandedOver::Nobody)),
+        (timeless | REPLIED, Some(HandedOver::Whole)),
+        (timeless | REPLIED | CAPS_KEPT, Some(HandedOver::Kept)),
+        (timeless | ANSWER_LOST, Some(HandedOver::Nobody)),
+        // It was not given.
+        (timeless, None),
+        (REPLIED | 1 << 63, None),
+        (CAPS_KEPT | 1 << 63, Some(HandedOver::Kept)),
+    ] {
+        let gate = Recorder::answering(vec![answer(status, 7, header, [0; 6])]);
+        let k = Kernel::new(&gate);
+        let say = Message::empty(1);
+        let served = ipc::reply_recv(&k, Cap::at(s(2)), Cap::at(s(3)), &say, FOREVER).unwrap();
+        assert_eq!(served.handed_over(), became, "{status:#x}");
+    }
+}

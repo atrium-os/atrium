@@ -33,7 +33,7 @@ gift-not-taken-is-not-given second-fault-is-its-own second-faults-read second-ha
 second-taken-down second-is-gone endpoint-still-there nobody-lost seed-is-its-own
 memory-started memory-has-room memory-state no-more-than-there-is account-opened no-pages-without-a-space account-space
 pages-come-nought limit-is-met pages-let-go chunk-is-the-cells nonsense-is-refused account-not-taken-is-not-there
-account-closed accounts-come-and-go every-chunk-can-be-had served-when-its-time-ran-out two-cut-callers-wait-a-period cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
+account-closed accounts-come-and-go a-row-of-chunks-uses-no-reserve every-chunk-can-be-had a-row-of-calls-waits-for-no-period who-takes-nothing-holds-nobody-up two-cut-callers-wait-a-period cell-with-an-account cell-has-pages pages-are-taken-from-it all-is-back
 loader-started loader-has-room loader-state program-loaded loaded-cell-is-whole loaded-cells-fault-is-heard loaded-cell-ended
 loaded-cell-has-pages ended-while-it-runs one-bit-changed-is-refused written-and-run-is-refused loaded-cells-come-and-go time-taken-in-the-middle
 other-time-though-cut-short budget-changed-to-and-fro

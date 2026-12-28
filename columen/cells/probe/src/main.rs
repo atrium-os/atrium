@@ -68,6 +68,9 @@ mod program {
         let Some((parent, number)) = started.record.given(Given::Parent) else {
             stop()
         };
+        if let Some((manager, HOG)) = started.record.given(Given::Service) {
+            hog(&k, Cap::at(manager));
+        }
         if let Some((loader, PESTER)) = started.record.given(Given::Service) {
             let mut services = started.record.all(Given::Service);
             let other = services.find(|(_, number)| *number != PESTER);
@@ -173,6 +176,23 @@ mod program {
             }
         }
         full
+    }
+
+    /// The number of a service that is the memory manager, to be asked
+    /// for accounts that are not taken.
+    const HOG: u64 = 3;
+
+    /// Open accounts for ever, and say no place for what the answer
+    /// hands over: each is one the memory manager has to take back.
+    fn hog<G: Gate>(k: &Kernel<'_, G>, manager: Cap<Endpoint>) -> ! {
+        loop {
+            let open = Message {
+                label: columen_memory::calls::OPEN,
+                words: &[1],
+                caps: &[],
+            };
+            let _ = ipc::call(k, manager, &open, FOREVER);
+        }
     }
 
     /// The number of a service that is the loader, to be asked again

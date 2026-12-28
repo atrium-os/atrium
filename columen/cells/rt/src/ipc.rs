@@ -131,6 +131,24 @@ pub struct Served {
     pub answer_lost: bool,
 }
 
+impl Served {
+    /// What became of the answer of this `ReplyRecv`; nothing if it
+    /// was not given: then its caller is still held. Not for a `Recv`,
+    /// which gives none.
+    #[must_use]
+    pub fn handed_over(&self) -> Option<HandedOver> {
+        if self.caps_kept {
+            Some(HandedOver::Kept)
+        } else if self.answer_lost {
+            Some(HandedOver::Nobody)
+        } else if self.replied || self.heard.is_ok() {
+            Some(HandedOver::Whole)
+        } else {
+            None
+        }
+    }
+}
+
 /// The low half of a status word is the status; the kernel's
 /// marks are above it.
 const STATUS: u64 = 0xffff_ffff;
@@ -290,7 +308,7 @@ pub fn reply_recv<G: Gate>(
     Ok(served(&r))
 }
 
-/// What became of an answer that was given alone.
+/// What became of an answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HandedOver {
     /// The caller has it, with every capability in it.
@@ -324,7 +342,12 @@ impl Nobody {
 
 /// Answer the caller `reply` holds, wait for nobody, and say what
 /// became of the answer: for one that hands over a capability, after
-/// which the server has to know whether it did.
+/// which the server has to know whether it did before it waits again.
+///
+/// A server that runs on its callers' time does this on its own, since
+/// the answer gave the caller's back. If it can wait for the outcome
+/// until the next request, [`reply_recv`] and [`Served::handed_over`]
+/// cost it nothing of its own.
 ///
 /// There is no trap that only answers, and what became of the answer
 /// of a `ReplyRecv` comes with whatever its receive ends with, which
@@ -350,11 +373,7 @@ pub fn hand_over<G: Gate>(
     match served.heard {
         Ok(_) => Err(Error::BadAnswer(0)),
         Err(e @ Error::Unknown(_)) => Err(e),
-        Err(_) if served.caps_kept => Ok(HandedOver::Kept),
-        Err(_) if served.replied => Ok(HandedOver::Whole),
-        Err(_) if served.answer_lost => Ok(HandedOver::Nobody),
-        // The answer was not given.
-        Err(e) => Err(e),
+        Err(e) => served.handed_over().ok_or(e),
     }
 }
 
