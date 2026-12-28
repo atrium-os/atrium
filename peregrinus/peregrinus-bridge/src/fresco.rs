@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fresco_client::{Connection as FrescoConn, DamageRect, Event};
 use fresco_protocol::{
@@ -20,7 +20,7 @@ use fresco_protocol::{
 use peregrinus_input::{point_in_device_px, ActivationLedger, DEFAULT_SCALE_MILLI};
 use peregrinus_wire::{
     appearance_scheme, focus_cause, popup_dismiss, popup_side as wire_popup_side, Ack,
-    AppMenuPicked, Appearance, FrameBegin, GuestMessage, HostMessage, InputEvent, PopupEvent,
+    AppMenuMessage, AppMenuPicked, Appearance, FrameBegin, GuestMessage, HostMessage, InputEvent, PopupEvent,
     SceneOp, ShmSurfaceDesc, WireError, FEATURE_APPEARANCE, FEATURE_APP_MENU, FEATURE_POPUPS,
     FEATURE_SCENE_V2, MAX_RECORD_BYTES, MAX_SURFACE_DIM, MAX_TEXT_SIZE_MILLI, MIN_TEXT_SIZE_MILLI,
 };
@@ -43,6 +43,8 @@ const MAX_EVENTS_PER_POLL: usize = 256;
 const MAX_BLOBS_CACHED: usize = 4096;
 const MAX_BLOB_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DISMISSED_POPUPS: usize = 64;
+/// How often a lost connection to the bar's menu socket is tried again.
+const FORUM_MENU_RETRY: Duration = Duration::from_secs(1);
 
 /// Safe reader for guest physical/linear memory referenced by `SHM_SURFACE`.
 pub trait GuestMemoryReader {
@@ -226,6 +228,10 @@ pub struct FrescoBridge {
     force_light_only: bool,
     tabula: Option<TabulaClient>,
     forum_menu: Option<ForumMenuClient>,
+    /// The menu socket whose connection was lost, and when to try it next.
+    forum_menu_retry: Option<(std::path::PathBuf, Instant)>,
+    /// The menus the guest published last, for the next connection.
+    app_menu: Option<AppMenuMessage>,
     text: TextState,
     ledger: ActivationLedger,
     budget: TextureBudget,
@@ -345,6 +351,8 @@ impl FrescoBridge {
             force_light_only: false,
             tabula: None,
             forum_menu: None,
+            forum_menu_retry: None,
+            app_menu: None,
             text: TextState::new(),
             ledger: ActivationLedger::new(),
             budget: TextureBudget::new(),
@@ -388,6 +396,35 @@ impl FrescoBridge {
         self.forum_menu
             .as_ref()
             .is_some_and(ForumMenuClient::is_available)
+    }
+
+    /// The connection is gone, and with it the bar's copy of the menus. It is
+    /// tried again each second, unless `forum-wm` denied it.
+    fn lose_forum_menu(&mut self) {
+        self.active_app_menu_window = None;
+        let path = self.forum_menu.take().and_then(ForumMenuClient::retry_path);
+        self.forum_menu_retry = path.map(|p| (p, Instant::now() + FORUM_MENU_RETRY));
+    }
+
+    /// Try the lost connection again when it is due, and publish the guest's
+    /// menus on it: the guest sends them only when they change. `true` once
+    /// it is back.
+    fn retry_forum_menu(&mut self) -> bool {
+        let Some((path, due)) = &mut self.forum_menu_retry else { return false };
+        if Instant::now() < *due {
+            return false;
+        }
+        *due = Instant::now() + FORUM_MENU_RETRY;
+        let Some(mut client) = ForumMenuClient::try_connect_path(path) else { return false };
+        if let Some(menu) = &self.app_menu {
+            if client.set_app_menu(menu).is_err() {
+                return false;
+            }
+            self.active_app_menu_window = Some(menu.window);
+        }
+        self.forum_menu = Some(client);
+        self.forum_menu_retry = None;
+        true
     }
 
     /// Force emitted `TAG_APPEARANCE.scheme` to `appearance_scheme::LIGHT` (`0`)
@@ -832,11 +869,14 @@ impl FrescoBridge {
 
         let mut destroyed = Vec::with_capacity(to_close.len());
         for id in to_close {
+            if self.app_menu.as_ref().is_some_and(|m| m.window == id) {
+                self.app_menu = None;
+            }
             if self.active_app_menu_window == Some(id) {
                 self.active_app_menu_window = None;
                 if let Some(ref mut client) = self.forum_menu {
                     if client.clear_app_menu().is_err() {
-                        self.forum_menu = None;
+                        self.lose_forum_menu();
                     }
                 }
             }
@@ -1822,6 +1862,7 @@ impl FrescoBridge {
             }
             GuestMessage::AppMenu(msg) => {
                 msg.validate()?;
+                self.app_menu = (!msg.sections.is_empty()).then(|| msg.clone());
                 let outcome = match self.forum_menu.as_mut() {
                     Some(client) if client.is_available() => {
                         let res = if msg.sections.is_empty() {
@@ -1849,8 +1890,7 @@ impl FrescoBridge {
                         };
                     }
                     Some(Err(_)) => {
-                        self.forum_menu = None;
-                        self.active_app_menu_window = None;
+                        self.lose_forum_menu();
                         if let (Some(ap), Some(writer)) = (self.last_appearance, guest_writer) {
                             let updated = self.appearance_message(ap);
                             HostMessage::Appearance(updated).write_to(writer)?;
@@ -2707,17 +2747,20 @@ impl FrescoBridge {
     ///
     /// On disconnect or denial from `forum-wm`, detaches the menu client and
     /// re-emits `HostMessage::Appearance` without `FEATURE_APP_MENU` if an
-    /// appearance snapshot was previously cached.
+    /// appearance snapshot was previously cached. A lost connection that is
+    /// back is told the same way, with the feature.
     pub fn poll_forum_menu_events<W: Write>(
         &mut self,
         guest_writer: &mut W,
     ) -> Result<usize, BridgeError> {
+        let back = self.retry_forum_menu();
         let Some(ref mut client) = self.forum_menu else {
             return Ok(0);
         };
-        if !client.is_available() {
-            self.forum_menu = None;
-            self.active_app_menu_window = None;
+        if back || !client.is_available() {
+            if !back {
+                self.lose_forum_menu();
+            }
             if let Some(ap) = self.last_appearance {
                 let msg = self.appearance_message(ap);
                 HostMessage::Appearance(msg).write_to(guest_writer)?;
@@ -2745,8 +2788,7 @@ impl FrescoBridge {
         }
         let mut degraded = false;
         if !still_available {
-            self.forum_menu = None;
-            self.active_app_menu_window = None;
+            self.lose_forum_menu();
             if let Some(ap) = self.last_appearance {
                 let msg = self.appearance_message(ap);
                 HostMessage::Appearance(msg).write_to(guest_writer)?;

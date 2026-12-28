@@ -245,28 +245,54 @@ pub fn check_passcode(
 /// Maximum named personas allowed per user for sleep-locking (`portcullis_policy::MAX_PERSONAS`).
 pub const MAX_LOCK_PERSONAS: usize = 8;
 
-/// The login or lock screen that was opened last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Screen {
-    /// Which one: every opening counts up.
+/// The login screen, and the lock screen.
+const VESTIBULUM: &str = "org.atrium.vestibulum";
+
+/// A launch to be watched: the login or lock screen, or a part of a desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launched {
+    pub app_id: String,
+    /// Which launch: every one counts up, whatever it launched.
     pub nth: u64,
-    /// How long to wait before another is opened when this one ends: longer
+    /// How long to wait before it is launched again when it ends: longer
     /// each time it ended early, so that one that can't start isn't started
     /// again and again without a pause.
     pub pause: std::time::Duration,
 }
 
-/// Called as a login or lock screen opens, or fails to. It has
-/// [`Ostiarius::screen_ended`] called once that screen has ended and its
-/// pause is over ([`control::screen_watch`]).
-pub type ScreenWatch = Box<dyn Fn(Screen)>;
+/// Called with each launch that is to be repeated if it ends, one that failed
+/// included. It has [`Ostiarius::ended`] called once that one has ended and
+/// its pause is over ([`control::watch`]).
+pub type Watch = Box<dyn Fn(Launched)>;
 
-/// A screen that lasted this long did start.
-const SCREEN_SETTLED: std::time::Duration = std::time::Duration::from_secs(60);
+/// One that lasted this long did start.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The pause after the `early`th early end: 1 s, doubling up to 32 s.
-fn screen_pause(early: u32) -> std::time::Duration {
-    std::time::Duration::from_secs(1 << early.min(5))
+/// The last launch of the login or lock screen, or of a part of a desktop.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    nth: u64,
+    since: std::time::Instant,
+    /// How many in a row ended early.
+    early: u32,
+}
+
+impl Run {
+    /// How many in a row ended early, now that this one has ended.
+    fn early_now(&self) -> u32 {
+        if self.since.elapsed() < SETTLED { self.early.saturating_add(1) } else { 0 }
+    }
+
+    /// The pause after it: 1 s, doubling up to 32 s.
+    fn pause(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(1 << self.early.min(5))
+    }
+}
+
+/// A part of somebody's session: the window manager, the bar, the dock.
+struct Part {
+    spec: LaunchSpec,
+    run: Run,
 }
 
 /// The doorkeeper.
@@ -274,11 +300,11 @@ pub struct Ostiarius<L: Launcher> {
     launcher: L,
     /// Path to the seat's active-session file (default `seat::ACTIVE_SESSION`).
     seat_path: String,
-    /// All live sessions: human → the app-ids launched for them. Fast-user-
+    /// All live sessions: human → the parts launched for them. Fast-user-
     /// switching keeps every session here ALIVE; the seat selects which one is
     /// active (only the active session's audio/windows are live — the seat-aware
     /// Choragus/Forum gate on it).
-    sessions: HashMap<String, Vec<String>>,
+    sessions: HashMap<String, Vec<Part>>,
     /// Arca, the secret store (docs/spec/arca.md): unlocked with the root key
     /// derived from the passcode at login, locked at sign-out. `None` = not
     /// configured (tests, CLI fallback).
@@ -295,12 +321,11 @@ pub struct Ostiarius<L: Launcher> {
     gpu_trial_path: PathBuf,
     /// Privileged power/sleep/backlight/sysctl actuator (`docs/spec/power-and-sleep.md`).
     power: Box<dyn power::PowerActuator>,
-    screen_watch: Option<ScreenWatch>,
-    /// Which login or lock screen is the last one opened, and when.
-    screen: u64,
-    screen_since: std::time::Instant,
-    /// How many in a row ended early.
-    screen_early: u32,
+    watch: Option<Watch>,
+    /// How many launches there were ([`Launched::nth`]).
+    launches: u64,
+    /// The login or lock screen that was opened last.
+    screen: Option<Run>,
 }
 
 impl<L: Launcher> Ostiarius<L> {
@@ -315,16 +340,16 @@ impl<L: Launcher> Ostiarius<L> {
             sigillum: None,
             gpu_trial_path: PathBuf::from(gpu_trial::DEFAULT_STATE_PATH),
             power: Box::new(power::SystemPowerActuator::from_env()),
-            screen_watch: None,
-            screen: 0,
-            screen_since: std::time::Instant::now(),
-            screen_early: 0,
+            watch: None,
+            launches: 0,
+            screen: None,
         }
     }
 
-    /// Open the login or lock screen again when it ends while it is needed.
-    pub fn with_screen_watch(mut self, watch: ScreenWatch) -> Self {
-        self.screen_watch = Some(watch);
+    /// Launch the login or lock screen, and the parts of a desktop, again
+    /// when they end while they are needed.
+    pub fn with_watch(mut self, watch: Watch) -> Self {
+        self.watch = Some(watch);
         self
     }
 
@@ -502,46 +527,88 @@ impl<L: Launcher> Ostiarius<L> {
     pub fn boot(&mut self) -> Result<i32, String> {
         // One from before this process was started again: its jail ended with
         // the sign-in, or still runs, and its mounts are in the way either way.
-        if let Err(e) = self.launcher.teardown("org.atrium.vestibulum") {
-            eprintln!("ostiarius: the last login screen's jail could not be cleared, its mounts may stop the next launch: {e}");
-        }
+        self.clear(VESTIBULUM);
         self.open_screen(None)
+    }
+
+    /// One launch, of something that ended early `early` times in a row.
+    fn run(&mut self, spec: &LaunchSpec, early: u32) -> (Run, Result<i32, String>) {
+        self.launches += 1;
+        let run = Run { nth: self.launches, since: std::time::Instant::now(), early };
+        (run, self.launcher.launch(spec))
+    }
+
+    fn watch(&self, app_id: &str, run: Run) {
+        if let Some(watch) = &self.watch {
+            watch(Launched { app_id: app_id.into(), nth: run.nth, pause: run.pause() });
+        }
     }
 
     /// Launch Vestibulum, whose last jail is gone: the login screen, or the
     /// lock screen over `locked`'s session.
     fn open_screen(&mut self, locked: Option<&str>) -> Result<i32, String> {
-        let mut v = spec("org.atrium.vestibulum", "_login", "vestibulum", &[], vec!["graphics"]);
+        let mut v = spec(VESTIBULUM, "_login", "vestibulum", &[], vec!["graphics"]);
         v.for_person = locked.map(str::to_string);
-        self.screen += 1;
-        self.screen_since = std::time::Instant::now();
-        let r = self.launcher.launch(&v);
-        if let Some(watch) = &self.screen_watch {
-            watch(Screen { nth: self.screen, pause: screen_pause(self.screen_early) });
-        }
+        let (run, r) = self.run(&v, self.screen.map_or(0, |s| s.early));
+        self.screen = Some(run);
+        self.watch(VESTIBULUM, run);
         r
     }
 
-    /// The `nth` login or lock screen has ended, or never started. After a
-    /// sign-in or an unlock that is as it should be. While nobody is signed
-    /// in, or the session is locked, there must be one: open the next.
-    pub fn screen_ended(&mut self, nth: u64) -> Result<(), String> {
-        if nth != self.screen {
-            return Ok(());
+    /// The `nth` launch has ended, or never started. One that is needed is
+    /// launched again; one that was replaced or signed out since is not.
+    pub fn ended(&mut self, nth: u64) -> Result<(), String> {
+        if self.screen.is_some_and(|s| s.nth == nth) {
+            return self.screen_ended();
         }
+        let found = self.sessions.iter()
+            .find_map(|(human, parts)| Some((human.clone(), parts.iter().position(|p| p.run.nth == nth)?)));
+        match found {
+            Some((human, i)) => self.part_ended(&human, i),
+            None => Ok(()),
+        }
+    }
+
+    /// The login or lock screen has ended. After a sign-in or an unlock that
+    /// is as it should be. While nobody is signed in, or the session is
+    /// locked, there must be one: open the next.
+    fn screen_ended(&mut self) -> Result<(), String> {
         let active = self.active_human();
         let locked = seat::is_locked_at(&self.seat_path);
         if active.is_some() && !locked {
-            self.screen_early = 0;
             // Its jail, mounts and process entry are of no use to anyone.
-            return self.launcher.teardown("org.atrium.vestibulum");
+            self.screen = None;
+            return self.launcher.teardown(VESTIBULUM);
         }
-        self.screen_early = if self.screen_since.elapsed() < SCREEN_SETTLED { self.screen_early.saturating_add(1) } else { 0 };
+        if let Some(s) = &mut self.screen {
+            s.early = s.early_now();
+        }
         eprintln!("ostiarius: the {} screen ended: opening another", if active.is_some() { "lock" } else { "login" });
-        if let Err(e) = self.launcher.teardown("org.atrium.vestibulum") {
-            eprintln!("ostiarius: its jail could not be cleared, its mounts may stop the next launch: {e}");
-        }
+        self.clear(VESTIBULUM);
         self.open_screen(active.as_deref()).map(|_| ())
+    }
+
+    /// Part `i` of `human`'s session has ended, which it never does by
+    /// itself: launch it again, with their apps left as they are. This goes
+    /// on until they sign out, locked and switched away from too.
+    fn part_ended(&mut self, human: &str, i: usize) -> Result<(), String> {
+        let Some(part) = self.sessions.get(human).and_then(|parts| parts.get(i)) else { return Ok(()) };
+        let (spec, early) = (part.spec.clone(), part.run.early_now());
+        eprintln!("ostiarius: {} of {human}'s session ended: launching it again", spec.app_id);
+        self.clear(&spec.app_id);
+        let (run, r) = self.run(&spec, early);
+        if let Some(part) = self.sessions.get_mut(human).and_then(|parts| parts.get_mut(i)) {
+            part.run = run;
+        }
+        self.watch(&spec.app_id, run);
+        r.map(|_| ())
+    }
+
+    /// What is left of one that ended goes: its jail, its mounts.
+    fn clear(&mut self, app_id: &str) {
+        if let Err(e) = self.launcher.teardown(app_id) {
+            eprintln!("ostiarius: the jail of {app_id} could not be cleared, its mounts may stop the next launch: {e}");
+        }
     }
 
     /// Authenticate a credential → the human user ([`check_passcode`]): against
@@ -578,17 +645,23 @@ impl<L: Launcher> Ostiarius<L> {
         seat::set_active_at(&self.seat_path, human).map_err(|e| format!("bind seat: {e}"))?;
         let _ = seat::set_locked_at(&seat::locked_path(&self.seat_path), None);
         if !self.sessions.contains_key(human) {
-            let mut ids = Vec::new();
+            let mut parts = Vec::new();
             // Launch each session component; a single one failing (e.g. audio with
             // no device) must not abort the whole desktop — log it and carry on,
             // recording only what actually launched (so teardown matches).
             for s in session_layer(human, frontend) {
-                match self.launcher.launch(&s) {
-                    Ok(_) => ids.push(s.app_id),
-                    Err(e) => eprintln!("ostiarius: session component {} failed: {e}", s.app_id),
+                match self.run(&s, 0) {
+                    (run, Ok(_)) => {
+                        // A shell that ends was left by the person.
+                        if frontend == Frontend::Gui {
+                            self.watch(&s.app_id, run);
+                        }
+                        parts.push(Part { spec: s, run });
+                    }
+                    (_, Err(e)) => eprintln!("ostiarius: session component {} failed: {e}", s.app_id),
                 }
             }
-            self.sessions.insert(human.to_string(), ids);
+            self.sessions.insert(human.to_string(), parts);
             // After the session's own components, so a bar app finds the bar.
             if let Err(e) = self.launcher.start_background(human) {
                 eprintln!("ostiarius: background apps for {human}: {e}");
@@ -605,9 +678,9 @@ impl<L: Launcher> Ostiarius<L> {
             // personas' folder keys (tessera-encryption.md §10, E4.6), and
             // the kernel flushes those folders as each key goes, so nothing
             // of theirs should still be writing.
-            if let Some(ids) = self.sessions.remove(&active) {
-                for id in ids {
-                    let _ = self.launcher.teardown(&id);
+            if let Some(parts) = self.sessions.remove(&active) {
+                for p in parts {
+                    let _ = self.launcher.teardown(&p.spec.app_id);
                 }
             }
             // Their apps' overlays too: the images are in their key groups
@@ -648,7 +721,7 @@ impl<L: Launcher> Ostiarius<L> {
         let user = self.active_human().ok_or("no active session to lock")?;
         self.set_locked(true)?;
         // The login screen's jail from boot, or the last lock's, goes first.
-        let _ = self.launcher.teardown("org.atrium.vestibulum");
+        let _ = self.launcher.teardown(VESTIBULUM);
         if let Err(e) = self.open_screen(Some(&user)) {
             let _ = self.set_locked(false);
             return Err(format!("lock screen: {e}"));
@@ -824,9 +897,9 @@ pub mod control {
             user: Option<String>,
             personas: Vec<String>,
         },
-        /// Ostiarius to itself ([`screen_watch`]): that login or lock screen
-        /// has ended.
-        ScreenEnded { nth: u64 },
+        /// Ostiarius to itself ([`watch`]): that login or lock screen, or
+        /// part of a desktop, has ended.
+        Ended { nth: u64 },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -847,7 +920,7 @@ pub mod control {
         Power,
         /// Ostiarius's own threads: `lock`, passed on from its lock socket for
         /// an app of the active session (Forum's Lock button), whose worst
-        /// case is a locked screen, and `screen_ended`.
+        /// case is a locked screen, and `ended`.
         Own,
     }
 
@@ -855,7 +928,7 @@ pub mod control {
     pub fn handle_as<L: Launcher>(ost: &mut Ostiarius<L>, access: Access, req: Request) -> Response {
         match access {
             Access::Full => {
-                if matches!(req, Request::ScreenEnded { .. }) {
+                if matches!(req, Request::Ended { .. }) {
                     return Response::Err { message: "ostiarius sees that itself".into() };
                 }
                 handle(ost, req)
@@ -879,9 +952,9 @@ pub mod control {
                 handle(ost, req)
             }
             Access::Own => {
-                if !matches!(req, Request::Lock | Request::ScreenEnded { .. }) {
+                if !matches!(req, Request::Lock | Request::Ended { .. }) {
                     return Response::Err {
-                        message: "only lock and screen_ended are allowed here".into(),
+                        message: "only lock and ended are allowed here".into(),
                     };
                 }
                 handle(ost, req)
@@ -901,13 +974,13 @@ pub mod control {
                     ost.login(&human, frontend)
                 }),
             // Then the login screen, for the next person. One that can't open
-            // is tried again (`screen_ended`): the sign-out itself is done.
+            // is tried again (`ended`): the sign-out itself is done.
             Request::Logout => ost.logout().map(|()| {
                 if let Err(e) = ost.boot() {
                     eprintln!("ostiarius: login screen after the sign-out: {e}");
                 }
             }),
-            Request::ScreenEnded { nth } => ost.screen_ended(nth),
+            Request::Ended { nth } => ost.ended(nth),
             Request::Lock => ost.lock_screen(),
             Request::Unlock { password } => match ost.active_human() {
                 None => Err("no active session".into()),
@@ -942,7 +1015,7 @@ pub mod control {
     /// The connecting peer, via `getpeereid` → the launch registry: the
     /// trusted login UI (`org.atrium.vestibulum`, owned by `_login`) gets
     /// everything; `_moderamen` (or root) gets `Power`; ostiarius's own uid
-    /// (its lock socket passing on a `lock`, its screen watch) gets `Own`; anyone else nothing.
+    /// (its lock socket passing on a `lock`, its watch) gets `Own`; anyone else nothing.
     fn peer_access(stream: &UnixStream) -> Option<Access> {
         use std::os::fd::AsRawFd;
         let (uid, _) = portcullis_peer::uid_gid(stream.as_raw_fd()).ok()?;
@@ -1010,29 +1083,30 @@ pub mod control {
         serde_json::from_str(line.trim()).map_err(std::io::Error::other)
     }
 
-    /// The daemon's [`crate::ScreenWatch`]: a thread for each login or lock
-    /// screen, which has `wait` block until that one has ended, lets the pause
-    /// go by and tells the control socket. A `wait` that fails (portcullisd is
-    /// away, and with it every screen) and a control socket that isn't served
-    /// yet are tried again each second.
-    pub fn screen_watch(
+    /// The daemon's [`crate::Watch`]: a thread for each launch, which has
+    /// `wait` block until that component has ended, lets the pause go by and
+    /// tells the control socket. A `wait` that fails (portcullisd is away, and
+    /// with it every component) and a control socket that isn't served yet
+    /// are tried again each second.
+    pub fn watch(
         control_sock: String,
-        wait: impl Fn() -> Result<(), String> + Send + Sync + 'static,
-    ) -> crate::ScreenWatch {
+        wait: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    ) -> crate::Watch {
         const AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
         let wait = std::sync::Arc::new(wait);
-        Box::new(move |screen| {
+        Box::new(move |launched| {
             let (wait, control_sock) = (wait.clone(), control_sock.clone());
-            let watcher = std::thread::Builder::new().name("ostiarius-screen".into()).spawn(move || {
-                while wait().is_err() {
+            let app_id = launched.app_id.clone();
+            let watcher = std::thread::Builder::new().name("ostiarius-watch".into()).spawn(move || {
+                while wait(&launched.app_id).is_err() {
                     std::thread::sleep(AGAIN);
                 }
-                std::thread::sleep(screen.pause);
+                std::thread::sleep(launched.pause);
                 loop {
-                    match tell_self(&control_sock, &Request::ScreenEnded { nth: screen.nth }) {
+                    match tell_self(&control_sock, &Request::Ended { nth: launched.nth }) {
                         Ok(Response::Ok { .. }) => return,
                         Ok(Response::Err { message }) => {
-                            eprintln!("ostiarius: login or lock screen: {message}");
+                            eprintln!("ostiarius: {}: {message}", launched.app_id);
                             return;
                         }
                         Err(_) => std::thread::sleep(AGAIN),
@@ -1040,7 +1114,7 @@ pub mod control {
                 }
             });
             if let Err(e) = watcher {
-                eprintln!("ostiarius: no watch over the login or lock screen, it won't open again by itself: {e}");
+                eprintln!("ostiarius: no watch over {app_id}, it won't be launched again by itself: {e}");
             }
         })
     }
@@ -1256,10 +1330,10 @@ impl Launcher for JaildLauncher {
 use portcullis_ipc::{Request, Response};
 
 impl JaildLauncher {
-    /// Blocks until the login or lock screen launched last has ended; at once
+    /// Blocks until the component launched last as `app_id` has ended; at once
     /// if there is none.
-    pub fn await_screen(&self) -> Result<(), String> {
-        match self.broker(Request::AwaitSessionComponent { jail_name: jail_name("org.atrium.vestibulum") })? {
+    pub fn await_end(&self, app_id: &str) -> Result<(), String> {
+        match self.broker(Request::AwaitSessionComponent { jail_name: jail_name(app_id) })? {
             Response::Ok => Ok(()),
             Response::Error { message } => Err(format!("broker await: {message}")),
             other => Err(format!("broker await: {other:?}")),
@@ -1512,13 +1586,18 @@ mod tests {
     }
 
     /// An Ostiarius whose watch notes the screens it is given.
-    fn watched(tag: &str) -> (Ostiarius<MockLauncher>, std::rc::Rc<std::cell::RefCell<Vec<Screen>>>) {
+    fn watched(tag: &str) -> (Ostiarius<MockLauncher>, std::rc::Rc<std::cell::RefCell<Vec<Launched>>>) {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let s2 = seen.clone();
         let o = Ostiarius::new(MockLauncher::default())
             .with_seat_path(seat_file(tag))
-            .with_screen_watch(Box::new(move |s| s2.borrow_mut().push(s)));
+            .with_watch(Box::new(move |s| s2.borrow_mut().push(s)));
         (o, seen)
+    }
+
+    /// The launches of `app` that were watched.
+    fn runs(seen: &std::cell::RefCell<Vec<Launched>>, app: &str) -> Vec<Launched> {
+        seen.borrow().iter().filter(|l| l.app_id == app).cloned().collect()
     }
 
     #[test]
@@ -1526,26 +1605,26 @@ mod tests {
         let (mut o, seen) = watched("again");
         o.boot().unwrap();
         for _ in 0..7 {
-            let last = seen.borrow().last().unwrap().nth;
-            o.screen_ended(last).unwrap();
+            let last = runs(&seen, VESTIBULUM).last().unwrap().nth;
+            o.ended(last).unwrap();
         }
-        let pauses: Vec<u64> = seen.borrow().iter().map(|s| s.pause.as_secs()).collect();
+        let pauses: Vec<u64> = runs(&seen, VESTIBULUM).iter().map(|s| s.pause.as_secs()).collect();
         assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 32, 32]);
         assert_eq!(o.launcher.launched.len(), 8);
         assert_eq!(o.launcher.torn_down.len(), 8, "each one's jail goes before the next opens");
         // Word of one that was replaced opens nothing.
-        o.screen_ended(3).unwrap();
+        o.ended(3).unwrap();
         assert_eq!(o.launcher.launched.len(), 8);
         // After a sign-in it ends because it is done.
         o.login("alice", Frontend::Gui).unwrap();
         let n = o.launcher.launched.len();
-        let last = seen.borrow().last().unwrap().nth;
-        o.screen_ended(last).unwrap();
+        let last = runs(&seen, VESTIBULUM).last().unwrap().nth;
+        o.ended(last).unwrap();
         assert_eq!(o.launcher.launched.len(), n);
         assert_eq!(o.launcher.torn_down.len(), 9, "what is left of it goes");
         // The next one starts over with the short pause.
         o.lock_screen().unwrap();
-        assert_eq!(seen.borrow().last().unwrap().pause.as_secs(), 1);
+        assert_eq!(runs(&seen, VESTIBULUM).last().unwrap().pause.as_secs(), 1);
     }
 
     #[test]
@@ -1553,11 +1632,54 @@ mod tests {
         let (mut o, seen) = watched("lockagain");
         o.login("alice", Frontend::Gui).unwrap();
         o.lock_screen().unwrap();
-        let nth = seen.borrow().last().unwrap().nth;
-        o.screen_ended(nth).unwrap();
+        let nth = runs(&seen, VESTIBULUM).last().unwrap().nth;
+        o.ended(nth).unwrap();
         assert_eq!(o.launcher.launched.last().unwrap().for_person.as_deref(), Some("alice"));
         assert!(seat::is_locked_at(&o.seat_path), "still locked");
-        assert_eq!(seen.borrow().len(), 2);
+        assert_eq!(runs(&seen, VESTIBULUM).len(), 2);
+    }
+
+    #[test]
+    fn a_part_of_the_desktop_that_ends_is_launched_again_until_the_sign_out() {
+        let (mut o, seen) = watched("part");
+        o.login("alice", Frontend::Gui).unwrap();
+        let dock = runs(&seen, "org.atrium.forum-dock").pop().unwrap();
+        let n = o.launcher.launched.len();
+        o.ended(dock.nth).unwrap();
+        assert_eq!(o.launcher.launched.len(), n + 1, "it, and nothing else");
+        let again = o.launcher.launched.last().unwrap();
+        assert_eq!((again.app_id.as_str(), again.owner.as_str()), ("org.atrium.forum-dock", "alice"));
+        assert_eq!(o.launcher.torn_down, ["org.atrium.forum-dock"], "what was left of it went first");
+        assert_eq!(o.launcher.background.len(), 1, "her apps are not started again");
+        // The one that was replaced says nothing more; the new one does,
+        // locked too, and its pause grows.
+        o.ended(dock.nth).unwrap();
+        assert_eq!(o.launcher.launched.len(), n + 1);
+        o.lock_screen().unwrap();
+        o.ended(runs(&seen, "org.atrium.forum-dock").pop().unwrap().nth).unwrap();
+        let pauses: Vec<u64> = runs(&seen, "org.atrium.forum-dock").iter().map(|l| l.pause.as_secs()).collect();
+        assert_eq!(pauses, [1, 2, 4]);
+        assert_eq!(runs(&seen, "org.atrium.forum-wm").len(), 1);
+        // A switch to somebody else leaves her desktop to come back to.
+        o.login("bob", Frontend::Gui).unwrap();
+        o.ended(runs(&seen, "org.atrium.forum-dock").iter().rfind(|l| l.pause.as_secs() == 4).unwrap().nth).unwrap();
+        assert_eq!(o.launcher.launched.last().unwrap().owner, "alice");
+        o.login("alice", Frontend::Gui).unwrap();
+        o.logout().unwrap();
+        let n = o.launcher.launched.len();
+        for l in seen.borrow().clone() {
+            if l.pause.as_secs() == 8 {
+                o.ended(l.nth).unwrap();
+            }
+        }
+        assert_eq!(o.launcher.launched.len(), n, "signed out: it stays gone");
+    }
+
+    #[test]
+    fn a_console_shell_that_ends_was_left() {
+        let (mut o, seen) = watched("shell");
+        o.login("alice", Frontend::Cli).unwrap();
+        assert!(seen.borrow().is_empty());
     }
 
     #[test]
@@ -1566,10 +1688,10 @@ mod tests {
         let s2 = seen.clone();
         let mut o = Ostiarius::new(FailLauncher)
             .with_seat_path(seat_file("nolaunch"))
-            .with_screen_watch(Box::new(move |s| s2.borrow_mut().push(s)));
+            .with_watch(Box::new(move |s| s2.borrow_mut().push(s)));
         assert!(o.boot().is_err());
         assert_eq!(seen.borrow().len(), 1);
-        assert!(o.screen_ended(1).is_err());
+        assert!(o.ended(1).is_err());
         assert_eq!(seen.borrow().len(), 2);
     }
 
@@ -1582,27 +1704,28 @@ mod tests {
         let v = o.launcher.launched.last().unwrap();
         assert_eq!((v.app_id.as_str(), v.for_person.as_deref()), ("org.atrium.vestibulum", None));
         for a in [Access::Full, Access::Power] {
-            assert!(matches!(handle_as(&mut o, a, Request::ScreenEnded { nth: 1 }), Response::Err { .. }));
+            assert!(matches!(handle_as(&mut o, a, Request::Ended { nth: 1 }), Response::Err { .. }));
         }
     }
 
     #[test]
-    fn the_watch_tells_the_control_socket_once_the_screen_has_ended() {
+    fn the_watch_tells_the_control_socket_once_the_component_has_ended() {
         use std::io::{BufRead, BufReader, Write};
         use std::sync::atomic::{AtomicU32, Ordering};
         let control = format!("{}.sock", seat_file("watch"));
         let tries = std::sync::Arc::new(AtomicU32::new(0));
         let t2 = tries.clone();
         // The first wait fails: portcullisd was away.
-        let watch = crate::control::screen_watch(control.clone(), move || {
+        let watch = crate::control::watch(control.clone(), move |app_id| {
+            assert_eq!(app_id, "org.atrium.forum-dock");
             if t2.fetch_add(1, Ordering::SeqCst) == 0 { Err("away".into()) } else { Ok(()) }
         });
-        watch(Screen { nth: 7, pause: std::time::Duration::ZERO });
+        watch(Launched { app_id: "org.atrium.forum-dock".into(), nth: 7, pause: std::time::Duration::ZERO });
         let l = std::os::unix::net::UnixListener::bind(&control).unwrap();
         let (c, _) = l.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&c).read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "{\"op\":\"screen_ended\",\"nth\":7}");
+        assert_eq!(line.trim(), "{\"op\":\"ended\",\"nth\":7}");
         (&c).write_all(b"{\"status\":\"ok\",\"active\":null}\n").unwrap();
         assert_eq!(tries.load(Ordering::SeqCst), 2);
     }
@@ -1644,7 +1767,7 @@ mod tests {
         assert!(ask("{\"op\":\"lock\"}\n").starts_with("{\"status\":\"ok\""));
         assert!(serde_json::to_string(&crate::control::Response::Ok { active: None }).unwrap().starts_with("{\"status\":\"ok\""));
         assert!(ask("{\"op\":\"unlock_with_key\"}\n").contains("err"));
-        assert!(ask("{\"op\":\"screen_ended\",\"nth\":1}\n").contains("err"));
+        assert!(ask("{\"op\":\"ended\",\"nth\":1}\n").contains("err"));
         assert!(ask("{\"op\":\"unlock\",\"password\":\"x\"}\n").contains("err"));
         assert_eq!(*seen.lock().unwrap(), vec!["{\"op\":\"lock\"}"], "only the lock reached the control socket");
         let _ = std::fs::remove_dir_all(&d);

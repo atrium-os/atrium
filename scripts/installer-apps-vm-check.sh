@@ -35,7 +35,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 45
+gate_begin installer-apps 50
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -356,18 +356,49 @@ print(differ(a, b) > 400000, differ(b, c) < 40, gap(a), gap(b))
 PY
 }
 check "its controls are drawn by the desktop, and a live switch to dark draws them as a dark start does" "True True 1 1" "$(look)"
-got "$FC app-menu-pick $M 0 2; $FC appearance light; sleep 3" > /dev/null
+got "$FC app-menu-pick $M 0 2; $FC appearance light; sleep 5" > /dev/null
 
-# The lock screen, and the login service's watch over it.
+# A crash of the desktop's own programs, all three at once and under a program
+# that is open: they come back, and the program with its window and menu stays.
+# same A B: two pictures of the screen are alike, but for the clock.
+same() { python3 -I - "$1" "$2" <<'PY'
+import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(p).convert("RGB") for p in sys.argv[1:3])
+for i in (a, b): i.paste((0, 0, 0), (1196, 0, 1280, 38))
+n = sum(1 for p in ImageChops.difference(a, b).convert("L").getdata() if p > 24)
+print("yes" if n < 40 else f"no, {n} pixels differ")
+PY
+}
+DESK="for p in forum-wm forum-bar forum-dock; do pgrep -x \$p; done"
+picture "$W/desk-before.png"
+menu_app m3; painted "$W/crash-before.png"
+got "($DESK) > /var/gate/d1; jls jid name | grep winmenu > /var/gate/a1; for i in \$(cat /var/gate/d1); do kill -9 \$i; done; sleep 1"
+await 60 "[ \$($DESK | grep -vxF -f /var/gate/d1 | wc -l) = 3 ] && $FC app-menu 2>/dev/null | grep -q $M"
+painted "$W/crash-after.png"
+check "a window manager, bar and dock that crash are started again, once each" "3 0" \
+    "$(got "$DESK" > "$W/d2.log"; got 'cat /var/gate/d1' > "$W/d1.log"; wc -l < "$W/d2.log" | tr -d ' ') $(grep -cxF -f "$W/d1.log" "$W/d2.log")"
+check "the program that was open runs on, and its menu is in the bar again" "same Menu test ($M): File Help" \
+    "$(got "jls jid name | grep winmenu | cmp -s - /var/gate/a1 && [ \$(grep -c '^END' $P/m3) = 0 ] && echo same" | tr '\n' ' ')$(got "$FC app-menu")"
+check "the screen looks as it did" yes "$(same "$W/crash-before.png" "$W/crash-after.png")"
+got "$FC app-menu-pick $M 0 2; sleep 5" > /dev/null; picture "$W/desk-after.png"
+check "and so does the desktop once the program is ended from the bar" "1 yes" "$(got "cat $P/m3" | grep -c '^END') $(same "$W/desk-before.png" "$W/desk-after.png")"
+
+# The lock screen, and the login service's watch over it. The window manager
+# crashes under it as well: nothing of the session may come out for that.
 LOCKFILE=/atrium/sockets/ostiarius/session-locked
 LOCKED="\$(ps -ax -o jid= -o command= | awk '\$1 > 0 && /vestibulum --lock atrium/' | wc -l | tr -d ' ')"
 got 'printf "{\"op\":\"lock\"}\n" | nc -U -w 20 /atrium/sockets/ostiarius-lock/lock.sock' > "$W/lock.log"
 await 40 "[ $LOCKED = 1 ]"
 check "Lock opens the lock screen, for the person whose session it is" "1 atrium" "$(got "echo $LOCKED; cat $LOCKFILE" | tr '\n' ' ' | sed 's/ $//')"
-got 'pgrep -x vestibulum > /var/gate/v1; pkill -9 -x vestibulum; sleep 1'
-await 40 "[ $LOCKED = 1 ]"
+picture "$W/lock-before.png"
+got 'pgrep -x vestibulum > /var/gate/v1; pgrep -x forum-wm > /var/gate/w1; pkill -9 -x vestibulum; pkill -9 -x forum-wm; sleep 1'
+await 40 "[ $LOCKED = 1 ] && pgrep -qx forum-wm"
+picture "$W/lock-after.png"
 check "a lock screen that crashes comes back as one, and the session stays locked" "1 new atrium" \
     "$(got "echo $LOCKED; [ \$(pgrep -x vestibulum) != \$(cat /var/gate/v1) ] && echo new; cat $LOCKFILE" | tr '\n' ' ' | sed 's/ $//')"
+check "and shows itself alone, with a window manager that was started again behind it" "1 new yes" \
+    "$(got 'pgrep -x forum-wm | wc -l; [ $(pgrep -x forum-wm) != $(cat /var/gate/w1) ] && echo new' | tr '\n' ' ' | tr -s ' ' | sed 's/^ //')$(same "$W/lock-before.png" "$W/lock-after.png")"
 keys "text:$PASS" ret
 await 40 "! pgrep -qx vestibulum"
 check "the passcode opens it again, and no other screen follows" "0 0 1" \

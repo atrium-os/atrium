@@ -213,7 +213,7 @@ fn main() {
         spawn_verify(broker.clone(), arca.clone());
         spawn_lock(&sock);
         let mut o = with_sigillum(Ostiarius::new(launcher).with_seat_path(seat).with_arca(arca.clone()))
-            .with_screen_watch(screen_watch(&sock, &broker));
+            .with_watch(watch(&sock, &broker));
         // Gate on the display server being READY before booting the login UI:
         // as the supervisor, ostiarius sequences startup rather than launching
         // a doomed vestibulum into a not-yet-up frescod. It waits, however
@@ -258,10 +258,10 @@ fn main() {
     let mut launcher = JaildLauncher::default();
     if let Ok(b) = std::env::var("BROKER_SOCK") { launcher.broker_sock = b; }
     let arca = std::env::var("ARCA_SOCKET").unwrap_or_else(|_| "/atrium/sockets/arca/arcad.sock".into());
-    let watch = screen_watch(SOCK, &launcher.broker_sock);
+    let watch = watch(SOCK, &launcher.broker_sock);
     spawn_verify(launcher.broker_sock.clone(), arca);
     spawn_lock(SOCK);
-    let mut o = with_sigillum(with_arca(Ostiarius::new(launcher))).with_screen_watch(watch);
+    let mut o = with_sigillum(with_arca(Ostiarius::new(launcher))).with_watch(watch);
     match o.boot() {
         Err(e) => eprintln!("ostiarius: boot (launch vestibulum): {e}"),
         // The login screen is up: idle-class services may start (fast-boot.md §6.3).
@@ -274,10 +274,11 @@ fn main() {
     }
 }
 
-/// Opens the login or lock screen again when it ends while it is needed.
-fn screen_watch(control_sock: &str, broker_sock: &str) -> ostiarius::ScreenWatch {
+/// Launches the login or lock screen, and the parts of a desktop, again when
+/// they end while they are needed.
+fn watch(control_sock: &str, broker_sock: &str) -> ostiarius::Watch {
     let l = JaildLauncher { broker_sock: broker_sock.into() };
-    ostiarius::control::screen_watch(control_sock.into(), move || l.await_screen())
+    ostiarius::control::watch(control_sock.into(), move |app_id| l.await_end(app_id))
 }
 
 /// Arca control socket (`$ARCA_SOCKET`, default `/atrium/sockets/arca/arcad.sock`);

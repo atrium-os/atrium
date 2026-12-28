@@ -68,12 +68,12 @@ ostiarius writes; it does not trust any client to tell it the screen is locked o
 
 Vestibulum's process ends after a sign-in and after an unlock. If it ends in any other way, there would be no way
 in: nobody is signed in, or the session stays locked, as it must. So ostiarius watches each login and lock screen
-it opens (`control::screen_watch`). When one ends, it looks at what is needed now: nothing but clearing its jail away while an unlocked
+it opens (`control::watch`). When one ends, it looks at what is needed now: nothing but clearing its jail away while an unlocked
 session is in front, the lock screen for its person while it is locked, and the login screen otherwise. It waits
 1 s first, and twice as long after each screen that lasted under a minute, up to 32 s. A screen that can't be
 opened counts as one that ended. After a sign-out the login screen opens at once.
 
-The watch tells ostiarius's own control socket, as `screen_ended` with the screen's number, so that word of one
+The watch tells ostiarius's own control socket, as `ended` with the number of that launch, so that word of one
 that has since been replaced does nothing. Only ostiarius's own uid may send it. An app's way to that socket is
 the lock socket, which passes on `lock` alone.
 

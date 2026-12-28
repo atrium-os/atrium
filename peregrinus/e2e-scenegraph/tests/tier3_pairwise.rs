@@ -662,6 +662,72 @@ fn t3_05_fa5_x_fa6_forum_status_availability_in_initial_and_live_appearance_and_
     let _ = sess.finish();
 }
 
+/// Whether each `Appearance` in `ms` offers the bar's menus.
+fn offers_menu(ms: &[HostMessage]) -> Vec<bool> {
+    ms.iter()
+        .filter_map(|m| match m {
+            HostMessage::Appearance(a) => Some((a.host_features & FEATURE_APP_MENU) != 0),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn t3_05b_a_lifted_menu_is_back_in_the_bar_after_forum_wm_starts_again() {
+    let status = MockForumStatusServer::spawn(MockForumStatusMode::Normal).unwrap();
+    let client = ForumMenuClient::try_connect_path(status.path()).expect("connect forum-status");
+    let (_mock, bridge) =
+        spawn_bridge_with_forum_menu("t3-05b", MockFrescodConfig::default(), client).unwrap();
+    let mut sess = StreamBridgeSession::start(bridge, 1, 1).unwrap();
+    let first = sess.read_until(Duration::from_secs(1), |ms| !offers_menu(ms).is_empty());
+    assert_eq!(offers_menu(&first), [true]);
+    sess.send(&GuestMessage::Begin(FrameBegin {
+        window: 1,
+        epoch: 1,
+        base: 0,
+        version: 1,
+        width: 640,
+        height: 480,
+        features: FEATURE_SCENE_V2 | FEATURE_APP_MENU,
+    }))
+    .unwrap();
+    sess.send(&GuestMessage::End { version: 1 }).unwrap();
+    sess.send(&GuestMessage::AppMenu(AppMenuMessage {
+        window: 1,
+        app_name: "7zFM".into(),
+        sections: vec![AppMenuSection {
+            title: "File".into(),
+            items: vec![AppMenuItem::Action { label: "Open".into(), enabled: true }],
+        }],
+    }))
+    .unwrap();
+    assert_eq!(status.wait_for_recorded(1, Duration::from_secs(1)).len(), 1);
+
+    status.force_disconnect();
+    let lost = sess.read_until(Duration::from_secs(1), |ms| !offers_menu(ms).is_empty());
+    assert_eq!(offers_menu(&lost), [false], "the program draws its own menu meanwhile");
+    let back = sess.read_until(Duration::from_secs(4), |ms| !offers_menu(ms).is_empty());
+    assert_eq!(offers_menu(&back), [true]);
+    let recorded = status.wait_for_recorded(2, Duration::from_secs(1));
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], recorded[1], "the same menus, though the program sent them once");
+    status.inject_picked(0, 0);
+    let picked = sess.read_until(Duration::from_secs(1), |ms| {
+        ms.iter().any(|m| matches!(m, HostMessage::AppMenuPicked(_)))
+    });
+    assert!(picked.iter().any(|m| matches!(m, HostMessage::AppMenuPicked(p) if p.window == 1)));
+
+    // A denial stands.
+    status.inject_denied("no");
+    let denied = sess.read_until(Duration::from_secs(1), |ms| !offers_menu(ms).is_empty());
+    assert_eq!(offers_menu(&denied), [false]);
+    let connections = status.connection_count();
+    let after = sess.read_until(Duration::from_millis(1500), |ms| !offers_menu(ms).is_empty());
+    assert!(offers_menu(&after).is_empty());
+    assert_eq!(status.connection_count(), connections);
+    let _ = sess.finish();
+}
+
 #[test]
 fn t3_06_fa6_x_fa4_lifted_app_menu_and_right_click_context_popup_coexist() {
     let status = MockForumStatusServer::spawn(MockForumStatusMode::Normal).unwrap();
