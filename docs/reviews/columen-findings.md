@@ -7172,7 +7172,7 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   once for good, a thread that traps has one, and no world has a second address space with a
   page to register. Owed; built since (C-W-4, below).
 
-### The bound on what an overrun costs, and cheaper entries (2026-12-28, not reviewed)
+### The bound on what an overrun costs, and cheaper entries (2026-12-28; the bound and the speed reviewed, what was asked for after not yet)
 
 - **C-B-14 (Medium, the reviewer's and the cells' thread's), built:** what is run past a budget
   came off the next ones whatever it was, so a pause of the host's in a deadline thread's turn
@@ -7205,8 +7205,17 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   `Header::body_of` refuses a header whose kind is not the one asked for, which a freed
   header's never is (C-MM-1's rule stands). `runs_on` is asked anew in each `requeue`, after
   the reserve and the lend have changed what they change, and is no part of what is charged:
-  that is the context the core recorded when it took the thread (C-B-2). Both slips
-  planted.
+  that is the context the core recorded when it took the thread (C-B-2). Asking `runs_on`
+  before the reserve has changed things is found by four tests. Charging the context the
+  thread has now instead of the recorded one is not: an assertion that the two are alike
+  whenever there is anything to charge held in all walks, since whatever takes a running
+  thread's time counts first or stops the thread first.
+- **Eight plants** in this set (the entry of the trap page dropped; what nobody owes not
+  counted for the context, wiped by a lend, read from the core's sum; the bound without the
+  step, or of a step of nought; the two above): seven found, the eighth is the one that
+  changes nothing. The lend that wipes the count was found by no test at first: no walk lent
+  time that has a budget. Each walk with servers on their callers' time and with reserves
+  has worlds more now where all time has a small budget and the bound is nought to three.
 - **Of the build:** the ordinary kernel image, the one without tests, was over a frame bound
   since before 6966c1c7f, and nothing built it. The bound for `_start` is 44 KiB now and the
   boot test builds that image too. The state the cores share is held to its pages when the image

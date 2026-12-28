@@ -4953,6 +4953,9 @@ Under KVM on a Ryzen 9 9900X (4.4 GHz, load below 1), means over the cells' boot
   emulated device had begun to interrupt, once the calls took half as long: five checks
   failed under KVM. The program now begins to measure when the first of the storm's
   interrupts is in the handler's count.
+  At 0a814e95a, with that and all the rest of this section, under KVM: the kernel's boot test
+  258 of 258, the cells' 144 of 144; a step of zeroing 7.3 µs, the bound 150 µs, no hold in the
+  kernel's test longer than it.
 - **The bound on what an overrun costs** (kernel spec §8.2, point 3a) is set by the boot from
   a step of zeroing it measures in the first block of the root task's memory, before
   anything is made there (`MOST_OWED_MICROS`, `MOST_OWED_STEPS`).
