@@ -3458,10 +3458,35 @@ in the play. A game that did not wait had both in its play.
 - **Held to**: a renderer test counts pipelines (none before a frame, two
   for a plain scene, none for the first particles); a game test sees, in
   the first step, the level and what was added to it on show.
-- **Not yet timed on the iGPU.** Expect no pipelines after a play's
-  settled frames in the worker's `longest-draws`, and a shorter first
-  frame. The worker's times still hold the settled frames, so a play's
-  `longest` goes on naming the first.
+- **Timed on the iGPU** (28 December 2026, `14e0b34e1`; the play, module,
+  host and command of §9.32; evidence
+  `~/atrium-vm/evidence/ludus-2026-12-28/igpu-60` and `igpu-61`). Both
+  boots passed every check, 13 on the host and 58 lit or 57 unlit in the
+  guest. The host's load before a boot was 0.89 and 0.74. The guest ran
+  FreeBSD's ULE scheduler, not Laminar. One run an arm. Milliseconds, with
+  the pipelines made in the frame:
+
+  | Play | Runs | First frame | Second frame |
+  |---|---|---|---|
+  | big, before | igpu-56 to 59 | 694 to 704, 12 | 120 to 126, 9 |
+  | big, lit | igpu-60 | 382, 6 | 150, 8 |
+  | big, unlit | igpu-61 | 374, 6 | 145, 8 |
+  | small, launched, before | igpu-56 to 59 | 637 to 666, 9 | about 2, 0 |
+  | small, launched | igpu-60, 61 | 278 to 312, 3 | about 2, 0 |
+
+  The big play settles twice before its first step: once as opened, and
+  once with the crates and the fountain the yard adds. So both of its slow
+  frames are now part of the start, 0.52 to 0.53 s in all where they took
+  0.82, and the second is no longer in the play. A yard that did not ask
+  for its device bytes before adding them would settle once. No pipeline
+  shows in any later frame listed. The median frame did not change: 21.8 ms
+  lit (22.2 and 22.4 before) and 17.6 unlit (18.0 and 18.5).
+- **What is still slow in the play.** Around frame 400 of the big play one
+  frame takes 36 to 101 ms, in all six boots alike, and makes no pipeline.
+  At about that time in igpu-60 and 61 the executor makes a second 4096
+  shadow map. Likely it is the sun's next map, first needed when what
+  falls off the yard has spread the scene; not proven, since frames carry
+  no time of day.
 
 ## 10. Where it will not work
 
