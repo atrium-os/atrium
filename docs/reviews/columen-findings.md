@@ -7226,17 +7226,26 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   in it and traps from outside its page, with an entry given and with none; in the lockstep
   the call is made as a trap beside the model. A `SetTrapPage` that forgets the entry is
   found by both.
-- **C-D8 (performance, the design thread's), built:** a header is proved once in a hold of the
-  lock (core spec §4.1). Accepted by the reviewer before it was built, with conditions: the
-  gap written beside the check's purpose; machine check and non-maskable interrupt (both stop
-  the machine: nothing to forget); the stores that do not go through `Ram` named (none is
-  into a header); its plants. Plants: a store that does not take a header out, a zeroing
-  that does not, a store to the published mark that does not, the lock's forgetting left out,
-  a wrong check word remembered, the place compared and not the address (which is also a
-  reused place and two live headers of one place): each found by one test or more. That the
-  image forgets at the lock, and so after a wait, is a line of the boot test (`headers proved
-  in one hold of the lock and forgotten at the next`), since no host test runs that function;
-  it is the only one that takes the lock.
+- **C-D8 (performance, the design thread's), measured and dropped (2026-12-28):** prove a header
+  once in a hold of the lock, and remember it until the kernel stores into it. Built with the
+  reviewer's conditions and its plants, on the understanding that it stays only if it takes 5%
+  or more off a switch between programs. Under KVM on the Ryzen 9 9900X, the cells' boot test,
+  three boots of each in turn: the kernel's part of a trap on to another thread 79,544 counts
+  without it and 79,108 with it (18.1 and 18.0 µs, 0.5%); of a trap back to the same thread
+  10,415 and 9,353 (10%, 0.24 µs). The host rig's 13% did not carry over: a switch between
+  programs meets cold memory, and computing a check is not what it waits for. It is out of the
+  code: a header is checked at each use, with nothing remembered.
+- **C-B-15, seen from the host's side in the same eight boots:** the longest hold of all, 887 µs,
+  has a wait of 841 µs of its processor's thread in the host's run queue (the host's `schedstat`,
+  read about every millisecond), the only wait of more than 0.2 ms any of them had. Eight
+  others, of 159 to 550 µs with 484 to 1,687 accesses each, have none over 20 µs that was seen: what
+  held those is not the host's queue, and is not known. The most work done in one hold took 37 to 52 µs in
+  every boot, with 7,146 to 7,898 accesses. Owed: the host's trace of what stops the guest (its exits, its
+  interrupts) over one such hold.
+- **The predictor barrier, measured in the same runs:** without it (two boots of a build that
+  is on no branch's tip) the same trap takes 51,900 counts: the barrier and what it leaves cold are
+  6.2 µs of 18, 34%. It stays (it is what keeps one cell from steering another's
+  predictions); what is left to win is the 11.8 µs of the rest.
 - **C-SW-1 (performance, the cells' thread's measurement):** where 48 µs of a switch went, and
   what was done about it, is in the hardware layer spec, §10zl. `Ram` keeps the range of
   the last access; it is only ever a range of the free list, which does not change, and an

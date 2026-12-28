@@ -5137,35 +5137,6 @@ mod first_cell {
         );
     }
 
-    /// A header whose check word was right is not checked again until
-    /// the lock is taken again or the kernel stores into it (core
-    /// spec, decision C-D8). A word changed by no store of the
-    /// kernel's is found then, and a check word that is wrong is
-    /// wrong at every use.
-    #[test]
-    fn a_header_is_proved_once_in_a_hold_and_again_in_the_next() {
-        let w = runs();
-        let k = &w.b.kernel;
-        let time = k.sched_of(w.cell.thread).unwrap().unwrap();
-        let words = |n: u64| time.at().raw() + n * 8;
-        // The body, the parent, the birth stamp, and the check word
-        // that is made of them.
-        let look = || k.sched_of(w.cell.thread);
-        for n in [0, 1, 2, 7] {
-            let was = w.m.memory.load(words(n));
-            k.mem().forget_proved();
-            assert_eq!(look(), Ok(Some(time)));
-            w.m.memory.put_words(words(n), &[was ^ 1 << 20]);
-            // Proved in this hold already.
-            assert_eq!(look(), Ok(Some(time)), "word {n}");
-            k.mem().forget_proved();
-            for _ in 0..2 {
-                assert!(look().is_err(), "word {n}");
-            }
-            w.m.memory.put_words(words(n), &[was]);
-        }
-    }
-
     /// The longest entries of the other kinds of work made in steps,
     /// each by its trap: memory zeroed, a CNode of the most slots
     /// looked through for what is in it, and a revoke with more below

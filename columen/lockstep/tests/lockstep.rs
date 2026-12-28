@@ -20792,6 +20792,69 @@ fn a_budget_made_less_than_was_used_ends_the_threads_revoke() {
     w.settle();
 }
 
+/// A thread that goes on on its second SchedContext keeps its revoke;
+/// one that is held, since there is nothing in either, gives it up
+/// (kernel spec §8.4).
+#[test]
+fn a_revoke_goes_on_on_the_second_budget_and_ends_with_it() {
+    let (mut w, a, b, c, d) = run_world();
+    let free: Vec<SlotRef> = (0..8)
+        .flat_map(|i| [slot(c, i), slot(b, i)])
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let (first, held, second) = (slot(a, 2), free[0], slot(d, 4));
+    let control = S::sched_control_slot();
+    let make = |kind, dst| Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind,
+        bits: 0,
+        dsts: vec![dst],
+    };
+    for op in [
+        make(Kind::Notification, held),
+        Op::Copy(held, free[1], Rights::ALL),
+        Op::Copy(held, free[2], Rights::ALL),
+        make(Kind::SchedContext, second),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    w.keep_queues();
+    let t = object(&w, slot(a, 0));
+    let on = |w: &mut World| {
+        for _ in 0..4 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    for op in [
+        Op::ConfigureBudget(control, first, 9, 1000, 0),
+        Op::ConfigureBudget(control, second, 3, 1000, 0),
+        Op::SetSecond(control, first, Some(second)),
+    ] {
+        on(&mut w);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    on(&mut w);
+    w.advance(5);
+    assert_eq!(by(&mut w, 0, Op::Revoke(held, 1)), JoinOutcome::Preempted);
+    let left = |w: &World, s| w.model.left_of(object(w, s));
+    on(&mut w);
+    w.advance(4);
+    assert!(w.expire(0));
+    assert_eq!((left(&w, first), left(&w, second)), (Some(0), Some(3)));
+    assert_eq!(w.model.revoker(held), Some(t));
+    on(&mut w);
+    w.advance(3);
+    assert!(w.expire(0));
+    assert_eq!((left(&w, first), left(&w, second)), (Some(0), Some(0)));
+    assert_eq!(w.model.revoker(held), None);
+    w.settle();
+}
+
 /// A budget raised, lowered and raised again while its period runs:
 /// what is left is never above the budget the period began with less
 /// what was used, and the last words count whole from the next period

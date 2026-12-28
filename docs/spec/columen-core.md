@@ -208,40 +208,6 @@ pub trait Mem {
   the `Mem` is the lock. What cores read without it (the invalidation records, a core's
   own run state) is not in object memory and is not behind `Mem`.
 
-### 4.1 Decision C-D8: a header is proved once in a hold of the lock
-
-A call and its answer checked 153 headers, a handful of them again and again, and that was
-30% of their time in the host rig. So `Ram` (hal) remembers the headers whose check word was
-computed and right, up to 16, each at the place the lowest bits of its number give, by its
-whole physical address; `Mem::is_proved` answers from there and `verified` computes nothing.
-
-- **It is forgotten** with any store of the kernel's into the header's 64 bytes, with any
-  zeroing (all of it), when another header takes its place, and **whenever the lock is
-  taken** (all of it). The lock is taken in one function of the image, also after a wait
-  inside a call, and that function forgets. A check word that is wrong is not remembered.
-- **What this gives up.** The check is there for the kernel's own wrong links and for memory
-  that changed under it; the IOMMU is the boundary against devices, not the check. A header
-  changed by something that is not a store of the kernel's between two uses in one hold is
-  found at its first use in the next hold and not at the second use. The same gap was
-  always there between a check and the reads after it; it is now as long as a hold, some
-  tens of microseconds. Kind, birth stamp and links are still read from memory at each use, and a
-  `lookup` still compares the birth stamp first. A slot's own check is computed at each use.
-- **No store passes it by.** Headers are only in what an untyped object handed out from its
-  end and in the static ones made at boot, and all of those are written through `Ram`,
-  under the lock. The entry code saves registers in the core's own frame, and `depart` copies them to
-  the thread's body through `Mem`; the processor's extended state is saved by the
-  processor into the thread's body. The accessed and dirty bits are set in page tables,
-  which are bodies, and the IOMMU writes only its own buffers and frames, which are bodies
-  too. What a core writes without the lock (invalidation records, its idle word) is in the
-  cores' blocks. The published mark (set at boot, by nobody later) is in the
-  header's 64 bytes. `Ram` knows physical addresses only, so there is one name for a header.
-- **A machine check or a non-maskable interrupt** stops the machine and takes no lock:
-  nothing of the kernel uses a header after it, so there is nothing to forget. If a machine
-  check is ever survived, forgetting is part of surviving it.
-- A memory that remembers nothing says so by the trait's default: the lockstep's does, so
-  the kernel is compared with the model with every check made. The host rig has the
-  kernel's own `Ram` and forgets at each entry as the image does.
-
 ## 4a. Decision C-D4: a page table object is two pages
 
 Met at step K2, not foreseen in §1. `MapTable` and `Map` walk from the address space to

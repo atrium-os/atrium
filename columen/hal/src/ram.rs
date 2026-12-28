@@ -16,7 +16,7 @@
 
 use crate::acpi;
 use crate::memory::Free;
-use columen_core::{Fault, Mem, Phys, HEADER_BYTES};
+use columen_core::{Fault, Mem, Phys};
 use core::cell::{Cell, RefCell};
 
 /// Memory by physical address, as the architecture crate gives it:
@@ -29,20 +29,6 @@ pub trait Words {
     fn store(&mut self, at: u64, word: u64);
 }
 
-/// How many headers a memory remembers as proved: one for each value
-/// of the lowest bits of a header's number.
-const PROVED: usize = 16;
-
-/// No header's address: those are multiples of their size.
-const NONE: u64 = u64::MAX;
-
-/// The header whose bytes `at` is in.
-const fn header_of(at: u64) -> u64 {
-    at & !HEADER_BYTES.wrapping_sub(1)
-}
-
-const _: () = assert!(HEADER_BYTES.is_power_of_two() && PROVED.is_power_of_two());
-
 /// The kernel's memory: the words of the machine that were free at
 /// boot.
 #[derive(Clone, Debug)]
@@ -54,13 +40,6 @@ pub struct Ram<W> {
     /// to begin with, and never anything but a range of `free`,
     /// which does not change.
     last: Cell<(u64, u64)>,
-    /// The headers whose check word was computed and right since the
-    /// kernel's lock was last taken ([`Ram::forget_proved`]), each at
-    /// the place its address gives, and [`NONE`] in the others. A
-    /// store into a header's bytes takes it out, so what is here is
-    /// as it was when it was checked, but for what the kernel did
-    /// not write (core spec, decision C-D8).
-    proved: [Cell<u64>; PROVED],
     /// A range that is read and never written again.
     sealed: Option<(u64, u64)>,
     /// How many words were zeroed so far, for a test image to tell
@@ -73,10 +52,6 @@ pub struct Ram<W> {
     /// (review finding C-B-15).
     #[cfg(feature = "measure")]
     touched: Cell<u64>,
-    /// How many proved headers were forgotten together with all
-    /// others, for a test image to say that they are.
-    #[cfg(feature = "measure")]
-    forgotten: Cell<u64>,
 }
 
 impl<W: Words> Ram<W> {
@@ -88,14 +63,11 @@ impl<W: Words> Ram<W> {
             words,
             free,
             last: Cell::new((0, 0)),
-            proved: [const { Cell::new(NONE) }; PROVED],
             sealed: None,
             #[cfg(feature = "measure")]
             zeroed: 0,
             #[cfg(feature = "measure")]
             touched: Cell::new(0),
-            #[cfg(feature = "measure")]
-            forgotten: Cell::new(0),
         }
     }
 
@@ -103,12 +75,6 @@ impl<W: Words> Ram<W> {
     #[cfg(feature = "measure")]
     pub const fn zeroed(&self) -> u64 {
         self.zeroed
-    }
-
-    /// How many proved headers [`Ram::forget_proved`] has forgotten.
-    #[cfg(feature = "measure")]
-    pub const fn forgotten(&self) -> u64 {
-        self.forgotten.get()
     }
 
     /// How many times this memory was read or written since boot.
@@ -126,25 +92,6 @@ impl<W: Words> Ram<W> {
         self.sealed = Some((base, base.saturating_add(bytes)));
     }
 
-    /// Every header is to be checked again at its next use. Called
-    /// whenever the kernel's lock has been taken.
-    pub fn forget_proved(&self) {
-        for place in &self.proved {
-            #[cfg(feature = "measure")]
-            if place.get() != NONE {
-                self.forgotten.set(self.forgotten.get().wrapping_add(1));
-            }
-            place.set(NONE);
-        }
-    }
-
-    /// Where a header at `header` is remembered.
-    #[inline]
-    fn place_of(&self, header: u64) -> Option<&Cell<u64>> {
-        let nth = usize::try_from(header.checked_div(HEADER_BYTES)?).ok()?;
-        self.proved.get(nth & PROVED.wrapping_sub(1))
-    }
-
     fn writable(&self, at: Phys, words: u64) -> Result<(), Fault> {
         self.check(at, words)?;
         let end = at.raw().saturating_add(words.saturating_mul(8));
@@ -159,13 +106,9 @@ impl<W: Words> Ram<W> {
     #[inline]
     fn holds(&self, at: u64, bytes: u64) -> bool {
         let (from, to) = self.last.get();
-        // How far into the range `at` is, a very large number for one
-        // before it, and what is left of the range behind `at`: no
-        // sum that could go past the end of a word.
-        if at.wrapping_sub(from) < to.wrapping_sub(from)
-            && bytes != 0
-            && bytes <= to.wrapping_sub(at)
-        {
+        // What is left of the range behind `at`: no sum that could
+        // go past the end of a word.
+        if from <= at && at < to && bytes != 0 && bytes <= to.wrapping_sub(at) {
             return true;
         }
         match self.free.range_of(at, bytes) {
@@ -182,8 +125,7 @@ impl<W: Words> Ram<W> {
         #[cfg(feature = "measure")]
         self.touched.set(self.touched.get().wrapping_add(1));
         let bytes = words.checked_mul(8).ok_or(Fault::NoMemory(at))?;
-        // A `Phys` is a multiple of 8.
-        if self.holds(at.raw(), bytes) {
+        if at.raw().is_multiple_of(8) && self.holds(at.raw(), bytes) {
             Ok(())
         } else {
             Err(Fault::NoMemory(at))
@@ -199,27 +141,8 @@ impl<W: Words> Mem for Ram<W> {
     }
 
     #[inline]
-    fn is_proved(&self, header: Phys) -> bool {
-        self.place_of(header.raw())
-            .is_some_and(|place| place.get() == header.raw())
-    }
-
-    #[inline]
-    fn proved(&self, header: Phys) {
-        if let Some(place) = self.place_of(header.raw()) {
-            place.set(header.raw());
-        }
-    }
-
-    #[inline]
     fn store(&mut self, at: Phys, word: u64) -> Result<(), Fault> {
         self.writable(at, 1)?;
-        let header = header_of(at.raw());
-        if let Some(place) = self.place_of(header) {
-            if place.get() == header {
-                place.set(NONE);
-            }
-        }
         self.words.store(at.raw(), word);
         Ok(())
     }
@@ -230,7 +153,6 @@ impl<W: Words> Mem for Ram<W> {
         }
         // The whole range is in one free range, or nothing is written.
         self.writable(from, words)?;
-        self.forget_proved();
         #[cfg(feature = "measure")]
         {
             self.zeroed = self.zeroed.wrapping_add(words);
@@ -545,51 +467,6 @@ mod tests {
                 assert_eq!(ram.load(at(from + bytes - 8)), Ok(0));
             }
         }
-    }
-
-    /// A header is remembered as proved until a word of it is
-    /// stored, memory is zeroed, or all are forgotten; never for
-    /// another header, whether that has the same place or not.
-    #[test]
-    fn a_proved_header_is_forgotten_with_the_first_store_into_it() {
-        let mut ram = Ram::new(Anywhere::default(), free());
-        let (from, _) = ram.free.range_of(0x10_0000, 8).unwrap();
-        let header = from.next_multiple_of(HEADER_BYTES * PROVED as u64);
-        // The same place in the memory of the proved, another address.
-        let double = header + HEADER_BYTES * PROVED as u64;
-        let beside = header + HEADER_BYTES;
-        let known = |ram: &Ram<Anywhere>| [header, beside, double].map(|h| ram.is_proved(at(h)));
-        assert_eq!(known(&ram), [false; 3]);
-        ram.proved(at(header));
-        assert_eq!(known(&ram), [true, false, false]);
-        ram.proved(at(double));
-        assert_eq!(known(&ram), [false, false, true]);
-        ram.proved(at(beside));
-        // Reading takes none out, and neither does a store beside.
-        for word in 0..HEADER_BYTES / 8 {
-            ram.load(at(double + word * 8)).unwrap();
-            ram.store(at(header + word * 8), 1).unwrap();
-        }
-        ram.store(at(double + HEADER_BYTES), 1).unwrap();
-        assert_eq!(known(&ram), [false, true, true]);
-        for word in 0..HEADER_BYTES / 8 {
-            ram.proved(at(header));
-            assert_eq!(known(&ram), [true, true, false]);
-            ram.store(at(header + word * 8), 1).unwrap();
-            assert_eq!(known(&ram), [false, true, false], "word {word}");
-        }
-        ram.proved(at(header));
-        ram.zero(at(header + 8), 1).unwrap();
-        assert_eq!(known(&ram), [false; 3]);
-        ram.proved(at(header));
-        ram.proved(at(beside));
-        ram.forget_proved();
-        assert_eq!(known(&ram), [false; 3]);
-        // A store that is refused changes nothing.
-        ram.proved(at(header));
-        ram.seal(header, HEADER_BYTES);
-        assert!(ram.store(at(header), 1).is_err());
-        assert_eq!(known(&ram), [true, false, false]);
     }
 
     #[test]

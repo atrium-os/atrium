@@ -326,9 +326,8 @@ struct Local {
     said: Option<test::Said>,
 }
 
-/// The kernel's lock, for the core with this number: the one place
-/// it is taken. The wait is bounded; a core that does not get it
-/// stops the machine.
+/// The kernel's lock, for the core with this number. The wait is
+/// bounded; a core that does not get it stops the machine.
 fn take_lock(
     shared: &'static Locked<Shared>,
     number: u32,
@@ -336,18 +335,14 @@ fn take_lock(
     core: &Core,
 ) -> Result<Guard<'static, Shared, Halt>, Lost> {
     let mut wait = patience.begin(core.time());
-    let shared = shared.lock(
+    shared.lock(
         number,
         || {
             core::hint::spin_loop();
             wait.goes_on(core.time())
         },
         Halt(core.io()),
-    )?;
-    // What was found right in another hold is not taken for right in
-    // this one.
-    shared.booted.kernel.mem().forget_proved();
-    Ok(shared)
+    )
 }
 
 impl Local {
@@ -2570,13 +2565,6 @@ fn finish(local: &mut Local) -> ! {
         });
         (sum, k.most_owed())
     });
-    // How many headers were proved in one hold of the lock and are
-    // proved again in the next that uses them.
-    #[cfg(feature = "test")]
-    let proved_again = local
-        .lock()
-        .ok()
-        .map(|shared| shared.booted.kernel.mem().forgotten());
     // How many calls met a server of a lower level than their own.
     #[cfg(feature = "test")]
     let below = local
@@ -2622,13 +2610,6 @@ fn finish(local: &mut Local) -> ! {
             })
             .count();
         let used = words.saturating_sub(u64::try_from(unused).unwrap_or(0)) * 8;
-        if let Some(n) = proved_again {
-            serial.text(
-                "columen: TEST headers proved in one hold of the lock and forgotten at the next: ",
-            );
-            serial.decimal(n);
-            serial.text("\n");
-        }
         serial.text("columen: TEST the call stack was used to a depth of ");
         serial.decimal(used);
         serial.text(" bytes of ");

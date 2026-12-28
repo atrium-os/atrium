@@ -496,8 +496,6 @@ impl Runs {
         }
         self.hw.arrive(r);
         let thread = self.b.kernel.thread_on(0).unwrap();
-        // As the image does whenever it takes the lock.
-        self.b.kernel.mem().forget_proved();
         let went = call::entered(
             &mut self.b.kernel,
             &mut self.hw,
