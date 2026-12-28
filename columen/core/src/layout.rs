@@ -536,6 +536,11 @@ pub(crate) mod sched {
     /// Reply objects it is lent (kernel spec §6.2).
     pub(crate) const LENT: u64 = 9;
     pub(crate) const DEPTH: u64 = 10;
+    pub(crate) const THROUGH: Field = Field::new(0, 8);
+    /// In the same word: the counts threads ran on it past the ends
+    /// of its budgets that nobody owes (review finding C-B-14). The
+    /// field is full after a hundred days of them, and stays so.
+    pub(crate) const FORGIVEN: Field = Field::new(8, 56);
     /// The thread whose reserve it is, by header (0 for none).
     pub(crate) const RESERVE: u64 = 11;
     /// The budget the period that runs counts by. `BUDGET` may have

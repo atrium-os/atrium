@@ -356,6 +356,7 @@ fn a_stall_costs_no_more_than_the_period_it_falls_in() {
         w.s.check().unwrap();
     }
     assert_eq!(w.s.forgiven(), 25);
+    assert_eq!(w.s.forgiven_on(s), Some(25));
 }
 
 /// Other words given after a period has ended and before anything

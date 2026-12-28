@@ -327,6 +327,26 @@ impl<M: Mem> Kernel<M> {
         self.block_word(self.block(core)?, cb::FORGIVEN)
     }
 
+    /// The counts run past the budgets of this SchedContext that
+    /// nobody owes, since it was made.
+    ///
+    /// # Errors
+    /// As [`Kernel::slice_of`].
+    pub fn forgiven_on(&self, s: Header) -> Result<u64, Fault> {
+        Ok(sched::FORGIVEN.get(self.sched_load(s, sched::DEPTH)?))
+    }
+
+    /// `more` counts are owed by nobody: they are counted for the
+    /// context and for its core.
+    fn forgive(&mut self, s: Header, own: Phys, more: u64) -> Result<(), Fault> {
+        let gone = self.block_word(own, cb::FORGIVEN)?.saturating_add(more);
+        self.set_block_word(own, cb::FORGIVEN, gone)?;
+        let word = self.sched_load(s, sched::DEPTH)?;
+        let sum = sched::FORGIVEN.get(word).saturating_add(more);
+        let full = sched::FORGIVEN.set(word, sum.min(u64::MAX >> sched::FORGIVEN.lo()));
+        self.sched_store(s, sched::DEPTH, full.ok_or(Fault::Corrupt(s.at()))?)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -640,7 +660,8 @@ impl<M: Mem> Kernel<M> {
 
     /// `SchedContext.Consumed` (kernel spec §8.3): how many counts
     /// threads have run on it since it was made, what is left of its
-    /// budget now, and how many times nothing was left of one. What a
+    /// budget now, how many times nothing was left of one, and how
+    /// many counts were run past its budgets that nobody owes. What a
     /// thread that a core runs on it now has used since that core
     /// last counted is in the first two; an interrupt that core is in
     /// comes off again when it is over, so that a later answer can be
@@ -650,7 +671,7 @@ impl<M: Mem> Kernel<M> {
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u64), Stop> {
+    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u64, u64), Stop> {
         let s = self
             .held(sched, ObjectType::SchedContext, Rights::READ)?
             .object;
@@ -664,7 +685,8 @@ impl<M: Mem> Kernel<M> {
         }
         let (ran, emptied) = self.ran_on(s)?;
         let left = self.sched_load(s, sched::LEFT)?.saturating_sub(since);
-        Ok((ran.saturating_add(since), left, emptied))
+        let forgiven = self.forgiven_on(s)?;
+        Ok((ran.saturating_add(since), left, emptied, forgiven))
     }
 
     /// What the core's thread has run since the core last counted,
@@ -938,10 +960,9 @@ impl<M: Mem> Kernel<M> {
             let owes = self.sched_load(s, sched::OWES)?.saturating_add(owed);
             self.sched_store(s, sched::OWES, owes)?;
             let own = self.block(s.sched_core(&self.mem)?)?;
-            let gone = self
-                .block_word(own, cb::FORGIVEN)?
-                .saturating_add(over.saturating_sub(owed));
-            self.set_block_word(own, cb::FORGIVEN, gone)?;
+            if over > owed {
+                self.forgive(s, own, over.saturating_sub(owed))?;
+            }
             if over > self.block_word(own, cb::OVERRUN)? {
                 self.set_block_word(own, cb::OVERRUN, over)?;
             }

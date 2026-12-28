@@ -369,6 +369,8 @@ pub struct Machine {
     /// is read.
     pub times: [u64; 3],
     pub time_reads: Cell<usize>,
+    /// How much later it is at each look after those.
+    pub step_takes: u64,
     /// A processor whose count of time goes on by the first at every
     /// reading, and whose timer that counts down makes the second
     /// counts in a million of those, and in every measurement after
@@ -699,7 +701,9 @@ impl Platform for Machine {
         }
         let n = self.time_reads.get();
         self.time_reads.set(n + 1);
-        self.times[n]
+        // Those after them are of steps of zeroing.
+        let later = n.saturating_sub(2) as u64 * self.step_takes;
+        self.times[n.min(2)] + later
     }
     fn reload_root(&mut self) {
         self.reloads += 1;
@@ -992,6 +996,7 @@ pub fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Mach
         seeds: 0,
         times: [0; 3],
         time_reads: Cell::new(0),
+        step_takes: 0,
         ticks: None,
         ticked: Cell::new(0),
         stalls: Cell::new((0, 0, 0)),

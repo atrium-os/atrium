@@ -2575,6 +2575,74 @@ mod first_cell {
         assert!(found.run && found.user && !found.write);
     }
 
+    /// A page of trap stubs registered by the trap (review finding
+    /// C-W-4), in an address space of its own that the thread then
+    /// goes to live in: from outside that page a trap is taken to the
+    /// entry the page was given, and is a fault where it was given
+    /// none.
+    #[test]
+    fn a_page_of_trap_stubs_has_the_entry_the_call_gave_it() {
+        use columen_abi::Access;
+        const AT: u64 = 0x40_0000;
+        for entry in [None, Some(0x7c0)] {
+            let mut w = runs();
+            let (untyped, thread) = (w.cell.from, w.thread_slot());
+            let grant = w.b.told.controls[2];
+            let [space, one, two, three, four, page, ticket] = w.free(7)[..] else {
+                panic!()
+            };
+            let kinds = [
+                (ObjectType::AddressSpace, 0, space),
+                (ObjectType::PageTable, 0, one),
+                (ObjectType::PageTable, 0, two),
+                (ObjectType::PageTable, 0, three),
+                (ObjectType::PageTable, 0, four),
+                (ObjectType::Frame, 12, page),
+            ];
+            for (kind, bits, to) in kinds {
+                let words = [u64::from(kind.raw()), bits, root(to)];
+                assert_eq!(w.call(untyped, Method::UntypedRetype, &words), 0);
+            }
+            for (level, table) in (1..).zip([one, two, three, four]) {
+                let vaddr = if level == 4 { AT } else { 0 };
+                let words = [root(table), vaddr, level];
+                let made = w.call(space, Method::AddressSpaceMapTable, &words);
+                assert_eq!(made, 0, "level {level}");
+            }
+            let run = AT | u64::from(Access::Exec.raw());
+            for (on, method, words) in [
+                (page, Method::FrameSeal, vec![]),
+                (
+                    grant,
+                    Method::ExecGrantEndorse,
+                    vec![root(page), root(ticket)],
+                ),
+                (page, Method::FrameMap, vec![root(space), run, root(ticket)]),
+                (
+                    space,
+                    Method::AddressSpaceSetTrapPage,
+                    vec![root(page), entry.map_or(u64::MAX, u64::from)],
+                ),
+                (thread, Method::ThreadSetSpace, vec![root(space)]),
+            ] {
+                assert_eq!(w.call(on, method, &words), 0, "{method:?}");
+            }
+            let object = cap(&w.b, space).unwrap().object;
+            let has = object.trap_page(w.b.kernel.mem()).unwrap().unwrap();
+            assert_eq!((has.address, has.dispatch), (AT, entry));
+            let yields = [(TRAP, Trap::Yield.raw())];
+            let (went, _) = w.enter(Entry::Call, AT + 2, &yields, |_| panic!());
+            assert_eq!(went, Went::Back);
+            // Where the page of the space it came from was.
+            let outside = match entry {
+                None => Went::Fault(Faulted::TrapOutsideTrapPage),
+                Some(_) => Went::Unbuilt("trap dispatch"),
+            };
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
+            assert_eq!(went, outside);
+        }
+    }
+
     /// A program reaches the calls about devices: a DMA domain is made
     /// by the IommuControl capability, and a machine whose kernel was
     /// given no groups has no device to issue, whatever number is
@@ -5704,14 +5772,14 @@ mod first_cell {
         assert_eq!(w.call(own, Method::ThreadReadFaults, &[]), 0);
         assert_eq!(image(&w)[..3], [0, 0, 0xfeed]);
         // How long threads ran on a SchedContext, what is left of its
-        // budget and how often nothing was: three words. Nothing has
-        // run on this one.
+        // budget, how often nothing was and what nobody owes: four
+        // words. Nothing has run on this one.
         assert_eq!(
             w.call(own, Method::SchedContextConsumed, &[]),
             error(Error::BadMethod)
         );
         assert_eq!(w.call(sched, Method::SchedContextConsumed, &[]), 0);
-        assert_eq!(image(&w)[..4], [0, 0, 0, 0xfeed]);
+        assert_eq!(image(&w)[..5], [0, 0, 0, 0, 0xfeed]);
         // Nothing to whoever may not read it.
         let deaf = w.free(1)[0];
         let words = [root(sched), u64::from(deaf), send];
@@ -6708,6 +6776,7 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(w.b.kernel.overrun(0), Ok(3000));
         assert_eq!(w.b.kernel.forgiven(0), Ok(2900));
+        assert_eq!(w.b.kernel.forgiven_on(time), Ok(2900));
         assert_eq!(w.b.kernel.can_run(spins), Ok(true));
         assert_eq!(w.b.kernel.left_of(time), Ok(Some(400)));
         assert_eq!(w.b.kernel.owes(time), Ok(Some(0)));
@@ -7937,8 +8006,12 @@ fn fixed_table(port: u32, long: Option<u8>) -> Vec<u8> {
 fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
     let map = usual_map();
     let hz = 4_400_000_123u64;
+    // A step of zeroing is measured too, and the bound is of the
+    // larger of the two kinds.
+    let slow = std::cell::Cell::new(1_000);
     let with = |table: Option<Vec<u8>>, power: Option<(u16, u64, u64)>, leaf: bool| {
         let mut m = machine(&map, 2);
+        m.step_takes = slow.get();
         if let Some(table) = table {
             firmware_with(&m.memory, 2, true, &[table]);
         }
@@ -7948,10 +8021,17 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         }
         let (booted, log) = run(&mut m);
         let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
-        // One run past a budget is owed 150 microseconds at most;
-        // all of it where the kernel does not know how long that is.
-        let most = b.facts.time.map_or(u64::MAX, |(hz, _)| hz * 3 / 20_000);
+        // One run past a budget is owed 150 microseconds at most, or
+        // eight steps where those are longer; all of it where the
+        // kernel does not know how long that is.
+        let step = slow.get();
+        let of_time = |(hz, _): (u64, bool)| (hz * 3 / 20_000).max(8 * step);
+        let most = b.facts.time.map_or(u64::MAX, of_time);
         assert_eq!(b.kernel.most_owed(), most);
+        let said = format!(
+            "columen: a step of zeroing takes {step} counts; a run past a budget costs {most} at most"
+        );
+        assert_eq!(log.contains(&said), b.facts.time.is_some());
         (b.facts.time, b.told.time_hz, m.clock_looks.get(), log)
     };
     // Measured: within a part in ten thousand, in two windows.
@@ -7975,6 +8055,9 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         (Some((3_000_000_000, false)), 3_000_000_000, 0)
     );
     assert!(log.contains("times a second, the processor says"));
+    slow.set(1_000_000);
+    with(Some(fixed_table(0x608, None)), Some((0x608, hz, 300)), true);
+    slow.set(1_000);
     // Under a hypervisor that says the rate: that, said so, and no
     // look at any clock; the root task is told it like any other.
     let mut m = machine(&map, 2);

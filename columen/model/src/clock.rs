@@ -335,14 +335,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         (s.kind == Some(Kind::SchedContext)).then_some((s.ran, s.emptied))
     }
 
+    /// The counts run past the budgets of this SchedContext that
+    /// nobody owes, since it was made.
+    #[must_use]
+    pub fn forgiven_on(&self, sched: ObjId) -> Option<u64> {
+        let s = self.objs.get(usize::from(sched.0))?;
+        (s.kind == Some(Kind::SchedContext)).then_some(s.forgiven)
+    }
+
     /// `SchedContext.Consumed` (kernel spec §8.3): how many counts
-    /// threads have run on it, what is left of its budget, and how
-    /// many times nothing was, as far as the cores have counted. Needs
-    /// READ.
+    /// threads have run on it, what is left of its budget, how many
+    /// times nothing was, and how many were run past its budgets that
+    /// nobody owes, as far as the cores have counted. Needs READ.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u64), Error> {
+    pub fn consumed(&self, sched: SlotRef) -> Result<(u64, u64, u64, u64), Error> {
         let cap = self.cap(sched)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::SchedContext {
             return Err(Error::WrongKind);
@@ -351,7 +359,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let (ran, emptied) = self.ran_on(cap.obj).ok_or(Error::Internal)?;
-        Ok((ran, self.left_of(cap.obj).unwrap_or(0), emptied))
+        let forgiven = self.forgiven_on(cap.obj).unwrap_or(0);
+        Ok((ran, self.left_of(cap.obj).unwrap_or(0), emptied, forgiven))
     }
 
     /// The count at which the period of the SchedContext that runs
@@ -470,10 +479,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         let over = used.saturating_sub(s.left);
         let owed = over.min(most_owed);
+        let gone = over.saturating_sub(owed);
+        s.forgiven = s.forgiven.saturating_add(gone);
         s.owes = s.owes.saturating_add(owed);
         s.left = s.left.saturating_sub(used);
         let (left, until) = (s.left, s.until);
-        self.forgiven = self.forgiven.saturating_add(over.saturating_sub(owed));
+        self.forgiven = self.forgiven.saturating_add(gone);
         if left != 0 {
             return Ok(false);
         }

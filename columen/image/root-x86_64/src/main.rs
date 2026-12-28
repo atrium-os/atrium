@@ -885,6 +885,8 @@ mod test {
     const EDU_STORM: u64 = 0xa0;
     /// How many interrupts the storm that is left to run out has.
     const STORM: u32 = 200_000;
+    /// How many calls are made for the storm to begin, at most.
+    const STORM_LOOKS: u32 = 1 << 20;
     /// How many calls are made while the kernel measures.
     const ASKS: u32 = 512;
 
@@ -1210,6 +1212,13 @@ mod test {
                 .say(self.kernel);
             measure(self);
             write32(storm, u32::MAX);
+            // The device starts when it starts, which can be after
+            // as many calls as are measured: those are made once its
+            // first interrupt has been counted.
+            let cost = |d: &Driver| d.kernel.asked(handler, Method::IrqHandlerAck, &[]);
+            if !(0..STORM_LOOKS).any(|_| cost(self).1 > before.1) {
+                return Err((80, before.1.unwrap_or(0)));
+            }
             asks(self, 75)?;
             write32(storm, 0);
             Line::new()

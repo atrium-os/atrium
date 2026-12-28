@@ -1247,13 +1247,14 @@ impl Header {
     /// `NoMemory`.
     pub fn lent_depth<M: Mem>(self, m: &M) -> Result<u64, Fault> {
         self.expect(m, ObjectType::SchedContext)?;
-        m.load(self.lend_word(m, true)?)
+        Ok(sched::THROUGH.get(m.load(self.lend_word(m, true)?)?))
     }
 
     pub(crate) fn set_lent_depth<M: Mem>(self, m: &mut M, depth: u64) -> Result<(), Fault> {
         self.expect(m, ObjectType::SchedContext)?;
         let at = self.lend_word(m, true)?;
-        m.store(at, depth)
+        let word = sched::THROUGH.set(m.load(at)?, depth);
+        m.store(at, word.ok_or(Fault::Corrupt(self.at()))?)
     }
 
     /// Write the Reply object's end.

@@ -3244,6 +3244,8 @@ impl World {
                     );
                     let owes = self.model.owes(id);
                     assert_eq!(self.kernel.owes(h).unwrap(), owes, "owed: {ctx}");
+                    let on = self.kernel.forgiven_on(h).unwrap();
+                    assert_eq!(Some(on), self.model.forgiven_on(id), "on it: {ctx}");
                     if self.cored.is_some() {
                         let gone = |core| self.kernel.forgiven(core).unwrap();
                         let gone = (0..CORES as u32).map(gone).sum::<u64>();
@@ -18997,6 +18999,11 @@ fn time_that_two_cores_count_on(both: bool) {
         w.serve(2);
         assert_eq!(w.model.owes(time), Some(6));
         assert!(w.model.forgiven() > 6);
+        // All of it was run on this one, and it says so.
+        assert_eq!(w.model.forgiven_on(time), Some(w.model.forgiven()));
+        let said = w.cored().joined.consumed(time).unwrap();
+        assert_eq!(said.3, w.model.forgiven());
+        assert_eq!(by(&mut w, 2, Op::Consumed(given)), JoinOutcome::Done);
         return;
     }
     // Core 1 ran on it for all of its period, and says so as it stops.
@@ -19029,11 +19036,11 @@ fn time_read_while_it_runs_is_less_by_an_interrupt_and_no_more() {
         assert_eq!(by(w, 2, Op::Consumed(given)), JoinOutcome::Done);
         w.cored().joined.consumed(s).unwrap()
     };
-    assert_eq!(read(&mut w), (0, 40, 0));
+    assert_eq!(read(&mut w), (0, 40, 0, 0));
     w.advance(10);
-    assert_eq!(read(&mut w), (10, 30, 0));
+    assert_eq!(read(&mut w), (10, 30, 0, 0));
     w.uncount(1, 3);
-    assert_eq!(read(&mut w), (7, 33, 0));
+    assert_eq!(read(&mut w), (7, 33, 0, 0));
     assert_eq!(w.model.ran_on(s), Some((0, 0)));
     // The thread is stopped, and its core says what it ran.
     assert_eq!(by(&mut w, 2, Op::UnbindSched(given)), JoinOutcome::Waiting);
@@ -19335,6 +19342,71 @@ fn the_methods_of_every_object_made_by_their_traps_go_alike_in_both() {
         assert!(refused.contains_key(error), "{error} in {refused:?}");
     }
     assert!(TRAPS_SEEN.get()[35] > 0);
+}
+
+/// An address space's page of trap stubs registered by the trap
+/// (review finding C-W-4). A page is registered once for good and the
+/// thread that calls has one, so each world has a second address
+/// space for it, and the page has the entry that was asked for, or
+/// none.
+#[test]
+fn a_page_of_trap_stubs_registered_by_its_trap_has_the_entry_asked_for() {
+    for dispatch in [false, true] {
+        let booted = World::boot_whole(BIG_BITS, true, true, 0, true, true, false);
+        let (mut w, a, _, c, d) = run_world_in(Box::new(booted));
+        trap_page(&mut w, a, d, Some(false));
+        // The first range of memory has room for three tables more if
+        // nothing small is made before them.
+        let (first, second) = (S::BOOT_UNTYPED_SLOT, S::memory_untyped_slot_of(0));
+        let small = slot(c, 2);
+        let make = |w: &mut World, untyped, kind, dst| {
+            let op = Op::Retype {
+                untyped,
+                kind,
+                bits: 0,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        };
+        let home = w.slots_where(|c| c.is_none())[0];
+        make(&mut w, small, Kind::CNode, home);
+        let e = object(&w, home);
+        let at = |i| slot(e, i);
+        for i in 0..4 {
+            let from = if i == 3 { second } else { first };
+            make(&mut w, from, Kind::PageTable, at(i));
+        }
+        make(&mut w, second, Kind::AddressSpace, at(4));
+        let mut place = TableAt::Top;
+        for i in 0..4 {
+            assert_eq!(w.apply(&Op::MapTable(at(i), at(4), place)), Ok(true));
+            place = match i {
+                0 => TableAt::Lower,
+                _ => TableAt::Under(object(&w, at(i))),
+            };
+        }
+        let leaf = object(&w, at(3));
+        for op in [
+            // The same page of stubs, run in both spaces.
+            Op::Copy(slot(d, 4), at(5), Rights::ALL),
+            Op::Endorse(at(5), S::exec_grant_slot(), at(6)),
+            Op::Map(at(5), at(4), leaf, Access::Exec, Some(at(6))),
+            Op::SetRoot(slot(a, 0), home, 1000),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        let space = object(&w, at(4));
+        let page = |w: &World| w.headers[&space.0].trap_page(w.kernel.mem()).unwrap();
+        assert_eq!(page(&w), None);
+        w.cored_mut().traps = true;
+        assert!(w.dispatch(0, slot(a, 0)));
+        let by_trap = w.cored().by_trap;
+        let op = Op::SetTrapPage(at(4), at(5), dispatch);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+        assert_eq!(w.cored().by_trap, by_trap + 1);
+        let entry = page(&w).map(|p| p.dispatch);
+        assert_eq!(entry, Some(dispatch.then_some(TRAP_ENTRY)));
+    }
 }
 
 /// The same with servers that run on their callers' time (kernel

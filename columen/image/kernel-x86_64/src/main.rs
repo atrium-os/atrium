@@ -268,6 +268,15 @@ struct Local {
     /// the first touch, or runs something else).
     #[cfg(feature = "test")]
     held_split: (u64, u64),
+    /// The shortest hold among the entries for which the kernel
+    /// zeroed a whole step or more: its own longest work, with
+    /// nothing of the machine's in it (review finding C-B-14).
+    #[cfg(feature = "test")]
+    step_least: u64,
+    /// How many holds were longer than what a run past a budget
+    /// costs at most.
+    #[cfg(feature = "test")]
+    held_over: u32,
     /// The trap and the message header of the entry that zeroed
     /// nothing and held the lock longest.
     #[cfg(feature = "test")]
@@ -326,6 +335,19 @@ fn take_lock(
 }
 
 impl Local {
+    /// A hold of the lock for `held` counts in which the kernel
+    /// zeroed `zeroed` words, against the `most` counts a run past a
+    /// budget costs.
+    #[cfg(feature = "test")]
+    fn weigh(&mut self, zeroed: u64, held: u64, most: u64) {
+        if zeroed >= columen_abi::ZERO_STEP / 8 {
+            self.step_least = self.step_least.min(held);
+        }
+        if held > most {
+            self.held_over = self.held_over.saturating_add(1);
+        }
+    }
+
     /// The kernel's lock, for this core.
     fn lock(&self) -> Result<Guard<'static, Shared, Halt>, Lost> {
         take_lock(self.shared, self.number, &self.patience, self.hw.cpu())
@@ -884,6 +906,10 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     held_work: (0, 0),
                     #[cfg(feature = "test")]
                     held_split: (0, 0),
+                    #[cfg(feature = "test")]
+                    step_least: u64::MAX,
+                    #[cfg(feature = "test")]
+                    held_over: 0,
                     #[cfg(feature = "test")]
                     held_idle_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
@@ -1707,6 +1733,10 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_split: (0, 0),
                 #[cfg(feature = "test")]
+                step_least: u64::MAX,
+                #[cfg(feature = "test")]
+                held_over: 0,
+                #[cfg(feature = "test")]
                 held_idle_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
                 most_zeroed: 0,
@@ -2111,6 +2141,8 @@ fn user(
     #[cfg(feature = "test")]
     let zeroed_at = shared.booted.kernel.mem().zeroed();
     #[cfg(feature = "test")]
+    let most = shared.booted.kernel.most_owed();
+    #[cfg(feature = "test")]
     let mut looks = 0u32;
     #[cfg(feature = "test")]
     let asked_at = {
@@ -2176,6 +2208,7 @@ fn user(
             local.most_zeroed = local.most_zeroed.max(zeroed);
             let before = local.held_split.1;
             local.held_split = split(local.held_split, zeroed, now.wrapping_sub(since));
+            local.weigh(zeroed, now.wrapping_sub(since), most);
             if local.held_split.1 > before {
                 local.held_idle_by = entered_by;
             }
@@ -2390,6 +2423,7 @@ fn user(
         local.most_zeroed = local.most_zeroed.max(zeroed);
         let before = local.held_split.1;
         local.held_split = split(local.held_split, zeroed, held);
+        local.weigh(zeroed, held, most);
         if local.held_split.1 > before {
             local.held_idle_by = entered_by;
         }
@@ -2576,6 +2610,22 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" counts by an entry that zeroed a whole step, and ");
         serial.decimal(local.held_split.1);
         serial.text(" by one that zeroed nothing\n");
+        // The bound on what a run past a budget costs is to be no
+        // less than the kernel's own longest work, or a thread could
+        // have the difference for nothing. The least of those holds
+        // is without what a hypervisor added to the others.
+        let most = forgiven.map_or(0, |(_, most)| most);
+        serial.text(if local.step_least <= most {
+            "columen: TEST a whole step is held for "
+        } else {
+            "columen: TEST FAILED a whole step is held for "
+        });
+        serial.decimal(local.step_least);
+        serial.text(" counts at least, and ");
+        serial.decimal(u64::from(local.held_over));
+        serial.text(" holds were longer than the ");
+        serial.decimal(most);
+        serial.text(" a run past a budget costs\n");
         serial.text("columen: TEST the one that zeroed nothing was ");
         local.held_idle_by.say(&mut serial);
         serial.text("\n");
