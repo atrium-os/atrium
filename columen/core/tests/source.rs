@@ -35,3 +35,28 @@ fn a_core_stops_running_a_thread_in_one_place_only() {
         assert_eq!(count(&other, "RUN_THREAD"), 0, "{path:?}");
     }
 }
+
+/// A number a program chose reaches a table through `within` (the
+/// processor's guesses go past a comparison, review finding C-SP-1):
+/// every function that turns such a number into a place calls it.
+#[test]
+fn a_programs_number_is_cut_to_its_table_everywhere() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (file, function) in [
+        ("handle.rs", "fn any_in_cnode<"),
+        ("object.rs", "fn table_word<"),
+        ("cores.rs", "fn block("),
+        ("cores.rs", "fn vector_at("),
+        ("kernel.rs", "fn header_of("),
+        ("ready.rs", "fn ready_word("),
+        ("threads.rs", "fn buffer_word("),
+        ("threads.rs", "fn buffer_store("),
+        ("wait.rs", "fn copy_words("),
+    ] {
+        let text = std::fs::read_to_string(src.join(file)).unwrap();
+        let (_, from) = text.split_once(function).unwrap();
+        // As far as the function's own closing brace.
+        let (body, _) = from.split_once("\n    }\n").unwrap();
+        assert_eq!(body.matches("within(").count(), 1, "{file}: {function}");
+    }
+}

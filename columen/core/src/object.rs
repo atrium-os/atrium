@@ -8,7 +8,7 @@ use crate::handle::{Header, SlotAt};
 use crate::layout::{
     endpoint, header, notification, reply, sched, slot, space, thread, Field, ADDRESS, SLOT_BITS,
 };
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
 use crate::wait::{Answered, Message, MESSAGE_WORDS};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
@@ -705,9 +705,7 @@ impl Header {
     fn table_word<M: Mem>(self, m: &M, half: u64, index: u64) -> Result<Phys, Fault> {
         self.expect(m, ObjectType::PageTable)?;
         let corrupt = Fault::Corrupt(self.at());
-        if index >= TABLE_ENTRIES {
-            return Err(corrupt);
-        }
+        let index = within(index, TABLE_ENTRIES).ok_or(corrupt)?;
         let n = half
             .checked_mul(TABLE_ENTRIES)
             .and_then(|w| w.checked_add(index))
