@@ -5603,9 +5603,9 @@ turn_base(void)
 /*
  * The dummy page with a draw as its writer: A's pixel shader stores where no
  * buffer is bound, and its target is there too. That the draw got there is a
- * fault or its landing (turndummy-ran). B's load through an unmapped address
- * must bring none of A's marker (turndummy-none); it may bring nothing, since
- * the fault may lose it. Whether the store reached the page at all
+ * fault, or its landing with the page written (turndummy-ran). B's load through
+ * an unmapped address must bring none of A's marker (turndummy-none); if it
+ * brings nothing at all, since the fault may lose it, that shows nothing. Whether the store reached the page at all
  * (dummy_dirty, turndummy-written) is reported: a compute store does not
  * (case 8). If it does, the control, inject 0x100 (no clean), must bring A's
  * marker (turndummy-crossed). That the handover finds and zeroes a written page
@@ -5669,7 +5669,9 @@ turn_dummy(void)
 	}
 	tg_close(&a);
 	tc_close(&b);
-	ran = r == 0 && (ra == 0 || (f0 >= 0 && f1 > f0));
+	/* Landing alone proves nothing: a draw that stored nothing lands too. */
+	ran = r == 0 && ((f0 >= 0 && f1 > f0) || (ra == 0 && d0 >= 0 &&
+	    d1 > d0));
 	printf("RESULT: turndummy: error %d; A's draw %d (faults +%ld), B's load "
 	    "%d: %ld of 1024 words came, %ld A's marker, %ld not 0; dummy_dirty "
 	    "+%ld\n", r, ra, f1 - f0, rb, came, hits, nz, d1 - d0);
@@ -5678,7 +5680,10 @@ turn_dummy(void)
 	gate("turndummy-written", r == 0 && d0 >= 0 && d1 > d0);
 	check(r == 0 && nz == 0, "turndummy: B reads zeros where A's draw stored",
 	    "%ld", nz);
-	gate("turndummy-none", r == 0 && nz == 0);
+	if (r == 0 && came == 0)
+		printf("  turndummy: nothing read: not shown either way\n");
+	gate("turndummy-none", r == 0 && nz == 0 && came == 0 ? -1 :
+	    r == 0 && nz == 0);
 	gate("turndummy-crossed", hits > 0);	/* the control's */
 }
 
