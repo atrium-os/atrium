@@ -7423,9 +7423,12 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
 - **Control on the machine:** an image that changes one bit of the first program's thread stops at the next sweep and names the rule.
 - **The kernel that ships** is built without it: the image does not build with the feature on, and the image script looks for the
   sweep's words in every image.
-- **The review (2026-12-28)** found it sound and asks for two things, owed: a reading of its own for a header and for where a body lies,
-  since a wrong helper is wrong in the kernel and in the sweep alike, compared on the host with what the comparison with the model reads; and a
-  second look at every counter and flag in the list. Owed as well, in this order: a sweep with every core stopped, counts that only grow
+- **The review (2026-12-28)** found it sound and asked for two things, both done. *A reading of its own:* `sweep/view.rs` reads each header a second time by
+  numbers written out, and each object must lie exactly where the sizes of those before it put it. *Each counter and
+  flag in the list again:* lent depth, holds, `RESTS`, `TIMED` and `FIRST` had rules already, but the list went by words and
+  so could not show it. It goes by bits now, and a dozen that something else does say became rules: an object's size and a control object's address, the marks for device
+  memory and for memory that was cleared, unused bits beside links, a slot's word for a zombie's revoke, whether a period runs, and what a core's record names (nothing asked that of it before).
+- **Owed, in this order:** a sweep with every core stopped, counts that only grow
   between two sweeps, a debt no larger than what was late, and worlds in which programs run freely.
 - **Left:** what a core holds without the lock is not looked at (a sweep with every core stopped would see it); what may
   only grow or shrink between two sweeps (counts spent, what a context owes) is not compared; a fault that needs cores to contend

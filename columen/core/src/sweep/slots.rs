@@ -415,13 +415,14 @@ impl<M: Mem> Kernel<M> {
             Rule::Zombie,
             h.at(),
         )?;
+        let husk = h.husk(&self.mem, self.keys)?;
         let Some(zombie) = h.zombie_slot(&self.mem, self.keys)? else {
             add(&mut swept.members, 1);
-            return must(h.caps(&self.mem)? == 0, Rule::Zombie, h.at());
+            let alone = h.caps(&self.mem)? == 0 && husk.is_none();
+            return must(alone, Rule::Zombie, h.at());
         };
         let names = self.cap(zombie)?.is_some_and(|c| c.zombie && c.object == h);
         must(names && h.caps(&self.mem)? == 1, Rule::Zombie, h.at())?;
-        let husk = h.husk(&self.mem, self.keys)?;
         if let Some(k) = husk {
             must(k.is_dying(&self.mem)?, Rule::Zombie, k.at())?;
             if k.is_parked(&self.mem)? {

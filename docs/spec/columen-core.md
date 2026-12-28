@@ -1642,8 +1642,8 @@ What it asks, by the names in `Rule`:
 | rule | what holds |
 |---|---|
 | `Reads` | Everything read along the way verifies. |
-| `Header` | A header's place holds a header or nothing. |
-| `Place` | An object lies in the part of its untyped object that was handed out, on its size, behind the one made before it. |
+| `Header` | A header's place holds a header or nothing, and the header, read a second way, says the same and nothing its kind can't. |
+| `Place` | An object lies where the sizes of those made before it put it, in the part of its untyped object that was handed out. |
 | `Marks` | The marks of an untyped object leave room for each other. |
 | `Children` | An untyped object counts what was made from it. |
 | `Leak` | Each object is accounted for: a capability, a record, a destruction, or something made from it. |
@@ -1665,7 +1665,7 @@ What it asks, by the names in `Rule`:
 | `Budget` | A budget's words agree. |
 | `Pair` | A reserve and its thread, and a pair of contexts. |
 | `Lent` | Lent time and the Reply objects it went through. |
-| `Core` | What a core says it runs, and its handlers, are there. |
+| `Core` | What a core says it runs, what its record names, and its handlers, are there. |
 | `Counts` | The counts of one object, or of all: capabilities, revokes, holds, writers, runners, entries, tables, devices. |
 
 **How the sweep itself is checked.** The comparison with the model runs it after every step of its
@@ -1673,43 +1673,64 @@ random walks, where it finds nothing. `a_changed_word_of_the_state_is_noticed_by
 one bit of one word after each step of six of those walks, several hundred thousand times, sweeps, and puts the
 word back. Where a header or a slot has a check over its words, half of the changes come with a check
 that goes with them, so that only the rest of the state can tell. Each rule must be the one that
-notices something. A word of which more than one change in twenty goes unnoticed must be in the list
-below, and one in the list must be missed at times: the test has the same list, and another test
-compares this section with both.
+notices something. A bit of which half the changes go unnoticed must be in the list
+below, and so must enough of a word that of the rest no more than one change in twenty does; each row must be
+missed at times. The test has the same list, and another test compares this section with both. The list goes by
+bits because it went by words at first: a flag beside a number was then as unjudged as the number, and
+nobody saw it (the review asked for each counter and flag; a dozen were none that nothing else says).
 
-| what it can't judge | words | of |
-|---|---|---|
-| a stamp may be any of the past | 2 | untyped header, cnode header, frame header, table header, space header, thread header, context header, handler header, device header, domain header, other header |
-| that the memory was cleared before is said here alone | 1 | untyped header, cnode header, table header, space header, thread header, context header, handler header, device header, domain header, other header |
-| a control object has no body, and an untyped object's may begin anywhere | 0 | untyped header, other header, device header |
-| how far the memory is clear | 4 | untyped header |
-| bits the link has no use for | 4 | device header |
-| a table names what it was in when that has gone | 4 to 5 | table header |
-| rights may be fewer than those above | 0 | slot |
-| depth may be more than the row above and one | 6 | slot |
-| a stamp may be any between two others | 7 | slot |
-| the trap page is the hardware layer's | 0 to 2 | space |
-| how many ever joined | 18 | endpoint |
-| counts what was spent | 48 | handler |
-| arrivals are the device's to say | 5 | handler header |
-| bits a program has sent | 0 | notification |
-| which meeting it was, by number | 3 | reply |
-| the stamp of a thread that may be gone | 6 | reply |
-| what the owner set: a budget, a period, a level | 0 to 1, 12 to 13 | context |
-| what time has done to it: what is left, when it ends, what it owes and ran | 2 to 5, 10, 14 to 15 | context |
-| what it waits with is read when it is met: names, gifts, the message | 102 to 115, 125 to 132 | thread |
-| until when it waits, and the order of two alike | 118 to 119 | thread |
-| the core it was on last | 120 | thread |
-| when it joined a queue | 124, 139 | thread |
-| started or not is the owner's word | 98 | thread |
-| its level is one up to its most | 135 | thread |
-| place in a queue it may have left | 136 to 138 | thread |
-| who has yet to answer | 0 to 2 | core |
-| a yes or a no | 3, 14, 34 | core |
-| counts and times of the clock | 13, 18, 21 to 23, 25 to 33, 37 to 38 | core |
-| where the next vector is looked for | 15 | core |
-| where what was taken away had been | 171 to 172 | core |
-| a vector's last handler may be gone | 200, 202 | core |
+**The sweep's own reading.** A helper that reads a header wrongly does so in the kernel and in a sweep that asks it. So the
+sweep reads the header a second time (`sweep/view.rs`), by the numbers of its layout (§2) written out and
+not by the fields of `layout.rs`, and compares: kind, size, address, parent, marks and counts. It has its own table of the
+sizes each kind can have. And it places every object by its own arithmetic: at the first multiple of its size
+behind the end of the one made before it, if that is there, and with the last one's end the mark of what was
+handed out. The comparison with the model holds the same helpers against the model's objects after every step.
+
+| what it can't judge | words | bits | of |
+|---|---|---|---|
+| a stamp may be any of the past | 2 | all | untyped header, cnode header, frame header, table header, space header, thread header, context header, endpoint header, notification header, reply header, handler header, device header, domain header, other header |
+| where the memory of boot lies, how large it is and whether it is a device's | 0 | 0 to 57 | untyped header |
+| whether the memory of boot is a device's | 1 | 52 | untyped header |
+| how much was handed out, when the last object made is gone; how far the memory is clear | 4 | all | untyped header |
+| a seal is the owner's word | 1 | 56 | frame header |
+| the slot its destruction looks at next | 5 | 0 to 17 | cnode header |
+| which core its time is on is the owner's word | 4 | 53 to 58 | context header |
+| which entries of its group's table are its own | 4 | 13 to 25 | handler header |
+| whether an interrupt came is the device's to say | 5 | 0 to 15 | handler header |
+| a table names what it was in when that has gone | 4 to 5 | all | table header |
+| rights may be fewer than those above | 0 | 58 to 61 | slot |
+| a badge is the owner's word | 1 | all | slot |
+| depth may be more than the row above and one | 6 | all | slot |
+| a stamp may be any between two others | 7 | all | slot |
+| the trap page is the hardware layer's | 0 to 2 | all | space |
+| the processor marks what it used | 0 | 5 to 6 | table entry, upper half |
+| how many ever joined | 18 | all | endpoint |
+| counts what was spent | 48 | all | handler |
+| bits a program has sent | 0 | all | notification |
+| which meeting it was, by number | 3 | all | reply |
+| the stamp of a thread that may be gone | 6 | all | reply |
+| what the owner set: a budget, a period | 0 to 1 | all | context |
+| what time has done to it: what is left, when it ends, what it owes and ran | 2 to 4, 12, 14 to 15 | all | context |
+| whether a period runs | 5 | 33 | context |
+| counts nobody owes | 10 | 8 to 63 | context |
+| its level is one up to its most | 13 | 0 to 15 | context |
+| how often it was out of time | 13 | 16 to 63 | context |
+| started or not is the owner's word | 98 | 0 | thread |
+| what it waits with is read when it is met: names, gifts, the message | 102 to 115, 125 to 131 | all | thread |
+| until when it waits, and the order of two alike | 118 to 119 | all | thread |
+| the core it was on last | 120 | 24 to 29 | thread |
+| when it joined a queue | 124, 139 | all | thread |
+| counts faults, and what it has yet to be told | 132 | 0 to 31, 58 to 60 | thread |
+| its level is one up to its most | 135 | 0 to 15 | thread |
+| place in a queue it may have left | 137 to 138 | all | thread |
+| who has yet to answer | 0 | all | core |
+| what the call that waits returns | 1 | all | core |
+| a number of the past | 2 | all | core |
+| a yes or a no | 3, 14, 34 | 0 | core |
+| counts and times of the clock | 13, 18, 21 to 23, 25 to 33, 37 to 38 | all | core |
+| where the next vector is looked for | 15 | all | core |
+| a vector's last handler may be gone | 0 to 1 | all | vector |
+| a vector may name a handler that is gone | 0 | all | no vector |
 
 Most of these say what a program or the clock put there, and any value is a state the kernel can be in;
 the model knows which. The words of a wait are read only when it is met. A stamp or a mark that is

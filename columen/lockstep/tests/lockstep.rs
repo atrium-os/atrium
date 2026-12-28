@@ -139,13 +139,15 @@ enum Place {
 /// What [`World::damage`] did in this test's worlds.
 struct Damage {
     rng: Rng,
-    /// For each word of each kind of thing, how often a change of it was
-    /// noticed, how often not, and of which bits.
-    seen: std::collections::BTreeMap<(&'static str, u64), (u64, u64, u64)>,
+    /// For each bit of each word of each kind of thing, how often a
+    /// change of it was noticed and how often not.
+    seen: std::collections::BTreeMap<(&'static str, u64), [(u64, u64); 64]>,
     /// How often each rule was the one that noticed.
     rules: std::collections::BTreeMap<String, u64>,
 }
 
+/// How many words the entries and the names of a core's record take.
+const RECORD: u64 = 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2;
 /// How many words a core's block has.
 const CORE_BLOCK: u64 = CORE_WORDS / 3;
 
@@ -161,6 +163,9 @@ fn header_name(kind: ObjectType) -> &'static str {
         ObjectType::IrqHandler => "handler header",
         ObjectType::Device => "device header",
         ObjectType::DmaDomain => "domain header",
+        ObjectType::Endpoint => "endpoint header",
+        ObjectType::Notification => "notification header",
+        ObjectType::Reply => "reply header",
         _ => "other header",
     }
 }
@@ -2997,13 +3002,32 @@ impl World {
         };
         let at = Phys::new(base + 8 * word).unwrap();
         let was = mem.load(at).unwrap();
-        // Mostly a bit that is set or one low in the word; the word's
-        // end now and then.
-        let bit = match rng.below(4) {
+        // The words of an entry a record has and those of one it has
+        // not are not the same words, nor are a vector's.
+        let (what, name) = match word.checked_sub(CORE_FIRST_ENTRY) {
+            Some(n) if what == "core" => {
+                let state = mem.load(Phys::new(base + 8).unwrap()).unwrap();
+                if n < 6 * (state & 0xff) {
+                    ("entry", n % 6)
+                } else if n < RECORD {
+                    ("core, past its record", 0)
+                } else {
+                    let first = at.raw() - 8 * ((n - RECORD) % 2);
+                    match mem.load(Phys::new(first).unwrap()).unwrap() {
+                        0 => ("no vector", (n - RECORD) % 2),
+                        _ => ("vector", (n - RECORD) % 2),
+                    }
+                }
+            }
+            _ => (what, word),
+        };
+        // One of all, one of the low ones, or the highest or the lowest
+        // of those set.
+        let bit = match rng.below(6) {
             0 if was != 0 => 63 - was.leading_zeros(),
             1 if was != 0 => was.trailing_zeros(),
-            2 => rng.below(64) as u32,
-            _ => rng.below(6) as u32,
+            2 => rng.below(8) as u32,
+            _ => rng.below(64) as u32,
         };
         let changed = was ^ (1 << bit);
         self.kernel.mem_mut().store(at, changed).unwrap();
@@ -3028,19 +3052,17 @@ impl World {
         self.kernel.mem_mut().store(at, was).unwrap();
         // The entries of a page table are all alike, but for the half
         // that is the kernel's own.
-        let (what, word) = match (what, word / 256) {
+        let (what, word) = match (what, name / 256) {
             ("table", 0) => ("table entry", 0),
             ("table", 1) => ("table entry, upper half", 0),
             ("table", 2) => ("table below", 0),
             ("table", _) => ("table below, upper half", 0),
-            _ => (what, word),
+            _ => (what, name),
         };
-        let tally = damage.seen.entry((what, word)).or_insert((0, 0, 0));
+        let seen = damage.seen.entry((what, word)).or_insert([(0, 0); 64]);
+        let tally = &mut seen[bit as usize];
         match found {
-            Ok(_) => {
-                tally.1 += 1;
-                tally.2 |= 1 << bit;
-            }
+            Ok(_) => tally.1 += 1,
             Err(broken) => {
                 tally.0 += 1;
                 *damage
@@ -15782,7 +15804,7 @@ fn nothing_but_the_trap_page_is_ever_mapped_at_its_address() {
         .unwrap();
     // After the filler, so that a frame of two pages can lie around
     // the page without beginning there.
-    assert_eq!(page.address, 17 << 12);
+    assert_eq!((page.address >> 12) % 2, 1);
     assert_eq!(page.dispatch, Some(TRAP_ENTRY));
 
     // The page is taken out. Its address stays its own.
@@ -15816,7 +15838,7 @@ fn nothing_but_the_trap_page_is_ever_mapped_at_its_address() {
     // The page itself, to be run: at its address again.
     assert_eq!(w.apply(&run), Ok(true));
     let record = w.slot_at(stubs).mapping(w.kernel.mem()).unwrap().unwrap();
-    assert_eq!(record.index, 17);
+    assert_eq!(record.index, (page.address >> 12) % 512);
 
     // A frame of two pages around it: it begins a page before.
     assert_eq!(w.apply(&Op::Unmap(stubs)), Ok(true));
@@ -15832,7 +15854,7 @@ fn nothing_but_the_trap_page_is_ever_mapped_at_its_address() {
     assert_eq!(w.seen.trap_page_kept, 1);
     assert_eq!(w.apply(&around), Ok(true));
     let record = w.slot_at(large).mapping(w.kernel.mem()).unwrap().unwrap();
-    assert_eq!(record.index, 18);
+    assert_eq!(record.index, (page.address >> 12) % 512 + 1);
 
     // The frame goes, and a new one is made from the same memory, with
     // the same header: sealed and vouched for like the first, it is
@@ -15858,7 +15880,7 @@ fn nothing_but_the_trap_page_is_ever_mapped_at_its_address() {
     // has no place to trap from any more.
     assert_eq!(w.apply(&run), Ok(true));
     let record = w.slot_at(stubs).mapping(w.kernel.mem()).unwrap().unwrap();
-    assert_eq!(record.index, 16);
+    assert_eq!(record.index, (page.address >> 12) % 512 - 1);
     assert_eq!(
         w.headers[&object(&w, space).0].trap_page(w.kernel.mem()),
         Ok(Some(page))
@@ -23583,99 +23605,63 @@ fn a_range_taken_back_among_cores_is_busy_until_all_have_answered_and_then_whole
     assert_eq!(by(&mut w, 1, rest), JoinOutcome::Done);
 }
 
-/// Why, which words from the first of a few to the last, and of what.
-type Unjudged = (&'static str, &'static [(u64, u64)], &'static str);
+/// Why, which words from the first of a few to the last, which of
+/// their bits, and of what.
+type Unjudged = (
+    &'static str,
+    &'static [(u64, u64)],
+    &'static [(u32, u32)],
+    &'static str,
+);
 
-/// The words of which the sweep does not notice nearly every change,
+/// The bits of which the sweep does not notice nearly every change,
 /// and why it can't: nothing else in the state says what they should
 /// be, or it says so only in part. The list of the design (core spec
 /// §4w) is this one.
 const UNJUDGED: &[Unjudged] = &[
-    (
-        "a stamp may be any of the past",
-        &[(2, 2)],
-        "untyped header, cnode header, frame header, table header, space header, thread header, \
-         context header, handler header, device header, domain header, other header",
-    ),
-    (
-        "that the memory was cleared before is said here alone",
-        &[(1, 1)],
-        "untyped header, cnode header, table header, space header, thread header, \
-         context header, handler header, device header, domain header, other header",
-    ),
-    (
-        "a control object has no body, and an untyped object's may begin anywhere",
-        &[(0, 0)],
-        "untyped header, other header, device header",
-    ),
-    ("how far the memory is clear", &[(4, 4)], "untyped header"),
-    ("bits the link has no use for", &[(4, 4)], "device header"),
-    (
-        "a table names what it was in when that has gone",
-        &[(4, 5)],
-        "table header",
-    ),
-    ("rights may be fewer than those above", &[(0, 0)], "slot"),
-    (
-        "depth may be more than the row above and one",
-        &[(6, 6)],
-        "slot",
-    ),
-    ("a stamp may be any between two others", &[(7, 7)], "slot"),
-    ("the trap page is the hardware layer's", &[(0, 2)], "space"),
-    ("how many ever joined", &[(18, 18)], "endpoint"),
-    ("counts what was spent", &[(48, 48)], "handler"),
-    (
-        "arrivals are the device's to say",
-        &[(5, 5)],
-        "handler header",
-    ),
-    ("bits a program has sent", &[(0, 0)], "notification"),
-    ("which meeting it was, by number", &[(3, 3)], "reply"),
-    ("the stamp of a thread that may be gone", &[(6, 6)], "reply"),
-    (
-        "what the owner set: a budget, a period, a level",
-        &[(0, 1), (12, 13)],
-        "context",
-    ),
-    (
-        "what time has done to it: what is left, when it ends, what it owes and ran",
-        &[(2, 5), (10, 10), (14, 15)],
-        "context",
-    ),
-    (
-        "what it waits with is read when it is met: names, gifts, the message",
-        &[(102, 115), (125, 132)],
-        "thread",
-    ),
-    (
-        "until when it waits, and the order of two alike",
-        &[(118, 119)],
-        "thread",
-    ),
-    ("the core it was on last", &[(120, 120)], "thread"),
-    (
-        "when it joined a queue",
-        &[(124, 124), (139, 139)],
-        "thread",
-    ),
-    ("started or not is the owner's word", &[(98, 98)], "thread"),
-    ("its level is one up to its most", &[(135, 135)], "thread"),
-    ("place in a queue it may have left", &[(136, 138)], "thread"),
-    ("who has yet to answer", &[(0, 2)], "core"),
-    ("a yes or a no", &[(3, 3), (14, 14), (34, 34)], "core"),
-    (
-        "counts and times of the clock",
-        &[(13, 13), (18, 18), (21, 23), (25, 33), (37, 38)],
-        "core",
-    ),
-    ("where the next vector is looked for", &[(15, 15)], "core"),
-    ("where what was taken away had been", &[(171, 172)], "core"),
-    (
-        "a vector's last handler may be gone",
-        &[(200, 200), (202, 202)],
-        "core",
-    ),
+    ("a stamp may be any of the past", &[(2, 2)], &[(0, 63)], "untyped header, cnode header, frame header, table header, space header, thread header, context header, endpoint header, notification header, reply header, handler header, device header, domain header, other header"),
+    ("where the memory of boot lies, how large it is and whether it is a device's", &[(0, 0)], &[(0, 57)], "untyped header"),
+    ("whether the memory of boot is a device's", &[(1, 1)], &[(52, 52)], "untyped header"),
+    ("how much was handed out, when the last object made is gone; how far the memory is clear", &[(4, 4)], &[(0, 63)], "untyped header"),
+    ("a seal is the owner's word", &[(1, 1)], &[(56, 56)], "frame header"),
+    ("the slot its destruction looks at next", &[(5, 5)], &[(0, 17)], "cnode header"),
+    ("which core its time is on is the owner's word", &[(4, 4)], &[(53, 58)], "context header"),
+    ("which entries of its group's table are its own", &[(4, 4)], &[(13, 25)], "handler header"),
+    ("whether an interrupt came is the device's to say", &[(5, 5)], &[(0, 15)], "handler header"),
+    ("a table names what it was in when that has gone", &[(4, 5)], &[(0, 63)], "table header"),
+    ("rights may be fewer than those above", &[(0, 0)], &[(58, 61)], "slot"),
+    ("a badge is the owner's word", &[(1, 1)], &[(0, 63)], "slot"),
+    ("depth may be more than the row above and one", &[(6, 6)], &[(0, 63)], "slot"),
+    ("a stamp may be any between two others", &[(7, 7)], &[(0, 63)], "slot"),
+    ("the trap page is the hardware layer's", &[(0, 2)], &[(0, 63)], "space"),
+    ("the processor marks what it used", &[(0, 0)], &[(5, 6)], "table entry, upper half"),
+    ("how many ever joined", &[(18, 18)], &[(0, 63)], "endpoint"),
+    ("counts what was spent", &[(48, 48)], &[(0, 63)], "handler"),
+    ("bits a program has sent", &[(0, 0)], &[(0, 63)], "notification"),
+    ("which meeting it was, by number", &[(3, 3)], &[(0, 63)], "reply"),
+    ("the stamp of a thread that may be gone", &[(6, 6)], &[(0, 63)], "reply"),
+    ("what the owner set: a budget, a period", &[(0, 1)], &[(0, 63)], "context"),
+    ("what time has done to it: what is left, when it ends, what it owes and ran", &[(2, 4), (12, 12), (14, 15)], &[(0, 63)], "context"),
+    ("whether a period runs", &[(5, 5)], &[(33, 33)], "context"),
+    ("counts nobody owes", &[(10, 10)], &[(8, 63)], "context"),
+    ("its level is one up to its most", &[(13, 13)], &[(0, 15)], "context"),
+    ("how often it was out of time", &[(13, 13)], &[(16, 63)], "context"),
+    ("started or not is the owner's word", &[(98, 98)], &[(0, 0)], "thread"),
+    ("what it waits with is read when it is met: names, gifts, the message", &[(102, 115), (125, 131)], &[(0, 63)], "thread"),
+    ("until when it waits, and the order of two alike", &[(118, 119)], &[(0, 63)], "thread"),
+    ("the core it was on last", &[(120, 120)], &[(24, 29)], "thread"),
+    ("when it joined a queue", &[(124, 124), (139, 139)], &[(0, 63)], "thread"),
+    ("counts faults, and what it has yet to be told", &[(132, 132)], &[(0, 31), (58, 60)], "thread"),
+    ("its level is one up to its most", &[(135, 135)], &[(0, 15)], "thread"),
+    ("place in a queue it may have left", &[(137, 138)], &[(0, 63)], "thread"),
+    ("who has yet to answer", &[(0, 0)], &[(0, 63)], "core"),
+    ("what the call that waits returns", &[(1, 1)], &[(0, 63)], "core"),
+    ("a number of the past", &[(2, 2)], &[(0, 63)], "core"),
+    ("a yes or a no", &[(3, 3), (14, 14), (34, 34)], &[(0, 0)], "core"),
+    ("counts and times of the clock", &[(13, 13), (18, 18), (21, 23), (25, 33), (37, 38)], &[(0, 63)], "core"),
+    ("where the next vector is looked for", &[(15, 15)], &[(0, 63)], "core"),
+    ("a vector's last handler may be gone", &[(0, 1)], &[(0, 63)], "vector"),
+    ("a vector may name a handler that is gone", &[(0, 0)], &[(0, 63)], "no vector"),
 ];
 
 /// The design says what the sweep asks and what it can't judge as the
@@ -23691,15 +23677,21 @@ fn the_design_lists_the_sweeps_rules_and_what_it_cannot_judge() {
         .filter(|l| !l.starts_with("| what it can't") && !l.starts_with("| rule "))
         .collect();
     let rules = Rule::ALL.map(|rule| format!("| `{rule:?}` | "));
-    let words = UNJUDGED.iter().map(|(why, words, whats)| {
-        let words: Vec<String> = words
+    let from_to = |a: u64, b: u64| match a == b {
+        true => a.to_string(),
+        false => format!("{a} to {b}"),
+    };
+    let words = UNJUDGED.iter().map(|(why, words, bits, whats)| {
+        let words: Vec<String> = words.iter().map(|(a, b)| from_to(*a, *b)).collect();
+        let bits: Vec<String> = bits
             .iter()
-            .map(|w| match w {
-                (a, b) if a == b => a.to_string(),
-                (a, b) => format!("{a} to {b}"),
-            })
+            .map(|(a, b)| from_to(u64::from(*a), u64::from(*b)))
             .collect();
-        format!("| {why} | {} | {whats} |", words.join(", "))
+        let bits = match bits.join(", ") {
+            all if all == "0 to 63" => "all".to_string(),
+            some => some,
+        };
+        format!("| {why} | {} | {bits} | {whats} |", words.join(", "))
     });
     let wanted: Vec<String> = rules.into_iter().chain(words).collect();
     assert_eq!(rows.len(), wanted.len(), "rows of the tables in §4w");
@@ -23738,9 +23730,11 @@ fn a_changed_word_of_the_state_is_noticed_by_the_sweep() {
         });
         for walk in walks {
             let damage = walk.join().unwrap();
-            for (at, (noticed, missed, bits)) in damage.seen {
-                let all = seen.entry(at).or_insert((0, 0, 0));
-                *all = (all.0 + noticed, all.1 + missed, all.2 | bits);
+            for (at, bits) in damage.seen {
+                let all = seen.entry(at).or_insert([(0, 0); 64]);
+                for (all, one) in all.iter_mut().zip(bits) {
+                    *all = (all.0 + one.0, all.1 + one.1);
+                }
             }
             for (rule, n) in damage.rules {
                 *rules.entry(rule).or_insert(0) += n;
@@ -23748,24 +23742,34 @@ fn a_changed_word_of_the_state_is_noticed_by_the_sweep() {
         }
     });
     let mut wrong = vec![];
-    for ((what, word), (noticed, missed, bits)) in &seen {
-        println!("{what} {word}: {noticed}/{missed} {bits:x}");
-        let listed = UNJUDGED.iter().any(|(_, words, whats)| {
-            words.iter().any(|(a, b)| (a..=b).contains(&word))
-                && whats.split(", ").any(|w| w == *what)
-        });
-        // One in twenty: a bit that says nothing, or one that says
-        // something the state may well be.
-        let all = noticed + missed;
-        let right = if listed {
-            *missed != 0
-        } else {
-            missed * 20 <= all
-        };
-        // A few changes say little.
-        if all >= 100 && !right {
-            wrong.push(format!("{what} {word}: {noticed}/{missed} {bits:x}"));
+    let mut met = [false; UNJUDGED.len()];
+    for ((what, word), bits) in &seen {
+        // Of the bits that are not in the list.
+        let (mut all, mut missed, mut blind) = (0, 0, vec![]);
+        for (bit, (n, m)) in (0u32..).zip(bits) {
+            let row = UNJUDGED.iter().position(|(_, words, bits, whats)| {
+                words.iter().any(|(a, b)| (a..=b).contains(&word))
+                    && bits.iter().any(|(a, b)| (*a..=*b).contains(&bit))
+                    && whats.split(", ").any(|w| w == *what)
+            });
+            if let Some(row) = row {
+                met[row] |= *m != 0;
+                continue;
+            }
+            all += n + m;
+            missed += m;
+            if *m >= 3 && m >= n {
+                blind.push(bit);
+            }
         }
+        // One in twenty: a change to what the state may well be. A few
+        // changes say little.
+        if !blind.is_empty() || (all >= 100 && missed * 20 > all) {
+            wrong.push(format!("{what} {word}: {missed} of {all}, bits {blind:?}"));
+        }
+    }
+    for ((why, words, ..), _) in UNJUDGED.iter().zip(met).filter(|(_, met)| !met) {
+        wrong.push(format!("listed and always noticed: {why} {words:?}"));
     }
     println!("{rules:?}");
     assert!(

@@ -1,16 +1,17 @@
 //! What the sweep of the checking build (design §4w) asks of each
 //! core's block: its queues, its timer, what it runs and its record.
 
-use columen_abi::ObjectType;
+use columen_abi::{Access, ObjectType};
 
+use crate::cores::What;
 use crate::handle::{Header, SlotAt};
 use crate::irq::MOST_UNANSWERED;
 use crate::kernel::Kernel;
-use crate::layout::{core_block as cb, handler};
+use crate::layout::{core_block as cb, handler, slot, ADDRESS};
 use crate::mem::{Fault, Mem, Phys};
 use crate::object::IrqState;
 use crate::rank::MOST_LEVEL;
-use crate::sweep::{must, Check, Rule, Swept};
+use crate::sweep::{must, spare, Check, Rule, Swept};
 use crate::tree::MOST_HEIGHT;
 
 impl<M: Mem> Kernel<M> {
@@ -207,6 +208,15 @@ impl<M: Mem> Kernel<M> {
         let names = cb::THREADS.get(state).saturating_mul(cb::NAME_WORDS);
         let past_entries = cb::FIRST_ENTRY.saturating_add(entries)..config.first_name();
         let past_names = config.first_name().saturating_add(names)..config.first_vector();
+        for i in 0..cb::ENTRIES.get(state) {
+            self.sweep_entry(block, i)?;
+        }
+        for i in 0..cb::THREADS.get(state) {
+            let (at, born) = self.thread_name(block, i)?;
+            let named = Header::lookup(&self.mem, self.keys, at, born)?;
+            let named = named.map(|t| t.kind(&self.mem)).transpose()?;
+            must(named == Some(ObjectType::Thread), Rule::Core, block)?;
+        }
         let mut left = 0;
         for n in past_entries.chain(past_names) {
             left |= self.block_word(block, n)?;
@@ -219,12 +229,75 @@ impl<M: Mem> Kernel<M> {
         must(left == 0 && !(idle && runs), Rule::Core, block)
     }
 
+    /// An entry of a record names an object there is, since the record
+    /// holds it, of the kind the entry says; and says what one of that
+    /// kind has and no more.
+    fn sweep_entry(&self, block: Phys, i: u64) -> Check {
+        let at = Self::entry_at(block, i)?;
+        let e = self.entry(block, i)?;
+        let object = Header::lookup(&self.mem, self.keys, e.object, e.born)?;
+        let object = object.ok_or(Fault::Corrupt(at))?;
+        let kind = object.kind(&self.mem)?;
+        let device = kind == ObjectType::Untyped && object.is_device(&self.mem)?;
+        let (of_kind, bare) = match e.what {
+            What::Mapping => (device || kind == ObjectType::Frame, false),
+            What::Table => (kind == ObjectType::PageTable, true),
+            What::Space => (
+                kind == if e.dma {
+                    ObjectType::DmaDomain
+                } else {
+                    ObjectType::AddressSpace
+                },
+                true,
+            ),
+            What::Handler => (kind == ObjectType::IrqHandler, true),
+        };
+        let says = if bare {
+            let none = (e.space, e.space_born, e.bits, e.device) == (0, 0, 0, 0);
+            // From what a handler was unbound is in the word of the
+            // address.
+            none && !e.placed
+                && e.access == Access::Read
+                && (e.vaddr != 0) == (e.what == What::Handler)
+        } else {
+            let place = slot::DEVICE_SIZE.get(e.device);
+            let bits = match device {
+                true => slot::DEVICE_FRAME.get(e.device).saturating_mul(place),
+                false => u64::from(object.bits(&self.mem)?),
+            };
+            e.space != 0
+                && e.space_born < self.clock()
+                && u64::from(e.bits) == bits
+                && device == (e.device != 0)
+                && (e.placed || e.vaddr == 0)
+        };
+        // Nothing in the bits no field has.
+        let (first, space) = (
+            self.block_word(at, cb::OBJECT)?,
+            self.block_word(at, cb::IN_SPACE)?,
+        );
+        let fields = [
+            ADDRESS,
+            cb::WHAT,
+            cb::ACCESS,
+            cb::DMA,
+            cb::PLACED,
+            cb::HOLDS,
+        ];
+        let past = spare(first, &fields) | spare(space, &[ADDRESS, cb::SIZE_BITS]);
+        must(of_kind && says && past == 0, Rule::Core, at)
+    }
+
     /// A handler a vector names is bound to that vector of this core.
     fn sweep_vectors(&self, core: u32, block: Phys) -> Check {
         for vector in 0..self.handler_vectors() {
             let Some((at, born)) = self.vector_names(core, vector)? else {
+                // Nothing is named, not even half.
+                let born = self.block_word(self.vector_at(core, vector)?, 1)?;
+                must(born == 0, Rule::Core, block)?;
                 continue;
             };
+            must(born < self.clock(), Rule::Core, block)?;
             let Some(h) = Header::lookup(&self.mem, self.keys, at, born)? else {
                 continue;
             };
