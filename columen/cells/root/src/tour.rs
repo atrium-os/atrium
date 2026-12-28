@@ -1009,19 +1009,32 @@ fn moved<G: Gate>(root: &mut Root<'_, Noted<G>>, soon: impl Fn() -> u64) -> Resu
     let long = root.counts((1000, 0)).0;
     let me = root.own.thread;
     me.set_priority(&k, levels::ROOT, me)?;
+    // More than a look at the counter.
+    let enough = long / 13;
     let (mut least, mut odd) = (u64::MAX, 0);
     for n in 1..=ROUNDS {
         let own = n.wrapping_mul(0x5851_f42d_4c95_7f2d);
         let before = sched.consumed(&k)?;
         hold(own);
-        let cut = ask(own ^ 1, long, counter().saturating_add(long / 4));
+        // Far more than there is time for. Where the machine under it
+        // brings the end of the wait late, the server would else be done
+        // by then, on this task's time, with nothing left to do there.
+        let work = long.saturating_mul(8);
+        let cut = ask(own ^ 1, work, counter().saturating_add(long / 4));
         fine = fine && held() == own;
         if n.is_multiple_of(2) {
+            // Its core can begin late too: that is waited for, but not
+            // for ever.
             let from = counter();
-            while counter().saturating_sub(from) < long.saturating_mul(2) {
+            let ran = loop {
+                let ran = sched.consumed(&k)?.since(before);
+                let waited = counter().saturating_sub(from);
+                if ran > enough || waited > long.saturating_mul(20) {
+                    break ran;
+                }
                 core::hint::spin_loop();
-            }
-            least = least.min(sched.consumed(&k)?.since(before));
+            };
+            least = least.min(ran);
         }
         hold(!own);
         let next = ask(own ^ 2, 0, soon());
@@ -1042,8 +1055,7 @@ fn moved<G: Gate>(root: &mut Root<'_, Noted<G>>, soon: impl Fn() -> u64) -> Resu
         .text(" odd")
         .hex(odd)
         .say(k.gate);
-    // More than a look at the counter: a tenth of what was left.
-    Ok(fine && there != root.own.core && least > long / 13)
+    Ok(fine && there != root.own.core && least > enough)
 }
 
 /// How much of the memory cell `number` is made from is left: it is
