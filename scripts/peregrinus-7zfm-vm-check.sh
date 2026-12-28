@@ -156,6 +156,8 @@ PY
 }
 # Interface text is thin and dark grey: 96 96 96 94 below is any grey from 2 to 190, which no
 # surface of the Light look is.
+# Its colour is neutral-600 (#5A636C) of the Light look (docs/design/atrium-visual-language.md;
+# grey_text in Vaahana's theme_draw.rs), blended with the surface at the edges.
 # pixels_any NAME X Y W H TOL R1 G1 B1 [R2 G2 B2 ...]: count pixels matching any target colour.
 pixels_any() {
     _pa_p="$W/screen-$1.png"; shift
@@ -252,7 +254,10 @@ got "openssl base64 -A -in \"\$(find $D -name '$N.7z' | head -1)\"" | python3 -I
 check "OK writes the archive into the app's own data, the second program ends, and the archive holds the folder (read on the host)" "1 1 1" \
     "$(got "find $D -name '$N.7z' | wc -l" | tr -d ' ') $(procs) $(7z l "$W/made.7z" 2>/dev/null | grep -c "D\.\.\.\..* $N\$")"
 # View, Refresh shows the archive; select it and Extract: 7zG.exe again, with its Extract dialog.
-click 89 9; sleep 2; click 132 504; sleep 2
+# Each step waits, a bounded number of times, for the picture to show the one before it: the open
+# menu's Refresh, then the list's second row.
+click 89 9; n=0; while shot view 2; [ "$(atleast "$(pixels view 60 497 140 14 96 96 96 94)" 20)" != 1 ] && [ $n -lt 8 ]; do n=$((n+1)); done
+click 132 504; n=0; while shot refreshed 2; [ "$(atleast "$(pixels refreshed 22 146 128 14 96 96 96 94)" 80)" != 1 ] && [ $n -lt 8 ]; do n=$((n+1)); done
 click 60 153; sleep 1; click 84 37; shot extract 8
 check "the list shows the archive after a refresh, and Extract brings up the second program's dialog" "2 1" \
     "$(procs) $(atleast "$(dialog_bg extract 0 0 520 270)" 80000)"
