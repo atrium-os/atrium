@@ -778,7 +778,7 @@ Reviewed on 2026-12-28 without objection. The raw notes of Laminar's boots are i
 **Next, in this order:** the design of the second context with the kernel thread; the class above the shared one in the scheduler, with the limits of
 §20; and who is given it.
 
-## 22. The front: a level for who waits for a person (design, 2026-12-28; not reviewed, not built)
+## 22. The front: a level for who waits for a person (design, 2026-12-28; reviewed, not built)
 
 Against the kernel thread's note on a second `SchedContext` (kernel spec §8.4, branch only). Two things are asked to be other there.
 
@@ -821,9 +821,19 @@ that has to be enough. Other words for the second (`CHANGE`) are no change of ha
 - `CHANGE` changes the second. `END` takes the time of both away, ends the link, revokes the first and unbinds it, and frees the two rows
   together. What fails on the way in or out leaves both rows `Ending`, as today.
 
-**Who is in front.** One more call, `FRONT`, with the number of an asker or nought for nobody. Only a badge with a bit of its own may make it, which
-goes to the compositor. It takes the level from all `Front` times of the asker before, then gives it to all of the new one's: never two at
-once, at most one step for each row, and the same call again goes on where one failed. A program cannot make it for itself.
+**Who is in front.** One more call, `FRONT`, with the badge of an asker or nought for nobody. Only a badge with a bit of its own may make it, which
+goes to the compositor. A program cannot make it for itself.
+
+- **The badge, not the number in it** (from the review). To the scheduler an asker is its badge: two cells with one badge share their times and can end each
+  other's already, so the front adds no new way to be taken for another. Only who holds the endpoint without a badge can make one: the root task, which
+  gives every asker another number.
+- **The level is taken from the one before at once,** and given to the new one when a period has gone by since: up to 10 ms at a change of window. So no core has more
+  than one first above the shared level in any period. If nobody had it, it is given at once.
+- **The last change wins.** One that comes within the 10 ms only puts another name in place of the one that waits, and the moment stays. So
+  there is no `LIMIT`, a caller that never stops cannot put it off, and it is given to at most one asker in a period.
+- **Who does it when the moment comes:** the scheduler's own receive ends then (it has a deadline while a change waits), and it runs on its reserve for
+  that; or the next request does it, if one comes first. It is at most one `SetPriority` for each core, and what failed is done again
+  at the next round.
 
 **The limits.** An asker has at most one `Front` time on a core, so on each core at most one first is above the shared level: 10 of 100 parts.
 
@@ -832,9 +842,6 @@ once, at most one step for each row, and the same call again goes on where one f
   for deadlines, also where no window is. The review agrees: to refuse the front on a full core would be seen at every change of window.
   The 10 is a value the scheduler is started with, for each core, so that a machine for audio can have less on purpose; nought
   means no `Front` time there.
-- **At a change of front** the one before may have used its 1 ms in the same period as the new one: 20 parts for one period of 10 ms. The
-  compositor can do that as often as it calls, so a second change within 10 ms is answered `LIMIT`, and it asks again. The shared class has its quarter
-  over any longer time.
 - **Deadlines and servers are above and see nothing of it.** Their promise does not change.
 
 **What it does not do:** a front app's other threads are ordinary; two screens with a person each have one front between them; an
@@ -843,7 +850,7 @@ input that a program makes itself is not the compositor's to judge.
 **How it is checked.** On a host: the random calls to the books get the class, `FRONT` and failures, and from what the kernel was told alone no
 core has two firsts above the shared level, no link is left on a context that is free, and no deadline is admitted beyond 65. On a boot: a key's
 thread in front beside two busy ones is quick, and slow when another is in front (the control); a thread in front that always has work keeps its fair
-share beside three busy ones, which fails with the note's rule; an app that calls `FRONT` itself is refused; and a context that was ended
+share beside three busy ones, which fails with the note's rule; two changes in one period leave the last one in front, and only that one; an app that calls `FRONT` itself is refused; and a context that was ended
 and given out again has no time but its own.
 
 **Order:** the kernel's note with A and B; the books on a host; then, with the kernel's step, the rest.
