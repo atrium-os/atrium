@@ -1495,7 +1495,8 @@ could start on an installed system.
 
 `scripts/installer-apps-vm-check.sh` (cloud amd64 guest) proves it from the image on:
 
-1. The image builder makes the payload; the module carries a signature by a throwaway boot key.
+1. The image builder makes the payload, FreeBSD included (conditor.md §5.7); every module carries a
+   signature by a throwaway boot key. Nothing on the installed disk comes from a test machine.
 2. `conditord` installs it on an empty disk.
 3. That disk boots alone with `kern.kld.require_sig=1`. The module is loaded, the six services run, and
    the pf rules and memory accounting are on.

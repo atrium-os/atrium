@@ -28,6 +28,8 @@
 #   --root-image <PATH>     Prebuilt root filesystem image (required with --root-fs tessera)
 #   --loader <PATH>         Override path to loader_lua.efi / loader.efi
 #   --payload-tar <PATH>    Use prebuilt base OS tarball for /atrium/install-payload
+#   --freebsd-base <TAR>    FreeBSD for the installed system (scripts/freebsd-base.sh pack): userland,
+#                           kernel and signed modules. Without it the payload has none
 #   --trust-dir <DIR>       Package trust for the installed system: DIR/root.toml (the catalog's
 #                           root) and DIR/publishers/*.pem. Without it no catalog is trusted
 #   --fabrica-bins <DIR>    Stage Fabrica-built userspace binaries from DIR (env: FABRICA_BINS)
@@ -60,6 +62,7 @@ LOADER_PATH="${LOADER_PATH:-}"
 PAYLOAD_TAR="${PAYLOAD_TAR:-}"
 PAYLOAD_TAR_SET=0
 TRUST_DIR=""
+FREEBSD_BASE=""
 FABRICA_BINS="${FABRICA_BINS:-}"
 FABRICA_BINS_FLAG_SET=0
 BUILD_FABRICA=0
@@ -167,6 +170,12 @@ while [ "$#" -gt 0 ]; do
             PAYLOAD_TAR_SET=1
             shift
             ;;
+        --freebsd-base)
+            [ "$#" -ge 2 ] || die "--freebsd-base requires a file path"
+            [ -f "$2" ] || die "--freebsd-base: no such file: $2"
+            FREEBSD_BASE="$2"
+            shift
+            ;;
         --trust-dir)
             [ "$#" -ge 2 ] || die "--trust-dir requires a directory path"
             [ -f "$2/root.toml" ] || die "--trust-dir: no $2/root.toml"
@@ -217,6 +226,8 @@ if [ "$FROM_STAGE_SET" -eq 1 ]; then
         || die "--from-stage cannot be combined with --stage-dir"
     [ "$PAYLOAD_TAR_SET" -eq 0 ] && [ -z "$PAYLOAD_TAR" ] \
         || die "--from-stage cannot be combined with --payload-tar"
+    [ -z "$FREEBSD_BASE" ] \
+        || die "--from-stage cannot be combined with --freebsd-base"
     [ "$BUILD_FABRICA" -eq 0 ] \
         || die "--from-stage cannot be combined with --build-fabrica"
     [ "$FABRICA_BINS_FLAG_SET" -eq 0 ] \
@@ -1040,7 +1051,19 @@ else
 fi
 
 PAYLOAD_SHA="$(sha256_file "$PAYLOAD_STAGE/$PAYLOAD_NAME")"
-printf '%s  %s\n' "$PAYLOAD_SHA" "$PAYLOAD_NAME" > "$PAYLOAD_STAGE/MANIFEST.sha256"
+: > "$PAYLOAD_STAGE/MANIFEST.sha256"
+if [ -n "$FREEBSD_BASE" ]; then
+    # First in the list: the installer unpacks in this order, so Atrium's own
+    # files win over FreeBSD's.
+    tar -tf "$FREEBSD_BASE" > "$IMG_WORK/base-toc.txt" || die "--freebsd-base: unreadable: $FREEBSD_BASE"
+    for _need in boot/kernel/kernel boot/loader.conf etc/master.passwd sbin/init bin/sh; do
+        grep -Eq "^(\./)?$_need\$" "$IMG_WORK/base-toc.txt" || die "--freebsd-base: no $_need in $FREEBSD_BASE"
+    done
+    cp "$FREEBSD_BASE" "$PAYLOAD_STAGE/00-freebsd.tar"
+    chmod 0644 "$PAYLOAD_STAGE/00-freebsd.tar"
+    printf '%s  00-freebsd.tar\n' "$(sha256_file "$PAYLOAD_STAGE/00-freebsd.tar")" >> "$PAYLOAD_STAGE/MANIFEST.sha256"
+fi
+printf '%s  %s\n' "$PAYLOAD_SHA" "$PAYLOAD_NAME" >> "$PAYLOAD_STAGE/MANIFEST.sha256"
 chmod 0644 "$PAYLOAD_STAGE/MANIFEST.sha256"
 
 fi # end staging steps 1..7 (skipped in --from-stage mode)
@@ -1142,6 +1165,7 @@ staged_legacy_binaries=${STAGED_LEGACY_BINS}
 fabrica_bins_source=${FABRICA_BINS_SOURCE}
 missing_binaries=${MISSING_BINS:-none}
 app_platform=${APP_PLATFORM}
+freebsd_base=$( [ -n "$FREEBSD_BASE" ] && printf '00-freebsd.tar' || printf 'none' )
 unsigned_kmods=${KMODS_UNSIGNED:-none}
 payload=${PAYLOAD_NAME}
 payload_sha256=${PAYLOAD_SHA}
@@ -1159,6 +1183,7 @@ if [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
     printf '  Binaries staged: %s (fabrica=%s, legacy=%s, source=%s, missing:%s)\n' \
         "$STAGED_BINS" "$STAGED_FABRICA_BINS" "$STAGED_LEGACY_BINS" "$FABRICA_BINS_SOURCE" "${MISSING_BINS:- none}"
     printf '  App platform:    %s\n' "$APP_PLATFORM"
+    printf '  FreeBSD base:    %s\n' "$( [ -n "$FREEBSD_BASE" ] && printf 'staged' || printf 'none (the installed system would not start)' )"
     if [ -n "$STAGE_DIR" ]; then
         printf '  Stage directory: %s\n' "$STAGE"
     fi

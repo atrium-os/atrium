@@ -334,8 +334,8 @@ and runs Windows apps on it (peregrinus.md §10.20).
 
 Still missing from the image, so an installed system is not a desktop yet:
 
-- FreeBSD's base and the kernel. The builder has no source for them; `MANIFEST.sha256` may name several
-  archives, unpacked in order, and the check adds them as `00-freebsd.tar`.
+- The live medium's own FreeBSD: the payload carries one (§5.7), the medium that runs the installer
+  does not yet, so the check runs the installer in a test guest.
 - The login and desktop services (Ostiarius, frescod's and Forum's service manifests, atrium-net,
   audio) and the first-party apps. frescod's program is there but nothing starts it.
 - A network address, and the interface group `atrium_egress` that apps' traffic leaves by: both come
@@ -344,6 +344,32 @@ Still missing from the image, so an installed system is not a desktop yet:
   build refuses it; root can still set it later.
 - An arm64 run: that image has only been built as a dry run.
 - A real catalog root, and signatures by the real boot key.
+
+### 5.7 FreeBSD in the base payload (as built 2026-12-28)
+
+`scripts/freebsd-base.sh` makes the FreeBSD an installed Atrium carries, from our own fork:
+`build` compiles the userland with `etc/src.conf.atrium-base` on a Linux host, and
+`pack --key KEY --out FILE --ko tessera_fs.ko --ko atrium_ksig.ko` puts the userland, the Atrium kernel and
+its modules in one archive. `build-live-installer.sh --freebsd-base FILE` puts that in the image as
+`00-freebsd.tar`, first in `MANIFEST.sha256`, so Atrium's own files win over FreeBSD's.
+FreeBSD's prebuilt packages were not used: their base utilities need CDDL libraries (libctf, libnvpair).
+
+- **Licences.** `pack` reads every source file the compiler read (from the build's `.depend` files) and
+  stops at one that is under a copyleft licence only, unless `scripts/freebsd-base-pack.py` names it with
+  a reason. Left out for that: ZFS, DTrace, `opensolaris` (CDDL), `linux_ntsync` (a GPL-2.0 header), `atp`
+  and `bcm5974` (Apple trackpads) and `snd_emu10k1`/`snd_emu10kx` (their tables come from GPL files), and
+  `snd_driver`, which loads all sound drivers at once. ntp stays out too: its programs link three
+  LGPL-only files (`contrib/ntp/sntp/libopts`), so **nothing sets the clock from the network yet**; that is
+  `atrium-time`'s job (service-management.md). A module of ours given with `--ko` is not read.
+  `scripts/freebsd-base-pack-test.sh` shows on made-up files that the check stops where it should.
+- **Signatures.** Every module is signed with KEY, second names (`if_igb.ko -> if_em.ko`) too, since the
+  kernel looks for the signature of the name it was asked for. The public half goes into `loader.conf` with
+  `kern.kld.require_sig="1"`. Until there is a real boot key this is a development key.
+- **Root has no password to log in with.** FreeBSD's own `master.passwd` has an empty one, which lets anyone
+  at the console in as root; `pack` sets it to `*`.
+- Size: 329 MB unpacked (140 MB of it kernel and modules), 740 signed modules.
+- Owners and modes come from the install's own record (`METALOG`), so nobody needs to be root to pack.
+  File flags (`schg`) are dropped. A file with no recorded owner stops it.
 
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE
 
