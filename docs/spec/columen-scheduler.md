@@ -230,8 +230,8 @@ passive on a reserve of a 32nd of a core, and makes its 64 contexts when it star
 
 - **What it is told.** The start record has three new entries: `Control` (the `SchedControl`, with the
   counts of the time counter in a second), `Cores` (how many), and `Spoken` (for a core: the parts out
-  already). The root task works out the last from the three servers' reserves: 13, 13 and 4 parts
-  of its own core, so 70 are left there and 75 on every other. A core that does not run is all out,
+  already). The root task works out the last from the three servers' reserves: 13, 13 and 7 parts (4 until 2026-12-28)
+  of its own core, so 70 were left there and 75 on every other (since §23 they are on different cores). A core that does not run is all out,
   and nothing is given on it.
 - **The bounds,** from that rate: no budget under 20 microseconds, no period of a deadline over 100
   milliseconds, slices of 10 milliseconds at most, or 2 in the background. Guesses, for §8 to correct.
@@ -350,6 +350,9 @@ and ends over several periods; the boot checks pass there.
 the way into the cell and out of it, period after period. Until the kernel took back what a budget is overrun by (C-B-11)
 the overruns hid that. After it the first answer, 0.6 ms of work, came after 0.4 to more than 2 seconds in ten boots,
 and `scheduler-state` gave up on it in half of them. With 0.5 ms in 16 it comes within 51 ms (six boots, all passed).
+
+**It is 1 ms in 16 since the evening of that day,** 7 parts and not 4. The kernel thread saw `scheduler-starts-again` give up in about one cloud boot of eight, with 14 to 110 periods until the first answer. Here it did not come in some 60 boots, but the reserve ran dry 18 to 33 times
+in a boot and does so 3 to 5 times now (nine boots). The longer pair of the same part, 1 ms in 32, was tried and not taken: a dry reserve keeps a change of front waiting for a period, and §25 looks once in a period. On a real processor the smaller one never ran dry, so this is for slow machines and for §25.
 
 `two-cut-callers-wait-a-period` wants one good try of up to eight, since the length of a call varies in the software
 machine: it finds only faults that show every time. Two were planted, a reserve that is not refilled for 64 periods and
@@ -884,7 +887,7 @@ own goes to the first if that has time, like anybody. Nothing here speaks agains
 - **The deadlines of a core have 75 less its reserves less 10.** Before it was the smaller of 75 and what the reserves leave. That is
   35 on the first core, where the three servers' reserves are 30, and 65 on every other; it was 70 and 75.
   The old rule did not keep the limit of §20 (found while building, C-SC-13, fixed). A deadline on any core goes to
-  the one with the most room. The reserves are on different cores since (§23), so it is 61 on the first and 52 on the next two.
+  the one with the most room. The reserves are on different cores since (§23), so it is 61 on the first (58 with the reserve of §15 as it is now) and 52 on the next two.
 - A `Front` time counts as two of the times an asker may have. When it is ended, its first rests for a period, or its asker would
   have another whole budget by asking again.
 - A time that is asked for by who is in front is up from the start.
@@ -916,7 +919,7 @@ Asked for in the review of §22: all three reserves were on the root task's core
 the worst case of all three servers.
 
 - **Where.** The scheduler's reserve, the smallest, stays on the root task's core. The memory manager's goes to the next core that runs and the loader's to the one after that,
-  round and round: on two cores the loader's is back on the first, and on one all are there. Deadlines then have 61, 52 and 52 of the first three cores and 65 of the others.
+  round and round: on two cores the loader's is back on the first, and on one all are there. Deadlines then have 61 (58 now), 52 and 52 of the first three cores and 65 of the others.
 - **When.** At the server's start its first time is on the root task's core as before; its reserve is put on its own core when it says that it is ready. The scheduler is told the parts of
   each core as before, at its start.
 - **What changes for a server.** Nothing while it works on its caller's time, on the caller's core. When its caller goes away in the middle it goes on on its reserve's core,
@@ -1020,6 +1023,7 @@ An app learns nothing new: it is told of the focus already.
   count has to be right each time.
 - **Two checks that could fail by themselves** (found after the push, fixed). (a) This one: when one cell was late with its call, the root task listened for it, heard the call by which another only waits for its time, and gave up
   (`why answer 4`, 1 of some 30 boots; always with the chooser made 60 ms late on purpose). A cell heard that way is told to wait again now, and a round that was not made ready a period before it begins is not judged.
+  How many rounds in front were quick went with the speed of the machine, 0 to 8 of 8, so it goes on until there are two of each kind, 24 rounds at most; every other round still has to be slow.
   (b) `deadline-is-kept-beside-busy-ones` missed 4 of 16 periods in 1 of 18 boots, the longest taking 43 ms. A pause of the whole machine by `SIGSTOP` does the same: one of 20 ms gave 3 misses and 44 ms (or 2 and 24), one of 4 or 8 ms none.
   The budget has 2 ms to spare; what a pause takes beyond that is paid by waiting for the next period. That the one boot had such a pause was not seen, only that it looks the same. The check prints each try and asks for one of three without a miss; a root task above the deadline
   misses in all three. What this gives up: a fault that misses in one boot of many is a printed line, not a failure. So the smoke script counts them (from the review): `COLUMEN_CELLS_BOOTS=9` boots nine times, and more than one that needed another try
@@ -1028,7 +1032,7 @@ An app learns nothing new: it is told of the focus already.
 
 The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.
 
-## 25. Shares by app (design, 2026-12-28; the first review's points taken in, nothing built)
+## 25. Shares by app (design, 2026-12-28; reviewed twice, may be built; nothing built)
 
 **What is wrong now.** Turns are by thread. An app with eight busy threads on a core gets 88 parts of 100 beside an app with one (§20, point 6). Whoever makes more threads gets more, which a hostile
 app does on purpose and a build does without meaning to.
@@ -1061,8 +1065,9 @@ app does on purpose and a build does without meaning to.
 
 - *Have fewer turns than it could:* then somebody else's are the most, at worst those of the app itself. That is "by use", never worse. It takes nothing below what that column shows.
 - *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one, but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
-  of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the servers' longest steps (§15) are part of this bound, and a server that is made slower
-  weakens it.
+  of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the bound is an app's threads times the least slice and one server's step.
+  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
+  thread: what a reserve spends on finishing a cut call is owed by the context that was cut. The scheduler or the root task is to count it by asker first, for a figure before and after.
 
 **Whose is a server's work on lent time?** The caller's asker, by the context: `Consumed` counts by context and knows no thread.
 

@@ -316,9 +316,9 @@ fn reserves_are_on_different_cores() {
                 usize::try_from(running.min(3)).unwrap(),
                 "{count} {left:b} {own}"
             );
-            // 4 for the scheduler and 13 for each of the others.
+            // 7 for the scheduler and 13 for each of the others.
             for core in 0..count {
-                let parts = [4, 13, 13];
+                let parts = [7, 13, 13];
                 let there = on.iter().zip(parts).filter(|(at, _)| **at == core);
                 let there: u32 = there.map(|(_, parts)| parts).sum();
                 let whole = left >> core & 1 == 1;

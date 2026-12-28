@@ -1514,9 +1514,9 @@ fn giving<G: Gate>(
             cores,
         })
     };
-    // A 32nd of this core is out, rounded up, and a tenth of every core
+    // A 16th of this core is out, rounded up, and a tenth of every core
     // is the front's: of 75.
-    let whole = free(0, 61, 0);
+    let whole = free(0, 58, 0);
     let refused_now = root.give_time(Cap::at(bench.time), (0, 0));
     said.check(
         "scheduler-state",
@@ -1541,7 +1541,7 @@ fn giving<G: Gate>(
     };
     let ask = |k: &Kernel<'_, Noted<G>>, n, core| ask_of(&it, k, n, core);
     let given = ask(&k, 1, Some(here));
-    // 36 parts are one more than there are, and a number is given
+    // 33 parts are one more than there are, and a number is given
     // once. Both answers would come into an empty slot.
     let (spare, spare_at) = root.slots.take().ok_or(Error::NoSlot)?;
     let time = |n, budget, core| {
@@ -1549,13 +1549,13 @@ fn giving<G: Gate>(
         it.way
             .time(&k, deadline, (budget, period), core, spare_at, soon())
     };
-    let too_much = time(2, milli.saturating_mul(70) / 10, Some(here));
+    let too_much = time(2, milli.saturating_mul(65) / 10, Some(here));
     let twice = time(1, milli, None);
     root.slots.give_back(spare);
     said.check(
         "time-is-given",
         given == Ok(here)
-            && state(&k, here) == free(26, 35, 1)
+            && state(&k, here) == free(26, 32, 1)
             && twice == Err(NoTime::Refused)
             && too_much == Err(NoTime::Limit),
     );
@@ -1608,7 +1608,7 @@ fn giving<G: Gate>(
         there != here
             && given == Ok(there)
             && state(&k, there) == free(26, 26, 1)
-            && state(&k, here) == free(0, 61, 1)
+            && state(&k, here) == free(0, 58, 1)
             && whole_probe(root, &heard, LOADED, 0b1110),
     );
     // It is ended by its time alone, before it is answered.
@@ -1880,8 +1880,9 @@ fn chosen<G: Gate>(
     const OTHER: u64 = 23;
     const CHOOSER: u64 = 24;
     const CELLS: [u64; 4] = [SERVER, ONE, OTHER, CHOOSER];
-    /// How many rounds with each in front.
-    const TRIES: u32 = 8;
+    /// How many rounds with each in front at most, and at least.
+    const TRIES: u32 = 24;
+    const LEAST: u32 = 4;
     let (k, here) = (root.k, root.own.core);
     let ask = Rights::WRITE.union(Rights::GRANT);
     let slice = milli.saturating_mul(4);
@@ -2021,11 +2022,15 @@ fn chosen<G: Gate>(
     let mut fine = true;
     let mut quicks = [0u32; 3];
     // Each round alone, some of each: who is not in front is slow every
-    // time. Who is in front is quick in four of five, and two are
-    // asked for, since without the level there is none: with its calls
-    // a round takes a good part of the small budget in the software
+    // time. Who is in front is quick in one of three to all, and two
+    // are waited for, since without the level there is none: with its
+    // calls a round takes about the small budget in the software
     // machine, and when that is used it waits like the others.
-    for _ in 0..TRIES {
+    let enough = |quicks: u32, tries: u32| quicks >= 2 && tries >= LEAST;
+    for tries in 0..TRIES {
+        if quicks.iter().all(|n| enough(*n, tries)) {
+            break;
+        }
         for (n, name) in [(0usize, one), (1, other), (2, gone)] {
             let judged = ready;
             let (last, next) = round(root, Some(name))?;
@@ -2071,7 +2076,10 @@ fn chosen<G: Gate>(
     fine = fine && alone.is_none() && paired == Some(Place::First);
     let (_, mut ready) = round(root, Some(one))?;
     let mut moved = 0u32;
-    for _ in 0..TRIES {
+    for tries in 0..TRIES {
+        if enough(moved, tries) {
+            break;
+        }
         let judged = ready;
         let ([[a, wrong], [b, odd], _], next) = round(root, Some(one))?;
         ready = next;
