@@ -92,7 +92,9 @@ person's component is named after the manifest and the uid it runs as (`app-org-
 is its root folder; that uid is one per person and component, so it stays the same over a restart. portcullisd
 (`session_jail.rs`) makes the name, answers the launch with it, and finds the component and the folder again from
 it; the watch, the teardown and the unmounting all go by that name. A name that belongs to no component is
-refused. The login and lock screen is the machine's, one at a time, and keeps the plain name.
+refused, and so is a component whose own name ends in a number, which could be taken for a person's. The root
+folder outlives a launch: what portcullisd makes in it (the empty files that single files are mounted over) is
+made without following a link anywhere on the way. The login and lock screen is the machine's, one at a time, and keeps the plain name.
 
 `AwaitSessionComponent { jail_name, pid }` (same grant) is answered when that component's process has ended, or at
 once if there is none or a later launch has the name. portcullisd watches the process without a second copy of its descriptor, since the last

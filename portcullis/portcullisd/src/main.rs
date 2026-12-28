@@ -5304,7 +5304,9 @@ fn launch_session_component(component_id: &str, owner_name: &str, for_person: Op
         exec.uid = owner_uid;
         exec.gid = owner_uid;
     }
-    session_jail::place(&mut create, owner_name, owner_uid);
+    if let Err(e) = session_jail::place(&mut create, owner_name, owner_uid) {
+        return Response::Error { message: format!("{component_id}: {e}") };
+    }
     if let Err(e) = session_jail::make_file_mount_points(&create.path, &create.mounts) {
         return Response::Error { message: format!("{component_id}: its jail's folder: {e}") };
     }
