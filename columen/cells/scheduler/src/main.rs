@@ -20,6 +20,7 @@ mod program {
     use columen_rt::slots::Slots;
     use columen_rt::start::Started;
     use columen_scheduler::calls::READY;
+    use columen_scheduler::shares::Share;
     use columen_scheduler::{Bounds, Own, Row, Scheduler, CORES, TIMES};
 
     cell_entry!(main);
@@ -32,6 +33,7 @@ mod program {
     }
 
     static ROWS: Rows<Row, TIMES> = Rows::new();
+    static SHARES: Rows<Share, TIMES> = Rows::new();
     static SPOKEN: Rows<u32, CORES> = Rows::new();
     /// What is set aside for the front, the same on every core.
     static SET_ASIDE: [u32; CORES] = [10; CORES];
@@ -86,7 +88,8 @@ mod program {
             bounds: Bounds::of(rate),
             now: &counter,
         };
-        let mut scheduler = Scheduler::over(k, own, ROWS.take(Row::EMPTY)?);
+        let mut scheduler =
+            Scheduler::over(k, own, ROWS.take(Row::EMPTY)?, SHARES.take(Share::EMPTY)?);
 
         let ready = Message {
             label: READY,

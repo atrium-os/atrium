@@ -1032,7 +1032,7 @@ An app learns nothing new: it is told of the focus already.
 
 The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.
 
-## 25. Shares by app (design, 2026-12-28; reviewed twice, may be built; nothing built)
+## 25. Shares by app (design, 2026-12-28; reviewed twice; built, the code at the reviewer)
 
 **What is wrong now.** Turns are by thread. An app with eight busy threads on a core gets 88 parts of 100 beside an app with one (§20, point 6). Whoever makes more threads gets more, which a hostile
 app does on purpose and a build does without meaning to.
@@ -1094,3 +1094,21 @@ app does on purpose and a build does without meaning to.
 five parts, where it is a quarter and three quarters without the rule; and that a sleeping cell more costs its app nothing. Planted: no division, by count, a number that never comes down. Also planted: a number that ends with its times.
 
 Looks at times that nobody can know (a quarter earlier or later at random) change nothing in the simulation, since a look counts all that was used since the last and not who is ready just then. They are left out.
+
+**As built** (`scheduler/src/shares.rs` has the rule and the table, `lib.rs` the looks):
+
+- A look goes in steps of 32 calls of the kernel at most, one step in 16 ms, on the reserve. With 16 shared times on a core or fewer that is one step; there can be up to 64 on one, and then it takes several, and what is read last had a little longer to run.
+- The times ended, changed or asked for are read then, so what a time ran counts for its asker also when it is gone, and by the slice it had. That is one call of the kernel more in `Ask`, `Change` and `End`, on the caller's time.
+- An asker that never leaves a moment without a request would hold up the looks, which come when nobody asks. One that is overdue by 100 ms is taken before the next request, on that caller's time.
+- A slice that the kernel does not take breaks nothing: the one it has is a slice as well. It is told again at the next look.
+- A time that ends is told nothing any more, also when its end takes several calls: a slice would give it time again.
+- An app alone on a core has whole slices. The table remembers an asker without times for 1.6 s.
+- The longest slice of the shared class is 4 ms. The loads of §17 that ask for more, for a weight, are refused now; they belong to that comparison and are not run again without a way to say a weight.
+
+**Checked:** the loads of the table above against the rule itself; the whole scheduler with threads that take turns by the slices the small kernel was told (a time in front among them, two cores, everything ended and asked for again, each kind of failure at each of the first
+twelve calls of a look); the random tests with 3000 seeds each, 300 as a rule. **On a boot** (`an-app-has-one-share`): one busy cell of one app beside three of another: 494 to 500 of 1000, and about 167 for each of the three, by the kernel's count; without the division each of the four has about 250.
+**Planted and found:** no division (also on a boot), a number that never comes down, one that comes down at once, one that comes down in sleep, one that ends with its times, the use of an ended time lost, a slice for one that ends, a look beside a change of front, a step without a limit, looks held up by requests.
+
+More seeds first showed a promise to a deadline that did not hold, also with the code on `main`. It was the test: it counted a time whose level the kernel had refused, which was answered with `Failed` and which nobody has.
+
+**Owed:** how long the longest step takes on a real processor, and whether the reserve holds it (in the software machine it ran dry 5 to 24 times in a boot, 3 to 5 without the looks); C-SC-18 with its figure by asker.
