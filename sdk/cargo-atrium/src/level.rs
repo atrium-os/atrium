@@ -5,8 +5,10 @@
 //! beside the last cooked level and puts the new one in its place only when
 //! it is whole.
 
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// The level a project's author writes.
 pub const SOURCE: &str = "level.toml";
@@ -40,15 +42,32 @@ fn clear(dir: &Path) -> Result<(), String> {
     gone.map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// How long a cook waits for another to end.
+const TURN: Duration = Duration::from_secs(60);
+
+/// One cook at a time: an editor cooks while a run may too. The lock is on
+/// the folder and goes with the handle that comes back.
+fn turn(assets: &Path, wait: Duration) -> Result<std::fs::File, String> {
+    let dir = std::fs::File::open(assets).map_err(|e| format!("{}: {e}", assets.display()))?;
+    let until = Instant::now() + wait;
+    loop {
+        match dir.try_lock() {
+            Ok(()) => return Ok(dir),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!("another cook has held {} for {} s: is one stuck?", assets.display(), wait.as_secs()));
+            }
+            Err(TryLockError::Error(e)) => return Err(format!("{}: {e}", assets.display())),
+        }
+    }
+}
+
 /// Cook the project's level with `cooker`. What the cooker said comes back;
 /// when it refuses, the last cooked level stays as it was.
 fn cook_with(proj: &Path, cooker: &Path) -> Result<String, String> {
     let assets = proj.join("assets");
     crate::icon::real_dir(&assets, true)?;
-    // One cook at a time: an editor cooks while a run may too. The lock is
-    // on the folder and goes with this handle.
-    let held = std::fs::File::open(&assets).and_then(|dir| dir.lock().map(|()| dir));
-    let _held = held.map_err(|e| format!("{}: {e}", assets.display()))?;
+    let _turn = turn(&assets, TURN)?;
     let (cooked, cooking, replaced) = (proj.join(COOKED), proj.join(COOKING), proj.join(REPLACED));
     let cut_short = [&cooking, &replaced].iter().any(|dir| std::fs::symlink_metadata(dir).is_ok());
     clear(&cooking)?;
@@ -151,6 +170,11 @@ mod tests {
             }
         });
         assert_eq!(std::fs::read_dir(d.join("assets")).unwrap().count(), 1);
+        // One that never ends does not hold the next up for ever.
+        let held = turn(&d.join("assets"), Duration::ZERO).unwrap();
+        assert!(turn(&d.join("assets"), Duration::from_millis(120)).unwrap_err().contains("another cook"));
+        drop(held);
+        turn(&d.join("assets"), Duration::ZERO).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
 

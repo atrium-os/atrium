@@ -112,8 +112,10 @@ pub struct Engine {
     pictures: Option<(std::sync::mpsc::Sender<crate::assets::Request>, std::sync::mpsc::Receiver<crate::assets::Answer>)>,
     /// The thread that shows a level, once the window has a name.
     level: Option<crate::level::Link>,
-    /// It was asked for a picture since the Level view was opened.
-    level_shown: bool,
+    /// The picture asked of it since the Level view was opened, and how
+    /// many were asked for in all.
+    level_shown: Option<u64>,
+    level_asked: u64,
     servers: HashMap<&'static str, Server>,
     /// Servers that failed to start: not tried again this session.
     no_server: Vec<&'static str>,
@@ -215,7 +217,8 @@ impl Engine {
             crash_miss: None,
             pictures: None,
             level: None,
-            level_shown: false,
+            level_shown: None,
+            level_asked: 0,
             servers: HashMap::new(),
             no_server: Vec::new(),
             lsp_status: HashMap::new(),
@@ -926,11 +929,11 @@ impl Engine {
     /// Read the project's level for the list, and have the workspace cook it
     /// for the picture.
     fn cook_level(&mut self, s: &mut State) {
-        let (dir, rel) = (self.project_dir(s), level_rel(&s.project));
+        let rel = level_rel(&s.project);
         let unsaved = self.docs.iter().any(|d| d.rel == rel && d.cells.buffer.get_cloned().is_dirty());
         let Some(v) = s.level.as_mut() else { return };
         v.unsaved = unsaved;
-        self.list_level(&dir, v);
+        self.list_level(v);
         if v.cooking || v.error.is_some() {
             return;
         }
@@ -946,8 +949,8 @@ impl Engine {
 
     /// The list of `level.toml` as it is now, and the level it says. One
     /// that can't be read leaves the last list and says why.
-    fn list_level(&mut self, dir: &Path, v: &mut crate::level::LevelView) -> Option<ludus_level::Level> {
-        match crate::level::read(dir) {
+    fn list_level(&mut self, v: &mut crate::level::LevelView) -> Option<ludus_level::Level> {
+        match crate::level::read(&self.root, &v.project) {
             Ok((level, things)) => {
                 v.things = things;
                 v.error = None;
@@ -966,7 +969,6 @@ impl Engine {
 
     /// `cargo atrium level` answered: show what it cooked.
     fn level_cooked(&mut self, project: &str, buf: &[u8], s: &mut State) {
-        let dir = self.project_dir(s);
         let on_show = s.view == Main::Level;
         let Some(v) = s.level.as_mut().filter(|v| v.project == project) else { return };
         v.cooking = false;
@@ -975,7 +977,7 @@ impl Engine {
             return;
         }
         // Read again: the file may have changed since the cook was asked for.
-        let Some(level) = self.list_level(&dir, v) else { return };
+        let Some(level) = self.list_level(v) else { return };
         if !on_show {
             return;
         }
@@ -984,16 +986,18 @@ impl Engine {
             return;
         }
         v.picture = crate::level::Picture::Starting;
-        self.level_shown = true;
-        self.tell_level(crate::level::Tell::Show { project: dir, level: Box::new(level) });
+        self.level_asked += 1;
+        self.level_shown = Some(self.level_asked);
+        let of = crate::level::Project { work: self.root.clone(), folder: project.to_string() };
+        self.tell_level(crate::level::Tell::Show { id: self.level_asked, of, level: Box::new(level) });
     }
 
     /// What the level's thread answered; and end the picture when its view
     /// is left.
     fn read_level(&mut self, s: &mut State) {
         use crate::level::{Picture, Told};
-        if self.level_shown && (s.view != Main::Level || s.level.is_none()) {
-            self.level_shown = false;
+        if self.level_shown.is_some() && (s.view != Main::Level || s.level.is_none()) {
+            self.level_shown = None;
             self.tell_level(crate::level::Tell::Close);
             if let Some(v) = s.level.as_mut() {
                 v.picture = Picture::None;
@@ -1006,9 +1010,9 @@ impl Engine {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             };
-            // Said before the thread heard that the view was left.
-            let Some(v) = s.level.as_mut().filter(|_| self.level_shown) else { continue };
-            match told {
+            // Of a picture that was left, or asked for again, since.
+            let Some(v) = s.level.as_mut().filter(|_| self.level_shown == Some(told.id)) else { continue };
+            match told.told {
                 Told::Shown => v.picture = Picture::Shown,
                 Told::Failed(e) => v.picture = Picture::Failed(e),
                 Told::Chose(name) => v.choose(name),
@@ -3478,7 +3482,7 @@ mod tests {
 
     #[test]
     fn a_games_level_is_listed_cooked_and_shown_and_its_thread_heard() {
-        use crate::level::{Link, Picture, Tell, Told};
+        use crate::level::{Answer, Link, Picture, Tell, Told};
         let (d, mut e, mut s) = setup("level");
         let p = d.join("proj/game");
         std::fs::create_dir_all(&p).unwrap();
@@ -3509,11 +3513,11 @@ mod tests {
         // As it answers when it cooked.
         e.level_cooked("game", b"{\"ok\":true,\"said\":\"cooked 1 models\"}\n", &mut s);
         let shown = tells.try_recv().unwrap();
-        assert!(matches!(&shown, Tell::Show { project, level } if *project == p && level.pieces.len() == 1), "{shown:?}");
+        assert!(matches!(&shown, Tell::Show { id: 1, of, level } if of.work.join(&of.folder) == p && level.pieces.len() == 1), "{shown:?}");
         let v = s.level.clone().unwrap();
         assert_eq!((v.picture, v.error), (Picture::Starting, None));
-        answer.send(Told::Shown).unwrap();
-        answer.send(Told::Chose(Some("lamp".into()))).unwrap();
+        answer.send(Answer { id: 1, told: Told::Shown }).unwrap();
+        answer.send(Answer { id: 1, told: Told::Chose(Some("lamp".into())) }).unwrap();
         e.tick(&mut s);
         let v = s.level.clone().unwrap();
         assert_eq!((v.picture, v.chosen.as_deref()), (Picture::Shown, Some("lamp")));
@@ -3526,9 +3530,25 @@ mod tests {
         assert_eq!((s.view, s.caret.0, s.tabs.last().unwrap().rel.as_str()), (Main::Code, 8, "game/level.toml"));
         assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Close]);
         // An answer that was under way when the view was left says nothing.
-        answer.send(Told::Failed("late".into())).unwrap();
+        answer.send(Answer { id: 1, told: Told::Failed("late".into()) }).unwrap();
         e.tick(&mut s);
         assert_eq!(s.level.as_ref().unwrap().picture, Picture::None);
+        // Nor does it once another was asked for: that one answers for itself.
+        s.view = Main::Level;
+        e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
+        assert!(matches!(tells.try_recv(), Ok(Tell::Show { id: 2, .. })));
+        for told in [Told::Shown, Told::Failed("late".into()), Told::Chose(None)] {
+            answer.send(Answer { id: 1, told }).unwrap();
+        }
+        e.tick(&mut s);
+        let v = s.level.clone().unwrap();
+        assert_eq!((v.picture, v.chosen.as_deref()), (Picture::Starting, Some("crate")));
+        answer.send(Answer { id: 2, told: Told::Shown }).unwrap();
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().picture, Picture::Shown);
+        s.view = Main::Code;
+        e.tick(&mut s);
+        assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Close]);
 
         // Unsaved changes are told of; a piece that is gone isn't chosen.
         let doc = e.active_doc().unwrap();

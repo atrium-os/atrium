@@ -1196,8 +1196,10 @@ POLICY
     fi
     if [ "$editor" = 1 ]; then
         # A game's level in Artifex (ludus.md §9.38), as its person opens
-        # it: Artifex installed like any app, the workspace picked in it
-        # before, everything after that by the pointer. The workspace has
+        # it: Artifex installed like any app, everything in it by the
+        # pointer, but for one press this run does not cover: Allow, by
+        # which a person gives Artifex a workspace. What portcullisd writes
+        # on that press (ide.rs) is written here. The workspace has
         # no Rust here: its `cargo` only finds `cargo atrium`, which is the
         # tree's, with the tree's cooker beside it.
         ide=org.atrium.artifex
@@ -1210,6 +1212,9 @@ POLICY
         seal "$tree" "$ide" artifex artifex
         person policy grant "$ide" >"$output/install/$ide-grant.txt" 2>&1 ||
             gate_abort "the person's grant of $ide failed: $(tail -1 "$output/install/$ide-grant.txt")"
+        # What jaild shows of the clipboard and the install sheet to an app
+        # that asks for them: the services make these, and none runs here.
+        install -d -o root -g wheel -m 0755 /atrium/sockets/clipboard /atrium/sockets/opifex-sheet
         person workspace new level --network none >"$output/editor-workspace.txt" 2>&1 || true
         ws=/home/atriumdev/.atrium/workspaces/level
         level=$ws/work/level.toml

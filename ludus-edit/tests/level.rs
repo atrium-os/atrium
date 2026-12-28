@@ -12,7 +12,7 @@ use std::time::Duration;
 use fresco_3d::Assets;
 use ludus::prelude::*;
 use ludus::Index;
-use ludus_edit::{take, Did, Editor};
+use ludus_edit::{Did, Editor, Folder, Taken};
 use ludus_level::Level;
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
@@ -49,6 +49,10 @@ fn source() -> PathBuf {
 
 fn level() -> Level {
     Level::parse(&std::fs::read_to_string(source()).unwrap()).unwrap()
+}
+
+fn take(cooked: &Path, own: &Path) -> Result<Taken, String> {
+    ludus_edit::take(&Folder::open(cooked, [])?, own)
 }
 
 type Colours = Vec<[f32; 4]>;
@@ -258,6 +262,7 @@ fn a_level_is_taken_whole_once_and_nothing_put_in_its_place_is() {
     // Taken again it needs only the index.
     let away = dir.at("away");
     std::fs::rename(cooked.join("assets"), &away).unwrap();
+    std::fs::create_dir(cooked.join("assets")).unwrap();
     take(&cooked, &own).unwrap();
 
     std::fs::remove_dir_all(&own).unwrap();
@@ -282,4 +287,12 @@ fn a_level_is_taken_whole_once_and_nothing_put_in_its_place_is() {
     // A pipe nobody writes to does not hold the editor up.
     refused(&|at| assert!(Command::new("mkfifo").arg(at).status().unwrap().success()), "not a plain file");
     refused(&|at| std::fs::File::create(at).unwrap().set_len((256 << 20) + 1).unwrap(), "too large");
+    // Nor is a folder that is a link, however whole what it leads to is.
+    std::fs::remove_dir_all(&assets).unwrap();
+    symlink(&away, &assets).unwrap();
+    assert!(take(&cooked, &own).err().unwrap().contains("assets"));
+    assert!(Folder::open(&dir.0, ["cooked", "assets"]).is_err());
+    for name in ["", ".", "..", "cooked/assets", "/tmp"] {
+        assert!(Folder::open(&dir.0, [name]).err().unwrap().contains("not a name"), "{name}");
+    }
 }

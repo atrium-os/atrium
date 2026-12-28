@@ -15,14 +15,14 @@ use std::time::Duration;
 use limen::client::Parent;
 use limen::proto::{EmbedId, ParentEvent, WindowToken};
 use ludus::system;
-use ludus_edit::{Did, Editor, Eye};
+use ludus_edit::{Did, Editor, Eye, Folder};
 use ludus_level::{Level, Scale};
 use pergola::slot::{SlotBinder, SlotKey};
 
 /// The file a level is written in.
 pub const SOURCE: &str = "level.toml";
 /// Where `cargo atrium level` puts it, in the project.
-const COOKED: &str = "assets/level";
+const COOKED: [&str; 2] = ["assets", "level"];
 /// The slot the picture is shown in.
 pub const SLOT: SlotKey = 0x6172_7466_6c65_766c;
 /// Between two looks at what the person does over the picture.
@@ -109,9 +109,15 @@ fn numbers(v: [f32; 3]) -> String {
     v.map(number).join(", ")
 }
 
-/// The level of the project in `dir`, and its things for the list.
-pub fn read(dir: &Path) -> Result<(Level, Vec<Thing>), String> {
-    let bytes = ludus_edit::read(&dir.join(SOURCE), ludus_level::MAX_BYTES as u64)?;
+/// A project's folder, `project` beneath the workspace's `work`.
+fn folder(work: &Path, project: &str) -> Result<Folder, String> {
+    Folder::open(work, project.split('/').filter(|name| !name.is_empty()))
+}
+
+/// The level of `project` in `work`, and its things for the list.
+pub fn read(work: &Path, project: &str) -> Result<(Level, Vec<Thing>), String> {
+    let limit = u64::try_from(ludus_level::MAX_BYTES).unwrap_or(u64::MAX);
+    let bytes = folder(work, project)?.read(SOURCE, limit)?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{SOURCE} isn't UTF-8 text"))?;
     let level = Level::parse(&text).map_err(|e| format!("{SOURCE}: {e}"))?;
     let lines: std::collections::HashMap<String, usize> = ludus_level::lines(&text).into_iter().collect();
@@ -150,11 +156,19 @@ pub fn read_cook(buf: &[u8]) -> Result<(), String> {
     }
 }
 
+/// A project: its workspace's `work`, and its folder there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub work: PathBuf,
+    pub folder: String,
+}
+
 /// What the window's side asks of the thread.
 #[derive(Debug, PartialEq)]
 pub enum Tell {
-    /// Show the level cooked in this project, in place of any other.
-    Show { project: PathBuf, level: Box<Level> },
+    /// Show the level cooked in this project, in place of any other. What
+    /// is answered of it bears its `id`.
+    Show { id: u64, of: Project, level: Box<Level> },
     /// The slot's place in the window, in its surface pixels.
     Place(Option<[f32; 4]>),
     Choose(Option<String>),
@@ -166,7 +180,14 @@ pub enum Tell {
     Close,
 }
 
-/// What the thread answers.
+/// What the thread answers, and of which [`Tell::Show`]: a scene can take
+/// long to open, and by then the window may have asked for another.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub id: u64,
+    pub told: Told,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Told {
     Shown,
@@ -178,7 +199,7 @@ pub enum Told {
 /// The window's side of the thread.
 pub struct Link {
     pub tell: Sender<Tell>,
-    pub told: Receiver<Told>,
+    pub told: Receiver<Answer>,
 }
 
 impl Link {
@@ -227,8 +248,14 @@ struct On {
 }
 
 impl On {
-    fn open(window: WindowToken, own: &Path, project: &Path, level: &Level, rect: [f32; 4]) -> Result<Self, String> {
-        let taken = ludus_edit::take(&project.join(COOKED), own)?;
+    fn open(window: WindowToken, own: &Path, of: &Project, level: &Level, rect: [f32; 4]) -> Result<Self, String> {
+        let taken = {
+            let mut cooked = folder(&of.work, &of.folder)?;
+            for name in COOKED {
+                cooked = cooked.folder(name)?;
+            }
+            ludus_edit::take(&cooked, own)?
+        };
         let mut parent = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
         let size = extent(rect);
         let ask = system::Ask { window, assets: Some(&taken.assets), extent: size, scene_limit: SCENE_LIMIT };
@@ -261,13 +288,15 @@ impl On {
 }
 
 /// The thread: until the window's side is gone.
-fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<Told>) {
+fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<Answer>) {
     let mut on: Option<On> = None;
-    let mut wanted: Option<(PathBuf, Box<Level>)> = None;
+    let mut wanted: Option<(u64, Project, Box<Level>)> = None;
+    // The last one asked for that was tried.
+    let mut id = 0;
     let mut rect = None;
     let mut chosen: Option<String> = None;
     // Whose level was seen last, and from where.
-    let mut seen: Option<(PathBuf, Option<Eye>)> = None;
+    let mut seen: Option<(Project, Option<Eye>)> = None;
     loop {
         let mut next = if on.is_some() {
             match tells.recv_timeout(PACE) {
@@ -284,7 +313,7 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
         let mut said = Ok(());
         while let Some(tell) = next {
             match tell {
-                Tell::Show { project, level } => wanted = Some((project, level)),
+                Tell::Show { id, of, level } => wanted = Some((id, of, level)),
                 Tell::Place(to) => {
                     rect = to;
                     if let Some(on) = &mut on {
@@ -315,17 +344,18 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
             next = tells.try_recv().ok();
         }
         // A level waits until its place is known, for the picture's size.
-        if let (Some(at), Some((project, level))) = (rect, wanted.take_if(|_| rect.is_some())) {
+        if let (Some(at), Some((new_id, of, level))) = (rect, wanted.take_if(|_| rect.is_some())) {
             leave(&mut on, &mut seen);
-            said = On::open(window, own, &project, &level, at).and_then(|mut new| {
-                let eye = seen.take().filter(|(of, _)| *of == project).and_then(|(_, eye)| eye);
+            id = new_id;
+            said = On::open(window, own, &of, &level, at).and_then(|mut new| {
+                let eye = seen.take().filter(|(last, _)| *last == of).and_then(|(_, eye)| eye);
                 new.editor.see_from(eye);
                 new.editor.choose(chosen.as_deref());
                 new.place(Some(at))?;
                 new.editor.settle()?;
-                seen = Some((project, eye));
+                seen = Some((of, eye));
                 on = Some(new);
-                let _ = answer.send(Told::Shown);
+                let _ = answer.send(Answer { id, told: Told::Shown });
                 Ok(())
             });
         }
@@ -338,19 +368,19 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
             Ok(did) => {
                 for Did::Chose(name) in did {
                     chosen.clone_from(&name);
-                    let _ = answer.send(Told::Chose(name));
+                    let _ = answer.send(Answer { id, told: Told::Chose(name) });
                 }
             }
             Err(e) => {
                 leave(&mut on, &mut seen);
-                let _ = answer.send(Told::Failed(e));
+                let _ = answer.send(Answer { id, told: Told::Failed(e) });
             }
         }
     }
 }
 
 /// End the picture, keeping where it was seen from.
-fn leave(on: &mut Option<On>, seen: &mut Option<(PathBuf, Option<Eye>)>) {
+fn leave(on: &mut Option<On>, seen: &mut Option<(Project, Option<Eye>)>) {
     if let Some(on) = on.take() {
         if let Some((_, eye)) = seen {
             *eye = on.editor.seen_from();
@@ -372,7 +402,7 @@ mod tests {
         assert!(!has(&d));
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/templates/game/level.toml"), d.join(SOURCE)).unwrap();
         assert!(has(&d));
-        let (level, things) = read(&d).unwrap();
+        let (level, things) = read(&d, "").unwrap();
         assert_eq!(things.len(), level.pieces.len() + level.lights.len());
         let text = std::fs::read_to_string(d.join(SOURCE)).unwrap();
         for t in &things {
@@ -381,16 +411,16 @@ mod tests {
         let ball = things.iter().find(|t| t.name == "ball").unwrap();
         assert_eq!((ball.light, ball.about[0].as_str()), (false, "ball in art/pieces.gltf"));
         std::fs::write(d.join(SOURCE), "format = 1\n[[light]]\nname = \"lamp\"\nat = [1, 2.5, -0.0001]\npower = [60, 60, 60]\nrange = 8\n[[piece]]\nname = \"all\"\nfile = \"a.glb\"\nturn = [0, 45, 0]\nscale = 2\n").unwrap();
-        let (_, things) = read(&d).unwrap();
+        let (_, things) = read(&d, "").unwrap();
         assert_eq!(things, [
             Thing { name: "all".into(), light: false, line: 7, about: vec!["All of a.glb".into(), "At 0, 0, 0".into(), "Turned 0, 45, 0 degrees".into(), "Scale 2".into()] },
             Thing { name: "lamp".into(), light: true, line: 2, about: vec!["Lamp, reaches 8 m".into(), "At 1, 2.5, 0".into(), "60, 60, 60 W".into()] },
         ]);
         std::fs::write(d.join(SOURCE), "format = 1\npieces = 3\n").unwrap();
-        assert!(read(&d).unwrap_err().starts_with("level.toml: "));
+        assert!(read(&d, "").unwrap_err().starts_with("level.toml: "));
         std::fs::remove_file(d.join(SOURCE)).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.join(SOURCE)).unwrap();
-        assert!(!has(&d) && read(&d).is_err());
+        assert!(!has(&d) && read(&d, "").is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -432,18 +462,20 @@ mod tests {
         let d = std::env::temp_dir().join(format!("artifex-level-run-{}", std::process::id()));
         let ((tell, tells), (answer, told)) = (channel(), channel());
         let own = d.join("own");
+        std::fs::create_dir_all(d.join("game/assets/level")).unwrap();
         let thread = std::thread::spawn(move || run([0; 16], &own, &tells, &answer));
         let level = Level::parse("format = 1").unwrap();
-        tell.send(Tell::Show { project: d.join("none"), level: Box::new(level) }).unwrap();
+        tell.send(Tell::Show { id: 7, of: Project { work: d.clone(), folder: "game".into() }, level: Box::new(level) }).unwrap();
         assert!(told.recv_timeout(Duration::from_millis(100)).is_err(), "no place yet");
         tell.send(Tell::Place(Some([0.0, 0.0, 300.0, 200.0]))).unwrap();
         let said = told.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(matches!(&said, Told::Failed(e) if e.contains("scene.ludus")), "{said:?}");
+        assert!(matches!(&said, Answer { id: 7, told: Told::Failed(e) } if e.contains("scene.ludus")), "{said:?}");
         // Once: a level that failed isn't tried again by itself.
         tell.send(Tell::Place(None)).unwrap();
         tell.send(Tell::Place(Some([0.0, 0.0, 300.0, 200.0]))).unwrap();
         assert!(told.recv_timeout(Duration::from_millis(100)).is_err());
         drop(tell);
         thread.join().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

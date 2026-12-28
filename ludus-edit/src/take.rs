@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -61,15 +62,59 @@ fn name(hash: &[u8; 32]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The bytes of a plain file, at most `limit`. A link in its place is not
-/// followed, and nothing a workspace puts there can hold the editor up.
-pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let say = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| say(&e))?;
+/// A folder of a workspace, open. What is read of it is opened beneath it,
+/// one name at a time and no link followed, so nothing the workspace puts
+/// there leads anywhere else.
+pub struct Folder {
+    dir: File,
+    /// For what is said of it.
+    path: PathBuf,
+}
+
+impl Folder {
+    /// The folder `names`, one in the other, beneath `root`, which is the
+    /// system's to choose and may be reached by links.
+    pub fn open<'a>(root: &Path, names: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(root)
+            .map_err(|e| format!("{}: {e}", root.display()))?;
+        names.into_iter().try_fold(Self { dir, path: root.to_path_buf() }, |at, name| at.folder(name))
+    }
+
+    /// The folder `name` in this one.
+    pub fn folder(&self, name: &str) -> Result<Self, String> {
+        Ok(Self { dir: self.at(name, libc::O_DIRECTORY)?, path: self.path.join(name) })
+    }
+
+    fn at(&self, name: &str, flags: i32) -> Result<File, String> {
+        let say = |e: &dyn std::fmt::Display| format!("{}: {e}", self.path.join(name).display());
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(say(&"not a name in a folder"));
+        }
+        let c = std::ffi::CString::new(name).map_err(|e| say(&e))?;
+        let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `dir` is an open descriptor and `c` a C string, and both
+        // outlive the call.
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), c.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(say(&std::io::Error::last_os_error()));
+        }
+        // SAFETY: openat just made this descriptor, and nothing else has it.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// The bytes of the plain file `name` in it, at most `limit`. Nothing
+    /// in that place can hold the reader up.
+    pub fn read(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+        bytes(self.at(name, 0)?, limit).map_err(|e| format!("{}: {e}", self.path.join(name).display()))
+    }
+}
+
+/// The bytes of a plain file, at most `limit`.
+fn bytes(file: File, limit: u64) -> Result<Vec<u8>, String> {
+    let say = |e: &dyn std::fmt::Display| e.to_string();
     if !file.metadata().map_err(|e| say(&e))?.is_file() {
         return Err(say(&"not a plain file"));
     }
@@ -81,7 +126,8 @@ pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Put `bytes` in `dir` under their hash, whole or not at all.
+/// Put `bytes` in `dir` under their hash, whole or not at all. Cut short it
+/// leaves `.half`, which the next [`take`] writes over or removes.
 fn keep(dir: &Path, hash: &[u8; 32], bytes: &[u8]) -> Result<(), String> {
     let (path, half) = (dir.join(name(hash)), dir.join(".half"));
     let say = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -119,12 +165,13 @@ fn cube() -> Result<Vec<u8>, String> {
 /// the hash it is named by, and the worker is only ever given `own`. What
 /// `own` already has is not copied again; what the level does not name is
 /// removed from it.
-pub fn take(cooked: &Path, own: &Path) -> Result<Taken, String> {
+pub fn take(cooked: &Folder, own: &Path) -> Result<Taken, String> {
     let limit = u64::try_from(MAX_INDEX_BYTES).map_err(|e| e.to_string())?;
-    let index = Index::decode(&read(&cooked.join("scene.ludus"), limit)?).map_err(|e| format!("the cooked level: {e}"))?;
+    let index = Index::decode(&cooked.read("scene.ludus", limit)?).map_err(|e| format!("the cooked level: {e}"))?;
     let say = |e: std::io::Error| format!("{}: {e}", own.display());
     std::fs::create_dir_all(own).map_err(say)?;
 
+    let (blobs, mine) = (cooked.folder("assets")?, Folder::open(own, [])?);
     let cube = cube()?;
     let marks = aqueduct::cas::hash(&cube);
     // Clips move a game's figures and are not read by a scene.
@@ -134,24 +181,22 @@ pub fn take(cooked: &Path, own: &Path) -> Result<Taken, String> {
     let mut shapes = std::collections::BTreeMap::new();
     let solid: BTreeSet<&[u8; 32]> = index.geometries.iter().collect();
     for hash in &named {
-        let here = own.join(name(hash));
-        let had = match read(&here, left) {
+        let had = match mine.read(&name(hash), left) {
             Ok(bytes) if aqueduct::cas::verify(&bytes, hash) => Some(bytes),
             _ => None,
         };
         let bytes = match had {
             Some(bytes) => bytes,
             None => {
-                let from = cooked.join("assets").join(name(hash));
-                let bytes = read(&from, left)?;
+                let bytes = blobs.read(&name(hash), left)?;
                 if !aqueduct::cas::verify(&bytes, hash) {
-                    return Err(format!("{}: not what its name says", from.display()));
+                    return Err(format!("{}: not what its name says", blobs.path.join(name(hash)).display()));
                 }
                 keep(own, hash, &bytes)?;
                 bytes
             }
         };
-        left = left.saturating_sub(bytes.len() as u64);
+        left = left.saturating_sub(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         if solid.contains(hash) {
             shapes.insert(*hash, shape(&bytes));
         }

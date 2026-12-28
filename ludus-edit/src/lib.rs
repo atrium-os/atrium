@@ -13,4 +13,4 @@ mod take;
 
 pub use editor::{Did, Editor};
 pub use eye::Eye;
-pub use take::{read, take, Bounds, Taken};
+pub use take::{take, Folder, Bounds, Taken};
