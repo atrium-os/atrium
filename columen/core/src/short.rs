@@ -138,6 +138,14 @@ pub struct Short {
     between: Between,
 }
 
+impl Short {
+    /// Whether it is an answer and the receive after it, not a call.
+    #[must_use]
+    pub const fn answers(&self) -> bool {
+        matches!(self.between, Between::Answer { .. })
+    }
+}
+
 impl<M: Mem> Kernel<M> {
     fn at(&self, t: Thread, n: u64) -> Result<u64, Fault> {
         self.mem.load(t.body.word(n).ok_or(Fault::Corrupt(t.body))?)

@@ -92,7 +92,21 @@ impl<C: Cpu> Enters for Machine<C> {
     fn answered(&self) -> u64 {
         Machine::answered(self)
     }
+    #[cfg(feature = "measure")]
+    fn went_short(&mut self, went: Result<&Short, NotShort>) {
+        self.went(match went {
+            Ok(call) => usize::from(call.answers()),
+            Err(why) => NotShort::ALL
+                .iter()
+                .position(|w| *w == why)
+                .map_or(columen_hal::x86_64::WAYS, |n| n.saturating_add(2)),
+        });
+    }
 }
+
+/// Every way a call or an answer goes has its place.
+#[cfg(feature = "measure")]
+const _: () = assert!(NotShort::COUNT + 2 == columen_hal::x86_64::WAYS);
 
 /// Why a thread cannot go on as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1240,6 +1254,8 @@ pub fn entered<M: Mem, H: Enters>(
 /// (core spec §4v): `false`, with nothing changed, if this trap is
 /// neither, and the general path makes it. A `true` leaves the core
 /// with the thread that was called or answered.
+// Its frame is its own: the general path is asked after it, not in it.
+#[inline(never)]
 fn short<M: Mem, H: Enters>(
     k: &mut Kernel<M>,
     hw: &mut H,
