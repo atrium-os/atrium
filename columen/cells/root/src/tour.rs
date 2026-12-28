@@ -1685,11 +1685,20 @@ fn giving<G: Gate>(
         said.why(e);
     }
     said.check("only-who-is-chosen-is-in-front", chosen == Ok(true));
-    let by_app = by_app(root, bench, (&it, milli), &soon);
-    if let Err(e) = &by_app {
+    let first = by_app(root, bench, (&it, milli, false), &soon);
+    if let Err(e) = &first {
         said.why(e);
     }
-    said.check("an-app-has-one-share", by_app == Ok(true));
+    said.check(
+        "an-app-has-one-share",
+        first.is_ok_and(|part| (440..=560).contains(&part)),
+    );
+    // Only said, and not judged yet: a slice that ends while a server
+    // works on it costs its thread no turn (scheduler's note §26). It is
+    // to be 250 of 1000 when the kernel sees to that.
+    if let Err(e) = by_app(root, bench, (&it, milli, true), &soon) {
+        said.why(&e);
+    }
 
     // A deadline beside this task, which works without a pause at the
     // level of the programs that share, and calls the loader.
@@ -2118,14 +2127,22 @@ fn chosen<G: Gate>(
 /// Three cells of one app and one of another, all of which always have
 /// work, on one core: a half for each app, and not three quarters and
 /// one (scheduler's note §25). What each ran is the kernel's own count.
+///
+/// Or, with `calls`, four apps with a cell each, of which the first calls
+/// the loader without a pause: a quarter for each. Answers what the first
+/// had, in 1000.
 fn by_app<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
-    (it, milli): (&Scheduler, u64),
+    (it, milli, calls): (&Scheduler, u64, bool),
     soon: impl Fn() -> u64,
-) -> Result<bool, Error> {
+) -> Result<u64, Error> {
     /// The cells: the first is an app, the others are the other.
     const CELLS: [u64; 4] = [31, 32, 33, 34];
+    /// The first as an asker of the loader's, and what the probe calls
+    /// a loader it is to call over and over.
+    const CALLER: u64 = 78;
+    const PESTER: u64 = 2;
     let (k, here) = (root.k, root.own.core);
     let ask = Rights::WRITE.union(Rights::GRANT);
     let slice = milli.saturating_mul(4);
@@ -2139,8 +2156,9 @@ fn by_app<G: Gate>(
         let number = numbers.give().ok_or(Error::NoSlot)?;
         Ok::<u64, Error>(Asks::of_cell(number, manifest).badge())
     };
-    let [one, many] = [app(1)?, app(3)?];
-    let mut mine = [None; 12];
+    let (one, many) = (app(1)?, app(3)?);
+    let each = [one, app(1)?, app(1)?, app(1)?];
+    let mut mine = [None; 13];
     let mut free = mine.iter_mut();
     let mut take = |root: &mut Root<'_, Noted<G>>| {
         let (slot, at) = root.slots.take().ok_or(Error::NoSlot)?;
@@ -2149,9 +2167,13 @@ fn by_app<G: Gate>(
     };
     let (mut times, mut ways) = ([None; 4], [None; 4]);
     let nobody: Cap<Endpoint> = bench.memory.make(&k, &mut root.slots, 0)?;
+    let (caller, caller_at) = take(root)?;
+    let loader = bench.loader.endpoint.slot();
+    root.own.root.mint(&k, loader, caller, ask, CALLER)?;
     let to = times.iter_mut().zip(&mut ways);
-    for (cell, (time, its)) in CELLS.into_iter().zip(to) {
-        let badge = if cell == CELLS[0] { one } else { many };
+    for ((cell, alone), (time, its)) in CELLS.into_iter().zip(each).zip(to) {
+        let first = cell == CELLS[0];
+        let badge = if first || calls { alone } else { many };
         let (way, way_at) = take(root)?;
         let scheduler = it.endpoint.slot();
         root.own.root.mint(&k, scheduler, way, ask, badge)?;
@@ -2168,18 +2190,24 @@ fn by_app<G: Gate>(
             .root
             .mint(&k, root.endpoint.slot(), parent, ask, cell)?;
         // A way it has no use for: that makes it the plain probe.
-        let service = (Given::Service, 1, nobody.slot(), Rights::WRITE);
+        let service = if calls && first {
+            (Given::Service, PESTER, caller_at, Rights::WRITE)
+        } else {
+            (Given::Service, 1, nobody.slot(), Rights::WRITE)
+        };
         let started = bench.start_with(root, cell, service, Cap::at(parent_at), &soon);
         started.map_err(not)?;
     }
     let mut heard = root.next(None, soon());
-    for n in 1..=CELLS.len() {
+    // The one that calls says nothing itself.
+    let say = CELLS.len().saturating_sub(usize::from(calls));
+    for n in 1..=say {
         let said =
             matches!(&heard, Ok(Event::Called(m)) if m.label == 1 && CELLS.contains(&m.badge));
         if !said {
             return Err(Error::BadAnswer(1));
         }
-        let until = if n == CELLS.len() {
+        let until = if n == say {
             NO_WAIT.saturating_add(1)
         } else {
             soon()
@@ -2212,7 +2240,12 @@ fn by_app<G: Gate>(
     }
     let all: u64 = parts.iter().fold(0, |sum, part| sum.saturating_add(*part));
     let of = |part: u64| part.saturating_mul(1000).checked_div(all).unwrap_or(0);
-    let line = Line::new().text("root by app").hex(of(parts[0]));
+    let what = if calls {
+        "root by caller"
+    } else {
+        "root by app"
+    };
+    let line = Line::new().text(what).hex(of(parts[0]));
     let line = line.hex(of(parts[1])).hex(of(parts[2])).hex(of(parts[3]));
     let line = line.text(" of 3e8");
     let state = ways[0].ok_or(Error::NoSlot)?.state(&k, here, soon());
@@ -2222,6 +2255,9 @@ fn by_app<G: Gate>(
         bench.loader.asker.end(&k, cell, &soon).map_err(not)?;
         let way = way.ok_or(Error::NoSlot)?;
         way.end(&k, cell, &soon).map_err(no_time)?;
+    }
+    if calls {
+        Asker(Cap::at(caller_at)).end(&k, 1, &soon).map_err(not)?;
     }
     for slot in mine.into_iter().flatten() {
         // The copies of the times went with the times.
@@ -2235,7 +2271,11 @@ fn by_app<G: Gate>(
     root.slots.give_back(nobody.slot().index());
     // All else on the core, and most of it was theirs.
     let whole = all > milli.saturating_mul(600);
-    Ok(whole && (440..=560).contains(&of(parts[0])))
+    if whole {
+        Ok(of(parts[0]))
+    } else {
+        Err(Error::BadAnswer(all))
+    }
 }
 
 /// An error of the scheduler's client as one of the runtime's.

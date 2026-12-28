@@ -1119,3 +1119,19 @@ twelve calls of a look); the random tests with 3000 seeds each, every time. **On
 More seeds first showed a promise to a deadline that did not hold, also with the code on `main`. It was the test: it counted a time whose level the kernel had refused, which was answered with `Failed` and which nobody has.
 
 **Owed:** how long the longest step takes on a real processor, and whether the reserve holds it (in the software machine it ran dry 5 to 24 times in a boot, 3 to 5 without the looks); C-SC-18 with its figure by asker.
+
+## 26. Who calls a server keeps the core (found 2026-12-28, open, waits for the kernel)
+
+Found while counting C-SC-18. A shared time has as much budget as period, so the kernel fills its slice again at once when it ends. If that
+happens while a server works on the time, the server goes to the end of its own level, where it is alone, and goes on; and its answer puts the caller
+in front again, since it "goes on with the turn". So the turn passes only when a slice happens to end while the caller itself runs, and a thread
+that calls a server without a pause keeps the core for many slices. §25 does not correct it: its yardstick is the thread with the most turns on the core, and that is then the caller.
+
+**Measured** in the software machine at `8cb51b3b5`: four apps with a thread and a 4 ms slice each, of which one calls the loader without a pause and three only compute. By the kernel's
+count the caller had 762 to 879 of 1000 in seven boots, where 250 is fair, and each of the others 36 to 86. At one level with slices of 500 ms another thread
+waited up to 16 s for its turn. The loader's reserve was not used at all: with whole slices the caller pays for the server's work and only keeps the turn, so the unpaid step of C-SC-18 does not arise here.
+
+**The way out is the kernel's** (agreed with the kernel thread, being built): when a budget ends, every thread that waits in a call with that time joins the end of its level when it
+goes on. The server still finishes on the new slice, and nobody's reserve pays. A period a little longer than the slice would also pass the turn on, but would put every cut call on the servers' reserves; not done.
+
+**The boot says it** (`root by caller`) and does not judge it yet. When the kernel's change is in, it becomes a check: 250 of 1000 for the caller.
