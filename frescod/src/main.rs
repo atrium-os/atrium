@@ -1977,63 +1977,65 @@ pub(crate) fn fenestra_uids() -> std::io::Result<Vec<u32>> {
     }
 }
 
-/// How long a frame of the single-process mode waits for clients to finish
-/// theirs. A client that never does costs every frame this much, so the
-/// screen is slow then, not stopped (split mode has no such wait).
-const WHOLE_FRAME_WAIT: Duration = Duration::from_secs(1);
+/// The last whole frame of each window drawn from the live scene (single-process
+/// mode), by window id, with its owner: an id used again by another client
+/// never shows the first one's.
+#[derive(Default)]
+struct WholeFrames(HashMap<u32, (u32, u32, WindowFrame)>);
 
-/// The scene lock, taken while none of `ids` is between FRAME_BEGIN and
-/// FRAME_END, or after `wait`. In that span a window's old scene is cleared
-/// and its new one incomplete: drawn then, the window is blank or half there.
-/// Split mode's renderers skip such a window and frescod keeps its last frame;
-/// here windows are drawn from the live scene, so the draw waits instead.
-fn lock_at_whole_frames<'a>(frontend: &'a Mutex<EnvelopeFrontend>, ids: &[u32], wait: Duration) -> std::sync::MutexGuard<'a, EnvelopeFrontend> {
-    let until = Instant::now() + wait;
-    loop {
-        let fe = frontend.lock().unwrap();
-        let part = ids.iter().any(|id| fe.window_state(*id).is_some_and(|s| s.in_frame));
-        if !part || Instant::now() >= until {
-            return fe;
+impl WholeFrames {
+    /// What to draw for `id` now. Between a client's FRAME_BEGIN and FRAME_END
+    /// its old scene is cleared and its new one incomplete, so the window keeps
+    /// its last whole frame, or is left out if it has none. Nothing waits: a
+    /// client that never ends its frame holds up only its own window.
+    fn pick(&mut self, id: u32, owner: (u32, u32), in_frame: bool, packed: impl FnOnce() -> Option<WindowFrame>) -> Option<WindowFrame> {
+        if in_frame {
+            return self.0.get(&id).filter(|(c, u, _)| (*c, *u) == owner).map(|(.., w)| w.clone());
         }
-        drop(fe);
-        std::thread::sleep(Duration::from_millis(1));
+        let w = packed();
+        match &w {
+            Some(w) => drop(self.0.insert(id, (owner.0, owner.1, w.clone()))),
+            None => drop(self.0.remove(&id)),
+        }
+        w
+    }
+
+    /// Windows that are gone or hidden keep nothing.
+    fn retain(&mut self, shown: &[u32]) {
+        self.0.retain(|id, _| shown.contains(id));
     }
 }
+
+static WHOLE_FRAMES: std::sync::LazyLock<Mutex<WholeFrames>> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
 mod whole_frame_tests {
     use super::*;
-    use aqueduct::{Message, MessageKind};
-    use fresco_protocol::{control, encode, SceneFrameBeginPayload, SceneFrameEndPayload};
+
+    fn at(w: u32) -> Option<WindowFrame> {
+        Some(WindowFrame { id: 1, size: (w, 1), ..Default::default() })
+    }
+    fn width(w: Option<WindowFrame>) -> Option<u32> {
+        w.map(|w| w.size.0)
+    }
 
     #[test]
-    fn a_draw_waits_for_the_end_of_a_client_s_frame_and_not_for_ever() {
-        let scene = Arc::new(Mutex::new(SceneGraph::new()));
-        let slots = Arc::new(Mutex::new(SlotTable::new()));
-        let comp = Arc::new(Mutex::new(Compositor::new_with_window0(scene, slots)));
-        let cas = Arc::new(Mutex::new(CasStore::new()));
-        let fe = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp)));
-        let send = |fe: &Mutex<EnvelopeFrontend>, op, payload| {
-            let m = Message { opcode_class: fresco_protocol::CLASS_DISPLAY, op, flags: 0, kind: MessageKind::Request, payload };
-            fe.lock().unwrap().dispatch(&m, 1).unwrap();
-        };
-        send(&fe, control::OP_SCENE_FRAME_BEGIN, encode(&SceneFrameBeginPayload::default()).unwrap());
-        // Never ended: drawn as it is, after the wait.
-        let t = Instant::now();
-        assert!(lock_at_whole_frames(&fe, &[0], Duration::from_millis(60)).window_state(0).unwrap().in_frame);
-        assert!(t.elapsed() >= Duration::from_millis(60));
-        // Another window's half frame holds nothing up.
-        let t = Instant::now();
-        drop(lock_at_whole_frames(&fe, &[7], Duration::from_secs(20)));
-        assert!(t.elapsed() < Duration::from_secs(10));
-        // Ended meanwhile: the draw sees the whole frame.
-        let fe2 = fe.clone();
-        let h = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            send(&fe2, control::OP_SCENE_FRAME_END, encode(&SceneFrameEndPayload::default()).unwrap());
-        });
-        assert!(!lock_at_whole_frames(&fe, &[0], Duration::from_secs(20)).window_state(0).unwrap().in_frame);
-        h.join().unwrap();
+    fn a_window_in_mid_frame_keeps_its_last_and_holds_up_no_other() {
+        let mut f = WholeFrames::default();
+        let never = || -> Option<WindowFrame> { panic!("half a frame was packed") };
+        // Window 2 opens a frame before it ever ended one, and never ends it.
+        assert_eq!(width(f.pick(2, (2, 60), true, never)), None);
+        for n in 1..=50 {
+            assert_eq!(width(f.pick(1, (1, 50), false, || at(n))), Some(n), "the other window's every frame is drawn");
+            assert_eq!(width(f.pick(2, (2, 60), true, never)), None);
+        }
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), Some(50));
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), Some(50), "again, as long as it takes");
+        // The id is another client's, or another uid's, now.
+        assert_eq!(width(f.pick(1, (3, 50), true, never)), None);
+        assert_eq!(width(f.pick(1, (1, 51), true, never)), None);
+        f.retain(&[2]);
+        assert_eq!(width(f.pick(1, (1, 50), true, never)), None, "a window that went away keeps nothing");
     }
 }
 
@@ -2095,15 +2097,13 @@ pub(crate) fn render_one_frame(
     let promote = renderer.takes_pixels();
     /* Clients' socket threads wait on this lock to apply their ops, so
      * how long packing holds it is how long frescod stops reading them. */
-    let fe = if split.is_none() {
-        let ids: Vec<u32> = layers.iter().map(|(id, ..)| *id).collect();
-        lock_at_whole_frames(frontend, &ids, WHOLE_FRAME_WAIT)
-    } else {
-        frontend.lock().unwrap()
-    };
+    let owners: HashMap<u32, (u32, u32)> = comp.lock().unwrap().windows.iter()
+        .map(|(&id, w)| (u32::from(id), (w.owner, w.owner_uid))).collect();
+    let mut whole = WHOLE_FRAMES.lock().unwrap();
+    whole.retain(&layers.iter().map(|(id, ..)| *id).collect::<Vec<_>>());
     let t_pack = Instant::now();
     {
-        let mut fe = fe;
+        let mut fe = frontend.lock().unwrap();
         /* Declarative animations (pergola.md §4.2) to this frame's time:
          * while any runs, the loop draws again at the next frame. */
         let now = video::monotonic_ns();
@@ -2118,13 +2118,14 @@ pub(crate) fn render_one_frame(
                 w.pos = *pos;
                 Some((commit, w))
             } else {
+                let in_frame = fe.window_state(*win_id).is_some_and(|s| s.in_frame);
                 let commit = fe.window_state(*win_id).filter(|s| !s.in_frame && s.track_presentation).map_or(0, |s| s.committed_frames);
-                let w = if promote {
-                    pack::window_frame_promoted(&fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
+                let w = whole.pick(*win_id, owners.get(win_id).copied().unwrap_or_default(), in_frame, || if promote {
+                    pack::window_frame_promoted(fe, *win_id, *pos, *size, &renderer.sprite_keep(*win_id))
                 } else {
-                    pack::window_frame(&fe, *win_id, *pos, *size)
-                };
-                w.map(|w| (commit, w))
+                    pack::window_frame(fe, *win_id, *pos, *size)
+                });
+                w.map(|mut w| { w.pos = *pos; (commit, w) })
             };
             if let Some((commit, w)) = drawing {
                 if let Some(&(token, presented)) = guards.get(win_id) {

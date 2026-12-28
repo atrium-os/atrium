@@ -135,7 +135,14 @@ check "its manifest asks for the plain windows class, fresco, the font library r
 # One frame of the screen, as frescod composed it, to out-dir/screen-NAME.png.
 shot() { sleep "${2:-2}"; got "openssl base64 -A -in $P/gui/screen.png" | python3 -I -c 'import sys,base64; open(sys.argv[1],"wb").write(base64.b64decode(sys.stdin.read()))' "$W/screen-$1.png"; }
 # Input through frescod's injector: one line per event.
-inject() { for l in "$@"; do printf '%s\n' "$l"; done > "$W/inject.txt"; "$V" "nc -U -w 2 $P/gui/inject.sock" < "$W/inject.txt" >/dev/null 2>&1; }
+# ssh's own failure (255: a busy guest) means nothing was sent: send it again.
+inject() {
+    for l in "$@"; do printf '%s\n' "$l"; done > "$W/inject.txt"
+    for try in 1 2 3; do
+        "$V" "nc -U -w 2 $P/gui/inject.sock" < "$W/inject.txt" >/dev/null 2>&1; [ $? = 255 ] || return 0
+    done
+    echo "    lost input: $*"
+}
 click() { inject "MOVE $1 $2" "BTN 1 1" "BTN 1 0"; }
 key() { inject "KEY $1 1 ${2:-0}" "KEY $1 0 ${2:-0}"; }
 # pixels X Y W H R G B TOL: how many pixels of that colour the box holds.
