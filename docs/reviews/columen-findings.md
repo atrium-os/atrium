@@ -7172,3 +7172,26 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   once for good, a thread that traps has one, and no world has a second address space with a
   page to register. Owed.
 
+### The bound on what an overrun costs, and cheaper entries (2026-12-28, not reviewed)
+
+- **C-B-14 (Medium, the reviewer's and the cells' thread's), built:** what is run past a budget
+  came off the next ones whatever it was, so a pause of the host's in a deadline thread's turn
+  kept that thread off its core for about three times the pause. One overrun is owed 150 µs at
+  most now; the rest is counted (`Kernel::forgiven`, one count for each core, in the boot test's lines) and
+  owed by nobody. The bound is on one overrun and not on the sum, since two cores can count
+  on one context for a moment. The model has the same rule (`State::owe_at_most`), every
+  third world of the budgets' walk runs with a bound of nought to three counts, and two
+  tests with fixed steps cover a pause and two cores that both run over. Six plants (no bound,
+  half of it, a bound on the sum, nothing counted, all counted, the boot sets none): all
+  found. **What it gives away:** a thread that makes a call longer than the bound as its
+  budget ends has the difference for nothing. The longest hold measured is 0.1 ms.
+  In the software machine, where the kernel is some twenty times slower, that happens all
+  the time, and shares measured there are looser than they were.
+- **C-P-1 (performance, the cells' thread's measurement):** where 48 µs of a switch went, and
+  what was done about it, is in the hardware layer spec, §10zl. `Ram` keeps the range of
+  the last access; it is only ever a range of the free list, which does not change, and an
+  answer of no is never taken from it.
+- **Of the build:** the ordinary kernel image, the one without tests, was over a frame bound
+  since before 6966c1c7f, and nothing built it. The bound for `_start` is 44 KiB now and the
+  boot test builds that image too. The state the cores share is held to its pages when the image
+  is built; one that outgrew them was found only as an image with its start code gone.

@@ -1512,6 +1512,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         Ok(())
     }
 
+    /// [`State::owe_at_most`] of the state.
+    pub const fn owe_at_most(&mut self, counts: u64) {
+        self.caps.owe_at_most(counts);
+    }
+
     /// The capability state.
     #[must_use]
     pub const fn caps(&self) -> &State<O, CN> {

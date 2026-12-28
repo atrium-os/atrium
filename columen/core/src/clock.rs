@@ -302,6 +302,31 @@ impl<M: Mem> Kernel<M> {
         self.block_word(self.block(core)?, cb::OVERRUN)
     }
 
+    /// From here on what one run past a budget adds to what is owed
+    /// is `counts` at most: the longest the kernel itself keeps a
+    /// core from ending a budget in time. What is more was no work of
+    /// the thread's, which had no way to make it: a hypervisor or
+    /// the firmware had the processor (review finding C-B-14). It is
+    /// counted ([`Kernel::forgiven`]) and nobody pays it back.
+    pub const fn owe_at_most(&mut self, counts: u64) {
+        self.most_owed = counts;
+    }
+
+    /// The bound set by [`Kernel::owe_at_most`]: none to begin with.
+    #[must_use]
+    pub const fn most_owed(&self) -> u64 {
+        self.most_owed
+    }
+
+    /// The counts run past the budgets of the SchedContexts whose
+    /// core this is that nobody owes ([`Kernel::owe_at_most`]).
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn forgiven(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::FORGIVEN)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -883,7 +908,8 @@ impl<M: Mem> Kernel<M> {
     /// A core ran a thread for `used` counts on the SchedContext it
     /// read when it took the thread, whatever the thread is bound to
     /// by now (review finding C-B-2). The counts are taken from what
-    /// is left of the budget, and what is more than that is owed.
+    /// is left of the budget, and what is more than that is owed, up
+    /// to a bound ([`Kernel::owe_at_most`]).
     /// Returns whether the budget has ended,
     /// and the thread is to leave the core. If the period has ended
     /// as well the budget is filled; otherwise the context is
@@ -908,9 +934,14 @@ impl<M: Mem> Kernel<M> {
         self.sched_store(s, sched::LEFT, left)?;
         let over = used.saturating_sub(had);
         if over != 0 {
-            let owes = self.sched_load(s, sched::OWES)?.saturating_add(over);
+            let owed = over.min(self.most_owed);
+            let owes = self.sched_load(s, sched::OWES)?.saturating_add(owed);
             self.sched_store(s, sched::OWES, owes)?;
             let own = self.block(s.sched_core(&self.mem)?)?;
+            let gone = self
+                .block_word(own, cb::FORGIVEN)?
+                .saturating_add(over.saturating_sub(owed));
+            self.set_block_word(own, cb::FORGIVEN, gone)?;
             if over > self.block_word(own, cb::OVERRUN)? {
                 self.set_block_word(own, cb::OVERRUN, over)?;
             }

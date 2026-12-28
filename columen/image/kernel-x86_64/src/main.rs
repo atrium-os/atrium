@@ -199,6 +199,9 @@ const _: () = assert!(!columen_core::FREE_DISPATCH);
 /// The pages the boot is asked for: for what all cores share, and
 /// for each core's own state.
 const SHARED_PAGES: u64 = 4;
+// One that outgrows its pages is refused as the kernel boots; here it
+// does not build.
+const _: () = assert!(size_of::<Shared>() <= 4 * 4096);
 const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
 /// Of a core's pages, the first are for what it is started with,
 /// the rest for its own state.
@@ -224,6 +227,10 @@ struct Shared {
     /// way out.
     #[cfg(feature = "test")]
     kinds: [[u64; 5]; 8],
+    /// By the trap's number: how many went on to another thread, the
+    /// sum of the kernel proper for them, and the least of one.
+    #[cfg(feature = "test")]
+    traps: [[u64; 3]; 7],
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -1665,6 +1672,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 measured: test::Measured::NONE,
                 #[cfg(feature = "test")]
                 kinds: [[0; 5]; 8],
+                #[cfg(feature = "test")]
+                traps: [[0, 0, u64::MAX]; 7],
             }),
         )
     };
@@ -2341,12 +2350,21 @@ fn user(
             Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) => 4,
             _ => 6,
         };
+        let kernel = done_at.wrapping_sub(asked_at);
+        if base == 0 && runs != ran_before {
+            let number = usize::try_from(asked_for(columen_abi::x86_64::TRAP)).unwrap_or(0);
+            if let Some([count, sum, least]) = shared.traps.get_mut(number) {
+                *count = count.wrapping_add(1);
+                *sum = sum.wrapping_add(kernel);
+                *least = kernel.min(*least);
+            }
+        }
         let out = local.hw.cpu().time();
         let parts = [
             1,
             since.wrapping_sub(came),
             asked_at.wrapping_sub(since),
-            done_at.wrapping_sub(asked_at),
+            kernel,
             out.wrapping_sub(done_at),
         ];
         if let Some(sums) = shared.kinds.get_mut(base + usize::from(runs != ran_before)) {
@@ -2452,7 +2470,18 @@ fn finish(local: &mut Local) -> ! {
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
     #[cfg(feature = "test")]
-    let kinds = local.lock().ok().map(|shared| shared.kinds);
+    let kinds = local.lock().ok().map(|shared| (shared.kinds, shared.traps));
+    // What was run past budgets and is owed by nobody, on all cores,
+    // and the most of one such run that is owed.
+    #[cfg(feature = "test")]
+    let forgiven = local.lock().ok().map(|shared| {
+        let k = &shared.booted.kernel;
+        let cores = u32::try_from(local.facts.processors).unwrap_or(0);
+        let sum = (0..cores).fold(0u64, |sum, core| {
+            sum.saturating_add(k.forgiven(core).unwrap_or(u64::MAX))
+        });
+        (sum, k.most_owed())
+    });
     // How many calls met a server of a lower level than their own.
     #[cfg(feature = "test")]
     let below = local
@@ -2503,7 +2532,8 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
-        for (name, k) in KINDS.iter().zip(kinds.unwrap_or([[0; 5]; 8])) {
+        let (kinds, traps) = kinds.unwrap_or(([[0; 5]; 8], [[0; 3]; 7]));
+        for (name, k) in KINDS.iter().zip(kinds) {
             let each = |sum: u64| sum.checked_div(k[0]).unwrap_or(0);
             serial.text("columen: TEST entries: ");
             serial.text(name);
@@ -2517,6 +2547,17 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(what);
                 serial.decimal(n);
             }
+            serial.text("\n");
+        }
+        for (number, [count, sum, least]) in (0u64..).zip(traps).filter(|(_, t)| t[0] != 0) {
+            serial.text("columen: TEST traps to another thread: number ");
+            serial.decimal(number);
+            serial.text(", count ");
+            serial.decimal(count);
+            serial.text(", kernel ");
+            serial.decimal(sum.checked_div(count).unwrap_or(0));
+            serial.text(" on average, the least ");
+            serial.decimal(least);
             serial.text("\n");
         }
         serial.text("columen: TEST the kernel's lock was held for at most ");
@@ -2610,6 +2651,13 @@ fn finish(local: &mut Local) -> ! {
             serial.text("columen: TEST a budget was run past its end by ");
             serial.decimal(late.1);
             serial.text(" counts at most\n");
+            if let Some((gone, most)) = forgiven {
+                serial.text("columen: TEST of what budgets were run past their ends, ");
+                serial.decimal(gone);
+                serial.text(" counts are owed by nobody, and ");
+                serial.decimal(most);
+                serial.text(" at most of one run\n");
+            }
             serial.text("columen: TEST ");
             serial.decimal(early);
             serial.text(" interrupts of a timer came before the count it was set for, by ");

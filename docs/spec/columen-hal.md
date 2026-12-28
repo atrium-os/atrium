@@ -4912,6 +4912,37 @@ step of its own (`Step::SetPriority`, `first.rs`).
 as `Thread.ReadFaults` does. The order at an endpoint and the start of a period are the
 core's alone: nothing here changed for them.
 
+### 10zl. As built (what a switch costs, 2026-12-28)
+
+The cells' thread measured 48 µs for a call and its answer between two cells on one core,
+where FreeBSD's switch takes 13. A test image now times every entry from a program by its
+kind and by whether the core goes on with another thread: the wait for the lock, the way in,
+the kernel proper, the way out; and traps that switch by their number, with the least of
+each. The boot prints it (`columen: TEST entries:`, `TEST traps to another thread:`).
+
+Under KVM on a Ryzen 9 9900X (4.4 GHz, load below 1), means over the cells' boot test:
+
+| entry | kernel proper | all the rest |
+|---|---|---|
+| a trap, back to the same thread | 4.6 µs | 0.3 µs |
+| a trap, on to another thread | 24.5 µs | 0.9 µs |
+| the timer, on to another thread | 14.6 µs | 1.1 µs |
+
+- **The barrier at a change of cell** (IBPB, §3) takes 0.15 µs itself and about 5 µs
+  altogether: the kernel's code after it runs with nothing predicted (85,800 counts a
+  switching trap without it, 108,000 with it). It stays: it is what keeps one cell from
+  steering another's speculation. Less code between two barriers makes it cheaper.
+- **The rest was the kernel's own work done again and again.** One yield made 1,200 checked
+  accesses to kernel memory and verified 94 headers, most of them the same few. Changed,
+  with no rule given up: `Ram` looks first at the free range the last access was in, and
+  searches the list only when the bytes are not in it (the search was 40% of all
+  instructions); a body's address and its object's kind are read from their one word once;
+  readiness finds the thread's SchedContext once and not three times; small functions are
+  marked to be inlined. A call and its answer went from 531,000 instructions to 224,000 in the
+  host's test rig, and in the cells' boot test in the software machine a switching trap
+  from 399,000 counts to 206,000. Optimising for speed (`opt-level` 3) gave 2% and frames
+  over the bound: not taken.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

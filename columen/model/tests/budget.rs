@@ -333,6 +333,31 @@ fn what_is_run_past_a_budget_comes_off_the_next_ones() {
     w.s.check().unwrap();
 }
 
+/// The processor was somebody else's in the middle of a budget: the
+/// thread pays back no more than the bound, and has the next period
+/// (review finding C-B-14). Up to the bound everything is owed.
+#[test]
+fn a_stall_costs_no_more_than_the_period_it_falls_in() {
+    let mut w = world();
+    let s = w.time(0);
+    w.s.owe_at_most(3);
+    w.configure(0, 10, 40, 0).unwrap();
+    for (from, ran, owed) in [(0, 13, 3), (40, 35, 3), (80, 9, 2)] {
+        let before = w.s.forgiven();
+        let had = w.s.left_of(s).unwrap();
+        w.s.begins(w.t[0]).unwrap();
+        w.s.advance(from + ran).unwrap();
+        assert_eq!(w.s.charge(w.t[0], ran), Ok(true));
+        assert_eq!(w.s.owes(s), Some(owed));
+        assert_eq!(w.s.forgiven() - before, ran - had - owed);
+        w.s.advance(from + 40).unwrap();
+        assert_eq!(w.s.expire(0), Ok(1));
+        assert_eq!(w.s.left_of(s), Some(10 - owed));
+        w.s.check().unwrap();
+    }
+    assert_eq!(w.s.forgiven(), 25);
+}
+
 /// Other words given after a period has ended and before anything
 /// looked at the timer: what was owed is owed.
 #[test]

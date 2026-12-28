@@ -3241,13 +3241,21 @@ it is built; §8.1's timer is what it runs on.
    seconds to come to its first receive). And between the starts of
    any two periods no more is run than a budget for each and one overrun, however often
    the thread is overrun. `Configure` with other words forgives nothing of it; taking the
-   time (a budget of nought) does. Time a hypervisor or a trap below the kernel takes from
-   the processor counts as run, since the kernel cannot tell it apart, and is then paid
-   back in the same way. What an interrupt costs, from its entry on, is in nobody's budget
+   time (a budget of nought) does.
+   **One overrun is owed up to 150 µs, and the rest by nobody** (review finding C-B-14). A
+   thread that calls the kernel as its budget ends runs over by the kernel's longest
+   hold at most (0.1 ms measured under KVM); the kernel boots with a bound above that. What
+   is longer was no work of the thread's: a hypervisor or the firmware had the processor.
+   Until 2026-12-28 that was paid back too, and a pause of 3 ms in the turn of a thread with
+   1 ms of every 4 kept it off its core for three periods more. Now a pause costs at most the
+   rest of the period it falls in, and the one after is shorter by the bound. The kernel
+   counts for each core what nobody owed. `Consumed` has all of it, since it was run. Where a
+   machine's kernel holds a core for longer than the bound, a thread can have the difference
+   for nothing, once a period; the bound is to be raised there. What an interrupt costs, from its entry on, is in nobody's budget
    (§8.3) and so in nobody's debt.
    **What this guarantees** (review finding C-B-12): with H the longest time a budget is
    overrun by on a machine, a budget of at least 2 H never loses a whole period, and its
-   thread has at least the budget less H in each. Below 2 H one overrun can cost a whole
+   thread has at least the budget less H in each. H is never more than the bound of 3a. Below 2 H one overrun can cost a whole
    period, also more than was run too long: the thread then runs in every other period
    only. The kernel does not refuse such a budget, as H is measured and not known; the
    scheduler that gives budgets out does.

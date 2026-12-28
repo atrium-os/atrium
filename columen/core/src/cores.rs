@@ -1060,6 +1060,11 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, n.checked_add(1).ok_or(bad)?, born)
     }
 
+    /// The thread of what [`Kernel::run_of`] says, by itself.
+    pub(crate) fn run_thread(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
+        self.pair(block, cb::RUN_THREAD)
+    }
+
     pub(crate) fn run_of(&self, block: Phys) -> Result<Option<Run>, Fault> {
         let Some(thread) = self.pair(block, cb::RUN_THREAD)? else {
             return Ok(None);

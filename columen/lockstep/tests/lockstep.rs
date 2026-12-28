@@ -1398,9 +1398,6 @@ impl World {
         assert!(self.traps.insert((obj.0, view.born), page).is_none());
     }
 
-    /// Retype put a new object's capability in `d`: remember the
-    /// kernel's header for the model's object, or, for a frame of
-    /// device memory, which has none, where the kernel says it is.
     /// Both zero `bytes` a call from here on, so that memory as small
     /// as a test's takes several calls to zero.
     fn zero_in_steps_of(&mut self, bytes: u64) {
@@ -1411,6 +1408,18 @@ impl World {
         }
     }
 
+    /// One run past a budget is owed `counts` at most, in both.
+    fn owe_at_most(&mut self, counts: u64) {
+        self.model.owe_at_most(counts);
+        self.kernel.owe_at_most(counts);
+        if let Some(c) = self.cored.as_mut() {
+            c.joined.owe_at_most(counts);
+        }
+    }
+
+    /// Retype put a new object's capability in `d`: remember the
+    /// kernel's header for the model's object, or, for a frame of
+    /// device memory, which has none, where the kernel says it is.
     fn note_made(&mut self, d: SlotRef) {
         let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
         let k = self.kernel.cap(self.slot_at(d)).unwrap().unwrap();
@@ -3235,6 +3244,12 @@ impl World {
                     );
                     let owes = self.model.owes(id);
                     assert_eq!(self.kernel.owes(h).unwrap(), owes, "owed: {ctx}");
+                    if self.cored.is_some() {
+                        let gone = |core| self.kernel.forgiven(core).unwrap();
+                        let gone = (0..CORES as u32).map(gone).sum::<u64>();
+                        assert_eq!(gone, self.model.forgiven(), "forgiven: {ctx}");
+                        FORGIVEN.set(FORGIVEN.get().max(gone));
+                    }
                     if let (Some(owes @ 1..), Some((budget, _))) = (owes, self.model.slice_of(id)) {
                         let (some, more, passed) = OWED.get();
                         let whole = u64::from(owes >= budget);
@@ -18898,6 +18913,17 @@ fn many_wait_at_an_endpoint_in_the_order_of_their_levels_alike_in_both() {
 /// thread has had no turn there that could end, and keeps its place.
 #[test]
 fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
+    time_that_two_cores_count_on(false);
+}
+
+/// Two cores count on one budget and both run past its end: the bound
+/// is on what each of the two adds to what is owed, not on the sum.
+#[test]
+fn what_two_cores_ran_past_one_budget_is_owed_for_each_alike_in_both() {
+    time_that_two_cores_count_on(true);
+}
+
+fn time_that_two_cores_count_on(both: bool) {
     let (mut w, a, _, c, d) = run_world();
     let control = S::sched_control_slot();
     let (fourth, fifth) = (slot(d, 4), slot(d, 5));
@@ -18925,11 +18951,12 @@ fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
         assert_eq!(w.apply(&op), Ok(true), "{op:?}");
     }
     let given = slot(a, 3);
+    let period = if both { 60 } else { 5 };
     let words = |w: &mut World, time, budget, core| {
         w.cored_mut().on = Some(core);
         match budget {
             0 => Op::Configure(control, time, true),
-            _ => Op::ConfigureBudget(control, time, budget, 5, core),
+            _ => Op::ConfigureBudget(control, time, budget, period, core),
         }
     };
     for (time, budget, core) in [(given, 4, 1), (slot(c, 4), 0, 2), (last, 0, 2)] {
@@ -18956,6 +18983,22 @@ fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
     let line = |w: &World| [fourth, fifth].map(|t| w.model.turn_of(object(w, t)).unwrap());
     let before = line(&w);
     assert!(before[0] < before[1] && before.map(|t| t.0) == [2, 2]);
+    if both {
+        w.owe_at_most(3);
+        // Core 2's thread goes, and the one with the time runs.
+        let gone = by(&mut w, 2, Op::Suspend(slot(c, 3)));
+        assert_eq!(gone, JoinOutcome::Done);
+        let _ = w.take(2);
+        assert_eq!(runs(&w, 2), id(&w, fourth));
+        w.advance(20);
+        assert!(w.serve(1));
+        let time = object(&w, given);
+        assert_eq!(w.model.owes(time), Some(3));
+        w.serve(2);
+        assert_eq!(w.model.owes(time), Some(6));
+        assert!(w.model.forgiven() > 6);
+        return;
+    }
     // Core 1 ran on it for all of its period, and says so as it stops.
     w.advance(5);
     assert!(w.serve(1));
@@ -20287,6 +20330,7 @@ thread_local! {
     static WENT_ON: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// States in which a SchedContext owed less than a budget, and
     /// more; and periods that went by to pay for it.
+    static FORGIVEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OWED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
     /// `SchedContext.Consumed` of one that a core runs a thread on and
     /// has yet to count, and of others.
@@ -20533,6 +20577,10 @@ fn budget_walk() {
         let (mut w, bells, _, _) = clock_world();
         w.cored_mut().serve_first = seed % 2 == 0;
         SAME_WORDS.with_borrow_mut(Vec::clear);
+        // Every third world owes little of one run past a budget.
+        if seed % 3 == 0 {
+            w.owe_at_most(seed / 3 % 4);
+        }
         w.keep_queues();
         if (seed / 2) % 2 == 0 {
             spread(&mut w);
@@ -20606,6 +20654,9 @@ fn budget_walk() {
     let (part, whole, passed) = OWED.get();
     println!("owed less than a budget: {part}, more: {whole}, periods gone by for it: {passed}");
     assert!(only.is_some() || (part.min(whole) > worlds / 8 && passed > worlds / 8));
+    let gone = FORGIVEN.get();
+    println!("run past budgets and owed by nobody, at most in one world: {gone}");
+    assert!(only.is_some() || gone > 0);
     named_dead(&[("core's block", 35)]);
 }
 

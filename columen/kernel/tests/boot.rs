@@ -6697,6 +6697,20 @@ mod first_cell {
         assert_eq!(on(&w), Some(spins));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(3693)));
         assert_eq!(w.b.kernel.filled_at(time), Ok(None));
+        // The processor is somebody else's for 3000 counts as that
+        // budget ends. Of those the thread owes the bound and no
+        // more, and it has the next period with the rest of its
+        // budget (review finding C-B-14).
+        w.b.kernel.owe_at_most(100);
+        assert_eq!(w.b.kernel.forgiven(0), Ok(0));
+        NOW.with(|now| now.set(6693));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.overrun(0), Ok(3000));
+        assert_eq!(w.b.kernel.forgiven(0), Ok(2900));
+        assert_eq!(w.b.kernel.can_run(spins), Ok(true));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(400)));
+        assert_eq!(w.b.kernel.owes(time), Ok(Some(0)));
     }
 
     /// A waiting thread's time is moved to another core: its
@@ -7934,6 +7948,10 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         }
         let (booted, log) = run(&mut m);
         let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+        // One run past a budget is owed 150 microseconds at most;
+        // all of it where the kernel does not know how long that is.
+        let most = b.facts.time.map_or(u64::MAX, |(hz, _)| hz * 3 / 20_000);
+        assert_eq!(b.kernel.most_owed(), most);
         (b.facts.time, b.told.time_hz, m.clock_looks.get(), log)
     };
     // Measured: within a part in ten thousand, in two windows.

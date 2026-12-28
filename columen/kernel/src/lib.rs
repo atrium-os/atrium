@@ -813,6 +813,13 @@ fn bytes_of(bits: u8) -> u64 {
     1u64.checked_shl(u32::from(bits)).unwrap_or(0)
 }
 
+/// The most of one run past a budget that comes off the thread's
+/// next budgets, in microseconds (kernel spec §8.2, point 3a). It is
+/// to be no less than the longest the kernel keeps a core from
+/// ending a budget: a thread that makes its longest calls as its
+/// budgets end would have the difference for nothing.
+pub const MOST_OWED_MICROS: u64 = 150;
+
 /// Boot: from the loader's hand-over at physical address `at` to a
 /// kernel with its first objects. Every step is written to `log`.
 ///
@@ -2011,6 +2018,10 @@ pub fn boot<P: Platform>(
         say!("columen: STOP the kernel refused its boot: {f:?}");
         Stopped::Kernel(f)
     })?;
+    // What a run past a budget costs its thread at most.
+    if let Some(hz) = time_hz {
+        kernel.owe_at_most(MOST_OWED_MICROS.saturating_mul(hz) / 1_000_000);
+    }
     // The rate page says its rate from here on: written once now,
     // and again only when the counter itself has jumped.
     if let Some(rate) = rate {

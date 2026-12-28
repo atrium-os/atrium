@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 261; else gate_begin columen-smoke 255; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 262; else gate_begin columen-smoke 256; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -365,6 +365,10 @@ check "the program entered the kernel each way with its access flag set" 1 \
     "$(has '^columen: TEST the program had its flag for reaching its memory set at [1-9][0-9]* calls, [1-9][0-9]* faults and [1-9][0-9]* interrupts$')"
 check "the kernel says how far a budget was run past its end" 1 \
     "$(has '^columen: TEST a budget was run past its end by [0-9][0-9]* counts at most$')"
+# Of one run past a budget no more than the bound is owed (review
+# finding C-B-14): the bound is told, and is not none.
+check "the kernel says what budgets were run past and nobody owes" 1 \
+    "$(has '^columen: TEST of what budgets were run past their ends, [0-9][0-9]* counts are owed by nobody, and [1-9][0-9]\{3,8\} at most of one run$')"
 ok "overrun: $(line '^columen: TEST a budget was run past its end by ' | sed 's/^columen: TEST //')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
