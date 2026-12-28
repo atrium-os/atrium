@@ -1018,6 +1018,11 @@ An app learns nothing new: it is told of the focus already.
 - **Planted and found:** every `Front` time raised, no name taken, a number given twice (that the first version of the check did not find: it let the slow ones have another try too); a move without its last step.
 - `budget-changed-to-and-fro` failed once in some 40 boots: what is seen from outside had a stall of the machine in it (369 of 1000, the kernel's own count 265). It takes the least of three now; the kernel's
   count has to be right each time.
+- **Two checks that could fail by themselves** (found after the push, fixed). (a) This one: when one cell was late with its call, the root task listened for it, heard the call by which another only waits for its time, and gave up
+  (`why answer 4`, 1 of some 30 boots; always with the chooser made 60 ms late on purpose). A cell heard that way is told to wait again now, and a round that was not made ready a period before it begins is not judged.
+  (b) `deadline-is-kept-beside-busy-ones` missed 4 of 16 periods in 1 of 18 boots, the longest taking 43 ms. A pause of the whole machine by `SIGSTOP` does the same: one of 20 ms gave 3 misses and 44 ms (or 2 and 24), one of 4 or 8 ms none.
+  The budget has 2 ms to spare; what a pause takes beyond that is paid by waiting for the next period. That the one boot had such a pause was not seen, only that it looks the same. The check prints each try and asks for one of three without a miss; a root task above the deadline
+  misses in all three. What this gives up: a fault that misses in one boot of many is a printed line now, not a failure.
 - Owed: the check with an app of two cells on two cores on a boot (on a host the books raise all of an asker's times); the same under KVM.
 
 The rest (the word in the principal table, the call in frescod) goes to the supervisor's and frescod's own notes when those are written for Columen.
