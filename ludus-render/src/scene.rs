@@ -1919,7 +1919,29 @@ impl<D: Device> Renderer<D> {
             // name a target that has been drawn once.
             // What casts into a map whose clip space `clip` gives: every
             // unit that is there and not blended, or those `casts` names.
-            let (shadow_rows_pipeline, shadow_skin_pipeline) = (self.shadow_rows_pipeline, self.shadow_skin_pipeline);
+            let shadow_pipeline = self.shadow_pipeline;
+            let shadow_pipelines = [shadow_pipeline, self.shadow_rows_pipeline, self.shadow_skin_pipeline];
+            // What a unit's shadow is drawn with.
+            let caster = |unit: &Unit, how: &How| {
+                let which = match (unit.rows, unit.joints) {
+                    (Some(_), _) => 1,
+                    (None, Some(_)) => 2,
+                    (None, None) => 0,
+                };
+                match (how, cut_shadows) {
+                    (How::Cut(_), Some(cut)) => cut[which],
+                    _ => shadow_pipelines[which],
+                }
+            };
+            let casters: Vec<PipelineId> = match snapshot.sun.is_some() || snapshot.lights.iter().any(|light| light.shadow == 1) {
+                true => units
+                    .iter()
+                    .zip(&dressed)
+                    .filter(|(_, (how, _))| !matches!(how, How::Sheer | How::Absent))
+                    .map(|(unit, (how, _))| caster(unit, how))
+                    .collect(),
+                false => Vec::new(),
+            };
             let casting = |clip: &[[f64; 4]; 4], casts: Option<&[bool]>| -> Vec<Draw> {
                 units
                         .iter()
@@ -1935,30 +1957,21 @@ impl<D: Device> Renderer<D> {
                             matrix(clip, if unit.rows.is_some() { &IDENTITY } else { rows }, &mut constants);
                             // A cut-out's shadow is cut as its colour is:
                             // by its base texture, the first of its group.
-                            let cut = match (how, cut_shadows, finished) {
-                                (How::Cut(numbers), Some(pipelines), Some((_, group, _))) => {
+                            let group = match (how, finished) {
+                                (How::Cut(numbers), Some((_, group, _))) => {
                                     constants.extend([numbers[0], numbers[1], 0.0, 0.0].iter().flat_map(|x| x.to_le_bytes()));
-                                    Some((pipelines, *group))
+                                    *group
                                 }
                                 _ => None,
-                            };
-                            let which = match (unit.rows, unit.joints) {
-                                (Some(_), _) => 1,
-                                (None, Some(_)) => 2,
-                                (None, None) => 0,
                             };
                             Draw {
                                 vertices: *vertices,
                                 indices: *indices,
                                 index_count: *index_count,
                                 constants,
-                                texture: cut.and_then(|(_, group)| group),
-                                pipeline: match (cut, which) {
-                                    (Some((pipelines, _)), which) => Some(pipelines[which]),
-                                    (None, 1) => Some(shadow_rows_pipeline),
-                                    (None, 2) => Some(shadow_skin_pipeline),
-                                    (None, _) => None,
-                                },
+                                texture: group,
+                                // The pass's own needs no name.
+                                pipeline: Some(caster(unit, how)).filter(|own| *own != shadow_pipeline),
                                 rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
                                 joints: unit.joints.map(|(buffer, _)| buffer),
                                 own: None,
@@ -2189,8 +2202,12 @@ impl<D: Device> Renderer<D> {
             // Particles after those. A frame anything was blended into is
             // shown by the show pass.
             let sprayed = self.spray(snapshot, &clip, &mut uploaded)?;
-            let show = match (&self.sprays, sprayed.is_empty() && blended == 0, self.readback) {
-                (Some(sprays), false, Readback::Shown) => {
+            // A scene with an emitter is shown so in every frame, whether or
+            // not a particle lives in this one: what the frames are drawn
+            // with does not change when the first is born.
+            let blends = !snapshot.emitters.is_empty() || blended != 0;
+            let show = match (&self.sprays, blends, self.readback) {
+                (Some(sprays), true, Readback::Shown) if sprays.show.is_some() || !sprayed.is_empty() || blended != 0 => {
                     let pipeline =
                         sprays.show.ok_or(Error::Unsupported("showing a frame with particles: sampling the colour target"))?;
                     Some(Draw {
@@ -2208,6 +2225,17 @@ impl<D: Device> Renderer<D> {
                 _ => None,
             };
             draws.extend(sprayed);
+            // Those the scene's emitters and casters will draw with, though
+            // this frame has no particle of one or shadow of the other.
+            let mut ready: Vec<PipelineId> = Vec::new();
+            if let (Some(sprays), true) = (&self.sprays, show.is_some() || self.readback == Readback::Check) {
+                let of = |over| if over { sprays.over } else { sprays.add };
+                ready.extend(snapshot.emitters.iter().map(|e| of(e.params.blend == fresco_3d::BLEND_OVER)));
+            }
+            ready.extend(casters);
+            ready.sort_unstable();
+            ready.dedup();
+            self.device.make_ready(&ready, show.is_some())?;
             // The scene's lights, sorted into the cells of this view.
             let table = light_table(snapshot);
             let camera = camera_bits(&snapshot.camera);

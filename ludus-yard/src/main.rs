@@ -351,17 +351,9 @@ fn run() -> Result<(), String> {
     }
     // What the opened level holds on the device, once the worker has drawn
     // it: a commit does not wait for its frame, and the device is filled
-    // when the first one is drawn. Bounded, for a worker that never draws.
-    let device_bytes = {
-        let asked = std::time::Instant::now();
-        loop {
-            let stats = game.link_mut().scene().stats().map_err(|e| e.to_string())?;
-            if stats.frames >= 1 || asked.elapsed() >= std::time::Duration::from_secs(30) {
-                break stats.device_bytes;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    };
+    // when the first one is drawn.
+    game.link_mut().scene().settle().map_err(|e| e.to_string())?;
+    let device_bytes = game.link_mut().scene().stats().map_err(|e| e.to_string())?.device_bytes;
     let opened_bytes = game.link().sent_bytes();
     // A pile of small crates beside the course, as one batch: each a body
     // that falls and comes to rest, and a row the worker draws.

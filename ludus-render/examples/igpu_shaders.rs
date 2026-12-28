@@ -58,12 +58,17 @@ fn main() {
         std::process::exit(2);
     }
     // With LUDUS_SHADERS_SIZES set, each fragment shader's size is said
-    // too: a first look at what a pixel costs, before any run.
+    // too, and how long this host took to compile it: a first look at what
+    // a pixel costs and what a pipeline does, before any run.
     let sizes = std::env::var_os("LUDUS_SHADERS_SIZES").is_some();
     let mut refused = Vec::new();
     for (name, bytes) in &shaders {
-        match compiled(bytes) {
-            Ok(Some((words, registers))) if sizes => println!("{name}: {words} words, {registers} registers a pixel"),
+        let began = std::time::Instant::now();
+        let made = compiled(bytes);
+        let ms = began.elapsed().as_millis();
+        match made {
+            Ok(Some((words, registers))) if sizes => println!("{name}: {words} words, {registers} registers a pixel, {ms} ms"),
+            Ok(None) if sizes => println!("{name}: {ms} ms to the back end"),
             Ok(_) => {}
             Err(why) => refused.push(format!("{name}: {why}")),
         }

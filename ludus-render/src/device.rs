@@ -28,7 +28,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BufferId(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PipelineId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetId(pub u32);
@@ -299,6 +299,15 @@ pub trait Device {
     /// scene passes, copies and reads timed; `None` if nothing is timed.
     fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         None
+    }
+    /// Make now what passes would draw with `pipelines`: shadow passes
+    /// with a shadow pipeline, scene passes with any other, in frames that
+    /// show themselves by a draw of their own (`showing`) or not. A
+    /// device that makes a pipeline whole in `create_pipeline` need not
+    /// override this; one that waits for the first draw finds here what
+    /// will be drawn with in some later frame.
+    fn make_ready(&mut self, _pipelines: &[PipelineId], _showing: bool) -> Result<()> {
+        Ok(())
     }
     /// How many pipelines were made so far, in a frame or before the first.
     fn pipelines_made(&self) -> u64 {

@@ -72,7 +72,8 @@ ran "a frame goes through memory the compositor has given back, or down the sock
     frames_go_through_shared_memory_and_none_is_written_over_before_it_is_given_back
     a_compositor_that_gives_no_frame_back_or_the_wrong_one_ends_the_display
     frames_go_to_an_embedded_window_as_one_texture_updated_in_place"
-ran "a frame timed in its parts is the same frame, and the longest are named" "
+ran "a frame timed in its parts is the same frame, the longest are named, and a scene's first makes all it draws with" "
+    a_first_frame_makes_what_later_frames_draw_with_and_nothing_else
     a_timed_frame_is_the_same_frame_and_each_part_is_counted
     a_measurement_names_the_frame_its_pipelines_were_made_in"
 ran "the shadow map is kept only while its pass would read the same" "

@@ -171,7 +171,7 @@ try:
     physics = all(abs(r["ball"][1] - 0.5) < 0.01 and abs(r["crate-b"][1] - 1.375) < 0.01 for r in (still, pushed))
     moved = abs(still["ball"][0]) < 0.01 and pushed["ball"][0] > 1.5 and pushed["crate-a"][0] > 3.05
     retained = all(c["device-bytes-at-open"] == c["device-bytes-at-end"] > 0
-                   and c["move-bytes"] == 64 * c["placements"] + 42 * (c["commits"] - 1)
+                   and c["move-bytes"] == 64 * c["placements"] + 42 * (c["commits"] - 1) + 10
                    and c["commits"] / 2 <= c["presented"] <= c["commits"] == c["shown"] for c in (sc, pc))
     print(int(physics), int(moved), int(retained))
 except Exception as e:

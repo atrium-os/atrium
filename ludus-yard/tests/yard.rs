@@ -212,8 +212,9 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         assert_eq!(count("device-bytes-at-open"), device, "{tag}");
         assert_eq!(count("device-bytes-at-end"), device, "{tag}");
         // The channel carried placements and commits and nothing else: 64
-        // bytes a placement, 42 a commit, after the commit that opened.
-        assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1), "{tag}");
+        // bytes a placement, 42 a commit, after the commit that opened; and
+        // once, before the first step, the 10 that ask for the level shown.
+        assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1) + 10, "{tag}");
         // Each material's finish is 44 bytes more than a plain material's.
         assert!(count("level-bytes") < 1280, "{tag}: eight models and their finishes are named in {} bytes", count("level-bytes"));
         // The last commit was drawn, and frames in which nothing moved
@@ -639,7 +640,8 @@ fn the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step() {
     assert_eq!(count("sprays"), 300);
     assert_eq!(count("placements"), plain.counts["placements"]);
     assert_eq!(sprayed.at["ball"], plain.at["ball"]);
-    assert_eq!(count("commits"), 301);
+    // The level, the level with its fountain, and one a step.
+    assert_eq!(count("commits"), 302);
     assert_eq!(count("shown"), count("commits"));
     // A step costs the channel the emitter's record and a commit: far
     // less than one particle row each for the 135 that are alive.

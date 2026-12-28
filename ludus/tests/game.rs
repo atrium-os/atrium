@@ -226,6 +226,35 @@ fn a_level_naming_an_asset_the_title_lacks_is_refused() {
     }
 }
 
+/// The worker has shown the level, with what was added to it since it was
+/// opened, before the game's first step runs.
+#[test]
+fn no_step_runs_before_the_level_is_on_show() {
+    #[derive(Resource, Default)]
+    struct Shown(Vec<(u64, u64)>);
+    let store = Store::new("settled");
+    let geometry = store.put(&cube());
+    let (scene, _frames) = worker(&store);
+    let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();
+    let marker = game.named("marker").unwrap();
+    game.batch(marker, &[(Transform::from_xyz(3., 1., 0.), [255; 3])], None).unwrap();
+    game.app.init_resource::<Shown>();
+    game.app.add_systems(FixedUpdate, |mut link: ResMut<ludus::Link>, mut seen: ResMut<Shown>| {
+        let commits = link.commits;
+        let shown = link.scene().frames().1;
+        seen.0.push((commits, shown));
+    });
+    game.frame().unwrap();
+    game.frame().unwrap();
+    let seen = &game.app.world().resource::<Shown>().0;
+    // The level, then the batch: two versions, both before the first step.
+    assert_eq!((seen.len(), seen[0]), (2, (2, 2)));
+    // Asked again with nothing staged, it sends no version and waits for none.
+    let commits = game.link().commits;
+    game.settle().unwrap();
+    assert_eq!((game.link().commits, game.link_mut().scene().frames().1), (commits, commits));
+}
+
 #[test]
 fn a_lost_worker_ends_the_game_with_an_error() {
     let store = Store::new("lost");
@@ -931,8 +960,9 @@ fn a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
         (seen.recv_timeout(Duration::from_secs(60)).unwrap(), counts)
     };
     let (expected, counts) = by_hand(0.5);
-    // A spray costs no placement and no commit of its own.
-    assert_eq!((placements, commits), counts);
+    // A spray costs no placement, and no commit in any frame: one more in
+    // all, the level with its spray put on show before the first step.
+    assert_eq!((placements, commits), (counts.0, counts.1 + 1));
     let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
         assert_eq!(a.len(), b.len());
         a.iter().zip(b).filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)).count()

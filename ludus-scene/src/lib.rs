@@ -37,6 +37,7 @@ use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS
 /// Ask a long-lived worker for its counts.
 const STATS: u16 = 8;
 const TIMES: u16 = 9;
+const SETTLE: u16 = 11;
 /// How long the worker may take to answer, or to read what it is sent.
 /// Longer than the minute a GPU driver may hold a game's drawing back
 /// after a reset the game caused: the game stands still for that time and
@@ -671,6 +672,14 @@ impl Scene {
         let version = reply.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok());
         self.version = u64::from_le_bytes(version.ok_or(Error::Protocol("commit reply"))?);
         Ok(self.version)
+    }
+
+    /// Wait until the last commit is on show, with all the worker makes
+    /// for a scene when it first draws it. Returns the version shown, which
+    /// is an earlier one if the renderer refused the last.
+    pub fn settle(&mut self) -> Result<u64> {
+        let reply = self.ask(SETTLE, &[])?;
+        reply.as_slice().try_into().map(u64::from_le_bytes).map_err(|_| Error::Protocol("settle reply"))
     }
 
     /// Close the channel. Every later call fails; the worker sees its
