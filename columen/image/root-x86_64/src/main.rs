@@ -2461,6 +2461,33 @@ mod test {
                 && served == 2,
             [first[0], first[2], served],
         );
+        // A call to a server of a lower level is answered as well, and
+        // the kernel counts it (kernel spec §8.3): the one such call in
+        // this program, which the boot check looks for.
+        count.store(0, Ordering::Relaxed);
+        let words = block_of(0);
+        serves(&words);
+        let begun = begin(kernel, here, begins_at(columen_test_serves), &words);
+        let mine = slot(What::Sched).map_or(0, |(s, _)| s);
+        let level = |kernel: Kernel, level: u64| {
+            let words = [at(mine), level, level];
+            kernel.call(control, Method::SchedControlSetPriority, &words)
+        };
+        let raised = level(kernel, 1);
+        let above = kernel.message(Trap::Call, (door, 0), [3, 4], u64::MAX);
+        let lowered = level(kernel, 0);
+        let alike = kernel.message(Trap::Call, (door, 0), [10, 20], u64::MAX);
+        let ended = end(kernel);
+        result(
+            kernel,
+            "lower-server-answers",
+            begun
+                && ended
+                && [raised, lowered] == [0, 0]
+                && above == [0, header, 7, 4]
+                && alike == [0, header, 30, 20],
+            [raised << 8 | lowered, above[2], alike[2]],
+        );
         // Longer messages and capabilities (kernel spec §6.1.3).
         // Without a message buffer a thread sends neither. With one
         // (a frame of its own for each thread, both mapped here to

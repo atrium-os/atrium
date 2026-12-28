@@ -636,7 +636,7 @@ pub(crate) struct Obj {
     /// How many counts threads have run on it since it was made, and
     /// how many times nothing was left of its budget.
     pub(crate) ran: u64,
-    pub(crate) emptied: u32,
+    pub(crate) emptied: u64,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.

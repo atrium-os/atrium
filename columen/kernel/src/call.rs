@@ -597,7 +597,7 @@ fn invoke_other<M: Mem, H: Hardware>(
                 return Err(Error::NotConfigured.into());
             }
             let (ran, left, emptied) = k.consumed(on)?;
-            let words = [ran, left, u64::from(emptied)];
+            let words = [ran, left, emptied];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }

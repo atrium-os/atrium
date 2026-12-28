@@ -18713,6 +18713,41 @@ fn a_budget_another_core_used_up_moves_nobody_in_a_queue_alike_in_both() {
     assert_eq!(line(&w), before);
 }
 
+/// What was run on a context is read from another core while its thread
+/// runs. An interrupt on that core is in the first answer and has come
+/// off by the second, which is less by that much; and that is what the
+/// context is charged in the end.
+#[test]
+fn time_read_while_it_runs_is_less_by_an_interrupt_and_no_more() {
+    let (mut w, a, _, c, _) = run_world();
+    let given = slot(a, 3);
+    let budget = Op::ConfigureBudget(S::sched_control_slot(), given, 40, 50, 1);
+    w.cored_mut().on = Some(1);
+    assert_eq!(w.apply(&budget), Ok(true));
+    // The reader's core has a thread too, whose time has no end.
+    w.cored_mut().on = Some(2);
+    let endless = Op::Configure(S::sched_control_slot(), slot(c, 4), true);
+    assert_eq!(w.apply(&endless), Ok(true));
+    w.keep_queues();
+    assert!(w.take(1) && w.take(2));
+    let s = object(&w, given);
+    let read = |w: &mut World| {
+        // The step compares the kernel's answer with the model's.
+        assert_eq!(by(w, 2, Op::Consumed(given)), JoinOutcome::Done);
+        w.cored().joined.consumed(s).unwrap()
+    };
+    assert_eq!(read(&mut w), (0, 40, 0));
+    w.advance(10);
+    assert_eq!(read(&mut w), (10, 30, 0));
+    w.uncount(1, 3);
+    assert_eq!(read(&mut w), (7, 33, 0));
+    assert_eq!(w.model.ran_on(s), Some((0, 0)));
+    // The thread is stopped, and its core says what it ran.
+    assert_eq!(by(&mut w, 2, Op::UnbindSched(given)), JoinOutcome::Waiting);
+    assert!(w.serve(1));
+    assert_eq!(w.model.ran_on(s), Some((7, 0)));
+}
+
 /// The same where servers run on their callers' time and on
 /// reserves: a lend changes no level, and the time that is handed on
 /// keeps its turn.

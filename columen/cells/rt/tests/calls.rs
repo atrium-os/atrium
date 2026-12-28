@@ -258,6 +258,11 @@ fn every_wrapper_writes_what_the_table_says() {
         emptied: 9,
     };
     assert_eq!(sc.consumed(&k), Ok(consumed));
+    let less = cap::Consumed {
+        ran: consumed.ran - 1,
+        ..consumed
+    };
+    assert_eq!((consumed.since(less), less.since(consumed)), (1, 0));
     check(&gate, Method::SchedContextConsumed, &[]);
     sc.unbind(&k).unwrap();
     check(&gate, Method::SchedContextUnbind, &[]);

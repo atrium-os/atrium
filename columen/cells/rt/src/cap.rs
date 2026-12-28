@@ -579,13 +579,21 @@ impl Cap<Thread> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Consumed {
     /// How many counts of the time counter threads have run on it since
-    /// it was made.
+    /// it was made. A later answer can be less by what interrupts took
+    /// meanwhile: take the difference with [`Consumed::since`].
     pub ran: u64,
     /// How many are left of its budget now.
     pub left: u64,
-    /// How many times none were left of a budget. Stands still at the
-    /// most 32 bits hold.
+    /// How many times none were left of a budget.
     pub emptied: u64,
+}
+
+impl Consumed {
+    /// How many counts were run since an earlier answer.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> u64 {
+        self.ran.saturating_sub(earlier.ran)
+    }
 }
 
 impl Cap<Sched> {

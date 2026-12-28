@@ -608,9 +608,8 @@ impl<M: Mem> Kernel<M> {
     ///
     /// # Errors
     /// `Corrupt` if it is not a SchedContext; `NoMemory`.
-    pub fn ran_on(&self, s: Header) -> Result<(u64, u32), Fault> {
+    pub fn ran_on(&self, s: Header) -> Result<(u64, u64), Fault> {
         let emptied = sched::EMPTIED.get(self.sched_load(s, sched::RANK)?);
-        let emptied = u32::try_from(emptied).map_err(|_| Fault::Corrupt(s.at()))?;
         Ok((self.sched_load(s, sched::RAN)?, emptied))
     }
 
@@ -618,12 +617,15 @@ impl<M: Mem> Kernel<M> {
     /// threads have run on it since it was made, what is left of its
     /// budget now, and how many times nothing was left of one. What a
     /// thread that a core runs on it now has used since that core
-    /// last counted is in the first two. A context whose time has no
-    /// end is not counted. Needs the read right.
+    /// last counted is in the first two; an interrupt that core is in
+    /// comes off again when it is over, so that a later answer can be
+    /// less by what interrupts took since, and never by more. A
+    /// context whose time has no end is not counted. Needs the read
+    /// right.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u32), Stop> {
+    pub fn consumed(&self, sched: SlotName) -> Result<(u64, u64, u64), Stop> {
         let s = self
             .held(sched, ObjectType::SchedContext, Rights::READ)?
             .object;

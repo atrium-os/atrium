@@ -212,9 +212,8 @@ check "nothing failed" "0,1" \
 printf '%s\n' $WANTED > "$RUN/wanted"
 sed -n 's/^COLUMEN-TEST root \([a-z-]*\) ok$/\1/p' "$LOG" > "$RUN/said"
 if cmp -s "$RUN/wanted" "$RUN/said"; then ok "the lines came in order, and no others"; else bad "the lines are not the list's: $(diff "$RUN/wanted" "$RUN/said" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
-# The boot does not know what it runs on and allows a second period
-# and a few tries, for a call that ran long in the software machine. A
-# processor needs neither; if it did, the reserve would be too small.
+# The boot does not know what it runs on and allows a few tries, for a
+# call that ran long in the software machine. A processor needs one.
 if [ "$ACCEL" = kvm ]; then
     check "the second of two cut callers waits for one period, at the first try" 1,1 "$(cut_waits "$LOG")"
 fi

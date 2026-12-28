@@ -541,10 +541,11 @@ pub(crate) mod sched {
     pub(crate) const WHOLE: u64 = 12;
     /// The level and the most that go to the thread it is given to:
     /// the fields are those of a thread's word of the same name. And
-    /// how many times nothing was left of its budget, as far as the
-    /// field goes.
+    /// how many times nothing was left of its budget: at a period of a
+    /// microsecond the field lasts nine years, at 250 of them two
+    /// thousand.
     pub(crate) const RANK: u64 = 13;
-    pub(crate) const EMPTIED: Field = Field::new(32, 32);
+    pub(crate) const EMPTIED: Field = Field::new(16, 48);
     /// What threads ran on it past the end of its budget, as far as
     /// it has not come off a later one: nought unless `LEFT` is
     /// (review finding C-B-11).
@@ -560,6 +561,7 @@ pub(crate) mod sched {
             && thread::TIMER_RIGHT - thread::UNTIL == TIMER_RIGHT - UNTIL
             && thread::TIMER_UP - thread::UNTIL == TIMER_UP - UNTIL
     );
+    const _: () = assert!(thread::MOST.end() <= 16);
     const _: () = assert!((RAN + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
     const _: () = assert!(thread::LAST_CORE.end() <= 32);
 }

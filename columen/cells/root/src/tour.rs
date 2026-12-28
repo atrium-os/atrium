@@ -883,17 +883,17 @@ fn hogged<G: Gate>(
 }
 
 /// Two callers go away in the middle of a long call each, in one period
-/// of the memory manager's reserve. That is made to hold one such
-/// call: the first ends on it at once, and the second when the next
-/// period has begun, as whoever comes after them sees. What the first
-/// ran past the budget is owed, and with a budget as small as this a
-/// little of that costs a whole period more (findings C-B-11 and
-/// C-B-12). So two are the most in the software machine, where a call
-/// can run long, and one is expected on a processor:
-/// `scripts/columen-cells-smoke.sh` holds a boot under KVM to that.
+/// of the memory manager's reserve. That is made to hold one such call
+/// and a half: the first ends on it at once, and the second when the
+/// next period has begun, as whoever comes after them sees. (With a
+/// budget of just one call the second would not always end in the next
+/// period either: what is left of it then is all of one but for what
+/// the reserve was overrun by, which is owed, finding C-B-11.)
 ///
 /// A machine with something else to do takes longer for the same call
-/// from one time to the next: one try of a few has to come out so.
+/// from one time to the next: one try of a few has to come out so. A
+/// processor needs one, and `scripts/columen-cells-smoke.sh` holds a
+/// boot under KVM to that.
 fn two_cut<G: Gate>(
     root: &Root<'_, Noted<G>>,
     it: &Memory,
@@ -917,10 +917,11 @@ fn two_cut<G: Gate>(
         own.let_go(&k, at, soon()).map_err(no)?;
         long = long.min(counter().saturating_sub(asked));
     }
-    let period = long.saturating_mul(8);
+    let budget = long.saturating_add(long / 2);
+    let period = budget.saturating_mul(8);
     let (one, _) = own.get(&k, PAGES, soon()).map_err(no)?;
     let (other, _) = own.get(&k, PAGES, soon()).map_err(no)?;
-    root.give_time(sched, (long, period))?;
+    root.give_time(sched, (budget, period))?;
     let mut waits = [0u64; 2];
     let mut cut = true;
     for (wait, at) in waits.iter_mut().zip([one, other]) {
@@ -941,12 +942,12 @@ fn two_cut<G: Gate>(
         .text(" of")
         .hex(period)
         .say(k.gate);
-    // The second has less than a call left, and that is not enough.
+    // The second has about half a call left, and that is not enough.
     Ok(cut
         && after == before
         && first < period / 2
         && second > period / 2
-        && second < period.saturating_add(long).saturating_mul(2))
+        && second < period.saturating_add(long.saturating_mul(2)))
 }
 
 /// How much of the memory cell `number` is made from is left: it is
@@ -1901,7 +1902,7 @@ fn to_and_fro<G: Gate>(
             is_long = false;
         }
     }
-    let charged = time.consumed(&k)?.ran.saturating_sub(before.ran);
+    let charged = time.consumed(&k)?.since(before);
     bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
     let at = time.slot().index();
     cnode.revoke(&k, at)?;

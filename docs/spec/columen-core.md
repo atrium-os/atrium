@@ -1541,7 +1541,8 @@ between stays taken.
   thread came with, so the least is served first. The two links down are the words that
   link a ready thread into its core's queue; three words are new: `QUEUE_UP` (136),
   `QUEUE_NUMBER` (137), `QUEUE_HEIGHT` (138). The number is the endpoint's own count of
-  who joined (word 18), so two of one level never have the same key.
+  who joined (word 18), so two of one level never have the same key. It has 64 bits and
+  never wraps.
 - **The endpoint names the first** besides the root, so a meeting finds its thread with no
   walk. `first_waiter` believes it only if the thread waits there in the way the endpoint
   says, has nothing to its left, and is the root or to the left of the thread above it.
@@ -1564,7 +1565,7 @@ between stays taken.
   (`PERIOD_RUNS` says that none runs), and `Configure` keeps it. Without it a context filled
   while its thread was ready on other time, its reserve, could start two periods too close.
 - **What was run.** `charge` adds to `sched::RAN` (15) before anything else, also for a
-  context whose budget was taken while the thread ran. `sched::EMPTIED` (32 bits of word 13)
+  context whose budget was taken while the thread ran. `sched::EMPTIED` (48 bits of word 13)
   counts in `wait_for_period`, which every way of being out of time goes through, and where a
   budget ends with its period. A SchedContext's 16 words are all used now.
 - **`consumed`** goes through the cores, 64 at most, for those that count on the context.
