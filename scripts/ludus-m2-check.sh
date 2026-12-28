@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 24
+gate_begin ludus-m2 26
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -146,6 +146,30 @@ ran "clips mix into one stream, and the ball landing is heard" "
     the_sum_is_held_to_full_scale_and_voices_are_bounded
     a_clip_that_is_not_sound_is_refused
     the_ball_landing_is_heard_and_nothing_is_heard_before_it"
+ran "a new project's level cooks without a remark and plays by the template's rules" "
+    a_new_projects_level_cooks_and_plays_by_its_rules"
+
+# A new project as its author has it: made, built and asked to Run by
+# cargo-atrium alone, with an atrium-run that says what it was handed.
+new_game() {
+    new=$(mktemp -d "${TMPDIR:-/tmp}/ludus-new.XXXXXX")
+    mkdir -p "$new/work" "$new/bin"
+    cat >"$new/bin/atrium-run" <<'T'
+#!/bin/sh
+cd "$HOME/work/$1" && [ -x bin/new-game ] && [ -s assets/level/scene.ludus ] && [ -n "$(ls assets/level/assets)" ] && echo "run: $1"
+T
+    chmod +x "$new/bin/atrium-run"
+    (
+        CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
+        export CARGO_HOME RUSTUP_HOME
+        cd "$root/sdk" && cargo build --locked -q -p cargo-atrium &&
+            cd "$new/work" && "$root/sdk/target/debug/cargo-atrium" atrium new new-game --template game --sdk-path "$root" &&
+            cd new-game && HOME="$new" PATH="$new/bin:$PATH" "$root/sdk/target/debug/cargo-atrium" atrium run --release
+    ) >"$log.new" 2>&1 || tail -20 "$log.new" >&2
+    grep '^run: ' "$log.new"
+    rm -rf "$new" "$log.new"
+}
+check "a new game project builds, its level is cooked, and Run is handed both" "run: new-game" "$(new_game)"
 
 # What a game links. The names are the crates that read glTF, JSON, PNG and
 # JPEG in the cooker, and a level's text; none may be in the runtime's or the game's tree, but

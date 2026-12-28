@@ -23,7 +23,8 @@ Commands:
   run [--release] [cargo build args]
       In a workspace: build, put the core and each worker where
       atrium.toml's entries say, and ask (in the Terminal, with your press) to Run the project as an
-      app, with the capabilities its manifest asks for.
+      app, with the capabilities its manifest asks for. A game's
+      level.toml is cooked into assets/level/ first (bundle does it too).
   worker add <name> [--input fd|bytes|message] [--from <path::fn>]
              [--lifetime call|session] [--dry-run] [--json]
       Move a part of the app into a [[workers]] entry: the manifest entry,
@@ -472,6 +473,11 @@ fn cmd_bundle(args: &[String]) -> ExitCode {
             return fail(format!("{f} is a link: the icon must be a file in the project"));
         }
         steps.push((PathBuf::from(&f), f.clone()));
+    }
+    // A game's level, cooked into assets/.
+    match cargo_atrium::level::cook(Path::new(".")) {
+        Ok(said) => said.iter().for_each(|said| eprintln!("{said}")),
+        Err(e) => return fail(e),
     }
     // The pictures and icons atrium-assets opens, at the same paths.
     match cargo_atrium::icon::asset_files(Path::new(".")) {
@@ -1173,6 +1179,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
+    match cargo_atrium::level::cook(&proj) {
+        Ok(said) => said.iter().for_each(|said| eprintln!("{said}")),
+        Err(e) => return fail(e),
+    }
     let release = args.iter().any(|a| a == "--release");
     let prev = std::env::current_dir().unwrap_or_default();
     let _ = std::env::set_current_dir(&proj);
