@@ -367,7 +367,9 @@ pub(crate) mod thread {
     pub(crate) const ANSWERING: u64 = 3;
     /// At a notification: the word's address is the notification's.
     pub(crate) const NOTIFIED: u64 = 4;
-    /// The thread before it and the thread after it in that queue.
+    /// Ready: the thread before it and the thread after it in its
+    /// core's queue. In an endpoint's queue, which is a tree: the
+    /// thread to its left and the thread to its right.
     pub(crate) const QUEUE_PREV: u64 = 100;
     pub(crate) const QUEUE_NEXT: u64 = 101;
     /// Its root CNode when it began to wait, by header and birth
@@ -474,8 +476,19 @@ pub(crate) mod thread {
     pub(crate) const RANK: u64 = 135;
     pub(crate) const LEVEL: Field = Field::new(0, 8);
     pub(crate) const MOST: Field = Field::new(8, 8);
+    /// In an endpoint's queue: the thread above it in the tree, by
+    /// header (0 for none); its number among all that ever joined
+    /// that queue, which orders two of one level (and says nothing
+    /// once it has left); and how high the tree below and with it
+    /// is.
+    pub(crate) const QUEUE_UP: u64 = 136;
+    pub(crate) const QUEUE_NUMBER: u64 = 137;
+    pub(crate) const QUEUE_HEIGHT: u64 = 138;
+    /// Since when it has been in a queue of ready threads without a
+    /// break, by the time counter; says nothing in none.
+    pub(crate) const READY_AT: u64 = 139;
     const _: () =
-        assert!(MESSAGE + 6 == FAULTS && (RANK + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+        assert!(MESSAGE + 6 == FAULTS && (READY_AT + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(SCHED == 6 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS
@@ -500,7 +513,9 @@ pub(crate) mod sched {
     /// The count at which the period that runs ends (while
     /// `PERIOD_RUNS` is set), which is the key by which a context
     /// out of time is in its core's tree of deadlines; and the number
-    /// that orders it among deadlines that are alike.
+    /// that orders it among deadlines that are alike. While no period
+    /// runs, the count at which the last one ended, before which the
+    /// next does not start (0 where there was none).
     pub(crate) const UNTIL: u64 = 3;
     pub(crate) const UNTIL_NUMBER: u64 = 4;
     /// As a thread's word of the same name, with the same fields:
@@ -525,12 +540,17 @@ pub(crate) mod sched {
     /// on, a smaller one at once (review finding C-B-10).
     pub(crate) const WHOLE: u64 = 12;
     /// The level and the most that go to the thread it is given to:
-    /// the fields are those of a thread's word of the same name.
+    /// the fields are those of a thread's word of the same name. And
+    /// how many times nothing was left of its budget, as far as the
+    /// field goes.
     pub(crate) const RANK: u64 = 13;
+    pub(crate) const EMPTIED: Field = Field::new(32, 32);
     /// What threads ran on it past the end of its budget, as far as
     /// it has not come off a later one: nought unless `LEFT` is
     /// (review finding C-B-11).
     pub(crate) const OWES: u64 = 14;
+    /// How many counts threads have run on it since it was made.
+    pub(crate) const RAN: u64 = 15;
     /// A node of the tree is a thread or a SchedContext: the words
     /// are these many apart, in the same order.
     const _: () = assert!(
@@ -540,7 +560,7 @@ pub(crate) mod sched {
             && thread::TIMER_RIGHT - thread::UNTIL == TIMER_RIGHT - UNTIL
             && thread::TIMER_UP - thread::UNTIL == TIMER_UP - UNTIL
     );
-    const _: () = assert!((OWES + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
+    const _: () = assert!((RAN + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
     const _: () = assert!(thread::LAST_CORE.end() <= 32);
 }
 
@@ -567,14 +587,17 @@ pub(crate) mod handler {
 /// CNode, and the two ends of its queue.
 pub(crate) mod endpoint {
     use super::{flag, Field, SLOT_WORDS};
-    /// The first thread waiting, by header, and whether the threads
-    /// waiting are receivers (callers otherwise). Zero when none is.
+    /// The thread to be served first, by header, and whether the
+    /// threads waiting are receivers (callers otherwise). Zero when
+    /// none waits.
     pub(crate) const HEAD: u64 = 16;
     pub(crate) const RECEIVERS: Field = flag(52);
-    /// The last thread waiting.
-    pub(crate) const TAIL: u64 = 17;
+    /// The root of the tree the threads that wait are in.
+    pub(crate) const ROOT: u64 = 17;
+    /// How many threads ever joined it.
+    pub(crate) const JOINED: u64 = 18;
     const _: () = assert!(HEAD == SLOT_WORDS);
-    const _: () = assert!(TAIL < 1 << (crate::kernel::ENDPOINT_BITS - 3));
+    const _: () = assert!(JOINED < 1 << (crate::kernel::ENDPOINT_BITS - 3));
 }
 
 /// A core's block, in the memory boot is given for the cores: the

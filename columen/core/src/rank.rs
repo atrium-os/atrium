@@ -101,13 +101,13 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
-    /// The two in the SchedContext's word.
+    /// The two in the SchedContext's word. What else is there stays.
     pub(crate) fn set_sched_rank(&mut self, s: Header, level: u8, most: u8) -> Result<(), Fault> {
+        let at = s.sched_word(&self.mem, sched::RANK)?;
         let word = thread::LEVEL
-            .set(0, u64::from(level))
+            .set(self.mem.load(at)?, u64::from(level))
             .and_then(|w| thread::MOST.set(w, u64::from(most)))
             .ok_or(Fault::Corrupt(s.at()))?;
-        let at = s.sched_word(&self.mem, sched::RANK)?;
         self.mem.store(at, word)
     }
 

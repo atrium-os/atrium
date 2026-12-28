@@ -218,6 +218,37 @@ fn callers_are_served_in_the_order_they_came() {
     }
 }
 
+/// Of those that wait the highest level is served first, whenever it
+/// came and whenever it got that level; and of one level whoever has
+/// waited longest, also when the two were not of one level all along
+/// (kernel spec §8.3, step 2).
+#[test]
+fn the_highest_level_that_waits_is_served_first() {
+    let control = S::sched_control_slot();
+    // How the levels of A and C are changed while they wait, and which
+    // badge is served first.
+    for (changes, first) in [
+        (&[][..], 1),
+        (&[(2, 5)], 3),
+        (&[(0, 5)], 1),
+        (&[(2, 5), (0, 5)], 1),
+        (&[(2, 5), (2, 0)], 1),
+        (&[(0, 5), (2, 63)], 3),
+    ] {
+        let mut w = world();
+        let (a, b, c) = (w.a, w.b, w.c);
+        assert_eq!(w.call(a, VIA_A, &[]), Ok(()));
+        assert_eq!(w.call(c, VIA_C, &[]), Ok(()));
+        for (sched, level) in changes {
+            let sched = w.at(*sched);
+            let set = w.s.set_sched_priority(control, sched, *level, 63);
+            assert_eq!(set, Ok(()));
+        }
+        assert_eq!(w.recv(b), Ok(()));
+        assert_eq!(w.s.answer(b), Some(Ok(first)), "{changes:?}");
+    }
+}
+
 /// What is taken from a caller while it waits is not delivered, and a
 /// caller whose endpoint capability is taken is not served. The receive
 /// returns each its error and goes on.

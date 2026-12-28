@@ -269,9 +269,11 @@ bytes like any other, and no header has room for it. So an endpoint's body is
 | words | what |
 |---|---|
 | 0 to 15 | the kernel's own slot, as the first slot of a CNode or a thread: the park slot |
-| 16, 17 | the first and the last thread waiting, by header; a flag in word 16 says whether they are callers or receivers |
+| 16 | the thread to be served first, by header; a flag says whether those that wait are callers or receivers |
+| 17 | the root of the tree they are in (§4s) |
+| 18 | how many ever joined it |
 
-which is 144 bytes, so 256 (`2^8`): 320 bytes of memory an endpoint with its header.
+which is 152 bytes, so 256 (`2^8`): 320 bytes of memory an endpoint with its header.
 The model's `ENDPOINT_BITS` becomes 8 to match. An endpoint never has callers and
 receivers waiting at once (each arrival serves or sends away the other kind until none
 is left), so one queue is enough. The destruction words of the header (zombie slot or
@@ -296,7 +298,7 @@ after the three it has now:
 | word | what |
 |---|---|
 | 51 | what it waits in (none, calling, receiving, answering) and the header of the endpoint or the Reply object |
-| 52, 53 | the thread before and after it in the endpoint's queue |
+| 52, 53 | the thread to its left and to its right in the endpoint's queue, a tree since 2026-12-27 (§4s) |
 | 54, 55 | its root CNode when it began to wait, by header and birth stamp: a link that may dangle, followed with `Header::lookup` |
 | 56 | the address of its endpoint capability |
 | 57 | receiving: the address of its Reply capability |
@@ -1531,6 +1533,43 @@ on the timer; `Configure` carries it, and where a budget was filled and no perio
 yet it carries what came off that. A period that begins no longer makes the budget whole
 if it was filled already: what a core that still counted on the context took from it in
 between stays taken.
+
+## 4s. Who waits at an endpoint (2026-12-27; kernel spec §8.3, step 2)
+
+- **`line.rs`** has the queue: the balanced tree of the timers (`tree.rs`) over words of
+  the threads that wait. The key is how far the level lies below 63, then the number the
+  thread came with, so the least is served first. The two links down are the words that
+  link a ready thread into its core's queue; three words are new: `QUEUE_UP` (136),
+  `QUEUE_NUMBER` (137), `QUEUE_HEIGHT` (138). The number is the endpoint's own count of
+  who joined (word 18), so two of one level never have the same key.
+- **The endpoint names the first** besides the root, so a meeting finds its thread with no
+  walk. `first_waiter` believes it only if the thread waits there in the way the endpoint
+  says, has nothing to its left, and is the root or to the left of the thread above it.
+- **A change of level** (`set_level`, the one place the level's word is written) takes a
+  thread that waits out of the tree before the word changes and puts it back after, with
+  the number it had. A key never changes inside the tree.
+- **In the model** nothing is kept: `first_waiter` looks through all threads for the
+  highest level and the earliest stamp. The comparison walks the kernel's tree in order,
+  every link up included, and it must be the model's order. One walk of its own keeps up
+  to seven threads at one endpoint while their levels change.
+
+## 4t. When a period starts, and what was run (2026-12-27; kernel spec §8.2 point 4, §8.3 points 10 and 11)
+
+- **When.** `thread::READY_AT` (139) is written by `requeue` as a thread joins a queue of
+  ready threads that was in none: moving to another core's queue or another level's leaves
+  it. `begins`, which a core calls as it takes the thread, starts the period there, or where
+  the last one ended if that was later, or now if it would be over. Nothing is done at the
+  moment the thread becomes ready but that one store.
+- **The end of the last period** stays in `sched::UNTIL` when the budget is filled
+  (`PERIOD_RUNS` says that none runs), and `Configure` keeps it. Without it a context filled
+  while its thread was ready on other time, its reserve, could start two periods too close.
+- **What was run.** `charge` adds to `sched::RAN` (15) before anything else, also for a
+  context whose budget was taken while the thread ran. `sched::EMPTIED` (32 bits of word 13)
+  counts in `wait_for_period`, which every way of being out of time goes through, and where a
+  budget ends with its period. A SchedContext's 16 words are all used now.
+- **`consumed`** goes through the cores, 64 at most, for those that count on the context.
+- **In the model** the same, with `ready_at` set at the end of a call; every state of the
+  walk with budgets is asked that no period starts before the one before it has ended.
 
 ## 5. Order of building
 

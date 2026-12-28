@@ -321,7 +321,7 @@ load of 0.7. The middle of the five boots' middles, and the most of all 105 roun
 | `State` | 51 | 69 | | | |
 
 **The reserves from it,** in microseconds now and not in counts, which stand for another time on every
-processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.25 ms in 8. Each budget is
+processor: the memory manager's and the loader's 2 ms in 16, the scheduler's 0.5 ms in 16. Each budget is
 more than one and a half times the longest call, so that a call whose caller goes away ends within one
 budget. **A reserve holds one longest call; a second cut in the same period waits for the next** (checked on a boot,
 `two-cut-callers-wait-a-period`: the first is over within half a period, the second when the next has begun).
@@ -330,6 +330,11 @@ hypervisor; and how often a reserve ran dry is to be counted, for which the sche
 (`SchedContext.Consumed` or beside it). The parts of the core are as they were (an eighth, an eighth and a 32nd). The periods are short, since each is a term in the
 admission of a deadline (kernel spec §8.3, point 7). In the software machine a step takes some twenty times as long
 and ends over several periods; the boot checks pass there.
+
+**The scheduler's was 0.25 ms in 8 until 2026-12-28,** the same part. In the software machine nearly all of 250 µs went on
+the way into the cell and out of it, period after period. Until the kernel took back what a budget is overrun by (C-B-11)
+the overruns hid that. After it the first answer, 0.6 ms of work, came after 0.4 to more than 2 seconds in ten boots,
+and `scheduler-state` gave up on it in half of them. With 0.5 ms in 16 it comes within 51 ms (six boots, all passed).
 
 `two-cut-callers-wait-a-period` wants one good try of up to eight, since the length of a call varies in the software
 machine: it finds only faults that show every time. Two were planted, a reserve that is not refilled for 64 periods and

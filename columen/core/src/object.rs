@@ -38,7 +38,7 @@ fn small(h: Header, value: u64) -> Result<u32, Fault> {
 }
 
 impl Header {
-    fn expect<M: Mem>(self, m: &M, kind: ObjectType) -> Result<(), Fault> {
+    pub(crate) fn expect<M: Mem>(self, m: &M, kind: ObjectType) -> Result<(), Fault> {
         if self.kind(m)? == kind {
             Ok(())
         } else {
@@ -993,7 +993,7 @@ impl Header {
     /// Thread: what it is blocked in. `None` for any other kind.
     ///
     /// The Reply object that holds a thread names it, and that end is
-    /// read too; the endpoint's queue is the list's business
+    /// read too; the endpoint's queue is the tree's business
     /// (`Kernel::first_waiter` and what takes a thread out).
     ///
     /// # Errors
@@ -1350,12 +1350,13 @@ impl Header {
         m.store(at, thread.map_or(0, |t| t.at().raw()))
     }
 
-    fn endpoint_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
+    pub(crate) fn endpoint_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
         self.expect(m, ObjectType::Endpoint)?;
         self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
     }
 
-    /// Endpoint: the first and the last thread waiting, and whether
+    /// Endpoint: the thread to be served first and the root of the
+    /// tree of those that wait, and whether
     /// the threads waiting are receivers; `None` when none waits.
     ///
     /// # Errors
@@ -1364,14 +1365,14 @@ impl Header {
     pub fn queue<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<(Header, Header, bool)>, Fault> {
         let corrupt = Fault::Corrupt(self.at());
         let head = m.load(self.endpoint_word(m, endpoint::HEAD)?)?;
-        let tail = m.load(self.endpoint_word(m, endpoint::TAIL)?)?;
-        if head == 0 && tail == 0 {
+        let root = m.load(self.endpoint_word(m, endpoint::ROOT)?)?;
+        if head == 0 && root == 0 {
             return Ok(None);
         }
         let first = ADDRESS.get(head);
         let receivers = endpoint::RECEIVERS.get(head);
         if first == 0
-            || tail == 0
+            || root == 0
             || ADDRESS
                 .set(0, first)
                 .and_then(|w| endpoint::RECEIVERS.set(w, receivers))
@@ -1380,37 +1381,34 @@ impl Header {
             return Err(corrupt);
         }
         let first = Header::from_link(m, keys, first)?;
-        let last = Header::from_link(m, keys, tail)?;
+        let root = Header::from_link(m, keys, root)?;
         first.expect(m, ObjectType::Thread)?;
-        last.expect(m, ObjectType::Thread)?;
-        Ok(Some((first, last, receivers != 0)))
+        root.expect(m, ObjectType::Thread)?;
+        Ok(Some((first, root, receivers != 0)))
     }
 
-    /// Write the two ends of the endpoint's queue.
-    pub(crate) fn set_queue<M: Mem>(
+    /// Write which thread is to be served first, and whether the
+    /// threads that wait are receivers.
+    pub(crate) fn set_first<M: Mem>(
         self,
         m: &mut M,
-        ends: Option<(Header, Header, bool)>,
+        first: Option<(Header, bool)>,
     ) -> Result<(), Fault> {
-        let (head, tail) = match ends {
-            None => (0, 0),
-            Some((first, last, receivers)) => (
-                ADDRESS
-                    .set(0, first.at().raw())
-                    .and_then(|w| endpoint::RECEIVERS.set(w, u64::from(receivers)))
-                    .ok_or(Fault::Corrupt(self.at()))?,
-                last.at().raw(),
-            ),
+        let head = match first {
+            None => 0,
+            Some((first, receivers)) => ADDRESS
+                .set(0, first.at().raw())
+                .and_then(|w| endpoint::RECEIVERS.set(w, u64::from(receivers)))
+                .ok_or(Fault::Corrupt(self.at()))?,
         };
         let at = self.endpoint_word(m, endpoint::HEAD)?;
-        m.store(at, head)?;
-        let at = self.endpoint_word(m, endpoint::TAIL)?;
-        m.store(at, tail)
+        m.store(at, head)
     }
 
     /// Thread: the thread before it (`after` false) or after it in the
-    /// queue it waits in. Whoever follows the link checks the other
-    /// end.
+    /// queue of ready threads it is in; in an endpoint's queue the one
+    /// to its left or to its right. Whoever follows the link checks
+    /// the other end.
     ///
     /// # Errors
     /// `Corrupt` if the object is not a thread or the link leads to

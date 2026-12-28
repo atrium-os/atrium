@@ -1035,7 +1035,7 @@ Every blocking trap takes a timeout.
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (a level up to the most of a thread that is named beside it, §8.3), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
-| SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
+| SchedContext | `Consumed` (needs the read right; three words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | Reply | `Meeting` (the number of the meeting its caller came by, or 0 if it holds none), `Lost` (how many callers it let go without an answer); both need the read right (§6.2c) |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
@@ -1170,7 +1170,7 @@ grow, and wrap.
 | `Thread.SetRoot` | `use` | `slot use` the CNode |
 | `Thread.ReadFaults` | `use` | none |
 | `Thread.SetReserve` | `use` | `slot use` the SchedContext, which must have time in it (§6.2b) |
-| `SchedContext.Consumed` | | not laid out yet |
+| `SchedContext.Consumed` | `use` | none |
 | `SchedContext.YieldTo` | | not laid out yet |
 | `SchedContext.Unbind` | `use` | none |
 | `Reply.Meeting` | `use` | none |
@@ -3243,9 +3243,23 @@ it is built; §8.1's timer is what it runs on.
    the thread is overrun. `Configure` with other words forgives nothing of it; taking the
    time (a budget of nought) does. Time a hypervisor or a trap below the kernel takes from
    the processor counts as run, since the kernel cannot tell it apart, and is then paid
-   back in the same way.
-4. **A period starts when the thread first runs after the last one ended**, not on a
-   fixed grid: a thread that slept through periods gets one budget when it wakes, never
+   back in the same way. What an interrupt costs, from its entry on, is in nobody's budget
+   (§8.3) and so in nobody's debt.
+   **What this guarantees** (review finding C-B-12): with H the longest time a budget is
+   overrun by on a machine, a budget of at least 2 H never loses a whole period, and its
+   thread has at least the budget less H in each. Below 2 H one overrun can cost a whole
+   period, also more than was run too long: the thread then runs in every other period
+   only. The kernel does not refuse such a budget, as H is measured and not known; the
+   scheduler that gives budgets out does.
+4. **A period starts when the thread became ready after the last one ended**, not on a
+   fixed grid (until 2026-12-27: when it first ran, so that a thread that had to wait
+   once for its core was that much later in every period after it, review finding
+   C-SC-1). A thread that was ready before the last one ended starts the next where that
+   ended, and one that waited so long that the period would be over by now starts it as
+   it runs. So no two periods of a context start less than a period apart. A thread that is
+   released every period, never earlier after the last time than a period, and is done
+   within it finds its budget whole; if it is released earlier by some jitter it has what
+   is left of the old budget for that long. A thread that slept through periods gets one budget when it wakes, never
    the sum of those it did not use. Known cost, stated and accepted at the review for
    this version: a thread can run the end of one budget and the start of the next back
    to back, so twice the budget within one period's length at the seam, and never
@@ -3419,7 +3433,7 @@ closed and C-B-2 accepted.
 - The stack of 8 MiB for the comparison's debug build is the test's, not the
   kernel's; the image's check of frame sizes is the guard for the kernel.
 
-### 8.3 Priorities (step 1 of four as built, 2026-12-27; steps 2 to 4 designed)
+### 8.3 Priorities (as built, 2026-12-27)
 
 What makes a budget a guarantee. Without them a thread that becomes ready waits for all
 in front of it, whatever they are. Asked for by the scheduler cell
@@ -3471,6 +3485,27 @@ type is added.
    does not check, because it cannot know who will call, but it counts the calls and
    fault reports that met a receiver below their maker (`Kernel::met_below`; the test
    image prints it).
+9. **At an endpoint the highest level is served first** (step 2), callers and receivers
+   alike, and of one level whoever has waited longest. The level is the one the thread
+   has when it is met: one that is raised or lowered as it waits is served by its new
+   level, and among those of it by when it came. The queue is a tree like the timer's
+   (§8.1, C-T-4), so joining it, leaving it and moving in it cost its height, however
+   many wait; who is first is one word. A caller of a low level can wait for as long as
+   higher ones keep calling: that is what a level means, and a deadline bounds it for
+   the caller. A service that must be fair among its clients gives them endpoints of
+   their own, or takes the calls and answers in its own order.
+10. **What a thread waited for its core puts no later period off** (step 3, review finding
+   C-SC-1): a period starts when the thread became ready, §8.2 point 4.
+11. **`SchedContext.Consumed`** (step 4), with the read right, writes three words at the
+   start of the message area of the caller's message buffer (`NotConfigured` without one):
+   how many counts of the time counter threads have run on the context since it was made;
+   how many are left of its budget now; and how many times nothing was left of a budget,
+   because it was run, was owed, or was taken by other words for it. In the first two is
+   also what a thread that a core runs on it at this moment has used since that core last
+   counted. The third stands still at 2^32 - 1. Time without an end, which only the first
+   cell's context has, is not counted. What an interrupt took is in none of them
+   (`SchedControl.InterruptTime`). A thread's use of time says something about what it
+   does, so a read copy of a SchedContext is for its owner and the scheduler only.
 
 **What the kernel then promises**, and no more: on one core, a thread that is ready and has
 budget runs unless a thread of a higher level that has budget does, or one of its own level
@@ -3494,27 +3529,8 @@ unless it has been told and has yet to hear; no thread has a level or a most its
 did not give it or its authority allow. The comparison with the kernel compares levels, the
 order of every queue and who was told.
 
-**Designed, to be built each by itself:**
-
-- *Step 2, at an endpoint* callers and receivers wait by level, then by arrival. The queue
-  becomes the tree the timer has (§8.1, C-T-4), with the level and the number of the wait
-  as its key: joining and leaving cost the tree's height. A level that is set while the
-  thread waits moves it. A caller of a low level can wait for as long as higher ones keep
-  calling; that is what a level means.
-- *Step 3, a period starts when the thread becomes ready, not when it first runs* (C-SC-1);
-  point 4 of §8.2 changes in this. As it is, a thread that had to wait once for a time `d`
-  has all its later periods end `d` late, and if it uses its whole budget it is late by `d`
-  at every later release. Counted from the moment the thread joins a queue, a thread that is
-  released every `T` and is done within `T` always finds its budget whole. A period that has
-  ended before the thread ran starts again when it does, as now. No thread has two starts
-  less than a period apart. A fixed phase, one more word in `Configure`, is not needed: what
-  a program is released by is its own deadline, an absolute count, or a device.
-- *Step 4, `Consumed` of a SchedContext*, with the read right: how many counts threads have
-  run on it since it was made, how much of its budget is left now, and how many of its
-  periods ended with nothing left. What a thread that runs at this moment has used since its
-  core last counted is in the first two.
-- *Not planned here:* moving a thread by load, a picker for the shared class (the
-  scheduler's §8 measures first), the time-out endpoint.
+**Not planned here:** moving a thread by load, a picker for the shared class (the
+scheduler's §8 measures first), the time-out endpoint.
 
 ## 9. Power
 

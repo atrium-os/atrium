@@ -238,7 +238,8 @@ pub const LAYOUTS: &[Layout] = &[
     row(Method::ThreadSetRoot, Use, &[Slot(Use)]),
     row(Method::ThreadReadFaults, Use, &[]),
     row(Method::ThreadSetReserve, Use, &[Slot(Use)]),
-    not_yet(Method::SchedContextConsumed),
+    // No words: three are written into the caller's message buffer.
+    row(Method::SchedContextConsumed, Use, &[]),
     not_yet(Method::SchedContextYieldTo),
     row(Method::SchedContextUnbind, Use, &[]),
     // From, to, the rights to keep.

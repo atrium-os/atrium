@@ -589,6 +589,20 @@ fn invoke_other<M: Mem, H: Hardware>(
             }
             Ok(Progress::Done)
         }
+        // Three words there: the counts run, those left, and how many
+        // times none were.
+        Method::SchedContextConsumed => {
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            if k.thread_buffer(caller)?.is_none() {
+                return Err(Error::NotConfigured.into());
+            }
+            let (ran, left, emptied) = k.consumed(on)?;
+            let words = [ran, left, u64::from(emptied)];
+            for (n, word) in (buffer::MESSAGE..).zip(words) {
+                k.buffer_store(caller, n, word)?;
+            }
+            Ok(Progress::Done)
+        }
         Method::ThreadBindNotification => k
             .bind_notification(on, m.slot_or_none(k, root, 0)?)
             .map(done),

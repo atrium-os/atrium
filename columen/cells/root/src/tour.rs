@@ -1752,6 +1752,12 @@ fn tour<G: Gate>(
         root.give_time(reserve, (1 << 20, 1 << 21))
             .and_then(|()| thread.set_reserve(&k, reserve)),
     );
+    // It has all of that left.
+    let consumed = reserve.consumed(&k);
+    said.check(
+        "nobody-ran-on-it",
+        consumed.is_ok_and(|c| (c.ran, c.left, c.emptied) == (0, 1 << 20, 0)),
+    );
     // Its level goes with that time, and it sets its own up to the
     // most the time gives.
     let level = |to| {

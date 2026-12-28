@@ -36,6 +36,7 @@ use columen_model::{
     Accept, Access, Error, Give, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall,
     Kind, Kinds, Named, ObjId, Progress, Rights, SlotRef, State, Wait,
 };
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 /// Slots a user can name in each CNode; the kernel's CNode has one more.
@@ -194,6 +195,8 @@ enum Op {
     ReadRegisters(SlotRef),
     WriteRegisters(SlotRef, [u64; 20]),
     ReadFaults(SlotRef),
+    /// `SchedContext.Consumed`: among cores only.
+    Consumed(SlotRef),
     /// Not a call: the kernel stops a thread that has no address space.
     Fault(ObjId),
     /// A revoke as the call of this thread.
@@ -2157,6 +2160,7 @@ impl World {
             | Op::ReadRegisters(..)
             | Op::WriteRegisters(..)
             | Op::ReadFaults(..)
+            | Op::Consumed(..)
             | Op::ConfigureBudget(..)
             | Op::Probe(..) => {
                 unreachable!("{op:?} in a world without cores")
@@ -3202,6 +3206,16 @@ impl World {
                         self.model.left_of(id),
                         "left of the budget: {ctx}"
                     );
+                    assert_eq!(
+                        self.kernel.period_of(h).unwrap(),
+                        self.model.period_of(id),
+                        "period: {ctx}"
+                    );
+                    assert_eq!(
+                        Some(self.kernel.ran_on(h).unwrap()),
+                        self.model.ran_on(id),
+                        "run on it, and emptied: {ctx}"
+                    );
                     let owes = self.model.owes(id);
                     assert_eq!(self.kernel.owes(h).unwrap(), owes, "owed: {ctx}");
                     if let (Some(owes @ 1..), Some((budget, _))) = (owes, self.model.slice_of(id)) {
@@ -3541,21 +3555,23 @@ impl World {
     }
 
     /// An endpoint's queue: the threads the model has waiting there,
-    /// longest first, are the kernel's list from its first to its
-    /// last, each naming the one before and the one after. Returns
-    /// whether they are receivers, and which they are.
+    /// the highest level first and of one level the longest, are the
+    /// kernel's tree from its least to its greatest, each named by
+    /// the one it hangs from. Returns whether they are receivers, and
+    /// which they are.
     fn compare_queue(&self, id: ObjId, h: Header, ctx: &str) -> (bool, Vec<u16>) {
         let mem = self.kernel.mem();
         let born = self.model.obj_view(id).unwrap().born;
-        let mut waiting: Vec<(u64, u16, bool)> = self
+        let place = |t, since| (Reverse(self.model.priority_of(t).unwrap().0), since);
+        let mut waiting: Vec<((Reverse<u8>, u64), u16, bool)> = self
             .threads()
             .into_iter()
             .filter_map(|t| match self.model.wait_of(t) {
                 Some(Wait::Calling { ep, since, .. }) if ep == (id, born) => {
-                    Some((since, t.0, false))
+                    Some((place(t, since), t.0, false))
                 }
                 Some(Wait::Receiving { ep, since, .. }) if ep == (id, born) => {
-                    Some((since, t.0, true))
+                    Some((place(t, since), t.0, true))
                 }
                 _ => None,
             })
@@ -3564,22 +3580,34 @@ impl World {
         assert_eq!(self.model.waiters(id), waiting.len(), "{ctx}");
         let ends = h.queue(mem, KEYS).unwrap();
         let mut listed = Vec::new();
-        let mut before = None;
-        let mut at = ends.map(|(first, _, _)| first);
-        while let Some(t) = at {
+        // Those whose right side is to be gone through yet.
+        let mut open = Vec::new();
+        let mut at = ends.map(|(_, root, _)| (root, None));
+        loop {
+            while let Some((t, above)) = at {
+                assert!(open.len() < OBJS, "the queue goes round: {ctx}");
+                assert_eq!(self.kernel.above_in_line(t), Ok(above), "up: {ctx}");
+                open.push(t);
+                at = t
+                    .queued_beside(mem, KEYS, false)
+                    .unwrap()
+                    .map(|n| (n, Some(t)));
+            }
+            let Some(t) = open.pop() else { break };
             assert!(listed.len() < OBJS, "the queue goes round: {ctx}");
-            assert_eq!(
-                t.queued_beside(mem, KEYS, false).unwrap(),
-                before,
-                "back link: {ctx}"
-            );
             listed.push(t);
-            before = Some(t);
-            at = t.queued_beside(mem, KEYS, true).unwrap();
+            at = t
+                .queued_beside(mem, KEYS, true)
+                .unwrap()
+                .map(|n| (n, Some(t)));
         }
         let want: Vec<Header> = waiting.iter().map(|(_, t, _)| self.headers[t]).collect();
         assert_eq!(listed, want, "queue: {ctx}");
-        assert_eq!(ends.map(|(_, last, _)| last), want.last().copied(), "{ctx}");
+        assert_eq!(
+            ends.map(|(first, _, _)| first),
+            want.first().copied(),
+            "{ctx}"
+        );
         let receivers = ends.is_some_and(|(_, _, r)| r);
         assert!(
             waiting.iter().all(|(_, _, r)| *r == receivers),
@@ -5217,6 +5245,24 @@ impl World {
                         assert_eq!(heard, want.0, "whether a thread's faults are heard");
                         assert_eq!(count, want.1, "the faults a thread has had");
                         registers_seen(5);
+                        Ok(CP::Done)
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::Consumed(sched) => {
+                let s = self.name(sched);
+                let held = self.model.cap(sched).ok().flatten();
+                let want = held.and_then(|c| self.cored().joined.consumed(c.obj));
+                let charged = held.and_then(|c| self.model.ran_on(c.obj));
+                (
+                    KernelCall::Consumed { sched },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        let said = k.consumed(s)?;
+                        assert_eq!(Some(said), want, "the time a SchedContext was run on");
+                        let (live, still) = CONSUMED.get();
+                        let more = u64::from(charged.is_some_and(|c| said.0 > c.0));
+                        CONSUMED.set((live + more, still + 1 - more));
                         Ok(CP::Done)
                     }),
                     Note::Nothing,
@@ -7083,7 +7129,7 @@ impl World {
                 .filter_map(|id| match j.caps().turn_of(ObjId(id)) {
                     Some((at, turn)) if usize::from(at) == core => {
                         let (level, _) = j.caps().priority_of(ObjId(id)).unwrap();
-                        let first = (std::cmp::Reverse(level), turn);
+                        let first = (Reverse(level), turn);
                         Some((first, self.headers[&id].at().raw()))
                     }
                     _ => None,
@@ -8375,6 +8421,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::ReadRegisters(..)
             | Op::WriteRegisters(..)
             | Op::ReadFaults(..)
+            | Op::Consumed(..)
             | Op::Faulted
     );
     if by_slot_only || !rng.chance(40) {
@@ -8460,6 +8507,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::ReadRegisters(..)
         | Op::WriteRegisters(..)
         | Op::ReadFaults(..)
+        | Op::Consumed(..)
         | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
@@ -18495,6 +18543,106 @@ fn an_equal_behind_a_higher_one_that_cannot_run_takes_no_core_alike_in_both() {
     assert_eq!(all, [None, ids[0], None]);
 }
 
+/// The line at an endpoint grows long, of callers and then of
+/// receivers, while the levels of those in it change, some are taken
+/// out of its middle and the first are served: whoever is first is
+/// the same, and so is everyone's place (kernel spec §8.3, step 2).
+#[test]
+fn many_wait_at_an_endpoint_in_the_order_of_their_levels_alike_in_both() {
+    const THREADS: u16 = 7;
+    let worlds = steps() / 4000;
+    let (mut longest, mut moved, mut met) = (0, 0u64, 0u64);
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut w = Box::new(World::boot_all(BIG_BITS, true, true, true));
+        w.ipc = true;
+        let home = (2..CN as u16)
+            .map(root)
+            .find(|r| w.model.slot_view(*r).unwrap().cap.is_none())
+            .unwrap();
+        let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
+            let op = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts,
+            };
+            assert_eq!(w.apply(&op), Ok(true));
+        };
+        make(&mut w, Kind::CNode, vec![home]);
+        let h = object(&w, home);
+        make(&mut w, Kind::Endpoint, vec![slot(h, 0)]);
+        make(&mut w, Kind::CNode, (1..4).map(|i| slot(h, i)).collect());
+        make(&mut w, Kind::AddressSpace, vec![slot(h, 4)]);
+        let [threads, times, replies] = [1, 2, 3].map(|i| object(&w, slot(h, i)));
+        let each = |c| (0..THREADS).map(|i| slot(c, i)).collect::<Vec<_>>();
+        make(&mut w, Kind::Thread, each(threads));
+        make(&mut w, Kind::SchedContext, each(times));
+        make(&mut w, Kind::Reply, each(replies));
+        for i in 0..THREADS {
+            let (t, s) = (slot(threads, i), slot(times, i));
+            for op in [
+                Op::SetSpace(t, slot(h, 4)),
+                Op::SetRoot(t, home, 1000),
+                Op::BindSched(t, s),
+                Op::Configure(S::sched_control_slot(), s, true),
+                Op::Resume(t),
+            ] {
+                assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+            }
+        }
+        let endpoint = A {
+            via: None,
+            index: 0,
+        };
+        let mut calls = true;
+        for _ in 0..400 {
+            let i = rng.below(usize::from(THREADS)) as u16;
+            let (t, s) = (slot(threads, i), slot(times, i));
+            let who = object(&w, t);
+            let before = w.model.waiters(object(&w, slot(h, 0)));
+            longest = longest.max(before);
+            if before == 0 {
+                calls = rng.chance(50);
+            }
+            let reply = slot(replies, i);
+            let waits = matches!(
+                w.model.wait_of(who),
+                Some(Wait::Calling { .. } | Wait::Receiving { .. })
+            );
+            let level = [0, 1, 2, 3, 63][rng.below(5)];
+            let op = match rng.below(20) {
+                0..=8 if calls == rng.chance(95) => {
+                    Op::Call(who, endpoint, vec![], vec![], Accept::ANY, 9)
+                }
+                0..=8 => {
+                    let by = A {
+                        via: Some(3),
+                        index: i,
+                    };
+                    Op::Recv(who, endpoint, by, vec![], Accept::ANY, 9)
+                }
+                9..=11 => Op::SetSchedPriority(S::sched_control_slot(), s, level, 63),
+                12 | 13 => Op::SetPriority(t, level, t),
+                14 => Op::Suspend(t),
+                15 => Op::Resume(t),
+                16 => Op::UnbindSched(s),
+                17 => Op::BindSched(t, s),
+                18 => Op::SendNow(slot(h, 0), vec![], 9),
+                _ => Op::Reply(reply, vec![]),
+            };
+            let rank = w.model.priority_of(who);
+            let done = w.apply(&op).is_ok();
+            let after = w.model.waiters(object(&w, slot(h, 0)));
+            let alters = !matches!(op, Op::Suspend(_));
+            moved += u64::from(waits && alters && before > 2 && w.model.priority_of(who) != rank);
+            met += u64::from(done && before > 2 && after < before && alters);
+        }
+    }
+    println!("longest {longest}, moved {moved}, met {met}");
+    assert!(longest >= 6 && moved > worlds && met > worlds);
+}
+
 /// A budget ends on a core that still counted on it, after it was
 /// given to another thread that waits its turn on another core: that
 /// thread has had no turn there that could end, and keeps its place.
@@ -19664,6 +19812,9 @@ thread_local! {
     /// States in which a SchedContext owed less than a budget, and
     /// more; and periods that went by to pay for it.
     static OWED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    /// `SchedContext.Consumed` of one that a core runs a thread on and
+    /// has yet to count, and of others.
+    static CONSUMED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// A step of the walk with budgets: `SchedControl.Configure` with
@@ -19910,9 +20061,16 @@ fn budget_walk() {
         if (seed / 2) % 2 == 0 {
             spread(&mut w);
         }
-        for _ in 0..PER_WORLD {
+        for n in 0..PER_WORLD as usize {
             if w.cnodes().is_empty() {
                 break;
+            }
+            if n % 8 == 0 {
+                let times = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::SchedContext));
+                let core = n / 8 % CORES;
+                if !times.is_empty() && !w.cored().joined.is_waiting(core) {
+                    let _ = w.call_on(core, &Op::Consumed(times[n / 24 % times.len()]));
+                }
             }
             let empty = |w: &World| -> Vec<bool> {
                 (0..OBJS as u16)
@@ -19966,6 +20124,9 @@ fn budget_walk() {
     let (some, none) = WENT_ON.get();
     println!("other words for a budget partly used, with some left: {some}, with none: {none}");
     assert!(only.is_some() || (some > worlds / 8 && none > worlds / 8));
+    let (live, still) = CONSUMED.get();
+    println!("time read of a context a core runs on: {live}, of others: {still}");
+    assert!(only.is_some() || live.min(still) > worlds / 8);
     let (part, whole, passed) = OWED.get();
     println!("owed less than a budget: {part}, more: {whole}, periods gone by for it: {passed}");
     assert!(only.is_some() || (part.min(whole) > worlds / 8 && passed > worlds / 8));
