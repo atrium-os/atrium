@@ -1194,4 +1194,5 @@ One asker beside three that only compute, on one core, in the software machine a
 So who breaks off its calls gets up to six tenths of its own time on top, unpaid. The shared one still has less in all (at most 193) than the 250 it has by calling properly; only a deadline gains, and only work that nobody hears the end of. The most it can come to is
 the reserves' own size, 125 of 1000 of a core for each of the two servers, on whichever cores they are. What it does to others is the older finding C-L-4: they wait while the server ends the request at its reserve's rate. That was not measured here.
 
-Whether the kernel should charge that work to the time that was cut is asked of the reviewer. The scheduler needs nothing for it.
+**Decided by the reviewer:** C-SC-18 is closed into C-L-4 (Medium), and the kernel is to charge that work, as a debt, to the context the call was cut from. The scheduler needs nothing for it. Then a boot check: an asker's own time and what the reserves spent for it are together no more than it was given.
+Owed under KVM: how long other askers wait while a reserve is drained so.
