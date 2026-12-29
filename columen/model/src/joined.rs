@@ -1063,7 +1063,7 @@ pub enum JoinBroken {
     /// has registers loaded.
     IdleBusy,
     /// With queues: one step stopped more threads with nowhere to
-    /// run than [`MOST_STOOD_DOWN`].
+    /// run, and passed over more that owed a turn, than [`MOST_STOOD_DOWN`].
     LongTake,
     /// With queues: a wait has a deadline that its core's timer is
     /// not set for (it is set for a later time, or not at all), the
@@ -1079,7 +1079,8 @@ pub enum JoinBroken {
     Outranked,
 }
 
-/// How many threads with nowhere to run one look at a queue stops:
+/// How many threads one look at a queue stops, for having nowhere to
+/// run, or passes over, for a turn they owe:
 /// each is work under the kernel's lock that a program can line up.
 pub const MOST_STOOD_DOWN: u8 = 2;
 
@@ -1395,7 +1396,7 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// stopped running the thread.
     counting: [Option<(ObjId, u64)>; K],
     /// With queues: how many threads the last step stopped for having
-    /// nowhere to run.
+    /// nowhere to run, or passed over for a turn they owed.
     stood_down: u8,
 }
 
@@ -2521,6 +2522,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // is, running nothing, and looks again (`Take`).
             if self.rules.bounded_take && self.stood_down >= MOST_STOOD_DOWN {
                 return Ok(());
+            }
+            // One that owes turns of its level lets the others there
+            // go first.
+            if self.caps.passes(t).map_err(|_| JoinError::Internal)? {
+                self.stood_down = self.stood_down.saturating_add(1);
+                self.make_ready(None)?;
+                continue;
             }
             let root = self
                 .caps

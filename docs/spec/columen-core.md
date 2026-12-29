@@ -1522,6 +1522,12 @@ compare both words of every Reply object with the model's after every step.
 - **The turn** (`Kernel::turn`) is the SchedContext the core ran on as its step began.
   `turn_ended` puts whoever has it at the step's end at the front of its level; a yield
   and a budget's end clear it.
+- **Turns owed** (`thread::TURNS_OWED`, 8 bits of `RANK`; kernel spec §8.3 point 7). `emptied` adds one to
+  each lender whose level is not the holder's if a thread of that level was in the queue of the context's
+  core as the step began (`Kernel::waited`, the levels read in `turn_begins`, since the step may have woken others by then), and makes it one at least.
+  `ready_join` puts one that owes at the tail, takes one off, and takes what it owed off every lender of the same level further back, whose turns they are too. `take`
+  asks `passes` of the first thread it could run: one that owes and has others beside it goes to the tail for one less, and
+  counts with the threads stood down. `requeue` clears the rest when the thread neither waits for an answer nor is in a queue.
 - `met_below` counts the meetings of a call or a fault with a lower receiver. It is a
   counter only: the model has none.
 
@@ -1768,7 +1774,7 @@ What it asks, by the names in `Rule`:
 | `Timer` | Each core's tree of deadlines holds those that have one. |
 | `Blank` | What an object's kind or state gives no meaning to is zero, and a page table has no entry that nothing put there. |
 | `Level` | A level is that of the time it comes from. |
-| `Budget` | A budget's words agree. |
+| `Budget` | A budget's words agree, and no more is owed, or owed by nobody, than was run. |
 | `Pair` | A reserve and its thread, and a pair of contexts. |
 | `Lent` | Lent time and the Reply objects it went through. |
 | `Core` | What a core says it runs, what its record names, and its handlers, are there. |
@@ -1846,12 +1852,20 @@ wrong by a little is a state that another order of calls could have made.
 
 - *Counts that only grow* (a thread's faults, what ran on a context, how often it was out of time, what nobody
   owes, an endpoint's joins, a Reply object's numbers, a handler's and a core's counts) are no less after a step of the random walks than
-  before it, for as long as their object is the same one. A boot has no memory for the last values and does not ask.
+  before it, for as long as their object is the same one. And what a context owes grows by no more than what was run on
+  it in that step, but where its budget is made smaller than what was used of it. A boot has no memory for the last values and does not ask.
 - *What a core has beside the memory* is compared with the block the kernel keeps for it: that the top table it has loaded
   is the one of what it runs, and that its timer is set for the count written down, or fired after it
   (`Machine::agrees` in the hardware layer). Each core asks that of itself, under the lock, at every entry of an image that
   sweeps. No other core has to stop for it: what a core holds without the lock is its own, and at an entry of its own it is
   between two of them.
+
+But what it holds names objects that all share: the thread it runs, the address space and the top table it runs it in,
+and the thread whose registers it has loaded. The sweep asks for every core that each of these is there and that
+capabilities name it, or a record that this core has yet to answer (rule `Core`, `sweep_loaded`). And a record waits
+only once it is posted, never for its own core, and for the IOMMU only where it names something of a device. In the
+walks, wherever such an object is held by one record alone, the core is taken out of those the record waits for, and the
+sweep must say so; each of the four comes about.
 
 ## 5. Order of building
 

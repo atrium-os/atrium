@@ -20,7 +20,7 @@
 //!   another core's queue, and who has which level is its holders' to
 //!   say ([`State::set_priority`]).
 
-use crate::state::{Error, Kind, ObjId, SlotRef, State};
+use crate::state::{Error, Kind, Obj, ObjId, SlotRef, State};
 use crate::wait::Answered;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -124,8 +124,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// any. Threads that join in the same call do so in the order in
     /// which the call made them able to run. `keeps` is a thread that
     /// goes on with the turn of a core: if it joins that core's queue
-    /// now it joins at the front of its level, unless a budget ended
-    /// while it waited for the answer: then it has had its turn. Returns the cores whose
+    /// now it joins at the front of its level, unless it owes a turn
+    /// ([`State::turns_owed`]). Returns the cores whose
     /// queues gained a thread, a bit each.
     ///
     /// # Errors
@@ -175,17 +175,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let Some((_, id, core)) = next else {
                 break;
             };
-            let had = core::mem::take(&mut self.obj_mut(ObjId(id))?.had_turn);
-            if let (true, Some((time, _))) = (had, self.obj(ObjId(id))?.sched) {
-                // Its level's turn, for a caller of that level further
+            let owed = self.obj(ObjId(id))?.turns_owed;
+            if let (1.., Some((time, _))) = (owed, self.obj(ObjId(id))?.sched) {
+                // Its level's turns, for a caller of that level further
                 // back as well.
                 let level = self.obj(ObjId(id))?.level;
                 for caller in self.lenders(time)?.into_iter().flatten() {
                     let o = self.obj_mut(caller)?;
-                    o.had_turn &= o.level != level;
+                    if o.level == level {
+                        o.turns_owed = o.turns_owed.saturating_sub(owed);
+                    }
                 }
             }
-            let turn = if !had && keeps == Some((core, ObjId(id))) {
+            // To join at the tail is one of them.
+            self.obj_mut(ObjId(id))?.turns_owed = owed.saturating_sub(1);
+            let turn = if owed == 0 && keeps == Some((core, ObjId(id))) {
                 // Before every other: they all move up by one.
                 for o in &mut self.objs {
                     if let Some((_, turn)) = o.queued.as_mut() {
@@ -202,7 +206,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         // Whose wait is over and who cannot run has nothing of it left.
         for o in &mut self.objs {
-            o.had_turn &= matches!(o.wait, Some(crate::wait::Wait::Answering { .. }));
+            let answered = matches!(o.wait, Some(crate::wait::Wait::Answering { .. }));
+            if !answered && o.queued.is_none() {
+                o.turns_owed = 0;
+            }
         }
         self.renumber()?;
         Ok(gained)
@@ -266,6 +273,31 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             })
             .min()
             .map(|(_, _, id)| ObjId(id))
+    }
+
+    /// The kernel's doing, not a call: the thread that would run next
+    /// on its core owes a turn. If others of its level are in the
+    /// queue it gives one up and is behind them; if none is there is
+    /// nobody to give one to, and it runs, which ends what it owes.
+    /// Returns whether it is behind others now.
+    ///
+    /// # Errors
+    /// `Internal` if the turns run out.
+    pub(crate) fn passes(&mut self, thread: ObjId) -> Result<bool, Error> {
+        let o = self.obj(thread)?;
+        let (Some((core, _)), level, 1..) = (o.queued, o.level, o.turns_owed) else {
+            return Ok(false);
+        };
+        let there = |o: &&Obj| o.level == level && o.queued.is_some_and(|q| q.0 == core);
+        if self.objs.iter().filter(there).count() < 2 {
+            return Ok(false);
+        }
+        let turn = self.turn;
+        self.turn = turn.checked_add(1).ok_or(Error::Internal)?;
+        let o = self.obj_mut(thread)?;
+        o.turns_owed = o.turns_owed.saturating_sub(1);
+        o.queued = Some((core, turn));
+        Ok(true)
     }
 
     /// The kernel's doing, not a call: a thread at the head of a

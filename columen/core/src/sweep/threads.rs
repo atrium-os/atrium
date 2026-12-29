@@ -55,10 +55,11 @@ impl<M: Mem> Kernel<M> {
             Some(s) => self.priority_of(s)?.1,
             None => 0,
         };
-        // A turn that is over is one of a caller's that still waits.
-        let answered = matches!(wait, Some(Waiting::Answering(_)));
+        // Turns are owed by a caller that still waits, or on the way to
+        // its core.
+        let answered = matches!(wait, Some(Waiting::Answering(_))) || queued.is_some();
         must(
-            most == from && (answered || !self.had_turn(t)?),
+            most == from && (answered || self.turns_owed(t)? == 0),
             Rule::Level,
             t.at(),
         )?;
@@ -102,6 +103,10 @@ impl<M: Mem> Kernel<M> {
             Rule::Budget,
             s.at(),
         )?;
+        // What is owed, and what nobody owes, was run on it.
+        let forgiven = sched::FORGIVEN.get(self.sched_load(s, sched::DEPTH)?);
+        let ran = self.sched_load(s, sched::RAN)?;
+        must(owes.saturating_add(forgiven) <= ran, Rule::Budget, s.at())?;
         let out = time && slice.is_some() && left == 0;
         must(!timed || (out && runs && !rests), Rule::Timer, s.at())?;
         // Out of time it is on its core's timer until its period ends.

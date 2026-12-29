@@ -136,7 +136,7 @@ impl<M: Mem> Kernel<M> {
         let had = [
             (
                 thread::RANK,
-                &[thread::LEVEL, thread::MOST, thread::HAD_TURN][..],
+                &[thread::LEVEL, thread::MOST, thread::TURNS_OWED][..],
             ),
             (
                 thread::TIMER,
