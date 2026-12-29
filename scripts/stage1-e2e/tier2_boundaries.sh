@@ -1011,17 +1011,18 @@ e2e_record "T2-F1" "scope boundary F24 (post-Gate-1.3 D1): dev host defaults to 
 
 # CHECK: T2-F2
 _rc=0; _hint=""
-_v3_hits=$(find "$E2E_ROOT" -maxdepth 4 -name '*atrium-gpu-abi-v3*' ! -path '*/.git/*' ! -path '*/.agents/*' | wc -l | tr -d ' ')
-if [ "$_v3_hits" -eq 0 ] &&
-   grep -q "ATRIUM_GPU_IOC_VRAM_EVICT.*_IOWR('A', 95, struct atrium_gpu_vram_evict)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h" &&
-   grep -q "ATRIUM_GPU_IOC_SCHED_JAIL.*_IOW('A', 97, struct atrium_gpu_sched_jail)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h" &&
-   grep -q "ATRIUM_GPU_IOC_ENUM_USAGE.*_IOWR('A', 98, struct atrium_gpu_enum_usage)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h" &&
-   grep -q "ATRIUM_GPU_IOC_VRAM_EVICT_JAIL.*_IOWR('A', 99, struct atrium_gpu_vram_evict_jail)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h"; then
+if grep -q 'include "../include/atrium/gpu_abi_v3.h"' "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h" &&
+   grep -q "ATRIUM_GPU_IOC_VRAM_EVICT.*_IOWR('A', 95, struct atrium_gpu_vram_evict)" "$E2E_ROOT/include/atrium/gpu_abi_v3.h" &&
+   grep -q "ATRIUM_GPU_IOC_SCHED_JAIL.*_IOW('A', 97, struct atrium_gpu_sched_jail)" "$E2E_ROOT/include/atrium/gpu_abi_v3.h" &&
+   grep -q "ATRIUM_GPU_IOC_ENUM_USAGE.*_IOWR('A', 98, struct atrium_gpu_enum_usage)" "$E2E_ROOT/include/atrium/gpu_abi_v3.h" &&
+   grep -q "ATRIUM_GPU_IOC_VRAM_EVICT_JAIL.*_IOWR('A', 99, struct atrium_gpu_vram_evict_jail)" "$E2E_ROOT/include/atrium/gpu_abi_v3.h" &&
+   grep -q "ATRIUM_GPU_IOC_QUERY_CAPS_V3.*_IOWR('A', 100, struct atrium_gpu_caps_query_v3)" "$E2E_ROOT/include/atrium/gpu_abi_v3.h" &&
+   grep -q "ATRIUM_GPU_IOC_VCN_SUBMIT.*_IOWR('A', 101, struct atrium_gpu_vcn_submit)" "$E2E_ROOT/include/atrium/gpu_abi_v3.h"; then
     _rc=0
 else
-    _rc=1; _hint="ABI v2 compatibility or Stage 2a 'A', 97-99 check failed (abi_v3_files=$_v3_hits)"
+    _rc=1; _hint="ABI v2/v3 compatibility shim or 'A', 95/97-101 ioctls check failed"
 fi
-e2e_record "T2-F2" "scope boundary F26 (post-Stage-2a): zero ABI v3 files & ABI v2 ('A' 95) preserved alongside Stage 2a 'A' 97-99" "$_rc" "$_hint"
+e2e_record "T2-F2" "scope boundary F26 (post-Stage-2b): ABI v3 canonical header & compat shim preserve ABI v2 ('A' 95) and Stage 2a ('A' 97-99)" "$_rc" "$_hint"
 
 # CHECK: T2-F3
 _rc=0; _hint=""

@@ -1,6 +1,6 @@
 # Atrium GPU ABI v3 & Shared Kernel Front-End (`atrium-gpu-fe`)
 
-**Status:** Review closed (Rev. 2, 2026-12-29 — adversarial re-review **APPROVE**, 0 BLOCKER / 0 HIGH / 0 MEDIUM) — awaiting Shankar's sign-off on §10 (Q1–Q4).  
+**Status:** **ACCEPTED** (Rev. 2, 2026-12-29 — approved by Shankar on Q1–Q4; Steps 2b.1–2b.2 implemented & Gate V1 PASS; Steps 2b.3–2b.5 gated on RDNA2/R9700 silicon).  
 **Roadmap Context:** Stage 2b of the Atrium Clean-Room Native Graphics & Compute Stack ([`docs/design/native-graphics-compute-stack.md`](../design/native-graphics-compute-stack.md) §§2.2, 5, 7, 8 D2/D4/D6).  
 **Supersedes / Reconciles:** [`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md), [`include/atrium/gpu_abi_v2.h`](../../include/atrium/gpu_abi_v2.h), [`atrium-gpu-amd/atrium_gpu_amd_abi.h`](../../atrium-gpu-amd/atrium_gpu_amd_abi.h), and extends Display ABI 3.1 ([`include/atrium/display_abi_v2.h`](../../include/atrium/display_abi_v2.h)) to **Display ABI 3.2**.  
 **Companions:** [`gpu-brokerd.md`](gpu-brokerd.md) (Stage 2a broker & control leases), [`gpu-isolation.md`](gpu-isolation.md), [`gpu-power-management.md`](gpu-power-management.md), [`fresco-video.md`](fresco-video.md), [`rdna2-shared-gfx-queue.md`](../design/rdna2-shared-gfx-queue.md).
@@ -312,7 +312,7 @@ _Static_assert(sizeof(struct atrium_gpu_cap_hw_compute) == 32, "cap_hw_compute s
 | `11` | *(retired)* | — | **`CAP_VULKAN_EXTENSIONS` retired in v3** (never emitted) |
 | `12` | `CAP_TELEMETRY` | `u64` bitmask | `SMU_THERMAL (0x1)`, `SMU_CLOCKS (0x2)`, `SMU_POWER (0x4)`, `GPU_BUSY (0x8)` |
 | `13` | `CAP_LOST_GENERATION` | `u64` | Incremented on every device-wide reset |
-| `14` | `CAP_LIMITS` | `atrium_gpu_limits` (72 B) | `max_blob`, `max_bind_ops`, `max_deps`, default `atrium_gpu_quota` |
+| `14` | `CAP_LIMITS` | `atrium_gpu_limits` (56 B) | `max_blob`, `max_bind_ops`, `max_deps`, default `atrium_gpu_quota` |
 | `15` | `CAP_CLOCK` | `{ u64 timestamp_hz, u32 valid_bits, u32 _pad }` (16 B) | Constant-rate always-on GPU refclk frequency (invariant across DPM P-states) |
 | `16` | `CAP_PREEMPTION` | `atrium_gpu_preemption_info[]` (16 B each) | Per-family `PREEMPT_{NONE,DRAW,WAVE,INSTRUCTION}` + `worst_case_ns` |
 | `18` | `CAP_ISA` | `{ u32 family, u32 revision, char name[24] }` (32 B) | Compiler/command-builder target selector |
@@ -648,16 +648,16 @@ Every gate sources `scripts/lib/gate.sh` (`gate_begin` / `gate_end`) and uses st
 
 ---
 
-## 10. Open Decisions for Sign-Off (Q1–Q4)
+## 10. Accepted Decisions (Q1–Q4, Approved 2026-12-29 by Shankar)
 
 1. **Q1 — Header unification (`include/atrium/gpu_abi_v3.h` vs. `atrium_gpu_amd_abi.h`):**
-   - **Recommendation:** Make `include/atrium/gpu_abi_v3.h` the single canonical header (reconciling all live layouts per §4.1's Convergence Table) and replace `atrium-gpu-amd/atrium_gpu_amd_abi.h` with a thin `#include "../../include/atrium/gpu_abi_v3.h"` compatibility shim (retiring the divergent `include/atrium/gpu_abi_v2.h` once `atrium-gpu-rs` and `atrium-gpu-amd` both include `gpu_abi_v3.h`).
+   - **Accepted:** Make `include/atrium/gpu_abi_v3.h` the single canonical header (reconciling all live layouts per §4.1's Convergence Table) and replace `atrium-gpu-amd/atrium_gpu_amd_abi.h` with a thin `#include "../include/atrium/gpu_abi_v3.h"` compatibility shim.
 2. **Q2 — `atrium-gpu-fe` integration with FreeBSD `kmod.rust.mk`:**
-   - **Recommendation:** Compile `atrium-gpu-fe` statically into each `.ko` (`#[path = "../../atrium-gpu-fe/src/lib.rs"]` with zero `crate::` paths and `--cfg atrium_kmod --check-cfg 'cfg(atrium_kmod)'` in both Makefiles, plus a standalone `Cargo.toml` for host `cargo test` against `MockHwBackend`), keeping `atrium_gpu_amd.ko` and `atrium_gpu_amd_rdna2.ko` independently hot-swappable under `atrium-liveupd` Protocol A.
+   - **Accepted:** Compile `atrium-gpu-fe` statically into each `.ko` (`#[path = "../../atrium-gpu-fe/src/lib.rs"]` with zero `crate::` paths and `--cfg atrium_kmod --check-cfg 'cfg(atrium_kmod)'` in both Makefiles, plus a standalone `Cargo.toml` for host `cargo test` against `MockHwBackend`), keeping `atrium_gpu_amd.ko` and `atrium_gpu_amd_rdna2.ko` independently hot-swappable under `atrium-liveupd` Protocol A.
 3. **Q3 — `BO_SEAL` + `BO_EXPORT_MAP` & Display `SHARE_FD` interaction:**
-   - **Recommendation:** Enforce the 3-state `Mutable -> Sealing -> Sealed` transition (§4.3), refuse `BO_SEAL` with `EBUSY` while any writable `BO_EXPORT_MAP` `map_fd` is open (and refuse `BO_EXPORT_MAP` with `EACCES` on `Sealing`/`Sealed` BOs), and require `BOQ_SEALED` universally for Display 3.2 `ATRIUM_DISPLAY_PLANE_SHARE_FD` direct scanout.
+   - **Accepted:** Enforce the 3-state `Mutable -> Sealing -> Sealed` transition (§4.3), refuse `BO_SEAL` with `EBUSY` while any writable `BO_EXPORT_MAP` `map_fd` is open (and refuse `BO_EXPORT_MAP` with `EACCES` on `Sealing`/`Sealed` BOs), and require `BOQ_SEALED` universally for Display 3.2 `ATRIUM_DISPLAY_PLANE_SHARE_FD` direct scanout.
 4. **Q4 — Scope of Step 2b.1 + 2b.2 host implementation immediately after sign-off:**
-   - **Recommendation:** Execute **Steps 2b.1–2b.2** on the host as soon as Q1–Q3 are approved (author `include/atrium/gpu_abi_v3.h`, `include/atrium/display_abi_v3.h`, `#![no_std]` `atrium-gpu-fe/` + `MockHwBackend`, `atrium-gpu-rs` v3 bindings, `gpu-brokerd` `SEC_FLOOR_REQUIRED` + `QUERY_TELEMETRY`, and Gate V1) while Steps 2b.3–2b.5 wait on `girivs-ubuntu` / dedicated R9700 silicon.
+   - **Accepted:** Execute **Steps 2b.1–2b.2** on the host immediately (`include/atrium/gpu_abi_v3.h`, `include/atrium/display_abi_v3.h`, `#![no_std]` `atrium-gpu-fe/` + `MockHwBackend`, `atrium-gpu-rs` v3 bindings, `gpu-brokerd` `SEC_FLOOR_REQUIRED` + `QUERY_TELEMETRY`, executor `CAP_CLOCK`/`CLOCK_CALIBRATE`, and Gate V1) while Steps 2b.3–2b.5 wait on `girivs-ubuntu` / dedicated R9700 silicon.
 
 ---
 
@@ -675,3 +675,22 @@ All 16 findings from the adversarial review of Rev. 1 against live repo sources 
 - **H4 (Display 3.2 atomicity, sync group, `EXDEV`, faults):** Added flip-locked `COMMIT_SYNC_GROUP` `EINVAL` rule, all-or-nothing multi-plane `in_fence_fd` atomicity, same-GPU `EXDEV` enforcement, input validation rules, and fault codes `12..15`.
 - **H5 (`CAP_SECURITY_FLOOR` + policy):** Defined app-executor eligibility as the conjunction of `SEC_FLOOR_REQUIRED` AND `gpu-brokerd`'s `PROVEN_GPUS` / `gpu-policy.toml` / `ATRIUM_BUILD_ID` policy.
 - **M1–M5 & L1–L2:** Marked `sdma.c`/`vcn.c` as new in Steps 2b.4/2b.5; corrected RDNA2 `BO_QUERY` note; added canonical `BIND_READ_ONLY` + `BIND_READONLY` alias; added full v2→v3 Convergence Table (§4.1); quantized `out_busy_ns` at `>= 1 s` on app fds and documented constant-rate refclk for `CAP_CLOCK`/`CLOCK_CALIBRATE`; capped `LONG_RUNNING` at `<= 2`/jail + FocusLease suspend; unified `atrium_display_planes` header (`32 B` with `flags`).
+
+---
+
+## 12. Stage 2b Host As-Built Status (Steps 2b.1–2b.2, 2026-12-29)
+
+- **Step 2b.1 (Canonical Headers & `#![no_std]` `atrium-gpu-fe`):**
+  - `include/atrium/gpu_abi_v3.h` (41 unique `'A'` ioctls, zero implicit padding under `cc -std=c11 -Wall -Wextra -Wpadded -Werror` against Linux & FreeBSD sysroot) and `include/atrium/display_abi_v3.h` (Display ABI 3.2 `'D', 73..74`, zero overlap with `display_abi_v2.h`).
+  - `atrium-gpu-amd/atrium_gpu_amd_abi.h` converted to `#include "../include/atrium/gpu_abi_v3.h"`, with `modsys.rs` prerequisites added after `.include <bsd.kmod.mk>` in both `atrium-gpu-amd/gpu/Makefile` and `atrium-gpu-amd/rdna2/Makefile`.
+  - `atrium-gpu-fe/` implemented (`abi`, `backend`, `account`, `lease`, `bo`, `vm`, `syncobj`, `queue`, `caps`, `telemetry`, `ioctl`, `sync`), zero external runtime deps (`licence-audit.py` 0 failing), zero `crate::` paths, compiling cleanly under both `cargo test --locked` (9/9 `MockHwBackend` unit + adversarial fuzz suites) and `rustc --edition=2024 --cfg atrium_kmod -D warnings` via `#[path = "..."] pub mod fe;`.
+  - Lock-order & concurrency invariants verified: `bo.seal_sx -> vm.bind_sx -> bo.state_mtx` (zero `BO_SEAL` vs. `VM_BIND` TOCTOU, shared `Arc<BoShared>` propagating `BOQ_SEALED`/`BOQ_LOST` live across `BO_IMPORT_SHARE`, zero heap allocations inside `FeMtx`, `cap_size % 8 == 0` keeping legacy 4-byte `'A', 15` readers in lockstep, `VCN_SUBMIT` BO pinning until retirement, `GPU_RESET` failing innocent pending queues with `ATRIUM_GPU_ERR_RESET`).
+- **Step 2b.2 (`atrium-gpu-rs`, `gpu-brokerd`, `atrium-gpu-native-executor`):**
+  - `atrium-gpu-rs/src/amd.rs`: ABI v3 + Display 3.2 structs/constants, bounds-checked `parse_caps_tlv` with >4 KiB retry (`<= 64 KiB`), `caps_v3()`, `query_telemetry()`, `clock_calibrate()`, `vcn_submit()` (5/5 tests, dual-arch FreeBSD cross-checks clean).
+  - `gpu-brokerd`: enforces `(security_floor & SEC_FLOOR_REQUIRED) == SEC_FLOOR_REQUIRED` (failing closed if `abi_major >= 3` omits `CAP_SECURITY_FLOOR`) **conjuncted with** `PROVEN_GPUS` (with pre-v3 `REQUIRED_ISOLATION_FEATURES` fallback), polls `QUERY_TELEMETRY` (`'A', 88`) at `<= 1 Hz` in `ControlReactor` to broadcast live `ThermalTier` over `status.sock` and pause shader compilation at `Throttling`/`Critical` (17/17 tests, dual-arch FreeBSD checks clean).
+  - `atrium-gpu-native-executor`: uses `caps_v3()` + `CAP_CLOCK` (`timestamp_hz`, `timestamp_valid_bits`) and prefers `CLOCK_CALIBRATE` (`'A', 89`, masked to `valid_bits` with `<= 5 ms` deviation bound) with automatic fallback to PM4 calibration on pre-v3 kernels.
+- **Verification & Adversarial Diff Review:**
+  - **Gate V1 (`scripts/gpu-abi-v3-host-check.sh`):** **9/9 PASS** (0 failed).
+  - **Gate B1 (`scripts/gpu-brokerd-host-check.sh`):** **11/11 PASS** (0 failed).
+  - Adversarial diff review closed all 13 findings (2 BLOCKER, 5 HIGH, 4 MEDIUM, 2 LOW) and returned **APPROVE (0 open)**.
+- **Waiting on Silicon:** Steps **2b.3** (RDNA2 `atrium_gpu_amd_rdna2.ko` migration + `kpi::sync` binding, Gate V2 on `girivs-ubuntu` after Stage 2a Gates B2–B5 & `rdna2-vgq` merge) and **2b.4–2b.5** (RDNA4 security floor, SDMA `COPY`, CWSR `LONG_RUNNING`, VCN, Display 3.2, Gates V3–V5 on dedicated non-display R9700).

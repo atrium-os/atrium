@@ -10,13 +10,13 @@ use std::path::Path;
 
 use atrium_gpu::amd::{
     Caps, FEAT_ACCOUNT_PER_JAIL, FEAT_CACHE_ISOLATED, FEAT_RESET_CHARGED, ISA_AMD_RDNA2,
-    ISA_AMD_RDNA4,
+    ISA_AMD_RDNA4, SEC_FLOOR_REQUIRED,
 };
 use serde::Deserialize;
 
 use crate::proto::{TargetBudget, ThermalTier};
 
-/// Required capability floor for untrusted app sessions (spec §6.5).
+/// Required legacy capability floor for pre-v3 drivers without `CAP_SECURITY_FLOOR`.
 pub const REQUIRED_ISOLATION_FEATURES: u32 =
     FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL | FEAT_CACHE_ISOLATED;
 
@@ -41,6 +41,7 @@ pub struct DevicePolicyInfo {
     pub isa_name: String,
     pub vram_bytes: u64,
     pub features: u32,
+    pub security_floor: Option<u64>,
     pub proven_isolation: bool,
     pub is_integrated: bool,
     pub drives_display: bool,
@@ -58,6 +59,7 @@ impl DevicePolicyInfo {
             isa_name: caps.isa_name.clone(),
             vram_bytes: caps.vram_bytes,
             features: caps.features,
+            security_floor: caps.security_floor,
             proven_isolation,
             is_integrated,
             drives_display,
@@ -66,10 +68,20 @@ impl DevicePolicyInfo {
     }
 }
 
-/// Returns `true` iff `caps` passes BOTH the required kernel isolation feature
-/// floor AND the `PROVEN_GPUS` allowlist.
+/// Returns `true` iff `caps` passes BOTH:
+/// 1. Kernel self-attestation:
+///    - On ABI v3 (`abi_major >= 3` or `CAP_SECURITY_FLOOR` present):
+///      `(security_floor & SEC_FLOOR_REQUIRED) == SEC_FLOOR_REQUIRED`.
+///    - On pre-v3 drivers (no `CAP_SECURITY_FLOOR`, `abi_major < 3`):
+///      `(features & REQUIRED_ISOLATION_FEATURES) == REQUIRED_ISOLATION_FEATURES`.
+/// 2. Broker operator allowlist (`PROVEN_GPUS` — a driver can never bypass quarantine).
 pub fn is_gpu_proven(caps: &Caps) -> bool {
-    if (caps.features & REQUIRED_ISOLATION_FEATURES) != REQUIRED_ISOLATION_FEATURES {
+    let floor_ok = match caps.security_floor {
+        Some(floor) => (floor & SEC_FLOOR_REQUIRED) == SEC_FLOOR_REQUIRED,
+        None if caps.abi_major >= 3 => false,
+        None => (caps.features & REQUIRED_ISOLATION_FEATURES) == REQUIRED_ISOLATION_FEATURES,
+    };
+    if !floor_ok {
         return false;
     }
     PROVEN_GPUS
@@ -293,6 +305,33 @@ mod tests {
         // Unknown ISA revision fails closed.
         let unknown = mk_caps(ISA_AMD_RDNA4, 0x9999, REQUIRED_ISOLATION_FEATURES, 8 << 30);
         assert!(!is_gpu_proven(&unknown));
+    }
+
+    #[test]
+    fn abi_v3_security_floor_conjunction_with_proven_gpus() {
+        // Full SEC_FLOOR_REQUIRED + PROVEN_GPUS passes even if legacy features_v1 is 0.
+        let mut v3_ok = mk_caps(ISA_AMD_RDNA4, 0x1201, 0, 32 << 30);
+        v3_ok.abi_major = 3;
+        v3_ok.security_floor = Some(SEC_FLOOR_REQUIRED);
+        assert!(is_gpu_proven(&v3_ok));
+
+        // Missing any single bit of SEC_FLOOR_REQUIRED fails closed even with legacy features set.
+        let mut v3_missing_bit = mk_caps(ISA_AMD_RDNA4, 0x1201, REQUIRED_ISOLATION_FEATURES, 32 << 30);
+        v3_missing_bit.abi_major = 3;
+        v3_missing_bit.security_floor = Some(SEC_FLOOR_REQUIRED & !atrium_gpu::amd::SEC_LEFTOVER_CLEAN);
+        assert!(!is_gpu_proven(&v3_missing_bit));
+
+        // ABI v3 driver that omits CAP_SECURITY_FLOOR fails closed even with legacy features set.
+        let mut v3_missing_tlv = mk_caps(ISA_AMD_RDNA2, 0x1036, REQUIRED_ISOLATION_FEATURES, 512 << 20);
+        v3_missing_tlv.abi_major = 3;
+        v3_missing_tlv.security_floor = None;
+        assert!(!is_gpu_proven(&v3_missing_tlv));
+
+        // Full SEC_FLOOR_REQUIRED on a non-PROVEN_GPUS ISA fails closed (driver cannot bypass quarantine).
+        let mut quarantined = mk_caps(ISA_AMD_RDNA4, 0x9999, REQUIRED_ISOLATION_FEATURES, 16 << 30);
+        quarantined.abi_major = 3;
+        quarantined.security_floor = Some(SEC_FLOOR_REQUIRED);
+        assert!(!is_gpu_proven(&quarantined));
     }
 
     #[test]

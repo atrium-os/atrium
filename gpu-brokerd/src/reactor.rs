@@ -110,6 +110,7 @@ pub struct ControlReactor {
     status_conns: Vec<StatusConn>,
     active_focus: Option<ActiveFocusLease>,
     thermal_tier: ThermalTier,
+    last_telemetry_poll: Option<Instant>,
 }
 
 impl ControlReactor {
@@ -143,6 +144,7 @@ impl ControlReactor {
             status_conns: Vec::new(),
             active_focus: None,
             thermal_tier: ThermalTier::Nominal,
+            last_telemetry_poll: None,
         })
     }
 
@@ -168,6 +170,30 @@ impl ControlReactor {
         }
     }
 
+    /// Update live thermal tier (from ABI v3 `QUERY_TELEMETRY`) and notify all
+    /// subscribed `status.sock` listeners whenever the tier changes.
+    pub fn update_thermal_tier(&mut self, tier: ThermalTier) {
+        if self.thermal_tier != tier {
+            self.thermal_tier = tier;
+            self.broadcast_status();
+        }
+    }
+
+    fn poll_telemetry_if_due(&mut self) {
+        let now = Instant::now();
+        let due = match self.last_telemetry_poll {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= Duration::from_secs(1),
+        };
+        if !due {
+            return;
+        }
+        self.last_telemetry_poll = Some(now);
+        if let Some(tier) = self.gpu_mgr.poll_thermal_tier() {
+            self.update_thermal_tier(tier);
+        }
+    }
+
     /// Run the reactor loop until `stop` is asserted.
     pub fn run(&mut self) {
         while !self.stop.load(Ordering::Acquire) {
@@ -180,6 +206,7 @@ impl ControlReactor {
     /// Execute one bounded non-blocking poll cycle (`timeout_ms`).
     pub fn step(&mut self, timeout_ms: i32) {
         self.expire_focus_if_due();
+        self.poll_telemetry_if_due();
 
         // Build flat pollfd table:
         //   0 = compositor listener
@@ -1265,5 +1292,56 @@ mod tests {
         handle2.join().expect("reactor2 join");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn thermal_tier_change_broadcasts_status_and_pauses_compile() {
+        let dir = std::env::temp_dir().join(format!("gpu-brokerd-therm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let listeners = ControlListeners {
+            compositor: UnixListener::bind(dir.join("compositor.sock")).unwrap(),
+            moderamen: UnixListener::bind(dir.join("moderamen.sock")).unwrap(),
+            memfed: UnixListener::bind(dir.join("memfed.sock")).unwrap(),
+            status: UnixListener::bind(dir.join("status.sock")).unwrap(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reactor = ControlReactor::new(
+            listeners,
+            dir.join("portcullis.sock"),
+            ControlAuthConfig {
+                require_service_snapshot: false,
+                test_snapshot: Some(AuthoritySnapshot::default()),
+                ..ControlAuthConfig::default()
+            },
+            Arc::new(GpuManager::empty_for_test()),
+            None,
+            Arc::new(Mutex::new(Vec::new())),
+            7,
+            Arc::clone(&stop),
+        )
+        .expect("new reactor");
+
+        let (srv, mut cli) = UnixStream::pair().expect("pair");
+        srv.set_nonblocking(true).unwrap();
+        cli.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        reactor.status_conns.push(StatusConn {
+            stream: srv,
+            peer_uid: 1000,
+            subscribed: true,
+            rx_buf: Vec::new(),
+        });
+
+        assert!(!reactor.current_status().compile_paused);
+        reactor.update_thermal_tier(ThermalTier::Throttling);
+        assert!(reactor.current_status().compile_paused);
+
+        let frame = read_frame(&mut cli).expect("OP_STATUS_EVENT on thermal transition");
+        assert_eq!(frame.op, OP_STATUS_EVENT);
+        let status: BrokerStatus = serde_json::from_slice(&frame.payload).expect("json");
+        assert!(status.compile_paused);
+        assert_eq!(status.thermal_tier, ThermalTier::Throttling as u8);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

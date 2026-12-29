@@ -84,15 +84,18 @@ impl GpuManager {
                 continue;
             }
             match GpuCtl::open_path(&path) {
-                Ok(ctl) => match ctl.caps() {
+                Ok(ctl) => match ctl.caps_v3() {
                     Ok(caps) => {
                         let drives_display = unit == 0;
                         let info = DevicePolicyInfo::from_caps(unit, &caps, drives_display);
                         info!(
-                            "gpu-brokerd: attached {path} isa={} rev={:#x} vram={} MiB proven={}",
+                            "gpu-brokerd: attached {path} abi={}.{} isa={} rev={:#x} vram={} MiB sec_floor={:?} proven={}",
+                            caps.abi_major,
+                            caps.abi_minor,
                             info.isa_name,
                             info.isa_revision,
                             info.vram_bytes >> 20,
+                            info.security_floor.map(|v| format!("{v:#x}")),
                             info.proven_isolation
                         );
                         gpus.push(ManagedGpu {
@@ -424,6 +427,34 @@ impl GpuManager {
         }
         by_jail.into_values().collect()
     }
+
+    /// Poll ABI v3 `QUERY_TELEMETRY` (`'A', 88`) across all attached GPUs and return
+    /// the worst (highest) `ThermalTier`. Returns `None` if no attached GPU implements
+    /// `'A', 88` yet.
+    pub fn poll_thermal_tier(&self) -> Option<ThermalTier> {
+        let mut worst: Option<ThermalTier> = None;
+        for g in &self.gpus {
+            if let Ok(t) = g.ctl.query_telemetry() {
+                let tier = thermal_tier_from_abi(t.out_thermal_tier);
+                worst = Some(match worst {
+                    Some(prev) => prev.max(tier),
+                    None => tier,
+                });
+            }
+        }
+        worst
+    }
+}
+
+/// Convert raw ABI v3 `ATRIUM_GPU_THERMAL_*` (`0..=3`) to [`ThermalTier`],
+/// saturating unknown higher values to [`ThermalTier::Critical`] (fail-safe).
+pub fn thermal_tier_from_abi(raw: u32) -> ThermalTier {
+    match raw {
+        0 => ThermalTier::Nominal,
+        1 => ThermalTier::Warm,
+        2 => ThermalTier::Throttling,
+        _ => ThermalTier::Critical,
+    }
 }
 
 /// Monotonic uptime in nanoseconds (matches kernel `getnanouptime`).
@@ -458,5 +489,14 @@ mod tests {
         assert!(mgr.is_banned(42, 1001, now + 10_000_000_000));
         assert!(mgr.is_banned(99, 1001, now + 10_000_000_000)); // uid ban survives jail recreate
         assert!(!mgr.is_banned(42, 1001, now + 60_000_000_001));
+    }
+
+    #[test]
+    fn thermal_tier_abi_mapping_saturates_fail_safe() {
+        assert_eq!(thermal_tier_from_abi(0), ThermalTier::Nominal);
+        assert_eq!(thermal_tier_from_abi(1), ThermalTier::Warm);
+        assert_eq!(thermal_tier_from_abi(2), ThermalTier::Throttling);
+        assert_eq!(thermal_tier_from_abi(3), ThermalTier::Critical);
+        assert_eq!(thermal_tier_from_abi(99), ThermalTier::Critical);
     }
 }

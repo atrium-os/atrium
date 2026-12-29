@@ -37,6 +37,8 @@ CFLAGS+= -DATRIUM_BUILD_ID=\"${ATRIUM_BUILD_ID}\"
 
 .include <bsd.kmod.mk>
 
+modsys.rs: ${.CURDIR}/../rs/sys.h ${.CURDIR}/../atrium_gpu_amd_abi.h ${.CURDIR}/../../include/atrium/gpu_abi_v3.h
+
 .if ${MACHINE_ARCH} == "aarch64"
 .if empty(LDFLAGS:M*--build-id*)
 LDFLAGS+=	--build-id=sha1
