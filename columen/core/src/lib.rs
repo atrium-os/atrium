@@ -76,7 +76,7 @@ pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
 pub use notify::{Signalled, Waited};
 pub use object::{Irq, IrqState, Place, TrapPage, Waiting};
 pub use rank::MOST_LEVEL;
-pub use ready::MOST_STOOD_DOWN;
+pub use ready::{MOST_PASSED, MOST_STOOD_DOWN};
 
 /// Whether this build has the calls that put a thread a caller
 /// chooses on a core, beside the queues of ready threads: the wider

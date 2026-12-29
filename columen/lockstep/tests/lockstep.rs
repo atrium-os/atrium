@@ -7950,6 +7950,10 @@ impl World {
             };
             let level = caps.priority_of(t).unwrap().0;
             now.insert(t.0, (place, level));
+            // What ended while it had another level is not this one's.
+            if self.places.get(&t.0).is_some_and(|w| w.1 != level) {
+                self.joined.retain(|(_, at), _| *at != level);
+            }
             let before = self.places.get(&t.0).map_or(Place::Waits(false), |w| w.0);
             let (core, turn) = match (before, place) {
                 (Place::Waits(_), Place::Runs(core)) => (core, None),
@@ -8135,9 +8139,15 @@ impl World {
             let wanted: Vec<u64> = wanted.into_iter().map(|(_, t)| t).collect();
             assert_eq!(queue, wanted, "the queue of ready threads: {ctx}");
             for id in (0..OBJS as u16).map(ObjId) {
+                if j.caps().obj_view(id).unwrap().kind == Some(Kind::SchedContext) {
+                    let owed = j.caps().turns_owed(id);
+                    let kernels = self.kernel.time_owes(self.headers[&id.0]).unwrap();
+                    assert_eq!(kernels, owed, "{id:?} owes turns: {ctx}");
+                }
                 if j.caps().obj_view(id).unwrap().kind == Some(Kind::Thread) {
                     let owed = j.caps().turns_owed(id);
                     let kernels = self.kernel.turns_owed(self.headers[&id.0]).unwrap();
+                    let kernels = kernels.max(self.kernel.turns_lent(self.headers[&id.0]).unwrap());
                     assert_eq!(kernels, owed, "{id:?} owes turns: {ctx}");
                     MOST_OWED.set(MOST_OWED.get().max(owed));
                     let had = owed != 0;
@@ -19625,18 +19635,25 @@ fn a_budget_that_ends_two_calls_down_ends_both_callers_turns() {
     }
 }
 
+/// What is done to a thread and its time, one after the other.
+type Way = &'static [fn(SlotRef, SlotRef) -> Op];
+
 /// A caller whose calls go down through two servers, beside threads
 /// that only compute, for a while: what each ran, the caller first.
 /// The first server takes 2 counts of each call, and the second
 /// `served`, of slices of 40. The two that compute start after `late`
 /// steps, and what was run before is not in the answer. With `mixed`
 /// those two call as well, and levels and budgets change now and then.
+/// Whoever runs does what `wipe` says to the caller and its time: after
+/// each answer to it, or, with a number, at that many of a hundred of
+/// the steps at which it is ready and waits for the core.
 fn a_chain_beside_loads(
     levels: (u8, u8),
     served: u64,
     switch: u64,
     late: u64,
     mut mixed: Option<Rng>,
+    wipe: (Way, u64),
 ) -> Vec<u64> {
     const SLICE: u64 = 40;
     let (mut w, times, third) = lent_among_queues(0, 0);
@@ -19683,8 +19700,27 @@ fn a_chain_beside_loads(
         Op::ConfigureBudget(control, times[1], SLICE, SLICE, 0),
     );
     let mut contexts = vec![times[1]];
+    // Half of the mixed ones have the caller on a pair of contexts, so
+    // that what one owes goes over to the other, and one more beside it.
+    let pair = mixed.as_mut().is_some_and(|rng| rng.chance(50));
+    if pair {
+        let second = free.next().unwrap();
+        for op in [
+            make(Kind::SchedContext, second),
+            Op::ConfigureBudget(control, second, SLICE, SLICE, 0),
+            Op::ConfigureBudget(control, times[1], 5, 60, 0),
+            Op::SetSecond(control, times[1], Some(second)),
+        ] {
+            done(&mut w, middle, op);
+        }
+    }
     let mut loads = Vec::new();
     for i in 0..2 {
+        if pair && i == 1 {
+            loads.push(loads[0]);
+            contexts.push(contexts[1]);
+            break;
+        }
         let thread = free.next().unwrap();
         done(&mut w, middle, make(Kind::Thread, thread));
         let time = if i == 0 {
@@ -19716,6 +19752,11 @@ fn a_chain_beside_loads(
         contexts.iter().map(of).collect()
     };
     let mut start = ran(&w);
+    let on_the_way = |w: &World, t| w.model.turn_of(t).is_some();
+    let mut when = Rng(served * 1009 + wipe.1 + 1);
+    // The answer that brings time to its caller is to come while its
+    // second is current: with a pair the long part is the first server's.
+    let (first, served) = if pair { (served, 2) } else { (2, served) };
     // What the server that has the call has worked, and whether the
     // first has yet to go on to the second.
     let (mut worked, mut leg) = (0, false);
@@ -19737,6 +19778,16 @@ fn a_chain_beside_loads(
             }
             start = ran(&w);
         }
+        if on_the_way(&w, caller) && when.chance(wipe.1) {
+            for op in wipe.0 {
+                if w.cored().joined.running(0).is_none() && !w.take(0) {
+                    break;
+                }
+                // Stopped, it is not the one that runs.
+                let op = op(slot(a, 1), times[1]);
+                assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+            }
+        }
         steps += 1;
         let on = w.cored().joined.running(0);
         if let (Some(rng), Some(t)) = (mixed.as_mut(), on) {
@@ -19745,6 +19796,8 @@ fn a_chain_beside_loads(
             let level = rng.below(3) as u8;
             let size = 10 + rng.below(50) as u64;
             let op = match rng.below(150) {
+                // The one beside a pair is to wait in the queue.
+                _ if pair => None,
                 0 => Some(Op::SetPriority(whose, level, slot(a, 1))),
                 1 => Some(Op::ConfigureBudget(control, contexts[one], size, size, 0)),
                 2 => Some(Op::Suspend(loads[one % 2])),
@@ -19769,11 +19822,20 @@ fn a_chain_beside_loads(
             }
             None if mixed.is_some() => {}
             None => assert!(w.take(0)),
-            Some(t) if (t == middle && worked >= 2) || (t == last && worked >= served) => {
+            Some(t) if (t == middle && worked >= first) || (t == last && worked >= served) => {
                 let (reply, ep) = if t == last { (2, there) } else { (1, here(0)) };
                 let answer = Op::ReplyRecv(here(reply), ep, u64::MAX, None);
                 assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
                 worked = 0;
+                for op in wipe.0.iter().filter(|_| t == middle && wipe.1 == 0) {
+                    while w.cored().joined.running(0).is_none() {
+                        assert!(w.take(0));
+                    }
+                    if w.cored().joined.running(0) != Some(caller) {
+                        let op = op(slot(a, 1), times[1]);
+                        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+                    }
+                }
             }
             Some(t) if t == caller => {
                 let call = Op::CallUntil(here(0), u64::MAX);
@@ -19814,7 +19876,14 @@ fn a_call_of_several_slices_gives_up_as_many_turns() {
         for levels in [(5, 6), (0, 6), (5, 0)] {
             for served in [3, 45, 80, 160] {
                 let switch = if levels.0 == 0 { 3 } else { 0 };
-                let ran = a_chain_beside_loads(levels, served, switch, 0, None);
+                // A program may stop its thread and take its time at will:
+                // what the time owes stays with it (review finding C-SC-20).
+                let wipe: Way = match (levels, traps) {
+                    ((5, 0), _) => &[],
+                    (_, false) => &[|t, _| Op::Suspend(t), |t, _| Op::Resume(t)],
+                    (_, true) => &[|_, s| Op::UnbindSched(s), Op::BindSched],
+                };
+                let ran = a_chain_beside_loads(levels, served, switch, 0, None, (wipe, 0));
                 let (its, others) = ran.split_first().unwrap();
                 assert!(served < 160 || levels.1 == 0 || MOST_OWED.get() > 2);
                 MOST_OWED.set(0);
@@ -19839,9 +19908,38 @@ fn several_that_owe_turns_go_alike_in_both() {
     for seed in 1..=8u64 {
         BY_TRAPS.set(seed % 2 == 0);
         let rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        a_chain_beside_loads((5, 6), 160, 0, 0, Some(rng));
+        let served = 60 + seed * 13;
+        a_chain_beside_loads((5, 6), served, 0, 0, Some(rng), (&[], 0));
     }
     assert!(MOST_OWED.get() > 3);
+}
+
+/// Whenever the caller is stopped and started, or its time is taken
+/// from it and given back, while it owes turns: it gains nothing by it
+/// (review finding C-SC-20).
+#[test]
+fn no_moment_to_stop_a_caller_sheds_a_turn_it_owes() {
+    let ways: [Way; 2] = [
+        &[|t, _| Op::Suspend(t), |t, _| Op::Resume(t)],
+        &[|_, s| Op::UnbindSched(s), Op::BindSched],
+    ];
+    let mut most = 0;
+    for way in ways {
+        for percent in [2, 20, 100] {
+            for served in [45, 80, 160] {
+                let ran = a_chain_beside_loads((5, 6), served, 0, 0, None, (way, percent));
+                let share = ran[0] * 1000 / ran.iter().sum::<u64>();
+                most = most.max(share);
+                for other in &ran[1..] {
+                    assert!(
+                        ran[0] <= other + served + 2 * 40,
+                        "{percent} {served}: {ran:?}"
+                    );
+                }
+            }
+        }
+    }
+    println!("the most was {most} of 1000");
 }
 
 /// Slices that end while nobody else waits are nobody's turns: once
@@ -19851,7 +19949,7 @@ fn slices_that_end_while_nobody_waits_are_no_turns_to_give_up() {
     for traps in [false, true] {
         BY_TRAPS.set(traps);
         // The call takes 900 counts, and the others come after 880.
-        let ran = a_chain_beside_loads((5, 6), 900, 0, 880, None);
+        let ran = a_chain_beside_loads((5, 6), 900, 0, 880, None, (&[], 0));
         MOST_OWED.set(0);
         assert!(ran[0] > 3 * 40, "{ran:?}");
     }
@@ -24004,6 +24102,7 @@ const UNJUDGED: &[Unjudged] = &[
     ("what the owner set: a budget, a period", &[(0, 1)], &[(0, 63)], "context"),
     ("what time has done to it: what is left, when it ends, what it owes and ran", &[(2, 4), (12, 12), (14, 15)], &[(0, 63)], "context"),
     ("whether a period runs", &[(5, 5)], &[(33, 33)], "context"),
+    ("how many turns it owes, which is known only while it runs", &[(5, 5)], &[(40, 47)], "context"),
     ("counts nobody owes", &[(10, 10)], &[(8, 63)], "context"),
     ("its level is one up to its most", &[(13, 13)], &[(0, 15)], "context"),
     ("how often it was out of time", &[(13, 13)], &[(16, 63)], "context"),

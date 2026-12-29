@@ -1522,12 +1522,15 @@ compare both words of every Reply object with the model's after every step.
 - **The turn** (`Kernel::turn`) is the SchedContext the core ran on as its step began.
   `turn_ended` puts whoever has it at the step's end at the front of its level; a yield
   and a budget's end clear it.
-- **Turns owed** (`thread::TURNS_OWED`, 8 bits of `RANK`; kernel spec §8.3 point 7). `emptied` adds one to
+- **Turns owed** (`sched::TURNS_OWED`, 8 bits of `TIMER`; kernel spec §8.3 point 7) are the context's. While it is lent
+  each lender keeps its own count, of its own level, in its word `RANK` (`thread::TURNS_OWED`): `lend` puts what the context owes there, and `unlend`
+  gives the context the larger of that and what a server that was cut off left. `trade` takes them over to the other of a pair. `emptied` adds one to
   each lender whose level is not the holder's if a thread of that level was in the queue of the context's
   core as the step began (`Kernel::waited`, the levels read in `turn_begins`, since the step may have woken others by then), and makes it one at least.
-  `ready_join` puts one that owes at the tail, takes one off, and takes what it owed off every lender of the same level further back, whose turns they are too. `take`
-  asks `passes` of the first thread it could run: one that owes and has others beside it goes to the tail for one less, and
-  counts with the threads stood down. `requeue` clears the rest when the thread neither waits for an answer nor is in a queue.
+  `ready_join` puts one that owes at the tail. `take` asks `whose_turn` of the first thread it could run: who comes to the front gives one up, and goes to the
+  tail again if it owes more; if all in the queue do, as many as the one that owes the least are taken off each first. A turn given up is taken off
+  every lender of the same level further back as well, whose turn it is too (`gives_up_turns`). At most `MOST_PASSED` are passed over in one look: 8, and 2 in the
+  build the comparison uses, so that three threads are a long queue there.
 - `met_below` counts the meetings of a call or a fault with a lower receiver. It is a
   counter only: the model has none.
 
@@ -1718,6 +1721,7 @@ handed out. The comparison with the model holds the same helpers against the mod
 | what the owner set: a budget, a period | 0 to 1 | all | context |
 | what time has done to it: what is left, when it ends, what it owes and ran | 2 to 4, 12, 14 to 15 | all | context |
 | whether a period runs | 5 | 33 | context |
+| how many turns it owes, which is known only while it runs | 5 | 40 to 47 | context |
 | counts nobody owes | 10 | 8 to 63 | context |
 | its level is one up to its most | 13 | 0 to 15 | context |
 | how often it was out of time | 13 | 16 to 63 | context |

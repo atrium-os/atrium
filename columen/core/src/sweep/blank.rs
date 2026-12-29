@@ -183,6 +183,7 @@ impl<M: Mem> Kernel<M> {
             sched::PERIOD_RUNS,
             sched::FIRST,
             sched::RESTS,
+            sched::TURNS_OWED,
         ];
         left |= spare(word, &fields);
         must(left == 0, Rule::Blank, s.at())

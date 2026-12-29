@@ -78,6 +78,13 @@ impl<M: Mem> Kernel<M> {
         // The caller's deadline stays on the timer of the core its
         // time was on.
         self.timer_stays(caller, s.sched_core(&self.mem)?)?;
+        // What the time owes is owed at the caller's level, and waits
+        // with the caller.
+        let owed = self.time_owes(s)?;
+        if owed != 0 {
+            self.set_turns_lent(caller, owed)?;
+            self.set_time_owes(s, 0)?;
+        }
         caller.set_sched(&mut self.mem, None)?;
         receiver.set_sched(&mut self.mem, Some(s))?;
         s.set_sched(&mut self.mem, Some(receiver))?;
@@ -109,6 +116,17 @@ impl<M: Mem> Kernel<M> {
         let mut at = s.lent(&self.mem, self.keys)?;
         let mut depth = s.lent_depth(&self.mem)?;
         let mut found = false;
+        // What this caller's level is owed goes with the time from here
+        // on. If a server cut off here had some of its own to give up,
+        // they are for the same budgets.
+        if let Some(t) = caller {
+            let owed = self.turns_lent(t)?;
+            if owed != 0 {
+                self.set_turns_lent(t, 0)?;
+                let more = owed.max(self.time_owes(s)?);
+                self.set_time_owes(s, more)?;
+            }
+        }
         for _ in 0..MAX_LEND_DEPTH {
             let Some(top) = at else {
                 break;
@@ -117,6 +135,11 @@ impl<M: Mem> Kernel<M> {
                 return Err(corrupt);
             }
             at = top.lent_outer(&self.mem, self.keys)?;
+            if let Some(t) = top.held(&self.mem, self.keys)? {
+                if self.turns_lent(t)? != 0 {
+                    self.set_turns_lent(t, 0)?;
+                }
+            }
             top.set_lent(&mut self.mem, None)?;
             top.set_lent_outer(&mut self.mem, None)?;
             depth = depth.checked_sub(1).ok_or(corrupt)?;
