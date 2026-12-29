@@ -234,8 +234,10 @@ fn main() {
                     format!("{:?}", p.tried))),
                 // The active file's marks: line and message.
                 s.diags.iter().map(|d| format!("{}:{}", d.0 + 1, d.2.chars().take(80).collect::<String>())).collect::<Vec<_>>().join("|"),
-                // The Level view: (things, cooking, picture, chosen, error).
-                s.level.as_ref().map(|v| (v.things.len(), v.cooking, &v.picture, &v.chosen, &v.error)));
+                // The Level view: (things, cooking, picture, chosen, error),
+                // and where the chosen one stands.
+                s.level.as_ref().map(|v| (v.things.len(), v.cooking, &v.picture, &v.chosen, &v.error,
+                    v.chosen().and_then(|c| c.about.iter().find(|a| a.starts_with("At "))))));
             if line != traced {
                 eprintln!("artifex: {line}");
                 traced = line;

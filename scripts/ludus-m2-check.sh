@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 28
+gate_begin ludus-m2 30
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -67,6 +67,16 @@ ran() {
 }
 ran "a level under the editor is the game's own picture, looked round in and chosen from without a trace" \
     "the_editors_picture_of_a_level_is_the_games_and_nothing_in_it_falls a_click_chooses_the_piece_under_it_and_its_marks_leave_no_trace the_eye_turns_slides_and_comes_nearer_and_home_is_the_levels_own_view"
+ran "a placing changes its own numbers in a level's text alone, and undone gives every byte back" "
+    each_name_is_found_on_its_line
+    an_edit_changes_one_placing_and_undone_gives_every_byte_back
+    a_placing_the_level_cannot_hold_is_refused"
+ran "a thing dragged by its handles is drawn where its level cooked again has it" "
+    an_arrow_moves_along_its_own_axis_by_as_much_as_the_pointer_goes
+    a_ring_turns_about_its_axis
+    a_size_grows_from_the_things_own_origin_and_never_to_nothing
+    a_handle_that_points_at_the_eye_is_not_taken_and_a_miss_takes_none
+    a_thing_dragged_is_drawn_where_its_level_cooked_again_has_it_and_undone_is_as_it_was"
 ran "a cooked level is taken out of a workspace by its hashes, and no link, pipe or excess" \
     "a_level_is_taken_whole_once_and_nothing_put_in_its_place_is"
 ran "the scene index reads back, and a damaged one is refused" "

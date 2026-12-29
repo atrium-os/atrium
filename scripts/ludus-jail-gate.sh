@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 7 * editor + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 10 * editor + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1275,8 +1275,8 @@ POLICY
         done
         click 24 $((44 + 8 + 42 * (${nth:-1} - 1) + 18))
         # The project's workspace starts, cooks, and the scene opens.
-        says 'level=Some\(\(5, false, Shown, None, None\)\)' 480 || true
-        check "its level is cooked in the workspace and drawn by the system's scene worker" "5, false, Shown, None, None" \
+        says 'level=Some\(\(5, false, Shown, None, None, None\)\)' 480 || true
+        check "its level is cooked in the workspace and drawn by the system's scene worker" "5, false, Shown, None, None, None" \
             "$(said | sed -n 's/.*level=Some((\(.*\)))$/\1/p')"
         ps -axo jid,uid,ucomm >"$output/processes-editor.txt"
         check "Artifex and that worker are in jails of their own, as users of their own" ok "$(awk '
@@ -1288,13 +1288,40 @@ POLICY
         # The ball, where the level's view has it in the picture, which
         # lies right of the strip and the list and under two bars.
         click $((348 + 466)) $((88 + 213))
-        says 'Shown, Some\("ball"\), None\)\)$' 60 || true
+        says 'Shown, Some\("ball"\), None, Some\("At 0, 2, 0"\)\)\)$' 60 || true
         check "a click on the ball in the picture chooses it" 'Some("ball")' \
-            "$(said | sed -n 's/.*Shown, \(.*\), None))$/\1/p')"
+            "$(said | sed -n 's/.*Shown, \(Some("[a-z]*")\), None, .*/\1/p')"
         still
         keep levelball
-        # A piece whose node the art lacks, and the button Cook again.
+        # The ball dragged by the arrow over it, which stands from 2.5 to
+        # 4.1 metres over the middle: from 3.2 to 3.95. The picture has the
+        # keys since the click in it.
         cp "$level" "$work/level.toml"
+        printf 'MOVE 814 222\nBTN 1 1\nMOVE 814 200\nMOVE 814 180\nMOVE 814 169\nBTN 1 0\n' | nc -N -U "$display/inject.sock"
+        says 'Some\("At 0, 2\.75, 0"\)' 60 || true
+        check "the ball dragged up by its arrow stands three steps higher in the text" 1 \
+            "$(said | grep -c 'Shown, Some("ball"), None, Some("At 0, 2.75, 0")))$' || true)"
+        still
+        keep levelup
+        # Ctrl with a key, as the seat sends it; then a wait for the file.
+        ctrl() { printf 'KEY 0xe0 1 1\nKEY %s 1 1\nKEY %s 0 1\nKEY 0xe0 0 0\n' "$1" "$1" | nc -N -U "$display/inject.sock"; }
+        changes() { diff "$work/level.toml" "$level" | grep '^[<>]' | tr '\n' ' '; }
+        until_changes() {
+            waited=0
+            while [ "$(changes)" != "$1" ] && [ "$waited" -lt 60 ]; do
+                sleep 1
+                waited=$((waited + 1))
+            done
+        }
+        ctrl 0x16
+        until_changes '< at = [0, 2, 0] > at = [0, 2.75, 0] '
+        check "saved by Ctrl+S, that number is all that changed in the file" '< at = [0, 2, 0] > at = [0, 2.75, 0] ' "$(changes)"
+        ctrl 0x1d
+        says 'Some\("At 0, 2, 0"\)' 60 || true
+        ctrl 0x16
+        until_changes ''
+        check "undone and saved, the file is the same, byte for byte" same "$(cmp -s "$work/level.toml" "$level" && echo same || changes)"
+        # A piece whose node the art lacks, and the button Cook again.
         sed 's/node = "ball"/node = "bell"/' "$work/level.toml" >"$level"
         click 620 66
         says 'has no node' 120 || true
@@ -1302,7 +1329,7 @@ POLICY
             "$(said | sed -n 's/.*level=Some((5, false, \([A-Za-z]*\),.*/\1/p') $(said | grep -c 'art/pieces.gltf has no node' || true)"
         still
         keep levelwrong
-        check "the screens were kept" 3 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
+        check "the screens were kept" 4 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelup.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
         pkill -x artifex || true
         waited=0
         while pgrep -x 'ludus-worker|artifex' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do

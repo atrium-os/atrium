@@ -3771,16 +3771,15 @@ game and its worker each had a jail and a user of their own, limend gave the
 `dev.` app its scene without more being asked, and the ball rolled off the
 far edge and came back while the up arrow was held.
 
-**Left out**: the press that Artifex's Run asks for is not in that check;
-`recipes/org.atrium.system.sdk-tools` does not build `ludus-cook` yet (it is
-pinned to a commit from before the level cooker, and can move once this is
-on main).
+**Left out**: the press that Artifex's Run asks for is not in that check.
+`recipes/org.atrium.system.sdk-tools` builds `ludus-cook` beside
+`cargo-atrium`; the recipe is checked, and no package has been built by it.
 
 ### 9.38 M6, step 4: the Level view in Artifex (as built)
 
 A project with a `level.toml` has a **Level** entry in Artifex's strip: its
 pieces and lights in a list, its picture beside it, and what the file says
-of the chosen one with a button to its line. It shows and does not change.
+of the chosen one with a button to its line. It showed and did not change until step 5 (§9.39).
 
 **The picture is the game's.** The crate `ludus-edit` opens the cooked level
 with `ludus::Game` as a game does and then never runs a step: `Game::show`
@@ -3845,6 +3844,63 @@ workspace, is not part of it.
 the view is opened or *Cook again* pressed. While the picture has the keys,
 Artifex's own shortcuts do not hear them, as with a plugin's panel. A level
 of thousands of pieces is listed without a search.
+
+### 9.39 M6, step 5: placing (as built)
+
+What is chosen in the Level view has handles, and dragging one changes the
+piece's or light's `at`, `turn` or `scale` in `level.toml`.
+
+**The text is the truth.** `ludus_level::place(text, name, placing)` answers
+the edits, as ranges of bytes, that make the text say that placing. Only the
+numbers that differ are written again, or a missing line added under the
+name; comments, order and spacing stay. What the edits give is read again and
+must differ from the level before in that one placing and in nothing else, or
+the edit is refused. Artifex makes them as one change of its own open buffer
+of the file, which it opens for this if need be, behind the view. So the
+Level view and the code share one history, one drag is one step to undo, and
+the file is written by a save and never by a drag. A file that another
+program changed is read again while nothing here is unsaved; if something is,
+a save is refused once with that said, and the person either saves again,
+over the other's, or takes the file's text (*Read the file again* in the
+palette), which Undo gives back. That holds for every file open in Artifex;
+closing or running with such a file stops there too.
+
+**The handles** (`ludus-edit/src/hand.rs`) are drawn by the worker like the
+marks: glowing, blended, without a shadow, and the same size in the picture at any
+distance. *Move* (W) has an arrow along each of the level's axes, *Turn* (E)
+a ring about each, *Size* (R) a cube along each of the thing's own axes and
+one for all three. The nearest handle under the pointer is taken before
+what lies behind it. A drag goes in steps of 0.25 m, 15 degrees and 0.05 of
+size; Ctrl held goes without them. Escape gives a drag back. An axis that
+points at the eye can't be dragged along, since a pixel there is any
+distance. A light can only be moved; a piece whose body is a ball keeps its
+three sizes equal, as the cooker demands.
+
+**What is shown.** While a thing is dragged its models are placed anew in
+the scene, and nothing is cooked. After it the picture is arranged as the
+text says, by the same way for a drag, an undo, a redo and a text the view
+finds ahead of the cooked level. A placing that no turn and three sizes can
+say (one piece sheared by another's) is refused. Ctrl+S, Ctrl+Z, Ctrl+Y and
+Ctrl+Shift+Z work in the picture; the bar over it has the three tools and
+undo, redo and save.
+
+**Checks.** `ludus-level`: every placing of the test levels edited and undone
+gives the same bytes. `ludus-edit`: a ball, a lamp and a tipped crate
+dragged by the pointer are drawn as the same level cooked again from the
+edited text draws them (up to 12 pixels of rounding), and undone the
+picture is the first one exactly. Artifex: a drag, undo, redo, save and
+refused placing through the engine, and a file changed meanwhile by another
+program.
+In a guest (`cloud-vm.sh test ludus-launch`): the ball dragged up by its
+arrow with the seat's pointer stands three steps higher in the picture; saved,
+one line of the file differs; undone and saved, the file is the same byte for
+byte (jails 42 of 42, guest 13 of 13; in the cloud, on an emulated processor).
+
+**Left out**: a thing dragged by itself instead of its handle; dropping it
+onto what lies below; copying and removing. Lights inside a piece's own
+glTF file follow it only at the next cook. A handle inside a large thing is
+hidden by it from some sides. Another program's change to an open
+file is noticed when the file is opened, saved, listed or placed in, not at once.
 
 ## 10. Where it will not work
 
