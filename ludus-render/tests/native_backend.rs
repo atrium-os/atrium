@@ -211,26 +211,35 @@ fn require_hw_socket() -> Option<PathBuf> {
     Some(sock)
 }
 
-fn hw_compiler_bin(tc: &TestToolchain) -> Option<PathBuf> {
+fn hw_compiler_bin() -> Option<PathBuf> {
     let has_key = std::env::var_os("ATRIUM_SHADER_ATTEST_KEY_FILE")
         .or_else(|| std::env::var_os("ATRIUM_SHADER_ATTEST_KEY_FD"))
         .is_some_and(|v| !v.is_empty());
-    if has_key {
-        Some(tc.compiler_bin.clone())
-    } else {
+    if !has_key {
         // Live broker door (`LUDUS_NATIVE_GPU_SOCK` without local key file): let
         // `NativeDevice` route `ASCC` compiles through the broker door so
         // `org.atrium.shader-compile` signs them with the broker's per-boot HMAC key.
-        None
+        return None;
     }
+    for var in ["ATRIUM_SHADER_COMPILE_BIN", "ATRIUM_SHADER_COMPILE"] {
+        if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(p);
+            assert!(
+                pb.is_file(),
+                "{var} points to missing compiler binary: {}",
+                pb.display()
+            );
+            return Some(pb);
+        }
+    }
+    Some(toolchain().compiler_bin.clone())
 }
 
 fn spawn_native_device(w: u32, h: u32) -> NativeDevice {
-    let tc = toolchain();
     if let Some(sock) = require_hw_socket() {
         let dev = NativeDevice::connect_socket_with_compiler(
             &sock,
-            hw_compiler_bin(tc),
+            hw_compiler_bin(),
             w,
             h,
         )
@@ -247,6 +256,7 @@ fn spawn_native_device(w: u32, h: u32) -> NativeDevice {
         );
         return dev;
     }
+    let tc = toolchain();
     NativeDevice::spawn_executor(
         w,
         h,
@@ -671,9 +681,11 @@ fn native_aot_zero_compiles_and_pixel_parity_against_vulkan_and_cpu_oracle() {
         "expected non-zero AOT hits"
     );
 
-    // 2. Compare simple sunlit shadow scene against fresco-3d CPU oracle AND Lavapipe Vulkan.
+    // 2. Compare simple sunlit shadow scene against fresco-3d CPU oracle AND Vulkan.
     native_r.set_readback(Readback::Check);
     let native_simple = native_r.render(&simple).unwrap();
+    // Release the native GPU session before opening Vulkan on single-owner hardware queues.
+    drop(native_r);
 
     let oracle_vis = primary_at(&simple, W as usize, H as usize).unwrap();
     let oracle_col = shaded_at(&simple, W as usize, H as usize).unwrap();
@@ -812,6 +824,7 @@ fn native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler() {
         1,
         "expected exactly 1 runtime compile for toon.surface.spv under Kept::All"
     );
+    drop(r_off);
 
     // With depth pre-pass across alone + rows + skin cut-out + toon.surface.spv.
     let mut r_on = Renderer::new(spawn_native_device(W, H), &shaders, 512).unwrap();
@@ -882,30 +895,26 @@ fn native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler() {
 #[test]
 fn native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_socket() {
     let _alone = common::alone();
-    let tc = toolchain();
     let _dir_guard;
     let _server;
-    let sock_path = if let Some(hw_sock) = require_hw_socket() {
+    let hw_mode = require_hw_socket().is_some();
+    let (sock_path, compiler_opt) = if let Some(hw_sock) = require_hw_socket() {
         _dir_guard = None;
         _server = None;
-        hw_sock
+        (hw_sock, hw_compiler_bin())
     } else {
+        let tc = toolchain();
         let dir = TempDir::new("unix-sock");
         let p = dir.0.join("exec.sock");
         let srv = spawn_listening_executor(&p);
         _dir_guard = Some(dir);
         _server = Some(srv);
-        p
+        (p, Some(tc.compiler_bin.clone()))
     };
 
     // 1. 1920x1080 RGBA32F is 33,177,600 bytes (> 16 MiB MAX_FRAME_BYTES), forcing row-striped ReadColour!
     const W: u32 = 1920;
     const H: u32 = 1080;
-    let compiler_opt = if require_hw_socket().is_some() {
-        hw_compiler_bin(tc)
-    } else {
-        Some(tc.compiler_bin.clone())
-    };
     let mut dev = NativeDevice::connect_socket_with_compiler(
         &sock_path,
         compiler_opt,
@@ -913,7 +922,7 @@ fn native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_
         H,
     )
     .expect("connect_socket to listening executor");
-    if require_hw_socket().is_some() {
+    if hw_mode {
         assert!(
             !is_software_adapter_name(&dev.name()),
             "LUDUS_NATIVE_REQUIRE_HW=1 refused software/CPU adapter {:?}",
