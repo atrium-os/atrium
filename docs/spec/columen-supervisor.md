@@ -19,7 +19,8 @@ instance of an app, a person who is told, updates.
 
 | capability | rights | for |
 |---|---|---|
-| its account with the memory manager | as every cell that has one | the endpoints of the services, and its own objects |
+| its account with the memory manager | as every cell that has one | its own objects |
+| the endpoints of the services, one for each name in the plan | a copy with the owner's right | to hand them out and to take them back. They are made by the root task in an account of its own, so they outlive the supervisor too, and the root task can take the supervisor's copies away when it is replaced |
 | the loader's endpoint | an asker's way of its own number | the cells. It reaches those it began and no others |
 | the scheduler's endpoint, without a badge | call, and mint | a badge for each cell with what its entry allows, and no more |
 | its own endpoint | receive, and mint | what its cells say, and their faults |
@@ -53,13 +54,14 @@ What there is to start is a table that is built in, the **plan**: one entry for 
 
 ## 4. Starting
 
-1. For every name in the plan, an endpoint from the supervisor's own account. **They outlive the servers** (system §9.1), and clients may be started first: their calls wait until somebody receives. So there is no order of starting to get right.
+1. For every name in the plan there is an endpoint, made by the root task (§2). **They outlive the servers** (system §9.1), and clients may be started first: their calls wait until somebody receives. So there is no order of starting to get right.
 2. For each entry, an **instance**: a number from a counter that is never used twice while the machine is up. It is the badge of everything the instance is handed: of each service endpoint, of its way to the supervisor, and, with the rights of its
    entry in front, of its way to the scheduler (44 bits, which at a thousand starts a second last 500 years).
 3. The time from the scheduler, then `Begin`, `File` until all is there, `Give` for each endpoint, `Start`, `Step`. Then its copy of the time is deleted, if the cell keeps its own way.
 4. A server says `Ready` once. One that has not within its patience has failed.
 
-A server gets the receive right on its endpoint and not the owner's, so it cannot mint clients of its own or end the endpoint. A client gets call and grant with the badge.
+A server gets the receive right on its endpoint and not the owner's, so it cannot mint clients of its own or end the endpoint. A client gets call and grant with the badge. For each name a cell uses the supervisor keeps a copy with that badge, and the cell's comes from that one: so it can
+take one client's way to one service back (§5a), which costs it a slot for each.
 
 ## 5. Stopping and starting again
 
@@ -75,10 +77,22 @@ A cell has stopped when its fault comes, when it says that it is done, when it i
 **Backing off.** The first new start is at once, the next after 100 ms, then twice as long each time, up to 10 s. A service that ran for a minute starts from the beginning. At the sixth failure within a minute it is **failed**: it stays down until it is asked for, and its name
 is taken from its clients by a revoke of what was minted from the endpoint, so that they get an error at once and do not wait for ever. They have it again only when they are started again themselves; clients that can live without a service say so in their entry and are not ended.
 
+## 5a. Whose fault it was
+
+From the review (C-SV-1, Medium-High): a client that sends the request that kills a server can send it again. Six within a minute and the service would be failed for everybody.
+
+- **A fault is put down to the first caller of the request that was being done,** if there was one, and not to the service. The first: if A calls X and X calls Y, and Y stops, then A had it done, and blaming X would only move the harm. All badges are instance numbers, so that is one number.
+- **The kernel has to say it.** The server's own word would be good for nothing: what stopped may have been taken over. A lying server could only blame its own clients, whom it can refuse anyway, but a mark it leaves is lost or stale just when it matters. Asked of the kernel thread: with the fault, the badge of the
+  call by which the faulting thread's time was first lent, or nought.
+- **At the third within a minute that client is cut off:** its ways to every name from which the plan's uses lead to the service that stopped are revoked. It gets errors and lives on; it has them again when it is started again, and that counts as a new start for its own backing off. The service is started again at once and the fault does not count for it.
+- A fault with nobody to blame counts for the service, as in §5. That is also what is left of the finding: a request that does its harm only after the answer, or one from many clients of whom each does it twice. Then the service is failed, which is the honest state of a service that cannot be kept up.
+
+## 5b. What is lost
+
 **What is not kept:** a new instance starts with nothing. State that must survive (system §9.1) needs memory that belongs to somebody else, and is for the first service that has any.
 
 **When the supervisor itself stops.** The root task hears of it, starts it again with the same badge at the loader, and up to a limit as in §5. The new one asks the loader and the scheduler to end what its number still has, and starts the plan from the
-beginning. So *everything* above it restarts. The system design wants running cells to run on (§9.2). That needs the endpoints and the rows outside of the supervisor, and is a step of its own after this one works; it is written here so that nobody takes the first form for the promised one.
+beginning. So every cell above it restarts, on the same endpoints. The system design wants running cells to run on (§9.2). That needs the supervisor's rows outside of it as well, and is a step of its own after this one works; it is written here so that nobody takes the first form for the promised one.
 
 If one of the three below it stops, the machine stops, as today.
 
@@ -95,7 +109,7 @@ One endpoint and one thread. Who speaks is told by the badge.
 
 - **A cell has one or two things to say in its life.** Anything else, or a second `Ready`, is taken for a failure and ends it. The supervisor runs on its own time and not on the caller's, so a cell that calls without a pause would use that up. So one call too many costs the cell its life and the supervisor one
   receive, and the restarts are bounded by §5.
-- **To manage** is a right of its own, in a badge that no entry of the plan gives by itself. There is one, for the `cell` command (list, state, stop, start) and Curia later. A request takes one bounded step; a start goes on in the background.
+- **To manage** is a right of its own, in a badge that no entry of the plan gives by itself. There is one, for the `cell` command (list, state, stop, start) and Curia later. A request takes one bounded step; a start goes on in the background. At most 20 are done in a second; one more waits for its answer until the next, so that a loop cannot use up the time that new starts need.
 - **It waits for nobody it starts.** It calls the loader, the scheduler and the memory manager and no other cell, each call with a deadline. None of the three ever calls it. So there is no circle.
 - What it has to do later (a new start that is due, a cell that is not ready in time, the next step of a start) is one list by time; its receive has the first as its deadline. Between two steps of a long start it looks at the endpoint, so a fault is heard within one step of the
   loader's.
@@ -120,6 +134,7 @@ rule of system §3: marked dead *before* the capabilities go. **It comes with th
 - **The plan's check** against plans with each fault: a circle, a name twice, a name nobody serves, too much of a core.
 - **The backing off** against a clock of the test's own.
 - **On a boot,** with the probe as service and clients: the clients are started first and are served; the server is made to fault while it has a request, the one caller gets `Cancelled`, the one in the queue is served by the next instance, with a new epoch; a server that faults always is failed after the sixth time and its clients get an error;
+  a client that always sends the killing request is cut off and gets an error, while an honest one beside it is served all the time;
   a cell that calls the supervisor without a pause is ended, and another is started again meanwhile; a cell that kept a time of its own leaves none behind; the supervisor is made to fault and everything is there again.
 - Faults planted for each, beside an unchanged copy that must pass.
 
@@ -135,8 +150,7 @@ Each step is reviewed, and each push to `main` needs Shankar's word.
 
 ## 11. Questions for the review
 
-- **S1.** Endpoints made from the supervisor's own account: its end takes them all (§5). Is it better to have the root task make a pool of endpoints at the start, in an account that outlives the supervisor, so that step 5 changes less?
-- **S2.** One `Ready` and then silence, on the supervisor's own time. Or should it be passive on a reserve like the others, so that callers pay? Then a fault message lends the time of the cell that is about to be ended, and all restarts are on the reserve.
+- **S1** and **S2** are answered (2026-12-29) and taken in: the endpoints come from the root task's account (§2), and the supervisor runs on its own time, since a fault would lend it the time of the cell it is about to end.
 - **S3.** Are callers in the queue of a dead server rightly left there for the next one? A client without a deadline waits through the whole backing off, up to a minute, before the revoke lets it go.
 - **S4.** `LEAVE` lets one badge end every asker's times. The scheduler could instead tell who may by the endpoint without a badge, which only the supervisor has. That is less code and one badge fewer.
 - **S5.** Is the deadline class right for the supervisor, or its own level at 5 beside the root task with a small budget?
