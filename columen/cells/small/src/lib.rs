@@ -648,6 +648,11 @@ impl Small {
                 self.told.borrow_mut().push(told);
                 Ok(())
             }
+            Method::SchedControlSetNumber => {
+                self.of_kind(at, ObjectType::SchedControl)?;
+                self.of_kind(self.resolve(r.words[0])?, ObjectType::SchedContext)?;
+                Ok(())
+            }
             Method::SchedControlSetSecond => {
                 self.of_kind(at, ObjectType::SchedControl)?;
                 let context = |word| self.of_kind(self.resolve(word)?, ObjectType::SchedContext);

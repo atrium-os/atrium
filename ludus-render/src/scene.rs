@@ -46,10 +46,13 @@ pub struct Shaders<'a> {
     /// alone and for a batch; then a cut-out's shadow: its vertex stage
     /// alone, for a batch and under a skin, and its fragment stage.
     pub alpha: [&'a [u32]; 10],
+    /// Fragment stage for a cut-out finish during a depth-only pre-pass
+    /// (`depth.cut.frag.spv`).
+    pub depth_cut_fragment: &'a [u32],
 }
 
 /// The stages as `shaders/build.sh` leaves them in a directory.
-pub struct ShaderFiles([Vec<u32>; 26]);
+pub struct ShaderFiles([Vec<u32>; 27]);
 
 impl ShaderFiles {
     /// Read them from `dir`; a missing or misshapen file is an error that
@@ -87,8 +90,9 @@ impl ShaderFiles {
             "shadow.cut.rows.vert.spv",
             "shadow.cut.skin.vert.spv",
             "cut.frag.spv",
+            "depth.cut.frag.spv",
         ];
-        let mut words: [Vec<u32>; 26] = Default::default();
+        let mut words: [Vec<u32>; 27] = Default::default();
         for (name, out) in names.iter().zip(&mut words) {
             let of_scene = name.starts_with("scene.") && name.ends_with(".frag.spv");
             let path = if of_scene { scene } else { dir }.join(name);
@@ -103,7 +107,7 @@ impl ShaderFiles {
     }
 
     pub fn shaders(&self) -> Shaders<'_> {
-        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment, scene_finish_bare_fragment, scene_finish_bare_rows_fragment, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] =
+        let [scene_vertex, scene_fragment, shadow_vertex, scene_rows_vertex, scene_rows_fragment, shadow_rows_vertex, scene_skin_vertex, shadow_skin_vertex, particle_vertex, particle_fragment, show_vertex, show_fragment, scene_finish_fragment, scene_finish_rows_fragment, scene_finish_bare_fragment, scene_finish_bare_rows_fragment, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, depth_cut_fragment] =
             &self.0;
         Shaders {
             scene_vertex,
@@ -123,6 +127,7 @@ impl ShaderFiles {
             scene_finish_bare_fragment,
             scene_finish_bare_rows_fragment,
             alpha: [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9],
+            depth_cut_fragment,
         }
     }
 }
@@ -337,7 +342,10 @@ pub struct Renderer<D: Device> {
     /// with, and the pipeline of each surface stage drawn so far, by the
     /// stage's content hash.
     scene_vertex: Vec<u32>,
+    scene_fragment: Vec<u32>,
+    scene_rows_fragment: Vec<u32>,
     staged: HashMap<[u8; 32], PipelineId>,
+    staged_depth_equal: HashMap<[u8; 32], PipelineId>,
     /// The own numbers of each placement a stage draws, on the device, by
     /// the placement's number.
     owned: HashMap<u32, HeldRows>,
@@ -359,6 +367,14 @@ pub struct Renderer<D: Device> {
     /// a finish with a texture, for one with none, for a cut-out, for a
     /// blended one with a texture and for a blended one with none.
     finish: [Option<[PipelineId; 3]>; 5],
+    /// Lazy `depth_equal` colour-pass pipelines for plain/rows/skin and
+    /// opaque/bare/cut-out finishes, plus depth-only pre-pass pipelines.
+    depth_prepass: bool,
+    depth_cut_stage: Vec<u32>,
+    depth_only_pipelines: Option<[PipelineId; 3]>,
+    depth_cut_pipelines: Option<[PipelineId; 3]>,
+    depth_equal_scene: Option<[PipelineId; 3]>,
+    finish_depth_equal: [Option<[PipelineId; 3]>; 3],
     /// The shadow pipelines of a cut-out: alone, for a batch, under a skin.
     cut_shadows: Option<[PipelineId; 3]>,
     /// The texture of the cells' lights and the bytes it holds, kept
@@ -853,9 +869,13 @@ struct Stages {
     pipeline: PipelineId,
     rows_pipeline: PipelineId,
     skin_pipeline: PipelineId,
+    scene_fragment: Vec<u32>,
+    scene_rows_fragment: Vec<u32>,
     finish_stages: [Vec<u32>; 6],
     alpha_stages: [Vec<u32>; 10],
     finish: [Option<[PipelineId; 3]>; 5],
+    depth_equal_scene: Option<[PipelineId; 3]>,
+    finish_depth_equal: [Option<[PipelineId; 3]>; 3],
 }
 
 /// A measurement under way.
@@ -891,6 +911,8 @@ fn scene_stages<D: Device>(device: &mut D, shaders: &Shaders<'_>) -> Result<Stag
         finish: false,
         cut: false,
         show: false,
+        depth_only: false,
+        depth_equal: false,
     })?;
     let rows_pipeline = device.create_pipeline(&PipelineDesc {
         vertex: shaders.scene_rows_vertex,
@@ -906,6 +928,8 @@ fn scene_stages<D: Device>(device: &mut D, shaders: &Shaders<'_>) -> Result<Stag
         finish: false,
         cut: false,
         show: false,
+        depth_only: false,
+        depth_equal: false,
     })?;
     let skin_pipeline = device.create_pipeline(&PipelineDesc {
         vertex: shaders.scene_skin_vertex,
@@ -921,11 +945,15 @@ fn scene_stages<D: Device>(device: &mut D, shaders: &Shaders<'_>) -> Result<Stag
         finish: false,
         cut: false,
         show: false,
+        depth_only: false,
+        depth_equal: false,
     })?;
     Ok(Stages {
         pipeline,
         rows_pipeline,
         skin_pipeline,
+        scene_fragment: shaders.scene_fragment.to_vec(),
+        scene_rows_fragment: shaders.scene_rows_fragment.to_vec(),
         finish_stages: [
             shaders.scene_rows_vertex.to_vec(),
             shaders.scene_skin_vertex.to_vec(),
@@ -936,6 +964,8 @@ fn scene_stages<D: Device>(device: &mut D, shaders: &Shaders<'_>) -> Result<Stag
         ],
         alpha_stages: shaders.alpha.map(<[u32]>::to_vec),
         finish: [None; 5],
+        depth_equal_scene: None,
+        finish_depth_equal: [None; 3],
     })
 }
 
@@ -1103,7 +1133,18 @@ fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
 impl<D: Device> Renderer<D> {
     /// `shadow_side` is the shadow map's width and height in texels.
     pub fn new(mut device: D, shaders: &Shaders<'_>, shadow_side: u32) -> Result<Self> {
-        let Stages { pipeline, rows_pipeline, skin_pipeline, finish_stages, alpha_stages, finish } = scene_stages(&mut device, shaders)?;
+        let Stages {
+            pipeline,
+            rows_pipeline,
+            skin_pipeline,
+            scene_fragment,
+            scene_rows_fragment,
+            finish_stages,
+            alpha_stages,
+            finish,
+            depth_equal_scene,
+            finish_depth_equal,
+        } = scene_stages(&mut device, shaders)?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
             fragment: None,
@@ -1118,6 +1159,8 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
+            depth_only: false,
+            depth_equal: false,
         })?;
         let shadow_rows_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_rows_vertex,
@@ -1133,6 +1176,8 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
+            depth_only: false,
+            depth_equal: false,
         })?;
         let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_skin_vertex,
@@ -1148,6 +1193,8 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
+            depth_only: false,
+            depth_equal: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
         Ok(Self {
@@ -1161,7 +1208,10 @@ impl<D: Device> Renderer<D> {
             batches: HashMap::new(),
             poses: HashMap::new(),
             scene_vertex: shaders.scene_vertex.to_vec(),
+            scene_fragment,
+            scene_rows_fragment,
             staged: HashMap::new(),
+            staged_depth_equal: HashMap::new(),
             owned: HashMap::new(),
             spray_stages: [
                 shaders.particle_vertex.to_vec(),
@@ -1189,6 +1239,12 @@ impl<D: Device> Renderer<D> {
             finish_stages,
             alpha_stages,
             finish,
+            depth_prepass: false,
+            depth_cut_stage: shaders.depth_cut_fragment.to_vec(),
+            depth_only_pipelines: None,
+            depth_cut_pipelines: None,
+            depth_equal_scene,
+            finish_depth_equal,
             cut_shadows: None,
             cells: None,
             lights_left_out: 0,
@@ -1288,9 +1344,13 @@ impl<D: Device> Renderer<D> {
         swap(&mut self.pipeline, &mut other.pipeline);
         swap(&mut self.rows_pipeline, &mut other.rows_pipeline);
         swap(&mut self.skin_pipeline, &mut other.skin_pipeline);
+        swap(&mut self.scene_fragment, &mut other.scene_fragment);
+        swap(&mut self.scene_rows_fragment, &mut other.scene_rows_fragment);
         swap(&mut self.finish_stages, &mut other.finish_stages);
         swap(&mut self.alpha_stages, &mut other.alpha_stages);
         swap(&mut self.finish, &mut other.finish);
+        swap(&mut self.depth_equal_scene, &mut other.depth_equal_scene);
+        swap(&mut self.finish_depth_equal, &mut other.finish_depth_equal);
     }
 
     /// A frame of a probing renderer.
@@ -1338,6 +1398,31 @@ impl<D: Device> Renderer<D> {
         self.device.parts()
     }
 
+    /// See [`Device::gpu_parts`].
+    pub fn gpu_parts(&self) -> Option<crate::device::GpuParts> {
+        self.device.gpu_parts()
+    }
+
+    /// See [`Device::gpu_timestamp_info`].
+    pub fn gpu_timestamp_info(&self) -> Option<crate::device::GpuTimestampInfo> {
+        self.device.gpu_timestamp_info()
+    }
+
+    /// See [`Device::calibrate_gpu_timestamps`].
+    pub fn calibrate_gpu_timestamps(&mut self) -> Result<Option<crate::device::GpuTimestampInfo>> {
+        self.device.calibrate_gpu_timestamps()
+    }
+
+    /// Enable or disable the reverse-Z depth pre-pass A/B mode. Defaults to `false`.
+    pub fn set_depth_prepass(&mut self, on: bool) {
+        self.depth_prepass = on;
+    }
+
+    /// Whether reverse-Z depth pre-pass mode is active.
+    pub fn depth_prepass(&self) -> bool {
+        self.depth_prepass
+    }
+
     /// How many frames had particles and were shown without them: a device
     /// that cannot sample its colour target cannot show what was blended
     /// into it, so a frame read back as shown is the scene's without its
@@ -1348,15 +1433,123 @@ impl<D: Device> Renderer<D> {
         self.unshown
     }
 
+    /// The opaque depth-only pre-pass pipelines (alone, rows, skin), created lazily.
+    fn depth_only_pipelines(&mut self) -> Result<[PipelineId; 3]> {
+        if let Some(made) = self.depth_only_pipelines {
+            return Ok(made);
+        }
+        let stages = [
+            (&self.scene_vertex, false, None, VERTEX_STRIDE),
+            (&self.finish_stages[0], true, None, VERTEX_STRIDE),
+            (&self.finish_stages[1], false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
+        ];
+        let mut made = [PipelineId(0); 3];
+        for (slot, (vertex, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+            *slot = self.device.create_pipeline(&PipelineDesc {
+                vertex,
+                fragment: None,
+                vertex_stride,
+                normal_offset: Some(NORMAL_OFFSET),
+                uv_offset: Some(12),
+                draw_constants: DRAW_CONSTANTS,
+                rows,
+                skin,
+                blend: None,
+                own: false,
+                finish: false,
+                cut: false,
+                show: false,
+                depth_only: true,
+                depth_equal: false,
+            })?;
+        }
+        self.depth_only_pipelines = Some(made);
+        Ok(made)
+    }
+
+    /// The cut-out depth-only pre-pass pipelines (alone, rows, skin), created lazily.
+    fn depth_cut_pipelines(&mut self) -> Result<[PipelineId; 3]> {
+        if let Some(made) = self.depth_cut_pipelines {
+            return Ok(made);
+        }
+        let stages = [
+            (&self.scene_vertex, false, None, VERTEX_STRIDE),
+            (&self.finish_stages[0], true, None, VERTEX_STRIDE),
+            (&self.finish_stages[1], false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
+        ];
+        let mut made = [PipelineId(0); 3];
+        for (slot, (vertex, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+            *slot = self.device.create_pipeline(&PipelineDesc {
+                vertex,
+                fragment: Some(&self.depth_cut_stage),
+                vertex_stride,
+                normal_offset: Some(NORMAL_OFFSET),
+                uv_offset: Some(12),
+                draw_constants: DRAW_CONSTANTS,
+                rows,
+                skin,
+                blend: None,
+                own: false,
+                finish: true,
+                cut: true,
+                show: false,
+                depth_only: true,
+                depth_equal: false,
+            })?;
+        }
+        self.depth_cut_pipelines = Some(made);
+        Ok(made)
+    }
+
+    /// The `depth_equal` scene colour-pass pipelines (alone, rows, skin), created lazily.
+    fn depth_equal_scene(&mut self) -> Result<[PipelineId; 3]> {
+        if let Some(made) = self.depth_equal_scene {
+            return Ok(made);
+        }
+        let stages = [
+            (&self.scene_vertex, &self.scene_fragment, false, None, VERTEX_STRIDE),
+            (&self.finish_stages[0], &self.scene_rows_fragment, true, None, VERTEX_STRIDE),
+            (&self.finish_stages[1], &self.scene_fragment, false, Some(VERTEX_STRIDE), SKINNED_STRIDE),
+        ];
+        let mut made = [PipelineId(0); 3];
+        for (slot, (vertex, fragment, rows, skin, vertex_stride)) in made.iter_mut().zip(stages) {
+            *slot = self.device.create_pipeline(&PipelineDesc {
+                vertex,
+                fragment: Some(fragment),
+                vertex_stride,
+                normal_offset: Some(NORMAL_OFFSET),
+                uv_offset: Some(12),
+                draw_constants: DRAW_CONSTANTS,
+                rows,
+                skin,
+                blend: None,
+                own: false,
+                finish: false,
+                cut: false,
+                show: false,
+                depth_only: false,
+                depth_equal: true,
+            })?;
+        }
+        self.depth_equal_scene = Some(made);
+        Ok(made)
+    }
+
     /// The pipeline that draws with a game's surface stage, made when the
     /// stage is first drawn. A device that will not take the stage's words
     /// refuses here, and the frame with it; one that will not make the
     /// pipeline ends the renderer when the frame draws with it.
-    fn stage(&mut self, stage: &fresco_3d::Stage) -> Result<PipelineId> {
-        if let Some(pipeline) = self.staged.get(&stage.asset) {
+    fn stage(&mut self, stage: &fresco_3d::Stage, depth_equal: bool) -> Result<PipelineId> {
+        let map = if depth_equal { &self.staged_depth_equal } else { &self.staged };
+        if let Some(pipeline) = map.get(&stage.asset) {
             return Ok(*pipeline);
         }
-        if self.staged.len() >= MAX_STAGE_PIPELINES {
+        let distinct = self.staged.len()
+            + self.staged_depth_equal.keys().filter(|k| !self.staged.contains_key(*k)).count();
+        if !self.staged.contains_key(&stage.asset)
+            && !self.staged_depth_equal.contains_key(&stage.asset)
+            && distinct >= MAX_STAGE_PIPELINES
+        {
             return Err(Error::Invalid("more surface stages than a renderer keeps"));
         }
         let pipeline = self.device.create_pipeline(&PipelineDesc {
@@ -1373,8 +1566,14 @@ impl<D: Device> Renderer<D> {
             finish: false,
             cut: false,
             show: false,
+            depth_only: false,
+            depth_equal,
         })?;
-        self.staged.insert(stage.asset, pipeline);
+        if depth_equal {
+            self.staged_depth_equal.insert(stage.asset, pipeline);
+        } else {
+            self.staged.insert(stage.asset, pipeline);
+        }
         Ok(pipeline)
     }
 
@@ -1398,6 +1597,8 @@ impl<D: Device> Renderer<D> {
                     finish: false,
                     cut: false,
                     show: false,
+                    depth_only: false,
+                    depth_equal: false,
                 })
             };
             let (add, over) = (blending(Blend::Add)?, blending(Blend::Over)?);
@@ -1415,6 +1616,8 @@ impl<D: Device> Renderer<D> {
                 finish: false,
                 cut: false,
                 show: true,
+                depth_only: false,
+                depth_equal: false,
             }) {
                 Ok(show) => Some(show),
                 Err(Error::Unsupported(_)) => None,
@@ -1567,7 +1770,13 @@ impl<D: Device> Renderer<D> {
             (How::Cut(_), false) => 2,
             (_, bare) => usize::from(bare),
         };
-        let pipelines = match self.finish[slot] {
+        let use_depth_equal = self.depth_prepass && slot < 3;
+        let cached = if use_depth_equal {
+            self.finish_depth_equal[slot]
+        } else {
+            self.finish[slot]
+        };
+        let pipelines = match cached {
             Some(pipelines) => pipelines,
             None => {
                 let [rows_vertex, skin_vertex, textured, textured_rows, bare_fragment, bare_rows] = &self.finish_stages;
@@ -1602,9 +1811,15 @@ impl<D: Device> Renderer<D> {
                         finish: true,
                         cut: false,
                         show: false,
+                        depth_only: false,
+                        depth_equal: use_depth_equal,
                     })?;
                 }
-                self.finish[slot] = Some(made);
+                if use_depth_equal {
+                    self.finish_depth_equal[slot] = Some(made);
+                } else {
+                    self.finish[slot] = Some(made);
+                }
                 made
             }
         };
@@ -1697,6 +1912,8 @@ impl<D: Device> Renderer<D> {
                 finish: false,
                 cut: true,
                 show: false,
+                depth_only: false,
+                depth_equal: false,
             })?;
         }
         self.cut_shadows = Some(made);
@@ -2068,6 +2285,7 @@ impl<D: Device> Renderer<D> {
                         show: None,
                         lights: None,
                         far_shadows: [None; 2],
+                        depth_prepass: &[],
                     })?;
                     self.spot_maps[slot].1 = reads;
                     self.spot_maps[slot].2 = true;
@@ -2116,6 +2334,7 @@ impl<D: Device> Renderer<D> {
                             show: None,
                             lights: None,
                             far_shadows: [None; 2],
+                            depth_prepass: &[],
                         })?;
                         self.far_maps[slot].2 = true;
                         self.shadow_passes.0 += 1;
@@ -2143,6 +2362,7 @@ impl<D: Device> Renderer<D> {
                         show: None,
                         lights: None,
                         far_shadows: [None; 2],
+                        depth_prepass: &[],
                     })?;
                     self.far_maps[slot].1 = reads;
                     self.far_maps[slot].2 = true;
@@ -2170,6 +2390,7 @@ impl<D: Device> Renderer<D> {
                         show: None,
                         lights: None,
                         far_shadows: [None; 2],
+                        depth_prepass: &[],
                     })?;
                     self.shadow_holds = reads;
                     self.shadow_drawn = true;
@@ -2177,7 +2398,23 @@ impl<D: Device> Renderer<D> {
                 }
             }
 
+            let has_prepass_casters = self.depth_prepass
+                && dressed.iter().any(|(how, _)| !matches!(how, How::Sheer | How::Absent));
+            let prepass_pipes = if has_prepass_casters {
+                Some((self.depth_only_pipelines()?, self.depth_equal_scene()?))
+            } else {
+                None
+            };
+            let depth_cut_pipes = if has_prepass_casters
+                && dressed.iter().any(|(how, _)| matches!(how, How::Cut(_)))
+            {
+                Some(self.depth_cut_pipelines()?)
+            } else {
+                None
+            };
             let mut draws = Vec::with_capacity(units.len());
+            let mut depth_draws = Vec::new();
+            let mut depth_cuts = Vec::new();
             // After everything opaque the cut-outs, then the blended
             // objects by where their first placement is in the scene.
             let mut cuts = Vec::new();
@@ -2193,6 +2430,11 @@ impl<D: Device> Renderer<D> {
                 // its first row's number and the device adds the row's.
                 let id = u32::try_from(unit.first + 1).map_err(|_| Error::Invalid("placements"))?;
                 let rows = if unit.rows.is_some() { &IDENTITY } else { rows };
+                let which = match (unit.rows, unit.joints) {
+                    (Some(_), _) => 1,
+                    (None, Some(_)) => 2,
+                    (None, None) => 0,
+                };
                 // A placement a game's stage draws: the stage's pipeline,
                 // and the numbers it reads as its own.
                 let staged = unit
@@ -2202,7 +2444,7 @@ impl<D: Device> Renderer<D> {
                     .and_then(|placed| placed.stage.as_ref());
                 let staged = match staged {
                     Some(staged) => {
-                        let pipeline = self.stage(&staged.stage)?;
+                        let pipeline = self.stage(&staged.stage, prepass_pipes.is_some())?;
                         if !stages.iter().any(|(_, drawn)| *drawn == pipeline) {
                             stages.push((staged.stage.asset, pipeline));
                         }
@@ -2215,19 +2457,61 @@ impl<D: Device> Renderer<D> {
                     None => None,
                 };
                 if let Some(([alone, rows, skin], group, own)) = finished {
+                    let draw_constants = constants(
+                        &clip,
+                        if unit.rows.is_some() { &IDENTITY } else { &placed[unit.first].3 },
+                        eye,
+                        *reflectance,
+                        id,
+                    );
+                    let row_range = unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count });
+                    let joints = unit.joints.map(|(buffer, _)| buffer);
+                    match how {
+                        How::Sheer => {}
+                        How::Cut(_) => {
+                            if let Some(depth_cut) = depth_cut_pipes {
+                                depth_cuts.push(Draw {
+                                    vertices: *vertices,
+                                    indices: *indices,
+                                    index_count: *index_count,
+                                    constants: draw_constants.clone(),
+                                    texture: group,
+                                    pipeline: Some(depth_cut[which]),
+                                    rows: row_range,
+                                    joints,
+                                    own: Some(own),
+                                });
+                            }
+                        }
+                        _ => {
+                            if let Some((depth_only, _)) = prepass_pipes {
+                                depth_draws.push(Draw {
+                                    vertices: *vertices,
+                                    indices: *indices,
+                                    index_count: *index_count,
+                                    constants: draw_constants.clone(),
+                                    texture: None,
+                                    pipeline: Some(depth_only[which]),
+                                    rows: row_range,
+                                    joints,
+                                    own: None,
+                                });
+                            }
+                        }
+                    }
                     let draw = Draw {
                         vertices: *vertices,
                         indices: *indices,
                         index_count: *index_count,
-                        constants: constants(&clip, if unit.rows.is_some() { &IDENTITY } else { &placed[unit.first].3 }, eye, *reflectance, id),
+                        constants: draw_constants,
                         texture: group,
                         pipeline: Some(match (unit.rows, unit.joints) {
                             (Some(_), _) => rows,
                             (None, Some(_)) => skin,
                             (None, None) => alone,
                         }),
-                        rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
-                        joints: unit.joints.map(|(buffer, _)| buffer),
+                        rows: row_range,
+                        joints,
                         own: Some(own),
                     };
                     match how {
@@ -2239,23 +2523,44 @@ impl<D: Device> Renderer<D> {
                     }
                     continue;
                 }
+                let draw_constants = constants(&clip, rows, eye, *reflectance, id);
+                let row_range = unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count });
+                let joints = unit.joints.map(|(buffer, _)| buffer);
+                if let Some((depth_only, _)) = prepass_pipes {
+                    depth_draws.push(Draw {
+                        vertices: *vertices,
+                        indices: *indices,
+                        index_count: *index_count,
+                        constants: draw_constants.clone(),
+                        texture: None,
+                        pipeline: Some(depth_only[which]),
+                        rows: row_range,
+                        joints,
+                        own: None,
+                    });
+                }
+                let (rows_pipe, skin_pipe) = match prepass_pipes {
+                    Some((_, de_scene)) => (de_scene[1], de_scene[2]),
+                    None => (self.rows_pipeline, self.skin_pipeline),
+                };
                 draws.push(Draw {
                     vertices: *vertices,
                     indices: *indices,
                     index_count: *index_count,
-                    constants: constants(&clip, rows, eye, *reflectance, id),
+                    constants: draw_constants,
                     texture: textured[unit.first],
                     pipeline: match (unit.rows, unit.joints) {
-                        (Some(_), _) => Some(self.rows_pipeline),
-                        (None, Some(_)) => Some(self.skin_pipeline),
+                        (Some(_), _) => Some(rows_pipe),
+                        (None, Some(_)) => Some(skin_pipe),
                         (None, None) => staged.map(|(pipeline, _)| pipeline),
                     },
-                    rows: unit.rows.map(|(buffer, count, _)| crate::device::Rows { buffer, first: 0, count }),
-                    joints: unit.joints.map(|(buffer, _)| buffer),
+                    rows: row_range,
+                    joints,
                     own: staged.map(|(_, own)| own),
                 });
             }
             draws.append(&mut cuts);
+            depth_draws.append(&mut depth_cuts);
             // The blended objects, the farthest first, those beyond the
             // most a frame draws left out. A device that cannot show a
             // frame they were blended into draws no such scene: a
@@ -2375,8 +2680,12 @@ impl<D: Device> Renderer<D> {
                     }
                 }
             };
+            let scene_pipeline = match (prepass_pipes, depth_draws.is_empty()) {
+                (Some((_, de_scene)), false) => de_scene[0],
+                _ => self.pipeline,
+            };
             self.device.render(&Pass {
-                pipeline: self.pipeline,
+                pipeline: scene_pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
                 frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent(), show.is_some()),
@@ -2384,6 +2693,7 @@ impl<D: Device> Renderer<D> {
                 show: show.as_ref(),
                 lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),
                 far_shadows,
+                depth_prepass: &depth_draws,
             })
         })();
         for buffer in transient {
@@ -2613,6 +2923,7 @@ mod tests {
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
             alpha: [&[]; 10],
+            depth_cut_fragment: &[],
         }
     }
 
@@ -2838,6 +3149,7 @@ mod tests {
             scene_finish_bare_fragment: &[],
             scene_finish_bare_rows_fragment: &[],
             alpha: [&[]; 10],
+            depth_cut_fragment: &[],
         };
         let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
         match refused {

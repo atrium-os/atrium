@@ -27,6 +27,7 @@ pub fn own() -> Vec<Entry> {
     let e = |a: Act, label: &str, hint: &str| Entry { cmd: Cmd::Act(a), label: label.into(), hint: hint.into() };
     vec![
         e(Act::Save, "Save", "Ctrl+S"),
+        e(Act::Reread, "Read the file again", ""),
         e(Act::Task(0), "Build", "Ctrl+B"),
         e(Act::Run, "Run", "Ctrl+R"),
         e(Act::Debug, "Start debugging", "F5"),

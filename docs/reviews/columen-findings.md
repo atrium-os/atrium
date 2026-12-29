@@ -7501,3 +7501,45 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
 - **Owed:** worlds in which programs run freely.
 - **Left:** a fault that needs cores to contend
   may hide behind the time a sweep takes.
+
+### Who pays for a call that was broken off (C-L-4 and C-SC-18, Medium, built 2026-12-29)
+
+C-L-4 was closed as a kernel finding with a rule for servers: ask whether the caller is still there. The cells thread then counted what is left of it (C-SC-18): a program that breaks off its own calls
+had 17 to 74 of 1000 of a core on top of its time, from the reserves of the memory manager and the loader; up to six tenths of its own time by the design. The reviewer put the two together: what a
+reserve spends on finishing such a call is owed, as debt, by the context the call was cut from.
+
+**Built (kernel spec §6.2e, core spec §4x).** Each server that loses lent time by a cut is marked with that context; while it runs on its reserve a core charges the context what it charges the reserve; the mark goes as the
+server comes to receive.
+
+- **The reviewer's condition:** the total for one call has an end, not only the debt at one moment, or a server that never comes back would take its caller's time in every period. The bound is one budget, the smaller of the
+  reserve's and the context's. The mark is dropped there.
+- **Different from the design note:** the charge is debt only and never comes off the budget that runs. Taking it from there would have needed the core that runs the
+  context to be told, and what it had run by then and not yet counted would have been forgiven past 150 µs. A budget that starts because its period went by now repays, too.
+  A server that gives its Reply object away marks nobody.
+- **Tests:** `a_call_broken_off_is_paid_by_the_time_it_was_cut_from` (10 counts of finishing are 10 of debt, and 390 of the next 400; an answered call and a Reply object given away are none),
+  `a_server_that_never_comes_back_costs_a_broken_off_call_one_budget`, `a_call_broken_off_through_two_servers_is_paid_for_both`, `work_for_a_broken_off_call_is_paid_where_it_is_handed_on`,
+  `the_time_a_call_was_cut_from_may_go_or_change_hands`, and `calls_broken_off_at_random_are_paid_alike_in_both`: 60 worlds of a caller, two servers in a row and a fourth thread that stops, starts and changes
+  them, where the walks before met a marked server in a few dozen states and never a debt.
+- **The sweep** asks that a marked server has a reserve and does not wait to receive, that a core charges whom its thread goes on for, and that only a budget owes.
+- **Plants:** 14 of 14 in the kernel noticed: an answer or a Reply object given away marks, the server that had the time or the one in between not marked, the mark outlives its bound, no bound, the bound by
+  the context's budget only, the mark kept over a receive, not taken over, taken over from a caller that has time of its own, read after the step in place of as last counted, no repaying of a period that went by, not counted as run, kept without a reserve.
+  A fifteenth changed nothing and showed a line that was there twice; it is gone.
+- **The control of the sweep** picks among the kinds of objects half of the time now, and the number of a core's record and its vectors' words more often: words that are seldom there came too seldom to say anything about them.
+
+**The review (2026-12-29)** found nothing High and asked three things. *New words with a larger budget must not make what may still be charged larger:* they set it to nought already
+(`the_time_a_call_was_cut_from_may_go_or_change_hands` has the larger budget now too). *A mark that is taken over in place of another one:* the first is dropped, since the server that comes to receive is done with that request; the rule says so
+and `a_server_that_takes_the_next_call_is_done_with_the_one_before` holds it. *The step in which a mark changes is charged to the old one:* accepted, and written down.
+
+### For whom a server worked when it failed (C-SV-1, asked for by the cells thread, built 2026-12-29)
+
+The supervisor starts a server again that failed and has to know whose request did it. The kernel keeps two words with each thread now, who called it and for whom, and `Thread.ReadFaults` says them
+(kernel spec §4.3c).
+
+- **The way there.** The first design named the badge of the call that lent the time the thread runs on; a client that breaks its call off escapes that, so the words are written at the meeting. The second passed the first caller's
+  badge on. The reviewer wanted a flag on endpoints, so that all numbers come from one minter; but the flag would be set by an endpoint's owner, and an app can own one, mint somebody else's badge on it and call itself. So the number is a word of the
+  SchedContext, which only the holder of the SchedControl sets. Who called stays the badge: a server's thread may have no time of its own, and a caller without a number could not be named.
+- **Only by `ReadFaults`:** the reviewer's condition. A server must not learn which app asked through a service in between.
+- **Whether it has answered** (the reviewer's addition): a server that fails between its answer and its next receive fails for itself, and its last caller, chatty and honest, must not be cut off for it.
+- **Tests:** `a_server_is_known_to_work_for_whoever_asked_first`, `a_server_is_known_to_have_answered`; the words of every thread and the number of every context are compared after each step of all walks, and the walks with time
+  give three contexts of four a number.
+- **The sweep** can't judge either: they say nothing of anything else (core spec §4w).

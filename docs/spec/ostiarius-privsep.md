@@ -106,8 +106,7 @@ themselves, so when one does, ostiarius clears its jail away and launches it aga
 pauses of lock-screen.md §4.1 (1 s, doubling to 32 s while it keeps ending within a minute). The person's programs
 are left alone, and those that open at sign-in are not opened a second time. This goes on until the person signs
 out, behind the lock screen too. A part that ends while somebody else is in front is cleared away and launched
-when its person is back: a window manager launched before that would take the socket paths of the one in front
-(below). Not launched again: a part that could not be
+when its person is back. Not launched again: a part that could not be
 launched at the sign-in (a machine without printing has no status program), and a console shell, which ends
 because the person left it. An ostiarius that is itself started again knows of no session, so it no longer
 watches the parts of one.
@@ -116,6 +115,13 @@ What comes back with them: the window manager reads its layout, spaces and the b
 state folder, and places the windows frescod already holds; the bar and the dock ask it for everything else each
 time. A Windows program's menu is published again by its bridge ([peregrinus.md](peregrinus.md) §12). Any other
 program with a status item or a bar menu must connect again itself; none in the installed image has one.
+
+**One window manager at a time.** It serves the bar, the dock and the apps at socket paths that name nobody, so
+when another person takes the seat, ostiarius ends the window manager of the one who leaves, and launches it again
+when they are back, from its state folder, as after a crash. The rest of their desktop and their apps run on. An
+app of theirs that connects meanwhile finds the window manager of the one in front, which closes a connection
+from another person's program without an answer; a Windows program's bridge tries again each second. Socket
+folders of each person's own would let both run (not built).
 
 **What a component may ask for** is read from its `atrium.toml` under `/usr/local/share/atrium/apps`, the
 platform's own folder, which no installer writes to. What an app may do is decided by its id, so an id with a

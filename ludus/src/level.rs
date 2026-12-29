@@ -15,6 +15,10 @@ fn at_index<T>(entries: &[T], at: u32) -> Option<&T> {
     entries.get(usize::try_from(at).ok()?)
 }
 
+/// The level's lights in the scene, in the order of its index.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct Lamps(pub Vec<ludus_scene::Lamp>);
+
 impl Level {
     /// Name every asset of `index` to the worker, place every model, and
     /// spawn an entity for each with its `Transform`, its name if it has
@@ -100,9 +104,8 @@ impl Level {
         if let Some(sun) = &index.sun {
             scene.set_sun(&Sun { direction: sun.direction, irradiance: sun.irradiance })?;
         }
-        for light in &index.lights {
-            scene.light(light)?;
-        }
+        let lamps = index.lights.iter().map(|light| scene.light(light)).collect::<Result<_, _>>()?;
+        world.insert_resource(Lamps(lamps));
         if let Some(camera) = &index.camera {
             let view = View {
                 origin: Vec3::from(camera.origin),

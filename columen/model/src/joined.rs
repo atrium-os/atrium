@@ -575,6 +575,13 @@ pub enum KernelCall {
         /// The one it names from now on, or none.
         second: Option<SlotRef>,
     },
+    /// `SchedControl.SetNumber` (kernel spec §4.3c).
+    SetNumber {
+        /// The SchedControl capability.
+        control: SlotRef,
+        sched: SlotRef,
+        number: u64,
+    },
     /// Set (`Some`) or clear a thread's reserve.
     SetReserve {
         thread: SlotRef,
@@ -1402,6 +1409,11 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// what it charges. Kept until the core has counted after it
     /// stopped running the thread.
     counting: [Option<(ObjId, u64)>; K],
+    /// And the time that owes what the core charges there, if that is
+    /// the reserve of a server that goes on with a call cut from it
+    /// (kernel spec §6.2e): as the thread's words said when the
+    /// core last counted.
+    cut_for: [Option<(ObjId, u64)>; K],
     /// With queues: how many threads the last step stopped for having
     /// nowhere to run.
     stood_down: u8,
@@ -1467,6 +1479,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             waited: [0; K],
             uncounted: [0; K],
             counting: [None; K],
+            cut_for: [None; K],
             stood_down: 0,
         }
     }
@@ -2071,8 +2084,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 done(caps.reply_from(from, reply, item.as_slice()).map(|_| ()))
             }
             KernelCall::SendNow { via, budget, long } => {
-                let from = long.then(|| by.ok_or(Error::NotConfigured)).transpose()?;
-                caps.send_from(from, via, &[], budget)
+                if long && by.is_none() {
+                    return Err(Error::NotConfigured);
+                }
+                caps.send_from((by, long), via, &[], budget)
             }
             KernelCall::Signal { via } => done(caps.signal(via).map(|_| ())),
             // The thread's own state, then the capability it names
@@ -2081,7 +2096,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let sender = by.ok_or(Error::NotConfigured)?;
                 let root = caps.thread_root(sender).ok_or(Error::NotConfigured)?;
                 let via = caps.resolve(root, via, Reach::Use)?;
-                caps.send_from(long.then_some(sender), via, &[], budget)
+                caps.send_from((Some(sender), long), via, &[], budget)
             }
             KernelCall::SignalBy { at } => {
                 let signaller = by.ok_or(Error::NotConfigured)?;
@@ -2157,6 +2172,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 first,
                 second,
             } => done(caps.set_second(control, first, second)),
+            KernelCall::SetNumber {
+                control,
+                sched,
+                number,
+            } => done(caps.set_number(control, sched, number)),
             KernelCall::SetPriority {
                 thread,
                 level,
@@ -2364,12 +2384,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     .caps
                     .charge_context(sched, born, (used, own))
                     .map_err(|_| JoinError::Internal)?;
+                if let Some(owner) = self.cut_for.get(core).copied().flatten() {
+                    self.caps
+                        .owes_for_cut(owner, (sched, born), used)
+                        .map_err(|_| JoinError::Internal)?;
+                }
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
                 if ended {
                     *run = None;
                     turn = None;
                     ended_on = Some((sched, born));
                 }
+                let goes_on = run.and_then(|r| self.caps.cut_for(r.thread, (sched, born)));
+                *self.cut_for.get_mut(core).ok_or(JoinError::Internal)? = goes_on;
                 if run.is_none() {
                     *self.counting.get_mut(core).ok_or(JoinError::Internal)? = None;
                 }
@@ -2423,6 +2450,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
                 let run = run.take().ok_or(JoinError::Internal)?;
                 *self.counting.get_mut(core).ok_or(JoinError::Internal)? = None;
+                *self.cut_for.get_mut(core).ok_or(JoinError::Internal)? = None;
                 self.caps
                     .left_core(run.thread)
                     .map_err(|_| JoinError::Internal)?;
@@ -2621,6 +2649,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         *self.waited.get_mut(core).ok_or(JoinError::Internal)? = 0;
         *self.counting.get_mut(core).ok_or(JoinError::Internal)? =
             run.time.map(|(sched, born, ..)| (sched, born));
+        *self.cut_for.get_mut(core).ok_or(JoinError::Internal)? = run
+            .time
+            .and_then(|(sched, born, ..)| self.caps.cut_for(t, (sched, born)));
         *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
         // The registers of whatever ran here before are saved to
         // its thread, and this thread's are loaded.

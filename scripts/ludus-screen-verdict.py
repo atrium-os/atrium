@@ -24,10 +24,11 @@ which must show the ball further away, which is higher. The last line is
 
     ludus-screen-verdict.py RUN_DIRECTORY level
 
-judges screen-level.png, screen-levelball.png and screen-levelwrong.png with
+judges screen-level.png and screen-level{ball,up,wrong}.png with
 geometry-level.tsv: the same project's level in Artifex, before its ball was
-chosen and after, and with a level that no longer cooks. Of the picture only
-the marks round the ball may change. The last line is `level ok` or
+chosen and after, with the ball dragged up, and, that undone, with a level
+that no longer cooks. Of the picture only the marks round the ball and its
+handles may change, and the ball where it is dragged. The last line is `level ok` or
 `level FAIL: why`.
 """
 import struct
@@ -234,7 +235,7 @@ def level():
     if window_of_the_scene(run / "geometry-level.tsv") != (0, 0, 1280, 720):
         return "Artifex is not over the whole screen"
     x0, y0, w, h = LEVEL
-    before, after, wrong = (png(run / f"screen-{name}.png") for name in ("level", "levelball", "levelwrong"))
+    before, after, up, wrong = (png(run / f"screen-{name}.png") for name in ("level", "levelball", "levelup", "levelwrong"))
     inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(before))) for x in range(max(x0, 0), min(x0 + w, len(before[0])))]
     colours = len({before[y][x] for x, y in inside})
     count, height = ball(before, LEVEL)
@@ -252,13 +253,19 @@ def level():
     left, right = min(x for x, _ in marked), max(x for x, _ in marked)
     top, bottom = min(y for _, y in marked), max(y for _, y in marked)
     print(f"the marks lie in {left}..{right} by {top}..{bottom}")
-    # The ball is two metres up over the middle; its box is a metre wide.
+    # The ball is two metres up over the middle; its box is a metre wide,
+    # and its arrows reach a metre and a half out of it.
     if not (left < w / 2 < right and top < height < bottom):
         return "the marks are not round the ball"
-    if right - left > w / 4 or bottom - top > h / 3:
+    if right - left > w / 3 or bottom - top > h / 2:
         return "more than the marks changed"
+    # Up by three quarters of a metre, which is 49 pixels there.
+    risen = ball(after, LEVEL)[1] - ball(up, LEVEL)[1]
+    print(f"dragged, the ball is {risen} pixels higher")
+    if not 44 < risen < 54:
+        return "the ball is not where it was dragged"
     if any(after[y][x] != wrong[y][x] for x, y in inside):
-        return "the picture changed when the level no longer cooked"
+        return "undone, the picture is not as it was, or it changed when the level no longer cooked"
     return None
 
 

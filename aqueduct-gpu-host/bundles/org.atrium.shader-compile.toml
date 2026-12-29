@@ -1,0 +1,19 @@
+[app]
+id = "org.atrium.shader-compile"
+name = "One-shot SPIR-V shader compiler"
+version = "1"
+entry = "bin/atrium-shader-compile"
+
+# Base system calls only (etc/jaild.policy.toml [sysfil.profiles.shader-compiler]):
+# no GPU ioctls, no network, no process spawning, no writable files.
+# Enters Capsicum before reading untrusted SPIR-V from stdin.
+[capabilities]
+syscalls = "shader-compiler"
+
+[resources]
+memory = "512M"
+cpu = 100
+
+[resources.pool]
+weight = 1.0
+floor = "64M"

@@ -576,7 +576,7 @@ impl<M: Mem> Kernel<M> {
         &mut self,
         c: &Short,
         lends: bool,
-        listens: Option<Header>,
+        (badge, listens): (u64, Option<Header>),
         below: bool,
     ) -> Result<(), Fault> {
         let (caller, receiver) = (c.now.me, c.next.me);
@@ -601,6 +601,9 @@ impl<M: Mem> Kernel<M> {
         if below {
             self.below = self.below.saturating_add(1);
         }
+        // For whom it is, asked while the caller has its own time.
+        let whom = self.makes_for(caller.head)?;
+        self.takes_from(receiver.head, (badge, whom), Some(c.reply))?;
         if lends {
             let s = c.now.time;
             self.timer_stays(caller.head, c.now.core)?;
@@ -626,6 +629,7 @@ impl<M: Mem> Kernel<M> {
         listens: Option<Header>,
     ) -> Result<(), Fault> {
         let (server, caller) = (c.now.me, c.next.me);
+        self.was_answered(c.reply)?;
         c.reply.set_taker(&mut self.mem, None)?;
         c.reply.count_one(&mut self.mem, true)?;
         if lent {
@@ -662,6 +666,11 @@ impl<M: Mem> Kernel<M> {
             n.set_waiter(&mut self.mem, Some(server.head))?;
             server.head.set_listens(&mut self.mem, Some(n))?;
         }
+        // Whatever call that was cut it went on with is behind it, and
+        // so is whoever called it.
+        self.takes_from(server.head, (0, 0), None)?;
+        self.put(server, thread::CUT_FOR, 0)?;
+        self.put(server, thread::CUT_FOR.saturating_add(1), 0)?;
         let root = self.stamped(c.now.root)?;
         let accept = self.put_slots(&c.now)?;
         self.put_names(server, root, (at.raw(), by.raw()), accept)?;
@@ -697,7 +706,7 @@ impl<M: Mem> Kernel<M> {
                 listens,
                 below,
             } => {
-                self.meet(c, lends, listens, below)?;
+                self.meet(c, lends, (badge, listens), below)?;
                 badge
             }
             Between::Answer {

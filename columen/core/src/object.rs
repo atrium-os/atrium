@@ -897,6 +897,22 @@ impl Header {
         )
     }
 
+    /// SchedContext: the number its threads work for (kernel spec
+    /// §4.3c).
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a SchedContext; `NotAnObject`,
+    /// `NoMemory`.
+    pub fn number<M: Mem>(self, m: &M) -> Result<u64, Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        get(m, self, header::SCHED_NUMBER)
+    }
+
+    pub(crate) fn set_number<M: Mem>(self, m: &mut M, number: u64) -> Result<(), Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        put(m, self, header::SCHED_NUMBER, number)
+    }
+
     /// Thread: the core in whose queue of ready threads it is.
     ///
     /// # Errors

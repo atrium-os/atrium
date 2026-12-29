@@ -12,8 +12,8 @@ use std::time::Duration;
 use fresco_3d::Assets;
 use ludus::prelude::*;
 use ludus::Index;
-use ludus_edit::{Did, Editor, Folder, Taken};
-use ludus_level::Level;
+use ludus_edit::{Did, Editor, Folder, Taken, Tool};
+use ludus_level::{edited, place, Level, Placing};
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
 use ludus_render::Renderer;
@@ -25,11 +25,26 @@ struct Dir(PathBuf);
 impl Dir {
     /// A folder with the template's level cooked in `cooked`.
     fn cooked(tag: &str) -> Self {
+        Self::cooked_of(tag, &source())
+    }
+    /// A folder with the level `text`, whose art is the template's, beside
+    /// it and cooked.
+    fn cooked_text(tag: &str, text: &str) -> Self {
+        let beside = std::env::temp_dir().join(format!("ludus-edit-{tag}-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&beside);
+        std::fs::create_dir(&beside).unwrap();
+        symlink(source().with_file_name("art"), beside.join("art")).unwrap();
+        std::fs::write(beside.join("level.toml"), text).unwrap();
+        let dir = Self::cooked_of(tag, &beside.join("level.toml"));
+        std::fs::remove_dir_all(&beside).unwrap();
+        dir
+    }
+    fn cooked_of(tag: &str, level: &Path) -> Self {
         let dir = std::env::temp_dir().join(format!("ludus-edit-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let cooker = std::env::var_os("LUDUS_COOK").expect("LUDUS_COOK names ludus-cook");
-        let cook = Command::new(cooker).arg(source()).arg(dir.join("cooked")).output().unwrap();
+        let cook = Command::new(cooker).arg(level).arg(dir.join("cooked")).output().unwrap();
         assert!(cook.status.success(), "{}", String::from_utf8_lossy(&cook.stderr));
         Self(dir)
     }
@@ -106,6 +121,13 @@ fn differ(a: &Colours, b: &Colours) -> usize {
     a.iter().zip(b).filter(|(a, b)| a != b).count()
 }
 
+/// How many pixels are apart by more than an eye could tell. Two ways to
+/// the same place are not the same to the last bit.
+fn apart(a: &Colours, b: &Colours) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| (a - b).abs() > 0.004)).count()
+}
+
 /// The level's picture in the editor, and the editor.
 fn open(dir: &Dir) -> (Editor, Shown) {
     let taken = take(&dir.at("cooked"), &dir.at("own")).unwrap();
@@ -176,12 +198,12 @@ fn a_click_chooses_the_piece_under_it_and_its_marks_leave_no_trace() {
     editor.settle().unwrap();
     assert_eq!(differ(&plain, &shown.now()), 0);
     // By name, as the list does it, and let go by Escape.
-    editor.choose(Some("crate-b"));
+    editor.choose(Some("crate-b")).unwrap();
     editor.settle().unwrap();
     let marked = differ(&plain, &shown.now());
     assert!((20..5000).contains(&marked), "{marked} pixels");
     assert_eq!(editor.act(&[key(0x29)]).unwrap(), [Did::Chose(None)]);
-    editor.choose(Some("no such piece"));
+    editor.choose(Some("no such piece")).unwrap();
     editor.settle().unwrap();
     assert_eq!((editor.chosen(), differ(&plain, &shown.now())), (None, 0));
     editor.quit().unwrap();
@@ -223,7 +245,7 @@ fn the_eye_turns_slides_and_comes_nearer_and_home_is_the_levels_own_view() {
     editor.act(&[key(0x4a), Heard::Scroll { dx: 0.0, dy: -100.0, phase: 0 }]).unwrap();
     assert!(editor.view().origin.distance(ball) < home.origin.distance(ball) * 0.8);
     // F: the chosen piece in the middle, and large.
-    editor.choose(Some("crate-c"));
+    editor.choose(Some("crate-c")).unwrap();
     editor.act(&[key(0x09)]).unwrap();
     let crate_ = editor.bounds("crate-c").unwrap();
     assert!((seen(&editor, crate_.centre()) - middle).length() < 0.5);
@@ -256,7 +278,7 @@ fn a_level_is_taken_whole_once_and_nothing_put_in_its_place_is() {
     std::fs::write(own.join(&blobs[0]), "half").unwrap();
     let taken = take(&cooked, &own).unwrap();
     let had = names(&own);
-    assert_eq!(had.len(), blobs.len() + 1, "the level's assets and the marks' cube");
+    assert_eq!(had.len(), blobs.len() + 3, "the level's assets and the editor's three shapes");
     assert!(blobs.iter().all(|b| had.contains(b)));
     assert_eq!(taken.assets, own);
     // Taken again it needs only the index.
@@ -295,4 +317,111 @@ fn a_level_is_taken_whole_once_and_nothing_put_in_its_place_is() {
     for name in ["", ".", "..", "cooked/assets", "/tmp"] {
         assert!(Folder::open(&dir.0, [name]).err().unwrap().contains("not a name"), "{name}");
     }
+}
+
+/// The template with a lamp and a tipped crate of three different sizes.
+fn furnished() -> String {
+    let text = std::fs::read_to_string(source()).unwrap();
+    let text = text.replace("[values]", "[[light]]\nname = \"lamp\"\nat = [-1, 1.5, 2]\npower = [60, 50, 40]\nrange = 6\n\n[values]");
+    let tipped = "turn = [0, 35, 0]\nscale = 0.75";
+    assert!(text.contains(tipped));
+    text.replace(tipped, "turn = [10, 35, 0]\nscale = [0.75, 1, 0.5]")
+}
+
+#[test]
+fn a_thing_dragged_is_drawn_where_its_level_cooked_again_has_it_and_undone_is_as_it_was() {
+    let text = furnished();
+    let dir = Dir::cooked_text("drag", &text);
+    let level = Level::parse(&text).unwrap();
+    let open = |dir: &Dir, level: &Level| {
+        let taken = take(&dir.at("cooked"), &dir.at("own")).unwrap();
+        let (scene, shown) = worker(&taken.assets);
+        (Editor::open(scene, &taken, level, SIZE).unwrap(), shown)
+    };
+    let (mut editor, shown) = open(&dir, &level);
+    let plain = shown.now();
+    let y = Vec3::Y;
+    // What, the key of the tool, and a drag from one place to another, each
+    // from where the thing stands.
+    let crate_c = level.placing("crate-c").unwrap();
+    let own_y = Quat::from_euler(ludus::bevy_math::EulerRot::YXZ, 35f32.to_radians(), 10f32.to_radians(), 0.0) * y;
+    let moved = Placing { at: [-3.0, 1.0, -2.0], ..crate_c };
+    let lamp = level.placing("lamp").unwrap();
+    let ball = level.placing("ball").unwrap();
+    let every = Vec3::ONE.normalize();
+    for (name, key_of, tool, from, to, want) in [
+        ("crate-c", 0x1a, Tool::Move, y * 1.0, y * 1.6, Some(moved)),
+        ("crate-c", 0x15, Tool::Size, own_y * 0.9, own_y * 1.35, Some(Placing { scale: [0.75, 1.5, 0.5], ..crate_c })),
+        ("crate-c", 0x08, Tool::Turn, Vec3::ZERO, Vec3::ZERO, None),
+        ("lamp", 0x15, Tool::Size, y * 0.5, y * 1.0, Some(Placing { at: [-1.0, 2.0, 2.0], ..lamp })),
+        // A ball has the one handle that keeps it round.
+        ("ball", 0x15, Tool::Size, every * 1.2, every * 1.8, Some(Placing { scale: [1.5; 3], ..ball })),
+    ] {
+        editor.choose(Some(name)).unwrap();
+        let took = editor.act(&[key(key_of)]).unwrap();
+        assert!(took.is_empty() || took == [Did::Took(tool)], "{took:?}");
+        assert_eq!(editor.tool(), tool);
+        let at = Vec3::from(level.placing(name).unwrap().at);
+        let (from, to) = match want {
+            Some(_) => (seen(&editor, at + from), seen(&editor, at + to)),
+            None => {
+                // On the ring about y, whose radius the box says.
+                let b = editor.bounds(name).unwrap();
+                let out = b.corners().into_iter().map(|c| c.distance(at)).fold(0.0, f32::max) * 1.1;
+                let radius = out.max(editor.view().origin.distance(at) * 0.13);
+                let on = |d: f32| at + Vec3::new(d.to_radians().sin(), 0.0, d.to_radians().cos()) * radius;
+                (seen(&editor, on(10.0)), seen(&editor, on(43.0)))
+            }
+        };
+        // Given back by Escape, it was never dragged.
+        let held = [button(1, from, true, 0), Heard::Pointer { x: to.x, y: to.y }];
+        assert_eq!(editor.act(&held).unwrap(), [], "{name}");
+        assert_ne!(editor.placing(name), level.placing(name), "{name} did not follow the pointer");
+        assert_eq!(editor.act(&[key(0x29), button(1, to, false, 0)]).unwrap(), [], "{name}");
+        assert_eq!(editor.placing(name), level.placing(name));
+
+        editor.act(&held).unwrap();
+        let did = editor.act(&[button(1, to, false, 0)]).unwrap();
+        let [Did::Placed(who, placed)] = did.as_slice() else { panic!("{name}: {did:?}") };
+        assert_eq!(who, name);
+        if let Some(want) = want {
+            assert_eq!(*placed, want, "{name}");
+        } else {
+            assert_ne!(placed.turn, crate_c.turn);
+        }
+        editor.choose(None).unwrap();
+        editor.settle().unwrap();
+        let dragged = shown.now();
+        assert!(differ(&plain, &dragged) > 20, "{name} looks as it did");
+
+        let new = edited(&text, &place(&text, name, placed).unwrap()).unwrap();
+        let again = Dir::cooked_text("again", &new);
+        let (other, cooked) = open(&again, &Level::parse(&new).unwrap());
+        let off = apart(&dragged, &cooked.now());
+        assert!(off <= 12, "{name}: {off} pixels are not the cooked level's");
+        other.quit().unwrap();
+
+        editor.arrange(&level).unwrap();
+        editor.settle().unwrap();
+        assert_eq!(differ(&plain, &shown.now()), 0, "{name} is not back where it was");
+    }
+    // The tipped crate sized along one of its own axes is no sheared one;
+    // a click on a handle that goes nowhere places nothing and keeps the
+    // choice.
+    editor.choose(Some("crate-c")).unwrap();
+    editor.take_tool(Tool::Move).unwrap();
+    let on = seen(&editor, Vec3::from(crate_c.at) + y);
+    assert_eq!(editor.act(&[button(1, on, true, 0), button(1, on, false, 0)]).unwrap(), []);
+    assert_eq!((editor.chosen(), editor.placing("crate-c")), (Some("crate-c"), Some(crate_c)));
+    // Ctrl's keys are told, and Ctrl held lets a drag stand anywhere.
+    let ctrl = |usage, modifiers| Heard::Key { usage, pressed: true, repeat: false, modifiers };
+    assert_eq!(editor.act(&[ctrl(0x1d, 1), ctrl(0x1d, 3), ctrl(0x1c, 0x10), ctrl(0x16, 1)]).unwrap(), [Did::Undo, Did::Redo, Did::Redo, Did::Save]);
+    let to = seen(&editor, Vec3::from(crate_c.at) + y * 1.33);
+    editor.act(&[button(1, on, true, 1), Heard::Pointer { x: to.x, y: to.y }]).unwrap();
+    let free = editor.placing("crate-c").unwrap().at[1];
+    assert!((free - 0.705).abs() < 0.02 && free % 0.25 != 0.0, "{free}");
+    // Keys lost in the middle of it: it goes back.
+    editor.act(&[Heard::Lost]).unwrap();
+    assert_eq!(editor.placing("crate-c"), Some(crate_c));
+    editor.quit().unwrap();
 }

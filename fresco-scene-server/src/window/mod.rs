@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 mod popup;
 mod lock;
+pub use lock::{Seat, Whose};
 pub use popup::place as place_popup;
 pub use popup::HOSTED_LABEL_GAP;
 
@@ -744,7 +745,11 @@ pub struct Compositor {
     /// Whose notification windows are on screen: `None` anyone's (no
     /// session layer), else only these owner uids'. See `lock.rs`.
     notifiers: Option<Vec<u32>>,
-    /// Windows the lock or `notifiers` took off screen, bottom to top.
+    /// Who is at the machine: `None` without a session layer. Windows of
+    /// anybody else are off screen. See `lock.rs`.
+    seat: Option<Seat>,
+    /// Windows the lock, the seat or `notifiers` took off screen, bottom
+    /// to top.
     lock_hidden: Vec<WindowId>,
 }
 
@@ -885,6 +890,7 @@ impl Compositor {
             popup_grants: Vec::new(),
             lock: None,
             notifiers: None,
+            seat: None,
             lock_hidden: Vec::new(),
         }
     }

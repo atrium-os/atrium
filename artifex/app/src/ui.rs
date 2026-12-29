@@ -51,6 +51,8 @@ pub enum Act {
     Tab(usize),
     CloseTab(usize),
     Save,
+    /// The active file's text as it is on disk now, as a step to undo.
+    Reread,
     Task(usize),
     /// The project's Run task (Ctrl+R).
     Run,
@@ -202,6 +204,12 @@ pub enum Act {
     /// Look at the whole of what is chosen, or back from the level's view.
     LevelFrame,
     LevelHome,
+    /// Take the tool the handles in the picture are of.
+    LevelTool(ludus_edit::Tool),
+    /// Undo the last change of `level.toml`, do it again, save it.
+    LevelUndo,
+    LevelRedo,
+    LevelSave,
     /// Cook the level again.
     LevelReload,
     /// Show the line of `level.toml` that names this.

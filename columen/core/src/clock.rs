@@ -161,6 +161,13 @@ const fn repaid(budget: u64, owed: u64) -> (u64, u64, u64) {
     }
 }
 
+/// Of a budget, the part by which it is kept how much more reserves
+/// may charge for calls cut from it: a whole budget is no more than
+/// 2^16 of them.
+const fn cut_unit(budget: u64) -> u64 {
+    (budget >> 16).saturating_add(1)
+}
+
 impl<M: Mem> Kernel<M> {
     /// The count of the time counter the kernel was last told.
     #[must_use]
@@ -769,6 +776,7 @@ impl<M: Mem> Kernel<M> {
         ] {
             self.sched_store(s, word, 0)?;
         }
+        self.set_cut_left(s, 0)?;
         self.set_sched_flag(s, sched::SLICED, false)?;
         self.set_sched_flag(s, sched::PERIOD_RUNS, false)
     }
@@ -891,7 +899,7 @@ impl<M: Mem> Kernel<M> {
                 repaid(budget, owed)
             }
         } else {
-            repaid(budget, used)
+            repaid(budget, used.saturating_add(owed))
         };
         if left == 0 && runs.is_none() {
             runs = Some(self.time.saturating_add(period));
@@ -958,7 +966,12 @@ impl<M: Mem> Kernel<M> {
             if self.time < ended || budget == period {
                 return Ok(());
             }
-            self.sched_store(s, sched::LEFT, budget)?;
+            // What is owed for calls it was cut from comes off, but
+            // never more than half: the thread is on its way.
+            let owes = self.sched_load(s, sched::OWES)?;
+            let pays = owes.min(budget / 2);
+            self.sched_store(s, sched::OWES, owes.saturating_sub(pays))?;
+            self.sched_store(s, sched::LEFT, budget.saturating_sub(pays))?;
             self.sched_store(s, sched::WHOLE, budget)?;
         }
         let from = self.thread_load(t, thread::READY_AT)?.max(ended);
@@ -1212,7 +1225,8 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, cb::COUNT_SCHED, sched.0)?;
         self.set_block_word(block, cb::COUNT_SCHED.saturating_add(1), sched.1)?;
         self.set_block_word(block, cb::COUNT_BUDGET, budget)?;
-        self.set_block_word(block, cb::COUNT_PERIOD, period)
+        self.set_block_word(block, cb::COUNT_PERIOD, period)?;
+        self.set_pair(block, cb::COUNT_CUT, None)
     }
 
     /// What the core's timer is to be set for: the earliest of the
@@ -1306,11 +1320,146 @@ impl<M: Mem> Kernel<M> {
             return Err(Fault::Corrupt(block));
         }
         self.set_block_word(block, cb::WAITED, 0)?;
-        if !self.charge(c.sched, used, waited)? {
+        let ended = self.charge(c.sched, used, waited)?;
+        if let Some(owner) = self.pair(block, cb::COUNT_CUT)? {
+            self.owes_for_cut(owner, c.sched, used)?;
+        }
+        if !ended {
             return Ok(None);
         }
         self.turn = None;
         Ok(Some(c.sched))
+    }
+
+    /// `server` had the time of `s`, or waits further along for one
+    /// that had, and the call was cut off. What its reserve spends
+    /// until it comes to receive again is owed by `s`, up to one
+    /// budget of either (kernel spec §6.2e). Time without an end owes
+    /// nothing.
+    pub(crate) fn cut_off(&mut self, server: Header, s: Header) -> Result<(), Fault> {
+        let Some(reserve) = server.reserve(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        let whole = self.slice_of(s)?.map_or(0, |(budget, _)| budget);
+        let most = self.slice_of(reserve)?.map_or(0, |(budget, _)| budget);
+        if whole == 0 || most == 0 {
+            return Ok(());
+        }
+        let parts = whole.min(most).div_ceil(cut_unit(whole));
+        let more = self.cut_left(s)?.saturating_add(parts);
+        self.set_cut_left(s, more.min(u64::from(u16::MAX)))?;
+        let owner = self.stamped(s)?;
+        self.set_cut_for(server, Some(owner))
+    }
+
+    /// The time the call was cut from that the thread goes on with on
+    /// its reserve, by address and birth stamp.
+    ///
+    /// # Errors
+    /// `Corrupt` if it is no thread; `NoMemory`.
+    pub fn cut_for(&self, t: Header) -> Result<Option<(u64, u64)>, Fault> {
+        let at = self.thread_load(t, thread::CUT_FOR)?;
+        let born = self.thread_load(t, thread::CUT_FOR.saturating_add(1))?;
+        Ok((at != 0).then_some((at, born)))
+    }
+
+    pub(crate) fn set_cut_for(
+        &mut self,
+        t: Header,
+        owner: Option<(u64, u64)>,
+    ) -> Result<(), Fault> {
+        let (at, born) = owner.unwrap_or((0, 0));
+        self.thread_store(t, thread::CUT_FOR, at)?;
+        self.thread_store(t, thread::CUT_FOR.saturating_add(1), born)
+    }
+
+    /// How much more reserves may charge the SchedContext for calls cut
+    /// from it, in parts of its budget.
+    ///
+    /// # Errors
+    /// `Corrupt` if it is none; `NoMemory`.
+    pub fn cut_left(&self, s: Header) -> Result<u64, Fault> {
+        Ok(sched::CUT_LEFT.get(self.sched_load(s, sched::TIMER)?))
+    }
+
+    fn set_cut_left(&mut self, s: Header, parts: u64) -> Result<(), Fault> {
+        let word = self.sched_load(s, sched::TIMER)?;
+        let word = sched::CUT_LEFT
+            .set(word, parts)
+            .ok_or(Fault::Corrupt(s.at()))?;
+        self.sched_store(s, sched::TIMER, word)
+    }
+
+    /// The time that owes what a core counts that runs the thread and
+    /// counts on `counted`: the one a call was cut from, if the thread
+    /// goes on with that call and `counted` is its reserve.
+    pub(crate) fn cut_owner(
+        &self,
+        thread: (u64, u64),
+        counted: Option<(u64, u64)>,
+    ) -> Result<Option<(u64, u64)>, Fault> {
+        let Some(t) = Header::lookup(&self.mem, self.keys, thread.0, thread.1)? else {
+            return Ok(None);
+        };
+        let owner = self.cut_for(t)?;
+        let Some(r) = t.reserve(&self.mem, self.keys)?.filter(|_| owner.is_some()) else {
+            return Ok(None);
+        };
+        let on = self.stamped(r)?;
+        Ok(owner.filter(|_| counted == Some(on)))
+    }
+
+    /// Who owes what the core counts from here on.
+    pub(crate) fn counts_cut(&mut self, block: Phys, thread: (u64, u64)) -> Result<(), Fault> {
+        let counted = self.pair(block, cb::COUNT_SCHED)?;
+        let owner = self.cut_owner(thread, counted)?;
+        self.set_pair(block, cb::COUNT_CUT, owner)
+    }
+
+    /// The reserve was charged `used` counts, run for a call that was
+    /// cut from the time `owner` names: that time owes them, as far as
+    /// it is there and has not paid enough for such calls. Its next
+    /// budgets repay it. Once it has, the server goes on for nobody.
+    fn owes_for_cut(
+        &mut self,
+        owner: (u64, u64),
+        reserve: (u64, u64),
+        used: u64,
+    ) -> Result<(), Fault> {
+        let Some(s) = Header::lookup(&self.mem, self.keys, owner.0, owner.1)? else {
+            return Ok(());
+        };
+        if s.kind(&self.mem)? != ObjectType::SchedContext {
+            return Ok(());
+        }
+        let budget = self.slice_of(s)?.map_or(0, |(budget, _)| budget);
+        if budget == 0 {
+            return Ok(());
+        }
+        let unit = cut_unit(budget);
+        let may = self.cut_left(s)?;
+        let owed = used.min(may.saturating_mul(unit));
+        let owes = self.sched_load(s, sched::OWES)?.saturating_add(owed);
+        self.sched_store(s, sched::OWES, owes)?;
+        let ran = self.sched_load(s, sched::RAN)?.saturating_add(owed);
+        self.sched_store(s, sched::RAN, ran)?;
+        let may = may.saturating_sub(owed.div_ceil(unit));
+        self.set_cut_left(s, may)?;
+        if may != 0 {
+            return Ok(());
+        }
+        let Some(r) = Header::lookup(&self.mem, self.keys, reserve.0, reserve.1)? else {
+            return Ok(());
+        };
+        if r.kind(&self.mem)? != ObjectType::SchedContext {
+            return Ok(());
+        }
+        if let Some(server) = self.reserve_of(r)? {
+            if self.cut_for(server)? == Some(owner) {
+                self.set_cut_for(server, None)?;
+            }
+        }
+        Ok(())
     }
 
     /// A core that stops running its thread while it waits in a call
@@ -1344,7 +1493,7 @@ impl<M: Mem> Kernel<M> {
                 self.set_count(block, None)?;
                 self.stand_down(core, hw, r)?;
             }
-            Some(_) => {}
+            Some(r) => self.counts_cut(block, r.thread)?,
             // It stopped running the thread in this entry.
             None => self.set_count(block, None)?,
         }

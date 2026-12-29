@@ -123,7 +123,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// lent through it is taken from whoever has it and bound to
     /// `caller`, if that thread can have it. Reply objects further
     /// along the chain forget it.
-    pub(crate) fn unlend(&mut self, reply: ObjId, caller: Option<ObjId>) -> Result<(), Error> {
+    ///
+    /// Where the call was `cut`, by nobody's answer, each server that
+    /// loses the time goes on for it on its reserve (kernel spec
+    /// §6.2e).
+    pub(crate) fn unlend(
+        &mut self,
+        reply: ObjId,
+        caller: Option<ObjId>,
+        cut: bool,
+    ) -> Result<(), Error> {
         let r = *self.obj(reply)?;
         let Some((sched, born)) = r.lent else {
             return Ok(());
@@ -150,6 +159,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
             if let Some((held, _)) = t.holds {
                 self.obj_mut(held)?.turns_owed = 0;
+                if cut && top != reply {
+                    self.cut_off(held, sched)?;
+                }
             }
             let x = self.obj_mut(top)?;
             x.lent = None;
@@ -167,6 +179,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some((holder, _)) = s.sched {
             // As for a thread whose SchedContext is unbound.
             self.give_up(holder)?;
+            if cut {
+                self.cut_off(holder, sched)?;
+            }
             let h = self.obj_mut(holder)?;
             h.sched = None;
             h.timed = s.core;
@@ -291,7 +306,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.reserve_rests(thread)?;
         }
         self.obj_mut(reserve)?.reserve = None;
-        self.obj_mut(thread)?.reserve = None;
+        let t = self.obj_mut(thread)?;
+        t.reserve = None;
+        t.cut_for = None;
         if ranked {
             self.ranks(thread)?;
         }

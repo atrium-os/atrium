@@ -638,6 +638,7 @@ never repeats, so an object made later in the same place is not the one named.
 | A mapping of a frame, by a processor or a device | Goes with the capability it was made through |
 | A page table installed in an outside space | Comes out of it; what was mapped through it is mapped no more |
 | Whoever took the caller a Reply object holds | Stamp, compared before the hint is written (§6.2d) |
+| The time a server's reserve goes on for (§6.2e), in its thread and in a core's block | Stamp, compared at each charge: nobody owes |
 | A DMA domain with a device behind it | The device is attached to nothing and blocked |
 | A thread of other memory whose root CNode is of the range | Its zombie is set aside in its own memory (§3.3) and holds nothing of the range |
 
@@ -1032,7 +1033,7 @@ Every blocking trap takes a timeout.
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory), `IssueDevice` (the Device of one group of device functions, by the group's number) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
-| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3), `SetSecond` (the SchedContext a thread goes on on when its own is used up, §8.4) |
+| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3), `SetSecond` (the SchedContext a thread goes on on when its own is used up, §8.4), `SetNumber` (whom threads work for whose own time it is, §4.3c) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (a level up to the most of a thread that is named beside it, §8.3), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
 | SchedContext | `Consumed` (needs the read right; five words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
@@ -1044,7 +1045,7 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 64 methods: 71 operations in all. The list is the `columen-abi` crate
+7 traps and 65 methods: 72 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -1210,6 +1211,7 @@ grow, and wrap.
 | `SchedControl.InterruptTime` | `use` | `value` the core |
 | `SchedControl.SetPriority` | `use` | `slot use` the SchedContext, `value` the level, `value` the most, which is no lower and at most 63 (§8.3) |
 | `SchedControl.SetSecond` | `use` | `slot use` the first SchedContext, `slot use or none` the second, or none to end the link; both must have time, on one core, and be tied to nothing else (§8.4) |
+| `SchedControl.SetNumber` | `use` | `slot use` the SchedContext, `value` the number, 0 for none (§4.3c) |
 
 ### 4.3 Faults are messages
 
@@ -1412,10 +1414,10 @@ of last resort beyond the serial line.
   described above (review finding C-F-5).
 
 **The count by a call.** `Thread.ReadFaults` takes no message words and needs
-the read right on the thread capability, not the owner's. It writes two words at
+the read right on the thread capability, not the owner's. It writes five words at
 the start of the message area of the caller's message buffer (`NotConfigured`
-without one): how many faults the thread has had, and one if it has a
-fault endpoint, nought if not. It does not say which: the thread's capability has
+without one): how many faults the thread has had, one if it has a
+fault endpoint and nought if not, who called it, for whom it works and one if it has answered (§4.3c). It does not say which: the thread's capability has
 no address to give. A fault that was reported nowhere
 left no message; the count is what tells whoever started the thread why it
 stands still. The count stops at the largest value its field holds (2^32 - 1)
@@ -1496,6 +1498,30 @@ the instruction pointer, the stack pointer and the two bases, or the write is
 refused; the flags cut to those a program may set, with the two that are always
 set), and the write is made by the kernel's own function for a caller's write.
 `Thread.ReadFaults` is in the same walk.
+
+#### 4.3c For whom a thread worked when it faulted (as built 2026-12-29)
+
+Asked for by the supervisor (review finding C-SV-1). A client can stop a server again and again with one bad request. Whoever starts the
+server anew has to know whom to cut off, and the server is no witness: it has just failed.
+
+1. **What the kernel keeps**, in words of each thread, written at the meeting by which it took its last message (a `Call`, a `Send` or a fault report):
+   - **who called**: the badge of that message.
+   - **for whom**: what the maker of the message worked for, or if that was nobody, the number of the maker's own time. So A calls X and X calls Y: Y was called by X and works for A.
+   - **whether it has answered**: set when the caller of that message is answered, by whatever thread, and by no answer to an earlier one. What the thread does from there on is its own doing, though it still says for whom it was called. A `Send` has no answer.
+2. **The number** is a word of a SchedContext that `SchedControl.SetNumber` sets, with the write right on both, at any time and whatever the context is bound to. It is not the badge: badges are minted by whoever
+   owns an endpoint, so an app could mint another's on an endpoint of its own, call itself through it and work "for" whom it likes. No app can make time or number it. *Own* time is the
+   context a thread is bound to, or else its reserve; time that was lent to it is not its own, so a server is never taken for a caller that has no number. Of a pair (§8.4) it is the one the thread is on: both should have the number.
+   Who called can be the badge, since it is one given out for an endpoint the receiver was told to serve.
+3. **Why not by the time a thread runs on.** A client would escape that: it sends the bad request with a short deadline, its time goes back before the fault, and the server fails on its
+   reserve, for nobody (§6.2e). A one-way message, and a server with time of its own, would name nobody either.
+4. **When they are cleared.** When the thread comes to wait in a receive, and when it is told of bits. They stay when the caller goes, when a time is numbered anew and when the thread answers: a server that fails after its answer, before it receives
+   again, failed for that caller. A server that holds several callers at once is named the last one it took. That it has answered says that it may have failed
+   for itself: the supervisor counts that against the service and nobody else (the reviewer's condition).
+5. **Who may read them.** Only `Thread.ReadFaults` says them, with the read right on the thread, also while the thread waits for its fault's handler and for one that nobody heard. They are not in the fault message and no call tells a thread its own: a
+   server would learn through any service in between which app asked. Whoever holds a thread's capability with that right can: a server is not given its own.
+6. **What it does not prove.** X can take a call of A and then send Y a bad request of its own: Y was called by X and works for A. So the supervisor counts
+   against who called, and cuts off "for whom" only when it came through two different callers. And a server that asks something for itself after an answer and before its next receive asks for its last caller.
+
 
 ## 5. Entering and leaving the kernel
 
@@ -2583,7 +2609,7 @@ both, and it needs no message.
   is the bounded inversion of §6.2 (one request), now at a slower rate chosen
   by the supervisor: per dead request, at most its remaining work at the
   reserve's rate. A client that cuts every call short can so hold all clients
-  to about the reserve's rate (review finding C-L-4, Medium, open). A server
+  to about the reserve's rate (review finding C-L-4; who pays for that is §6.2e). A server
   that must drop a dead request at once needs to be told; the timeout message
   of §6.2, or a signal it can poll, would do that and is left for a later
   step, since nothing stays dead without it. Until then a passive server is
@@ -2760,6 +2786,31 @@ new.
   No new call and no change in the traps. Tests and planted faults are in
   the findings register (C-IPC-7). Not built: a root image case; the word is
   kernel logic with no processor behaviour of its own.
+
+#### 6.2e What a cut call costs a reserve is owed by the time it was cut from (as built 2026-12-29)
+
+Findings C-L-4 and C-SC-18. A caller that breaks its call off (its deadline, a `Suspend`, the end of its thread, its time called back) has its time back at
+once, and the server finishes the request on its reserve (§6.2b). Nobody paid for that: a program that broke off
+every call had up to six tenths of its own time on top, from the reserves of servers that others need. Now it owes that time.
+
+1. **Who is marked.** When a Reply object lets its caller go **with no answer**, the context lent through it comes back. Every server that loses
+   it there, the one that had it and those in between that wait for a server further on, is marked with that context, by address
+   and birth stamp. No link is kept: the context may go at any time, and then nobody owes. Only a server with a reserve is marked, and only where both the
+   reserve and the context have a budget. An answer marks nobody, and neither does the end of the Reply object itself: a server that gives it away with a caller in it does that of its own accord.
+2. **What is owed.** What a marked server's reserve is charged, the context owes as well: a debt, which its next budgets repay (§8.2 point 3a). Nothing is taken from what is left of the
+   budget that runs, so whoever runs on it, on whatever core, is not stopped, and no timer is set again. The reserve pays as before: a server never has more time by this. What is owed so counts as run
+   on the context: `SchedContext.Consumed` says it.
+3. **How much at most.** For each server marked, one budget, the smaller of the reserve's and the context's own. Then the mark is dropped, and the rest of what that server does is
+   nobody's. So a server that never comes back to receive costs the caller that budget once and not in every period, and no server can bill a caller for more than it broke off (the reviewer's condition).
+   The context keeps the sum of what may yet be charged, never more than one budget of its own at a time, in parts of its budget (sixteen bits; a part is less than a sixty-thousandth, or one count).
+4. **Until when.** The mark goes when the server comes to wait in a receive, meets a caller there, or is told of bits. If it is on its reserve and
+   meets a caller that is on its own, it takes that caller's mark over: the work goes on for the same context, within the same bound. A mark of its own, for another context,
+   is dropped there: that request is behind it, and that context owes what was spent until then and no more. It goes with the reserve, too.
+5. **Repaying.** A budget that was used up is filled less what is owed, as before. One that was not used up, whose period went by, is now begun less what is owed as
+   well, but never less than half of it: the thread is on its way to a core. Other words by `SchedControl` forgive no debt, but nothing more is charged for calls cut before them.
+6. **Not paid.** Time without an end owes nothing, as it has no budget to repay from. An active server pays for itself, as always. A reserve without a budget is counted by no core and charges nobody.
+7. **Where it is kept.** Two words of the server's thread for the mark, and two of the core's block: the mark as it was when the core last counted, since a core counts at the end of a
+   step in which the mark may have gone or changed. That step is the old one's.
 
 ### 6.3 Notifications
 

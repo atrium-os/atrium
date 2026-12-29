@@ -1329,6 +1329,15 @@ ioctls = [
 [sysfil.profiles.gpu-device-executor]
 include = ["renderer", "gpu-client"]
 
+# One-shot shader compiler jail (atrium-shader-compile,
+# docs/design/native-graphics-compute-stack.md §1.1): compiles untrusted
+# SPIR-V from stdin into a bounded ISA binary + manifest on stdout and exits.
+# Base syscalls only (launcher + Rust std + setrlimit/cap_enter): no GPU
+# ioctls, no network families beyond unix, no fork/vfork/pdfork/rfork.
+# Enters Capsicum before reading a byte of untrusted SPIR-V.
+[sysfil.profiles.shader-compiler]
+include = ["base"]
+
 # Per-device drivers (sigillum.md §4): Sigillum's FIDO driver. base plus the
 # read-only hidraw ioctls it uses; no network families beyond unix (it
 # connects once to sigillumd's driver socket, then enters Capsicum).
@@ -1571,6 +1580,7 @@ fenestrad = 2
 fuse-server = 2
 networked = 2
 renderer = 2
+shader-compiler = 2
 share-server = 2
 terminal = 2
 usb-driver = 2

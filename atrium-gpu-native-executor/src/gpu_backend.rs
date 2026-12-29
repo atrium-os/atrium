@@ -1,0 +1,1943 @@
+//! Genuine FreeBSD `'A'` GPU ABI hardware backend (`atrium-gpu-rs::amd`).
+//!
+//! Enforces strict GPU W^X: shader binaries (`ExecSlab`, 256B-aligned with a
+//! 4 KiB zero prefetch guard, deduplicated by `code_sha256`) and PM4 command
+//! buffers (`cmd_bo`) are allocated exclusively via `Vm::alloc_exec`
+//! (`BIND_READONLY | BIND_EXEC`). All vertex/index/rows/joints/own/UBO/ring,
+//! texture, render target, depth, HTILE, and timestamp BOs are non-executable.
+//!
+//! Every `unsafe` block carries an explicit `// SAFETY:` comment.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::collections::HashMap;
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
+
+use atrium_gpu::amd::{
+    Bo, Caps, Gpu, MappedBo, Syncobj, Vm, BO_CPU_ACCESS, BO_EXPORTABLE, BO_VRAM, ENGINE_GFX,
+    FEAT_CACHE_ISOLATED, ISA_AMD_RDNA2, ISA_AMD_RDNA4,
+};
+use atrium_gpu_native_proto::{
+    BufferUse, GpuParts, GpuTimestampInfo, PassDesc, ReadbackMode, ShaderTarget, ShareFormat,
+    ShareTarget, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, JOINTS_BLOCK, MAX_FRAME_CONSTANTS,
+    MAX_LIGHT_TABLE, OWN_BYTES, TEXTURE_GROUP_LEN,
+};
+use atrium_rdna4_cmd::descriptors::{
+    gfx10_htile_bytes, ImageDescParams, GFX10_HTILE_ALIGN, GFX10_HTILE_EXPANDED,
+};
+use atrium_rdna4_cmd::graphics::{
+    ColorAttachment, ColorFormat, DepthHtile, DepthStencilFormat, DB_ALIGN_BYTES, RING_ALIGN,
+    RING_BYTES,
+};
+
+use crate::pm4::{
+    build_descriptor_table, build_graphics_pipeline_state, build_target_image_descriptor,
+    build_target_sampler_descriptor, colour_target_image_params, compute_linear_mip_layout,
+    d32_depth_attachment, depth_clear_op, emit_subpass_pm4, emit_timestamp_calibration_pm4,
+    material_sampler_params, nearest_clamp_sampler_params, null_ps_dwords, pack_ps_user_sgprs,
+    pack_vs_user_sgprs, resolve_lean_shown_remapped, rgba8_texture_image_params,
+    scatter_rgba8_mips, scene_color_attachments, shadow_image_params, DescriptorTableBindings,
+    EncodedDraw, LinearMipLayout, PreClearOp, PsUserSgprInputs, SubpassKind, SubpassPm4Spec,
+    VsUserSgprInputs,
+};
+use crate::{
+    clear_shown_word, push_sample, shown_byte, summarize_percentiles, Backend, BackendError,
+    BackendResult, Kept, ReadbackStripe, ResolvedPipeline, ShareExport, TimingSnapshot,
+};
+
+const EXEC_SLAB_BYTES: u64 = 1024 * 1024;
+const EXEC_ALIGN_BYTES: usize = 256;
+const EXEC_PREFETCH_GUARD_BYTES: usize = 4096;
+const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
+const UPLOAD_RING_BYTES: u64 = 4 * 1024 * 1024;
+const SUBMIT_BUSY_WAIT: Duration = Duration::from_secs(70);
+const SUBMIT_BUSY_PAUSE: Duration = Duration::from_millis(500);
+const WAIT_TIMEOUT_MS: u32 = 30_000;
+const NOMINAL_TIMESTAMP_PERIOD_NS: f32 = 10.0;
+
+/// Mapped GPU BO wrapper ensuring `MappedBo` always drops before its `Bo`.
+struct MappedAlloc {
+    // Field drop order in Rust is top-to-bottom: `mapped` drops BEFORE `bo`.
+    mapped: MappedBo,
+    bo: Bo<'static>,
+}
+
+impl MappedAlloc {
+    fn alloc_rw(vm: &Vm<'static>, size: u64, flags: u32) -> BackendResult<Self> {
+        let bo = vm
+            .alloc(size, flags)
+            .map_err(|e| BackendError::runtime(format!("vm.alloc({size}) failed: {e}")))?;
+        let mapped = bo
+            .mmap(true)
+            .map_err(|e| BackendError::runtime(format!("bo.mmap(rw) failed: {e}")))?;
+        Ok(Self { mapped, bo })
+    }
+
+    fn alloc_readonly(vm: &Vm<'static>, size: u64, flags: u32) -> BackendResult<Self> {
+        let bo = vm
+            .alloc_readonly(size, flags)
+            .map_err(|e| BackendError::runtime(format!("vm.alloc_readonly({size}) failed: {e}")))?;
+        let mapped = bo
+            .mmap(true)
+            .map_err(|e| BackendError::runtime(format!("bo.mmap(ro) failed: {e}")))?;
+        Ok(Self { mapped, bo })
+    }
+
+    fn alloc_exec(vm: &Vm<'static>, size: u64, flags: u32) -> BackendResult<Self> {
+        let bo = vm
+            .alloc_exec(size, flags)
+            .map_err(|e| BackendError::runtime(format!("vm.alloc_exec({size}) failed: {e}")))?;
+        let mapped = bo
+            .mmap(true)
+            .map_err(|e| BackendError::runtime(format!("bo.mmap(exec) failed: {e}")))?;
+        Ok(Self { mapped, bo })
+    }
+
+    fn gpu_va(&self) -> u64 {
+        self.bo.gpu_va()
+    }
+
+    fn size(&self) -> u64 {
+        self.bo.size()
+    }
+}
+
+/// W^X executable code slab (`BIND_READONLY | BIND_EXEC`).
+struct ExecSlab {
+    alloc: MappedAlloc,
+    cursor: usize,
+}
+
+impl ExecSlab {
+    fn new(vm: &Vm<'static>, bytes: u64) -> BackendResult<Self> {
+        let mut alloc = MappedAlloc::alloc_exec(vm, bytes, BO_VRAM | BO_CPU_ACCESS)?;
+        if (alloc.gpu_va() & (EXEC_ALIGN_BYTES as u64 - 1)) != 0 {
+            return Err(BackendError::runtime("exec slab GPU VA is not 256B-aligned"));
+        }
+        alloc.mapped.as_mut_slice().fill(0);
+        Ok(Self { alloc, cursor: 0 })
+    }
+
+    fn try_alloc(&mut self, code: &[u32]) -> Option<u64> {
+        let byte_len = code.len().checked_mul(4)?;
+        let padded = byte_len.checked_next_multiple_of(EXEC_ALIGN_BYTES)?;
+        let usable = self.alloc.mapped.len().checked_sub(EXEC_PREFETCH_GUARD_BYTES)?;
+        let end = self.cursor.checked_add(padded)?;
+        if end > usable {
+            return None;
+        }
+        let off = self.cursor;
+        let dst = self.alloc.mapped.as_mut_slice().get_mut(off..off + byte_len)?;
+        for (i, w) in code.iter().enumerate() {
+            dst[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        self.cursor = end;
+        self.alloc.gpu_va().checked_add(off as u64)
+    }
+}
+
+/// Simple per-frame linear bump allocator over a GPU read-only BO.
+struct UploadRing {
+    alloc: MappedAlloc,
+    cursor: usize,
+}
+
+impl UploadRing {
+    fn new(vm: &Vm<'static>, size: u64) -> BackendResult<Self> {
+        let mut alloc = MappedAlloc::alloc_readonly(vm, size, BO_VRAM | BO_CPU_ACCESS)?;
+        alloc.mapped.as_mut_slice().fill(0);
+        Ok(Self { alloc, cursor: 0 })
+    }
+
+    fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn write_aligned(&mut self, bytes: &[u8], align: usize) -> BackendResult<u64> {
+        let a = align.max(1);
+        let off = self
+            .cursor
+            .checked_next_multiple_of(a)
+            .ok_or_else(|| BackendError::runtime("upload ring offset overflow"))?;
+        let end = off
+            .checked_add(bytes.len())
+            .ok_or_else(|| BackendError::runtime("upload ring end overflow"))?;
+        if end > self.alloc.mapped.len() {
+            return Err(BackendError::runtime("upload ring exhausted for frame"));
+        }
+        if !bytes.is_empty() {
+            self.alloc.mapped.as_mut_slice()[off..end].copy_from_slice(bytes);
+        }
+        self.cursor = end;
+        self.alloc
+            .gpu_va()
+            .checked_add(off as u64)
+            .ok_or_else(|| BackendError::runtime("upload ring VA overflow"))
+    }
+}
+
+struct GpuBuffer {
+    usage: BufferUse,
+    total_bytes: usize,
+    alloc: MappedAlloc,
+}
+
+struct GpuTexture {
+    plain: bool,
+    width: u32,
+    height: u32,
+    levels: Vec<(u32, u32)>,
+    packed_total: usize,
+    packed_staging: Vec<u8>,
+    written: usize,
+    layout: LinearMipLayout,
+    alloc: MappedAlloc,
+}
+
+struct GpuDepthTarget {
+    side_or_w: u32,
+    _z_bo: Bo<'static>,
+    z_va: u64,
+    z_bytes: u64,
+    htile: Option<GpuHtile>,
+    drawn: bool,
+}
+
+struct GpuHtile {
+    _alloc: MappedAlloc,
+    va: u64,
+    bytes: u64,
+}
+
+struct GpuSurface {
+    width: u32,
+    height: u32,
+    colour: MappedAlloc,
+    colour_pitch: u32,
+    colour_exportable: bool,
+    shown: MappedAlloc,
+    shown_pitch: u32,
+    shown_exportable: bool,
+    visibility: MappedAlloc,
+    visibility_pitch: u32,
+    depth: GpuDepthTarget,
+}
+
+struct GpuPipeline {
+    resolved: ResolvedPipeline,
+    vs_va: u64,
+    ps_va: u64,
+    made: [bool; 3],
+}
+
+/// Hardware `'A'` ABI backend for FreeBSD.
+pub struct GpuBackend {
+    // Dropped first (explicitly cleared in Drop before sync/vm/gpu):
+    surface: Option<GpuSurface>,
+    buffers: HashMap<u32, GpuBuffer>,
+    textures: HashMap<u32, GpuTexture>,
+    groups: HashMap<u32, [Option<u32>; TEXTURE_GROUP_LEN]>,
+    shadows: HashMap<u32, GpuDepthTarget>,
+    pipelines: HashMap<u32, GpuPipeline>,
+    white_tex: Option<GpuTexture>,
+    rings_bo: Option<Bo<'static>>,
+    rings_va: u64,
+    cmd_bo: Option<MappedAlloc>,
+    ts_bo: Option<MappedAlloc>,
+    frame_ubo: Option<MappedAlloc>,
+    lamps_ubo: Option<MappedAlloc>,
+    push_ring: Option<UploadRing>,
+    desc_ring: Option<UploadRing>,
+    vb_table_ring: Option<UploadRing>,
+    active_exec_slab: Option<ExecSlab>,
+    retired_exec_slabs: Vec<ExecSlab>,
+    dedicated_exec_bos: Vec<MappedAlloc>,
+    code_va_cache: HashMap<[u8; 32], u64>,
+    null_ps_va: u64,
+    // Synchronization & VM dropped after all BOs/MappedBos:
+    sync: Option<Syncobj<'static>>,
+    vm: Option<Vm<'static>>,
+    // Owned raw pointer to heap-allocated `Gpu` freed strictly last in `Drop`.
+    // Using `*mut Gpu` (via `Box::into_raw`) avoids `Box<T>` `noalias`/uniqueness
+    // invalidation when moving `GpuBackend` or taking `&mut self` while `Vm`,
+    // `Syncobj`, and `Bo` hold shared `&'static Gpu` references to this allocation.
+    gpu: *mut Gpu,
+    // Plain state (no GPU handles):
+    target: ShaderTarget,
+    adapter_name: String,
+    use_htile: bool,
+    next_fence: u64,
+    device_lost: bool,
+    readback: ReadbackMode,
+    read_as: Option<ReadbackMode>,
+    pipelines_made: u64,
+    timing_enabled: bool,
+    cpu_parts: [Vec<u64>; 4],
+    gpu_parts: [Vec<u64>; 4],
+    timestamp_info: GpuTimestampInfo,
+    last_scene_us: Option<u64>,
+}
+
+impl Drop for GpuBackend {
+    fn drop(&mut self) {
+        // Explicit reverse-dependency teardown:
+        // 1. Drop all MappedBos and Bos (surface, resources, rings, slabs, cmd, ts).
+        self.surface = None;
+        self.buffers.clear();
+        self.textures.clear();
+        self.groups.clear();
+        self.shadows.clear();
+        self.pipelines.clear();
+        self.white_tex = None;
+        self.rings_bo = None;
+        self.cmd_bo = None;
+        self.ts_bo = None;
+        self.frame_ubo = None;
+        self.lamps_ubo = None;
+        self.push_ring = None;
+        self.desc_ring = None;
+        self.vb_table_ring = None;
+        self.active_exec_slab = None;
+        self.retired_exec_slabs.clear();
+        self.dedicated_exec_bos.clear();
+        // 2. Drop Syncobj and Vm while `self.gpu` is still live at its heap address.
+        self.sync = None;
+        self.vm = None;
+        // 3. Free the heap-allocated `Gpu` strictly AFTER every `MappedBo`, `Bo`,
+        //    `Syncobj`, and `Vm` referencing it has been dropped above.
+        if !self.gpu.is_null() {
+            let ptr = self.gpu;
+            self.gpu = std::ptr::null_mut();
+            // SAFETY: `ptr` was allocated via `Box::into_raw` in `from_owned_fd`
+            // and no live `&'static Gpu` reference remains after steps 1-2 above.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
+impl GpuBackend {
+    /// Initialize the FreeBSD `'A'` ABI hardware backend from a minted device fd.
+    ///
+    /// Must be called **before** `enter_capsicum()` so capabilities and initial
+    /// rings/slabs are ready and optional `ATRIUM_GPU_TIMESTAMP_PERIOD_NS` env
+    /// override is read cleanly.
+    pub fn from_owned_fd(fd: OwnedFd, expected_target: Option<ShaderTarget>) -> BackendResult<Self> {
+        /// RAII guard that frees the raw `Gpu` pointer if `from_owned_fd` exits
+        /// early with `Err`, running strictly AFTER all later locals (`vm`, `sync`,
+        /// BOs) are dropped in reverse declaration order.
+        struct RawGpuGuard(*mut Gpu);
+        impl Drop for RawGpuGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` came from `Box::into_raw` in `from_owned_fd`
+                    // and every local holding a `&'static Gpu` derived from it was
+                    // declared after `gpu_guard` and has already dropped.
+                    unsafe {
+                        drop(Box::from_raw(self.0));
+                    }
+                }
+            }
+        }
+
+        let mut gpu_guard = RawGpuGuard(Box::into_raw(Box::new(Gpu::from_owned_fd(fd))));
+        // SAFETY: `gpu_guard.0` points to the live heap-allocated `Gpu` and
+        // remains valid and immutable until either `gpu_guard` drops on error
+        // (after all later locals drop) or `GpuBackend::drop` frees `self.gpu`
+        // after all `MappedBo`/`Bo`/`Syncobj`/`Vm` fields drop. Owning it via
+        // `*mut Gpu` prevents `Box<T>` `noalias` invalidation.
+        let gpu_ref: &'static Gpu = unsafe { &*(gpu_guard.0 as *const Gpu) };
+        let caps: Caps = gpu_ref
+            .caps()
+            .map_err(|e| BackendError::runtime(format!("gpu.caps() failed: {e}")))?;
+        if caps.va_size == 0 {
+            return Err(BackendError::runtime("gpu.caps() reported va_size == 0"));
+        }
+
+        let target = match caps.isa_family {
+            ISA_AMD_RDNA4 => ShaderTarget::Gfx12,
+            ISA_AMD_RDNA2 => ShaderTarget::Gfx1036,
+            other => {
+                return Err(BackendError::unsupported(format!(
+                    "unsupported GPU isa_family {} ({})",
+                    other, caps.isa_name
+                )));
+            }
+        };
+        if let Some(exp) = expected_target {
+            if exp != target {
+                return Err(BackendError::invalid(format!(
+                    "CLI --target {:?} disagrees with hardware GPU target {:?}",
+                    exp, target
+                )));
+            }
+        }
+
+        let use_htile = target.is_gfx10() && (caps.features & FEAT_CACHE_ISOLATED) != 0;
+        let adapter_name = if caps.isa_name.is_empty() {
+            format!("atrium-native-{:?}", target)
+        } else {
+            format!("atrium-native-{}", caps.isa_name)
+        };
+
+        let period_ns = std::env::var("ATRIUM_GPU_TIMESTAMP_PERIOD_NS")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(NOMINAL_TIMESTAMP_PERIOD_NS);
+
+        let vm = gpu_ref
+            .create_vm()
+            .map_err(|e| BackendError::runtime(format!("gpu.create_vm() failed: {e}")))?;
+        let sync = gpu_ref
+            .create_syncobj()
+            .map_err(|e| BackendError::runtime(format!("gpu.create_syncobj() failed: {e}")))?;
+
+        // Allocate 16 MiB ring buffer aligned up to RING_ALIGN (64 KiB) on both GFX12 & GFX10.3.
+        let rings_bo = vm
+            .alloc(RING_BYTES + RING_ALIGN, BO_VRAM)
+            .map_err(|e| BackendError::runtime(format!("rings BO alloc failed: {e}")))?;
+        let rings_va = align_up_u64(rings_bo.gpu_va(), RING_ALIGN)?;
+
+        // W^X command buffer (BIND_READONLY | BIND_EXEC).
+        let cmd_bo = MappedAlloc::alloc_exec(&vm, DEFAULT_CMD_BO_BYTES, BO_VRAM | BO_CPU_ACCESS)?;
+
+        // Timestamp page (non-exec).
+        let mut ts_bo = MappedAlloc::alloc_rw(&vm, 4096, BO_VRAM | BO_CPU_ACCESS)?;
+        ts_bo.mapped.as_mut_slice().fill(0);
+
+        // Per-frame read-only UBOs and upload rings.
+        let mut frame_ubo = MappedAlloc::alloc_readonly(
+            &vm,
+            MAX_FRAME_CONSTANTS.next_multiple_of(4096) as u64,
+            BO_VRAM | BO_CPU_ACCESS,
+        )?;
+        frame_ubo.mapped.as_mut_slice().fill(0);
+        let mut lamps_ubo = MappedAlloc::alloc_readonly(
+            &vm,
+            MAX_LIGHT_TABLE.next_multiple_of(4096) as u64,
+            BO_VRAM | BO_CPU_ACCESS,
+        )?;
+        lamps_ubo.mapped.as_mut_slice().fill(0);
+
+        let push_ring = UploadRing::new(&vm, UPLOAD_RING_BYTES)?;
+        let desc_ring = UploadRing::new(&vm, UPLOAD_RING_BYTES)?;
+        let vb_table_ring = UploadRing::new(&vm, 256 * 1024)?;
+
+        // W^X shader exec slab + built-in Null PS.
+        let mut active_exec_slab = ExecSlab::new(&vm, EXEC_SLAB_BYTES)?;
+        let null_ps_va = active_exec_slab
+            .try_alloc(null_ps_dwords(target))
+            .ok_or_else(|| BackendError::runtime("failed to allocate built-in Null PS in slab"))?;
+
+        // 1x1 opaque white fallback texture.
+        let white_layout = compute_linear_mip_layout(1, 1, 4, 1, target.is_gfx10())
+            .map_err(BackendError::runtime)?;
+        let mut white_alloc = MappedAlloc::alloc_readonly(
+            &vm,
+            white_layout.total_bytes.next_multiple_of(4096),
+            BO_VRAM | BO_CPU_ACCESS,
+        )?;
+        let white_packed = vec![255u8, 255, 255, 255];
+        scatter_rgba8_mips(
+            &white_packed,
+            &[(1, 1)],
+            &white_layout,
+            white_alloc.mapped.as_mut_slice(),
+        )
+        .map_err(BackendError::runtime)?;
+        let white_tex = GpuTexture {
+            plain: true,
+            width: 1,
+            height: 1,
+            levels: vec![(1, 1)],
+            packed_total: 4,
+            packed_staging: Vec::new(),
+            written: 4,
+            layout: white_layout,
+            alloc: white_alloc,
+        };
+
+        let gpu_ptr = gpu_guard.0;
+        gpu_guard.0 = std::ptr::null_mut();
+
+        Ok(Self {
+            surface: None,
+            buffers: HashMap::new(),
+            textures: HashMap::new(),
+            groups: HashMap::new(),
+            shadows: HashMap::new(),
+            pipelines: HashMap::new(),
+            white_tex: Some(white_tex),
+            rings_bo: Some(rings_bo),
+            rings_va,
+            cmd_bo: Some(cmd_bo),
+            ts_bo: Some(ts_bo),
+            frame_ubo: Some(frame_ubo),
+            lamps_ubo: Some(lamps_ubo),
+            push_ring: Some(push_ring),
+            desc_ring: Some(desc_ring),
+            vb_table_ring: Some(vb_table_ring),
+            active_exec_slab: Some(active_exec_slab),
+            retired_exec_slabs: Vec::new(),
+            dedicated_exec_bos: Vec::new(),
+            code_va_cache: HashMap::new(),
+            null_ps_va,
+            sync: Some(sync),
+            vm: Some(vm),
+            gpu: gpu_ptr,
+            target,
+            adapter_name,
+            use_htile,
+            next_fence: 0,
+            device_lost: false,
+            readback: ReadbackMode::Check,
+            read_as: None,
+            pipelines_made: 0,
+            timing_enabled: false,
+            cpu_parts: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            gpu_parts: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            timestamp_info: GpuTimestampInfo {
+                valid_bits: 64,
+                period_ns,
+                calibration_ratio: None,
+            },
+            last_scene_us: None,
+        })
+    }
+
+    /// Return the underlying GPU device fd for `enter_capsicum`.
+    pub fn device_fd(&self) -> RawFd {
+        // SAFETY: `self.gpu` is non-null and points to the live heap-allocated
+        // `Gpu` for the entire lifetime of `GpuBackend`.
+        unsafe { (*self.gpu).as_raw_fd() }
+    }
+
+    fn vm(&self) -> BackendResult<&Vm<'static>> {
+        self.vm
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("GPU VM is unavailable"))
+    }
+
+    fn alloc_depth_target(&self, width: u32, height: u32) -> BackendResult<GpuDepthTarget> {
+        let vm = self.vm()?;
+        let z_bytes = DepthStencilFormat::D32Sfloat
+            .sw_64kb_2d_z_bytes(width, height)
+            .ok_or_else(|| BackendError::runtime("depth target size overflow"))?;
+        let z_bo = vm
+            .alloc(z_bytes + DB_ALIGN_BYTES, BO_VRAM)
+            .map_err(|e| BackendError::runtime(format!("depth BO alloc failed: {e}")))?;
+        let z_va = align_up_u64(z_bo.gpu_va(), DB_ALIGN_BYTES)?;
+
+        let htile = if self.use_htile {
+            let hbytes = gfx10_htile_bytes(width, height);
+            let mut alloc = MappedAlloc::alloc_rw(
+                vm,
+                (hbytes + GFX10_HTILE_ALIGN).next_multiple_of(4096),
+                BO_VRAM | BO_CPU_ACCESS,
+            )?;
+            let va = align_up_u64(alloc.gpu_va(), GFX10_HTILE_ALIGN)?;
+            let off = (va - alloc.gpu_va()) as usize;
+            let slice = alloc.mapped.as_mut_slice();
+            let end = off
+                .checked_add(hbytes as usize)
+                .ok_or_else(|| BackendError::runtime("HTILE init overflow"))?;
+            if let Some(region) = slice.get_mut(off..end) {
+                for chunk in region.as_chunks_mut::<4>().0 {
+                    *chunk = GFX10_HTILE_EXPANDED.to_le_bytes();
+                }
+            }
+            Some(GpuHtile {
+                _alloc: alloc,
+                va,
+                bytes: hbytes,
+            })
+        } else {
+            None
+        };
+
+        Ok(GpuDepthTarget {
+            side_or_w: width,
+            _z_bo: z_bo,
+            z_va,
+            z_bytes,
+            htile,
+            drawn: false,
+        })
+    }
+
+    fn alloc_exec_code(&mut self, code_sha256: [u8; 32], code: &[u32]) -> BackendResult<u64> {
+        if let Some(&va) = self.code_va_cache.get(&code_sha256) {
+            return Ok(va);
+        }
+        if let Some(slab) = self.active_exec_slab.as_mut() {
+            if let Some(va) = slab.try_alloc(code) {
+                self.code_va_cache.insert(code_sha256, va);
+                return Ok(va);
+            }
+        }
+        let byte_len = code
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::runtime("shader code byte length overflow"))?;
+        if byte_len + EXEC_PREFETCH_GUARD_BYTES <= EXEC_SLAB_BYTES as usize {
+            let mut slab = ExecSlab::new(self.vm()?, EXEC_SLAB_BYTES)?;
+            let va = slab
+                .try_alloc(code)
+                .ok_or_else(|| BackendError::runtime("shader binary did not fit fresh exec slab"))?;
+            if let Some(old) = self.active_exec_slab.replace(slab) {
+                self.retired_exec_slabs.push(old);
+            }
+            self.code_va_cache.insert(code_sha256, va);
+            Ok(va)
+        } else {
+            let alloc_len = (byte_len + EXEC_PREFETCH_GUARD_BYTES).next_multiple_of(4096) as u64;
+            let mut alloc = MappedAlloc::alloc_exec(self.vm()?, alloc_len, BO_VRAM | BO_CPU_ACCESS)?;
+            if (alloc.gpu_va() & (EXEC_ALIGN_BYTES as u64 - 1)) != 0 {
+                return Err(BackendError::runtime("dedicated shader BO not 256B-aligned"));
+            }
+            let slice = alloc.mapped.as_mut_slice();
+            slice.fill(0);
+            for (i, w) in code.iter().enumerate() {
+                slice[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let va = alloc.gpu_va();
+            self.dedicated_exec_bos.push(alloc);
+            self.code_va_cache.insert(code_sha256, va);
+            Ok(va)
+        }
+    }
+
+    fn ensure_cmd_bo(&mut self, bytes_needed: usize) -> BackendResult<()> {
+        let cur = self.cmd_bo.as_ref().map_or(0, |c| c.mapped.len());
+        if bytes_needed <= cur {
+            return Ok(());
+        }
+        let want = (bytes_needed.next_multiple_of(4096) as u64).max(DEFAULT_CMD_BO_BYTES);
+        let vm = self.vm()?;
+        let fresh = MappedAlloc::alloc_exec(vm, want, BO_VRAM | BO_CPU_ACCESS)?;
+        self.cmd_bo = Some(fresh);
+        Ok(())
+    }
+
+    fn submit_ib(&mut self, dwords: &[u32]) -> BackendResult<()> {
+        if self.device_lost {
+            return Err(BackendError::runtime(
+                "GPU device is lost after a prior submission timeout/failure",
+            ));
+        }
+        if dwords.is_empty() {
+            return Err(BackendError::runtime("refusing to submit empty PM4 IB"));
+        }
+        let byte_len = dwords
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| BackendError::runtime("PM4 IB byte length overflow"))?;
+        self.ensure_cmd_bo(byte_len)?;
+
+        let cmd = self
+            .cmd_bo
+            .as_mut()
+            .ok_or_else(|| BackendError::runtime("cmd_bo missing"))?;
+        let dst = cmd.mapped.as_mut_slice();
+        for (i, &w) in dwords.iter().enumerate() {
+            dst[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        self.next_fence = self.next_fence.wrapping_add(1).max(1);
+        let fence_val = self.next_fence;
+        let n_dwords = u32::try_from(dwords.len())
+            .map_err(|_| BackendError::runtime("PM4 IB dword count overflow"))?;
+
+        let vm = self
+            .vm
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("GPU VM missing"))?;
+        let sync = self
+            .sync
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("GPU Syncobj missing"))?;
+        let cmd_bo = &self
+            .cmd_bo
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("cmd_bo missing"))?
+            .bo;
+
+        let started = Instant::now();
+        loop {
+            match vm.submit_multi(
+                cmd_bo,
+                n_dwords,
+                ENGINE_GFX,
+                true,
+                &[],
+                &[(sync, fence_val)],
+                0,
+            ) {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                    if started.elapsed() >= SUBMIT_BUSY_WAIT {
+                        self.device_lost = true;
+                        return Err(BackendError::runtime(
+                            "GPU queue remained EBUSY past 70s reset cooldown",
+                        ));
+                    }
+                    std::thread::sleep(SUBMIT_BUSY_PAUSE);
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EUSERS) => {
+                    return Err(BackendError::runtime(
+                        "another client holds this GPU's graphics queue (EUSERS)",
+                    ));
+                }
+                Err(e) => {
+                    self.device_lost = true;
+                    return Err(BackendError::runtime(format!("submit_multi failed: {e}")));
+                }
+            }
+        }
+
+        if let Err(e) = sync.wait(fence_val, WAIT_TIMEOUT_MS) {
+            self.device_lost = true;
+            return Err(BackendError::runtime(format!("syncobj.wait failed: {e}")));
+        }
+        Ok(())
+    }
+
+    fn ts_slot_va(&self, slot: usize) -> BackendResult<u64> {
+        let ts = self
+            .ts_bo
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("timestamp BO missing"))?;
+        ts.gpu_va()
+            .checked_add((slot * 8) as u64)
+            .ok_or_else(|| BackendError::runtime("timestamp VA overflow"))
+    }
+
+    fn read_ts_slot(&self, slot: usize) -> BackendResult<u64> {
+        let ts = self
+            .ts_bo
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("timestamp BO missing"))?;
+        let off = slot * 8;
+        let bytes: [u8; 8] = ts
+            .mapped
+            .as_slice()
+            .get(off..off + 8)
+            .ok_or_else(|| BackendError::runtime("timestamp slot out of bounds"))?
+            .try_into()
+            .map_err(|_| BackendError::runtime("timestamp slice conversion failed"))?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn record_gpu_pass_us(&mut self, part_idx: usize, start_slot: usize, end_slot: usize) {
+        if !self.timing_enabled {
+            return;
+        }
+        if let (Ok(s), Ok(e)) = (self.read_ts_slot(start_slot), self.read_ts_slot(end_slot)) {
+            let delta = e.wrapping_sub(s);
+            let us = ((delta as f64) * (self.timestamp_info.period_ns as f64) / 1000.0).round()
+                as u64;
+            push_sample(&mut self.gpu_parts[part_idx], us);
+        }
+    }
+
+    fn realize_pipeline(&mut self, pid: u32, kept: Kept) -> BackendResult<()> {
+        let p = self
+            .pipelines
+            .get_mut(&pid)
+            .ok_or_else(|| BackendError::invalid("unknown pipeline id"))?;
+        let d = &p.resolved.desc;
+        let is_shadow = !d.depth_only && (d.fragment.is_none() || d.cut);
+        let slot = if is_shadow || d.depth_only || d.show || d.blend.is_some() {
+            0
+        } else {
+            kept as usize
+        };
+        if !p.made[slot] {
+            p.made[slot] = true;
+            self.pipelines_made = self.pipelines_made.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn resolve_texture_image_desc(
+        &self,
+        tex: &GpuTexture,
+    ) -> Result<[u32; 8], &'static str> {
+        let params = rgba8_texture_image_params(
+            tex.alloc.gpu_va(),
+            tex.width,
+            tex.height,
+            tex.levels.len() as u32,
+            tex.plain,
+            tex.layout.total_bytes,
+        );
+        build_target_image_descriptor(self.target, &params)
+    }
+
+    fn resolve_shadow_image_desc(
+        &self,
+        shadow: &GpuDepthTarget,
+    ) -> Result<[u32; 8], &'static str> {
+        let htile_va = if self.target.is_gfx10() {
+            shadow.htile.as_ref().map(|h| h.va)
+        } else {
+            None
+        };
+        let params: ImageDescParams =
+            shadow_image_params(shadow.z_va, shadow.side_or_w, shadow.z_bytes, htile_va);
+        build_target_image_descriptor(self.target, &params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_draw(
+        &mut self,
+        pass: &PassDesc,
+        draw: &atrium_gpu_native_proto::DrawDesc,
+        pid: u32,
+        subpass: SubpassKind,
+        kept: Kept,
+    ) -> BackendResult<EncodedDraw> {
+        self.realize_pipeline(pid, kept)?;
+
+        let pipe = self
+            .pipelines
+            .get(&pid)
+            .ok_or_else(|| BackendError::invalid("unknown draw pipeline id"))?;
+        let desc = pipe.resolved.desc.clone();
+        let vs = pipe.resolved.vertex.clone();
+        let fs = pipe.resolved.fragment.clone();
+        let vs_va = pipe.vs_va;
+        let ps_va = pipe.ps_va;
+
+        let vb = self
+            .buffers
+            .get(&draw.vertices)
+            .ok_or_else(|| BackendError::invalid("unknown vertex buffer"))?;
+        let vb0_va = vb.alloc.gpu_va();
+        let vb0_size = vb.total_bytes as u32;
+
+        let ib = self
+            .buffers
+            .get(&draw.indices)
+            .ok_or_else(|| BackendError::invalid("unknown index buffer"))?;
+        let index_va = ib.alloc.gpu_va();
+        let max_index_count = (ib.total_bytes / 4) as u32;
+
+        let (instance_count, first_instance, vb1_info) = if let Some(rows) = draw.rows {
+            let rb = self
+                .buffers
+                .get(&rows.buffer)
+                .ok_or_else(|| BackendError::invalid("unknown rows buffer"))?;
+            (rows.count, rows.first, Some((rb.alloc.gpu_va(), rb.total_bytes as u32)))
+        } else {
+            (1u32, 0u32, None)
+        };
+
+        // Upload push constants if needed.
+        let push_va = if !draw.constants.is_empty() && (vs.manifest.abi.push || fs.as_ref().is_some_and(|f| f.manifest.abi.push)) {
+            let ring = self
+                .push_ring
+                .as_mut()
+                .ok_or_else(|| BackendError::runtime("push_ring missing"))?;
+            ring.write_aligned(&draw.constants, 16)?
+        } else {
+            0
+        };
+
+        // Resolve vertex buffer pointer / vertex buffer table.
+        let vbindings = vs.manifest.abi.vertex_bindings();
+        let vertex_ptr_va = if vbindings.is_empty() {
+            0
+        } else if vbindings.len() == 1 && !vs.manifest.abi.vertex_buffer_sizes {
+            vb0_va
+        } else {
+            let mut tbl = Vec::new();
+            for &b in &vbindings {
+                let (va, sz) = match b {
+                    0 => (vb0_va, vb0_size),
+                    1 => vb1_info.ok_or_else(|| BackendError::invalid("missing rows buffer for binding 1"))?,
+                    _ => return Err(BackendError::invalid("unsupported vertex buffer binding index")),
+                };
+                tbl.extend_from_slice(&va.to_le_bytes());
+                if vs.manifest.abi.vertex_buffer_sizes {
+                    tbl.extend_from_slice(&u64::from(sz).to_le_bytes());
+                }
+            }
+            let ring = self
+                .vb_table_ring
+                .as_mut()
+                .ok_or_else(|| BackendError::runtime("vb_table_ring missing"))?;
+            ring.write_aligned(&tbl, 16)?
+        };
+
+        // Build VS and PS descriptor tables or direct buffer VA lists.
+        let vs_desc_va = self.upload_stage_desc_table(pass, draw, &vs.manifest.abi, subpass)?;
+        let vs_direct_bufs = if vs.manifest.abi.descriptor_table {
+            Vec::new()
+        } else {
+            self.resolve_direct_buffer_vas(pass, draw, &vs.manifest.abi)?
+        };
+        let vs_sgprs = pack_vs_user_sgprs(&VsUserSgprInputs {
+            abi: &vs.manifest.abi,
+            rings_va: self.rings_va,
+            base_vertex: 0,
+            base_instance: first_instance,
+            desc_table_va: vs_desc_va,
+            direct_buffer_vas: &vs_direct_bufs,
+            push_va,
+            push_bytes: &draw.constants,
+            vertex_ptr_va,
+        })
+        .map_err(BackendError::runtime)?;
+
+        let ps_sgprs = if let Some(ref f) = fs {
+            let ps_desc_va = self.upload_stage_desc_table(pass, draw, &f.manifest.abi, subpass)?;
+            let ps_direct_bufs = if f.manifest.abi.descriptor_table {
+                Vec::new()
+            } else {
+                self.resolve_direct_buffer_vas(pass, draw, &f.manifest.abi)?
+            };
+            pack_ps_user_sgprs(&PsUserSgprInputs {
+                abi: &f.manifest.abi,
+                desc_table_va: ps_desc_va,
+                direct_buffer_vas: &ps_direct_bufs,
+                push_va,
+                push_bytes: &draw.constants,
+            })
+            .map_err(BackendError::runtime)?
+        } else {
+            Vec::new()
+        };
+
+        let pipeline = build_graphics_pipeline_state(
+            self.target,
+            subpass,
+            &desc,
+            &vs,
+            fs.as_ref(),
+            vs_va,
+            ps_va,
+            vs_sgprs,
+            ps_sgprs,
+        )
+        .map_err(BackendError::runtime)?;
+
+        Ok(EncodedDraw {
+            pipeline,
+            index_va,
+            index_count: draw.index_count,
+            max_index_count,
+            instance_count,
+            first_instance,
+        })
+    }
+
+    fn resolve_buffer_binding(
+        &self,
+        draw: &atrium_gpu_native_proto::DrawDesc,
+        set: u32,
+        binding: u32,
+    ) -> Result<(u64, u32), &'static str> {
+        match (set, binding) {
+            (0, 0) => {
+                let b = self.frame_ubo.as_ref().ok_or("frame_ubo missing")?;
+                Ok((b.gpu_va(), MAX_FRAME_CONSTANTS as u32))
+            }
+            (0, 2) => {
+                let b = self.lamps_ubo.as_ref().ok_or("lamps_ubo missing")?;
+                Ok((b.gpu_va(), MAX_LIGHT_TABLE as u32))
+            }
+            (2, 0) => {
+                let jid = draw.joints.ok_or("missing joints buffer for (2, 0)")?;
+                let b = self.buffers.get(&jid).ok_or("unknown joints buffer")?;
+                Ok((b.alloc.gpu_va(), JOINTS_BLOCK as u32))
+            }
+            (3, 0) => {
+                let oid = draw.own.ok_or("missing own buffer for (3, 0)")?;
+                let b = self.buffers.get(&oid).ok_or("unknown own buffer")?;
+                Ok((b.alloc.gpu_va(), OWN_BYTES))
+            }
+            _ => Err("unsupported UBO (set, binding) in shader ABI"),
+        }
+    }
+
+    fn resolve_direct_buffer_vas(
+        &self,
+        _pass: &PassDesc,
+        draw: &atrium_gpu_native_proto::DrawDesc,
+        abi: &atrium_gpu_native_proto::ShaderAbi,
+    ) -> BackendResult<Vec<u64>> {
+        let mut out = Vec::with_capacity(abi.buffers.len());
+        for &(set, binding) in &abi.buffers {
+            let (va, _) = self
+                .resolve_buffer_binding(draw, set, binding)
+                .map_err(BackendError::runtime)?;
+            out.push(va);
+        }
+        Ok(out)
+    }
+
+    fn resolve_material_texture(
+        &self,
+        tex_or_group: Option<u32>,
+        slot: usize,
+    ) -> Result<&GpuTexture, &'static str> {
+        let fallback = self.white_tex.as_ref().ok_or("white_tex missing")?;
+        let Some(id) = tex_or_group else {
+            return Ok(fallback);
+        };
+        if let Some(group) = self.groups.get(&id) {
+            if let Some(Some(member_id)) = group.get(slot) {
+                if let Some(t) = self.textures.get(member_id) {
+                    return Ok(t);
+                }
+            }
+            return Ok(fallback);
+        }
+        if slot == 0 {
+            if let Some(t) = self.textures.get(&id) {
+                return Ok(t);
+            }
+        }
+        Ok(fallback)
+    }
+
+    fn upload_stage_desc_table(
+        &mut self,
+        pass: &PassDesc,
+        draw: &atrium_gpu_native_proto::DrawDesc,
+        abi: &atrium_gpu_native_proto::ShaderAbi,
+        subpass: SubpassKind,
+    ) -> BackendResult<u64> {
+        if !abi.descriptor_table {
+            return Ok(0);
+        }
+        let table_bytes = {
+            let buf_fn = |set: u32, binding: u32| self.resolve_buffer_binding(draw, set, binding);
+            let img_fn = |set: u32, binding: u32| -> Result<[u32; 8], &'static str> {
+                match (set, binding) {
+                    (0, 1) => {
+                        let sh = self.shadows.get(&pass.shadow).ok_or("unknown shadow target")?;
+                        self.resolve_shadow_image_desc(sh)
+                    }
+                    (0, 3) => {
+                        let tex = pass
+                            .lights
+                            .as_ref()
+                            .and_then(|l| self.textures.get(&l.cells))
+                            .or(self.white_tex.as_ref())
+                            .ok_or("white_tex missing")?;
+                        self.resolve_texture_image_desc(tex)
+                    }
+                    (0, 4..=7) => {
+                        let idx = (binding - 4) as usize;
+                        let sid = pass
+                            .lights
+                            .as_ref()
+                            .and_then(|l| l.shadows[idx])
+                            .unwrap_or(pass.shadow);
+                        let sh = self.shadows.get(&sid).ok_or("unknown spot shadow target")?;
+                        self.resolve_shadow_image_desc(sh)
+                    }
+                    (0, 8..=9) => {
+                        let idx = (binding - 8) as usize;
+                        let sid = pass.far_shadows[idx].unwrap_or(pass.shadow);
+                        let sh = self.shadows.get(&sid).ok_or("unknown far shadow target")?;
+                        self.resolve_shadow_image_desc(sh)
+                    }
+                    (1, 0) if subpass == SubpassKind::Show => {
+                        let surf = self.surface.as_ref().ok_or("surface not initialized")?;
+                        let params = colour_target_image_params(
+                            surf.colour.gpu_va(),
+                            surf.width,
+                            surf.height,
+                            surf.colour_pitch,
+                            surf.colour.size(),
+                        );
+                        build_target_image_descriptor(self.target, &params)
+                    }
+                    (1, 0..=4) => {
+                        let tex = self.resolve_material_texture(draw.texture, binding as usize)?;
+                        self.resolve_texture_image_desc(tex)
+                    }
+                    _ => Err("unsupported image (set, binding) in shader ABI"),
+                }
+            };
+            let samp_fn = |set: u32, binding: u32| -> Result<[u32; 4], &'static str> {
+                match (set, binding) {
+                    (0, 1 | 3 | 4..=9) => {
+                        build_target_sampler_descriptor(self.target, &nearest_clamp_sampler_params())
+                    }
+                    (1, 0) if subpass == SubpassKind::Show => {
+                        build_target_sampler_descriptor(self.target, &nearest_clamp_sampler_params())
+                    }
+                    (1, 0..=4) => {
+                        let tex = self.resolve_material_texture(draw.texture, binding as usize)?;
+                        let params = material_sampler_params(self.target, tex.levels.len() as u32);
+                        build_target_sampler_descriptor(self.target, &params)
+                    }
+                    _ => Err("unsupported sampler (set, binding) in shader ABI"),
+                }
+            };
+            let bindings = DescriptorTableBindings {
+                buffer: &buf_fn,
+                image: &img_fn,
+                sampler: &samp_fn,
+            };
+            build_descriptor_table(abi, &bindings).map_err(BackendError::runtime)?
+        };
+
+        let ring = self
+            .desc_ring
+            .as_mut()
+            .ok_or_else(|| BackendError::runtime("desc_ring missing"))?;
+        ring.write_aligned(&table_bytes, 32)
+    }
+}
+
+impl Backend for GpuBackend {
+    fn shader_target(&self) -> ShaderTarget {
+        self.target
+    }
+
+    fn caps_flags(&self, transport_supports_fdpass: bool) -> u32 {
+        let mut flags = CAP_SHOW | CAP_TIMESTAMPS;
+        if transport_supports_fdpass {
+            flags |= CAP_EXPORT_SHARE;
+        }
+        flags
+    }
+
+    fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    fn timestamp_info(&self) -> Option<GpuTimestampInfo> {
+        Some(self.timestamp_info)
+    }
+
+    fn init_surface(&mut self, width: u32, height: u32) -> BackendResult<()> {
+        let vm = self.vm()?;
+        let colour_pitch = ColorFormat::Rgba32F
+            .checked_aligned_pitch_bytes(width)
+            .ok_or_else(|| BackendError::runtime("colour pitch overflow"))?;
+        let shown_pitch = ColorFormat::Rgba8Unorm
+            .checked_aligned_pitch_bytes(width)
+            .ok_or_else(|| BackendError::runtime("shown pitch overflow"))?;
+        let visibility_pitch = ColorFormat::Rg32Uint
+            .checked_aligned_pitch_bytes(width)
+            .ok_or_else(|| BackendError::runtime("visibility pitch overflow"))?;
+
+        let colour_bytes = (u64::from(colour_pitch) * u64::from(height)).next_multiple_of(4096);
+        let shown_bytes = (u64::from(shown_pitch) * u64::from(height)).next_multiple_of(4096);
+        let vis_bytes = (u64::from(visibility_pitch) * u64::from(height)).next_multiple_of(4096);
+
+        let (colour, colour_exportable) = match MappedAlloc::alloc_rw(
+            vm,
+            colour_bytes,
+            BO_VRAM | BO_CPU_ACCESS | BO_EXPORTABLE,
+        ) {
+            Ok(a) => (a, true),
+            Err(_) => (
+                MappedAlloc::alloc_rw(vm, colour_bytes, BO_VRAM | BO_CPU_ACCESS)?,
+                false,
+            ),
+        };
+        let (shown, shown_exportable) = match MappedAlloc::alloc_rw(
+            vm,
+            shown_bytes,
+            BO_VRAM | BO_CPU_ACCESS | BO_EXPORTABLE,
+        ) {
+            Ok(a) => (a, true),
+            Err(_) => (
+                MappedAlloc::alloc_rw(vm, shown_bytes, BO_VRAM | BO_CPU_ACCESS)?,
+                false,
+            ),
+        };
+        let visibility = MappedAlloc::alloc_rw(vm, vis_bytes, BO_VRAM | BO_CPU_ACCESS)?;
+        let depth = self.alloc_depth_target(width, height)?;
+
+        self.surface = Some(GpuSurface {
+            width,
+            height,
+            colour,
+            colour_pitch,
+            colour_exportable,
+            shown,
+            shown_pitch,
+            shown_exportable,
+            visibility,
+            visibility_pitch,
+            depth,
+        });
+        Ok(())
+    }
+
+    fn create_buffer(
+        &mut self,
+        id: u32,
+        usage: BufferUse,
+        total_bytes: u64,
+        data: &[u8],
+    ) -> BackendResult<()> {
+        let logical = usize::try_from(total_bytes)
+            .map_err(|_| BackendError::invalid("buffer total_bytes overflow"))?;
+        let min_backing = match usage {
+            BufferUse::Joints => logical.max(JOINTS_BLOCK as usize),
+            BufferUse::Own => logical.max(OWN_BYTES as usize),
+            _ => logical.max(4),
+        };
+        let alloc_size = (min_backing as u64).next_multiple_of(4096);
+        let vm = self.vm()?;
+        let mut alloc = MappedAlloc::alloc_readonly(vm, alloc_size, BO_VRAM | BO_CPU_ACCESS)?;
+        let slice = alloc.mapped.as_mut_slice();
+        slice.fill(0);
+        if !data.is_empty() {
+            slice
+                .get_mut(..data.len())
+                .ok_or_else(|| BackendError::invalid("initial buffer data exceeds backing"))?
+                .copy_from_slice(data);
+        }
+        self.buffers.insert(
+            id,
+            GpuBuffer {
+                usage,
+                total_bytes: logical,
+                alloc,
+            },
+        );
+        Ok(())
+    }
+
+    fn write_buffer(&mut self, id: u32, offset: u64, data: &[u8]) -> BackendResult<()> {
+        let buf = self
+            .buffers
+            .get_mut(&id)
+            .ok_or_else(|| BackendError::invalid("unknown buffer id"))?;
+        let off = usize::try_from(offset)
+            .map_err(|_| BackendError::invalid("write_buffer offset overflow"))?;
+        let end = off
+            .checked_add(data.len())
+            .ok_or_else(|| BackendError::invalid("write_buffer end overflow"))?;
+        if end > buf.total_bytes {
+            return Err(BackendError::invalid("write_buffer out of bounds"));
+        }
+        buf.alloc.mapped.as_mut_slice()[off..end].copy_from_slice(data);
+        let _ = buf.usage;
+        Ok(())
+    }
+
+    fn destroy_buffer(&mut self, id: u32) -> BackendResult<()> {
+        self.buffers.remove(&id);
+        Ok(())
+    }
+
+    fn create_texture(
+        &mut self,
+        id: u32,
+        plain: bool,
+        levels: &[(u32, u32)],
+        data: &[u8],
+    ) -> BackendResult<()> {
+        let &(width, height) = levels
+            .first()
+            .ok_or_else(|| BackendError::invalid("texture must have at least 1 mip level"))?;
+        let mut packed_total: usize = 0;
+        for &(lw, lh) in levels {
+            let lvl_bytes = (lw as usize)
+                .checked_mul(lh as usize)
+                .and_then(|p| p.checked_mul(4))
+                .ok_or_else(|| BackendError::invalid("texture byte size overflow"))?;
+            packed_total = packed_total
+                .checked_add(lvl_bytes)
+                .ok_or_else(|| BackendError::invalid("texture total size overflow"))?;
+        }
+        let layout =
+            compute_linear_mip_layout(width, height, 4, levels.len() as u32, self.target.is_gfx10())
+                .map_err(BackendError::runtime)?;
+        let vm = self.vm()?;
+        let mut alloc = MappedAlloc::alloc_readonly(
+            vm,
+            layout.total_bytes.next_multiple_of(4096),
+            BO_VRAM | BO_CPU_ACCESS,
+        )?;
+        let mut packed_staging = vec![0u8; packed_total];
+        if !data.is_empty() {
+            packed_staging
+                .get_mut(..data.len())
+                .ok_or_else(|| BackendError::invalid("initial texture data exceeds total"))?
+                .copy_from_slice(data);
+        }
+        let written = data.len();
+        if written == packed_total {
+            scatter_rgba8_mips(
+                &packed_staging,
+                levels,
+                &layout,
+                alloc.mapped.as_mut_slice(),
+            )
+            .map_err(BackendError::runtime)?;
+            packed_staging.clear();
+            packed_staging.shrink_to_fit();
+        }
+        self.textures.insert(
+            id,
+            GpuTexture {
+                plain,
+                width,
+                height,
+                levels: levels.to_vec(),
+                packed_total,
+                packed_staging,
+                written,
+                layout,
+                alloc,
+            },
+        );
+        Ok(())
+    }
+
+    fn upload_texture_chunk(&mut self, id: u32, offset: u64, data: &[u8]) -> BackendResult<()> {
+        let tex = self
+            .textures
+            .get_mut(&id)
+            .ok_or_else(|| BackendError::invalid("unknown texture id"))?;
+        let off = usize::try_from(offset)
+            .map_err(|_| BackendError::invalid("texture chunk offset overflow"))?;
+        let end = off
+            .checked_add(data.len())
+            .ok_or_else(|| BackendError::invalid("texture chunk end overflow"))?;
+        tex.packed_staging
+            .get_mut(off..end)
+            .ok_or_else(|| BackendError::invalid("texture chunk out of bounds"))?
+            .copy_from_slice(data);
+        tex.written = tex.written.max(end);
+        if tex.written == tex.packed_total {
+            scatter_rgba8_mips(
+                &tex.packed_staging,
+                &tex.levels,
+                &tex.layout,
+                tex.alloc.mapped.as_mut_slice(),
+            )
+            .map_err(BackendError::runtime)?;
+            tex.packed_staging.clear();
+            tex.packed_staging.shrink_to_fit();
+        }
+        Ok(())
+    }
+
+    fn create_texture_group(
+        &mut self,
+        id: u32,
+        members: [Option<u32>; TEXTURE_GROUP_LEN],
+    ) -> BackendResult<()> {
+        self.groups.insert(id, members);
+        Ok(())
+    }
+
+    fn destroy_texture(&mut self, id: u32) -> BackendResult<()> {
+        if self.groups.remove(&id).is_some() {
+            return Ok(());
+        }
+        self.textures.remove(&id);
+        self.groups.retain(|_, members| !members.contains(&Some(id)));
+        Ok(())
+    }
+
+    fn create_shadow_target(&mut self, id: u32, side: u32) -> BackendResult<()> {
+        let target = self.alloc_depth_target(side, side)?;
+        self.shadows.insert(id, target);
+        Ok(())
+    }
+
+    fn load_pipeline(&mut self, id: u32, resolved: ResolvedPipeline) -> BackendResult<()> {
+        let vs_va = self.alloc_exec_code(resolved.vertex.manifest.code_sha256, &resolved.vertex.code)?;
+        let ps_va = match &resolved.fragment {
+            Some(fs) => self.alloc_exec_code(fs.manifest.code_sha256, &fs.code)?,
+            None => self.null_ps_va,
+        };
+        self.pipelines.insert(
+            id,
+            GpuPipeline {
+                resolved,
+                vs_va,
+                ps_va,
+                made: [false; 3],
+            },
+        );
+        Ok(())
+    }
+
+    fn make_ready(&mut self, pipelines: &[u32], showing: bool) -> BackendResult<u64> {
+        let kept = Kept::for_mode(self.readback, showing);
+        for &pid in pipelines {
+            self.realize_pipeline(pid, kept)?;
+        }
+        Ok(self.pipelines_made)
+    }
+
+    fn set_readback(&mut self, mode: ReadbackMode) -> BackendResult<()> {
+        self.readback = mode;
+        Ok(())
+    }
+
+    fn render_pass(&mut self, pass: &PassDesc) -> BackendResult<(Option<u64>, u64)> {
+        let cpu_start = Instant::now();
+        let pass_pipe = self
+            .pipelines
+            .get(&pass.pipeline)
+            .ok_or_else(|| BackendError::invalid("unknown pass pipeline"))?;
+        let is_shadow =
+            !pass_pipe.resolved.desc.depth_only && (pass_pipe.resolved.desc.fragment.is_none() || pass_pipe.resolved.desc.cut);
+
+        if let Some(r) = self.push_ring.as_mut() {
+            r.reset();
+        }
+        if let Some(r) = self.desc_ring.as_mut() {
+            r.reset();
+        }
+        if let Some(r) = self.vb_table_ring.as_mut() {
+            r.reset();
+        }
+
+        if is_shadow {
+            let (side, z_va, z_bytes, htile_info) = {
+                let sh = self
+                    .shadows
+                    .get(&pass.shadow)
+                    .ok_or_else(|| BackendError::invalid("unknown shadow target"))?;
+                (
+                    sh.side_or_w,
+                    sh.z_va,
+                    sh.z_bytes,
+                    sh.htile.as_ref().map(|h| (h.va, h.bytes)),
+                )
+            };
+
+            let mut encoded = Vec::with_capacity(pass.draws.len());
+            for draw in &pass.draws {
+                let pid = draw.pipeline.unwrap_or(pass.pipeline);
+                encoded.push(self.encode_draw(pass, draw, pid, SubpassKind::Shadow, Kept::All)?);
+            }
+
+            let timestamps = if self.timing_enabled {
+                Some((self.ts_slot_va(0)?, self.ts_slot_va(1)?))
+            } else {
+                None
+            };
+            let dw = emit_subpass_pm4(&SubpassPm4Spec {
+                target: self.target,
+                rings_va: self.rings_va,
+                width: side,
+                height: side,
+                color_attachments: Vec::new(),
+                depth_stencil: Some(d32_depth_attachment(z_va, side, side)),
+                depth_htile: htile_info.map(|(va, _)| DepthHtile {
+                    va,
+                    clear_depth: 1.0,
+                    decompress: false,
+                }),
+                pre_clears: vec![depth_clear_op(self.target, z_va, z_bytes, htile_info, 1.0)],
+                timestamps,
+                draws: encoded,
+            })
+            .map_err(BackendError::runtime)?;
+
+            self.submit_ib(&dw)?;
+            if let Some(sh) = self.shadows.get_mut(&pass.shadow) {
+                sh.drawn = true;
+            }
+            if self.timing_enabled {
+                push_sample(&mut self.cpu_parts[0], cpu_start.elapsed().as_micros() as u64);
+                self.record_gpu_pass_us(0, 0, 1);
+            }
+            return Ok((self.last_scene_us, self.pipelines_made));
+        }
+
+        // Scene pass: upload frame UBO and optional lamps UBO (zero-padded).
+        if let Some(fubo) = self.frame_ubo.as_mut() {
+            let slice = fubo.mapped.as_mut_slice();
+            slice[..MAX_FRAME_CONSTANTS].fill(0);
+            let n = pass.frame_constants.len().min(MAX_FRAME_CONSTANTS);
+            slice[..n].copy_from_slice(&pass.frame_constants[..n]);
+        }
+        if let Some(lubo) = self.lamps_ubo.as_mut() {
+            let slice = lubo.mapped.as_mut_slice();
+            slice[..MAX_LIGHT_TABLE].fill(0);
+            if let Some(lights) = &pass.lights {
+                let n = lights.table.len().min(MAX_LIGHT_TABLE);
+                slice[..n].copy_from_slice(&lights.table[..n]);
+            }
+        }
+
+        let kept = Kept::for_mode(self.readback, pass.show.is_some());
+        let (w, h, colour_va, colour_pitch, shown_va, shown_pitch, vis_va, vis_pitch, z_va, z_bytes, htile_info) = {
+            let s = self
+                .surface
+                .as_ref()
+                .ok_or_else(|| BackendError::runtime("surface not initialized"))?;
+            (
+                s.width,
+                s.height,
+                s.colour.gpu_va(),
+                s.colour_pitch,
+                s.shown.gpu_va(),
+                s.shown_pitch,
+                s.visibility.gpu_va(),
+                s.visibility_pitch,
+                s.depth.z_va,
+                s.depth.z_bytes,
+                s.depth.htile.as_ref().map(|h| (h.va, h.bytes)),
+            )
+        };
+
+        // 1. Optional reverse-Z depth pre-pass.
+        let ran_prepass = !pass.depth_prepass.is_empty();
+        if ran_prepass {
+            let mut pre_draws = Vec::with_capacity(pass.depth_prepass.len());
+            for draw in &pass.depth_prepass {
+                let pid = draw
+                    .pipeline
+                    .ok_or_else(|| BackendError::invalid("depth_prepass draw missing pipeline"))?;
+                pre_draws.push(self.encode_draw(pass, draw, pid, SubpassKind::DepthPrepass, kept)?);
+            }
+            let timestamps = if self.timing_enabled {
+                Some((self.ts_slot_va(2)?, self.ts_slot_va(3)?))
+            } else {
+                None
+            };
+            let dw = emit_subpass_pm4(&SubpassPm4Spec {
+                target: self.target,
+                rings_va: self.rings_va,
+                width: w,
+                height: h,
+                color_attachments: Vec::new(),
+                depth_stencil: Some(d32_depth_attachment(z_va, w, h)),
+                depth_htile: htile_info.map(|(va, _)| DepthHtile {
+                    va,
+                    clear_depth: 0.0,
+                    decompress: false,
+                }),
+                pre_clears: vec![depth_clear_op(self.target, z_va, z_bytes, htile_info, 0.0)],
+                timestamps,
+                draws: pre_draws,
+            })
+            .map_err(BackendError::runtime)?;
+            self.submit_ib(&dw)?;
+            self.record_gpu_pass_us(1, 2, 3);
+        }
+
+        // 2. Scene colour pass.
+        // Pre-fill non-zero RGBA32F COLOUR clear via CPU mmap before building/submitting IB.
+        let mut pre_clears = Vec::new();
+        if kept != Kept::Shown {
+            if pass.clear == [0.0; 4] {
+                pre_clears.push(PreClearOp::DmaFill {
+                    va: colour_va,
+                    bytes: u64::from(colour_pitch) * u64::from(h),
+                    value: 0,
+                });
+            } else if let Some(s) = self.surface.as_mut() {
+                let px: [u8; 16] = [
+                    pass.clear[0].to_le_bytes(),
+                    pass.clear[1].to_le_bytes(),
+                    pass.clear[2].to_le_bytes(),
+                    pass.clear[3].to_le_bytes(),
+                ]
+                .concat()
+                .try_into()
+                .unwrap_or([0u8; 16]);
+                let dst = s.colour.mapped.as_mut_slice();
+                let pitch = s.colour_pitch as usize;
+                for y in 0..(h as usize) {
+                    let row = &mut dst[y * pitch..y * pitch + (w as usize) * 16];
+                    for chunk in row.as_chunks_mut::<16>().0 {
+                        *chunk = px;
+                    }
+                }
+            }
+        }
+        if kept == Kept::All || kept == Kept::Shown {
+            pre_clears.push(PreClearOp::DmaFill {
+                va: shown_va,
+                bytes: u64::from(shown_pitch) * u64::from(h),
+                value: clear_shown_word(pass.clear),
+            });
+        }
+        if kept == Kept::All {
+            pre_clears.push(PreClearOp::DmaFill {
+                va: vis_va,
+                bytes: u64::from(vis_pitch) * u64::from(h),
+                value: 0,
+            });
+        }
+        if !ran_prepass {
+            pre_clears.push(depth_clear_op(self.target, z_va, z_bytes, htile_info, 0.0));
+        }
+
+        let mut shown_check = Vec::with_capacity(pass.draws.len());
+        for draw in &pass.draws {
+            let pid = draw.pipeline.unwrap_or(pass.pipeline);
+            let pipe = self
+                .pipelines
+                .get(&pid)
+                .ok_or_else(|| BackendError::invalid("unknown scene draw pipeline"))?;
+            shown_check.push((&pipe.resolved.desc, pipe.resolved.fragment.as_ref()));
+        }
+        let lean_shown_remapped =
+            resolve_lean_shown_remapped(kept, shown_check).map_err(BackendError::invalid)?;
+
+        let mut scene_draws = Vec::with_capacity(pass.draws.len());
+        for draw in &pass.draws {
+            let pid = draw.pipeline.unwrap_or(pass.pipeline);
+            scene_draws.push(self.encode_draw(
+                pass,
+                draw,
+                pid,
+                SubpassKind::SceneColour {
+                    kept,
+                    lean_shown_remapped,
+                },
+                kept,
+            )?);
+        }
+
+        let timestamps = if self.timing_enabled {
+            Some((self.ts_slot_va(4)?, self.ts_slot_va(5)?))
+        } else {
+            None
+        };
+        let scene_dw = emit_subpass_pm4(&SubpassPm4Spec {
+            target: self.target,
+            rings_va: self.rings_va,
+            width: w,
+            height: h,
+            color_attachments: scene_color_attachments(
+                kept,
+                w,
+                h,
+                colour_va,
+                colour_pitch,
+                shown_va,
+                shown_pitch,
+                vis_va,
+                vis_pitch,
+                lean_shown_remapped,
+            ),
+            depth_stencil: Some(d32_depth_attachment(z_va, w, h)),
+            depth_htile: htile_info.map(|(va, _)| DepthHtile {
+                va,
+                clear_depth: 0.0,
+                decompress: false,
+            }),
+            pre_clears,
+            timestamps,
+            draws: scene_draws,
+        })
+        .map_err(BackendError::runtime)?;
+        self.submit_ib(&scene_dw)?;
+        self.record_gpu_pass_us(2, 4, 5);
+
+        // 3. Optional show presentation pass (`COLOUR` -> `SHOWN`).
+        if let Some(show_draw) = &pass.show {
+            let copy_start = Instant::now();
+            let pid = show_draw
+                .pipeline
+                .ok_or_else(|| BackendError::invalid("show draw missing pipeline"))?;
+            let encoded = self.encode_draw(pass, show_draw, pid, SubpassKind::Show, kept)?;
+            let timestamps = if self.timing_enabled {
+                Some((self.ts_slot_va(6)?, self.ts_slot_va(7)?))
+            } else {
+                None
+            };
+            let show_att = ColorAttachment {
+                va: shown_va,
+                width: w,
+                height: h,
+                pitch_bytes: shown_pitch,
+                format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
+                tiled_64kb: false,
+                dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
+                layer: 0,
+                layers: 1,
+            };
+            let show_dw = emit_subpass_pm4(&SubpassPm4Spec {
+                target: self.target,
+                rings_va: self.rings_va,
+                width: w,
+                height: h,
+                color_attachments: vec![show_att],
+                depth_stencil: None,
+                depth_htile: None,
+                pre_clears: Vec::new(),
+                timestamps,
+                draws: vec![encoded],
+            })
+            .map_err(BackendError::runtime)?;
+            self.submit_ib(&show_dw)?;
+            if self.timing_enabled {
+                push_sample(&mut self.cpu_parts[2], copy_start.elapsed().as_micros() as u64);
+                self.record_gpu_pass_us(3, 6, 7);
+            }
+        } else if self.timing_enabled {
+            push_sample(&mut self.cpu_parts[2], 0);
+        }
+
+        let scene_us = cpu_start.elapsed().as_micros() as u64;
+        self.last_scene_us = Some(scene_us);
+        self.read_as = Some(self.readback);
+        if self.timing_enabled {
+            push_sample(&mut self.cpu_parts[1], scene_us);
+        }
+        Ok((self.last_scene_us, self.pipelines_made))
+    }
+
+    fn read_colour(&mut self, start_row: u32, row_count: u32) -> BackendResult<ReadbackStripe> {
+        let s = self
+            .surface
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("surface not initialized"))?;
+        read_linear_stripe(
+            s.colour.mapped.as_slice(),
+            s.width,
+            s.colour_pitch,
+            16,
+            start_row,
+            row_count,
+        )
+    }
+
+    fn read_visibility(&mut self, start_row: u32, row_count: u32) -> BackendResult<ReadbackStripe> {
+        let s = self
+            .surface
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("surface not initialized"))?;
+        read_linear_stripe(
+            s.visibility.mapped.as_slice(),
+            s.width,
+            s.visibility_pitch,
+            8,
+            start_row,
+            row_count,
+        )
+    }
+
+    fn read_shown(&mut self, start_row: u32, row_count: u32) -> BackendResult<ReadbackStripe> {
+        let started = Instant::now();
+        let (stripe, height) = {
+            let s = self
+                .surface
+                .as_ref()
+                .ok_or_else(|| BackendError::runtime("surface not initialized"))?;
+            let stripe = if self.read_as == Some(ReadbackMode::Shown) {
+                read_linear_stripe(
+                    s.shown.mapped.as_slice(),
+                    s.width,
+                    s.shown_pitch,
+                    4,
+                    start_row,
+                    row_count,
+                )?
+            } else {
+                // Fallback when rendered in Check mode: encode COLOUR -> sRGB on the fly.
+                let colour_stripe = read_linear_stripe(
+                    s.colour.mapped.as_slice(),
+                    s.width,
+                    s.colour_pitch,
+                    16,
+                    start_row,
+                    row_count,
+                )?;
+                let mut data = Vec::with_capacity((s.width * row_count * 4) as usize);
+                for px in colour_stripe.data.as_chunks::<16>().0 {
+                    let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
+                    let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
+                    data.push(shown_byte(r));
+                    data.push(shown_byte(g));
+                    data.push(shown_byte(b));
+                    data.push(255);
+                }
+                ReadbackStripe {
+                    start_row,
+                    row_count,
+                    row_stride_bytes: s.width * 4,
+                    data,
+                }
+            };
+            (stripe, s.height)
+        };
+        if self.timing_enabled
+            && self.read_as == Some(ReadbackMode::Shown)
+            && start_row.saturating_add(row_count) == height
+        {
+            push_sample(&mut self.cpu_parts[3], started.elapsed().as_micros() as u64);
+        }
+        Ok(stripe)
+    }
+
+    fn export_share(
+        &mut self,
+        target: ShareTarget,
+        transport_supports_fdpass: bool,
+    ) -> BackendResult<ShareExport> {
+        let s = self
+            .surface
+            .as_ref()
+            .ok_or_else(|| BackendError::runtime("surface not initialized"))?;
+        let (alloc, stride_bytes, format, exportable) = match target {
+            ShareTarget::Shown => (
+                &s.shown,
+                s.shown_pitch,
+                ShareFormat::Rgba8Unorm,
+                s.shown_exportable,
+            ),
+            ShareTarget::Colour => (
+                &s.colour,
+                s.colour_pitch,
+                ShareFormat::Rgba32F,
+                s.colour_exportable,
+            ),
+        };
+        let fd = if transport_supports_fdpass && exportable {
+            match alloc.bo.export_share() {
+                Ok(fd) => Some(fd),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOTTY) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => {
+                    return Err(BackendError::runtime(format!("Bo::export_share failed: {e}")));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(ShareExport {
+            width: s.width,
+            height: s.height,
+            stride_bytes,
+            size_bytes: alloc.size(),
+            format,
+            fd,
+        })
+    }
+
+    fn set_timing(
+        &mut self,
+        enabled: bool,
+        calibrate_gpu: bool,
+    ) -> BackendResult<Option<GpuTimestampInfo>> {
+        self.timing_enabled = enabled;
+        if calibrate_gpu {
+            // Positive-control calibration without touching pass sample counts!
+            let cal_va = self.ts_slot_va(8)?;
+            let dw = emit_timestamp_calibration_pm4(cal_va).map_err(BackendError::runtime)?;
+            let a_before = Instant::now();
+            self.submit_ib(&dw)?;
+            let a_after = Instant::now();
+            let ts_a = self.read_ts_slot(8)?;
+
+            std::thread::sleep(Duration::from_millis(50));
+
+            let b_before = Instant::now();
+            self.submit_ib(&dw)?;
+            let b_after = Instant::now();
+            let ts_b = self.read_ts_slot(8)?;
+
+            let cpu_before = b_before.duration_since(a_before).as_nanos() as f64;
+            let cpu_after = b_after.duration_since(a_after).as_nanos() as f64;
+            let cpu_delta_ns = 0.5 * (cpu_before + cpu_after);
+            let gpu_delta_ns =
+                (ts_b.wrapping_sub(ts_a) as f64) * (self.timestamp_info.period_ns as f64);
+            if cpu_delta_ns > 0.0 && gpu_delta_ns > 0.0 {
+                self.timestamp_info.calibration_ratio = Some(gpu_delta_ns / cpu_delta_ns);
+            }
+        }
+        Ok(Some(self.timestamp_info))
+    }
+
+    fn get_timing(&self) -> TimingSnapshot {
+        let cpu_parts = if self.timing_enabled {
+            Some([
+                summarize_percentiles(&self.cpu_parts[0]),
+                summarize_percentiles(&self.cpu_parts[1]),
+                summarize_percentiles(&self.cpu_parts[2]),
+                summarize_percentiles(&self.cpu_parts[3]),
+            ])
+        } else {
+            None
+        };
+        let gpu_parts = if self.timing_enabled {
+            Some(GpuParts {
+                shadow: summarize_percentiles(&self.gpu_parts[0]),
+                depth_prepass: summarize_percentiles(&self.gpu_parts[1]),
+                scene_colour: summarize_percentiles(&self.gpu_parts[2]),
+                show: summarize_percentiles(&self.gpu_parts[3]),
+            })
+        } else {
+            None
+        };
+        TimingSnapshot {
+            cpu_parts,
+            gpu_parts,
+            timestamp_info: Some(self.timestamp_info),
+            last_scene_us: self.last_scene_us,
+            pipelines_made: self.pipelines_made,
+        }
+    }
+}
+
+fn align_up_u64(val: u64, align: u64) -> BackendResult<u64> {
+    val.checked_next_multiple_of(align)
+        .ok_or_else(|| BackendError::runtime("GPU VA alignment overflow"))
+}
+
+fn read_linear_stripe(
+    src: &[u8],
+    width: u32,
+    pitch_bytes: u32,
+    bpp: u32,
+    start_row: u32,
+    row_count: u32,
+) -> BackendResult<ReadbackStripe> {
+    let row_bytes = (width as usize)
+        .checked_mul(bpp as usize)
+        .ok_or_else(|| BackendError::runtime("readback row_bytes overflow"))?;
+    let total = row_bytes
+        .checked_mul(row_count as usize)
+        .ok_or_else(|| BackendError::runtime("readback total bytes overflow"))?;
+    let mut data = Vec::with_capacity(total);
+    let pitch = pitch_bytes as usize;
+    for r in 0..(row_count as usize) {
+        let y = (start_row as usize)
+            .checked_add(r)
+            .ok_or_else(|| BackendError::runtime("readback row index overflow"))?;
+        let off = y
+            .checked_mul(pitch)
+            .ok_or_else(|| BackendError::runtime("readback src offset overflow"))?;
+        let end = off
+            .checked_add(row_bytes)
+            .ok_or_else(|| BackendError::runtime("readback src end overflow"))?;
+        let row = src
+            .get(off..end)
+            .ok_or_else(|| BackendError::runtime("readback src row out of bounds"))?;
+        data.extend_from_slice(row);
+    }
+    Ok(ReadbackStripe {
+        start_row,
+        row_count,
+        row_stride_bytes: row_bytes as u32,
+        data,
+    })
+}
