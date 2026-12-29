@@ -1997,7 +1997,9 @@ impl EnvelopeFrontend {
         // Points from the client, device pixels here, at the scale new
         // windows open at (resolution-independence.md §3).
         let scale = comp.new_scale_milli;
-        let new_id = comp.create(self.current_client as u32, size_to_device((p.width, p.height), scale));
+        // With its uid from the start: one that may not be on screen is never put there.
+        let uid = self.client_uids.get(&self.current_client).copied();
+        let new_id = comp.create_for(self.current_client as u32, uid.unwrap_or(0), size_to_device((p.width, p.height), scale));
         /* Apply title + hints. Compositor's title is set via
          * `rebuild_window_title(cas)`; for M2.6 we just store the
          * literal text in Window::title and let the cutover wire the
@@ -2028,7 +2030,6 @@ impl EnvelopeFrontend {
              * Forum-reserved layer no app may claim (overlay-safety): only
              * the uids `hud_may` names get it, anyone else's is a Document. Notification and chrome are granted per uid
              * below; the other roles are trusted as declared. */
-            let uid = self.client_uids.get(&self.current_client).copied();
             /* The notification layer (tabula.md §5) only for the uids
              * frescod grants it (None: a renderer, which passes the ask
              * on and frescod decides). */
@@ -2049,9 +2050,6 @@ impl EnvelopeFrontend {
                 Some(fresco_protocol::WmRole::Chrome) if !may_chrome => fresco_protocol::WmRole::Document,
                 Some(r) => r,
             };
-            // Stamp the owning uid (resolved at connect) so WM_ENUMERATE carries
-            // the surface's stable app identity for workspace assignment.
-            win.owner_uid = uid.unwrap_or(0);
             win.embed_pending = p.hints.embed_pending;
             let _ = p.parent_window_id;
         }
@@ -2106,9 +2104,10 @@ impl EnvelopeFrontend {
         // windows, as if they were on screen: nobody else's, and it keeps
         // what it knows of them for when they are back.
         let away = self.client_uids.get(&self.current_client)
-            .and_then(|&uid| comp.seat().filter(|s| s.away(uid)).and_then(|s| (s.of)(uid)));
+            .and_then(|&uid| comp.seat().filter(|s| s.away(uid)).map(|s| (s.of)(uid)));
         let listed = |w: &crate::window::Window| match &away {
-            Some(person) => comp.kept_for(w.id, person),
+            Some(crate::window::Whose::Person(person)) => comp.kept_for(w.id, person),
+            Some(_) => false,
             None => !w.hidden,
         };
         let mut surfaces: Vec<WmSurfaceInfo> = comp.windows.values()
@@ -3028,8 +3027,9 @@ mod tests {
     #[test]
     fn a_wm_sees_its_own_persons_windows_only() {
         // Clients 1 and 2 are Ana's app and WM, 3 and 4 Ben's.
-        fn of(uid: u32) -> Option<String> {
-            match uid { 101 | 102 => Some("ana".into()), 103 | 104 => Some("ben".into()), _ => None }
+        fn of(uid: u32) -> crate::window::Whose {
+            use crate::window::Whose::{Person, Unknown};
+            match uid { 101 | 102 => Person("ana".into()), 103 | 104 => Person("ben".into()), _ => Unknown }
         }
         let mut f = fixture();
         for c in 1..=4u8 {

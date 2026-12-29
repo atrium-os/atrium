@@ -1475,11 +1475,17 @@ fn serve_status(mut s: std::os::unix::net::UnixStream, conn: u64, app_id: String
 }
 
 /// Whether `s` comes from a program of somebody else than this forum-wm's
-/// person ([`forum_wm::peers::anothers`]).
+/// person ([`forum_wm::peers::anothers`]). Logged once for each uid: a
+/// hand-over starts a new forum-wm, so that is once for each too.
 fn anothers(registry: &mut forum_wm::peers::RegistryCache, s: &std::os::unix::net::UnixStream) -> bool {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    peer_uid(s).is_some_and(|uid| forum_wm::peers::anothers(registry.get(), me, uid))
+    let Some(uid) = peer_uid(s).filter(|&uid| forum_wm::peers::anothers(registry.get(), me, uid)) else { return false };
+    static TOLD: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+    if TOLD.lock().unwrap_or_else(|p| p.into_inner()).insert(uid) {
+        eprintln!("forum-wm: uid {uid} runs for somebody who isn't at the machine: its connections are closed");
+    }
+    true
 }
 
 /// The connecting peer's uid (getpeereid over the UDS) — for the log line only;

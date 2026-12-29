@@ -17,20 +17,34 @@
 
 use super::{Compositor, DisplayEvent, WindowId};
 
+/// Whom a uid runs for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whose {
+    Person(String),
+    /// The machine's own: the login screen, a trusted sheet, a system
+    /// service. Its windows are for whoever is there.
+    System,
+    /// It can't be told, so nobody at the machine may see its windows.
+    Unknown,
+}
+
 /// Who is at the machine, and whose each uid is.
 #[derive(Clone)]
 pub struct Seat {
     /// `None`: nobody (the login screen).
     pub person: Option<String>,
-    /// The person a uid runs for; `None` for one that is nobody's (the
-    /// login screen, a trusted sheet, a system service).
-    pub of: fn(u32) -> Option<String>,
+    pub of: fn(u32) -> Whose,
 }
 
 impl Seat {
-    /// Whether `uid` runs for somebody who isn't at the machine.
+    /// Whether `uid` runs for somebody who isn't at the machine, or for
+    /// nobody can say whom.
     pub fn away(&self, uid: u32) -> bool {
-        (self.of)(uid).is_some_and(|p| self.person.as_ref() != Some(&p))
+        match (self.of)(uid) {
+            Whose::Person(p) => self.person.as_ref() != Some(&p),
+            Whose::System => false,
+            Whose::Unknown => true,
+        }
     }
 }
 
@@ -124,7 +138,7 @@ impl Compositor {
     /// lock or the seat keeps it so.
     pub fn kept_for(&self, id: WindowId, person: &str) -> bool {
         self.lock_hidden.contains(&id)
-            && self.seat.as_ref().zip(self.windows.get(&id)).is_some_and(|(s, w)| (s.of)(w.owner_uid).as_deref() == Some(person))
+            && self.seat.as_ref().zip(self.windows.get(&id)).is_some_and(|(s, w)| matches!((s.of)(w.owner_uid), Whose::Person(p) if p == person))
     }
 
     /// Whether window `id` may not be on screen now: the lock's, somebody's
@@ -258,11 +272,12 @@ mod tests {
     }
 
     /// 71 and 73 are Ana's, 72 and 74 Ben's.
-    fn of(uid: u32) -> Option<String> {
+    fn of(uid: u32) -> Whose {
         match uid {
-            71 | 73 => Some("ana".into()),
-            72 | 74 => Some("ben".into()),
-            _ => None,
+            71 | 73 => Whose::Person("ana".into()),
+            72 | 74 => Whose::Person("ben".into()),
+            75 => Whose::Unknown,
+            _ => Whose::System,
         }
     }
 
@@ -308,6 +323,13 @@ mod tests {
         assert!(!on(&c, ana) && !on(&c, ben) && on(&c, l));
         c.set_seat(None);
         assert!(on(&c, ana) && on(&c, ben) && on(&c, late));
+        // One that nobody can place is never on a person's screen.
+        let stray = c.create_for(6, 75, (100, 100));
+        assert!(on(&c, stray), "no session layer, no rule");
+        for p in [Some("ana"), Some("ben"), None] {
+            c.set_seat(seat(p));
+            assert!(!on(&c, stray));
+        }
     }
 
     /// Windows a (uid 1001, the user's app), b (1001), l (500, the lock

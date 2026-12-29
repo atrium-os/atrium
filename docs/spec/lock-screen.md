@@ -48,8 +48,13 @@ follows that file the way `set_lock` follows the lock file, each frame and at on
 - **Windows.** A window whose owner's uid the launch registry gives to somebody else is off screen, by the same
   mechanism as under the lock: apps, the bar, the dock and the notifications alike, and also one that opens while
   its person is away. With nobody in the file (the login screen) that is every person's windows. The login screen
-  belongs to nobody, nor does a uid that is not in the registry (a trusted sheet, a system service). Without a
-  seat file there is no session layer and no rule. A registry that can't be read keeps what was known.
+  and the system's accounts (uids below 1000 and above 65000: a trusted sheet, a system service) belong to
+  nobody and are shown. A uid from 1000 to 65000 that the registry doesn't list runs for the person whose own
+  account it is; one that is no account's, or that the registry lists for two people, is hidden and logged once.
+- **What is missing.** A seat file that is gone or can't be read is the login screen. Only where ostiarius never
+  opened a login screen (the registry has no `_login` session line) is there no session layer and no rule. A
+  registry that can't be read any more keeps what was known; one that never could hides every window but the
+  system's.
 - **Window managers.** Ostiarius ends the one of a person who leaves the seat ([ostiarius-privsep.md](ostiarius-privsep.md)).
   frescod doesn't rely on that: the one of somebody who is away hears no key,
   pointer or window event of the one in front, and frescod refuses what it asks for (a layout, a picture of the

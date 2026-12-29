@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 mod popup;
 mod lock;
-pub use lock::Seat;
+pub use lock::{Seat, Whose};
 pub use popup::place as place_popup;
 pub use popup::HOSTED_LABEL_GAP;
 

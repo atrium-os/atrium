@@ -37,14 +37,14 @@ impl RegistryCache {
     }
 }
 
-/// Whether `uid` runs for another person than `me` does. The sockets are at
+/// Whether `uid` runs for another person than `me` does, or is listed for two. The sockets are at
 /// the same paths for everybody, so with several people signed in a program
 /// of one who is away finds the window manager of the one in front there.
 /// Its connection is closed without a word: a refusal would stand, and its
 /// own is there again when its person is back.
 pub fn anothers(registry: &portcullis_peer::AppRegistry, me: u32, uid: u32) -> bool {
     let person = |u| registry.resolve(u).map(|(p, _)| p);
-    matches!((person(me), person(uid)), (Some(a), Some(b)) if a != b)
+    registry.disputed(uid) || matches!((person(me), person(uid)), (Some(a), Some(b)) if a != b)
 }
 
 /// Connections being served, in all and per uid; a [`Slot`] gives its
@@ -96,6 +96,8 @@ mod tests {
     fn another_persons_programs_are_told_apart() {
         let r = portcullis_peer::AppRegistry::parse("50001 ana org.atrium.forum-wm session\n50002 ana org.x.mail\n50003 ben org.x.mail\n");
         assert!(anothers(&r, 50001, 50003));
+        let two = portcullis_peer::AppRegistry::parse("50001 ana org.atrium.forum-wm session\n50002 ben org.x.mail\n50002 ana org.x.mail\n");
+        assert!(anothers(&two, 50001, 50002), "listed for two people, it is neither's");
         assert!(!anothers(&r, 50001, 50002) && !anothers(&r, 50001, 50001));
         assert!(!anothers(&r, 50001, 0), "a uid the registry doesn't know is each server's to judge");
         assert!(!anothers(&r, 1001, 50003), "run by hand, forum-wm is nobody's");
