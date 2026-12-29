@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use atrium_gpu::amd::Gpu;
 use atrium_gpu_app::session::{amd::AmdBackend, Arch, Error, Rdna4, Session};
@@ -59,17 +59,16 @@ const _: () = assert!(fresco_split::gpu::MAX_BUFFER_BYTES as u64 == atrium_gpu_a
 
 static CONTEXTS: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
 
-/// frescod's device fd for app contexts, opened on first use.
-fn device() -> Option<&'static Gpu> {
-    static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-    GPU.get_or_init(|| match Gpu::open() {
+/// Mint a per-caller-UID GPU client descriptor from `atrium-gpu-brokerd`
+/// (`OP_MINT_F6_CLIENT`; `frescod` has no raw `/dev/atrium-gpu0` in its jail).
+fn mint_client_device(uid: u32) -> Option<Gpu> {
+    match crate::broker_client::mint_f6_client(uid) {
         Ok(g) => Some(g),
         Err(e) => {
-            eprintln!("frescod: GPU channel: no GPU ({e}); every context will be refused");
+            eprintln!("frescod: GPU channel: broker mint for uid {uid} failed ({e}); refusing context");
             None
         }
-    })
-    .as_ref()
+    }
 }
 
 static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -207,7 +206,7 @@ fn work_index(r: &atrium_gpu_app::Refusal) -> u32 {
 
 /// One context; returns why it ended.
 fn context(c: &Chan, conn: u64, uid: u32, accounting: bool) -> String {
-    let Some(gpu) = device() else {
+    let Some(gpu) = mint_client_device(uid) else {
         refuse(c, reason::DEVICE, 0);
         return "no GPU".into();
     };
@@ -221,7 +220,7 @@ fn context(c: &Chan, conn: u64, uid: u32, accounting: bool) -> String {
             return format!("no app-path architecture for this GPU (ISA family {other:?})");
         }
     }
-    let session = AmdBackend::new(gpu, WAIT_MS).and_then(|backend| {
+    let session = AmdBackend::new(&gpu, WAIT_MS).and_then(|backend| {
         let vm_fd = backend.vm_fd();
         Ok((Session::<Rdna4, _>::new(backend)?, vm_fd))
     });
@@ -313,7 +312,7 @@ fn context(c: &Chan, conn: u64, uid: u32, accounting: bool) -> String {
     }
 }
 
-type Ctx = Session<Rdna4, AmdBackend>;
+type Ctx<'a> = Session<Rdna4, AmdBackend<'a>>;
 
 /// `bytes` at `offset` of a slot of `len`, or a range error.
 fn span(len: usize, offset: u32, bytes: u32) -> Result<std::ops::Range<usize>, Error> {
@@ -326,7 +325,7 @@ fn span(len: usize, offset: u32, bytes: u32) -> Result<std::ops::Range<usize>, E
 
 /// Serve one request: the reply, if it has one, and the fd it carries.
 fn serve_one(
-    s: &mut Ctx,
+    s: &mut Ctx<'_>,
     upload: &Shm,
     work: &Shm,
     staging: &mut HashMap<u32, Staging>,

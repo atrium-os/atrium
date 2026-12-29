@@ -10,7 +10,7 @@
  * client node itself (root or the compositor's jail) is not charged.
  */
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kpi::prelude::*;
 use kpi::sync::arc::Arc;
 
@@ -59,6 +59,11 @@ pub struct Account {
     /// person's uid (`NO_UID` when the broker gave none).
     pub blame: i32,
     pub uid: u32,
+    /// True iff minted with ATRIUM_GPU_CLIENT_COMPOSITOR after compositor_lease verification.
+    pub is_compositor: AtomicBool,
+    /// Turn-managed scheduling priority tier (0=LOW, 1=NORMAL, 2=HIGH) and weight (1..=10000).
+    pub sched_prio: AtomicU32,
+    pub sched_weight: AtomicU32,
     /// Minted fds open on it; with none and nothing charged, its table entry
     /// may be reused.
     pub mints: AtomicU32,
@@ -74,6 +79,9 @@ impl Account {
             max: [max.bytes, max.queues, max.vms, max.objs].map(AtomicU64::new),
             blame,
             uid,
+            is_compositor: AtomicBool::new(false),
+            sched_prio: AtomicU32::new(1),
+            sched_weight: AtomicU32::new(100),
             mints: AtomicU32::new(0),
         }
     }
@@ -87,6 +95,32 @@ impl Account {
                 m.fetch_min(v, Ordering::AcqRel);
             }
         }
+    }
+
+    /// Update limits from a privileged control-node `SET_QUOTA` (0 leaves a field unchanged).
+    pub fn set_limits(&self, asked: Cost) {
+        for (m, v) in self.max.iter().zip([asked.bytes, asked.queues, asked.vms, asked.objs]) {
+            if v != 0 {
+                m.store(v, Ordering::Release);
+            }
+        }
+    }
+
+    /// Snapshot current usage and limits.
+    pub fn usage_and_limits(&self) -> (Cost, Cost) {
+        let used = Cost {
+            bytes: self.used[0].load(Ordering::Acquire),
+            queues: self.used[1].load(Ordering::Acquire),
+            vms: self.used[2].load(Ordering::Acquire),
+            objs: self.used[3].load(Ordering::Acquire),
+        };
+        let max = Cost {
+            bytes: self.max[0].load(Ordering::Acquire),
+            queues: self.max[1].load(Ordering::Acquire),
+            vms: self.max[2].load(Ordering::Acquire),
+            objs: self.max[3].load(Ordering::Acquire),
+        };
+        (used, max)
     }
 
     /// Nothing open or charged on it.

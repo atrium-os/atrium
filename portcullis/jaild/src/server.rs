@@ -3188,6 +3188,7 @@ fn handle_jail_snapshot(state: &PersistentState) -> Response {
         .iter()
         .map(|j| JailSnapshotEntry {
             jail_name: j.name.clone(),
+            jid: j.jid,
             jail_gen: j.jail_gen,
             uid: j.uid,
             class: j.class.clone(),

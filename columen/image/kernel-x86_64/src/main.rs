@@ -2912,6 +2912,10 @@ mod sweep {
         serial: &mut Serial<Io>,
         time: impl Fn() -> u64,
     ) -> bool {
+        if let Err(broken) = shared.booted.kernel.sweep_runs() {
+            say(broken, serial);
+            return false;
+        }
         shared.sweeps.entries = shared.sweeps.entries.wrapping_add(1);
         if !shared.sweeps.entries.is_multiple_of(EACH) {
             return true;

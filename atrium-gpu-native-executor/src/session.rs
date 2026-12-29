@@ -48,10 +48,13 @@ pub struct SessionContext<'a> {
     /// Whether to emit the `isa-cache:` line to stderr on session exit.
     pub log_cache_stats: bool,
     /// Optional per-boot 32-byte HMAC-SHA256 key shared with `atrium-shader-compile`
-    /// to authenticate wire-relayed `ShaderRef::Compiled` binaries.
+    /// to authenticate wire-relayed `ShaderRef::Compiled` / `CompiledGen` binaries.
     pub attestation_key: Option<&'a [u8; ATTESTATION_KEY_BYTES]>,
+    /// Generation counter for `attestation_key` (`0` = legacy 32-byte key memfd;
+    /// `>= 1` = generation-tagged 40-byte memfd minted by `gpu-brokerd`).
+    pub attestation_key_gen: u64,
     /// When `true` (always on `--backend gpu`), reject any `ShaderRef::Compiled`
-    /// if `attestation_key` is absent or verification fails.
+    /// or `CompiledGen` if `attestation_key` is absent or verification fails.
     pub require_attestation: bool,
 }
 
@@ -161,7 +164,9 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
             }
         };
 
-        // 5. Strict state-machine validation.
+        // 5. Strict state-machine validation (capture prev_max_pipeline_id for
+        //    non-fatal rollback if LoadCompiledPipeline hits ERR_HMAC_GENERATION_STALE).
+        let prev_max_pipeline_id = validator.max_pipeline_id();
         if let Err(e) = validator.validate(&req) {
             return fail_and_close(writer, 2, &e.to_string());
         }
@@ -262,15 +267,27 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                 }
             }
             Request::LoadCompiledPipeline { id, desc } => {
-                let resolved = match resolve_and_validate_pipeline(
+                let resolved = match resolve_and_validate_pipeline_gen(
                     *desc,
                     ctx.aot,
                     ctx.cache,
                     target,
                     ctx.attestation_key,
+                    ctx.attestation_key_gen,
                     ctx.require_attestation,
                 ) {
                     Ok(r) => r,
+                    Err(e) if e.is_hmac_generation_stale() => {
+                        validator.rollback_pipeline(id, prev_max_pipeline_id);
+                        let resp = Response::Error {
+                            code: e.code,
+                            message: truncate_utf8(&e.message, MAX_STRING_BYTES),
+                        };
+                        if let Err(we) = send_response(writer, &resp) {
+                            return SessionOutcome::Poisoned(format!("write stale-gen reply failed: {we}"));
+                        }
+                        continue;
+                    }
                     Err(e) => {
                         return fail_and_close(writer, e.code, &e.message);
                     }
@@ -450,6 +467,30 @@ pub fn resolve_and_validate_pipeline(
     attestation_key: Option<&[u8; ATTESTATION_KEY_BYTES]>,
     require_attestation: bool,
 ) -> Result<ResolvedPipeline, BackendError> {
+    resolve_and_validate_pipeline_gen(
+        desc,
+        aot,
+        cache,
+        expected_target,
+        attestation_key,
+        0,
+        require_attestation,
+    )
+}
+
+/// Generation-aware variant of [`resolve_and_validate_pipeline`]: when a
+/// `ShaderRef::CompiledGen` arrives with a non-matching `key_gen`, returns
+/// non-fatal [`BackendError::hmac_generation_stale`] (`ERR_HMAC_GENERATION_STALE`)
+/// before failing HMAC verification so a live session can reconnect cleanly.
+pub fn resolve_and_validate_pipeline_gen(
+    desc: atrium_gpu_native_proto::PipelineCreateDesc,
+    aot: Option<&AotArchive>,
+    cache: &ExecutorShaderCache,
+    expected_target: ShaderTarget,
+    attestation_key: Option<&[u8; ATTESTATION_KEY_BYTES]>,
+    attestation_key_gen: u64,
+    require_attestation: bool,
+) -> Result<ResolvedPipeline, BackendError> {
     let vs = resolve_shader_ref(
         &desc.vertex,
         ShaderStage::Vertex,
@@ -457,6 +498,7 @@ pub fn resolve_and_validate_pipeline(
         cache,
         expected_target,
         attestation_key,
+        attestation_key_gen,
         require_attestation,
     )?;
     let fs = match &desc.fragment {
@@ -467,6 +509,7 @@ pub fn resolve_and_validate_pipeline(
             cache,
             expected_target,
             attestation_key,
+            attestation_key_gen,
             require_attestation,
         )?),
         None => None,
@@ -503,6 +546,7 @@ fn resolve_shader_ref(
     cache: &ExecutorShaderCache,
     expected_target: ShaderTarget,
     attestation_key: Option<&[u8; ATTESTATION_KEY_BYTES]>,
+    attestation_key_gen: u64,
     require_attestation: bool,
 ) -> Result<CompiledShader, BackendError> {
     match sref {
@@ -527,9 +571,48 @@ fn resolve_shader_ref(
             }
             match attestation_key {
                 Some(key) => {
+                    if attestation_key_gen != 0 {
+                        return Err(BackendError::hmac_generation_stale(format!(
+                            "untagged compiled shader cannot verify against key_gen={attestation_key_gen}; reconnect session"
+                        )));
+                    }
                     cs.verify_attestation(key).map_err(|_| {
                         BackendError::invalid(
                             "compiled shader failed per-boot HMAC-SHA256 attestation",
+                        )
+                    })?;
+                }
+                None if require_attestation => {
+                    return Err(BackendError::invalid(
+                        "compiled shader rejected: no per-boot attestation key configured",
+                    ));
+                }
+                None => {}
+            }
+            let resolved = cache.lookup_or_store_compiled(cs, expected_target);
+            if resolved.manifest.stage != expected_stage || resolved.manifest != cs.manifest {
+                return Err(BackendError::invalid(
+                    "cached shader manifest disagreed with validated wire shader",
+                ));
+            }
+            Ok(resolved)
+        }
+        ShaderRef::CompiledGen { key_gen, shader: cs } => {
+            cs.validate(Some(expected_target))
+                .map_err(|e| BackendError::invalid(e.to_string()))?;
+            if cs.manifest.stage != expected_stage {
+                return Err(BackendError::invalid("compiled shader stage mismatch"));
+            }
+            match attestation_key {
+                Some(key) => {
+                    if *key_gen != attestation_key_gen {
+                        return Err(BackendError::hmac_generation_stale(format!(
+                            "shader HMAC key generation stale (shader key_gen={key_gen}, executor key_gen={attestation_key_gen}); reconnect session"
+                        )));
+                    }
+                    cs.verify_attestation_with_gen(key, *key_gen).map_err(|_| {
+                        BackendError::invalid(
+                            "compiled shader failed generation-bound HMAC-SHA256 attestation",
                         )
                     })?;
                 }

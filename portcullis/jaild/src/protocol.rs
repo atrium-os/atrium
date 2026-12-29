@@ -411,6 +411,8 @@ pub struct GameModeNetQosRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct JailSnapshotEntry {
     pub jail_name: String,
+    #[serde(default)]
+    pub jid: i32,
     pub jail_gen: u64,
     pub uid: u32,
     #[serde(default)]

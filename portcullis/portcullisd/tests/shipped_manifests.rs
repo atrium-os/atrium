@@ -42,6 +42,7 @@ const MANIFEST_DIRS: &[&str] = &[
     "arca/arcad/etc/services.d",
     "arca/arca-ssh-agent/etc/services.d",
     "horreum/etc/services.d",
+    "gpu-brokerd/etc/services.d",
 ];
 
 #[test]
@@ -102,29 +103,31 @@ fn lyrad_manifest_passes_the_shipped_policy_and_owns_the_audio_ruleset() {
     assert_eq!((pin.jail_name.as_str(), pin.uid), ("atrium-lyrad", 65016));
 }
 
-/// The GPU broker's manifest (ludus.md §9.12) passes the shipped policy on its
-/// own ruleset (38), which is pinned to it; a service under another name or
-/// uid that asks for that ruleset is refused; and no other ruleset in the
-/// shipped devfs rules shows the GPU's control node, by name or by a pattern.
+/// The GPU broker's manifest (docs/spec/gpu-brokerd.md) passes the shipped
+/// policy on its own ruleset (38), which is pinned to it; a service under
+/// another name or uid that asks for that ruleset is refused; no other ruleset
+/// shows any GPU control node; and `atrium_display=23` exposes neither raw
+/// `/dev/atrium-gpu0` nor `/dev/atrium-gpu0sched`.
 #[test]
 fn the_gpu_control_node_is_shown_to_the_gpu_broker_alone() {
     let p = policy();
-    let out = load_dir(&repo().join("aqueduct-gpu-host/etc/services.d")).expect("read aqueduct-gpu-host/etc/services.d");
+    let out = load_dir(&repo().join("gpu-brokerd/etc/services.d")).expect("read gpu-brokerd/etc/services.d");
     assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
-    let m = out.manifests.iter().find(|m| m.name == "atrium-aqueduct-gpu").expect("atrium-aqueduct-gpu manifest");
+    let m = out.manifests.iter().find(|m| m.name == "atrium-gpu-broker").expect("atrium-gpu-broker manifest");
     let req = m.to_create_request().unwrap();
     if let Err(e) = validate_create(&req, &p) {
-        panic!("atrium-aqueduct-gpu: jaild would refuse it: {e:?}");
+        panic!("atrium-gpu-broker: jaild would refuse it: {e:?}");
     }
     assert_eq!(req.devfs_ruleset, 38);
     assert_eq!(m.exec.as_ref().map(|e| (e.uid, e.gid)), Some((65014, 65014)), "the broker never runs as root");
     let pin = p.devfs_rulesets.pin(38).expect("ruleset 38 is pinned");
     assert_eq!((pin.jail_name.as_str(), pin.exec_path.as_str(), pin.uid),
-               ("atrium-aqueduct-gpu", "/usr/local/bin/atrium-aqueduct-gpu", 65014));
+               ("atrium-gpu-broker", "/usr/local/bin/atrium-gpu-brokerd", 65014));
     assert!(!pin.name_prefix, "one jail, not a family of them");
+    assert!(pin.leases.iter().any(|l| l.contains("broker_lease")));
 
     let mut other = req.clone();
-    other.name = "atrium-aqueduct-gpu-2".into();
+    other.name = "atrium-gpu-broker-2".into();
     assert!(validate_create(&other, &p).is_err(), "another jail name got the broker's ruleset");
     let mut root = req.clone();
     if let Some(exec) = root.exec.as_mut() {
@@ -135,6 +138,7 @@ fn the_gpu_control_node_is_shown_to_the_gpu_broker_alone() {
     let rules = std::fs::read_to_string(repo().join("etc/atrium.devfs.rules")).expect("etc/atrium.devfs.rules");
     let mut section = String::new();
     let mut shown_in = Vec::new();
+    let mut display_gpu_nodes = Vec::new();
     for line in rules.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(name) = line.strip_prefix('[') {
             section = name.trim_end_matches(']').to_string();
@@ -145,9 +149,16 @@ fn the_gpu_control_node_is_shown_to_the_gpu_broker_alone() {
         if devfs_pattern_matches(pattern, "atrium-gpu0ctl") {
             shown_in.push(section.clone());
         }
+        if section == "atrium_display=23"
+            && (devfs_pattern_matches(pattern, "atrium-gpu0")
+                || devfs_pattern_matches(pattern, "atrium-gpu0sched"))
+        {
+            display_gpu_nodes.push(pattern.to_string());
+        }
     }
     shown_in.dedup();
     assert_eq!(shown_in, ["atrium_gpu_broker=38"], "rulesets whose rules reach /dev/atrium-gpu0ctl");
+    assert!(display_gpu_nodes.is_empty(), "atrium_display=23 must not expose raw gpu or gpuNsched nodes: {display_gpu_nodes:?}");
 }
 
 /// Whether a devfs rule's path pattern (`*`, `?`; no classes are used in the

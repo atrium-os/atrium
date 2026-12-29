@@ -132,6 +132,10 @@ pub struct Queue {
     prio_tier: AtomicU32,
     /// Current scheduling weight (`1..=10000`, default 100).
     weight: AtomicU32,
+    /// True iff this queue was created at `PRIORITY_CRITICAL`.
+    is_critical: bool,
+    /// True iff this queue's VM belongs to a compositor-leased client.
+    is_compositor: bool,
     /// A user-mode queue's pager object; leaked with the VM if the hardware kept the queue.
     map: ManuallyDrop<Option<VmObject<UqMap>>>,
     /// The live-queue charge against the creating uid (quota.rs); kept if the hardware kept
@@ -205,12 +209,15 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         return Err(EINVAL);
     }
     let user_mode = sys::ATRIUM_GPU_QUEUE_FLAG_USER_MODE as u32;
-    let privileged = unsafe { sys::amd_rs_priv_driver() } == 0;
-    let (tier, long_running) =
-        resolve_create_priority(a.priority, a.flags, privileged).map_err(ErrCode::from)?;
-    let user = a.flags & user_mode != 0;
     // SAFETY: the kernel holds vm_fp for the duration of its fo_ioctl.
     let vm = unsafe { FileRef::<Vm>::from_file(vm_fp)? };
+    let dev = vm.dev();
+    let privileged = unsafe { sys::amd_rs_priv_driver() } == 0;
+    let compositor_ok = vm.is_compositor && dev.compositor_lease_check_cur().is_ok();
+    let (tier, long_running) =
+        resolve_create_priority(a.priority, a.flags, privileged || compositor_ok)
+            .map_err(ErrCode::from)?;
+    let user = a.flags & user_mode != 0;
     if user {
         let allowed = if vm.minted {
             vm.allow_user_queues
@@ -221,7 +228,6 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
             return Err(EPERM);
         }
     }
-    let dev = vm.dev();
     let si = unsafe { sys::amd_rs_is_si(dev.raw()) } != 0;
     // GFX queues: kernel mode on both (gpusim's GFX queue; silicon's MES gfx user queues,
     // stage 7a). User-mode gfx queues are not there yet.
@@ -278,6 +284,8 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         m.handle().slot.store(slot, Ordering::Relaxed);
     }
     // From here the Box owns the queue: on any failure its drop takes it off the GPU.
+    let is_compositor = vm.is_compositor;
+    let is_critical = tier == PriorityTier::Critical;
     let mut q: Box<Queue> =
         Box::new(
             Queue {
@@ -289,6 +297,8 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
                 sim_seq: AtomicU64::new(0),
                 prio_tier: AtomicU32::new(tier.as_u32()),
                 weight: AtomicU32::new(weight),
+                is_critical,
+                is_compositor,
                 map: ManuallyDrop::new(map),
                 charge: charged.take(),
                 cwsr_charge: Mutex::new(None),
@@ -429,6 +439,14 @@ impl Queue {
     /// QUEUE_SUBMIT.
     fn submit(&self, a: &mut sys::atrium_gpu_queue_submit) -> Result<()> {
         const MAX_DEPS: usize = 16;
+        if self.is_critical {
+            // SAFETY: plain cred check on curthread.
+            let privileged = unsafe { sys::amd_rs_priv_driver() } == 0;
+            let compositor_ok = self.is_compositor && self.dev.compositor_lease_check_cur().is_ok();
+            if !privileged && !compositor_ok {
+                return Err(EPERM);
+            }
+        }
         if a.struct_size as usize != size_of::<sys::atrium_gpu_queue_submit>() || a.flags != 0 || a._pad2 != 0 {
             return Err(EINVAL);
         }

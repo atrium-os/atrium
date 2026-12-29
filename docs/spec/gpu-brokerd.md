@@ -1,9 +1,8 @@
 # `gpu-brokerd` — Standalone GPU Control-Plane & Federation Broker (Stage 2a)
 
-> **Status:** Proposed specification — **Rev. 3** (2026-12-29; adversarial review + re-review findings **B1–B5, H1–H6, M1–M4, L1–L2, R2-H1, R2-M1** all closed; **Ready for sign-off**).
+> **Status:** **ACCEPTED (2026-12-29, Shankar — Rev. 3; Q1–Q3 approved as recommended).** Adversarial review + re-review findings **B1–B5, H1–H6, M1–M4, L1–L2, R2-H1, R2-M1** all closed. Implementation in progress (Steps 2a.1–2a.4 + Gates B1–B5).
 > **Decision lineage:** Implements Decision **D5** of [`docs/design/native-graphics-compute-stack.md`](../design/native-graphics-compute-stack.md) §2.1 & §7. Prerequisite **Stage 1.3** cleared on AMD RDNA2 silicon (`gfx1036`, `0ba4c75` / `d9cb4df`, `8/8 PASS`, native ratio `0.2785×`).
 > **Normative companions:** [`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) (§4.1, §7, §10), [`gpu-security-model.md`](gpu-security-model.md), [`gpu-placement.md`](gpu-placement.md), [`game-mode.md`](game-mode.md) (§2, §6, §8), [`atrium-memory-pressure.md`](atrium-memory-pressure.md), [`atrium-power-posture.md`](atrium-power-posture.md), [`gpu-power-management.md`](gpu-power-management.md), [`gpu-arbitration.md`](gpu-arbitration.md), [`fresco-recovery.md`](fresco-recovery.md).
-> **Implementation guard:** Do not create `gpu-brokerd/` or change `etc/services.d/` / `etc/jaild.policy.toml` / kernel control-node leases until Shankar signs off on this spec.
 
 ---
 
@@ -477,3 +476,30 @@ All findings from the adversarial spec audit and re-review against live reposito
 - **H1–H6:** Aligned wire-vs-disk HMAC semantics + `ERR_HMAC_GENERATION_STALE` reconnect (§2.4, §5.2.3, §10 Q2); fixed `!DFLAG_PASSABLE` → per-ioctl `(pr_name, cr_uid, cr_ruid)` + `uqueue.rs` `PRIO_CRITICAL` + `allprison_lock`/`PRISON_STATE_ALIVE` (§2.3, §4.1); replaced invented `DOOR_ADD`/`DOOR_RESYNC` with real `portcullis-doors` `Request::Doors`, pre-bound `[[sockets]]`, `failure_budget_secs`, and scoped watchdog ping (§3.1, §5.2, §5.3); fixed `memfed` APU decoupling to prevent `rctl memoryuse:sigkill` false OOM + added `_memoryd` uid `50090` (§2.2, §6.2); separated non-blocking `kqueue` reactor from `<= 16`-thread launch pool (§5.3, §7); fixed per-user `/var/db/atrium/<user>/gpu-policy.toml` + `opifexd` root-refusal alignment + persona cache hash + fail-closed partial 1..3-byte peek timeout (§2.4, §6.3, §6.4, §7).
 - **M1–M4 & L1–L2:** Clamped `FocusLease.ttl_ms` to `[5_000, 10_000]` (§6.1, §7); kept canonical `/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock` door path & listed `rw_paths` (§2.1, §2.2); generalized `atrium-gpu[0-9]*ctl` & units `0..=3` (§2.1, §2.3); moved manifest to unallocated `34-atrium-gpu-brokerd.toml` (§2.1, §3.1); added `GPU_MAX_DOORS = 256` (§2.1, §7) and removed hardcoded `57/57` count in Gate B5 (§9).
 - **Re-review R2-H1 & R2-M1:** Removed hard `after = ["atrium-gpu-broker"]` from `40-atrium-frescod.toml` so `boot_graph.rs` never places `frescod` into `State::Held` if `gpu-brokerd` fails at boot (§2.1, §3.1, §8 Step 2a.3); allocated dedicated `ATRIUM_GPU_IOC_VRAM_EVICT_JAIL` (`'A', 99`, 40 B) instead of mutating FreeBSD's `_IOWR('A', 95)` command number (§2.3, §6.2, §8 Step 2a.1). All 19 findings closed; reviewer verdict: **APPROVE**.
+
+---
+
+## 12. Stage 2a As-Built Status (2026-12-29)
+
+All four implementation steps (2a.1–2a.4) are built and host-verified under **Gate B1 (`scripts/gpu-brokerd-host-check.sh`: 11/11 PASS, 0 failures)**:
+
+- **Kernel (`atrium-gpu-amd/` RDNA4 + `atrium-gpu-amd/rdna2/` RDNA2):**
+  - Host-only `broker_lease` and `compositor_lease` sysctls (`dev.atrium_gpu_amd.<N>.*`, `dev.atrium_gpu_amd_rdna2.<N>.*`) enforced fail-closed per ioctl against `(pr_name, cr_uid, cr_ruid)` (no `may_mint` bypass once `broker_lease` is configured).
+  - `ATRIUM_GPU_CLIENT_COMPOSITOR` (`0x8`) validated under `allprison_lock` (`PRISON_STATE_ALIVE`); `QUEUE_CREATE(CRITICAL)` and `QUEUE_SUBMIT` require compositor ownership + active `compositor_lease`.
+  - New control ioctls `'A', 97` (`SCHED_JAIL`, 24 B), `'A', 98` (`ENUM_USAGE`, 24 B + 56 B batched 16-entry stack copyout), and `'A', 99` (`VRAM_EVICT_JAIL`, 40 B) added alongside preserved `'A', 95` (`VRAM_EVICT`, 32 B); `/dev/atrium-gpuNsched` retired (`Q3`).
+  - Device-scoped `SCHED_JAIL` leases (`DevState::sched_leases` swept by `amd_rs_watchdog` on RDNA4; `Fe::sched_leases` swept every 100 ms by `rdna2_rs_fe_service` on RDNA2) auto-revert on TTL expiry even if `gpu-brokerd` is `SIGSTOP`-hung.
+  - **RDNA2 scheduler dispatch hook-up note (M4):** On RDNA2 (`atrium-gpu-amd/rdna2/`), `SCHED_JAIL` and `RESP_LEASE` persist per-jail `sched_weight` / `sched_prio` and `resp_lease_until_ns` in `Fe` state with automatic 100 ms TTL expiry, ready for the shared graphics-queue turn scheduler (`rdna2-shared-gfx-queue.md`) to consume once multi-account graphics turns are enabled on silicon.
+- **Control-plane daemon (`gpu-brokerd/` + `portcullis/`):**
+  - Standalone `atrium-gpu-brokerd` (`gpu-brokerd/etc/services.d/34-atrium-gpu-brokerd.toml`, UID `65014` `_gpu-broker`, `0` compiler/Vulkan/renderer crates, `licence-audit.py` `86` crate versions / `0` failing, `x86_64-unknown-freebsd` + `aarch64-unknown-freebsd` cross-checks clean, `14/14` unit/fuzz/reactor tests PASS).
+  - Non-blocking `poll` control reactor (`compositor.sock`, `moderamen.sock`, `memfed.sock`, `status.sock`) servicing existing sockets before listener accepts (rapid compositor reconnect safe), non-blocking incremental rx framing on `status.sock` with root/watchdog exemption from `MAX_STATUS_SUBSCRIBERS = 32` and per-UID cap `4`, bounded `<= 16`-thread `LaunchPool`, independent sealed 40-byte CSPRNG `memfd` per worker (`Q2`), canonical `02770` persona-isolated cache directories, and `ENUM_USAGE` crash/ban reconciliation.
+  - `portcullisd` `ServiceSnapshotEntry` + `jid` on `InstanceSnapshotEntry`, `portcullis-doors` `open_all_with_meta`, and supervisor `watchdog_interval_secs`/`watchdog_misses`/`watchdog_socket` (`OP_WATCHDOG_PING = 0xFFFF` -> `OP_WATCHDOG_PONG = 0xFFFE`).
+- **Cutover & OS federation (`frescod`, `moderamen`, `memfed`, `memoryd`, `opifex`, `aqueduct-gpu-host`):**
+  - All five clients and Gate B2–B4 scripts speak canonical `AGBP` v1 (`0x0101`/`0x0102`/`0x0104`, `0x0201`/`0x0202`, `0x0301`/`0x0302`/`0x0304`, `0x0401`/`0x0403`, `0x0001`/`0x0002`, `0xFFFF`/`0xFFFE`).
+  - `[atrium_display=23]` stripped of both `atrium-gpu0` and `atrium-gpu0sched` with `atrium-bootfb0` unhidden; `[atrium_gpu_broker=38]` exposes `atrium-gpu[0-9]*ctl`; `40-atrium-frescod.toml` retains no hard `after = ["atrium-gpu-broker"]` (R2-H1); `frescod` retries `compositor.sock` over a bounded 1.5 s backoff before falling back to `BootFb`.
+  - `aqueduct-gpu-host --transport broker` retired (`--transport stdin` retained for Road 2 workers); `atrium-shader-compile` / `atrium-gpu-native-proto` / `atrium-gpu-native-executor` / `ludus-render` implement 40-byte `(key || key_gen)` and non-fatal `ERR_HMAC_GENERATION_STALE = 5`.
+- **Remaining silicon/VM verification (Gates B2–B5):**
+  - Run against a booted FreeBSD guest / RDNA2 iGPU host (`girivs-ubuntu`) once the kernel modules and new `atrium-gpu-brokerd` / cutover daemons are staged:
+    - Gate B2: `sh scripts/gpu-brokerd-boot-vm-check.sh`
+    - Gate B3: `sh scripts/gpu-brokerd-crash-vm-check.sh`
+    - Gates B4–B5: `sh scripts/gpu-brokerd-federation-vm-check.sh` + Stage 1 Gates 1.2/1.3 (`scripts/ludus-jail-gate.sh` & native vs. Vulkan RDNA2 parity).
+

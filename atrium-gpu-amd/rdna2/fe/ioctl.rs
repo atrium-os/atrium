@@ -18,14 +18,18 @@ use super::vm::{self, BoFile, Vm};
 use super::{Dev, ObjCount, sys};
 use core::ffi::{c_int, c_void, CStr};
 use core::mem::size_of;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kpi::bindings::{self, caddr_t, cdev, file, thread, u_long, ucred};
 use kpi::boxed::Box;
+use kpi::cdev::{CdevPriv, set_cdevpriv, with_cdevpriv};
 use kpi::file::{self as kfile, FileRef};
 use kpi::kobj::AsCType;
 use kpi::prelude::*;
 use kpi::sync::arc::Arc;
-use kpi::sync::sx::sx_xlock;
+use kpi::sync::sx::{SxLock, sx_init, sx_xlock};
 use kpi::usercopy::{AsBytes, FromBytes, IoctlData, UserSlice};
+use kpi::ErrCode;
 
 /// The ioctl argument structs: plain integers with no padding, so any bytes are a valid
 /// value and a copy back out leaks nothing. The sizes are the ABI's, checked at build time.
@@ -55,8 +59,97 @@ abi_structs! {
     atrium_gpu_queue_create = 24;
     atrium_gpu_queue_submit = 64;
     atrium_gpu_syncobj_point = 16;
+    atrium_gpu_quota = 40;
     atrium_gpu_client_open = 64;
+    atrium_gpu_set_quota = 48;
+    atrium_gpu_query_usage = 88;
+    atrium_gpu_resp_lease = 16;
+    atrium_gpu_sched_jail = 24;
+    atrium_gpu_usage_entry = 56;
+    atrium_gpu_enum_usage = 24;
+    atrium_gpu_vram_evict_jail = 40;
     atrium_gpu_bo_import_share = 16;
+}
+
+static NEXT_LEASE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Per-open `cdevpriv` on RDNA2 `/dev/atrium-gpuNctl` holding transient
+/// responsiveness and per-jail scheduling leases that revert on close
+/// (`SIGKILL`) or 100 ms service-task TTL expiry (`SIGSTOP`).
+pub struct BrokerPriv {
+    dev: Dev,
+    lease_id: u64,
+}
+
+// SAFETY: `dev` is synchronized by driver locks.
+unsafe impl Send for BrokerPriv {}
+unsafe impl Sync for BrokerPriv {}
+// SAFETY: `rdna2_rs_ctl_open` is the only d_open for the control node and installs `BrokerPriv`.
+unsafe impl CdevPriv for BrokerPriv {}
+
+impl BrokerPriv {
+    fn new_boxed(dev: Dev, lease_id: u64) -> Box<Self> {
+        Box::new(BrokerPriv { dev, lease_id }, M_WAITOK)
+    }
+}
+
+/// Sweep expired `SCHED_JAIL` leases from `rdna2_rs_fe_service` (100 ms tick; B3).
+pub fn sweep_expired_sched_leases(dev: Dev) {
+    // SAFETY: plain monotonic uptime query.
+    let now_ns = unsafe { sys::rdna2_fe_monotonic_ns() };
+    let mut expired = [0i32; super::MAX_SCHED_JAIL_LEASES];
+    let mut n_expired = 0usize;
+    {
+        let mut leases = sx_xlock(&dev.fe().sched_leases);
+        for slot in leases.iter_mut() {
+            if let Some((jid, _owner, exp)) = *slot {
+                if now_ns >= exp {
+                    expired[n_expired] = jid;
+                    n_expired += 1;
+                    *slot = None;
+                }
+            }
+        }
+    }
+    if n_expired > 0 {
+        let accts = sx_xlock(&dev.fe().accounts);
+        for &jid in &expired[..n_expired] {
+            if let Some((_, a)) = accts.iter().flatten().find(|(j, _)| *j == jid) {
+                a.sched_prio.store(1, Ordering::Release);
+                a.sched_weight.store(100, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Drop for BrokerPriv {
+    fn drop(&mut self) {
+        // SAFETY: releases only this open's lease id under hq_mtx.
+        unsafe { sys::rdna2_fe_resp_lease_release(self.dev.raw(), self.lease_id) };
+        let mut owned = [0i32; super::MAX_SCHED_JAIL_LEASES];
+        let mut n_owned = 0usize;
+        {
+            let mut leases = sx_xlock(&self.dev.fe().sched_leases);
+            for slot in leases.iter_mut() {
+                if let Some((jid, owner, _)) = *slot {
+                    if owner == self.lease_id {
+                        owned[n_owned] = jid;
+                        n_owned += 1;
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        if n_owned > 0 {
+            let accts = sx_xlock(&self.dev.fe().accounts);
+            for &jid in &owned[..n_owned] {
+                if let Some((_, a)) = accts.iter().flatten().find(|(j, _)| *j == jid) {
+                    a.sched_prio.store(1, Ordering::Release);
+                    a.sched_weight.store(100, Ordering::Release);
+                }
+            }
+        }
+    }
 }
 
 /// Read the argument, run `f` on it, write it back (for IOC_OUT commands the kernel then
@@ -163,6 +256,28 @@ unsafe extern "C" fn client_file_ioctl(
 }
 
 /// # Safety
+/// Called by the kernel only (the control node's d_open).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdna2_rs_ctl_open(
+    cdev: *mut cdev,
+    _oflags: c_int,
+    _devtype: c_int,
+    _td: *mut thread,
+) -> c_int {
+    // SAFETY: a cdev this module made (si_drv1 is the softc).
+    let dev = Dev(unsafe { sys::rdna2_fe_cdev_softc(cdev) });
+    // SAFETY: plain lock-protected lease check on curthread.
+    if unsafe { sys::rdna2_fe_broker_lease_set(dev.raw()) } != 0 {
+        let e = unsafe { sys::rdna2_fe_broker_lease_check(dev.raw()) };
+        if e != 0 {
+            return e;
+        }
+    }
+    let lease_id = NEXT_LEASE_ID.fetch_add(1, Ordering::Relaxed);
+    errno(set_cdevpriv(BrokerPriv::new_boxed(dev, lease_id)))
+}
+
+/// # Safety
 /// Called by the kernel only (the control node's d_ioctl), with the argument copied in.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
@@ -172,37 +287,316 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
     _fflag: c_int,
     _td: *mut thread,
 ) -> c_int {
-    // An open fd can be passed on: every call checks the caller, so a ctl fd handed
-    // to another process carries nothing (ABI §4.1). Minting a client is the
-    // broker's, the node's owner: the uid that opened this fd for writing (devfs
-    // checked it against the node's owner and mode then) may CLIENT_OPEN. Every
-    // other control call needs PRIV_DRIVER, except QUERY_CAPS: read-only, so
-    // the owner reads the feature bits before it asks for a descriptor.
-    // SAFETY: plain calls on curthread.
-    let e = unsafe { sys::rdna2_fe_priv_driver() };
-    let owners = cmd == sys::RDNA2_RS_IOC_CLIENT_OPEN || cmd == sys::RDNA2_RS_IOC_QUERY_CAPS;
-    if e != 0 && !(owners && unsafe { sys::rdna2_fe_caller_opened_rw() } != 0) {
-        return e;
-    }
     // SAFETY: a cdev this module made (si_drv1 is the softc).
     let dev = Dev(unsafe { sys::rdna2_fe_cdev_softc(cdev) });
+    // Per-ioctl broker_lease check: when broker_lease is set, ONLY the leased
+    // (jail_name, cr_uid, cr_ruid) passes — a passed fd carries zero authority.
+    // SAFETY: plain cred + lock-protected lease checks on curthread.
+    let leased = unsafe { sys::rdna2_fe_broker_lease_set(dev.raw()) } != 0;
+    let lease_err = unsafe { sys::rdna2_fe_broker_lease_check(dev.raw()) };
+    if lease_err != 0 {
+        if leased {
+            return lease_err;
+        }
+        // Unleased bring-up fallback: devfs-owner minting for CLIENT_OPEN/QUERY_CAPS.
+        let owners = cmd == sys::RDNA2_RS_IOC_CLIENT_OPEN || cmd == sys::RDNA2_RS_IOC_QUERY_CAPS;
+        if !(owners && unsafe { sys::rdna2_fe_caller_opened_rw() } != 0) {
+            return lease_err;
+        }
+    }
     // SAFETY: the kernel's argument buffer for this command.
     let mut d = unsafe { IoctlData::from_raw(cmd, data) };
-    match cmd {
+    match with_cdevpriv(|bp: &BrokerPriv| match cmd {
         sys::RDNA2_RS_IOC_CLIENT_OPEN => with_arg(&mut d, |a: &mut sys::atrium_gpu_client_open| {
             errno(client_open(dev, a))
         }),
         sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(&mut d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(dev, a))),
-        // In the ABI, not served by this module yet.
+        sys::RDNA2_RS_IOC_SET_QUOTA => with_arg(&mut d, |a: &mut sys::atrium_gpu_set_quota| {
+            errno(set_quota(dev, a))
+        }),
+        sys::RDNA2_RS_IOC_QUERY_USAGE => with_arg(&mut d, |a: &mut sys::atrium_gpu_query_usage| {
+            errno(query_usage(dev, a))
+        }),
+        sys::RDNA2_RS_IOC_ENUM_USAGE => with_arg(&mut d, |a: &mut sys::atrium_gpu_enum_usage| {
+            errno(enum_usage(dev, a))
+        }),
+        sys::RDNA2_RS_IOC_SCHED_JAIL => with_arg(&mut d, |a: &mut sys::atrium_gpu_sched_jail| {
+            errno(sched_jail(dev, bp, a))
+        }),
+        sys::RDNA2_RS_IOC_RESP_LEASE => with_arg(&mut d, |a: &mut sys::atrium_gpu_resp_lease| {
+            errno(resp_lease(dev, bp, a))
+        }),
+        // In the ABI, not served on unified-memory RDNA2 APU.
         sys::RDNA2_RS_IOC_GPU_RESET
         | sys::RDNA2_RS_IOC_SCHED
         | sys::RDNA2_RS_IOC_SCHED_V2
         | sys::RDNA2_RS_IOC_POWERGATE
-        | sys::RDNA2_RS_IOC_SET_QUOTA
-        | sys::RDNA2_RS_IOC_QUERY_USAGE
-        | sys::RDNA2_RS_IOC_RESP_LEASE
-        | sys::RDNA2_RS_IOC_VRAM_EVICT => EOPNOTSUPP.as_c_type(),
+        | sys::RDNA2_RS_IOC_VRAM_EVICT
+        | sys::RDNA2_RS_IOC_VRAM_EVICT_JAIL => EOPNOTSUPP.as_c_type(),
         _ => ENOTTY.as_c_type(),
+    }) {
+        Ok(e) => e,
+        Err(e) => e.as_c_type(),
+    }
+}
+
+fn set_quota(dev: Dev, a: &sys::atrium_gpu_set_quota) -> Result<()> {
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_set_quota>() || a.jail_id <= 0 {
+        return Err(EINVAL);
+    }
+    let q = &a.quota;
+    let bytes = q.vram_bytes.checked_add(q.system_bytes).ok_or(EINVAL)?;
+    let asked = Cost {
+        bytes,
+        queues: q.max_queues as u64,
+        vms: q.max_vms as u64,
+        objs: q.max_syncobjs as u64,
+    };
+    if asked.queues > account::MAX_QUEUES
+        || asked.vms > account::MAX_VMS
+        || asked.objs > account::MAX_OBJS
+    {
+        return Err(EINVAL);
+    }
+    let t = sx_xlock(&dev.fe().accounts);
+    if let Some((_, acct)) = t.iter().flatten().find(|(j, _)| *j == a.jail_id) {
+        acct.set_limits(asked);
+        Ok(())
+    } else {
+        Err(ENOENT)
+    }
+}
+
+fn query_usage(dev: Dev, a: &mut sys::atrium_gpu_query_usage) -> Result<()> {
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_query_usage>() || a.jail_id < 0 {
+        return Err(EINVAL);
+    }
+    let t = sx_xlock(&dev.fe().accounts);
+    let (used, max) = match t.iter().flatten().find(|(j, _)| *j == a.jail_id) {
+        Some((_, acct)) => acct.usage_and_limits(),
+        None => (
+            Cost { bytes: 0, queues: 0, vms: 0, objs: 0 },
+            Cost {
+                bytes: account::DEF_BYTES,
+                queues: account::DEF_QUEUES,
+                vms: account::DEF_VMS,
+                objs: account::DEF_OBJS,
+            },
+        ),
+    };
+    a.out_used = sys::atrium_gpu_quota {
+        vram_bytes: 0,
+        system_bytes: used.bytes,
+        va_bytes: 0,
+        max_vms: used.vms.min(u32::MAX as u64) as u32,
+        max_queues: used.queues.min(u32::MAX as u64) as u32,
+        max_syncobjs: used.objs.min(u32::MAX as u64) as u32,
+        max_inflight: 0,
+    };
+    a.out_limit = sys::atrium_gpu_quota {
+        vram_bytes: 0,
+        system_bytes: max.bytes,
+        va_bytes: sys::RDNA2_FE_VA_SIZE as u64,
+        max_vms: max.vms.min(u32::MAX as u64) as u32,
+        max_queues: max.queues.min(u32::MAX as u64) as u32,
+        max_syncobjs: max.objs.min(u32::MAX as u64) as u32,
+        max_inflight: 32,
+    };
+    Ok(())
+}
+
+fn enum_usage(dev: Dev, a: &mut sys::atrium_gpu_enum_usage) -> Result<()> {
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_enum_usage>()
+        || a.flags != 0
+        || a.capacity > sys::ATRIUM_GPU_ENUM_USAGE_MAX as u32
+    {
+        return Err(EINVAL);
+    }
+    if a.capacity == 0 {
+        a.out_count = 0;
+        return Ok(());
+    }
+    // Copy out in 16-entry (896 B) batches so stack usage stays well below 1 KiB.
+    const BATCH: usize = 16;
+    let zero_entry = sys::atrium_gpu_usage_entry {
+        jail_id: 0,
+        owner_uid: 0,
+        vram_bytes: 0,
+        system_bytes: 0,
+        pinned_bytes: 0,
+        reclaimable_bytes: 0,
+        active_queues: 0,
+        _pad: 0,
+        ban_until_monotonic_ns: 0,
+    };
+    let mut batch = [zero_entry; BATCH];
+    let entry_sz = size_of::<sys::atrium_gpu_usage_entry>();
+    let cap = (a.capacity as usize).min(sys::ATRIUM_GPU_ENUM_USAGE_MAX as usize);
+    let mut written = 0usize;
+    while written < cap {
+        let want = (cap - written).min(BATCH);
+        let mut got = 0usize;
+        {
+            let t = sx_xlock(&dev.fe().accounts);
+            let mut seen = 0usize;
+            for (jid, acct) in t.iter().flatten() {
+                if got >= want {
+                    break;
+                }
+                if seen >= written {
+                    let (used, _) = acct.usage_and_limits();
+                    let owner_uid = if acct.uid == account::NO_UID { 0 } else { acct.uid };
+                    // SAFETY: plain lock-protected ban expiry lookup.
+                    let ban_until = unsafe { sys::rdna2_fe_ban_until_ns(dev.raw(), *jid, acct.uid) };
+                    batch[got] = sys::atrium_gpu_usage_entry {
+                        jail_id: *jid,
+                        owner_uid,
+                        vram_bytes: 0,
+                        system_bytes: used.bytes,
+                        pinned_bytes: used.bytes,
+                        reclaimable_bytes: 0,
+                        active_queues: used.queues.min(u32::MAX as u64) as u32,
+                        _pad: 0,
+                        ban_until_monotonic_ns: ban_until,
+                    };
+                    got += 1;
+                }
+                seen += 1;
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        let nbytes = got * entry_sz;
+        let dst_off = (written * entry_sz) as u64;
+        let dst_ptr = a.entries_ptr.checked_add(dst_off).ok_or(EINVAL)?;
+        // SAFETY: `atrium_gpu_usage_entry` is `AsBytes` (56 bytes, zero implicit padding).
+        let bytes = unsafe { core::slice::from_raw_parts(batch.as_ptr().cast::<u8>(), nbytes) };
+        UserSlice::new(dst_ptr, nbytes).copy_out(bytes)?;
+        written += got;
+        if got < want {
+            break;
+        }
+    }
+    a.out_count = written as u32;
+    Ok(())
+}
+
+fn sched_jail(dev: Dev, bp: &BrokerPriv, a: &sys::atrium_gpu_sched_jail) -> Result<()> {
+    let allowed_flags = (sys::ATRIUM_GPU_SCHED_JAIL_RELEASE
+        | sys::ATRIUM_GPU_SCHED_JAIL_SUSPEND_OCCLUDED) as u32;
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_sched_jail>()
+        || (a.flags & !allowed_flags) != 0
+        || a.jail_id <= 0
+    {
+        return Err(EINVAL);
+    }
+    // SAFETY: plain lock-protected compositor jail check.
+    if unsafe { sys::rdna2_fe_is_compositor_jail(dev.raw(), a.jail_id) } != 0 {
+        return Err(EPERM);
+    }
+    // SAFETY: plain monotonic uptime query.
+    let now_ns = unsafe { sys::rdna2_fe_monotonic_ns() };
+    let release = (a.flags & sys::ATRIUM_GPU_SCHED_JAIL_RELEASE as u32) != 0;
+    if release {
+        if a.ttl_ms != 0 {
+            return Err(EINVAL);
+        }
+        {
+            let mut leases = sx_xlock(&dev.fe().sched_leases);
+            for slot in leases.iter_mut() {
+                if slot.is_some_and(|(jid, _, _)| jid == a.jail_id) {
+                    *slot = None;
+                }
+            }
+        }
+        let accts = sx_xlock(&dev.fe().accounts);
+        if let Some((_, acct)) = accts.iter().flatten().find(|(j, _)| *j == a.jail_id) {
+            acct.sched_prio.store(1, Ordering::Release);
+            acct.sched_weight.store(100, Ordering::Release);
+        }
+        return Ok(());
+    }
+    if a.priority == sys::ATRIUM_GPU_PRIORITY_CRITICAL as u32 {
+        return Err(EPERM);
+    }
+    if a.priority > sys::ATRIUM_GPU_PRIORITY_HIGH as u32 {
+        return Err(EINVAL);
+    }
+    if a.ttl_ms < sys::ATRIUM_GPU_RESP_LEASE_MIN_MS as u32
+        || a.ttl_ms > sys::ATRIUM_GPU_RESP_LEASE_MAX_MS as u32
+    {
+        return Err(EINVAL);
+    }
+    let weight = if a.weight == 0 {
+        100
+    } else if a.weight <= 10_000 {
+        a.weight
+    } else {
+        return Err(EINVAL);
+    };
+    let expires_ns = now_ns.saturating_add(a.ttl_ms as u64 * 1_000_000);
+    let mut expired = [0i32; super::MAX_SCHED_JAIL_LEASES];
+    let mut n_expired = 0usize;
+    {
+        let mut leases = sx_xlock(&dev.fe().sched_leases);
+        let mut found = false;
+        let mut free_idx: Option<usize> = None;
+        for (idx, slot) in leases.iter_mut().enumerate() {
+            if let Some((jid, _owner, exp)) = *slot {
+                if jid == a.jail_id {
+                    *slot = Some((a.jail_id, bp.lease_id, expires_ns));
+                    found = true;
+                } else if now_ns >= exp {
+                    expired[n_expired] = jid;
+                    n_expired += 1;
+                    *slot = None;
+                    if free_idx.is_none() {
+                        free_idx = Some(idx);
+                    }
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        if !found {
+            let idx = free_idx.ok_or(ENOSPC)?;
+            leases[idx] = Some((a.jail_id, bp.lease_id, expires_ns));
+        }
+    }
+    let accts = sx_xlock(&dev.fe().accounts);
+    for &jid in &expired[..n_expired] {
+        if let Some((_, acct)) = accts.iter().flatten().find(|(j, _)| *j == jid) {
+            acct.sched_prio.store(1, Ordering::Release);
+            acct.sched_weight.store(100, Ordering::Release);
+        }
+    }
+    if let Some((_, acct)) = accts.iter().flatten().find(|(j, _)| *j == a.jail_id) {
+        acct.sched_prio.store(a.priority, Ordering::Release);
+        acct.sched_weight.store(weight, Ordering::Release);
+    }
+    Ok(())
+}
+
+fn resp_lease(dev: Dev, bp: &BrokerPriv, a: &sys::atrium_gpu_resp_lease) -> Result<()> {
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_resp_lease>() || a._pad != 0 {
+        return Err(EINVAL);
+    }
+    let release = (a.flags & sys::ATRIUM_GPU_RESP_LEASE_RELEASE as u32) != 0;
+    if (a.flags & !(sys::ATRIUM_GPU_RESP_LEASE_RELEASE as u32)) != 0 {
+        return Err(EINVAL);
+    }
+    if release {
+        if a.ttl_ms != 0 {
+            return Err(EINVAL);
+        }
+        // SAFETY: plain lock-protected lease release.
+        unsafe { sys::rdna2_fe_resp_lease_release(dev.raw(), bp.lease_id) };
+        Ok(())
+    } else {
+        // SAFETY: plain lock-protected lease acquire with TTL bounds check.
+        let rc = unsafe { sys::rdna2_fe_resp_lease_acquire(dev.raw(), bp.lease_id, a.ttl_ms) };
+        if rc == 0 { Ok(()) } else { Err(ErrCode::from(rc)) }
     }
 }
 
@@ -214,10 +608,11 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
 /// causes, or the fourth time in a minute its hung queues are killed, bans its jail and that
 /// uid for a minute (rdna2_recover.c). A banned jail or uid, or a pause after
 /// too many such resets, gets EBUSY.
-/// Scheduler weights, VA and in-flight caps are not kept here yet, so a
-/// request for them is refused rather than ignored.
+/// `ATRIUM_GPU_CLIENT_COMPOSITOR` requires kernel `compositor_lease` match
+/// under `allprison_lock` (`PRISON_STATE_ALIVE`).
 fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
     let has_uid = a.flags & sys::ATRIUM_GPU_CLIENT_OWNER_UID as u32 != 0;
+    let is_compositor = a.flags & sys::ATRIUM_GPU_CLIENT_COMPOSITOR as u32 != 0;
     if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>()
         || a.jail_id < 0
         || (!has_uid && a.owner_uid != 0)
@@ -227,13 +622,27 @@ fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
     }
     let allow = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES
         | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF
-        | sys::ATRIUM_GPU_CLIENT_OWNER_UID) as u32;
+        | sys::ATRIUM_GPU_CLIENT_OWNER_UID
+        | sys::ATRIUM_GPU_CLIENT_COMPOSITOR) as u32;
     if a.flags & !allow != 0 {
         return Err(EINVAL);
     }
+    if is_compositor {
+        if !has_uid {
+            return Err(EINVAL);
+        }
+        // SAFETY: kernel checks target jail alive and matching compositor_lease.
+        let rc = unsafe {
+            sys::rdna2_fe_compositor_lease_check_target(dev.raw(), a.jail_id, a.owner_uid)
+        };
+        if rc != 0 {
+            return Err(ErrCode::from(rc));
+        }
+    }
     let q = &a.quota;
     // No user-mode queues or perf counters here; the default weight (0 or 100) only.
-    let others = a.flags & !(sys::ATRIUM_GPU_CLIENT_OWNER_UID as u32);
+    let others = a.flags
+        & !((sys::ATRIUM_GPU_CLIENT_OWNER_UID | sys::ATRIUM_GPU_CLIENT_COMPOSITOR) as u32);
     if others != 0 || q.va_bytes != 0 || q.max_inflight != 0 || (a.sched_weight != 0 && a.sched_weight != 100) {
         return Err(EOPNOTSUPP);
     }
@@ -256,6 +665,9 @@ fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
         return Err(EBUSY); // it owed a GPU reset in the last minute, or minting waits
     }
     let acct = account_for(dev, a.jail_id, uid, max, asked)?;
+    if is_compositor {
+        acct.is_compositor.store(true, Ordering::Release);
+    }
     let cf = Box::new(ClientFile { dev, acct, _count: ObjCount::new(dev, sys::RDNA2_FE_CLIENT as u32) }, M_WAITOK);
     a.out_device_fd = kfile::install(cf, (bindings::FREAD | bindings::FWRITE) as c_int)?;
     Ok(())
@@ -362,16 +774,19 @@ fn device_ioctl(dev: Dev, acct: Option<&Arc<Account>>, cmd: u_long, d: &mut Ioct
         sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(dev, a))),
         // Queues are made on a VM fd and fed on their own fd.
         sys::RDNA2_RS_IOC_QUEUE_CREATE | sys::RDNA2_RS_IOC_QUEUE_SUBMIT => ENOTTY.as_c_type(),
-        // The control node's (RDNA4's /dev/atrium-gpuNctl); this module has none yet.
+        // Control-only ioctls never belong on client device_fds.
         sys::RDNA2_RS_IOC_GPU_RESET
         | sys::RDNA2_RS_IOC_SCHED
         | sys::RDNA2_RS_IOC_SCHED_V2
+        | sys::RDNA2_RS_IOC_SCHED_JAIL
+        | sys::RDNA2_RS_IOC_ENUM_USAGE
         | sys::RDNA2_RS_IOC_POWERGATE
         | sys::RDNA2_RS_IOC_CLIENT_OPEN
         | sys::RDNA2_RS_IOC_SET_QUOTA
         | sys::RDNA2_RS_IOC_QUERY_USAGE
         | sys::RDNA2_RS_IOC_RESP_LEASE
-        | sys::RDNA2_RS_IOC_VRAM_EVICT => EPERM.as_c_type(),
+        | sys::RDNA2_RS_IOC_VRAM_EVICT
+        | sys::RDNA2_RS_IOC_VRAM_EVICT_JAIL => EPERM.as_c_type(),
         // In the ABI, not served here (no doorbells or CPU mappings yet).
         sys::RDNA2_RS_IOC_QUEUE_MAP
         | sys::RDNA2_RS_IOC_QUEUE_MAP2

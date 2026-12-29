@@ -351,8 +351,8 @@ impl GpuBackend {
         // `*mut Gpu` prevents `Box<T>` `noalias` invalidation.
         let gpu_ref: &'static Gpu = unsafe { &*(gpu_guard.0 as *const Gpu) };
         let caps: Caps = gpu_ref
-            .caps()
-            .map_err(|e| BackendError::runtime(format!("gpu.caps() failed: {e}")))?;
+            .caps_v3()
+            .map_err(|e| BackendError::runtime(format!("gpu.caps_v3() failed: {e}")))?;
         if caps.va_size == 0 {
             return Err(BackendError::runtime("gpu.caps() reported va_size == 0"));
         }
@@ -387,7 +387,18 @@ impl GpuBackend {
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                caps.clock_info
+                    .filter(|c| c.timestamp_hz > 0)
+                    .map(|c| (1_000_000_000.0f64 / c.timestamp_hz as f64) as f32)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
             .unwrap_or(NOMINAL_TIMESTAMP_PERIOD_NS);
+        let timestamp_valid_bits = caps
+            .clock_info
+            .map(|c| c.timestamp_valid_bits)
+            .filter(|&b| b > 0 && b <= 64)
+            .unwrap_or(64);
 
         let vm = gpu_ref
             .create_vm()
@@ -502,7 +513,7 @@ impl GpuBackend {
             cpu_parts: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             gpu_parts: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             timestamp_info: GpuTimestampInfo {
-                valid_bits: 64,
+                valid_bits: timestamp_valid_bits,
                 period_ns,
                 calibration_ratio: None,
             },
@@ -1863,28 +1874,68 @@ impl Backend for GpuBackend {
     ) -> BackendResult<Option<GpuTimestampInfo>> {
         self.timing_enabled = enabled;
         if calibrate_gpu {
-            // Positive-control calibration without touching pass sample counts!
-            let cal_va = self.ts_slot_va(8)?;
-            let dw = emit_timestamp_calibration_pm4(cal_va).map_err(BackendError::runtime)?;
-            let a_before = Instant::now();
-            self.submit_ib(&dw)?;
-            let a_after = Instant::now();
-            let ts_a = self.read_ts_slot(8)?;
+            // Prefer ABI v3 CLOCK_CALIBRATE ('A', 89) when supported by the kernel
+            // (reads always-on GPU refclk without waking GFXOFF); fall back cleanly
+            // to the Stage 1 PM4 calibration path on pre-v3 kernels.
+            const MAX_CALIBRATION_DEVIATION_NS: u64 = 5_000_000;
+            let ts_mask: u64 = match self.timestamp_info.valid_bits {
+                0 | 64.. => u64::MAX,
+                bits => (1u64 << bits) - 1,
+            };
+            let calibrated_via_v3 = {
+                // SAFETY: `self.gpu` is owned by `GpuBackend` and remains valid for `&self`.
+                let gpu = unsafe { &*self.gpu };
+                match gpu.clock_calibrate() {
+                    Ok(a) if a.out_max_deviation_ns <= MAX_CALIBRATION_DEVIATION_NS => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        match gpu.clock_calibrate() {
+                            Ok(b)
+                                if b.out_cpu_ns > a.out_cpu_ns
+                                    && b.out_max_deviation_ns <= MAX_CALIBRATION_DEVIATION_NS =>
+                            {
+                                let cpu_delta_ns = (b.out_cpu_ns - a.out_cpu_ns) as f64;
+                                let raw_delta =
+                                    b.out_gpu_timestamp.wrapping_sub(a.out_gpu_timestamp) & ts_mask;
+                                let gpu_delta_ns =
+                                    (raw_delta as f64) * (self.timestamp_info.period_ns as f64);
+                                if cpu_delta_ns > 0.0 && gpu_delta_ns > 0.0 {
+                                    self.timestamp_info.calibration_ratio =
+                                        Some(gpu_delta_ns / cpu_delta_ns);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            };
+            if !calibrated_via_v3 {
+                // Positive-control calibration without touching pass sample counts!
+                let cal_va = self.ts_slot_va(8)?;
+                let dw = emit_timestamp_calibration_pm4(cal_va).map_err(BackendError::runtime)?;
+                let a_before = Instant::now();
+                self.submit_ib(&dw)?;
+                let a_after = Instant::now();
+                let ts_a = self.read_ts_slot(8)?;
 
-            std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
 
-            let b_before = Instant::now();
-            self.submit_ib(&dw)?;
-            let b_after = Instant::now();
-            let ts_b = self.read_ts_slot(8)?;
+                let b_before = Instant::now();
+                self.submit_ib(&dw)?;
+                let b_after = Instant::now();
+                let ts_b = self.read_ts_slot(8)?;
 
-            let cpu_before = b_before.duration_since(a_before).as_nanos() as f64;
-            let cpu_after = b_after.duration_since(a_after).as_nanos() as f64;
-            let cpu_delta_ns = 0.5 * (cpu_before + cpu_after);
-            let gpu_delta_ns =
-                (ts_b.wrapping_sub(ts_a) as f64) * (self.timestamp_info.period_ns as f64);
-            if cpu_delta_ns > 0.0 && gpu_delta_ns > 0.0 {
-                self.timestamp_info.calibration_ratio = Some(gpu_delta_ns / cpu_delta_ns);
+                let cpu_before = b_before.duration_since(a_before).as_nanos() as f64;
+                let cpu_after = b_after.duration_since(a_after).as_nanos() as f64;
+                let cpu_delta_ns = 0.5 * (cpu_before + cpu_after);
+                let gpu_delta_ns =
+                    (ts_b.wrapping_sub(ts_a) as f64) * (self.timestamp_info.period_ns as f64);
+                if cpu_delta_ns > 0.0 && gpu_delta_ns > 0.0 {
+                    self.timestamp_info.calibration_ratio = Some(gpu_delta_ns / cpu_delta_ns);
+                }
             }
         }
         Ok(Some(self.timestamp_info))

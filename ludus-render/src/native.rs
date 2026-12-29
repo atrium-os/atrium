@@ -867,8 +867,10 @@ impl NativeDevice {
         match read_response(&mut guard.stream) {
             Ok(Response::Error { code, message }) => {
                 let msg = format!("executor error ({code}): {message}");
-                guard.fatal_error = Some(msg.clone());
-                guard.cached_timing = None;
+                if code != atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE {
+                    guard.fatal_error = Some(msg.clone());
+                    guard.cached_timing = None;
+                }
                 Err(Error::Device(msg))
             }
             Ok(resp) => Ok(resp),

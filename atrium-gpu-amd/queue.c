@@ -232,13 +232,19 @@ amd_hwq_watchdog_task(void *arg, int pending __unused)
 	struct atrium_amd_softc *sc = arg;
 	int active;
 
-	active = amd_rs_watchdog(sc);
+	/*
+	 * Clear `watchdog_armed` BEFORE calling `amd_rs_watchdog()` so a
+	 * concurrent `amd_rs_watchdog_arm()` (e.g. a newly inserted SCHED_JAIL
+	 * lease or submitted queue) cannot observe `watchdog_armed == 1`, skip
+	 * enqueueing, and then have us overwrite `watchdog_armed = 0`.
+	 */
 	mtx_lock(&sc->lock);
-	sc->watchdog_armed = active;
+	sc->watchdog_armed = 0;
 	mtx_unlock(&sc->lock);
+
+	active = amd_rs_watchdog(sc);
 	if (active)
-		taskqueue_enqueue_timeout(taskqueue_thread, &sc->watchdog_task,
-		    AMD_WATCHDOG_TICKS);
+		amd_rs_watchdog_arm(sc);
 	amd_hwq_reap(sc);
 }
 

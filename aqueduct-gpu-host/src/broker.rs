@@ -1815,7 +1815,7 @@ impl Broker {
                 s.set_read_timeout(None)?;
             }
             match read_response_bounded(&mut s, MAX_DOOR_FRAME)? {
-                Response::Door { jid, uid, jail } => {
+                Response::Door { jid, uid, jail, .. } => {
                     // The descriptor is taken whatever the frame says, so the stream stays in step.
                     let fd = recv_fds(&s, 1)?.pop().ok_or_else(|| io::Error::other("a door came without its socket"))?;
                     if let Err(why) = self.add_door(jid, uid, &jail, UnixListener::from(fd)) {

@@ -121,6 +121,8 @@ mod program {
         done: u64,
         methods: u64,
         served: u64,
+        /// Traps by chance alone ([`Free::raw`]).
+        raw: u64,
     }
 
     impl Free<'_> {
@@ -339,6 +341,49 @@ mod program {
             }
         }
 
+        /// A trap of which no word is picked from a list: numbers of
+        /// every size, for the trap as for the rest. Most of what is
+        /// tried is of the right size for something, since small
+        /// numbers come up as often as large ones.
+        fn raw(&mut self) {
+            // A number that is no trap's is a fault, after which this
+            // cell may not go on: seldom.
+            let mut r = Registers::of(Trap::Yield);
+            r.trap = if self.dice.once_in(24) {
+                self.any()
+            } else {
+                self.dice.below(8)
+            };
+            r.capability = self.any();
+            r.second = self.any();
+            r.timeout = if self.dice.once_in(32) {
+                self.any()
+            } else {
+                self.dice.deadline()
+            };
+            r.info = if self.dice.once_in(4) {
+                self.any()
+            } else {
+                let [label, words, caps] = [16, 8, 4].map(|of| self.dice.below(1 << of));
+                let caps = if self.dice.once_in(4) { caps } else { 0 };
+                // As the header has them, whether there is such a
+                // method or not.
+                label & 0x0fff | (words % 9) << 16 | caps << 24
+            };
+            for word in &mut r.words {
+                *word = self.any();
+            }
+            self.raw = self.raw.saturating_add(1);
+            self.made = self.made.saturating_add(1);
+            self.k.gate.enter(&mut r);
+        }
+
+        /// A word of any size.
+        fn any(&mut self) -> u64 {
+            let less = self.dice.word() >> 32 & 63;
+            self.dice.word() >> less
+        }
+
         /// Any trap with anything in its registers.
         fn anything(&mut self) {
             let trap = usize::try_from(self.dice.below(7)).unwrap_or(0);
@@ -497,7 +542,7 @@ mod program {
         }
 
         fn tells(&mut self) {
-            let words = [self.made, self.done, self.methods, self.served];
+            let words = [self.made, self.done, self.methods, self.served, self.raw];
             let message = Message {
                 label: 1,
                 words: &words,
@@ -509,6 +554,7 @@ mod program {
                 self.made = 0;
                 self.done = 0;
                 self.served = 0;
+                self.raw = 0;
             }
         }
 
@@ -516,7 +562,8 @@ mod program {
             match self.dice.below(128) {
                 0..70 => self.method(),
                 70..90 => self.talks(),
-                90..98 => self.anything(),
+                90..94 => self.anything(),
+                94..98 => self.raw(),
                 98..108 => self.touches(),
                 108..112 => {
                     let bell = Cap::at(SlotAddr::root(BELL));
@@ -624,6 +671,7 @@ mod program {
             done: 0,
             methods: 0,
             served: 0,
+            raw: 0,
         };
         for (slot, kind) in [
             (PARENT, ObjectType::Endpoint),

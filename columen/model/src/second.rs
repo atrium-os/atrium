@@ -260,4 +260,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .then_some(s.second)?
             .map(|(other, _)| (other, s.is_first, !s.rests))
     }
+
+    /// The core the SchedContext is for. For checkers.
+    #[must_use]
+    pub fn sched_core(&self, sched: ObjId) -> Option<u8> {
+        let s = self.objs.get(usize::from(sched.0))?;
+        (s.kind == Some(Kind::SchedContext)).then_some(s.core)
+    }
 }

@@ -139,6 +139,17 @@ impl BackendError {
         Self::new(3, message)
     }
 
+    /// Create a non-fatal HMAC generation mismatch error (`ERR_HMAC_GENERATION_STALE = 5`).
+    pub fn hmac_generation_stale(message: impl Into<String>) -> Self {
+        Self::new(atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE, message)
+    }
+
+    /// True when this error indicates a broker-restart HMAC key generation skew
+    /// that must be reported non-fatally without poisoning the live session.
+    pub fn is_hmac_generation_stale(&self) -> bool {
+        self.code == atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE
+    }
+
     /// Create an unsupported-operation error (code 4).
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(4, message)

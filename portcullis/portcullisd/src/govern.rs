@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use portcullis_ipc::{
-    InstanceSnapshotEntry, NetQosTier, Request, Response, WorkerJailRef,
+    InstanceSnapshotEntry, NetQosTier, Request, Response, ServiceSnapshotEntry, WorkerJailRef,
 };
 use portcullis_peer::AppRegistry;
 
@@ -19,6 +19,7 @@ pub fn build_instance_snapshot(
 ) -> Response {
     let mut instances: Vec<InstanceSnapshotEntry> = Vec::new();
     let mut build_jails: Vec<WorkerJailRef> = Vec::new();
+    let mut services: Vec<ServiceSnapshotEntry> = Vec::new();
     let mut pending_workers: Vec<(u32, WorkerJailRef)> = Vec::new();
 
     for j in jaild_jails {
@@ -39,6 +40,7 @@ pub fn build_instance_snapshot(
             ));
             continue;
         }
+        let is_unclassified = j.class.is_none();
         let identity = match j.class {
             Some(jaild::protocol::JailClass::App { owner, app_id, .. }) => Some((owner, app_id)),
             None if j.uid != 0 => registry
@@ -55,9 +57,17 @@ pub fn build_instance_snapshot(
                 app_id,
                 persona,
                 jail_name: j.jail_name,
+                jid: j.jid,
                 jail_gen: j.jail_gen,
                 worker_jails: Vec::new(),
                 interactive_realtime,
+            });
+        } else if is_unclassified && j.uid != 0 {
+            services.push(ServiceSnapshotEntry {
+                jail_name: j.jail_name,
+                jid: j.jid,
+                jail_gen: j.jail_gen,
+                uid: j.uid,
             });
         }
     }
@@ -74,6 +84,7 @@ pub fn build_instance_snapshot(
     Response::InstanceSnapshot {
         instances,
         build_jails,
+        services,
     }
 }
 
@@ -160,6 +171,7 @@ mod tests {
         let jails = vec![
             JailSnapshotEntry {
                 jail_name: "app-org-example-game--0".into(),
+                jid: 41,
                 jail_gen: 11,
                 uid: 50010,
                 class: Some(JailClass::App {
@@ -171,6 +183,7 @@ mod tests {
             },
             JailSnapshotEntry {
                 jail_name: "w-dec-50010-1".into(),
+                jid: 42,
                 jail_gen: 12,
                 uid: 65056,
                 class: None,
@@ -178,6 +191,7 @@ mod tests {
             },
             JailSnapshotEntry {
                 jail_name: "app-org-atrium-mail--1".into(),
+                jid: 43,
                 jail_gen: 13,
                 uid: 50011,
                 class: Some(JailClass::App {
@@ -189,34 +203,51 @@ mod tests {
             },
             JailSnapshotEntry {
                 jail_name: "build-fabrica-0".into(),
+                jid: 44,
                 jail_gen: 14,
                 uid: 65058,
                 class: None,
                 is_build: true,
+            },
+            JailSnapshotEntry {
+                jail_name: "atrium-frescod".into(),
+                jid: 5,
+                jail_gen: 2,
+                uid: 65010,
+                class: None,
+                is_build: false,
             },
         ];
 
         let Response::InstanceSnapshot {
             instances,
             build_jails,
+            services,
         } = build_instance_snapshot(jails, &reg, &workers, |app_id| app_id == "org.example.game")
         else {
             panic!("expected InstanceSnapshot");
         };
         assert_eq!(instances.len(), 2);
         assert_eq!(instances[0].jail_name, "app-org-example-game--0");
+        assert_eq!(instances[0].jid, 41);
         assert_eq!(instances[0].jail_gen, 11);
         assert_eq!(instances[0].persona, None);
         assert!(instances[0].interactive_realtime);
         assert_eq!(instances[0].worker_jails.len(), 1);
         assert_eq!(instances[0].worker_jails[0].jail_name, "w-dec-50010-1");
         assert_eq!(instances[0].worker_jails[0].jail_gen, 12);
+        assert_eq!(instances[1].jid, 43);
         assert_eq!(instances[1].persona.as_deref(), Some("work"));
         assert!(!instances[1].interactive_realtime);
         assert!(instances[1].worker_jails.is_empty());
         assert_eq!(build_jails.len(), 1);
         assert_eq!(build_jails[0].jail_name, "build-fabrica-0");
         assert_eq!(build_jails[0].jail_gen, 14);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].jail_name, "atrium-frescod");
+        assert_eq!(services[0].jid, 5);
+        assert_eq!(services[0].jail_gen, 2);
+        assert_eq!(services[0].uid, 65010);
     }
 
     #[test]
