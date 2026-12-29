@@ -1,0 +1,142 @@
+# The supervisor cell
+
+The next of the service cells of [columen-cells.md](columen-cells.md) §9, after the scheduler. A design note (2026-12-29), for review;
+nothing is built. Its base is the accepted system design ([atrium-microkernel-system.md](atrium-microkernel-system.md) §2, §3, §9).
+
+## 1. What it is
+
+The cell that starts every service and app, decides what each may reach, hears when one stops, and starts it again. It is what `jaild` and
+`portcullisd` are today. Until now the root task did this by hand for its checks. With the supervisor the root task starts four cells
+(memory manager, loader, scheduler, supervisor) and then only waits.
+
+Several things that are built wait for it: whoever says `End` for an asker that is gone (loader §8c), the badges that say what an app may
+ask of the scheduler (scheduler §24), and the restarts that the system design promises (§9.1).
+
+**Not in this slice:** signatures and `atrium.toml` itself (§3), files from the store, the principal table as a page mapped in every server (§8), personas, more than one
+instance of an app, a person who is told, updates.
+
+## 2. What it holds
+
+| capability | rights | for |
+|---|---|---|
+| its account with the memory manager | as every cell that has one | the endpoints of the services, and its own objects |
+| the loader's endpoint | an asker's way of its own number | the cells. It reaches those it began and no others |
+| the scheduler's endpoint, without a badge | call, and mint | a badge for each cell with what its entry allows, and no more |
+| its own endpoint | receive, and mint | what its cells say, and their faults |
+| its CNode | read and write | its slots |
+
+**It does not hold** `SchedControl`, the `ExecGrant`, untyped memory beyond its account, an address space other than its own, or a way into a cell that runs.
+
+**What a broken one can do:** give a cell more than its entry says, take a service's place at the endpoint it made for it, start and end what
+it likes among the files the loader's list allows. It is the root of authority for everything above it, as the system design says (§2). It can't run code that is not on the list, read
+a cell's memory, take a core for itself beyond its own time and what the scheduler admits, or reach the root task's three cells but as their client.
+
+## 3. The plan
+
+What there is to start is a table that is built in, the **plan**: one entry for each service.
+
+| in an entry | |
+|---|---|
+| name, file | the file's bytes are in the supervisor's own program, as read-only data. The loader has their hashes on its list, and the supervisor's own |
+| account's limit, sizes of its CNode and stack | as `Begin` wants them |
+| time | a reserve (a passive server) or a class, with budget and period; and what its scheduler badge allows (window, parts for deadlines, how many times) |
+| serves | the names of the endpoints it receives on. In this form one at most, as cells have one thread |
+| uses | the names it may call, each with the number it knows it by |
+| when it stops | start again, or leave it |
+
+- **Names are looked up when the plan is built, not while the machine runs.** A cell is handed the endpoints its entry names, at its start, and there is nobody to ask for more. So there is no name
+  service, and "what can this cell reach" is read from its entry.
+- **The plan is checked when it is built** (`const`, so a wrong one is no program): each name is served by one entry; nobody uses a name nobody serves; the uses form no circle, since passive
+  servers that call each other in a circle wait for ever; every size is in the loader's bounds; reserves and deadlines fit the cores together, by the scheduler's own rule.
+- `atrium.toml` becomes such an entry by a tool on the build host later. No parser runs in this cell: text from outside does not belong in the cell with the most authority. With apps that are installed
+  while the machine runs, the parsing gets a cell of its own, which hands over an entry of fixed size.
+
+## 4. Starting
+
+1. For every name in the plan, an endpoint from the supervisor's own account. **They outlive the servers** (system §9.1), and clients may be started first: their calls wait until somebody receives. So there is no order of starting to get right.
+2. For each entry, an **instance**: a number from a counter that is never used twice while the machine is up. It is the badge of everything the instance is handed: of each service endpoint, of its way to the supervisor, and, with the rights of its
+   entry in front, of its way to the scheduler (44 bits, which at a thousand starts a second last 500 years).
+3. The time from the scheduler, then `Begin`, `File` until all is there, `Give` for each endpoint, `Start`, `Step`. Then its copy of the time is deleted, if the cell keeps its own way.
+4. A server says `Ready` once. One that has not within its patience has failed.
+
+A server gets the receive right on its endpoint and not the owner's, so it cannot mint clients of its own or end the endpoint. A client gets call and grant with the badge.
+
+## 5. Stopping and starting again
+
+A cell has stopped when its fault comes, when it says that it is done, when it is not ready in time, or when it says anything else (§6). Then:
+
+1. Its instance is marked dead. From here nothing it said counts.
+2. `End` at the loader until nought is left: its thread, memory and Reply objects go. **A caller whose request was being done is let go** by the end of the Reply object with `Cancelled`; callers in the queue stay there and are served by the next
+   instance, or leave by their own deadline.
+3. Its times at the scheduler end, those it asked for itself too.
+4. If its entry says so it is started again: a new instance on the **same endpoint**, with the next **epoch** in its start record. A server's first answer to a client carries the epoch, so a client learns that what it was told before is gone. (Each protocol says how; none
+   is written yet.)
+
+**Backing off.** The first new start is at once, the next after 100 ms, then twice as long each time, up to 10 s. A service that ran for a minute starts from the beginning. At the sixth failure within a minute it is **failed**: it stays down until it is asked for, and its name
+is taken from its clients by a revoke of what was minted from the endpoint, so that they get an error at once and do not wait for ever. They have it again only when they are started again themselves; clients that can live without a service say so in their entry and are not ended.
+
+**What is not kept:** a new instance starts with nothing. State that must survive (system §9.1) needs memory that belongs to somebody else, and is for the first service that has any.
+
+**When the supervisor itself stops.** The root task hears of it, starts it again with the same badge at the loader, and up to a limit as in §5. The new one asks the loader and the scheduler to end what its number still has, and starts the plan from the
+beginning. So *everything* above it restarts. The system design wants running cells to run on (§9.2). That needs the endpoints and the rows outside of the supervisor, and is a step of its own after this one works; it is written here so that nobody takes the first form for the promised one.
+
+If one of the three below it stops, the machine stops, as today.
+
+## 6. What it hears
+
+One endpoint and one thread. Who speaks is told by the badge.
+
+| from | call | answer |
+|---|---|---|
+| a cell | `Ready`, once | the epoch |
+| a cell | `Done`: it has nothing more to do | none; it is ended |
+| the kernel, for a cell | its fault | none; §5 |
+| whoever may manage | `List`, `State` of an entry, `Stop`, `Start` | |
+
+- **A cell has one or two things to say in its life.** Anything else, or a second `Ready`, is taken for a failure and ends it. The supervisor runs on its own time and not on the caller's, so a cell that calls without a pause would use that up. So one call too many costs the cell its life and the supervisor one
+  receive, and the restarts are bounded by §5.
+- **To manage** is a right of its own, in a badge that no entry of the plan gives by itself. There is one, for the `cell` command (list, state, stop, start) and Curia later. A request takes one bounded step; a start goes on in the background.
+- **It waits for nobody it starts.** It calls the loader, the scheduler and the memory manager and no other cell, each call with a deadline. None of the three ever calls it. So there is no circle.
+- What it has to do later (a new start that is due, a cell that is not ready in time, the next step of a start) is one list by time; its receive has the first as its deadline. Between two steps of a long start it looks at the endpoint, so a fault is heard within one step of the
+  loader's.
+
+## 7. Its time, and what is asked of the scheduler
+
+- **Its own.** It is an active cell: a deadline of 2 ms in 20, so that busy apps cannot keep a service down. Files are loaded on it too. When it is used up in a call the loader waits with it until the next period, up to 18 ms; the loader has no other client but the root task. To be measured.
+- **Reserves for services.** Today only the root task sets reserves, with `SchedControl`, before the scheduler has it. A passive service needs one too. So the scheduler gets a fifth class, **`Reserve`**: a budget and a period at the servers' level (4), counted among the parts of the core as those of the three
+  servers are, on the core with the most room (§23 there), allowed by a bit and the parts in the badge that only the supervisor sets for itself. The supervisor asks for it and passes it to `Start` as a reserve; the service never sees it.
+- **Ending another's times.** An asker names its times itself, so the supervisor cannot know which ones a dead cell had. One more call at the scheduler, for a badge that has the right to mint askers: **`LEAVE`**, with the badge of an instance: end all it has, one step a call, until nought. Calls with that badge
+  are refused from then on (its number is never given again).
+
+## 8. The principal table
+
+The scheduler does not need it: what an asker may do is in its badge. The first service that asks "which app, which person" does. The table needs a page that the supervisor writes and servers read, so a cell must be able to be started with a frame it did not make (a new kind of `Give` at the loader, sealed or read-only), and the
+rule of system §3: marked dead *before* the capabilities go. **It comes with that service**, and its form is settled here only so far: one row for each instance number still alive, and the numbers are the badges.
+
+## 9. How it is checked
+
+- **On a host,** with the real loader, memory manager and scheduler behind it over the small kernel, as the loader's test has the manager: random plans; cells that say anything at any time; faults at random, also in the middle of a start; every call to the three failing once, and once done with its answer lost; time cut short at each
+  step. After each: every cell holds what its entry names and nothing else, slot by slot; no two instances had one number; at most one receiver on an endpoint; after the end of all, the books of the three are as they were.
+- **The plan's check** against plans with each fault: a circle, a name twice, a name nobody serves, too much of a core.
+- **The backing off** against a clock of the test's own.
+- **On a boot,** with the probe as service and clients: the clients are started first and are served; the server is made to fault while it has a request, the one caller gets `Cancelled`, the one in the queue is served by the next instance, with a new epoch; a server that faults always is failed after the sixth time and its clients get an error;
+  a cell that calls the supervisor without a pause is ended, and another is started again meanwhile; a cell that kept a time of its own leaves none behind; the supervisor is made to fault and everything is there again.
+- Faults planted for each, beside an unchanged copy that must pass.
+
+## 10. Order of building
+
+1. The scheduler's `Reserve` and `LEAVE`, in its books, with their tests.
+2. The plan and its check; the supervisor's logic as a library with its model test: starting, ending, starting again.
+3. Its program, its start by the root task, the boot checks.
+4. The calls to manage.
+5. After that, notes of their own: running cells survive the supervisor's restart; the principal table with the first service that needs it.
+
+Each step is reviewed, and each push to `main` needs Shankar's word.
+
+## 11. Questions for the review
+
+- **S1.** Endpoints made from the supervisor's own account: its end takes them all (§5). Is it better to have the root task make a pool of endpoints at the start, in an account that outlives the supervisor, so that step 5 changes less?
+- **S2.** One `Ready` and then silence, on the supervisor's own time. Or should it be passive on a reserve like the others, so that callers pay? Then a fault message lends the time of the cell that is about to be ended, and all restarts are on the reserve.
+- **S3.** Are callers in the queue of a dead server rightly left there for the next one? A client without a deadline waits through the whole backing off, up to a minute, before the revoke lets it go.
+- **S4.** `LEAVE` lets one badge end every asker's times. The scheduler could instead tell who may by the endpoint without a badge, which only the supervisor has. That is less code and one badge fewer.
+- **S5.** Is the deadline class right for the supervisor, or its own level at 5 beside the root task with a small budget?
