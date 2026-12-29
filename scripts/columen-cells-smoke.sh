@@ -66,7 +66,7 @@ handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=19; else MORE=16; fi
+if [ "$ACCEL" = kvm ]; then MORE=19; else MORE=17; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -270,14 +270,16 @@ if [ "$ACCEL" = kvm ]; then
     # The boot makes these again when the host took time away.
     check "nobody waits for one that takes nothing, and an app has one share, at the first try" 1,1 \
         "$(grep -a -c '^COLUMEN-TEST root hog ' "$LOG" || true),$(grep -a -c '^COLUMEN-TEST root by app' "$LOG" || true)"
-    check "nobody is quick who is not in front, not once" 1 "$(grep -a -c '^COLUMEN-TEST root chosen strays 0$' "$LOG" || true)"
 fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # A miss of a deadline can be a pause of the machine, and the boot tries
 # again. One boot of a run may do so in the software machine, and none
 # on a processor. The last of the lines is of the check after it.
+# So is one that was quick though it was not in front: noise shows in one
+# boot, and a level that somebody has who should not in several.
 BOOTS="${COLUMEN_CELLS_BOOTS:-1}"
 clean=0
+strayed=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
@@ -287,6 +289,7 @@ while [ "$boot_no" -le "$BOOTS" ]; do
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \
         && [ "$(cat "$RUN/test.log.code")" = 33 ]; then clean=$((clean + 1)); fi
     if [ "$paced" -gt 2 ]; then again=$((again + 1)); fi
+    if ! grep -a -q '^COLUMEN-TEST root chosen strays 0$' "$RUN/test.log"; then strayed=$((strayed + 1)); fi
     boot_no=$((boot_no + 1))
 done
 if [ "$ACCEL" = kvm ]; then allowed=0; else allowed=1; fi
@@ -294,6 +297,11 @@ if [ "$clean" -eq "$BOOTS" ] && [ "$again" -le "$allowed" ]; then
     ok "each of $BOOTS boots is clean, and $again tried a deadline again (at most $allowed)"
 else
     bad "$clean of $BOOTS boots are clean, and $again tried a deadline again (at most $allowed)"
+fi
+if [ "$strayed" -le "$allowed" ]; then
+    ok "in $strayed of $BOOTS boots somebody was quick who was not in front (at most $allowed)"
+else
+    bad "in $strayed of $BOOTS boots somebody was quick who was not in front (at most $allowed)"
 fi
 # The root task to run starts its four cells, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
