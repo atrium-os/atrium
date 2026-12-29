@@ -262,6 +262,12 @@ impl Doors {
 
     /// jaild made `jail` as `jid`: its doors go to their services.
     pub fn bound(&self, jail: &str, said: i32) {
+        self.bound_with_gen(jail, said, 0);
+    }
+
+    /// jaild made `jail` as `(jid, jail_gen)`: update each door's authoritative
+    /// `jail_gen` (when non-zero) and deliver `Response::Door` to subscribers.
+    pub fn bound_with_gen(&self, jail: &str, said: i32, jail_gen: u64) {
         let mut st = self.state();
         // The id is the kernel's word for the jail of that name: jaild
         // answers 0 for a jail it started a program in. An id it did give
@@ -281,6 +287,9 @@ impl Doors {
         let State { doors, subscribers, .. } = &mut *st;
         for d in doors.iter_mut().filter(|d| d.jail == jail) {
             d.jid = Some(jid);
+            if jail_gen != 0 {
+                d.meta.jail_gen = jail_gen;
+            }
             if let Some(sub) = subscribers.get(d.service.name) {
                 if let Err(e) = send_door(&sub.stream, d, jid) {
                     eprintln!("doors: {} went away while sent {jail}'s door: {e}", d.service.name);
@@ -779,8 +788,9 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         listener.accept().expect("the passed listener is the door");
 
-        start(doors, "unborn", 8);
-        assert!(matches!(next(&sub), Response::Door { jid: 8, .. }));
+        kernel().insert("unborn".into(), 8);
+        doors.bound_with_gen("unborn", 8, 99);
+        assert!(matches!(next(&sub), Response::Door { jid: 8, jail_gen: 99, .. }));
         recv_fds(&sub, 1).unwrap();
         doors.close("early");
         assert!(matches!(next(&sub), Response::DoorRevoked { jid: 7 }));

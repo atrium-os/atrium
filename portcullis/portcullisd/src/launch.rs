@@ -654,6 +654,11 @@ fn launch_inner(
                 .is_ok_and(|p| p.background_allowed(app_id, persona, &manifest_hash))
         }),
         grant_groups: Vec::new(),
+        gpu_preference: manifest
+            .capabilities
+            .gpu
+            .and_then(|g| g.preference)
+            .map(|p| p.as_str().to_string()),
     };
     let debug_tree = match &debug {
         Some(_) => Some(debug_tree().map_err(|e| LaunchError::Failed("debug", e))?),
@@ -1453,6 +1458,8 @@ pub struct AppRun {
     /// persona's files group), passed to jaild for this run only and never
     /// written to group(5), so they end with the grant (photos.md P1-M2).
     pub grant_groups: Vec<u32>,
+    /// Optional `[capabilities.gpu] preference` hint forwarded to `gpu-brokerd` via `DoorMeta`.
+    pub gpu_preference: Option<String>,
 }
 
 /// The jail's resource limits from the manifest's `[resources]`, for the two
@@ -1618,7 +1625,13 @@ fn run_one_jail(
     /* jaild mounts this jail's devfs; one left from a run that died would
      * be stacked under it. */
     let _ = umount_silent(&jail_path.join("dev"));
-    let running = portcullisd::jaild_jail::create_with(req, stdio, extra).map_err(fail("jail"))?
+    let running = portcullisd::jaild_jail::create_with_gpu_pref(
+        req,
+        stdio,
+        extra,
+        run.gpu_preference.clone(),
+    )
+    .map_err(fail("jail"))?
         .ok_or_else(|| LaunchError::Failed("jail", "jaild started no entry".into()))?;
     if let Some((lo, applied)) = listen {
         crate::listen_run::track(&jc.name, lo, applied);
