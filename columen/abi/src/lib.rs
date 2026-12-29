@@ -375,9 +375,18 @@ numbered! {
         ThreadWriteRegisters = 0x040b, "WriteRegisters";
         /// Set the root CNode the thread's slot addresses start from.
         ThreadSetRoot = 0x040c, "SetRoot";
-        /// Read how many faults the thread has had, and where they
-        /// are reported. The count stops at its largest value and
-        /// stays there. It is a side signal about what the thread
+        /// Read how many faults the thread has had, whether they are
+        /// reported anywhere, who called it, for whom it works and
+        /// whether it has answered: five words. Who called is the badge of the message it took
+        /// last (a call, a `Send` or a fault's report); for whom is
+        /// whom the maker of that message worked for, or the number of
+        /// the maker's own time
+        /// ([`Method::SchedControlSetNumber`]). They are nought from
+        /// when it comes to wait for the next message or is told of
+        /// bits, and stay when it answers and when the caller goes.
+        /// They are no proof against whoever called last: it can ask
+        /// in the name of those it serves. The count stops at its
+        /// largest value and stays there. It is a side signal about what the thread
         /// touched: only the thread's owner and its supervisors
         /// should hold a capability that can read it.
         ThreadReadFaults = 0x040d, "ReadFaults";
@@ -543,6 +552,16 @@ numbered! {
         /// has is configured: whoever is given it next has no second
         /// until this call is made again.
         SchedControlSetSecond = 0x2603, "SetSecond";
+        /// Give a SchedContext a number, or nought for none: whoever
+        /// has it as its own time (bound to it and not lent, or its
+        /// reserve) works for that number where it works for nobody
+        /// else, and what it asks of others is asked for that number
+        /// however many servers it goes through. `Thread.ReadFaults`
+        /// says for whom a thread worked. The number is the
+        /// holder's own: the kernel reads nothing in it. It stays
+        /// until it is set again, whatever becomes of the binding.
+        /// The two of a pair have each their own.
+        SchedControlSetNumber = 0x2604, "SetNumber";
     }
 }
 
@@ -612,7 +631,8 @@ impl Method {
             Method::SchedControlConfigure
             | Method::SchedControlInterruptTime
             | Method::SchedControlSetPriority
-            | Method::SchedControlSetSecond => ObjectType::SchedControl,
+            | Method::SchedControlSetSecond
+            | Method::SchedControlSetNumber => ObjectType::SchedControl,
         }
     }
 }

@@ -24,8 +24,8 @@ use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
 use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
 use columen_rt::cap::{
-    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Place, Reply,
-    Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
+    CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, Kernel, Notification, PageTable,
+    Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
 };
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
@@ -317,7 +317,10 @@ fn exchange<G: Gate>(
     said.check("second-fault-is-its-own", expected);
     if let Some(cell) = root.cell(NUMBER).copied() {
         let faults = cell.thread.read_faults(&k);
-        said.check("second-faults-read", faults == Ok((1, true)));
+        said.check(
+            "second-faults-read",
+            faults.is_ok_and(|f| (f.count, f.heard) == (1, true)),
+        );
         // Its time was taken: there is nothing left to take.
         said.check(
             "second-has-no-time",
@@ -2990,6 +2993,13 @@ fn tour<G: Gate>(
             && second(None) == Ok(())
             && places() == Ok([None, None]),
     );
+    said.done(
+        "time-has-a-number",
+        root.control
+            .as_ref()
+            .ok_or(Error::NoSlot)
+            .and_then(|control| control.set_number(&k, share, NUMBER)),
+    );
     let mut image = [0u64; columen_rt::buffer::IMAGE];
     for (n, word) in image.iter_mut().enumerate().take(16) {
         *word = u64::try_from(n).unwrap_or(0).wrapping_add(0x100);
@@ -3006,7 +3016,14 @@ fn tour<G: Gate>(
     );
     said.check(
         "thread-had-no-fault",
-        thread.read_faults(&k) == Ok((0, false)),
+        thread.read_faults(&k)
+            == Ok(Faults {
+                count: 0,
+                heard: false,
+                called_by: 0,
+                works_for: 0,
+                answered: false,
+            }),
     );
 
     let (_, bound_at) = spare(&mut slots)?;

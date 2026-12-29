@@ -582,15 +582,22 @@ fn invoke_other<M: Mem, H: Hardware>(
         // buffer makes neither call.
         Method::ThreadReadRegisters => read_registers(k, hw, on),
         Method::ThreadWriteRegisters => write_registers(k, hw, on),
-        // Two words in the caller's message buffer: the count, and 1
-        // if the faults are reported anywhere, 0 if not.
+        // Five words in the caller's message buffer: the count, 1 if
+        // the faults are reported anywhere and 0 if not, who called
+        // the thread, for whom, and 1 if that call was answered.
         Method::ThreadReadFaults => {
             let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
             if k.thread_buffer(caller)?.is_none() {
                 return Err(Error::NotConfigured.into());
             }
-            let (heard, count) = k.read_faults(on)?;
-            let words = [u64::from(count), u64::from(heard)];
+            let ((heard, count), whom) = k.read_faults(on)?;
+            let words = [
+                count.into(),
+                heard.into(),
+                whom.called_by,
+                whom.works_for,
+                whom.answered.into(),
+            ];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }
@@ -703,6 +710,10 @@ fn invoke_other<M: Mem, H: Hardware>(
         Method::SchedControlSetSecond => {
             let (first, second) = (m.slot(k, root, 0)?, m.slot_or_none(k, root, 1)?);
             k.set_second(on, first, second).map(done)
+        }
+        Method::SchedControlSetNumber => {
+            let sched = m.slot(k, root, 0)?;
+            k.set_number(on, sched, m.small(1)?).map(done)
         }
         Method::IrqControlIssueHandler => {
             let (untyped, device) = (m.slot(k, root, 0)?, m.slot(k, root, 1)?);

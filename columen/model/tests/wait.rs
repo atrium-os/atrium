@@ -1584,7 +1584,7 @@ fn a_long_message_needs_a_buffer_at_both_ends() {
     refused(w.s.clone(), &|s| long(s, a), Error::NotConfigured);
     refused(
         w.s.clone(),
-        &|s| s.send_from(Some(a), root(EP), &[], BIG),
+        &|s| s.send_from((Some(a), true), root(EP), &[], BIG),
         Error::NotConfigured,
     );
 
@@ -1595,14 +1595,14 @@ fn a_long_message_needs_a_buffer_at_both_ends() {
     refused(w.s.clone(), &|s| long(s, a), Error::NotAccepted);
     refused(
         w.s.clone(),
-        &|s| s.send_from(Some(a), root(EP), &[], BIG),
+        &|s| s.send_from((Some(a), true), root(EP), &[], BIG),
         Error::NotAccepted,
     );
     assert!(receiving(&w.s, b));
     // A short one it takes.
     let mut short = w.s.clone();
     assert_eq!(
-        short.send_from(None, root(EP), &[], BIG),
+        short.send_from((None, false), root(EP), &[], BIG),
         Ok(Progress::Done)
     );
     // With a buffer it takes the long one: setting it ended its wait.

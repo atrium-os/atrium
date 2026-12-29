@@ -7507,3 +7507,21 @@ server comes to receive.
   the context's budget only, the mark kept over a receive, not taken over, taken over from a caller that has time of its own, read after the step in place of as last counted, no repaying of a period that went by, not counted as run, kept without a reserve.
   A fifteenth changed nothing and showed a line that was there twice; it is gone.
 - **The control of the sweep** picks among the kinds of objects half of the time now, and the number of a core's record and its vectors' words more often: words that are seldom there came too seldom to say anything about them.
+
+**The review (2026-12-29)** found nothing High and asked three things. *New words with a larger budget must not make what may still be charged larger:* they set it to nought already
+(`the_time_a_call_was_cut_from_may_go_or_change_hands` has the larger budget now too). *A mark that is taken over in place of another one:* the first is dropped, since the server that comes to receive is done with that request; the rule says so
+and `a_server_that_takes_the_next_call_is_done_with_the_one_before` holds it. *The step in which a mark changes is charged to the old one:* accepted, and written down.
+
+### For whom a server worked when it failed (C-SV-1, asked for by the cells thread, built 2026-12-29)
+
+The supervisor starts a server again that failed and has to know whose request did it. The kernel keeps two words with each thread now, who called it and for whom, and `Thread.ReadFaults` says them
+(kernel spec §4.3c).
+
+- **The way there.** The first design named the badge of the call that lent the time the thread runs on; a client that breaks its call off escapes that, so the words are written at the meeting. The second passed the first caller's
+  badge on. The reviewer wanted a flag on endpoints, so that all numbers come from one minter; but the flag would be set by an endpoint's owner, and an app can own one, mint somebody else's badge on it and call itself. So the number is a word of the
+  SchedContext, which only the holder of the SchedControl sets. Who called stays the badge: a server's thread may have no time of its own, and a caller without a number could not be named.
+- **Only by `ReadFaults`:** the reviewer's condition. A server must not learn which app asked through a service in between.
+- **Whether it has answered** (the reviewer's addition): a server that fails between its answer and its next receive fails for itself, and its last caller, chatty and honest, must not be cut off for it.
+- **Tests:** `a_server_is_known_to_work_for_whoever_asked_first`, `a_server_is_known_to_have_answered`; the words of every thread and the number of every context are compared after each step of all walks, and the walks with time
+  give three contexts of four a number.
+- **The sweep** can't judge either: they say nothing of anything else (core spec §4w).

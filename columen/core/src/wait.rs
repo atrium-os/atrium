@@ -39,6 +39,7 @@ use crate::kernel::{has, Halt, Kernel, Progress, SlotName, Stop};
 use crate::layout::thread;
 use crate::mem::{within, Fault, Mem};
 use crate::object::Waiting;
+use crate::whom::Whom;
 use columen_abi::{Error, ObjectType, Rights, SlotAddr};
 
 /// How many capabilities one message carries at most.
@@ -608,6 +609,7 @@ impl<M: Mem> Kernel<M> {
         self.set_heard(receiver, true)?;
         // Whatever it went on with is behind it.
         self.set_cut_for(receiver, None)?;
+        self.takes_from(receiver, (0, 0), None)?;
         Ok(true)
     }
 
@@ -679,14 +681,14 @@ impl<M: Mem> Kernel<M> {
 
     /// `Thread.ReadFaults` (kernel spec §4.3a): what
     /// [`Kernel::faults_of`] says of the thread named by the
-    /// capability in `thread`. Needs the read right. This is how a
+    /// capability in `thread`, and [`Kernel::whom_of`] with it. Needs the read right. This is how a
     /// fault that was reported nowhere is heard of at all.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn read_faults(&self, thread: SlotName) -> Result<(bool, u32), Stop> {
+    pub fn read_faults(&self, thread: SlotName) -> Result<((bool, u32), Whom), Stop> {
         let t = self.held(thread, ObjectType::Thread, Rights::READ)?.object;
-        Ok(self.faults_of(t)?)
+        Ok((self.faults_of(t)?, self.whom_of(t)?))
     }
 
     /// The thread `thread`, which a core runs, has faulted (kernel
@@ -1198,6 +1200,8 @@ impl<M: Mem> Kernel<M> {
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
         receiver.set_message(&mut self.mem, message)?;
+        let whom = self.makes_for(caller)?;
+        self.takes_from(receiver, (badge, whom), Some(reply))?;
         self.give_up(caller)?;
         caller.set_message(&mut self.mem, None)?;
         self.held_for_answer((caller, receiver), reply, root, &into, accept)?;
@@ -1391,6 +1395,8 @@ impl<M: Mem> Kernel<M> {
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
                     let met = (caller, receiver);
                     self.held_for_answer(met, held, theirs, &names.into, names.accept)?;
+                    let whom = self.makes_for(caller)?;
+                    self.takes_from(receiver, (badge, whom), Some(held))?;
                     self.lend(caller, receiver, held)?;
                     // Both on reserves: the work goes on for the
                     // time the caller's was cut from.
@@ -1453,6 +1459,7 @@ impl<M: Mem> Kernel<M> {
         // A thread that waits to receive has no need of its reserve.
         self.reserve_rests(receiver)?;
         self.set_cut_for(receiver, None)?;
+        self.takes_from(receiver, (0, 0), None)?;
         // As for a caller: the model's place in line.
         self.stamp()?;
         self.enqueue(endpoint, receiver, true)?;
@@ -1560,6 +1567,7 @@ impl<M: Mem> Kernel<M> {
         if let (Ok(_), Some(server), false) = (answer, from, fault) {
             self.copy_words(server, caller, beyond)?;
         }
+        self.was_answered(held)?;
         // Answered: no hint is owed for this caller.
         held.set_taker(&mut self.mem, None)?;
         self.leave(caller, Waiting::Answering(held))?;
@@ -1628,6 +1636,8 @@ impl<M: Mem> Kernel<M> {
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
         receiver.set_message(&mut self.mem, message)?;
+        let whom = from.map_or(Ok(0), |t| self.makes_for(t))?;
+        self.takes_from(receiver, (badge, whom), None)?;
         self.first_again(receiver)?;
         self.requeue(receiver)?;
         Ok(Progress::Done)

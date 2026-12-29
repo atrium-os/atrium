@@ -325,6 +325,7 @@ pub const LAYOUTS: &[Layout] = &[
         Use,
         &[Slot(Use), SlotOrNone(Use)],
     ),
+    row(Method::SchedControlSetNumber, Use, &[Slot(Use), Value]),
 ];
 
 /// How `method` is called.

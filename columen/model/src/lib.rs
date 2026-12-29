@@ -94,6 +94,7 @@ mod threads;
 mod tree;
 mod view;
 mod wait;
+mod whom;
 
 pub use addr::{Reach, SlotAddr};
 pub use clock::{FOREVER, MOST_EXPIRED, MOST_PERIOD};

@@ -110,6 +110,17 @@ impl Control {
     ) -> Result<(), Error> {
         self.0.set_second(k, first, second)
     }
+
+    /// As the call of this name.
+    #[cfg(feature = "test-kernel")]
+    pub(crate) fn set_number<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        number: u64,
+    ) -> Result<(), Error> {
+        self.0.set_number(k, sched, number)
+    }
 }
 
 /// The root task as an asker: any class, all times and all there is of
