@@ -13,7 +13,7 @@ mod program {
     use columen_abi::{Error, ObjectType, Rights, SlotAddr, Transfer, FOREVER};
     use columen_memory::client::Account;
     use columen_rt::arch::x86_64::{counter, held, hold, nought_then, stop, touch};
-    use columen_rt::cap::{Cap, Endpoint, Kernel, Reply, Untyped};
+    use columen_rt::cap::{Cap, Endpoint, Kernel, Reply, Sched, Thread, Untyped};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};
     use columen_rt::memory::Untypeds;
@@ -72,6 +72,13 @@ mod program {
         let Some((parent, number)) = started.record.given(Given::Parent) else {
             stop()
         };
+        let service = |of: u64| {
+            let mut services = started.record.all(Given::Service);
+            services.find(|(_, number)| *number == of).map(|(at, _)| at)
+        };
+        if let (Some(thread), Some(time)) = (service(STARTS_AGAIN), service(ITS_TIME)) {
+            starts_again(&k, Cap::at(thread), Cap::at(time));
+        }
         if let Some((serves, _)) = started.record.given(Given::Serves) {
             // Its Reply object, or memory to make one.
             let reply = match started.record.given(Given::Service) {
@@ -89,10 +96,11 @@ mod program {
         if let Some((manager, HOG)) = started.record.given(Given::Service) {
             hog(&k, Cap::at(manager));
         }
-        if let Some((loader, PESTER)) = started.record.given(Given::Service) {
+        if let Some((loader, how @ (PESTER | PESTERS_ON))) = started.record.given(Given::Service) {
             let mut services = started.record.all(Given::Service);
-            let other = services.find(|(_, number)| *number != PESTER);
-            pester(&k, Cap::at(parent), Cap::at(loader), other);
+            let other = services.find(|(_, number)| *number != how);
+            let ends = how == PESTER;
+            pester(&k, Cap::at(parent), (Cap::at(loader), ends), other);
         }
         if let Some((loader, how @ (ASKS | ASKS_AND_WORKS))) = started.record.given(Given::Service)
         {
@@ -372,9 +380,33 @@ mod program {
         }
     }
 
+    /// The numbers of two services that are a thread and the time bound
+    /// to it.
+    const STARTS_AGAIN: u64 = 9;
+    const ITS_TIME: u64 = 10;
+
+    /// Stop that thread and start it again, and take its time from it
+    /// and give it back, in turn, each time this one has the core: what
+    /// a program may try with a thread of its own to be rid of the
+    /// turns that one owes.
+    fn starts_again<G: Gate>(k: &Kernel<'_, G>, thread: Cap<Thread>, time: Cap<Sched>) -> ! {
+        loop {
+            ipc::yield_now(k);
+            if thread.suspend(k).is_err() || thread.resume(k).is_err() {
+                stop()
+            }
+            ipc::yield_now(k);
+            if time.unbind(k).is_err() || thread.bind_sched(k, time).is_err() {
+                stop()
+            }
+        }
+    }
+
     /// The number of a service that is the loader, to be asked again
     /// and again.
     const PESTER: u64 = 2;
+    /// The same, but it never says how it went and goes on.
+    const PESTERS_ON: u64 = 11;
     /// After so many calls that were cut short, and one of each kind
     /// that was not, it says how it went.
     const CUT: u64 = 16;
@@ -393,7 +425,7 @@ mod program {
     fn pester<G: Gate>(
         k: &Kernel<'_, G>,
         parent: Cap<Endpoint>,
-        loader: Cap<Endpoint>,
+        (loader, ends): (Cap<Endpoint>, bool),
         other: Option<(SlotAddr, u64)>,
     ) -> ! {
         const BEGIN: u16 = 1;
@@ -425,7 +457,7 @@ mod program {
                 Err(columen_rt::Error::Kernel(Error::Cancelled)) => cut = cut.saturating_add(1),
                 _ => odd = odd.saturating_add(1),
             }
-            if cut >= CUT && labels == all || odd > CUT {
+            if ends && (cut >= CUT && labels == all || odd > CUT) {
                 let say = Message {
                     label: 3,
                     words: &[done, cut, odd, labels],
