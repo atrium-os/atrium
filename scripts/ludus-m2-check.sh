@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 30
+gate_begin ludus-m2 32
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -71,6 +71,13 @@ ran "a placing changes its own numbers in a level's text alone, and undone gives
     each_name_is_found_on_its_line
     an_edit_changes_one_placing_and_undone_gives_every_byte_back
     a_placing_the_level_cannot_hold_is_refused"
+ran "a key given another value is that key in a level's text alone, however the level is written" "
+    a_change_of_a_key_is_that_key_in_the_text_and_no_more
+    it_holds_for_other_ways_to_write_a_level
+    what_makes_no_level_is_refused"
+ran "a level whose text says another light, sky or finish is shown as its cook shows it, and undone is as it was" "
+    surfaces_read_back_as_written_and_nothing_out_of_range_is_taken
+    what_a_level_says_is_shown_as_its_cook_shows_it_and_undone_is_as_it_was"
 ran "a thing dragged by its handles is drawn where its level cooked again has it" "
     an_arrow_moves_along_its_own_axis_by_as_much_as_the_pointer_goes
     a_ring_turns_about_its_axis

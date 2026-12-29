@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 10 * editor + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 12 * editor + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1321,6 +1321,24 @@ POLICY
         ctrl 0x16
         until_changes ''
         check "undone and saved, the file is the same, byte for byte" same "$(cmp -s "$work/level.toml" "$level" && echo same || changes)"
+        # The ball's colour in the panel: its row pressed, three numbers
+        # typed over the ones that stand there, and Enter.
+        down=$(said | sed -n 's/.*[[|]materials\.plain\.colour:0\.8, 0\.15, 0\.1:\([0-9]*\).*/\1/p')
+        click 200 "${down:-0}"
+        says '[[|]materials\.plain\.colour:typing:' 60 || true
+        for key in 0x27 0x2c 0x27 0x2c 0x1e 0x28; do printf 'KEY %s 1 0\nKEY %s 0 0\n' "$key" "$key"; done | nc -N -U "$display/inject.sock"
+        says '[[|]materials\.plain\.colour:0, 0, 1:' 60 || true
+        still
+        keep levelset
+        ctrl 0x16
+        painted='< materials.plain = { colour = [0.8, 0.15, 0.1], roughness = 0.35 } > materials.plain = { colour = [0, 0, 1], roughness = 0.35 } '
+        until_changes "$painted"
+        check "a colour typed in the panel and saved is all that changed in the file" "$painted" "$(changes)"
+        ctrl 0x1d
+        says '[[|]materials\.plain\.colour:0\.8, 0\.15, 0\.1:' 60 || true
+        ctrl 0x16
+        until_changes ''
+        check "undone and saved, the file is the same again" same "$(cmp -s "$work/level.toml" "$level" && echo same || changes)"
         # A piece whose node the art lacks, and the button Cook again.
         sed 's/node = "ball"/node = "bell"/' "$work/level.toml" >"$level"
         click 620 66
@@ -1329,7 +1347,7 @@ POLICY
             "$(said | sed -n 's/.*level=Some((5, false, \([A-Za-z]*\),.*/\1/p') $(said | grep -c 'art/pieces.gltf has no node' || true)"
         still
         keep levelwrong
-        check "the screens were kept" 4 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelup.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
+        check "the screens were kept" 5 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelset.png "$output"/run/screen-levelup.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
         pkill -x artifex || true
         waited=0
         while pgrep -x 'ludus-worker|artifex' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do

@@ -1627,6 +1627,10 @@ impl Vulkan {
                         .map_memory(self.light_table.memory, 0, self.light_table.bytes, vk::MemoryMapFlags::empty())
                         .map_err(failed("map light table"))?;
                     std::ptr::copy_nonoverlapping(table.as_ptr(), mapped.cast::<u8>(), table.len());
+                    // Zeros past its end here too: a table without spots
+                    // that cast shadows ends before theirs, and the last
+                    // frame's must not be read for it.
+                    std::ptr::write_bytes(mapped.cast::<u8>().add(table.len()), 0, MAX_LIGHT_TABLE - table.len());
                     self.device.unmap_memory(self.light_table.memory);
                 }
             }

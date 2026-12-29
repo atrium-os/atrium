@@ -7,11 +7,13 @@
 //! round it with the mouse over the picture, and chooses a piece there or
 //! by its name. Handles on the chosen one move, turn and size it; where a
 //! drag leaves it is told, for the level's text, which is the truth of it:
-//! [`Editor::arrange`] puts everything where a text says.
+//! [`Editor::arrange`] shows what a text says of places, lights, finishes, the
+//! sky, the sun and the view, before any cook.
 
 mod editor;
 mod eye;
 mod hand;
+mod said;
 mod take;
 
 pub use editor::{Did, Editor};

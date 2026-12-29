@@ -23,6 +23,7 @@ pub mod lsp;
 pub mod package;
 pub mod palette;
 pub mod plugins;
+pub mod properties;
 pub mod tasks;
 pub mod tree;
 pub mod ui;

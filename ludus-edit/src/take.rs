@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use ludus::prelude::*;
 use ludus::Index;
+use ludus_level::{Surfaces, SURFACES};
 use ludus_scene::index::MAX_INDEX_BYTES;
 
 /// The most bytes of assets a level may bring: what a scene may hold.
@@ -55,6 +56,8 @@ pub struct Taken {
     /// Each of the index's geometries, as its mesh was made.
     pub(crate) shapes: Vec<Option<Bounds>>,
     pub(crate) tools: Tools,
+    /// The materials of the level's pieces, as the cooker tells of them.
+    pub surfaces: Surfaces,
 }
 
 fn name(hash: &[u8; 32]) -> String {
@@ -263,5 +266,14 @@ pub fn take(cooked: &Folder, own: &Path) -> Result<Taken, String> {
         }
     }
     let shapes = index.geometries.iter().map(|hash| shapes.get(hash).copied().flatten()).collect();
-    Ok(Taken { index, assets: own.to_path_buf(), shapes, tools: Tools { cube, cone, ring } })
+    // A cooker of before this file wrote none, and then no finish is known.
+    let limit = u64::try_from(ludus_level::MAX_BYTES).map_err(|e| e.to_string())?;
+    let surfaces = match cooked.read(SURFACES, limit) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| format!("{SURFACES}: not text"))?;
+            Surfaces::read(&text).map_err(|e| format!("{SURFACES}: {e}"))?
+        }
+        Err(_) => Surfaces::default(),
+    };
+    Ok(Taken { index, assets: own.to_path_buf(), shapes, tools: Tools { cube, cone, ring }, surfaces })
 }

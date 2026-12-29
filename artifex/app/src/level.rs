@@ -8,7 +8,8 @@
 //! The text is the truth of where things stand. A drag in the picture comes
 //! back as a placing, the window changes those numbers in the open
 //! `level.toml`, and the picture is arranged as the text then says; undoing
-//! the change of the text arranges it back.
+//! the change of the text arranges it back. What is given in the panel
+//! ([`crate::properties`]) goes the same way.
 //!
 //! The thread holds a limend connection of its own, because the scene's
 //! channel is spoken to with waits a window's loop can't have.
@@ -21,8 +22,10 @@ use limen::client::Parent;
 use limen::proto::{EmbedId, ParentEvent, WindowToken};
 use ludus::system;
 use ludus_edit::{Did, Editor, Eye, Folder, Tool};
-use ludus_level::{Level, Scale};
+use ludus_level::{Level, Surfaces};
 use pergola::slot::{SlotBinder, SlotKey};
+
+use crate::properties::{Entry, Key, Row};
 
 /// The file a level is written in.
 pub const SOURCE: &str = "level.toml";
@@ -44,8 +47,6 @@ pub struct Thing {
     pub light: bool,
     /// The line of `level.toml` that names it, from nought.
     pub line: usize,
-    /// What the file says of it, a line each.
-    pub about: Vec<String>,
 }
 
 /// The picture.
@@ -74,10 +75,17 @@ pub struct LevelView {
     pub tool: Tool,
     /// The list's first row.
     pub top: usize,
+    /// What is said of the chosen thing, or of the level; and the first of
+    /// it that is in view.
+    pub panel: Vec<Entry>,
+    pub panel_top: usize,
+    /// The row being typed in, and what stands there so far.
+    pub editing: Option<Key>,
+    pub typed: String,
 }
 
 /// Rows a chosen thing is kept within, below the list's first.
-const NEAR: usize = 8;
+const NEAR: usize = 5;
 
 impl LevelView {
     pub fn chosen(&self) -> Option<&Thing> {
@@ -87,11 +95,22 @@ impl LevelView {
 
     /// Choose `name`, and bring it into the list's view.
     pub fn choose(&mut self, name: Option<String>) {
-        self.chosen = name.filter(|n| self.things.iter().any(|t| t.name == *n));
+        let name = name.filter(|n| self.things.iter().any(|t| t.name == *n));
+        if self.chosen != name {
+            self.panel_top = 0;
+        }
+        self.chosen = name;
         let at = self.chosen.as_deref().and_then(|n| self.things.iter().position(|t| t.name == n));
         if let Some(at) = at.filter(|at| *at < self.top || *at - self.top > NEAR) {
             self.top = at.saturating_sub(NEAR / 2);
         }
+    }
+}
+
+impl LevelView {
+    /// The panel's row for `key`.
+    pub fn row(&self, key: &Key) -> Option<&Row> {
+        self.panel.iter().filter_map(Entry::row).find(|row| row.key == *key)
     }
 }
 
@@ -102,18 +121,6 @@ pub fn has(dir: &Path) -> bool {
 
 pub fn cook_argv() -> Vec<String> {
     ["cargo", "atrium", "level", "--json"].iter().map(|a| a.to_string()).collect()
-}
-
-/// A number as the list shows it: at most three places, none for nothing.
-fn number(v: f32) -> String {
-    let s = format!("{v:.3}");
-    match s.trim_end_matches('0').trim_end_matches('.') {
-        "-0" => "0".into(),
-        s => s.into(),
-    }
-}
-fn numbers(v: [f32; 3]) -> String {
-    v.map(number).join(", ")
 }
 
 /// A project's folder, `project` beneath the workspace's `work`.
@@ -133,28 +140,9 @@ pub fn read(text: &str) -> Result<(Level, Vec<Thing>), String> {
     let level = Level::parse(text).map_err(|e| format!("{SOURCE}: {e}"))?;
     let lines: std::collections::HashMap<String, usize> = ludus_level::lines(text).into_iter().collect();
     let line = |name: &str| lines.get(name).copied().unwrap_or(0);
-    let mut things = Vec::with_capacity(level.pieces.len() + level.lights.len());
-    for p in &level.pieces {
-        let mut about = vec![match &p.node {
-            Some(node) => format!("{node} in {}", p.file),
-            None => format!("All of {}", p.file),
-        }];
-        about.push(format!("At {}", numbers(p.at)));
-        if p.turn != [0.0; 3] {
-            about.push(format!("Turned {} degrees", numbers(p.turn)));
-        }
-        match p.scale {
-            Scale::Even(1.0) => {}
-            Scale::Even(s) => about.push(format!("Scale {}", number(s))),
-            Scale::Each(s) => about.push(format!("Scale {}", numbers(s))),
-        }
-        things.push(Thing { name: p.name.clone(), light: false, line: line(&p.name), about });
-    }
-    for l in &level.lights {
-        let kind = if l.spot.is_some() { "Spot light" } else { "Lamp" };
-        let about = vec![format!("{kind}, reaches {} m", number(l.range)), format!("At {}", numbers(l.at)), format!("{} W", numbers(l.power))];
-        things.push(Thing { name: l.name.clone(), light: true, line: line(&l.name), about });
-    }
+    let thing = |name: &String, light| Thing { name: name.clone(), light, line: line(name) };
+    let pieces = level.pieces.iter().map(|p| thing(&p.name, false));
+    let things = pieces.chain(level.lights.iter().map(|l| thing(&l.name, true))).collect();
     Ok((level, things))
 }
 
@@ -206,7 +194,8 @@ pub struct Answer {
 
 #[derive(Debug, PartialEq)]
 pub enum Told {
-    Shown,
+    /// With what its cook tells of its pieces' materials.
+    Shown(Surfaces),
     Failed(String),
     /// What the person did in the picture.
     Did(Did),
@@ -261,6 +250,7 @@ struct On {
     parent: Parent,
     embed: EmbedId,
     editor: Editor,
+    surfaces: Surfaces,
 }
 
 impl On {
@@ -277,7 +267,7 @@ impl On {
         let ask = system::Ask { window, assets: Some(&taken.assets), extent: size, scene_limit: SCENE_LIMIT };
         let granted = system::scene(&mut parent, &ask).map_err(|e| format!("the scene didn't start: {e}"))?;
         let editor = Editor::open(granted.scene, &taken, level, size)?;
-        Ok(On { parent, embed: granted.embed, editor })
+        Ok(On { parent, embed: granted.embed, editor, surfaces: taken.surfaces })
     }
 
     fn place(&mut self, rect: Option<[f32; 4]>) -> Result<(), String> {
@@ -392,8 +382,8 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
                 new.place(Some(at))?;
                 new.editor.settle()?;
                 seen = Some((of, eye));
+                let _ = answer.send(Answer { id, told: Told::Shown(std::mem::take(&mut new.surfaces)) });
                 on = Some(new);
-                let _ = answer.send(Answer { id, told: Told::Shown });
                 Ok(())
             });
         }
@@ -451,12 +441,12 @@ mod tests {
             assert!(text.lines().nth(t.line).unwrap().contains(&format!("\"{}\"", t.name)), "{t:?}");
         }
         let ball = things.iter().find(|t| t.name == "ball").unwrap();
-        assert_eq!((ball.light, ball.about[0].as_str()), (false, "ball in art/pieces.gltf"));
+        assert!(!ball.light);
         std::fs::write(d.join(SOURCE), "format = 1\n[[light]]\nname = \"lamp\"\nat = [1, 2.5, -0.0001]\npower = [60, 60, 60]\nrange = 8\n[[piece]]\nname = \"all\"\nfile = \"a.glb\"\nturn = [0, 45, 0]\nscale = 2\n").unwrap();
         let (_, things) = saved(&d, "").and_then(|text| read(&text)).unwrap();
         assert_eq!(things, [
-            Thing { name: "all".into(), light: false, line: 7, about: vec!["All of a.glb".into(), "At 0, 0, 0".into(), "Turned 0, 45, 0 degrees".into(), "Scale 2".into()] },
-            Thing { name: "lamp".into(), light: true, line: 2, about: vec!["Lamp, reaches 8 m".into(), "At 1, 2.5, 0".into(), "60, 60, 60 W".into()] },
+            Thing { name: "all".into(), light: false, line: 7 },
+            Thing { name: "lamp".into(), light: true, line: 2 },
         ]);
         std::fs::write(d.join(SOURCE), "format = 1\npieces = 3\n").unwrap();
         assert!(saved(&d, "").and_then(|text| read(&text)).unwrap_err().starts_with("level.toml: "));

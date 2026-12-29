@@ -423,11 +423,14 @@ pub fn serve_shown<D: Device>(
             }
         };
         let done = h.op == QUIT && reply.is_ok();
-        match reply {
-            Ok(payload) => send(&mut stream, h.op, flag::IS_RESPONSE, &payload)?,
-            Err(reason) => {
-                send(&mut stream, h.op, flag::IS_RESPONSE | flag::IS_ERROR, reason.as_bytes())?
-            }
+        let sent = match reply {
+            Ok(payload) => send(&mut stream, h.op, flag::IS_RESPONSE, &payload),
+            Err(reason) => send(&mut stream, h.op, flag::IS_RESPONSE | flag::IS_ERROR, reason.as_bytes()),
+        };
+        match sent {
+            // An owner that left without its answer has left.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            sent => sent?,
         }
         if done {
             return Ok(());

@@ -221,7 +221,8 @@ pub struct Pass<'a> {
 #[derive(Clone, Copy)]
 pub struct Lights<'a> {
     /// At most [`MAX_LIGHT_TABLE`] bytes for the uniform block at binding
-    /// 2, `vec4[768]`.
+    /// 2, `vec4[768]`; what it leaves out reads as zeros there, whatever
+    /// the frame before had.
     pub table: &'a [u8],
     /// A texture made by [`Device::create_texture_plain`], sampled at
     /// binding 3 unfiltered, its bytes as plain numbers over 255.

@@ -513,7 +513,20 @@ impl Scene {
     /// takes, and its finish. A model, a batch and a skinned model are
     /// drawn with it as with any material.
     pub fn finish(&mut self, base_colour: [f32; 3], texture: Option<Texture>, finish: &Finish) -> Result<Material> {
-        let node = self.node()?;
+        let made = Material(self.node()?);
+        self.set_finish(made, base_colour, texture, finish)?;
+        Ok(made)
+    }
+
+    /// Change a surface that [`Scene::finish`] made, on everything drawn
+    /// with it: its record alone is sent.
+    pub fn set_finish(
+        &mut self,
+        material: Material,
+        base_colour: [f32; 3],
+        texture: Option<Texture>,
+        finish: &Finish,
+    ) -> Result<()> {
         let named = |texture: Option<Texture>| texture.map_or(0, |t| t.0);
         let params = FinishParams {
             base_colour,
@@ -538,8 +551,7 @@ impl Scene {
                 _ => 0.0,
             },
         };
-        self.set(node, FINISH, &params)?;
-        Ok(Material(node))
+        self.set(material.0, FINISH, &params)
     }
 
     /// A cooked surface stage from the title's assets, by its SHA-256. The
@@ -695,6 +707,13 @@ impl Scene {
             world_from_mesh: at,
         };
         self.set(model.node, SKINNED, &params)
+    }
+
+    /// The same skinned model drawn with another material, at `at`.
+    pub fn dress_skinned(&mut self, model: Skinned, material: Material, at: Placement) -> Result<Skinned> {
+        let model = Skinned { material, ..model };
+        self.place_skinned(model, at)?;
+        Ok(model)
     }
 
     fn clear(&mut self, node_id: u32) -> Result<()> {

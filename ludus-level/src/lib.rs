@@ -46,7 +46,12 @@ use std::fmt;
 use std::ops::Range;
 use std::path::{Component, Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+mod set;
+mod surface;
+pub use set::{set, Of};
+pub use surface::{Surface, Surfaces, SURFACES};
 
 /// The format this crate reads.
 pub const FORMAT: u32 = 1;
@@ -190,7 +195,7 @@ pub enum Shape {
 }
 
 /// What a piece changes of a material; the rest stays as its file has it.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     /// The base colour, linear, as glTF's.
@@ -565,21 +570,38 @@ impl Piece {
             return refuse(format!("{what}: a body is one node's; name the node"));
         }
         for (name, change) in &self.materials {
-            let what = format!("{what}: material \"{name}\"");
-            within(&what, "colour", change.colour.as_ref().map_or(&[], |c| c.as_slice()), 0.0, 1.0)?;
-            within(&what, "emissive", change.emissive.as_ref().map_or(&[], |c| c.as_slice()), 0.0, 1.0)?;
-            for (key, number) in
-                [("metallic", change.metallic), ("roughness", change.roughness), ("opacity", change.opacity)]
-            {
-                within(&what, key, number.as_slice(), 0.0, 1.0)?;
-            }
-            let own = change.own.as_deref().unwrap_or(&[]);
-            numbers(&what, "own", own)?;
-            if own.len() > MAX_OWN {
-                return refuse(format!("{what}: own: a stage reads at most {MAX_OWN} numbers"));
-            }
+            change.check(&format!("{what}: material \"{name}\""))?;
         }
         Ok(())
+    }
+}
+
+impl Change {
+    fn check(&self, what: &str) -> Result<(), Error> {
+        within(what, "colour", self.colour.as_ref().map_or(&[], |c| c.as_slice()), 0.0, 1.0)?;
+        within(what, "emissive", self.emissive.as_ref().map_or(&[], |c| c.as_slice()), 0.0, 1.0)?;
+        for (key, number) in
+            [("metallic", self.metallic), ("roughness", self.roughness), ("opacity", self.opacity)]
+        {
+            within(what, key, number.as_slice(), 0.0, 1.0)?;
+        }
+        let own = self.own.as_deref().unwrap_or(&[]);
+        numbers(what, "own", own)?;
+        if own.len() > MAX_OWN {
+            return refuse(format!("{what}: own: a stage reads at most {MAX_OWN} numbers"));
+        }
+        Ok(())
+    }
+    /// What `self` says, and where it says nothing, what `other` does.
+    pub fn over(&self, other: &Change) -> Change {
+        Change {
+            colour: self.colour.or(other.colour),
+            metallic: self.metallic.or(other.metallic),
+            roughness: self.roughness.or(other.roughness),
+            emissive: self.emissive.or(other.emissive),
+            opacity: self.opacity.or(other.opacity),
+            own: self.own.clone().or_else(|| other.own.clone()),
+        }
     }
 }
 
