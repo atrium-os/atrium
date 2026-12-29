@@ -218,9 +218,9 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     fi
     show=${LUDUS_GUEST_SHOW:-0}
     if [ "$show" = 1 ]; then
-        (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin frescod) \
+        (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin frescod --bin fresco-renderer) \
             >"$evidence/build-frescod.log" 2>&1 || gate_abort "frescod did not cross-build"
-        cp "$root/frescod/target/$target/release/frescod" "$stage/jail/bin/"
+        cp "$root/frescod/target/$target/release/frescod" "$root/frescod/target/$target/release/fresco-renderer" "$stage/jail/bin/"
     fi
     # With LUDUS_GUEST_LAUNCH=1 as well, limend for the gate's last stage:
     # a game launched the ordinary way that asks the system for its scene.

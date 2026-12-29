@@ -4013,7 +4013,10 @@ is that much harder. `ludus-edit`: the followed picture is the game's own,
 and left, the level's to the last bit. Artifex: each way to change a value
 sends it once. In a guest (`cloud-vm.sh test ludus-launch`) Run is pressed in
 Artifex, the ball is seen where the game has let it fall, and with `push` made
-negative in the panel the up arrow brings the ball nearer.
+negative in the panel the up arrow brings the ball nearer. The display of
+that check gives every client a renderer of its own, as an installed system does:
+without that, the game's picture was drawn in Artifex's window (§9.32, *Slot
+numbers are one client's*).
 
 **Left out.** Only values are sent: a changed place, body, light or material is in
 the game after the next Run. Things the game makes itself, and those it takes

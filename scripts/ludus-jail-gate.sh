@@ -324,7 +324,11 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/fresco
         rm -f /atrium/sockets/fresco/fresco.sock "$display"/*.sock "$display"/screen*.png
         install -d -o root -g wheel -m 0755 /var/run/atrium/fresco-gamemode
-        (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
+        # Each client has a renderer of its own, as an installed system's
+        # do: numbers a client gives its textures are then its own.
+        (cd "$display" && env FRESCOD_SPLIT=1 FRESCOD_RENDERER=compute \
+            FRESCOD_RENDERER_LAUNCHER=unconfined FRESCOD_RENDERER_BIN="$kit/bin/fresco-renderer" \
+            FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
             FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid FRESCOD_START_TRACE=1 \
@@ -1347,6 +1351,8 @@ POLICY
         # is the screen's.
         click() { printf 'MOVE %s %s\nBTN 1 1\nBTN 1 0\n' "$1" "$2" | nc -N -U "$display/inject.sock"; }
         keep() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" "$1" >>"$output/keep-editor.txt" 2>&1 || true; }
+        # The keyboard to the widest window, Artifex, or to the game's.
+        hands() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --focus "$output/run" "$1" >>"$output/keep-editor.txt" 2>&1 || true; }
         # The first mark makes the worker build a shader, which takes seconds
         # where the processor is emulated, and nothing here says that its
         # frame has come. So wait until the screen has stood still a while.
@@ -1485,6 +1491,7 @@ POLICY
         click 1010 66
         says 'lgame=Some\(false\)' 60 || true
         # The value: the last row of the panel, which the wheel brings up.
+        hands widest
         printf 'MOVE 200 420\nSCROLL 2000\n' | nc -N -U "$display/inject.sock"
         says '[[|]push:0\.05:' 60 || true
         down=$(said | sed -n 's/.*[[|]push:0\.05:\([0-9]*\).*/\1/p')
@@ -1496,6 +1503,7 @@ POLICY
         check "a value given in the panel is taken by the running game, and nothing is saved" "1 0 same" \
             "$(said | grep -c '[[|]push:-0\.05:' || true) $(said | grep -c 'The running game keeps' || true) $(cmp -s "$work/level.toml" "$level" && echo same || changes)"
         # The game's window has the keys for the push.
+        hands narrowest
         click 240 40
         LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" live >>"$output/keep-editor.txt" 2>&1 || true
         LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --push "$output/run" live >>"$output/keep-editor.txt" 2>&1 || true
