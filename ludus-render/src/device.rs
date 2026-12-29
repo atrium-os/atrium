@@ -240,7 +240,8 @@ pub struct Pass<'a> {
 #[derive(Clone, Copy)]
 pub struct Lights<'a> {
     /// At most [`MAX_LIGHT_TABLE`] bytes for the uniform block at binding
-    /// 2, `vec4[768]`.
+    /// 2, `vec4[768]`; what it leaves out reads as zeros there, whatever
+    /// the frame before had.
     pub table: &'a [u8],
     /// A texture made by [`Device::create_texture_plain`], sampled at
     /// binding 3 unfiltered, its bytes as plain numbers over 255.
@@ -359,6 +360,17 @@ pub trait Device {
     fn read_shown(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let colour = self.read_colour()?;
         crate::display::encode(&colour, out).map_err(|_| Error::Invalid("a sample that is not a number"))
+    }
+    /// Query the §5 per-frame target budget (Curia smoothness + quality bias +
+    /// live GPU thermal headroom tier), if supported by this device.
+    fn target_budget(&self) -> Option<crate::quality::TargetBudget> {
+        None
+    }
+    /// Adjust the active dynamic render extent inside the pre-allocated surface
+    /// without reallocating backing storage (`1 <= width <= extent.0`,
+    /// `1 <= height <= extent.1`).
+    fn set_render_scale(&mut self, _width: u32, _height: u32) -> Result<()> {
+        Ok(())
     }
 }
 

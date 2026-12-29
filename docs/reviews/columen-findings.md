@@ -7568,3 +7568,31 @@ model on the host, one on the machine under the kernel that sweeps its state.
 - **A timer that came early, the emulator's (Vaahana PR 187).** Some boots saw timer interrupts before the deadline in the processor's register, by up to half a millisecond. A record of one core's whole use of its timer showed why: a deadline that is written after it has passed
   has to interrupt at once, and the software machine did it a little later from another thread, so that it could come a second time after an earlier interrupt. The kernel counts such an interrupt, ends nothing by it and sets the timer again.
 - **How long they ran:** beside the model 400 worlds of 2,500 steps, a million in all, each world by a seed of its own; thirty of them run in the gate. On the machine: see core spec §4z.
+
+**The reviewer's three conditions, before the item closes (2026-12-29), built.** Core spec §4z has how.
+
+- **Levels and pairs.** Half of the worlds have levels and a scheduler of their own, which sets them and links and cuts pairs of contexts; the cell sets its own level; calls lend across levels, over two calls, and with a pair's time. On the
+  machine cells have levels, and one second budget goes from cell to cell. Nothing was found in the kernel.
+- **A mode that chooses from no list.** Beside the model any method on anything the thread can name with any argument, and trap numbers that are none; on the machine traps of which every word is random.
+- **A stop is never run past, asked at every entry** (`Kernel::sweep_runs`). It reads the records itself: the sweep used the kernel's own `told_to_stop` before, and a fault in that was believed by both.
+- **One rule of the sweep was wrong:** that nobody is asked for registers it doesn't have. A core that comes into the kernel by itself lets a stopped thread's registers go with its answer, and the interrupt that asked for them comes after; it finds
+  nothing to do. The model says the same. World 331 of 400 came to it; the rule is gone.
+- **The check of the walk was wrong once too:** a maker that waits for other cores after its revoke has done its work can find new objects in the memory it took back, made there meanwhile by another with a capability to it.
+- **Plants in levels and pairs, 9:** the 30 worlds of the gate notice six (a pair that changes over does not give its thread the other's level; time that came by a lend gives a level; never back to the first; a cut that does not look at the second;
+  a level given to a context does not reach its thread; a level above the most), the 400 one more (turns owed forgotten as a pair changes over). The programs were changed twice for this: they lent over one call only, and no budget was as long as its period. **Two were noticed by no test, old or new**,
+  and have one of their own now: `a_pair_lent_over_two_calls_changes_over_at_that_depth` and `a_revoke_ends_with_a_link_that_leaves_its_thread_no_time`.
+- **The plant the machine missed** (a stop that goes by a record already answered) is still not seen there, in 40 s with the sweep and in two minutes with fewer sweeps. It takes a call that waits for two cores of which one has answered, while the stopped thread is started, taken
+  by that core and stopped by a third. The new question does see it: asked where the walk beside the model finds the plant, `Kernel::sweep_runs` says so of the core that runs on.
+
+### A program with a very small budget that never ran (C-B-16, Medium, found by the cells thread, built 2026-12-29)
+
+On the software machine a server with 300 µs of every 20 ms was charged 0.65 to 1.4 ms each time it had the core, for ten seconds, with the same registers each time: it never ran an instruction, and its caller waited for good. The end of a
+budget is counted from the entry, the way out took longer than the budget, and the timer was written for a count that had passed. `repaid` guards against the same end where a debt leaves a sliver of a budget; nothing did where the budget itself is one.
+
+- **Now** the timer is written last and never for less than a least time ahead (kernel spec §8.2, hal spec §10zm). Nothing leaves the charge.
+- **The reviewer (2026-12-29)** agreed before it was built, with conditions: the write next to the way out; the least time measured at boot, small, and printed; the bound on one overrun longer by it, or a tiny budget would have the difference for nothing; a test with
+  an interrupt that waits already. All are in.
+- **The boot case was wrong at first:** it asked only that the program counts on now and then, and passed with the code as it was. It looks at every turn now, by what `SchedContext.Consumed` says was charged.
+- **For whoever admits threads:** a thread's end comes later by the least time, at most, than it did.
+- **A fault of the first build, found before it was on main** by the cells' boot test under the kernel that checks its state: it took a count that has passed for a timer that is off, and saved the write that stops it. The timer is written once as the core leaves now, whatever was asked.
+- **The cells' boot test takes about 200 seconds on the software machine**, with this change and without it, and had a limit of 240, which one of the runs met. The limit is 400.

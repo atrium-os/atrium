@@ -319,6 +319,18 @@ pub struct Supervision {
     /// failure budget refills to full. Default 5 s.
     #[serde(default = "default_min_lifetime_for_success_secs")]
     pub min_lifetime_for_success_secs: u64,
+    /// Optional supervisor watchdog probe interval in seconds (0 = disabled).
+    /// When non-zero and `watchdog_socket` is set, the supervisor sends a
+    /// bounded `AGBP` ping frame on `watchdog_socket` at this cadence and
+    /// `SIGKILL`s the service after `watchdog_misses` consecutive failures.
+    #[serde(default)]
+    pub watchdog_interval_secs: u64,
+    /// Consecutive missed watchdog probes before `SIGKILL` (default 3).
+    #[serde(default = "default_watchdog_misses")]
+    pub watchdog_misses: u32,
+    /// Host path to the service's status/ping Unix socket for watchdog probes.
+    #[serde(default)]
+    pub watchdog_socket: Option<String>,
 }
 
 impl Default for Supervision {
@@ -330,6 +342,9 @@ impl Default for Supervision {
             cooldown_after_burst_secs: default_cooldown_after_burst_secs(),
             failure_budget_secs: default_failure_budget_secs(),
             min_lifetime_for_success_secs: default_min_lifetime_for_success_secs(),
+            watchdog_interval_secs: 0,
+            watchdog_misses: default_watchdog_misses(),
+            watchdog_socket: None,
         }
     }
 }
@@ -351,6 +366,7 @@ fn default_max_restarts_per_minute() -> u32 { 5 }
 fn default_cooldown_after_burst_secs() -> u64 { 30 }
 fn default_failure_budget_secs() -> u64 { 25 }
 fn default_min_lifetime_for_success_secs() -> u64 { 5 }
+fn default_watchdog_misses() -> u32 { 3 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ManifestMount {

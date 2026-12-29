@@ -672,19 +672,114 @@ fn report_line(r: &crate::assets::IconReport) -> (String, bool) {
     }
 }
 
-/// The Assets view: the project's `assets/` on the left, the chosen one
-/// (or an import) on the right.
 /// Where the level's picture goes in the Level view's `area`.
 pub fn level_picture(area: Rect) -> Rect {
     let (lw, bar) = (fuzz_list_w(), em(44.0));
     Rect::new(area.x() + lw, area.y() + bar, area.w() - lw, area.h() - bar)
 }
 
-/// The Level view: what `level.toml` has on the left with what it says of
-/// the chosen one, and the level's picture on the right, which the
+fn panel_row_h() -> f32 {
+    em(26.0)
+}
+
+/// Where the Level view's panel goes at the foot of its list, and each
+/// entry of it that is in view: its number, and its place.
+pub fn level_panel(v: &crate::level::LevelView, area: Rect) -> (Rect, Vec<(usize, Rect)>) {
+    let button = if v.chosen().is_some() { em(48.0) } else { em(6.0) };
+    let rh = panel_row_h();
+    let title = em(34.0);
+    let whole = title + v.panel.len() as f32 * rh + button;
+    let h = whole.min(area.h() * 0.56);
+    let at = Rect::new(area.x(), area.y() + area.h() - h, fuzz_list_w() - 1.0, h);
+    let fits = ((h - title - button + 0.5) / rh).floor().max(0.0) as usize;
+    let top = v.panel_top.min(v.panel.len().saturating_sub(fits));
+    let rows = (top..v.panel.len()).take(fits).enumerate();
+    let place = |n: usize| Rect::new(at.x() + em(8.0), at.y() + title + n as f32 * rh, at.w() - em(16.0), rh);
+    (at, rows.map(|(n, i)| (i, place(n))).collect())
+}
+
+/// The panel: what is said of the chosen thing, or of the level, and the
+/// fields and switches that change it.
+fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutable<State>, field: &pergola::Mutable<pergola::text_edit::TextEdit>, q: &Queue, area: Rect) {
+    use crate::properties::{Entry, Show};
+    use pergola::widgets::{Segmented, TextField};
+    let t = ctx.theme;
+    let (at, rows) = level_panel(v, area);
+    ctx.key(8910);
+    let panel = ctx.push(Node::Rect { rect: at, fill: Color::TRANSPARENT, radius: 0.0 });
+    ctx.add(Node::Rect { rect: Rect::new(at.x(), at.y(), at.w(), 1.0), fill: t.border_default(), radius: 0.0 });
+    let title = v.chosen.as_deref().unwrap_or("Nothing is chosen");
+    text(ctx, at.x() + em(16.0), at.y() + em(18.0), &fit(title, at.w() - em(32.0), type_size::SM), type_size::SM, Weight::Semibold, t.text_primary());
+    let fits = rows.len();
+    for (i, r) in rows {
+        let Some(entry) = v.panel.get(i) else { continue };
+        let mid = r.y() + r.h() / 2.0;
+        let row = match entry {
+            Entry::Head(said) => {
+                text(ctx, r.x() + em(8.0), mid + em(2.0), &fit(said, r.w() - em(16.0), type_size::XS), type_size::XS, Weight::Semibold, t.text_tertiary());
+                continue;
+            }
+            Entry::Row(row) => row,
+        };
+        let vx = r.x() + em(100.0);
+        let vw = r.x() + r.w() - vx;
+        text(ctx, r.x() + em(8.0), mid, &fit(&row.label, em(88.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
+        // What the file says, and not the level, is fainter.
+        let said = if row.says { t.text_primary() } else { t.text_tertiary() };
+        match &row.show {
+            Show::Typed { .. } if v.editing.as_ref() == Some(&row.key) => {
+                let (enter, leave) = (q.clone(), q.clone());
+                let key = 9400 + i as u64;
+                ctx.key(key);
+                let mut typed = TextField::new(field.clone()).key(key).at(vx, r.y() + 1.0).width(vw).autofocus(true)
+                    .on_submit(move |text| push(&enter, Act::LevelEnter(text.to_string())))
+                    .on_escape(move || push(&leave, Act::LevelLeave));
+                typed.rect.size.h = r.h() - 2.0;
+                typed.render(ctx);
+            }
+            Show::Typed { value, tint, .. } => {
+                ctx.key(9200 + i as u64);
+                self::row(ctx, Rect::new(vx, r.y() + 1.0, vw, r.h() - 2.0), false, t, q, Act::LevelEdit(row.key.clone()));
+                let swatch = tint.map_or(0.0, |_| em(22.0));
+                let value = if value.is_empty() { "\u{2013}" } else { value };
+                text(ctx, vx + em(8.0), mid, &fit(value, vw - em(14.0) - swatch, type_size::SM), type_size::SM, Weight::Regular, said);
+                if let Some([red, green, blue]) = tint.map(|c| c.map(|c| f32::from(c) / 255.0)) {
+                    let s = Rect::new(vx + vw - em(20.0), mid - em(7.0), em(14.0), em(14.0));
+                    framed(ctx, s, Color::rgba(red, green, blue, 1.0), t.border_strong(), radius::XS);
+                }
+                ctx.pop();
+            }
+            Show::Switch { options, on } => {
+                let (q, key) = (q.clone(), row.key.clone());
+                ctx.key(9600 + i as u64);
+                Segmented::new(state.sibling(*on), options.iter().copied()).at(vx, r.y() + 1.0).width(vw).height(r.h() - 2.0)
+                    .on_change(move |to| push(&q, Act::LevelSwitch(key.clone(), to))).render(ctx);
+            }
+        }
+    }
+    if let Some(c) = v.chosen() {
+        ctx.key(8905);
+        Button::secondary("Show in level.toml").at(at.x() + em(16.0), at.y() + at.h() - em(42.0)).width(em(170.0))
+            .on_click(plain(q, Act::LevelLine(c.name.clone()))).render(ctx);
+    }
+    let st = state.clone();
+    ctx.on_scroll(panel, move |input| {
+        let pergola::interaction::ScrollKind::Wheel { dy, .. } = input.kind else { return };
+        let mut s = st.get_cloned();
+        if let Some(v) = s.level.as_mut() {
+            let most = v.panel.len().saturating_sub(fits) as isize;
+            v.panel_top = (v.panel_top as isize + (dy / panel_row_h()).round() as isize).clamp(0, most) as usize;
+        }
+        st.set(s);
+    });
+    ctx.pop();
+}
+
+/// The Level view: what `level.toml` has on the left with its panel below,
+/// and the level's picture on the right, which the
 /// system's scene worker draws. `covered`: something of Artifex's own is
 /// over the view, and the picture, which would lie over that, is away.
-pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queue, area: Rect, covered: bool) {
+pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &pergola::Mutable<pergola::text_edit::TextEdit>, q: &Queue, area: Rect, covered: bool) {
     use crate::level::Picture;
     let t = ctx.theme;
     let Some(v) = &s.level else { return };
@@ -699,23 +794,12 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queu
         y += para(ctx, x0 + em(36.0), y + em(8.0), e, lw - em(52.0), type_size::SM, Weight::Regular, t.text_primary(), 6) + em(8.0);
     }
     if v.unsaved {
-        y += para(ctx, x0 + em(16.0), y + em(8.0), "level.toml has changes that aren't saved. Ctrl+S in the picture saves them.",
+        y += para(ctx, x0 + em(16.0), y + em(8.0), "level.toml has changes that aren't saved. Ctrl+S saves them.",
                   lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(8.0);
     }
 
-    // What the file says of the chosen one, at the foot.
-    let foot = v.chosen().map_or(0.0, |c| em(78.0) + c.about.len() as f32 * em(18.0));
-    if let Some(c) = v.chosen() {
-        let fy = y1 - foot;
-        ctx.add(Node::Rect { rect: Rect::new(x0, fy, lw - 1.0, 1.0), fill: t.border_default(), radius: 0.0 });
-        text(ctx, x0 + em(16.0), fy + em(18.0), &fit(&c.name, lw - em(32.0), type_size::SM), type_size::SM, Weight::Semibold, t.text_primary());
-        for (i, a) in c.about.iter().enumerate() {
-            text(ctx, x0 + em(16.0), fy + em(38.0) + i as f32 * em(18.0), &fit(a, lw - em(32.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
-        }
-        ctx.key(8905);
-        Button::secondary("Show in level.toml").at(x0 + em(16.0), y1 - em(42.0)).width(em(170.0))
-            .on_click(plain(q, Act::LevelLine(c.name.clone()))).render(ctx);
-    }
+    let foot = level_panel(v, area).0.h();
+    level_said(ctx, v, state, field, q, area);
 
     // The list, which the wheel scrolls.
     let room = (y1 - foot - y - em(4.0)).max(0.0);
@@ -968,6 +1052,8 @@ pub fn package(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
     line(ctx, y + em(68.0), &format!("then sign a new head; the public key to register is {}", crate::package::PUB_FILE), false);
 }
 
+/// The Assets view: the project's `assets/` on the left, the chosen one
+/// (or an import) on the right.
 pub fn assets(ctx: &mut Ctx, s: &State, q: &Queue, area: Rect) {
     use crate::assets::{Importing, Kind};
     let t = ctx.theme;

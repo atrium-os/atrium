@@ -21,6 +21,12 @@
 //! else its capabilities let it, faults, and makes system calls of
 //! another kernel.
 //!
+//! In half of the worlds the threads have levels, and the server is a
+//! scheduler too: it gives time its level and its most, links a second
+//! budget to the cell's time or to its own and cuts the link again.
+//! The cell sets its own level within its most, and time is lent from
+//! one level to another by every call.
+//!
 //! Between any two entries into the kernel processors read memory,
 //! interrupts arrive or are late, time passes and timers fire. The
 //! model is beside the kernel at each step, and the sweep walks all
@@ -38,6 +44,9 @@ struct Places {
     shared: ObjId,
     /// The three threads that stay.
     threads: [ObjId; 3],
+    /// What the server has as a scheduler, in a world with levels: the
+    /// SchedControl, time to link as a second, and the client's time.
+    schedules: Option<[SlotRef; 3]>,
 }
 
 impl Places {
@@ -132,6 +141,23 @@ struct Free {
     /// Stops, starts and register calls on the cell's thread as
     /// another core ran it.
     meddled: u64,
+    /// Worlds with levels: the scheduler's calls that were done, by
+    /// what they do: a level by the control, one within a most, a
+    /// link, a cut.
+    ranked: [u64; 4],
+    /// Calls with anything the thread could name, and those done.
+    any: [u64; 2],
+    /// Steps with a pair linked, and those of them in which its
+    /// second was the one in use; with time lent to a thread of
+    /// another level; with a pair's time lent.
+    paired: u64,
+    turned: u64,
+    lent_across: u64,
+    lent_pair: u64,
+    /// Steps with time lent over two calls or more, and with a thread
+    /// that owes a turn of its level.
+    deep: u64,
+    owing: u64,
     /// Steps with two and with three cores in threads.
     together: [u64; 2],
     /// Worlds that ended early, their maker lost.
@@ -204,6 +230,7 @@ fn free_world(seed: u64) -> (Box<World>, Places) {
         maker,
         shared,
         threads: [ObjId(0); 3],
+        schedules: (seed / 2 % 2 == 1).then_some([5, 6, 3].map(|i| slot(peers, i))),
     };
     // What the maker has.
     for op in [
@@ -239,7 +266,6 @@ fn free_world(seed: u64) -> (Box<World>, Places) {
         does(&mut w, Op::SetSpace(thread, space));
         does(&mut w, Op::SetRoot(thread, root, 1000));
         does(&mut w, Op::SetBuffer(thread, slot(peers, 3)));
-        does(&mut w, Op::BindSched(thread, time));
         let core = if seed % 4 == 0 { 0 } else { k as u8 };
         let control = S::sched_control_slot();
         // Endless time in a third of the worlds, in the rest small
@@ -249,16 +275,40 @@ fn free_world(seed: u64) -> (Box<World>, Places) {
             does(&mut w, Op::Configure(control, time, true));
         } else {
             let period = if seed % 3 == 1 { 30 } else { 9 };
+            // Some have a budget as long as its period, which is a
+            // slice: whoever has used one up is behind its equals.
+            let slice = p.schedules.is_some() && seed % 5 < 3;
+            let budget = if slice { period } else { period / 2 };
             does(
                 &mut w,
-                Op::ConfigureBudget(control, time, period / 2, period, core),
+                Op::ConfigureBudget(control, time, budget, period, core),
             );
+        }
+        // In some worlds the server has its time as a reserve, and so
+        // serves on its callers'.
+        if k == 1 && p.schedules.is_some() && seed % 16 >= 6 {
+            does(&mut w, Op::SetReserve(thread, Some(time)));
+        } else {
+            does(&mut w, Op::BindSched(thread, time));
         }
         if k == 1 {
             does(&mut w, Op::Copy(thread, p.server(), whole));
             does(&mut w, Op::Copy(time, p.servers_time(), whole));
         }
+        // The maker's level is above most of them, or it would seldom
+        // have a turn.
+        if p.schedules.is_some() {
+            let level = [4, 2, 1 + (seed / 4 % 4) as u8][k];
+            does(&mut w, Op::SetSchedPriority(control, time, level, 5));
+        }
         does(&mut w, Op::Resume(thread));
+    }
+    if let Some([control, spare, clients]) = p.schedules {
+        does(&mut w, Op::Copy(S::sched_control_slot(), control, whole));
+        does(&mut w, make(u, Kind::SchedContext, 0, spare));
+        // The buffer's frame makes room for it.
+        does(&mut w, Op::Move(clients, slot(run, 6)));
+        does(&mut w, Op::Copy(slot(run, 5), clients, whole));
     }
     does(
         &mut w,
@@ -346,6 +396,11 @@ fn making(
             30,
             rng.below(CORES) as u8,
         )),
+        // As its reserve, half of the time where there are levels: from
+        // its first receive on it is a server on the time of others.
+        30 if p.schedules.is_some() && rng.chance(50) => {
+            Some(Op::SetReserve(p.thread(), Some(p.time())))
+        }
         30 => Some(Op::BindSched(p.thread(), p.time())),
         31 => Some(Op::Resume(p.thread())),
         0..=31 => None,
@@ -372,6 +427,111 @@ fn slip(w: &World, rng: &mut Rng) -> Op {
     }
 }
 
+/// Any method with anything the thread can name, whatever kind it is
+/// of, and any number: picked from no list of what makes sense. What
+/// is no method, no address or no header at all is the raw traps'
+/// matter, which go before many of the calls here (`World::probe`).
+fn anything(w: &World, rng: &mut Rng, me: ObjId) -> Option<Op> {
+    let root = w.model.thread_root(me)?;
+    let ways = std::iter::once(None).chain((0..CN as u16).map(Some));
+    let every = ways.flat_map(|via| (0..CN as u16).map(move |index| A { via, index }));
+    let named: Vec<SlotRef> = every
+        .filter_map(|a| w.model.resolve(root, a, columen_model::Reach::Use).ok())
+        .collect();
+    let full: Vec<SlotRef> = named
+        .iter()
+        .copied()
+        .filter(|s| there(w, *s).is_some())
+        .collect();
+    let method = rng.below(39);
+    // On something of the kind it is for, or the trap says so before
+    // anything else; what it takes is of any kind.
+    let kind = match method {
+        0..=10 => Kind::Thread,
+        11..=13 => Kind::SchedContext,
+        14..=18 => Kind::SchedControl,
+        19..=21 => Kind::Frame,
+        22 => Kind::PageTable,
+        23 | 24 => Kind::AddressSpace,
+        25 | 26 => Kind::ExecGrant,
+        27 | 28 => Kind::Untyped,
+        29 | 30 => Kind::Reply,
+        _ => Kind::CNode,
+    };
+    let of: Vec<SlotRef> = full
+        .iter()
+        .copied()
+        .filter(|s| there(w, *s).is_some_and(|c| c.kind == kind))
+        .collect();
+    let on = if kind == Kind::CNode {
+        named[rng.below(named.len())]
+    } else {
+        rng.pick(&of)?
+    };
+    let s = |rng: &mut Rng| full[rng.below(full.len())];
+    let to = |rng: &mut Rng| named[rng.below(named.len())];
+    let number = |rng: &mut Rng| match rng.below(4) {
+        0 => rng.next(),
+        1 => 1 << rng.below(64),
+        _ => rng.below(40) as u64,
+    };
+    // The model does not know how many cores there are: a core there is
+    // not is the kernel's own tests' matter.
+    let small = |rng: &mut Rng| number(rng) as u8;
+    let or_none = |rng: &mut Rng| rng.chance(70).then(|| s(rng));
+    let any_kind = |rng: &mut Rng| {
+        let there = there(w, s(rng));
+        there.map_or(Kind::Frame, |c| c.kind)
+    };
+    let a = s(rng);
+    Some(match method {
+        0 => Op::Resume(on),
+        1 => Op::Suspend(on),
+        2 => Op::SetSpace(on, a),
+        3 => Op::SetBuffer(on, a),
+        4 => Op::BindNotification(on, or_none(rng)),
+        5 => Op::BindSched(on, a),
+        6 => Op::SetReserve(on, Some(a)),
+        7 => Op::SetPriority(on, small(rng), a),
+        8 => Op::SetRoot(on, a, TRAP_STEPS),
+        9 => Op::SetFaultEndpoint(on, or_none(rng), TRAP_STEPS),
+        10 => Op::ReadRegisters(on),
+        11 | 12 => Op::UnbindSched(on),
+        13 => Op::Consumed(on),
+        14 => Op::ConfigureBudget(on, a, number(rng), number(rng), rng.below(CORES) as u8),
+        15 => Op::SetSecond(on, a, or_none(rng)),
+        16 => Op::SetNumber(on, a, number(rng)),
+        17 => Op::SetSchedPriority(on, a, small(rng), small(rng)),
+        18 => Op::Ask(Asked::Interrupts(rng.below(CORES) as u8), on),
+        19 => Op::Unmap(on),
+        20 => Op::Seal(on),
+        21 => {
+            let access = [Access::Read, Access::Write, Access::Exec][rng.below(3)];
+            let under = there(w, s(rng)).map_or(ObjId(0), |c| c.obj);
+            Op::Map(on, a, under, access, or_none(rng))
+        }
+        22 => Op::UnmapTable(on),
+        23 => Op::SetTrapPage(on, a, rng.chance(50)),
+        24 => {
+            let under = there(w, s(rng)).map_or(ObjId(0), |c| c.obj);
+            let at = [TableAt::Top, TableAt::Lower, TableAt::Under(under)][rng.below(3)];
+            Op::MapTable(a, on, at)
+        }
+        25 => Op::Bind(on, a, to(rng)),
+        26 => Op::Endorse(a, on, to(rng)),
+        27 | 28 => make(on, any_kind(rng), rng.below(18) as u8, to(rng)),
+        29 => Op::Ask(Asked::Meeting, on),
+        30 => Op::Ask(Asked::Lost, on),
+        31 | 32 => Op::Copy(a, on, any_rights(rng)),
+        33 => Op::CopyOwner(a, on, any_rights(rng)),
+        34 => Op::Mint(a, on, any_rights(rng), number(rng)),
+        35 | 36 => Op::Move(a, on),
+        // Seldom, or the threads that stay soon have nothing left.
+        37 if rng.chance(30) => Op::Revoke(on, TRAP_STEPS),
+        _ => Op::Delete(on, TRAP_STEPS),
+    })
+}
+
 /// Whether the thread that runs can make the call by a trap.
 fn can_make(w: &World, op: &Op) -> bool {
     matches!(
@@ -394,6 +554,10 @@ fn speaks(w: &World, rng: &mut Rng, me: ObjId, bell: u16, serves: bool) -> Op {
     let soon = if rng.chance(5) { u64::MAX } else { soon };
     let reply = w.model.thread_root(me).and_then(|r| there(w, slot(r, 1)));
     let owes = reply.is_some_and(|c| c.kind == Kind::Reply && w.model.held_by(c.obj).is_some());
+    // On the time of whoever it owes an answer it asks another first.
+    if owes && serves && rng.chance(45) {
+        return Op::CallUntil(near(0), soon.saturating_add(25));
+    }
     match rng.below(10) {
         0 => Op::SignalAt(near(bell)),
         1 => Op::WaitUntil(near(bell), soon),
@@ -423,6 +587,47 @@ fn meddles(w: &World, rng: &mut Rng, p: Places) -> Op {
     }
 }
 
+/// What the server does as a scheduler: levels for the cell's time, the
+/// client's and its own, and a second budget for one of them. A second has to be
+/// of the first's core, and to have time.
+fn schedules(w: &World, rng: &mut Rng, p: Places, has: [SlotRef; 3]) -> Op {
+    let [control, spare, clients] = has;
+    let first = [p.time(), p.servers_time(), clients, clients][rng.below(4)];
+    let level = rng.below(5) as u8;
+    let sched = |s| there(w, s).map(|c| c.obj);
+    let core = sched(first).and_then(|s| w.model.sched_core(s));
+    let pair = sched(spare).and_then(|s| w.model.second_of(s));
+    let linked = pair.is_some();
+    // Cut while the second is the one in use, the first most often
+    // used up.
+    if let Some((of, _, true)) = pair.filter(|_| rng.chance(12)) {
+        let all = [p.time(), p.servers_time(), clients];
+        let named = all.into_iter().find(|s| sched(*s) == Some(of));
+        if let Some(first) = named {
+            return Op::SetSecond(control, first, None);
+        }
+    }
+    let of = sched(spare).and_then(|s| w.model.sched_core(s));
+    match rng.below(10) {
+        0..=2 => Op::SetSchedPriority(control, first, level, level + rng.below(3) as u8),
+        3 | 4 => {
+            let thread = [p.thread(), p.server()][rng.below(2)];
+            let by = [p.thread(), p.server()][rng.below(2)];
+            Op::SetPriority(thread, level, by)
+        }
+        5 if linked => Op::SetSecond(control, first, None),
+        6 if linked => Op::SetPriority(p.thread(), level, p.server()),
+        _ if core != of || rng.chance(20) => Op::ConfigureBudget(
+            control,
+            spare,
+            [2, 5, 15][rng.below(3)],
+            15,
+            core.unwrap_or(0),
+        ),
+        _ => Op::SetSecond(control, first, Some(spare)),
+    }
+}
+
 /// What the cell's program does with what it was given.
 fn cell(w: &World, rng: &mut Rng, me: ObjId) -> Op {
     let Some(root) = w.model.thread_root(me) else {
@@ -430,6 +635,8 @@ fn cell(w: &World, rng: &mut Rng, me: ObjId) -> Op {
     };
     let at = |index| slot(root, index);
     match rng.below(26) {
+        // Its own level, on its own authority.
+        9 if rng.chance(60) => Op::SetPriority(at(6), rng.below(6) as u8, at(6)),
         0 | 1 | 20 | 21 => {
             let kind = [Kind::Frame, Kind::Endpoint, Kind::Notification, Kind::Reply];
             make(at(4), kind[rng.below(4)], 0, at([5, 6][rng.below(2)]))
@@ -452,7 +659,7 @@ fn cell(w: &World, rng: &mut Rng, me: ObjId) -> Op {
         9 => Op::Suspend(at(6)),
         10 | 11 => slip(w, rng),
         _ => {
-            let serves = rng.chance(50);
+            let serves = rng.chance(35);
             speaks(w, rng, me, 3, serves)
         }
     }
@@ -464,6 +671,16 @@ struct Maker {
     own_space: bool,
     /// How often the step was made already.
     again: usize,
+    /// The birth stamp of the newest object as the last call of the
+    /// maker had done its work. While it waits for other cores the
+    /// memory it took back is free for anybody who can name it.
+    newest: u64,
+}
+
+/// The birth stamp of the newest object there is.
+fn newest(w: &World) -> u64 {
+    let born = |id| w.model.obj_view(ObjId(id)).map_or(0, |o| o.born);
+    (0..OBJS as u16).map(born).max().unwrap_or(0)
 }
 
 /// What the maker reaches through the CNode it shares.
@@ -533,6 +750,10 @@ impl Maker {
                     seen.ended_running += 1;
                     seen.ended_waiting += 1;
                 }
+                // Or as a server runs on its time.
+                Stage::Running(1..) if self.cell_lent(w, p) && rng.chance(25) => {
+                    self.stage = Stage::Running(0);
+                }
                 Stage::Running(left) => {
                     self.stage = Stage::Running(left - 1);
                     // The server without time of its own while it waits
@@ -570,6 +791,9 @@ impl Maker {
                             rng.below(CORES) as u8,
                         ),
                         2 => Op::SendAt(shared(3)),
+                        3 if p.schedules.is_some() => {
+                            Op::SetReserve(p.thread(), rng.chance(70).then(|| p.time()))
+                        }
                         3 => Op::SetReserve(p.thread(), None),
                         4 => Op::Seal(p.stubs()),
                         _ => Op::CallUntil(shared(3), w.kernel.now() + 6),
@@ -627,7 +851,11 @@ impl Maker {
                     for id in 0..OBJS as u16 {
                         let o = w.model.obj_view(ObjId(id)).unwrap();
                         assert!(
-                            chunk.is_none() || o.parent != chunk || o.dying || o.held != 0,
+                            chunk.is_none()
+                                || o.parent != chunk
+                                || o.dying
+                                || o.held != 0
+                                || o.born > self.newest,
                             "{o:?} is left of the cell"
                         );
                     }
@@ -689,6 +917,7 @@ fn runs_freely(seed: u64, steps: u64, seen: &mut Free) {
         stage: Stage::Making(0),
         own_space: seed % 2 == 0,
         again: 0,
+        newest: 0,
     };
     // Cores whose waiting call is the maker's.
     let mut asked = [false; CORES];
@@ -713,6 +942,29 @@ fn runs_freely(seed: u64, steps: u64, seen: &mut Free) {
             c.is_some_and(|c| c.kind == Kind::SchedContext && w.model.lent_of(c.obj).is_some())
         });
         seen.lent += u64::from(!lent.is_empty());
+        let deep = |s: &SlotRef| {
+            w.model
+                .lent_of(object(&w, *s))
+                .is_some_and(|(depth, _)| depth > 1)
+        };
+        seen.deep += u64::from(lent.iter().any(deep));
+        let threads = (0..OBJS as u16).map(ObjId);
+        seen.owing += u64::from(threads.into_iter().any(|t| w.model.turns_owed(t) != 0));
+        if let Some([_, spare, _]) = p.schedules {
+            let level = |t: ObjId| w.model.priority_of(t).map(|(level, _)| level);
+            let pair = there(&w, spare).and_then(|c| w.model.second_of(c.obj).map(|v| (c.obj, v)));
+            seen.paired += u64::from(pair.is_some());
+            seen.turned += u64::from(pair.is_some_and(|(_, (_, _, current))| current));
+            for s in &lent {
+                let s = object(&w, *s);
+                let in_pair = pair.is_some_and(|(spare, (first, ..))| s == spare || s == first);
+                seen.lent_pair += u64::from(in_pair);
+                let on = w.model.obj_view(s).ok().and_then(|o| o.sched);
+                let runs = on.and_then(level);
+                let lender = w.model.first_lender_of(s).and_then(level);
+                seen.lent_across += u64::from(runs.is_some() && lender.is_some() && runs != lender);
+            }
+        }
         // Nobody runs: the time to the next timer goes by at once.
         if busy == 0 && !(0..CORES).any(|c| w.cored().joined.is_waiting(c)) {
             seen.empty += 1;
@@ -771,12 +1023,24 @@ fn runs_freely(seed: u64, steps: u64, seen: &mut Free) {
             w.yield_core(core);
             continue;
         }
+        // In a quarter of the worlds the cell and the client call
+        // anything with anything, much of the time.
+        let any = seed % 8 >= 6
+            && (stays.is_none() && rng.chance(70) || stays == Some(2) && rng.chance(40));
+        let any = any.then(|| anything(&w, &mut rng, me)).flatten();
         let slips = rng.chance(if stays == Some(0) { 3 } else { 15 });
-        let (op, of_maker) = if slips {
+        let of_any = any.is_some();
+        let (op, of_maker) = if let Some(op) = any {
+            (op, false)
+        } else if slips {
             (slip(&w, &mut rng), false)
         } else {
             match stays {
                 Some(0) => (maker.next(&w, &mut rng, p, seen), true),
+                Some(1) if p.schedules.is_some() && rng.chance(25) => {
+                    let has = p.schedules.expect("looked at");
+                    (schedules(&w, &mut rng, p, has), false)
+                }
                 Some(1) if rng.chance(25) => (meddles(&w, &mut rng, p), false),
                 Some(n) => (speaks(&w, &mut rng, me, 2, n == 1), false),
                 None => (cell(&w, &mut rng, me), false),
@@ -799,6 +1063,25 @@ fn runs_freely(seed: u64, steps: u64, seen: &mut Free) {
             | Op::ReadRegisters(t) | Op::BindSched(t, _) if t == p.thread());
         seen.meddled += u64::from(target.is_some() && elsewhere && about);
         let outcome = w.call_on(core, &op);
+        if of_maker {
+            maker.newest = newest(&w);
+        }
+        if of_any {
+            seen.any[0] += 1;
+            seen.any[1] += u64::from(outcome == Some(JoinOutcome::Done));
+        }
+        if outcome == Some(JoinOutcome::Done) && p.schedules.is_some() {
+            let what = match op {
+                Op::SetSchedPriority(..) => Some(0),
+                Op::SetPriority(..) => Some(1),
+                Op::SetSecond(.., Some(_)) => Some(2),
+                Op::SetSecond(.., None) => Some(3),
+                _ => None,
+            };
+            if let Some(n) = what {
+                seen.ranked[n] += 1;
+            }
+        }
         match outcome {
             Some(JoinOutcome::Waiting) => asked[core] = of_maker,
             Some(o) if of_maker => maker.heard(o, &w, &mut rng, p, seen),
@@ -851,6 +1134,10 @@ fn walk(half: u64) {
     assert!(seen.faults > 20 && seen.foreign > 20 && seen.fired > 100);
     assert!(seen.together[0] > 2_000 && seen.together[1] > 200);
     assert!(seen.calls > 5_000 && seen.slips > 200 && seen.methods > 20);
+    // Levels, pairs and calls of anything on anything.
+    assert!(seen.ranked.iter().all(|n| *n > 3) && seen.any[1] > 10);
+    assert!(seen.paired > 2_000 && seen.turned > 20 && seen.lent_pair > 50);
+    assert!(seen.lent_across > 200 && seen.deep > 5 && seen.owing > 20);
     assert!(seen.lost * 10 < worlds, "{} worlds lost", seen.lost);
 }
 

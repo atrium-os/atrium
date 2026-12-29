@@ -322,11 +322,26 @@ pub fn material_sampler_params(target: ShaderTarget, mip_levels: u32) -> Sampler
     }
 }
 
-/// Sampler parameters for shadow maps, `sorted` cells, and the `show` pass.
+/// Sampler parameters for shadow maps, `sorted` cells, and the 1:1 `show` pass.
 pub fn nearest_clamp_sampler_params() -> SamplerDescParams {
     SamplerDescParams {
         mag_filter: SamplerFilter::Nearest,
         min_filter: SamplerFilter::Nearest,
+        mipmap_mode: SamplerMipmapMode::None,
+        address_mode_u: SamplerAddressMode::ClampToEdge,
+        address_mode_v: SamplerAddressMode::ClampToEdge,
+        address_mode_w: SamplerAddressMode::ClampToEdge,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        ..Default::default()
+    }
+}
+
+/// Bilinear clamp-to-edge sampler parameters for dynamic-resolution `show` upscaling.
+pub fn linear_clamp_sampler_params() -> SamplerDescParams {
+    SamplerDescParams {
+        mag_filter: SamplerFilter::Linear,
+        min_filter: SamplerFilter::Linear,
         mipmap_mode: SamplerMipmapMode::None,
         address_mode_u: SamplerAddressMode::ClampToEdge,
         address_mode_v: SamplerAddressMode::ClampToEdge,
@@ -889,6 +904,9 @@ pub struct SubpassPm4Spec {
     pub rings_va: u64,
     pub width: u32,
     pub height: u32,
+    /// Optional dynamic render viewport/scissor inside `(width, height)`.
+    /// When `None`, defaults to full `(width, height)`.
+    pub viewport: Option<(u32, u32)>,
     pub color_attachments: Vec<ColorAttachment>,
     pub depth_stencil: Option<DepthStencilAttachment>,
     pub depth_htile: Option<DepthHtile>,
@@ -900,6 +918,10 @@ pub struct SubpassPm4Spec {
 /// Emit a complete, 8-dword-padded PM4 command buffer for one sub-pass using a
 /// fresh `RenderPassBuilder::new()` instance.
 pub fn emit_subpass_pm4(spec: &SubpassPm4Spec) -> Result<Vec<u32>, &'static str> {
+    let (vp_w, vp_h) = spec.viewport.unwrap_or((spec.width, spec.height));
+    if vp_w == 0 || vp_h == 0 || vp_w > spec.width || vp_h > spec.height {
+        return Err("subpass viewport must be in 1..=surface extent");
+    }
     let mut rp = RenderPassBuilder::new();
     rp.set_gfx10(spec.target.is_gfx10());
     if spec.target.is_gfx10() {
@@ -939,10 +961,7 @@ pub fn emit_subpass_pm4(spec: &SubpassPm4Spec) -> Result<Vec<u32>, &'static str>
         sample_count: 1,
     };
     rp.begin_render_pass(&desc)?;
-    rp.set_viewport_scissor(
-        Viewport::full(spec.width, spec.height),
-        Scissor::full(spec.width, spec.height),
-    )?;
+    rp.set_viewport_scissor(Viewport::full(vp_w, vp_h), Scissor::full(vp_w, vp_h))?;
 
     for draw in &spec.draws {
         rp.set_pipeline(&draw.pipeline)?;
@@ -1290,6 +1309,7 @@ mod tests {
                 rings_va: 0x0010_0000,
                 width: w,
                 height: h,
+                viewport: None,
                 color_attachments: scene_color_attachments(
                     Kept::All,
                     w,
@@ -1353,6 +1373,7 @@ mod tests {
                 rings_va: 0x0010_0000,
                 width: 64,
                 height: 64,
+                viewport: None,
                 color_attachments: vec![],
                 depth_stencil: Some(d32_depth_attachment(0x0400_0000, 64, 64)),
                 depth_htile: target.is_gfx10().then_some(DepthHtile {

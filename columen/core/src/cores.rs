@@ -211,9 +211,11 @@ pub trait Hardware {
         answer: Result<u64, columen_abi::Error>,
     );
     /// Set the core's timer to interrupt it when the time counter
-    /// reaches this count (at once if it already has), or with none
-    /// so that it does not fire. Called on the core itself, before
-    /// it leaves the kernel. The interrupt comes back as
+    /// reaches this count, or with none so that it does not fire.
+    /// Called on the core itself, before it leaves the kernel. For a
+    /// count that has passed, or will have as the core leaves, it is
+    /// set a little later: whatever thread the core leaves for is to
+    /// run before the interrupt (review finding C-B-16). The interrupt comes back as
     /// [`Kernel::expire`].
     fn timer(&mut self, core: u32, at: Option<u64>);
     /// Interrupt each core whose bit is set, so that it sets its

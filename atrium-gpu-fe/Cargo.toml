@@ -1,0 +1,12 @@
+[package]
+name = "atrium-gpu-fe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Shared #![no_std] Atrium GPU ABI v3 kernel front-end (kmod.rust.mk + host MockHwBackend)"
+
+[dependencies]
+# Zero external runtime dependencies — pure core + alloc (and std sync primitives on host builds).
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(atrium_kmod)'] }

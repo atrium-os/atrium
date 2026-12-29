@@ -3314,6 +3314,15 @@ it is built; §8.1's timer is what it runs on.
    any two periods no more is run than a budget for each and one overrun, however often
    the thread is overrun. `Configure` with other words forgives nothing of it; taking the
    time (a budget of nought) does.
+   **A thread that is given its core runs, however small its budget** (review finding C-B-16,
+   2026-12-29). A budget is counted from the kernel's entry, so one shorter than the kernel's way
+   out is over before the thread's first instruction, and the timer's interrupt would take the
+   core back there, in every period anew. The timer is therefore never set for less than a least
+   time ahead of the moment the core leaves: 5 µs, or eight times what this machine takes to
+   write its timer, measured at boot and printed. The kernel judges a budget by the time it is
+   entered at, so what the thread runs beyond its budget is charged and owed like any overrun, and the
+   bound below is longer by the least time: the thread runs in fewer periods, and has no more of
+   the core. A deadline is later by the least time at most.
    **One overrun is owed up to a bound, and the rest by nobody** (review finding C-B-14). A
    thread that calls the kernel as its budget ends runs over by the kernel's longest
    hold at most (0.1 ms measured under KVM). The bound is 150 µs, or sixteen steps of zeroing

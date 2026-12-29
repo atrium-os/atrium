@@ -1075,6 +1075,7 @@ dependencies = [
  "ash",
  "atrium-bootfb-rs",
  "atrium-devevents",
+ "atrium-fdpass",
  "atrium-gpu-app",
  "atrium-gpu-rs",
  "atrium-listen",

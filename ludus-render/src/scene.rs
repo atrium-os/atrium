@@ -12,6 +12,7 @@ use crate::device::{
     Blend, BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Readback, Result,
     TargetId, JOINT_BYTES, ROW_BYTES, TextureId,
 };
+use crate::quality::{QualityBias, QualityController, QualityDecision, TargetBudget};
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
 pub struct Shaders<'a> {
@@ -401,6 +402,16 @@ pub struct Renderer<D: Device> {
     compare: Option<(u64, [Vec<u64>; 2])>,
     /// For a measurement: the frames asked for and the longest of them.
     longest: Option<(u64, Vec<Longest>)>,
+    /// §5 two-speed quality controller driving zero-allocation DRS.
+    /// Defaults to `QualityBias::Fixed` (`100%` scale) until a budget is set.
+    quality: QualityController,
+    /// Last render extent applied via `Device::set_render_scale`.
+    last_applied_render_extent: (u32, u32),
+    /// When enabled, `render()` periodically refreshes `Device::target_budget()`
+    /// so live ABI v3 thermal-tier transitions update `QualityController`.
+    live_quality_sync: bool,
+    /// Timestamp of the last `Device::target_budget()` refresh.
+    last_budget_sync: Option<std::time::Instant>,
 }
 
 /// One of the longest frames of a measurement: see [`Renderer::longest`].
@@ -1197,6 +1208,7 @@ impl<D: Device> Renderer<D> {
             depth_equal: false,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
+        let surface_extent = device.extent();
         Ok(Self {
             device,
             pipeline,
@@ -1255,7 +1267,62 @@ impl<D: Device> Renderer<D> {
             readback: Readback::Check,
             unshown: 0,
             compare: None,
+            quality: QualityController::new(surface_extent),
+            last_applied_render_extent: surface_extent,
+            live_quality_sync: false,
+            last_budget_sync: None,
         })
+    }
+
+    /// Apply a §5 [`TargetBudget`] to this renderer's [`QualityController`].
+    pub fn set_target_budget(&mut self, budget: TargetBudget) {
+        self.quality.set_target_budget(budget);
+    }
+
+    /// Poll [`Device::target_budget`] and apply it to this renderer's
+    /// [`QualityController`] when supported by the backend.
+    pub fn sync_device_target_budget(&mut self) -> Option<TargetBudget> {
+        let budget = self.device.target_budget()?;
+        self.quality.set_target_budget(budget);
+        Some(budget)
+    }
+
+    /// Enable or disable live §5 quality synchronization with [`Device::target_budget`].
+    /// When enabled, immediately syncs once and re-polls every second during `render()`
+    /// so live ABI v3 thermal-tier transitions update [`QualityController`].
+    /// When disabled, locks the controller back to `QualityBias::Fixed` (`100%` scale).
+    pub fn set_live_quality_sync(&mut self, enabled: bool) -> Option<TargetBudget> {
+        self.live_quality_sync = enabled;
+        if enabled {
+            let synced = self.sync_device_target_budget();
+            self.last_budget_sync = Some(std::time::Instant::now());
+            synced
+        } else {
+            self.last_budget_sync = None;
+            self.quality.set_target_budget(TargetBudget::default());
+            None
+        }
+    }
+
+    /// Whether periodic [`Device::target_budget`] synchronization is active.
+    pub fn live_quality_sync(&self) -> bool {
+        self.live_quality_sync
+    }
+
+    /// Inspect the active [`QualityController`].
+    pub fn quality_controller(&self) -> &QualityController {
+        &self.quality
+    }
+
+    /// Mutably access the active [`QualityController`].
+    pub fn quality_controller_mut(&mut self) -> &mut QualityController {
+        &mut self.quality
+    }
+
+    /// Current [`QualityDecision`] (active dynamic render extent, DRS scale,
+    /// shadow scale, and LOD bias).
+    pub fn quality_decision(&self) -> QualityDecision {
+        self.quality.current_decision()
     }
 
     /// For a measurement of the two readbacks under the same load: read
@@ -2684,17 +2751,47 @@ impl<D: Device> Renderer<D> {
                 (Some((_, de_scene)), false) => de_scene[0],
                 _ => self.pipeline,
             };
-            self.device.render(&Pass {
+            if self.live_quality_sync
+                && self
+                    .last_budget_sync
+                    .is_none_or(|ts| ts.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                let _ = self.sync_device_target_budget();
+                self.last_budget_sync = Some(std::time::Instant::now());
+            }
+            let decision = self.quality.current_decision();
+            let render_extent = (decision.render_width, decision.render_height);
+            if render_extent != self.last_applied_render_extent {
+                self.device
+                    .set_render_scale(render_extent.0, render_extent.1)?;
+                self.last_applied_render_extent = render_extent;
+            }
+            let pass_t0 = std::time::Instant::now();
+            let res = self.device.render(&Pass {
                 pipeline: scene_pipeline,
                 shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
-                frame_constants: &frame_constants(snapshot, view.as_ref(), &further, self.device.extent(), show.is_some()),
+                frame_constants: &frame_constants(
+                    snapshot,
+                    view.as_ref(),
+                    &further,
+                    render_extent,
+                    show.is_some(),
+                ),
                 draws: &draws,
                 show: show.as_ref(),
                 lights: cells.map(|cells| crate::device::Lights { table: &table, cells, shadows: spot_shadows }),
                 far_shadows,
                 depth_prepass: &depth_draws,
-            })
+            });
+            if res.is_ok() && self.quality.target_budget().quality_bias != QualityBias::Fixed {
+                let sample_us = self
+                    .device
+                    .last_scene()
+                    .unwrap_or_else(|| u64::try_from(pass_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                let _ = self.quality.observe_frame(sample_us);
+            }
+            res
         })();
         for buffer in transient {
             self.device.destroy_buffer(buffer);

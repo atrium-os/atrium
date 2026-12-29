@@ -29,6 +29,163 @@ pub const CAP_EXPORT_SHARE: u32 = 1 << 1;
 pub const CAP_TIMESTAMPS: u32 = 1 << 2;
 /// Server is running the host CPU/software backend (`--backend cpu`).
 pub const CAP_CPU_BACKEND: u32 = 1 << 3;
+/// Server supports zero-reallocation `SetRenderScale` and `GetTargetBudget`.
+pub const CAP_DYNAMIC_RENDER_SCALE: u32 = 1 << 4;
+
+/// §5 System quality preference from Curia / `gpu-brokerd` (`gpu-policy.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum QualityBias {
+    Fidelity = 0,
+    Balanced = 1,
+    Responsive = 2,
+    Fixed = 3,
+}
+
+impl QualityBias {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Fidelity),
+            1 => Ok(Self::Balanced),
+            2 => Ok(Self::Responsive),
+            3 => Ok(Self::Fixed),
+            other => Err(ProtoError::InvalidTag {
+                what: "QualityBias",
+                value: u32::from(other),
+            }),
+        }
+    }
+}
+
+/// Thermal headroom tier reported by ABI v3 `QUERY_TELEMETRY` / `gpu-brokerd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ThermalTier {
+    Nominal = 0,
+    Warm = 1,
+    Throttling = 2,
+    Critical = 3,
+}
+
+impl ThermalTier {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Nominal),
+            1 => Ok(Self::Warm),
+            2 => Ok(Self::Throttling),
+            3 => Ok(Self::Critical),
+            other => Err(ProtoError::InvalidTag {
+                what: "ThermalTier",
+                value: u32::from(other),
+            }),
+        }
+    }
+}
+
+/// Maximum valid `TargetBudget::target_frame_us` (1 second = 1 Hz floor).
+pub const MAX_TARGET_FRAME_US: u32 = 1_000_000;
+
+/// Per-frame timing budget, user quality bias, and live GPU thermal headroom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetBudget {
+    /// Target frame time in microseconds (`0` = match display / VRR, max `1_000_000`).
+    pub target_frame_us: u32,
+    pub quality_bias: QualityBias,
+    pub thermal_tier: ThermalTier,
+}
+
+impl Default for TargetBudget {
+    fn default() -> Self {
+        Self {
+            target_frame_us: 0,
+            quality_bias: QualityBias::Fixed,
+            thermal_tier: ThermalTier::Nominal,
+        }
+    }
+}
+
+impl TargetBudget {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        if self.target_frame_us > MAX_TARGET_FRAME_US {
+            return Err(ProtoError::CapExceeded {
+                what: "TargetBudget.target_frame_us",
+                got: u64::from(self.target_frame_us),
+                max: u64::from(MAX_TARGET_FRAME_US),
+            });
+        }
+        w.write_u32(self.target_frame_us)?;
+        w.write_u8(self.quality_bias as u8)?;
+        w.write_u8(self.thermal_tier as u8)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let target_frame_us = r.read_u32()?;
+        if target_frame_us > MAX_TARGET_FRAME_US {
+            return Err(ProtoError::CapExceeded {
+                what: "TargetBudget.target_frame_us",
+                got: u64::from(target_frame_us),
+                max: u64::from(MAX_TARGET_FRAME_US),
+            });
+        }
+        let quality_bias = QualityBias::from_u8(r.read_u8()?)?;
+        let thermal_tier = ThermalTier::from_u8(r.read_u8()?)?;
+        Ok(Self {
+            target_frame_us,
+            quality_bias,
+            thermal_tier,
+        })
+    }
+
+    /// Encode the 8-byte sealed-memfd tail appended after `(key[32] || key_gen_le[8])`:
+    /// `target_frame_us_le[4] || quality_bias[1] || thermal_tier[1] || reserved[2] = [0, 0]`.
+    pub fn encode_sealed_tail(&self) -> Result<[u8; 8]> {
+        if self.target_frame_us > MAX_TARGET_FRAME_US {
+            return Err(ProtoError::CapExceeded {
+                what: "TargetBudget.target_frame_us",
+                got: u64::from(self.target_frame_us),
+                max: u64::from(MAX_TARGET_FRAME_US),
+            });
+        }
+        let us = self.target_frame_us.to_le_bytes();
+        Ok([
+            us[0],
+            us[1],
+            us[2],
+            us[3],
+            self.quality_bias as u8,
+            self.thermal_tier as u8,
+            0,
+            0,
+        ])
+    }
+
+    /// Decode and strictly validate the 8-byte sealed-memfd tail.
+    /// Fails closed on `target_frame_us > MAX_TARGET_FRAME_US`, invalid enum tags,
+    /// or non-zero reserved bytes.
+    pub fn decode_sealed_tail(bytes: &[u8; 8]) -> Result<Self> {
+        let target_frame_us = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if target_frame_us > MAX_TARGET_FRAME_US {
+            return Err(ProtoError::CapExceeded {
+                what: "TargetBudget.target_frame_us",
+                got: u64::from(target_frame_us),
+                max: u64::from(MAX_TARGET_FRAME_US),
+            });
+        }
+        let quality_bias = QualityBias::from_u8(bytes[4])?;
+        let thermal_tier = ThermalTier::from_u8(bytes[5])?;
+        if bytes[6] != 0 || bytes[7] != 0 {
+            return Err(ProtoError::InvalidTag {
+                what: "TargetBudget.reserved",
+                value: u32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
+            });
+        }
+        Ok(Self {
+            target_frame_us,
+            quality_bias,
+            thermal_tier,
+        })
+    }
+}
 
 /// Buffer usage class matching `ludus-render::device::BufferUse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -542,6 +699,11 @@ pub enum Request {
     },
     GetTiming,
     Shutdown,
+    GetTargetBudget,
+    SetRenderScale {
+        render_width: u32,
+        render_height: u32,
+    },
 }
 
 impl Request {
@@ -568,6 +730,8 @@ impl Request {
             Request::SetTiming { .. } => Opcode::SetTiming,
             Request::GetTiming => Opcode::GetTiming,
             Request::Shutdown => Opcode::Shutdown,
+            Request::GetTargetBudget => Opcode::GetTargetBudget,
+            Request::SetRenderScale { .. } => Opcode::SetRenderScale,
         }
     }
 
@@ -678,7 +842,14 @@ impl Request {
                 w.write_bool(*enabled)?;
                 w.write_bool(*calibrate_gpu)?;
             }
-            Request::GetTiming | Request::Shutdown => {}
+            Request::GetTiming | Request::Shutdown | Request::GetTargetBudget => {}
+            Request::SetRenderScale {
+                render_width,
+                render_height,
+            } => {
+                w.write_u32(*render_width)?;
+                w.write_u32(*render_height)?;
+            }
         }
         Ok(w.into_bytes())
     }
@@ -784,6 +955,11 @@ impl Request {
             },
             Opcode::GetTiming => Request::GetTiming,
             Opcode::Shutdown => Request::Shutdown,
+            Opcode::GetTargetBudget => Request::GetTargetBudget,
+            Opcode::SetRenderScale => Request::SetRenderScale {
+                render_width: r.read_u32()?,
+                render_height: r.read_u32()?,
+            },
             _ => return Err(ProtoError::UnknownOpcode(op as u16)),
         };
         r.ensure_eof()?;
@@ -874,6 +1050,9 @@ pub enum Response {
         last_scene_us: Option<u64>,
         pipelines_made: u64,
     },
+    TargetBudget {
+        budget: TargetBudget,
+    },
     Error {
         code: u16,
         message: String,
@@ -894,6 +1073,7 @@ impl Response {
             Response::ExportShare { .. } => Opcode::ReplyExportShare,
             Response::SetTiming { .. } => Opcode::ReplySetTiming,
             Response::GetTiming { .. } => Opcode::ReplyGetTiming,
+            Response::TargetBudget { .. } => Opcode::ReplyTargetBudget,
             Response::Error { .. } => Opcode::ReplyError,
         }
     }
@@ -995,6 +1175,9 @@ impl Response {
                 w.write_option(last_scene_us, |w, &v| w.write_u64(v))?;
                 w.write_u64(*pipelines_made)?;
             }
+            Response::TargetBudget { budget } => {
+                budget.encode(&mut w)?;
+            }
             Response::Error { code, message } => {
                 w.write_u16(*code)?;
                 w.write_string_capped(message, MAX_STRING_BYTES, "reply_error.message")?;
@@ -1090,6 +1273,9 @@ impl Response {
                 timestamp_info: r.read_option(GpuTimestampInfo::decode)?,
                 last_scene_us: r.read_option(|r| r.read_u64())?,
                 pipelines_made: r.read_u64()?,
+            },
+            Opcode::ReplyTargetBudget => Response::TargetBudget {
+                budget: TargetBudget::decode(&mut r)?,
             },
             Opcode::ReplyError => Response::Error {
                 code: r.read_u16()?,

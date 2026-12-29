@@ -35,7 +35,7 @@ use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
-pub use level::{Lamps, Level};
+pub use level::{finish_of, Lamps, Level, Textures};
 pub use ludus_scene::index::{self, Index};
 pub use ludus_scene::Scene;
 /// The mathematics that [`Transform`](prelude::Transform) and [`View`] are in.
@@ -823,6 +823,33 @@ impl Game {
         let model = link.scene.dress(drawn.model, staged.material(), placement(&at))?;
         link.staged = true;
         world.entity_mut(entity).insert((Drawn { model, sent: placement(&at) }, Look::new(staged, own)));
+        Ok(())
+    }
+
+    /// Have a drawn entity, or one a rig poses, drawn with another material
+    /// of the scene. The next frame commits it. A row of a batch has its
+    /// batch's.
+    pub fn dress(&mut self, entity: Entity, material: ludus_scene::Material) -> Result<(), ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let Some(at) = world.get::<Transform>(entity).map(placement) else {
+            return Err(ludus_scene::Error::Protocol("dress: it stands nowhere"));
+        };
+        let (drawn, rigged) = (world.get::<Drawn>(entity).map(|d| d.model), world.get::<Rig>(entity).map(|rig| rig.model));
+        let mut link = world.resource_mut::<Link>();
+        link.staged = true;
+        match (drawn, rigged) {
+            (Some(model), _) => {
+                let model = link.scene.dress(model, material, at)?;
+                world.entity_mut(entity).insert(Drawn { model, sent: at });
+            }
+            (_, Some(model)) => {
+                let model = link.scene.dress_skinned(model, material, at)?;
+                if let Some(mut rig) = world.get_mut::<Rig>(entity) {
+                    (rig.model, rig.placed) = (model, at);
+                }
+            }
+            _ => return Err(ludus_scene::Error::Protocol("dress: nothing drawn")),
+        }
         Ok(())
     }
 

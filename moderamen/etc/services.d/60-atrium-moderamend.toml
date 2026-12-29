@@ -86,6 +86,10 @@ kind   = "rw_nullfs"
 source = "/var/run/atrium/moderamen-power"
 dest   = "var/run/atrium/moderamen-power"
 kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/gpu-broker-moderamen"
+dest   = "var/run/atrium/gpu-broker-moderamen"
+kind   = "rw_nullfs"
 
 [[sockets]]
 path  = "/var/run/atrium/moderamen-wm/moderamend-wm.sock"

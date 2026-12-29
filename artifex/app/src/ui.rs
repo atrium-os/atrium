@@ -214,6 +214,14 @@ pub enum Act {
     LevelReload,
     /// Show the line of `level.toml` that names this.
     LevelLine(String),
+    /// Type in this row of the panel.
+    LevelEdit(crate::properties::Key),
+    /// Enter, with what was typed in the row.
+    LevelEnter(String),
+    /// Escape: the row as it was.
+    LevelLeave,
+    /// Switch this row of the panel to one of its options.
+    LevelSwitch(crate::properties::Key, usize),
 }
 
 /// The debugger as the window shows it.
@@ -506,6 +514,13 @@ pub fn handle_window_key(
     }
 
     let Some((_, rows)) = state.get_cloned().palette else {
+        // The Level view's own steps, wherever its keys go.
+        if state.read(|s| s.view == Main::Level) {
+            if let Some(act) = level_key(ev, state.read(|s| s.level.as_ref().is_some_and(|v| v.editing.is_some()))) {
+                push(queue, act);
+                return true;
+            }
+        }
         return false;
     };
     let Event::Key { kind, key, .. } = ev else {
@@ -553,6 +568,22 @@ pub fn handle_window_key(
     }
 }
 
+/// What a key asks of the Level view: save, undo and redo, as over the
+/// picture. While a row is typed in, undo and redo are its field's.
+fn level_key(ev: &Event, typing: bool) -> Option<Act> {
+    let Event::Key { kind, key: Key::Char, modifiers, chars } = ev else { return None };
+    if !kind.pressed() || !modifiers.ctrl && !modifiers.meta {
+        return None;
+    }
+    match chars.to_lowercase().as_str() {
+        "s" => Some(Act::LevelSave),
+        "z" if !typing && modifiers.shift => Some(Act::LevelRedo),
+        "z" if !typing => Some(Act::LevelUndo),
+        "y" if !typing => Some(Act::LevelRedo),
+        _ => None,
+    }
+}
+
 pub struct ArtifexView {
     pub state: Mutable<State>,
     /// New project's name field.
@@ -566,6 +597,8 @@ pub struct ArtifexView {
     pub rename_field: Mutable<TextEdit>,
     /// What's typed in the command palette.
     pub palette_field: Mutable<TextEdit>,
+    /// What's typed in the Level view's panel.
+    pub level_field: Mutable<TextEdit>,
     /// Selected row index in the command palette.
     pub palette_selected: Mutable<usize>,
     pub doc: Mutable<Option<DocCells>>,
@@ -679,6 +712,11 @@ pub fn panel_of(s: &State) -> f32 {
     if !s.panel_open { 0.0 } else if s.panel == Panel::Debug { em(260.0) } else { panel_h() }
 }
 pub fn row_h() -> f32 { em(22.0) }
+
+/// Where a view other than the code goes in a window `w`×`h`.
+pub fn view_area(w: f32, h: f32, panel: f32) -> Rect {
+    Rect::new(strip_w(), bar_h(), w - strip_w(), h - status_h() - panel - bar_h())
+}
 
 /// Where the code grid goes in a window `w`×`h`.
 pub fn editor_rect(w: f32, h: f32, panel: f32) -> Rect {
@@ -987,8 +1025,7 @@ impl View for ArtifexView {
         // The tree, the tabs and the editor; or a full view.
         let er = editor_rect(w, h, panel_of(&s));
         if s.view != Main::Code {
-            let bottom = h - status_h() - panel_of(&s);
-            let area = Rect::new(strip_w(), bar_h(), w - strip_w(), bottom - bar_h());
+            let area = view_area(w, h, panel_of(&s));
             ctx.key(8050);
             ctx.push(Node::Rect { rect: area, fill: t.bg_canvas(), radius: 0.0 });
             match s.view {
@@ -998,7 +1035,7 @@ impl View for ArtifexView {
                 Main::Inspect => crate::views::inspect(ctx, &s, q, area),
                 Main::Plugins => crate::views::plugins(ctx, &s, q, area),
                 Main::Package => crate::views::package(ctx, &s, q, area),
-                Main::Level => crate::views::level(ctx, &s, &self.state, q, area, modal_scrim),
+                Main::Level => crate::views::level(ctx, &s, &self.state, &self.level_field, q, area, modal_scrim),
                 Main::Code => {}
             }
             ctx.pop();
@@ -1940,6 +1977,7 @@ mod tests {
             bp_chosen: Mutable::with_dirty(None, dirty.clone()),
             rename_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
             palette_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
+            level_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
             palette_selected: palette_selected.clone(),
             doc: Mutable::with_dirty(None, dirty.clone()),
             size: Mutable::with_dirty(size, dirty.clone()),
@@ -2121,7 +2159,7 @@ mod tests {
     #[test]
     fn the_level_view_lists_its_things_and_gives_the_picture_way_to_what_covers_it() {
         use crate::level::{LevelView, Picture, Thing, SLOT};
-        let thing = |name: &str, light| Thing { name: name.into(), light, line: 0, about: vec!["At 0, 0, 0".into()] };
+        let thing = |name: &str, light| Thing { name: name.into(), light, line: 0 };
         let mut v = LevelView { project: "game".into(), picture: Picture::Shown, ..Default::default() };
         v.things = (0..60).map(|i| thing(&format!("crate-{i}"), false)).chain([thing("lamp", true)]).collect();
         v.choose(Some("crate-40".into()));
@@ -2156,6 +2194,84 @@ mod tests {
         v.error = Some("piece \"ball\": no node".into());
         let (app, ..) = make_headless(s, (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
         assert!(shows(&app, "The level can't be shown: no worker") && shows(&app, "piece \"ball\": no node"));
+    }
+
+    #[test]
+    fn a_row_of_the_levels_panel_is_typed_in_and_switched_where_it_stands() {
+        use crate::level::{LevelView, Picture};
+        use crate::properties::{Entry, Show};
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdk/templates/game/level.toml")).unwrap();
+        let (level, things) = crate::level::read(&text).unwrap();
+        let file = ludus_level::Change { colour: Some([0.2, 0.4, 1.0]), roughness: Some(0.5), ..Default::default() };
+        let ball = things.iter().find(|t| t.name == "ball").unwrap().name.clone();
+        let surfaces = ludus_level::Surfaces { all: vec![ludus_level::Surface { piece: ball.clone(), material: "paint".into(), at: 0, file }] };
+        let mut v = LevelView { project: "game".into(), picture: Picture::Shown, things, ..Default::default() };
+        v.choose(Some(ball));
+        v.panel = crate::properties::entries(&level, v.chosen.as_deref(), &surfaces);
+        let mut s = sample_state();
+        (s.view, s.panel_open, s.level) = (Main::Level, false, Some(v));
+        let size = (1280.0, 720.0);
+        let shows = |app: &pergola::App<ArtifexView>, what: &str| app.tree().iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == what));
+        for (name, theme) in [("Light", pergola::theme::Semantic::LIGHT), ("Dark", pergola::theme::Semantic::DARK)] {
+            for size in [size, (1024.0, 640.0)] {
+                let (app, ..) = make_headless(s.clone(), size, theme);
+                assert!(count_accent_fill(app.tree(), theme) <= 1, "{name}: more than Run");
+                assert_chrome_atlas_budget(app.tree(), name);
+                assert!(shows(&app, "Show in level.toml") && shows(&app, "Place, m"), "{name}");
+            }
+        }
+        let area = view_area(size.0, size.1, 0.0);
+        let place = |v: &LevelView, label: &str| {
+            let (_, rows) = crate::views::level_panel(v, area);
+            let row = |i: usize| v.panel.get(i).and_then(Entry::row).filter(|row| row.label == label).cloned();
+            rows.into_iter().find_map(|(i, at)| Some((row(i)?, at))).unwrap()
+        };
+        let press = |app: &mut pergola::App<ArtifexView>, x: f32, y: f32| {
+            let at = pergola::geom::Point::new(x, y);
+            app.handle_event(Event::PointerDown { at });
+            app.handle_event(Event::PointerUp { at });
+            app.tick();
+        };
+        let (mut app, state, _, queue, _) = make_headless(s.clone(), size, pergola::theme::Semantic::LIGHT);
+        let asked = || queue.lock().unwrap().drain(..).collect::<Vec<_>>();
+        let (at, r) = place(s.level.as_ref().unwrap(), "Place, m");
+        press(&mut app, r.x() + r.w() - 40.0, r.y() + r.h() / 2.0);
+        assert_eq!(asked(), [Act::LevelEdit(at.key.clone())]);
+        // Its body is switched by the segment pressed.
+        let (body, r) = place(s.level.as_ref().unwrap(), "Body");
+        press(&mut app, r.x() + r.w() - 10.0, r.y() + r.h() / 2.0);
+        assert_eq!(asked(), [Act::LevelSwitch(body.key, 3)]);
+        // Being typed in, it has the keys: Enter gives, Escape leaves.
+        s.level.as_mut().unwrap().editing = Some(at.key.clone());
+        state.set(s.clone());
+        app.tick();
+        app.tick();
+        let key = |key: Key, chars: &str| Event::Key { kind: KeyEventKind::Down, key, modifiers: Modifiers::default(), chars: chars.into() };
+        app.handle_event(key(Key::Char, "7"));
+        app.tick();
+        app.handle_event(key(Key::Enter, ""));
+        assert_eq!(asked(), [Act::LevelEnter("7".into())]);
+        app.handle_event(key(Key::Escape, ""));
+        assert_eq!(asked(), [Act::LevelLeave]);
+        // The view's own steps by their keys; the field keeps its undo.
+        let ctrl = |chars: &str| Event::Key { kind: KeyEventKind::Down, key: Key::Char, modifiers: m(true, false), chars: chars.into() };
+        let none = Mutable::with_dirty(0usize, Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert!(handle_window_key(&ctrl("s"), &state, &none, &queue) && !handle_window_key(&ctrl("z"), &state, &none, &queue));
+        s.level.as_mut().unwrap().editing = None;
+        state.set(s.clone());
+        assert!(handle_window_key(&ctrl("z"), &state, &none, &queue) && handle_window_key(&ctrl("y"), &state, &none, &queue));
+        assert_eq!(asked(), [Act::LevelSave, Act::LevelUndo, Act::LevelRedo]);
+        s.view = Main::Code;
+        state.set(s.clone());
+        assert!(!handle_window_key(&ctrl("z"), &state, &none, &queue), "the code's own");
+        // More rows than fit: the last is reached, and none is cut.
+        let v = s.level.as_mut().unwrap();
+        let row = v.panel.iter().find(|e| matches!(e.row(), Some(r) if matches!(r.show, Show::Typed { .. }))).cloned().unwrap();
+        v.panel = vec![row; 40];
+        v.panel_top = 1000;
+        let (all, rows) = crate::views::level_panel(v, area);
+        assert_eq!(rows.last().unwrap().0, 39);
+        assert!(rows.len() > 5 && rows.iter().all(|(_, r)| r.y() > all.y() && r.y() + r.h() < all.y() + all.h() - 40.0));
     }
 
     #[test]

@@ -9,3 +9,5 @@ description = "A Ludus level as text: pieces of glTF files and where they stand,
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 toml  = "0.8"
+# The reader under `toml`, for where in the text each key stands.
+toml_edit = "0.22"

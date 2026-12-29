@@ -22,7 +22,7 @@ use std::os::unix::io::OwnedFd;
 
 use atrium_gpu_native_proto::{
     BufferUse, CompiledShader, GpuParts, GpuTimestampInfo, PassDesc, PipelineCreateDesc,
-    ReadbackMode, ShaderTarget, ShareFormat, ShareTarget,
+    QualityBias, ReadbackMode, ShaderTarget, ShareFormat, ShareTarget, TargetBudget, ThermalTier,
 };
 
 /// Maximum number of per-pass timing samples retained for percentile summaries.
@@ -139,6 +139,17 @@ impl BackendError {
         Self::new(3, message)
     }
 
+    /// Create a non-fatal HMAC generation mismatch error (`ERR_HMAC_GENERATION_STALE = 5`).
+    pub fn hmac_generation_stale(message: impl Into<String>) -> Self {
+        Self::new(atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE, message)
+    }
+
+    /// True when this error indicates a broker-restart HMAC key generation skew
+    /// that must be reported non-fatally without poisoning the live session.
+    pub fn is_hmac_generation_stale(&self) -> bool {
+        self.code == atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE
+    }
+
     /// Create an unsupported-operation error (code 4).
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(4, message)
@@ -250,6 +261,50 @@ pub trait Backend {
 
     /// Snapshot CPU/GPU timing statistics and pipeline counters.
     fn get_timing(&self) -> TimingSnapshot;
+
+    /// Query the active §5 target frame budget (user bias + live thermal headroom).
+    fn get_target_budget(&self) -> TargetBudget {
+        TargetBudget::default()
+    }
+
+    /// Adjust the active dynamic render extent inside the pre-allocated surface
+    /// without reallocating any framebuffer backing storage.
+    fn set_render_scale(&mut self, render_width: u32, render_height: u32) -> BackendResult<()>;
+}
+
+/// Parse optional broker-provided target budget environment variables
+/// (`ATRIUM_GPU_TARGET_FRAME_US`, `ATRIUM_GPU_QUALITY_BIAS`, `ATRIUM_GPU_THERMAL_TIER`).
+///
+/// Any absent, malformed, or out-of-range value falls back safely to the
+/// `TargetBudget::default()` field (`0`, `QualityBias::Fixed`, `ThermalTier::Nominal`).
+pub fn load_env_target_budget() -> TargetBudget {
+    let mut budget = TargetBudget::default();
+    if let Ok(raw) = std::env::var("ATRIUM_GPU_TARGET_FRAME_US") {
+        if let Ok(us) = raw.trim().parse::<u32>() {
+            if us <= 1_000_000 {
+                budget.target_frame_us = us;
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("ATRIUM_GPU_QUALITY_BIAS") {
+        budget.quality_bias = match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "fidelity" => QualityBias::Fidelity,
+            "1" | "balanced" => QualityBias::Balanced,
+            "2" | "responsive" => QualityBias::Responsive,
+            "3" | "fixed" => QualityBias::Fixed,
+            _ => QualityBias::Fixed,
+        };
+    }
+    if let Ok(raw) = std::env::var("ATRIUM_GPU_THERMAL_TIER") {
+        budget.thermal_tier = match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "nominal" => ThermalTier::Nominal,
+            "1" | "warm" => ThermalTier::Warm,
+            "2" | "throttling" => ThermalTier::Throttling,
+            "3" | "critical" => ThermalTier::Critical,
+            _ => ThermalTier::Nominal,
+        };
+    }
+    budget
 }
 
 /// Convert a linear `[0, 1]` channel to an sRGB-encoded byte matching `show.frag` and `scene.frag`.
