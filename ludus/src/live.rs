@@ -10,15 +10,24 @@
 
 use std::time::{Duration, Instant};
 
-use atrium_inspect::{Ask, Link, Place, Tell, Value};
+use atrium_inspect::{Ask, Link, Place, Tell, Value, MAX_FRAME};
 use bevy_ecs::prelude::*;
 use bevy_transform::components::Transform;
-use ludus_scene::index::Setting;
+use ludus_scene::index::{self, Setting};
 
 use crate::{Drawn, Game, Rig, Values};
 
 /// Between two tellings of where things are.
 const PACE: Duration = Duration::from_millis(33);
+
+// Everything a level can hold goes in one frame, however long its names: a
+// place is 40 bytes of numbers and at most 5 that say whose, a value at
+// most its text and a few bytes, and a length at most 5.
+const _: () = {
+    let things = index::MAX_ENTRIES as usize;
+    assert!(things * (40 + 5) + 16 <= MAX_FRAME);
+    assert!(things * (index::MAX_NAME + 5) + index::MAX_SETTINGS * (index::MAX_NAME + index::MAX_TEXT + 16) + 16 <= MAX_FRAME);
+};
 
 /// The game's side of the link.
 pub struct Live {

@@ -27,7 +27,9 @@ pub struct Live {
     pub read: Option<u64>,
     /// Is the picture showing it?
     pub follows: bool,
-    /// Its values, or what it was last given for them.
+    /// Its values, or what it was last given for them. One it kept its own
+    /// for stays here as given: it would keep it again, and any other value
+    /// is still sent, its own included.
     given: BTreeMap<String, Value>,
     things: Vec<Which>,
 }
@@ -111,6 +113,18 @@ mod tests {
         assert_eq!(live.give(&level("push = 2")), [("push".to_string(), Value::Number(2.0))], "undone, it goes back");
         assert_eq!(live.give(&level("push = 2\nwind = [1, 2]")), [("wind".to_string(), Value::Numbers(vec![1.0, 2.0]))]);
         assert_eq!(live.give(&level("push = 2\nwind = [1, 2]")), []);
+    }
+
+    #[test]
+    fn a_value_the_game_kept_its_own_for_is_not_given_again_and_any_other_is() {
+        let mut live = Live::new("game", vec![("push".into(), Value::Number(2.0))], vec![]).unwrap();
+        let text = [("push".to_string(), Value::Text("a".into()))];
+        let number = |x| [("push".to_string(), Value::Number(x))];
+        assert_eq!(live.give(&level("push = \"a\"")), text, "which it answers that it keeps 2");
+        assert_eq!(live.give(&level("push = \"a\" # typing on")), []);
+        assert_eq!(live.give(&level("push = 2")), number(2.0), "the one it has");
+        assert_eq!(live.give(&level("push = \"a\"")), text, "said again when it is tried again");
+        assert_eq!(live.give(&level("push = 3")), number(3.0));
     }
 
     #[test]

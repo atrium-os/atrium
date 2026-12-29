@@ -2360,7 +2360,7 @@ impl Engine {
                     }
                 }
                 Tell::Kept { name, why } => {
-                    let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
+                    let clip = |s: &str, n: usize| -> String { s.chars().filter(|c| !c.is_control()).take(n).collect() };
                     s.note = Some((format!("The running game keeps its {}: {}. The next Run takes it", clip(&name, 64), clip(&why, 200)), true));
                 }
                 Tell::Places(places) => {

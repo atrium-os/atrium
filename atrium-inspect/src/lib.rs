@@ -206,12 +206,14 @@ impl Link {
         Ok(Self { stream, rx: Decoder::default(), tx: Vec::new(), picking: false, following: false, highlight: None, bounds: false })
     }
 
-    /// Queue `msg` and send what the socket takes now.
+    /// Queue `msg` and send what the socket takes now. One that is too
+    /// large, or for which there is no room, is left out and said so on
+    /// the app's own output.
     pub fn send(&mut self, msg: &Tell) {
-        if let Some(f) = encode(msg) {
-            if self.tx.len().checked_add(f.len()).is_some_and(|n| n <= 2 * MAX_FRAME) {
-                self.tx.extend_from_slice(&f);
-            }
+        match encode(msg) {
+            Some(f) if self.tx.len().checked_add(f.len()).is_some_and(|n| n <= 2 * MAX_FRAME) => self.tx.extend_from_slice(&f),
+            Some(_) => eprintln!("inspector: the IDE is {} bytes behind; it was not told something", self.tx.len()),
+            None => eprintln!("inspector: more than a frame of {MAX_FRAME} bytes holds; the IDE was not told"),
         }
         self.flush();
     }
