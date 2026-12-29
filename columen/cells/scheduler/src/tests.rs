@@ -60,7 +60,7 @@ struct Bench {
     now: &'static Cell<u64>,
     scheduler: Scheduler<'static, Small>,
     contexts: Vec<Id>,
-    /// Whose each context is, if it is a deadline.
+    /// Whose each context is, if it is a deadline or a reserve.
     whose: BTreeMap<Id, u64>,
     had: Vec<Had>,
     next: u32,
@@ -154,7 +154,7 @@ impl Bench {
                     continue;
                 }
                 self.whose.remove(new);
-                if said[1] == Class::Deadline.raw() {
+                if [Class::Deadline.raw(), Class::Reserve.raw()].contains(&said[1]) {
                     self.whose.insert(*new, badge);
                 }
             }
@@ -239,7 +239,10 @@ impl Bench {
             let (all, _) = self.scheduler.taken(core, 0, None, now);
             assert!(self.out(core, None) <= all, "the books say less");
             for badge in self.whose.values() {
-                let most = Asker::from_badge(*badge).unwrap().parts;
+                let most = match badge {
+                    0 => 100,
+                    badge => Asker::from_badge(*badge).unwrap().parts,
+                };
                 assert!(self.out(core, Some(*badge)) <= u32::from(most));
             }
         }
@@ -270,12 +273,14 @@ impl Bench {
             period: h.time.period,
             level: h.time.level,
         };
+        // A reserve is below them all, and nothing is said of when.
+        let of = |h: &&Had| h.out && h.time.core == core && h.time.level >= levels::DEADLINE;
         let mut heavy: BTreeMap<Id, Load> = BTreeMap::new();
-        for had in self.had.iter().filter(|h| h.out && h.time.core == core) {
+        for had in self.had.iter().filter(of) {
             let all = heavy.entry(had.context).or_insert(load(had));
             *all = all.or(load(had));
         }
-        for had in self.had.iter().filter(|h| h.out && h.time.core == core) {
+        for had in self.had.iter().filter(of) {
             let row = self.contexts.iter().position(|c| *c == had.context);
             let live = self.scheduler.rows[row.unwrap()].stage == Stage::Live;
             if had.until.is_some() || !live {
@@ -297,6 +302,12 @@ impl Bench {
         for (n, row) in self.scheduler.rows.iter().enumerate() {
             let (id, time) = (self.contexts[n], self.time(self.contexts[n]));
             let above = (levels::SHARED + 1..levels::SERVERS).contains(&time.level);
+            let of = row.other.filter(|_| row.stage == Stage::Second);
+            if self.scheduler.rows[of.unwrap_or(n)].stage == Stage::Live {
+                // For whom a thread works on it.
+                let numbers = self.gate.numbers.borrow();
+                assert_eq!(numbers.get(&id), Some(&(row.badge >> 20)));
+            }
             // One that was told its words and not its level goes to
             // nobody.
             let out = self.copies(n) != 0 || self.gate.pairs.borrow().values().any(|z| *z == id);
@@ -393,6 +404,25 @@ impl Bench {
         panic!("it does not end");
     }
 
+    /// End all of one asker's. What is left never grows.
+    fn leave(&mut self, badge: u64) {
+        let mut last = u64::MAX;
+        for _ in 0..1000 {
+            match self.say(0, LEAVE, &[badge]) {
+                (DONE, left) => {
+                    assert!(left[0] <= last, "{left:?} after {last}");
+                    last = left[0];
+                    if last == 0 {
+                        return;
+                    }
+                }
+                (FAILED, _) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("it does not end");
+    }
+
     fn deadline(&mut self, badge: u64, name: u64, budget: u64, period: u64, core: u64) -> u16 {
         self.say(badge, ASK, &[name, 0, budget, period, core]).0
     }
@@ -430,7 +460,8 @@ fn a_badge_says_who_and_what_for() {
     for class in Class::ALL {
         assert_eq!(Class::from_raw(class.raw()), Some(class));
     }
-    assert_eq!(Class::from_raw(4), None);
+    assert_eq!(Class::from_raw(5), None);
+    assert_eq!(Asker::from_badge(Asker::WHOLE.badge()), None);
 }
 
 /// The one place where a manifest becomes rights.
@@ -462,7 +493,7 @@ fn a_manifest_gives_what_it_says_and_no_more() {
         // Who chooses gets no time of any class.
         let chooser = Asker::chooser(number).badge();
         let mut b = Bench::with_front(42, 4, ASIDE);
-        for class in 0..4 {
+        for class in 0..5 {
             assert_eq!(b.say(chooser, ASK, &[1, class, 100, 1000, 0]).0, REFUSED);
         }
         assert_eq!(b.say(chooser, FRONT, &[0]).0, DONE);
@@ -722,13 +753,32 @@ fn what_is_no_call_changes_nothing() {
         (0, ASK, &[1, 0, 100, 1000, 0]),
         (any | 127 << 5, ASK, &[1, 0, 100, 1000, 0]),
         (audio, 0, &[]),
-        (audio, 6, &[1]),
+        (audio, 7, &[1]),
         (audio, ASK, &[2, 0, 100, 1000]),
         (audio, ASK, &[2, 0, 100, 1000, 0, 0]),
         // The number is taken.
         (audio, ASK, &[1, 0, 100, 1000, 0]),
         // No such class, and classes it has no right to.
         (any, ASK, &[2, 4, 100, 100, 0]),
+        (any, ASK, &[2, 5, 100, 100, 0]),
+        (any, LEAVE, &[any]),
+        (any, LEAVE, &[0]),
+        (audio, LEAVE, &[audio]),
+        // Without a badge there are reserves and nothing else, and only
+        // an asker leaves.
+        (0, ASK, &[1, 1, 100, 100, 0]),
+        (0, ASK, &[1, 4, 9, 1000, 0]),
+        (0, ASK, &[1, 4, 100, 10_001, 0]),
+        (0, ASK, &[1, 4, 100, 1000, 2]),
+        (0, FRONT, &[0]),
+        (0, FRONT, &[any]),
+        (0, LEAVE, &[5]),
+        (0, LEAVE, &[]),
+        (0, LEAVE, &[audio, 0]),
+        (0, LEAVE, &[0, 9]),
+        (0, LEAVE, &[3, 2]),
+        (0, LEAVE, &[1, 9, 9]),
+        (any, LEAVE, &[1, 9]),
         (audio, ASK, &[2, 3, 100, 100, 0]),
         // It does not say who is in front.
         (any, FRONT, &[any]),
@@ -836,6 +886,130 @@ fn a_long_revoke_is_ended_in_steps() {
     assert_eq!(b.parts(one, 0), [0, 74]);
 }
 
+/// What a server goes on with is for whoever calls without a badge,
+/// counts as a deadline does, and comes at the servers' level.
+#[test]
+fn a_reserve_is_taken_from_what_deadlines_can_have() {
+    let mut b = Bench::new(50, 8);
+    let one = asker(1, 8, 75);
+    assert_eq!(b.say(0, ASK, &[1, 4, 200, 1000, 0]), (DONE, vec![0, 0]));
+    let time = Time {
+        budget: 200,
+        period: 1000,
+        core: 0,
+        level: levels::SERVERS,
+        most: levels::SERVERS,
+        bound: 0,
+    };
+    assert_eq!(b.time(b.contexts[0]), time);
+    assert_eq!(b.parts(one, 0), [0, 54]);
+    assert_eq!(b.parts(0, 0), [20, 54]);
+    // Nobody ends it who comes with a badge, and it is not changed.
+    assert_eq!(b.say(one, END, &[1]).0, REFUSED);
+    assert_eq!(b.say(0, CHANGE, &[1, 100, 1000]).0, REFUSED);
+    // The most room, and an end to it on every core.
+    assert_eq!(b.say(0, ASK, &[2, 4, 100, 1000, ANY]).1, [0, 0]);
+    assert_eq!(b.say(0, ASK, &[3, 4, 400, 1000, ANY]).1, [1, 0]);
+    assert_eq!(b.say(0, ASK, &[4, 4, 450, 1000, ANY]).0, LIMIT);
+    assert_eq!(b.say(0, ASK, &[4, 4, 450, 1000, 0]).0, LIMIT);
+    assert_eq!(b.say(0, ASK, &[4, 4, 440, 1000, 0]).0, DONE);
+    assert_eq!(b.deadline(one, 1, 10, 1000, 0), LIMIT);
+    // What it had is free when its period is over.
+    b.end(0, 4);
+    assert_eq!(b.parts(one, 0), [0, 0]);
+    b.now.set(b.now.get() + 1000);
+    assert_eq!(b.parts(one, 0), [0, 44]);
+    // All of them go at once, and nobody else's.
+    assert_eq!(b.deadline(one, 1, 100, 1000, 0), DONE);
+    b.leave(0);
+    b.now.set(b.now.get() + 1000);
+    assert_eq!(b.parts(0, 0), [0, 63]);
+    assert_eq!(b.parts(0, 1), [0, 50]);
+}
+
+/// Whoever is gone leaves nothing, whatever it had and called it.
+#[test]
+fn all_times_of_one_asker_end_and_no_others() {
+    for status in [None, Some(Status::NoRights), Some(Status::Busy)] {
+        for after in 0..12 {
+            let mut b = Bench::with_front(51, 12, ASIDE);
+            let (one, two) = (asker(1, 9, 30), asker(2, 9, 30));
+            for badge in [one, two] {
+                let front = u64::from(badge == two);
+                assert_eq!(b.deadline(badge, u64::MAX, 100, 1000, 0), DONE);
+                assert_eq!(b.say(badge, ASK, &[7, 1, 400, 400, 0]).0, DONE);
+                assert_eq!(b.say(badge, ASK, &[1 << 40, 2, 100, 100, 1]).0, DONE);
+                assert_eq!(b.say(badge, ASK, &[0, 3, 400, 400, front]).0, DONE);
+            }
+            assert_eq!(b.say(0, ASK, &[7, 4, 100, 1000, 1]).0, DONE);
+            // One that takes more than a step.
+            let context = b.contexts[0];
+            let bound = |time: &mut Time| time.bound = 6;
+            bound(&mut b.gate.objects.borrow_mut().get_mut(&context).unwrap().time);
+            b.gate.fails.set(status.map(|status| (after, status)));
+            b.leave(one);
+            b.gate.fails.set(None);
+            assert_eq!(b.say(0, LEAVE, &[one]), (DONE, vec![0]));
+            b.now.set(b.now.get() + 1000);
+            assert_eq!(b.say(one, STATE, &[0]).1[2], 0);
+            assert_eq!(b.say(two, STATE, &[0]).1[2], 5);
+            assert_eq!(b.say(0, STATE, &[0]).1[2..4], [1, 6]);
+        }
+    }
+}
+
+/// The order that whoever starts cells keeps (supervisor's note §7)
+/// carries it all: `LEAVE` keeps no list of those that are gone, so one
+/// whose way is still somewhere has times again.
+#[test]
+fn whoever_has_the_way_still_asks_again() {
+    let mut b = Bench::new(53, 6);
+    let one = asker(1, 3, 75);
+    assert_eq!(b.deadline(one, 1, 100, 1000, 0), DONE);
+    b.leave(one);
+    assert_eq!(b.deadline(one, 1, 100, 1000, 0), DONE);
+    b.leave(one);
+    b.now.set(b.now.get() + 1000);
+    assert_eq!(b.say(one, STATE, &[0]).1[2], 0);
+}
+
+#[test]
+fn all_askers_in_a_range_leave() {
+    let mut b = Bench::new(54, 12);
+    let askers = [3, 4, 5, 9].map(|n| asker(n, 3, 20));
+    for badge in askers {
+        assert_eq!(b.deadline(badge, 1, 100, 1000, 0), DONE);
+        assert_eq!(b.say(badge, ASK, &[2, 1, 400, 400, 1]).0, DONE);
+    }
+    assert_eq!(b.say(0, ASK, &[1, 4, 50, 1000, 1]).0, DONE);
+    for left in [5, 4, 3, 2, 1, 0, 0] {
+        assert_eq!(b.say(0, LEAVE, &[4, 9]), (DONE, vec![left]));
+    }
+    b.now.set(b.now.get() + 1000);
+    for (badge, has) in askers.into_iter().zip([2, 0, 0, 0]) {
+        assert_eq!(b.say(badge, STATE, &[0]).1[2], has);
+    }
+    assert_eq!(b.say(0, STATE, &[0]).1[2], 1);
+}
+
+/// A time that never comes back does not keep the others out.
+#[test]
+fn one_that_does_not_end_keeps_no_other_of_the_asker() {
+    let mut b = Bench::new(52, 4);
+    let one = asker(1, 4, 75);
+    for name in 0..3 {
+        assert_eq!(b.deadline(one, name, 100, 1000, 0), DONE);
+    }
+    let context = b.contexts[0];
+    let bound = |time: &mut Time| time.bound = u32::MAX;
+    bound(&mut b.gate.objects.borrow_mut().get_mut(&context).unwrap().time);
+    for left in [3, 2, 1, 1] {
+        assert_eq!(b.say(0, LEAVE, &[one]), (DONE, vec![left]));
+    }
+    b.now.set(b.now.get() + 1000);
+    assert_eq!(b.say(one, STATE, &[0]).1[2], 1);
+}
+
 /// The kernel says that it took it from a thread more often than it
 /// can be with one: it is not nobody's before the kernel says so.
 #[test]
@@ -907,9 +1081,9 @@ fn whatever_fails_the_time_can_be_ended() {
             assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 74, 0, 2, 3, 0]));
         }
         let hard = status == Status::NoRights;
-        // Told what it has and its level, told others, told none, the
-        // revoke and the unbind.
-        assert_eq!(failed, if hard { 7 } else { 0 });
+        // Told whose it is, what it has and its level, told others, told
+        // none, the revoke and the unbind.
+        assert_eq!(failed, if hard { 8 } else { 0 });
     }
 }
 
@@ -930,15 +1104,23 @@ fn random_calls_and_the_books_are_right() {
             if g.random(20) == 0 {
                 g.slow.set((0, g.random(9) as u32));
             }
-            let badge = askers[g.random(3) as usize];
+            let mut badge = askers[g.random(3) as usize];
             let name = g.random(4);
             let period = 100 + g.random(1900);
             let budget = 10 + g.random(period / 2);
             let class = g.random(3).saturating_sub(1);
-            let label = [ASK, ASK, CHANGE, END, STATE][g.random(5) as usize];
+            let mut label = [ASK, ASK, CHANGE, END, STATE][g.random(5) as usize];
+            let mut class = class;
+            if g.random(8) == 0 {
+                (badge, class) = (0, 4);
+            }
+            if g.random(60) == 0 {
+                label = LEAVE;
+            }
             let budget = if class == 1 { period } else { budget };
             let core = [0, 1, ANY][g.random(3) as usize];
             let (answer, _) = match label {
+                LEAVE => b.say(0, LEAVE, &[badge]),
                 ASK => b.say(badge, ASK, &[name, class, budget, period, core]),
                 CHANGE => b.say(badge, CHANGE, &[name, budget, period]),
                 END => b.say(badge, END, &[name]),
@@ -957,6 +1139,7 @@ fn random_calls_and_the_books_are_right() {
             }
         }
         b.gate.fails.set(None);
+        b.leave(0);
         for badge in askers {
             for name in 0..4 {
                 if b.scheduler.find(badge, name).is_some() {
@@ -1174,9 +1357,9 @@ fn whatever_fails_a_time_in_front_can_be_ended() {
         assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 64, 0, 2, 3, 0]));
         assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, DONE);
     }
-    // Two times words and level, the pair; words, level and whether it
+    // Two times whose it is, words and level, the pair; words, level and whether it
     // is one; nought twice, and twice the revoke and the unbind.
-    assert_eq!(failed, 14);
+    assert_eq!(failed, 16);
 }
 
 #[test]

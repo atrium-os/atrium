@@ -238,6 +238,7 @@ impl Bench {
         });
         *gate.server.borrow_mut() = Some(carry(shared, manager));
 
+        gate.reader.set(Some(&shared.buffer));
         let here = |n| place(CLIENTS, n);
         gate.hang(here(HERE), CLIENTS, 0, false, None);
         let id = gate.cap(place(ROOT, endpoint)).unwrap().object;
@@ -313,7 +314,7 @@ impl Bench {
         // What failed can only be ended, unless it runs.
         if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
             let row = self.row(badge, *name);
-            let runs = label == RETIME && row.stage == Stage::Running;
+            let runs = matches!(label, RETIME | AT_WORK) && row.stage == Stage::Running;
             assert!(row.failed() || runs, "{:?}", row.stage);
         }
         (answer.label, answer.words().to_vec())
@@ -745,13 +746,17 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         (badge, GIVE, vec![name, 2, 0], vec![parent]),
         (badge, GIVE, vec![name, 8, 0], vec![parent, parent]),
         (badge, STATE, vec![name], vec![time, parent]),
+        (badge, AT_WORK, vec![name, 0], vec![]),
+        (other, AT_WORK, vec![name], vec![]),
         (badge, RETIME, vec![name], vec![]),
         (badge, RETIME, vec![name], vec![time, parent]),
-        (badge, RETIME, vec![name, 0], vec![time]),
+        (badge, RETIME, vec![name, 2], vec![time]),
+        (badge, RETIME, vec![name, 0, 0], vec![time]),
         (other, RETIME, vec![name], vec![time]),
     ];
     if cell.how != How::Running {
         asked.push((badge, RETIME, vec![name], vec![time]));
+        asked.push((badge, AT_WORK, vec![name], vec![]));
     }
     if cell.how != How::Whole {
         asked.push((badge, START, vec![name, 0], vec![time, parent]));
@@ -770,7 +775,12 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
     if other != 3 - badge || !both {
         assert_eq!(b.ask(other, END, &[name], &[]), (DONE, vec![0]));
     }
-    assert!(everything(b) == before, "nonsense changed something");
+    // One that failed goes step by step, with every call for another.
+    let goes = matches!(cell.how, How::Broken | How::Ending);
+    assert!(
+        goes || everything(b) == before,
+        "nonsense changed something"
+    );
 }
 
 fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
@@ -960,7 +970,13 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
                     }
                 }
                 cell.time = b.thing(ObjectType::SchedContext);
-                let (label, _) = b.ask(badge, RETIME, &[name], &[cell.time]);
+                // What it was, or as is said.
+                let mut words = vec![name];
+                if g.random(2) == 0 {
+                    cell.reserve = g.random(2) == 0;
+                    words.push(u64::from(cell.reserve));
+                }
+                let (label, _) = b.ask(badge, RETIME, &words, &[cell.time]);
                 assert_eq!(label, DONE);
                 b.runs(badge, name, all, &cell);
                 Some((RETIME, label))
@@ -1230,6 +1246,38 @@ fn a_cell_gets_other_time_or_is_asked_again() {
         let id = b.gate.cap(at).unwrap().object;
         assert_eq!(b.gate.objects.borrow()[&id].thread.time, Some(time));
     }
+    b.end(1, 5);
+    b.nothing_left(&before);
+}
+
+/// Whoever asks hears what the kernel says of that cell's thread.
+#[test]
+fn a_cell_that_stopped_says_at_whose_work() {
+    let file = small_file();
+    let files = [file.clone()];
+    let mut b = Bench::new(5, 2, &files);
+    let before = b.shared.state.get();
+    assert!(whole_life(&mut b, &file));
+    assert_eq!(b.ask(1, AT_WORK, &[5], &[]), (DONE, vec![0, 0, 0]));
+    let making = b.row(1, 5).making.as_ref().unwrap();
+    let at = b.gate.resolve(making.thread.slot().raw()).unwrap();
+    let id = b.gate.cap(at).unwrap().object;
+    for (at_work, says) in [
+        ((0x1_0000_0021, 0x63, false), vec![0x1_0000_0021, 0x63, 0]),
+        ((7, 0, true), vec![7, 0, 1]),
+    ] {
+        let mut objects = b.gate.objects.borrow_mut();
+        objects.get_mut(&id).unwrap().thread.at_work = at_work;
+        drop(objects);
+        assert_eq!(b.ask(1, AT_WORK, &[5], &[]), (DONE, says));
+        assert_eq!(b.ask(2, AT_WORK, &[5], &[]), (REFUSED, vec![]));
+    }
+    // It runs on whatever became of the question.
+    b.gate.fails.set(Some((0, Status::BadArgument)));
+    assert_eq!(b.ask(1, AT_WORK, &[5], &[]).0, FAILED);
+    b.gate.fails.set(None);
+    b.gate.failed.take();
+    assert_eq!(b.row(1, 5).stage, Stage::Running);
     b.end(1, 5);
     b.nothing_left(&before);
 }

@@ -6,6 +6,10 @@
 //! An asker names its times with numbers of its own choice: another
 //! asker's with the same number is another. So an asker always knows
 //! what to end, also when it did not hear an answer.
+//!
+//! Whoever calls through the endpoint itself, without a badge, can make
+//! an asker of any kind. So it may do what is for no asker: take a time
+//! of the class [`crate::Class::Reserve`] and end it, and [`LEAVE`].
 
 /// Time for a thread. Words: its number, a class
 /// ([`crate::Class`]), the budget and the period in counts of the
@@ -38,6 +42,18 @@ pub const STATE: u16 = 4;
 /// is no more in front, and this one is when a period has gone by. Of
 /// several within that time the last counts.
 pub const FRONT: u16 = 5;
+
+/// End all times of an asker that is gone, whatever numbers it gave
+/// them. Word: its badge, or nought for the reserves of whoever asks.
+/// Answer: how much is left at least; to be called again until it is
+/// nought. Only for whoever calls without a badge ([`crate::Asker`]).
+/// The asker's ways to the scheduler are gone before, or it could ask
+/// for another meanwhile.
+///
+/// With two words: of all askers with a number from the first to the
+/// second, for whoever starts cells after one that did not come to say
+/// which it had started.
+pub const LEAVE: u16 = 6;
 
 /// What the scheduler says to whoever started it, once, in a call: it
 /// is there and serves when that is answered. Word: how many times

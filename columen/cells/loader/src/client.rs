@@ -49,6 +49,17 @@ pub struct New {
     pub account: bool,
 }
 
+/// What [`Asker::at_work`] says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AtWork {
+    /// The badge of the call the cell took last, or nought.
+    pub caller: u64,
+    /// For whom that was in the first place, or nought for nobody.
+    pub whom: u64,
+    /// Whether it was answered: then what the cell does is its own doing.
+    pub answered: bool,
+}
+
 /// An asker's way to the loader. A cell is named with a number of the
 /// asker's choice.
 #[derive(Clone, Copy, Debug)]
@@ -269,7 +280,8 @@ impl Asker {
 
     /// Other time for a cell that runs, as [`Asker::start`] has it. It is
     /// what a cell needs whose time came from a scheduler that was
-    /// started again: that time is gone, and the cell stands still.
+    /// started again: that time is gone, and the cell stands still. It is
+    /// a reserve if the last one was, or as `reserve` says.
     ///
     /// # Errors
     /// The loader's; [`No::Refused`] if the cell does not run. It can
@@ -278,16 +290,36 @@ impl Asker {
         self,
         k: &Kernel<'_, G>,
         cell: u64,
-        time: Cap<Sched>,
+        (time, reserve): (Cap<Sched>, Option<bool>),
         deadline: u64,
     ) -> Result<(), No> {
+        let words = [cell, u64::from(reserve == Some(true))];
+        let count = if reserve.is_some() { 2 } else { 1 };
         let change = Rights::READ.union(Rights::WRITE);
         let message = Message {
             label: calls::RETIME,
-            words: &[cell],
+            words: words.get(..count).unwrap_or(&[]),
             caps: &[(time.slot(), Transfer::Copy(change))],
         };
         self.ask(k, &message, deadline).map(|_| ())
+    }
+
+    /// At whose work a cell of the asker's is, or was when it stopped.
+    ///
+    /// # Errors
+    /// The loader's; [`No::Refused`] if the cell does not run.
+    pub fn at_work<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        cell: u64,
+        deadline: u64,
+    ) -> Result<AtWork, No> {
+        let [caller, whom, answered, ..] = self.plain(k, calls::AT_WORK, &[cell], deadline)?;
+        Ok(AtWork {
+            caller,
+            whom,
+            answered: answered != 0,
+        })
     }
 
     /// End it, whatever it is doing. One that is not there is ended.

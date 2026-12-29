@@ -1,0 +1,1247 @@
+//! Columen's supervisor, the part that decides (design:
+//! `docs/spec/columen-supervisor.md`).
+//!
+//! It starts what its [`plan`] names, hands each cell the endpoints
+//! that its entry names and nothing else, hears when one stops, and
+//! starts it again.
+//!
+//! **A number is given once.** Each start of an entry is an instance
+//! with a number of its own, which is the badge of all it is handed.
+//! What is heard or kept of an instance that is gone is so never taken
+//! for the next one's.
+//!
+//! **An end goes in one order** (note §5): the loader ends the cell, so
+//! that no thread of it is left; every way it was handed is taken back,
+//! with the copies it handed on; then the scheduler ends its times,
+//! which nobody can ask for anew by then. Only after all of it does the
+//! next instance start: there is one receiver on an endpoint at most.
+//!
+//! **One step at a time.** What there is to do is in the rows, each with
+//! the time it is due at. [`Supervisor::step`] does one bounded thing,
+//! and between two of them the endpoint is looked at. The supervisor
+//! waits for none of the cells it starts.
+//!
+//! A step whose outcome is not known, or that failed, ends the instance
+//! it was for. An end is made again until it is done: it asks for what
+//! is gone already without harm.
+#![no_std]
+
+pub mod calls;
+pub mod client;
+pub mod manage;
+pub mod plan;
+#[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
+mod tests;
+pub mod trial;
+
+use calls::{DONE, HEARD, READY, REFUSED};
+use columen_abi::{Error as Status, Rights, SlotAddr, FOREVER, NO_WAIT};
+use columen_loader::client::{Asker as Loader, New, No as NotStarted, PART};
+use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
+use columen_rt::ipc::{self, Heard, Message, Nobody, Served};
+use columen_rt::record::Given;
+use columen_rt::start::service_number;
+use columen_rt::{again, Error, Gate};
+use columen_scheduler::client::{No as NoTime, Way};
+use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
+use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
+
+/// How many failures there can be within a minute, of which each is
+/// followed by another start.
+const FREE: usize = 5;
+/// How often a service can stop for one entry's calls within a minute
+/// before that is cut off from it.
+const HARMS: usize = 3;
+/// Through how many callers it can stop at work for another within that
+/// time before that one is cut off as well.
+const CALLERS: usize = 2;
+/// Milliseconds: the time those are counted in.
+const MINUTE: u64 = 60_000;
+/// Before the second start that follows a failure within a minute. It
+/// doubles for each after that; the first is at once.
+const BACK_OFF: u64 = 100;
+/// How long a cell has to say that it is ready.
+const PATIENCE: u64 = 5_000;
+/// When something is asked for again that there was no room for.
+const NO_ROOM: u64 = 100;
+/// When a step of an end that failed is made again.
+const ONCE_MORE: u64 = 10;
+/// How long a call to the loader or the scheduler can take.
+const CALL: u64 = 1_000;
+/// How often a call to the kernel is made again within one step.
+const TRIES: u32 = 4;
+/// The bits of an instance's number that say its entry.
+const ENTRY_BITS: u32 = MOST_ENTRIES.trailing_zeros();
+const _: () = assert!(MOST_ENTRIES == 1 << ENTRY_BITS);
+/// The last start there can be.
+const LAST_START: u64 = LAST_NUMBER >> ENTRY_BITS;
+/// The least number an instance can have.
+pub const FIRST_NUMBER: u64 = 1 << ENTRY_BITS;
+/// How many starts one supervisor can make, as a power of two: the next
+/// one counts on from the next multiple, since nobody knows how many
+/// the last one made ([`Own::starts`]).
+pub const STARTS_BITS: u32 = 24;
+const _: () = assert!(1 << STARTS_BITS < LAST_START);
+
+/// What an instance is handed, each under a copy of the supervisor's
+/// with the owner's right, so that all that was made of it can be taken
+/// back: where it receives, its way to the supervisor, its way to the
+/// scheduler, and the names it uses.
+const SERVES: u32 = 0;
+const PARENT: u32 = 1;
+const SCHEDULER: u32 = 2;
+const USES: u32 = 3;
+const WAYS: u32 = 11;
+const _: () = assert!(MOST_USES == 8 && USES + 8 == WAYS);
+/// Where its time is, behind the ways and what has the badge of each.
+const TIME: u32 = 2 * WAYS;
+/// Where that is which it has until it is ready, if the other is a
+/// reserve.
+const EARLY: u32 = TIME + 1;
+/// The slice of that, in microseconds.
+const EARLY_SLICE: u32 = 4_000;
+/// The number of the time that an instance asks for by its own badge:
+/// what it runs on from the start.
+const FIRST_TIME: u64 = 1;
+/// How many slots there are for each entry.
+pub const SLOTS_EACH: u32 = 24;
+const _: () = assert!(EARLY < SLOTS_EACH);
+
+/// What the supervisor works with.
+#[derive(Clone, Copy)]
+pub struct Own<'a> {
+    /// Its root CNode, to be read and written.
+    pub root: Cap<CNode>,
+    /// Its way to the loader.
+    pub loader: Loader,
+    /// The scheduler's endpoint, without a badge and with the owner's
+    /// right.
+    pub scheduler: Way,
+    /// Its own endpoint, likewise.
+    pub endpoint: Cap<Endpoint>,
+    /// The first of as many slots as there are entries, each with the
+    /// endpoint that the entry serves, likewise, or empty.
+    pub names: u32,
+    /// The first of two more Reply objects than there are entries: a cell
+    /// that stopped is held until it is ended, and one that manages until
+    /// it is its turn.
+    pub replies: u32,
+    /// Where nobody is heard, to answer without a wait.
+    pub nobody: &'a Nobody,
+    /// The first of [`SLOTS_EACH`] empty slots for each entry.
+    pub first: u32,
+    /// How many starts there were before at most, those of a supervisor
+    /// before this one included: a multiple of `2^`[`STARTS_BITS`].
+    pub starts: u64,
+    /// How many counts of the time counter a second has.
+    pub hz: u64,
+    /// The time counter.
+    pub now: &'a dyn Fn() -> u64,
+}
+
+/// What is next before a cell runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    /// The supervisor's copy of what this way is made from.
+    Above(u32),
+    /// The way itself, with the badge.
+    Way(u32),
+    /// Its time.
+    Time,
+    /// The loader is told of it.
+    Begin,
+    /// Its file, from here on.
+    File(usize),
+    /// Memory of its own.
+    Memory,
+    /// Where it receives.
+    Serves,
+    /// Its way to the scheduler.
+    Scheduler,
+    /// The names it uses, from this one on.
+    Uses(usize),
+    /// It is to be started.
+    Start,
+    /// It is being started.
+    Step,
+}
+
+/// What is next of an end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Left {
+    /// The cell.
+    Cell,
+    /// What it was handed, from this way on.
+    Way(u32),
+    /// Its times, which it asked for by its badge.
+    Times,
+    /// Its reserve, if it is not started again, and the slot of its
+    /// time.
+    Time,
+}
+
+/// Why nothing of an entry runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// It said that it had nothing more to do.
+    Done,
+    /// It stopped, and is not to be started again, or did too often.
+    Failed,
+    /// Whoever may manage said so.
+    Stopped,
+}
+
+/// What comes after an end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Then {
+    /// Another start, at that time.
+    Again(u64),
+    /// Nothing.
+    Down(Why),
+}
+
+/// How far an entry is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    /// An instance is being started.
+    Starting(Part),
+    /// It runs, and is to say that it is ready by then.
+    Waiting(u64),
+    /// It said so.
+    Ready,
+    /// It is being ended.
+    Ending(Left, Then),
+    /// Nothing is there, and nothing is to be done.
+    Down(Why),
+}
+
+/// Whether there is a reserve.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reserve {
+    No,
+    /// It was asked for, and there was no answer that says.
+    Unsure,
+    Yes,
+}
+
+/// The last few times something happened, the newest first; nought is
+/// none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Times<const N: usize>([u64; N]);
+
+impl<const N: usize> Times<N> {
+    const NONE: Times<N> = Times([0; N]);
+
+    /// How many of them were less than `within` ago.
+    fn since(&self, now: u64, within: u64) -> usize {
+        let recent = |at: &&u64| **at != 0 && now.saturating_sub(**at) < within;
+        self.0.iter().filter(recent).count()
+    }
+
+    fn add(&mut self, now: u64) {
+        self.0.rotate_right(1);
+        if let Some(first) = self.0.first_mut() {
+            *first = now.max(1);
+        }
+    }
+}
+
+/// How often something failed of late, and so how long to wait before it
+/// is started again (note §5). The root task goes by it for the
+/// supervisor, as that does for its cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Failures(Times<FREE>);
+
+impl Failures {
+    /// None yet.
+    pub const NONE: Failures = Failures(Times::NONE);
+
+    /// One more, now: how long to wait, or nothing if it is to stay
+    /// down. All in counts of the time counter, of which there are
+    /// `hz` in a second.
+    pub fn one_more(&mut self, now: u64, hz: u64) -> Option<u64> {
+        let millis = |n: u64| hz.checked_div(1000).unwrap_or(0).saturating_mul(n);
+        let step = millis(BACK_OFF);
+        let before = self.0.since(now, millis(MINUTE));
+        self.0.add(now);
+        let twice = |n: u32| step.saturating_mul(1u64.checked_shl(n).unwrap_or(u64::MAX));
+        let wait = u32::try_from(before).ok()?.checked_sub(1).map_or(0, twice);
+        (before < FREE).then_some(wait)
+    }
+}
+
+/// Through whom a service stopped at work for one: the last callers,
+/// each once, with when that was last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Through([(u64, usize); CALLERS]);
+
+impl Through {
+    const NONE: Through = Through([(0, 0); CALLERS]);
+
+    /// How many of them it was within that time.
+    fn since(&self, now: u64, within: u64) -> usize {
+        let recent = |(at, _): &&(u64, usize)| *at != 0 && now.saturating_sub(*at) < within;
+        self.0.iter().filter(recent).count()
+    }
+
+    fn add(&mut self, caller: usize, now: u64) {
+        let known = self.0.iter_mut().find(|(at, of)| *at != 0 && *of == caller);
+        let oldest = match known {
+            Some(place) => Some(place),
+            None => self.0.iter_mut().min_by_key(|(at, _)| *at),
+        };
+        if let Some(place) = oldest {
+            *place = (now.max(1), caller);
+        }
+    }
+}
+
+/// An entry's row.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    stage: Stage,
+    /// When its next step is due.
+    due: u64,
+    /// The instance's number, or nought before the first.
+    number: u64,
+    /// How manieth it is.
+    epoch: u64,
+    reserve: Reserve,
+    /// The Reply object that holds its thread.
+    held: Option<u32>,
+    /// The names it uses that are to be taken from it: a bit for each.
+    cut: u32,
+    /// Those that were taken from the instance that runs, or are to be.
+    lost: u32,
+    /// The time it had until it was ready is to be ended.
+    early: bool,
+    failures: Failures,
+    /// When one stopped at a call of this one's.
+    harms: [Times<HARMS>; MOST_ENTRIES],
+    /// Through whom one stopped at work that was for this one.
+    through: [Through; MOST_ENTRIES],
+}
+
+impl Row {
+    /// Of an entry that was not started. What a supervisor before this
+    /// one had of it is ended first.
+    pub const NEW: Row = Row {
+        stage: Stage::Ending(Left::Cell, Then::Again(0)),
+        due: 0,
+        number: 0,
+        epoch: 0,
+        reserve: Reserve::Unsure,
+        held: None,
+        cut: 0,
+        lost: 0,
+        early: false,
+        failures: Failures::NONE,
+        harms: [Times::NONE; MOST_ENTRIES],
+        through: [Through::NONE; MOST_ENTRIES],
+    };
+
+    /// When it is next to be looked at, or never.
+    fn due(&self) -> u64 {
+        match self.stage {
+            Stage::Down(_) => FOREVER,
+            Stage::Waiting(_) | Stage::Ready if self.cut != 0 || self.early => self.due,
+            Stage::Waiting(until) => until,
+            Stage::Ready => FOREVER,
+            Stage::Starting(_) | Stage::Ending(..) => self.due,
+        }
+    }
+}
+
+/// A client that was cut off from a service (note §5a).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CutOff {
+    /// When.
+    pub at: u64,
+    /// The instance that lost its ways there.
+    pub client: u64,
+    /// The instance that stopped.
+    pub server: u64,
+    /// Which of the names that the client uses lead there: a bit for
+    /// each.
+    pub ways: u32,
+    /// How the server stopped the last time.
+    pub fault: Fault,
+}
+
+/// What is known of a fault.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Fault {
+    /// Where it was.
+    pub instruction: u64,
+    /// The instance whose call the thread was at work for in the first
+    /// place, or nought: if A calls X, and X calls Y, and Y stops, A.
+    pub whom: u64,
+    /// The instance that made the last call it took, or nought: X.
+    pub caller: u64,
+}
+
+/// How many of those are kept.
+pub const KEPT: usize = 16;
+
+/// What was heard from a cell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Said {
+    /// A call, with its label and how many words and capabilities it
+    /// has.
+    Call(u16, u8, u8),
+    /// Its fault.
+    Fault(u64),
+}
+
+/// What is done with whoever was heard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Do {
+    /// Answer with this label and word. (A thread that faulted runs
+    /// its instruction again by it.)
+    Answer(u16, u64),
+    /// Answer whoever manages.
+    Tell(manage::Told),
+    /// Nothing: it is held until it is gone.
+    Hold,
+}
+
+/// Why a step did not come to its end.
+enum No {
+    /// There is no room now. It is no failure of anybody's.
+    Room,
+    /// The kernel was not ready. The step can be made again as it was.
+    Again,
+    /// All else.
+    Failed,
+}
+
+impl From<Error> for No {
+    fn from(e: Error) -> No {
+        match e {
+            Error::Spent(_) | Error::Kernel(Status::RevokeInProgress) => No::Again,
+            _ => No::Failed,
+        }
+    }
+}
+
+impl From<NotStarted> for No {
+    fn from(_: NotStarted) -> No {
+        No::Failed
+    }
+}
+
+/// The supervisor.
+pub struct Supervisor<'a, G: Gate> {
+    k: Kernel<'a, G>,
+    own: Own<'a>,
+    plan: &'a Plan,
+    rows: &'a mut [Row],
+    starts: u64,
+    /// Which Reply object holds nobody, and is received with.
+    reply: u32,
+    cut_off: [Option<CutOff>; KEPT],
+    /// When the last requests to manage were done, and one that waits.
+    managed: Times<{ manage::RATE }>,
+    waits: Option<manage::Waits>,
+}
+
+impl<'a, G: Gate> Supervisor<'a, G> {
+    /// One that starts everything. `rows` has a row for each entry of
+    /// the plan, or there is none.
+    pub fn over(
+        k: Kernel<'a, G>,
+        own: Own<'a>,
+        plan: &'a Plan,
+        rows: &'a mut [Row],
+    ) -> Option<Self> {
+        (rows.len() == plan.entries().len()).then_some(Supervisor {
+            k,
+            own,
+            plan,
+            rows,
+            starts: own.starts,
+            reply: 0,
+            cut_off: [None; KEPT],
+            managed: Times::NONE,
+            waits: None,
+        })
+    }
+
+    /// Whom it cut off, the latest first.
+    pub fn cut_off(&self) -> impl Iterator<Item = &CutOff> {
+        self.cut_off.iter().flatten()
+    }
+
+    fn millis(&self, n: u64) -> u64 {
+        self.own.hz.checked_div(1000).unwrap_or(0).saturating_mul(n)
+    }
+
+    /// The deadline of a call that is made now.
+    fn soon(&self) -> u64 {
+        (self.own.now)().saturating_add(self.millis(CALL))
+    }
+
+    /// Do the one thing that is due first, if it is due. When the next
+    /// is: the deadline of the receive before it.
+    pub fn step(&mut self) -> u64 {
+        let first = |rows: &[Row]| {
+            let rows = rows.iter().enumerate();
+            rows.map(|(n, row)| (row.due(), n)).min()
+        };
+        let now = (self.own.now)();
+        self.wake(now);
+        let is_due = |(due, _): &(u64, usize)| *due <= now && *due != FOREVER;
+        if let Some((_, n)) = first(self.rows).filter(is_due) {
+            self.work(n, now);
+        }
+        let due = first(self.rows).map_or(FOREVER, |(due, _)| due);
+        let due = due.min(self.waits.map_or(FOREVER, |waits| waits.until));
+        if due <= (self.own.now)() {
+            NO_WAIT
+        } else {
+            due
+        }
+    }
+
+    fn work(&mut self, n: usize, now: u64) {
+        let Some(row) = self.rows.get(n).copied() else {
+            return;
+        };
+        let was = row.stage;
+        let (next, wait) = match was {
+            Stage::Starting(part) => match self.start(n, &row, part) {
+                Ok(next) => (next, 0),
+                Err(No::Room) => (row.stage, NO_ROOM),
+                Err(No::Again) => (row.stage, 0),
+                Err(No::Failed) => return self.failed(n, now),
+            },
+            Stage::Ending(left, then) => match self.end(n, &row, left, then) {
+                Ok(next) => (next, 0),
+                Err(No::Again) => (row.stage, 0),
+                Err(_) => (row.stage, ONCE_MORE),
+            },
+            Stage::Waiting(_) | Stage::Ready if row.cut != 0 => {
+                let way = row.cut.trailing_zeros();
+                let done = self.take_back(n, USES.saturating_add(way));
+                if let (Ok(()), Some(row)) = (&done, self.rows.get_mut(n)) {
+                    row.cut &= !bit(usize::try_from(way).unwrap_or(MOST_USES));
+                }
+                let wait = match done {
+                    Err(No::Failed | No::Room) => ONCE_MORE,
+                    _ => 0,
+                };
+                (row.stage, wait)
+            }
+            Stage::Ready if row.early => {
+                let way = Way(Cap::at(self.way(n, SCHEDULER)));
+                let done = match way.end_step(&self.k, FIRST_TIME, self.soon()) {
+                    // There is none: it ended it itself.
+                    Err(NoTime::Refused) => Ok(0),
+                    done => done,
+                };
+                if let (Ok(0), Some(row)) = (&done, self.rows.get_mut(n)) {
+                    row.early = false;
+                }
+                (row.stage, if done.is_ok() { 0 } else { ONCE_MORE })
+            }
+            Stage::Waiting(_) => return self.failed(n, now),
+            Stage::Ready | Stage::Down(_) => return,
+        };
+        let wait = self.millis(wait);
+        let Some(row) = self.rows.get_mut(n) else {
+            return;
+        };
+        row.stage = next;
+        // Behind all that is due by now, so that everybody's turn comes.
+        row.due = match next {
+            Stage::Starting(Part::Above(0)) => row.due.max(now),
+            _ => now.saturating_add(wait).max(1),
+        };
+        match next {
+            // It goes on as it was.
+            _ if core::mem::discriminant(&next) == core::mem::discriminant(&was) => {}
+            Stage::Waiting(_) => self.cut_from_down(n),
+            Stage::Down(_) => self.cut_all_from(n),
+            _ => {}
+        }
+    }
+
+    /// The slot `at` of entry `n`'s.
+    fn slot(&self, n: usize, at: u32) -> u32 {
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        n.saturating_mul(SLOTS_EACH)
+            .saturating_add(self.own.first)
+            .saturating_add(at)
+    }
+
+    /// The slot of the way itself, with the badge.
+    fn way(&self, n: usize, way: u32) -> SlotAddr {
+        SlotAddr::root(self.slot(n, WAYS.saturating_add(way)))
+    }
+
+    /// The number of an entry with the loader, and of its reserve with
+    /// the scheduler. The next supervisor finds them by it.
+    fn name(n: usize) -> u64 {
+        u64::try_from(n).unwrap_or(u64::MAX).saturating_add(1)
+    }
+
+    /// A call of the kernel's that is over at once or to be made again.
+    fn at_once(&self, call: impl FnMut() -> Result<(), Error>) -> Result<(), No> {
+        Ok(again(TRIES, call, || ipc::yield_now(&self.k))?)
+    }
+
+    /// Take back all that was made of this way.
+    fn take_back(&self, n: usize, way: u32) -> Result<(), No> {
+        let above = self.slot(n, way);
+        match again(
+            TRIES,
+            || self.own.root.revoke(&self.k, above),
+            || ipc::yield_now(&self.k),
+        ) {
+            // It has none, or the start did not come so far.
+            Err(Error::Kernel(Status::EmptySlot)) => Ok(()),
+            other => Ok(other?),
+        }
+    }
+
+    /// What a way of entry `n` is made from, if it has it.
+    fn source(&self, n: usize, entry: &Entry, way: u32) -> Option<SlotAddr> {
+        let name = |n: usize| {
+            let n = u32::try_from(n).ok()?;
+            Some(SlotAddr::root(self.own.names.checked_add(n)?))
+        };
+        match way {
+            SERVES => entry.serves.and_then(|_| name(n)),
+            PARENT => Some(self.own.endpoint.slot()),
+            // With a reserve and no more it never asks for a time.
+            SCHEDULER => Some(self.own.scheduler.0.slot()),
+            way => {
+                let i = usize::try_from(way.checked_sub(USES)?).ok()?;
+                name(self.plan.server(n, i)?)
+            }
+        }
+    }
+
+    /// The next way after this one that entry `n` has: a step is not
+    /// spent on what is not there.
+    fn way_after(&self, n: usize, entry: &Entry, way: u32) -> Option<u32> {
+        let mut ways = way.saturating_add(1)..WAYS;
+        ways.find(|way| self.source(n, entry, *way).is_some())
+    }
+
+    /// The badge that the instance has at the scheduler.
+    fn asker(entry: &Entry, number: u64) -> u64 {
+        // One that has a reserve has another time by it at its start,
+        // also if it gets no way there itself.
+        let most = entry.asks.most.max(1);
+        let asks = Manifest { most, ..entry.asks };
+        Asker::of_cell(number, asks).badge()
+    }
+
+    /// One step of a start: what comes after it.
+    fn start(&mut self, n: usize, row: &Row, part: Part) -> Result<Stage, No> {
+        let k = self.k;
+        let root = self.own.root;
+        let entry = self.plan.entries().get(n).ok_or(No::Failed)?;
+        let (loader, name) = (self.own.loader, Self::name(n));
+        let next = match part {
+            Part::Above(way) => {
+                if way == 0 {
+                    self.begin(n)?;
+                }
+                if let Some(from) = self.source(n, entry, way) {
+                    let to = self.slot(n, way);
+                    let copy = || root.copy_owner(&k, from, to, Rights::ALL);
+                    match again(TRIES, copy, || ipc::yield_now(&k)) {
+                        // From an instance before: nothing else is ever
+                        // put there.
+                        Err(Error::Kernel(Status::OccupiedSlot)) => {}
+                        other => other?,
+                    }
+                }
+                let next = self.way_after(n, entry, way);
+                next.map_or(Part::Way(PARENT), Part::Above)
+            }
+            Part::Way(way) => {
+                if self.source(n, entry, way).is_some() {
+                    // To send a capability along needs the right to.
+                    let (rights, badge) = match way {
+                        PARENT => (Rights::WRITE, row.number),
+                        SCHEDULER => (
+                            Rights::WRITE.union(Rights::GRANT),
+                            Self::asker(entry, row.number),
+                        ),
+                        _ => (Rights::WRITE.union(Rights::GRANT), row.number),
+                    };
+                    let from = SlotAddr::root(self.slot(n, way));
+                    let to = self.way(n, way).index();
+                    self.at_once(|| root.mint(&k, from, to, rights, badge))?;
+                }
+                let next = self.way_after(n, entry, way);
+                next.map_or(Part::Time, Part::Way)
+            }
+            Part::Time => {
+                self.time(n, row, entry)?;
+                Part::Begin
+            }
+            Part::Begin => {
+                let new = New {
+                    limit: u64::from(entry.limit),
+                    slot_bits: entry.slot_bits,
+                    stack_bits: entry.stack_bits,
+                    account: entry.account,
+                };
+                loader.begin(&k, name, entry.file.len(), &new, self.soon())?;
+                Part::File(0)
+            }
+            Part::File(from) => {
+                let rest = entry.file.get(from..).unwrap_or(&[]);
+                let piece = rest.get(..PART).unwrap_or(rest);
+                let before = u64::try_from(from).map_err(|_| No::Failed)?;
+                match loader.part(&k, name, before, piece, self.soon())? {
+                    0 => Part::Memory,
+                    _ => Part::File(from.saturating_add(piece.len())),
+                }
+            }
+            Part::Memory => {
+                if entry.memory {
+                    loader.memory(&k, name, self.soon())?;
+                }
+                Part::Serves
+            }
+            Part::Serves => {
+                if let Some(serves) = entry.serves {
+                    let from = SlotAddr::root(self.slot(n, SERVES));
+                    let what = (Given::Serves, serves.takes.raw());
+                    // To hear, and no way to call there: a server is no
+                    // client of its own.
+                    let give = (from, Rights::READ);
+                    loader.give(&k, name, what, give, self.soon())?;
+                }
+                Part::Scheduler
+            }
+            Part::Scheduler => {
+                if entry.has_scheduler() {
+                    let what = (Given::Service, u64::from(TO_SCHEDULER));
+                    let give = (self.way(n, SCHEDULER), Rights::WRITE.union(Rights::GRANT));
+                    loader.give(&k, name, what, give, self.soon())?;
+                }
+                Part::Uses(0)
+            }
+            Part::Uses(i) => match (entry.uses.get(i), u32::try_from(i)) {
+                (Some(uses), Ok(way)) => {
+                    let server = self.plan.server(n, i).ok_or(No::Failed)?;
+                    let server = self.plan.entries().get(server);
+                    let patience = server.and_then(|e| e.serves).ok_or(No::Failed)?.patience;
+                    let patience = self.millis(u64::from(patience));
+                    let number = service_number(uses.number, patience);
+                    let from = self.way(n, USES.saturating_add(way));
+                    let give = (from, Rights::WRITE.union(Rights::GRANT));
+                    loader.give(&k, name, (Given::Service, number), give, self.soon())?;
+                    Part::Uses(i.saturating_add(1))
+                }
+                _ => Part::Start,
+            },
+            Part::Start => {
+                let slot = match entry.time.class {
+                    Class::Reserve => EARLY,
+                    _ => TIME,
+                };
+                // It is no reserve: that comes when it is ready.
+                let time = (Cap::at(SlotAddr::root(self.slot(n, slot))), false);
+                let parent = Cap::at(self.way(n, PARENT));
+                match loader.first(&k, name, time, parent, self.soon())? {
+                    0 => return Ok(self.runs()),
+                    _ => Part::Step,
+                }
+            }
+            Part::Step => match loader.step(&k, name, self.soon())? {
+                0 => return Ok(self.runs()),
+                _ => Part::Step,
+            },
+        };
+        Ok(Stage::Starting(next))
+    }
+
+    /// It runs from now on.
+    fn runs(&self) -> Stage {
+        let now = (self.own.now)();
+        Stage::Waiting(now.saturating_add(self.millis(PATIENCE)))
+    }
+
+    /// A new instance: its number.
+    fn begin(&mut self, n: usize) -> Result<(), No> {
+        let last = self.own.starts | ((1 << STARTS_BITS) - 1);
+        let start = self.starts.checked_add(1);
+        let start = start.filter(|s| *s <= last.min(LAST_START));
+        let start = start.ok_or(No::Failed)?;
+        let entry = u64::try_from(n).map_err(|_| No::Failed)?;
+        let row = self.rows.get_mut(n).ok_or(No::Failed)?;
+        self.starts = start;
+        row.number = start << ENTRY_BITS | entry;
+        row.epoch = row.epoch.saturating_add(1);
+        Ok(())
+    }
+
+    /// The time it starts on. A reserve is asked for once and stays
+    /// with its entry, so that there is room for it at every start; any
+    /// other is asked for by the instance's own badge, and goes with it.
+    fn time(&mut self, n: usize, row: &Row, entry: &Entry) -> Result<(), No> {
+        let k = self.k;
+        let hz = self.own.hz;
+        let micros = |n: u32| {
+            let counts = u128::from(hz).saturating_mul(u128::from(n));
+            u64::try_from(counts.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        };
+        let words = (micros(entry.time.budget), micros(entry.time.period));
+        let into = [TIME, EARLY].map(|slot| SlotAddr::root(self.slot(n, slot)));
+        let [into, early] = into;
+        let own = Way(Cap::at(self.way(n, SCHEDULER)));
+        let no = |answer| match answer {
+            NoTime::Limit => No::Room,
+            _ => No::Failed,
+        };
+        if entry.time.class != Class::Reserve {
+            let what = (FIRST_TIME, entry.time.class);
+            let answer = own.time(&k, what, words, None, into, self.soon());
+            return answer.map(|_| ()).map_err(no);
+        }
+        match row.reserve {
+            Reserve::Yes => {}
+            Reserve::No => {
+                self.set_reserve(n, Reserve::Unsure);
+                let (way, what) = (self.own.scheduler, (Self::name(n), Class::Reserve));
+                let answer = way.time(&k, what, words, None, into, self.soon());
+                match answer {
+                    Ok(_) => self.set_reserve(n, Reserve::Yes),
+                    Err(NoTime::Limit | NoTime::Refused) => self.set_reserve(n, Reserve::No),
+                    Err(_) => {}
+                }
+                answer.map_err(no)?;
+            }
+            // An end makes it sure.
+            Reserve::Unsure => return Err(No::Failed),
+        }
+        let (what, slice) = ((FIRST_TIME, Class::Shared), micros(EARLY_SLICE));
+        let answer = own.time(&k, what, (slice, slice), None, early, self.soon());
+        answer.map(|_| ()).map_err(no)
+    }
+
+    /// The Reply object of an instance whose thread and ways are gone
+    /// holds nobody. But if the instance had handed its way to the
+    /// supervisor on, it was another's thread that spoke in its name:
+    /// that is let go, or nothing could be received with it again.
+    fn let_go(&mut self, n: usize, row: &Row) {
+        let Some(reply) = row.held else {
+            return;
+        };
+        let reply = Cap::at(SlotAddr::root(self.own.replies.saturating_add(reply)));
+        // An error says that it holds nobody, as it is to be.
+        let _ = ipc::hand_over(&self.k, reply, self.own.nobody, &Message::empty(REFUSED));
+        if let Some(row) = self.rows.get_mut(n) {
+            row.held = None;
+        }
+    }
+
+    fn set_reserve(&mut self, n: usize, reserve: Reserve) {
+        if let Some(row) = self.rows.get_mut(n) {
+            row.reserve = reserve;
+        }
+    }
+
+    /// One step of an end: what comes after it.
+    fn end(&mut self, n: usize, row: &Row, left: Left, then: Then) -> Result<Stage, No> {
+        let k = self.k;
+        let entry = self.plan.entries().get(n).ok_or(No::Failed)?;
+        let next = match left {
+            Left::Cell => {
+                let loader = self.own.loader;
+                if loader.end_step(&k, Self::name(n), self.soon())? != 0 {
+                    return Ok(row.stage);
+                }
+                Left::Way(0)
+            }
+            Left::Way(way) => {
+                self.take_back(n, way)?;
+                let next = self.way_after(n, entry, way);
+                next.map_or(Left::Times, Left::Way)
+            }
+            Left::Times => {
+                self.let_go(n, row);
+                let (scheduler, soon) = (self.own.scheduler, self.soon());
+                let before = self.own.starts;
+                let left = if row.number != 0 {
+                    let badge = Self::asker(entry, row.number);
+                    Some(scheduler.leave_step(&k, badge, soon))
+                } else if before != 0 {
+                    // Of a supervisor before this one: which it started
+                    // last is not known, so of all of them.
+                    let last = (before << ENTRY_BITS).saturating_add(bit_mask(ENTRY_BITS));
+                    Some(scheduler.leave_all_step(&k, (FIRST_NUMBER, last), soon))
+                } else {
+                    None
+                };
+                if let Some(left) = left {
+                    if left.map_err(|_| No::Failed)? != 0 {
+                        return Ok(row.stage);
+                    }
+                }
+                Left::Time
+            }
+            Left::Time => {
+                let keeps = row.reserve == Reserve::Yes && matches!(then, Then::Again(_));
+                if !keeps {
+                    if entry.time.class == Class::Reserve {
+                        let way = self.own.scheduler;
+                        match way.end_step(&k, Self::name(n), self.soon()) {
+                            // There is none.
+                            Ok(0) | Err(NoTime::Refused) => {}
+                            Ok(_) => return Ok(row.stage),
+                            Err(_) => return Err(No::Failed),
+                        }
+                    }
+                    let slot = self.slot(n, TIME);
+                    self.at_once(|| self.own.root.delete(&k, slot))?;
+                    self.set_reserve(n, Reserve::No);
+                }
+                return Ok(match then {
+                    Then::Again(at) => {
+                        if let Some(row) = self.rows.get_mut(n) {
+                            row.due = at;
+                        }
+                        Stage::Starting(Part::Above(0))
+                    }
+                    Then::Down(why) => Stage::Down(why),
+                });
+            }
+        };
+        Ok(Stage::Ending(next, then))
+    }
+
+    /// End the instance of entry `n`, and then that.
+    fn stop(&mut self, n: usize, then: Then, now: u64) {
+        if let Some(row) = self.rows.get_mut(n) {
+            row.stage = Stage::Ending(Left::Cell, then);
+            row.due = now;
+            row.cut = 0;
+            row.lost = 0;
+            row.early = false;
+        }
+    }
+
+    /// It stopped, and it was nobody else's doing.
+    fn failed(&mut self, n: usize, now: u64) {
+        let again = self.plan.entries().get(n).is_some_and(|e| e.again);
+        let hz = self.own.hz;
+        let Some(row) = self.rows.get_mut(n) else {
+            return;
+        };
+        let then = match row.failures.one_more(now, hz) {
+            Some(wait) if again => Then::Again(now.saturating_add(wait)),
+            _ => Then::Down(Why::Failed),
+        };
+        self.stop(n, then, now);
+    }
+
+    /// At whose work entry `n` stopped, which the kernel knows and the
+    /// loader asks it for. A call that was answered is over: what comes
+    /// after it is the service's own doing. And nobody is blamed for what
+    /// could not be found out.
+    fn at_work(&self, n: usize, instruction: u64) -> Fault {
+        let at_work = self.own.loader.at_work(&self.k, Self::name(n), self.soon());
+        let (caller, whom) = match at_work {
+            Ok(at_work) if !at_work.answered => (at_work.caller, at_work.whom),
+            _ => (0, 0),
+        };
+        Fault {
+            instruction,
+            whom,
+            caller,
+        }
+    }
+
+    /// Entry `n` stopped at work for others. Whether it is put down to
+    /// one of them, and not to itself (note §5a).
+    ///
+    /// It counts against whoever made the call. For whom that one says
+    /// it was may be another who asked for nothing of the kind, so that
+    /// one is cut off only when it was so through several, who would
+    /// all have to lie.
+    fn blame(&mut self, n: usize, fault: &Fault, now: u64) -> bool {
+        let minute = self.millis(MINUTE);
+        let Some(caller) = self.asked(fault.caller, n) else {
+            return false;
+        };
+        let row = self.rows.get_mut(caller);
+        let harms = row.and_then(|row| row.harms.get_mut(n));
+        let often = harms.is_some_and(|harms| {
+            harms.add(now);
+            harms.since(now, minute) >= HARMS
+        });
+        if often {
+            self.cut_off_from(caller, n, fault, now);
+        }
+        let whom = self.asked(fault.whom, n).filter(|whom| *whom != caller);
+        if let Some(whom) = whom {
+            let row = self.rows.get_mut(whom);
+            let through = row.and_then(|row| row.through.get_mut(n));
+            let several = through.is_some_and(|through| {
+                through.add(caller, now);
+                through.since(now, minute) >= CALLERS
+            });
+            if several {
+                self.cut_off_from(whom, n, fault, now);
+            }
+        }
+        true
+    }
+
+    /// The entry of an instance, if its calls can lead to entry `n`. Of
+    /// whichever instance: one that has gone since is started again with
+    /// the same program.
+    fn asked(&self, number: u64, n: usize) -> Option<usize> {
+        let entry = usize::try_from(number & bit_mask(ENTRY_BITS)).ok()?;
+        let one = number >> ENTRY_BITS != 0 && number >> ENTRY_BITS <= self.starts;
+        (one && self.plan.ways(entry, n) != 0).then_some(entry)
+    }
+
+    /// Take from entry `client` every way that leads to entry `n`.
+    /// Nothing for an instance that is not the one that asked.
+    fn cut_off_from(&mut self, client: usize, n: usize, fault: &Fault, now: u64) {
+        let ways = self.plan.ways(client, n);
+        let server = self.rows.get(n).map_or(0, |row| row.number);
+        let Some(row) = self.rows.get_mut(client) else {
+            return;
+        };
+        let runs = matches!(row.stage, Stage::Waiting(_) | Stage::Ready);
+        if !runs || ![fault.whom, fault.caller].contains(&row.number) {
+            return;
+        }
+        row.cut |= ways;
+        row.lost |= ways;
+        row.due = now;
+        self.cut_off.rotate_right(1);
+        if let Some(place) = self.cut_off.first_mut() {
+            *place = Some(CutOff {
+                at: now,
+                client: row.number,
+                server,
+                ways,
+                fault: *fault,
+            });
+        }
+    }
+
+    /// Entry `n` is down: whoever uses its name has an error from now
+    /// on, and does not stand in a queue that nobody serves.
+    fn cut_all_from(&mut self, n: usize) {
+        for client in 0..self.rows.len() {
+            self.cut(client, |server| server == n);
+        }
+    }
+
+    /// The same for one that was just started, and those that are down.
+    fn cut_from_down(&mut self, n: usize) {
+        let mut down = 0;
+        for (server, row) in self.rows.iter().enumerate() {
+            if matches!(row.stage, Stage::Down(_)) {
+                down |= bit(server);
+            }
+        }
+        self.cut(n, |server| down & bit(server) != 0);
+    }
+
+    fn cut(&mut self, client: usize, whose: impl Fn(usize) -> bool) {
+        let used = |i: &usize| self.plan.server(client, *i).is_some_and(&whose);
+        let ways = (0..MOST_USES).filter(used).fold(0, |ways, i| ways | bit(i));
+        let now = (self.own.now)();
+        let Some(row) = self.rows.get_mut(client).filter(|_| ways != 0) else {
+            return;
+        };
+        if matches!(row.stage, Stage::Waiting(_) | Stage::Ready) {
+            row.cut |= ways;
+            row.lost |= ways;
+            row.due = now;
+        }
+    }
+
+    /// Something was heard, by the badge it came with.
+    pub fn hear(&mut self, badge: u64, said: Said) -> Do {
+        let now = (self.own.now)();
+        let n = usize::try_from(badge & bit_mask(ENTRY_BITS)).unwrap_or(usize::MAX);
+        let Some(row) = self.rows.get_mut(n) else {
+            return Do::Answer(REFUSED, 0);
+        };
+        if row.number != badge || badge == 0 {
+            return Do::Answer(REFUSED, 0);
+        }
+        match (row.stage, said) {
+            (Stage::Waiting(_), Said::Call(READY, 0, 0)) => {
+                let epoch = row.epoch;
+                if self.is_ready(n, now) {
+                    return Do::Answer(HEARD, epoch);
+                }
+                self.failed(n, now);
+            }
+            (Stage::Waiting(_) | Stage::Ready, Said::Call(DONE, 0, 0)) => {
+                // Whoever is to be there always has not done with it.
+                if self.plan.entries().get(n).is_some_and(|e| e.again) {
+                    self.failed(n, now);
+                } else {
+                    self.stop(n, Then::Down(Why::Done), now);
+                }
+            }
+            (Stage::Waiting(_) | Stage::Ready, Said::Call(..)) => self.failed(n, now),
+            (Stage::Waiting(_) | Stage::Ready, Said::Fault(instruction)) => {
+                let fault = self.at_work(n, instruction);
+                if self.blame(n, &fault, now) {
+                    self.stop(n, Then::Again(now), now);
+                } else {
+                    self.failed(n, now);
+                }
+            }
+            // It is being ended, and has another thread, or its start
+            // is not known to have been its start.
+            _ => {}
+        }
+        self.hold(n)
+    }
+
+    /// Entry `n` says that it is ready. If it is to have a reserve, that
+    /// comes in the place of what it ran on. Whether it could be given.
+    fn is_ready(&mut self, n: usize, now: u64) -> bool {
+        let entries = self.plan.entries();
+        let passive = entries.get(n).map(|e| e.time.class) == Some(Class::Reserve);
+        if passive {
+            let reserve = Cap::at(SlotAddr::root(self.slot(n, TIME)));
+            let (loader, time) = (self.own.loader, (reserve, Some(true)));
+            let given = loader.retime(&self.k, Self::name(n), time, self.soon());
+            if given.is_err() {
+                return false;
+            }
+        }
+        if let Some(row) = self.rows.get_mut(n) {
+            row.stage = Stage::Ready;
+            if passive {
+                row.early = true;
+                row.due = now;
+            }
+        }
+        true
+    }
+
+    /// Keep the thread that was heard where it is, until the cell is
+    /// ended. One of a cell is held; if there are more they are let go
+    /// on, and end with it.
+    fn hold(&mut self, n: usize) -> Do {
+        let reply = self.reply;
+        let Some(row) = self.rows.get_mut(n).filter(|row| row.held.is_none()) else {
+            return Do::Answer(REFUSED, 0);
+        };
+        row.held = Some(reply);
+        self.other_reply();
+        Do::Hold
+    }
+
+    /// The one to receive with holds somebody now: take another.
+    fn other_reply(&mut self) {
+        let waits = self.waits.map(|waits| waits.reply);
+        let used = |reply: &u32| {
+            waits == Some(*reply) || self.rows.iter().any(|row| row.held == Some(*reply))
+        };
+        // There are two more than there are rows.
+        let all = u32::try_from(self.rows.len()).unwrap_or(0);
+        let free = (0..=all.saturating_add(1)).find(|reply| !used(reply));
+        self.reply = free.unwrap_or(self.reply);
+    }
+
+    /// Serve for ever. Back only with an error that stays.
+    pub fn serve(&mut self) -> Error {
+        let mut answer = None;
+        let mut failed = 0u32;
+        loop {
+            let until = self.step();
+            match self.next(answer.take(), until) {
+                Ok(what) => {
+                    failed = 0;
+                    answer = what;
+                }
+                Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => failed = 0,
+                Err(e) => {
+                    failed = failed.saturating_add(1);
+                    if failed >= SERVE_TRIES {
+                        return e;
+                    }
+                    ipc::yield_now(&self.k);
+                }
+            }
+        }
+    }
+
+    /// Give the last answer and listen until then.
+    fn next(
+        &mut self,
+        answer: Option<manage::Told>,
+        until: u64,
+    ) -> Result<Option<manage::Told>, Error> {
+        let k = self.k;
+        let reply: Cap<Reply> =
+            Cap::at(SlotAddr::root(self.own.replies.saturating_add(self.reply)));
+        let endpoint = self.own.endpoint;
+        let served: Served = match answer {
+            None => ipc::recv(&k, endpoint, reply, until),
+            Some(told) => {
+                let message = Message {
+                    label: told.label,
+                    words: &told.words,
+                    caps: &[],
+                };
+                ipc::reply_recv(&k, reply, endpoint, &message, until)?
+            }
+        };
+        let (badge, said) = match served.heard? {
+            Heard::Message(m) if m.badge == calls::MANAGER => {
+                let [first, ..] = m.first;
+                let request = manage::Request {
+                    label: m.label,
+                    words: m.words,
+                    caps: m.caps,
+                    first,
+                };
+                return Ok(match self.manage(request) {
+                    Do::Tell(told) => Some(told),
+                    Do::Answer(label, word) => Some(told_one(label, word)),
+                    Do::Hold => None,
+                });
+            }
+            Heard::Message(m) => (m.badge, Said::Call(m.label, m.words, m.caps)),
+            Heard::Fault(report) => (report.badge, Said::Fault(report.instruction)),
+            // Its thread listens to no notification.
+            Heard::Notified(_) => return Ok(None),
+        };
+        Ok(match self.hear(badge, said) {
+            Do::Answer(label, word) => Some(told_one(label, word)),
+            Do::Tell(told) => Some(told),
+            Do::Hold => None,
+        })
+    }
+}
+
+/// An answer of one word.
+fn told_one(label: u16, word: u64) -> manage::Told {
+    manage::Told {
+        label,
+        words: [word, 0, 0, 0, 0, 0],
+    }
+}
+
+/// How often its own receive may fail, one time after the other, before
+/// that is its end.
+const SERVE_TRIES: u32 = 10_000;
+
+/// So many ones.
+fn bit_mask(bits: u32) -> u64 {
+    1u64.checked_shl(bits).unwrap_or(0).saturating_sub(1)
+}

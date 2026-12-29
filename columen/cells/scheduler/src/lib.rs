@@ -46,7 +46,7 @@ mod tests;
 use promise::{is_kept, Load};
 use shares::{slice, turns, Share, Shares, ONE};
 
-use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, FRONT, LIMIT, REFUSED, STATE};
+use calls::{ANY, ASK, CHANGE, DONE, END, FAILED, FRONT, LEAVE, LIMIT, REFUSED, STATE};
 use columen_abi::{Error as Status, Rights, SlotAddr, Taking, Transfer, FOREVER};
 use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Place, Reply, Sched, SchedControl};
 use columen_rt::ipc::{self, Heard, Incoming, Message};
@@ -121,10 +121,15 @@ pub enum Class {
     /// Shared, and in front of the others for a moment after each wait
     /// while its asker is in front.
     Front,
+    /// What a server that works on its callers' time goes on with when
+    /// that is taken from it (kernel spec §6.2b): a budget out of every
+    /// period, at the servers' level. For no asker: whoever starts
+    /// servers asks for it without a badge.
+    Reserve,
 }
 
 impl Class {
-    /// All of them.
+    /// All that a badge can allow.
     pub const ALL: [Class; 4] = [
         Class::Deadline,
         Class::Shared,
@@ -140,6 +145,7 @@ impl Class {
             1 => Some(Class::Shared),
             2 => Some(Class::Background),
             3 => Some(Class::Front),
+            4 => Some(Class::Reserve),
             _ => None,
         }
     }
@@ -152,16 +158,18 @@ impl Class {
             Class::Shared => 1,
             Class::Background => 2,
             Class::Front => 3,
+            Class::Reserve => 4,
         }
     }
 
-    /// Its bit in a badge.
+    /// Its bit in a badge, if a badge can allow it.
     const fn bit(self) -> u8 {
         match self {
             Class::Deadline => 1,
             Class::Shared => 2,
             Class::Background => 4,
             Class::Front => 8,
+            Class::Reserve => 0,
         }
     }
 }
@@ -191,6 +199,8 @@ pub struct Asker {
     classes: u8,
     /// Whether it says who is in front.
     chooses: bool,
+    /// Whether it asked without a badge.
+    whole: bool,
     /// How many times it has at most, in all classes and on all cores.
     /// One of [`Class::Front`] counts as two.
     pub most: u8,
@@ -238,10 +248,23 @@ impl Asker {
             number: if number <= LAST_NUMBER { number } else { 0 },
             classes: classes.iter().fold(0, |all, class| all | class.bit()),
             chooses: false,
+            whole: false,
             most,
             parts: parts.min(100),
         }
     }
+
+    /// Whoever calls through the endpoint itself: it has reserves, and
+    /// nothing else. Its times are in the books under a badge that is
+    /// none ([`Asker::from_badge`]), so nobody who comes with one is it.
+    const WHOLE: Asker = Asker {
+        number: 0,
+        classes: 0,
+        chooses: false,
+        whole: true,
+        most: u8::MAX,
+        parts: 100,
+    };
 
     /// The asker that a cell is by its manifest (note §24): the one
     /// place that turns what is signed into what may be asked for.
@@ -306,6 +329,7 @@ impl Asker {
             number,
             classes,
             chooses,
+            whole: false,
             most,
             parts,
         })
@@ -314,7 +338,10 @@ impl Asker {
     /// Whether it may ask for this class.
     #[must_use]
     pub const fn may(self, class: Class) -> bool {
-        self.classes & class.bit() != 0
+        match class {
+            Class::Reserve => self.whole,
+            class => self.classes & class.bit() != 0,
+        }
     }
 }
 
@@ -401,6 +428,7 @@ impl Bounds {
             Class::Deadline => return self.deadline(budget, period),
             Class::Shared | Class::Front => levels::SHARED,
             Class::Background => levels::BACKGROUND,
+            Class::Reserve => levels::SERVERS,
         };
         Some(Load {
             budget,
@@ -409,10 +437,21 @@ impl Bounds {
         })
     }
 
+    /// The parts of a core that a time with these words takes from what
+    /// deadlines can have, or nothing if they are none for the class.
+    #[must_use]
+    pub fn parts_of(&self, class: Class, (budget, period): (u64, u64)) -> Option<u32> {
+        let load = self.load(class, (budget, period))?;
+        self.hold(class, budget, period).then_some(match class {
+            Class::Deadline | Class::Reserve => parts(load.budget, load.period),
+            Class::Shared | Class::Background | Class::Front => 0,
+        })
+    }
+
     /// Whether these are words for the class.
     fn hold(&self, class: Class, budget: u64, period: u64) -> bool {
         let (longest, whole) = match class {
-            Class::Deadline => (self.deadline, false),
+            Class::Deadline | Class::Reserve => (self.deadline, false),
             Class::Shared | Class::Front => (self.shared, true),
             Class::Background => (self.background, true),
         };
@@ -483,7 +522,7 @@ pub struct Row {
     core: u32,
     /// The other of the two rows of a time in front.
     other: Option<usize>,
-    /// What it has of the core, if it is a deadline.
+    /// What it has of the core, if it is a deadline or a reserve.
     parts: u32,
     /// What the kernel was told.
     load: Load,
@@ -746,7 +785,11 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         if self.next_look() <= long_ago {
             self.watch();
         }
-        let done = match Asker::from_badge(request.badge) {
+        let asker = match request.badge {
+            0 => Some(Asker::WHOLE),
+            badge => Asker::from_badge(badge),
+        };
+        let done = match asker {
             None => Err(Why::Refused),
             Some(asker) => self.done(asker, request, now),
         };
@@ -825,7 +868,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     }
 
     fn done(&mut self, asker: Asker, request: &Request, now: u64) -> Result<Answer, Why> {
-        let badge = request.badge;
+        let badge = asker.badge();
         let [first, second, third, fourth, fifth, _] = request.words;
         match (request.label, request.count) {
             (ASK, 5) => {
@@ -843,8 +886,39 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             }
             (STATE, 1) => self.state(asker, first, now),
             (FRONT, 1) => self.choose_front(asker, first),
+            (LEAVE, 1) if asker.whole => {
+                let badge = match first {
+                    0 => badge,
+                    first => Asker::from_badge(first).ok_or(Why::Refused)?.badge(),
+                };
+                self.leave(|row| row.badge == badge)
+            }
+            (LEAVE, 2) if asker.whole && first != 0 && first <= second => {
+                self.leave(|row| (first..=second).contains(&(row.badge >> NUMBER_AT)))
+            }
             _ => Err(Why::Refused),
         }
+    }
+
+    /// One step of the end of all times whose row says that it is of
+    /// those: how much is left at least. Those that failed to end come
+    /// last, so that one does not keep the others.
+    fn leave(&mut self, of: impl Fn(&Row) -> bool) -> Result<Answer, Why> {
+        let at = |stage| {
+            let its = |row: &Row| row.stage == stage && of(row);
+            (
+                self.rows.iter().position(its),
+                self.rows.iter().filter(|row| its(row)).count(),
+            )
+        };
+        let ((live, more), (ending, rest)) = (at(Stage::Live), at(Stage::Ending));
+        let Some(n) = live.or(ending) else {
+            return Ok(Answer::new(DONE, &[0]));
+        };
+        let left = self.end(n)?;
+        let others = more.saturating_add(rest).saturating_sub(1);
+        let others = u64::try_from(others).unwrap_or(u64::MAX);
+        Ok(Answer::new(DONE, &[others.saturating_add(left)]))
     }
 
     fn find(&self, badge: u64, name: u64) -> Option<usize> {
@@ -977,6 +1051,17 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         None
     }
 
+    /// The core for a reserve that can be on any: the one with the most
+    /// room. It is promised its parts of the core, and nothing of when.
+    fn choose_reserve(&self, asker: Asker, more: u32, now: u64) -> Option<u32> {
+        let cores = u32::try_from(self.own.spoken.len()).unwrap_or(u32::MAX);
+        let rooms =
+            (0..cores).filter_map(|core| Some((self.room(asker, core, more, None, now)?, core)));
+        rooms
+            .min_by_key(|(room, _)| WHOLE.saturating_sub(*room))
+            .map(|(_, core)| core)
+    }
+
     /// The core for another time that can be on any: the one with the
     /// fewest of its class. The front is of the shared one there.
     fn choose(&self, class: Class, badge: u64) -> Option<u32> {
@@ -1022,13 +1107,12 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         if has.saturating_add(needs) > usize::from(asker.most) {
             return Err(Why::Limit);
         }
-        let more = match class {
-            Class::Deadline => parts(load.budget, load.period),
-            Class::Shared | Class::Background | Class::Front => 0,
-        };
+        let more = self.own.bounds.parts_of(class, (budget, period));
+        let more = more.ok_or(Why::Refused)?;
         let core = if core == ANY {
             let found = match class {
                 Class::Deadline => self.choose_for(asker, load, more, now),
+                Class::Reserve => self.choose_reserve(asker, more, now),
                 Class::Shared | Class::Background | Class::Front => self.choose(class, badge),
             };
             found.ok_or(Why::Limit)?
@@ -1043,8 +1127,10 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                     return Err(Why::Limit);
                 }
             }
-            if class == Class::Deadline {
+            if matches!(class, Class::Deadline | Class::Reserve) {
                 self.room(asker, core, more, None, now).ok_or(Why::Limit)?;
+            }
+            if class == Class::Deadline {
                 let mut steps = PROMISE_STEPS;
                 if !self.fits(core, (load, load), None, now, &mut steps) {
                     return Err(Why::Limit);
@@ -1087,9 +1173,12 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 asked,
                 ..row
             };
+            self.tell_number(n, asker)?;
+            self.tell_number(second, asker)?;
             self.settle(second);
             self.give_front(n, second, load)?;
         } else {
+            self.tell_number(n, asker)?;
             if class == Class::Shared {
                 self.settle(n);
             }
@@ -1443,7 +1532,9 @@ impl<'a, G: Gate> Scheduler<'a, G> {
     ) -> Result<Answer, Why> {
         let bounds = self.own.bounds;
         let row = *self.row(n)?;
-        if row.stage != Stage::Live || !bounds.hold(row.class, budget, period) {
+        // Whoever has a reserve ends it and asks for another.
+        let changes = row.stage == Stage::Live && row.class != Class::Reserve;
+        if !changes || !bounds.hold(row.class, budget, period) {
             return Err(Why::Refused);
         }
         let load = bounds.load(row.class, (budget, period));
@@ -1549,7 +1640,7 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             return Ok(0);
         }
         let row = self.row(n)?;
-        if row.class == Class::Deadline {
+        if matches!(row.class, Class::Deadline | Class::Reserve) {
             // From here on it is nobody's, and still taken.
             let old = if row.changed(now) { row.old_period } else { 0 };
             row.parts = row.taken(now);
@@ -1635,6 +1726,23 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         }
         self.configure(n, load.budget, load.period)?;
         self.tell_level(n, load.level)
+    }
+
+    /// Tell the kernel for whom a thread works on the context of row `n`:
+    /// that is what it says of a server that stops at such work. A reserve
+    /// is nobody's work.
+    fn tell_number(&mut self, n: usize, asker: Asker) -> Result<(), Error> {
+        let context: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(n)?));
+        let (k, control) = (self.k, self.own.control);
+        let told = again(
+            BUSY_TRIES,
+            || control.set_number(&k, context, asker.number),
+            || ipc::yield_now(&k),
+        );
+        if told.is_err() {
+            self.broke(n);
+        }
+        told
     }
 
     /// As [`Self::set_level`]; if it fails, the time can only be ended.

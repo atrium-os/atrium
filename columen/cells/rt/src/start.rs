@@ -1,8 +1,8 @@
 //! How a program begins, and how a thread of its own is begun.
 
 use crate::arch::x86_64::{self as arch, TrapPage};
-use crate::buffer::{Buffer, IMAGE};
-use crate::cap::{self, Cap, Kernel};
+use crate::buffer::{Buffer, IMAGE, MOST_CAPS};
+use crate::cap::{self, Cap, Endpoint, Kernel};
 use crate::clock::Clock;
 use crate::memory::{Space, Untypeds};
 use crate::record::{Given, Record};
@@ -11,7 +11,7 @@ use crate::window::Window;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
 use columen_abi::x86_64::Register;
-use columen_abi::{Access, SlotAddr};
+use columen_abi::{Access, SlotAddr, Taking};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// What the kernel gave the root task.
@@ -244,6 +244,94 @@ impl Started {
         Some(OwnSpace {
             started: self,
             space: Space::new(Cap::at(space)),
+        })
+    }
+}
+
+/// Where a cell receives, and what it takes with a message there: the
+/// supervisor's plan says so, and not the cell
+/// (docs/spec/columen-supervisor.md §3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Serving {
+    /// To receive at, and nothing else.
+    pub endpoint: Cap<Endpoint>,
+    landing: [SlotAddr; MOST_CAPS],
+    taking: Taking,
+}
+
+impl Serving {
+    /// Where the record says that the cell receives, with empty slots
+    /// for what it takes. Nothing if it says nothing of the kind or no
+    /// slots are left.
+    #[must_use]
+    pub fn of_record<const S: usize>(record: &Record<'_>, slots: &mut Slots<S>) -> Option<Serving> {
+        let (endpoint, taking) = record.given(Given::Serves)?;
+        let taking = Taking::from_raw(taking)?;
+        let mut landing = [endpoint; MOST_CAPS];
+        for slot in landing.get_mut(..usize::from(taking.slots()))? {
+            *slot = slots.take()?.1;
+        }
+        Some(Serving {
+            endpoint: Cap::at(endpoint),
+            landing,
+            taking,
+        })
+    }
+
+    /// Say so to the kernel: before the first receive, and again before
+    /// the next after a call whose answer could hand something over,
+    /// which uses the same words.
+    ///
+    /// # Errors
+    /// None: there are as many slots as it takes.
+    pub fn say(&self, buffer: Buffer<'_>) -> Result<(), Error> {
+        let slots = self.landing.get(..usize::from(self.taking.slots()));
+        buffer.take_into(slots.ok_or(Error::TooLong)?, self.taking)
+    }
+
+    /// Where the `n`th capability of a message is put.
+    #[must_use]
+    pub fn landing(&self, n: usize) -> Option<SlotAddr> {
+        let slots = self.landing.get(..usize::from(self.taking.slots()))?;
+        slots.get(n).copied()
+    }
+}
+
+/// A name that a cell may call.
+///
+/// A call that ends with `PeerGone` had an instance that stopped before it
+/// answered: whether it did what was asked is not known, and the next one
+/// comes to the same name, so the call can be made again. `EmptySlot` says
+/// that the name is taken away: nobody serves it any more, or not for this
+/// cell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Service {
+    /// The way there.
+    pub way: Cap<Endpoint>,
+    /// How many counts of the time counter to wait for an answer at
+    /// most: so long the cell stands in the queue while the service is
+    /// started again.
+    pub patience: u64,
+}
+
+/// The number that a [`Given::Service`] has for a service by this number
+/// and so many counts of patience: they are above bit 32 in units of
+/// `2^16`, and rounded up.
+#[must_use]
+pub fn service_number(number: u32, patience: u64) -> u64 {
+    let units = patience.div_ceil(1 << 16).min(u64::from(u32::MAX));
+    units << 32 | u64::from(number)
+}
+
+impl Service {
+    /// The one the record knows by this number.
+    #[must_use]
+    pub fn of_record(record: &Record<'_>, number: u32) -> Option<Service> {
+        let mut all = record.all(Given::Service);
+        let (way, named) = all.find(|(_, named)| named & 0xffff_ffff == u64::from(number))?;
+        Some(Service {
+            way: Cap::at(way),
+            patience: (named >> 32) << 16,
         })
     }
 }

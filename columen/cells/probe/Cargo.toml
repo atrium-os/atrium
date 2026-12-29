@@ -19,6 +19,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "columen-trial"
+path = "src/trial.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "columen-free"
 path = "src/free.rs"
 test = false
@@ -49,3 +55,4 @@ columen-abi = { path = "../../abi" }
 columen-memory = { path = "../memory" }
 columen-rt = { path = "../rt" }
 columen-scheduler = { path = "../scheduler" }
+columen-supervisor = { path = "../supervisor" }

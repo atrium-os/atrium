@@ -1,0 +1,401 @@
+//! The boot test of the supervisor (docs/spec/columen-supervisor.md §9):
+//! it starts the cells of its trial plan (`columen_supervisor::trial`),
+//! and one of those, the witness, says how it went.
+
+use crate::loader::Loader;
+use crate::scheduler::Scheduler;
+use crate::supervisor::{Supervisor, ASKER, SUPERVISOR};
+use crate::tour::{Noted, Said};
+use crate::{Event, Root};
+use columen_abi::{Error as Status, Rights, FOREVER};
+use columen_rt::arch::x86_64::counter;
+use columen_rt::cap::{Cap, Endpoint, Kernel};
+use columen_rt::ipc::{self, Message};
+use columen_rt::log::Line;
+use columen_rt::start::INSTRUCTION;
+use columen_rt::{Error, Gate};
+use columen_scheduler::client::Way;
+use columen_scheduler::LAST_NUMBER;
+use columen_supervisor::calls::MANAGER;
+use columen_supervisor::client::{Manager, No, State};
+use columen_supervisor::manage::{How, RATE};
+use columen_supervisor::trial::{ASKS, BREAKS, BROKEN, HOLDS, HOPES, LOOK, LOUD, NEVER, ROLES};
+use columen_supervisor::FIRST_NUMBER;
+
+/// The witness is the third of the trial's entries that serve.
+const WITNESS: usize = 2;
+/// How often a cell that stops each time is started.
+const STARTS: u64 = 6;
+/// The times there are once everything is settled: the supervisor's, that
+/// of the one that asks, and the reserves of the store and the witness.
+const TIMES: u64 = 4;
+/// How long all of them may take, in nanoseconds.
+const PATIENCE: u64 = 90_000_000_000;
+
+/// What the witness knows of a cell: the number of the instance that
+/// told it last, how often it was told, and four words.
+type Told = [u64; 6];
+
+/// What the witness says of each, and how many times there are with the
+/// scheduler that were not there before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Seen {
+    told: [Told; ROLES],
+    times: u64,
+}
+
+impl Seen {
+    fn of(&self, role: u32) -> Told {
+        let role = usize::try_from(role).unwrap_or(usize::MAX);
+        self.told.get(role).copied().unwrap_or([0; 6])
+    }
+
+    /// Whether everything has come to where it stays.
+    fn is_settled(&self) -> bool {
+        let [_, _, _, _, last, _] = self.of(ASKS);
+        let [_, hoped, ..] = self.of(HOPES);
+        let [_, _, loud, ..] = self.of(LOUD);
+        let [_, never, ..] = self.of(NEVER);
+        last == BROKEN.saturating_add(1)
+            && hoped != 0
+            && (loud, never) == (STARTS, STARTS)
+            && self.times == TIMES
+    }
+}
+
+fn look<G: Gate>(k: &Kernel<'_, G>, way: Cap<Endpoint>, role: u32, until: u64) -> Told {
+    let ask = Message {
+        label: LOOK,
+        words: &[u64::from(role)],
+        caps: &[],
+    };
+    ipc::call(k, way, &ask, until).map_or([0; 6], |a| a.first)
+}
+
+/// Ask the witness until everything is settled, or for as long as it may
+/// take: what it said last.
+fn settled<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    (way, scheduler, free): (Cap<Endpoint>, &Scheduler, u64),
+) -> Seen {
+    let k = root.k;
+    let (core, clock) = (root.own.core, root.clock);
+    let after = |ns| {
+        let at = clock.as_ref().and_then(|c| c.after(counter(), ns));
+        at.unwrap_or(FOREVER)
+    };
+    let end = after(PATIENCE);
+    loop {
+        let mut seen = Seen {
+            told: [[0; 6]; ROLES],
+            times: 0,
+        };
+        let soon = after(1_000_000_000);
+        for (role, told) in (0..).zip(&mut seen.told) {
+            *told = look(&k, way, role, soon);
+        }
+        let state = scheduler.way.state(&k, core, soon);
+        seen.times = state.map_or(0, |state| free.saturating_sub(state.more));
+        if seen.is_settled() || counter() >= end {
+            let line = Line::new().text("root trial times");
+            line.hex(seen.times).say(k.gate);
+            for (role, told) in (0u64..).zip(&seen.told) {
+                let line = Line::new().text("root trial").hex(role);
+                told.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+            }
+            return seen;
+        }
+        // Nobody has a reason to call the root task meanwhile. What it
+        // hears is that something stopped.
+        if let Ok(event) = root.next(None, after(20_000_000)) {
+            if let Event::Stopped(r) = event {
+                let line = Line::new().text("root trial stopped").hex(r.badge);
+                let line = line.hex(r.cause).hex(r.instruction).hex(r.address);
+                line.say(k.gate);
+            }
+            return seen;
+        }
+    }
+}
+
+/// How many times there can be more, once those that ended have rested:
+/// what one had of its core is taken until its period is over, which is
+/// a tenth of a second at most.
+fn free<G: Gate>(root: &mut Root<'_, Noted<G>>, scheduler: &Scheduler) -> Option<u64> {
+    // Nobody calls: it is a wait.
+    let rested = root.within(200_000_000);
+    let _ = root.next(None, rested);
+    let soon = root.within(1_000_000_000);
+    let state = scheduler.way.state(&root.k, root.own.core, soon);
+    state.ok().map(|state| state.more)
+}
+
+/// Make the supervisor fault, as it would by a mistake of its own, and
+/// hear of it.
+fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> {
+    let k = root.k;
+    let gone = Error::Kernel(Status::PeerGone);
+    let thread = root.cell(SUPERVISOR).ok_or(gone)?.thread;
+    thread.suspend(&k)?;
+    let mut image = thread.read_registers(&k)?;
+    *image.get_mut(INSTRUCTION).ok_or(gone)? = 0x10;
+    thread.write_registers(&k, &image)?;
+    thread.resume(&k)?;
+    let clock = root.clock.as_ref();
+    let soon = clock.and_then(|c| c.after(counter(), 1_000_000_000));
+    let heard = root.next(None, soon.unwrap_or(FOREVER))?;
+    Ok(matches!(heard, Event::Stopped(r) if r.badge == SUPERVISOR && r.instruction == 0x10))
+}
+
+/// What must be so once everything is settled, whichever supervisor
+/// started it.
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 5]) {
+    let [served, broken, given_up, loud, times] = names;
+    let [_, _, fine, odd, last, _] = seen.of(ASKS);
+    // It asks without a pause, and is served by each that comes: the
+    // calls that stood in the queue are answered by the next.
+    let good = fine > 100 && odd == 0 && last == BROKEN.saturating_add(1);
+    said.check(served, good);
+    // Whoever is being served when it stops is let go with an error, and
+    // the third time it has no way there any more, while the one beside
+    // it, which did nothing, is served by the next. It was not started
+    // again when it was done.
+    let [_, times_told, let_go, epoch, others, _] = seen.of(BREAKS);
+    said.check(
+        broken,
+        (times_told, let_go, epoch, others) == (1, BROKEN, 1, 0),
+    );
+    // One that stops each time is started six times, and then who asks it
+    // is told, and does not wait for ever.
+    let [_, starts, ..] = seen.of(NEVER);
+    let [_, hoped, answers, _, end, _] = seen.of(HOPES);
+    said.check(
+        given_up,
+        starts == STARTS && (hoped, answers, end) == (1, 0, 1),
+    );
+    let [_, _, starts, answered, ..] = seen.of(LOUD);
+    said.check(loud, (starts, answered) == (STARTS, 0));
+    // One got a second time and no third, and none is left of it.
+    let [_, held, given, more, ..] = seen.of(HOLDS);
+    said.check(times, (held, given, more, seen.times) == (1, 1, 0, TIMES));
+}
+
+/// Which entry has this name.
+fn entry_of<G: Gate>(k: &Kernel<'_, G>, by: Manager, name: &[u8], until: u64) -> Option<u64> {
+    (0..64).find(|n| by.list(k, *n, until).is_ok_and(|e| e.name() == name))
+}
+
+/// Ask how an entry is, a few times a second, until it is so.
+fn comes_to<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    (by, entry): (Manager, u64),
+    so: impl Fn(&State) -> bool,
+) -> Option<State> {
+    let k = root.k;
+    for _ in 0..100u32 {
+        let state = by.state(&k, entry, root.within(3_000_000_000));
+        if let Some(state) = state.ok().filter(&so) {
+            return Some(state);
+        }
+        let moment = root.within(100_000_000);
+        let _ = root.next(None, moment);
+    }
+    None
+}
+
+/// What whoever may manage asks for (note §6).
+fn manages<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    (it, witness): (&Supervisor, Cap<Endpoint>),
+    seen: &Seen,
+) -> Result<(), Error> {
+    let k = root.k;
+    let (index, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let from = it.endpoint.slot();
+    root.own
+        .root
+        .mint(&k, from, index, Rights::WRITE, MANAGER)?;
+    let by = Manager(Cap::at(at));
+    let until = root.within(20_000_000_000);
+
+    let asks = entry_of(&k, by, b"asks", until);
+    let never = entry_of(&k, by, b"never", until);
+    let (asks, never) = (asks.unwrap_or(u64::MAX), never.unwrap_or(u64::MAX));
+    let all = by.list(&k, 0, until).map(|e| e.entries);
+    let behind = by.list(&k, it.entries, until);
+    let [number, ..] = seen.of(ASKS);
+    let runs = by.state(&k, asks, until);
+    let failed = by.state(&k, never, until);
+    said.check(
+        "a-manager-is-told-what-there-is",
+        (all, behind) == (Ok(it.entries), Err(No::Refused))
+            && runs.is_ok_and(|s| (s.how, s.epoch, s.number) == (How::Runs, 1, number))
+            && failed.is_ok_and(|s| (s.how, s.epoch) == (How::Failed, STARTS)),
+    );
+    let [breaks, ..] = seen.of(BREAKS);
+    let cut = by.cut_off(&k, 0, until);
+    said.check(
+        "a-manager-is-told-who-was-cut-off",
+        cut.is_ok_and(|[client, _, ways, caller, whom, _]| {
+            ways != 0 && [client, caller, whom] == [breaks; 3]
+        }) && by.cut_off(&k, 1, until) == Err(No::Refused),
+    );
+
+    let stop = by.stop(&k, asks, until);
+    let down = comes_to(root, (by, asks), |s| s.how == How::Stopped);
+    // The witness hears no more of it.
+    let told = look(&k, witness, ASKS, until);
+    let _ = root.next(None, root.within(300_000_000));
+    let still = look(&k, witness, ASKS, until) == told && told != [0; 6];
+    said.check(
+        "who-is-stopped-stays-down",
+        stop == Ok(()) && down.is_some_and(|s| s.number == number) && still,
+    );
+    let start = by.start(&k, asks, until);
+    let up = comes_to(root, (by, asks), |s| s.how == How::Runs);
+    let served = (0..50u32).any(|_| {
+        let _ = root.next(None, root.within(100_000_000));
+        let [who, _, fine, ..] = look(&k, witness, ASKS, until);
+        up.is_some_and(|s| s.number == who) && fine != 0
+    });
+    said.check(
+        "who-is-started-runs-anew",
+        start == Ok(0) && up.is_some_and(|s| s.epoch == 2 && s.number > number) && served,
+    );
+
+    // Between one request and the twentieth after it is a second at
+    // least, however fast they are asked.
+    let clock = root.clock;
+    let from = counter();
+    let late = root.within(30_000_000_000);
+    let fine = (0..=u64::try_from(2 * RATE).unwrap_or(0))
+        .filter(|_| by.state(&k, asks, late).is_ok())
+        .count();
+    let two = clock.as_ref().and_then(|c| c.after(from, 2_000_000_000));
+    said.check(
+        "who-asks-without-a-pause-waits",
+        fine == 2 * RATE + 1 && two.is_some_and(|two| counter() >= two),
+    );
+
+    root.own.root.delete(&k, index)?;
+    root.slots.give_back(index);
+    Ok(())
+}
+
+/// Make every check of the supervisor.
+pub(crate) fn run<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    loader: &Loader,
+    scheduler: &Scheduler,
+) -> Result<(), Error> {
+    let k = root.k;
+    // The tests before this one left times of askers of theirs.
+    let end = root.within(1_000_000_000);
+    let all = (FIRST_NUMBER, LAST_NUMBER);
+    let whole = Way(scheduler.endpoint);
+    while whole
+        .leave_all_step(&k, all, end)
+        .is_ok_and(|left| left != 0)
+    {}
+    let before = free(root, scheduler);
+    let started = root.start_supervisor(loader, scheduler);
+    let Some(mut it) = said.done("supervisor-started", started) else {
+        return Ok(());
+    };
+    let (index, way) = root.slots.take().ok_or(Error::NoSlot)?;
+    let witness = it.names.get(WITNESS).ok_or(Error::NoSlot)?.slot();
+    let ask = Rights::WRITE;
+    root.own.root.mint(&k, witness, index, ask, 1)?;
+    let way: Cap<Endpoint> = Cap::at(way);
+
+    let first = settled(root, (way, scheduler, before.unwrap_or(0)));
+    checks(
+        said,
+        &first,
+        [
+            "whoever-asks-is-served-by-the-next",
+            "who-made-it-stop-is-let-go",
+            "who-stops-each-time-is-given-up",
+            "who-says-too-much-is-ended",
+            "its-times-end-with-a-cell",
+        ],
+    );
+
+    // The kernel says at whose work a cell is, and for whom, by the
+    // number that the scheduler gave the time of whoever asks: the one
+    // that asks without a pause, and nobody else, is both.
+    let [asks, ..] = first.of(ASKS);
+    let (place, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    root.own
+        .root
+        .mint(&k, loader.endpoint.slot(), place, ask, ASKER)?;
+    let cells = columen_loader::client::Asker(Cap::at(at));
+    let mut found = false;
+    for n in 0..500u64 {
+        // They run while this task waits, for another while each time.
+        let moment = root.within(1_000_000u64.saturating_add((n % 16).saturating_mul(170_000)));
+        let _ = root.next(None, moment);
+        found = (1..=it.entries).any(|cell| {
+            let at_work = cells.at_work(&k, cell, root.within(1_000_000_000));
+            at_work.is_ok_and(|w| asks != 0 && (w.caller, w.whom) == (asks, asks))
+        });
+        if found {
+            break;
+        }
+    }
+    said.check("a-cell-says-at-whose-work-it-is", found);
+    root.own.root.delete(&k, place)?;
+    root.slots.give_back(place);
+
+    manages(root, said, (&it, way), &first)?;
+
+    // It stops itself, and the next one starts everything anew.
+    let heard = make_it_fault(root);
+    said.check("supervisor-stops", heard == Ok(true));
+    let hz = root.hz();
+    let at_once = it.stopped(hz).is_some_and(|at| at <= counter());
+    let again = it.again(root);
+    if let Err(e) = &again {
+        said.why(e);
+    }
+    said.check("supervisor-starts-again", at_once && again == Ok(()));
+    let second = settled(root, (way, scheduler, before.unwrap_or(0)));
+    checks(
+        said,
+        &second,
+        [
+            "served-again",
+            "let-go-again",
+            "given-up-again",
+            "ended-again",
+            "times-end-again",
+        ],
+    );
+    // No number is used twice.
+    let numbers = |seen: &Seen| {
+        let told = seen.told.iter().map(|[number, ..]| *number);
+        let told = told.filter(|number| *number != 0);
+        (told.clone().min(), told.max())
+    };
+    let ((_, last), (next, _)) = (numbers(&first), numbers(&second));
+    said.check("no-number-twice", last.is_some() && last < next);
+
+    root.own.root.delete(&k, index)?;
+    root.slots.give_back(index);
+    let entries = it.entries;
+    let down = it.down(root, scheduler.way);
+    if let Err(e) = &down {
+        said.why(e);
+    }
+    let after = free(root, scheduler);
+    let count = |free: Option<u64>| free.unwrap_or(u64::MAX);
+    let line = Line::new().text("root trial leaves");
+    line.hex(count(before)).hex(count(after)).say(k.gate);
+    said.check(
+        "all-it-started-is-ended",
+        entries == 8 && down == Ok(()) && after == before && before.is_some(),
+    );
+    Ok(())
+}

@@ -7,11 +7,12 @@
 #       lit-yard runs on the host Vulkan ICD (auto-selects Lavapipe if unset).
 #       Software Vulkan timings are diagnostic only, NOT silicon product numbers.
 #
-#   sh scripts/ludus-stage1-overdraw-check.sh --silicon [--runs N] [--extent WxH] [--frames N] [--allow-busy]
+#   sh scripts/ludus-stage1-overdraw-check.sh --silicon [--runs N] [--extent WxH] [--frames N] [--prebuilt-dir DIR] [--evidence-dir DIR] [--allow-busy]
 #       Silicon Gate 1.1 mode: enforces quiet host (load <= 1.0), >= 3 alternating
 #       A/B runs per arm on a real hardware adapter, positive-control timestamp
 #       calibration, and evaluates the >= 25% hidden-fragment share threshold for
-#       Step 1.4.
+#       Step 1.4. With --prebuilt-dir DIR, uses host-cross-built binaries/assets
+#       from DIR without invoking cargo inside a VM.
 #
 #   sh scripts/ludus-stage1-overdraw-check.sh --analyze-logs DIR [--allow-software]
 #       Offline analysis of captured arm-off-*.log and arm-on-*.log files.
@@ -24,6 +25,8 @@ mode=host
 runs=${RUNS:-}
 extent=${EXTENT:-}
 frames=${FRAMES:-}
+prebuilt_dir=${LUDUS_PREBUILT_DIR:-}
+evidence_dir=${LUDUS_EVIDENCE_DIR:-}
 allow_busy=0
 allow_software=0
 analyze_dir=
@@ -55,6 +58,16 @@ while [ $# -gt 0 ]; do
             frames=$2
             shift 2
             ;;
+        --prebuilt-dir)
+            [ $# -ge 2 ] || { echo "missing DIR for --prebuilt-dir" >&2; exit 2; }
+            prebuilt_dir=$2
+            shift 2
+            ;;
+        --evidence-dir)
+            [ $# -ge 2 ] || { echo "missing DIR for --evidence-dir" >&2; exit 2; }
+            evidence_dir=$2
+            shift 2
+            ;;
         --allow-busy)
             allow_busy=1
             shift
@@ -64,7 +77,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,18p' "$0"
+            sed -n '2,20p' "$0"
             exit 0
             ;;
         *)
@@ -436,9 +449,39 @@ if [ "$mode" = "analyze" ]; then
     exit 0
 fi
 
+yard_bin="$root/ludus-yard/target/release/ludus-yard"
+worker_bin="$root/ludus-render/target/release/ludus-worker"
+shaders_dir="$root/ludus-render/shaders"
+bundle_dir=
+overdraw_test_bin=
+
+write_yard_input() {
+    work_dir=$1
+    frames_n=$2
+    if [ "$frames_n" -gt 12 ]; then
+        printf '5 press right\n%s release right\n' $((frames_n - 5)) >"$work_dir/input"
+    else
+        printf '1 press right\n' >"$work_dir/input"
+    fi
+}
+
 cook_and_build() {
     work_dir=$1
     frames_n=$2
+    if [ -n "$prebuilt_dir" ]; then
+        yard_bin="$prebuilt_dir/bin/ludus-yard"
+        worker_bin="$prebuilt_dir/bin/ludus-worker"
+        shaders_dir="$prebuilt_dir/shaders"
+        bundle_dir="$prebuilt_dir/bundle-lit"
+        overdraw_test_bin="$prebuilt_dir/bin/ludus-stage1-overdraw-test"
+        [ -x "$yard_bin" ] || { echo "missing prebuilt ludus-yard: $yard_bin" >&2; return 1; }
+        [ -x "$worker_bin" ] || { echo "missing prebuilt ludus-worker: $worker_bin" >&2; return 1; }
+        [ -d "$shaders_dir" ] && [ -f "$shaders_dir/scene.vert.spv" ] || { echo "missing prebuilt shaders: $shaders_dir" >&2; return 1; }
+        [ -d "$bundle_dir" ] && [ -f "$bundle_dir/scene.ludus" ] || { echo "missing prebuilt lit bundle: $bundle_dir" >&2; return 1; }
+        [ -x "$overdraw_test_bin" ] || { echo "missing prebuilt stage1_overdraw test binary: $overdraw_test_bin" >&2; return 1; }
+        write_yard_input "$work_dir" "$frames_n"
+        return 0
+    fi
     sh "$root/ludus-render/shaders/build.sh" || return 1
     for crate in ludus-cook ludus-render ludus-yard; do
         (cd "$root/$crate" && cargo build --locked --release 2>&1) >"$work_dir/build-$crate.log" || {
@@ -449,11 +492,8 @@ cook_and_build() {
     mkdir -p "$work_dir/source"
     python3 "$root/ludus-cook/fixtures/make-yard.py" "$work_dir/source" --figure --fountain --toon --lit >/dev/null || return 1
     "$root/ludus-cook/target/release/ludus-cook" "$work_dir/source/yard.gltf" "$work_dir/bundle" >/dev/null || return 1
-    if [ "$frames_n" -gt 12 ]; then
-        printf '5 press right\n%s release right\n' $((frames_n - 5)) >"$work_dir/input"
-    else
-        printf '1 press right\n' >"$work_dir/input"
-    fi
+    bundle_dir="$work_dir/bundle"
+    write_yard_input "$work_dir" "$frames_n"
 }
 
 run_yard_arm() {
@@ -464,10 +504,10 @@ run_yard_arm() {
     frames_val=$5
     log_path=$6
     LUDUS_TIME_PARTS=1 LUDUS_DEPTH_PREPASS="$prepass_val" \
-        "$root/ludus-yard/target/release/ludus-yard" \
-        --bundle "$work_dir/bundle" \
-        --worker "$root/ludus-render/target/release/ludus-worker" \
-        --shaders "$root/ludus-render/shaders" \
+        "$yard_bin" \
+        --bundle "$bundle_dir" \
+        --worker "$worker_bin" \
+        --shaders "$shaders_dir" \
         --frames "$frames_val" \
         --extent "$extent_val" \
         --input "$work_dir/input" >"$log_path.out" 2>"$log_path" || return 1
@@ -674,13 +714,69 @@ check_uint RUNS "$runs"
 check_pos_uint FRAMES "$frames"
 check_extent "$extent"
 [ "$runs" -ge 3 ] || { echo "--silicon requires RUNS >= 3 (got $runs)" >&2; exit 2; }
-if [ -n "${VK_ICD_FILENAMES+x}" ]; then
-    validate_vk_icd_env
+if [ -n "$prebuilt_dir" ] && [ ! -d "$prebuilt_dir" ]; then
+    echo "--prebuilt-dir does not exist: $prebuilt_dir" >&2
+    exit 2
 fi
 
 gate_begin ludus-stage1-overdraw-silicon $((6 + 2 * runs))
-work=$(mktemp -d "${TMPDIR:-/tmp}/ludus-stage1-silicon.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+keep_work=0
+if [ -n "$evidence_dir" ]; then
+    mkdir -p "$evidence_dir"
+    work=$evidence_dir
+    keep_work=1
+else
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ludus-stage1-silicon.XXXXXX")
+fi
+vk_mux_pid=
+cleanup_silicon_overdraw() {
+    if [ -n "${vk_mux_pid:-}" ]; then
+        kill "$vk_mux_pid" 2>/dev/null || true
+        wait "$vk_mux_pid" 2>/dev/null || true
+        vk_mux_pid=
+    fi
+    if [ "$keep_work" -eq 0 ]; then
+        rm -rf "$work"
+    fi
+}
+trap cleanup_silicon_overdraw EXIT INT TERM
+
+# When --prebuilt-dir ships Atrium's Vulkan ICD + rdna4-direct executor + gpu-mint-exec
+# and the caller did not configure VK_ICD_FILENAMES externally, stand up the serialized
+# per-session GPU mint mux so each Vulkan run acquires and releases the iGPU cleanly.
+if [ -n "$prebuilt_dir" ] && [ -z "${VK_ICD_FILENAMES+x}" ] \
+    && [ -f "$prebuilt_dir/lib/libatrium_vk_icd.so" ] \
+    && [ -x "$prebuilt_dir/bin/aqueduct-gpu-host" ] \
+    && [ -x "$prebuilt_dir/bin/gpu-mint-exec" ] \
+    && [ -x "$prebuilt_dir/bin/gpu-mint-mux" ]; then
+    mkdir -p "$work/run" "$work/vk-cache"
+    chmod 0700 "$work/run" "$work/vk-cache"
+    vk_sock="$work/run/vk-gpu.sock"
+    vk_ready="$work/run/vk-mux.ready"
+    "$prebuilt_dir/bin/gpu-mint-mux" \
+        --mint-exec "$prebuilt_dir/bin/gpu-mint-exec" \
+        --vk-sock "$vk_sock" \
+        --vk-exec "$prebuilt_dir/bin/aqueduct-gpu-host" \
+        --vk-cache-dir "$work/vk-cache" \
+        --log "$work/vk-mux.log" \
+        --ready-file "$vk_ready" &
+    vk_mux_pid=$!
+    wait_i=0
+    while [ ! -f "$vk_ready" ] && [ "$wait_i" -lt 200 ]; do
+        kill -0 "$vk_mux_pid" 2>/dev/null || break
+        sleep 0.05
+        wait_i=$((wait_i + 1))
+    done
+    [ -S "$vk_sock" ] || gate_abort "prebuilt Atrium Vulkan ICD mux failed to start (see $work/vk-mux.log)"
+    printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "%s/lib/libatrium_vk_icd.so", "api_version": "1.3.0"}}\n' \
+        "$prebuilt_dir" >"$work/run/atrium_icd.json"
+    VK_ICD_FILENAMES="$work/run/atrium_icd.json"
+    ATRIUM_VK_ICD_SOCKET="$vk_sock"
+    export VK_ICD_FILENAMES ATRIUM_VK_ICD_SOCKET
+fi
+if [ -n "${VK_ICD_FILENAMES+x}" ]; then
+    validate_vk_icd_env
+fi
 
 if [ "$allow_busy" -eq 1 ]; then
     ok "host quiet check bypassed via --allow-busy"
@@ -733,11 +829,22 @@ else
     bad "positive-control GPU timestamp calibration ratio outside [0.5, 2.0]"
 fi
 
-if (cd "$root/ludus-render" && cargo test --locked --release --test stage1_overdraw depth_prepass_matches_forward_across_all_surface_kinds -- --test-threads=1 >"$work/parity.log" 2>&1); then
-    ok "A/B depth pre-pass pixel parity check passed"
+if [ -n "$prebuilt_dir" ]; then
+    if LUDUS_SHADERS="$shaders_dir" "$overdraw_test_bin" \
+        depth_prepass_matches_forward_across_all_surface_kinds --exact --test-threads=1 >"$work/parity.log" 2>&1 \
+        && grep -q "test result: ok\. 1 passed; 0 failed" "$work/parity.log"; then
+        ok "A/B depth pre-pass pixel parity check passed"
+    else
+        tail -20 "$work/parity.log" >&2 || true
+        bad "A/B depth pre-pass pixel parity check passed"
+    fi
 else
-    tail -20 "$work/parity.log" >&2 || true
-    bad "A/B depth pre-pass pixel parity check passed"
+    if (cd "$root/ludus-render" && cargo test --locked --release --test stage1_overdraw depth_prepass_matches_forward_across_all_surface_kinds -- --test-threads=1 >"$work/parity.log" 2>&1); then
+        ok "A/B depth pre-pass pixel parity check passed"
+    else
+        tail -20 "$work/parity.log" >&2 || true
+        bad "A/B depth pre-pass pixel parity check passed"
+    fi
 fi
 
 if analyze_logs_py silicon "$work" 0; then

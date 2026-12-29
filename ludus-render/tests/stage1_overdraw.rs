@@ -647,6 +647,8 @@ fn gpu_timestamps_measure_each_pass_and_calibrate_or_degrade_cleanly() {
     }
 
     // Unconditional end-to-end test of the `timestamp_valid_bits == 0` degradation path.
+    // Release the previous device first so single-owner hardware queues never overlap.
+    drop(renderer);
     let files = ShaderFiles::read(&common::shaders()).unwrap();
     let degraded_dev = Vulkan::without_gpu_timestamps(128, 72).expect("Vulkan without timestamps");
     let mut degraded = Renderer::new(degraded_dev, &files.shaders(), 256).unwrap();
@@ -661,6 +663,7 @@ fn gpu_timestamps_measure_each_pass_and_calibrate_or_degrade_cleanly() {
     let f_deg_on = degraded.render(&scene).unwrap();
     assert!(degraded.gpu_parts().is_none());
     assert_eq!(degraded.parts().unwrap()[1].0, 2);
+    drop(degraded);
 
     let ref_dev = Vulkan::new(128, 72).expect("Vulkan adapter");
     let mut reference = Renderer::new(ref_dev, &files.shaders(), 256).unwrap();

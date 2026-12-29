@@ -22,14 +22,17 @@ pub mod scheduler;
 #[cfg(feature = "test-kernel")]
 pub mod second;
 pub mod starting;
+pub mod supervisor;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "test-kernel")]
 pub mod tour;
+#[cfg(feature = "test-kernel")]
+mod trial;
 
 use columen_abi::boot::{Info, Processor, What};
 use columen_abi::FOREVER;
-use columen_rt::arch::x86_64::Seed;
+use columen_rt::arch::x86_64::{counter, Seed};
 use columen_rt::cap::{
     CNode, Cap, Endpoint, ExecGrant, Frame, IommuControl, IrqControl, Kernel, Reply, Sched,
     Space as SpaceKind, Thread,
@@ -41,8 +44,10 @@ use columen_rt::slots::Slots;
 use columen_rt::start::{own_buffer, Boot};
 use columen_rt::{again, Error, Gate};
 use grants::{Grants, GRANT_SLOT_BITS};
+use loader::LOADER;
 use memory::MANAGER;
-use scheduler::Control;
+use scheduler::{Control, SCHEDULER};
+use supervisor::{Supervisor, SUPERVISOR};
 
 // Another crate of a build must not turn the test kernel's trap on
 // unseen: what the runtime was built for is what this was built for.
@@ -434,24 +439,47 @@ impl<'a, G: Gate> Root<'a, G> {
     }
 
     /// Serve for ever: what the program does when it has started what
-    /// it starts. Back only with an error that stays, or `PeerGone`
-    /// when the memory manager has stopped.
-    pub fn serve(&mut self) -> Error {
+    /// it starts. The supervisor is started again when it stops. Back only
+    /// with an error that stays, or `PeerGone` when one of the three
+    /// below it has stopped, or it too often.
+    pub fn serve(&mut self, supervisor: &mut Supervisor) -> Error {
         // No service of the root task's is designed yet, so every
         // call has the same answer.
         let no = Message::empty(NOT_SERVED);
         let mut answer = None;
         let mut failed = 0u32;
+        let stays = Error::Kernel(columen_abi::Error::PeerGone);
+        // When it is to be started again, if it stopped.
+        let mut again = None;
         loop {
-            match self.next(answer, FOREVER) {
+            if again.is_some_and(|at| at <= counter()) {
+                again = None;
+                if supervisor.again(self).is_err() {
+                    again = supervisor.stopped(self.hz());
+                    if again.is_none() {
+                        return stays;
+                    }
+                }
+            }
+            match self.next(answer, again.unwrap_or(FOREVER)) {
                 Ok(Event::Called(_)) => {
                     answer = Some(&no);
                     failed = 0;
                 }
-                // Nothing goes on without the memory manager: who
-                // holds which memory is gone with it.
-                Ok(Event::Stopped(r) | Event::NotStopped(r, _)) if r.badge == MANAGER => {
-                    return Error::Kernel(columen_abi::Error::PeerGone);
+                // Nothing goes on without these: who holds which memory
+                // is gone with the memory manager, and nothing can be
+                // started without the others.
+                Ok(Event::Stopped(r) | Event::NotStopped(r, _))
+                    if [MANAGER, LOADER, SCHEDULER].contains(&r.badge) =>
+                {
+                    return stays;
+                }
+                Ok(Event::Stopped(r) | Event::NotStopped(r, _)) if r.badge == SUPERVISOR => {
+                    (answer, failed) = (None, 0);
+                    again = supervisor.stopped(self.hz());
+                    if again.is_none() {
+                        return stays;
+                    }
                 }
                 Ok(Event::Stopped(_) | Event::NotStopped(..) | Event::Stranger(_)) => {
                     answer = None;
@@ -460,6 +488,9 @@ impl<'a, G: Gate> Root<'a, G> {
                 // One caller's trouble is over at the next receive;
                 // an error that comes each time is the root task's
                 // own.
+                Err(Error::Kernel(columen_abi::Error::TimedOut)) if again.is_some() => {
+                    (answer, failed) = (None, 0);
+                }
                 Err(e) => {
                     answer = None;
                     failed = failed.saturating_add(1);
