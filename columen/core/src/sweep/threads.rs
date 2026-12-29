@@ -55,10 +55,11 @@ impl<M: Mem> Kernel<M> {
             Some(s) => self.priority_of(s)?.1,
             None => 0,
         };
-        // A turn that is over is one of a caller's that still waits.
-        let answered = matches!(wait, Some(Waiting::Answering(_)));
+        // Turns are owed by a caller that still waits, or on the way to
+        // its core.
+        let answered = matches!(wait, Some(Waiting::Answering(_))) || queued.is_some();
         must(
-            most == from && (answered || !self.had_turn(t)?),
+            most == from && (answered || self.turns_owed(t)? == 0),
             Rule::Level,
             t.at(),
         )?;

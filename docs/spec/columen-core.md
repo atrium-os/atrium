@@ -1522,6 +1522,12 @@ compare both words of every Reply object with the model's after every step.
 - **The turn** (`Kernel::turn`) is the SchedContext the core ran on as its step began.
   `turn_ended` puts whoever has it at the step's end at the front of its level; a yield
   and a budget's end clear it.
+- **Turns owed** (`thread::TURNS_OWED`, 8 bits of `RANK`; kernel spec §8.3 point 7). `emptied` adds one to
+  each lender whose level is not the holder's if a thread of that level was in the queue of the context's
+  core as the step began (`Kernel::waited`, the levels read in `turn_begins`, since the step may have woken others by then), and makes it one at least.
+  `ready_join` puts one that owes at the tail, takes one off, and takes what it owed off every lender of the same level further back, whose turns they are too. `take`
+  asks `passes` of the first thread it could run: one that owes and has others beside it goes to the tail for one less, and
+  counts with the threads stood down. `requeue` clears the rest when the thread neither waits for an answer nor is in a queue.
 - `met_below` counts the meetings of a call or a fault with a lower receiver. It is a
   counter only: the model has none.
 

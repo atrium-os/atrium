@@ -7388,7 +7388,7 @@ that adds up the time, so a level gives one turn up for each end.
   level that was ready before it, with time whose budget ended since a thread of that level last joined a queue with it.
 - **Plant:** the mark left out of the kernel and the model alike: all three tests find it, the last by that rule. The long walk of lent
   pairs does not: with three threads that case is too rare there.
-- **Left, and said in the spec:** a call that takes several slices on end gives one turn up for all of them.
+- **Left, and said in the spec:** a call that takes several slices on end gives one turn up for all of them (mended below).
 
 **The second cause (found by the cells thread, 2026-12-28, after the fix above):** beside three that computed the caller still had 290 to 500 of 1000
 in the software machine, and I had put that down to the machine. The cells thread counted: the caller's slices ended as often
@@ -7405,6 +7405,23 @@ software machine: 248 to 252 of 1000 through one server and 282 to 297 through t
   of each other (two and a half for the pair, which gives up a turn as it goes over to its second). It fails without the fix.
 - **What it costs:** a thread that wakes has what is left of its slice and not a new one, so once in each slice's worth of its running it waits for one turn
   of the others at its level.
+
+**The third cause (seen by the cells thread as 285 to 393 of 1000 through two servers, named by the reviewer, shown 2026-12-29):** the "Left"
+line above. In the model's clock, a caller through two servers beside two that compute (333 each is fair): calls shorter than a slice of 40 give
+338, calls of 45 counts 372, of 80 counts 506, of 160 counts 673, that is m of m + 2 for a call of m slices. A machine whose calls are slow has slices end inside calls more often.
+
+**Fix (kernel spec §8.3 point 7):** the mark is a count, `turns_owed`: one for each budget that ends while others of the caller's level wait on
+its core, and one at least. Joining the tail gives up one; the rest are given up at the front of the queue (`passes`), at most
+`MOST_STOOD_DOWN` in one look. The same calls now give 338, 339, 342 and 351, and the difference is less than a call and a slice at the end, which does not grow.
+
+- **Tests:** `a_call_of_several_slices_gives_up_as_many_turns` (calls of 3, 45, 80 and 160 counts, servers above the caller and at its level, by calls and
+  by traps, with and without the kernel's part of a switch), `slices_that_end_while_nobody_waits_are_no_turns_to_give_up` and
+  `several_that_owe_turns_go_alike_in_both` (all three call, and have other levels and budgets, are stopped and started as they owe). In every
+  walk what each thread owes is compared after every step.
+- **Plants:** 8 of 8 in the kernel noticed: what a caller further back of the same level owes not taken off, passing over with no bound, a slice counted that
+  ended as the first other came, joining the tail not counted as one, counted whether anybody waits or not, one mark in place of a count, what is owed kept after a stop, and counted
+  at the server's own level too.
+- **Left:** more than 255 slices in one call are not counted, and a thread that another one stops and starts owes nothing.
 
 ### The sweep of the checking build (C-D10, 2026-12-28)
 

@@ -208,7 +208,11 @@ impl<M: Mem> Kernel<M> {
             let Some(h) = Header::lookup(&self.mem, self.keys, at, born)? else {
                 return must(false, Rule::Core, block);
             };
-            let lives = h.caps(&self.mem)? != 0 && !h.is_dying(&self.mem)?;
+            // A thread that no longer runs may be part of the way
+            // through its destruction, which names it when it is done.
+            let dying = h.is_dying(&self.mem)?;
+            let ends = dying && n == cb::REGISTERS && h.holds(&self.mem)? == 0;
+            let lives = ends || (h.caps(&self.mem)? != 0 && !dying);
             must(
                 h.kind(&self.mem)? == kind && (lives || self.told_of(core, (at, born))?),
                 Rule::Core,

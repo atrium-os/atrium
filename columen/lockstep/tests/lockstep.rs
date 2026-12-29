@@ -185,7 +185,9 @@ fn body_name(kind: ObjectType) -> &'static str {
 }
 
 std::thread_local! {
-    /// In how many steps a thread waited that has had its turn.
+    /// The most turns a thread owed.
+    static MOST_OWED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// In how many steps a thread owed a turn.
     static HAD_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Those of them that have the time from another caller.
     static HAD_TURN_BETWEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -8134,9 +8136,11 @@ impl World {
             assert_eq!(queue, wanted, "the queue of ready threads: {ctx}");
             for id in (0..OBJS as u16).map(ObjId) {
                 if j.caps().obj_view(id).unwrap().kind == Some(Kind::Thread) {
-                    let had = j.caps().had_turn(id);
-                    let kernels = self.kernel.had_turn(self.headers[&id.0]).unwrap();
-                    assert_eq!(kernels, had, "{id:?} had its turn: {ctx}");
+                    let owed = j.caps().turns_owed(id);
+                    let kernels = self.kernel.turns_owed(self.headers[&id.0]).unwrap();
+                    assert_eq!(kernels, owed, "{id:?} owes turns: {ctx}");
+                    MOST_OWED.set(MOST_OWED.get().max(owed));
+                    let had = owed != 0;
                     HAD_TURN.set(HAD_TURN.get() + u64::from(had));
                     // The Reply object it waits at leads on to the one
                     // through which the time came to it.
@@ -19406,7 +19410,7 @@ fn a_budget_that_ends_while_it_is_lent_ends_the_callers_turn() {
                 w.expire(0);
                 on(&mut w, server);
             }
-            assert_eq!(w.model.had_turn(caller), ended, "after {runs}");
+            assert_eq!(w.model.turns_owed(caller) != 0, ended, "after {runs}");
             let answer = Op::ReplyRecv(here(1), here(0), u64::MAX, None);
             assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
             if w.cored().joined.running(0).is_none() {
@@ -19415,7 +19419,7 @@ fn a_budget_that_ends_while_it_is_lent_ends_the_callers_turn() {
             let next = if ended { third } else { caller };
             assert_eq!(w.cored().joined.running(0), Some(next), "after {runs}");
             on(&mut w, caller);
-            assert!(!w.model.had_turn(caller));
+            assert_eq!(w.model.turns_owed(caller), 0);
             w.settle();
         }
     }
@@ -19599,7 +19603,7 @@ fn a_budget_that_ends_two_calls_down_ends_both_callers_turns() {
                 w.advance(5);
                 w.expire(0);
             }
-            let had = [caller, middle, last].map(|t| w.model.had_turn(t));
+            let had = [caller, middle, last].map(|t| w.model.turns_owed(t) != 0);
             let [first, second] = [0, levels.0].map(|l| ended && l != levels.1);
             assert_eq!(had, [first, second, false]);
             let answers = [
@@ -19618,6 +19622,238 @@ fn a_budget_that_ends_two_calls_down_ends_both_callers_turns() {
             }
             w.settle();
         }
+    }
+}
+
+/// A caller whose calls go down through two servers, beside threads
+/// that only compute, for a while: what each ran, the caller first.
+/// The first server takes 2 counts of each call, and the second
+/// `served`, of slices of 40. The two that compute start after `late`
+/// steps, and what was run before is not in the answer. With `mixed`
+/// those two call as well, and levels and budgets change now and then.
+fn a_chain_beside_loads(
+    levels: (u8, u8),
+    served: u64,
+    switch: u64,
+    late: u64,
+    mut mixed: Option<Rng>,
+) -> Vec<u64> {
+    const SLICE: u64 = 40;
+    let (mut w, times, third) = lent_among_queues(0, 0);
+    let (a, c) = (times[0].cnode, third.cnode);
+    let caller = object(&w, slot(a, 1));
+    let middle = object(&w, slot(a, 0));
+    let last = object(&w, third);
+    let done = |w: &mut World, t: ObjId, op: Op| {
+        for _ in 0..8 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => break,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        assert_eq!(w.cored().joined.running(0), Some(t));
+        assert_eq!(by(w, 0, op), JoinOutcome::Done);
+    };
+    let nodes = (0..OBJS as u16).map(ObjId).filter(|n| {
+        let node = w.model.obj_view(*n);
+        node.is_ok_and(|o| o.kind == Some(Kind::CNode)) && *n != c
+    });
+    let free: Vec<SlotRef> = std::iter::once(c)
+        .chain(nodes)
+        .flat_map(|n| (0..7).map(move |i| slot(n, i)))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let control = S::sched_control_slot();
+    let make = |kind, dst| Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind,
+        bits: 0,
+        dsts: vec![dst],
+    };
+    let ep = *free.iter().find(|s| s.cnode == c).unwrap();
+    let mut free = free.into_iter().filter(|s| *s != ep);
+    done(&mut w, middle, make(Kind::Endpoint, ep));
+    let there = through(3, ep.index);
+    done(&mut w, last, Op::RecvUntil(there, here(2), u64::MAX));
+    done(&mut w, middle, Op::UnbindSched(times[2]));
+    done(
+        &mut w,
+        middle,
+        Op::ConfigureBudget(control, times[1], SLICE, SLICE, 0),
+    );
+    let mut contexts = vec![times[1]];
+    let mut loads = Vec::new();
+    for i in 0..2 {
+        let thread = free.next().unwrap();
+        done(&mut w, middle, make(Kind::Thread, thread));
+        let time = if i == 0 {
+            times[2]
+        } else {
+            let time = free.next().unwrap();
+            done(&mut w, middle, make(Kind::SchedContext, time));
+            time
+        };
+        for op in [
+            Op::ConfigureBudget(control, time, SLICE, SLICE, 0),
+            Op::SetSpace(thread, slot(a, 4)),
+            Op::SetRoot(thread, slot(a, 5), 1000),
+            Op::BindSched(thread, time),
+        ] {
+            done(&mut w, middle, op);
+        }
+        loads.push(thread);
+        contexts.push(time);
+    }
+    done(&mut w, middle, Op::CallUntil(there, u64::MAX));
+    raise(
+        &mut w,
+        times[1],
+        &[(slot(a, 0), levels.0), (third, levels.1)],
+    );
+    let ran = |w: &World| -> Vec<u64> {
+        let of = |s: &SlotRef| w.model.ran_on(object(w, *s)).unwrap().0;
+        contexts.iter().map(of).collect()
+    };
+    let mut start = ran(&w);
+    // What the server that has the call has worked, and whether the
+    // first has yet to go on to the second.
+    let (mut worked, mut leg) = (0, false);
+    let mut steps = 0;
+    loop {
+        if steps == late {
+            // Of the slices that ended by now nobody waited.
+            assert!(late == 0 || MOST_OWED.get() <= 1);
+            if late != 0 {
+                // One more ends in the very step that makes the first
+                // of the two ready: it was not waiting yet.
+                w.advance(SLICE);
+            }
+            for load in &loads {
+                if w.cored().joined.running(0).is_none() {
+                    assert!(w.take(0));
+                }
+                assert_eq!(by(&mut w, 0, Op::Resume(*load)), JoinOutcome::Done);
+            }
+            start = ran(&w);
+        }
+        steps += 1;
+        let on = w.cored().joined.running(0);
+        if let (Some(rng), Some(t)) = (mixed.as_mut(), on) {
+            let one = rng.below(3);
+            let whose = [slot(a, 1), loads[0], loads[1]][one];
+            let level = rng.below(3) as u8;
+            let size = 10 + rng.below(50) as u64;
+            let op = match rng.below(150) {
+                0 => Some(Op::SetPriority(whose, level, slot(a, 1))),
+                1 => Some(Op::ConfigureBudget(control, contexts[one], size, size, 0)),
+                2 => Some(Op::Suspend(loads[one % 2])),
+                3..=9 => Some(Op::Resume(loads[one % 2])),
+                10..=30 if t != caller && t != middle && t != last => {
+                    Some(Op::CallUntil(here(0), u64::MAX))
+                }
+                _ => None,
+            };
+            if let Some(op) = op {
+                leg |= matches!(op, Op::CallUntil(..));
+                by(&mut w, 0, op);
+                w.settle();
+                continue;
+            }
+        }
+        match on {
+            // A smaller budget may leave one that is out of time.
+            None if mixed.is_some() && !w.take(0) => {
+                w.advance(1);
+                w.expire(0);
+            }
+            None if mixed.is_some() => {}
+            None => assert!(w.take(0)),
+            Some(t) if (t == middle && worked >= 2) || (t == last && worked >= served) => {
+                let (reply, ep) = if t == last { (2, there) } else { (1, here(0)) };
+                let answer = Op::ReplyRecv(here(reply), ep, u64::MAX, None);
+                assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+                worked = 0;
+            }
+            Some(t) if t == caller => {
+                let call = Op::CallUntil(here(0), u64::MAX);
+                assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+                (worked, leg) = (0, true);
+            }
+            Some(t) if t == middle && leg => {
+                let call = Op::CallUntil(there, u64::MAX);
+                assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+                leg = false;
+            }
+            Some(t) => {
+                worked += u64::from(t == middle || t == last);
+                w.advance(1);
+                w.expire(0);
+            }
+        }
+        if switch != 0 && on.is_some() && w.cored().joined.running(0) != on {
+            w.advance(switch);
+            if w.cored().joined.running(0).is_some() {
+                w.uncount(0, switch);
+            }
+        }
+        if steps == late + 2400 {
+            return ran(&w).iter().zip(&start).map(|(a, b)| a - b).collect();
+        }
+    }
+}
+
+/// A call may take several slices, at one server or two: the caller
+/// gives up a turn for each that ended while others of its level
+/// waited, and so gets no more than one that computes (review finding
+/// C-SC-19).
+#[test]
+fn a_call_of_several_slices_gives_up_as_many_turns() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        for levels in [(5, 6), (0, 6), (5, 0)] {
+            for served in [3, 45, 80, 160] {
+                let switch = if levels.0 == 0 { 3 } else { 0 };
+                let ran = a_chain_beside_loads(levels, served, switch, 0, None);
+                let (its, others) = ran.split_first().unwrap();
+                assert!(served < 160 || levels.1 == 0 || MOST_OWED.get() > 2);
+                MOST_OWED.set(0);
+                for other in others {
+                    // One call, and a slice begun.
+                    assert!(
+                        its.abs_diff(*other) <= served + 2 * 40,
+                        "{levels:?} {served}: {ran:?}"
+                    );
+                    assert!(*other > 3 * 160, "{levels:?} {served}: {ran:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The same where all three call, and have other levels and budgets
+/// now and then: several owe turns at once, and one that owes some is
+/// moved, stopped and started in its queue.
+#[test]
+fn several_that_owe_turns_go_alike_in_both() {
+    for seed in 1..=8u64 {
+        BY_TRAPS.set(seed % 2 == 0);
+        let rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        a_chain_beside_loads((5, 6), 160, 0, 0, Some(rng));
+    }
+    assert!(MOST_OWED.get() > 3);
+}
+
+/// Slices that end while nobody else waits are nobody's turns: once
+/// others come, a caller whose call was long gives up one and no more.
+#[test]
+fn slices_that_end_while_nobody_waits_are_no_turns_to_give_up() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        // The call takes 900 counts, and the others come after 880.
+        let ran = a_chain_beside_loads((5, 6), 900, 0, 880, None);
+        MOST_OWED.set(0);
+        assert!(ran[0] > 3 * 40, "{ran:?}");
     }
 }
 
@@ -22188,6 +22424,7 @@ fn pairs_lent_among_three_cores_go_alike_in_both() {
     );
     assert!(seen.iter().all(|n| *n > 5), "{seen:?}");
     assert!(HAD_TURN.get() > 100);
+    println!("owed at most {}", MOST_OWED.get());
 }
 
 fn budget_walk() {
