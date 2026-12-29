@@ -275,6 +275,10 @@ enum Timer {
     /// The count the kernel asked for, and the one that was written,
     /// which is that or a later one.
     Set(u64, u64),
+    /// The count the kernel asked for, which is as good as here, and
+    /// an interrupt of an earlier setting waits already: it does for
+    /// this one, and nought was written.
+    Waits(u64),
 }
 
 /// One core's hardware, as the kernel sees it.
@@ -458,6 +462,13 @@ impl<C: Cpu> Machine<C> {
         let at = match (kernel.armed(self.core).map_err(|_| LOST)?, self.timer) {
             (None, Timer::Off) if set == 0 => return Ok(()),
             (Some(asked), Timer::Set(meant, at)) if asked == meant => at,
+            (Some(asked), Timer::Waits(meant)) if asked == meant && set == 0 => {
+                use crate::apic::msr::{IN_SERVICE, REQUESTED};
+                if self.timer_bit(REQUESTED) || self.timer_bit(IN_SERVICE) {
+                    return Ok(());
+                }
+                return Err("an interrupt of this core's timer waited and is gone");
+            }
             (_, Timer::Asked(_)) => return Err("this core left without setting its timer"),
             _ => return Err(OTHER),
         };
@@ -497,15 +508,34 @@ impl<C: Cpu> Machine<C> {
     /// beyond its budget is charged as ever: the kernel judges by the
     /// time it is entered at, not by the timer.
     pub fn leaves(&mut self) {
-        let Timer::Asked(asked) = self.timer else {
+        let asked = match self.timer {
+            Timer::Asked(asked) => asked,
+            // One that waited and is gone without having been taken: a
+            // host took it back. It is set again.
+            Timer::Waits(asked) if !self.timer_bit(crate::apic::msr::REQUESTED) => Some(asked),
+            Timer::Off | Timer::Set(..) | Timer::Waits(_) => return,
+        };
+        let Some(asked) = asked else {
+            self.timer = Timer::Off;
+            self.write_timer(None);
             return;
         };
-        let at = asked.map(|asked| asked.max(self.time().saturating_add(self.least)));
-        self.timer = match (asked, at) {
-            (Some(asked), Some(at)) => Timer::Set(asked, at),
-            _ => Timer::Off,
-        };
-        self.write_timer(at);
+        let soonest = self.time().saturating_add(self.least);
+        self.timer = Timer::Set(asked, asked.max(soonest));
+        self.write_timer(Some(asked.max(soonest)));
+        // An interrupt of the setting before may wait by now. The one
+        // that is set here would come a moment after it, when the
+        // kernel has asked for another count, and look early.
+        if asked < soonest && self.timer_bit(crate::apic::msr::REQUESTED) {
+            self.write_timer(None);
+            // A processor keeps the one that waits. Should a host take
+            // it back with the setting, the setting is made again.
+            if self.timer_bit(crate::apic::msr::REQUESTED) {
+                self.timer = Timer::Waits(asked);
+            } else {
+                self.write_timer(Some(soonest));
+            }
+        }
     }
 
     /// Write the timer: to interrupt when the kernel's count is `at`,
@@ -1343,6 +1373,9 @@ mod tests {
     /// holds what was stored and reads zero elsewhere.
     #[derive(Default)]
     struct Recorder {
+        /// A register whose waiting interrupts go when the timer's
+        /// deadline is written nought.
+        takes_back: Option<u64>,
         did: Vec<Did>,
         words: BTreeMap<u64, u64>,
         /// Registers that read as this whatever was written.
@@ -1362,6 +1395,9 @@ mod tests {
             self.did.push(Did::Page(vaddr));
         }
         fn write_msr(&mut self, msr: u32, value: u64) {
+            if let (0x6e0, 0, Some(register)) = (msr, value, self.takes_back) {
+                self.words.insert(register, 0);
+            }
             self.did.push(Did::Msr(msr, value));
         }
         fn read_msr(&self, msr: u32) -> u64 {
@@ -1915,6 +1951,68 @@ mod tests {
         m.leaves();
         assert_eq!(took(&mut m), [Did::Msr(0x6e0, 50)]);
         assert_eq!(m.broken(), None);
+    }
+
+    /// Where an interrupt of the timer waits already and the next count
+    /// is as good as here, the one interrupt does for both: a second
+    /// would come after the kernel has asked for a later count, and
+    /// look early.
+    #[test]
+    fn a_timer_is_not_set_again_for_a_moment_ahead_where_its_interrupt_waits() {
+        let register = MSRS + 0x820 + u64::from(TIMER_VECTOR / 32);
+        for (waits, asked, writes) in [
+            (false, 990, &[Did::Msr(0x6e0, 1_030)][..]),
+            (true, 990, &[Did::Msr(0x6e0, 1_030), Did::Msr(0x6e0, 0)][..]),
+            (
+                true,
+                1_029,
+                &[Did::Msr(0x6e0, 1_030), Did::Msr(0x6e0, 0)][..],
+            ),
+            (true, 1_030, &[Did::Msr(0x6e0, 1_030)][..]),
+            (true, 5_000, &[Did::Msr(0x6e0, 5_000)][..]),
+        ] {
+            let mut m = machine(1, &[]);
+            m.least = 30;
+            m.cpu_mut().words.insert(MSRS + TIME, 1_000);
+            let bit = u64::from(waits) << (TIMER_VECTOR % 32);
+            m.cpu_mut().words.insert(register, bit);
+            m.timer(1, Some(asked));
+            m.leaves();
+            assert_eq!(took(&mut m), writes, "{asked}");
+            // Left again with nothing asked in between: as it was.
+            m.leaves();
+            assert_eq!(took(&mut m), [], "{asked}");
+        }
+    }
+
+    /// An interrupt that waited and is gone is noticed: at once, where
+    /// a host takes it back with the setting, and when the core leaves
+    /// the next time, where it does so later. The timer is set again.
+    #[test]
+    fn a_timer_interrupt_that_a_host_takes_back_is_asked_for_again() {
+        let register = MSRS + 0x820 + u64::from(TIMER_VECTOR / 32);
+        let (set, off) = (Did::Msr(0x6e0, 1_030), Did::Msr(0x6e0, 0));
+        for at_once in [true, false] {
+            let mut m = machine(1, &[]);
+            m.least = 30;
+            m.cpu_mut().words.insert(MSRS + TIME, 1_000);
+            let bit = 1 << (TIMER_VECTOR % 32);
+            m.cpu_mut().words.insert(register, bit);
+            m.cpu_mut().takes_back = at_once.then_some(register);
+            m.timer(1, Some(990));
+            m.leaves();
+            if at_once {
+                assert_eq!(took(&mut m), [set, off, set]);
+                assert_eq!(m.timer, Timer::Set(990, 1_030));
+                continue;
+            }
+            assert_eq!(took(&mut m), [set, off]);
+            assert_eq!(m.timer, Timer::Waits(990));
+            m.cpu_mut().words.insert(register, 0);
+            m.leaves();
+            assert_eq!(took(&mut m), [set]);
+            assert_eq!(m.timer, Timer::Set(990, 1_030));
+        }
     }
 
     /// The timer is never set for a count nearer than the least time
