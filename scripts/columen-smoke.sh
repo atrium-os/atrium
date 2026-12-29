@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 265; else gate_begin columen-smoke 259; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 269; else gate_begin columen-smoke 263; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -694,6 +694,22 @@ check "every processor had started, and the program ran up to that call" 1 \
 check "one stop is one report: the cores that were told said nothing" 1 "$(has '^columen: STOP')"
 check "the core that stops says so before it tells the others" 1 \
     "$(has_before '^columen: the machine is stopped by core 0$' '^columen: STOP other cores did not forget')"
+
+# A kernel that asks of its whole state whether it is whole, at every
+# sixty-fourth entry from a program and once at the end (core design
+# §4w); and the control: one with a bit of the first program's thread
+# changed on the way, which the next sweep finds and names (rule 20 of
+# the design's table, a level that its time does not give).
+SWEEP="$(sh "$ROOT/scripts/columen-image.sh" --smoke-sweep)" || gate_abort "the images did not build"
+boot "$SWEEP" "$LOG.sweep"
+check "a kernel that checks its whole state: the run ended through the exit port, booted" 33 "$code"
+check "it was swept more than nine times, and was whole" 1,0,0 \
+    "$(has '^columen: TEST the state was swept [0-9]\{2,\} times and is whole: '),$(has '^columen: the sweep found'),$(has '^columen: STOP')"
+DAMAGED="$(sh "$ROOT/scripts/columen-image.sh" --smoke-sweep-damaged)" || gate_abort "the images did not build"
+boot "$DAMAGED" "$LOG.damaged"
+check "the same with one bit changed: the run ended through the exit port, stopped" 35 "$code"
+check "the sweep named the rule, and the machine stopped" 1,1 \
+    "$(has '^columen: the sweep found rule 20 broken at [1-9]'),$(has "^columen: STOP the kernel's state is not whole: ")"
 
 # A started core stops the machine while the boot core is starting
 # the next one. The boot core is sent the interrupt nothing holds

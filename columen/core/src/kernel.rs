@@ -565,6 +565,9 @@ pub struct Kernel<M: Mem> {
     /// ended, and in the step of a device's interrupt, which hands
     /// nobody any time. Not state: nothing between steps.
     pub(crate) turn: Option<(u32, (u64, u64))>,
+    /// The core whose step it is, and the levels at which it had ready
+    /// threads when the step began.
+    pub(crate) waited: Option<(u32, u64)>,
     /// The count of the time counter the kernel was last told.
     pub(crate) time: u64,
     /// By how much at most a count the kernel was told lay below
@@ -908,6 +911,7 @@ impl<M: Mem> Kernel<M> {
                 joined: [0; 64],
                 entry: 1,
                 turn: None,
+                waited: None,
                 time: 0,
                 back: 0,
                 below: 0,
@@ -978,6 +982,22 @@ impl<M: Mem> Kernel<M> {
         &mut self.mem
     }
 
+    /// Make the check of the header at `at`, or of the slot, go with
+    /// the words as they are now, so that a word changed there is not
+    /// found by its check but by what the rest of the state says. For
+    /// the test of the sweep.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    #[cfg(feature = "test-memory")]
+    pub fn recheck(&mut self, at: Phys, is_slot: bool) -> Result<(), Fault> {
+        if is_slot {
+            SlotAt::recheck(&mut self.mem, self.keys, at)
+        } else {
+            Header::recheck(&mut self.mem, self.keys, at)
+        }
+    }
+
     /// The stamp the next capability or object gets.
     pub fn clock(&self) -> u64 {
         self.clock
@@ -1016,7 +1036,7 @@ impl<M: Mem> Kernel<M> {
 
     // ---- words and links of a slot ----
 
-    fn word(&self, s: SlotAt, n: u64) -> Result<u64, Fault> {
+    pub(crate) fn word(&self, s: SlotAt, n: u64) -> Result<u64, Fault> {
         self.mem
             .load(s.at().word(n).ok_or(Fault::BadAddress(s.at().raw()))?)
     }
@@ -1028,7 +1048,7 @@ impl<M: Mem> Kernel<M> {
         )
     }
 
-    fn link(&self, s: SlotAt, n: u64) -> Result<Link, Fault> {
+    pub(crate) fn link(&self, s: SlotAt, n: u64) -> Result<Link, Fault> {
         let w = self.word(s, n)?;
         let raw = ADDRESS.get(w);
         if raw == 0 {
@@ -1057,11 +1077,11 @@ impl<M: Mem> Kernel<M> {
         self.set_word(s, n, w)
     }
 
-    fn first(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+    pub(crate) fn first(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
         Ok(self.link(s, slot::FIRST_CHILD)?.map(|(to, _)| to))
     }
 
-    fn last(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+    pub(crate) fn last(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
         Ok(self.link(s, slot::LAST_CHILD)?.map(|(to, _)| to))
     }
 
@@ -1406,7 +1426,7 @@ impl<M: Mem> Kernel<M> {
 
     /// Whether the untyped object `h` is the memory `memory` or was
     /// made from it. With no memory named, everything is.
-    fn within(&self, h: Header, memory: Option<Header>) -> Result<bool, Fault> {
+    pub(crate) fn within(&self, h: Header, memory: Option<Header>) -> Result<bool, Fault> {
         let Some(memory) = memory else {
             return Ok(true);
         };

@@ -203,6 +203,11 @@ impl Format {
     }
 }
 
+/// What a processor sets in an entry it walks through or writes by:
+/// accessed, and dirty. The kernel reads neither.
+#[cfg(any(test, feature = "checking"))]
+pub(crate) const USED: u64 = 1 << 5 | 1 << 6;
+
 /// The entry that points to the table whose first page is at `page`.
 /// Access is decided at the last level, so every right is open here and
 /// execution is not disabled.

@@ -18,6 +18,9 @@ free-dispatch = []
 # program writes a frame it has mapped: the tests that compare what a
 # message buffer holds. Never in an image.
 test-memory = []
+# The kernel can check all of its own state (`Kernel::sweep`, core
+# spec §4w): for test images and the comparison with the model.
+checking = []
 
 [dependencies]
 columen-abi = { path = "../abi" }

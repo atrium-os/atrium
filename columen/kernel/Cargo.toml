@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The build that checks its own state: it keeps where the objects made
+# at boot are, which is where a sweep begins. Never in a kernel that
+# ships.
+checking = ["columen-core/checking"]
+
 [lints]
 workspace = true
 

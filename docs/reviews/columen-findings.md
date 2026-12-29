@@ -7388,5 +7388,80 @@ that adds up the time, so a level gives one turn up for each end.
   level that was ready before it, with time whose budget ended since a thread of that level last joined a queue with it.
 - **Plant:** the mark left out of the kernel and the model alike: all three tests find it, the last by that rule. The long walk of lent
   pairs does not: with three threads that case is too rare there.
-- **Left, and said in the spec:** a caller is ahead by what its server takes after the end of each slice, and a call that takes
-  several slices on end gives one turn up for all of them.
+- **Left, and said in the spec:** a call that takes several slices on end gives one turn up for all of them (mended below).
+
+**The second cause (found by the cells thread, 2026-12-28, after the fix above):** beside three that computed the caller still had 290 to 500 of 1000
+in the software machine, and I had put that down to the machine. The cells thread counted: the caller's slices ended as often
+as each other's, but its turns were 7.2 ms long and theirs 4.0. The period runs with the clock, the budget without what the kernel takes for each
+switch, and a period that had gone by filled the budget whenever a core took the thread, also in the middle of its turn. The reviewer had
+asked for the same load with the model's clock, and there it is plain: with three counts of the kernel's for each switch the
+thread that only computed got none of 1466.
+
+**Fix (kernel spec §8.2 point 4):** a budget as long as its period is a slice, which only its end fills. The cells thread's trial of it in the
+software machine: 248 to 252 of 1000 through one server and 282 to 297 through two.
+
+- **Test:** `one_that_calls_without_a_pause_gets_no_more_than_one_that_computes` now has the kernel's part of each switch, servers of the caller's
+  own level and above, and a caller whose slice is the second of a pair, in 24 runs of 2000 steps; after every step the two are within a slice and a half
+  of each other (two and a half for the pair, which gives up a turn as it goes over to its second). It fails without the fix.
+- **What it costs:** a thread that wakes has what is left of its slice and not a new one, so once in each slice's worth of its running it waits for one turn
+  of the others at its level.
+
+**The third cause (seen by the cells thread as 285 to 393 of 1000 through two servers, named by the reviewer, shown 2026-12-29):** the "Left"
+line above. In the model's clock, a caller through two servers beside two that compute (333 each is fair): calls shorter than a slice of 40 give
+338, calls of 45 counts 372, of 80 counts 506, of 160 counts 673, that is m of m + 2 for a call of m slices. A machine whose calls are slow has slices end inside calls more often.
+
+**Fix (kernel spec §8.3 point 7):** the mark is a count, `turns_owed`: one for each budget that ends while others of the caller's level wait on
+its core, and one at least. The same calls now give 338, 339, 342 and 351, and the difference is less than a call and a slice at the end, which does not grow.
+
+- **Tests:** `a_call_of_several_slices_gives_up_as_many_turns` (calls of 3, 45, 80 and 160 counts, servers above the caller and at its level, by calls and
+  by traps, with and without the kernel's part of a switch), `slices_that_end_while_nobody_waits_are_no_turns_to_give_up` and
+  `several_that_owe_turns_go_alike_in_both` (all three call, and have other levels and budgets, are stopped and started as they owe; or the caller has a pair). In every
+  walk what each thread and each context owes is compared after every step.
+
+**C-SC-20 (Medium, by the review of 9c6562cdc): the first version of that count was the thread's, and a program could wipe it** by stopping and starting its own
+thread, or by taking its time and giving it back. It is the context's now, like debt. Moving it was not enough: joining the tail took one off, so each stop and
+start shed one without anybody having gone before (a caller had 880 beside 720 and 720 with calls just over a slice). Found by the test for the finding, which stops and starts the
+caller, or takes and gives back its time, after every answer; a turn is given up only at the front of the queue now. The second point of the
+review: with everybody owing, looks went round with nothing running. Now all give up alike and one runs in that look, for up to 8 threads.
+
+- **The worst moment** (`no_moment_to_stop_a_caller_sheds_a_turn_it_owes`): the caller is stopped and started, or its time taken and given back, at 2, 20 or
+  100 of a hundred of the steps at which it waits for the core, with calls of 45, 80 and 160 counts. It never gains: the most it had was 271 of 1000 where 333 is its share, since
+  each time it goes to the tail and owes what it owed. On the version before, the cells thread's boot gave such a program 283 to 297 of 1000 where 250 is its share.
+- **Plants:** 12 of 12 in the kernel noticed for the two together: what a caller further back of the same level owes not taken off, a slice counted that
+  ended as the first other came, a turn given up by joining, counted whether anybody waits or not, one mark in place of a count, counted
+  at the server's own level too, wiped by `Unbind`, not brought back by the answer, left with a server that was cut off, lost as the pair goes over, no common part taken off, and one too few given up at the front.
+- **Left:** more than 255 slices in one call are not counted, and time that is moved to another core takes what it owes along.
+
+### The sweep of the checking build (C-D10, 2026-12-28)
+
+What the comparison with the model cannot do is look at the image's own memory with real cores. The sweep can: one walk over
+everything the kernel keeps, with 26 rules (core design §4w). It runs after every step of the random walks, at every
+sixty-fourth entry of a kernel built for it, and once before that kernel's machine ends the run.
+
+- **It found no fault in the kernel**, in the walks, in the kernel's boot test and in the cells'. Where it stopped it asked too much:
+  a budget of nought with a period, and the word beside entry 256 of a table that lies below another, which is a link there and the
+  mark of the kernel's half only in a top table. The cells' boot test met that; the walks never put anything in the upper half of
+  a lower table, and now do so first.
+- **Control:** one bit of one word changed after each step, about 400,000 times, half of them with a matching check. Every rule is the one
+  that notices something. The words it can't judge are a list in the design with a reason for each, which the test compares with
+  what it saw: a new word nobody asks about fails the test. The list made the sweep ask more: a thread's revoke, turns that are over,
+  bits no field has, a table that is installed nowhere, and all of a core's record, of which it had only counted the holds.
+- **Control on the machine:** an image that changes one bit of the first program's thread stops at the next sweep and names the rule.
+- **The kernel that ships** is built without it: the image does not build with the feature on, and the image script looks for the
+  sweep's words in every image.
+- **The review (2026-12-28)** found it sound and asked for two things, both done. *A reading of its own:* `sweep/view.rs` reads each header a second time by
+  numbers written out, and each object must lie exactly where the sizes of those before it put it. *Each counter and
+  flag in the list again:* lent depth, holds, `RESTS`, `TIMED` and `FIRST` had rules already, but the list went by words and
+  so could not show it. It goes by bits now, and a dozen that something else does say became rules: an object's size and a control object's address, the marks for device
+  memory and for memory that was cleared, unused bits beside links, a slot's word for a zombie's revoke, whether a period runs, and what a core's record names (nothing asked that of it before).
+- **Also done:** counts that only grow are compared from step to step in the walks, and each core of an image that sweeps compares its loaded table and its timer with
+  what is written down for it, at every entry. That stands for the sweep with every core stopped: what a core holds without the lock is only its own, so
+  it can ask it of itself. The review found that half right, since what it holds names shared objects: the sweep now asks that each is alive, or named by a record
+  that core has yet to answer, and each of the four kinds is taken from its record in the walks and noticed. The first boot found a mistake in the new reading of headers that no walk has a case of: the root CNode lies on a slot's
+  size and not on its own.
+- **Debt:** the sweep asks that a context owes no more than was run on it, and the walks that no step adds more to the debt than it ran.
+- **A thread part of the way through its destruction** may have its registers on a core for as long as a slot still has it. Its last capability goes only
+  with a record that names it, which the sweep asks for from then on; the plant (registers alone are no reason to name it) is noticed by four tests.
+- **Owed:** worlds in which programs run freely.
+- **Left:** a fault that needs cores to contend
+  may hide behind the time a sweep takes.

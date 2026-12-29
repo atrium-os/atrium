@@ -2448,3 +2448,148 @@ fn gtk_atrium_theme_token_parity() {
         }
     }
 }
+
+/// Canonical Qt / KDE forbidden tech-blue hexes (Fusion/Breeze/Windows/Adwaita blues).
+const FORBIDDEN_QT_TECH_BLUE_HEXES: &[&str] = &[
+    "#308cc6", "#0078d7", "#3584e4", "#3daee9", "#1d99f3", "#0067c0",
+];
+
+#[test]
+fn qt_atrium_theme_token_parity() {
+    // 1. Verify canonical Light & Dark Qt QPalette / QtQuick / KColorScheme RGB mappings
+    //    stay locked to `pergola::theme::tokens::Semantic`.
+    let light_pairs: &[(&str, Color, &str)] = &[
+        ("Window", Semantic::LIGHT.bg_canvas(), "#FAFBFC"),
+        ("WindowText", Semantic::LIGHT.text_primary(), "#181C20"),
+        ("Base", Semantic::LIGHT.bg_elevated(), "#FFFFFF"),
+        ("AlternateBase", Semantic::LIGHT.bg_surface(), "#F2F4F6"),
+        ("Highlight", Semantic::LIGHT.accent_fill(), "#9E6628"),
+        ("HighlightedText", Semantic::LIGHT.text_on_accent(), "#FAFBFC"),
+        ("Link", Semantic::LIGHT.accent_fg(), "#7B4F1E"),
+        ("LinkVisited", Semantic::LIGHT.accent_strong(), "#7B4F1E"),
+        ("ToolTipBase", Semantic::LIGHT.bg_inverse(), "#181C20"),
+        ("ToolTipText", Semantic::LIGHT.text_inverse(), "#FAFBFC"),
+        ("PlaceholderText", Semantic::LIGHT.text_tertiary(), "#7C858E"),
+        ("Mid", Semantic::LIGHT.border_default(), "#E4E8EC"),
+        ("Dark", Semantic::LIGHT.border_strong(), "#CFD5DA"),
+    ];
+    let dark_pairs: &[(&str, Color, &str)] = &[
+        ("Window", Semantic::DARK.bg_canvas(), "#12161A"),
+        ("WindowText", Semantic::DARK.text_primary(), "#FAFBFC"),
+        ("Base", Semantic::DARK.bg_elevated(), "#22282E"),
+        ("AlternateBase", Semantic::DARK.bg_surface(), "#181C20"),
+        ("Highlight", Semantic::DARK.accent_fill(), "#9E6628"),
+        ("HighlightedText", Semantic::DARK.text_on_accent(), "#FAFBFC"),
+        ("Link", Semantic::DARK.accent_fg(), "#D69E5C"),
+        ("LinkVisited", Semantic::DARK.accent_strong(), "#E8BE8C"),
+        ("ToolTipBase", Semantic::DARK.bg_inverse(), "#F2F4F6"),
+        ("ToolTipText", Semantic::DARK.text_inverse(), "#181C20"),
+        ("PlaceholderText", Semantic::DARK.text_tertiary(), "#7C858E"),
+        ("Mid", Semantic::DARK.border_default(), "#2A3137"),
+        ("Dark", Semantic::DARK.border_strong(), "#3F484F"),
+    ];
+    for (mode, pairs) in [("light", light_pairs), ("dark", dark_pairs)] {
+        for &(role, canonical, hex) in pairs {
+            assert_color_bits_eq(
+                &format!("Qt {mode} QPalette::{role}"),
+                Color::from_hex(hex),
+                canonical,
+            );
+            let low = hex.to_ascii_lowercase();
+            for forbidden in FORBIDDEN_QT_TECH_BLUE_HEXES {
+                assert_ne!(
+                    low, *forbidden,
+                    "Qt {mode} QPalette::{role} matched forbidden tech-blue {forbidden}"
+                );
+            }
+        }
+    }
+
+    // 2. Cross-repo sibling verification against Vaahana `atrium_qt_theme.rs` when present.
+    let Some(theme_path) = resolve_vaahana_atrium_theme_path() else {
+        return;
+    };
+    let qt_path = theme_path.with_file_name("atrium_qt_theme.rs");
+    let src = std::fs::read_to_string(&qt_path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read Vaahana atrium_qt_theme.rs at {}: {e}",
+            qt_path.display()
+        )
+    });
+    let tokens = tokenize_rust(&src);
+
+    // Must consume single-source-of-truth LIGHT_PALETTE & DARK_PALETTE from atrium_theme.
+    let (_stage_strs, stage_idents) = extract_fn_string_literals(&tokens, "stage_at");
+    for req in ["LIGHT_PALETTE", "DARK_PALETTE", "qtct_color_scheme", "qt_qss"] {
+        assert!(
+            stage_idents.iter().any(|id| id == req),
+            "atrium_qt_theme.rs stage_at must reference `{req}`"
+        );
+    }
+
+    // QSS must enforce flat Atrium geometry (6 px controls, 8 px popups/menus, 1 px hairlines).
+    let (qss_strs, _) = extract_fn_string_literals(&tokens, "qt_qss");
+    let qss_joined = qss_strs.join("\n");
+    for req_rule in [
+        "border-radius: 6px;",
+        "border-radius: 8px;",
+        "QPushButton:default",
+        "QCheckBox::indicator:checked",
+        "QRadioButton::indicator:checked",
+        "QComboBox::down-arrow",
+        "image: url(",
+        "QProgressBar::chunk",
+        "QSlider::sub-page:horizontal",
+        "QTabBar::tab:selected",
+    ] {
+        assert!(
+            qss_joined.contains(req_rule),
+            "atrium_qt_theme.rs qt_qss missing required Atrium rule `{req_rule}`"
+        );
+    }
+
+    // qtct_conf, qtquickcontrols2_conf, and kdeglobals_conf must enforce Fusion + IBM Plex + Phosphor.
+    let (qtct_strs, _) = extract_fn_string_literals(&tokens, "qtct_conf");
+    let qtct_joined = qtct_strs.join("\n");
+    assert!(qtct_joined.contains("style=Fusion"));
+    assert!(qtct_joined.contains("custom_palette=true"));
+    assert!(qtct_joined.contains("stylesheets="));
+
+    let (qc_strs, _) = extract_fn_string_literals(&tokens, "qtquickcontrols2_conf");
+    let qc_joined = qc_strs.join("\n");
+    assert!(qc_joined.contains("Style=Fusion"));
+    assert!(qc_joined.contains("[Fusion\\Palette]"));
+
+    let (kde_strs, _) = extract_fn_string_literals(&tokens, "kdeglobals_conf");
+    let kde_joined = kde_strs.join("\n");
+    assert!(kde_joined.contains("widgetStyle=Fusion"));
+    assert!(kde_joined.contains("[Colors:Window]"));
+    assert!(kde_joined.contains("[Colors:Selection]"));
+
+    assert_eq!(
+        parse_const_str_value(&tokens, "QT_FONT_SANS"),
+        "IBM Plex Sans,10.5,-1,5,50,0,0,0,0,0"
+    );
+    assert_eq!(
+        parse_const_str_value(&tokens, "QT_FONT_MONO"),
+        "IBM Plex Mono,10,-1,5,50,0,0,0,0,0"
+    );
+
+    // Zero tech-blue hexes and zero Qt CSS gradients in production string literals.
+    for prod_str in collect_production_string_literals(&tokens) {
+        let lower = prod_str.to_ascii_lowercase();
+        for forbidden in FORBIDDEN_QT_TECH_BLUE_HEXES {
+            assert!(
+                !lower.contains(forbidden),
+                "atrium_qt_theme.rs production string contains forbidden tech-blue `{forbidden}`"
+            );
+        }
+        for forbidden_fx in ["qlineargradient", "qradialgradient", "qconicalgradient"] {
+            assert!(
+                !lower.contains(forbidden_fx),
+                "atrium_qt_theme.rs production string contains forbidden gradient `{forbidden_fx}`"
+            );
+        }
+    }
+}
+

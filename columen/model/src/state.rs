@@ -639,9 +639,11 @@ pub(crate) struct Obj {
     /// The counts run past its budgets that nobody owes.
     pub(crate) forgiven: u64,
     pub(crate) emptied: u64,
-    /// Thread: a budget ended with which it waits in a call: its turn is
-    /// over, and it joins the tail of its level when it goes on.
-    pub(crate) had_turn: bool,
+    /// SchedContext: how many turns of its level whoever has it has yet
+    /// to give up, for budgets that ended while it was lent. Thread, as a caller that
+    /// waits with the time it lent: how many that time will owe when
+    /// it comes back.
+    pub(crate) turns_owed: u8,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -759,7 +761,7 @@ impl Obj {
         ran: 0,
         forgiven: 0,
         emptied: 0,
-        had_turn: false,
+        turns_owed: 0,
         holds: None,
         lent: None,
         outer: None,

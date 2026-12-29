@@ -479,9 +479,10 @@ pub(crate) mod thread {
     pub(crate) const RANK: u64 = 135;
     pub(crate) const LEVEL: Field = Field::new(0, 8);
     pub(crate) const MOST: Field = Field::new(8, 8);
-    /// In the same word: a budget ended with which the thread waits in
-    /// a call, so its turn is over and it joins the tail of its level.
-    pub(crate) const HAD_TURN: Field = flag(16);
+    /// In the same word, for a caller that waits with the time it lent:
+    /// how many turns of its level that time will owe when it comes
+    /// back.
+    pub(crate) const TURNS_OWED: Field = Field::new(16, 8);
     /// In an endpoint's queue: the thread above it in the tree, by
     /// header (0 for none); its number among all that ever joined
     /// that queue, which orders two of one level (and says nothing
@@ -553,6 +554,9 @@ pub(crate) mod sched {
     pub(crate) const RESERVE: u64 = 11;
     pub(crate) const FIRST: Field = flag(34);
     pub(crate) const RESTS: Field = flag(35);
+    /// How many turns of its level whoever has it has yet to give up
+    /// (kernel spec §8.3 point 7).
+    pub(crate) const TURNS_OWED: Field = Field::new(40, 8);
     /// The budget the period that runs counts by. `BUDGET` may have
     /// been changed since: a larger one counts from the next period
     /// on, a smaller one at once (review finding C-B-10).

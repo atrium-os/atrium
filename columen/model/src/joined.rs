@@ -2522,6 +2522,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if self.rules.bounded_take && self.stood_down >= MOST_STOOD_DOWN {
                 return Ok(());
             }
+            // One that owes turns of its level lets the others there
+            // go first.
+            let fpu = self.fpu;
+            let may = |t: ObjId| {
+                let mut elsewhere = fpu.iter().enumerate().filter(|(k, _)| *k != core);
+                !elsewhere.any(|(_, f)| f.is_some_and(|(owner, _)| owner == t))
+            };
+            let whose = self.caps.whose_turn(t, may);
+            let whose = whose.map_err(|_| JoinError::Internal)?;
+            self.make_ready(None)?;
+            let Some(t) = whose else {
+                return Ok(());
+            };
             let root = self
                 .caps
                 .thread_space(t)

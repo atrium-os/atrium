@@ -587,7 +587,7 @@ impl<M: Mem> Kernel<M> {
         self.mem.load(s.sched_word(&self.mem, n)?)
     }
 
-    fn sched_store(&mut self, s: Header, n: u64, to: u64) -> Result<(), Fault> {
+    pub(crate) fn sched_store(&mut self, s: Header, n: u64, to: u64) -> Result<(), Fault> {
         let at = s.sched_word(&self.mem, n)?;
         self.mem.store(at, to)
     }
@@ -920,6 +920,12 @@ impl<M: Mem> Kernel<M> {
     /// for its core puts no later period off (review finding C-SC-1),
     /// but not before the last one ended; and it starts now if it
     /// would be over by now.
+    ///
+    /// A budget as long as its period is a slice, and only its end
+    /// ([`Kernel::charge`]) gives the next one, with a turn for the
+    /// others: the period goes by with what the kernel takes as well,
+    /// which is in nobody's budget, and a thread that calls without a
+    /// pause would have a new slice in the middle of each turn.
     pub(crate) fn begins(&mut self, t: Header, s: Header) -> Result<(), Fault> {
         let Some((budget, period)) = self.slice_of(s)? else {
             return Ok(());
@@ -927,7 +933,7 @@ impl<M: Mem> Kernel<M> {
         let runs = self.sched_flag(s, sched::PERIOD_RUNS)?;
         let ended = self.sched_load(s, sched::UNTIL)?;
         if runs {
-            if self.time < ended {
+            if self.time < ended || budget == period {
                 return Ok(());
             }
             self.sched_store(s, sched::LEFT, budget)?;
@@ -1060,21 +1066,29 @@ impl<M: Mem> Kernel<M> {
     /// more. At the most the field holds the count stands still.
     ///
     /// Who has the time goes behind the others of its level. Whoever
-    /// waits in a call with it, at another level, has had its turn
-    /// too: it does not go on with the turn of the core when the
-    /// answer comes, or one that calls without a pause would never let
-    /// another of its level have the core (kernel spec §8.3).
+    /// waits in a call with it, at another level, owes a turn of that
+    /// level, or one that calls without a pause would never let another
+    /// have the core; one for each budget that ends while others of the
+    /// level wait for the core, or a long call would be as cheap as a
+    /// short one (kernel spec §8.3).
     pub(crate) fn emptied(&mut self, s: Header) -> Result<(), Fault> {
         if self.queues() {
             let holder = s.sched(&self.mem, self.keys)?;
             let behind = holder.map(|t| self.level_of(t)).transpose()?;
+            let core = s.sched_core(&self.mem)?;
             self.each_lender(s, |k, caller| {
-                let had = Some(k.level_of(caller)?) != behind;
-                k.set_had_turn(caller, had)
+                let level = k.level_of(caller)?;
+                if Some(level) == behind {
+                    return Ok(());
+                }
+                let owed = k.turns_lent(caller)?;
+                let more = if k.waited_at(core, level)? {
+                    owed.saturating_add(1)
+                } else {
+                    owed.max(1)
+                };
+                k.set_turns_lent(caller, more)
             })?;
-            if let Some(t) = holder {
-                self.set_had_turn(t, false)?;
-            }
         }
         let word = self.sched_load(s, sched::RANK)?;
         let more = sched::EMPTIED.get(word).saturating_add(1);

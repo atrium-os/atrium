@@ -23,6 +23,11 @@
 use crate::state::{Error, Kind, ObjId, SlotRef, State};
 use crate::wait::Answered;
 
+/// How many threads one look at a queue passes over for a turn they
+/// owe. The kernel's own number is larger; its build for tests has
+/// this one, so that three threads are a long queue.
+pub const MOST_PASSED: usize = 2;
+
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The same state, keeping the queues of ready threads from now
     /// on: [`State::make_ready`] is to be called at the end of every
@@ -124,8 +129,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// any. Threads that join in the same call do so in the order in
     /// which the call made them able to run. `keeps` is a thread that
     /// goes on with the turn of a core: if it joins that core's queue
-    /// now it joins at the front of its level, unless a budget ended
-    /// while it waited for the answer: then it has had its turn. Returns the cores whose
+    /// now it joins at the front of its level, unless it owes a turn
+    /// ([`State::turns_owed`]). Returns the cores whose
     /// queues gained a thread, a bit each.
     ///
     /// # Errors
@@ -175,17 +180,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let Some((_, id, core)) = next else {
                 break;
             };
-            let had = core::mem::take(&mut self.obj_mut(ObjId(id))?.had_turn);
-            if let (true, Some((time, _))) = (had, self.obj(ObjId(id))?.sched) {
-                // Its level's turn, for a caller of that level further
-                // back as well.
-                let level = self.obj(ObjId(id))?.level;
-                for caller in self.lenders(time)?.into_iter().flatten() {
-                    let o = self.obj_mut(caller)?;
-                    o.had_turn &= o.level != level;
-                }
-            }
-            let turn = if !had && keeps == Some((core, ObjId(id))) {
+            let time = self.obj(ObjId(id))?.sched.ok_or(Error::Internal)?.0;
+            let owed = self.obj(time)?.turns_owed;
+            let turn = if owed == 0 && keeps == Some((core, ObjId(id))) {
                 // Before every other: they all move up by one.
                 for o in &mut self.objs {
                     if let Some((_, turn)) = o.queued.as_mut() {
@@ -199,10 +196,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.turn = self.turn.checked_add(1).ok_or(Error::Internal)?;
             self.obj_mut(ObjId(id))?.queued = Some((core, turn));
             gained |= 1u64.checked_shl(u32::from(core)).unwrap_or(0);
-        }
-        // Whose wait is over and who cannot run has nothing of it left.
-        for o in &mut self.objs {
-            o.had_turn &= matches!(o.wait, Some(crate::wait::Wait::Answering { .. }));
         }
         self.renumber()?;
         Ok(gained)
@@ -266,6 +259,80 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             })
             .min()
             .map(|(_, _, id)| ObjId(id))
+    }
+
+    /// The kernel's doing, not a call: which thread of the level of
+    /// `first`, whom the core would take next, it runs: the first in the
+    /// queue, of those that `may` be taken, that owes no more turns
+    /// than the one it gave up by joining at the tail. Each before it
+    /// gives that one up and goes behind the others again. If all owe
+    /// more, all give up as many as the one that owes the least. `None`
+    /// after [`MOST_PASSED`] with more behind them: the core looks on.
+    ///
+    /// # Errors
+    /// `Internal` if the turns run out.
+    pub(crate) fn whose_turn(
+        &mut self,
+        first: ObjId,
+        may: impl Fn(ObjId) -> bool,
+    ) -> Result<Option<ObjId>, Error> {
+        let level = self.obj(first)?.level;
+        let (core, _) = self.obj(first)?.queued.ok_or(Error::Internal)?;
+        let mut there = [None; MOST_PASSED];
+        let mut long = false;
+        for _ in 0..=MOST_PASSED {
+            let next = self.first_of(core, |t| {
+                let same = self.objs.get(usize::from(t.0));
+                same.is_some_and(|o| o.level == level) && !there.contains(&Some(t)) && may(t)
+            });
+            match (next, there.iter_mut().find(|p| p.is_none())) {
+                (Some(t), Some(place)) => *place = Some(t),
+                (Some(_), None) => long = true,
+                (None, _) => {}
+            }
+        }
+        let owed = |s: &Self, t: ObjId| {
+            let time = s.obj(t)?.sched.ok_or(Error::Internal)?.0;
+            Ok(s.obj(time)?.turns_owed)
+        };
+        if owed(self, first)? == 0 {
+            return Ok(Some(first));
+        }
+        let mut least = if long { 0 } else { u8::MAX };
+        for t in there.into_iter().flatten() {
+            least = least.min(owed(self, t)?.saturating_sub(1));
+        }
+        for t in there.into_iter().flatten() {
+            self.gives_up_turns(t, least)?;
+        }
+        for t in there.into_iter().flatten() {
+            self.gives_up_turns(t, 1)?;
+            if owed(self, t)? == 0 {
+                return Ok(Some(t));
+            }
+            let turn = self.turn;
+            self.turn = turn.checked_add(1).ok_or(Error::Internal)?;
+            self.obj_mut(t)?.queued = Some((core, turn));
+        }
+        Ok(None)
+    }
+
+    /// The thread gives up this many of the turns it owes: its level's
+    /// turns, for a caller of that level further back as well.
+    fn gives_up_turns(&mut self, thread: ObjId, turns: u8) -> Result<(), Error> {
+        let t = self.obj(thread)?;
+        let (level, time) = (t.level, t.sched.ok_or(Error::Internal)?.0);
+        let s = self.obj_mut(time)?;
+        // Who owes none gives none up.
+        let turns = turns.min(s.turns_owed);
+        s.turns_owed = s.turns_owed.saturating_sub(turns);
+        for caller in self.lenders(time)?.into_iter().flatten() {
+            let o = self.obj_mut(caller)?;
+            if o.level == level {
+                o.turns_owed = o.turns_owed.saturating_sub(turns);
+            }
+        }
+        Ok(())
     }
 
     /// The kernel's doing, not a call: a thread at the head of a

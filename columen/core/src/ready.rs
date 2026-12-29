@@ -19,11 +19,21 @@ use columen_abi::{Error, ObjectType};
 use crate::cores::{Hardware, Run};
 use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
-use crate::layout::{core_block as cb, thread};
+use crate::layout::{core_block as cb, sched, thread};
 use crate::mem::{within, Fault, Mem, Phys};
-use crate::object::Waiting;
 use crate::rank::MOST_LEVEL;
 use crate::wait::Answered;
+
+/// How many threads one look at a queue passes over for a turn they
+/// owe. If all of a level owe one and are no more than this, they give
+/// them up alike and one runs; of a longer queue the core looks on
+/// after letting the lock go. A build for tests passes over two, so
+/// that three threads are a long queue.
+pub const MOST_PASSED: usize = if cfg!(feature = "free-dispatch") {
+    2
+} else {
+    8
+};
 
 /// How many threads with nowhere to run one look at a queue stops:
 /// each is work under the kernel's lock that a program can line up
@@ -47,7 +57,7 @@ impl<M: Mem> Kernel<M> {
             .ok_or(Fault::BadAddress(u64::from(core)))
     }
 
-    fn runs_somewhere(&self, thread: (u64, u64)) -> Result<bool, Fault> {
+    pub(crate) fn runs_somewhere(&self, thread: (u64, u64)) -> Result<bool, Fault> {
         for core in self.telling() {
             let block = self.block(core)?;
             if self.run_thread(block)? == Some(thread) {
@@ -70,7 +80,7 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// The first thread of a core's queue of this level, or the last.
-    fn ready_end(
+    pub(crate) fn ready_end(
         &self,
         block: Phys,
         core: u32,
@@ -201,43 +211,156 @@ impl<M: Mem> Kernel<M> {
     /// The thread joins the queue of its level on the core: at the
     /// front if it goes on with the turn of that core, and at the
     /// tail otherwise.
-    /// One whose level has had its turn, since the budget ended while
-    /// it waited for an answer, joins at the tail too.
+    /// One that owes turns of its level joins at the tail too. That is
+    /// the first of them, and it is given up when the thread comes to
+    /// the front, not here: one that leaves the queue before that
+    /// owes it still ([`Kernel::whose_turn`]).
     fn ready_join(&mut self, core: u32, t: Header) -> Result<(), Fault> {
-        let had = self.had_turn(t)?;
-        if had {
-            self.set_had_turn(t, false)?;
-            // That is this level's turn: a caller of the same level
-            // further back does not give one up as well.
-            let level = self.level_of(t)?;
-            if let Some(s) = t.sched(&self.mem, self.keys)? {
-                self.each_lender(s, |k, caller| {
-                    let still = k.had_turn(caller)? && k.level_of(caller)? != level;
-                    k.set_had_turn(caller, still)
-                })?;
-            }
-        }
+        let owed = self.turns_owed(t)?;
         let front = match self.turn {
-            Some((of, on)) => !had && of == core && self.has_of(t, on)?,
+            Some((of, on)) => owed == 0 && of == core && self.has_of(t, on)?,
             None => false,
         };
         self.ready_insert(core, t, front)
     }
 
-    /// Whether a budget ended with which the thread waits in a call.
+    /// How many turns of its level the thread has yet to give up: it is
+    /// its time that owes them, so whoever has that time gives them
+    /// up, and stopping the thread or taking the time from it ends none
+    /// (review finding C-SC-20).
     ///
     /// # Errors
     /// `Corrupt` if it is no thread; `NoMemory`.
-    pub fn had_turn(&self, t: Header) -> Result<bool, Fault> {
-        Ok(thread::HAD_TURN.get(self.thread_load(t, thread::RANK)?) != 0)
+    pub fn turns_owed(&self, t: Header) -> Result<u8, Fault> {
+        match t.sched(&self.mem, self.keys)? {
+            Some(s) => self.time_owes(s),
+            None => Ok(0),
+        }
     }
 
-    pub(crate) fn set_had_turn(&mut self, t: Header, had: bool) -> Result<(), Fault> {
+    fn set_turns_owed(&mut self, t: Header, owed: u8) -> Result<(), Fault> {
+        match t.sched(&self.mem, self.keys)? {
+            Some(s) => self.set_time_owes(s, owed),
+            None => Ok(()),
+        }
+    }
+
+    /// The same of a SchedContext.
+    ///
+    /// # Errors
+    /// `Corrupt` if it is no SchedContext; `NoMemory`.
+    pub fn time_owes(&self, s: Header) -> Result<u8, Fault> {
+        let owed = sched::TURNS_OWED.get(self.sched_load(s, sched::TIMER)?);
+        u8::try_from(owed).map_err(|_| Fault::Corrupt(s.at()))
+    }
+
+    pub(crate) fn set_time_owes(&mut self, s: Header, owed: u8) -> Result<(), Fault> {
+        let word = self.sched_load(s, sched::TIMER)?;
+        let word = sched::TURNS_OWED
+            .set(word, u64::from(owed))
+            .ok_or(Fault::Corrupt(s.at()))?;
+        self.sched_store(s, sched::TIMER, word)
+    }
+
+    /// How many turns of the caller's level the time it lent will owe
+    /// when it comes back.
+    ///
+    /// # Errors
+    /// `Corrupt` if it is no thread; `NoMemory`.
+    pub fn turns_lent(&self, t: Header) -> Result<u8, Fault> {
+        let owed = thread::TURNS_OWED.get(self.thread_load(t, thread::RANK)?);
+        u8::try_from(owed).map_err(|_| Fault::Corrupt(t.at()))
+    }
+
+    pub(crate) fn set_turns_lent(&mut self, t: Header, owed: u8) -> Result<(), Fault> {
         let word = self.thread_load(t, thread::RANK)?;
-        let word = thread::HAD_TURN
-            .set(word, u64::from(had))
+        let word = thread::TURNS_OWED
+            .set(word, u64::from(owed))
             .ok_or(Fault::Corrupt(t.at()))?;
         self.thread_store(t, thread::RANK, word)
+    }
+
+    /// Whether a thread of this level was ready on the core when the
+    /// step began, for the core whose step it is; for another core,
+    /// whether one is now.
+    pub(crate) fn waited_at(&self, core: u32, level: u8) -> Result<bool, Fault> {
+        let levels = match self.waited {
+            Some((of, levels)) if of == core => levels,
+            _ => self.block_word(self.block(core)?, cb::READY_LEVELS)?,
+        };
+        Ok(levels & Self::bit(u32::from(level))? != 0)
+    }
+
+    /// The thread gives up this many of the turns it owes. They are
+    /// its level's: who waits with the same time further back at the same level
+    /// does not give them up as well.
+    fn gives_up_turns(&mut self, t: Header, turns: u8) -> Result<(), Fault> {
+        let left = self.turns_owed(t)?.saturating_sub(turns);
+        self.set_turns_owed(t, left)?;
+        let level = self.level_of(t)?;
+        let Some(s) = t.sched(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        self.each_lender(s, |k, caller| {
+            let lent = k.turns_lent(caller)?;
+            if lent == 0 || k.level_of(caller)? != level {
+                return Ok(());
+            }
+            k.set_turns_lent(caller, lent.saturating_sub(turns))
+        })
+    }
+
+    /// Which thread of the level of `first` the core runs, `first` being
+    /// the one it would take next. Who owes a turn joined the queue at the
+    /// tail, so coming to the front has given one up; if it owes
+    /// more it goes behind the others again. If all of
+    /// them owe more, all give up as many as the one that owes the
+    /// least: that is what going round would come to. Those whose
+    /// registers are on another core keep their places and are not
+    /// counted. `None` after [`MOST_PASSED`] with more behind them: the
+    /// core looks on.
+    fn whose_turn(&mut self, core: u32, first: Header) -> Result<Option<Header>, Fault> {
+        let owed = self.turns_owed(first)?;
+        if owed == 0 {
+            return Ok(Some(first));
+        }
+        let mut there: [Option<Header>; MOST_PASSED] = [None; MOST_PASSED];
+        let (mut n, mut least) = (0usize, u8::MAX);
+        let mut at = Some(first);
+        // No more are passed by for their registers than there are cores.
+        for _ in 0..MOST_PASSED.saturating_add(65) {
+            let Some(t) = at else { break };
+            if !self.registers_elsewhere(core, t)? {
+                // One more than there is room for: a long queue.
+                let Some(place) = there.get_mut(n) else {
+                    least = 0;
+                    break;
+                };
+                *place = Some(t);
+                n = n.saturating_add(1);
+                least = least.min(self.turns_owed(t)?.saturating_sub(1));
+                if least == 0 {
+                    break;
+                }
+            }
+            at = t.queued_beside(&self.mem, self.keys, true)?;
+        }
+        if least != 0 {
+            for t in there.into_iter().flatten() {
+                self.gives_up_turns(t, least)?;
+            }
+        }
+        for t in there.into_iter().flatten() {
+            if self.turns_owed(t)? != 0 {
+                self.gives_up_turns(t, 1)?;
+            }
+            if self.turns_owed(t)? == 0 {
+                return Ok(Some(t));
+            }
+            self.ready_remove(core, t)?;
+            self.ready_insert(core, t, false)?;
+        }
+        Ok(None)
     }
 
     fn ready_insert(&mut self, core: u32, t: Header, front: bool) -> Result<(), Fault> {
@@ -302,6 +425,7 @@ impl<M: Mem> Kernel<M> {
         if self.queues() {
             let on = self.run_of(block)?.and_then(|r| r.sched);
             self.turn = on.map(|on| (core, on));
+            self.waited = Some((core, self.block_word(block, cb::READY_LEVELS)?));
         }
         Ok(())
     }
@@ -434,14 +558,6 @@ impl<M: Mem> Kernel<M> {
                 want = Some(s.sched_core(&self.mem)?);
             }
         }
-        // The wait is over and it cannot run: what it had of a turn is
-        // nothing to go by when it can.
-        if want.is_none() && self.had_turn(t)? {
-            let waits = t.wait(&self.mem, self.keys)?;
-            if !matches!(waits, Some(Waiting::Answering(_))) {
-                self.set_had_turn(t, false)?;
-            }
-        }
         if now == want {
             return Ok(());
         }
@@ -536,7 +652,7 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// A core that runs nothing looks at its queues. The first thread
-    /// whose registers are on no other core runs. One with nowhere to run (no address space, or one
+    /// whose registers are on no other core and that owes no turn runs. One with nowhere to run (no address space, or one
     /// with no top table) is stopped as `Suspend` stops one, and the
     /// next is looked at, [`MOST_STOOD_DOWN`] at most: then the core
     /// stays as it is and looks again. With nothing it can run the
@@ -548,6 +664,9 @@ impl<M: Mem> Kernel<M> {
             if stood_down >= MOST_STOOD_DOWN {
                 return Ok(());
             }
+            let Some(t) = self.whose_turn(core, t)? else {
+                return Ok(());
+            };
             let space = self.thread_space(t)?;
             let root = match space {
                 Some(space) => space.top(&self.mem, self.keys)?,
@@ -674,6 +793,7 @@ impl<M: Mem> Kernel<M> {
         self.lowered = 0;
         self.joined = [0; 64];
         self.turn = None;
+        self.waited = None;
         self.entry = self.entry.checked_add(1).ok_or(Fault::BadAddress(0))?;
         let mut wake = 0u64;
         for core in self.telling() {

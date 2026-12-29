@@ -3294,6 +3294,13 @@ it is built; §8.1's timer is what it runs on.
    to back, so twice the budget within one period's length at the seam, and never
    more. The sporadic rule (several refills, each a period after the time it was used)
    comes with audio, and fits these words without a change of the call.
+   **A budget as long as its period has none of this: it is a slice**, and only its end
+   gives the next one, with a turn for the others (review finding C-SC-19). The period goes
+   by with all that happens, and the budget only with what is the thread's: what the kernel
+   takes for a switch is in nobody's (point 2). So a thread that calls without a pause came to the
+   end of the period with some of its slice left, and had a whole new one in the middle of
+   its turn, time and again. A thread that wakes has what is left of its slice, so once in
+   each slice's worth of what it runs it waits for a turn of the others, however long it slept.
 5. **Bounds.** A look at the timer ends at most `MOST_EXPIRED` waits and fills at most
    that many budgets. Contexts out of time are in the same per-core structure as the
    waits, linked through their own words, so the bound of C-T-1 covers them.
@@ -3516,9 +3523,25 @@ type is added.
    without a pause was hardly ever the one that ran at the end of its budget, and kept its
    level's turn: beside three others that only computed it had about 800 of 1000 counts where
    250 is its share. What the server still takes after the end is on the caller's next
-   budget, and that may be filled again before the caller runs (§8.2: a period goes by while
-   it waits for its turn), so a caller can be ahead by the length of one call for each slice. Calls
-   are to be short beside a slice; one that takes several slices on end gives one turn up for all of them.
+   budget, which is not filled before it is used up (§8.2 point 4), so it never adds up.
+   **A call that takes several slices costs as many turns.** Each budget that ends while others
+   of the caller's level wait for the core is one more turn the caller owes that level: it joins the tail with the
+   answer, and when it has come to the front that turn is given up. If it owes more it goes behind the others
+   again instead of running. Before this a call of two slices through two
+   servers had 506 of 1000 beside two that computed and one of four slices 673, where 333 is the share; now they have 342 and 351. A budget that
+   ends while nobody of the level waits took nothing from anybody and is not counted (but the
+   caller still joins the tail once), and one that is alone at its level when it comes to the
+   front owes nothing any more: a caller that was served for long on an idle core does not wait for that later.
+   - **The time owes them, not the thread** (C-SC-20). They go with the SchedContext through
+     unbinding, binding, stopping and starting its thread, as what is owed of a budget does (§8.2 point 3a), and a turn counts
+     as given up only once the thread that has the time has come to the front: a program could shed one
+     with each stop of its own thread otherwise. Time without an end, or none, given
+     by `SchedControl.Configure` ends them, and another budget does not.
+   - **What is owed goes up to 255 and stays there**, so a call of more than 255 slices costs
+     its caller 255 turns.
+   - **Somebody always runs.** If all that are ready at a level owe turns, all give up as many
+     as the one that owes the least, and that one runs: it is what going round would come to. One look does that for up to
+     8 threads; of a longer queue in which the first 8 all owe more, the core passes over those, lets the lock go and looks on at once.
 8. **A lend changes no level (C-SC-2).** So a server's level must be at least that of its
    highest client, and whoever starts the server and the scheduler see to it: the kernel
    does not check, because it cannot know who will call, but it counts the calls and

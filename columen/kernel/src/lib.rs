@@ -563,7 +563,14 @@ pub struct Booted<W: Words> {
     pub facts: Facts,
     /// What the root task will be told.
     pub told: Told,
+    /// Where a sweep of the kernel's state begins.
+    #[cfg(feature = "checking")]
+    pub sweeps_from: SweepsFrom,
 }
+
+/// Where the headers of the objects made at boot are, 0 for none.
+#[cfg(feature = "checking")]
+pub type SweepsFrom = [u64; 256];
 
 /// The time counter began again below what the kernel had counted
 /// (the machine slept and its counter was not kept): the core that
@@ -2051,6 +2058,17 @@ pub fn boot<P: Platform>(
         }
         _ => None,
     };
+    #[cfg(feature = "checking")]
+    let sweeps_from = {
+        let mut from: SweepsFrom = [0; 256];
+        let mut to = from.iter_mut();
+        for at in boot.headers() {
+            // More than there is room for is a machine the checking
+            // build does not know.
+            *to.next().ok_or(Stopped::NoMemory)? = at.raw();
+        }
+        from
+    };
     let (mut kernel, root) = Kernel::boot(mem, keys, boot).map_err(|f| {
         say!("columen: STOP the kernel refused its boot: {f:?}");
         Stopped::Kernel(f)
@@ -2124,5 +2142,7 @@ pub fn boot<P: Platform>(
         seed,
         facts,
         told,
+        #[cfg(feature = "checking")]
+        sweeps_from,
     })
 }
