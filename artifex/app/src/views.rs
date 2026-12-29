@@ -754,7 +754,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queu
     for (key, label, w, a) in [(8901, "Whole level", 104.0, Act::LevelFrame), (8902, "Level's view", 104.0, Act::LevelHome), (8903, "Cook again", 104.0, Act::LevelReload)] {
         let label = if key == 8901 && v.chosen.is_some() { "Look at it" } else { label };
         ctx.key(key);
-        Button::secondary(label).at(x, mid - em(14.0)).width(em(w)).on_click(plain(q, a)).render(ctx);
+        Button::secondary(label).at(x, mid - em(16.0)).width(em(w)).on_click(plain(q, a)).render(ctx);
         x += em(w) + em(8.0);
     }
     // The tools of the handles in the picture, and the text's own steps.
@@ -764,7 +764,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queu
     let tq = q.clone();
     ctx.key(8906);
     let tabs = CapsuleTabs::new(state.sibling(at), TOOLS.iter().map(|(_, label)| CapsuleTab::new(*label)).collect())
-        .at(x, mid - em(14.0))
+        .at(x, mid - em(12.0))
         .on_change(move |i| {
             if let Some((tool, _)) = TOOLS.get(i) {
                 push(&tq, Act::LevelTool(*tool));
@@ -774,7 +774,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queu
     x += tabs.natural_width() + em(8.0);
     for (key, label, glyph, a) in [(8907, "Undo", phosphor::ARROW_COUNTER_CLOCKWISE, Act::LevelUndo), (8908, "Redo", phosphor::ARROW_CLOCKWISE, Act::LevelRedo), (8909, "Save", phosphor::FLOPPY_DISK, Act::LevelSave)] {
         ctx.key(key);
-        Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, mid - em(14.0)).width(em(28.0)).on_click(plain(q, a)).render(ctx);
+        Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, mid - em(12.0)).width(em(28.0)).on_click(plain(q, a)).render(ctx);
         x += em(32.0);
     }
     let hint = "Drag a handle; Ctrl: no steps. Right drag turns the view.";
