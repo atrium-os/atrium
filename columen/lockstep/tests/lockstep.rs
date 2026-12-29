@@ -80,8 +80,11 @@ const DEVICE2_BITS: u8 = 13;
 /// from, as a machine has its memory in several ranges. The range is
 /// the end of the array, apart from the first by everything between.
 const MEMORY2_HEADER: u64 = DEVICE2_HEADER + HEADER_BYTES;
-const MEMORY2_BITS: u8 = 17;
-const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BITS);
+const MEMORY2_BITS: u8 = 14;
+/// As large as it is in a world with time to give, whose programs
+/// build cells from it.
+const MEMORY2_BIG_BITS: u8 = 17;
+const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BIG_BITS);
 const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
@@ -108,7 +111,7 @@ const _: () = assert!(IRQ_HEADER + HEADER_BYTES <= MEMORY2_BASE);
 const PUBLISHED_HEADER: u64 = IRQ_HEADER + HEADER_BYTES;
 const PUBLISHED_PAGE: u64 = (PUBLISHED_HEADER + HEADER_BYTES + 0xfff) & !0xfff;
 const _: () = assert!(PUBLISHED_PAGE + 0x1000 <= MEMORY2_BASE);
-const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BITS) - BASE) / 8) as usize;
+const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BIG_BITS) - BASE) / 8) as usize;
 
 /// Entry `i` of the kernel's half.
 fn kernel_entry(i: u64) -> u64 {
@@ -1084,6 +1087,11 @@ impl World {
         published: bool,
     ) -> World {
         let device = devices != 0;
+        let second_bits = if sched {
+            MEMORY2_BIG_BITS
+        } else {
+            MEMORY2_BITS
+        };
         let model = if sched {
             S::boot_with_sched_sized(untyped_bits, CNODE_BITS).unwrap()
         } else if full {
@@ -1099,7 +1107,7 @@ impl World {
             model
         };
         let model = if more {
-            model.with_memory(&[MEMORY2_BITS]).unwrap()
+            model.with_memory(&[second_bits]).unwrap()
         } else {
             model
         };
@@ -1143,7 +1151,7 @@ impl World {
         let second = [MoreMemory {
             header: Phys::new(MEMORY2_HEADER).unwrap(),
             base: Phys::new(MEMORY2_BASE).unwrap(),
-            bits: MEMORY2_BITS,
+            bits: second_bits,
         }];
         let boot = Boot {
             kernel_half: Some(template),
