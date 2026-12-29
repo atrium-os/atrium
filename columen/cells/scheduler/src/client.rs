@@ -134,6 +134,27 @@ impl Way {
             .map(|_| ())
     }
 
+    /// End all times of the asker with this badge, which is gone, or the
+    /// reserves asked for this way, with nought. Only this way without a
+    /// badge can.
+    ///
+    /// # Errors
+    /// The scheduler's.
+    pub fn leave<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        badge: u64,
+        soon: impl Fn() -> u64,
+    ) -> Result<(), No> {
+        for _ in 0..STEPS {
+            let ([left, ..], _) = self.ask(k, (calls::LEAVE, &[badge]), None, soon())?;
+            if left == 0 {
+                return Ok(());
+            }
+        }
+        Err(No::NoEnd)
+    }
+
     /// End it, whatever thread has it.
     ///
     /// # Errors

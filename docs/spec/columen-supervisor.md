@@ -87,7 +87,10 @@ From the review (C-SV-1, Medium-High): a client that sends the request that kill
 - **The kernel has to say it.** The server's own word would be good for nothing: what stopped may have been taken over. A lying server could only blame its own clients, whom it can refuse anyway, but a mark it leaves is lost or stale just when it matters. Asked of the kernel thread: with the fault, the badge of the
   call by which the faulting thread's time was first lent, or nought.
 - **At the third within a minute that client is cut off:** its ways to every name from which the plan's uses lead to the service that stopped are revoked. It gets errors and lives on; it has them again when it is started again, and that counts as a new start for its own backing off. The service is started again at once and the fault does not count for it.
-- A fault with nobody to blame counts for the service, as in §5. That is also what is left of the finding: a request that does its harm only after the answer, or one from many clients of whom each does it twice. Then the service is failed, which is the honest state of a service that cannot be kept up.
+- **Every cut-off is written down with its chain** (who, through which names, which service), and can be read by whoever manages: an honest A whose ordinary request meets a fault of X's is cut off too, and a pattern over several clients is how that shows.
+- When X calls Y on time of its own, X is the first caller. That is right: X chose to make the call.
+- A fault with nobody to blame counts for the service, as in §5. That is also what is left of the finding: a request that does its harm only after the answer, or one from many clients of whom each does it twice. Then the service is failed, which is the honest state of a service that cannot be kept up. The bound is the plan's clients of that service times the two that are free: it is
+  worked out with the plan's check and printed. So a cell that an app starts for itself gets no service's name but through the plan.
 
 ## 5b. What is lost
 
@@ -121,8 +124,8 @@ One endpoint and one thread. Who speaks is told by the badge.
 - **Its own.** It is an active cell: a deadline of 2 ms in 20, so that busy apps cannot keep a service down. Files are loaded on it too. When it is used up in a call the loader waits with it until the next period, up to 18 ms; the loader has no other client but the root task. To be measured.
 - **Reserves for services.** Today only the root task sets reserves, with `SchedControl`, before the scheduler has it. A passive service needs one too. So the scheduler gets a fifth class, **`Reserve`**: a budget and a period at the servers' level (4), counted among the parts of the core as those of the three
   servers are, on the core with the most room (§23 there), asked for on the endpoint without a badge. The supervisor asks for it and passes it to `Start` as a reserve; the service never sees it.
-- **Ending another's times.** An asker names its times itself, so the supervisor cannot know which ones a dead cell had. One more call at the scheduler, **`LEAVE`**, with the badge of an instance: end all it has, one step a call, until nought. Calls with that badge
-  are refused from then on (its number is never given again). Who may is told by the endpoint **without a badge**, on which nobody else calls: the root task has one, which made the endpoint, and the supervisor has a copy, and nobody else may get one. Whoever has it can mint any badge anyway, so this gives them nothing new. The same holds for asking for `Reserve`,
+- **Ending another's times.** An asker names its times itself, so the supervisor cannot know which ones a dead cell had. One more call at the scheduler, **`LEAVE`**, with the badge of an instance: end all it has, one step a call, until nought. The instance's way to the scheduler is taken back *before* that, by a revoke of the supervisor's copy it was made from
+  (it may have handed it on, and a copy would outlive it), so nobody asks for more meanwhile. The scheduler keeps no list of the dead: the number is never given again. Who may is told by the endpoint **without a badge**, on which nobody else calls: the root task has one, which made the endpoint, and the supervisor has a copy, and nobody else may get one. Whoever has it can mint any badge anyway, so this gives them nothing new. The same holds for asking for `Reserve`,
   which then needs no bit.
 
 ## 8. The principal table
@@ -155,3 +158,11 @@ Each step is reviewed, and each push to `main` needs Shankar's word.
 
 Nothing falls. Taken in: C-SV-1 (§5a); the endpoints from the root task's account (S1); its own time, with a limit for whoever manages (S2); callers stay in the queue, with a deadline that the plan says (S3); `LEAVE` by the endpoint without a badge (S4); the deadline class (S5); one receiver
 at any time; no client is ended for a service; the epoch is no identity; what a server takes is in the plan.
+
+## 12. Step 1 as built (2026-12-29)
+
+In `columen/cells/scheduler`. Whoever calls without a badge is `Asker::WHOLE`: it may have times of the class `Reserve` and nothing else, end them, and end all of an asker's with `LEAVE`. A `Reserve` has its parts of a core like a deadline, and rests like one when it is ended. It is not in the
+sum that promises deadlines, since it is below them all, and it is promised nothing of when; other words for it are refused (end it and ask again). `LEAVE` takes those that still have time first, so that one that will not end does not keep the others.
+Until now a call without a badge was refused for everything; the root task's own calls have one.
+
+Three tests more on the host, and the random calls have reserves and `LEAVE` among them. Twelve planted faults, all found (one only after the third test was written for it). Not yet used by anything on a boot: that comes with step 3.
