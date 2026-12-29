@@ -11,7 +11,8 @@ const ANSWERED: u64 = u64::MAX;
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `SchedControl.SetNumber`: threads whose own time this is work
     /// for `number` where they work for nobody else; nought for
-    /// nobody. Needs WRITE on the control and on the context.
+    /// nobody; of a pair, for both. Needs WRITE on the control and on
+    /// the context.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
@@ -24,6 +25,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.written(control, Kind::SchedControl)?;
         let s = self.written(sched, Kind::SchedContext)?.obj;
         self.obj_mut(s)?.number = number;
+        // A pair is one maker's time.
+        if let Some(other) = self.other_of(s)? {
+            self.obj_mut(other)?.number = number;
+        }
         Ok(())
     }
 

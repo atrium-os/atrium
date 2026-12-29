@@ -1642,7 +1642,7 @@ That is why a plant that charges the bound context changes nothing.
 ## 4y. For whom a thread works (2026-12-29; kernel spec §4.3c)
 
 - **Words.** `thread::CALLED_BY` (142) and `thread::WORKS_FOR` (143), in the thread, and `thread::TOOK` (144): the birth stamp of the Reply object it took the message with, `ANSWERED` once that caller was answered (`was_answered`, by the thread that object names as its taker); the number of a SchedContext in word 5 of its header, since its body is full: it is
-  under the header's check, and the header is cleared when the object is made.
+  under the header's check, and the header is cleared when the object is made. The two of a pair have the same (rule `Pair` of the sweep).
 - **Written** at the three places where a thread takes a message (`call_as` with a receiver that waits, `recv_until` with a caller that waits, `send_now`), by `takes_from` with the badge and
   `makes_for(maker)`. That is asked before the meeting lends anything: after it the maker has no time of its own.
 - **Cleared** where `recv_until` comes to wait and in `hears_bits`, beside `CUT_FOR`.
