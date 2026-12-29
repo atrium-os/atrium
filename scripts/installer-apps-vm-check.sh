@@ -439,7 +439,7 @@ said() { got "cat $P/$1" | grep -c -- "$2"; }
 app mute; await 60 "grep -q 'lyra-play:' $P/mute"
 app tone; await 60 "! pgrep -qf 'bin/tone' && grep -q 'lyra-play: stream' $P/tone"
 # heard: whether what the card played is a 500 Hz tone, for two seconds at least. Judged tenth by tenth: a
-# slow machine may skip once, and the tone then goes on out of step with its start.
+# slow machine skips up to three times (25 plays on the emulated CPU), and the tone then goes on out of step.
 heard() { python3 -I - "$W/sound.wav" <<'PY'
 import array, math, sys
 d = open(sys.argv[1], "rb").read()
@@ -452,11 +452,11 @@ def tone(p):
     c, s = (sum(x * t[k] for x, t in zip(p, turn)) for k in (0, 1))
     return 2 * (c * c + s * s) / n / sum(x * x for x in p) > 0.9
 loud = [p for p in (left[i : i + n] for i in range(0, len(left) - n + 1, n)) if max(map(abs, p)) > 1 << (8 * wide - 8)]
-hits = [tone(p) for p in loud]; good = sum(hits)
-# The first and last may hold the tone's own start and end; a miss between them is a skip.
-skips = [i for i, h in enumerate(hits[1:-1], 1) if not h]
-if skips: print(f"  WARNING the sound skipped: {len(skips)} of {len(loud)} loud tenths are not a clean tone (number {', '.join(map(str, skips[:8]))})", file=sys.stderr)
-print("tone" if good >= 20 and good >= 0.9 * len(loud) else f"other: {good} of {len(loud)} tenths")
+# The first and last may hold the tone's own start and end, so they are not judged; a miss between them is a skip.
+hits = [tone(p) for p in loud[1:-1]]; good = sum(hits)
+skips = [i for i, h in enumerate(hits, 1) if not h]
+if skips: print(f"  WARNING the sound skipped: {len(skips)} of {len(hits)} tenths are not a clean tone (number {', '.join(map(str, skips[:8]))})", file=sys.stderr)
+print("tone" if good >= 20 and good >= 0.9 * len(hits) else f"other: {good} of {len(hits)} tenths")
 PY
 }
 check "an app's sound comes out of the card, and one without the right to sound has no way there" "tone 1" "$(heard) $(said mute 'lyra-play: connect')"
