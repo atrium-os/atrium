@@ -16,7 +16,8 @@
 # It starts and stops its own two guests on cloud-vm.sh's disk: none may be
 # running. Needs, built for x86_64-unknown-freebsd (release):
 #   conditor, atrium-oobe, portcullis, dispensator, frescod, vestibulum,
-#   forum-wm, forum-bar, forum-dock, forum-ctl, tactus, arca/arcad, atrium-net, atrium-tessera/rs tools, peregrinus launch and libperegrinus.so; for the host: atrium-klp,
+#   forum-wm, forum-bar, forum-dock, forum-shelf, forum-ctl, lyra, choragus,
+#   tabula, praeco, monstrator (with --example link-probe), tactus, arca/arcad, atrium-net, atrium-tessera/rs tools, peregrinus launch and libperegrinus.so; for the host: atrium-klp,
 #   HOST_OPIFEX and HOST_PACK (opifex, peregrinus-pack), HOST_SEED
 #   (fresco-compute's seed_kernels example); tessera_fs.ko
 #   (tessera-kmod-rust.sh), hospes_trap.ko (hospes-kmod.sh), KSIG_KO (its Rust
@@ -36,7 +37,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 55
+gate_begin installer-apps 64
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -57,7 +58,8 @@ LAUNCH="$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch"
 CB="$ROOT/conditor/target/$T/release"
 TB="$ROOT/atrium-tessera/rs/target/$T/release"
 for f in "$HOST_OPIFEX" "$HOST_PACK" "$HOST_SEED" "$RENDERER" "$KLP" "$TRAP_KO" "$TESSERA_KO" "$KSIG_KO" "$LOADER_EFI" "$PLIB" "$LAUNCH" \
-         "$ROOT/forum-ctl/target/$T/release/forum-ctl" "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$WINRAWSYS" "$WINGUI"; do
+         "$ROOT/forum-ctl/target/$T/release/forum-ctl" "$ROOT/lyra/target/$T/release/lyra-play" \
+         "$ROOT/forum-shelf/target/$T/release/praeco-demo" "$ROOT/monstrator/target/$T/release/examples/link-probe" "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$WINRAWSYS" "$WINGUI"; do
     [ -f "$f" ] || gate_abort "missing $f"
 done
 "$V" true 2>/dev/null && gate_abort "a guest is already running: this check starts its own"
@@ -132,16 +134,33 @@ mv "$G/$(basename "$LOADER_EFI")" "$G/loader.efi"
 # The gate's own additions, in a payload file of their own.
 mkdir -p "$G/zz/etc/atrium/services.d"
 { cat "$ROOT/frescod/etc/services.d/40-atrium-frescod.toml"
-  printf '\n[[exec.env]]\nkey = "FRESCOD_HEADLESS_PNG"\nvalue = "/var/run/atrium/fresco-stats/screen"\n'; } > "$G/zz/etc/atrium/services.d/40-atrium-frescod.toml"
+  printf '\n[[exec.env]]\nkey = "FRESCOD_HEADLESS_PNG"\nvalue = "/var/run/atrium/fresco-stats/screen"\n'
+  # A software machine takes longer than a second from a key press to the app's answer to it.
+  printf '\n[[exec.env]]\nkey = "FRESCOD_TOKEN_LIFE_MS"\nvalue = "15000"\n'; } > "$G/zz/etc/atrium/services.d/40-atrium-frescod.toml"
 tar -xOf "$PAY/base-os.tar" ./etc/atrium/jaild.policy.toml > "$W/image-policy.toml"
-# The picture is the gate's: an installed system's policy doesn't allow the key.
-sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_HEADLESS_PNG",/' "$W/image-policy.toml" > "$G/zz/etc/atrium/jaild.policy.toml"
+# The picture and the longer life of a press are the gate's: an installed system's policy allows neither key.
+sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_HEADLESS_PNG",\n    "FRESCOD_TOKEN_LIFE_MS",/' "$W/image-policy.toml" > "$G/zz/etc/atrium/jaild.policy.toml"
 grep -q FRESCOD_HEADLESS_PNG "$G/zz/etc/atrium/jaild.policy.toml" || { echo "jaild.policy.toml: no place for the gate's key"; exit 1; }
 cp -R "$S" "$G/zz/var/gate/site"
 mkdir -p "$G/zz/var/gate/web/gate.invalid"
 cp "$W/rt.insula" "$W/wg.insula" "$W/wr.insula" "$W/wm.insula" "$G/zz/var/gate/web/gate.invalid/"
 cp "$ROOT/portcullis/target/$T/release/opifex-fetch" "$ROOT/forum-ctl/target/$T/release/forum-ctl" "$G/zz/var/gate/"
 chmod 755 "$G/zz/var/gate/opifex-fetch" "$G/zz/var/gate/forum-ctl"
+# native ID PROGRAM CAPABILITIES [MORE]: a small app of Atrium's own kind.
+native() {
+    _d="$G/zz/var/gate/native/org.test.$1"; mkdir -p "$_d/bin"
+    cp "$ROOT/$2" "$_d/bin/$1"; chmod 755 "$_d/bin/$1"
+    printf '[app]\nid = "org.test.%s"\nname = "%s"\nversion = "1"\nentry = "bin/%s"\n\n[capabilities]\nnetwork = "none"\n%b\n%b' \
+        "$1" "$1" "$1" "$3" "${4:-}" > "$_d/atrium.toml"
+    openssl dgst -sha256 -sign "$W/k/platform" -out "$_d/atrium.toml.sig" "$_d/atrium.toml"
+}
+native tone "lyra/target/$T/release/lyra-play" 'audio = true\n'
+native mute "lyra/target/$T/release/lyra-play" ''
+native chat "forum-shelf/target/$T/release/praeco-demo" 'graphics = "fresco"\nnotify = true\n'
+native ping "forum-shelf/target/$T/release/praeco-demo" 'notify = true\n'
+native asks "monstrator/target/$T/release/examples/link-probe" 'graphics = "fresco"\nopen-uri = true\nclipboard = true\n'
+echo 'mailto:ana@atlas.example' > "$G/zz/var/gate/native/org.test.asks/link-probe.url"
+native mail "monstrator/target/$T/release/examples/link-probe" 'graphics = "fresco"\nclipboard = true\n' '[[links]]\nschemes = ["mailto"]\n'
 cat > "$G/zz/etc/rc.conf.local" <<'RC'
 sshd_enable="YES"
 atrium_opifexd_env="OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none OPIFEX_FETCH='/var/gate/opifex-fetch --dir /var/gate/web'"
@@ -190,7 +209,7 @@ grep -q '^INSTALL_RC=0' "$W/install.log" || { got 'cat /mnt/ia/install.log /mnt/
 VAAHANA_EXTRA="--disk $DISK" vm down
 
 # ── 3. Start from that disk alone; nothing is loaded or started by hand ─────
-VAAHANA_EXTRA="--xhci --usb hid:kbd" VAAHANA_DISK="$DISK" vm up
+VAAHANA_EXTRA="--xhci --usb hid:kbd --usb hid:tablet --hda wav:$W/sound.wav" VAAHANA_DISK="$DISK" vm up
 check "the installed system starts from its own disk" "tessera /boot/kernel/kernel 1" \
     "$(got 'echo $(mount -p | awk "\$2 == \"/\" {print \$3}") $(sysctl -n kern.bootfile) $(sysctl -n kern.kld.require_sig)')"
 got 'cat /etc/rc.conf /boot/loader.conf; kldstat; service -e; dmesg | tail -50; cat /var/log/atrium/*.log' > "$W/system.log"
@@ -299,9 +318,9 @@ check "each app has its own volume, in the person's encrypted folder" "2 1 0" \
 check "a first sign-in does not write the whole free disk over" 0 "$(grep -c 'scrub: .*zeroed' "$W/data.log")"
 
 # ── 4. The desktop ──────────────────────────────────────────────────────────
-# Window manager, bar and dock: one process each, each in a jail, three accounts.
-check "the window manager, the bar and the dock each run in a jail, under accounts of their own" "3 3" \
-    "$(got 'for p in forum-wm forum-bar forum-dock; do ps -ax -o uid= -o jid= -o comm= | awk -v p=$p "\$1 >= 50000 && \$2 > 0 && \$3 == p {print \$1, \$2}"; done' > "$W/desk.log"; cut -d' ' -f1 "$W/desk.log" | sort -u | wc -l | tr -d ' ') $(cut -d' ' -f2 "$W/desk.log" | sort -u | wc -l | tr -d ' ')"
+# Window manager, bar, dock and notifications: one process each, each in a jail, four accounts.
+check "the window manager, the bar, the dock and the notifications each run in a jail, under accounts of their own" "4 4" \
+    "$(got 'for p in forum-wm forum-bar forum-dock forum-shelf; do ps -ax -o uid= -o jid= -o comm= | awk -v p=$p "\$1 >= 50000 && \$2 > 0 && \$3 == p {print \$1, \$2}"; done' > "$W/desk.log"; cut -d' ' -f1 "$W/desk.log" | sort -u | wc -l | tr -d ' ') $(cut -d' ' -f2 "$W/desk.log" | sort -u | wc -l | tr -d ' ')"
 got 'cat /var/log/portcullisd.log' > "$W/dock.log"
 check "the dock is given the list of installed programs" "yes 0" \
     "$(grep -q 'catalog -> org.atrium.forum-dock' "$W/dock.log" && echo yes) $(grep -c 'catalog DENIED to org.atrium.forum-dock' "$W/dock.log")"
@@ -359,7 +378,7 @@ PY
 check "its controls are drawn by the desktop, and a live switch to dark draws them as a dark start does" "True True 1 1" "$(look)"
 got "$FC app-menu-pick $M 0 2; $FC appearance light; sleep 5" > /dev/null
 
-# A crash of the desktop's own programs, all three at once and under a program
+# A crash of the desktop's own programs, all four at once and under a program
 # that is open: they come back, and the program with its window and menu stays.
 # same A B: two pictures of the screen are alike, but for the clock.
 same() { python3 -I - "$1" "$2" <<'PY'
@@ -381,19 +400,92 @@ settled() {
         [ $_still -ge 2 ] && return
     done
 }
-DESK="for p in forum-wm forum-bar forum-dock; do pgrep -x \$p; done"
+DESK="for p in forum-wm forum-bar forum-dock forum-shelf; do pgrep -x \$p; done"
 settled "$W/desk-before.png"
 menu_app m3; painted "$W/crash-before.png"; settled "$W/crash-before.png"
 got "($DESK) > /var/gate/d1; jls jid name | grep winmenu > /var/gate/a1; for i in \$(cat /var/gate/d1); do kill -9 \$i; done; sleep 1"
-await 60 "[ \$($DESK | grep -vxF -f /var/gate/d1 | wc -l) = 3 ] && $FC app-menu 2>/dev/null | grep -q $M"
+await 60 "[ \$($DESK | grep -vxF -f /var/gate/d1 | wc -l) = 4 ] && $FC app-menu 2>/dev/null | grep -q $M"
 painted "$W/crash-after.png"; settled "$W/crash-after.png"
-check "a window manager, bar and dock that crash are started again, once each" "3 0" \
+check "a window manager, bar, dock and notifications that crash are started again, once each" "4 0" \
     "$(got "$DESK" > "$W/d2.log"; got 'cat /var/gate/d1' > "$W/d1.log"; wc -l < "$W/d2.log" | tr -d ' ') $(grep -cxF -f "$W/d1.log" "$W/d2.log")"
 check "the program that was open runs on, and its menu is in the bar again" "same Menu test ($M): File Help" \
     "$(got "jls jid name | grep winmenu | cmp -s - /var/gate/a1 && [ \$(grep -c '^END' $P/m3) = 0 ] && echo same" | tr '\n' ' ')$(got "$FC app-menu")"
 check "the screen looks as it did" yes "$(same "$W/crash-before.png" "$W/crash-after.png")"
 got "$FC app-menu-pick $M 0 2; sleep 5" > /dev/null; settled "$W/desk-after.png"
 check "and so does the desktop once the program is ended from the bar" "1 yes" "$(got "cat $P/m3" | grep -c '^END') $(same "$W/desk-before.png" "$W/desk-after.png")"
+
+# ── 5. Sound, notifications, clipboard, links ───────────────────────────────
+check "sound, links, the clipboard and notifications each run in a jail, under accounts of their own" "65016 65017 65038 65039 65019" \
+    "$(got 'for p in lyrad choragusd monstratord tabulad praecod; do ps -ax -o uid= -o jid= -o comm= | awk -v p="atrium-$p" "\$2 > 0 && index(p, \$3) == 1 {print \$1; exit}"; done' | tr '\n' ' ' | sed 's/ $//')"
+check "a service that is given another's socket folder can't put a socket of its own there" "0:755 65019:755 65038:755 65039:755" \
+    "$(got 'cd /atrium/sockets && stat -f %u:%Lp portcullis praeco-alarm monstrator clipboard' | tr '\n' ' ' | sed 's/ $//')"
+check "the sound card gets Lyra's mix as it is" "0 1" "$(got 'sysctl -n hw.snd.vchans_enable dev.pcm.0.bitperfect' | tr '\n' ' ' | sed 's/ $//')"
+for a in tone mute chat ping asks mail; do
+    got "opifex install $P/native/org.test.$a; su -l atrium -c 'portcullis policy grant org.test.$a'" >> "$W/native.log"
+done
+# app NAME: starts it as the person; its output is in $P/NAME.
+app() { got "(su -l atrium -c 'timeout 600 portcullis launch org.test.$1' > $P/$1 2>&1 </dev/null &)"; }
+said() { got "cat $P/$1" | grep -c -- "$2"; }
+app mute; await 60 "grep -q 'lyra-play:' $P/mute"
+app tone; await 60 "! pgrep -qf 'bin/tone' && grep -q 'lyra-play: stream' $P/tone"
+# heard: whether what the card played is a 500 Hz tone, for two seconds at least. Judged tenth by tenth: a
+# slow machine may skip once, and the tone then goes on out of step with its start.
+heard() { python3 -I - "$W/sound.wav" <<'PY'
+import array, math, sys
+d = open(sys.argv[1], "rb").read()
+R, wide = int.from_bytes(d[24:28], "little"), int.from_bytes(d[34:36], "little") // 8
+a = array.array("i" if wide == 4 else "h"); a.frombytes(d[44 : 44 + (len(d) - 44) // (2 * wide) * 2 * wide]); left = a[::2]
+if not left: sys.exit(print("nothing"))
+n = R // 10
+turn = [(math.cos(2 * math.pi * 500 * i / R), math.sin(2 * math.pi * 500 * i / R)) for i in range(n)]
+def tone(p):
+    c, s = (sum(x * t[k] for x, t in zip(p, turn)) for k in (0, 1))
+    return 2 * (c * c + s * s) / n / sum(x * x for x in p) > 0.9
+loud = [p for p in (left[i : i + n] for i in range(0, len(left) - n + 1, n)) if max(map(abs, p)) > 1 << (8 * wide - 8)]
+hits = [tone(p) for p in loud]; good = sum(hits)
+# The first and last may hold the tone's own start and end; a miss between them is a skip.
+skips = [i for i, h in enumerate(hits[1:-1], 1) if not h]
+if skips: print(f"  WARNING the sound skipped: {len(skips)} of {len(loud)} loud tenths are not a clean tone (number {', '.join(map(str, skips[:8]))})", file=sys.stderr)
+print("tone" if good >= 20 and good >= 0.9 * len(loud) else f"other: {good} of {len(loud)} tenths")
+PY
+}
+check "an app's sound comes out of the card, and one without the right to sound has no way there" "tone 1" "$(heard) $(said mute 'lyra-play: connect')"
+
+# What the desktop shows for an app, and what the person's click on it does.
+pointer() { python3 -I - "$VMDIR/ctl.sock" "$1" "$2" <<'PY'
+import socket, sys, time
+def ask(c):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1]); s.sendall((c + "\n").encode()); a = s.recv(200); s.close()
+    if not a.startswith(b"ok"): sys.exit(f"{c}: {a!r}")
+    time.sleep(0.6)
+x, y = int(int(sys.argv[2]) * 32767 / 1280), int(int(sys.argv[3]) * 32767 / 720)
+for c in (f"mouse-move abs {x} {y}", "mouse-button 1", "mouse-button 0"): ask(c)
+PY
+}
+# toast BEFORE NOW: whether something new is in the picture's top right corner.
+toast() { python3 -I - "$1" "$2" <<'PY'
+import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(p).convert("RGB").crop((860, 44, 1280, 200)) for p in sys.argv[1:3])
+print("yes" if sum(1 for p in ImageChops.difference(a, b).convert("L").getdata() if p > 24) > 2000 else "no")
+PY
+}
+settled "$W/toast-before.png"
+app chat; await 90 "grep -q 'chat posted' $P/chat"; sleep 5; picture "$W/toast.png"
+check "an app's notification is shown on its person's screen" yes "$(toast "$W/toast-before.png" "$W/toast.png")"
+pointer "${REPLY_X:-1057}" "${REPLY_Y:-121}"; await 30 "grep -q 'chat raised its window' $P/chat"
+check "a click on its Reply reaches the app, which may then bring its window forward" "1 1" "$(said chat 'chat heard "reply"') $(said chat 'chat raised its window')"
+got 'pkill -f bin/chat; sleep 2' > /dev/null
+
+app mail; await 60 "grep -q 'link-probe: up' $P/mail"; sleep 3
+app asks; await 60 "grep -q 'link-probe: up' $P/asks"; sleep 5
+keys ctrl-c; await 20 "grep -q 'link-probe: cop' $P/asks"
+keys ret; await 30 "grep -q 'link-probe: \(opened\|not opened\)' $P/asks"
+check "a link pressed in one app opens in the app that takes it" "1 1" "$(said asks '^link-probe: opened') $(said mail '^link-probe: given mailto:ana@atlas.example')"
+sleep 5; keys ctrl-v; await 20 "grep -q 'link-probe: paste' $P/mail"
+check "what was copied in the first pastes in the second, which came to the front for the link" "1 1" \
+    "$(said asks '^link-probe: copied') $(said mail '^link-probe: pasted "mailto:ana@atlas.example"')"
+got "pkill -f 'bin/(asks|mail)'; sleep 3" > /dev/null
 
 # The lock screen, and the login service's watch over it. The window manager
 # crashes under it as well: nothing of the session may come out for that.
@@ -426,30 +518,33 @@ signin() { tell "{\"op\":\"login\",\"user\":\"$1\",\"password\":\"$2\",\"fronten
 # desktop's; jails P the jails those are in.
 "$V" 'cat > /var/gate/parts.sh' <<'SH'
 pids() { for u in $(awk -v p="$1" '$2 == p && $4 == "session" {print $1}' /var/run/atrium/app-registry); do pgrep -u $u -x $2; done; }
-parts() { for n in forum-wm forum-bar forum-dock; do pids $1 $n; done; }
+parts() { for n in forum-wm forum-bar forum-dock forum-shelf; do pids $1 $n; done; }
 jails() { for i in $(parts $1); do ps -o jid= -p $i; done | sort -u | while read j; do jls -j $j name; done; }
 SH
 G=". /var/gate/parts.sh"
 got "$G; parts atrium" > "$W/one.log"
 signin $OTHER $OPASS > /dev/null
-await 60 "$G; [ \$(parts $OTHER | wc -l) = 3 ]"
-check "a second person signs in beside the first, each with a desktop in jails of their own" "$OTHER same 3 6" \
+await 60 "$G; [ \$(parts $OTHER | wc -l) = 4 ]"
+check "a second person signs in beside the first, each with a desktop in jails of their own" "$OTHER same 4 8" \
     "$(got "cat $SEAT") $(got "$G; parts atrium" | cmp -s - "$W/one.log" && echo same) $(got "$G; parts $OTHER | wc -l; { jails atrium; jails $OTHER; } | sort -u | wc -l" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+settled "$W/two-before.png"
+app ping; await 90 "grep -q 'ping exits' $P/ping"; sleep 5; picture "$W/two-toast.png"
+check "a notification for the one who is away is not shown to the one in front" "1 no" "$(said ping 'ping posted') $(toast "$W/two-before.png" "$W/two-toast.png")"
 got "$G; parts $OTHER" > "$W/two-other.log"
 got "$G; kill -9 \$(pids atrium forum-dock)" > /dev/null
 await 30 "grep -q 'forum-dock of atrium.s session ended.*when they are back' /var/log/atrium/atrium-ostiarius.log"
-check "a dock that crashes for the one who is away leaves the desktop in front alone, and waits" "same 0 2" \
+check "a dock that crashes for the one who is away leaves the desktop in front alone, and waits" "same 0 3" \
     "$(got "$G; parts $OTHER" | cmp -s - "$W/two-other.log" && echo same) $(got "$G; pids atrium forum-dock | wc -l; parts atrium | wc -l" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
 got "$G; parts atrium" > "$W/two-one.log"
 got "$G; kill -9 \$(pids $OTHER forum-dock)" > /dev/null
 await 40 "$G; [ -n \"\$(pids $OTHER forum-dock)\" ]"
 got "$G; parts $OTHER" > "$W/two-other2.log"
-check "one that crashes for the one in front comes back, and nothing of the other's is touched" "3 2 same" \
+check "one that crashes for the one in front comes back, and nothing of the other's is touched" "4 3 same" \
     "$(wc -l < "$W/two-other2.log" | tr -d ' ') $(grep -cxF -f "$W/two-other.log" "$W/two-other2.log") $(got "$G; parts atrium" | cmp -s - "$W/two-one.log" && echo same)"
 signin atrium "$PASS" > /dev/null
 await 40 "$G; [ -n \"\$(pids atrium forum-dock)\" ]"
 got "$G; parts atrium" > "$W/two-one2.log"
-check "the first person gets their dock back with the seat, and keeps the rest" "atrium 3 2 same" \
+check "the first person gets their dock back with the seat, and keeps the rest" "atrium 4 3 same" \
     "$(got "cat $SEAT") $(wc -l < "$W/two-one2.log" | tr -d ' ') $(grep -cxF -f "$W/one.log" "$W/two-one2.log") $(got "$G; parts $OTHER" | cmp -s - "$W/two-other2.log" && echo same)"
 signin $OTHER $OPASS > /dev/null; tell '{"op":"logout"}' > /dev/null
 await 40 "$G; [ \$(parts $OTHER | wc -l) = 0 ] && pgrep -qx vestibulum"
@@ -458,7 +553,7 @@ got 'pkill -x vestibulum; sleep 3' > /dev/null
 check "and one's sign-out ends their own desktop only" "atrium 0 same 0" \
     "$(got "cat $SEAT; $G; parts $OTHER | wc -l" | tr '\n' ' ' | tr -s ' ')$(got "$G; parts atrium" | cmp -s - "$W/two-one2.log" && echo same) $(got "mount -p | grep -c 'jails/org.atrium.forum-dock-'\$(awk '\$2 == \"$OTHER\" && \$3 == \"org.atrium.forum-dock\" {print \$1; exit}' /var/run/atrium/app-registry)")"
 
-# ── 5. Controls ─────────────────────────────────────────────────────────────
+# ── 6. Controls ─────────────────────────────────────────────────────────────
 # /boot is mounted read-only, so the unsigned module is a copy elsewhere. The
 # module stays while a process that uses it lives: the apps' jails go first.
 got 'i=0; while [ $i -lt 20 ] && kldstat -q -n hospes_trap.ko; do

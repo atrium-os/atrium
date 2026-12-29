@@ -174,7 +174,12 @@ fn main() -> ExitCode {
      * still holds SOCKET_PATH (the CLI, scripts, anything outside a jail).
      * A symlink, not a second listener — one accept loop, one socket. */
     if socket_path == Path::new(SERVICE_SOCKET_PATH) {
-        let _ = std::fs::remove_file(SOCKET_PATH);
+        // Only an old socket or link gives way: a file of another kind there
+        // is somebody else's, and the link then fails below.
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(SOCKET_PATH).is_ok_and(|m| m.file_type().is_socket() || m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(SOCKET_PATH);
+        }
         if let Err(e) = std::os::unix::fs::symlink(SERVICE_SOCKET_PATH, SOCKET_PATH) {
             eprintln!("portcullisd: WARNING could not link {SOCKET_PATH} -> \
                 {SERVICE_SOCKET_PATH}: {e} (clients using the old path will fail)");

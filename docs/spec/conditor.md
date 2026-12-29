@@ -413,11 +413,19 @@ same on every machine). `--bundle DIR` puts it in the image, and `atrium-platfor
 `opifex install` when its signature file changed. `opifex` checks the signature against
 `/etc/atrium/publishers`, so an image without `--trust-dir` draws no windows.
 
-**The bare desktop.** The image also has the window manager, the bar and the dock with their session
+**The bare desktop.** The image also has the window manager, the bar, the dock and the notification shelf with their session
 manifests, and nothing else to open: Shankar (2026-12-28) left Files, Settings, Terminal and the other apps
-out. Signing in opens those three, and the dock starts what is installed later. Ostiarius asks for a fourth
+out. Signing in opens those four, and the dock starts what is installed later. Ostiarius asks for a fifth
 component, printing's bar item, which the image doesn't have: that is one line in its log. There is no sign-out
 in the bar yet (only the control socket's `logout`), and the clock is not set by anything (HANDOFF).
+
+**Sound, notifications, the clipboard and links.** The services behind them are in the image, each in a jail
+under its own account: `atrium-lyrad` and `atrium-choragusd` ([lyra-v1.md](lyra-v1.md) §3), `atrium-praecod` and
+the shelf that shows its notifications, one per person ([tabula.md](tabula.md) §5.1), `atrium-tabulad`
+([tabula.md](tabula.md) §3) and `atrium-monstratord` ([opening-links.md](opening-links.md) §6).
+`atrium-platform` keeps `sound(4)` from mixing or converting. Two things are missing on purpose. No app in the image
+takes links, so one opens only once an app that takes its kind is installed. The install sheet, which an
+`atrium-app:` link to a missing app would open, is not there: its folder is empty and the link is refused.
 
 `scripts/installer-apps-vm-check.sh` checks it from an empty disk.
 
@@ -470,7 +478,7 @@ On first boot of the installed OS (`oobe_pending="YES"`):
 - Vestibulum ends only when somebody signed in. Esc and a close request do nothing: nothing would open it again.
   The same goes for a crash of it, which is still open (HANDOFF).
 - Copy, Save and Print on the recovery card say that they can't work before the first sign-in, and to write the
-  key down: no clipboard, drive or printer service runs yet.
+  key down: that screen has no right to the clipboard, and no drive or printer service runs yet.
 
 `scripts/installer-apps-vm-check.sh` does all of it on a new disk, typing on an emulated USB keyboard. Signing in
 opens the store and makes the person's encrypted folders, and the Windows programs of that check run as that person,

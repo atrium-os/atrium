@@ -428,6 +428,12 @@ impl AppRegistry {
         self.map.get(&uid).is_some_and(|e| e.session)
     }
 
+    /// The person whose session component `component_id` runs as `uid`. An
+    /// app installed under the same id is never one.
+    pub fn person_of_component(&self, uid: u32, component_id: &str) -> Option<&str> {
+        self.map.get(&uid).filter(|e| e.session && e.app_id == component_id).map(|e| e.user.as_str())
+    }
+
     /// The session-component uid bound to `(user, component_id)`, if any.
     pub fn uid_for_session(&self, user: &str, component_id: &str) -> Option<u32> {
         self.map.iter()

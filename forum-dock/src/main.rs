@@ -643,7 +643,28 @@ fn overlay_spec(ds: &DockState, screen_h: f32) -> (u32, u32, u32) {
     ((pw.ceil() as u32).max(48), (ph.ceil() as u32).max(24), margin.round() as u32)
 }
 
+/// How often the dock looks for a forum-wm that isn't there yet, how often
+/// it says so, and when it stops waiting.
+const WM_RETRY: Duration = Duration::from_millis(500);
+const WM_SAY: Duration = Duration::from_secs(10);
+const WM_WAIT: Duration = Duration::from_secs(30);
+
 fn overlay_thread(shared: SharedRef, to_apps: Sender<ToApps>) {
+    // The session's parts start side by side, and again after a crash, so the
+    // dock can be up first, by seconds on a slow machine. Until forum-wm
+    // answers, the wallpaper's dock stands in for the floating one.
+    let (began, mut said) = (Instant::now(), None::<Instant>);
+    while let Some(e) = launch::wm_absent() {
+        if began.elapsed() >= WM_WAIT {
+            eprintln!("forum-dock: WARNING: no forum-wm after {} s ({e}); going on without waiting for it", WM_WAIT.as_secs());
+            break;
+        }
+        if said.is_none_or(|t| t.elapsed() >= WM_SAY) {
+            eprintln!("forum-dock: waiting for forum-wm ({e}); the dock is on the wallpaper meanwhile");
+            said = Some(Instant::now());
+        }
+        std::thread::sleep(WM_RETRY);
+    }
     let (ds0, scr0, mut seen) = {
         let s = shared.lock().unwrap();
         (s.dock_state(), s.screen_size, s.version)
@@ -676,8 +697,8 @@ fn overlay_thread(shared: SharedRef, to_apps: Sender<ToApps>) {
     let _ = win.paint(&mut app);
 
     let mut registered = (w0, h0, m0);
-    // Retry briefly while forum-wm starts up or fresco-renderer delivers
-    // WindowCreate + WindowMinSize into WM_ENUMERATE.
+    // Retry briefly while fresco-renderer delivers WindowCreate +
+    // WindowMinSize into WM_ENUMERATE.
     let mut active = false;
     for attempt in 0..10 {
         match launch::register_dock_overlay(0, w0, h0, m0) {
@@ -847,6 +868,8 @@ fn render_dock() -> io::Result<()> {
     };
     let mut app = App::new_with_flag(view, dirty);
     let mut reserved = 0u32;
+    // When a refused reservation is asked for again.
+    let mut reserve_again: Option<Instant> = None;
     let mut last_poll = Instant::now() - RUNNING_POLL;
     let mut apps_button = (0.0f32, 0.0f32);
     seen = seen.wrapping_sub(1); // log the button's place at the first check
@@ -872,13 +895,15 @@ fn render_dock() -> io::Result<()> {
         // AutoHide mode while the Chrome overlay is active.
         let cur_pct = state.get_cloned().dock_size_pct;
         let want = reserve_pt_for(win.height, cur_pct);
-        if want != reserved {
+        if want != reserved && reserve_again.is_none_or(|t| Instant::now() >= t) {
             match launch::reserve_bottom(want) {
-                Ok(()) => reserved = want,
+                Ok(()) => (reserved, reserve_again) = (want, None),
                 Err(e) => {
-                    // Without forum-wm (a bare dev session) there is nobody to tell.
-                    eprintln!("forum-dock: could not reserve {want} pt for the dock: {e}");
-                    reserved = want;
+                    // forum-wm may still be starting (or, in a bare dev session, never come).
+                    if reserve_again.is_none() {
+                        eprintln!("forum-dock: could not reserve {want} pt for the dock yet: {e}");
+                    }
+                    reserve_again = Some(Instant::now() + RUNNING_POLL);
                 }
             }
         }
