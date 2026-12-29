@@ -302,6 +302,12 @@ impl Bench {
         for (n, row) in self.scheduler.rows.iter().enumerate() {
             let (id, time) = (self.contexts[n], self.time(self.contexts[n]));
             let above = (levels::SHARED + 1..levels::SERVERS).contains(&time.level);
+            let of = row.other.filter(|_| row.stage == Stage::Second);
+            if self.scheduler.rows[of.unwrap_or(n)].stage == Stage::Live {
+                // For whom a thread works on it.
+                let numbers = self.gate.numbers.borrow();
+                assert_eq!(numbers.get(&id), Some(&(row.badge >> 20)));
+            }
             // One that was told its words and not its level goes to
             // nobody.
             let out = self.copies(n) != 0 || self.gate.pairs.borrow().values().any(|z| *z == id);
@@ -1075,9 +1081,9 @@ fn whatever_fails_the_time_can_be_ended() {
             assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 74, 0, 2, 3, 0]));
         }
         let hard = status == Status::NoRights;
-        // Told what it has and its level, told others, told none, the
-        // revoke and the unbind.
-        assert_eq!(failed, if hard { 7 } else { 0 });
+        // Told whose it is, what it has and its level, told others, told
+        // none, the revoke and the unbind.
+        assert_eq!(failed, if hard { 8 } else { 0 });
     }
 }
 
@@ -1351,9 +1357,9 @@ fn whatever_fails_a_time_in_front_can_be_ended() {
         assert_eq!(b.say(one, STATE, &[0]), (DONE, vec![0, 64, 0, 2, 3, 0]));
         assert_eq!(b.say(one, ASK, &[1, 3, 400, 400, 0]).0, DONE);
     }
-    // Two times words and level, the pair; words, level and whether it
+    // Two times whose it is, words and level, the pair; words, level and whether it
     // is one; nought twice, and twice the revoke and the unbind.
-    assert_eq!(failed, 14);
+    assert_eq!(failed, 16);
 }
 
 #[test]

@@ -13,6 +13,35 @@ pub const HEARD: u16 = 0;
 /// The answer to whoever is nobody that runs.
 pub const REFUSED: u16 = 1;
 
+/// The badge of whoever may manage: no instance ever has it, and no
+/// entry of a plan gives it by itself.
+pub const MANAGER: u64 = 1;
+
+/// Which entry this is. Word: from nought on, in the plan's order.
+/// Answer: how many there are, the length of its name and that name's
+/// bytes, eight in a word, the first one lowest
+/// ([`crate::manage::MOST_NAME`] at most).
+pub const LIST: u16 = 1;
+/// How an entry is. Word: which. Answer: [`crate::manage::How`], its
+/// epoch, the number of its last instance and how often it failed within
+/// the last minute.
+pub const STATE: u16 = 2;
+/// Whom the supervisor cut off from a service. Word: which, from the
+/// latest on; refused behind the last. Answer: the client's and the
+/// service's instance, a bit for each of the client's names that lead
+/// there, who made the call and for whom it was, and when.
+pub const CUT_OFF: u16 = 3;
+/// End what runs of an entry, and start it no more. Word: which. The
+/// answer comes at once, and [`STATE`] says when it is so.
+pub const STOP: u16 = 4;
+/// Start an entry that is down, with nothing held against it. Word:
+/// which. As for [`STOP`]; one that runs goes on.
+pub const START: u16 = 5;
+/// The answer to one of these that was done. [`REFUSED`] to an entry that
+/// is not there and to what is no request, and to a second that comes
+/// while one waits for its turn ([`crate::manage::RATE`]).
+pub const DONE_SO: u16 = 0;
+
 /// What the supervisor itself says to the root task, in the one call it
 /// ever makes there: it is there and serves when that is answered. Word:
 /// how many entries its plan has. Answer: how many starts there can have

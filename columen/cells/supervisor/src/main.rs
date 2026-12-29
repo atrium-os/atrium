@@ -112,8 +112,8 @@ mod program {
         names(&k, record, root, to_names)?;
         // Its own: when it is started again, whoever these hold is let
         // go, and heard once more as nobody that runs.
-        let replies = row_of(&mut slots, entries.checked_add(1)?)?;
-        for n in 0..=entries {
+        let replies = row_of(&mut slots, entries.checked_add(2)?)?;
+        for n in 0..=entries.checked_add(1)? {
             let at = columen_abi::SlotAddr::root(replies.checked_add(n)?);
             let _: Cap<Reply> = memory.make_at(&k, at, 0).ok()?;
         }

@@ -4,7 +4,7 @@
 
 use crate::loader::Loader;
 use crate::scheduler::Scheduler;
-use crate::supervisor::SUPERVISOR;
+use crate::supervisor::{Supervisor, ASKER, SUPERVISOR};
 use crate::tour::{Noted, Said};
 use crate::{Event, Root};
 use columen_abi::{Error as Status, Rights, FOREVER};
@@ -16,6 +16,9 @@ use columen_rt::start::INSTRUCTION;
 use columen_rt::{Error, Gate};
 use columen_scheduler::client::Way;
 use columen_scheduler::LAST_NUMBER;
+use columen_supervisor::calls::MANAGER;
+use columen_supervisor::client::{Manager, No, State};
+use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{ASKS, BREAKS, BROKEN, HOLDS, HOPES, LOOK, LOUD, NEVER, ROLES};
 use columen_supervisor::FIRST_NUMBER;
 
@@ -154,9 +157,14 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 5]) {
     let good = fine > 100 && odd == 0 && last == BROKEN.saturating_add(1);
     said.check(served, good);
     // Whoever is being served when it stops is let go with an error, and
-    // it was not started again when it was done.
-    let [_, times_told, let_go, epoch, ..] = seen.of(BREAKS);
-    said.check(broken, (times_told, let_go, epoch) == (1, BROKEN, 1));
+    // the third time it has no way there any more, while the one beside
+    // it, which did nothing, is served by the next. It was not started
+    // again when it was done.
+    let [_, times_told, let_go, epoch, others, _] = seen.of(BREAKS);
+    said.check(
+        broken,
+        (times_told, let_go, epoch, others) == (1, BROKEN, 1, 0),
+    );
     // One that stops each time is started six times, and then who asks it
     // is told, and does not wait for ever.
     let [_, starts, ..] = seen.of(NEVER);
@@ -170,6 +178,109 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 5]) {
     // One got a second time and no third, and none is left of it.
     let [_, held, given, more, ..] = seen.of(HOLDS);
     said.check(times, (held, given, more, seen.times) == (1, 1, 0, TIMES));
+}
+
+/// Which entry has this name.
+fn entry_of<G: Gate>(k: &Kernel<'_, G>, by: Manager, name: &[u8], until: u64) -> Option<u64> {
+    (0..64).find(|n| by.list(k, *n, until).is_ok_and(|e| e.name() == name))
+}
+
+/// Ask how an entry is, a few times a second, until it is so.
+fn comes_to<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    (by, entry): (Manager, u64),
+    so: impl Fn(&State) -> bool,
+) -> Option<State> {
+    let k = root.k;
+    for _ in 0..100u32 {
+        let state = by.state(&k, entry, root.within(3_000_000_000));
+        if let Some(state) = state.ok().filter(&so) {
+            return Some(state);
+        }
+        let moment = root.within(100_000_000);
+        let _ = root.next(None, moment);
+    }
+    None
+}
+
+/// What whoever may manage asks for (note §6).
+fn manages<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    (it, witness): (&Supervisor, Cap<Endpoint>),
+    seen: &Seen,
+) -> Result<(), Error> {
+    let k = root.k;
+    let (index, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let from = it.endpoint.slot();
+    root.own
+        .root
+        .mint(&k, from, index, Rights::WRITE, MANAGER)?;
+    let by = Manager(Cap::at(at));
+    let until = root.within(20_000_000_000);
+
+    let asks = entry_of(&k, by, b"asks", until);
+    let never = entry_of(&k, by, b"never", until);
+    let (asks, never) = (asks.unwrap_or(u64::MAX), never.unwrap_or(u64::MAX));
+    let all = by.list(&k, 0, until).map(|e| e.entries);
+    let behind = by.list(&k, it.entries, until);
+    let [number, ..] = seen.of(ASKS);
+    let runs = by.state(&k, asks, until);
+    let failed = by.state(&k, never, until);
+    said.check(
+        "a-manager-is-told-what-there-is",
+        (all, behind) == (Ok(it.entries), Err(No::Refused))
+            && runs.is_ok_and(|s| (s.how, s.epoch, s.number) == (How::Runs, 1, number))
+            && failed.is_ok_and(|s| (s.how, s.epoch) == (How::Failed, STARTS)),
+    );
+    let [breaks, ..] = seen.of(BREAKS);
+    let cut = by.cut_off(&k, 0, until);
+    said.check(
+        "a-manager-is-told-who-was-cut-off",
+        cut.is_ok_and(|[client, _, ways, caller, whom, _]| {
+            ways != 0 && [client, caller, whom] == [breaks; 3]
+        }) && by.cut_off(&k, 1, until) == Err(No::Refused),
+    );
+
+    let stop = by.stop(&k, asks, until);
+    let down = comes_to(root, (by, asks), |s| s.how == How::Stopped);
+    // The witness hears no more of it.
+    let told = look(&k, witness, ASKS, until);
+    let _ = root.next(None, root.within(300_000_000));
+    let still = look(&k, witness, ASKS, until) == told && told != [0; 6];
+    said.check(
+        "who-is-stopped-stays-down",
+        stop == Ok(()) && down.is_some_and(|s| s.number == number) && still,
+    );
+    let start = by.start(&k, asks, until);
+    let up = comes_to(root, (by, asks), |s| s.how == How::Runs);
+    let served = (0..50u32).any(|_| {
+        let _ = root.next(None, root.within(100_000_000));
+        let [who, _, fine, ..] = look(&k, witness, ASKS, until);
+        up.is_some_and(|s| s.number == who) && fine != 0
+    });
+    said.check(
+        "who-is-started-runs-anew",
+        start == Ok(()) && up.is_some_and(|s| s.epoch == 2 && s.number > number) && served,
+    );
+
+    // Between one request and the twentieth after it is a second at
+    // least, however fast they are asked.
+    let clock = root.clock;
+    let from = counter();
+    let late = root.within(30_000_000_000);
+    let fine = (0..=u64::try_from(2 * RATE).unwrap_or(0))
+        .filter(|_| by.state(&k, asks, late).is_ok())
+        .count();
+    let two = clock.as_ref().and_then(|c| c.after(from, 2_000_000_000));
+    said.check(
+        "who-asks-without-a-pause-waits",
+        fine == 2 * RATE + 1 && two.is_some_and(|two| counter() >= two),
+    );
+
+    root.own.root.delete(&k, index)?;
+    root.slots.give_back(index);
+    Ok(())
 }
 
 /// Make every check of the supervisor.
@@ -211,6 +322,34 @@ pub(crate) fn run<G: Gate>(
             "its-times-end-with-a-cell",
         ],
     );
+
+    // The kernel says at whose work a cell is, and for whom, by the
+    // number that the scheduler gave the time of whoever asks: the one
+    // that asks without a pause, and nobody else, is both.
+    let [asks, ..] = first.of(ASKS);
+    let (place, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    root.own
+        .root
+        .mint(&k, loader.endpoint.slot(), place, ask, ASKER)?;
+    let cells = columen_loader::client::Asker(Cap::at(at));
+    let mut found = false;
+    for n in 0..500u64 {
+        // They run while this task waits, for another while each time.
+        let moment = root.within(1_000_000u64.saturating_add((n % 16).saturating_mul(170_000)));
+        let _ = root.next(None, moment);
+        found = (1..=it.entries).any(|cell| {
+            let at_work = cells.at_work(&k, cell, root.within(1_000_000_000));
+            at_work.is_ok_and(|w| asks != 0 && (w.caller, w.whom) == (asks, asks))
+        });
+        if found {
+            break;
+        }
+    }
+    said.check("a-cell-says-at-whose-work-it-is", found);
+    root.own.root.delete(&k, place)?;
+    root.slots.give_back(place);
+
+    manages(root, said, (&it, way), &first)?;
 
     // It stops itself, and the next one starts everything anew.
     let heard = make_it_fault(root);

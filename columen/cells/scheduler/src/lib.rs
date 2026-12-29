@@ -1173,9 +1173,12 @@ impl<'a, G: Gate> Scheduler<'a, G> {
                 asked,
                 ..row
             };
+            self.tell_number(n, asker)?;
+            self.tell_number(second, asker)?;
             self.settle(second);
             self.give_front(n, second, load)?;
         } else {
+            self.tell_number(n, asker)?;
             if class == Class::Shared {
                 self.settle(n);
             }
@@ -1723,6 +1726,23 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         }
         self.configure(n, load.budget, load.period)?;
         self.tell_level(n, load.level)
+    }
+
+    /// Tell the kernel for whom a thread works on the context of row `n`:
+    /// that is what it says of a server that stops at such work. A reserve
+    /// is nobody's work.
+    fn tell_number(&mut self, n: usize, asker: Asker) -> Result<(), Error> {
+        let context: Cap<Sched> = Cap::at(SlotAddr::root(self.slot(n)?));
+        let (k, control) = (self.k, self.own.control);
+        let told = again(
+            BUSY_TRIES,
+            || control.set_number(&k, context, asker.number),
+            || ipc::yield_now(&k),
+        );
+        if told.is_err() {
+            self.broke(n);
+        }
+        told
     }
 
     /// As [`Self::set_level`]; if it fails, the time can only be ended.

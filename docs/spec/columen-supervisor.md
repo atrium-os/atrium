@@ -114,7 +114,7 @@ One endpoint and one thread. Who speaks is told by the badge.
 | a cell | `Ready`, once | the epoch |
 | a cell | `Done`: it has nothing more to do | none; it is ended |
 | the kernel, for a cell | its fault | none; §5 |
-| whoever may manage | `List`, `State` of an entry, `Stop`, `Start` | |
+| whoever may manage | `List`, `State` of an entry, `CutOff`, `Stop`, `Start` | §16 |
 
 - **A cell has one or two things to say in its life.** Anything else, or a second `Ready`, is taken for a failure and ends it. The supervisor runs on its own time and not on the caller's, so a cell that calls without a pause would use that up. So one call too many costs the cell its life and the supervisor one
   receive, and the restarts are bounded by §5.
@@ -206,4 +206,32 @@ On the host 41 tests of the supervisor, with the loader's, the runtime's and the
 
 **What it takes on a slow machine:** in software the supervisor makes about one step in each of its periods, so a restart takes some seconds there. The clients of the test wait 15 s. To be measured under KVM, with whether 2 ms in 20 is enough.
 
-**Not yet:** whose fault it was (the kernel's four words and a loader call to read them for a held cell), so today every fault counts for the service; the calls to manage (step 4).
+## 15. Whose fault it was, as built (2026-12-29)
+
+On the kernel's `SchedControl.SetNumber` and `Thread.ReadFaults` (kernel spec §4.3c, `main` 35eff197e). Three small parts:
+
+- **The scheduler** gives each time it hands out the number of its asker, both halves of a time in front. An asker's number is the instance's, so it is the same number as in the badges. A reserve is nobody's (0): a passive server that is ready works for its clients only (§4), and one that called another on its own account would be that one's direct caller, whom §5a blames first anyway.
+- **The loader** answers a new call, `AT_WORK`, about a cell of the asker's that runs or was stopped by a fault: the badge of the call it took last, for whom that was, and whether it was answered.
+- **The supervisor** asks that when it hears of a fault, before it ends the cell. After an answer, or if it can't find out, nobody is blamed and the failure is the service's own.
+
+**Nobody but the loader has a capability to a cell's thread**, so no server can read who calls another.
+
+On a boot (§14's cells): one makes the store stop with each call, and has no way there any more after the third; the one beside it asks without a pause the whole time and has not one error; the store is started again at once each time and never counts as failed. And the loader says of a cell at work that both its caller and whom it works for are the one that asks. 13 planted faults, all found on the host. Found by the tests in the code itself: a number the kernel refuses in the middle of a time in front left a row in the scheduler's books that pointed at one that was not there yet; it is told once both are there. Planted for the reviewer on a boot: a server that gets no reserve when it is ready is held for ever, and all of the supervisor's checks fail by it.
+
+## 16. Step 4 as built: to manage (2026-12-29)
+
+`columen_supervisor::manage` decides, `client::Manager` asks. The right is the supervisor's endpoint with the badge 1, which no instance's number can be. So far only the root task's test has one; the `cell` command gets it when there is one.
+
+| call | word | answer |
+|---|---|---|
+| `List` | which entry, from 0 | how many there are, its name (32 bytes at most) |
+| `State` | which | starts, runs, ends, or down (done, failed, stopped by hand); epoch; number of the last instance; failures in the last minute (it counts to five) |
+| `CutOff` | which, the latest first | the client's and the service's instance, the client's names that lead there, who called, for whom, when |
+| `Stop` | which | at once; it is ended and stays down. One that is down already stays as it is, so a failure is still told as one |
+| `Start` | which | at once; one that is down is started, and its failures and what it did to services are forgotten. One that runs goes on |
+
+- **A stop is an end like any other** (§5), and whoever uses the name of what is down has an error at once. A stop or a start that comes while the entry is being ended changes only what comes after that end.
+- **A client that lives does not get its way back** when a service that was down is started by hand: its next start has it. A stop followed by a start before the end is over is a restart, and the clients keep their ways. A restart that always does so is for the `cell` command to ask for, if it is needed.
+- **20 in a second.** The next one is held on a Reply object of its own and done when the second is over; it is one of the things due by time (§6). While one waits, another is refused at once: that is a second thread of the same holder. Refusing costs a receive, so a holder with several threads can still use up the supervisor's time; it could stop every entry as well, so this is no more than the right gives.
+
+48 host tests of the supervisor; its test of anything at any time now also manages. 24 planted faults: 19 found at first, 3 more after checks were added (a stop that hides a failure, a start that keeps what was held against the entry, one Reply object too few); the last two change nothing that can be seen (one was a line not needed, which is gone; the other only begins an end anew). On a boot: the names and states of the trial's cells, who was cut off, a stop, a start that is served again, and 41 requests without a pause, which take two seconds at least.

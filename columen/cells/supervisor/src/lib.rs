@@ -27,6 +27,8 @@
 #![no_std]
 
 pub mod calls;
+pub mod client;
+pub mod manage;
 pub mod plan;
 #[cfg(test)]
 mod plan_tests;
@@ -122,8 +124,9 @@ pub struct Own<'a> {
     /// The first of as many slots as there are entries, each with the
     /// endpoint that the entry serves, likewise, or empty.
     pub names: u32,
-    /// The first of one more Reply object than there are entries: a cell
-    /// that stopped is held until it is ended.
+    /// The first of two more Reply objects than there are entries: a cell
+    /// that stopped is held until it is ended, and one that manages until
+    /// it is its turn.
     pub replies: u32,
     /// Where nobody is heard, to answer without a wait.
     pub nobody: &'a Nobody,
@@ -186,6 +189,8 @@ pub enum Why {
     Done,
     /// It stopped, and is not to be started again, or did too often.
     Failed,
+    /// Whoever may manage said so.
+    Stopped,
 }
 
 /// What comes after an end.
@@ -384,7 +389,7 @@ pub enum Said {
     /// has.
     Call(u16, u8, u8),
     /// Its fault.
-    Fault(Fault),
+    Fault(u64),
 }
 
 /// What is done with whoever was heard.
@@ -393,6 +398,8 @@ pub enum Do {
     /// Answer with this label and word. (A thread that faulted runs
     /// its instruction again by it.)
     Answer(u16, u64),
+    /// Answer whoever manages.
+    Tell(manage::Told),
     /// Nothing: it is held until it is gone.
     Hold,
 }
@@ -432,6 +439,9 @@ pub struct Supervisor<'a, G: Gate> {
     /// Which Reply object holds nobody, and is received with.
     reply: u32,
     cut_off: [Option<CutOff>; KEPT],
+    /// When the last requests to manage were done, and one that waits.
+    managed: Times<{ manage::RATE }>,
+    waits: Option<manage::Waits>,
 }
 
 impl<'a, G: Gate> Supervisor<'a, G> {
@@ -451,6 +461,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             starts: own.starts,
             reply: 0,
             cut_off: [None; KEPT],
+            managed: Times::NONE,
+            waits: None,
         })
     }
 
@@ -476,14 +488,17 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             rows.map(|(n, row)| (row.due(), n)).min()
         };
         let now = (self.own.now)();
+        self.wake(now);
         let is_due = |(due, _): &(u64, usize)| *due <= now && *due != FOREVER;
         if let Some((_, n)) = first(self.rows).filter(is_due) {
             self.work(n, now);
         }
-        match first(self.rows) {
-            Some((due, _)) if due <= (self.own.now)() => NO_WAIT,
-            Some((due, _)) => due,
-            None => FOREVER,
+        let due = first(self.rows).map_or(FOREVER, |(due, _)| due);
+        let due = due.min(self.waits.map_or(FOREVER, |waits| waits.until));
+        if due <= (self.own.now)() {
+            NO_WAIT
+        } else {
+            due
         }
     }
 
@@ -926,6 +941,23 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         self.stop(n, then, now);
     }
 
+    /// At whose work entry `n` stopped, which the kernel knows and the
+    /// loader asks it for. A call that was answered is over: what comes
+    /// after it is the service's own doing. And nobody is blamed for what
+    /// could not be found out.
+    fn at_work(&self, n: usize, instruction: u64) -> Fault {
+        let at_work = self.own.loader.at_work(&self.k, Self::name(n), self.soon());
+        let (caller, whom) = match at_work {
+            Ok(at_work) if !at_work.answered => (at_work.caller, at_work.whom),
+            _ => (0, 0),
+        };
+        Fault {
+            instruction,
+            whom,
+            caller,
+        }
+    }
+
     /// Entry `n` stopped at work for others. Whether it is put down to
     /// one of them, and not to itself (note §5a).
     ///
@@ -1056,7 +1088,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 }
             }
             (Stage::Waiting(_) | Stage::Ready, Said::Call(..)) => self.failed(n, now),
-            (Stage::Waiting(_) | Stage::Ready, Said::Fault(fault)) => {
+            (Stage::Waiting(_) | Stage::Ready, Said::Fault(instruction)) => {
+                let fault = self.at_work(n, instruction);
                 if self.blame(n, &fault, now) {
                     self.stop(n, Then::Again(now), now);
                 } else {
@@ -1097,17 +1130,25 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// ended. One of a cell is held; if there are more they are let go
     /// on, and end with it.
     fn hold(&mut self, n: usize) -> Do {
-        let used = |rows: &[Row], reply: u32| rows.iter().any(|row| row.held == Some(reply));
         let reply = self.reply;
         let Some(row) = self.rows.get_mut(n).filter(|row| row.held.is_none()) else {
             return Do::Answer(REFUSED, 0);
         };
         row.held = Some(reply);
-        let all = u32::try_from(self.rows.len()).unwrap_or(0);
-        let free = (0..=all).find(|reply| !used(self.rows, *reply));
-        // There is one more than there are rows.
-        self.reply = free.unwrap_or(reply);
+        self.other_reply();
         Do::Hold
+    }
+
+    /// The one to receive with holds somebody now: take another.
+    fn other_reply(&mut self) {
+        let waits = self.waits.map(|waits| waits.reply);
+        let used = |reply: &u32| {
+            waits == Some(*reply) || self.rows.iter().any(|row| row.held == Some(*reply))
+        };
+        // There are two more than there are rows.
+        let all = u32::try_from(self.rows.len()).unwrap_or(0);
+        let free = (0..=all.saturating_add(1)).find(|reply| !used(reply));
+        self.reply = free.unwrap_or(self.reply);
     }
 
     /// Serve for ever. Back only with an error that stays.
@@ -1136,41 +1177,57 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// Give the last answer and listen until then.
     fn next(
         &mut self,
-        answer: Option<(u16, u64)>,
+        answer: Option<manage::Told>,
         until: u64,
-    ) -> Result<Option<(u16, u64)>, Error> {
+    ) -> Result<Option<manage::Told>, Error> {
         let k = self.k;
         let reply: Cap<Reply> =
             Cap::at(SlotAddr::root(self.own.replies.saturating_add(self.reply)));
         let endpoint = self.own.endpoint;
         let served: Served = match answer {
             None => ipc::recv(&k, endpoint, reply, until),
-            Some((label, word)) => {
+            Some(told) => {
                 let message = Message {
-                    label,
-                    words: &[word],
+                    label: told.label,
+                    words: &told.words,
                     caps: &[],
                 };
                 ipc::reply_recv(&k, reply, endpoint, &message, until)?
             }
         };
         let (badge, said) = match served.heard? {
-            Heard::Message(m) => (m.badge, Said::Call(m.label, m.words, m.caps)),
-            // For whom it was at work, the kernel does not say yet.
-            Heard::Fault(report) => {
-                let fault = Fault {
-                    instruction: report.instruction,
-                    ..Fault::default()
+            Heard::Message(m) if m.badge == calls::MANAGER => {
+                let [first, ..] = m.first;
+                let request = manage::Request {
+                    label: m.label,
+                    words: m.words,
+                    caps: m.caps,
+                    first,
                 };
-                (report.badge, Said::Fault(fault))
+                return Ok(match self.manage(request) {
+                    Do::Tell(told) => Some(told),
+                    Do::Answer(label, word) => Some(told_one(label, word)),
+                    Do::Hold => None,
+                });
             }
+            Heard::Message(m) => (m.badge, Said::Call(m.label, m.words, m.caps)),
+            Heard::Fault(report) => (report.badge, Said::Fault(report.instruction)),
             // Its thread listens to no notification.
             Heard::Notified(_) => return Ok(None),
         };
         Ok(match self.hear(badge, said) {
-            Do::Answer(label, word) => Some((label, word)),
+            Do::Answer(label, word) => Some(told_one(label, word)),
+            Do::Tell(told) => Some(told),
             Do::Hold => None,
         })
+    }
+}
+
+/// An answer of one word.
+fn told_one(label: u16, word: u64) -> manage::Told {
+    manage::Told {
+        label,
+        words: [word, 0, 0, 0, 0, 0],
     }
 }
 

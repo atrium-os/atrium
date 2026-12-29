@@ -14,6 +14,8 @@
 extern crate std;
 
 use super::*;
+use crate::calls::{CUT_OFF, DONE_SO, LIST, START, STATE, STOP};
+use crate::manage::{How, Request, MOST_NAME, RATE};
 use crate::plan::{Machine, Serves, Time, Uses, MOST_USES};
 use columen_abi::boot::{Info, Memory};
 use columen_abi::{buffer as at, MessageInfo, ObjectType, Taking, Transfer, Trap, REPLIED};
@@ -142,6 +144,8 @@ struct World {
     held: RefCell<BTreeMap<Id, Id>>,
     /// What was asked of the loader but for files: the label and words.
     asked: RefCell<Vec<(u16, Vec<u64>)>>,
+    /// Who was answered that waited: the label and words.
+    late: RefCell<Vec<(Id, u16, [u64; 6])>>,
     /// The root CNodes.
     supervisor: Id,
     schedulers: Id,
@@ -258,6 +262,10 @@ impl Gate for World {
         if r.trap == Trap::ReplyRecv.raw() {
             let reply = there(r.capability).unwrap().object;
             let there = self.held.borrow_mut().remove(&reply);
+            if let Some(who) = there.filter(|who| *who >= MANAGES) {
+                let label = MessageInfo::from_raw(r.info).unwrap().label();
+                self.late.borrow_mut().push((who, label, r.words));
+            }
             r.trap = match there {
                 Some(_) => u64::from(Status::NotReady.raw()) | REPLIED,
                 None => u64::from(Status::ReplyUsed.raw()),
@@ -514,6 +522,8 @@ struct Bench {
     stash: Id,
     /// Every thread there was, with its number.
     seen: BTreeMap<Id, u64>,
+    /// Which instance ran while which entry was down.
+    without: BTreeSet<(u64, usize)>,
     free: u32,
 }
 
@@ -548,6 +558,7 @@ impl Bench {
         let words: &'static [AtomicU64; BUFFER_WORDS] =
             leak([const { AtomicU64::new(0) }; BUFFER_WORDS]);
         manager(small, words);
+        small.reader.set(Some(words));
 
         // The loader.
         let here = |n| place(CLIENTS, n);
@@ -629,7 +640,7 @@ impl Bench {
                 small.hang(here(NAMES + n), id, 0, true, None);
             }
         }
-        for n in 0..=plan.entries().len() as u32 {
+        for n in 0..plan.entries().len() as u32 + 2 {
             let id = small.fresh(object(ObjectType::Reply, 0, 0, None));
             small.hang(here(REPLIES + n), id, 0, true, None);
         }
@@ -647,6 +658,7 @@ impl Bench {
             traps: Cell::new(0),
             held: RefCell::default(),
             asked: RefCell::default(),
+            late: RefCell::default(),
             supervisor: supervisor_root,
             schedulers,
             to_loader,
@@ -668,6 +680,7 @@ impl Bench {
             handed: BTreeMap::new(),
             stash: root(14),
             seen: BTreeMap::new(),
+            without: BTreeSet::new(),
             free: 1,
         }
     }
@@ -749,6 +762,39 @@ impl Bench {
         held.retain(|_, who| *who >= STRANGER || objects.contains_key(who));
     }
 
+    /// Whoever may manage asks.
+    fn manage(&mut self, who: Id, label: u16, first: u64) -> Do {
+        let reply = self.supervisor.own.replies + self.supervisor.reply;
+        let reply = self.small.cap(place(self.world.supervisor, reply)).unwrap();
+        self.threads_gone();
+        assert!(!self.world.held.borrow().contains_key(&reply.object));
+        let done = self.supervisor.manage(Request {
+            label,
+            words: 1,
+            caps: 0,
+            first,
+        });
+        if done == Do::Hold {
+            let before = self.world.held.borrow_mut().insert(reply.object, who);
+            assert_eq!(before, None);
+        }
+        self.look();
+        done
+    }
+
+    /// The same, a second after everything before: its words.
+    fn managed(&mut self, label: u16, n: usize) -> Option<[u64; 6]> {
+        self.world.now.set(self.now() + 1000 * MILLI);
+        match self.manage(MANAGES, label, n as u64) {
+            Do::Tell(told) if told.label == DONE_SO => Some(told.words),
+            Do::Tell(told) => {
+                assert_eq!((told.label, told.words), (REFUSED, [0; 6]));
+                None
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn says(&mut self, n: usize, said: Said) -> Do {
         let cell = self.cell(n).expect("it runs");
         self.say(cell.thread, cell.number, said)
@@ -793,13 +839,16 @@ impl Bench {
     }
 
     fn fault_by(&mut self, n: usize, whom: u64, caller: u64) -> Do {
-        let instruction = 0x1234;
-        let fault = Fault {
-            instruction,
-            whom,
-            caller,
-        };
-        self.says(n, Said::Fault(fault))
+        self.fault_at(n, (caller, whom, false))
+    }
+
+    /// It stops at this work, which the kernel says of its thread.
+    fn fault_at(&mut self, n: usize, at_work: (u64, u64, bool)) -> Do {
+        let thread = self.cell(n).expect("it runs").thread;
+        let mut objects = self.small.objects.borrow_mut();
+        objects.get_mut(&thread).unwrap().thread.at_work = at_work;
+        drop(objects);
+        self.says(n, Said::Fault(0x1234))
     }
 
     /// A copy of something a cell has goes where the supervisor can't
@@ -847,6 +896,12 @@ impl Bench {
         let cells = self.cells();
         let world = self.world;
         let mut entries = BTreeSet::new();
+        for (server, row) in self.supervisor.rows.iter().enumerate() {
+            if matches!(row.stage, Stage::Down(_)) {
+                self.without
+                    .extend(cells.iter().map(|cell| (cell.number, server)));
+            }
+        }
         for cell in &cells {
             assert!(entries.insert(cell.n), "two of {}", cell.n);
             // A number is one thread's, and grows.
@@ -918,8 +973,9 @@ impl Bench {
                 .filter(|c| c.client == cell.number)
                 .any(|c| c.ways & 1 << i != 0);
             let due = row.cut & 1 << i != 0;
-            // It has none back while it runs; one that is started by
-            // hand is there again for the next that starts.
+            // A way that was taken does not come back when the service
+            // is started by hand: only the client's next start has it.
+            let down = down || self.without.contains(&(cell.number, server));
             assert!(has || down || cut, "{} has lost {}", entry.name, uses.name);
             assert!(!has || due || !(down || cut), "it has {} still", uses.name);
         }
@@ -996,6 +1052,9 @@ impl Bench {
         }
     }
 }
+
+/// Whoever manages, one number for each request.
+const MANAGES: Id = 1 << 41;
 
 /// From here on it is no thread of a cell's that speaks.
 const STRANGER: Id = 1 << 40;
@@ -1222,7 +1281,7 @@ fn nobody_that_runs_is_heard() {
         for said in [
             Said::Call(READY, 0, 0),
             Said::Call(DONE, 0, 0),
-            Said::Fault(Fault::default()),
+            Said::Fault(0),
         ] {
             assert_eq!(b.say(STRANGER, badge, said), Do::Answer(REFUSED, 0));
         }
@@ -1375,6 +1434,26 @@ fn without_a_caller_nobody_is_blamed() {
     b.down();
 }
 
+/// What a service does after it has answered is its own doing, and
+/// neither its last caller's nor anybody's that one worked for.
+#[test]
+fn after_the_answer_nobody_is_blamed() {
+    let mut b = Bench::new(20);
+    b.all_up();
+    let app = b.cell(0).unwrap().number;
+    let namer = b.cell(NAMER).unwrap().number;
+    for n in 1..=4 {
+        b.fault_at(STORE, (namer, app, true));
+        b.all_up();
+        let row = &b.supervisor.rows[STORE];
+        assert_eq!(row.failures.0.since(b.now(), HZ), n);
+    }
+    assert_eq!(b.supervisor.cut_off().count(), 0);
+    let whole = |row: &Row| row.harms == [Times::NONE; MOST_ENTRIES];
+    assert!(b.supervisor.rows.iter().all(whole));
+    b.down();
+}
+
 #[test]
 fn whom_it_was_through_is_counted_once_each() {
     let mut through = Through::NONE;
@@ -1434,7 +1513,7 @@ fn a_second_thread_is_let_go_on() {
     b.all_up();
     let app = b.cell(0).unwrap();
     assert_eq!(b.fault(0, None), Do::Hold);
-    let more = b.say(STRANGER, app.number, Said::Fault(Fault::default()));
+    let more = b.say(STRANGER, app.number, Said::Fault(0));
     assert_eq!(more, Do::Answer(REFUSED, 0));
     b.all_up();
     b.down();
@@ -1590,10 +1669,213 @@ fn the_next_supervisor_ends_what_the_last_one_had() {
 }
 
 /// Anything at any time.
+#[test]
+fn whoever_manages_is_told_what_there_is() {
+    let mut b = Bench::new(60);
+    let entries = b.plan.entries().len();
+    for (n, entry) in b.plan.entries().iter().enumerate() {
+        let [all, length, name @ ..] = b.managed(LIST, n).unwrap();
+        assert_eq!(all, entries as u64);
+        let name: Vec<u8> = name.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let whole = entry.name.as_bytes();
+        assert_eq!(length as usize, whole.len().min(MOST_NAME));
+        assert_eq!(&name[..length as usize], &whole[..length as usize]);
+        assert!(name[length as usize..].iter().all(|byte| *byte == 0));
+        assert_eq!(b.managed(STATE, n).unwrap()[..2], [How::Ends.raw(), 0]);
+    }
+    b.all_up();
+    b.fault(STORE, None);
+    assert_eq!(b.managed(STATE, STORE).unwrap()[..2], [How::Ends.raw(), 1]);
+    b.all_up();
+    let number = b.cell(STORE).unwrap().number;
+    let state = b.managed(STATE, STORE).unwrap();
+    assert_eq!(state, [How::Runs.raw(), 2, number, 1, 0, 0]);
+    // Nothing that is not there, and nothing that is no request.
+    for label in [LIST, STATE, STOP, START] {
+        assert_eq!(b.managed(label, entries), None);
+        assert_eq!(b.managed(label, usize::MAX), None);
+        for (words, caps) in [(0, 0), (2, 0), (1, 1)] {
+            b.world.now.set(b.now() + 1000 * MILLI);
+            let request = Request {
+                label,
+                words,
+                caps,
+                first: 0,
+            };
+            let told = b.supervisor.manage(request);
+            assert!(matches!(told, Do::Tell(told) if told.label == REFUSED));
+        }
+    }
+    for label in [0, 6, 7, u16::MAX] {
+        assert_eq!(b.managed(label, 0), None);
+    }
+    b.down();
+}
+
+#[test]
+fn whoever_manages_is_told_who_was_cut_off() {
+    let mut b = Bench::new(61);
+    b.all_up();
+    assert_eq!(b.managed(CUT_OFF, 0), None);
+    let mut at = 0;
+    for _ in 0..HARMS {
+        let first = b.cell(1).unwrap().number;
+        at = b.now();
+        b.fault(STORE, Some(first));
+        b.all_up();
+    }
+    let cut = b.supervisor.cut_off().next().copied().unwrap();
+    let told = b.managed(CUT_OFF, 0).unwrap();
+    let client = b.cell(1).unwrap().number;
+    let ways = u64::from(cut.ways);
+    assert_eq!(told, [client, cut.server, ways, client, client, cut.at]);
+    assert!(ways != 0 && cut.at >= at && cut.server % 32 == STORE as u64);
+    assert_eq!(b.managed(CUT_OFF, 1), None);
+    b.down();
+}
+
+#[test]
+fn who_is_stopped_stays_down_until_it_is_started() {
+    let mut b = Bench::new(62);
+    b.all_up();
+    let others =
+        |b: &Bench| -> Vec<Runs> { b.cells().into_iter().filter(|c| c.n != STORE).collect() };
+    let (before, cell) = (others(&b), b.cell(STORE).unwrap());
+    assert_eq!(b.managed(STOP, STORE), Some([0; 6]));
+    b.all_up();
+    let state = b.managed(STATE, STORE).unwrap();
+    assert_eq!(state, [How::Stopped.raw(), 1, cell.number, 0, 0, 0]);
+    assert_eq!((b.settle(), b.cell(STORE)), (FOREVER, None));
+    // Once more is nothing more.
+    b.managed(STOP, STORE).unwrap();
+    assert_eq!((b.settle(), others(&b)), (FOREVER, before.clone()));
+    b.managed(START, STORE).unwrap();
+    b.all_up();
+    let next = b.cell(STORE).unwrap().number;
+    assert!(next > cell.number);
+    let state = b.managed(STATE, STORE).unwrap();
+    assert_eq!(state, [How::Runs.raw(), 2, next, 0, 0, 0]);
+    // One that runs goes on.
+    b.managed(START, STORE).unwrap();
+    b.all_up();
+    assert_eq!((b.cell(STORE).unwrap().number, others(&b)), (next, before));
+    b.down();
+}
+
+#[test]
+fn a_stop_and_a_start_are_heard_at_any_step() {
+    for steps in 0..60 {
+        let mut b = Bench::new(63);
+        for _ in 0..steps {
+            b.step();
+        }
+        b.managed(STOP, STORE).unwrap();
+        b.all_up();
+        assert_eq!(b.supervisor.rows[STORE].stage, Stage::Down(Why::Stopped));
+        // While it ends for another reason, that it is not to come back
+        // holds, and that it is.
+        for (label, runs) in [(START, true), (STOP, false)] {
+            b.managed(START, STORE).unwrap();
+            b.all_up();
+            b.fault(STORE, None);
+            for _ in 0..steps % 12 {
+                b.step();
+            }
+            b.managed(STOP, STORE).unwrap();
+            b.managed(label, STORE).unwrap();
+            b.all_up();
+            assert_eq!(b.cell(STORE).is_some(), runs);
+        }
+        b.down();
+    }
+}
+
+#[test]
+fn a_start_forgets_what_was_before() {
+    let mut b = Bench::new(64);
+    b.all_up();
+    for _ in 0..2 {
+        for _ in 0..6 {
+            assert!(b.cell(STORE).is_some());
+            b.fault(STORE, None);
+            b.all_up();
+        }
+        assert_eq!(b.supervisor.rows[STORE].stage, Stage::Down(Why::Failed));
+        let state = b.managed(STATE, STORE).unwrap();
+        assert_eq!((state[0], state[3]), (How::Failed.raw(), 5));
+        // It stopped by itself, whatever is said later.
+        b.managed(STOP, STORE).unwrap();
+        b.all_up();
+        assert_eq!(b.managed(STATE, STORE).unwrap(), state);
+        b.managed(START, STORE).unwrap();
+        b.all_up();
+    }
+    b.down();
+}
+
+#[test]
+fn a_start_forgets_whom_it_harmed() {
+    let mut b = Bench::new(66);
+    b.all_up();
+    for _ in 0..3 {
+        for _ in 1..HARMS {
+            let first = b.cell(1).unwrap().number;
+            b.fault(STORE, Some(first));
+            b.all_up();
+        }
+        // The store's own books are not what is asked here.
+        for n in [1, STORE] {
+            b.managed(STOP, n).unwrap();
+            b.all_up();
+            b.managed(START, n).unwrap();
+            b.all_up();
+        }
+    }
+    assert_eq!(b.supervisor.cut_off().count(), 0);
+    b.down();
+}
+
+#[test]
+fn so_many_requests_are_done_in_a_second() {
+    let mut b = Bench::new(65);
+    b.all_up();
+    b.world.now.set(b.now() + 1000 * MILLI);
+    let ask = |b: &mut Bench, n: usize| b.manage(MANAGES + n as Id, LIST, 0);
+    let first = b.now();
+    for n in 0..RATE {
+        assert!(matches!(ask(&mut b, n), Do::Tell(_)));
+        b.world.now.set(b.now() + MILLI);
+    }
+    // One waits, and another meanwhile hears no.
+    assert_eq!(ask(&mut b, RATE), Do::Hold);
+    assert_eq!(ask(&mut b, RATE + 1), Do::Answer(REFUSED, 0));
+    // Every cell is held beside it, and one more can still be heard.
+    for n in 0..b.plan.entries().len() {
+        b.fault(n, None);
+    }
+    assert_eq!(ask(&mut b, RATE + 1), Do::Answer(REFUSED, 0));
+    b.all_up();
+    assert!(b.world.late.borrow().is_empty());
+    let until = b.settle();
+    assert_eq!(until, first + 1000 * MILLI);
+    b.world.now.set(until);
+    b.settle();
+    let late = b.world.late.borrow().clone();
+    let [(who, label, words)] = late[..] else {
+        panic!("{late:?}");
+    };
+    assert_eq!((who, label), (MANAGES + RATE as Id, DONE_SO));
+    assert_eq!(words[0], b.plan.entries().len() as u64);
+    // The second is not over for the ones after the first.
+    b.world.now.set(first + 1000 * MILLI + MILLI / 2);
+    assert_eq!(ask(&mut b, RATE + 2), Do::Hold);
+    b.down();
+}
+
 fn random(seed: u64) {
     let mut b = Bench::new(seed);
     let small = b.small;
-    let (mut up, mut strangers) = (0, 0);
+    let (mut up, mut strangers, mut managers) = (0, 0, 0);
     for _ in 0..3_000 {
         let cells = b.cells();
         let dice = small.random(100);
@@ -1615,7 +1897,8 @@ fn random(seed: u64) {
                     _ => Some(cells[small.random(cells.len() as u64) as usize].number),
                 };
                 let caller = cells[small.random(cells.len() as u64) as usize].number;
-                b.fault_by(cell.n, first.unwrap_or(0), caller);
+                let answered = small.random(4) == 0;
+                b.fault_at(cell.n, (caller, first.unwrap_or(0), answered));
             }
             (76, Some(cell)) if small.random(4) == 0 => {
                 let label = small.random(4) as u16;
@@ -1634,6 +1917,12 @@ fn random(seed: u64) {
             {
                 strangers += 1;
                 b.say(STRANGER + strangers, cell.number, Said::Call(9, 0, 0));
+            }
+            (90, _) => {
+                managers += 1;
+                let label = small.random(7) as u16;
+                let what = small.random(b.plan.entries().len() as u64 + 1);
+                b.manage(MANAGES + managers, label, what);
             }
             (91..94, _) => b.world.now.set(b.now() + small.random(200 * MILLI)),
             (94, _) if small.random(8) == 0 => {

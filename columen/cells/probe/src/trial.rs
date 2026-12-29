@@ -116,13 +116,18 @@ mod program {
             }
             BREAKS => {
                 let store = to(TO_STORE)?;
-                let mut let_go = 0u64;
-                for _ in 0..BROKEN {
-                    let answer = call(&k, store, STOP, &[]);
-                    let is = Err(Error::Kernel(Status::PeerGone));
-                    let_go = let_go.saturating_add(u64::from(answer == is));
+                let (mut let_go, mut others) = (0u64, 0u64);
+                // With an end if it is never cut off.
+                while let_go.saturating_add(others) < 10 {
+                    match call(&k, store, STOP, &[]) {
+                        Err(Error::Kernel(Status::PeerGone)) => {
+                            let_go = let_go.saturating_add(1);
+                        }
+                        Err(Error::Kernel(Status::EmptySlot)) => break,
+                        _ => others = others.saturating_add(1),
+                    }
                 }
-                tell([let_go, epoch, 0, 0])?;
+                tell([let_go, epoch, others, 0])?;
                 parent_hears(DONE)?;
             }
             STORE => {

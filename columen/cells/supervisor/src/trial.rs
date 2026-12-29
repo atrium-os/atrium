@@ -8,10 +8,10 @@
 pub const WITNESS: u32 = 0x100;
 /// Asks the store for ever.
 pub const ASKS: u32 = 0;
-/// Makes the store stop, so many times, and is done.
+/// Makes the store stop, over and over, until it is cut off from it.
 pub const BREAKS: u32 = 1;
-/// How many.
-pub const BROKEN: u64 = 2;
+/// How many times that goes well (note §5a).
+pub const BROKEN: u64 = 3;
 /// The service.
 pub const STORE: u32 = 2;
 /// Another, which stops each time it is started.

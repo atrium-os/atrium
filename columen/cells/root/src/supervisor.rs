@@ -29,7 +29,7 @@ include!(concat!(env!("OUT_DIR"), "/SUPERVISOR_IMAGE.rs"));
 pub const SUPERVISOR: u64 = 4;
 /// Its badge with the loader: the same for each that is started, so
 /// that it finds what the last one had.
-const ASKER: u64 = 2;
+pub(crate) const ASKER: u64 = 2;
 /// The number of its time among the root task's with the scheduler.
 const TIME: u64 = 1 << 32;
 /// Its time, in microseconds: a deadline, so that busy apps can't keep
@@ -62,7 +62,7 @@ const LAST: u64 = 1 << 15;
 #[derive(Debug)]
 pub struct Supervisor {
     /// Where cells speak to it.
-    endpoint: Cap<Endpoint>,
+    pub(crate) endpoint: Cap<Endpoint>,
     /// The endpoints for the names that its plan has, without a badge
     /// and with the owner's right.
     pub names: [Cap<Endpoint>; MOST_NAMES],

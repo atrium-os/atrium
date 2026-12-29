@@ -28,8 +28,8 @@ pub mod client;
 mod tests;
 
 use calls::{
-    BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, REFUSED, RETIME, START,
-    STATE, STEP,
+    AT_WORK, BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, REFUSED, RETIME,
+    START, STATE, STEP,
 };
 use columen_abi::{
     Access, Error as Status, ObjectType, Rights, SlotAddr, Taking, FOREVER, PAGE_SIZE,
@@ -431,6 +431,23 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             }),
             (STEP, []) => self.on(n, 1, |own, at, row| own.step(at, row)),
             (END, []) => self.on(n, 1, |own, _, row| own.end(row)),
+            (AT_WORK, []) => {
+                let mut at_work = [0; 3];
+                let mut answer = self.on(n, 0, |own, _, row| {
+                    let making = row.making.as_ref().ok_or(Why::Refused)?;
+                    if row.stage != Stage::Running {
+                        return Err(Why::Refused);
+                    }
+                    let says = making.thread.read_faults(&own.k)?;
+                    at_work = [says.called_by, says.works_for, u64::from(says.answered)];
+                    Ok(0)
+                });
+                if answer.label == DONE {
+                    answer.words = at_work;
+                    answer.count = 3;
+                }
+                answer
+            }
             (RETIME, reserve @ ([] | [0..=1])) => self.on(n, 0, |own, at, row| {
                 let reserve = reserve.first().map(|reserve| *reserve == 1);
                 own.retime(at, row, reserve, request.caps).map(|()| 0)
