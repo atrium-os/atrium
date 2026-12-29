@@ -2789,3 +2789,53 @@ fn target_budget_and_render_scale_wire_and_validator() {
     }
 }
 
+#[test]
+fn target_budget_sealed_tail_roundtrip_and_rejects_malformed() {
+    use atrium_gpu_native_proto::{
+        ATTESTATION_KEY_GEN_BUDGET_BYTES, ATTESTATION_KEY_GEN_BYTES, MAX_TARGET_FRAME_US,
+    };
+
+    assert_eq!(ATTESTATION_KEY_GEN_BUDGET_BYTES, 48);
+    assert_eq!(ATTESTATION_KEY_GEN_BUDGET_BYTES, ATTESTATION_KEY_GEN_BYTES + 8);
+
+    let budget = TargetBudget {
+        target_frame_us: 8_333,
+        quality_bias: QualityBias::Responsive,
+        thermal_tier: ThermalTier::Warm,
+    };
+    let tail = budget.encode_sealed_tail().expect("encode sealed tail");
+    assert_eq!(&tail[0..4], &8_333u32.to_le_bytes());
+    assert_eq!(tail[4], QualityBias::Responsive as u8);
+    assert_eq!(tail[5], ThermalTier::Warm as u8);
+    assert_eq!(&tail[6..8], &[0, 0]);
+    assert_eq!(TargetBudget::decode_sealed_tail(&tail).expect("decode"), budget);
+
+    // Reject target_frame_us > MAX_TARGET_FRAME_US on both encode and decode.
+    let over = TargetBudget {
+        target_frame_us: MAX_TARGET_FRAME_US + 1,
+        quality_bias: QualityBias::Balanced,
+        thermal_tier: ThermalTier::Nominal,
+    };
+    assert!(over.encode_sealed_tail().is_err());
+    let mut bad_us = tail;
+    bad_us[0..4].copy_from_slice(&(MAX_TARGET_FRAME_US + 1).to_le_bytes());
+    assert!(TargetBudget::decode_sealed_tail(&bad_us).is_err());
+
+    // Reject invalid QualityBias tag.
+    let mut bad_bias = tail;
+    bad_bias[4] = 4;
+    assert!(TargetBudget::decode_sealed_tail(&bad_bias).is_err());
+
+    // Reject invalid ThermalTier tag.
+    let mut bad_thermal = tail;
+    bad_thermal[5] = 4;
+    assert!(TargetBudget::decode_sealed_tail(&bad_thermal).is_err());
+
+    // Reject non-zero reserved bytes.
+    let mut bad_res6 = tail;
+    bad_res6[6] = 1;
+    assert!(TargetBudget::decode_sealed_tail(&bad_res6).is_err());
+    let mut bad_res7 = tail;
+    bad_res7[7] = 0x80;
+    assert!(TargetBudget::decode_sealed_tail(&bad_res7).is_err());
+}

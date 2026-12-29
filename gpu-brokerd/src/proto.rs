@@ -289,6 +289,9 @@ pub struct BrokerStatus {
     pub hmac_key_gen: u64,
 }
 
+/// Maximum valid `TargetBudget::target_frame_us` (1 second = 1 Hz floor).
+pub const MAX_TARGET_FRAME_US: u32 = 1_000_000;
+
 /// Compact per-session budget hint derived from `/var/db/atrium/<user>/gpu-policy.toml` (§6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetBudget {

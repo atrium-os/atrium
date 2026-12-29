@@ -13,8 +13,14 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-/// Exact sealed attestation memfd payload: `key[32] || key_gen_le[8]`.
+use crate::proto::{TargetBudget, MAX_TARGET_FRAME_US};
+
+/// Exact sealed attestation memfd payload for `org.atrium.shader-compile`:
+/// `key[32] || key_gen_le[8]`.
 pub const ATTESTATION_KEY_GEN_BYTES: usize = 40;
+/// Exact sealed attestation + budget memfd payload for `org.atrium.aqueduct.gpu-native`:
+/// `key[32] || key_gen_le[8] || target_frame_us_le[4] || quality_bias[1] || thermal_tier[1] || reserved[2]`.
+pub const ATTESTATION_KEY_GEN_BUDGET_BYTES: usize = 48;
 
 /// Per-boot in-memory HMAC attestation key (`key[32] || key_gen_le[8]`).
 /// Never persisted to disk (Q2 approved); each worker receives its own fresh
@@ -56,6 +62,34 @@ impl AttestationKey {
     /// exclusively for one worker launch (independent open file description).
     pub fn dup_for_worker(&self) -> io::Result<OwnedFd> {
         create_sealed_memfd(b"atrium-gpu-hmac\0", &self.payload)
+    }
+
+    /// Mint a fresh sealed read-only 48-byte `memfd` positioned at offset 0
+    /// for `org.atrium.aqueduct.gpu-native`, carrying `(key[32] || key_gen_le[8] || TargetBudget[8])`.
+    /// Fails closed on out-of-range `TargetBudget` fields.
+    pub fn dup_for_native_worker(&self, budget: TargetBudget) -> io::Result<OwnedFd> {
+        if budget.target_frame_us > MAX_TARGET_FRAME_US
+            || budget.quality_bias > 3
+            || budget.thermal_headroom_tier > 3
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid TargetBudget fields for sealed native worker memfd",
+            ));
+        }
+        let mut buf = [0u8; ATTESTATION_KEY_GEN_BUDGET_BYTES];
+        buf[..ATTESTATION_KEY_GEN_BYTES].copy_from_slice(&self.payload);
+        buf[40..44].copy_from_slice(&budget.target_frame_us.to_le_bytes());
+        buf[44] = budget.quality_bias;
+        buf[45] = budget.thermal_headroom_tier;
+        buf[46] = 0;
+        buf[47] = 0;
+        let res = create_sealed_memfd(b"atrium-gpu-hmac\0", &buf);
+        for b in &mut buf {
+            // SAFETY: volatile zeroization of stack-local key copy prevents dead-store elision.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        res
     }
 }
 
@@ -270,6 +304,61 @@ mod tests {
 
         let write_res = f1.write(&[1, 2, 3]);
         assert!(write_res.is_err(), "sealed memfd must reject writes");
+    }
+
+    #[test]
+    fn sealed_native_worker_memfd_has_exact_48_bytes_validates_budget_and_refuses_writes() {
+        let ak = AttestationKey::generate(42).expect("generate attestation key");
+        let budget = TargetBudget {
+            target_frame_us: 8_333,
+            quality_bias: 2,
+            thermal_headroom_tier: 1,
+        };
+        let fd40 = ak.dup_for_worker().expect("40B worker fd");
+        let fd48 = ak
+            .dup_for_native_worker(budget)
+            .expect("48B native worker fd");
+
+        let mut b40 = Vec::new();
+        File::from(fd40).read_to_end(&mut b40).expect("read 40B");
+        let mut f48 = File::from(fd48);
+        let mut b48 = Vec::new();
+        f48.read_to_end(&mut b48).expect("read 48B");
+
+        assert_eq!(b48.len(), ATTESTATION_KEY_GEN_BUDGET_BYTES);
+        assert_eq!(&b48[..40], &b40[..]);
+        assert_eq!(u32::from_le_bytes(b48[40..44].try_into().unwrap()), 8_333);
+        assert_eq!(b48[44], 2);
+        assert_eq!(b48[45], 1);
+        assert_eq!(&b48[46..48], &[0, 0]);
+        assert!(
+            f48.write(&[0]).is_err(),
+            "48-byte sealed memfd must reject writes"
+        );
+
+        // Out-of-range fields fail closed.
+        for bad in [
+            TargetBudget {
+                target_frame_us: MAX_TARGET_FRAME_US + 1,
+                quality_bias: 1,
+                thermal_headroom_tier: 0,
+            },
+            TargetBudget {
+                target_frame_us: 0,
+                quality_bias: 4,
+                thermal_headroom_tier: 0,
+            },
+            TargetBudget {
+                target_frame_us: 0,
+                quality_bias: 1,
+                thermal_headroom_tier: 4,
+            },
+        ] {
+            assert!(
+                ak.dup_for_native_worker(bad).is_err(),
+                "invalid budget {bad:?} must fail closed"
+            );
+        }
     }
 
     #[test]

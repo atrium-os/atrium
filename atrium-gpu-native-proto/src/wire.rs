@@ -135,6 +135,56 @@ impl TargetBudget {
             thermal_tier,
         })
     }
+
+    /// Encode the 8-byte sealed-memfd tail appended after `(key[32] || key_gen_le[8])`:
+    /// `target_frame_us_le[4] || quality_bias[1] || thermal_tier[1] || reserved[2] = [0, 0]`.
+    pub fn encode_sealed_tail(&self) -> Result<[u8; 8]> {
+        if self.target_frame_us > MAX_TARGET_FRAME_US {
+            return Err(ProtoError::CapExceeded {
+                what: "TargetBudget.target_frame_us",
+                got: u64::from(self.target_frame_us),
+                max: u64::from(MAX_TARGET_FRAME_US),
+            });
+        }
+        let us = self.target_frame_us.to_le_bytes();
+        Ok([
+            us[0],
+            us[1],
+            us[2],
+            us[3],
+            self.quality_bias as u8,
+            self.thermal_tier as u8,
+            0,
+            0,
+        ])
+    }
+
+    /// Decode and strictly validate the 8-byte sealed-memfd tail.
+    /// Fails closed on `target_frame_us > MAX_TARGET_FRAME_US`, invalid enum tags,
+    /// or non-zero reserved bytes.
+    pub fn decode_sealed_tail(bytes: &[u8; 8]) -> Result<Self> {
+        let target_frame_us = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if target_frame_us > MAX_TARGET_FRAME_US {
+            return Err(ProtoError::CapExceeded {
+                what: "TargetBudget.target_frame_us",
+                got: u64::from(target_frame_us),
+                max: u64::from(MAX_TARGET_FRAME_US),
+            });
+        }
+        let quality_bias = QualityBias::from_u8(bytes[4])?;
+        let thermal_tier = ThermalTier::from_u8(bytes[5])?;
+        if bytes[6] != 0 || bytes[7] != 0 {
+            return Err(ProtoError::InvalidTag {
+                what: "TargetBudget.reserved",
+                value: u32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
+            });
+        }
+        Ok(Self {
+            target_frame_us,
+            quality_bias,
+            thermal_tier,
+        })
+    }
 }
 
 /// Buffer usage class matching `ludus-render::device::BufferUse`.

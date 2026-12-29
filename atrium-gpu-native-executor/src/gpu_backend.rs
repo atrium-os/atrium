@@ -548,6 +548,13 @@ impl GpuBackend {
         self.last_scene_us = None;
     }
 
+    /// Apply the broker-supplied initial §5 [`TargetBudget`] from the sealed
+    /// startup memfd (overriding process environment defaults; live ABI v3
+    /// telemetry still refreshes `thermal_tier` on `GetTargetBudget`).
+    pub fn set_target_budget(&mut self, budget: TargetBudget) {
+        self.target_budget = budget;
+    }
+
     /// Return the underlying GPU device fd for `enter_capsicum`.
     pub fn device_fd(&self) -> RawFd {
         // SAFETY: `self.gpu` is non-null and points to the live heap-allocated

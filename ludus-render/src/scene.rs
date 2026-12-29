@@ -407,6 +407,11 @@ pub struct Renderer<D: Device> {
     quality: QualityController,
     /// Last render extent applied via `Device::set_render_scale`.
     last_applied_render_extent: (u32, u32),
+    /// When enabled, `render()` periodically refreshes `Device::target_budget()`
+    /// so live ABI v3 thermal-tier transitions update `QualityController`.
+    live_quality_sync: bool,
+    /// Timestamp of the last `Device::target_budget()` refresh.
+    last_budget_sync: Option<std::time::Instant>,
 }
 
 /// One of the longest frames of a measurement: see [`Renderer::longest`].
@@ -1264,6 +1269,8 @@ impl<D: Device> Renderer<D> {
             compare: None,
             quality: QualityController::new(surface_extent),
             last_applied_render_extent: surface_extent,
+            live_quality_sync: false,
+            last_budget_sync: None,
         })
     }
 
@@ -1278,6 +1285,28 @@ impl<D: Device> Renderer<D> {
         let budget = self.device.target_budget()?;
         self.quality.set_target_budget(budget);
         Some(budget)
+    }
+
+    /// Enable or disable live §5 quality synchronization with [`Device::target_budget`].
+    /// When enabled, immediately syncs once and re-polls every second during `render()`
+    /// so live ABI v3 thermal-tier transitions update [`QualityController`].
+    /// When disabled, locks the controller back to `QualityBias::Fixed` (`100%` scale).
+    pub fn set_live_quality_sync(&mut self, enabled: bool) -> Option<TargetBudget> {
+        self.live_quality_sync = enabled;
+        if enabled {
+            let synced = self.sync_device_target_budget();
+            self.last_budget_sync = Some(std::time::Instant::now());
+            synced
+        } else {
+            self.last_budget_sync = None;
+            self.quality.set_target_budget(TargetBudget::default());
+            None
+        }
+    }
+
+    /// Whether periodic [`Device::target_budget`] synchronization is active.
+    pub fn live_quality_sync(&self) -> bool {
+        self.live_quality_sync
     }
 
     /// Inspect the active [`QualityController`].
@@ -2722,6 +2751,14 @@ impl<D: Device> Renderer<D> {
                 (Some((_, de_scene)), false) => de_scene[0],
                 _ => self.pipeline,
             };
+            if self.live_quality_sync
+                && self
+                    .last_budget_sync
+                    .is_none_or(|ts| ts.elapsed() >= std::time::Duration::from_secs(1))
+            {
+                let _ = self.sync_device_target_budget();
+                self.last_budget_sync = Some(std::time::Instant::now());
+            }
             let decision = self.quality.current_decision();
             let render_extent = (decision.render_width, decision.render_height);
             if render_extent != self.last_applied_render_extent {

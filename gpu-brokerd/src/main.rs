@@ -134,9 +134,11 @@ fn main() {
         });
 
     // 4. Start bounded 16-thread launch pool + portcullis-doors subscriber.
+    let db_root = env_path("GPU_BROKER_DB_ROOT", "/var/db/atrium");
     let launch_pool = Arc::new(LaunchPool::start(
         portcullis_sock.clone(),
         cache_root,
+        db_root,
         Arc::clone(&gpu_mgr),
         Arc::clone(&attestation),
         Arc::clone(&stop),

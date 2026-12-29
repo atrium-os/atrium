@@ -30,8 +30,8 @@ pub use shader::{
     vertex_layout_hash, write_compile_request, write_compile_response, CompileRequest,
     CompileResponse, CompiledShader, DescArrayDecl, DescArrayKind, ShaderAbi, ShaderManifest,
     ShaderRef, ShaderStage, ShaderTarget, VaryingInterp, VertexAttrDesc, ATTESTATION_KEY_BYTES,
-    ATTESTATION_KEY_GEN_BYTES, ATTESTATION_MAC_BYTES, COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION,
-    DEFAULT_MRT_REMAP,
+    ATTESTATION_KEY_GEN_BUDGET_BYTES, ATTESTATION_KEY_GEN_BYTES, ATTESTATION_MAC_BYTES,
+    COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION, DEFAULT_MRT_REMAP,
 };
 pub use shm::{copy_from_shm, copy_from_shm_ptr};
 pub use validator::{SessionValidator, ValidatorConfig};

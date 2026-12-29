@@ -3371,4 +3371,226 @@ fn target_budget_and_dynamic_render_scale_e2e() {
     ));
 }
 
+#[test]
+fn sealed_48b_memfd_delivers_target_budget_enforces_hmac_and_rejects_corrupt_tail() {
+    use atrium_gpu_native_proto::{
+        ATTESTATION_KEY_GEN_BUDGET_BYTES, ERR_HMAC_GENERATION_STALE, MAX_TARGET_FRAME_US,
+    };
+    use std::os::fd::FromRawFd;
+    use std::os::unix::io::OwnedFd;
+
+    let make_sealed_memfd = |payload: &[u8]| -> OwnedFd {
+        // SAFETY: NUL-terminated name with MFD_CLOEXEC | MFD_ALLOW_SEALING.
+        let raw = unsafe {
+            libc::memfd_create(
+                b"atrium-e2e-48b\0".as_ptr().cast(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(raw >= 0, "memfd_create failed");
+        // SAFETY: `raw` is a newly created memfd owned by this scope.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: valid slice pointer and open memfd.
+        let written = unsafe {
+            libc::write(fd.as_raw_fd(), payload.as_ptr().cast(), payload.len())
+        };
+        assert_eq!(written as usize, payload.len());
+        // SAFETY: rewind to byte 0 before sealing.
+        assert_eq!(unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) }, 0);
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        // SAFETY: valid sealable memfd.
+        assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) }, 0);
+        fd
+    };
+
+    let key = [0x42u8; 32];
+    let key_gen: u64 = 99;
+    let expected_budget = TargetBudget {
+        target_frame_us: 8_333,
+        quality_bias: QualityBias::Responsive,
+        thermal_tier: ThermalTier::Warm,
+    };
+    let mut payload48 = [0u8; ATTESTATION_KEY_GEN_BUDGET_BYTES];
+    payload48[..32].copy_from_slice(&key);
+    payload48[32..40].copy_from_slice(&key_gen.to_le_bytes());
+    payload48[40..48].copy_from_slice(&expected_budget.encode_sealed_tail().expect("tail"));
+
+    let memfd = make_sealed_memfd(&payload48);
+    let src_fd = memfd.as_raw_fd();
+    let mut cmd = Command::new(executor_bin());
+    cmd.args(["--backend", "cpu", "--transport", "stdin"])
+        .env("ATRIUM_SHADER_ATTEST_KEY_FD", "5")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: async-signal-safe `dup2`/`fcntl` in `pre_exec` to inherit sealed memfd on fd 5.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(src_fd, 5) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(5, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn executor with 48B sealed memfd");
+    drop(memfd);
+
+    let mut sin = child.stdin.take().unwrap();
+    let mut sout = child.stdout.take().unwrap();
+
+    write_request(
+        &mut sin,
+        &Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: 32,
+            height: 24,
+            flags: 0,
+        },
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    match read_response(&mut sout).unwrap() {
+        Response::Handshake { caps_flags, .. } => {
+            assert_ne!(caps_flags & CAP_DYNAMIC_RENDER_SCALE, 0);
+        }
+        other => panic!("expected Handshake, got {other:?}"),
+    }
+
+    // 1. Sealed TargetBudget delivered cleanly via GetTargetBudget.
+    write_request(&mut sin, &Request::GetTargetBudget).unwrap();
+    sin.flush().unwrap();
+    assert_eq!(
+        read_response(&mut sout).unwrap(),
+        Response::TargetBudget {
+            budget: expected_budget,
+        }
+    );
+
+    // 2. HMAC attestation key + key_gen=99 remain enforced alongside the 48B budget tail:
+    //    valid generation-99 signed shader loads cleanly; generation-100 returns stale error (5) without poisoning.
+    let mut desc_ok = scene_pipeline_desc(
+        ShaderTarget::Gfx1036,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        501,
+    );
+    let sign_ref = |r: &mut ShaderRef, gen: u64| {
+        if let ShaderRef::Compiled(cs) = r {
+            let mut signed = cs.clone();
+            signed.sign_with_gen(&key, gen).expect("sign_with_gen");
+            *r = ShaderRef::CompiledGen {
+                key_gen: gen,
+                shader: signed,
+            };
+        }
+    };
+    sign_ref(&mut desc_ok.vertex, key_gen);
+    if let Some(ref mut f) = desc_ok.fragment {
+        sign_ref(f, key_gen);
+    }
+    write_request(
+        &mut sin,
+        &Request::LoadCompiledPipeline {
+            id: 1,
+            desc: Box::new(desc_ok.clone()),
+        },
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+
+    // Generation-100 shader triggers non-fatal ERR_HMAC_GENERATION_STALE (5).
+    let mut desc_stale = scene_pipeline_desc(
+        ShaderTarget::Gfx1036,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        502,
+    );
+    sign_ref(&mut desc_stale.vertex, key_gen + 1);
+    if let Some(ref mut f) = desc_stale.fragment {
+        sign_ref(f, key_gen + 1);
+    }
+    write_request(
+        &mut sin,
+        &Request::LoadCompiledPipeline {
+            id: 2,
+            desc: Box::new(desc_stale),
+        },
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    match read_response(&mut sout).unwrap() {
+        Response::Error { code, .. } => assert_eq!(code, ERR_HMAC_GENERATION_STALE),
+        other => panic!("expected stale HMAC error, got {other:?}"),
+    }
+
+    // Session stays healthy after stale generation error and shuts down cleanly.
+    write_request(&mut sin, &Request::Shutdown).unwrap();
+    sin.flush().unwrap();
+    assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+    drop(sin);
+    drop(sout);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+
+    // 3. Negative controls: malformed 48B tails or invalid sizes fail closed at startup!
+    let mut bad_bias = payload48.to_vec();
+    bad_bias[44] = 9;
+    let mut bad_thermal = payload48.to_vec();
+    bad_thermal[45] = 7;
+    let mut bad_reserved = payload48.to_vec();
+    bad_reserved[46] = 1;
+    let mut bad_us = payload48.to_vec();
+    bad_us[40..44].copy_from_slice(&(MAX_TARGET_FRAME_US + 1).to_le_bytes());
+    let bad_len = payload48[..44].to_vec();
+
+    for (label, bad_bytes) in [
+        ("bad_bias", bad_bias),
+        ("bad_thermal", bad_thermal),
+        ("bad_reserved", bad_reserved),
+        ("bad_target_frame_us", bad_us),
+        ("bad_length_44", bad_len),
+    ] {
+        let bad_fd = make_sealed_memfd(&bad_bytes);
+        let raw_bad = bad_fd.as_raw_fd();
+        let mut c = Command::new(executor_bin());
+        c.args(["--backend", "cpu", "--transport", "stdin"])
+            .env("ATRIUM_SHADER_ATTEST_KEY_FD", "5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: async-signal-safe `dup2`/`fcntl` in `pre_exec`.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::dup2(raw_bad, 5) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(5, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = c.output().expect("run malformed memfd executor");
+        drop(bad_fd);
+        assert!(
+            !status.status.success(),
+            "{label}: malformed sealed memfd must fail closed at startup (stderr={})",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+}
+
 

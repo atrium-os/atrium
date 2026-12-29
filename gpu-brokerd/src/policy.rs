@@ -198,6 +198,34 @@ pub fn is_valid_app_id(app_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Normalize an app identifier to the FreeBSD jail-name slug produced by
+/// `portcullis-jail` (`sanitize_jaild_char`: ASCII lowercase, non-`[a-z0-9]` -> `'-'`).
+pub fn sanitize_app_id_for_jail(app_id: &str) -> String {
+    app_id
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Extract the canonical app scope slug from a `portcullis-doors` jail name
+/// (e.g. `app-org-atrium-ludus__p-work--run1` -> `Some("org-atrium-ludus")`,
+/// `org.atrium.ludus` -> `Some("org.atrium.ludus")`).
+pub fn app_id_from_jail_name(jail_name: &str) -> Option<&str> {
+    let without_instance = jail_name.split("--").next()?;
+    let without_persona = without_instance.split("__p-").next()?;
+    let stripped = without_persona
+        .strip_prefix("app-")
+        .unwrap_or(without_persona);
+    is_valid_app_id(stripped).then_some(stripped)
+}
+
 /// Parse a Curia `target_smoothness` token into microseconds (`0` = Match Display / VRR).
 pub fn parse_target_smoothness(raw: &str) -> Option<u32> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -233,6 +261,11 @@ pub fn load_user_target_budget(
 
 /// Read `/var/db/atrium/<user>/gpu-policy.toml` and apply any valid per-app
 /// `[apps."<app_id>"]` override (`<= MAX_POLICY_APPS` entries).
+///
+/// Matches exact `[apps."<app_id>"]` first; when `app_id` comes from a
+/// sanitized FreeBSD jail name (`org-atrium-ludus`), falls back to a unique
+/// sanitized match against `[apps."org.atrium.ludus"]` (failing closed to
+/// global policy on ambiguity).
 pub fn load_user_target_budget_for_app(
     db_root: &Path,
     username: &str,
@@ -273,7 +306,22 @@ pub fn load_user_target_budget_for_app(
 
     if let Some(id) = app_id {
         if is_valid_app_id(id) {
-            if let Some(ov) = raw.apps.get(id) {
+            let matched = raw.apps.get(id).or_else(|| {
+                let needle = sanitize_app_id_for_jail(id);
+                let mut iter = raw
+                    .apps
+                    .iter()
+                    .filter(|(k, _)| is_valid_app_id(k) && sanitize_app_id_for_jail(k) == needle)
+                    .map(|(_, v)| v);
+                let first = iter.next()?;
+                if iter.next().is_some() {
+                    // Ambiguous sanitized collision -> fail closed to global policy.
+                    None
+                } else {
+                    Some(first)
+                }
+            });
+            if let Some(ov) = matched {
                 if let Some(us) = ov.target_smoothness.as_deref().and_then(parse_target_smoothness) {
                     target_frame_us = us;
                 }
@@ -562,6 +610,74 @@ quality_bias = "responsive"
         );
         assert_eq!(capped.target_frame_us, 0);
         assert_eq!(capped.quality_bias, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn jail_name_app_id_extraction_and_sanitized_policy_lookup() {
+        assert_eq!(
+            app_id_from_jail_name("app-org-atrium-ludus--0"),
+            Some("org-atrium-ludus")
+        );
+        assert_eq!(
+            app_id_from_jail_name("app-org-atrium-ludus__p-work--run7"),
+            Some("org-atrium-ludus")
+        );
+        assert_eq!(
+            app_id_from_jail_name("org.atrium.cad"),
+            Some("org.atrium.cad")
+        );
+        assert_eq!(app_id_from_jail_name("app-..--0"), None);
+        assert_eq!(app_id_from_jail_name(""), None);
+
+        let base = std::env::temp_dir().join(format!("gpu-brokerd-pol-jail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let user_dir = base.join("alice");
+        fs::create_dir_all(&user_dir).expect("mkdir");
+        fs::write(
+            user_dir.join("gpu-policy.toml"),
+            r#"target_smoothness = "60"
+quality_bias = "balanced"
+
+[apps."org.atrium.Ludus"]
+target_smoothness = "120"
+quality_bias = "responsive"
+
+[apps."org.example.clash"]
+quality_bias = "fixed"
+
+[apps."org-example-clash"]
+quality_bias = "fidelity"
+"#,
+        )
+        .expect("write");
+
+        // Sanitized jail name resolves uniquely to [apps."org.atrium.Ludus"].
+        let slug = app_id_from_jail_name("app-org-atrium-ludus__p-work--run3");
+        let b = load_user_target_budget_for_app(&base, "alice", slug, ThermalTier::Warm);
+        assert_eq!(b.target_frame_us, 8_333);
+        assert_eq!(b.quality_bias, 2);
+        assert_eq!(b.thermal_headroom_tier, ThermalTier::Warm as u8);
+
+        // Exact match wins even when another key shares the same sanitized slug.
+        let exact = load_user_target_budget_for_app(
+            &base,
+            "alice",
+            Some("org.example.clash"),
+            ThermalTier::Nominal,
+        );
+        assert_eq!(exact.quality_bias, 3);
+
+        // Ambiguous sanitized slug (no exact key, two keys sanitize to same slug) fails closed to global.
+        let ambig = load_user_target_budget_for_app(
+            &base,
+            "alice",
+            Some("org_example_clash"),
+            ThermalTier::Nominal,
+        );
+        assert_eq!(ambig.target_frame_us, 16_667);
+        assert_eq!(ambig.quality_bias, 1);
 
         let _ = fs::remove_dir_all(&base);
     }
