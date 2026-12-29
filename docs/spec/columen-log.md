@@ -1,6 +1,6 @@
 # The first service on Columen: a log cell
 
-**Status: proposal, 2026-12-29. Nothing is built, and the choice is not made.** The coordinator asked for a proposal while Shankar is away; Shankar can still name another service. Research track, as all of Columen.
+**Status: proposal, 2026-12-29, reviewed. Nothing is built, and the choice is not made.** The coordinator asked for a proposal while Shankar is away; Shankar can still name another service. Research track, as all of Columen.
 
 **Proposed name:** Acta (the *Acta diurna*, Rome's posted daily record), to be added to [NAMING.md](../NAMING.md) if it is taken. Below it is "the log".
 
@@ -39,9 +39,9 @@ What is there: a kernel, the root task, memory manager, loader, scheduler and su
 
 | who | call | words | answer |
 |---|---|---|---|
-| whoever has the name | `Say` | severity (1 to 4); a code of the cell's own; length; up to 224 bytes | the epoch |
+| whoever has the name | `Say` | severity (1 to 4); a code of the cell's own; how many lines it lost before this one; length; up to 224 bytes | the epoch |
 | who may read | `Read` | an entry; a line's number | the first line from that number on: its number, time, instance, severity, code, length, bytes. Nothing if there is none yet |
-| who may read | `Bounds` | an entry | the number of its oldest line and the next one's; how many were pushed out |
+| who may read | `Bounds` | an entry | the number of its oldest line and the next one's; how many were pushed out; how many its cells said they lost |
 
 - A line's number grows by one within its entry. **A gap is seen:** who asks for line 10 and gets line 14 knows that four are gone. Numbers begin at the epoch times 2^40, so none is used again after a restart.
 - Everything else, a length beyond the limit, an unknown entry or a capability in the message is `Refused` and changes nothing.
@@ -51,16 +51,18 @@ What is there: a kernel, the root task, memory manager, loader, scheduler and su
 
 - **It is a call, on the caller's time.** The log is a passive server: a cell that writes a lot spends its own time on it, also when it breaks its calls off (C-L-4). A `Send` without an answer would run on the log's reserve, which is everybody's, so there is none.
 - **It costs two switches between cells**, some tens of microseconds. A thread with a deadline, such as audio, does not log from its loop: it keeps its lines and says them from another thread, or later. The library says so.
-- **A line is never worth a failure.** The library's `say` returns nothing. The call has a short deadline (20 ms); if it fails, the line is dropped and counted, for the next second no other is tried, and the first line after that says how many were lost. So a service with a dead log runs on nearly as fast as with one.
+- **A line is never worth a failure.** The library's `say` returns nothing. The call has a short deadline (20 ms); if it fails, the line is dropped and counted, for the next second no other is tried, and the first line after that says how many were lost, which `Bounds` adds up for the entry. A cell that never says a line again can't tell of its loss: then the new epoch in the numbers and the supervisor's events (§6) show that the log was away. So a service with a dead log runs on nearly as fast as with one.
 - **Nobody waits long in its queue.** Work for each call is bounded by one line. So whoever floods it delays another by one line for each thread that floods.
 
 ## 5. Who may read
 
 A cell can receive on one endpoint only, so "may write" and "may read" can't be two names. **The right goes into the badge:** an entry's `uses` gets a few bits of rights, which the supervisor puts above the instance's number (bits 44 and up; the number has 44, as at the scheduler). A service sees both and nobody can change them. The supervisor does not know what a service's bits mean.
 
-This is for all services and not just the log, and it touches one thing that is built: what the loader says of a stopped cell's caller (`AT_WORK`) is a badge, so the supervisor must take the number out of it before it looks for whom to blame. A test for it comes first.
+This is for all services and not just the log, and it touches one thing that is built: what the loader says of a stopped cell's caller (`AT_WORK`) is a badge, so the supervisor must take the number out of it before it looks for whom to blame. 
 
-In the plan the only readers are the tests'. Later: the `cell` command.
+**A badge is a type of the runtime** (reviewer): `InstanceBadge`, with `number()`, `entry()` and `rights()`. The supervisor mints through it and services get no other form of it, so no place can take a badge with rights for a number. That holds for the caller in `ReadFaults` and `AT_WORK`, for the entry in the low five bits, for `LEAVE`'s range at the scheduler, for the records of `CutOffs` and `Events`, and for every service that keeps something by badge. A lint or a test of the sources refuses to compare plain numbers of badges in a service. One test: a client with every right set is blamed, counted and kept exactly like one with none.
+
+In the plan the only readers are the tests', and a reader sees every entry. **Before `cell` or any other reader that is no test, the right to read is given for each entry.**
 
 ## 6. What the supervisor knows goes another way
 
@@ -74,7 +76,7 @@ The four cells below the supervisor say nothing either: when one of those stops,
 
 - It starts with nothing it must fetch, so it is there again at once. Its clients lose at most the lines of that moment.
 - **In the first form its rings are gone with it.** That is the wrong thing for a log and is accepted for one step only.
-- **Then: memory that outlives the instance** (supervisor §5b). The loader keeps an account of its own for a cell's number, which `End` leaves alone, and maps its pages into every new instance. They survive a new start of the supervisor as well, since the numbers there stay the same. The store and Arca will want the same.
+- **Then: memory that outlives the instance** (supervisor §5b). The loader keeps an account of its own for a cell's number, which `End` leaves alone, and maps its pages into every new instance. They survive a new start of the supervisor as well, since the numbers there stay the same. The store and Arca will want the same. It comes before any service relies on reading the log after the log's own restart.
 - **What the last instance left is hostile input:** it may have stopped in the middle of a line or after writing anything anywhere. The new one checks each ring, takes what is whole and empties the rest. A ring must not be able to stop the next instance too: it would be given up after the sixth time.
 - The manager maps an account's pages into one address space today. How it is to be another one later is for the note of that step, with the reviewer.
 
@@ -106,14 +108,14 @@ After that the device manager and the first driver, whose note begins with what 
 
 No change of the kernel or its ABI is needed for 1 to 4.
 
-## 12. Questions
+## 12. Questions and answers
 
-**For the reviewer**
+**For the reviewer**, answered on 2026-12-29 (nothing against the note):
 
-- **L1.** Rights above bit 44 of every service's badge (§5): is there anything besides `AT_WORK` that takes a badge for a number?
-- **L2.** The supervisor keeps its own events (§6). Is that better than letting it `Send` to the log without waiting?
-- **L3.** Is it right to accept the loss of the rings in steps 2 to 4 (§7), or should the lasting memory come first?
-- **L4.** A client that stops the log with a line is cut off from it after the third time (supervisor §5a) and is then silent, which is just when one would want to hear it. The events still tell of it. Enough?
+- **L1.** Rights above bit 44 of every service's badge: yes, as a type, see §5.
+- **L2.** The supervisor's own events are better than a `Send`, which would run on the log's reserve and fail just when the events matter.
+- **L3.** The loss of the rings is accepted for steps 2 to 4: the last lines of a *client* that stopped survive already, since its ring is the entry's.
+- **L4.** A client that stops the log is cut off from it like from any service; the events name it. Enough.
 
 **For Shankar**
 
