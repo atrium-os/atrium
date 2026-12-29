@@ -107,6 +107,7 @@ pub use joined::{
 pub use joined::{MOST_STOOD_DOWN, RECORD_FULL, RECORD_ROOM, TLB_SIZE};
 pub use lend::MAX_LEND_DEPTH;
 pub use notify::{Signalled, Waited};
+pub use ready::MOST_PASSED;
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,
     CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, HEADER_BITS,

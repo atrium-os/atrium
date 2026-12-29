@@ -155,6 +155,9 @@ impl<M: Mem> Kernel<M> {
         to.set_sched(&mut self.mem, holder)?;
         to.set_lent(&mut self.mem, lent)?;
         to.set_lent_depth(&mut self.mem, depth)?;
+        let owed = self.time_owes(from)?.max(self.time_owes(to)?);
+        self.set_time_owes(to, owed)?;
+        self.set_time_owes(from, 0)?;
         self.set_sched_flag(to, sched::RESTS, false)?;
         from.set_sched(&mut self.mem, None)?;
         from.set_lent(&mut self.mem, None)?;

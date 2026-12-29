@@ -105,10 +105,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let c = self.obj_mut(caller)?;
         c.sched = None;
         c.timed = s.core;
+        // What the time owes is owed at the caller's level.
+        c.turns_owed = s.turns_owed;
         self.obj_mut(receiver)?.sched = Some((sched, born));
         let o = self.obj_mut(sched)?;
         o.sched = Some((receiver, to.born));
         o.lent = Some(reply);
+        o.turns_owed = 0;
         o.depth = depth;
         let r = self.obj_mut(reply.0)?;
         r.lent = Some((sched, born));
@@ -130,6 +133,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         let (mut at, mut depth, mut found) = (s.lent, s.depth, false);
+        // What this caller's level is owed goes with the time from here
+        // on; the servers cut off had theirs for the same budgets.
+        let mut owed = s.turns_owed;
+        if let Some(caller) = caller {
+            let lent = core::mem::take(&mut self.obj_mut(caller)?.turns_owed);
+            owed = owed.max(lent);
+        }
         for _ in 0..MAX_LEND_DEPTH {
             let Some((top, stamp)) = at else {
                 break;
@@ -137,6 +147,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let t = *self.obj(top)?;
             if t.kind != Some(Kind::Reply) || t.born != stamp || t.lent != Some((sched, born)) {
                 return Err(Error::Internal);
+            }
+            if let Some((held, _)) = t.holds {
+                self.obj_mut(held)?.turns_owed = 0;
             }
             let x = self.obj_mut(top)?;
             x.lent = None;
@@ -162,6 +175,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         o.sched = None;
         o.lent = at;
         o.depth = depth;
+        o.turns_owed = owed;
         // A holder left with work and no time goes on on its
         // reserve, if it has one.
         if let Some((holder, _)) = s.sched {

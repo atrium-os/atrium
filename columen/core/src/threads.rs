@@ -647,6 +647,7 @@ impl<M: Mem> Kernel<M> {
         // Time without an end, or none: no budget, no period, and
         // on no timer.
         self.unslice(s)?;
+        self.set_time_owes(s, 0)?;
         s.set_time(&mut self.mem, time)?;
         if let Some(t) = s.sched(&self.mem, self.keys)? {
             self.requeue(t)?;

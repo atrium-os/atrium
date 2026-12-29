@@ -121,7 +121,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         o.lent = f.lent;
         o.depth = f.depth;
         o.rests = false;
+        o.turns_owed = o.turns_owed.max(f.turns_owed);
         let o = self.obj_mut(from)?;
+        o.turns_owed = 0;
         o.sched = None;
         o.lent = None;
         o.depth = 0;

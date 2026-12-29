@@ -7429,17 +7429,23 @@ line above. In the model's clock, a caller through two servers beside two that c
 338, calls of 45 counts 372, of 80 counts 506, of 160 counts 673, that is m of m + 2 for a call of m slices. A machine whose calls are slow has slices end inside calls more often.
 
 **Fix (kernel spec §8.3 point 7):** the mark is a count, `turns_owed`: one for each budget that ends while others of the caller's level wait on
-its core, and one at least. Joining the tail gives up one; the rest are given up at the front of the queue (`passes`), at most
-`MOST_STOOD_DOWN` in one look. The same calls now give 338, 339, 342 and 351, and the difference is less than a call and a slice at the end, which does not grow.
+its core, and one at least. The same calls now give 338, 339, 342 and 351, and the difference is less than a call and a slice at the end, which does not grow.
 
 - **Tests:** `a_call_of_several_slices_gives_up_as_many_turns` (calls of 3, 45, 80 and 160 counts, servers above the caller and at its level, by calls and
   by traps, with and without the kernel's part of a switch), `slices_that_end_while_nobody_waits_are_no_turns_to_give_up` and
-  `several_that_owe_turns_go_alike_in_both` (all three call, and have other levels and budgets, are stopped and started as they owe). In every
-  walk what each thread owes is compared after every step.
-- **Plants:** 8 of 8 in the kernel noticed: what a caller further back of the same level owes not taken off, passing over with no bound, a slice counted that
-  ended as the first other came, joining the tail not counted as one, counted whether anybody waits or not, one mark in place of a count, what is owed kept after a stop, and counted
-  at the server's own level too.
-- **Left:** more than 255 slices in one call are not counted, and a thread that another one stops and starts owes nothing.
+  `several_that_owe_turns_go_alike_in_both` (all three call, and have other levels and budgets, are stopped and started as they owe; or the caller has a pair). In every
+  walk what each thread and each context owes is compared after every step.
+
+**C-SC-20 (Medium, by the review of 9c6562cdc): the first version of that count was the thread's, and a program could wipe it** by stopping and starting its own
+thread, or by taking its time and giving it back. It is the context's now, like debt. Moving it was not enough: joining the tail took one off, so each stop and
+start shed one without anybody having gone before (a caller had 880 beside 720 and 720 with calls just over a slice). Found by the test for the finding, which stops and starts the
+caller, or takes and gives back its time, after every answer; a turn is given up only at the front of the queue now. The second point of the
+review: with everybody owing, looks went round with nothing running. Now all give up alike and one runs in that look, for up to 8 threads.
+
+- **Plants:** 12 of 12 in the kernel noticed for the two together: what a caller further back of the same level owes not taken off, a slice counted that
+  ended as the first other came, a turn given up by joining, counted whether anybody waits or not, one mark in place of a count, counted
+  at the server's own level too, wiped by `Unbind`, not brought back by the answer, left with a server that was cut off, lost as the pair goes over, no common part taken off, and one too few given up at the front.
+- **Left:** more than 255 slices in one call are not counted, and time that is moved to another core takes what it owes along.
 
 ### The sweep of the checking build (C-D10, 2026-12-28)
 
@@ -7469,6 +7475,8 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
   that core has yet to answer, and each of the four kinds is taken from its record in the walks and noticed. The first boot found a mistake in the new reading of headers that no walk has a case of: the root CNode lies on a slot's
   size and not on its own.
 - **Debt:** the sweep asks that a context owes no more than was run on it, and the walks that no step adds more to the debt than it ran.
+- **A thread part of the way through its destruction** may have its registers on a core for as long as a slot still has it. Its last capability goes only
+  with a record that names it, which the sweep asks for from then on; the plant (registers alone are no reason to name it) is noticed by four tests.
 - **Owed:** worlds in which programs run freely.
 - **Left:** a fault that needs cores to contend
   may hide behind the time a sweep takes.

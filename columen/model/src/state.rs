@@ -639,8 +639,10 @@ pub(crate) struct Obj {
     /// The counts run past its budgets that nobody owes.
     pub(crate) forgiven: u64,
     pub(crate) emptied: u64,
-    /// Thread: how many turns of its level it has yet to give up, for
-    /// budgets that ended while it waited in a call with that time.
+    /// SchedContext: how many turns of its level whoever has it has yet
+    /// to give up, for budgets that ended while it was lent. Thread, as a caller that
+    /// waits with the time it lent: how many that time will owe when
+    /// it comes back.
     pub(crate) turns_owed: u8,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the

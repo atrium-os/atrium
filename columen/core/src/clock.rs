@@ -603,7 +603,7 @@ impl<M: Mem> Kernel<M> {
         self.mem.load(s.sched_word(&self.mem, n)?)
     }
 
-    fn sched_store(&mut self, s: Header, n: u64, to: u64) -> Result<(), Fault> {
+    pub(crate) fn sched_store(&mut self, s: Header, n: u64, to: u64) -> Result<(), Fault> {
         let at = s.sched_word(&self.mem, n)?;
         self.mem.store(at, to)
     }
@@ -1110,13 +1110,13 @@ impl<M: Mem> Kernel<M> {
                 if Some(level) == behind {
                     return Ok(());
                 }
-                let owed = k.turns_owed(caller)?;
+                let owed = k.turns_lent(caller)?;
                 let more = if k.waited_at(core, level)? {
                     owed.saturating_add(1)
                 } else {
                     owed.max(1)
                 };
-                k.set_turns_owed(caller, more)
+                k.set_turns_lent(caller, more)
             })?;
         }
         let word = self.sched_load(s, sched::RANK)?;

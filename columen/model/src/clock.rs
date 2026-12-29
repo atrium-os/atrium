@@ -560,12 +560,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(true)
     }
 
-    /// How many turns of its level the thread has yet to give up. For
-    /// checkers.
+    /// How many turns of its level the thread has yet to give up, or, as
+    /// a caller that lent its time, will have. For checkers.
     #[must_use]
     pub fn turns_owed(&self, thread: ObjId) -> u8 {
-        let o = self.objs.get(usize::from(thread.0));
-        o.map_or(0, |o| o.turns_owed)
+        let of = |id: ObjId| self.objs.get(usize::from(id.0)).map_or(0, |o| o.turns_owed);
+        let time = self.sched_of(thread);
+        time.map_or(0, of).max(of(thread))
     }
 
     /// A budget came to its end: whoever waits in a call with that time

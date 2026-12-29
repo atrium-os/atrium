@@ -742,6 +742,7 @@ impl<M: Mem> Kernel<M> {
         hw.deliver(&self.mem, core, next.me.head, Ok(badge));
         next.me.head.set_message(&mut self.mem, None)?;
         self.turn = None;
+        self.waited = None;
         self.entry = self.entry.checked_add(1).ok_or(Fault::BadAddress(0))?;
         let ends = match next.counted {
             Some(_) => Some(
