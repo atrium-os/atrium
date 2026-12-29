@@ -139,6 +139,26 @@ fn a_core_takes_the_head_of_its_queue_and_a_yield_goes_to_the_tail() {
     m.check().unwrap();
 }
 
+/// A thread that was stopped or lost its time before its trap has not
+/// yielded, as it has made no call: it leaves the core for having been
+/// stopped, and the core takes the next (review finding C-FW-1).
+#[test]
+fn a_thread_that_was_stopped_yields_nothing() {
+    let sched = root(TIME_A);
+    for stops in [Call::Suspend { thread: root(A) }, Call::Unbind { sched }] {
+        let mut m = started(JoinRules::SPEC);
+        let [a, b, _] = ids(m.caps());
+        assert_eq!(m.running(0), Some(a));
+        call(&mut m, 1, stops);
+        assert_eq!(m.running(0), Some(a), "it runs until it is told");
+        let went = step(&mut m, JoinStep::Yield { core: 0 });
+        assert_eq!(went, JoinOutcome::Fault, "{stops:?}");
+        assert_eq!(m.running(0), Some(b));
+        assert_eq!(m.caps().queued_on(a), None);
+        m.check().unwrap();
+    }
+}
+
 /// A thread that waits leaves its core, which takes the next; with
 /// none the core sets its idle word and halts. A signal from another
 /// core puts the waiter in its queue and tells the core, which wakes

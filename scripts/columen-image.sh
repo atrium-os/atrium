@@ -191,6 +191,15 @@ closes=$(objdump -d --no-show-raw-insn "$KERNEL" | grep -cE '[[:space:]]clac[[:s
 if [ "$opens" != 0 ] || [ "$closes" != 1 ]; then
     echo "the kernel at $KERNEL opens program memory to itself $opens times and closes it $closes times, not 0 and 1" >&2; exit 1
 fi
+# There is one way out to a program, and it is IRET: the frame is what
+# registers::leave made, so the next instruction in it is one the
+# processor takes (review finding C-FW-2). SYSRET with one it does not
+# take faults on Intel in the kernel, on the program's stack.
+ways=$(objdump -d --no-show-raw-insn "$KERNEL" | grep -cE '[[:space:]]iretq?[[:space:]]*$' || true)
+others=$(objdump -d --no-show-raw-insn "$KERNEL" | grep -cE '[[:space:]]sys(ret|exit)[a-z]*[[:space:]]*$' || true)
+if [ "$ways" != 1 ] || [ "$others" != 0 ]; then
+    echo "the kernel at $KERNEL has $ways returns to a program and $others fast ones, not 1 and 0" >&2; exit 1
+fi
 # A test image and a smoke image each say so in their own words, and
 # no other image has them: a kernel that makes faults on purpose or
 # runs without features must not be taken for the kernel.
