@@ -330,6 +330,42 @@ pub fn rdna4_isa_cache_stats() -> crate::tier3_common::isa_cache::CacheStats {
     crate::tier3_rdna4::isa_cache::stats()
 }
 
+/// Log the incremental delta in RDNA4 ISA cache counters since the last log
+/// emission. Summing all `isa-cache:` lines emitted by a worker equals its
+/// exact cumulative `CacheStats` without double-counting, while ensuring
+/// telemetry lands immediately even if the jail is torn down before EOF.
+/// When `force_if_unlogged` is true and no line has been logged yet in this
+/// process, emits a single all-zero summary line.
+pub fn log_rdna4_isa_cache_delta(force_if_unlogged: bool) {
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<(crate::tier3_common::isa_cache::CacheStats, bool)>> =
+        OnceLock::new();
+    let cur = rdna4_isa_cache_stats();
+    let lock = STATE.get_or_init(|| {
+        Mutex::new((crate::tier3_common::isa_cache::CacheStats::default(), false))
+    });
+    let Ok(mut guard) = lock.lock() else { return };
+    let (prev, logged_any) = &mut *guard;
+    if cur == *prev {
+        if force_if_unlogged && !*logged_any {
+            *logged_any = true;
+            log::info!("isa-cache: hits_mem=0 hits_disk=0 misses=0 compiles=0 rejects=0 stores=0");
+        }
+        return;
+    }
+    let d_mem = cur.mem_hits.saturating_sub(prev.mem_hits);
+    let d_disk = cur.disk_hits.saturating_sub(prev.disk_hits);
+    let d_miss = cur.misses.saturating_sub(prev.misses);
+    let d_comp = cur.compiles.saturating_sub(prev.compiles);
+    let d_rej = cur.rejects.saturating_sub(prev.rejects);
+    let d_store = cur.stores.saturating_sub(prev.stores);
+    *prev = cur;
+    *logged_any = true;
+    log::info!(
+        "isa-cache: hits_mem={d_mem} hits_disk={d_disk} misses={d_miss} compiles={d_comp} rejects={d_rej} stores={d_store}",
+    );
+}
+
 /// Derive a stable canonical application scope from a door's `jail` name.
 ///
 /// Strips ephemeral per-launch suffixes on one-shot worker jails
