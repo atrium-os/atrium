@@ -316,7 +316,9 @@ who checks what. This note settles those. It is built model first.
   writes only the instruction pointer: `SYSCALL` has already put the trapping return
   address in RCX and the flags in R11, which is what the personality library needs,
   and no other register is touched. arm64 needs a place for the return address
-  (`SVC` overwrites no register) and is decided with the arm64 layer.
+  (`SVC` overwrites no register) and is decided with the arm64 layer. *As built (2026-12-29):* `dispatched` in
+  `kernel/src/call.rs`, after the core has judged the trap and the thread still runs; the way back is `IRETQ`, which
+  restores all registers (`SYSRET` would not: it takes the address and the flags from RCX and R11).
 - **No other way in.** A `SYSCALL` made in 32-bit mode enters at another address
   (`CSTAR`), which is a stub that raises the fault; the kernel's descriptor table has
   no 32-bit user code segment, so no thread gets there by a far jump either.
@@ -3197,7 +3199,7 @@ or the error's number. A call that takes something away has answered only when
 `retire` says every core has forgotten it; until other cores are started (H4)
 the running core answers for them, since a core that never ran has nothing to
 forget. What this kernel does not do yet stops the machine with a name
-(`Went::Unbuilt`: trap dispatch, an answer for a thread whose registers left the
+(`Went::Unbuilt`: an answer for a thread whose registers left the
 core, a record nobody answers) instead of going on as if it had.
 
 **What is read so far.** The traps `Call` on an object and `Yield`; the methods

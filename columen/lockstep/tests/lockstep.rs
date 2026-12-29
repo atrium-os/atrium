@@ -9226,24 +9226,51 @@ impl World {
             Err(JoinError::NotEnabled) => return None,
             Err(e) => panic!("{e:?} from a trap"),
         };
-        let mut judged = None;
-        let ran = self
-            .kernel
-            .run(core as u32, &mut cored.hw, |k: &mut K| {
-                judged = Some(k.judge_trap(at, 2)?);
-                Ok(CP::Done)
-            })
-            .unwrap();
-        use columen_core::Trapped;
-        let k = match (ran, judged) {
-            (Ran::Stopped, None) => JoinOutcome::Fault,
-            (Ran::Done, Some(Trapped::Call)) => JoinOutcome::TrapCall,
-            (Ran::Done, Some(Trapped::Dispatch(entry))) => {
-                assert_eq!(entry, base + u64::from(TRAP_ENTRY));
-                JoinOutcome::TrapDispatch
+        // Through the kernel's own trap code, with a number that is
+        // no trap's, so that a trap from the page makes no call. All
+        // its registers are the thread's when it goes on at the
+        // entry, but for where it goes on.
+        const NO_TRAP: u64 = 0xdead;
+        let mut r = columen_hal::registers::Registers {
+            general: core::array::from_fn(|n| 0x1111 * (n as u64 + 1)),
+            instruction: at + 2,
+            flags: 2,
+            fs_base: 0x7000,
+            gs_base: 0x8000,
+        };
+        r.general[usize::from(columen_abi::x86_64::TRAP.raw())] = NO_TRAP;
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+        let went = columen_kernel::call::entered(
+            &mut self.kernel,
+            &mut cored.hw,
+            core as u32,
+            CORES as u32,
+            columen_kernel::trap::Entry::Call,
+            |_, _| false,
+        )
+        .unwrap();
+        cored.hw.entering = core;
+        let left = cored.hw.under.as_mut().unwrap().machines[core]
+            .registers_mut()
+            .copied();
+        use columen_kernel::call::{Went, Why};
+        // A fault is reported next, and the core settles with that
+        // (the walks with faults have it). Here nothing follows.
+        if matches!(went, Went::Fault(_)) {
+            self.kernel.settle_core(core as u32, &mut cored.hw).unwrap();
+        }
+        let there = |instruction| Some(columen_hal::registers::Registers { instruction, ..r });
+        let entry = base + u64::from(TRAP_ENTRY);
+        let k = match went {
+            Went::Fault(Why::NoSuchTrap(NO_TRAP)) if left == there(at + 2) => JoinOutcome::TrapCall,
+            Went::Fault(Why::TrapOutsideTrapPage) if left == there(at + 2) => {
+                JoinOutcome::TrapFault
             }
-            (Ran::Done, Some(Trapped::Fault)) => JoinOutcome::TrapFault,
-            other => panic!("{other:?} from a trap"),
+            Went::Back if left == there(entry) => JoinOutcome::TrapDispatch,
+            Went::Back | Went::Idle if left.is_none() || left == there(at) => JoinOutcome::Fault,
+            other => panic!("{other:?} from a trap, with {left:x?} of {r:x?}"),
         };
         cored.say(format!("core {core} traps at {at:#x}: {m:?}"));
         assert_eq!(m, k, "core {core} traps at {at:#x} (page {page:?})");

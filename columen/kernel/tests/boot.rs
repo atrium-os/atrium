@@ -2584,7 +2584,7 @@ mod first_cell {
     fn a_page_of_trap_stubs_has_the_entry_the_call_gave_it() {
         use columen_abi::Access;
         const AT: u64 = 0x40_0000;
-        for entry in [None, Some(0x7c0)] {
+        for entry in [None, Some(0xfc0)] {
             let mut w = runs();
             let (untyped, thread) = (w.cell.from, w.thread_slot());
             let grant = w.b.told.controls[2];
@@ -2609,6 +2609,13 @@ mod first_cell {
                 let made = w.call(space, Method::AddressSpaceMapTable, &words);
                 assert_eq!(made, 0, "level {level}");
             }
+            // A page that can still be written is no trap page, with an
+            // entry or without: its code is not the cell's to change.
+            let stubs = [root(page), entry.map_or(u64::MAX, u64::from)];
+            assert_eq!(
+                w.call(space, Method::AddressSpaceSetTrapPage, &stubs),
+                error(Error::NotSealed)
+            );
             let run = AT | u64::from(Access::Exec.raw());
             for (on, method, words) in [
                 (page, Method::FrameSeal, vec![]),
@@ -2633,13 +2640,38 @@ mod first_cell {
             let yields = [(TRAP, Trap::Yield.raw())];
             let (went, _) = w.enter(Entry::Call, AT + 2, &yields, |_| panic!());
             assert_eq!(went, Went::Back);
-            // Where the page of the space it came from was.
-            let outside = match entry {
-                None => Went::Fault(Faulted::TrapOutsideTrapPage),
-                Some(_) => Went::Unbuilt("trap dispatch"),
-            };
-            let (went, _) = w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
-            assert_eq!(went, outside);
+            // From where the page of the space it came from was. A
+            // program of another system names its calls as it likes:
+            // the number is none of the kernel's business there, and
+            // every register is the entry's to read, among them the
+            // address after the trap and the flags, which the
+            // processor put in `rcx` and `r11`.
+            for number in [Trap::Yield.raw(), Trap::Call.raw(), 39, u64::MAX] {
+                let all: Vec<_> = (0..16u8)
+                    .map(|n| {
+                        (
+                            columen_abi::x86_64::Register::from_raw(n).unwrap(),
+                            0x1_0101 * u64::from(n),
+                        )
+                    })
+                    .chain([(TRAP, number)])
+                    .collect();
+                let (went, left) = w.enter(Entry::Call, CALL_FROM, &all, |_| panic!());
+                let mut general: [u64; 16] = core::array::from_fn(|n| 0x1_0101 * n as u64);
+                general[usize::from(TRAP.raw())] = number;
+                let (outside, instruction) = match entry {
+                    None => (Went::Fault(Faulted::TrapOutsideTrapPage), CALL_FROM),
+                    Some(offset) => (Went::Back, AT | u64::from(offset)),
+                };
+                assert_eq!(went, outside, "{number:#x}");
+                let left = left.unwrap();
+                assert_eq!((left.general, left.instruction), (general, instruction));
+            }
+            // What the entry does from there is a call like any
+            // other, if it makes it from the page.
+            let from = AT + u64::from(entry.unwrap_or(0)) + 9;
+            let (went, _) = w.enter(Entry::Call, from, &yields, |_| panic!());
+            assert_eq!(went, Went::Back);
         }
     }
 
