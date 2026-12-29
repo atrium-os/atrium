@@ -1510,7 +1510,9 @@ server anew has to know whom to cut off, and the server is no witness: it has ju
    - **whether it has answered**: set when the caller of that message is answered, by whatever thread, and by no answer to an earlier one. What the thread does from there on is its own doing, though it still says for whom it was called. A `Send` has no answer.
 2. **The number** is a word of a SchedContext that `SchedControl.SetNumber` sets, with the write right on both, at any time and whatever the context is bound to. It is not the badge: badges are minted by whoever
    owns an endpoint, so an app could mint another's on an endpoint of its own, call itself through it and work "for" whom it likes. No app can make time or number it. *Own* time is the
-   context a thread is bound to, or else its reserve; time that was lent to it is not its own, so a server is never taken for a caller that has no number. Of a pair (§8.4) it is the one the thread is on: both should have the number.
+   context a thread is bound to, or else its reserve; time that was lent to it is not its own, so a server is never taken for a caller that has no number. A pair (§8.4) has one number:
+   the second takes the first's as they are linked, and setting either's sets both. It may be set while the time is bound or lent, unlike what ties contexts together: a reserve is numbered anew when its cell starts again, and
+   nobody is blamed for another by it, since a message says the number its maker's time had when it was taken.
    Who called can be the badge, since it is one given out for an endpoint the receiver was told to serve.
 3. **Why not by the time a thread runs on.** A client would escape that: it sends the bad request with a short deadline, its time goes back before the fault, and the server fails on its
    reserve, for nobody (§6.2e). A one-way message, and a server with time of its own, would name nobody either.

@@ -20844,6 +20844,7 @@ fn pairs_step(w: &mut World, rng: &mut Rng) -> bool {
     let on = w.model.now() as u8 % CORES as u8;
     let op = match rng.below(20) {
         0 => Op::SetSecond(control, first, None),
+        1 if small < 3 => Op::SetNumber(control, second, w.model.now()),
         1..=4 => Op::SetSecond(control, first, Some(second)),
         5..=7 => Op::ConfigureBudget(control, first, words.0, words.1, on),
         8..=10 => Op::ConfigureBudget(control, second, words.0, words.1, on),

@@ -560,7 +560,8 @@ numbered! {
         /// says for whom a thread worked. The number is the
         /// holder's own: the kernel reads nothing in it. It stays
         /// until it is set again, whatever becomes of the binding.
-        /// The two of a pair have each their own.
+        /// The two of a pair have one number: setting either's sets
+        /// both, and the second takes the first's as they are linked.
         SchedControlSetNumber = 0x2604, "SetNumber";
     }
 }

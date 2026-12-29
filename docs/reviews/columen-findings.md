@@ -7524,4 +7524,6 @@ The supervisor starts a server again that failed and has to know whose request d
 - **Whether it has answered** (the reviewer's addition): a server that fails between its answer and its next receive fails for itself, and its last caller, chatty and honest, must not be cut off for it.
 - **Tests:** `a_server_is_known_to_work_for_whoever_asked_first`, `a_server_is_known_to_have_answered`; the words of every thread and the number of every context are compared after each step of all walks, and the walks with time
   give three contexts of four a number.
-- **The sweep** can't judge either: they say nothing of anything else (core spec §4w).
+- **The sweep** can't judge either: they say nothing of anything else (core spec §4w), but for a pair of contexts, below.
+- **The review (2026-12-29)** closed the kernel's side and had three Lows. *One number for a pair:* the kernel sees to it now, `SetSecond` gives the second the first's and `SetNumber` sets both; the model and the sweep ask it.
+  *A number set while the time is lent or bound:* allowed, with the reason in kernel spec §4.3c: a reserve is numbered anew while it is its thread's, and a message keeps the number it was taken with. *What of the short path only directed tests reach* is written in its section of the core spec, on the branch with it.
