@@ -450,12 +450,16 @@ impl<M: Mem> Kernel<M> {
                 // Let go with no answer (an answer has cleared the
                 // name first): the thread that took this caller is
                 // given the hint to ask.
-                if let Some(taker) = reply.taker(&self.mem)? {
+                let taker = reply.taker(&self.mem)?;
+                // By the caller's doing, not by a server that has
+                // given its Reply object away.
+                let cut = taker.is_some() && reply.caps(&self.mem)? != 0;
+                if let Some(taker) = taker {
                     reply.set_taker(&mut self.mem, None)?;
                     self.hint(taker)?;
                 }
                 // The time it lent comes back with it.
-                self.unlend(reply, Some(t))?;
+                self.unlend(reply, Some(t), cut)?;
             }
             Waiting::Notified(notification) => notification.set_waiter(&mut self.mem, None)?,
         }
@@ -602,6 +606,8 @@ impl<M: Mem> Kernel<M> {
         receiver.set_answer(&mut self.mem, Some(Ok(bits)))?;
         receiver.set_message(&mut self.mem, Some(Message::NOTIFIED))?;
         self.set_heard(receiver, true)?;
+        // Whatever it went on with is behind it.
+        self.set_cut_for(receiver, None)?;
         Ok(true)
     }
 
@@ -1386,6 +1392,11 @@ impl<M: Mem> Kernel<M> {
                     let met = (caller, receiver);
                     self.held_for_answer(met, held, theirs, &names.into, names.accept)?;
                     self.lend(caller, receiver, held)?;
+                    // Both on reserves: the work goes on for the
+                    // time the caller's was cut from.
+                    let goes_on = self.on_reserve(caller)? && self.on_reserve(receiver)?;
+                    let owner = if goes_on { self.cut_for(caller)? } else { None };
+                    self.set_cut_for(receiver, owner)?;
                     self.set_fault_wait(caller, fault)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
                     self.set_heard(receiver, false)?;
@@ -1441,6 +1452,7 @@ impl<M: Mem> Kernel<M> {
         self.give_up(receiver)?;
         // A thread that waits to receive has no need of its reserve.
         self.reserve_rests(receiver)?;
+        self.set_cut_for(receiver, None)?;
         // As for a caller: the model's place in line.
         self.stamp()?;
         self.enqueue(endpoint, receiver, true)?;

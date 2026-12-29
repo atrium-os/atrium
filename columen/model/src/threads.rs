@@ -106,8 +106,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         // A thread and its reserve let go of each other.
         if let Some((other, _)) = self.obj(id)?.reserve {
-            self.obj_mut(other)?.reserve = None;
-            self.obj_mut(id)?.reserve = None;
+            for one in [other, id] {
+                let o = self.obj_mut(one)?;
+                o.reserve = None;
+                o.cut_for = None;
+            }
         }
         let o = *self.obj(id)?;
         let thread = match o.kind {
@@ -736,6 +739,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.left = 0;
         s.whole = 0;
         s.owes = 0;
+        s.cut_left = 0;
         s.turns_owed = 0;
         s.period = None;
         s.ended = 0;

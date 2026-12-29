@@ -146,6 +146,17 @@ pub struct PipelineDesc<'a> {
     /// written where that stage does not discard. It takes texture
     /// coordinates, may take rows or a skin, and is nothing else.
     pub cut: bool,
+    /// A scene depth-only pre-pass pipeline: reverse-Z (`CompareOp::GREATER`,
+    /// depth write enabled, 0 colour attachments, cleared to `0.0`). Never
+    /// treated as a shadow pipeline even when `fragment` is `None`. May carry
+    /// a fragment stage only with `cut: true` for cut-out alpha discard.
+    /// Must not be combined with `depth_equal`, `show`, `own`, or `blend.is_some()`.
+    pub depth_only: bool,
+    /// A scene colour-pass pipeline executed after a depth pre-pass:
+    /// `CompareOp::EQUAL`, `depth_write_enable = false`, `depth_test_enable = true`.
+    /// Must not be combined with `depth_only`, shadow (`fragment.is_none() || cut`),
+    /// `show`, or `blend.is_some()`.
+    pub depth_equal: bool,
 }
 
 /// How a blending pipeline's colour joins the colour already drawn.
@@ -215,6 +226,14 @@ pub struct Pass<'a> {
     /// holds, sampled as depth at set 0 bindings 8 and 9; each must have
     /// been drawn into. `None` reads `shadow`, and so for a shadow pass.
     pub far_shadows: [Option<TargetId>; 2],
+    /// Optional opaque/cut-out draws to populate the scene depth buffer
+    /// before `draws`. When non-empty, executes a reverse-Z depth-only
+    /// pre-pass (`CLEAR` depth to `0.0`, `STORE`), inserts a
+    /// `LATE_FRAGMENT_TESTS -> EARLY_FRAGMENT_TESTS` barrier, and runs
+    /// `draws` with `LOAD_OP_LOAD` on depth. When empty (`&[]`), runs
+    /// standard forward rendering. Must be empty on shadow passes, and every
+    /// draw must name a `depth_only` pipeline.
+    pub depth_prepass: &'a [Draw],
 }
 
 /// A scene pass's lights, for its stages at set 0.
@@ -301,6 +320,22 @@ pub trait Device {
     fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         None
     }
+    /// Hardware GPU pass durations in microseconds timed since
+    /// [`Device::time_parts`]; `None` if nothing is timed or the device
+    /// does not support hardware timestamp queries (`valid_bits == 0`).
+    fn gpu_parts(&self) -> Option<GpuParts> {
+        None
+    }
+    /// Hardware GPU timestamp counter metadata, if supported by this device.
+    fn gpu_timestamp_info(&self) -> Option<GpuTimestampInfo> {
+        None
+    }
+    /// Positive-control calibration comparing hardware GPU timestamp deltas
+    /// against host `CLOCK_MONOTONIC` (`Instant`), updating and returning
+    /// [`GpuTimestampInfo::calibration_ratio`] when timestamps are supported.
+    fn calibrate_gpu_timestamps(&mut self) -> Result<Option<GpuTimestampInfo>> {
+        Ok(self.gpu_timestamp_info())
+    }
     /// Make now what passes would draw with `pipelines`: shadow passes
     /// with a shadow pipeline, scene passes with any other, in frames that
     /// show themselves by a draw of their own (`showing`) or not. A
@@ -336,4 +371,22 @@ pub enum Readback {
     Check,
     /// Only the frame as it is shown, 8 bits a channel.
     Shown,
+}
+
+/// Hardware GPU timestamp counter metadata reported by a [`Device`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuTimestampInfo {
+    pub valid_bits: u32,
+    pub period_ns: f32,
+    /// Ratio `(gpu_delta_ns / cpu_monotonic_delta_ns)` from positive-control calibration, if measured.
+    pub calibration_ratio: Option<f64>,
+}
+
+/// Hardware GPU pass durations in microseconds: `(count, [p10, median, p90])`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuParts {
+    pub shadow: (usize, [u64; 3]),
+    pub depth_prepass: (usize, [u64; 3]),
+    pub scene_colour: (usize, [u64; 3]),
+    pub show: (usize, [u64; 3]),
 }

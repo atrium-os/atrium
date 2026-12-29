@@ -2776,6 +2776,8 @@ fn a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coo
         finish: false,
         cut: true,
         show: false,
+        depth_only: false,
+        depth_equal: false,
     };
     let refused = |device: &mut dyn Device, desc: &PipelineDesc<'_>| match device.create_pipeline(desc) {
         Err(ludus_render::device::Error::Invalid(why)) => why,

@@ -638,6 +638,7 @@ never repeats, so an object made later in the same place is not the one named.
 | A mapping of a frame, by a processor or a device | Goes with the capability it was made through |
 | A page table installed in an outside space | Comes out of it; what was mapped through it is mapped no more |
 | Whoever took the caller a Reply object holds | Stamp, compared before the hint is written (§6.2d) |
+| The time a server's reserve goes on for (§6.2e), in its thread and in a core's block | Stamp, compared at each charge: nobody owes |
 | A DMA domain with a device behind it | The device is attached to nothing and blocked |
 | A thread of other memory whose root CNode is of the range | Its zombie is set aside in its own memory (§3.3) and holds nothing of the range |
 
@@ -2583,7 +2584,7 @@ both, and it needs no message.
   is the bounded inversion of §6.2 (one request), now at a slower rate chosen
   by the supervisor: per dead request, at most its remaining work at the
   reserve's rate. A client that cuts every call short can so hold all clients
-  to about the reserve's rate (review finding C-L-4, Medium, open). A server
+  to about the reserve's rate (review finding C-L-4; who pays for that is §6.2e). A server
   that must drop a dead request at once needs to be told; the timeout message
   of §6.2, or a signal it can poll, would do that and is left for a later
   step, since nothing stays dead without it. Until then a passive server is
@@ -2760,6 +2761,30 @@ new.
   No new call and no change in the traps. Tests and planted faults are in
   the findings register (C-IPC-7). Not built: a root image case; the word is
   kernel logic with no processor behaviour of its own.
+
+#### 6.2e What a cut call costs a reserve is owed by the time it was cut from (as built 2026-12-29)
+
+Findings C-L-4 and C-SC-18. A caller that breaks its call off (its deadline, a `Suspend`, the end of its thread, its time called back) has its time back at
+once, and the server finishes the request on its reserve (§6.2b). Nobody paid for that: a program that broke off
+every call had up to six tenths of its own time on top, from the reserves of servers that others need. Now it owes that time.
+
+1. **Who is marked.** When a Reply object lets its caller go **with no answer**, the context lent through it comes back. Every server that loses
+   it there, the one that had it and those in between that wait for a server further on, is marked with that context, by address
+   and birth stamp. No link is kept: the context may go at any time, and then nobody owes. Only a server with a reserve is marked, and only where both the
+   reserve and the context have a budget. An answer marks nobody, and neither does the end of the Reply object itself: a server that gives it away with a caller in it does that of its own accord.
+2. **What is owed.** What a marked server's reserve is charged, the context owes as well: a debt, which its next budgets repay (§8.2 point 3a). Nothing is taken from what is left of the
+   budget that runs, so whoever runs on it, on whatever core, is not stopped, and no timer is set again. The reserve pays as before: a server never has more time by this. What is owed so counts as run
+   on the context: `SchedContext.Consumed` says it.
+3. **How much at most.** For each server marked, one budget, the smaller of the reserve's and the context's own. Then the mark is dropped, and the rest of what that server does is
+   nobody's. So a server that never comes back to receive costs the caller that budget once and not in every period, and no server can bill a caller for more than it broke off (the reviewer's condition).
+   The context keeps the sum of what may yet be charged, never more than one budget of its own at a time, in parts of its budget (sixteen bits; a part is less than a sixty-thousandth, or one count).
+4. **Until when.** The mark goes when the server comes to wait in a receive, meets a caller there, or is told of bits. If it is on its reserve and
+   meets a caller that is on its own, it takes that caller's mark over: the work goes on for the same context, within the same bound. It goes with the reserve, too.
+5. **Repaying.** A budget that was used up is filled less what is owed, as before. One that was not used up, whose period went by, is now begun less what is owed as
+   well, but never less than half of it: the thread is on its way to a core. Other words by `SchedControl` forgive no debt, but nothing more is charged for calls cut before them.
+6. **Not paid.** Time without an end owes nothing, as it has no budget to repay from. An active server pays for itself, as always. A reserve without a budget is counted by no core and charges nobody.
+7. **Where it is kept.** Two words of the server's thread for the mark, and two of the core's block: the mark as it was when the core last counted, since a core counts at the end of a
+   step in which the mark may have gone.
 
 ### 6.3 Notifications
 

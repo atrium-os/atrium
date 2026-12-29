@@ -424,11 +424,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // A caller let go with no answer: the thread that took
             // it is given the hint to ask (kernel spec §6.2d).
             let taker = r.taker.take();
+            // By the caller's doing, not by a server that has given its
+            // Reply object away.
+            let cut = taker.is_some() && r.caps != 0;
             if matches!(wait, Wait::Answering { .. }) {
                 self.hint(taker)?;
             }
             // The time it lent comes back with it.
-            self.unlend(reply.0, Some(thread))?;
+            self.unlend(reply.0, Some(thread), cut)?;
         }
         if let Wait::Notified { notification, .. } = wait {
             let born = self.obj(thread)?.born;
@@ -1079,6 +1082,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let r = self.obj_mut(receiver)?;
         r.answer = Some(Ok(word));
         r.heard = true;
+        // Whatever it went on with is behind it.
+        r.cut_for = None;
         Ok(true)
     }
 
@@ -1189,7 +1194,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     self.met(reply.0)?;
                     self.taken_by(reply.0, receiver)?;
                     self.lend(caller, receiver, reply)?;
+                    // Both on reserves: the work goes on for the
+                    // time the caller's was cut from.
+                    let goes_on = self.on_reserve(caller)? && self.on_reserve(receiver)?;
                     let r = self.obj_mut(receiver)?;
+                    r.cut_for = c.cut_for.filter(|_| goes_on);
                     r.answer = Some(Ok(badge));
                     r.heard = false;
                     return Ok(Progress::Done);
@@ -1260,6 +1269,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         });
         t.answer = None;
         t.heard = false;
+        t.cut_for = None;
         self.obj_mut(reply.0)?.holds = Some((receiver, born));
         self.wait_has_deadline(receiver, until)?;
         Ok(Progress::Done)
@@ -1369,7 +1379,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         c.until = None;
         c.answer = (!fault).then_some(answer);
         // The time the caller lent comes back with the answer.
-        self.unlend(pcap.obj, Some(caller))?;
+        self.unlend(pcap.obj, Some(caller), false)?;
         self.first_again(caller)?;
         self.woke(caller)?;
         Ok(match answer {

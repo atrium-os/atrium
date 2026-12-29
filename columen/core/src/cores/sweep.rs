@@ -140,10 +140,11 @@ impl<M: Mem> Kernel<M> {
             cb::RUN_SCHED,
             cb::REGISTERS,
             cb::COUNT_SCHED,
+            cb::COUNT_CUT,
         ] {
             let at = self.block_word(block, n)?;
             let born = self.block_word(block, n.saturating_add(1))?;
-            let of_run = !matches!(n, cb::REGISTERS | cb::COUNT_SCHED);
+            let of_run = !matches!(n, cb::REGISTERS | cb::COUNT_SCHED | cb::COUNT_CUT);
             must(
                 (at == 0) == (born == 0) && born < self.clock() && (runs || !of_run || at == 0),
                 Rule::Core,
@@ -163,6 +164,16 @@ impl<M: Mem> Kernel<M> {
                 None => false,
             };
             must(is && owner == Some(r.thread), Rule::Core, block)?;
+            // Who owes what it counts is who the thread goes on for,
+            // unless it has been told that the thread's time went.
+            let counted = self.pair(block, cb::COUNT_SCHED)?;
+            must(
+                self.pair(block, cb::COUNT_CUT)? == self.cut_owner(r.thread, counted)?
+                    || self.has_record(block)?
+                    || self.told_to_stop(core, r.thread)?,
+                Rule::Core,
+                block,
+            )?;
             must(
                 self.still_runs(core, r)? || self.told_to_stop(core, r.thread)?,
                 Rule::Core,
