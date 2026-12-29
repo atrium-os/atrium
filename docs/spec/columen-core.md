@@ -1688,6 +1688,9 @@ what the general path would have made of the same state.* That is tested as it i
   One difference is let through: where another core's timer was late before the entry, and
   that core has been asked already, the general path asks it again at every entry and the short
   path does not.
+- **Where the walks are blind.** These are reached by directed tests only, so a change to one of them needs its test
+  looked at, not a longer walk: for whom the server works and that it answered, read back from the thread after the short
+  path (`the_short_path_says_for_whom_and_whether_it_was_answered`), and the three named next.
 - What the walks do not come to has tests of its own (`the_short_path_sees_what_changed_since_the_receive`,
   `a_short_answer_takes_the_deadlines_of_the_lenders_along`,
   `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with`), and at every short call
