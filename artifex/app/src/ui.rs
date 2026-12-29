@@ -1038,7 +1038,10 @@ impl View for ArtifexView {
                 Main::Inspect => crate::views::inspect(ctx, &s, q, area),
                 Main::Plugins => crate::views::plugins(ctx, &s, q, area),
                 Main::Package => crate::views::package(ctx, &s, q, area),
-                Main::Level => crate::views::level(ctx, &s, &self.state, &self.level_field, q, area, modal_scrim),
+                // The picture is a window of its own, and the compositor
+                // takes no press that answers Run where one stands over
+                // any of Artifex's.
+                Main::Level => crate::views::level(ctx, &s, &self.state, &self.level_field, q, area, modal_scrim || s.ask.is_some()),
                 Main::Code => {}
             }
             ctx.pop();
@@ -2209,6 +2212,13 @@ mod tests {
         app.tick();
         assert_eq!(app.slot_rect(SLOT), None);
         state.set(s.clone());
+        app.tick();
+        assert!(app.slot_rect(SLOT).is_some());
+        // So is it while Run's question stands.
+        state.set(State { ask: Some(".".into()), panel_open: true, ..s.clone() });
+        app.tick();
+        assert_eq!(app.slot_rect(SLOT), None);
+        state.set(State { panel_open: true, ..s.clone() });
         app.tick();
         assert!(app.slot_rect(SLOT).is_some());
         // What went wrong is in words.
