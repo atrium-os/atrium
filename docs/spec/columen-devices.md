@@ -13,11 +13,13 @@ The cell that finds the machine's devices and hands each to one driver. It follo
 | | holds | never holds |
 |---|---|---|
 | **root task** | the originals of all of it, in one CNode, the *device box* | |
-| **supervisor** | a way to copy the box into the device manager's CNode at each of its starts. It uses nothing in it | |
+| **supervisor** | one right at the root task's endpoint: *give the box to cell n* | anything that is in the box |
 | **device manager** | the box: both controls, configuration space, all registers | memory of others, time to give |
 | **driver** | for its own group only: the pages of its registers, its interrupt handlers, a way to ask | configuration space, a control, the Device, a domain |
 
-- The device manager is trusted for what the IOMMU gives: who holds `IommuControl` decides what a device reaches. It is small for that reason, parses nothing but configuration space (bytes a device wrote, so each length and each link is bounded), and has no clients but drivers and the supervisor.
+- The device manager is trusted for what the IOMMU gives: who holds `IommuControl` decides what a device reaches. It is small for that reason, parses nothing but configuration space (bytes a device wrote, so each length and each link is bounded), and has no clients but drivers and the supervisor. Its limits are fixed: 256 functions, 48 capabilities in a function's chain and 512 in the extended one, which is as many as fit without one lying in another. A machine with more functions, or a function whose chain is longer, points outside its page or runs in a circle, is refused and said, never cut short: of the machine nothing is handed out, of the function's group nothing.
+- **How the box gets there without passing the supervisor.** At each start of the device manager the supervisor names the cell to the root task. The root task asks the loader, which made the cell, whether it runs the device manager's file, by its hash, and has the loader place the copy. Another file is refused, whatever the supervisor says of it. So a supervisor that has been taken over can start and stop the manager and lie to it about who claims what, but holds no `IommuControl` at any time.
+- **Neither of the two has both:** the device manager holds Devices and no pages of cells, the memory manager holds domains and no Device. A check of the plan and of the start record says so.
 - It is an ordinary entry of the plan, a passive server, and may stop. The box is untouched by that. Its copies are revoked, with them every Device and handler, so its drivers lose their devices, stop at the next touch and are started again. That is coarse, and right for a first version.
 - **One driver for each group, never two**, since the IOMMU cannot keep two of a group apart.
 
@@ -56,7 +58,7 @@ When an instance ends, for whatever reason, by the supervisor's step for that:
 
 If the manager does not answer, the supervisor stops it. The copies of the box are revoked with it, so every group is detached, and only when that is answered does step 2 go on.
 
-**A new manager trusts nothing it finds.** One that was stopped leaves devices with bus mastering on and their queues still programmed. They reach nothing while detached, but a new domain would let an old transfer into the new driver's pages. So at each of its starts, before the first attach, the manager turns bus mastering off and resets each function it will hand out. The same holds for every later attach: **no group is attached unless its functions were quieted since they last had a driver.** A function without a reset cannot be shown to be quiet: turning bus mastering on again may let the old queues run. It is not handed out a second time before the machine restarts, unless its driver's entry in the plan says that the device has a stop of its own, and that step is run with bus mastering off.
+**A new manager trusts nothing it finds.** One that was stopped leaves devices with bus mastering on and their queues still programmed. They reach nothing while detached, but a new domain would let an old transfer into the new driver's pages. So at each of its starts, before the first attach, the manager turns bus mastering off and resets each function it will hand out. The same holds for every later attach: **no group is attached unless its functions were quieted since they last had a driver.** A function without a reset cannot be shown to be quiet: turning bus mastering on again may let the old queues run. It is not handed out a second time before the machine restarts, unless its driver's entry in the plan says that the device has a stop of its own, and that step is run with bus mastering off. And it goes only to the same entry of the plan again, never to another: what is left on the device (its own memory, keys, the state of its firmware) stays with whom it belonged to.
 
 A driver that failed too often is given up as any cell is; its device stays detached and off.
 
@@ -81,18 +83,24 @@ The log's note (§1) had a serial port as the first driver. PC serial ports are 
 
 - **Host.** The parser of configuration space over random bytes and over chains that run in a circle. The rows against a plain model: any order of claims, leaves and failures leaves each group with one driver at most, bus mastering off whenever there is no domain, and nothing handed out after `Leave`.
 - **Boot, with edu.** A driver reads its device's number and has an answer computed by it. It hears its interrupt. Its transfer arrives, and one to an address outside its pages does not. A driver that stops in the middle of a transfer is started again and works, and the page it had is not written afterwards. The manager is stopped in the middle of a transfer, and the pages of the driver after that are never written by the old one. A second claimer is refused. The manager is stopped, and both come back.
-- Each with a planted fault that fails exactly that check.
+- Each with a planted fault that fails exactly that check. Among them: a group attached at the start before bus mastering was off, the MSI-X page handed out, a device without a reset given to another entry, the box given to a cell with another file. That no group is attached without interrupt remapping is the kernel's to test: no cell can bring it about.
 
 ## 9. Steps
 
-1. The box in the root task, the manager with enumeration, `Claim` and `Config`.
+1. The box in the root task with the call that gives it, the manager with enumeration, `Claim` and `Config`.
 2. `Registers`, `Leave` and the reset; the edu driver without interrupts.
 3. `Interrupt`.
 4. Transfers, with the memory manager's part.
 5. virtio block, with a note of its own.
 
-## 10. Questions for the review
+## 10. The review (2026-12-29)
 
-1. Is it right that the supervisor can copy the box though it never uses it? The other way is that the root task starts the device manager itself, as it does the three below the supervisor, and starts it again.
-2. The memory manager gets domains to map into (§4). Is a domain without its Device little enough to hand to it, and the other way round?
-3. A device without a reset is handed out once (§5). Is that the right default?
+Read at 77ff6a8e3. What came of it is in the text above:
+
+- What guards memory is the detach, not bus mastering or the reset; a new manager could have let an old transfer into a new driver's pages (§5).
+- C-DV-1, interrupts that a driver makes up: the kernel's interrupt tables stop them already; the page of the MSI-X table is withheld on top (§3).
+- The supervisor never holds the box (§2). It was to copy it in the first form.
+- A domain without its Device is little enough for the memory manager, and the split is checked (§2).
+- A device without a reset goes to one entry of the plan only (§5). Limits for the enumeration, and more planted faults (§2, §8).
+
+The root task's call and the loader's answer about a file's hash are new for both, and belong to step 1.
