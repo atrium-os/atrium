@@ -7442,6 +7442,9 @@ start shed one without anybody having gone before (a caller had 880 beside 720 a
 caller, or takes and gives back its time, after every answer; a turn is given up only at the front of the queue now. The second point of the
 review: with everybody owing, looks went round with nothing running. Now all give up alike and one runs in that look, for up to 8 threads.
 
+- **The worst moment** (`no_moment_to_stop_a_caller_sheds_a_turn_it_owes`): the caller is stopped and started, or its time taken and given back, at 2, 20 or
+  100 of a hundred of the steps at which it waits for the core, with calls of 45, 80 and 160 counts. It never gains: the most it had was 271 of 1000 where 333 is its share, since
+  each time it goes to the tail and owes what it owed. On the version before, the cells thread's boot gave such a program 283 to 297 of 1000 where 250 is its share.
 - **Plants:** 12 of 12 in the kernel noticed for the two together: what a caller further back of the same level owes not taken off, a slice counted that
   ended as the first other came, a turn given up by joining, counted whether anybody waits or not, one mark in place of a count, counted
   at the server's own level too, wiped by `Unbind`, not brought back by the answer, left with a server that was cut off, lost as the pair goes over, no common part taken off, and one too few given up at the front.
