@@ -60,16 +60,17 @@ What there is to start is a table that is built in, the **plan**: one entry for 
 3. The time from the scheduler, then `Begin`, `File` until all is there, `Give` for each endpoint, `Start`, `Step`. Then its copy of the time is deleted, if the cell keeps its own way.
 4. A server says `Ready` once. One that has not within its patience has failed.
 5. **A passive server starts on a shared time of its own**, asked for by its instance's badge, and gets its reserve in place of that when it says `Ready`; then the shared one is ended. On its reserve alone it could not call a server that has used up its own: nothing is lent from a reserve, and the call fails with `NotConfigured`. So two passive servers could not say a word to each other at their start; and a start would take as long as the reserve is small. **The rule that stays:** once ready, a passive server calls another only at work for a client, whose time it then runs on and lends further. One that has work of its own is no passive server and gets a class.
+   **From the answer to `Ready` to its first receive it runs on the reserve:** a live thread that has one is never left without time (kernel spec §6.2b, the one rule), and what is left to do there is one trap. From then on it runs on its callers' time. The shared one is ended as the next thing the supervisor does, before anything else that is due for that entry, and nobody has a time by that instance after it.
 
 A server gets the receive right on its endpoint and not the owner's, so it cannot mint clients of its own or end the endpoint. A client gets call and grant with the badge. For each name a cell uses the supervisor keeps a copy with that badge, and the cell's comes from that one: so it can
 take one client's way to one service back (§5a), which costs it a slot for each.
 
 ## 5. Stopping and starting again
 
-A cell has stopped when its fault comes, when it says that it is done, when it is not ready in time, or when it says anything else (§6). Then:
+A cell has stopped when its fault comes, when it says that it is done, when it is not ready within 5 s of its start, or when it says anything else (§6). Then:
 
 1. Its instance is marked dead. From here nothing it said counts.
-2. `End` at the loader until nought is left: its thread, memory and Reply objects go. **A caller whose request was being done is let go** by the end of the Reply object with `PeerGone`; callers in the queue stay there and are served by the next
+2. `End` at the loader until nought is left: its thread, memory and Reply objects go. **A caller whose request was being done is let go** by the end of the Reply object with `PeerGone`; that says that *this instance* is gone and nothing about the name: the call can be made again, and whether the last one was done is not known. (A name that is gone is an `EmptySlot`.) Callers in the queue stay there and are served by the next
    instance, or leave by the deadline that every call to a service has.
    No new instance is given the endpoint before this is done: there is never a second receiver.
 3. Its times at the scheduler end, those it asked for itself too.
@@ -99,7 +100,7 @@ From the review (C-SV-1, Medium-High): a client that sends the request that kill
 
 **What is not kept:** a new instance starts with nothing. State that must survive (system §9.1) needs memory that belongs to somebody else, and is for the first service that has any.
 
-**When the supervisor itself stops.** The root task hears of it, starts it again with the same badge at the loader, and up to a limit as in §5: after the sixth stop within a minute the machine stops, as it does without a scheduler. The new one asks the loader and the scheduler to end what its number still has, and starts the plan from the
+**When the supervisor itself stops.** The root task hears of it, starts it again with the same badge at the loader, and up to a limit as in §5: after the *supervisor's own* sixth stop within a minute the machine stops, as it does without a scheduler. (A service that stops for the sixth time stays down, and nothing else stops for it.) The new one asks the loader and the scheduler to end what its number still has, and starts the plan from the
 beginning. So every cell above it restarts, on the same endpoints. The system design wants running cells to run on (§9.2). That needs the supervisor's rows outside of it as well, and is a step of its own after this one works; it is written here so that nobody takes the first form for the promised one.
 
 If one of the three below it stops, the machine stops, as today.

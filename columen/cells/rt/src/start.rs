@@ -298,6 +298,12 @@ impl Serving {
 }
 
 /// A name that a cell may call.
+///
+/// A call that ends with `PeerGone` had an instance that stopped before it
+/// answered: whether it did what was asked is not known, and the next one
+/// comes to the same name, so the call can be made again. `EmptySlot` says
+/// that the name is taken away: nobody serves it any more, or not for this
+/// cell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Service {
     /// The way there.

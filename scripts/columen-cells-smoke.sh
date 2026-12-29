@@ -46,7 +46,7 @@ scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-giv
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
 cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-root-task
 goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front an-app-has-one-share
-who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share
+who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share who-breaks-off-pays-for-it
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
 supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell
 supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again no-number-twice all-it-started-is-ended

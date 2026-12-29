@@ -1704,7 +1704,7 @@ fn giving<G: Gate>(
     }
     said.check(
         "an-app-has-one-share",
-        first.is_ok_and(|part| (440..=560).contains(&part)),
+        first.is_ok_and(|ran| (440..=560).contains(&ran.first)),
     );
     // One of four that calls servers without a pause has a quarter as
     // well: each slice that ends while a server works on it is a turn
@@ -1720,8 +1720,25 @@ fn giving<G: Gate>(
         if let Err(e) = &part {
             said.why(e);
         }
+        let part = part.map(|ran| ran.first);
         said.check(name, part.is_ok_and(|part| (220..=280).contains(&part)));
     }
+    // One that breaks its calls off has the loader go on on its reserve
+    // for it, and that is charged to its time (scheduler's note §27). It
+    // breaks them off so soon that what it runs itself is about as much as
+    // that. So with it it comes to twice what the reserves had, and to that
+    // once where the kernel doesn't charge it: the line is in the middle.
+    let cuts = by_app(root, bench, (&it, milli, Some(CUTS_OFF)), &soon);
+    if let Err(e) = &cuts {
+        said.why(e);
+    }
+    let pays = |ran: Ran| {
+        let its = ran.all.saturating_mul(ran.first) / 1000;
+        ran.first <= 280
+            && ran.reserves > ran.long / 100
+            && its.saturating_mul(2) >= ran.reserves.saturating_mul(3)
+    };
+    said.check("who-breaks-off-pays-for-it", cuts.is_ok_and(pays));
 
     // A deadline beside this task, which works without a pause at the
     // level of the programs that share, and calls the loader.
@@ -2153,19 +2170,33 @@ fn chosen<G: Gate>(
     Ok(fine && quicks.iter().all(|n| *n >= 2))
 }
 
+/// What [`by_app`] saw, in counts but for the first.
+#[derive(Clone, Copy)]
+struct Ran {
+    /// What the first one had of what all had, in 1000.
+    first: u64,
+    /// What all of them had.
+    all: u64,
+    /// What the reserves of the loader and the memory manager had
+    /// meanwhile, which nobody lent.
+    reserves: u64,
+    /// How long it was.
+    long: u64,
+}
+
 /// Three cells of one app and one of another, all of which always have
 /// work, on one core: a half for each app, and not three quarters and
 /// one (scheduler's note §25). What each ran is the kernel's own count.
 ///
 /// Or, with `calls`, four apps with a cell each, of which the first calls
 /// the loader in the way the probe knows by that number: a quarter for
-/// each. Answers what the first had, in 1000.
+/// each.
 fn by_app<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
     (it, milli, calls): (&Scheduler, u64, Option<u64>),
     soon: impl Fn() -> u64,
-) -> Result<u64, Error> {
+) -> Result<Ran, Error> {
     /// The cells: the first is an app, the others are the other.
     const CELLS: [u64; 4] = [31, 32, 33, 34];
     let cheats = calls == Some(CHEATS);
@@ -2248,7 +2279,21 @@ fn by_app<G: Gate>(
         let started = bench.start_with(root, cell, service, Cap::at(parent_at), &soon);
         started.map_err(not)?;
     }
-    let mut heard = root.next(None, soon());
+    // One that breaks its calls off waits by a call to here, which is
+    // answered until the measuring begins.
+    let next = |root: &mut Root<'_, Noted<G>>, answer: Option<&Message<'_>>, until| {
+        let mut heard = root.next(answer, until);
+        for _ in 0..1000 {
+            match &heard {
+                Ok(Event::Called(m)) if m.badge == CELLS[0] && m.label == WAITS => {
+                    heard = root.next(Some(&Message::empty(STAY)), until);
+                }
+                _ => break,
+            }
+        }
+        heard
+    };
+    let mut heard = next(root, None, soon());
     // The one that calls says nothing itself.
     let say = CELLS.len().saturating_sub(usize::from(calls.is_some()));
     for n in 1..=say {
@@ -2262,7 +2307,7 @@ fn by_app<G: Gate>(
         } else {
             soon()
         };
-        heard = root.next(Some(&Message::empty(STAY)), until);
+        heard = next(root, Some(&Message::empty(STAY)), until);
     }
     if !refused(&heard, Status::TimedOut) {
         return Err(Error::BadAnswer(2));
@@ -2284,11 +2329,21 @@ fn by_app<G: Gate>(
         let until = counter().saturating_add(milli.saturating_mul(of));
         let _ = ipc::call(&k, nobody, &nothing, until);
     };
+    // What the reserves of the two servers had that work for the caller.
+    // (The scheduler works on its own as well.)
+    let spent = |root: &Root<'_, Noted<G>>| {
+        let of = |n| root.cell(n).and_then(|cell| cell.sched.consumed(&k).ok());
+        let all = [MANAGER, LOADER].map(|n| of(n).map_or(0, |has| has.ran));
+        all.iter().fold(0u64, |sum, n| sum.saturating_add(*n))
+    };
     // Three looks, and then what they are worth.
     rest(400);
+    let (spent_before, from) = (spent(root), counter());
     let (before, helped) = ran()?;
     rest(800);
     let (after, still) = ran()?;
+    let long = counter().saturating_sub(from);
+    let reserves = spent(root).saturating_sub(spent_before);
     let mut parts = [0u64; 4];
     for (parts, (after, before)) in parts.iter_mut().zip(after.iter().zip(before)) {
         *parts = after.saturating_sub(before);
@@ -2309,6 +2364,10 @@ fn by_app<G: Gate>(
     } else {
         line
     };
+    line.say(k.gate);
+    let line = Line::new().text("root by reserve").hex(reserves);
+    line.text(" all").hex(all).say(k.gate);
+    let line = Line::new().text("root by reserve in").hex(long);
     line.say(k.gate);
     for (cell, way) in CELLS.into_iter().zip(ways) {
         if cheats && cell == CELLS[0] {
@@ -2341,7 +2400,12 @@ fn by_app<G: Gate>(
     // And a helper that stopped at an error would help nobody.
     let helped = !cheats || still > helped;
     if whole && helped {
-        Ok(of(parts[0]))
+        Ok(Ran {
+            first: of(parts[0]),
+            all,
+            reserves,
+            long,
+        })
     } else {
         Err(Error::BadAnswer(all))
     }
@@ -2350,6 +2414,10 @@ fn by_app<G: Gate>(
 /// The number of the cell that helps the one below, and the way of
 /// calling that is.
 const CHEATS: u64 = 9;
+/// The way of calling of one that breaks its calls off.
+const CUTS_OFF: u64 = 12;
+/// What that one's call to here says.
+const WAITS: u16 = 9;
 /// The one that calls the loader without a pause, as its asker.
 const CALLER: u64 = 78;
 /// And of that one.

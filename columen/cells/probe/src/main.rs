@@ -96,11 +96,12 @@ mod program {
         if let Some((manager, HOG)) = started.record.given(Given::Service) {
             hog(&k, Cap::at(manager));
         }
-        if let Some((loader, how @ (PESTER | PESTERS_ON))) = started.record.given(Given::Service) {
+        if let Some((loader, how @ (PESTER | PESTERS_ON | CUTS_OFF))) =
+            started.record.given(Given::Service)
+        {
             let mut services = started.record.all(Given::Service);
             let other = services.find(|(_, number)| *number != how);
-            let ends = how == PESTER;
-            pester(&k, Cap::at(parent), (Cap::at(loader), ends), other);
+            pester(&k, Cap::at(parent), (Cap::at(loader), how), other);
         }
         if let Some((loader, how @ (ASKS | ASKS_AND_WORKS))) = started.record.given(Given::Service)
         {
@@ -407,6 +408,12 @@ mod program {
     const PESTER: u64 = 2;
     /// The same, but it never says how it went and goes on.
     const PESTERS_ON: u64 = 11;
+    /// That too, and it breaks each call off soon after it was made, and
+    /// waits for a while: all else that is done for it is not on its time.
+    const CUTS_OFF: u64 = 12;
+    /// How soon, and how long it waits, in counts.
+    const SOON: u64 = 40_000;
+    const WAITS: u64 = 5_000_000;
     /// After so many calls that were cut short, and one of each kind
     /// that was not, it says how it went.
     const CUT: u64 = 16;
@@ -425,7 +432,7 @@ mod program {
     fn pester<G: Gate>(
         k: &Kernel<'_, G>,
         parent: Cap<Endpoint>,
-        (loader, ends): (Cap<Endpoint>, bool),
+        (loader, how): (Cap<Endpoint>, u64),
         other: Option<(SlotAddr, u64)>,
     ) -> ! {
         const BEGIN: u16 = 1;
@@ -436,6 +443,7 @@ mod program {
         const WORDS: usize = 200;
         const PARTS: u64 = 8;
         const BYTES: u64 = 1600;
+        let ends = how == PESTER;
         let (mut done, mut cut, mut odd) = (0u64, 0u64, 0u64);
         // A bit for each label that was done once.
         let mut labels = 0u64;
@@ -446,7 +454,16 @@ mod program {
         };
         let mut ask = |label: u16, words: &[u64], caps: &[(SlotAddr, Transfer)]| {
             let say = Message { label, words, caps };
-            let answer = ipc::call(k, loader, &say, FOREVER);
+            let until = match how {
+                CUTS_OFF => counter().saturating_add(SOON),
+                _ => FOREVER,
+            };
+            let answer = ipc::call(k, loader, &say, until);
+            if how == CUTS_OFF {
+                // Its parent does not listen: it is a wait.
+                let until = counter().saturating_add(WAITS);
+                let _ = ipc::call(k, parent, &Message::empty(9), until);
+            }
             match answer {
                 Ok(a) if a.label != FAILED => {
                     done = done.saturating_add(1);
