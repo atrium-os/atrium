@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 /// Whose shelf each uid is, of those that opened a notification surface. A
-/// uid keeps its person for good, so an entry never goes stale; there is
-/// one for each person who signed in.
+/// uid keeps its person for good, so an entry never goes stale. The map only
+/// grows, by one entry for each person who ever had a shelf here: uids are
+/// per person and component.
 static SHELVES: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
 
 /// More uids granted the notification role: FRESCOD_NOTIFY_UIDS (comma
