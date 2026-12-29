@@ -1157,4 +1157,5 @@ kernel's own part of each switch. So with a switch every moment a 4 ms period en
 **Fixed** in the kernel in two steps, `1246198d6` (the turn ends with a budget that ends while it is lent) and `6abd02c01` (a budget as long as its period is filled only by its end; kernel spec §8.2 point 4 and §8.3 point 7). The price
 of the second: a thread that wakes has what is left of its slice and not a new one, so it waits one round of its level once for each slice it runs.
 
-**The boot checks it:** `who-calls-a-server-has-its-share` and `who-calls-and-works-has-its-share` allow 220 to 280 of 1000, `who-calls-two-servers-has-its-share` 220 to 340 for its long calls. **Owed:** the three under KVM, where the last should come near 250 as well.
+**The boot checks it:** `who-calls-a-server-has-its-share` and `who-calls-and-works-has-its-share` allow 220 to 280 of 1000, `who-calls-two-servers-has-its-share` 220 to 500. There one call takes several slices in the software machine, which has some twenty times the length of a processor's (§15), and gives one turn up for
+all of them: 285 to 393 in eighteen boots. Before the changes it was 762 to 893. Under KVM, where the longest call is under a millisecond, the smoke script asks for 220 to 280 there as well; that boot is **owed**, and is what shows whether the length of the calls is all there is to it.

@@ -1707,10 +1707,12 @@ fn giving<G: Gate>(
     );
     // One of four that calls a server without a pause has a quarter as
     // well: a slice that ends while the server works on it ends the turn
-    // too (scheduler's note §26). A call through two servers can take
-    // more than a slice, and gives one turn up for all of them.
+    // too (scheduler's note §26). A call through two servers takes
+    // several slices in the software machine and gives one turn up for
+    // all of them, so there it has more, as much as the machine makes of
+    // it; on a processor the smoke script holds it to the quarter too.
     for (how, most, name) in [
-        (2, 340, "who-calls-two-servers-has-its-share"),
+        (2, 500, "who-calls-two-servers-has-its-share"),
         (7, 280, "who-calls-a-server-has-its-share"),
         (8, 280, "who-calls-and-works-has-its-share"),
     ] {
