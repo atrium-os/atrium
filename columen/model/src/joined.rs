@@ -789,6 +789,14 @@ pub enum JoinStep {
         /// The core.
         core: usize,
     },
+    /// With queues: an interrupt of the core's timer that comes
+    /// before the count the timer is set for, or with none set: it
+    /// was on its way as the timer was set again. The core does what
+    /// it does at any.
+    Stray {
+        /// The core.
+        core: usize,
+    },
     /// With queues: the interrupt that tells a core to set its timer
     /// again reaches it.
     Retime {
@@ -2272,18 +2280,21 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // The timer's interrupt, and the one that has the timer
             // set again, end a halt like any other; neither is taken
             // between the idle word and the halt.
-            JoinStep::Expire { core } | JoinStep::Retime { core } => {
+            JoinStep::Expire { core } | JoinStep::Stray { core } | JoinStep::Retime { core } => {
                 let at = idle(self, core)?;
                 let due = match step {
                     JoinStep::Expire { .. } => {
                         self.armed(core).is_some_and(|a| a <= self.caps.now())
+                    }
+                    JoinStep::Stray { .. } => {
+                        core < K && self.armed(core).is_none_or(|a| a > self.caps.now())
                     }
                     _ => self.is_retimed(core),
                 };
                 if at == Idle::Set || !due || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
                 }
-                if matches!(step, JoinStep::Expire { .. }) {
+                if matches!(step, JoinStep::Expire { .. } | JoinStep::Stray { .. }) {
                     let mine = u8::try_from(core).map_err(|_| JoinError::Internal)?;
                     self.caps.expire(mine).map_err(|_| JoinError::Internal)?;
                     // It has fired: it fires again only when set.
@@ -2623,6 +2634,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             JoinStep::Take { .. }
             | JoinStep::Halt { .. }
             | JoinStep::Expire { .. }
+            | JoinStep::Stray { .. }
             | JoinStep::Retime { .. } => Err(JoinError::NotEnabled),
             JoinStep::Advance { to } => {
                 self.caps.advance(to).map_err(|_| JoinError::NotEnabled)?;

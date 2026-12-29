@@ -118,8 +118,14 @@ impl<M: Mem> Kernel<M> {
         )
     }
 
-    /// The links of a queue or a tree it is not in.
-    pub(super) fn sweep_blank_thread(&self, t: Header, timed: bool, linked: bool) -> Check {
+    /// The links of a queue or a tree it is not in. A queue of ready
+    /// threads is a row, and an endpoint's a tree.
+    pub(super) fn sweep_blank_thread(
+        &self,
+        t: Header,
+        timed: bool,
+        (in_line, ready): (bool, bool),
+    ) -> Check {
         let mut left = 0;
         if !timed {
             for n in [thread::TIMER_LEFT, thread::TIMER_RIGHT, thread::TIMER_UP] {
@@ -128,9 +134,11 @@ impl<M: Mem> Kernel<M> {
             let word = self.thread_load(t, thread::TIMER)?;
             left |= thread::TIMER_HEIGHT.get(word) | thread::TIMER_CORE.get(word);
         }
-        if !linked {
-            for n in [thread::QUEUE_PREV, thread::QUEUE_NEXT, thread::QUEUE_UP] {
-                left |= self.thread_load(t, n)?;
+        if !in_line {
+            left |= self.thread_load(t, thread::QUEUE_UP)?;
+            if !ready {
+                left |= self.thread_load(t, thread::QUEUE_PREV)?;
+                left |= self.thread_load(t, thread::QUEUE_NEXT)?;
             }
         }
         let had = [
