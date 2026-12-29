@@ -711,11 +711,11 @@ fn a_first_frame_makes_what_later_frames_draw_with_and_nothing_else() {
     let mut renderer = renderer();
     assert_eq!(renderer.device().pipelines_made(), 0, "a renderer that drew nothing made pipelines");
     renderer.set_readback(Readback::Shown);
-    // Two grey meshes under a sun: the scene's and the shadow's.
+    // Two grey meshes under a sun: the scene's, the depth pre-pass's, and the shadow's.
     let texture = painted(64, [1.0; 3]);
     let mut snapshot = Snapshot { emitters: Vec::new(), ..fountain(0.0, &texture) };
     let plain = renderer.render(&snapshot).unwrap().shown;
-    assert_eq!(renderer.device().pipelines_made(), 2);
+    assert_eq!(renderer.device().pipelines_made(), 3);
     // Two sources before their first particle: the pass keeps the colour
     // and not the shown bytes, and each blending and the show are made.
     snapshot = fountain(0.0, &texture);
@@ -727,7 +727,7 @@ fn a_first_frame_makes_what_later_frames_draw_with_and_nothing_else() {
     assert_eq!(live(&snapshot), 0);
     let before = renderer.render(&snapshot).unwrap().shown;
     let made = renderer.device().pipelines_made();
-    assert!((5..=6).contains(&made), "{made} pipelines");
+    assert!((6..=7).contains(&made), "{made} pipelines");
     let worst = plain.iter().zip(&before).map(|(a, b)| a.abs_diff(*b)).max();
     assert!(plain.len() == before.len() && worst <= Some(1), "sources with no particle changed the frame by {worst:?}");
     // The first particles make none.
@@ -2937,6 +2937,10 @@ fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_t
             last = next;
         }
         common::say(&format!("spot shadows, {name}: {}", changes.join("; ")));
+        // Spots that cast none any more light what they were kept from.
+        let open = renderer.render(&through).unwrap();
+        let (compared, wrong) = sheer_lighting(&open, &through, &through);
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} pixels still in a shadow no spot casts");
         drop(renderer);
         let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
         // The shadows are there: the frame is not the scene lit through

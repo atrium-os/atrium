@@ -393,9 +393,15 @@ impl Local {
     /// Whether this core may leave the kernel: only without the
     /// lock. Asked on every way out, to a program and to idling
     /// (review of 2509f98): a guard kept somewhere would have every
-    /// other core wait out its bound.
-    fn may_leave(&self) -> bool {
-        !self.shared.held_by(self.number)
+    /// other core wait out its bound. And the last thing it does
+    /// there is to set its timer, right before it goes
+    /// ([`columen_hal::x86_64::Machine::leaves`]).
+    fn leaves(&mut self) -> bool {
+        if self.shared.held_by(self.number) {
+            return false;
+        }
+        self.hw.leaves();
+        true
     }
 
     /// The serial line, written a line at a time with the line's
@@ -919,6 +925,7 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
         watches,
         interrupts,
         once: facts.once,
+        least: facts.least,
     };
     let memory = core.memory();
     Hw::new(core, &setup).and_then(|mut hw| {
@@ -1382,7 +1389,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 drop(shared);
                 match frame {
                     Some(Ok(_)) if behind || moved => {}
-                    Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
+                    Some(Ok(frame)) if local.leaves() && local.hw.broken().is_none() => {
                         #[cfg(feature = "turns")]
                         {
                             serial.text("columen: TEST core ");
@@ -1413,7 +1420,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
         };
         let why = match why {
             _ if stray => Some("an interrupt the kernel did not ask for, where a core waits"),
-            None if local.may_leave() => None,
+            None if local.leaves() => None,
             None => Some(HELD),
             why => why,
         };
@@ -1683,6 +1690,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         watches,
         interrupts,
         once: facts.once,
+        least: facts.least,
     };
     // The smoke image that shows a device's interrupt arriving where
     // nothing holds it back: the third word of every entry, which
@@ -1880,7 +1888,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
             let _ = writeln!(serial, "columen: the loader carried no first program");
         }
     }
-    if !local.may_leave() {
+    if !local.leaves() {
         claim_stop(&mut serial, Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
@@ -2000,7 +2008,7 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
 
 /// Nothing left to do on this core.
 fn idle(local: &mut Local, serial: &mut Serial<Io>) -> ! {
-    if !local.may_leave() {
+    if !local.leaves() {
         claim_stop(serial, Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
@@ -2055,7 +2063,7 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     core::mem::forget(shared);
     #[cfg(not(feature = "smoke-held"))]
     drop(shared);
-    if !local.may_leave() {
+    if !local.leaves() {
         claim_stop(serial, Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
@@ -2561,7 +2569,7 @@ fn user(
     }
     #[cfg(feature = "test")]
     test::say(&mut local.said, serial);
-    if !local.may_leave() {
+    if !local.leaves() {
         return Err(HELD);
     }
     Ok(())
@@ -2951,6 +2959,10 @@ mod sweep {
         serial: &mut Serial<Io>,
         time: impl Fn() -> u64,
     ) -> bool {
+        if let Err(broken) = shared.booted.kernel.sweep_runs() {
+            say(broken, serial);
+            return false;
+        }
         shared.sweeps.entries = shared.sweeps.entries.wrapping_add(1);
         if !shared.sweeps.entries.is_multiple_of(EACH) {
             return true;

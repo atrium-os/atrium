@@ -4991,6 +4991,34 @@ Under KVM on a Ryzen 9 9900X (4.4 GHz, load below 1), means over the cells' boot
   a step of zeroing it measures in the first block of the root task's memory, before
   anything is made there (`MOST_OWED_MICROS`, `MOST_OWED_STEPS`).
 
+### 10zm. As built (the timer is written last, 2026-12-29)
+
+`Hardware::timer` only notes what the timer is to be set for, or that it is to be off.
+`Machine::leaves` writes it, once for all that was asked on the way, as the last thing the
+image does before it loads the registers of a program or halts: it is part of the question whether
+the core may leave (`Local::leaves`), which every way out asks. It reads the time there and
+sets the timer for the count that was asked for or for `Setup::least` from now, whichever is later
+(kernel spec §8.2, review finding C-B-16).
+
+`Kernel::expire` always says that nothing is set, since a timer may be on still for the later count.
+That a count has passed does not mean that the timer is off: the first build took it so and saved
+the write, and the kernel that checks its state stopped within a minute of the cells' boot test, with
+a timer on that nobody had asked for.
+
+At each entry `Machine::agrees` compares the register with the count that was written, and the count
+that was meant with the kernel's. A count that was noted and never written is refused there, so a way
+out that forgets `leaves` stops the machine at its next entry.
+
+The least time is the larger of 5 µs and eight times the middle one of five timed writes of the
+timer (a hypervisor may take the processor in one of them). An interrupt that waits already from an earlier setting still comes before the program's
+first instruction: the kernel finds nothing due, and the program has the core and its budget.
+
+*Checked:* `a_timer_leaves_the_program_the_least_time`; the interrupt that waits, in
+`a_thread_that_never_yields_loses_the_core_when_its_budget_ends`; and the boot case
+`tiny-budget-runs`, a program with a budget of ten microseconds,
+which counts on in every turn its time was charged for (one in nine may be lost to an interrupt
+that waited; with the timer written as it was before, a quarter to a half of them are).
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

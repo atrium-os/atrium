@@ -2,13 +2,13 @@
 
 use ludus::bevy_math::Mat4;
 use ludus::prelude::*;
-use ludus::{Lamps, Scene};
-use ludus_level::{Level, Placing, Shape};
+use ludus::{Lamps, Scene, Textures};
+use ludus_level::{Change, Level, Placing, Shape, Surface};
 use ludus_scene::index::Alpha;
 use ludus_scene::{Finish, Geometry, Input as Heard, Material, Placement};
 
 use crate::hand::{matrix, Form, Hand, Paint, Pull, Ray};
-use crate::{Bounds, Eye, Taken, Tool};
+use crate::{said, Bounds, Eye, Taken, Tool};
 
 /// Fresco's numbers for the pointer's buttons.
 const LEFT: u8 = 1;
@@ -67,6 +67,23 @@ struct Part {
     cooked: Transform,
     /// The box of its mesh, as the mesh was made.
     shape: Option<Bounds>,
+    /// The index's number of its material.
+    material: u32,
+}
+
+/// A material of a piece, as its file has it but for the numbers a level
+/// may change.
+struct Worn {
+    surface: Surface,
+    /// What it is with nothing changed.
+    colour: [f32; 3],
+    texture: Option<ludus_scene::Texture>,
+    finish: Finish,
+    /// What the level that is shown changes.
+    now: Change,
+    /// The piece's own copy in the scene, from its first change on: the
+    /// cooked one may be others' too.
+    own: Option<Material>,
 }
 
 /// A piece or a light of the level.
@@ -75,6 +92,7 @@ struct Thing {
     /// The box round it, if any of it is drawn.
     at: Option<Bounds>,
     parts: Vec<Part>,
+    worn: Vec<Worn>,
     /// Its lamp in the scene, for a light.
     lamp: Option<(ludus_scene::Lamp, ludus_scene::Light)>,
     /// Where the level that was cooked has it, and where it stands now.
@@ -90,7 +108,7 @@ fn drawn(place: &Transform) -> Mat4 {
 
 impl Thing {
     fn new(name: &str, placing: Placing) -> Self {
-        Self { name: name.to_owned(), at: None, parts: Vec::new(), lamp: None, cooked: placing, now: placing, even: false }
+        Self { name: name.to_owned(), at: None, parts: Vec::new(), worn: Vec::new(), lamp: None, cooked: placing, now: placing, even: false }
     }
 
     /// Where its parts are drawn with the thing at `to`. Nothing for a
@@ -143,6 +161,9 @@ pub struct Editor {
     size: Vec2,
     /// The level's own view, at the picture's shape.
     home: View,
+    /// The sky and the sun, as the worker has them.
+    sky: [f32; 3],
+    sun: Option<ludus_scene::Sun>,
     /// Where it is seen from; none is the level's own view.
     eye: Option<Eye>,
     chosen: Option<usize>,
@@ -221,7 +242,21 @@ impl Editor {
             let of = piece_of(&model.name, level.pieces.iter().map(|piece| piece.name.as_str()));
             let Some(thing) = of.and_then(|of| things.iter_mut().find(|thing| thing.name == of)) else { continue };
             let shape = usize::try_from(model.geometry).ok().and_then(|at| taken.shapes.get(at).copied().flatten());
-            thing.parts.push(Part { entity, cooked, shape });
+            thing.parts.push(Part { entity, cooked, shape, material: model.material });
+        }
+        let textures = game.app.world().get_resource::<Textures>().map(|all| all.0.clone()).unwrap_or_default();
+        for surface in &taken.surfaces.all {
+            // One a stage draws has no finish in the index.
+            let made = taken.index.finishes.iter().find(|finish| finish.material == surface.at);
+            let thing = things.iter_mut().find(|thing| thing.name == surface.piece);
+            let said = level.pieces.iter().find(|piece| piece.name == surface.piece);
+            let base = usize::try_from(surface.at).ok().and_then(|at| taken.index.materials.get(at));
+            let (Some(made), Some(thing), Some(said), Some(base)) = (made, thing, said, base) else { continue };
+            let finish = ludus::finish_of(made, &textures).map_err(say)?;
+            let (colour, finish) = said::finish(finish, base.base_colour, &surface.file);
+            let texture = base.texture.and_then(|at| textures.get(usize::try_from(at).ok()?).copied());
+            let now = said.materials.get(&surface.material).cloned().unwrap_or_default();
+            thing.worn.push(Worn { surface: surface.clone(), colour, texture, finish, now, own: None });
         }
         // The level's own lights come after those of its pieces' files.
         let lamps = game.app.world().get_resource::<Lamps>().map(|lamps| lamps.0.clone()).unwrap_or_default();
@@ -272,6 +307,8 @@ impl Editor {
             things,
             size,
             home,
+            sky: level.sky,
+            sun: said::sun(level),
             eye: None,
             chosen: None,
             tool: Tool::Move,
@@ -318,15 +355,74 @@ impl Editor {
         Some(self.things.iter().find(|thing| thing.name == name)?.now)
     }
 
-    /// Put every piece and light where `level` has it, which the picture
-    /// follows without a cook. What the level that was cooked lacks, and
-    /// what else changed in it, only a cook shows.
+    /// Show what `level` says of where things are, of its lights, its
+    /// pieces' finishes, the sky, the sun and the view, which takes no cook.
+    /// What the level that was cooked lacks, and what else changed in it,
+    /// only a cook shows.
     pub fn arrange(&mut self, level: &Level) -> Result<(), String> {
         self.give_back()?;
-        for i in 0..self.things.len() {
-            if let Some(to) = self.things.get(i).and_then(|thing| level.placing(&thing.name)) {
-                self.put(i, to)?;
+        let places: std::collections::HashMap<String, usize> =
+            self.things.iter().enumerate().map(|(i, thing)| (thing.name.clone(), i)).collect();
+        for piece in &level.pieces {
+            let Some(i) = places.get(&piece.name).copied() else { continue };
+            if let Some(thing) = self.things.get_mut(i) {
+                thing.even = piece.shape == Some(Shape::Ball);
             }
+            self.put(i, Placing::from(piece))?;
+            self.wear(i, &piece.materials)?;
+        }
+        let mut shadows = 0;
+        for light in &level.lights {
+            let Some(i) = places.get(&light.name).copied() else { continue };
+            // One a scene does not hold stays as it was; the cook says why.
+            let new = said::lamp(light).filter(|lamp| lamp.shadow == 0 || shadows < fresco_3d::MAX_SHADOWED);
+            if let Some((new, (lamp, light))) = new.zip(self.things.get_mut(i).and_then(|thing| thing.lamp.as_mut())) {
+                shadows += usize::from(new.shadow == 1);
+                if *light != new {
+                    self.game.link_mut().stage().set_light(*lamp, &new).map_err(say)?;
+                    *light = new;
+                }
+            }
+            self.put(i, Placing::from(light))?;
+        }
+        let (sky, sun) = (level.sky, said::sun(level));
+        if self.sky != sky {
+            self.game.link_mut().stage().set_environment(&ludus_scene::Environment { radiance: sky }).map_err(say)?;
+            self.sky = sky;
+        }
+        let same = |a: &ludus_scene::Sun, b: &ludus_scene::Sun| (a.direction, a.irradiance) == (b.direction, b.irradiance);
+        if let Some(sun) = sun.filter(|sun| !self.sun.as_ref().is_some_and(|was| same(was, sun))) {
+            self.game.link_mut().stage().set_sun(&sun).map_err(say)?;
+            self.sun = Some(sun);
+        }
+        if let Some(view) = &level.view {
+            // The picture's shape is the window's.
+            self.home = View { aspect: self.home.aspect, ..said::view(view) };
+        }
+
+        Ok(())
+    }
+
+    /// Give a piece the finishes that `changes` make of its file's.
+    fn wear(&mut self, i: usize, changes: &std::collections::BTreeMap<String, Change>) -> Result<(), String> {
+        let Some(thing) = self.things.get_mut(i) else { return Ok(()) };
+        for worn in &mut thing.worn {
+            let new = changes.get(&worn.surface.material).cloned().unwrap_or_default();
+            if new == worn.now {
+                continue;
+            }
+            let (colour, finish) = said::finish(worn.finish, worn.colour, &new);
+            match worn.own {
+                Some(own) => self.game.link_mut().stage().set_finish(own, colour, worn.texture, &finish).map_err(say)?,
+                None => {
+                    let own = self.game.link_mut().stage().finish(colour, worn.texture, &finish).map_err(say)?;
+                    for part in thing.parts.iter().filter(|part| part.material == worn.surface.at) {
+                        self.game.dress(part.entity, own).map_err(say)?;
+                    }
+                    worn.own = Some(own);
+                }
+            }
+            worn.now = new;
         }
         Ok(())
     }

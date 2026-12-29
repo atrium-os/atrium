@@ -19,6 +19,33 @@ fn at_index<T>(entries: &[T], at: u32) -> Option<&T> {
 #[derive(Resource, Clone, Debug, Default)]
 pub struct Lamps(pub Vec<ludus_scene::Lamp>);
 
+/// The level's textures in the scene, in the order of its index.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct Textures(pub Vec<ludus_scene::Texture>);
+
+/// A finish of an index as the scene takes it, with the index's textures
+/// as they are in the scene.
+pub fn finish_of(finish: &index::Finish, textures: &[ludus_scene::Texture]) -> Result<ludus_scene::Finish, ludus_scene::Error> {
+    let named = |at: Option<u32>| match at {
+        Some(at) => at_index(textures, at).copied().map(Some).ok_or(ludus_scene::Error::Protocol(LACKS)),
+        None => Ok(None),
+    };
+    Ok(ludus_scene::Finish {
+        metallic: finish.metallic,
+        roughness: finish.roughness,
+        measures: named(finish.measures)?,
+        normal: named(finish.normal)?,
+        normal_scale: finish.normal_scale,
+        occlusion: named(finish.occlusion)?,
+        occlusion_strength: finish.occlusion_strength,
+        emissive: finish.emissive,
+        emissive_texture: named(finish.emissive_texture)?,
+        opacity: finish.opacity,
+        alpha: finish.alpha,
+    })
+}
+const LACKS: &str = "scene index names an entry it lacks";
+
 impl Level {
     /// Name every asset of `index` to the worker, place every model, and
     /// spawn an entity for each with its `Transform`, its name if it has
@@ -32,7 +59,6 @@ impl Level {
         physics: &mut Physics,
         world: &mut World,
     ) -> Result<(), ludus_scene::Error> {
-        const LACKS: &str = "scene index names an entry it lacks";
         let mut geometries = Vec::new();
         for hash in &index.geometries {
             geometries.push(scene.geometry_asset(*hash)?);
@@ -55,23 +81,7 @@ impl Level {
             };
             let made = match finishes.get(materials.len()).copied().flatten() {
                 Some(finish) => {
-                    let named = |at: Option<u32>| match at {
-                        Some(at) => at_index(&textures, at).copied().map(Some).ok_or(ludus_scene::Error::Protocol(LACKS)),
-                        None => Ok(None),
-                    };
-                    let finish = ludus_scene::Finish {
-                        metallic: finish.metallic,
-                        roughness: finish.roughness,
-                        measures: named(finish.measures)?,
-                        normal: named(finish.normal)?,
-                        normal_scale: finish.normal_scale,
-                        occlusion: named(finish.occlusion)?,
-                        occlusion_strength: finish.occlusion_strength,
-                        emissive: finish.emissive,
-                        emissive_texture: named(finish.emissive_texture)?,
-                        opacity: finish.opacity,
-                        alpha: finish.alpha,
-                    };
+                    let finish = finish_of(finish, &textures)?;
                     scene.finish(material.base_colour, texture, &finish)?
                 }
                 None => scene.material(material.base_colour, texture)?,
@@ -106,6 +116,7 @@ impl Level {
         }
         let lamps = index.lights.iter().map(|light| scene.light(light)).collect::<Result<_, _>>()?;
         world.insert_resource(Lamps(lamps));
+        world.insert_resource(Textures(textures));
         if let Some(camera) = &index.camera {
             let view = View {
                 origin: Vec3::from(camera.origin),

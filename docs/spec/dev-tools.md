@@ -348,7 +348,8 @@ the saved icon is decoded and passes the dock's check.
 A project with a `level.toml` (a Ludus game) also has a **Level** view: its
 pieces and lights listed, and its picture drawn by the system's scene worker
 ([ludus.md](ludus.md) §9.38). Handles in the picture move, turn and size what
-is chosen; a drag is one edit of the open `level.toml` (§9.39).
+is chosen; a drag is one edit of the open `level.toml` (§9.39). A panel under the
+list changes the rest: body, materials, lights, sky and the game's values (§9.40).
 
 ### 3.6 Debugging in Artifex after the redesign, and inspecting an app's UI (Shankar, 2026-11-25)
 

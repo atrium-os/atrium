@@ -65,8 +65,9 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
     // EFER, CR4, CR0, then XCR0 and the supervisor state register,
     // then the eight of the ways in, then the interrupt
     // controller's nine: its base, six local vectors, the priority
-    // and the spurious vector; then the timer's two.
-    assert_eq!(m.register_writes, 5 + 8 + 9 + 2);
+    // and the spurious vector; then the timer's two; and the five
+    // of the timer that are timed.
+    assert_eq!(m.register_writes, 5 + 8 + 9 + 2 + 5);
     assert_eq!((m.xcr0, m.supervisor), (0xe7, 0));
     assert_eq!(
         f.extended,
@@ -192,7 +193,9 @@ fn every_random_input_moves_the_key_or_the_seed_and_never_both() {
         let (b, log) = run(&mut m);
         let b = b.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
         assert_eq!(m.randoms, 4);
-        assert_eq!(m.time_reads.get(), 3);
+        // And two for each of the five writes of the timer that are
+        // timed: they go nowhere but there.
+        assert_eq!(m.time_reads.get(), 3 + 10);
         (b.root.at().raw(), key_and_seed(&m, &b))
     };
     let (kernel, task, times) = ([11, 12, 13, 14], [21, 22, 23, 24], [5, 6, 7]);
@@ -961,6 +964,8 @@ fn a_processor_whose_timer_counts_down_has_its_rate_measured_or_stops_the_boot()
     want.extend(set(apic::MASKED));
     want.extend([top, stop, top, stop, top, stop]);
     want.extend(set(0));
+    // Five that are timed, and leave it off.
+    want.extend([stop; 5]);
     assert_eq!(timer, want);
     // The highest of three that agree: a timer set by it is late,
     // never early (review finding C-T-9).
@@ -3692,6 +3697,7 @@ mod first_cell {
                 watches: None,
                 interrupts: None,
                 once: None,
+                least: 0,
             },
         )
         .unwrap()
@@ -6492,7 +6498,7 @@ mod first_cell {
         assert_eq!(w.b.kernel.early_by(0), Ok(1));
         // One count of 4000: not a 1024th of the wait.
         assert_eq!(w.b.kernel.early_far(0), Ok(0));
-        assert_eq!(told(&w, 2), [(0x6e0, 5000), (0x80b, 0)]);
+        assert_eq!(told(&w, 2), [(0x80b, 0), (0x6e0, 5000)]);
         // At its count the wait ends, the thread is ready behind the
         // one that runs, and no timer is set: nothing is left.
         NOW.with(|now| now.set(5000));
@@ -6500,7 +6506,7 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(first));
         assert_eq!(w.b.kernel.can_run(second), Ok(true));
-        assert_eq!(told(&w, 1), [(0x80b, 0)]);
+        assert_eq!(told(&w, 2), [(0x80b, 0), (0x6e0, 0)]);
         assert_eq!(w.b.kernel.armed(0), Ok(None));
         assert_eq!(w.b.kernel.early(0), Ok(1));
         // Ended at its count: not late.
@@ -6728,6 +6734,7 @@ mod first_cell {
                 watches: None,
                 interrupts: None,
                 once: None,
+                least: 0,
             },
         )
         .unwrap();
@@ -6955,6 +6962,18 @@ mod first_cell {
         assert_eq!(on(&w), Some(spins));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(1500)));
         assert_eq!(last(&w), (0x6e0, 1500));
+        // An interrupt of the timer that was on its way since an
+        // earlier setting comes before the thread's first instruction.
+        // Nothing is due: the thread keeps the core, pays for the one
+        // count, and the timer is set as before (review finding
+        // C-B-16). It has been taken now, so the thread runs next.
+        NOW.with(|now| now.set(1001));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(spins));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(499)));
+        assert_eq!(timer(&w), 1500);
+        assert_eq!(w.hw.agrees(&w.b.kernel), Ok(()));
         // Another core's interrupt at 1100, which the kernel takes 50
         // counts over: 100 are the thread's, the 50 are nobody's.
         // The timer is not written on the way out: it fires where
@@ -7117,6 +7136,7 @@ mod first_cell {
                 watches: None,
                 interrupts: None,
                 once: None,
+                least: 0,
             },
         )
         .unwrap();
@@ -7165,7 +7185,7 @@ mod first_cell {
         let moved = [root(slots[3]), columen_abi::ENDLESS, 0, 1];
         assert_eq!(w.call(control, Method::SchedControlConfigure, &moved), 0);
         let told = w.hw.cpu().msrs[before..].to_vec();
-        assert_eq!(told, [(0x6e0, 0), (0x830, 1 << 32 | 0xf0)]);
+        assert_eq!(told, [(0x830, 1 << 32 | 0xf0), (0x6e0, 0)]);
         assert_eq!(w.b.kernel.armed(0), Ok(None));
         assert_eq!(w.b.kernel.timer_of(1), Ok(Some(9000)));
         assert_eq!(w.b.kernel.armed(1), Ok(None));
@@ -7177,7 +7197,8 @@ mod first_cell {
         };
         let before = other.cpu().msrs.len();
         assert_eq!(enter(&mut w, &mut other, SERVE_VECTOR), Ok(Went::Back));
-        assert_eq!(other.cpu().msrs[before..], [(0x6e0, 9000), (0x80b, 0)]);
+        other.leaves();
+        assert_eq!(other.cpu().msrs[before..], [(0x80b, 0), (0x6e0, 9000)]);
         assert_eq!(w.b.kernel.armed(1), Ok(Some(9000)));
         // Its timer, at the count: the wait ends, and the thread is
         // ready behind the one that runs there.
@@ -7280,6 +7301,7 @@ mod first_cell {
                 watches: None,
                 interrupts: None,
                 once: None,
+                least: 0,
             },
         )
         .unwrap();
@@ -8358,7 +8380,10 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         // sixteen steps where those are longer; all of it where the
         // kernel does not know how long that is.
         let step = slow.get();
-        let of_time = |(hz, _): (u64, bool)| (hz * 3 / 20_000).max(16 * step);
+        // And what a timer is set for later than a budget's end: five
+        // microseconds, or eight writes of it.
+        let least = b.facts.least;
+        let of_time = |(hz, _): (u64, bool)| (hz * 3 / 20_000).max(16 * step) + least;
         let most = b.facts.time.map_or(u64::MAX, of_time);
         assert_eq!(b.kernel.most_owed(), most);
         let said = format!(
@@ -8443,7 +8468,8 @@ fn the_boot_sets_aside_a_page_and_a_table_for_other_processors_to_begin_with() {
     assert_eq!(m.controller[&apic::msr::SPURIOUS], 0x1ff);
     assert!(m.controller_writes.iter().all(|w| w.2 == 1));
     // The nine, and the timer's two: its local vector and no count.
-    assert_eq!(m.controller_writes.len(), 11);
+    // No count five times more, to see how long it takes.
+    assert_eq!(m.controller_writes.len(), 11 + 5);
     assert_eq!(m.controller[&apic::msr::TIMER], 0x4_00f1);
     assert_eq!(m.controller[&apic::msr::DEADLINE], 0);
 

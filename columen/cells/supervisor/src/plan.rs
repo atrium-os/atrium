@@ -7,6 +7,7 @@
 
 use columen_abi::Taking;
 use columen_loader::{CELL_SLOT_BITS, MOST_ENTRIES as MOST_GIVEN, MOST_FILE, STACK_BITS};
+use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest, MOST_DEADLINE};
 
 /// The most entries of a plan.
@@ -56,6 +57,9 @@ pub struct Uses {
     pub name: &'static str,
     /// The number the cell knows it by, not [`TO_SCHEDULER`].
     pub number: u32,
+    /// What it may do there, in its badge: what the bits mean is that
+    /// service's to say.
+    pub rights: u32,
 }
 
 /// One service or app.
@@ -120,6 +124,8 @@ pub enum Wrong {
     Twice(usize),
     /// A name nobody serves.
     Nobody(usize),
+    /// A right there is no bit for.
+    Rights(usize),
     /// Two names by one number, or one by [`TO_SCHEDULER`].
     Number(usize),
     /// It would wait for itself in the end.
@@ -223,7 +229,14 @@ impl Plan {
         }
         let mut i = 0;
         while i < entry.uses.len() {
-            let Uses { name, number } = entry.uses[i];
+            let Uses {
+                name,
+                number,
+                rights,
+            } = entry.uses[i];
+            if rights > ALL_RIGHTS {
+                return Err(Wrong::Rights(n));
+            }
             let mut before = 0;
             while before < i {
                 if entry.uses[before].number == number {

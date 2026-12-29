@@ -97,6 +97,10 @@ kind   = "rw_nullfs"
 source = "/var/run/atrium/fresco-stats"           # rw: frescod writes throttled atomic stutter.json
 dest   = "var/run/atrium/fresco-stats"
 kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/gpu-broker-compositor"  # rw: frescod requests minted compositor GPU fd from gpu-brokerd (no hard after dep -> BootFb fallback)
+dest   = "var/run/atrium/gpu-broker-compositor"
+kind   = "rw_nullfs"
 
 
 # Bound by the supervisor before anything starts (fast-boot.md §5), so apps,

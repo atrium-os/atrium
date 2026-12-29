@@ -10,6 +10,8 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::{Error as Status, FOREVER};
+    use columen_log::calls::{Severity, MOST_TEXT};
+    use columen_log::client::{No, Reads, Says};
     use columen_rt::arch::x86_64::{counter, stop};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Reply};
     use columen_rt::cell_entry;
@@ -88,6 +90,22 @@ mod program {
             witness(&k, serving?.endpoint, reply);
         };
         let witness = to(WITNESS.saturating_add(role))?;
+        let log = to(TO_LOG);
+        let patient = counter().saturating_add(witness.patience);
+        // Whoever may only say lines is told no. Until the log is there
+        // to say so, it waits: no line is to be lost for that.
+        let refused = log.map(|log| {
+            let reads = Reads(log);
+            let read = reads.read(&k, (0, 0), patient).err();
+            let bounds = reads.bounds(&k, 0, patient).err();
+            u64::from((read, bounds) == (Some(No::Refused), Some(No::Refused)))
+        });
+        // What is said to the log leaves what a server takes as it was.
+        if let Some(serving) = &serving {
+            serving.say(started.buffer).ok()?;
+        }
+        let serves = serving.as_ref().map(|serving| serving.endpoint);
+        let mut says = Says::new(log, serving);
         let tell = |[a, b, c, d]: [u64; 4]| {
             let words = [u64::from(role), a, b, c, d];
             call(&k, witness, TELL, &words).ok()
@@ -98,6 +116,7 @@ mod program {
             tell([0; 4])?;
         }
         let epoch = parent_hears(READY)?;
+        let note = |code| (Severity::Note, code);
         match role {
             ASKS => {
                 let store = to(TO_STORE)?;
@@ -110,6 +129,9 @@ mod program {
                             fine = fine.saturating_add(1);
                         }
                         _ => odd = odd.saturating_add(1),
+                    }
+                    if fine.checked_rem(64) == Some(1) {
+                        says.say(&k, counter, note(fine), "I was served");
                     }
                     tell([fine, odd, last, epoch])?;
                 }
@@ -132,7 +154,16 @@ mod program {
             }
             STORE => {
                 let reply = reply(&k, started, &mut slots)?;
-                store(&k, serving?.endpoint, reply, epoch);
+                store(&k, (serves?, reply), says, epoch);
+            }
+            WRITES => {
+                let text = [b'w'; MOST_TEXT];
+                let text = core::str::from_utf8(&text).ok()?;
+                for n in 0..LINES {
+                    says.say(&k, counter, note(n), text);
+                }
+                tell([refused?, epoch, 0, 0])?;
+                parent_hears(DONE)?;
             }
             // It never comes to hear anybody.
             NEVER => {}
@@ -178,7 +209,12 @@ mod program {
     }
 
     /// Serve, or stop with the caller waiting, as each asks.
-    fn store<G: Gate>(k: &Kernel<'_, G>, at: Cap<Endpoint>, reply: Cap<Reply>, epoch: u64) -> ! {
+    fn store<G: Gate>(
+        k: &Kernel<'_, G>,
+        (at, reply): (Cap<Endpoint>, Cap<Reply>),
+        mut says: Says,
+        epoch: u64,
+    ) -> ! {
         let mut served = ipc::recv(k, at, reply, FOREVER);
         loop {
             match served.heard {
@@ -193,7 +229,11 @@ mod program {
                         Err(_) => stop(),
                     }
                 }
-                Ok(Heard::Message(m)) if m.label == STOP => stop(),
+                Ok(Heard::Message(m)) if m.label == STOP => {
+                    // On the time of whoever told it to.
+                    says.say(k, counter, (Severity::Error, epoch), LAST_WORDS);
+                    stop()
+                }
                 _ => served = ipc::recv(k, at, reply, FOREVER),
             }
         }

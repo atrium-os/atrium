@@ -503,7 +503,7 @@ run_yard_arm() {
     extent_val=$4
     frames_val=$5
     log_path=$6
-    LUDUS_TIME_PARTS=1 LUDUS_DEPTH_PREPASS="$prepass_val" \
+    LUDUS_BACKEND=vulkan LUDUS_TIME_PARTS=1 LUDUS_DEPTH_PREPASS="$prepass_val" \
         "$yard_bin" \
         --bundle "$bundle_dir" \
         --worker "$worker_bin" \

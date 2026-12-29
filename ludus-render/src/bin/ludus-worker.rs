@@ -3,7 +3,7 @@
 //!
 //!   ludus-worker --token HEX32 --generation N --scene-limit BYTES
 //!       --shaders DIR [--assets DIR] [--extent WxH] [--shadow-side N] [--shadow-distance METRES|none]
-//!       [--backend vulkan|native] [--depth-prepass on|off] [--time-parts on|off] [--dump-last FILE]
+//!       [--backend vulkan|native] [--quality auto|fixed] [--depth-prepass on|off] [--time-parts on|off] [--dump-last FILE]
 //!   ludus-worker --supervised stdout --shaders DIR [--extent WxH] ...
 //!
 //! Supervised, its standard output is a second Unix socket to whoever
@@ -66,6 +66,22 @@ impl Backend {
             Self::Native => "native",
         }
     }
+
+    /// Post-Stage-1.3 default backend (Decision D1):
+    /// - Atrium (FreeBSD) defaults to the native direct executor (`AGNP`),
+    ///   proven at 0.2785x vs. Vulkan on RDNA2 silicon (Gates 1.1–1.3 green).
+    /// - Development hosts (Linux/macOS) keep `vulkan` for Lavapipe/MoltenVK
+    ///   and Road 2 compatibility tests unless `--backend native` / `LUDUS_BACKEND=native` is passed.
+    fn default_for_platform() -> Self {
+        #[cfg(target_os = "freebsd")]
+        {
+            Self::Native
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            Self::Vulkan
+        }
+    }
 }
 
 fn parse_env_backend() -> io::Result<Option<Backend>> {
@@ -117,6 +133,31 @@ fn parse_env_switch(var: &str, bad_msg: &'static str) -> io::Result<Option<bool>
             "0" | "off" => Ok(Some(false)),
             _ => Err(err(bad_msg)),
         },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QualityMode {
+    Auto,
+    Fixed,
+}
+
+impl QualityMode {
+    fn parse(value: &str, bad_msg: &'static str) -> io::Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "fixed" => Ok(Self::Fixed),
+            _ => Err(err(bad_msg)),
+        }
+    }
+}
+
+fn parse_env_quality() -> io::Result<Option<QualityMode>> {
+    match std::env::var("LUDUS_QUALITY") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(err("bad LUDUS_QUALITY")),
+        Ok(v) if v.is_empty() => Ok(None),
+        Ok(v) => QualityMode::parse(v.as_str(), "bad LUDUS_QUALITY").map(Some),
     }
 }
 
@@ -315,6 +356,7 @@ fn main() -> io::Result<()> {
                 | "--shadow-side"
                 | "--shadow-distance"
                 | "--backend"
+                | "--quality"
                 | "--depth-prepass"
                 | "--time-parts"
                 | "--dump-last"
@@ -333,18 +375,25 @@ fn main() -> io::Result<()> {
         Some(v) => Backend::parse(v, "bad --backend")?,
         None => match parse_env_backend()? {
             Some(b) => b,
-            None => parse_marker_backend()?.unwrap_or(Backend::Vulkan),
+            None => parse_marker_backend()?.unwrap_or_else(Backend::default_for_platform),
         },
     };
+    let quality_mode = match opts.get("--quality").copied() {
+        Some(v) => Some(QualityMode::parse(v, "bad --quality")?),
+        None => parse_env_quality()?,
+    };
 
-    let depth_prepass_marker = std::env::current_exe()
+    // Depth pre-pass defaults to on after Gate 1.1 (+14.5% faster on RDNA2 silicon);
+    // explicit `--depth-prepass off`, `LUDUS_DEPTH_PREPASS=0`, or a `no-depth-prepass`
+    // bundle marker disables it for A/B comparisons.
+    let no_depth_prepass_marker = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("depth-prepass")))
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("no-depth-prepass")))
         .is_some_and(|mark| mark.is_file());
     let depth_prepass = match opts.get("--depth-prepass").copied() {
         Some(v) => parse_cli_switch(v, "bad --depth-prepass")?,
         None => parse_env_switch("LUDUS_DEPTH_PREPASS", "bad LUDUS_DEPTH_PREPASS")?
-            .unwrap_or(depth_prepass_marker),
+            .unwrap_or(!no_depth_prepass_marker),
     };
     let time_parts_requested = match opts.get("--time-parts").copied() {
         Some(v) => parse_cli_switch(v, "bad --time-parts")?,
@@ -429,6 +478,7 @@ fn main() -> io::Result<()> {
     };
     let run_cfg = RunConfig {
         backend,
+        quality_mode,
         width,
         height,
         shadow_side,
@@ -460,6 +510,7 @@ fn main() -> io::Result<()> {
 
 struct RunConfig<'a> {
     backend: Backend,
+    quality_mode: Option<QualityMode>,
     width: u32,
     height: u32,
     shadow_side: u32,
@@ -485,6 +536,7 @@ fn run_with_device<D: Device>(
 ) -> io::Result<()> {
     let RunConfig {
         backend,
+        quality_mode,
         width,
         height,
         shadow_side,
@@ -555,9 +607,7 @@ fn run_with_device<D: Device>(
     if let Some(dist) = shadow_distance {
         renderer.set_shadow_distance(dist);
     }
-    if depth_prepass {
-        renderer.set_depth_prepass(true);
-    }
+    renderer.set_depth_prepass(depth_prepass);
     let timing = hand_over || time_parts_requested;
     if timing {
         renderer.time_parts();
@@ -576,6 +626,25 @@ fn run_with_device<D: Device>(
     if probe {
         renderer.probe(shaders_dir, &shaders_dir.join("probe"), PROBE_FROM, PROBE_RUN)?;
         eprintln!("ludus-worker: probing the scene pass at {width}x{height} from frame {PROBE_FROM}");
+    }
+    // §5 System Quality Control: default to `auto` on interactive displayed
+    // sessions and `fixed` on headless / `--dump-last` / benchmark / probe runs
+    // so reference pixel comparisons and fixed-resolution benchmarks stay exact.
+    let resolved_quality = quality_mode.unwrap_or_else(|| {
+        if display.is_some() && !keep && measure.is_none() && !probe {
+            QualityMode::Auto
+        } else {
+            QualityMode::Fixed
+        }
+    });
+    if resolved_quality == QualityMode::Auto {
+        match renderer.set_live_quality_sync(true) {
+            Some(budget) => eprintln!(
+                "ludus-worker: quality: auto target_frame_us={} bias={:?} thermal={:?}",
+                budget.target_frame_us, budget.quality_bias, budget.thermal_tier
+            ),
+            None => eprintln!("ludus-worker: quality: auto (device budget unavailable; fixed)"),
+        }
     }
     if timing || probe || depth_prepass {
         eprintln!("ludus-worker: depth-prepass: {}", if depth_prepass { "on" } else { "off" });

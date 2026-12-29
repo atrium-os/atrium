@@ -472,6 +472,9 @@ pub unsafe extern "C" fn amd_rs_watchdog(sc: *mut sys::atrium_amd_softc) -> c_in
             active = true;
         }
     }
+    if crate::ioctl::sweep_expired_sched_leases(dev) {
+        active = true;
+    }
     active as c_int
 }
 

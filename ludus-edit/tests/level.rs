@@ -425,3 +425,61 @@ fn a_thing_dragged_is_drawn_where_its_level_cooked_again_has_it_and_undone_is_as
     assert_eq!(editor.placing("crate-c"), Some(crate_c));
     editor.quit().unwrap();
 }
+
+#[test]
+fn what_a_level_says_is_shown_as_its_cook_shows_it_and_undone_is_as_it_was() {
+    use ludus_level::{set, Of, Value};
+    let text = furnished();
+    let dir = Dir::cooked_text("said", &text);
+    let level = Level::parse(&text).unwrap();
+    let open = |dir: &Dir, level: &Level| {
+        let taken = take(&dir.at("cooked"), &dir.at("own")).unwrap();
+        let (scene, shown) = worker(&taken.assets);
+        (Editor::open(scene, &taken, level, SIZE).unwrap(), shown, taken.surfaces)
+    };
+    let (mut editor, shown, surfaces) = open(&dir, &level);
+    // The cooker tells what each piece's file has, not what the level makes
+    // of it.
+    let crates: Vec<_> = surfaces.of("crate-a").collect();
+    assert_eq!((surfaces.all.len(), crates.len(), crates[0].material.as_str()), (5, 1, "plain"));
+    assert!(crates[0].file.colour != level.pieces[2].materials["plain"].colour && crates[0].file.opacity.is_none(), "{crates:?}");
+
+    let plain = shown.now();
+    let n = |x: f64| Some(Value::Number(x));
+    let ns = |x: &[f64]| Some(Value::Numbers(x.into()));
+    type Said<'a> = (Of<'a>, Vec<(&'a [&'a str], Option<Value>)>);
+    let all: Vec<Said<'_>> = vec![
+        (Of::Level, vec![(&["sky"], ns(&[0.6, 0.3, 0.2]))]),
+        (Of::Sun, vec![(&["from"], ns(&[-1.0, 0.5, 0.0])), (&["irradiance"], ns(&[1.0, 3.0, 1.0]))]),
+        (Of::View, vec![(&["at"], ns(&[4.0, 3.0, 9.0])), (&["field_of_view"], n(55.0))]),
+        (Of::Named("lamp"), vec![(&["power"], ns(&[600.0, 50.0, 40.0])), (&["range"], n(9.0))]),
+        (Of::Named("lamp"), vec![(&["spot", "towards"], ns(&[0.0, -1.0, 0.0])), (&["spot", "cone"], ns(&[20.0, 40.0])), (&["spot", "shadow"], Some(Value::Flag(true)))]),
+        // Its file's material is the floor's, the ball's and the crates' too.
+        (Of::Named("crate-a"), vec![(&["materials", "plain", "colour"], ns(&[0.1, 0.8, 0.2])), (&["materials", "plain", "roughness"], n(0.1)), (&["materials", "plain", "metallic"], n(1.0))]),
+        (Of::Named("crate-a"), vec![(&["materials", "plain", "emissive"], ns(&[0.5, 0.0, 0.5]))]),
+        (Of::Named("crate-b"), vec![(&["materials", "plain", "colour"], None)]),
+    ];
+    for (of, changes) in &all {
+        let new = edited(&text, &set(&text, *of, changes).unwrap()).unwrap();
+        let said = Level::parse(&new).unwrap();
+        editor.arrange(&said).unwrap();
+        editor.settle().unwrap();
+        let now = shown.now();
+        assert!(differ(&plain, &now) > 20, "{of:?} {changes:?} looks as it did");
+        let again = Dir::cooked_text("said-again", &new);
+        let (other, cooked, _) = open(&again, &said);
+        let off = apart(&now, &cooked.now());
+        assert!(off <= 12, "{of:?} {changes:?}: {off} pixels are not the cooked level's");
+        other.quit().unwrap();
+
+        editor.arrange(&level).unwrap();
+        editor.settle().unwrap();
+        assert_eq!(differ(&plain, &shown.now()), 0, "{of:?} {changes:?}");
+    }
+    // A light no scene holds leaves the scene whole and the light as it was.
+    let far = edited(&text, &set(&text, Of::Named("lamp"), &[(&["range"], n(900_000.0))]).unwrap()).unwrap();
+    editor.arrange(&Level::parse(&far).unwrap()).unwrap();
+    editor.settle().unwrap();
+    assert_eq!(differ(&plain, &shown.now()), 0);
+    editor.quit().unwrap();
+}

@@ -5210,6 +5210,7 @@ impl Under {
                         watches: None,
                         interrupts: None,
                         once: None,
+                        least: 0,
                     },
                 )
                 .unwrap()
@@ -9533,10 +9534,17 @@ impl World {
             Err(e) => panic!("{e:?} from a trap"),
         };
         // Through the kernel's own trap code, with a number that is
-        // no trap's, so that a trap from the page makes no call. All
-        // its registers are the thread's when it goes on at the
-        // entry, but for where it goes on.
-        const NO_TRAP: u64 = 0xdead;
+        // no trap's, so that a trap from the page makes no call: any
+        // word, or a trap's own number with a bit too much, which is
+        // no trap's either. All its registers are the thread's when it
+        // goes on at the entry, but for where it goes on.
+        let number = match cored.probe.below(4) {
+            0 => cored.probe.next(),
+            1 | 2 => cored.probe.below(8) as u64 | 1 << (4 + cored.probe.below(60)),
+            _ => 0xdead,
+        };
+        let known = |n: u64| columen_abi::Trap::ALL.iter().any(|t| t.raw() == n);
+        let no_trap = if known(number) { 0xdead } else { number };
         let mut r = columen_hal::registers::Registers {
             general: core::array::from_fn(|n| 0x1111 * (n as u64 + 1)),
             instruction: at + 2,
@@ -9544,7 +9552,7 @@ impl World {
             fs_base: 0x7000,
             gs_base: 0x8000,
         };
-        r.general[usize::from(columen_abi::x86_64::TRAP.raw())] = NO_TRAP;
+        r.general[usize::from(columen_abi::x86_64::TRAP.raw())] = no_trap;
         cored.hw.entering = core;
         cored.hw.now = self.kernel.now();
         cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
@@ -9584,7 +9592,9 @@ impl World {
         let there = |instruction| Some(columen_hal::registers::Registers { instruction, ..r });
         let entry = base + u64::from(TRAP_ENTRY);
         let k = match went {
-            Went::Fault(Why::NoSuchTrap(NO_TRAP)) if left == there(at + 2) => JoinOutcome::TrapCall,
+            Went::Fault(Why::NoSuchTrap(n)) if n == no_trap && left == there(at + 2) => {
+                JoinOutcome::TrapCall
+            }
             Went::Fault(Why::TrapOutsideTrapPage) if left == there(at + 2) => {
                 JoinOutcome::TrapFault
             }
@@ -23846,6 +23856,153 @@ fn a_revoke_goes_on_on_the_second_budget_and_ends_with_it() {
     assert!(w.expire(0));
     assert_eq!((left(&w, first), left(&w, second)), (Some(0), Some(0)));
     assert_eq!(w.model.revoker(held), None);
+    w.settle();
+}
+
+/// The link of a pair ends in the middle of its holder's revoke, with
+/// the first used up: the thread is back on the first, has no time,
+/// and gives the revoke up, as one does whose budget ends (kernel
+/// spec §8.4).
+#[test]
+fn a_revoke_ends_with_a_link_that_leaves_its_thread_no_time() {
+    let (mut w, a, b, c, d) = run_world();
+    let free: Vec<SlotRef> = (0..8)
+        .flat_map(|i| [slot(c, i), slot(b, i)])
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    let (first, held, second) = (slot(a, 2), free[0], slot(d, 4));
+    let control = S::sched_control_slot();
+    for (kind, dst) in [(Kind::Notification, held), (Kind::SchedContext, second)] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    for to in [free[1], free[2]] {
+        assert_eq!(w.apply(&Op::Copy(held, to, Rights::ALL)), Ok(true));
+    }
+    w.keep_queues();
+    let t = object(&w, slot(a, 0));
+    let on = |w: &mut World| {
+        for _ in 0..4 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    for op in [
+        Op::ConfigureBudget(control, first, 5, 1000, 0),
+        Op::ConfigureBudget(control, second, 9, 1000, 0),
+        Op::SetSecond(control, first, Some(second)),
+    ] {
+        on(&mut w);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    on(&mut w);
+    w.advance(5);
+    assert!(w.expire(0));
+    assert_eq!(w.model.sched_of(t), Some(object(&w, second)));
+    on(&mut w);
+    assert_eq!(by(&mut w, 0, Op::Revoke(held, 1)), JoinOutcome::Preempted);
+    assert_eq!(w.model.revoker(held), Some(t));
+    on(&mut w);
+    let cut = Op::SetSecond(control, first, None);
+    assert_eq!(by(&mut w, 0, cut), JoinOutcome::Done);
+    assert_eq!(w.model.sched_of(t), Some(object(&w, first)));
+    assert_eq!(w.model.left_of(object(&w, first)), Some(0));
+    assert_eq!(w.model.revoker(held), None);
+    w.settle();
+}
+
+/// A pair that is lent over two calls changes over there and back
+/// again: whichever of the two is in use is lent as deep as the other
+/// was, and through the same Reply objects.
+#[test]
+fn a_pair_lent_over_two_calls_changes_over_at_that_depth() {
+    let (mut w, a, b, c, d) = run_world();
+    let (first, second) = (slot(a, 2), slot(d, 4));
+    let free = (0..8)
+        .map(|i| slot(c, i))
+        .find(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .unwrap();
+    for (kind, dst) in [(Kind::Endpoint, free), (Kind::SchedContext, second)] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    let inner = through(3, free.index);
+    let [client, outer, last] = [slot(a, 0), slot(a, 1), slot(c, 3)].map(|s| object(&w, s));
+    let (one, two) = (object(&w, first), object(&w, second));
+    w.keep_queues();
+    let on = |w: &mut World, t: ObjId| {
+        for _ in 0..6 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    let control = S::sched_control_slot();
+    for (t, at, reply) in [(outer, here(0), here(1)), (last, inner, here(2))] {
+        on(&mut w, t);
+        let wait = Op::RecvUntil(at, reply, u64::MAX);
+        assert_eq!(by(&mut w, 0, wait), JoinOutcome::Done);
+    }
+    for op in [
+        Op::UnbindSched(slot(a, 3)),
+        Op::UnbindSched(slot(c, 4)),
+        Op::ConfigureBudget(control, first, 5, 100, 0),
+        Op::ConfigureBudget(control, second, 9, 100, 0),
+        Op::SetSecond(control, first, Some(second)),
+        Op::CallUntil(here(0), u64::MAX),
+    ] {
+        on(&mut w, client);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    on(&mut w, outer);
+    let call = Op::CallUntil(inner, u64::MAX);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    on(&mut w, last);
+    let has = |w: &World| w.model.sched_of(last);
+    let lent = |w: &World, s| w.model.lent_of(s);
+    let through_both = lent(&w, one);
+    assert_eq!(has(&w), Some(one));
+    assert_eq!(through_both.map(|(depth, _)| depth), Some(2));
+    // The first is used up: the second is lent as the first was.
+    w.advance(5);
+    assert!(w.expire(0));
+    assert_eq!(has(&w), Some(two));
+    assert_eq!((lent(&w, one), lent(&w, two)), (None, through_both));
+    // And so is that; a new period of the first brings it back.
+    on(&mut w, last);
+    w.advance(9);
+    assert!(w.expire(0));
+    assert_eq!(w.cored().joined.running(0), None);
+    w.advance(100);
+    assert!(w.halt(0) && w.expire(0));
+    on(&mut w, last);
+    let now = has(&w).expect("time again");
+    assert_eq!(lent(&w, now), through_both);
+    // Answer by answer it goes back to whom it is of.
+    for (t, reply, left) in [(last, slot(b, 2), Some(1)), (outer, slot(b, 1), None)] {
+        on(&mut w, t);
+        assert_eq!(by(&mut w, 0, Op::Reply(reply, vec![])), JoinOutcome::Done);
+        let pair = [one, two].map(|s| lent(&w, s).map(|(depth, _)| depth));
+        assert_eq!(pair[0].or(pair[1]), left);
+    }
+    assert!([Some(one), Some(two)].contains(&w.model.sched_of(client)));
     w.settle();
 }
 

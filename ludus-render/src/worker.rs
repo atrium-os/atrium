@@ -256,6 +256,11 @@ pub fn serve<D: Device>(
     serve_shown(stream, config, renderer, &mut Seen(on_frame))
 }
 
+/// Is the other end gone? One that ends with bytes unread resets the stream.
+fn left(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+}
+
 /// [`serve`] for a worker with a window: its frames go to `show`, and what
 /// the player does there comes from it.
 pub fn serve_shown<D: Device>(
@@ -288,7 +293,7 @@ pub fn serve_shown<D: Device>(
         attend(&mut stream, show, &mut may_tell)?;
         let (h, p) = match envelope::read_message(&mut stream, &mut buf) {
             Ok(message) => message,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if left(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
         let oneway = matches!(h.op, control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | DATA | ROWS);
@@ -423,11 +428,14 @@ pub fn serve_shown<D: Device>(
             }
         };
         let done = h.op == QUIT && reply.is_ok();
-        match reply {
-            Ok(payload) => send(&mut stream, h.op, flag::IS_RESPONSE, &payload)?,
-            Err(reason) => {
-                send(&mut stream, h.op, flag::IS_RESPONSE | flag::IS_ERROR, reason.as_bytes())?
-            }
+        let sent = match reply {
+            Ok(payload) => send(&mut stream, h.op, flag::IS_RESPONSE, &payload),
+            Err(reason) => send(&mut stream, h.op, flag::IS_RESPONSE | flag::IS_ERROR, reason.as_bytes()),
+        };
+        match sent {
+            // An owner that left without its answer has left.
+            Err(e) if left(&e) => return Ok(()),
+            sent => sent?,
         }
         if done {
             return Ok(());

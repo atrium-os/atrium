@@ -99,6 +99,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-gpu-native-proto"
+version = "0.1.0"
+dependencies = [
+ "atrium-fdpass",
+ "sha2",
+]
+
+[[package]]
 name = "atrium-links"
 version = "0.1.0"
 dependencies = [
@@ -1159,6 +1167,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "toml",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -1168,6 +1177,7 @@ dependencies = [
  "aqueduct",
  "ash",
  "atrium-fdpass",
+ "atrium-gpu-native-proto",
  "fresco-3d",
  "fresco-client",
  "fresco-protocol",

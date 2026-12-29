@@ -119,22 +119,46 @@ if [ -n "$SHADER_COMPILE" ]; then
     "$PORTCULLIS" policy grant --system org.atrium.shader-compile </dev/null
 fi
 
-install -m 0755 "$HOST" /usr/local/bin/atrium-aqueduct-gpu
-
-pw groupshow _aqueduct-gpu >/dev/null 2>&1 || pw groupadd _aqueduct-gpu -g 65014
-id _aqueduct-gpu >/dev/null 2>&1 || pw useradd _aqueduct-gpu -u 65014 -g _aqueduct-gpu -d /nonexistent -s /usr/sbin/nologin -c "aqueduct-gpu broker"
-if id _aqueduct-gpu-app >/dev/null 2>&1; then
-    pw usermod _aqueduct-gpu-app -g _aqueduct-gpu
-else
-    pw useradd _aqueduct-gpu-app -u 65015 -g _aqueduct-gpu -d /nonexistent -s /usr/sbin/nologin -c "aqueduct-gpu per-app executor"
+BROKER_BIN=${ATRIUM_GPU_BROKER_BIN:-}
+if [ -n "$BROKER_BIN" ] && [ -x "$BROKER_BIN" ]; then
+    install -m 0755 "$BROKER_BIN" /usr/local/bin/atrium-gpu-brokerd
 fi
-install -d -m 0755 -o _aqueduct-gpu -g _aqueduct-gpu /atrium/sockets/aqueduct-gpu
-install -d -m 0755 -o root -g wheel /var/lib/atrium/storage /var/lib/atrium/storage/jails /var/lib/atrium/storage/jails/atrium-aqueduct-gpu
-SHADER_CACHE=/var/lib/atrium/storage/jails/atrium-aqueduct-gpu/shader-cache
+
+# Atomic Q1 UID 65014 migration: rename legacy `_aqueduct-gpu` -> `_gpu-broker` if present.
+if pw groupshow _aqueduct-gpu >/dev/null 2>&1 && ! pw groupshow _gpu-broker >/dev/null 2>&1; then
+    pw groupmod _aqueduct-gpu -n _gpu-broker
+fi
+pw groupshow _gpu-broker >/dev/null 2>&1 || pw groupadd _gpu-broker -g 65014
+if id _aqueduct-gpu >/dev/null 2>&1 && ! id _gpu-broker >/dev/null 2>&1; then
+    pw usermod _aqueduct-gpu -l _gpu-broker -g _gpu-broker -c "Atrium GPU broker"
+fi
+id _gpu-broker >/dev/null 2>&1 || pw useradd _gpu-broker -u 65014 -g _gpu-broker -d /nonexistent -s /usr/sbin/nologin -c "Atrium GPU broker"
+if id _aqueduct-gpu-app >/dev/null 2>&1; then
+    pw usermod _aqueduct-gpu-app -g _gpu-broker
+else
+    pw useradd _aqueduct-gpu-app -u 65015 -g _gpu-broker -d /nonexistent -s /usr/sbin/nologin -c "aqueduct-gpu per-app executor"
+fi
+
+for sdir in \
+    /var/run/atrium/gpu-broker-compositor \
+    /var/run/atrium/gpu-broker-moderamen \
+    /var/run/atrium/gpu-broker-memfed \
+    /var/run/atrium/gpu-broker-status
+do
+    install -d -m 0755 -o _gpu-broker -g _gpu-broker "$sdir"
+done
+install -d -m 0755 -o root -g wheel /var/lib/atrium/storage /var/lib/atrium/storage/jails /var/lib/atrium/storage/jails/atrium-gpu-broker
+SHADER_CACHE=/var/lib/atrium/storage/jails/atrium-gpu-broker/shader-cache
 test ! -L "$SHADER_CACHE" || { echo "$0: $SHADER_CACHE is a symlink" >&2; exit 1; }
-install -d -m 0700 -o _aqueduct-gpu -g _aqueduct-gpu "$SHADER_CACHE"
-J=/var/lib/atrium/jails/aqueduct-gpu
-mkdir -p $J/dev $J/libexec $J/lib $J/usr/lib $J/usr/local/bin $J/atrium/sockets $J/var/cache/shaders
+install -d -m 0700 -o _gpu-broker -g _gpu-broker "$SHADER_CACHE"
+J=/var/lib/atrium/jails/gpu-broker
+mkdir -p \
+    $J/dev $J/libexec $J/lib $J/usr/lib $J/usr/local/lib $J/usr/local/bin \
+    $J/atrium/sockets/portcullis $J/var/db/atrium $J/var/cache/shaders \
+    $J/var/run/atrium/gpu-broker-compositor \
+    $J/var/run/atrium/gpu-broker-moderamen \
+    $J/var/run/atrium/gpu-broker-memfed \
+    $J/var/run/atrium/gpu-broker-status
 
 ensure_worker_descriptors() {
     section_hdr=$1
@@ -170,16 +194,37 @@ ensure_worker_descriptors() {
     fi
 }
 
+ensure_worker_caller() {
+    section_hdr=$1
+    want_caller=$2
+    TMP_P=$(mktemp /tmp/atrium-policy.XXXXXX)
+    awk -v hdr="$section_hdr" -v want="$want_caller" '
+        {
+            trimmed = $0
+            sub(/^[ \t]+/, "", trimmed)
+            sub(/[ \t]*(#.*)?$/, "", trimmed)
+        }
+        trimmed == hdr { on = 1; print; next }
+        on && trimmed ~ /^\[/ { on = 0 }
+        on && /^[ \t]*callers[ \t]*=/ { print "callers     = [\"" want "\"]"; next }
+        { print }
+    ' "$P" >"$TMP_P"
+    install -S -o root -g wheel -m 0644 "$TMP_P" "$P"
+    rm -f "$TMP_P"
+}
+
 P=/etc/atrium/policy.toml
 if ! grep -qE '^[[:space:]]*\[workers\."org\.atrium\.aqueduct\.gpu"\][[:space:]]*(#.*)?$' "$P" 2>/dev/null; then
     cat >> $P <<'T'
 
 [workers."org.atrium.aqueduct.gpu"]
-callers    = ["_aqueduct-gpu"]
+callers    = ["_gpu-broker"]
 run_as     = "_aqueduct-gpu-app"
 concurrent = 64
 T
     chown root:wheel $P && chmod 644 $P
+else
+    ensure_worker_caller '[workers."org.atrium.aqueduct.gpu"]' "_gpu-broker"
 fi
 # `descriptors = 2`: the broker may pass the executor two descriptors past
 # stdio — the GPU device minted for that app (fd 3) and its pre-opened
@@ -188,13 +233,14 @@ if ! grep -qE '^[[:space:]]*\[workers\."org\.atrium\.aqueduct\.gpu-direct"\][[:s
     cat >> $P <<'T'
 
 [workers."org.atrium.aqueduct.gpu-direct"]
-callers     = ["_aqueduct-gpu"]
+callers     = ["_gpu-broker"]
 run_as      = "_aqueduct-gpu-app"
 concurrent  = 64
 descriptors = 2
 T
     chown root:wheel $P && chmod 644 $P
 else
+    ensure_worker_caller '[workers."org.atrium.aqueduct.gpu-direct"]' "_gpu-broker"
     ensure_worker_descriptors '[workers."org.atrium.aqueduct.gpu-direct"]' 2
 fi
 # `descriptors = 3`: minted GPU device (fd 3), per-app persistent shader cache
@@ -203,17 +249,18 @@ if ! grep -qE '^[[:space:]]*\[workers\."org\.atrium\.aqueduct\.gpu-native"\][[:s
     cat >> $P <<'T'
 
 [workers."org.atrium.aqueduct.gpu-native"]
-callers     = ["_aqueduct-gpu"]
+callers     = ["_gpu-broker"]
 run_as      = "_aqueduct-gpu-app"
 concurrent  = 64
 descriptors = 3
 T
     chown root:wheel $P && chmod 644 $P
 else
+    ensure_worker_caller '[workers."org.atrium.aqueduct.gpu-native"]' "_gpu-broker"
     ensure_worker_descriptors '[workers."org.atrium.aqueduct.gpu-native"]' 3
 fi
 # `descriptors = 1`: sealed read-only per-boot HMAC attestation key memfd (fd 3)
-# passed by `_aqueduct-gpu` on `ASCC` door connections (NEVER a GPU fd;
+# passed by `_gpu-broker` on `ASCC` door connections (NEVER a GPU fd;
 # `[sysfil.profiles.shader-compiler]` blocks `ioctl` at the kernel level).
 # Always replace any existing stanza cleanly so legacy `caller_apps` /
 # `per_instance` entries are never combined with `descriptors = 1` (which
@@ -222,7 +269,7 @@ if ! grep -qE '^[[:space:]]*\[workers\."org\.atrium\.shader-compile"\][[:space:]
     cat >> $P <<'T'
 
 [workers."org.atrium.shader-compile"]
-callers     = ["_aqueduct-gpu"]
+callers     = ["_gpu-broker"]
 run_as      = "_aqueduct-gpu-app"
 concurrent  = 16
 descriptors = 1
@@ -238,7 +285,7 @@ else
         }
         trimmed == "[workers.\"org.atrium.shader-compile\"]" {
             print "[workers.\"org.atrium.shader-compile\"]"
-            print "callers     = [\"_aqueduct-gpu\"]"
+            print "callers     = [\"_gpu-broker\"]"
             print "run_as      = \"_aqueduct-gpu-app\""
             print "concurrent  = 16"
             print "descriptors = 1"

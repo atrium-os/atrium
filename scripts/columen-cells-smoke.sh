@@ -10,7 +10,7 @@
 #   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
 #                          root task from, for a planted fault; it
 #                          stands where its paths to ../abi hold
-#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (240; the
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (400; the
 #                          software machine takes about 100)
 #   COLUMEN_CELLS_SWEPT_TIMEOUT  the same with the kernel that checks its
 #                          whole state (600)
@@ -49,7 +49,8 @@ goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not
 who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share who-breaks-off-pays-for-it
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
 supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell a-cell-says-at-whose-work-it-is
-a-manager-is-told-what-there-is a-manager-is-told-who-was-cut-off who-is-stopped-stays-down who-is-started-runs-anew who-asks-without-a-pause-waits
+a-manager-is-told-what-there-is a-manager-is-told-who-was-cut-off a-manager-is-told-what-happened who-is-stopped-stays-down who-is-started-runs-anew who-asks-without-a-pause-waits
+last-words-are-kept who-says-too-much-pushes-out-its-own who-says-may-not-read log-starts-again
 supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again no-number-twice all-it-started-is-ended
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
@@ -110,8 +111,15 @@ root_task() { # features, where to
 }
 RUSTFLAGS="-D warnings -C relocation-model=static" \
     cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
-    -p columen-probe -p columen-memory -p columen-scheduler -p columen-supervisor --target x86_64-unknown-none >&2 \
+    -p columen-probe -p columen-memory -p columen-scheduler -p columen-log --target x86_64-unknown-none >&2 \
     || gate_abort "the root task's cells did not build"
+# The first cell of the system's plan, and in the trial's too.
+objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-log" "$RUN/log"
+export COLUMEN_CELL_LOG="$RUN/log"
+RUSTFLAGS="-D warnings -C relocation-model=static" \
+    cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+    -p columen-supervisor --target x86_64-unknown-none >&2 \
+    || gate_abort "the supervisor did not build"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-memory" "$RUN/memory"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-scheduler" "$RUN/scheduler"
@@ -127,8 +135,8 @@ COLUMEN_CELL_TRIAL="$RUN/trial" RUSTFLAGS="-D warnings -C relocation-model=stati
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-supervisor" "$RUN/supervisor-trial"
 # The loader with a list of the probe, and of the probe with its first
 # segment to be written and run (the byte the tour changes), and of the
-# trial; and the
-# loader to run, whose list is empty: there is no cell to load yet.
+# trial and the log; and the loader to run, whose list is of what the
+# system's plan has: the log.
 cp "$RUN/probe" "$RUN/both"
 printf '\007' | dd of="$RUN/both" bs=1 seek=68 conv=notrunc 2>/dev/null
 cells_loader() { # the files on its list, where to
@@ -138,19 +146,19 @@ cells_loader() { # the files on its list, where to
         || gate_abort "the cells' loader did not build"
     cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-loader" "$2"
 }
-cells_loader "" "$RUN/loader-empty"
-cells_loader "$RUN/probe:$RUN/both:$RUN/trial" "$RUN/loader"
+cells_loader "$RUN/log" "$RUN/loader-to-run"
+cells_loader "$RUN/probe:$RUN/both:$RUN/trial:$RUN/log" "$RUN/loader"
 bytes_of() { od -An -v -tx1 "$1" | tr -d ' \n'; }
 listed() { # loader
-    n=0
-    for file in probe both trial; do
-        bytes_of "$1" | grep -q "$(sha256sum "$RUN/$file" | cut -d' ' -f1)" && n=$((n + 1))
+    has=""
+    for file in probe both trial log; do
+        bytes_of "$1" | grep -q "$(sha256sum "$RUN/$file" | cut -d' ' -f1)" && has="$has $file"
     done
-    echo "$n"
+    echo "$has"
 }
-check "the loader holds the hashes of its three files, and the one to run holds none" 3,0 \
-    "$(listed "$RUN/loader"),$(listed "$RUN/loader-empty")"
-export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-empty" COLUMEN_CELL_SCHEDULER="$RUN/scheduler" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor"
+check "the loader holds the hashes of its four files, and the one to run that of the log alone" " probe both trial log, log" \
+    "$(listed "$RUN/loader"),$(listed "$RUN/loader-to-run")"
+export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-to-run" COLUMEN_CELL_SCHEDULER="$RUN/scheduler" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor"
 # The same root tasks with something in the memory manager's place that
 # is late, says nothing, or stops.
 for how in late silent stops; do
@@ -171,11 +179,11 @@ COLUMEN_CELL_LOADER="$RUN/loader" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor-trial
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "no program has a trap instruction of its own" 0,0,0,0,0,0,0,0 \
-    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler"),$(calls "$RUN/supervisor"),$(calls "$RUN/trial")"
+check "no program has a trap instruction of its own" 0,0,0,0,0,0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler"),$(calls "$RUN/supervisor"),$(calls "$RUN/trial"),$(calls "$RUN/log")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" "$RUN/supervisor" "$RUN/trial" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" "$RUN/supervisor" "$RUN/trial" "$RUN/log" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to, kernel
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="${3:-$KERNEL}" COLUMEN_ROOT="$1" \
@@ -234,7 +242,7 @@ LINES
     echo "$whole"
 }
 # One after the other: the first is judged by its times too.
-boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-240}" "$RUN/test.log"
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-400}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
@@ -271,7 +279,7 @@ clean=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
-    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-240}" "$RUN/test.log"
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-400}" "$RUN/test.log"
     cp "$RUN/test.log" "$LOG.$boot_no"
     paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \

@@ -22,8 +22,19 @@ pub const HOPES: u32 = 4;
 pub const LOUD: u32 = 5;
 /// Asks for a time of its own, and is done.
 pub const HOLDS: u32 = 6;
+/// Says more lines to the log than that keeps, tries to read them, and
+/// is done.
+pub const WRITES: u32 = 7;
 /// How many there are.
-pub const ROLES: usize = 7;
+pub const ROLES: usize = 8;
+
+/// How many lines that one says, each as long as a line can be.
+pub const LINES: u64 = 1000;
+/// How long a cell waits at most for the log to keep a line, in
+/// milliseconds.
+pub const TO_LOG_PATIENCE: u32 = 500;
+/// What the store says before it stops.
+pub const LAST_WORDS: &str = "somebody told me to stop";
 
 /// How long each waits for an answer at most, in milliseconds: longer
 /// than a service takes to be there again on a slow machine.
@@ -35,6 +46,9 @@ pub const PATIENCE_SLICES: u64 = 7_500;
 pub const TO_STORE: u32 = 1;
 /// See [`TO_STORE`].
 pub const TO_NEVER: u32 = 2;
+
+/// See [`TO_STORE`].
+pub const TO_LOG: u32 = 3;
 
 /// To a service. The answer: its epoch.
 pub const ASK: u16 = 1;

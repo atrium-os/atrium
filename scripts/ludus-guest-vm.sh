@@ -145,7 +145,7 @@ fi
 
 # The game, from the guest's own disk, twice: nothing held, and right held.
 for run in still pushed; do
-    vssh "cd /root/ludus-guest/kit && timeout 300 ./ludus-yard --bundle bundle --worker ./ludus-worker --shaders shaders \
+    vssh "cd /root/ludus-guest/kit && LUDUS_BACKEND=vulkan timeout 300 ./ludus-yard --bundle bundle --worker ./ludus-worker --shaders shaders \
         --frames 300 --extent 640x360 --input $run.input --dump-last $run.frame >$run.out 2>$run.err; echo \$? >$run.rc" || true
     for part in out err rc frame; do
         vssh "cat /root/ludus-guest/kit/$run.$part" >"$evidence/$run.$part" 2>/dev/null || true
@@ -508,7 +508,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 16 * newgame + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 18 * newgame + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"

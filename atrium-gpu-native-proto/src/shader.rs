@@ -33,10 +33,17 @@ pub const DEFAULT_MRT_REMAP: [u8; 4] = [0, 1, 2, 3];
 pub const SPIRV_MAGIC_WORD: u32 = 0x0723_0203;
 /// Exact byte length of a per-boot shader attestation HMAC-SHA256 key.
 pub const ATTESTATION_KEY_BYTES: usize = 32;
+/// Byte length of a sealed per-boot key memfd carrying `(key[32] || key_gen_le[8])`.
+pub const ATTESTATION_KEY_GEN_BYTES: usize = ATTESTATION_KEY_BYTES + 8;
+/// Byte length of a sealed per-boot native-executor key memfd carrying
+/// `(key[32] || key_gen_le[8] || target_frame_us_le[4] || quality_bias[1] || thermal_tier[1] || reserved[2])`.
+pub const ATTESTATION_KEY_GEN_BUDGET_BYTES: usize = ATTESTATION_KEY_GEN_BYTES + 8;
 /// Exact byte length of a shader attestation HMAC-SHA256 tag.
 pub const ATTESTATION_MAC_BYTES: usize = 32;
 /// Domain separation prefix for `CompiledShader` HMAC-SHA256 attestation tags.
 const ATTESTATION_DOMAIN: &[u8] = b"atrium-shader-attest-v1";
+/// Domain separation prefix for generation-tagged `ShaderRef::CompiledGen` HMAC tags.
+const ATTESTATION_DOMAIN_GEN: &[u8] = b"atrium-shader-attest-v2";
 
 /// Pure-Rust RFC 2104 HMAC-SHA256 over `msg` keyed by `key`.
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -1385,6 +1392,51 @@ impl CompiledShader {
         Ok(())
     }
 
+    /// Compute the generation-bound HMAC-SHA256 tag over
+    /// `(ATTESTATION_DOMAIN_GEN || key_gen_le || manifest || code)`.
+    /// When `key_gen == 0`, delegates to the v1 domain (`compute_attestation_mac`).
+    pub fn compute_attestation_mac_with_gen(
+        &self,
+        key: &[u8; ATTESTATION_KEY_BYTES],
+        key_gen: u64,
+    ) -> Result<[u8; ATTESTATION_MAC_BYTES]> {
+        if key_gen == 0 {
+            return self.compute_attestation_mac(key);
+        }
+        let body = self.encode_unauthenticated_bytes()?;
+        let mut msg = Vec::with_capacity(ATTESTATION_DOMAIN_GEN.len() + 8 + body.len());
+        msg.extend_from_slice(ATTESTATION_DOMAIN_GEN);
+        msg.extend_from_slice(&key_gen.to_le_bytes());
+        msg.extend_from_slice(&body);
+        Ok(hmac_sha256(key, &msg))
+    }
+
+    /// Populate `self.attestation_mac` with the generation-bound HMAC-SHA256 tag.
+    pub fn sign_with_gen(
+        &mut self,
+        key: &[u8; ATTESTATION_KEY_BYTES],
+        key_gen: u64,
+    ) -> Result<()> {
+        self.attestation_mac = self.compute_attestation_mac_with_gen(key, key_gen)?;
+        Ok(())
+    }
+
+    /// Verify `self.attestation_mac` in constant time against `(key, key_gen)`.
+    pub fn verify_attestation_with_gen(
+        &self,
+        key: &[u8; ATTESTATION_KEY_BYTES],
+        key_gen: u64,
+    ) -> Result<()> {
+        if ct_eq_32(&self.attestation_mac, &[0u8; ATTESTATION_MAC_BYTES]) {
+            return Err(ProtoError::ChecksumMismatch("shader attestation_mac"));
+        }
+        let expected = self.compute_attestation_mac_with_gen(key, key_gen)?;
+        if !ct_eq_32(&self.attestation_mac, &expected) {
+            return Err(ProtoError::ChecksumMismatch("shader attestation_mac"));
+        }
+        Ok(())
+    }
+
     /// Return a clone with `attestation_mac` zeroed (for persistent executor-owned disk caches).
     pub fn without_attestation(&self) -> Self {
         let mut copy = self.clone();
@@ -1435,8 +1487,14 @@ impl CompiledShader {
 pub enum ShaderRef {
     /// Pre-compiled system shader resolved from the executor's read-only AOT archive.
     SystemAot(SystemShaderId),
-    /// Pre-compiled shader emitted by the one-shot `atrium-shader-compile` jail.
+    /// Pre-compiled shader emitted by the one-shot `atrium-shader-compile` jail (key_gen = 0).
     Compiled(Box<CompiledShader>),
+    /// Generation-tagged compiled shader (`key_gen >= 1`) emitted by `atrium-shader-compile`
+    /// under `gpu-brokerd` (`docs/spec/gpu-brokerd.md` §5.2.3).
+    CompiledGen {
+        key_gen: u64,
+        shader: Box<CompiledShader>,
+    },
 }
 
 impl ShaderRef {
@@ -1455,6 +1513,16 @@ impl ShaderRef {
                 w.write_u8(2)?;
                 cs.encode(w)
             }
+            ShaderRef::CompiledGen { key_gen, shader } => {
+                if *key_gen == 0 {
+                    return Err(ProtoError::InvalidShader(
+                        "CompiledGen key_gen must be non-zero (>= 1)",
+                    ));
+                }
+                w.write_u8(3)?;
+                w.write_u64(*key_gen)?;
+                shader.encode(w)
+            }
         }
     }
 
@@ -1470,6 +1538,18 @@ impl ShaderRef {
                 Ok(ShaderRef::SystemAot(SystemShaderId(id)))
             }
             2 => Ok(ShaderRef::Compiled(Box::new(CompiledShader::decode(r)?))),
+            3 => {
+                let key_gen = r.read_u64()?;
+                if key_gen == 0 {
+                    return Err(ProtoError::InvalidShader(
+                        "CompiledGen key_gen must be non-zero (>= 1)",
+                    ));
+                }
+                Ok(ShaderRef::CompiledGen {
+                    key_gen,
+                    shader: Box::new(CompiledShader::decode(r)?),
+                })
+            }
             other => Err(ProtoError::InvalidTag {
                 what: "ShaderRef",
                 value: u32::from(other),

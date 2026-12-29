@@ -67,7 +67,9 @@ build() { # what the root task is to do
         cp "$BARE/columen-stand-in" "$RUN/started"
         [ "$(wc -c < "$RUN/started")" -gt 600000 ] || no "the large program is not large"
     fi
-    cells -p columen-memory -p columen-scheduler -p columen-supervisor --bin columen-memory --bin columen-scheduler --bin columen-supervisor
+    cells -p columen-memory -p columen-scheduler -p columen-log --bin columen-memory --bin columen-scheduler --bin columen-log
+    cp "$BARE/columen-log" "$RUN/log"
+    COLUMEN_CELL_LOG="$RUN/log" cells -p columen-supervisor --bin columen-supervisor
     COLUMEN_LOADER_FILES="$RUN/started" cells -p columen-loader
     for cell in memory scheduler supervisor loader; do cp "$BARE/columen-$cell" "$RUN/$cell"; done
     COLUMEN_CELL_PROBE="$RUN/started" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader" \

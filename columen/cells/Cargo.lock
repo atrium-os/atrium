@@ -32,6 +32,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-log"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
 name = "columen-memory"
 version = "0.0.1"
 dependencies = [
@@ -53,6 +62,7 @@ name = "columen-probe"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-log",
  "columen-memory",
  "columen-rt",
  "columen-scheduler",
@@ -67,6 +77,7 @@ dependencies = [
  "columen-elf",
  "columen-loader",
  "columen-loads",
+ "columen-log",
  "columen-memory",
  "columen-place",
  "columen-rt",

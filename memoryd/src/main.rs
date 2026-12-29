@@ -266,6 +266,39 @@ fn gov_signal(sig: i32) -> portcullis_ipc::GovSignal {
     }
 }
 
+/// Emit `AGBP` v1 `OP_MEM_PRESSURE` (`0x0304`) to `atrium-gpu-brokerd`'s
+/// `memfed.sock` (`docs/spec/gpu-brokerd.md` §6.2), bounded to 250 ms and
+/// strictly fail-open if the broker is absent.
+fn notify_gpu_broker_pressure(level: u32, target_evict_bytes: u64) {
+    use std::io::Write;
+    let sock_path = std::env::var_os("ATRIUM_GPU_BROKER_MEMFED_SOCK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/run/atrium/gpu-broker-memfed/memfed.sock"));
+    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+        return;
+    };
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let level_str = if level >= 2 { "evict_occluded" } else { "trim" };
+    let body = format!(
+        "{{\"jail_name\":\"\",\"jail_gen\":0,\"level\":\"{level_str}\",\"target_reclaim_bytes\":{target_evict_bytes}}}"
+    );
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(b"AGBP");
+    hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+    hdr[6..8].copy_from_slice(&0x0304u16.to_le_bytes());
+    hdr[8..12].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    if stream.write_all(&hdr).is_ok()
+        && stream.write_all(body.as_bytes()).is_ok()
+        && stream.flush().is_ok()
+    {
+        let mut rhdr = [0u8; 12];
+        let _ = stream.read_exact(&mut rhdr);
+    }
+}
+
 /// One per-jail entry in a PRESSURE_GET snapshot. Layout MUST match
 /// `struct pressure_jail_stat` in <sys/pressure.h> (averages in basis points).
 const PRESSURE_JAIL_NAME: usize = 64;
@@ -646,6 +679,13 @@ fn main() {
                     fulls, avg10, free, nstalled, members.len(), culprit, posture, tolerance, thrash_run, if thrash { " [THRASH]" } else { "" });
                 if thrash_run >= tolerance {
                     let physical_oom = free <= free_floor.min(128);
+                    // Spec §6.2: notify `gpu-brokerd` on sustained pressure so
+                    // background GPU memory is reclaimed cooperatively before
+                    // escalating to a jail kill (fail-open if broker absent).
+                    if armed {
+                        let level = if physical_oom { 2 } else { 1 };
+                        notify_gpu_broker_pressure(level, 256 * 1024 * 1024);
+                    }
                     let exempt = if gm_snap.active { &gm_snap.exempt_jails[..] } else { &[] };
                     if let Some(v) = select_victim(&members, culprit, exempt, physical_oom, |pid| rss_kb(pid)).cloned() {
                         let min_tier = v.tier;

@@ -3779,7 +3779,7 @@ far edge and came back while the up arrow was held.
 
 A project with a `level.toml` has a **Level** entry in Artifex's strip: its
 pieces and lights in a list, its picture beside it, and what the file says
-of the chosen one with a button to its line. It showed and did not change until step 5 (§9.39).
+of the chosen one with a button to its line. It showed and did not change until steps 5 and 6 (§9.39, §9.40).
 
 **The picture is the game's.** The crate `ludus-edit` opens the cooked level
 with `ludus::Game` as a game does and then never runs a step: `Game::show`
@@ -3901,6 +3901,71 @@ onto what lies below; copying and removing. Lights inside a piece's own
 glTF file follow it only at the next cook. A handle inside a large thing is
 hidden by it from some sides. Another program's change to an open
 file is noticed when the file is opened, saved, listed or placed in, not at once.
+
+### 9.40 M6, step 6: properties (as built)
+
+Below the list, the Level view has a panel of what is said of the chosen
+piece or light: place, turn, size, body and shape, and each of its materials;
+a light's power, reach and cone. With nothing chosen it is the level's: sky,
+sun, first view, and the values the game reads.
+
+**An edit in the panel is the edit in the text.** `ludus_level::set(text, of,
+changes)` answers the edit that gives keys other values, or takes them away.
+Numbers that stay are not written again, and comments, order and spacing
+stay. A missing key is added after the last one of its table, in the way the
+table is written (an inline table, a table of its own, or dotted keys). The
+text that comes of it is read again and must differ in those keys alone, or
+it is refused, in the reader's words if it is no level. Keys that only make
+sense together, a body and its shape, are one change. In Artifex it goes the
+way of a drag (§9.39): the open buffer, one step to undo, the file written by
+a save.
+
+**The rows** (`artifex/app/src/properties.rs`). A press on a value makes it a
+field. Enter takes what stands there, Escape leaves it, and whatever else is
+pressed, in the window or in the picture, takes it first. A value that can't
+be taken is told, and stays in the field to be put right; a save does not go
+ahead without it. An emptied field takes the key out of the level, so
+that the file's own holds again. Vectors and colours are typed as numbers; colours are
+linear, as glTF's, with a patch of the colour beside them. Body, shape and
+yes-or-no are switches. What the level doesn't say itself is fainter.
+Ctrl+S, Ctrl+Z and Ctrl+Y work in the whole view, and in a field undo is the
+field's.
+
+**What the pieces' files say.** Artifex reads no glTF. The cook tells it:
+`ludus-cook` writes `.surfaces.toml` beside a level's index, with the name of
+each piece's materials, their place in the index and the file's own numbers.
+A bundle leaves dot files out. `ludus_edit::take` reads it like the rest, as
+something the workspace may have written: every name and number is checked, and
+at most 4096 materials with names of up to 256 bytes are told of.
+
+**The picture.** `Editor::arrange` shows more than placings now: lights,
+sky, sun, first view and finishes, each made of the text as the cook makes them
+(`ludus-edit/src/said.rs`). Pieces of one file share a cooked material, so a
+piece whose finish differs from its cook gets one of its own the first time
+(`Scene::finish`), and after that only its numbers are sent
+(`Scene::set_finish`).
+
+**Found on the way.** When the last spot that casts shadows stopped casting,
+the renderer kept using its old shadow map: a light table without the part for
+shadows left the last frame's part in the buffer. It is now cleared, and
+`spots_that_cast_shadows_…` in `ludus-render` holds it. A worker whose game
+leaves while an answer to it is under way ends quietly, as when it leaves between two.
+
+**Checks.** `ludus-level`: 22 keys changed in a level written in every
+way TOML has, each compared byte for byte with the change made by hand.
+`ludus-edit`: a level whose text says other lights, sky, sun and finishes is
+drawn as the same text cooked (up to 12 pixels of rounding), and undone is
+the first picture exactly. Artifex: the rows, what they take and refuse, and
+the field and switches pressed in a drawn window. In a guest
+(`cloud-vm.sh test ludus-launch`): the ball's colour typed in the panel with the
+seat's pointer and keys is blue in the picture; saved, those three numbers are all that
+changed in the file; undone and saved, the file is the same byte for byte
+(jails 44 of 44, guest 13 of 13; in the cloud, on an emulated processor).
+
+**Left out.** Adding or removing a value, a sun, a first view, a spot's cone
+or a piece: those are typed in the text. A body, a shape, and the numbers of a surface
+the title draws with its own stage are in the text at once and in the picture
+after the next cook. Numbers are typed, not dragged, and there is no colour picker.
 
 ## 10. Where it will not work
 

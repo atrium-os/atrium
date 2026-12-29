@@ -14,7 +14,8 @@
 extern crate std;
 
 use super::*;
-use crate::calls::{CUT_OFFS, DONE_SO, LIST, START, STATE, STOP};
+use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, START, STATE, STOP};
+use crate::events::Event;
 use crate::manage::{How, Request, MOST_NAME, RATE};
 use crate::plan::{Machine, Serves, Time, Uses, MOST_USES};
 use columen_abi::boot::{Info, Memory};
@@ -23,6 +24,7 @@ use columen_loader as loader;
 use columen_memory as memory;
 use columen_memory::calls::OPENER;
 use columen_memory::client::Opener;
+use columen_rt::badge::ALL_RIGHTS;
 use columen_rt::buffer::{Buffer, WORDS as BUFFER_WORDS};
 use columen_rt::cap::Frame;
 use columen_rt::memory::Untypeds;
@@ -405,10 +407,12 @@ const ODD: usize = 4;
 /// namer that uses the store, the store, and one that is not started
 /// again. The clients come first.
 fn plan() -> &'static Plan {
-    let uses = |names: &[&'static str]| -> &'static [Uses] {
-        let one = |(n, name): (usize, &&'static str)| Uses {
+    // With rights and without: nothing here goes by them but the badge.
+    let uses = |names: &[(&'static str, u32)]| -> &'static [Uses] {
+        let one = |(n, (name, rights)): (usize, &(&'static str, u32))| Uses {
             name,
             number: n as u32 + 1,
+            rights: *rights,
         };
         names.iter().enumerate().map(one).collect::<Vec<_>>().leak()
     };
@@ -444,7 +448,7 @@ fn plan() -> &'static Plan {
             most: 5,
         },
         serves: None,
-        uses: uses(&["namer", "store"]),
+        uses: uses(&[("namer", 0), ("store", ALL_RIGHTS)]),
         again: true,
     };
     let server = Entry {
@@ -459,14 +463,14 @@ fn plan() -> &'static Plan {
         Entry {
             name: "honest",
             file: file(1, 200),
-            uses: uses(&["store"]),
+            uses: uses(&[("store", 1 << 7)]),
             ..app
         },
         Entry {
             name: "namer",
             file: file(2, 5000),
             serves: serves("namer"),
-            uses: uses(&["store"]),
+            uses: uses(&[("store", 0)]),
             ..server
         },
         Entry {
@@ -524,6 +528,10 @@ struct Bench {
     seen: BTreeMap<Id, u64>,
     /// Which instance ran while which entry was down.
     without: BTreeSet<(u64, usize)>,
+    /// The number of the last event looked at, and the last thing that
+    /// happened to each entry.
+    event: u64,
+    last: BTreeMap<usize, Event>,
     free: u32,
 }
 
@@ -548,7 +556,8 @@ fn supervisor(
     };
     let k = Kernel::new(world).with(Buffer::over(&world.buffer));
     let rows = leak(vec![Row::NEW; plan.entries().len()]);
-    Supervisor::over(k, own, plan, rows).unwrap()
+    let events = leak(vec![events::Ring::NEW; plan.entries().len()]);
+    Supervisor::over(k, own, plan, rows, events).unwrap()
 }
 
 impl Bench {
@@ -681,6 +690,8 @@ impl Bench {
             stash: root(14),
             seen: BTreeMap::new(),
             without: BTreeSet::new(),
+            event: 0,
+            last: BTreeMap::new(),
             free: 1,
         }
     }
@@ -843,7 +854,13 @@ impl Bench {
     }
 
     /// It stops at this work, which the kernel says of its thread.
-    fn fault_at(&mut self, n: usize, at_work: (u64, u64, bool)) -> Do {
+    fn fault_at(&mut self, n: usize, (caller, whom, answered): (u64, u64, bool)) -> Do {
+        // The kernel says the badge that one came with.
+        let entry = self.plan.entries().get((caller % 32) as usize);
+        let name = self.plan.entries()[n].serves.map(|s| s.name);
+        let uses = entry.and_then(|e| e.uses.iter().find(|uses| Some(uses.name) == name));
+        let badge = InstanceBadge::new(caller, uses.map_or(0, |uses| uses.rights));
+        let at_work = (badge.unwrap().raw(), whom, answered);
         let thread = self.cell(n).expect("it runs").thread;
         let mut objects = self.small.objects.borrow_mut();
         objects.get_mut(&thread).unwrap().thread.at_work = at_work;
@@ -891,8 +908,34 @@ impl Bench {
         self.world.call_scheduler(badge, &mut r).label == scheduler::calls::DONE
     }
 
+    /// Every event has the next number, and says of each entry how it is.
+    fn events(&mut self) {
+        while let Some(event) = self.supervisor.events.from(self.event + 1) {
+            assert!(self.event == 0 || event.number == self.event + 1);
+            assert!(event.at <= self.now());
+            self.event = event.number;
+            // To be cut off changes nothing of it.
+            if !matches!(event.what, What::CutOff(..)) {
+                self.last.insert((event.instance % 32) as usize, event);
+            }
+        }
+        for (n, row) in self.supervisor.rows.iter().enumerate() {
+            let last = self.last.get(&n).map(|e| (e.instance, e.what));
+            match row.stage {
+                Stage::Ready => assert_eq!(last, Some((row.number, What::Runs(row.epoch)))),
+                Stage::Down(why) => {
+                    // Before its first start it is said by its entry.
+                    let number = row.number.max(n as u64);
+                    assert_eq!(last, Some((number, What::Down(why))));
+                }
+                _ => assert!(last.is_none_or(|(_, what)| !matches!(what, What::Down(_)))),
+            }
+        }
+    }
+
     /// What holds after every step.
     fn look(&mut self) {
+        self.events();
         let cells = self.cells();
         let world = self.world;
         let mut entries = BTreeSet::new();
@@ -966,7 +1009,8 @@ impl Bench {
             let mut server = self.plan.entries().iter();
             let server = server.position(|e| e.serves.is_some_and(|s| s.name == uses.name));
             let server = server.unwrap();
-            let has = take(world.names[server], cell.number);
+            let badge = InstanceBadge::new(cell.number, uses.rights).unwrap();
+            let has = take(world.names[server], badge.raw());
             let down = matches!(self.supervisor.rows[server].stage, Stage::Down(_));
             let cut = self.supervisor.cut_off();
             let cut = cut
@@ -1434,6 +1478,32 @@ fn without_a_caller_nobody_is_blamed() {
     b.down();
 }
 
+/// If it can't be asked at whose work it stopped, nobody is blamed, and
+/// that is told.
+#[test]
+fn who_could_not_be_asked_is_told() {
+    for how in [Trouble::Not, Trouble::Lost] {
+        let mut b = Bench::new(67);
+        b.all_up();
+        let app = b.cell(0).unwrap().number;
+        let store = b.cell(STORE).unwrap().number;
+        for _ in 0..HARMS {
+            b.world.trouble.set(Some((0, how)));
+            b.fault(STORE, Some(app));
+            assert!(b.world.trouble.get().is_none());
+            b.all_up();
+        }
+        assert_eq!(b.supervisor.cut_off().count(), 0);
+        let is = [
+            (store, What::Runs(1)),
+            (store, What::Unknown),
+            (store, What::Fault(0x1234, 0)),
+        ];
+        assert_eq!(story(&mut b, STORE)[..3], is);
+        b.down();
+    }
+}
+
 /// What a service does after it has answered is its own doing, and
 /// neither its last caller's nor anybody's that one worked for.
 #[test]
@@ -1649,6 +1719,7 @@ fn the_next_supervisor_ends_what_the_last_one_had() {
             }
         }
         b.supervisor = supervisor(b.world, b.plan, b.nobody, starts);
+        (b.event, b.last) = (0, BTreeMap::new());
         b.handed.clear();
         for _ in 0..5_000 {
             // Not `look`: the cells that run are the last one's still.
@@ -1663,6 +1734,9 @@ fn the_next_supervisor_ends_what_the_last_one_had() {
         }
         assert!(b.cells().iter().all(|c| !before.contains(c)));
         b.all_up();
+        // What it tells of has numbers behind all that the last one told.
+        let first = b.supervisor.events.from(0).unwrap().number;
+        assert_eq!(first, starts + 1);
         assert_eq!(b.cells().len(), 5);
         b.down();
     }
@@ -1706,7 +1780,7 @@ fn whoever_manages_is_told_what_there_is() {
             assert!(matches!(told, Do::Tell(told) if told.label == REFUSED));
         }
     }
-    for label in [0, 6, 7, u16::MAX] {
+    for label in [0, 7, 8, u16::MAX] {
         assert_eq!(b.managed(label, 0), None);
     }
     b.down();
@@ -1737,6 +1811,132 @@ fn whoever_manages_is_told_who_was_cut_off() {
     b.managed(START, 1).unwrap();
     assert_eq!(b.managed(START, STORE).unwrap()[0], 0);
     b.down();
+}
+
+/// The story of an entry: what happened to it, in order.
+fn story(b: &mut Bench, n: usize) -> Vec<(u64, What)> {
+    let (mut from, mut story) = (0, Vec::new());
+    while let Some([number, _, instance, what @ ..]) = b.managed(EVENTS, from) {
+        from = number as usize + 1;
+        if instance % 32 == n as u64 {
+            story.push((instance, What::from_raw(what).unwrap()));
+        }
+    }
+    story
+}
+
+#[test]
+fn whoever_manages_is_told_what_happened() {
+    let mut b = Bench::new(66);
+    assert_eq!(b.managed(EVENTS, 0), None);
+    b.all_up();
+    let first = b.cell(1).unwrap().number;
+    let mut is = vec![];
+    let mut stores = vec![];
+    for n in 1..=HARMS as u64 {
+        let store = b.cell(STORE).unwrap().number;
+        stores.push(store);
+        is.extend([(store, What::Runs(n)), (store, What::Fault(0x1234, first))]);
+        b.fault(STORE, Some(first));
+        b.all_up();
+    }
+    let ways = b.supervisor.cut_off().next().unwrap().ways;
+    let cut = What::CutOff(stores[HARMS - 1], ways);
+    assert_eq!(story(&mut b, 1), [(first, What::Runs(1)), (first, cut)]);
+    let store = b.cell(STORE).unwrap().number;
+    is.push((store, What::Runs(HARMS as u64 + 1)));
+    // What it did itself: it says something, it stops, it is not ready.
+    b.says(STORE, Said::Call(77, 0, 0));
+    is.push((store, What::Wrong(Wrong::Said(77))));
+    b.settle();
+    let store = b.cell(STORE).unwrap().number;
+    b.world.now.set(b.now() + 5_000 * MILLI);
+    b.settle();
+    is.push((store, What::Wrong(Wrong::Late)));
+    b.world.now.set(b.now() + 100 * MILLI);
+    b.all_up();
+    let store = b.cell(STORE).unwrap().number;
+    is.push((store, What::Runs(HARMS as u64 + 3)));
+    for _ in 0..2 {
+        b.managed(STOP, STORE).unwrap();
+    }
+    is.extend([(store, What::ToStop), (store, What::Down(Why::Stopped))]);
+    b.all_up();
+    b.managed(STOP, STORE).unwrap();
+    for _ in 0..2 {
+        b.managed(START, STORE).unwrap();
+    }
+    b.all_up();
+    is.push((store, What::ToStart));
+    let store = b.cell(STORE).unwrap().number;
+    is.push((store, What::Runs(HARMS as u64 + 4)));
+    b.says(STORE, Said::Call(DONE, 0, 0));
+    is.push((store, What::Wrong(Wrong::Said(DONE))));
+    b.all_up();
+    let store = b.cell(STORE).unwrap().number;
+    is.push((store, What::Runs(HARMS as u64 + 5)));
+    assert_eq!(story(&mut b, STORE), is);
+    b.down();
+}
+
+/// What each did last is there, whatever another does.
+#[test]
+fn only_the_last_events_of_each_are_kept() {
+    let rings = leak([events::Ring::NEW; 3]);
+    let mut events = Events::after(7, rings);
+    assert_eq!(events.from(0), None);
+    let mut all = Vec::new();
+    for n in 0..400u64 {
+        // The second is quiet but now and then, the third always.
+        let entry = usize::from(n % 90 == 5);
+        events.add(entry, n * 3, n << 5, What::Runs(n));
+        all.push((entry, 8 + n));
+        let last = |entry| {
+            let its = all.iter().rev().filter(move |(e, _)| *e == entry);
+            its.take(events::EVENTS).map(|(_, number)| *number)
+        };
+        let mut is: Vec<u64> = last(0).chain(last(1)).collect();
+        is.sort_unstable();
+        let (mut from, mut told) = (0, Vec::new());
+        while let Some(event) = events.from(from) {
+            assert_eq!(event.at, (event.number - 8) * 3);
+            told.push(event.number);
+            from = event.number + 1;
+        }
+        assert_eq!(told, is);
+    }
+    // Nobody's.
+    events.add(3, 0, 0, What::ToStop);
+    assert_eq!(events.from(8 + 400), None);
+    let all = [
+        What::Runs(u64::MAX),
+        What::Fault(1, u64::MAX),
+        What::Wrong(Wrong::Start),
+        What::Wrong(Wrong::Late),
+        What::Wrong(Wrong::Said(u16::MAX)),
+        What::CutOff(3, u32::MAX),
+        What::Down(Why::Done),
+        What::Down(Why::Failed),
+        What::Down(Why::Stopped),
+        What::ToStop,
+        What::ToStart,
+        What::Unknown,
+    ];
+    let raw: BTreeSet<_> = all.iter().map(|what| what.raw()).collect();
+    assert_eq!(raw.len(), all.len());
+    for what in all {
+        assert_eq!(What::from_raw(what.raw()), Some(what));
+    }
+    for raw in [
+        [0; 3],
+        [9, 0, 0],
+        [1, 0, 1],
+        [3, 4, 0],
+        [3, 3, 1 << 16],
+        [5, 0, 0],
+    ] {
+        assert_eq!(What::from_raw(raw), None);
+    }
 }
 
 #[test]
@@ -2001,7 +2201,7 @@ fn random(seed: u64) {
             }
             (90, _) => {
                 managers += 1;
-                let label = small.random(7) as u16;
+                let label = small.random(8) as u16;
                 let what = small.random(b.plan.entries().len() as u64 + 1);
                 b.manage(MANAGES + managers, label, what);
             }

@@ -9,7 +9,7 @@ use crate::{FRAME_HEADER_BYTES, MAX_FRAME_BYTES, PROTOCOL_MAGIC, PROTOCOL_VERSIO
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Opcode {
-    // Requests (0x0001..=0x0014, 20 ops)
+    // Requests (0x0001..=0x0016, 22 ops)
     Handshake = 0x0001,
     CreateBuffer = 0x0002,
     WriteBuffer = 0x0003,
@@ -30,8 +30,10 @@ pub enum Opcode {
     SetTiming = 0x0012,
     GetTiming = 0x0013,
     Shutdown = 0x0014,
+    GetTargetBudget = 0x0015,
+    SetRenderScale = 0x0016,
 
-    // Responses (0x8000..=0x80FF, 11 ops)
+    // Responses (0x8000..=0x80FF, 12 ops)
     ReplyOk = 0x8000,
     ReplyHandshake = 0x8001,
     ReplyMakeReady = 0x800B,
@@ -42,6 +44,7 @@ pub enum Opcode {
     ReplyExportShare = 0x8011,
     ReplySetTiming = 0x8012,
     ReplyGetTiming = 0x8013,
+    ReplyTargetBudget = 0x8015,
     ReplyError = 0x80FF,
 }
 
@@ -69,6 +72,8 @@ impl Opcode {
             0x0012 => Ok(Self::SetTiming),
             0x0013 => Ok(Self::GetTiming),
             0x0014 => Ok(Self::Shutdown),
+            0x0015 => Ok(Self::GetTargetBudget),
+            0x0016 => Ok(Self::SetRenderScale),
             0x8000 => Ok(Self::ReplyOk),
             0x8001 => Ok(Self::ReplyHandshake),
             0x800B => Ok(Self::ReplyMakeReady),
@@ -79,6 +84,7 @@ impl Opcode {
             0x8011 => Ok(Self::ReplyExportShare),
             0x8012 => Ok(Self::ReplySetTiming),
             0x8013 => Ok(Self::ReplyGetTiming),
+            0x8015 => Ok(Self::ReplyTargetBudget),
             0x80FF => Ok(Self::ReplyError),
             other => Err(ProtoError::UnknownOpcode(other)),
         }

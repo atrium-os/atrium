@@ -30,21 +30,27 @@ pub use shader::{
     vertex_layout_hash, write_compile_request, write_compile_response, CompileRequest,
     CompileResponse, CompiledShader, DescArrayDecl, DescArrayKind, ShaderAbi, ShaderManifest,
     ShaderRef, ShaderStage, ShaderTarget, VaryingInterp, VertexAttrDesc, ATTESTATION_KEY_BYTES,
-    ATTESTATION_MAC_BYTES, COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION, DEFAULT_MRT_REMAP,
+    ATTESTATION_KEY_GEN_BUDGET_BYTES, ATTESTATION_KEY_GEN_BYTES, ATTESTATION_MAC_BYTES,
+    COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION, DEFAULT_MRT_REMAP,
 };
 pub use shm::{copy_from_shm, copy_from_shm_ptr};
 pub use validator::{SessionValidator, ValidatorConfig};
 pub use wire::{
     read_request, read_response, write_request, write_response, BlendMode, BufferUse, DrawDesc,
-    GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc, ReadbackMode, Request,
-    Response, RowsDesc, ShareFormat, ShareTarget, CAP_CPU_BACKEND, CAP_EXPORT_SHARE, CAP_SHOW,
-    CAP_TIMESTAMPS,
+    GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc, QualityBias,
+    ReadbackMode, Request, Response, RowsDesc, ShareFormat, ShareTarget, TargetBudget, ThermalTier,
+    CAP_CPU_BACKEND, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
+    MAX_TARGET_FRAME_US,
 };
 
 /// Wire frame magic bytes (`AGNP`: Atrium GPU Native Protocol).
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"AGNP";
 /// Wire protocol version.
 pub const PROTOCOL_VERSION: u16 = 1;
+/// Non-fatal `Response::Error.code` returned when a pre-crash executor receives
+/// a `ShaderRef::CompiledGen` signed under a newer broker HMAC generation
+/// (`docs/spec/gpu-brokerd.md` §5.2.3).
+pub const ERR_HMAC_GENERATION_STALE: u16 = 5;
 /// Fixed little-endian frame header byte length (`magic + version + op + len`).
 pub const FRAME_HEADER_BYTES: usize = 12;
 /// Hard per-frame payload ceiling (16 MiB), checked before any allocation.

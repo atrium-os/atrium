@@ -89,6 +89,138 @@ impl AppGameModePolicy {
     }
 }
 
+/// System-wide target smoothness preference persisted to `gpu-policy.toml`
+/// (`docs/design/native-graphics-compute-stack.md` §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TargetSmoothness {
+    #[default]
+    MatchDisplay,
+    Fps60,
+    Fps120,
+    Battery,
+}
+
+impl TargetSmoothness {
+    pub const ALL: [TargetSmoothness; 4] = [
+        TargetSmoothness::MatchDisplay,
+        TargetSmoothness::Fps60,
+        TargetSmoothness::Fps120,
+        TargetSmoothness::Battery,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::MatchDisplay => 0,
+            Self::Fps60 => 1,
+            Self::Fps120 => 2,
+            Self::Battery => 3,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Fps60,
+            2 => Self::Fps120,
+            3 => Self::Battery,
+            _ => Self::MatchDisplay,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MatchDisplay => "Match Display",
+            Self::Fps60 => "60 FPS",
+            Self::Fps120 => "120 FPS",
+            Self::Battery => "Battery",
+        }
+    }
+
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::MatchDisplay => "match_display",
+            Self::Fps60 => "60",
+            Self::Fps120 => "120",
+            Self::Battery => "battery",
+        }
+    }
+
+    pub fn from_token(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "match_display" | "match" | "vrr" => Some(Self::MatchDisplay),
+            "60" => Some(Self::Fps60),
+            "120" => Some(Self::Fps120),
+            "battery" => Some(Self::Battery),
+            _ => None,
+        }
+    }
+}
+
+/// System-wide quality bias preference persisted to `gpu-policy.toml`
+/// (`docs/design/native-graphics-compute-stack.md` §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QualityBias {
+    Fidelity,
+    #[default]
+    Balanced,
+    Responsive,
+    Fixed,
+}
+
+impl QualityBias {
+    pub const ALL: [QualityBias; 4] = [
+        QualityBias::Fidelity,
+        QualityBias::Balanced,
+        QualityBias::Responsive,
+        QualityBias::Fixed,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Fidelity => 0,
+            Self::Balanced => 1,
+            Self::Responsive => 2,
+            Self::Fixed => 3,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Fidelity,
+            2 => Self::Responsive,
+            3 => Self::Fixed,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fidelity => "Fidelity",
+            Self::Balanced => "Balanced",
+            Self::Responsive => "Responsive",
+            Self::Fixed => "Fixed",
+        }
+    }
+
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::Fidelity => "fidelity",
+            Self::Balanced => "balanced",
+            Self::Responsive => "responsive",
+            Self::Fixed => "fixed",
+        }
+    }
+
+    pub fn from_token(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fidelity" => Some(Self::Fidelity),
+            "balanced" => Some(Self::Balanced),
+            "responsive" => Some(Self::Responsive),
+            "fixed" => Some(Self::Fixed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationRule {
     pub app_id: String,
@@ -147,6 +279,8 @@ pub struct GameModePage {
     pub background_io_shaping: bool,
     pub background_net_shaping: bool,
     pub performance_hud: bool,
+    pub target_smoothness: TargetSmoothness,
+    pub quality_bias: QualityBias,
     pub notification_rules: Vec<NotificationRule>,
     pub apps: BTreeMap<String, AppGameModeEntry>,
     pub declared_hints: BTreeSet<String>,
@@ -174,6 +308,8 @@ impl GameModePage {
             background_io_shaping: true,
             background_net_shaping: true,
             performance_hud: false,
+            target_smoothness: TargetSmoothness::MatchDisplay,
+            quality_bias: QualityBias::Balanced,
             notification_rules: default_notification_rules(),
             apps: BTreeMap::new(),
             declared_hints: BTreeSet::new(),
@@ -275,6 +411,20 @@ impl GameModePage {
     pub fn toggle_performance_hud(&mut self) {
         self.performance_hud = !self.performance_hud;
         self.mark_changed();
+    }
+
+    pub fn set_target_smoothness(&mut self, value: TargetSmoothness) {
+        if self.target_smoothness != value {
+            self.target_smoothness = value;
+            self.mark_changed();
+        }
+    }
+
+    pub fn set_quality_bias(&mut self, value: QualityBias) {
+        if self.quality_bias != value {
+            self.quality_bias = value;
+            self.mark_changed();
+        }
     }
 
     pub fn toggle_notification_allow(&mut self, app_id: &str) {
@@ -478,6 +628,16 @@ pub fn forum_config_path() -> PathBuf {
     PathBuf::from(format!("/var/db/atrium/{user}/forum.toml"))
 }
 
+pub fn gpu_policy_path() -> PathBuf {
+    if let Ok(p) = std::env::var("CURIA_GPU_POLICY_PATH") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let user = current_user();
+    PathBuf::from(format!("/var/db/atrium/{user}/gpu-policy.toml"))
+}
+
 pub fn status_socket_path() -> PathBuf {
     if let Ok(p) = std::env::var("MODERAMEN_STATUS_SOCK") {
         if !p.trim().is_empty() {
@@ -668,6 +828,14 @@ pub fn render_state_toml(page: &GameModePage) -> Result<String, String> {
         page.background_net_shaping
     ));
     out.push_str(&format!("performance_hud = {}\n", page.performance_hud));
+    out.push_str(&format!(
+        "target_smoothness = \"{}\"\n",
+        page.target_smoothness.as_token()
+    ));
+    out.push_str(&format!(
+        "quality_bias = \"{}\"\n",
+        page.quality_bias.as_token()
+    ));
 
     for r in page.notification_rules.iter().take(MAX_ENTRIES) {
         if !valid_id_token(&r.app_id) || !valid_label(&r.label) {
@@ -803,6 +971,16 @@ pub fn parse_state_toml(text: &str) -> Result<GameModePage, String> {
                 "performance_hud" => {
                     page.performance_hud = parse_bool(v).ok_or("invalid performance_hud")?;
                 }
+                "target_smoothness" => {
+                    let tok = parse_quoted(v).ok_or("invalid target_smoothness")?;
+                    page.target_smoothness = TargetSmoothness::from_token(&tok)
+                        .ok_or("unknown target_smoothness token")?;
+                }
+                "quality_bias" => {
+                    let tok = parse_quoted(v).ok_or("invalid quality_bias")?;
+                    page.quality_bias =
+                        QualityBias::from_token(&tok).ok_or("unknown quality_bias token")?;
+                }
                 other => return Err(format!("unknown [game_mode] key {other}")),
             },
             Section::Notification => {
@@ -859,6 +1037,175 @@ pub fn parse_state_toml(text: &str) -> Result<GameModePage, String> {
     Ok(page)
 }
 
+/// Validated per-app override stanza `[apps."<app_id>"]` preserved across Curia saves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AppGpuPolicyOverride {
+    target_smoothness: Option<TargetSmoothness>,
+    quality_bias: Option<QualityBias>,
+}
+
+/// Parse an `[apps."<app_id>"]` or `[apps.<app_id>]` section header into a validated `app_id`.
+fn parse_gpu_policy_app_header(line: &str) -> Option<String> {
+    let inner = line.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let rest = inner.strip_prefix("apps.")?;
+    let id = if let Some(q) = parse_quoted(rest) {
+        q
+    } else {
+        rest.trim().to_string()
+    };
+    valid_id_token(&id).then_some(id)
+}
+
+/// Strictly parse existing `gpu-policy.toml` text into validated top-level settings
+/// and validated `[apps."<app_id>"]` overrides (`<= MAX_ENTRIES`), refusing any
+/// unknown section, unknown key, invalid token, or over-cap map.
+fn parse_gpu_policy_toml(
+    text: &str,
+) -> Result<
+    (
+        Option<TargetSmoothness>,
+        Option<QualityBias>,
+        BTreeMap<String, AppGpuPolicyOverride>,
+    ),
+    String,
+> {
+    if text.len() > MAX_CONFIG_BYTES {
+        return Err("gpu-policy.toml exceeds size cap".into());
+    }
+    let mut global_smooth: Option<TargetSmoothness> = None;
+    let mut global_bias: Option<QualityBias> = None;
+    let mut apps: BTreeMap<String, AppGpuPolicyOverride> = BTreeMap::new();
+    let mut current_app: Option<String> = None;
+
+    for raw in text.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let app_id = parse_gpu_policy_app_header(line)
+                .ok_or_else(|| format!("invalid gpu-policy.toml section {line:?}"))?;
+            if !apps.contains_key(&app_id) && apps.len() >= MAX_ENTRIES {
+                return Err("gpu-policy.toml exceeds MAX_ENTRIES per-app overrides".into());
+            }
+            apps.entry(app_id.clone()).or_default();
+            current_app = Some(app_id);
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| format!("malformed gpu-policy.toml line {line:?}"))?;
+        let key = k.trim();
+        match key {
+            "target_smoothness" => {
+                let tok = parse_quoted(v).ok_or("invalid target_smoothness")?;
+                let val = TargetSmoothness::from_token(&tok)
+                    .ok_or("unknown target_smoothness token")?;
+                if let Some(ref app_id) = current_app {
+                    if let Some(ov) = apps.get_mut(app_id) {
+                        ov.target_smoothness = Some(val);
+                    }
+                } else {
+                    global_smooth = Some(val);
+                }
+            }
+            "quality_bias" => {
+                let tok = parse_quoted(v).ok_or("invalid quality_bias")?;
+                let val = QualityBias::from_token(&tok).ok_or("unknown quality_bias token")?;
+                if let Some(ref app_id) = current_app {
+                    if let Some(ov) = apps.get_mut(app_id) {
+                        ov.quality_bias = Some(val);
+                    }
+                } else {
+                    global_bias = Some(val);
+                }
+            }
+            other => return Err(format!("unknown gpu-policy.toml key {other:?}")),
+        }
+    }
+    Ok((global_smooth, global_bias, apps))
+}
+
+/// Render `/var/db/atrium/<user>/gpu-policy.toml` from validated enum tokens
+/// in exact schema parity with `gpu-brokerd/src/policy.rs`.
+pub fn render_gpu_policy_toml(page: &GameModePage) -> Result<String, String> {
+    render_gpu_policy_with_apps(page, &BTreeMap::new())
+}
+
+fn render_gpu_policy_with_apps(
+    page: &GameModePage,
+    apps: &BTreeMap<String, AppGpuPolicyOverride>,
+) -> Result<String, String> {
+    if apps.len() > MAX_ENTRIES {
+        return Err("gpu-policy.toml per-app overrides exceed MAX_ENTRIES".into());
+    }
+    let mut out = String::new();
+    out.push_str("# Atrium GPU quality policy (managed by Curia)\n");
+    out.push_str(&format!(
+        "target_smoothness = \"{}\"\n",
+        page.target_smoothness.as_token()
+    ));
+    out.push_str(&format!(
+        "quality_bias = \"{}\"\n",
+        page.quality_bias.as_token()
+    ));
+    for (app_id, ov) in apps {
+        if !valid_id_token(app_id) {
+            return Err(format!("unsafe gpu-policy.toml app_id {app_id:?}"));
+        }
+        if ov.target_smoothness.is_none() && ov.quality_bias.is_none() {
+            continue;
+        }
+        out.push_str(&format!("\n[apps.\"{app_id}\"]\n"));
+        if let Some(s) = ov.target_smoothness {
+            out.push_str(&format!("target_smoothness = \"{}\"\n", s.as_token()));
+        }
+        if let Some(b) = ov.quality_bias {
+            out.push_str(&format!("quality_bias = \"{}\"\n", b.as_token()));
+        }
+    }
+    if out.len() > MAX_CONFIG_BYTES {
+        return Err("rendered gpu-policy.toml exceeds size cap".into());
+    }
+    Ok(out)
+}
+
+/// Load top-level `target_smoothness` and `quality_bias` from `gpu-policy.toml`
+/// into `page`, safely no-oping if the file does not yet exist.
+pub fn load_gpu_policy_into(page: &mut GameModePage, path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    let text = read_bounded_regular(path, MAX_CONFIG_BYTES)?;
+    let (smooth, bias, _apps) = parse_gpu_policy_toml(&text)?;
+    if let Some(val) = smooth {
+        page.target_smoothness = val;
+    }
+    if let Some(val) = bias {
+        page.quality_bias = val;
+    }
+    Ok(())
+}
+
+/// Atomically persist `gpu-policy.toml` (`O_CREAT | O_EXCL`, `0644`, rename),
+/// strictly parsing and canonically re-rendering any existing validated
+/// `[apps."<app_id>"]` override sections already on disk.
+pub fn save_gpu_policy_to(page: &GameModePage, path: &Path) -> Result<(), String> {
+    let existing_apps = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {
+            let text = read_bounded_regular(path, MAX_CONFIG_BYTES)?;
+            let (_s, _b, apps) = parse_gpu_policy_toml(&text)?;
+            apps
+        }
+    };
+    let rendered = render_gpu_policy_with_apps(page, &existing_apps)?;
+    atomic_write_config(path, &rendered)
+}
+
 pub fn load_state_from(path: &Path) -> Result<GameModePage, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GameModePage::new()),
@@ -871,6 +1218,18 @@ pub fn load_state_from(path: &Path) -> Result<GameModePage, String> {
 }
 
 pub fn save_state_to(page: &GameModePage, path: &Path, forum_path: Option<&Path>) -> Result<(), String> {
+    save_state_and_policy_to(page, path, forum_path, None)
+}
+
+/// Persist `game-mode.toml`, optional `forum.toml`, and optional `gpu-policy.toml`.
+/// Each file is written atomically via temp+rename, sequentially (non-transactional
+/// across the three files); a subsequent save converges all three to `page`.
+pub fn save_state_and_policy_to(
+    page: &GameModePage,
+    path: &Path,
+    forum_path: Option<&Path>,
+    gpu_policy_path: Option<&Path>,
+) -> Result<(), String> {
     let _guard = SAVE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -878,6 +1237,9 @@ pub fn save_state_to(page: &GameModePage, path: &Path, forum_path: Option<&Path>
     atomic_write_config(path, &rendered)?;
     if let Some(fpath) = forum_path {
         sync_forum_config_at(page, fpath)?;
+    }
+    if let Some(gpath) = gpu_policy_path {
+        save_gpu_policy_to(page, gpath)?;
     }
     Ok(())
 }
@@ -1477,6 +1839,66 @@ mod tests {
         assert!(sync_forum_config_at(&page, &fifo_forum).is_err());
         assert!(sync_forum_config_at(&page, &sym_state).is_err());
         assert!(t0.elapsed() < Duration::from_millis(200));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_policy_roundtrip_preserves_apps_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("curia-gpu-pol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state_p = dir.join("game-mode.toml");
+        let forum_p = dir.join("forum.toml");
+        let gpu_p = dir.join("gpu-policy.toml");
+
+        // Pre-seed per-app override section on disk to verify Curia preserves it.
+        fs::write(
+            &gpu_p,
+            "target_smoothness = \"60\"\nquality_bias = \"fidelity\"\n\n[apps.\"org.atrium.cad\"]\nquality_bias = \"fixed\"\n",
+        )
+        .unwrap();
+
+        let mut page = GameModePage::new();
+        load_gpu_policy_into(&mut page, &gpu_p).unwrap();
+        assert_eq!(page.target_smoothness, TargetSmoothness::Fps60);
+        assert_eq!(page.quality_bias, QualityBias::Fidelity);
+
+        // Update via Curia setters and save atomically.
+        page.set_target_smoothness(TargetSmoothness::Fps120);
+        page.set_quality_bias(QualityBias::Responsive);
+        save_state_and_policy_to(&page, &state_p, Some(&forum_p), Some(&gpu_p)).unwrap();
+
+        // Reload game-mode.toml and verify both fields persisted.
+        let reloaded = load_state_from(&state_p).unwrap();
+        assert_eq!(reloaded.target_smoothness, TargetSmoothness::Fps120);
+        assert_eq!(reloaded.quality_bias, QualityBias::Responsive);
+
+        // Verify gpu-policy.toml tokens match gpu-brokerd schema and kept [apps.*].
+        let raw_gpu = fs::read_to_string(&gpu_p).unwrap();
+        assert!(raw_gpu.contains("target_smoothness = \"120\""));
+        assert!(raw_gpu.contains("quality_bias = \"responsive\""));
+        assert!(raw_gpu.contains("[apps.\"org.atrium.cad\"]"));
+        assert!(raw_gpu.contains("quality_bias = \"fixed\""));
+
+        // Symlink refusal on both load and save.
+        let sym_gpu = dir.join("gpu-policy-sym.toml");
+        std::os::unix::fs::symlink(&gpu_p, &sym_gpu).unwrap();
+        let mut tmp = GameModePage::new();
+        assert!(load_gpu_policy_into(&mut tmp, &sym_gpu).is_err());
+        assert!(save_gpu_policy_to(&page, &sym_gpu).is_err());
+
+        // Malformed / injected sections in existing gpu-policy.toml are refused (never copied raw).
+        let bad_gpu = dir.join("gpu-policy-bad.toml");
+        fs::write(
+            &bad_gpu,
+            "target_smoothness = \"60\"\n[apps.\"../escape\"]\nquality_bias = \"fixed\"\n",
+        )
+        .unwrap();
+        assert!(save_gpu_policy_to(&page, &bad_gpu).is_err());
+        fs::write(&bad_gpu, "target_smoothness = \"60\"\n[rogue]\nfoo = \"bar\"\n").unwrap();
+        assert!(save_gpu_policy_to(&page, &bad_gpu).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

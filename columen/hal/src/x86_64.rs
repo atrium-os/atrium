@@ -257,6 +257,24 @@ pub struct Setup<'a> {
     /// timer cannot be set by a count of that counter. `None` where
     /// it can ([`crate::features::Feature::TscDeadline`]).
     pub once: Option<core::num::NonZeroU64>,
+    /// The least time ahead for which a core's timer is ever set, in
+    /// counts of the time counter: longer than the core takes from
+    /// that write to the program's first instruction
+    /// ([`Machine::leaves`]).
+    pub least: u64,
+}
+
+/// What a core's timer is set for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Timer {
+    /// Nothing: nought was written.
+    Off,
+    /// The kernel asked for this, or for nothing, and it is not
+    /// written yet: it is as the core leaves ([`Machine::leaves`]).
+    Asked(Option<u64>),
+    /// The count the kernel asked for, and the one that was written,
+    /// which is that or a later one.
+    Set(u64, u64),
 }
 
 /// One core's hardware, as the kernel sees it.
@@ -292,6 +310,8 @@ pub struct Machine<C> {
     watches: Option<(u64, u32)>,
     interrupts: Option<core::num::NonZeroU64>,
     once: Option<core::num::NonZeroU64>,
+    least: u64,
+    timer: Timer,
     /// What is added to the processor's count of time to make the
     /// kernel's: nought until the counter has begun again below
     /// what the kernel had counted (kernel design §8.1; review
@@ -362,6 +382,8 @@ impl<C: Cpu> Machine<C> {
             watches: setup.watches,
             interrupts: setup.interrupts,
             once: setup.once,
+            least: setup.least,
+            timer: Timer::Off,
             offset: 0,
             adjust: None,
             broken: None,
@@ -424,6 +446,7 @@ impl<C: Cpu> Machine<C> {
     /// What it has otherwise.
     pub fn agrees<M: Mem>(&self, kernel: &columen_core::Kernel<M>) -> Result<(), &'static str> {
         const LOST: &str = "the kernel does not know what this core runs";
+        const OTHER: &str = "this core's timer is set for another count than the kernel wrote down";
         let root = kernel.loaded_root(self.core).map_err(|_| LOST)?;
         if root.is_some_and(|root| root.raw() != self.cpu.read_root()) {
             return Err("this core has another top table than the kernel wrote down");
@@ -432,18 +455,17 @@ impl<C: Cpu> Machine<C> {
             return Ok(());
         }
         let set = self.cpu.read_msr(crate::apic::msr::DEADLINE);
-        let right = match kernel.armed(self.core).map_err(|_| LOST)? {
-            None => set == 0,
-            Some(at) => {
-                // A hypervisor's may fire a little before its count;
-                // how early is judged where the interrupt is taken.
-                let fired =
-                    set == 0 && (self.time() >= at || self.timer_bit(crate::apic::msr::REQUESTED));
-                fired || set == at.saturating_sub(self.offset).max(1)
-            }
+        let at = match (kernel.armed(self.core).map_err(|_| LOST)?, self.timer) {
+            (None, Timer::Off) if set == 0 => return Ok(()),
+            (Some(asked), Timer::Set(meant, at)) if asked == meant => at,
+            (_, Timer::Asked(_)) => return Err("this core left without setting its timer"),
+            _ => return Err(OTHER),
         };
-        if !right {
-            return Err("this core's timer is set for another count than the kernel wrote down");
+        // A hypervisor's may fire a little before its count; how early
+        // is judged where the interrupt is taken.
+        let fired = set == 0 && (self.time() >= at || self.timer_bit(crate::apic::msr::REQUESTED));
+        if !fired && set != at.saturating_sub(self.offset).max(1) {
+            return Err(OTHER);
         }
         Ok(())
     }
@@ -462,6 +484,51 @@ impl<C: Cpu> Machine<C> {
     /// it runs at all.
     pub fn refused(&mut self) -> Option<Header> {
         self.refused.take()
+    }
+
+    /// The core leaves the kernel, to a program or to wait: its timer
+    /// is set for the count the kernel last asked for, or for
+    /// [`Setup::least`] from now if that is later. This is the last
+    /// thing before the program's registers are loaded. An interrupt
+    /// for a count that passes on the way out waits there and is taken
+    /// before the program's first instruction: a program whose budget
+    /// is shorter than the way out would have its core again and again
+    /// and never do anything (review finding C-B-16). What it runs
+    /// beyond its budget is charged as ever: the kernel judges by the
+    /// time it is entered at, not by the timer.
+    pub fn leaves(&mut self) {
+        let Timer::Asked(asked) = self.timer else {
+            return;
+        };
+        let at = asked.map(|asked| asked.max(self.time().saturating_add(self.least)));
+        self.timer = match (asked, at) {
+            (Some(asked), Some(at)) => Timer::Set(asked, at),
+            _ => Timer::Off,
+        };
+        self.write_timer(at);
+    }
+
+    /// Write the timer: to interrupt when the kernel's count is `at`,
+    /// or not at all.
+    fn write_timer(&mut self, at: Option<u64>) {
+        let Some(rate) = self.once else {
+            // The processor compares its own counter: the kernel's
+            // count less what the kernel adds. One that lies behind
+            // the counter's beginning has passed; nought is never.
+            self.cpu.write_msr(
+                crate::apic::msr::DEADLINE,
+                at.map_or(0, |count| count.saturating_sub(self.offset).max(1)),
+            );
+            return;
+        };
+        // A timer that counts down: from as many of its counts as
+        // lie between now and the count that is meant.
+        let count = at.map_or(0, |count| {
+            let ahead = count.saturating_sub(self.time());
+            crate::apic::once_count(rate, ahead)
+        });
+        self.cpu
+            .write_msr(crate::apic::msr::INITIAL, u64::from(count));
     }
 
     /// Tell the interrupt controller that the interrupt this core
@@ -1016,34 +1083,20 @@ impl<C: Cpu> Hardware for Machine<C> {
         }
     }
 
-    // The timer is the core's own: only the core itself sets it. A
-    // count that has passed interrupts at once; nought is never. A
-    // write takes the place of the count before it, and an interrupt
-    // the controller already holds for the old count still arrives:
-    // the kernel proper finds nothing due then and goes on.
+    // The timer is the core's own: only the core itself sets it. It
+    // is written as the core leaves ([`Machine::leaves`]), once for
+    // all that was asked on the way. A write takes the place of the count
+    // before it, and an interrupt the controller already holds for
+    // the old count still arrives: the kernel proper finds nothing
+    // due then and goes on.
     fn timer(&mut self, core: u32, at: Option<u64>) {
         if core != self.core {
             self.fail(Broken::WrongCore);
             return;
         }
-        let Some(rate) = self.once else {
-            // The processor compares its own counter: the kernel's
-            // count less what the kernel adds. One that lies behind
-            // the counter's beginning has passed.
-            self.cpu.write_msr(
-                crate::apic::msr::DEADLINE,
-                at.map_or(0, |count| count.saturating_sub(self.offset).max(1)),
-            );
-            return;
-        };
-        // A timer that counts down: from as many of its counts as
-        // lie between now and the count that is meant.
-        let count = at.map_or(0, |count| {
-            let ahead = count.saturating_sub(self.time());
-            crate::apic::once_count(rate, ahead)
-        });
-        self.cpu
-            .write_msr(crate::apic::msr::INITIAL, u64::from(count));
+        if (self.timer, at) != (Timer::Off, None) {
+            self.timer = Timer::Asked(at);
+        }
     }
 
     // The same interrupt as for a record: a core that is interrupted
@@ -1380,6 +1433,7 @@ mod tests {
                 watches: None,
                 interrupts: None,
                 once: None,
+                least: 0,
             },
         )
         .unwrap()
@@ -1507,6 +1561,7 @@ mod tests {
                 watches: None,
                 interrupts: None,
                 once: None,
+                least: 0,
             },
         )
         .unwrap();
@@ -1556,6 +1611,7 @@ mod tests {
                     watches: Some((KEPT, count)),
                     interrupts: None,
                     once: None,
+                    least: 0,
                 },
             )
             .unwrap();
@@ -1648,6 +1704,7 @@ mod tests {
             watches: None,
             interrupts: None,
             once: None,
+            least: 0,
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();
         assert!(made(setup(2, &IDS, KERNEL_ROOT)));
@@ -1664,6 +1721,7 @@ mod tests {
             watches: None,
             interrupts: None,
             once: None,
+            least: 0,
             ..setup(0, &IDS, KERNEL_ROOT)
         };
         assert!(Machine::new(Recorder::default(), &with(8)).is_some());
@@ -1700,7 +1758,12 @@ mod tests {
     fn a_core_sets_its_own_timer_and_tells_another_to_set_its() {
         let mut m = machine(1, &[]);
         m.timer(1, Some(0x1234_5678_9abc));
+        assert_eq!(took(&mut m), []);
+        m.leaves();
+        // Once, however often the core leaves.
+        m.leaves();
         m.timer(1, None);
+        m.leaves();
         assert_eq!(
             took(&mut m),
             [Did::Msr(0x6e0, 0x1234_5678_9abc), Did::Msr(0x6e0, 0)]
@@ -1776,16 +1839,20 @@ mod tests {
                 watches: None,
                 interrupts: None,
                 once: Some(rate),
+                least: 0,
             },
         )
         .unwrap();
         m.cpu_mut().words.insert(MSRS + TIME, 10_000);
-        m.timer(1, Some(14_000));
-        m.timer(1, Some(14_001));
-        m.timer(1, Some(10_000));
-        m.timer(1, Some(9_000));
+        for at in [14_000, 14_001, 10_000, 9_000] {
+            m.timer(1, Some(at));
+            m.leaves();
+        }
+        m.timer(1, None);
+        m.leaves();
         m.timer(1, None);
         m.timer(1, Some(u64::MAX));
+        m.leaves();
         assert_eq!(
             took(&mut m),
             [
@@ -1838,18 +1905,49 @@ mod tests {
         assert_eq!(m.offset(), 9_950);
         let _ = took(&mut m);
         m.timer(1, Some(14_000));
-        // A count from before the counter's beginning has passed.
-        m.timer(1, Some(9_000));
+        m.leaves();
         m.timer(1, None);
-        assert_eq!(
-            took(&mut m),
-            [
-                Did::Msr(0x6e0, 4_050),
-                Did::Msr(0x6e0, 1),
-                Did::Msr(0x6e0, 0),
-            ]
-        );
+        m.leaves();
+        assert_eq!(took(&mut m), [Did::Msr(0x6e0, 4_050), Did::Msr(0x6e0, 0)]);
+        // A count from before the counter's beginning has passed: it
+        // is set for now.
+        m.timer(1, Some(9_000));
+        m.leaves();
+        assert_eq!(took(&mut m), [Did::Msr(0x6e0, 50)]);
         assert_eq!(m.broken(), None);
+    }
+
+    /// The timer is never set for a count nearer than the least time
+    /// ahead of the moment the core leaves: a program whose budget is
+    /// shorter than the way out runs all the same (review finding
+    /// C-B-16).
+    #[test]
+    fn a_timer_leaves_the_program_the_least_time() {
+        for (asked, set) in [(100, 1_030), (1_029, 1_030), (1_030, 1_030), (5_000, 5_000)] {
+            let mut m = machine(1, &[]);
+            m.least = 30;
+            m.cpu_mut().words.insert(MSRS + TIME, 900);
+            m.timer(1, Some(asked));
+            // The way out takes a hundred counts.
+            m.cpu_mut().words.insert(MSRS + TIME, 1_000);
+            m.leaves();
+            assert_eq!(took(&mut m), [Did::Msr(0x6e0, set)], "{asked}");
+            // Written once more to be stopped, whether its count has
+            // passed or not: the processor may not have seen that yet.
+            for now in [set - 1, set + 30] {
+                m.cpu_mut().words.insert(MSRS + TIME, now);
+                m.timer(1, None);
+                assert_eq!(took(&mut m), [], "{asked}");
+                m.leaves();
+                assert_eq!(took(&mut m), [Did::Msr(0x6e0, 0)], "{asked}");
+                m.timer(1, None);
+                m.leaves();
+                assert_eq!(took(&mut m), [], "{asked}");
+                m.timer(1, Some(u64::MAX));
+                m.leaves();
+                let _ = took(&mut m);
+            }
+        }
     }
 
     /// A core told to look at its queue of ready threads gets the
