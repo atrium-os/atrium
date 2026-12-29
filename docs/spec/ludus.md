@@ -3959,7 +3959,8 @@ the first picture exactly. Artifex: the rows, what they take and refuse, and
 the field and switches pressed in a drawn window. In a guest
 (`cloud-vm.sh test ludus-launch`): the ball's colour typed in the panel with the
 seat's pointer and keys is blue in the picture; saved, those three numbers are all that
-changed in the file; undone and saved, the file is the same byte for byte.
+changed in the file; undone and saved, the file is the same byte for byte
+(jails 44 of 44, guest 13 of 13; in the cloud, on an emulated processor).
 
 **Left out.** Adding or removing a value, a sun, a first view, a spot's cone
 or a piece: those are typed in the text. A body, a shape, and the numbers of a surface
