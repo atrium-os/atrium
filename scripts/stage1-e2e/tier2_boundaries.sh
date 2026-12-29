@@ -1015,25 +1015,31 @@ e2e_record "T2-F1" "scope boundary F24: live default ludus-worker boots Lavapipe
 # CHECK: T2-F2
 _rc=0; _hint=""
 _abi_diff=""
-for _p in atrium-gpu-rs/src/abi.rs atrium-gpu-amd atrium-kmod/atrium_gpu.h include/atrium/gpu_abi_v2.h; do
-    if [ -e "$E2E_ROOT/$_p" ] || git -C "$E2E_ROOT" ls-files --error-unmatch "$_p" >/dev/null 2>&1; then
-        _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- "$_p" 2>/dev/null || true)
+if ! git -C "$E2E_ROOT" rev-parse --verify --quiet "bc20457^{commit}" >/dev/null 2>&1; then
+    _rc=1; _hint="base commit bc20457 not found in repo history (shallow clone?); refusing vacuous ABI v2 diff"
+else
+    for _p in atrium-gpu-rs/src/abi.rs atrium-gpu-amd atrium-kmod/atrium_gpu.h include/atrium/gpu_abi_v2.h; do
+        if [ -e "$E2E_ROOT/$_p" ] || git -C "$E2E_ROOT" ls-files --error-unmatch "$_p" >/dev/null 2>&1; then
+            _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- "$_p") || { _rc=1; _hint="git diff failed for $_p"; break; }
+            [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
+            _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- "$_p") || { _rc=1; _hint="git ls-files failed for $_p"; break; }
+            [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
+        fi
+    done
+    if [ "$_rc" -eq 0 ] && { [ -e "$E2E_ROOT/freebsd-src" ] || git -C "$E2E_ROOT" ls-files --error-unmatch freebsd-src >/dev/null 2>&1; }; then
+        _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- freebsd-src) || { _rc=1; _hint="git diff failed for freebsd-src"; }
         [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
-        _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- "$_p" 2>/dev/null || true)
+        _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- freebsd-src) || { _rc=1; _hint="git ls-files failed for freebsd-src"; }
         [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
     fi
-done
-if [ -e "$E2E_ROOT/freebsd-src" ] || git -C "$E2E_ROOT" ls-files --error-unmatch freebsd-src >/dev/null 2>&1; then
-    _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- freebsd-src 2>/dev/null || true)
-    [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
-    _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- freebsd-src 2>/dev/null || true)
-    [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
-fi
-_v3_hits=$(find "$E2E_ROOT" -maxdepth 4 -name '*atrium-gpu-abi-v3*' ! -path '*/.git/*' ! -path '*/.agents/*' | wc -l | tr -d ' ')
-if [ -z "$_abi_diff" ] && [ "$_v3_hits" -eq 0 ]; then
-    _rc=0
-else
-    _rc=1; _hint="ABI v2 diff/untracked=[$_abi_diff] abi_v3_files=$_v3_hits"
+    _v3_hits=$(find "$E2E_ROOT" -maxdepth 4 -name '*atrium-gpu-abi-v3*' ! -path '*/.git/*' ! -path '*/.agents/*' | wc -l | tr -d ' ')
+    if [ "$_rc" -eq 0 ]; then
+        if [ -z "$_abi_diff" ] && [ "$_v3_hits" -eq 0 ]; then
+            _rc=0
+        else
+            _rc=1; _hint="ABI v2 diff/untracked=[$_abi_diff] abi_v3_files=$_v3_hits"
+        fi
+    fi
 fi
 e2e_record "T2-F2" "scope boundary F26: kernel GPU ABI v2 (incl. atrium_gpu.h & untracked files) untouched since bc20457" "$_rc" "$_hint"
 

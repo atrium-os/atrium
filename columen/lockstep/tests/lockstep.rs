@@ -39,6 +39,9 @@ use columen_model::{
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+#[path = "lockstep/free.rs"]
+mod free;
+
 /// Slots a user can name in each CNode; the kernel's CNode has one more.
 const CN: usize = 7;
 const SLOT_COUNT_BITS: u8 = 3;
@@ -77,7 +80,7 @@ const DEVICE2_BITS: u8 = 13;
 /// from, as a machine has its memory in several ranges. The range is
 /// the end of the array, apart from the first by everything between.
 const MEMORY2_HEADER: u64 = DEVICE2_HEADER + HEADER_BYTES;
-const MEMORY2_BITS: u8 = 14;
+const MEMORY2_BITS: u8 = 17;
 const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BITS);
 const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
@@ -9514,30 +9517,72 @@ impl World {
             6 => (false, base + bytes),
             _ => (false, 1 << 40),
         };
+        let caller = self.cored().joined.running(core);
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::Trap { core, from_page }) {
             Ok(outcome) => outcome,
             Err(JoinError::NotEnabled) => return None,
             Err(e) => panic!("{e:?} from a trap"),
         };
-        let mut judged = None;
-        let ran = self
-            .kernel
-            .run(core as u32, &mut cored.hw, |k: &mut K| {
-                judged = Some(k.judge_trap(at, 2)?);
-                Ok(CP::Done)
-            })
-            .unwrap();
-        use columen_core::Trapped;
-        let k = match (ran, judged) {
-            (Ran::Stopped, None) => JoinOutcome::Fault,
-            (Ran::Done, Some(Trapped::Call)) => JoinOutcome::TrapCall,
-            (Ran::Done, Some(Trapped::Dispatch(entry))) => {
-                assert_eq!(entry, base + u64::from(TRAP_ENTRY));
-                JoinOutcome::TrapDispatch
+        // Through the kernel's own trap code, with a number that is
+        // no trap's, so that a trap from the page makes no call. All
+        // its registers are the thread's when it goes on at the
+        // entry, but for where it goes on.
+        const NO_TRAP: u64 = 0xdead;
+        let mut r = columen_hal::registers::Registers {
+            general: core::array::from_fn(|n| 0x1111 * (n as u64 + 1)),
+            instruction: at + 2,
+            flags: 2,
+            fs_base: 0x7000,
+            gs_base: 0x8000,
+        };
+        r.general[usize::from(columen_abi::x86_64::TRAP.raw())] = NO_TRAP;
+        cored.hw.entering = core;
+        cored.hw.now = self.kernel.now();
+        cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
+        let thread = self.headers[&caller.expect("a thread traps").0];
+        let went = columen_kernel::call::entered(
+            &mut self.kernel,
+            &mut cored.hw,
+            core as u32,
+            CORES as u32,
+            columen_kernel::trap::Entry::Call,
+            |_, _| false,
+        )
+        .unwrap();
+        cored.hw.entering = core;
+        // The registers of the thread that trapped: on the core if it
+        // runs there still, and where they are kept if the core has
+        // taken another thread at the end of the same entry.
+        let still = self.kernel.running(core as u32).unwrap().thread == Some(thread.at().raw());
+        let machine = &mut cored.hw.under.as_mut().unwrap().machines[core];
+        let left = if still {
+            machine.registers_mut().copied()
+        } else if thread.caps(self.kernel.mem()).unwrap() != 0 {
+            let kept = columen_hal::registers::area(self.kernel.mem(), thread).unwrap();
+            let cpu = machine.cpu_mut();
+            let words = (0..20u64).map(|i| cpu.words.get(&(kept.raw() + i * 8)).copied());
+            let words: Option<Vec<u64>> = words.collect();
+            words.and_then(|words| columen_hal::registers::from_words(&words))
+        } else {
+            None
+        };
+        use columen_kernel::call::{Went, Why};
+        // A fault is reported next, and the core settles with that
+        // (the walks with faults have it). Here nothing follows.
+        if matches!(went, Went::Fault(_)) {
+            self.kernel.settle_core(core as u32, &mut cored.hw).unwrap();
+        }
+        let there = |instruction| Some(columen_hal::registers::Registers { instruction, ..r });
+        let entry = base + u64::from(TRAP_ENTRY);
+        let k = match went {
+            Went::Fault(Why::NoSuchTrap(NO_TRAP)) if left == there(at + 2) => JoinOutcome::TrapCall,
+            Went::Fault(Why::TrapOutsideTrapPage) if left == there(at + 2) => {
+                JoinOutcome::TrapFault
             }
-            (Ran::Done, Some(Trapped::Fault)) => JoinOutcome::TrapFault,
-            other => panic!("{other:?} from a trap"),
+            Went::Back | Went::Idle if left == there(entry) => JoinOutcome::TrapDispatch,
+            Went::Back | Went::Idle if left.is_none() || left == there(at) => JoinOutcome::Fault,
+            other => panic!("{other:?} from a trap, with {left:x?} of {r:x?}"),
         };
         cored.say(format!("core {core} traps at {at:#x}: {m:?}"));
         assert_eq!(m, k, "core {core} traps at {at:#x} (page {page:?})");
@@ -9556,9 +9601,16 @@ impl World {
     /// A core stops running its thread of its own accord.
     fn yield_core(&mut self, core: usize) -> bool {
         self.serve_before(core);
+        let has_page = self.cored().traps && self.trap_page_of(core).is_some();
         let cored = self.cored.as_deref_mut().unwrap();
+        let mut stopped = false;
         let m = match cored.joined.step(JoinStep::Yield { core }) {
             Ok(JoinOutcome::Stepped) => true,
+            // Stopped before its trap: it is off the core for that.
+            Ok(JoinOutcome::Fault) => {
+                stopped = true;
+                true
+            }
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a yield"),
         };
@@ -9567,7 +9619,8 @@ impl World {
         // nought either way), so the comparison after the step
         // holds the kernel to the model.
         let runs = self.kernel.running(core as u32).unwrap().thread.is_some();
-        let k = if cored.traps && runs && m {
+        let by_trap = runs && m && has_page;
+        let k = if by_trap {
             let base = self.trap_base(core);
             let mut r = columen_hal::registers::Registers {
                 general: [0; 16],
@@ -9600,6 +9653,13 @@ impl World {
                 "core {core}: {went:?}"
             );
             m
+        } else if stopped {
+            let ran = self.kernel.run(core as u32, &mut cored.hw, |_| {
+                panic!("a stopped thread's call")
+            });
+            assert!(matches!(ran, Ok(Ran::Stopped)), "core {core}: {ran:?}");
+            self.kernel.settle_core(core as u32, &mut cored.hw).unwrap();
+            true
         } else {
             self.kernel.yield_core(core as u32, &mut cored.hw).unwrap()
         };

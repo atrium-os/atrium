@@ -316,7 +316,9 @@ who checks what. This note settles those. It is built model first.
   writes only the instruction pointer: `SYSCALL` has already put the trapping return
   address in RCX and the flags in R11, which is what the personality library needs,
   and no other register is touched. arm64 needs a place for the return address
-  (`SVC` overwrites no register) and is decided with the arm64 layer.
+  (`SVC` overwrites no register) and is decided with the arm64 layer. *As built (2026-12-29):* `dispatched` in
+  `kernel/src/call.rs`, after the core has judged the trap and the thread still runs; the way back is `IRETQ`, which
+  restores all registers (`SYSRET` would not: it takes the address and the flags from RCX and R11).
 - **No other way in.** A `SYSCALL` made in 32-bit mode enters at another address
   (`CSTAR`), which is a stub that raises the fault; the kernel's descriptor table has
   no 32-bit user code segment, so no thread gets there by a far jump either.
@@ -2895,9 +2897,17 @@ before `IRET` (c).
   restored: the user's two segments as constants whatever was saved; the flags
   cut to those a program can set itself with interrupts on, so never I/O
   privilege, virtual 8086 or the virtual interrupt pair; the stack pointer as
-  saved; refused if the instruction pointer is at or above `1 << 47`, which is
-  what `SYSCALL` at the last bytes of the user's half saves, or if a base is not
-  canonical), `canonical`. 3 more tests.
+  saved; the instruction pointer as saved if it is canonical, and else, as
+  `SYSCALL` at the last bytes of the user's half saves it, the first address of
+  the kernel's half; refused only if a base is not canonical), `canonical`.
+  3 more tests.
+  **A program's next instruction keeps no core in the kernel** (review finding
+  C-FW-2, High). A jump to an address of the kernel's faults with that address as
+  the next instruction. Until 29 December 2026 `leave` refused every one at or
+  above `1 << 47`, and the image stopped the machine for it, so any program whose
+  fault was then answered could stop everything. `IRETQ` to ring 3 takes every
+  canonical address, and the fetch from the kernel's half faults there, in the
+  program. What a holder of the thread may write (`clean`) is as strict as it was.
 - `paging.rs`: the top 16 bytes of a call stack are kept (`Stacks::enter`,
   `Stacks::kept`): the last word is the image's, and the first frame ends below
   it. Every word of a call stack is filled with `STACK_FILL` at boot.
@@ -3197,7 +3207,7 @@ or the error's number. A call that takes something away has answered only when
 `retire` says every core has forgotten it; until other cores are started (H4)
 the running core answers for them, since a core that never ran has nothing to
 forget. What this kernel does not do yet stops the machine with a name
-(`Went::Unbuilt`: trap dispatch, an answer for a thread whose registers left the
+(`Went::Unbuilt`: an answer for a thread whose registers left the
 core, a record nobody answers) instead of going on as if it had.
 
 **What is read so far.** The traps `Call` on an object and `Yield`; the methods

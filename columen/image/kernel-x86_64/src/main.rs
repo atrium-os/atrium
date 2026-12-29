@@ -27,7 +27,7 @@ use columen_hal::stopping::{Step, Stopping};
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Log, Serial, COM1};
-use columen_hal::x86_64::{Cpu, Setup};
+use columen_hal::x86_64::{Cpu, Depart, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
 #[cfg(feature = "test")]
@@ -2117,7 +2117,11 @@ fn leave(local: &mut Local, serial: &mut Serial<Io>, frame: &Frame) -> ! {
 fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, thread: Header) -> Result<Frame, &'static str> {
     let frame = hw
         .depart(booted.kernel.mem(), thread)
-        .map_err(|_| "its registers are none to leave with")?;
+        .map_err(|why| match why {
+            Depart::State(_) => "the processor refused its extended registers",
+            Depart::Registers(_) => "its registers are none to leave with",
+            Depart::BadObject => "the thread to leave for is none",
+        })?;
     let (fs, gs) = hw
         .registers_mut()
         .map_or((0, 0), |r| (r.fs_base, r.gs_base));

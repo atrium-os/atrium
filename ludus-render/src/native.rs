@@ -215,6 +215,7 @@ type ShaderKey = (ShaderStage, [u8; 32], [u8; 32], [u8; 4]);
 pub struct NativeDevice {
     conn: Mutex<WireConn>,
     child: Option<Child>,
+    socket_path: Option<PathBuf>,
     compiler_bin: Option<PathBuf>,
     width: u32,
     height: u32,
@@ -458,7 +459,14 @@ impl NativeDevice {
                 path.display()
             ))
         })?;
-        Self::from_stream_inner(stream, None, compiler_bin, width, height)
+        Self::from_stream_inner(
+            stream,
+            None,
+            Some(path.to_path_buf()),
+            compiler_bin,
+            width,
+            height,
+        )
     }
 
     /// Wrap an already-connected executor `UnixStream`.
@@ -475,7 +483,7 @@ impl NativeDevice {
         height: u32,
     ) -> Result<Self> {
         Self::validate_extent(width, height)?;
-        Self::from_stream_inner(stream, None, compiler_bin, width, height)
+        Self::from_stream_inner(stream, None, None, compiler_bin, width, height)
     }
 
     /// Spawn `atrium-gpu-native-executor --backend cpu --transport stdin` over a
@@ -535,7 +543,7 @@ impl NativeDevice {
         let compiler_bin = cfg.compiler_bin.or_else(|| {
             env_path_or_alias(SHADER_COMPILE_BIN_ENV, SHADER_COMPILE_BIN_ALIAS_ENV)
         });
-        Self::from_stream_inner(parent_sock, Some(child), compiler_bin, width, height)
+        Self::from_stream_inner(parent_sock, Some(child), None, compiler_bin, width, height)
     }
 
     fn validate_extent(width: u32, height: u32) -> Result<()> {
@@ -548,6 +556,7 @@ impl NativeDevice {
     fn from_stream_inner(
         mut stream: UnixStream,
         mut child: Option<Child>,
+        socket_path: Option<PathBuf>,
         compiler_bin: Option<PathBuf>,
         width: u32,
         height: u32,
@@ -638,6 +647,7 @@ impl NativeDevice {
                         fatal_error: None,
                     }),
                     child,
+                    socket_path,
                     compiler_bin,
                     width,
                     height,
@@ -938,6 +948,69 @@ impl NativeDevice {
         Ok(discover_binary("atrium-shader-compile", "atrium-shader-compile"))
     }
 
+    /// Compile via the broker door (`ASCC` magic -> `org.atrium.shader-compile`)
+    /// so jailed `org.atrium.ludus.worker` needs neither `fork`/`exec` nor a local
+    /// compiler binary and receives a broker-HMAC-attested `CompiledShader`.
+    fn compile_via_broker_door(sock_path: &Path, req_bytes: &[u8]) -> Result<CompiledShader> {
+        let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+            Error::Device(format!(
+                "failed to connect broker door {} for shader compile: {e}",
+                sock_path.display()
+            ))
+        })?;
+        let _ = stream.set_read_timeout(Some(COMPILE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(COMPILE_TIMEOUT));
+
+        // Write `ASCC`-framed CompileRequest on a helper thread so large SPIR-V payloads
+        // cannot deadlock against the socket send/recv buffers.
+        let mut writer_stream = stream.try_clone().map_err(|e| {
+            Error::Device(format!("clone shader-compile door socket failed: {e}"))
+        })?;
+        let owned_req = req_bytes.to_vec();
+        let writer = std::thread::spawn(move || -> io::Result<()> {
+            writer_stream.write_all(&owned_req)?;
+            writer_stream.flush()?;
+            writer_stream.shutdown(std::net::Shutdown::Write)?;
+            Ok(())
+        });
+
+        let cap = (MAX_COMPILE_RESPONSE_BYTES as u64).saturating_add(64);
+        let mut resp_bytes = Vec::new();
+        let read_res = (&mut stream).take(cap).read_to_end(&mut resp_bytes);
+        let write_res = writer
+            .join()
+            .map_err(|_| Error::Device("shader-compile door writer panicked".into()))?;
+        read_res.map_err(|e| {
+            Error::Device(format!(
+                "reading ASCC compile response from broker door {} failed: {e}",
+                sock_path.display()
+            ))
+        })?;
+        write_res.map_err(|e| {
+            Error::Device(format!(
+                "writing ASCC compile request to broker door {} failed: {e}",
+                sock_path.display()
+            ))
+        })?;
+
+        if resp_bytes.len() as u64 >= cap {
+            return Err(Error::Device(
+                "broker shader-compile response exceeded MAX_COMPILE_RESPONSE_BYTES".into(),
+            ));
+        }
+        if resp_bytes.is_empty() {
+            return Err(Error::Device(
+                "broker shader-compile returned empty response".into(),
+            ));
+        }
+        match decode_compile_response(&resp_bytes)
+            .map_err(|e| Error::Device(format!("malformed broker shader-compile response: {e}")))?
+        {
+            CompileResponse::Ok(cs) => Ok(*cs),
+            CompileResponse::Err(msg) => Err(Error::Device(format!("shader compile rejected: {msg}"))),
+        }
+    }
+
     fn compile_stage_oneshot(
         &mut self,
         stage: ShaderStage,
@@ -962,131 +1035,143 @@ impl NativeDevice {
             })
         })?;
 
-        let bin = self.resolve_compiler_binary()?;
-        let mut child = Command::new(&bin)
-            .arg("--stdio")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Error::Device(format!(
-                    "failed to spawn atrium-shader-compile ({}): {e}",
-                    bin.display()
-                ))
-            })?;
+        let explicit_bin = self.compiler_bin.is_some()
+            || env_path_or_alias(SHADER_COMPILE_BIN_ENV, SHADER_COMPILE_BIN_ALIAS_ENV).is_some();
 
-        let mut child_stdin = child.stdin.take();
-        let child_stdout = child.stdout.take();
-        let child_stderr = child.stderr.take();
+        let compiled = if let Some(sock) = self.socket_path.as_deref().filter(|_| {
+            !explicit_bin
+                && (cfg!(target_os = "freebsd")
+                    || !discover_binary("atrium-shader-compile", "atrium-shader-compile")
+                        .is_file())
+        }) {
+            Self::compile_via_broker_door(sock, &req_bytes)?
+        } else {
+            let bin = self.resolve_compiler_binary()?;
+            let mut child = Command::new(&bin)
+                .arg("--stdio")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    Error::Device(format!(
+                        "failed to spawn atrium-shader-compile ({}): {e}",
+                        bin.display()
+                    ))
+                })?;
 
-        // Write CompileRequest (up to 2 MiB > 64 KiB pipe buffer) on a helper thread
-        // so stdout/stderr reading cannot deadlock.
-        let writer = std::thread::spawn(move || -> io::Result<()> {
-            if let Some(mut stdin) = child_stdin.take() {
-                match stdin.write_all(&req_bytes) {
-                    Ok(()) => {
-                        let _ = stdin.flush();
+            let mut child_stdin = child.stdin.take();
+            let child_stdout = child.stdout.take();
+            let child_stderr = child.stderr.take();
+
+            // Write CompileRequest (up to 2 MiB > 64 KiB pipe buffer) on a helper thread
+            // so stdout/stderr reading cannot deadlock.
+            let writer = std::thread::spawn(move || -> io::Result<()> {
+                if let Some(mut stdin) = child_stdin.take() {
+                    match stdin.write_all(&req_bytes) {
+                        Ok(()) => {
+                            let _ = stdin.flush();
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                        Err(e) => return Err(e),
                     }
-                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
-                    Err(e) => return Err(e),
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
 
-        let stdout_cap = (MAX_COMPILE_RESPONSE_BYTES as u64).saturating_add(64);
-        let stdout_reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            if let Some(stdout) = child_stdout {
-                stdout.take(stdout_cap).read_to_end(&mut buf)?;
-            }
-            Ok(buf)
-        });
+            let stdout_cap = (MAX_COMPILE_RESPONSE_BYTES as u64).saturating_add(64);
+            let stdout_reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                if let Some(stdout) = child_stdout {
+                    stdout.take(stdout_cap).read_to_end(&mut buf)?;
+                }
+                Ok(buf)
+            });
 
-        let stderr_reader = std::thread::spawn(move || -> Vec<u8> {
-            let mut buf = Vec::new();
-            if let Some(stderr) = child_stderr {
-                let _ = stderr.take(MAX_COMPILER_STDERR_BYTES).read_to_end(&mut buf);
-            }
-            buf
-        });
+            let stderr_reader = std::thread::spawn(move || -> Vec<u8> {
+                let mut buf = Vec::new();
+                if let Some(stderr) = child_stderr {
+                    let _ = stderr.take(MAX_COMPILER_STDERR_BYTES).read_to_end(&mut buf);
+                }
+                buf
+            });
 
-        let deadline = Instant::now() + COMPILE_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
+            let deadline = Instant::now() + COMPILE_TIMEOUT;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = writer.join();
+                            let _ = stdout_reader.join();
+                            let _ = stderr_reader.join();
+                            return Err(Error::Device(
+                                "atrium-shader-compile timed out".into(),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => {
                         let _ = child.kill();
                         let _ = child.wait();
                         let _ = writer.join();
                         let _ = stdout_reader.join();
                         let _ = stderr_reader.join();
-                        return Err(Error::Device(
-                            "atrium-shader-compile timed out".into(),
-                        ));
+                        return Err(Error::Device(format!(
+                            "waiting for atrium-shader-compile failed: {e}"
+                        )));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = writer.join();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
-                    return Err(Error::Device(format!(
-                        "waiting for atrium-shader-compile failed: {e}"
-                    )));
+            };
+
+            let _ = writer.join();
+            let stdout_bytes = stdout_reader
+                .join()
+                .map_err(|_| Error::Device("compiler stdout reader panicked".into()))?
+                .map_err(|e| Error::Device(format!("reading compiler stdout failed: {e}")))?;
+            let stderr_bytes = stderr_reader.join().unwrap_or_default();
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+
+            if stdout_bytes.len() as u64 >= stdout_cap {
+                return Err(Error::Device(
+                    "atrium-shader-compile response exceeded MAX_COMPILE_RESPONSE_BYTES".into(),
+                ));
+            }
+
+            let decoded = if stdout_bytes.is_empty() {
+                None
+            } else {
+                Some(decode_compile_response(&stdout_bytes).map_err(|e| {
+                    Error::Device(format!(
+                        "malformed atrium-shader-compile response: {e} (stderr: {})",
+                        stderr_text.trim()
+                    ))
+                })?)
+            };
+
+            if !status.success() {
+                if let Some(CompileResponse::Err(msg)) = decoded {
+                    return Err(Error::Device(format!("shader compile rejected: {msg}")));
                 }
-            }
-        };
-
-        let _ = writer.join();
-        let stdout_bytes = stdout_reader
-            .join()
-            .map_err(|_| Error::Device("compiler stdout reader panicked".into()))?
-            .map_err(|e| Error::Device(format!("reading compiler stdout failed: {e}")))?;
-        let stderr_bytes = stderr_reader.join().unwrap_or_default();
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-
-        if stdout_bytes.len() as u64 >= stdout_cap {
-            return Err(Error::Device(
-                "atrium-shader-compile response exceeded MAX_COMPILE_RESPONSE_BYTES".into(),
-            ));
-        }
-
-        let decoded = if stdout_bytes.is_empty() {
-            None
-        } else {
-            Some(decode_compile_response(&stdout_bytes).map_err(|e| {
-                Error::Device(format!(
-                    "malformed atrium-shader-compile response: {e} (stderr: {})",
-                    stderr_text.trim()
-                ))
-            })?)
-        };
-
-        if !status.success() {
-            if let Some(CompileResponse::Err(msg)) = decoded {
-                return Err(Error::Device(format!("shader compile rejected: {msg}")));
-            }
-            return Err(Error::Device(format!(
-                "atrium-shader-compile exited with {status}: {}",
-                stderr_text.trim()
-            )));
-        }
-
-        let compiled = match decoded {
-            Some(CompileResponse::Ok(cs)) => *cs,
-            Some(CompileResponse::Err(msg)) => {
-                return Err(Error::Device(format!("shader compile rejected: {msg}")));
-            }
-            None => {
                 return Err(Error::Device(format!(
-                    "atrium-shader-compile produced empty output (stderr: {})",
+                    "atrium-shader-compile exited with {status}: {}",
                     stderr_text.trim()
                 )));
+            }
+
+            match decoded {
+                Some(CompileResponse::Ok(cs)) => *cs,
+                Some(CompileResponse::Err(msg)) => {
+                    return Err(Error::Device(format!("shader compile rejected: {msg}")));
+                }
+                None => {
+                    return Err(Error::Device(format!(
+                        "atrium-shader-compile produced empty output (stderr: {})",
+                        stderr_text.trim()
+                    )));
+                }
             }
         };
 

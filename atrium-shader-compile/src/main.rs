@@ -1,24 +1,29 @@
 //! `atrium-shader-compile` CLI binary.
 //!
 //! Modes:
-//! - `--stdio`: enter sandbox BEFORE reading stdin, compile one bounded
-//!   `CompileRequest`, write bounded `CompileResponse` on stdout, exit.
+//! - (no arguments) or `--stdio`: load optional per-boot HMAC attestation key,
+//!   enter sandbox BEFORE reading stdin, compile one bounded `CompileRequest`,
+//!   sign with HMAC-SHA256 when keyed, write bounded `CompileResponse` on
+//!   stdout, exit.
 //! - `--sandbox-check <path>`: enter sandbox and prove opening `<path>` fails
 //!   with `EACCES`/`EPERM`/`ECAPMODE` (and zero GPU fds are open).
 //! - `--aot-ludus --shaders <dir> --out <file> --target gfx1036|gfx12`:
-//!   build, validate, round-trip verify, and write the 47-entry Ludus AOT archive.
+//!   build, validate, round-trip verify, and write the 48-entry Ludus AOT archive.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod sandbox;
 
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use atrium_gpu_native_proto::{
     read_compile_request, write_compile_response, AotArchive, CompileResponse, ShaderTarget,
-    SystemShaderId, MAX_COMPILE_REQUEST_BYTES,
+    SystemShaderId, ATTESTATION_KEY_BYTES, MAX_COMPILE_REQUEST_BYTES,
 };
 use atrium_shader_compile::{build_ludus_archive, compile_request};
 use sandbox::{Level, SandboxError};
@@ -26,13 +31,14 @@ use sandbox::{Level, SandboxError};
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        None => run_stdio(),
         Some("--stdio") if args.len() == 1 => run_stdio(),
         Some("--sandbox-check") if args.len() == 2 => run_sandbox_check(&args[1]),
         Some("--aot-ludus") => run_aot_ludus(&args[1..]),
         _ => {
             eprintln!(
                 "usage:\n  \
-                 atrium-shader-compile --stdio\n  \
+                 atrium-shader-compile [--stdio]\n  \
                  atrium-shader-compile --sandbox-check <path>\n  \
                  atrium-shader-compile --aot-ludus --shaders <dir> --out <file> --target gfx1036|gfx12"
             );
@@ -41,7 +47,169 @@ fn main() -> ExitCode {
     }
 }
 
+/// Read an exact 32-byte per-boot HMAC attestation key from an already-open
+/// regular-file descriptor (`S_IFREG`) and close it before entering the sandbox.
+fn read_key_from_reg_fd(fd: RawFd) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+    let mut st: libc::stat = {
+        // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
+        unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `st` is a valid stack output buffer for `fstat`.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(format!(
+            "fstat(attest_key_fd={fd}): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "attestation key fd {fd} is not a regular file/memfd"
+        ));
+    }
+    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
+        return Err(format!(
+            "attestation key fd {fd} has size {} (expected {ATTESTATION_KEY_BYTES})",
+            st.st_size
+        ));
+    }
+    // SAFETY: `fd >= 3` was explicitly dedicated to the attestation key; taking
+    // ownership ensures it is closed immediately when `file` drops before sandboxing.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut file = File::from(owned);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek attestation key fd {fd}: {e}"))?;
+    let mut key = [0u8; ATTESTATION_KEY_BYTES];
+    file.read_exact(&mut key)
+        .map_err(|e| format!("read attestation key fd {fd}: {e}"))?;
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => return Err(format!("attestation key fd {fd} has trailing bytes")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("verify EOF on attestation key fd {fd}: {e}")),
+        }
+    }
+    drop(file);
+    Ok(key)
+}
+
+fn read_key_from_file(path: &Path) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("open attestation key file {}: {e}", path.display()))?;
+    let mut st: libc::stat = {
+        // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
+        unsafe { std::mem::zeroed() }
+    };
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` is an open regular file descriptor and `st` is valid for writes.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "fstat attestation key file {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "attestation key file {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[allow(clippy::useless_conversion)]
+    let mode = u32::from(st.st_mode);
+    // Require private permissions (no group/other access) owned by our effective uid or root.
+    // SAFETY: `geteuid` has no preconditions or failure modes.
+    let euid = unsafe { libc::geteuid() };
+    if (mode & 0o077) != 0 || (st.st_uid != euid && st.st_uid != 0) {
+        return Err(format!(
+            "attestation key file {} has insecure mode/owner (mode={:#o}, uid={})",
+            path.display(),
+            mode & 0o7777,
+            st.st_uid
+        ));
+    }
+    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
+        return Err(format!(
+            "attestation key file {} has size {} (expected {ATTESTATION_KEY_BYTES})",
+            path.display(),
+            st.st_size
+        ));
+    }
+    let mut key = [0u8; ATTESTATION_KEY_BYTES];
+    file.read_exact(&mut key)
+        .map_err(|e| format!("read attestation key file {}: {e}", path.display()))?;
+    drop(file);
+    Ok(key)
+}
+
+fn is_exact_key_reg_fd(fd: RawFd) -> bool {
+    let mut st: libc::stat = {
+        // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
+        unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `fstat` safely returns `-1` (`EBADF`) if `fd` is not open.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return false;
+    }
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == ATTESTATION_KEY_BYTES as libc::off_t
+}
+
+/// Load the optional per-boot 32-byte HMAC attestation key BEFORE entering the
+/// sandbox. Any opened key fd is closed immediately so `assert_no_gpu_fds()` and
+/// `close_extra_fds()` still see zero extra descriptors.
+fn load_attestation_key() -> Result<Option<[u8; ATTESTATION_KEY_BYTES]>, String> {
+    let env_fd = std::env::var("ATRIUM_SHADER_ATTEST_KEY_FD").ok();
+    let env_file = std::env::var("ATRIUM_SHADER_ATTEST_KEY_FILE").ok();
+    let required = std::env::var("ATRIUM_SHADER_ATTEST_REQUIRED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    // SAFETY: Startup is strictly single-threaded before any worker threads exist.
+    unsafe {
+        std::env::remove_var("ATRIUM_SHADER_ATTEST_KEY_FD");
+        std::env::remove_var("ATRIUM_SHADER_ATTEST_KEY_FILE");
+        std::env::remove_var("ATRIUM_SHADER_ATTEST_REQUIRED");
+    }
+
+    let key = if let Some(raw_s) = env_fd.filter(|s| !s.trim().is_empty()) {
+        let fd = raw_s
+            .trim()
+            .parse::<RawFd>()
+            .map_err(|_| format!("invalid ATRIUM_SHADER_ATTEST_KEY_FD: {raw_s:?}"))?;
+        if fd < 3 {
+            return Err(format!("ATRIUM_SHADER_ATTEST_KEY_FD must be >= 3 (got {fd})"));
+        }
+        Some(read_key_from_reg_fd(fd)?)
+    } else if let Some(path_s) = env_file.filter(|s| !s.trim().is_empty()) {
+        Some(read_key_from_file(Path::new(&path_s))?)
+    } else if is_exact_key_reg_fd(3) {
+        // Broker-spawned `org.atrium.shader-compile` receives the sealed 32-byte
+        // per-boot HMAC memfd at fd 3 (never a char device; any `S_IFCHR` at fd 3
+        // is left untouched so `sandbox::assert_no_gpu_fds()` catches and rejects it).
+        Some(read_key_from_reg_fd(3)?)
+    } else {
+        None
+    };
+
+    if required && key.is_none() {
+        return Err("ATRIUM_SHADER_ATTEST_REQUIRED=1 set but no attestation key was supplied".into());
+    }
+    Ok(key)
+}
+
 fn run_stdio() -> ExitCode {
+    let attest_key = match load_attestation_key() {
+        Ok(k) => k,
+        Err(msg) => {
+            let _ = write_err_response(&msg);
+            eprintln!("atrium-shader-compile: attestation key error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
     // Enter sandbox BEFORE reading a single byte of untrusted SPIR-V from stdin.
     let level = match sandbox::enter_all() {
         Ok(lvl) => lvl,
@@ -77,7 +245,15 @@ fn run_stdio() -> ExitCode {
     };
 
     match compile_request(&req) {
-        Ok(compiled) => {
+        Ok(mut compiled) => {
+            if let Some(ref key) = attest_key {
+                if let Err(e) = compiled.sign(key) {
+                    let msg = format!("shader attestation signing failed: {e}");
+                    let _ = write_err_response(&msg);
+                    eprintln!("atrium-shader-compile: {msg}");
+                    return ExitCode::from(2);
+                }
+            }
             let mut stdout = io::stdout().lock();
             if let Err(e) =
                 write_compile_response(&mut stdout, &CompileResponse::Ok(Box::new(compiled)))
@@ -215,7 +391,7 @@ fn run_aot_ludus(args: &[String]) -> ExitCode {
         }
     };
 
-    // Round-trip verify whole-archive SHA-256, every entry manifest, and all 26 base system IDs.
+    // Round-trip verify whole-archive SHA-256, every entry manifest, and all 48 system IDs.
     let verified = match AotArchive::decode(&encoded) {
         Ok(v) => v,
         Err(e) => {
@@ -223,7 +399,7 @@ fn run_aot_ludus(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    for id in 1..=26u16 {
+    for id in 1..=48u16 {
         if verified.get_by_id(SystemShaderId(id)).is_none() {
             eprintln!("--aot-ludus: missing SystemShaderId({id}) after decode");
             return ExitCode::from(2);

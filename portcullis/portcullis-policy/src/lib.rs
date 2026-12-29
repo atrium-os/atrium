@@ -1501,33 +1501,31 @@ run_as = "_navpage"
 callers = ["_aqueduct-gpu"]
 run_as = "_aqueduct-gpu-app"
 concurrent = 64
-descriptors = 2
+descriptors = 3
 
 [workers."org.atrium.shader-compile"]
-caller_apps = ["org.atrium.ludus.worker"]
+callers = ["_aqueduct-gpu"]
 run_as = "_aqueduct-gpu-app"
-per_instance = true
 concurrent = 16
-descriptors = 0
+descriptors = 1
 "#).unwrap();
         assert!(native_and_compiler.check_worker_rules().is_ok());
         let native_rule = native_and_compiler
             .worker_rule_for("org.atrium.aqueduct.gpu-native", "_aqueduct-gpu", None)
             .expect("broker user must be authorized for org.atrium.aqueduct.gpu-native");
         assert_eq!(native_rule.run_as, "_aqueduct-gpu-app");
-        assert_eq!(native_rule.descriptors, 2);
+        assert_eq!(native_rule.descriptors, 3);
         assert_eq!(native_rule.concurrent, Some(64));
         assert!(native_and_compiler
             .worker_rule_for("org.atrium.aqueduct.gpu-native", "other-user", None)
             .is_none());
         let compiler_rule = native_and_compiler
-            .worker_rule_for("org.atrium.shader-compile", "user1", Some("org.atrium.ludus.worker"))
-            .expect("ludus worker app must be authorized for org.atrium.shader-compile");
-        assert_eq!(compiler_rule.descriptors, 0);
-        assert!(compiler_rule.per_instance);
+            .worker_rule_for("org.atrium.shader-compile", "_aqueduct-gpu", None)
+            .expect("broker user must be authorized for org.atrium.shader-compile");
+        assert_eq!(compiler_rule.descriptors, 1);
         assert_eq!(compiler_rule.concurrent, Some(16));
         assert!(native_and_compiler
-            .worker_rule_for("org.atrium.shader-compile", "user1", Some("org.example.other"))
+            .worker_rule_for("org.atrium.shader-compile", "user1", Some("org.atrium.ludus.worker"))
             .is_none());
         let bad_compiler: Policy = toml::from_str(r#"
 [workers."org.atrium.shader-compile"]
@@ -1536,7 +1534,7 @@ run_as = "_aqueduct-gpu-app"
 per_instance = true
 descriptors = 1
 "#).unwrap();
-        assert!(bad_compiler.check_worker_rules().is_err(), "shader-compile worker must never receive passed descriptors");
+        assert!(bad_compiler.check_worker_rules().is_err(), "app caller must never pass descriptors to shader-compile");
 
         let bad: Policy = toml::from_str("[workers.\"org.example.w\"]\ncaller_apps = [\"org.example.app\"]\nrun_as = \"_w\"\ndescriptors = 1\n").unwrap();
         assert!(bad.check_worker_rules().is_err(), "an app must not be a caller that passes descriptors");

@@ -164,7 +164,11 @@ fn make_shader(
         },
         abi,
     };
-    let cs = CompiledShader { manifest, code };
+    let cs = CompiledShader {
+        manifest,
+        code,
+        attestation_mac: [0u8; 32],
+    };
     cs.validate(Some(target)).expect("constructed shader valid");
     cs
 }
@@ -546,6 +550,8 @@ fn full_cpu_pipeline_rows_skin_prepass_blend_show_and_export_share() {
             aot: None,
             cache: &cache,
             log_cache_stats: false,
+            attestation_key: None,
+            require_attestation: false,
         };
         let outcome = serve_unix_stream(server, &mut backend, &ctx);
         assert!(backend.last_pm4_dwords() > 0);
@@ -1050,6 +1056,8 @@ fn timing_and_calibration_monotonic_without_polluting_counts() {
             aot: None,
             cache: &cache,
             log_cache_stats: false,
+            attestation_key: None,
+            require_attestation: false,
         };
         let out = serve_unix_stream(server, &mut backend, &ctx);
         assert!(backend.last_pm4_dwords() > 0);
@@ -1543,6 +1551,8 @@ fn aot_archive_and_m3_note3_mixed_stage_negative_controls() {
             aot: Some(&aot),
             cache: &cache,
             log_cache_stats: false,
+            attestation_key: None,
+            require_attestation: false,
         };
         let outcome = serve_rw(&mut reader, &mut out_bytes, None, &mut backend, &ctx);
         assert!(
@@ -1810,6 +1820,8 @@ fn hostile_wire_fuzz_terminates_sessions_with_zero_panics() {
         aot: Some(&aot),
         cache: &cache,
         log_cache_stats: false,
+        attestation_key: None,
+        require_attestation: false,
     };
 
     // Explicit adversarial pre-handshake attacks.
@@ -2408,6 +2420,8 @@ fn normal_map_bitangent_y_up_and_multicascade_sun_shadows() {
                 aot: None,
                 cache: &cache,
                 log_cache_stats: false,
+                attestation_key: None,
+                require_attestation: false,
             };
             serve_unix_stream(server, &mut backend, &ctx)
         });
@@ -2545,6 +2559,8 @@ fn normal_map_bitangent_y_up_and_multicascade_sun_shadows() {
                 aot: None,
                 cache: &cache,
                 log_cache_stats: false,
+                attestation_key: None,
+                require_attestation: false,
             };
             serve_unix_stream(server, &mut backend, &ctx)
         });
@@ -2766,5 +2782,147 @@ fn stdin_session_exit_code_reflects_clean_eof_vs_hostile_frame() {
         "stdout should carry AGNP error reply, got {:?}",
         &out.stdout[..out.stdout.len().min(16)]
     );
+}
+
+#[test]
+fn compiled_shader_hmac_attestation_enforced_and_poisons_session_on_forgery() {
+    let target = ShaderTarget::Gfx1036;
+    let key = [0x7du8; 32];
+
+    // 1. Key configured + forged/unsigned CompiledShader (valid code_sha256 & manifest,
+    //    zero/wrong MAC) must be rejected and poison the session.
+    {
+        let (mut client, server) = UnixStream::pair().expect("UnixStream::pair");
+        let srv = thread::spawn(move || {
+            let mut backend = CpuBackend::new(target);
+            let cache = ExecutorShaderCache::new();
+            cache.disable_path_fallback();
+            let ctx = SessionContext {
+                aot: None,
+                cache: &cache,
+                log_cache_stats: false,
+                attestation_key: Some(&key),
+                require_attestation: true,
+            };
+            serve_unix_stream(server, &mut backend, &ctx)
+        });
+        assert!(matches!(
+            rpc(
+                &mut client,
+                &Request::Handshake {
+                    client_version: PROTOCOL_VERSION,
+                    width: 16,
+                    height: 16,
+                    flags: 0,
+                }
+            ),
+            Response::Handshake { .. }
+        ));
+        let unsigned_desc = shadow_pipeline_desc(target, false, 901);
+        let resp = rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(unsigned_desc),
+            },
+        );
+        assert!(
+            matches!(resp, Response::Error { .. }),
+            "unsigned CompiledShader must be rejected when attestation key is set, got {resp:?}"
+        );
+        let outcome = srv.join().expect("join server");
+        assert!(
+            matches!(outcome, SessionOutcome::Poisoned(_)),
+            "forged CompiledShader must poison session, got {outcome:?}"
+        );
+    }
+
+    // 2. require_attestation = true with NO key configured fails closed on ShaderRef::Compiled.
+    {
+        let (mut client, server) = UnixStream::pair().expect("UnixStream::pair");
+        let srv = thread::spawn(move || {
+            let mut backend = CpuBackend::new(target);
+            let cache = ExecutorShaderCache::new();
+            cache.disable_path_fallback();
+            let ctx = SessionContext {
+                aot: None,
+                cache: &cache,
+                log_cache_stats: false,
+                attestation_key: None,
+                require_attestation: true,
+            };
+            serve_unix_stream(server, &mut backend, &ctx)
+        });
+        assert!(matches!(
+            rpc(
+                &mut client,
+                &Request::Handshake {
+                    client_version: PROTOCOL_VERSION,
+                    width: 16,
+                    height: 16,
+                    flags: 0,
+                }
+            ),
+            Response::Handshake { .. }
+        ));
+        let resp = rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(shadow_pipeline_desc(target, false, 902)),
+            },
+        );
+        assert!(matches!(resp, Response::Error { .. }));
+        assert!(matches!(
+            srv.join().expect("join"),
+            SessionOutcome::Poisoned(_)
+        ));
+    }
+
+    // 3. Properly signed CompiledShader succeeds and caches cleanly without MAC on disk.
+    {
+        let (mut client, server) = UnixStream::pair().expect("UnixStream::pair");
+        let srv = thread::spawn(move || {
+            let mut backend = CpuBackend::new(target);
+            let cache = ExecutorShaderCache::new();
+            cache.disable_path_fallback();
+            let ctx = SessionContext {
+                aot: None,
+                cache: &cache,
+                log_cache_stats: false,
+                attestation_key: Some(&key),
+                require_attestation: true,
+            };
+            serve_unix_stream(server, &mut backend, &ctx)
+        });
+        assert!(matches!(
+            rpc(
+                &mut client,
+                &Request::Handshake {
+                    client_version: PROTOCOL_VERSION,
+                    width: 16,
+                    height: 16,
+                    flags: 0,
+                }
+            ),
+            Response::Handshake { .. }
+        ));
+        let mut desc = shadow_pipeline_desc(target, false, 903);
+        if let ShaderRef::Compiled(ref mut vs) = desc.vertex {
+            vs.sign(&key).expect("sign vertex shader");
+        }
+        assert_eq!(
+            rpc(
+                &mut client,
+                &Request::LoadCompiledPipeline {
+                    id: 1,
+                    desc: Box::new(desc),
+                }
+            ),
+            Response::Ok
+        );
+        assert_eq!(rpc(&mut client, &Request::Shutdown), Response::Ok);
+        assert_eq!(srv.join().expect("join"), SessionOutcome::CleanExit);
+    }
 }
 

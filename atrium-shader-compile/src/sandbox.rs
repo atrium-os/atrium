@@ -108,7 +108,7 @@ pub fn assert_no_gpu_fds() -> Result<(), SandboxError> {
         };
         // SAFETY: `fstat` writes into our valid stack `st` for an open fd.
         let rc = unsafe { libc::fstat(fd, &mut st) };
-        if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFCHR && fd >= 3 {
+        if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFCHR {
             let allowed = matches!(
                 target_str.as_str(),
                 "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/tty"
@@ -141,10 +141,12 @@ pub fn assert_no_gpu_fds() -> Result<(), SandboxError> {
     let null_id = stat_dev_ino(c"/dev/null");
     let zero_id = stat_dev_ino(c"/dev/zero");
 
+    // Scan up to 65,536 descriptors (clamped to the process's actual descriptor
+    // table size) so high-numbered inherited GPU fds above 4096 are still caught.
     // SAFETY: `getdtablesize` takes no arguments and returns the descriptor table limit.
-    let max_fd = unsafe { libc::getdtablesize() }.clamp(64, 4096);
+    let scan_end = unsafe { libc::getdtablesize() }.clamp(64, 65_536);
 
-    for fd in 0..max_fd {
+    for fd in 0..scan_end {
         // SAFETY: `fcntl(fd, F_GETFD)` probes whether `fd` is open without side effects.
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
             continue;
@@ -316,10 +318,15 @@ fn platform_enter() -> Result<Level, SandboxError> {
             std::io::Error::last_os_error()
         )));
     }
-    if landlock_deny_all()? == Level::Full {
-        return Ok(Level::Full);
+    // Always layer both Landlock (FS/net) and seccomp-BPF (ioctl/socket/exec/clone/open)
+    // so Landlock success never skips the syscall denylist.
+    let ll = landlock_deny_all()?;
+    let sc = seccomp_deny_escape()?;
+    if sc == Level::Full {
+        Ok(Level::Full)
+    } else {
+        Ok(ll)
     }
-    seccomp_deny_escape()
 }
 
 #[cfg(target_os = "linux")]

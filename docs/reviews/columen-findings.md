@@ -7498,7 +7498,7 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
 - **Debt:** the sweep asks that a context owes no more than was run on it, and the walks that no step adds more to the debt than it ran.
 - **A thread part of the way through its destruction** may have its registers on a core for as long as a slot still has it. Its last capability goes only
   with a record that names it, which the sweep asks for from then on; the plant (registers alone are no reason to name it) is noticed by four tests.
-- **Owed:** worlds in which programs run freely.
+- **Owed then:** worlds in which programs run freely; built since ("Programs that run freely", below).
 - **Left:** a fault that needs cores to contend
   may hide behind the time a sweep takes.
 
@@ -7545,3 +7545,44 @@ The supervisor starts a server again that failed and has to know whose request d
 - **The sweep** can't judge either: they say nothing of anything else (core spec §4w), but for a pair of contexts, below.
 - **The review (2026-12-29)** closed the kernel's side and had three Lows. *One number for a pair:* the kernel sees to it now, `SetSecond` gives the second the first's and `SetNumber` sets both; the model and the sweep ask it.
   *A number set while the time is lent or bound:* allowed, with the reason in kernel spec §4.3c: a reserve is numbered anew while it is its thread's, and a message keeps the number it was taken with. *What of the short path only directed tests reach* is written in its section of the core spec, on the branch with it.
+
+### Trap dispatch (MK-D13), built (2026-12-29)
+
+A trap from outside the trap page of an address space that asked for dispatch goes on at the entry in that page (kernel spec §5.2). The model and the core
+decided that already; the trap code stopped the machine there, which it no longer does.
+
+- **Tests:** `a_page_of_trap_stubs_has_the_entry_the_call_gave_it` (four numbers, two of them the kernel's own traps; every register compared); in the
+  comparison every trap a walk makes goes through the kernel's trap code now, and not only through the judgment, with all
+  registers looked at after it: a call from the page, a fault, a dispatch, or a thread that was stopped and makes it again.
+- **Plants:** 6 of 6 noticed: a page with an entry registered though it can be written, `rcx` lost, a flag changed, on after the trap and not at the entry, a stopped thread that goes on past its trap, and an entry in the second half of the page cut down to the first.
+- **On the machine:** `foreign-calls-reach-the-entry`: a program in an address space of its own makes two calls by another system's numbers; the entry makes a call of this
+  kernel in the middle of each and answers. The program and the entry are in two pages the first program writes, seals and has endorsed. The root image itself still has its two call instructions and no more.
+- **What it opens** is what the design says: injected code reaches the entry, where it had been a fault. It is off unless the maker of the address space asks, and no call turns it on later.
+- **C-TD-1 (the reviewer's, before the push):** does the entry give native calls back to code outside the page? Not by the kernel: a trap from outside is never a kernel call, and the
+  test makes `Yield` and `Call` there with and without an entry. Sorting by kind can't be done on x86-64, since the other systems use the same instruction and overlapping numbers.
+  It is a rule for the library now (kernel spec §5.2): what arrives at the entry is the other system's call, always, and it is held to the manifest's list of calls. The page is a sealed frame (refused at the trap otherwise, tested with an entry too), so injected code can't rewrite the rule's keeper. Agreed by the reviewer. Also asked and written there: which instructions it is about, and why nothing comes between the judgment and the write.
+  `foreign-call-in-single-steps` shows that a program in single steps is stopped after the entry's first instruction, not in place of the call.
+- **Software machine only** so far: `SYSCALL` on a real processor is the same path as for every other trap.
+
+### Programs that run freely (built 2026-12-29)
+
+Until now a walk chose a call and looked for somebody to make it. In these a program picks its next trap from its own state (core spec §4z): one kind beside the
+model on the host, one on the machine under the kernel that sweeps its state.
+
+- **C-FW-1 (Low, the model only).** The joined model let the turn of a stopped thread go when it yielded; the kernel answers it with a fault. The model does too now
+  (`a_thread_that_was_stopped_yields_nothing`).
+- **C-FW-3 (Low, the model only).** A core's timer fires while another core's call takes the top table from under the thread that runs there and waits for the answer. The kernel stops the thread at the timer already, the model did so only at the answer.
+  Both are allowed; the model does as the kernel does. One world in 340 of the long run came to it.
+- **C-FW-2 (High, the kernel): any program could stop the machine.** Found on the first day, in the third boot of the free cells. A program jumps to an address of the kernel's half, or to one that is none; it faults with
+  that address as its next instruction; whoever hears of it answers, or stops the thread and starts it again. `registers::leave` refused such an address, its comment said that the caller makes a fault of the thread of it, and the caller stopped the machine.
+  Now the thread goes on where it was and makes the same fault again, and an address the processor does not take is replaced by the first of the kernel's half, where it faults as well.
+  *Tests:* `the_way_out_never_has_what_the_processor_would_fault_on_in_the_kernel`, the two boot tests on the host that asked for the refusal, and the boot case `fault-in-the-kernels-half-made-again`, which stops the machine with the code as it was.
+  *The reviewer (2026-12-29) agreed and asked for three things to be written down.* There is one way out to a program, `IRETQ`; `SYSRET` with such an address would fault in the kernel on Intel processors, on the program's stack, and
+  an AMD machine would not show it, so `scripts/columen-image.sh` refuses a kernel that has a second `iretq` or any `sysret`. Nothing of the kernel's half is ever a program's: the boot judges the tables it runs on (`paging::check_half`) and a program's tables end
+  below it. And the kernel does not run with five levels of tables, where the half begins elsewhere. *Owed:* a run under KVM.
+- **Plants beside the model, 9 of 9 noticed:** a frame not held by the record of its mapping; time that became somebody else's; a thread told to stop by a record that was answered already; another budget taken for a stop; the holder of time that
+  was taken back left bound; a lender's deadline that does not go with the time it lent; a revoke that does not tell the core that runs what it took; the registers of a thread that is gone neither held nor told of; and a table taken from under a thread that does not stop it. The
+  last was missed at first: the maker takes tables away from running cells since.
+- **A timer that came early, the emulator's (Vaahana PR 187).** Some boots saw timer interrupts before the deadline in the processor's register, by up to half a millisecond. A record of one core's whole use of its timer showed why: a deadline that is written after it has passed
+  has to interrupt at once, and the software machine did it a little later from another thread, so that it could come a second time after an earlier interrupt. The kernel counts such an interrupt, ends nothing by it and sets the timer again.
+- **How long they ran:** beside the model 400 worlds of 2,500 steps, a million in all, each world by a seed of its own; thirty of them run in the gate. On the machine: see core spec §4z.

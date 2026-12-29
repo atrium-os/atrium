@@ -505,6 +505,70 @@ mod test {
         "mov r10, -1",
         "call qword ptr [rsp]",
         "jmp 2b",
+        // Where a thread goes on that is to jump to an address no
+        // page of a program can be at.
+        ".global columen_test_jumps",
+        "columen_test_jumps:",
+        "jmp rax",
+    );
+    // A program of another system, for an address space of its own:
+    // it makes two system calls by numbers of that system, the second
+    // of which is one of this kernel's traps too, keeps what they
+    // answered in r14 and r15, and ends at an instruction that is
+    // none. It has no stack. This program holds no call instruction
+    // but its two of the trap page, which the image script counts: two
+    // breakpoints stand where one goes, here and in the entry below,
+    // and are replaced as the pages are written.
+    core::arch::global_asm!(
+        ".balign 8",
+        ".global columen_test_foreign",
+        "columen_test_foreign:",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "mov edi, 0x1000",
+        "mov eax, 39",
+        ".byte 0xcc, 0xcc",
+        "mov r14, rax",
+        "mov eax, 6",
+        ".byte 0xcc, 0xcc",
+        ".global columen_test_foreign_back",
+        "columen_test_foreign_back:",
+        "mov r15, rax",
+        ".global columen_test_foreign_end",
+        "columen_test_foreign_end:",
+        "ud2",
+        // Another call, with the flag set that stops it after every
+        // instruction: that needs a stack, a page of its own.
+        ".global columen_test_foreign_steps",
+        "columen_test_foreign_steps:",
+        "mov esp, 0x403000",
+        "pushfq",
+        "or qword ptr [rsp], 0x100",
+        "popfq",
+        ".byte 0xcc, 0xcc",
+        ".global columen_test_foreign_stepped",
+        "columen_test_foreign_stepped:",
+        "ud2",
+        ".balign 8",
+    );
+    // What stands in for that system, at the entry of the trap page:
+    // it counts, keeps where the call came from and with which flags,
+    // makes a call of this kernel's own (`Yield`), and answers the sum
+    // of the number and the first argument.
+    core::arch::global_asm!(
+        ".balign 8",
+        ".global columen_test_stands_in",
+        "columen_test_stands_in:",
+        "inc r13",
+        "mov r8, rcx",
+        "mov r9, r11",
+        "mov rbx, rax",
+        "mov eax, 6",
+        ".byte 0xcc, 0xcc",
+        "or r12, rax",
+        "lea rax, [rbx + rdi]",
+        "jmp r8",
+        ".balign 8",
     );
     // An interrupt instruction for each number, four bytes each:
     // the instruction, and a jump to where the second register
@@ -532,7 +596,14 @@ mod test {
         fn columen_test_times_out();
         fn columen_test_serves();
         fn columen_test_faults();
+        fn columen_test_jumps();
         fn columen_test_ints();
+        fn columen_test_foreign();
+        fn columen_test_foreign_back();
+        fn columen_test_foreign_end();
+        fn columen_test_foreign_steps();
+        fn columen_test_foreign_stepped();
+        fn columen_test_stands_in();
     }
 
     /// Where a thread that runs one of them begins.
@@ -2992,6 +3063,40 @@ mod test {
                         numbered == 0 && asked == 0 && whom == [BADGE, NUMBER, 0],
                         [asked, whom[0], whom[1]],
                     );
+                    // The thread, held at its fault, is sent to jump
+                    // into the kernel's half. It faults there, with
+                    // its next instruction at that address, and is
+                    // answered: it makes the same fault again, and
+                    // the machine goes on (review finding C-FW-2).
+                    // Then it is put back where it was.
+                    const THERE: u64 = 0xffff_8000_0000_1234;
+                    let moves_to = |rax: u64, instruction: u64| {
+                        write(image(0), rax);
+                        write(image(16), instruction);
+                        kernel.method(thread, Method::ThreadWriteRegisters)
+                    };
+                    let got = kernel.method(thread, Method::ThreadReadRegisters);
+                    let was = [read(image(0)), read(image(16))];
+                    let sent = moves_to(THERE, begins_at(columen_test_jumps));
+                    let jumped = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let again = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let [rax, instruction] = was;
+                    let back = kernel.method(thread, Method::ThreadReadRegisters)
+                        | moves_to(rax, instruction) << 8;
+                    let home = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let there = |heard: [u64; 8], count: u64| {
+                        heard == [0, BADGE, kind(Fault::Page), THERE, THERE, 0b101, 14, count]
+                    };
+                    result(
+                        kernel,
+                        "fault-in-the-kernels-half-made-again",
+                        [got, sent, back] == [0; 3]
+                            && there(jumped, 5)
+                            && there(again, 6)
+                            && home[1..4] == [BADGE, kind(Fault::UndefinedInstruction), second[3]]
+                            && home[7] == 7,
+                        [jumped[3], again[0], again[7]],
+                    );
                 }
                 // The handler moves the thread on (kernel spec
                 // §4.3b). On this core it holds the fault already;
@@ -3049,6 +3154,161 @@ mod test {
                     },
                     after == 0x1_0101 && ended && unmapped == 0,
                     [after, unmapped, 0],
+                );
+            }
+            // Trap dispatch (kernel spec §5.2): a program in an
+            // address space of its own, whose trap page has an entry
+            // for calls that are not this kernel's.
+            {
+                const AT: u64 = 0x40_0000;
+                const ENTRY: u64 = 0xfc0;
+                const TABLES: usize = 1;
+                const PAGE: usize = 5;
+                const CODE: usize = 6;
+                const STACK: usize = 9;
+                let (grant, _) = slot(What::ExecGrant).unwrap_or((0, 0));
+                let slots: [u32; 10] = core::array::from_fn(|n| {
+                    buffer
+                        .wrapping_add(1)
+                        .wrapping_add(u32::try_from(n).unwrap_or(0))
+                });
+                let of = |n: usize| slots.get(n).map_or(0, |slot| at(*slot));
+                let named = |n: usize| slots.get(n).copied().unwrap_or(0);
+                let mut bad = [0u64; 3];
+                let mut step = 0u64;
+                let mut did = |status: u64| {
+                    step = step.wrapping_add(1);
+                    if !ok(status) && bad == [0; 3] {
+                        bad = [step, status, 0];
+                    }
+                };
+                let kinds = [ObjectType::AddressSpace]
+                    .into_iter()
+                    .chain([ObjectType::PageTable; 4])
+                    .chain([ObjectType::Frame; 2]);
+                for (n, kind) in kinds.enumerate() {
+                    let bits = if kind == ObjectType::Frame { 12 } else { 0 };
+                    let words = [u64::from(kind.raw()), bits, of(n)];
+                    did(kernel.call(block, Method::UntypedRetype, &words));
+                }
+                for (n, level) in (TABLES..PAGE).zip(1u64..) {
+                    let address = if level == 4 { AT } else { 0 };
+                    let words = [of(n), address, level];
+                    did(kernel.call(named(0), Method::AddressSpaceMapTable, &words));
+                }
+                // Each page is written where this thread sees it, and
+                // sealed; then it is the other space's to run.
+                let program = begins_at(columen_test_foreign);
+                let pages = [
+                    (PAGE, ENTRY, begins_at(columen_test_stands_in), AT),
+                    (CODE, 0, program, AT.wrapping_add(0x1000)),
+                ];
+                for (n, offset, from, to) in pages {
+                    let (page, ticket) = (named(n), of(n.wrapping_add(2)));
+                    let mine = [at(space), fresh | u64::from(Access::Write.raw()), NO_SLOT];
+                    did(kernel.call(page, Method::FrameMap, &mine));
+                    let mut code = [0u8; 64];
+                    for (bytes, word) in code.chunks_exact_mut(8).zip(0u64..) {
+                        let from = from.wrapping_add(word.wrapping_mul(8));
+                        bytes.copy_from_slice(&read(from).to_le_bytes());
+                    }
+                    for n in 0..code.len() {
+                        if let Some(call @ [0xcc, 0xcc]) = code.get_mut(n..n.wrapping_add(2)) {
+                            call.copy_from_slice(&[0x0f, 0x05]);
+                        }
+                    }
+                    for (bytes, word) in code.chunks_exact(8).zip(0u64..) {
+                        let to = fresh
+                            .wrapping_add(offset)
+                            .wrapping_add(word.wrapping_mul(8));
+                        let word = bytes.try_into().map_or(0, u64::from_le_bytes);
+                        write(to, word);
+                    }
+                    did(kernel.method(page, Method::FrameUnmap));
+                    did(kernel.method(page, Method::FrameSeal));
+                    did(kernel.call(grant, Method::ExecGrantEndorse, &[of(n), ticket]));
+                    let theirs = [of(0), to | u64::from(Access::Exec.raw()), ticket];
+                    did(kernel.call(page, Method::FrameMap, &theirs));
+                }
+                let words = [u64::from(ObjectType::Frame.raw()), 12, of(STACK)];
+                did(kernel.call(block, Method::UntypedRetype, &words));
+                let stack = AT.wrapping_add(0x2000) | u64::from(Access::Write.raw());
+                let words = [of(0), stack, NO_SLOT];
+                did(kernel.call(named(STACK), Method::FrameMap, &words));
+                let words = [of(PAGE), ENTRY];
+                did(kernel.call(named(0), Method::AddressSpaceSetTrapPage, &words));
+                // On this core, so that it has not run yet when it is
+                // stopped and moved to its own space and code.
+                let begun = begin(kernel, here, program, &block_of(0));
+                did(kernel.method(thread, Method::ThreadSuspend));
+                did(kernel.call(thread, Method::ThreadSetSpace, &[of(0)]));
+                did(kernel.method(thread, Method::ThreadReadRegisters));
+                write(image(16), AT.wrapping_add(0x1000));
+                did(kernel.method(thread, Method::ThreadWriteRegisters));
+                did(kernel.method(thread, Method::ThreadResume));
+                // It yields twice, in its entry, and is stopped at
+                // its last instruction: nobody hears of its faults.
+                let mut got = u64::MAX;
+                for _ in 0..8 {
+                    yields(kernel);
+                    got = kernel.method(thread, Method::ThreadReadRegisters);
+                    if ok(got) {
+                        break;
+                    }
+                }
+                did(got);
+                let there = |code: u64| {
+                    let into = code.wrapping_sub(program);
+                    AT.wrapping_add(0x1000).wrapping_add(into)
+                };
+                let has = |n: u16| read(image(n));
+                let answers = [has(14), has(15)];
+                result(
+                    kernel,
+                    "foreign-calls-reach-the-entry",
+                    bad == [0; 3]
+                        && begun
+                        && answers == [0x1000 + 39, 0x1000 + 6]
+                        && [has(12), has(13)] == [0, 2]
+                        && has(8) == there(begins_at(columen_test_foreign_back))
+                        && has(9) & 0x202 == 0x202
+                        && has(16) == there(begins_at(columen_test_foreign_end)),
+                    if bad == [0; 3] {
+                        [answers[0], answers[1], has(16)]
+                    } else {
+                        bad
+                    },
+                );
+                // A third call, told to stop after each
+                // instruction: the call itself is taken as any other,
+                // and what stops the program is the first instruction
+                // of the entry (three bytes, and it has counted).
+                write(image(16), there(begins_at(columen_test_foreign_steps)));
+                let put = kernel.method(thread, Method::ThreadWriteRegisters);
+                let resumed = kernel.method(thread, Method::ThreadResume);
+                yields(kernel);
+                let got = kernel.method(thread, Method::ThreadReadRegisters);
+                result(
+                    kernel,
+                    "foreign-call-in-single-steps",
+                    [put, resumed, got] == [0; 3]
+                        && has(16) == AT.wrapping_add(ENTRY).wrapping_add(3)
+                        && has(13) == 3
+                        && has(1) == there(begins_at(columen_test_foreign_stepped))
+                        && has(17) & TRAP_FLAG != 0,
+                    [has(16), has(13), has(17)],
+                );
+                let ended = end(kernel);
+                let gone = slots
+                    .iter()
+                    .rev()
+                    .map(|slot| kernel.call(root, Method::CNodeDelete, &[u64::from(*slot)]))
+                    .fold(0, |all, status| all | status);
+                result(
+                    kernel,
+                    "foreign-program-ended",
+                    ended && gone == 0,
+                    [gone, 0, 0],
                 );
             }
             let gone = [
