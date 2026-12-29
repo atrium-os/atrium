@@ -2068,9 +2068,11 @@ pub(crate) fn render_one_frame(
     /* Read for every frame: an old answer could show one person's
      * notification to another, or hide the first one of a new shelf. */
     let notifiers = notify::shown(&lock::seat_path());
+    let seat = lock::seat_of(&lock::seat_path());
     let layers: Vec<(u32, (f32, f32), (f32, f32))> = {
         let mut g = comp.lock().unwrap();
         g.set_lock(lock);
+        g.set_seat(seat);
         g.set_notifiers(notifiers);
         let mut out = Vec::with_capacity(g.windows.len());
         /* Window 0 first (the WM's background scene), except while

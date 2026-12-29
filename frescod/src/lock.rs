@@ -8,9 +8,12 @@
 //! WM's background is not drawn and the WM hears no input. frescod reads
 //! the files itself: no client can tell it the screen is unlocked.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use fresco_scene_server::window::Seat;
 
 /// How often `current()` caches lock state, and fallback poll interval on
 /// platforms without `kqueue`.
@@ -23,6 +26,63 @@ const MISSING_DIR_RETRY: Duration = Duration::from_secs(1);
 const LOCK_APP: (&str, &str) = ("_login", "org.atrium.vestibulum");
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Who is at the machine, from the seat file at `seat`. `None` without that
+/// file (no session layer). A file that can't be read seats nobody.
+pub fn seat_of(seat: &str) -> Option<Seat> {
+    let person = match std::fs::symlink_metadata(seat) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => portcullis_peer::seat::active_at(seat),
+    };
+    Some(Seat { person, of: person_of })
+}
+
+/// The person `uid` runs for, from the launch registry. The login and lock
+/// screen is the machine's own, nobody's.
+fn person_of(uid: u32) -> Option<String> {
+    static REG: Mutex<Registry> = Mutex::new(Registry { read: None, stamp: None, of: BTreeMap::new() });
+    let path = std::env::var("FRESCOD_APP_REGISTRY").unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
+    REG.lock().unwrap().person(&path, uid)
+}
+
+/// How long a uid's person is taken from memory. A uid not known yet makes
+/// the file be looked at again each time: its first window must not be on
+/// somebody else's screen until a timer runs out.
+const REGISTRY_FRESH: Duration = Duration::from_secs(1);
+
+type Stamp = (u64, u64, i64, i64);
+
+struct Registry {
+    read: Option<Instant>,
+    stamp: Option<Stamp>,
+    of: BTreeMap<u32, String>,
+}
+
+impl Registry {
+    fn person(&mut self, path: &str, uid: u32) -> Option<String> {
+        if !self.of.contains_key(&uid) || self.read.is_none_or(|at| at.elapsed() > REGISTRY_FRESH) {
+            self.refresh(path);
+        }
+        self.of.get(&uid).cloned()
+    }
+
+    fn refresh(&mut self, path: &str) {
+        use std::os::unix::fs::MetadataExt;
+        self.read = Some(Instant::now());
+        let stamp = std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()));
+        if stamp.is_some() && stamp == self.stamp {
+            return;
+        }
+        match portcullis_peer::AppRegistry::load(path) {
+            Ok(r) => {
+                self.of = r.people().filter(|&(uid, user)| !(user == LOCK_APP.0 && r.is_session(uid))).map(|(uid, user)| (uid, user.to_string())).collect();
+                self.stamp = stamp;
+            }
+            // What was known stays: forgetting it would show everybody's windows.
+            Err(e) => log::error!("frescod: {path}: {e}; windows go by what it said before"),
+        }
+    }
+}
 
 /// Whether the screen was locked when last read (input routing).
 pub fn locked() -> bool {
@@ -42,6 +102,7 @@ pub fn watch(comp: std::sync::Arc<Mutex<fresco_scene_server::window::Compositor>
     let _ = std::thread::Builder::new().name("frescod-lock".into()).spawn(move || {
         let mut last: Option<Vec<u32>> = None;
         let mut shown: Option<Vec<u32>> = None;
+        let mut seated: Option<Option<Option<String>>> = None;
         #[cfg(any(target_os = "freebsd", target_os = "macos"))]
         let mut watcher: Option<portcullis_peer::seat::SeatWatch> = None;
         loop {
@@ -53,6 +114,13 @@ pub fn watch(comp: std::sync::Arc<Mutex<fresco_scene_server::window::Compositor>
             }
             let v = read(&seat, crate::activation::sheet_uids());
             // Every frame asks again; this one makes a hand-over redraw.
+            let s = seat_of(&seat);
+            let p = s.as_ref().map(|s| s.person.clone());
+            if seated.as_ref() != Some(&p) {
+                comp.lock().unwrap().set_seat(s);
+                seated = Some(p);
+                redraw.wake();
+            }
             let n = notifiers(&seat);
             if shown.as_ref() != Some(&n) {
                 comp.lock().unwrap().set_notifiers(n.clone());
@@ -135,6 +203,35 @@ mod tests {
         assert_eq!(read_with(seat, reg, &[65030]), Some(vec![65030]), "an app of its name is not shown");
         portcullis_peer::register_session(reg, 50000, LOCK_APP.0, LOCK_APP.1).unwrap();
         assert_eq!(read_with(seat, reg, &[65030]), Some(vec![65030, 50000]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_seat_file_says_whose_windows_are_shown() {
+        let d = std::env::temp_dir().join(format!("frescod-seat-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (seat, reg) = (d.join("active-session"), d.join("app-registry"));
+        let (seat, reg) = (seat.to_str().unwrap(), reg.to_str().unwrap());
+        assert!(seat_of(seat).is_none(), "no session layer");
+        portcullis_peer::seat::set_active_at(seat, "").unwrap();
+        assert_eq!(seat_of(seat).unwrap().person, None, "the login screen");
+        portcullis_peer::seat::set_active_at(seat, "ana").unwrap();
+        assert_eq!(seat_of(seat).unwrap().person.as_deref(), Some("ana"));
+
+        portcullis_peer::register_session(reg, 50000, LOCK_APP.0, LOCK_APP.1).unwrap();
+        portcullis_peer::register(reg, 50001, "ana", "org.x.mail").unwrap();
+        let mut r = Registry { read: None, stamp: None, of: BTreeMap::new() };
+        assert_eq!(r.person(reg, 50001).as_deref(), Some("ana"));
+        assert_eq!(r.person(reg, 50000), None, "the login screen is nobody's");
+        assert_eq!(r.person(reg, 50002), None);
+        // An app registered just now is known at its first window.
+        portcullis_peer::register(reg, 50002, "ben", "org.x.mail").unwrap();
+        assert_eq!(r.person(reg, 50002).as_deref(), Some("ben"));
+        // One that can't be read any more doesn't make everybody nobody.
+        std::fs::remove_file(reg).unwrap();
+        std::fs::create_dir(reg).unwrap();
+        r.read = None;
+        assert_eq!(r.person(reg, 50002).as_deref(), Some("ben"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -743,6 +743,11 @@ impl EnvelopeFrontend {
         self.mode_request.take()
     }
 
+    /// Whether `uid` runs for somebody who isn't at the machine.
+    pub fn away(&self, uid: u32) -> bool {
+        self.compositor.lock().unwrap().away(uid)
+    }
+
     /// Grant a client the `window-management` capability. Called by the
     /// connection-accept layer after it verifies the peer's manifest
     /// holds `window-management` (getpeereid → registry → caps). Until
@@ -2097,10 +2102,19 @@ impl EnvelopeFrontend {
             return Err(DispatchError::Forbidden);
         }
         let comp = self.compositor.lock().unwrap();
+        // The WM of somebody who isn't at the machine sees their own
+        // windows, as if they were on screen: nobody else's, and it keeps
+        // what it knows of them for when they are back.
+        let away = self.client_uids.get(&self.current_client)
+            .and_then(|&uid| comp.seat().filter(|s| s.away(uid)).and_then(|s| (s.of)(uid)));
+        let listed = |w: &crate::window::Window| match &away {
+            Some(person) => comp.kept_for(w.id, person),
+            None => !w.hidden,
+        };
         let mut surfaces: Vec<WmSurfaceInfo> = comp.windows.values()
             // Window 0 is the implicit screen, not an app surface; slots
             // and hidden embeds are frescod's to place, not the WM's.
-            .filter(|w| w.id != 0 && !w.hidden && w.slot.is_none() && w.popup.is_none())
+            .filter(|w| w.id != 0 && listed(w) && w.slot.is_none() && w.popup.is_none())
             .map(|w| WmSurfaceInfo {
                 surface_id: w.id as u32,
                 owner_app:  format!("client:{}", w.owner),
@@ -2120,7 +2134,7 @@ impl EnvelopeFrontend {
         // Stable order (by surface id) so the WM sees a deterministic set.
         surfaces.sort_by_key(|s| s.surface_id);
         let mut embeds: Vec<[u32; 2]> = comp.windows.values()
-            .filter(|w| !w.hidden)
+            .filter(|w| listed(w))
             .filter_map(|w| w.slot.map(|s| [w.id as u32, s.parent as u32]))
             .collect();
         embeds.sort();
@@ -3009,6 +3023,35 @@ mod tests {
          * is the screen). */
         let new_id: u32 = decode(&out[0].payload).expect("decode reply");
         assert!(new_id > 0);
+    }
+
+    #[test]
+    fn a_wm_sees_its_own_persons_windows_only() {
+        // Clients 1 and 2 are Ana's app and WM, 3 and 4 Ben's.
+        fn of(uid: u32) -> Option<String> {
+            match uid { 101 | 102 => Some("ana".into()), 103 | 104 => Some("ben".into()), _ => None }
+        }
+        let mut f = fixture();
+        for c in 1..=4u8 {
+            f.register_client_uid(c, 100 + u32::from(c));
+        }
+        f.grant_window_management(2);
+        f.grant_window_management(4);
+        let comp = f.compositor.clone();
+        let (ana, ben) = {
+            let mut c = comp.lock().unwrap();
+            let ids = (c.create_for(1, 101, (100, 100)), c.create_for(3, 103, (100, 100)));
+            c.set_seat(Some(crate::window::Seat { person: Some("ana".into()), of }));
+            ids
+        };
+        let mut sees = |client: u8| -> Vec<u32> {
+            let m = msg(control::OP_WM_ENUMERATE, 0, Vec::new());
+            let r: WmEnumerateReply = decode(&f.dispatch(&m, client).unwrap()[0].payload).unwrap();
+            r.surfaces.iter().map(|s| s.surface_id).collect()
+        };
+        assert_eq!((sees(2), sees(4)), (vec![ana as u32], vec![ben as u32]));
+        comp.lock().unwrap().set_seat(Some(crate::window::Seat { person: Some("ben".into()), of }));
+        assert_eq!((sees(2), sees(4)), (vec![ana as u32], vec![ben as u32]));
     }
 
     #[test]

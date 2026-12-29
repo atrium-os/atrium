@@ -422,6 +422,11 @@ impl AppRegistry {
         v
     }
 
+    /// Every uid with the person it runs for, session components included.
+    pub fn people(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.map.iter().map(|(uid, e)| (*uid, e.user.as_str()))
+    }
+
     /// Whether `uid` is a declared session component portcullisd launched
     /// (see [`register_session`]).
     pub fn is_session(&self, uid: u32) -> bool {

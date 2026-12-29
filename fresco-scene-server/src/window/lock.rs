@@ -10,11 +10,29 @@
 //! while locked never reaches the screen; unlocking puts the hidden ones
 //! back in the order they had.
 //!
-//! Notification windows are kept off screen the same way while their
-//! person is not the one at the machine: each signed-in person has a shelf
-//! of their own, and only the seated person's draws.
+//! With several people signed in, every window of those who are not at the
+//! machine is kept off screen the same way ([`Seat`]). Notification windows
+//! have a stricter rule on top: only those of uids known to be the seated
+//! person's shelf (or granted by hand) are shown.
 
 use super::{Compositor, DisplayEvent, WindowId};
+
+/// Who is at the machine, and whose each uid is.
+#[derive(Clone)]
+pub struct Seat {
+    /// `None`: nobody (the login screen).
+    pub person: Option<String>,
+    /// The person a uid runs for; `None` for one that is nobody's (the
+    /// login screen, a trusted sheet, a system service).
+    pub of: fn(u32) -> Option<String>,
+}
+
+impl Seat {
+    /// Whether `uid` runs for somebody who isn't at the machine.
+    pub fn away(&self, uid: u32) -> bool {
+        (self.of)(uid).is_some_and(|p| self.person.as_ref() != Some(&p))
+    }
+}
 
 impl Compositor {
     /// Lock to the windows of `uids` (`Some`), or unlock (`None`). Called
@@ -65,10 +83,56 @@ impl Compositor {
         self.layer_notifications();
     }
 
-    /// Whether window `id` may not be on screen now: the lock's, or a
-    /// notification of somebody who isn't at the machine.
+    /// Put the person `seat` names at the machine; `None` where there is no
+    /// session layer: anyone's windows are shown. Called by frescod as the
+    /// seat's file says; repeating it is harmless.
+    ///
+    /// When the person changes, a `WindowCreated` for one window that came
+    /// back tells their WM, which heard nothing while they were away, to
+    /// look at the windows again.
+    pub fn set_seat(&mut self, seat: Option<Seat>) {
+        let same = match (&self.seat, &seat) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.person == b.person,
+            _ => false,
+        };
+        self.seat = seat;
+        let hidden = self.lock_hidden.clone();
+        self.apply_lock();
+        if same {
+            return;
+        }
+        self.layer_chrome();
+        self.layer_notifications();
+        self.place_slots();
+        if let Some(&id) = hidden.iter().find(|id| self.z_order.contains(id)) {
+            self.emit(DisplayEvent::WindowCreated { window_id: id as u32 });
+        }
+    }
+
+    /// Who is at the machine, as [`Compositor::set_seat`] was told.
+    pub fn seat(&self) -> Option<Seat> {
+        self.seat.clone()
+    }
+
+    /// Whether `uid` runs for somebody who isn't at the machine.
+    pub fn away(&self, uid: u32) -> bool {
+        self.seat.as_ref().is_some_and(|s| s.away(uid))
+    }
+
+    /// Whether window `id` is `person`'s and off screen only because the
+    /// lock or the seat keeps it so.
+    pub fn kept_for(&self, id: WindowId, person: &str) -> bool {
+        self.lock_hidden.contains(&id)
+            && self.seat.as_ref().zip(self.windows.get(&id)).is_some_and(|(s, w)| (s.of)(w.owner_uid).as_deref() == Some(person))
+    }
+
+    /// Whether window `id` may not be on screen now: the lock's, somebody's
+    /// who isn't at the machine, or a notification not known to be the
+    /// seated person's.
     fn kept_out(&self, id: WindowId) -> bool {
         self.locked_out(id)
+            || (id != 0 && self.windows.get(&id).is_some_and(|w| self.away(w.owner_uid)))
             || self.notifiers.as_ref().is_some_and(|n| {
                 self.windows.get(&id).is_some_and(|w| w.role == fresco_protocol::WmRole::Notification && !n.contains(&w.owner_uid))
             })
@@ -93,7 +157,7 @@ impl Compositor {
     /// here that are allowed now (a window whose owner uid was not yet
     /// known when it was created).
     pub(super) fn apply_lock(&mut self) {
-        if self.lock.is_none() && self.notifiers.is_none() {
+        if self.lock.is_none() && self.notifiers.is_none() && self.seat.is_none() && self.lock_hidden.is_empty() {
             return;
         }
         let out: Vec<WindowId> = self.z_order.iter().copied().filter(|&id| self.kept_out(id)).collect();
@@ -191,6 +255,59 @@ mod tests {
         assert!(at(ben) > at(a));
         c.set_notifiers(vec![]);
         assert!(!on(&c, ana) && !on(&c, ben) && on(&c, a));
+    }
+
+    /// 71 and 73 are Ana's, 72 and 74 Ben's.
+    fn of(uid: u32) -> Option<String> {
+        match uid {
+            71 | 73 => Some("ana".into()),
+            72 | 74 => Some("ben".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_the_seated_persons_windows_are_on_screen() {
+        // Windows a, b (nobody's: 1001) and l (500) of the machine.
+        let (mut c, a, _, l) = setup();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let seat = |p: Option<&str>| Some(Seat { person: p.map(Into::into), of });
+        let on = |c: &Compositor, id| c.z_order.contains(&id) && !c.windows[&id].hidden;
+        let ana = c.create_for(3, 71, (100, 100));
+        let ben = c.create_for(4, 72, (100, 100));
+        assert!(on(&c, ana) && on(&c, ben), "no session layer, no rule");
+        c.raise(ben);
+        c.set_seat(seat(Some("ana")));
+        assert!(on(&c, ana) && !on(&c, ben) && on(&c, a) && on(&c, l));
+        assert_ne!(c.focus, Some(ben));
+        assert_ne!(c.keyboard_window(), ben as u32);
+        // What Ben's apps open while Ben is away never gets there.
+        c.event_sink = Some(tx);
+        let late = c.create_for(5, 74, (100, 100));
+        assert!(!on(&c, late));
+        assert!(c.raise(ben).is_none() && c.raise(late).is_none());
+        c.set_focus_no_raise(Some(ben));
+        c.place_slots();
+        assert!(!on(&c, ben) && !on(&c, late) && c.focus != Some(ben));
+        assert!(c.kept_for(ben, "ben") && !c.kept_for(ben, "ana") && !c.kept_for(ana, "ana"));
+        // The lock comes and goes; Ben's stay away.
+        c.set_lock(Some(vec![500]));
+        assert!(!on(&c, ana) && !on(&c, ben) && on(&c, l));
+        c.set_lock(None);
+        assert!(on(&c, ana) && !on(&c, ben) && !on(&c, late));
+        // Ben sits down: both come back, Ana's go, and Ben's WM is told once.
+        rx.try_iter().for_each(drop);
+        c.set_seat(seat(Some("ben")));
+        assert!(!on(&c, ana) && on(&c, ben) && on(&c, late));
+        let told = rx.try_iter().filter(|e| matches!(e, DisplayEvent::WindowCreated { window_id } if *window_id == ben as u32)).count();
+        assert_eq!(told, 1);
+        c.set_seat(seat(Some("ben")));
+        assert_eq!(rx.try_iter().count(), 0, "the same person again is no change");
+        // Nobody: the login screen alone. No session layer: everybody.
+        c.set_seat(seat(None));
+        assert!(!on(&c, ana) && !on(&c, ben) && on(&c, l));
+        c.set_seat(None);
+        assert!(on(&c, ana) && on(&c, ben) && on(&c, late));
     }
 
     /// Windows a (uid 1001, the user's app), b (1001), l (500, the lock

@@ -284,6 +284,23 @@ mod island_stop_tests {
     use fresco_scene_server::window::ShownLayer;
     use std::io::Read;
 
+    /// The keys and windows of the person at the machine reach their app and
+    /// their WM, not the WM of somebody who is away.
+    #[test]
+    fn an_away_persons_wm_hears_and_manages_nothing() {
+        let sub = |client_id, wm| Sub { client_id, wm, tx: SubTx::Wire(std::sync::mpsc::channel().0) };
+        let (app, wm, away_wm, away_app) = (sub(1, false), sub(2, true), sub(3, true), sub(4, false));
+        let away = |c: u8| c == 3 || c == 4;
+        let hears = |r: Route| [&app, &wm, &away_wm, &away_app].map(|s| r.reaches(s, &away));
+        assert_eq!(hears(Route::OwnerAndWm(Some(1))), [true, true, false, false]);
+        assert_eq!(hears(Route::WmOnly), [false, true, false, false]);
+        assert_eq!(hears(Route::OwnerAndWm(Some(4))), [false, true, false, true], "an away app still learns of its own window");
+        assert_eq!(hears(Route::All), [true; 4]);
+        use fresco_protocol::control as c;
+        assert!([c::OP_WM_DECLARE_LAYOUT, c::OP_WM_SET_RENDERING, c::OP_WM_CAPTURE, c::OP_WM_PADS, c::OP_WM_SET_APPEARANCE].map(wm_op_needs_seat) == [true; 5]);
+        assert!([c::OP_WM_ENUMERATE, c::OP_WM_OUTPUTS, c::OP_WM_DISPLAY_MODES, c::OP_WINDOW_CREATE].map(wm_op_needs_seat) == [false; 4]);
+    }
+
     #[test]
     fn only_input_to_the_watched_window_renews_its_idle_deadline() {
         use std::time::{Duration, Instant};
@@ -358,6 +375,8 @@ fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, ba
         None => (out_clone(&out), out_clone(&out)),
     };
     let owner = to.owner();
+    let seat = comp.lock().unwrap().seat();
+    let away = |c: u8| seat.as_ref().zip(client_uid(c.into())).is_some_and(|(s, uid)| s.away(uid));
     let mut s = subs.lock().unwrap();
     if let DisplayEvent::AppearanceChanged(a) = &ev {
         /* Under the subscriber lock: a split renderer that subscribes
@@ -365,7 +384,7 @@ fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, ba
         *APPEARANCE.lock().unwrap() = *a;
     }
     s.retain(|sub| {
-        if !to.reaches(sub) {
+        if !to.reaches(sub, &away) {
             return true;
         }
         let mine = owner == Some(sub.client_id);
@@ -508,11 +527,14 @@ impl Route {
         }
     }
 
-    fn reaches(&self, sub: &Sub) -> bool {
+    /// `away`: whether a client's person isn't at the machine. Their WM
+    /// hears nothing of the windows and keys of the one who is.
+    fn reaches(&self, sub: &Sub, away: &dyn Fn(u8) -> bool) -> bool {
+        let wm = || sub.wm && !away(sub.client_id);
         match self {
-            Route::WmOnly => sub.wm,
+            Route::WmOnly => wm(),
             Route::All => true,
-            Route::OwnerAndWm(owner) => sub.wm || *owner == Some(sub.client_id),
+            Route::OwnerAndWm(owner) => *owner == Some(sub.client_id) || wm(),
             Route::Owner(owner) => *owner == Some(sub.client_id),
         }
     }
@@ -612,6 +634,14 @@ pub fn window_owner_uid(window_id: u32, comp: &Mutex<Compositor>) -> Option<u32>
 
 fn out_clone(o: &Outbound) -> Outbound {
     Outbound { op: o.op, flags: o.flags, payload: o.payload.clone(), fds: o.fds.clone() }
+}
+
+/// Whether window-management op `op` is only for the WM of the person at the
+/// machine: all but the three that only ask. (What `OP_WM_ENUMERATE` lists
+/// depends on who asks.)
+fn wm_op_needs_seat(op: u16) -> bool {
+    use fresco_protocol::control as c;
+    (c::OP_WM_ENUMERATE..=c::OP_WM_CAPTURE).contains(&op) && !matches!(op, c::OP_WM_ENUMERATE | c::OP_WM_DISPLAY_MODES | c::OP_WM_OUTPUTS)
 }
 
 /// Build the `IS_ERROR` response for a dispatch failure on op `op`.
@@ -894,6 +924,7 @@ pub fn reader_loop(
     }
 
     let mut conn = AqConn::wrap(stream)?;
+    let mut refused_away = false;
     loop {
         let msg = match conn.recv_message() {
             Ok(m) => m,
@@ -1004,6 +1035,20 @@ pub fn reader_loop(
         if msg.op == fresco_protocol::control::OP_PAD_CLAIM {
             if let (Ok(c), Some(f)) = (fresco_protocol::decode::<fresco_protocol::PadClaim>(&msg.payload), PAD_CLAIM.get()) {
                 f(client_id, &c);
+            }
+            continue;
+        }
+
+        /* The WM of somebody who isn't at the machine manages nothing: not
+         * the other person's windows, monitors or pads, and no pictures. */
+        if wm_grant && wm_op_needs_seat(msg.op) && peer_uid.is_some_and(|u| frontend.lock().unwrap().away(u)) {
+            if !refused_away {
+                eprintln!("frescod: client {client_id} (uid {peer_uid:?}) manages windows, but its person isn't at the machine: refused until they are");
+                refused_away = true;
+            }
+            /* These two have no reply. */
+            if !matches!(msg.op, fresco_protocol::control::OP_WM_DECLARE_LAYOUT | fresco_protocol::control::OP_WM_SET_RENDERING) {
+                let _ = out.send(error_reply(msg.op, &DispatchError::Forbidden));
             }
             continue;
         }
