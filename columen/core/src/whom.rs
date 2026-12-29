@@ -23,8 +23,8 @@ pub struct Whom {
 impl<M: Mem> Kernel<M> {
     /// `SchedControl.SetNumber`: threads whose own time this is work
     /// for `number` where they work for nobody else; nought for
-    /// nobody. Needs the write right on the control and on the
-    /// context.
+    /// nobody; of a pair, for both. Needs the write right on the
+    /// control and on the context.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
@@ -36,7 +36,12 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<(), Stop> {
         self.written(control, ObjectType::SchedControl)?;
         let s = self.written(sched, ObjectType::SchedContext)?.object;
-        Ok(s.set_number(&mut self.mem, number)?)
+        s.set_number(&mut self.mem, number)?;
+        // A pair is one maker's time.
+        if let Some(other) = s.second(&self.mem, self.keys)? {
+            other.set_number(&mut self.mem, number)?;
+        }
+        Ok(())
     }
 
     /// Who called the thread, by the badge of the message it took

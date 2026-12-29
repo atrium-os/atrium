@@ -73,6 +73,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         o.is_first = true;
         let o = self.obj_mut(second)?;
         o.second = Some((first, f.born));
+        // A pair is one maker's time.
+        o.number = f.number;
         o.rests = true;
         o.until = None;
         self.go_on(first)
