@@ -7242,6 +7242,13 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   `Odd`, and a walk fails at one. Sorting them so showed that three of the "cannot happen" conditions do happen: a
   caller that another core stopped, or whose time or address space it changed, and whose own core
   has not heard yet. The conditions were there; tests are now too.
+- **C-FW-4 (High if the short path were on main; found by the free programs in their first run on it, 2026-12-29), fixed:** a server
+  answers on the short path and listens again with a deadline. If its reserve is on another core, that core keeps the deadline
+  (the server's time was last there), and the short path set its own core's timer only. The other core was never told, so the
+  wait ended when that core next came into the kernel for something else, or never. It is told now (`tell_keeper`), by the
+  same judgment as at the end of the general path. The three walks that set the same calls side by side had servers with a
+  reserve and servers with deadlines and passed for days; no walk had the reserve on another core at a short answer. Test:
+  `a_short_answer_tells_the_core_that_keeps_the_next_deadline`, which fails without the line; all 400 free worlds agree since.
 - **C-D9, owed:** the measurement under KVM that decides
   whether it stays.
 - **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that

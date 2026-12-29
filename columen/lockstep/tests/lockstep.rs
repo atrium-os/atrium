@@ -20395,6 +20395,55 @@ fn a_short_answer_takes_the_deadlines_of_the_lenders_along() {
     assert!(w.kernel.timer_of(1).unwrap().is_some());
 }
 
+/// A server answers on the short path and listens again with a
+/// deadline. Its reserve is on another core, so that core keeps the
+/// deadline: it is told, sets its timer and ends the wait in time
+/// (review finding C-FW-4).
+#[test]
+fn a_short_answer_tells_the_core_that_keeps_the_next_deadline() {
+    BY_TRAPS.set(true);
+    let (mut w, a, _, c, d) = run_world();
+    trap_page(&mut w, a, d, Some(false));
+    w.cored_mut().traps = true;
+    assert_eq!(w.apply(&Op::Suspend(slot(c, 3))), Ok(true));
+    w.keep_queues();
+    let recv = Op::RecvUntil(here(0), here(1), u64::MAX);
+    assert_eq!(by(&mut w, 0, recv), JoinOutcome::Done);
+    let client = object(&w, slot(a, 1));
+    for _ in 0..5 {
+        if w.cored().joined.running(0) == Some(client) {
+            break;
+        }
+        w.take(0);
+    }
+    // The server's own time becomes its reserve, on core 1.
+    let (server, time) = (slot(a, 0), slot(a, 2));
+    w.cored_mut().on = Some(1);
+    for op in [
+        Op::UnbindSched(time),
+        Op::SetReserve(server, Some(time)),
+        Op::Configure(S::sched_control_slot(), time, true),
+    ] {
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    w.cored_mut().on = None;
+    let call = Op::CallUntil(here(0), u64::MAX);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    assert_eq!(w.kernel.timer_of(1), Ok(None));
+    SHORT_SEEN.take();
+    let until = w.model.now() + 10;
+    let answer = Op::ReplyRecv(here(1), here(0), until, None);
+    assert_eq!(by(&mut w, 0, answer), JoinOutcome::Done);
+    let seen = SHORT_SEEN.take();
+    assert_eq!(
+        seen.forms.get("an answer with a reserve"),
+        Some(&1),
+        "{seen:?}"
+    );
+    assert_eq!(w.kernel.timer_of(1), Ok(Some(until)));
+    assert!(w.cored().hw.retime[1], "core 1 was told");
+}
+
 /// The short path keeps for whom a server works as the general one does
 /// (kernel spec §4.3c), and says that it has answered when another
 /// thread gives the answer.

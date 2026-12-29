@@ -768,6 +768,10 @@ impl<M: Mem> Kernel<M> {
             Some(at) => at.checked_add(1).ok_or(Fault::Corrupt(block))?,
             None => 0,
         };
-        self.arm(core, block, want, hw)
+        self.arm(core, block, want, hw)?;
+        // A server that goes on with its reserve in between keeps its
+        // deadline where the reserve is, which may be another core
+        // (review finding C-FW-4).
+        self.tell_keeper(c.now.me.head, core, hw)
     }
 }

@@ -468,6 +468,45 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// What the timer of the core is to be set for, one more than the
+    /// count or nought for none.
+    fn wanted(&self, core: u32, block: Phys) -> Result<u64, Fault> {
+        Ok(match self.wants(core)? {
+            Some(until) => until.checked_add(1).ok_or(Fault::Corrupt(block))?,
+            None => 0,
+        })
+    }
+
+    /// Whether another core has gained a deadline earlier than its
+    /// timer is set for, and is not waiting in a call, after which it
+    /// sets it anyway.
+    fn is_late(&self, block: Phys, want: u64) -> Result<bool, Fault> {
+        let armed = self.block_word(block, cb::ARMED)?;
+        Ok(want != 0 && (armed == 0 || want < armed) && !self.has_record(block)?)
+    }
+
+    /// The one deadline a step has set, if another core than `core`
+    /// keeps it: that core is told if its timer is late for it.
+    pub(crate) fn tell_keeper<H: Hardware>(
+        &self,
+        t: Header,
+        core: u32,
+        hw: &mut H,
+    ) -> Result<(), Fault> {
+        let w = self.thread_load(t, thread::TIMER)?;
+        let keeper =
+            u32::try_from(thread::TIMER_CORE.get(w)).map_err(|_| Fault::Corrupt(t.at()))?;
+        if thread::TIMED.get(w) == 0 || keeper == core {
+            return Ok(());
+        }
+        let block = self.block(keeper)?;
+        if self.is_late(block, self.wanted(keeper, block)?)? {
+            let bit = 1u64.checked_shl(keeper);
+            hw.retime(bit.ok_or(Fault::BadAddress(u64::from(keeper)))?);
+        }
+        Ok(())
+    }
+
     /// The end of everything a core does under the lock, for the
     /// timers: the core that was in the kernel and leaves it sets
     /// its own for the earliest deadline it keeps, and every other
@@ -482,18 +521,14 @@ impl<M: Mem> Kernel<M> {
         let mut retime = 0u64;
         for core in self.telling() {
             let block = self.block(core)?;
-            let want = match self.wants(core)? {
-                Some(until) => until.checked_add(1).ok_or(Fault::Corrupt(block))?,
-                None => 0,
-            };
-            let armed = self.block_word(block, cb::ARMED)?;
+            let want = self.wanted(core, block)?;
             if actor == Some(core) {
                 // A core that stays in the kernel, waiting in its
                 // call for the others, sets its timer when it leaves.
                 if !self.has_record(block)? {
                     self.arm(core, block, want, hw)?;
                 }
-            } else if want != 0 && (armed == 0 || want < armed) && !self.has_record(block)? {
+            } else if self.is_late(block, want)? {
                 retime |= 1u64
                     .checked_shl(core)
                     .ok_or(Fault::BadAddress(u64::from(core)))?;
