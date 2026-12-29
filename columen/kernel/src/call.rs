@@ -1375,7 +1375,7 @@ fn answer<M: Mem, H: Enters>(
                 None => late.map_or(0, |e| u64::from(e.raw())),
             },
             Trapped::Fault => return Ok(Went::Fault(Why::TrapOutsideTrapPage)),
-            Trapped::Dispatch(_) => return Ok(Went::Unbuilt("trap dispatch")),
+            Trapped::Dispatch(entry) => return dispatched(k, hw, core, entry),
         },
         Ok(Ran::Preempted) => u64::from(Error::Preempted.raw()),
         Err(error) => u64::from(error.raw()),
@@ -1425,6 +1425,32 @@ fn answer<M: Mem, H: Enters>(
         None => {}
     }
     settled(k, hw, core, yields)
+}
+
+/// The thread trapped from outside its trap page, and its address
+/// space asked for such traps: it goes on at `entry` in that page
+/// (kernel spec §5.2, trap dispatch). Nothing but the instruction
+/// pointer is written. The processor left the address after the trap in
+/// `rcx` and the flags in `r11`, and both are the thread's own values,
+/// as is every other register: the kernel says nothing here that the
+/// program does not know. Registers that have left belong to a thread
+/// that is being destroyed, as for an answer.
+fn dispatched<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    core: u32,
+    entry: u64,
+) -> Result<Went, Fault> {
+    match hw.registers_mut() {
+        Some(r) => r.instruction = entry,
+        None if k.running(core)?.thread.is_some() => {
+            return Ok(Went::Unbuilt(
+                "a trap to send on, and no registers of its thread",
+            ))
+        }
+        None => {}
+    }
+    settled(k, hw, core, false)
 }
 
 /// The last thing a core does for a call: the thread that asked to

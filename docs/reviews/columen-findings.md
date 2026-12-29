@@ -7524,4 +7524,24 @@ The supervisor starts a server again that failed and has to know whose request d
 - **Whether it has answered** (the reviewer's addition): a server that fails between its answer and its next receive fails for itself, and its last caller, chatty and honest, must not be cut off for it.
 - **Tests:** `a_server_is_known_to_work_for_whoever_asked_first`, `a_server_is_known_to_have_answered`; the words of every thread and the number of every context are compared after each step of all walks, and the walks with time
   give three contexts of four a number.
-- **The sweep** can't judge either: they say nothing of anything else (core spec §4w).
+- **The sweep** can't judge either: they say nothing of anything else (core spec §4w), but for a pair of contexts, below.
+- **The review (2026-12-29)** closed the kernel's side and had three Lows. *One number for a pair:* the kernel sees to it now, `SetSecond` gives the second the first's and `SetNumber` sets both; the model and the sweep ask it.
+  *A number set while the time is lent or bound:* allowed, with the reason in kernel spec §4.3c: a reserve is numbered anew while it is its thread's, and a message keeps the number it was taken with. *What of the short path only directed tests reach* is written in its section of the core spec, on the branch with it.
+
+### Trap dispatch (MK-D13), built (2026-12-29)
+
+A trap from outside the trap page of an address space that asked for dispatch goes on at the entry in that page (kernel spec §5.2). The model and the core
+decided that already; the trap code stopped the machine there, which it no longer does.
+
+- **Tests:** `a_page_of_trap_stubs_has_the_entry_the_call_gave_it` (four numbers, two of them the kernel's own traps; every register compared); in the
+  comparison every trap a walk makes goes through the kernel's trap code now, and not only through the judgment, with all
+  registers looked at after it: a call from the page, a fault, a dispatch, or a thread that was stopped and makes it again.
+- **Plants:** 6 of 6 noticed: a page with an entry registered though it can be written, `rcx` lost, a flag changed, on after the trap and not at the entry, a stopped thread that goes on past its trap, and an entry in the second half of the page cut down to the first.
+- **On the machine:** `foreign-calls-reach-the-entry`: a program in an address space of its own makes two calls by another system's numbers; the entry makes a call of this
+  kernel in the middle of each and answers. The program and the entry are in two pages the first program writes, seals and has endorsed. The root image itself still has its two call instructions and no more.
+- **What it opens** is what the design says: injected code reaches the entry, where it had been a fault. It is off unless the maker of the address space asks, and no call turns it on later.
+- **C-TD-1 (the reviewer's, before the push):** does the entry give native calls back to code outside the page? Not by the kernel: a trap from outside is never a kernel call, and the
+  test makes `Yield` and `Call` there with and without an entry. Sorting by kind can't be done on x86-64, since the other systems use the same instruction and overlapping numbers.
+  It is a rule for the library now (kernel spec §5.2): what arrives at the entry is the other system's call, always, and it is held to the manifest's list of calls. The page is a sealed frame (refused at the trap otherwise, tested with an entry too), so injected code can't rewrite the rule's keeper. Agreed by the reviewer. Also asked and written there: which instructions it is about, and why nothing comes between the judgment and the write.
+  `foreign-call-in-single-steps` shows that a program in single steps is stopped after the entry's first instruction, not in place of the call.
+- **Software machine only** so far: `SYSCALL` on a real processor is the same path as for every other trap.

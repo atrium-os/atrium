@@ -1510,7 +1510,9 @@ server anew has to know whom to cut off, and the server is no witness: it has ju
    - **whether it has answered**: set when the caller of that message is answered, by whatever thread, and by no answer to an earlier one. What the thread does from there on is its own doing, though it still says for whom it was called. A `Send` has no answer.
 2. **The number** is a word of a SchedContext that `SchedControl.SetNumber` sets, with the write right on both, at any time and whatever the context is bound to. It is not the badge: badges are minted by whoever
    owns an endpoint, so an app could mint another's on an endpoint of its own, call itself through it and work "for" whom it likes. No app can make time or number it. *Own* time is the
-   context a thread is bound to, or else its reserve; time that was lent to it is not its own, so a server is never taken for a caller that has no number. Of a pair (§8.4) it is the one the thread is on: both should have the number.
+   context a thread is bound to, or else its reserve; time that was lent to it is not its own, so a server is never taken for a caller that has no number. A pair (§8.4) has one number:
+   the second takes the first's as they are linked, and setting either's sets both. It may be set while the time is bound or lent, unlike what ties contexts together: a reserve is numbered anew when its cell starts again, and
+   nobody is blamed for another by it, since a message says the number its maker's time had when it was taken.
    Who called can be the badge, since it is one given out for an endpoint the receiver was told to serve.
 3. **Why not by the time a thread runs on.** A client would escape that: it sends the bad request with a short deadline, its time goes back before the fault, and the server fails on its
    reserve, for nobody (§6.2e). A one-way message, and a server with time of its own, would name nobody either.
@@ -1568,6 +1570,24 @@ not used in v1 (§15.3).
   FreeBSD programs do not need it (their calls go through `libsys` and the trap page),
   so the default FreeBSD personality keeps the full defence. Only cells declared to run
   Linux or static binaries turn it on.
+  *As built (2026-12-29).* The kernel writes nothing but the instruction pointer. Every other register is the
+  program's own, on x86-64 the address after the trap in `rcx` and the flags in `r11`, where the
+  processor put them for a kernel. The one instruction this is about is `SYSCALL`: an interrupt instruction with a number that is no exception's, the older system-enter instruction and
+  the 32-bit form are faults in every address space (hardware layer spec §5a), so an entry can always rely on those two registers. Three things follow for whoever writes the entry: it runs on the
+  program's stack, which may be anything, so it must find memory of its own before it pushes; the flags are the
+  program's too, the direction flag among them; and a stub's own call overwrites `rcx` and `r11`, so both are
+  put away first. The number is not looked at: one that is also a trap of this kernel is the other system's when it
+  is made outside the page. The time is the thread's own, as for any entry. A thread that was stopped before its trap makes the trap
+  again; the judgment and the write are in one hold of the kernel's lock, so nothing comes between them. A signal handler or a second thread needs nothing special, since the kernel keeps no state about it.
+  *What is left of the pinning (C-TD-1).* A trap from outside the page is never a call of this kernel, with an entry or without, whatever its number.
+  It can't be sorted by kind instead: the instruction and the register of the number are the same for Linux, FreeBSD and
+  this kernel, and the numbers overlap (0, 1 and 2 are `read`, `write` and `open` on Linux). So the duty is the
+  library's: **what arrives at its entry is a call of the other system, always, and it never takes a number, a capability
+  address or a label of this kernel from it.** Injected code in such a cell can then make the other system's calls, as it could on that system, with what the
+  library makes of them, and no native call; for that it has to jump into the page, as in any cell.
+  The page is a sealed frame, which `AddressSpace.SetTrapPage` asks for, so the code that keeps this rule can't be rewritten from inside the cell. The library
+  holds the calls that reach the entry to the same list of calls its manifest allows (what the sysfil class is to a FreeBSD jail) as those made through `libsys`.
+  That is hardening within the cell; what the cell can do to others is bounded by its capabilities alone.
 - **Fast path:** `Call` and `ReplyRecv` on the same core with a register-sized message.
   Target: within 1.5 times seL4's published figure on the same class of CPU. Measured at
   M1 on the target hardware (§16).

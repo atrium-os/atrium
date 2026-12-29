@@ -150,6 +150,7 @@ impl<M: Mem> Kernel<M> {
                 must(
                     back.is_some_and(|(b, f, c)| b == s && f != first && c != current)
                         && s.sched_core(&self.mem)? == other.sched_core(&self.mem)?
+                        && s.number(&self.mem)? == other.number(&self.mem)?
                         && time
                         && named
                         && (current || (bound.is_none() && lent.is_none())),
