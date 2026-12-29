@@ -776,14 +776,12 @@ fn main() -> Result<()> {
     }
 
     let args = parse_args()?;
-    // The broker builds no backend and parses no client data.
     if args.transport == Transport::Broker {
-        let launch = aqueduct_gpu_host::broker::WorkerLaunch::from_settings_with_cache(
-            worker_args(),
-            worker_device(),
-            shader_cache_dir(),
-        )?;
-        return aqueduct_gpu_host::broker::run(&args.socket, launch);
+        anyhow::bail!(
+            "aqueduct-gpu-host --transport broker has been retired in Stage 2a; \
+             run the standalone atrium-gpu-brokerd daemon instead (docs/spec/gpu-brokerd.md). \
+             Use --transport stdin for per-app Road 2 workers."
+        );
     }
     log::info!(
         "aqueduct-gpu-host starting (backend: {:?}, tier2: {})",

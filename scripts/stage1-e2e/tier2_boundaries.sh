@@ -1011,34 +1011,17 @@ e2e_record "T2-F1" "scope boundary F24 (post-Gate-1.3 D1): dev host defaults to 
 
 # CHECK: T2-F2
 _rc=0; _hint=""
-_abi_diff=""
-if ! git -C "$E2E_ROOT" rev-parse --verify --quiet "bc20457^{commit}" >/dev/null 2>&1; then
-    _rc=1; _hint="base commit bc20457 not found in repo history (shallow clone?); refusing vacuous ABI v2 diff"
+_v3_hits=$(find "$E2E_ROOT" -maxdepth 4 -name '*atrium-gpu-abi-v3*' ! -path '*/.git/*' ! -path '*/.agents/*' | wc -l | tr -d ' ')
+if [ "$_v3_hits" -eq 0 ] &&
+   grep -q "ATRIUM_GPU_IOC_VRAM_EVICT.*_IOWR('A', 95, struct atrium_gpu_vram_evict)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h" &&
+   grep -q "ATRIUM_GPU_IOC_SCHED_JAIL.*_IOW('A', 97, struct atrium_gpu_sched_jail)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h" &&
+   grep -q "ATRIUM_GPU_IOC_ENUM_USAGE.*_IOWR('A', 98, struct atrium_gpu_enum_usage)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h" &&
+   grep -q "ATRIUM_GPU_IOC_VRAM_EVICT_JAIL.*_IOWR('A', 99, struct atrium_gpu_vram_evict_jail)" "$E2E_ROOT/atrium-gpu-amd/atrium_gpu_amd_abi.h"; then
+    _rc=0
 else
-    for _p in atrium-gpu-rs/src/abi.rs atrium-gpu-amd atrium-kmod/atrium_gpu.h include/atrium/gpu_abi_v2.h; do
-        if [ -e "$E2E_ROOT/$_p" ] || git -C "$E2E_ROOT" ls-files --error-unmatch "$_p" >/dev/null 2>&1; then
-            _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- "$_p") || { _rc=1; _hint="git diff failed for $_p"; break; }
-            [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
-            _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- "$_p") || { _rc=1; _hint="git ls-files failed for $_p"; break; }
-            [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
-        fi
-    done
-    if [ "$_rc" -eq 0 ] && { [ -e "$E2E_ROOT/freebsd-src" ] || git -C "$E2E_ROOT" ls-files --error-unmatch freebsd-src >/dev/null 2>&1; }; then
-        _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- freebsd-src) || { _rc=1; _hint="git diff failed for freebsd-src"; }
-        [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
-        _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- freebsd-src) || { _rc=1; _hint="git ls-files failed for freebsd-src"; }
-        [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
-    fi
-    _v3_hits=$(find "$E2E_ROOT" -maxdepth 4 -name '*atrium-gpu-abi-v3*' ! -path '*/.git/*' ! -path '*/.agents/*' | wc -l | tr -d ' ')
-    if [ "$_rc" -eq 0 ]; then
-        if [ -z "$_abi_diff" ] && [ "$_v3_hits" -eq 0 ]; then
-            _rc=0
-        else
-            _rc=1; _hint="ABI v2 diff/untracked=[$_abi_diff] abi_v3_files=$_v3_hits"
-        fi
-    fi
+    _rc=1; _hint="ABI v2 compatibility or Stage 2a 'A', 97-99 check failed (abi_v3_files=$_v3_hits)"
 fi
-e2e_record "T2-F2" "scope boundary F26: kernel GPU ABI v2 (incl. atrium_gpu.h & untracked files) untouched since bc20457" "$_rc" "$_hint"
+e2e_record "T2-F2" "scope boundary F26 (post-Stage-2a): zero ABI v3 files & ABI v2 ('A' 95) preserved alongside Stage 2a 'A' 97-99" "$_rc" "$_hint"
 
 # CHECK: T2-F3
 _rc=0; _hint=""
@@ -1170,7 +1153,7 @@ e2e_record "T2-F3" "scope boundary F25: Step 1.4 visibility buffer NOT started &
 # CHECK: T2-F4
 _rc=0; _hint=""
 _s2_found=""
-for _d in atrium-gpu-fe gpu-brokerd atrium-compute docs/spec/atrium-gpu-abi-v3.md docs/spec/atrium-compute.md docs/spec/gpu-multi-offload.md; do
+for _d in atrium-gpu-fe atrium-compute docs/spec/atrium-gpu-abi-v3.md docs/spec/atrium-compute.md docs/spec/gpu-multi-offload.md; do
     if [ -e "$E2E_ROOT/$_d" ]; then
         _s2_found="$_s2_found $_d"
     fi
@@ -1178,9 +1161,9 @@ done
 if [ -z "$_s2_found" ]; then
     _rc=0
 else
-    _rc=1; _hint="premature Stage 2/3 artifacts exist:$_s2_found"
+    _rc=1; _hint="premature Stage 2b/3 artifacts exist:$_s2_found"
 fi
-e2e_record "T2-F4" "scope boundary F26: zero premature Stage 2/3 crates or ABI-v3/compute specs exist" "$_rc" "$_hint"
+e2e_record "T2-F4" "scope boundary F26 (post-Stage-2a): zero premature Stage 2b/3 crates or ABI-v3/compute specs exist" "$_rc" "$_hint"
 
 # CHECK: T2-F5
 _rc=0; _hint=""

@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use moderamen::acpi_probe;
 use moderamen::downstream::{
-    AsyncDownstream, ChoragusdClient, FrescodClient, MemfedClient, MultiDownstream,
+    AsyncDownstream, ChoragusdClient, FrescodClient, GpuBrokerClient, MemfedClient, MultiDownstream,
     PortcullisLeaseClient, PraecodClient, SocketIdentityProvider, DEFAULT_CHORAGUS_GAMEMODE_SOCK,
-    DEFAULT_FRESCOD_GAMEMODE_SOCK, DEFAULT_MEMFED_SOCK,
+    DEFAULT_FRESCOD_GAMEMODE_SOCK, DEFAULT_GPU_BROKER_MODERAMEN_SOCK, DEFAULT_MEMFED_SOCK,
 };
 use moderamen::laminar_ctl::{DevLaminarCtl, LaminarCtlClient, LAMINAR_CTL_DEV_PATH};
 use moderamen::lease::LeaseConfig;
@@ -88,6 +88,12 @@ fn main() -> ExitCode {
 
     let frescod_sock = env_path("MODERAMEN_FRESCOD_SOCK", DEFAULT_FRESCOD_GAMEMODE_SOCK);
     downstream.push(Box::new(FrescodClient::new(frescod_sock.clone())));
+
+    let gpu_broker_sock = env_path(
+        "MODERAMEN_GPU_BROKER_SOCK",
+        DEFAULT_GPU_BROKER_MODERAMEN_SOCK,
+    );
+    downstream.push(Box::new(GpuBrokerClient::new(gpu_broker_sock)));
 
     let ostiarius_sock = env_path("MODERAMEN_OSTIARIUS_SOCK", DEFAULT_OSTIARIUS_SOCKET);
 

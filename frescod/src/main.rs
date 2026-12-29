@@ -35,6 +35,7 @@
 
 mod activation;
 mod bootfb_scanout;
+mod broker_client;
 mod caps;
 mod credential;
 mod presentation;
@@ -76,7 +77,7 @@ mod viewed;
 mod frame_stats;
 mod game_mode;
 
-use atrium_gpu::amd::{Display, EventWatch, Gpu, ModeV2, OutputCommit, MODE_PREFERRED, NOTE_HOTPLUG, NOTE_RESET};
+use atrium_gpu::amd::{Display, EventWatch, ModeV2, OutputCommit, MODE_PREFERRED, NOTE_HOTPLUG, NOTE_RESET};
 
 use fresco_scene_server::cas::store::CasStore;
 use fresco_scene_server::command::envelope_frontend::EnvelopeFrontend;
@@ -141,16 +142,39 @@ fn main() -> std::io::Result<()> {
         return run_headless(&png);
     }
 
-    match bootfb_scanout::select_scanout_from_env().map_err(io_other)? {
+    let bootfb_dev = match bootfb_scanout::select_scanout_from_env().map_err(io_other)? {
         (bootfb_scanout::ScanoutMode::BootFb, dev) => return bootfb_scanout::run_bootfb(&dev),
-        (bootfb_scanout::ScanoutMode::Display, _) => {}
-    }
+        (bootfb_scanout::ScanoutMode::Display, dev) => dev,
+    };
 
     /* ── Display + scanout (GPU ABI 'A' + display ABI v2) ────────────
-     * The GPU and display are decoupled and share only fds: the compositor
-     * renders into a Scanout (System staging BO -> CP DMA copy -> VRAM BO)
-     * and commits the VRAM BO to the display by its fd. */
-    let gpu = Gpu::open()?;
+     * The GPU and display are decoupled and share only fds: frescod has no
+     * raw /dev/atrium-gpu0 in [atrium_display=23], so it obtains its
+     * ATRIUM_GPU_CLIENT_COMPOSITOR fd from atrium-gpu-brokerd (1.5 s bounded
+     * backoff). If the broker is unavailable and /dev/atrium-bootfb0 exists
+     * (and FRESCOD_SCANOUT did not force display), fall back cleanly to
+     * BootFb so the login/recovery screen stays usable (gpu-brokerd.md §3.2.2). */
+    let gpu = match broker_client::mint_compositor_gpu() {
+        Ok(g) => g,
+        Err(e) => {
+            let forced_display = std::env::var("FRESCOD_SCANOUT")
+                .ok()
+                .map(|v| {
+                    let t = v.trim();
+                    t.eq_ignore_ascii_case("display")
+                        || t.eq_ignore_ascii_case("gpu")
+                        || t.eq_ignore_ascii_case("native")
+                })
+                .unwrap_or(false);
+            if !forced_display && std::path::Path::new(&bootfb_dev).exists() {
+                eprintln!(
+                    "frescod: gpu-brokerd compositor mint failed ({e}); falling back to BootFb ({bootfb_dev})"
+                );
+                return bootfb_scanout::run_bootfb(&bootfb_dev);
+            }
+            return Err(e);
+        }
+    };
     let vm = gpu.create_vm()?;
     let dpy = Display::open()?;
 
