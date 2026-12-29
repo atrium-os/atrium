@@ -75,6 +75,8 @@ struct Deferred {
     next: Option<Box<Deferred>>,
 }
 
+pub const MAX_SCHED_JAIL_LEASES: usize = 128;
+
 /// The front-end's per-device state (sc->rs_state).
 pub struct DevState {
     deferred: Mutex<Option<Box<Deferred>>>,
@@ -86,6 +88,10 @@ pub struct DevState {
     pub pending: Pending,
     /// Live VRAM BO registry for Gap 5 proactive eviction.
     pub vram_bos: VramBos,
+    /// Active `(jail_id, owner_lease_id, expires_monotonic_ns)` overrides
+    /// installed via `ATRIUM_GPU_IOC_SCHED_JAIL`, swept both on `BrokerPriv`
+    /// drop (`SIGKILL`) and from `amd_rs_watchdog` (`SIGSTOP`).
+    pub sched_leases: kpi::sync::sx::SxLock<[Option<(i32, u64, u64)>; MAX_SCHED_JAIL_LEASES]>,
 }
 
 // SAFETY: everything is behind the mutex; a Bo is Send.
@@ -158,6 +164,7 @@ pub extern "C" fn amd_rs_dev_init() -> *mut c_void {
             quotas: Quotas::new(),
             pending: Pending::new(),
             vram_bos: VramBos::new(),
+            sched_leases: kpi::sync::sx::SxLock::new([None; MAX_SCHED_JAIL_LEASES]),
         },
         M_WAITOK,
     );
@@ -167,6 +174,7 @@ pub extern "C" fn amd_rs_dev_init() -> *mut c_void {
         s.queues.init();
         s.quotas.init();
         s.vram_bos.init();
+        kpi::sync::sx::sx_init(Pin::new_unchecked(&s.sched_leases), c"amd_sched_leases");
     }
     Box::into_raw(s).cast()
 }

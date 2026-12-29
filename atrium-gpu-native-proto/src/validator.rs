@@ -772,7 +772,7 @@ impl SessionValidator {
                     ));
                 }
             }
-            ShaderRef::Compiled(cs) => {
+            ShaderRef::Compiled(cs) | ShaderRef::CompiledGen { shader: cs, .. } => {
                 cs.validate(self.config.expected_target)?;
                 if cs.manifest.stage != ShaderStage::Vertex {
                     return Err(ProtoError::InvalidShader(
@@ -802,7 +802,7 @@ impl SessionValidator {
                         ));
                     }
                 }
-                ShaderRef::Compiled(cs) => {
+                ShaderRef::Compiled(cs) | ShaderRef::CompiledGen { shader: cs, .. } => {
                     cs.validate(self.config.expected_target)?;
                     if cs.manifest.stage != ShaderStage::Fragment {
                         return Err(ProtoError::InvalidShader(
@@ -814,9 +814,15 @@ impl SessionValidator {
         }
 
         // When both stages are inline CompiledShader, verify VS->FS varying compatibility.
-        if let (ShaderRef::Compiled(vs), Some(ShaderRef::Compiled(fs))) =
-            (&desc.vertex, &desc.fragment)
-        {
+        let inline_vs = match &desc.vertex {
+            ShaderRef::Compiled(vs) | ShaderRef::CompiledGen { shader: vs, .. } => Some(vs),
+            ShaderRef::SystemAot(_) => None,
+        };
+        let inline_fs = match &desc.fragment {
+            Some(ShaderRef::Compiled(fs) | ShaderRef::CompiledGen { shader: fs, .. }) => Some(fs),
+            _ => None,
+        };
+        if let (Some(vs), Some(fs)) = (inline_vs, inline_fs) {
             for &(loc, _) in &fs.manifest.ps_inputs {
                 if !vs.manifest.vs_params.contains(&loc) {
                     return Err(ProtoError::InvalidShader(
@@ -845,6 +851,21 @@ impl SessionValidator {
             },
         );
         Ok(())
+    }
+
+    /// Current highest allocated pipeline id (for non-fatal rollback on
+    /// `ERR_HMAC_GENERATION_STALE`).
+    pub fn max_pipeline_id(&self) -> u32 {
+        self.max_pipeline_id
+    }
+
+    /// Roll back a just-validated pipeline id when the executor rejects it with
+    /// non-fatal `ERR_HMAC_GENERATION_STALE` without poisoning the session.
+    pub fn rollback_pipeline(&mut self, id: u32, prev_max_pipeline_id: u32) {
+        self.pipelines.remove(&id);
+        if self.max_pipeline_id == id {
+            self.max_pipeline_id = prev_max_pipeline_id;
+        }
     }
 
     fn validate_make_ready(&self, pipelines: &[u32]) -> Result<()> {

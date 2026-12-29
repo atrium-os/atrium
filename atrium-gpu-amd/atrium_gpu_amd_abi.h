@@ -497,6 +497,7 @@ struct atrium_gpu_quota {
 #define ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES	0x1u
 #define ATRIUM_GPU_CLIENT_ALLOW_PERF		0x2u
 #define ATRIUM_GPU_CLIENT_OWNER_UID		0x4u	/* owner_uid is set */
+#define ATRIUM_GPU_CLIENT_COMPOSITOR		0x8u	/* kernel-verified compositor_lease client */
 
 struct atrium_gpu_client_open {			/* on control_fd */
 	uint32_t	struct_size;
@@ -651,5 +652,58 @@ struct atrium_gpu_vram_evict {
 	uint32_t	out_suspended_queues;
 };
 #define ATRIUM_GPU_IOC_VRAM_EVICT	_IOWR('A', 95, struct atrium_gpu_vram_evict)
+
+/*
+ * Stage 2a gpu-brokerd control-fd ioctls ('A', 97..99; docs/spec/gpu-brokerd.md §2.3).
+ * Refused with EPERM on client nodes/fds; authorized on /dev/atrium-gpuNctl via
+ * kernel-enforced broker_lease (or host PRIV_DRIVER when unleased).
+ */
+#define ATRIUM_GPU_SCHED_JAIL_RELEASE		0x1u
+#define ATRIUM_GPU_SCHED_JAIL_SUSPEND_OCCLUDED	0x2u
+
+struct atrium_gpu_sched_jail {			/* 24 bytes, 0 implicit padding */
+	uint32_t	struct_size;
+	uint32_t	flags;			/* 0 = apply/renew, RELEASE, SUSPEND_OCCLUDED */
+	int32_t		jail_id;		/* target client jail; compositor_lease refused */
+	uint32_t	priority;		/* ATRIUM_GPU_PRIORITY_LOW..HIGH (never CRITICAL) */
+	uint32_t	weight;			/* 1..=10000 (0 = default) */
+	uint32_t	ttl_ms;			/* 5000..=10000 when applying; 0 when releasing */
+};
+#define ATRIUM_GPU_IOC_SCHED_JAIL	_IOW('A', 97, struct atrium_gpu_sched_jail)
+
+#define ATRIUM_GPU_ENUM_USAGE_MAX		256u
+
+struct atrium_gpu_usage_entry {			/* 56 bytes, 0 implicit padding */
+	int32_t		jail_id;
+	uint32_t	owner_uid;
+	uint64_t	vram_bytes;
+	uint64_t	system_bytes;
+	uint64_t	pinned_bytes;
+	uint64_t	reclaimable_bytes;
+	uint32_t	active_queues;
+	uint32_t	_pad;
+	uint64_t	ban_until_monotonic_ns;	/* 0 = not banned */
+};
+
+struct atrium_gpu_enum_usage {			/* 24 bytes, 0 implicit padding */
+	uint32_t	struct_size;
+	uint32_t	flags;			/* must be 0 */
+	uint64_t	entries_ptr;		/* user ptr to atrium_gpu_usage_entry[capacity] */
+	uint32_t	capacity;		/* max ATRIUM_GPU_ENUM_USAGE_MAX (256) */
+	uint32_t	out_count;		/* entries written */
+};
+#define ATRIUM_GPU_IOC_ENUM_USAGE	_IOWR('A', 98, struct atrium_gpu_enum_usage)
+
+struct atrium_gpu_vram_evict_jail {		/* 40 bytes, 0 implicit padding */
+	uint32_t	struct_size;
+	uint32_t	max_priority;		/* evict contexts with priority <= max_priority */
+	uint64_t	target_bytes;		/* 0 = evict all eligible non-pinned BOs */
+	uint64_t	out_freed_bytes;
+	uint32_t	out_evicted_bos;
+	uint32_t	out_suspended_queues;
+	int32_t		target_jail;		/* -1 = all eligible; >= 0 = one jail */
+	uint32_t	_pad2;
+};
+#define ATRIUM_GPU_IOC_VRAM_EVICT_JAIL	_IOWR('A', 99, struct atrium_gpu_vram_evict_jail)
 
 #endif /* _ATRIUM_GPU_AMD_ABI_H_ */

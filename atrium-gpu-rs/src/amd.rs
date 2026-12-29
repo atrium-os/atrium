@@ -68,6 +68,8 @@ pub const CLIENT_ALLOW_USER_QUEUES: u32 = 0x1;
 pub const CLIENT_ALLOW_PERF: u32 = 0x2;
 /// `client_open_owned`'s `owner_uid` is set (atrium_gpu_amd_abi.h).
 pub const CLIENT_OWNER_UID: u32 = 0x4;
+/// Compositor-only CRITICAL priority capability (kernel enforces `compositor_lease`).
+pub const CLIENT_COMPOSITOR: u32 = 0x8;
 /// CAP_FEATURES_V1 bits a broker checks before minting for apps.
 pub const FEAT_RESET_CHARGED: u32 = 1 << 5;
 pub const FEAT_ACCOUNT_PER_JAIL: u32 = 1 << 6;
@@ -200,13 +202,74 @@ struct VramEvict {
     out_suspended_queues: u32,
 }
 
-/// Result of a proactive `ATRIUM_GPU_IOC_VRAM_EVICT` request (Gap 5).
+/// Result of a proactive `ATRIUM_GPU_IOC_VRAM_EVICT` / `VRAM_EVICT_JAIL` request (Gap 5).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VramEvictStats {
     pub freed_bytes: u64,
     pub evicted_bos: u32,
     pub suspended_queues: u32,
 }
+
+/// `SCHED_JAIL` flags (`ATRIUM_GPU_SCHED_JAIL_*`, `'A'`, 97).
+pub const SCHED_JAIL_RELEASE: u32 = 0x1;
+pub const SCHED_JAIL_SUSPEND_OCCLUDED: u32 = 0x2;
+/// Maximum entries returned by `ATRIUM_GPU_IOC_ENUM_USAGE` (`'A'`, 98).
+pub const ENUM_USAGE_MAX: usize = 256;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct SchedJail {
+    struct_size: u32,
+    flags: u32,
+    jail_id: i32,
+    priority: u32,
+    weight: u32,
+    ttl_ms: u32,
+}
+
+/// Per-jail GPU accounting and reset-ban record returned by `GpuCtl::enum_usage` (`'A'`, 98).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageEntry {
+    pub jail_id: i32,
+    pub owner_uid: u32,
+    pub vram_bytes: u64,
+    pub system_bytes: u64,
+    pub pinned_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub active_queues: u32,
+    pub _pad: u32,
+    pub ban_until_monotonic_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct EnumUsage {
+    struct_size: u32,
+    flags: u32,
+    entries_ptr: u64,
+    capacity: u32,
+    out_count: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct VramEvictJail {
+    struct_size: u32,
+    max_priority: u32,
+    target_bytes: u64,
+    out_freed_bytes: u64,
+    out_evicted_bos: u32,
+    out_suspended_queues: u32,
+    target_jail: i32,
+    pad2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SchedJail>() == 24);
+const _: () = assert!(std::mem::size_of::<UsageEntry>() == 56);
+const _: () = assert!(std::mem::size_of::<EnumUsage>() == 24);
+const _: () = assert!(std::mem::size_of::<VramEvict>() == 32);
+const _: () = assert!(std::mem::size_of::<VramEvictJail>() == 40);
 #[repr(C)]
 #[derive(Default)]
 struct SyncobjCreate { out_fd: u32, pad: u32 }
@@ -705,6 +768,13 @@ impl Gpu {
         Self { fd: fd.into_raw_fd() }
     }
 
+    pub fn into_owned_fd(self) -> OwnedFd {
+        let fd = self.fd;
+        std::mem::forget(self);
+        // SAFETY: `self.fd` was owned by `Gpu`, and `mem::forget` suppresses `Drop`.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
     /// Whether the device is the gpusim model, whose PM4 differs from the
     /// silicon's in one place we use: its RELEASE_MEM takes 6 body dwords,
     /// GFX12's takes 7 (the last INT_CTXID). A short packet on silicon wedges
@@ -865,7 +935,11 @@ pub struct GpuCtl { fd: RawFd }
 
 impl GpuCtl {
     pub fn open() -> io::Result<Self> {
-        Ok(Self { fd: open_rdwr("/dev/atrium-gpu0ctl")? })
+        Self::open_path("/dev/atrium-gpu0ctl")
+    }
+
+    pub fn open_path(path: &str) -> io::Result<Self> {
+        Ok(Self { fd: open_rdwr(path)? })
     }
 
     /// What the driver reports of itself, asked on the control node, so
@@ -997,6 +1071,84 @@ impl GpuCtl {
 
     pub fn vram_evict(&self, max_priority: u32, target_bytes: u64) -> io::Result<VramEvictStats> {
         ioctl_vram_evict(self.fd, max_priority, target_bytes)
+    }
+
+    /// Apply or renew a cdevpriv-scoped scheduling override for `jail_id` (`'A'`, 97).
+    pub fn sched_jail(
+        &self,
+        jail_id: i32,
+        priority: u32,
+        weight: u32,
+        ttl_ms: u32,
+        suspend_occluded: bool,
+    ) -> io::Result<()> {
+        let mut req = SchedJail {
+            struct_size: std::mem::size_of::<SchedJail>() as u32,
+            flags: if suspend_occluded { SCHED_JAIL_SUSPEND_OCCLUDED } else { 0 },
+            jail_id,
+            priority,
+            weight,
+            ttl_ms,
+        };
+        // SAFETY: `self.fd` is an open control fd and `req` matches `struct atrium_gpu_sched_jail`.
+        unsafe { call(self.fd, iow(G, 97, std::mem::size_of::<SchedJail>()), &mut req) }
+    }
+
+    /// Release a previously applied `SCHED_JAIL` override for `jail_id` (`'A'`, 97).
+    pub fn release_sched_jail(&self, jail_id: i32) -> io::Result<()> {
+        let mut req = SchedJail {
+            struct_size: std::mem::size_of::<SchedJail>() as u32,
+            flags: SCHED_JAIL_RELEASE,
+            jail_id,
+            priority: 0,
+            weight: 0,
+            ttl_ms: 0,
+        };
+        // SAFETY: `self.fd` is an open control fd and `req` matches `struct atrium_gpu_sched_jail`.
+        unsafe { call(self.fd, iow(G, 97, std::mem::size_of::<SchedJail>()), &mut req) }
+    }
+
+    /// Enumerate live per-jail GPU usage and active reset-ban timestamps (`'A'`, 98).
+    pub fn enum_usage(&self) -> io::Result<Vec<UsageEntry>> {
+        let mut buf = vec![UsageEntry::default(); ENUM_USAGE_MAX];
+        let mut req = EnumUsage {
+            struct_size: std::mem::size_of::<EnumUsage>() as u32,
+            flags: 0,
+            entries_ptr: buf.as_mut_ptr() as u64,
+            capacity: buf.len() as u32,
+            out_count: 0,
+        };
+        // SAFETY: `self.fd` is an open control fd and `buf` holds `capacity` `UsageEntry` slots.
+        unsafe { call(self.fd, iowr(G, 98, std::mem::size_of::<EnumUsage>()), &mut req)? };
+        let count = (req.out_count as usize).min(buf.len());
+        buf.truncate(count);
+        Ok(buf)
+    }
+
+    /// Evict VRAM BOs for a specific `target_jail` (`-1` = all eligible, `'A'`, 99).
+    pub fn vram_evict_jail(
+        &self,
+        max_priority: u32,
+        target_bytes: u64,
+        target_jail: i32,
+    ) -> io::Result<VramEvictStats> {
+        let mut req = VramEvictJail {
+            struct_size: std::mem::size_of::<VramEvictJail>() as u32,
+            max_priority,
+            target_bytes,
+            out_freed_bytes: 0,
+            out_evicted_bos: 0,
+            out_suspended_queues: 0,
+            target_jail,
+            pad2: 0,
+        };
+        // SAFETY: `self.fd` is an open control fd and `req` matches `struct atrium_gpu_vram_evict_jail`.
+        unsafe { call(self.fd, iowr(G, 99, std::mem::size_of::<VramEvictJail>()), &mut req)? };
+        Ok(VramEvictStats {
+            freed_bytes: req.out_freed_bytes,
+            evicted_bos: req.out_evicted_bos,
+            suspended_queues: req.out_suspended_queues,
+        })
     }
 }
 

@@ -429,9 +429,65 @@ impl Dev {
     }
 
     pub fn uq_suspend_low(self, max_tier: u32) -> Result<u32> {
+        self.uq_suspend_low_jail(max_tier, -1)
+    }
+
+    pub fn uq_suspend_low_jail(self, max_tier: u32, target_jail: i32) -> Result<u32> {
         let mut n = 0u32;
-        check(unsafe { sys::amd_si_uq_suspend_low(self.0, max_tier, &mut n) })?;
+        check(unsafe { sys::amd_si_uq_suspend_low_jail(self.0, max_tier, target_jail, &mut n) })?;
         Ok(n)
+    }
+
+    pub fn uq_set_jail_sched(
+        self,
+        jail_id: i32,
+        tier: u32,
+        mes_prio: u32,
+        proc_quantum: u64,
+        gang_quantum: u64,
+        weight: u32,
+        suspend_occluded: bool,
+    ) -> Result<()> {
+        check(unsafe {
+            sys::amd_si_uq_set_jail_sched(
+                self.0,
+                jail_id,
+                tier,
+                mes_prio,
+                proc_quantum,
+                gang_quantum,
+                weight,
+                suspend_occluded as c_int,
+            )
+        })
+    }
+
+    pub fn ban_until_ns(self, uid: u32) -> u64 {
+        unsafe { sys::amd_si_ban_until_ns(self.0, uid) }
+    }
+
+    pub fn broker_lease_set(self) -> bool {
+        unsafe { sys::amd_rs_broker_lease_set(self.0) != 0 }
+    }
+
+    pub fn broker_lease_check(self) -> Result<()> {
+        check(unsafe { sys::amd_rs_broker_lease_check(self.0) })
+    }
+
+    pub fn compositor_lease_check_cur(self) -> Result<()> {
+        check(unsafe { sys::amd_rs_compositor_lease_check_cur(self.0) })
+    }
+
+    pub fn compositor_lease_check_target(self, jail_id: i32, owner_uid: u32) -> Result<()> {
+        check(unsafe { sys::amd_rs_compositor_lease_check_target(self.0, jail_id, owner_uid) })
+    }
+
+    pub fn is_compositor_jail(self, jail_id: i32) -> bool {
+        unsafe { sys::amd_rs_is_compositor_jail(self.0, jail_id) != 0 }
+    }
+
+    pub fn monotonic_ns() -> u64 {
+        unsafe { sys::amd_rs_monotonic_ns() }
     }
 
     pub fn uq_vm_eligible_evict(self, vmid: u16, max_tier: u32) -> bool {

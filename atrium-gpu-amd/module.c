@@ -63,6 +63,7 @@
 
 #include <sys/module.h>
 #include <sys/kernel.h>
+#include <sys/priv.h>
 
 /*
  * The amd backend: the GPUVM page-table + PM4-ring/doorbell hardware paths that
@@ -184,10 +185,6 @@ amd_teardown(struct atrium_amd_softc *sc)
 	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_VM_FAULT, NULL);
 	if (!amd_is_si(sc))
 		amd_reset_register(sc, ATRIUM_AMD_IP_GPU, NULL, NULL);
-	if (sc->sched_cdev != NULL) {
-		destroy_dev(sc->sched_cdev);
-		sc->sched_cdev = NULL;
-	}
 	if (sc->ctl_cdev != NULL) {
 		destroy_dev(sc->ctl_cdev);
 		sc->ctl_cdev = NULL;
@@ -267,6 +264,101 @@ amd_energy_actuate(void *arg, uint64_t mw, int posture)
 static int atrium_amd_publish(device_t dev, struct atrium_amd_softc *sc);
 
 /*
+ * Host-only ("!CTLFLAG_PRISON") sysctl handler shared by broker_lease and
+ * compositor_lease ("<jail>:<uid>" or "" for none; docs/spec/gpu-brokerd.md
+ * §2.3, §4.1). Changing a lease does not evict existing open fds; per-ioctl
+ * checks enforce the active lease immediately on the next call.
+ */
+static int
+amd_lease_sysctl(struct atrium_amd_softc *sc, int *lease_set,
+    uid_t *lease_uid, char *lease_jail, size_t jail_sz, const char *label,
+    struct sysctl_oid *oidp, struct sysctl_req *req)
+{
+	char buf[MAXHOSTNAMELEN + 16];
+	char *colon, *end;
+	u_long uid;
+	int err;
+
+	if (req->newptr != NULL &&
+	    (err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+
+	mtx_lock(&sc->lock);
+	if (*lease_set)
+		snprintf(buf, sizeof(buf), "%s:%u", lease_jail,
+		    (unsigned)*lease_uid);
+	else
+		buf[0] = '\0';
+	mtx_unlock(&sc->lock);
+
+	err = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+
+	if (buf[0] == '\0') {
+		mtx_lock(&sc->lock);
+		*lease_set = 0;
+		lease_jail[0] = '\0';
+		*lease_uid = 0;
+		mtx_unlock(&sc->lock);
+		printf("atrium-gpu-amd: %s cleared (host only)\n", label);
+		return (0);
+	}
+	colon = strrchr(buf, ':');
+	if (colon == NULL || colon == buf ||
+	    (size_t)(colon - buf) >= jail_sz)
+		return (EINVAL);
+	*colon = '\0';
+	uid = strtoul(colon + 1, &end, 10);
+	if (end == colon + 1 || *end != '\0' || uid > UID_MAX)
+		return (EINVAL);
+
+	mtx_lock(&sc->lock);
+	strlcpy(lease_jail, buf, jail_sz);
+	*lease_uid = (uid_t)uid;
+	*lease_set = 1;
+	mtx_unlock(&sc->lock);
+	printf("atrium-gpu-amd: %s leased to jail %s uid %lu\n",
+	    label, buf, uid);
+	return (0);
+}
+
+static int
+amd_broker_lease_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct atrium_amd_softc *sc = arg1;
+
+	return (amd_lease_sysctl(sc, &sc->broker_lease_set,
+	    &sc->broker_lease_uid, sc->broker_lease_jail,
+	    sizeof(sc->broker_lease_jail), "broker_lease", oidp, req));
+}
+
+static int
+amd_compositor_lease_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct atrium_amd_softc *sc = arg1;
+
+	return (amd_lease_sysctl(sc, &sc->compositor_lease_set,
+	    &sc->compositor_lease_uid, sc->compositor_lease_jail,
+	    sizeof(sc->compositor_lease_jail), "compositor_lease", oidp, req));
+}
+
+static void
+amd_register_lease_sysctls(device_t dev, struct atrium_amd_softc *sc)
+{
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "broker_lease", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    sc, 0, amd_broker_lease_sysctl, "A",
+	    "GPU broker control-node lease (<jail>:<uid>, host-only)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "compositor_lease", CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    sc, 0, amd_compositor_lease_sysctl, "A",
+	    "GPU compositor CRITICAL-priority lease (<jail>:<uid>, host-only)");
+}
+
+/*
  * Silicon (stage 5c-2a): the base module has brought the card up and left it
  * idle (amd_si_attach); none of gpusim's bring-up or register model applies.
  * The same Rust front-end runs over the silicon backend (si_client.c): VMs,
@@ -286,6 +378,7 @@ atrium_amd_attach_si(device_t dev, struct atrium_amd_softc *sc)
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "abi_rev",
 	    CTLFLAG_RD, NULL, ATRIUM_AMD_ABI_REV, "client ABI revision");
+	amd_register_lease_sysctls(dev, sc);
 	if ((err = amd_hwq_init(sc, dev)) != 0) {
 		device_printf(dev, "queue isolation init failed: %d\n", err);
 		amd_teardown(sc);
@@ -367,6 +460,7 @@ atrium_amd_attach(device_t dev)
 	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "abi_rev",
 	    CTLFLAG_RD, NULL, ATRIUM_AMD_ABI_REV, "client ABI revision");
+	amd_register_lease_sysctls(dev, sc);
 
 	/* Queue locks, ownership, doorbell grants and deferred frees (queue.c). */
 	if ((err = amd_hwq_init(sc, dev)) != 0) {
@@ -453,23 +547,6 @@ atrium_amd_publish(device_t dev, struct atrium_amd_softc *sc)
 		return (err);
 	}
 	sc->ctl_cdev->si_drv1 = sc;
-
-	/*
-	 * Scoped compositor/display-broker control node (/dev/atrium-gpuNsched):
-	 * root-only 0600 on host, unhidden in [atrium_display=23] for frescod
-	 * queue priority/weight/deadline scheduling, responsiveness leases, and
-	 * occluded VRAM eviction without exposing reset/quota/client-open.
-	 */
-	err = make_dev_p(MAKEDEV_CHECKNAME, &sc->sched_cdev,
-	    &atrium_amd_sched_cdevsw, NULL, UID_ROOT, GID_WHEEL, 0600,
-	    "atrium-gpu%dsched", device_get_unit(dev));
-	if (err != 0) {
-		device_printf(dev, "failed to create /dev/atrium-gpu%dsched: %d\n",
-		    device_get_unit(dev), err);
-		amd_teardown(sc);
-		return (err);
-	}
-	sc->sched_cdev->si_drv1 = sc;
 
 	device_printf(dev, "ready: /dev/atrium-gpu%d (%s backend)\n",
 	    device_get_unit(dev), sc->backend->name);

@@ -31,8 +31,6 @@ d_ioctl_t	amd_rs_ioctl;
 d_mmap_single_t	amd_rs_mmap_single;
 d_open_t	amd_rs_ctl_open;
 d_ioctl_t	amd_rs_ctl_ioctl;
-d_open_t	amd_rs_sched_open;
-d_ioctl_t	amd_rs_sched_ioctl;
 
 /* C, for Rust (queue.c): queue registers, counters, and sc->lock, which
  * guards the completions each queue owes (rs/pending.rs). The _locked ones
@@ -98,6 +96,12 @@ void	amd_si_uq_evict_begin(struct atrium_amd_softc *sc);
 void	amd_si_uq_evict_end(struct atrium_amd_softc *sc);
 int	amd_si_uq_suspend_low(struct atrium_amd_softc *sc,
 	    uint32_t max_tier, uint32_t *suspended_count);
+int	amd_si_uq_suspend_low_jail(struct atrium_amd_softc *sc,
+	    uint32_t max_tier, int32_t target_jail, uint32_t *suspended_count);
+int	amd_si_uq_set_jail_sched(struct atrium_amd_softc *sc, int32_t jail_id,
+	    uint32_t tier, uint32_t mes_prio, uint64_t proc_quantum,
+	    uint64_t gang_quantum, uint32_t weight, int suspend_occluded);
+uint64_t amd_si_ban_until_ns(struct atrium_amd_softc *sc, uint32_t uid);
 int	amd_si_uq_vm_eligible_evict(struct atrium_amd_softc *sc,
 	    uint16_t vmid, uint32_t max_tier);
 uint32_t amd_si_uq_vm_max_prio(struct atrium_amd_softc *sc, uint16_t vmid);
@@ -106,8 +110,15 @@ uint64_t amd_si_uq_fence_va(struct atrium_amd_softc *sc, int slot);
 int	amd_si_uq_alive(struct atrium_amd_softc *sc, int slot);
 uint64_t amd_si_uq_preempt(struct atrium_amd_softc *sc, uint64_t mask);
 
-/* C, for Rust (glue.c): the user-mode queue gate, and a queue fd's mmap. */
+/* C, for Rust (glue.c): the user-mode queue gate, kernel leases, and a queue fd's mmap. */
 int	amd_rs_priv_driver(void);
+int	amd_rs_broker_lease_set(struct atrium_amd_softc *sc);
+int	amd_rs_broker_lease_check(struct atrium_amd_softc *sc);
+int	amd_rs_compositor_lease_check_cur(struct atrium_amd_softc *sc);
+int	amd_rs_compositor_lease_check_target(struct atrium_amd_softc *sc,
+	    int32_t jail_id, uint32_t owner_uid);
+int	amd_rs_is_compositor_jail(struct atrium_amd_softc *sc, int32_t jail_id);
+uint64_t amd_rs_monotonic_ns(void);
 int	amd_rs_should_yield(void);
 int	amd_rs_syncobj_spin_us(struct atrium_amd_softc *sc);
 int	amd_rs_is_si(struct atrium_amd_softc *sc);

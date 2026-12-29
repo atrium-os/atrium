@@ -84,12 +84,18 @@ pub const MAX_QUEUES: usize = 32;
 /// Apps with a minted client at once (one account each, by jail id).
 pub const MAX_ACCOUNTS: usize = 128;
 
+pub const MAX_SCHED_JAIL_LEASES: usize = 128;
+
 pub struct Fe {
     /// The live queues, for the service task. A queue's drop takes itself out first.
     pub queues: SxLock<[Option<NonNull<queue::Queue>>; MAX_QUEUES]>,
     /// The accounts of jails with a minted client (jail id > 0), shared by
     /// every mint for that jail. An entry is reused once its account is idle.
     pub accounts: SxLock<[Option<(i32, kpi::sync::arc::Arc<account::Account>)>; MAX_ACCOUNTS]>,
+    /// Active `(jail_id, owner_lease_id, expires_monotonic_ns)` overrides
+    /// installed via `ATRIUM_GPU_IOC_SCHED_JAIL`, swept every 100 ms by
+    /// `rdna2_rs_fe_service` (`SIGSTOP`) and on `BrokerPriv` drop (`SIGKILL`).
+    pub sched_leases: SxLock<[Option<(i32, u64, u64)>; MAX_SCHED_JAIL_LEASES]>,
 }
 
 // SAFETY: the pointers are reached only under the lock, while the queues are live.
@@ -99,13 +105,18 @@ unsafe impl Sync for Fe {}
 #[unsafe(no_mangle)]
 pub extern "C" fn rdna2_rs_fe_new(_sc: *mut sys::rdna2_softc) -> *mut c_void {
     let fe: Box<Fe> = Box::new(
-        Fe { queues: SxLock::new([None; MAX_QUEUES]), accounts: SxLock::new([const { None }; MAX_ACCOUNTS]) },
+        Fe {
+            queues: SxLock::new([None; MAX_QUEUES]),
+            accounts: SxLock::new([const { None }; MAX_ACCOUNTS]),
+            sched_leases: SxLock::new([None; MAX_SCHED_JAIL_LEASES]),
+        },
         M_WAITOK,
     );
     // SAFETY: boxed, never moves again.
     unsafe {
         sx_init(Pin::new_unchecked(&fe.queues), c"rdna2fe queues");
         sx_init(Pin::new_unchecked(&fe.accounts), c"rdna2acct");
+        sx_init(Pin::new_unchecked(&fe.sched_leases), c"rdna2sched");
     }
     Box::into_raw(fe).cast()
 }
@@ -120,16 +131,20 @@ pub unsafe extern "C" fn rdna2_rs_fe_free(p: *mut c_void) {
     }
 }
 
-/// The service pass (rdna2_fe.c's task): retire landed work, lose faulted or hung queues.
+/// The service pass (rdna2_fe.c's task): retire landed work, lose faulted or hung queues,
+/// and sweep expired `SCHED_JAIL` leases every 100 ms.
 ///
 /// # Safety
 /// `sc` is the attached device, its front-end started.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rdna2_rs_fe_service(sc: *mut sys::rdna2_softc, fault_vmids: u32) {
     let dev = Dev(sc);
-    let list = sx_xlock(&dev.fe().queues);
-    for q in list.iter().flatten() {
-        // SAFETY: registered queues are live until they take themselves out, under this lock.
-        unsafe { q.as_ref() }.service(fault_vmids);
+    {
+        let list = sx_xlock(&dev.fe().queues);
+        for q in list.iter().flatten() {
+            // SAFETY: registered queues are live until they take themselves out, under this lock.
+            unsafe { q.as_ref() }.service(fault_vmids);
+        }
     }
+    ioctl::sweep_expired_sched_leases(dev);
 }

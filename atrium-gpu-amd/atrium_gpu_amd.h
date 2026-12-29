@@ -558,6 +558,7 @@ struct atrium_amd_vm {
 	struct atrium_amd_dma_page pdb;	/* page-directory page */
 	struct atrium_amd_dma_page pt[ATRIUM_AMD_VM_NUM_PT]; /* page-table pages */
 	void		*hw12;		/* silicon: its struct amd_vm12 (si_client.c) */
+	int32_t		 jail_id;	/* client jail id (0 = host/unminted) */
 };
 /*
  * Front-end/back-end split (rs/README.md). The struct above is the backend's
@@ -1207,6 +1208,17 @@ struct atrium_amd_softc {
 	int		 display_lease_set;
 	uid_t		 display_lease_uid;
 	char		 display_lease_jail[MAXHOSTNAMELEN];
+	/*
+	 * Kernel-enforced GPU broker & compositor leases (docs/spec/gpu-brokerd.md
+	 * §2.3, §4.1): host-only sysctls dev.atrium_gpu_amd.N.{broker_lease,
+	 * compositor_lease} ("<jail>:<uid>" or ""). Guarded by sc->lock.
+	 */
+	int		 broker_lease_set;
+	uid_t		 broker_lease_uid;
+	char		 broker_lease_jail[MAXHOSTNAMELEN];
+	int		 compositor_lease_set;
+	uid_t		 compositor_lease_uid;
+	char		 compositor_lease_jail[MAXHOSTNAMELEN];
 
 	/*
 	 * Device-global IH (interrupt-handler) ring + dispatch, owned by the BASE
@@ -1239,8 +1251,7 @@ struct atrium_amd_softc {
 	u_int		 syncobj_count;	/* live syncobj fds; ditto (atomic) */
 
 	/* GPU isolation state (queue.c). */
-	struct cdev	*ctl_cdev;	/* /dev/atrium-gpuNctl: reset/sched/powergate */
-	struct cdev	*sched_cdev;	/* /dev/atrium-gpuNsched: scoped broker sched/lease node */
+	struct cdev	*ctl_cdev;	/* /dev/atrium-gpuNctl: broker-only control node */
 	int		 hwq_inited;
 	struct atrium_amd_dma_page null_pd; /* all-invalid page directory */
 	int		 db_fict_registered;
@@ -1503,7 +1514,6 @@ void	 amd_hwq_kick_watchdog(struct atrium_amd_softc *sc);
 /* glue.c — the client and control cdevsws (entry points in rs/ioctl.rs) */
 extern struct cdevsw atrium_amd_cdevsw;
 extern struct cdevsw atrium_amd_ctl_cdevsw;
-extern struct cdevsw atrium_amd_sched_cdevsw;
 
 /*
  * si_client.c (gpu module, stage 5c-2): the client node on silicon. The

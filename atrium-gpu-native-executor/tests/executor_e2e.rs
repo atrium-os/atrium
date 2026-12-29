@@ -551,6 +551,7 @@ fn full_cpu_pipeline_rows_skin_prepass_blend_show_and_export_share() {
             cache: &cache,
             log_cache_stats: false,
             attestation_key: None,
+            attestation_key_gen: 0,
             require_attestation: false,
         };
         let outcome = serve_unix_stream(server, &mut backend, &ctx);
@@ -1057,6 +1058,7 @@ fn timing_and_calibration_monotonic_without_polluting_counts() {
             cache: &cache,
             log_cache_stats: false,
             attestation_key: None,
+            attestation_key_gen: 0,
             require_attestation: false,
         };
         let out = serve_unix_stream(server, &mut backend, &ctx);
@@ -1552,6 +1554,7 @@ fn aot_archive_and_m3_note3_mixed_stage_negative_controls() {
             cache: &cache,
             log_cache_stats: false,
             attestation_key: None,
+            attestation_key_gen: 0,
             require_attestation: false,
         };
         let outcome = serve_rw(&mut reader, &mut out_bytes, None, &mut backend, &ctx);
@@ -1821,6 +1824,7 @@ fn hostile_wire_fuzz_terminates_sessions_with_zero_panics() {
         cache: &cache,
         log_cache_stats: false,
         attestation_key: None,
+        attestation_key_gen: 0,
         require_attestation: false,
     };
 
@@ -2421,6 +2425,7 @@ fn normal_map_bitangent_y_up_and_multicascade_sun_shadows() {
                 cache: &cache,
                 log_cache_stats: false,
                 attestation_key: None,
+                attestation_key_gen: 0,
                 require_attestation: false,
             };
             serve_unix_stream(server, &mut backend, &ctx)
@@ -2560,6 +2565,7 @@ fn normal_map_bitangent_y_up_and_multicascade_sun_shadows() {
                 cache: &cache,
                 log_cache_stats: false,
                 attestation_key: None,
+                attestation_key_gen: 0,
                 require_attestation: false,
             };
             serve_unix_stream(server, &mut backend, &ctx)
@@ -2802,6 +2808,7 @@ fn compiled_shader_hmac_attestation_enforced_and_poisons_session_on_forgery() {
                 cache: &cache,
                 log_cache_stats: false,
                 attestation_key: Some(&key),
+                attestation_key_gen: 0,
                 require_attestation: true,
             };
             serve_unix_stream(server, &mut backend, &ctx)
@@ -2849,6 +2856,7 @@ fn compiled_shader_hmac_attestation_enforced_and_poisons_session_on_forgery() {
                 cache: &cache,
                 log_cache_stats: false,
                 attestation_key: None,
+                attestation_key_gen: 0,
                 require_attestation: true,
             };
             serve_unix_stream(server, &mut backend, &ctx)
@@ -2891,6 +2899,7 @@ fn compiled_shader_hmac_attestation_enforced_and_poisons_session_on_forgery() {
                 cache: &cache,
                 log_cache_stats: false,
                 attestation_key: Some(&key),
+                attestation_key_gen: 0,
                 require_attestation: true,
             };
             serve_unix_stream(server, &mut backend, &ctx)
@@ -2924,5 +2933,109 @@ fn compiled_shader_hmac_attestation_enforced_and_poisons_session_on_forgery() {
         assert_eq!(rpc(&mut client, &Request::Shutdown), Response::Ok);
         assert_eq!(srv.join().expect("join"), SessionOutcome::CleanExit);
     }
+}
+
+#[test]
+fn compiled_shader_stale_hmac_generation_returns_nonfatal_error_without_poisoning_session() {
+    use atrium_gpu_native_proto::ERR_HMAC_GENERATION_STALE;
+
+    let target = ShaderTarget::Gfx1036;
+    let old_key = [0x33u8; 32];
+    let new_key = [0x44u8; 32];
+
+    let (mut client, server) = UnixStream::pair().expect("UnixStream::pair");
+    let srv = thread::spawn(move || {
+        let mut backend = CpuBackend::new(target);
+        let cache = ExecutorShaderCache::new();
+        cache.disable_path_fallback();
+        let ctx = SessionContext {
+            aot: None,
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: Some(&old_key),
+            attestation_key_gen: 1,
+            require_attestation: true,
+        };
+        serve_unix_stream(server, &mut backend, &ctx)
+    });
+
+    assert!(matches!(
+        rpc(
+            &mut client,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 16,
+                height: 16,
+                flags: 0,
+            }
+        ),
+        Response::Handshake { .. }
+    ));
+
+    // 1. Shader signed under newer generation (key_gen=2) after broker restart:
+    //    must return ERR_HMAC_GENERATION_STALE (code 5) WITHOUT poisoning session.
+    let mut stale_desc = shadow_pipeline_desc(target, false, 910);
+    if let ShaderRef::Compiled(mut vs) = stale_desc.vertex {
+        vs.sign_with_gen(&new_key, 2).expect("sign gen 2");
+        stale_desc.vertex = ShaderRef::CompiledGen {
+            key_gen: 2,
+            shader: vs,
+        };
+    }
+    match rpc(
+        &mut client,
+        &Request::LoadCompiledPipeline {
+            id: 1,
+            desc: Box::new(stale_desc),
+        },
+    ) {
+        Response::Error { code, .. } => assert_eq!(code, ERR_HMAC_GENERATION_STALE),
+        other => panic!("expected ERR_HMAC_GENERATION_STALE, got {other:?}"),
+    }
+
+    // 2. Session MUST stay alive and rolled back cleanly: pipeline id=1 signed under
+    //    matching key_gen=1 succeeds!
+    let mut valid_desc = shadow_pipeline_desc(target, false, 911);
+    if let ShaderRef::Compiled(mut vs) = valid_desc.vertex {
+        vs.sign_with_gen(&old_key, 1).expect("sign gen 1");
+        valid_desc.vertex = ShaderRef::CompiledGen {
+            key_gen: 1,
+            shader: vs,
+        };
+    }
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(valid_desc),
+            }
+        ),
+        Response::Ok
+    );
+
+    // 3. Forged MAC under matching key_gen=1 MUST still poison & terminate the session.
+    let mut forged_desc = shadow_pipeline_desc(target, false, 912);
+    if let ShaderRef::Compiled(mut vs) = forged_desc.vertex {
+        vs.sign_with_gen(&new_key, 1).expect("sign wrong key");
+        forged_desc.vertex = ShaderRef::CompiledGen {
+            key_gen: 1,
+            shader: vs,
+        };
+    }
+    match rpc(
+        &mut client,
+        &Request::LoadCompiledPipeline {
+            id: 2,
+            desc: Box::new(forged_desc),
+        },
+    ) {
+        Response::Error { code, .. } => assert_eq!(code, 2),
+        other => panic!("expected fatal invalid error (code 2) on forged MAC, got {other:?}"),
+    }
+    assert!(matches!(
+        srv.join().expect("join"),
+        SessionOutcome::Poisoned(_)
+    ));
 }
 

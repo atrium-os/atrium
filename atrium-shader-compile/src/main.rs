@@ -47,9 +47,48 @@ fn main() -> ExitCode {
     }
 }
 
-/// Read an exact 32-byte per-boot HMAC attestation key from an already-open
-/// regular-file descriptor (`S_IFREG`) and close it before entering the sandbox.
-fn read_key_from_reg_fd(fd: RawFd) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+fn read_key_and_gen(
+    file: &mut File,
+    size: libc::off_t,
+    label: &str,
+) -> Result<([u8; ATTESTATION_KEY_BYTES], u64), String> {
+    let has_gen = if size == ATTESTATION_KEY_BYTES as libc::off_t {
+        false
+    } else if size == atrium_gpu_native_proto::ATTESTATION_KEY_GEN_BYTES as libc::off_t {
+        true
+    } else {
+        return Err(format!(
+            "{label} has size {size} (expected {ATTESTATION_KEY_BYTES} or {})",
+            atrium_gpu_native_proto::ATTESTATION_KEY_GEN_BYTES
+        ));
+    };
+    let mut key = [0u8; ATTESTATION_KEY_BYTES];
+    file.read_exact(&mut key)
+        .map_err(|e| format!("read {label}: {e}"))?;
+    let key_gen = if has_gen {
+        let mut g = [0u8; 8];
+        file.read_exact(&mut g)
+            .map_err(|e| format!("read {label} key_gen: {e}"))?;
+        u64::from_le_bytes(g)
+    } else {
+        0
+    };
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => return Err(format!("{label} has trailing bytes")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("verify EOF on {label}: {e}")),
+        }
+    }
+    Ok((key, key_gen))
+}
+
+/// Read an exact 32-byte (or 40-byte generation-tagged) per-boot HMAC
+/// attestation key from an already-open regular-file descriptor (`S_IFREG`)
+/// and close it before entering the sandbox.
+fn read_key_from_reg_fd(fd: RawFd) -> Result<([u8; ATTESTATION_KEY_BYTES], u64), String> {
     let mut st: libc::stat = {
         // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
         unsafe { std::mem::zeroed() }
@@ -66,35 +105,16 @@ fn read_key_from_reg_fd(fd: RawFd) -> Result<[u8; ATTESTATION_KEY_BYTES], String
             "attestation key fd {fd} is not a regular file/memfd"
         ));
     }
-    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
-        return Err(format!(
-            "attestation key fd {fd} has size {} (expected {ATTESTATION_KEY_BYTES})",
-            st.st_size
-        ));
-    }
     // SAFETY: `fd >= 3` was explicitly dedicated to the attestation key; taking
     // ownership ensures it is closed immediately when `file` drops before sandboxing.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut file = File::from(owned);
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("seek attestation key fd {fd}: {e}"))?;
-    let mut key = [0u8; ATTESTATION_KEY_BYTES];
-    file.read_exact(&mut key)
-        .map_err(|e| format!("read attestation key fd {fd}: {e}"))?;
-    let mut extra = [0u8; 1];
-    loop {
-        match file.read(&mut extra) {
-            Ok(0) => break,
-            Ok(_) => return Err(format!("attestation key fd {fd} has trailing bytes")),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("verify EOF on attestation key fd {fd}: {e}")),
-        }
-    }
-    drop(file);
-    Ok(key)
+    read_key_and_gen(&mut file, st.st_size, &format!("attestation key fd {fd}"))
 }
 
-fn read_key_from_file(path: &Path) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+fn read_key_from_file(path: &Path) -> Result<([u8; ATTESTATION_KEY_BYTES], u64), String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -132,18 +152,11 @@ fn read_key_from_file(path: &Path) -> Result<[u8; ATTESTATION_KEY_BYTES], String
             st.st_uid
         ));
     }
-    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
-        return Err(format!(
-            "attestation key file {} has size {} (expected {ATTESTATION_KEY_BYTES})",
-            path.display(),
-            st.st_size
-        ));
-    }
-    let mut key = [0u8; ATTESTATION_KEY_BYTES];
-    file.read_exact(&mut key)
-        .map_err(|e| format!("read attestation key file {}: {e}", path.display()))?;
-    drop(file);
-    Ok(key)
+    read_key_and_gen(
+        &mut file,
+        st.st_size,
+        &format!("attestation key file {}", path.display()),
+    )
 }
 
 fn is_exact_key_reg_fd(fd: RawFd) -> bool {
@@ -155,13 +168,15 @@ fn is_exact_key_reg_fd(fd: RawFd) -> bool {
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return false;
     }
-    (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size == ATTESTATION_KEY_BYTES as libc::off_t
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (st.st_size == ATTESTATION_KEY_BYTES as libc::off_t
+            || st.st_size == atrium_gpu_native_proto::ATTESTATION_KEY_GEN_BYTES as libc::off_t)
 }
 
-/// Load the optional per-boot 32-byte HMAC attestation key BEFORE entering the
-/// sandbox. Any opened key fd is closed immediately so `assert_no_gpu_fds()` and
-/// `close_extra_fds()` still see zero extra descriptors.
-fn load_attestation_key() -> Result<Option<[u8; ATTESTATION_KEY_BYTES]>, String> {
+/// Load the optional per-boot 32-byte (or 40-byte generation-tagged) HMAC
+/// attestation key BEFORE entering the sandbox. Any opened key fd is closed
+/// immediately so `assert_no_gpu_fds()` and `close_extra_fds()` still see zero extras.
+fn load_attestation_key() -> Result<Option<([u8; ATTESTATION_KEY_BYTES], u64)>, String> {
     let env_fd = std::env::var("ATRIUM_SHADER_ATTEST_KEY_FD").ok();
     let env_file = std::env::var("ATRIUM_SHADER_ATTEST_KEY_FILE").ok();
     let required = std::env::var("ATRIUM_SHADER_ATTEST_REQUIRED")
@@ -186,7 +201,7 @@ fn load_attestation_key() -> Result<Option<[u8; ATTESTATION_KEY_BYTES]>, String>
     } else if let Some(path_s) = env_file.filter(|s| !s.trim().is_empty()) {
         Some(read_key_from_file(Path::new(&path_s))?)
     } else if is_exact_key_reg_fd(3) {
-        // Broker-spawned `org.atrium.shader-compile` receives the sealed 32-byte
+        // Broker-spawned `org.atrium.shader-compile` receives the sealed
         // per-boot HMAC memfd at fd 3 (never a char device; any `S_IFCHR` at fd 3
         // is left untouched so `sandbox::assert_no_gpu_fds()` catches and rejects it).
         Some(read_key_from_reg_fd(3)?)
@@ -246,8 +261,8 @@ fn run_stdio() -> ExitCode {
 
     match compile_request(&req) {
         Ok(mut compiled) => {
-            if let Some(ref key) = attest_key {
-                if let Err(e) = compiled.sign(key) {
+            if let Some((ref key, key_gen)) = attest_key {
+                if let Err(e) = compiled.sign_with_gen(key, key_gen) {
                     let msg = format!("shader attestation signing failed: {e}");
                     let _ = write_err_response(&msg);
                     eprintln!("atrium-shader-compile: {msg}");

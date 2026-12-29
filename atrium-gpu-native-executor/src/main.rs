@@ -358,11 +358,46 @@ fn is_exact_key_reg_fd(fd: RawFd) -> bool {
     unsafe {
         libc::fstat(fd, &mut st) == 0
             && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-            && st.st_size == ATTESTATION_KEY_BYTES as libc::off_t
+            && (st.st_size == ATTESTATION_KEY_BYTES as libc::off_t
+                || st.st_size == atrium_gpu_native_proto::ATTESTATION_KEY_GEN_BYTES as libc::off_t)
     }
 }
 
-fn read_key_from_reg_fd(fd: RawFd) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+fn read_key_and_gen(file: &mut File, size: libc::off_t, label: &str) -> Result<([u8; ATTESTATION_KEY_BYTES], u64), String> {
+    let has_gen = if size == ATTESTATION_KEY_BYTES as libc::off_t {
+        false
+    } else if size == atrium_gpu_native_proto::ATTESTATION_KEY_GEN_BYTES as libc::off_t {
+        true
+    } else {
+        return Err(format!(
+            "{label} has size {size} (expected {ATTESTATION_KEY_BYTES} or {})",
+            atrium_gpu_native_proto::ATTESTATION_KEY_GEN_BYTES
+        ));
+    };
+    let mut key = [0u8; ATTESTATION_KEY_BYTES];
+    file.read_exact(&mut key)
+        .map_err(|e| format!("read {label}: {e}"))?;
+    let key_gen = if has_gen {
+        let mut g = [0u8; 8];
+        file.read_exact(&mut g)
+            .map_err(|e| format!("read {label} key_gen: {e}"))?;
+        u64::from_le_bytes(g)
+    } else {
+        0
+    };
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => return Err(format!("{label} has trailing bytes")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("verify EOF on {label}: {e}")),
+        }
+    }
+    Ok((key, key_gen))
+}
+
+fn read_key_from_reg_fd(fd: RawFd) -> Result<([u8; ATTESTATION_KEY_BYTES], u64), String> {
     let mut st: libc::stat = {
         // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
         unsafe { std::mem::zeroed() }
@@ -377,35 +412,16 @@ fn read_key_from_reg_fd(fd: RawFd) -> Result<[u8; ATTESTATION_KEY_BYTES], String
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(format!("attestation key fd {fd} is not a regular file/memfd"));
     }
-    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
-        return Err(format!(
-            "attestation key fd {fd} has size {} (expected {ATTESTATION_KEY_BYTES})",
-            st.st_size
-        ));
-    }
     // SAFETY: `fd >= 3` was dedicated to the attestation key; wrapping in `OwnedFd`
-    // ensures it is closed immediately after reading the 32 bytes before confinement.
+    // ensures it is closed immediately after reading before confinement.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut file = File::from(owned);
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("seek attestation key fd {fd}: {e}"))?;
-    let mut key = [0u8; ATTESTATION_KEY_BYTES];
-    file.read_exact(&mut key)
-        .map_err(|e| format!("read attestation key fd {fd}: {e}"))?;
-    let mut extra = [0u8; 1];
-    loop {
-        match file.read(&mut extra) {
-            Ok(0) => break,
-            Ok(_) => return Err(format!("attestation key fd {fd} has trailing bytes")),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("verify EOF on attestation key fd {fd}: {e}")),
-        }
-    }
-    drop(file);
-    Ok(key)
+    read_key_and_gen(&mut file, st.st_size, &format!("attestation key fd {fd}"))
 }
 
-fn read_key_from_file(path: &Path) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+fn read_key_from_file(path: &Path) -> Result<([u8; ATTESTATION_KEY_BYTES], u64), String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -441,29 +457,23 @@ fn read_key_from_file(path: &Path) -> Result<[u8; ATTESTATION_KEY_BYTES], String
             st.st_uid
         ));
     }
-    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
-        return Err(format!(
-            "attestation key file {} has size {} (expected {ATTESTATION_KEY_BYTES})",
-            path.display(),
-            st.st_size
-        ));
-    }
-    let mut key = [0u8; ATTESTATION_KEY_BYTES];
-    file.read_exact(&mut key)
-        .map_err(|e| format!("read attestation key file {}: {e}", path.display()))?;
-    drop(file);
-    Ok(key)
+    read_key_and_gen(
+        &mut file,
+        st.st_size,
+        &format!("attestation key file {}", path.display()),
+    )
 }
 
-/// Load the optional per-boot 32-byte HMAC attestation key during single-threaded
-/// startup strictly BEFORE `UnixListener::bind`, `close_unexpected_fds`, and Capsicum.
-/// Returns `(key, env_required)`.
+/// Load the optional per-boot 32-byte (or 40-byte generation-tagged) HMAC
+/// attestation key during single-threaded startup strictly BEFORE
+/// `UnixListener::bind`, `close_unexpected_fds`, and Capsicum.
+/// Returns `(Option<(key, key_gen)>, env_required)`.
 fn load_attestation_key(
     jailed_stdin: bool,
     gpu_fd: Option<RawFd>,
     cache_fd: Option<RawFd>,
     jailed_fd4_dir: bool,
-) -> Result<(Option<[u8; ATTESTATION_KEY_BYTES]>, bool), String> {
+) -> Result<(Option<([u8; ATTESTATION_KEY_BYTES], u64)>, bool), String> {
     let env_fd = env::var("ATRIUM_SHADER_ATTEST_KEY_FD").ok();
     let env_file = env::var("ATRIUM_SHADER_ATTEST_KEY_FILE").ok();
     let env_required = env::var("ATRIUM_SHADER_ATTEST_REQUIRED")
@@ -488,7 +498,7 @@ fn load_attestation_key(
     } else if let Some(path_s) = env_file.filter(|s| !s.trim().is_empty()) {
         Some(read_key_from_file(Path::new(&path_s))?)
     } else if jailed_stdin {
-        // Broker passes the sealed 32-byte key memfd at fd 5 (when cache dirfd is
+        // Broker passes the sealed key memfd at fd 5 (when cache dirfd is
         // at fd 4) or fd 4 (when no cache dirfd was passed).
         let cand: RawFd = if jailed_fd4_dir { 5 } else { 4 };
         if Some(cand) != gpu_fd && Some(cand) != cache_fd && is_exact_key_reg_fd(cand) {
@@ -575,7 +585,8 @@ fn run() -> Result<(), String> {
                     aot: aot.as_ref(),
                     cache: &cache,
                     log_cache_stats: true,
-                    attestation_key: attest_key.as_ref(),
+                    attestation_key: attest_key.as_ref().map(|(k, _)| k),
+                    attestation_key_gen: attest_key.as_ref().map_or(0, |(_, g)| *g),
                     require_attestation: true,
                 };
 
@@ -654,7 +665,8 @@ fn run() -> Result<(), String> {
                 aot: aot.as_ref(),
                 cache: &cache,
                 log_cache_stats: true,
-                attestation_key: attest_key.as_ref(),
+                attestation_key: attest_key.as_ref().map(|(k, _)| k),
+                attestation_key_gen: attest_key.as_ref().map_or(0, |(_, g)| *g),
                 require_attestation: env_required || attest_key.is_some(),
             };
 

@@ -134,7 +134,16 @@ pub fn create_with(req: CreateJailRequest, stdio: Option<[OwnedFd; 3]>, extra: V
     if !doors.is_empty() {
         let uid = req.exec.as_ref().map(|e| e.uid)
             .ok_or_else(|| format!("{name}: a jail made with nothing running gets no door"))?;
-        portcullis_oneshot::doors().open_all(&name, uid, &doors).map_err(|e| format!("door: {e}"))?;
+        static DOOR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let jail_gen = DOOR_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let meta = portcullis_doors::DoorMeta {
+            jail_gen,
+            owner_uid: uid,
+            gpu_preference: None,
+        };
+        portcullis_oneshot::doors()
+            .open_all_with_meta(&name, uid, &doors, meta)
+            .map_err(|e| format!("door: {e}"))?;
     }
     let made = create_in_jaild(req, stdio, extra, has_exec);
     match &made {
