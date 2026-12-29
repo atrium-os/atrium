@@ -1254,8 +1254,20 @@ impl Compositor {
 
     /// Set whether `id` is off screen, and say so where that changes whether
     /// it is seen: a renderer draws no window it was told is hidden, so one
-    /// shown without this word stays blank.
+    /// shown without this word stays blank. A window that the lock or the
+    /// seat keeps out is not shown: it waits for them, and comes back with
+    /// the others unless it is hidden meanwhile.
     fn set_hidden(&mut self, id: WindowId, hidden: bool) {
+        self.lock_hidden.retain(|&w| w != id);
+        if !hidden && self.kept_out(id) {
+            self.lock_hidden.push(id);
+            return self.set_hidden_now(id, true);
+        }
+        self.set_hidden_now(id, hidden);
+    }
+
+    /// [`Self::set_hidden`], whatever the lock and the seat say.
+    fn set_hidden_now(&mut self, id: WindowId, hidden: bool) {
         let Some(w) = self.windows.get_mut(&id) else { return };
         let before = w.effectively_visible();
         w.hidden = hidden;
