@@ -5299,6 +5299,44 @@ mod hw {
         /// `/dev/atrium-gpu0`, create VM/syncobj, and enter Capsicum when
         /// `ATRIUM_GPU_CAPSICUM=1`.
         pub fn open_from_env() -> Result<Self, String> {
+            let env_gpu_fd: Option<RawFd> = std::env::var("ATRIUM_GPU_DEVICE_FD")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.parse::<RawFd>().ok());
+
+            // Adopt any explicit env-supplied shader cache dirfd BEFORE `Gpu::open()`,
+            // `create_vm()`, and `create_syncobj()` so even a transient `Gpu::open()`
+            // failure in multi-session socket mode latches `path_fallback_disabled`
+            // pre-bind. `adopt_dirfd` borrows and duplicates via `F_DUPFD_CLOEXEC`, so
+            // no raw fd is ever aliased or closed here.
+            if !isa_cache::has_dirfd() && !isa_cache::path_fallback_disabled() {
+                if let Ok(val) = std::env::var("ATRIUM_RDNA4_ISA_CACHE_FD") {
+                    if !val.is_empty() {
+                        // Explicit fd mode fails closed: never fall back to /tmp if the fd is bad.
+                        isa_cache::disable_path_fallback();
+                        match val.parse::<RawFd>() {
+                            Ok(raw) if raw < 3 || Some(raw) == env_gpu_fd => {
+                                log::warn!(
+                                    "rdna4-direct: ignoring ATRIUM_RDNA4_ISA_CACHE_FD={raw} (reserved or GPU fd); running memory-only"
+                                );
+                            }
+                            Ok(raw) => {
+                                if let Err(e) = isa_cache::adopt_dirfd(raw) {
+                                    log::warn!(
+                                        "rdna4-direct: ignoring ATRIUM_RDNA4_ISA_CACHE_FD={raw} ({e}); running memory-only"
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                log::warn!(
+                                    "rdna4-direct: invalid ATRIUM_RDNA4_ISA_CACHE_FD={val:?}; running memory-only"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             let gpu = match std::env::var("ATRIUM_GPU_DEVICE_FD") {
                 Ok(val) if !val.is_empty() => {
                     let raw: RawFd = val
@@ -5329,7 +5367,9 @@ mod hw {
                 .create_syncobj()
                 .map_err(|e| format!("create_syncobj failed: {e}"))?;
 
-            isa_cache::init_dirfd();
+            if !isa_cache::has_dirfd() && !isa_cache::path_fallback_disabled() {
+                isa_cache::init_dirfd();
+            }
             if std::env::var("ATRIUM_GPU_CAPSICUM").ok().as_deref() == Some("1") {
                 enter_capsicum(gpu_box.as_raw_fd())
                     .map_err(|e| format!("enter_capsicum failed: {e}"))?;
@@ -7176,6 +7216,7 @@ mod hw {
                                 p.fs_func = Some(fs_func);
                             }
                         }
+                        isa_cache::record_compile();
                         isa_cache::store(fs_key, &bin, 0, 0, false);
                         bin
                     };
@@ -12134,6 +12175,7 @@ mod hw {
             }),
         )
         .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
+        isa_cache::record_compile();
         isa_cache::store(vs_key, &vs_bin, vs_input_len as u32, 0, false);
         Ok((vs_bin, vs_input_len))
     }
@@ -13244,6 +13286,7 @@ mod hw {
                     },
                 )
                 .map_err(|e| format!("RDNA4 compute compiler error: {e:?}"))?;
+                isa_cache::record_compile();
                 isa_cache::store(key, &bin, 0, 0, false);
                 bin
             };
@@ -13337,6 +13380,7 @@ mod hw {
                         }
                     }
                     let uses_kill = gir_uses_kill_in_func(&fs_func);
+                    isa_cache::record_compile();
                     isa_cache::store(fs_key, &fs_bin, 0, mask, uses_kill);
                     (fs_bin, Some(fs_func), mask, uses_kill)
                 };

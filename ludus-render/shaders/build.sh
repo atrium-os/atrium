@@ -10,9 +10,9 @@ glslang=${GLSLANG:-glslangValidator}
 rm -rf probe
 for src in *.vert *.frag; do
     "$glslang" --quiet -V --target-env vulkan1.0 -o "$src.spv" "$src"
-    # A particle's stages, the show pass's and a cut-out's shadow have one
-    # form each.
-    case $src in particle.* | show.* | cut.*) continue ;; esac
+    # A particle's stages, the show pass's, a cut-out's shadow and depth pre-pass
+    # have one form each.
+    case $src in particle.* | show.* | cut.* | depth.*) continue ;; esac
     # The same stage for a batch: each instance placed by its row.
     "$glslang" --quiet -V --target-env vulkan1.0 -DROWS -o "${src%.*}.rows.${src##*.}.spv" "$src"
     # The scene's fragment stage for a material with a finish, alone and

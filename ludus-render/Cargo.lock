@@ -44,6 +44,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-gpu-native-proto"
+version = "0.1.0"
+dependencies = [
+ "atrium-fdpass",
+ "sha2",
+]
+
+[[package]]
 name = "atrium-links"
 version = "0.1.0"
 dependencies = [
@@ -511,6 +519,7 @@ dependencies = [
  "ash",
  "atrium-fdpass",
  "atrium-gir",
+ "atrium-gpu-native-proto",
  "atrium-rdna4-compiler",
  "atrium-spv-frontend",
  "fresco-3d",

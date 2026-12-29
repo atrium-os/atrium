@@ -92,6 +92,7 @@ atrium-rdna4-compiler = { path = "../atrium-rdna4-compiler" }
 atrium-rdna4-cmd = { path = "../atrium-rdna4-cmd" }
 atrium-rdna4-rt = { path = "../atrium-rdna4-rt" }
 atrium-gpu-app = { path = "../atrium-gpu-app" }
+atrium-shader-cache = { path = "../atrium-shader-cache" }
 rspirv = "0.13"
 
 # Carillon transport (T0+): the host endpoint maps the shared-memory

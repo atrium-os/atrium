@@ -12,9 +12,11 @@
 # creates _aqueduct-gpu (65014, this broker) and _aqueduct-gpu-app (65015, the
 # workers), installs and signs the worker bundle, adds the system policy's
 # worker rule, installs the broker as /usr/local/bin/atrium-aqueduct-gpu and
-# creates /atrium/sockets/aqueduct-gpu owned by _aqueduct-gpu. 65014/65015 are
-# in jaild.policy's allowed_system_uids. Plus the rootfs mountpoint dirs:
-# <path>/{dev,libexec,lib,usr/lib,usr/local/bin,atrium/sockets}.
+# creates /atrium/sockets/aqueduct-gpu and the 0700 persistent shader cache root
+# /var/lib/atrium/storage/jails/atrium-aqueduct-gpu/shader-cache owned by
+# _aqueduct-gpu. 65014/65015 are in jaild.policy's allowed_system_uids. Plus the
+# rootfs mountpoint dirs:
+# <path>/{dev,libexec,lib,usr/lib,usr/local/bin,atrium/sockets,var/cache/shaders}.
 
 enabled       = true
 name          = "atrium-aqueduct-gpu"
@@ -42,12 +44,17 @@ kind   = "ro_nullfs"
 source = "/atrium/sockets"                        # rw: binds aqueduct-gpu/, reaches portcullisd
 dest   = "atrium/sockets"
 kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/lib/atrium/storage/jails/atrium-aqueduct-gpu/shader-cache" # rw: 0700 per-app shader caches
+dest   = "var/cache/shaders"
+kind   = "rw_nullfs"
 
 [exec]
 path = "/usr/local/bin/atrium-aqueduct-gpu"
 argv = ["atrium-aqueduct-gpu",
         "--transport", "broker",
-        "--socket", "/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock"]
+        "--socket", "/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock",
+        "--shader-cache-dir", "/var/cache/shaders"]
 uid  = 65014   # _aqueduct-gpu
 gid  = 65014
 
