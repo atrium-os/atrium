@@ -3523,8 +3523,19 @@ type is added.
    without a pause was hardly ever the one that ran at the end of its budget, and kept its
    level's turn: beside three others that only computed it had about 800 of 1000 counts where
    250 is its share. What the server still takes after the end is on the caller's next
-   budget, which is not filled before it is used up (§8.2 point 4), so it never adds up. Calls
-   are to be short beside a slice; one that takes several slices on end gives one turn up for all of them.
+   budget, which is not filled before it is used up (§8.2 point 4), so it never adds up.
+   **A call that takes several slices costs as many turns.** Each budget that ends while others
+   of the caller's level wait for the core is one more turn the caller owes that level: one is
+   given up when it joins the tail with the answer, and each further one when it comes to the front, where
+   it goes behind the others again instead of running. Before this a call of two slices through two
+   servers had 506 of 1000 beside two that computed and one of four slices 673, where 333 is the share; now they have 342 and 351. A budget that
+   ends while nobody of the level waits took nothing from anybody and is not counted (but the
+   caller still joins the tail once), and one that is alone at its level when it comes to the
+   front owes nothing any more: a caller that was served for long on an idle core does not wait for that later. What is
+   owed is counted up to 255, and ends with the thread's wait or its place in the queue, if a call
+   from outside stops it. A thread that is stopped and started again therefore owes nothing, as before.
+   One look at a queue passes over two such threads at most and then lets the lock go, as for
+   threads with nowhere to run; each time a thread is passed over was paid for by a slice it used.
 8. **A lend changes no level (C-SC-2).** So a server's level must be at least that of its
    highest client, and whoever starts the server and the scheduler see to it: the kernel
    does not check, because it cannot know who will call, but it counts the calls and

@@ -1072,7 +1072,7 @@ app does on purpose and a build does without meaning to.
 - *Have fewer turns than it could:* then somebody else's are the most, at worst those of the app itself. That is "by use", never worse. It takes nothing below what that column shows.
 - *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one (that was not so before the changes of §26), but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
   of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the bound is an app's threads times the least slice and one server's step.
-  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. In numbers of a processor: with a slice cut to 0.5 ms and a call of 0.9 ms (the loader's longest, §15) a caller runs two slices on one turn; that is one server's step a turn, paid from its own budget, and accepted (review). **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
+  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. In numbers of a processor: with a slice cut to 0.5 ms and a call of 0.9 ms (the loader's longest, §15) a caller runs two slices on end, paid from its own budget, and since §26 gives up a turn for each. **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
   thread: what a reserve spends on finishing a cut call is owed by the context that was cut. The scheduler or the root task is to count it by asker first, for a figure before and after.
 
 **Whose is a server's work on lent time?** The caller's asker, by the context: `Consumed` counts by context and knows no thread.
@@ -1154,8 +1154,17 @@ kernel's own part of each switch. So with a switch every moment a 4 ms period en
 **Tried** in a scratch copy of the kernel: where the budget is as long as the period, `begins` leaves the slice as it is, and it is filled only when it is used up. Four boots, all checks good: 248 to 251 with one server, 248 to 252 with a little work, 282 to 297 with two
 (there a call is long, and one that takes several slices gives up one turn for all of them). Leaving the slice but beginning a new period is wrong: a slice that ends then has to wait for the period, and calls are cut (`who-takes-nothing-holds-nobody-up` failed in both boots). Handed to the kernel thread.
 
-**Fixed** in the kernel in two steps, `1246198d6` (the turn ends with a budget that ends while it is lent) and `6abd02c01` (a budget as long as its period is filled only by its end; kernel spec §8.2 point 4 and §8.3 point 7). The price
-of the second: a thread that wakes has what is left of its slice and not a new one, so it waits one round of its level once for each slice it runs.
+**The third cause:** a call that took several slices gave up one turn for all of them, so a call of *m* slices had *m* of *m* + 3 beside three others. The kernel thread showed it in the model's clock with a chain of two servers.
 
-**The boot checks it:** `who-calls-a-server-has-its-share` and `who-calls-and-works-has-its-share` allow 220 to 280 of 1000, `who-calls-two-servers-has-its-share` 220 to 500. There one call takes several slices in the software machine, which has some twenty times the length of a processor's (§15), and gives one turn up for
-all of them: 285 to 393 in eighteen boots. Before the changes it was 762 to 893. Under KVM, where the longest call is under a millisecond, the smoke script asks for 220 to 280 there as well; that boot is **owed**, and is what shows whether the length of the calls is all there is to it.
+**Fixed** in the kernel in three steps: `1246198d6` (the turn ends with a budget that ends while it is lent), `6abd02c01` (a budget as long as its period is filled only by its end) and, on `main` with `9c6562cdc`, one turn given up for each budget that ended while
+others of the level waited (kernel spec §8.2 point 4 and §8.3 point 7). The price of the second: a thread that wakes has what is left of its slice and not a new one, so it waits one round of its level once for each slice it runs.
+
+**The boot checks it,** 220 to 280 of 1000 for the caller in each of the three ways: `who-calls-two-servers-has-its-share`, `who-calls-a-server-has-its-share`, `who-calls-and-works-has-its-share`. In thousandths, in the software machine:
+
+| the caller | as found | after the first step | after two | after three |
+|---|---|---|---|---|
+| through two servers | 762 to 893 | 394 to 399 | 285 to 393 | 247 to 260 |
+| one server | 455 to 528 | 374 to 393 | 246 to 252 | 246 to 251 |
+| one server, and works | 351 to 403 | 332 to 352 | 246 to 252 | 247 to 251 |
+
+**Owed:** the same under KVM.

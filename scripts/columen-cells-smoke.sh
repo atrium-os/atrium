@@ -60,7 +60,7 @@ handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=18; else MORE=16; fi
+if [ "$ACCEL" = kvm ]; then MORE=17; else MORE=16; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -216,12 +216,6 @@ $(sed -n 's/^COLUMEN-TEST root away [0-9a-f]* \([0-9a-f]*\) of 3e8$/\1/p' "$1")
 LINES
     echo "$whole"
 }
-# Whether one of four apps that calls through two servers has 220 to 280
-# of 1000.
-two_servers() { # log
-    part=$(sed -n 's/^COLUMEN-TEST root by caller 2: \([0-9a-f]*\) .*/\1/p' "$1")
-    if [ -n "$part" ] && [ $((0x$part)) -ge 220 ] && [ $((0x$part)) -le 280 ]; then echo 1; else echo 0; fi
-}
 # One after the other: the first is judged by its times too.
 boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-90}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
@@ -248,8 +242,6 @@ if [ "$ACCEL" = kvm ]; then
     # The boot is content with one whole quarter in three tries, since the
     # software machine can take time away. Here none may be lost.
     check "a cell whose time was changed by cut calls has a whole quarter, three times of three" 3 "$(quarters "$LOG")"
-    # A call through two servers is short beside a slice here.
-    check "who calls two servers has a quarter beside three others" 1 "$(two_servers "$LOG")"
 fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # A miss of a deadline can be a pause of the machine, and the boot tries

@@ -1705,22 +1705,20 @@ fn giving<G: Gate>(
         "an-app-has-one-share",
         first.is_ok_and(|part| (440..=560).contains(&part)),
     );
-    // One of four that calls a server without a pause has a quarter as
-    // well: a slice that ends while the server works on it ends the turn
-    // too (scheduler's note §26). A call through two servers takes
-    // several slices in the software machine and gives one turn up for
-    // all of them, so there it has more, as much as the machine makes of
-    // it; on a processor the smoke script holds it to the quarter too.
-    for (how, most, name) in [
-        (2, 500, "who-calls-two-servers-has-its-share"),
-        (7, 280, "who-calls-a-server-has-its-share"),
-        (8, 280, "who-calls-and-works-has-its-share"),
+    // One of four that calls servers without a pause has a quarter as
+    // well: each slice that ends while a server works on it is a turn
+    // (scheduler's note §26), also where one call takes several, as one
+    // through two servers does in the software machine.
+    for (how, name) in [
+        (2, "who-calls-two-servers-has-its-share"),
+        (7, "who-calls-a-server-has-its-share"),
+        (8, "who-calls-and-works-has-its-share"),
     ] {
         let part = by_app(root, bench, (&it, milli, Some(how)), &soon);
         if let Err(e) = &part {
             said.why(e);
         }
-        said.check(name, part.is_ok_and(|part| (220..=most).contains(&part)));
+        said.check(name, part.is_ok_and(|part| (220..=280).contains(&part)));
     }
 
     // A deadline beside this task, which works without a pause at the

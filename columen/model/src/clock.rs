@@ -560,17 +560,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(true)
     }
 
-    /// Whether a budget ended with which the thread waits in a call. For
+    /// How many turns of its level the thread has yet to give up. For
     /// checkers.
     #[must_use]
-    pub fn had_turn(&self, thread: ObjId) -> bool {
+    pub fn turns_owed(&self, thread: ObjId) -> u8 {
         let o = self.objs.get(usize::from(thread.0));
-        o.is_some_and(|o| o.had_turn)
+        o.map_or(0, |o| o.turns_owed)
     }
 
     /// A budget came to its end: whoever waits in a call with that time
-    /// at another level than who has it, has had its turn (kernel spec
-    /// §8.3).
+    /// at another level than who has it, owes a turn of its level: one
+    /// for each budget that ended while others of that level waited
+    /// for the core, and one in any case (kernel spec §8.3).
     pub(crate) fn turns_over(&mut self, sched: ObjId) -> Result<(), Error> {
         // Who has the time is behind the others of its level already.
         let holder = self.obj(sched)?.sched.map(|(t, _)| t);
@@ -578,12 +579,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             Some(t) => Some(self.obj(t)?.level),
             None => None,
         };
+        let core = self.obj(sched)?.core;
         for caller in self.lenders(sched)?.into_iter().flatten() {
+            let level = self.obj(caller)?.level;
+            if Some(level) == behind {
+                continue;
+            }
+            let there =
+                |o: &crate::state::Obj| o.level == level && o.queued.is_some_and(|q| q.0 == core);
+            let waited = self.objs.iter().any(there);
             let o = self.obj_mut(caller)?;
-            o.had_turn = Some(o.level) != behind;
-        }
-        if let Some(t) = holder {
-            self.obj_mut(t)?.had_turn = false;
+            o.turns_owed = if waited {
+                o.turns_owed.saturating_add(1)
+            } else {
+                o.turns_owed.max(1)
+            };
         }
         Ok(())
     }

@@ -565,6 +565,9 @@ pub struct Kernel<M: Mem> {
     /// ended, and in the step of a device's interrupt, which hands
     /// nobody any time. Not state: nothing between steps.
     pub(crate) turn: Option<(u32, (u64, u64))>,
+    /// The core whose step it is, and the levels at which it had ready
+    /// threads when the step began.
+    pub(crate) waited: Option<(u32, u64)>,
     /// The count of the time counter the kernel was last told.
     pub(crate) time: u64,
     /// By how much at most a count the kernel was told lay below
@@ -908,6 +911,7 @@ impl<M: Mem> Kernel<M> {
                 joined: [0; 64],
                 entry: 1,
                 turn: None,
+                waited: None,
                 time: 0,
                 back: 0,
                 below: 0,
