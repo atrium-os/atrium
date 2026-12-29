@@ -1290,53 +1290,84 @@ fn only_those_who_can_have_asked_are_blamed() {
     b.down();
 }
 
-/// Whoever stands between and does harm under others' names is found
-/// out, and one that only passes on is not blamed for it.
+/// Whoever stands between can't have others cut off by what it does with
+/// their calls in hand: it is itself.
 #[test]
 fn who_harms_in_others_names_is_cut_off() {
     let mut b = Bench::new(17);
     b.all_up();
     let number = |b: &Bench, n: usize| b.cell(n).unwrap().number;
     let (app, honest, namer) = (number(&b, 0), number(&b, 1), number(&b, NAMER));
-    // One that asks for harm through the namer is cut off alone.
-    for _ in 0..3 {
+    let cut = |b: &Bench| -> Vec<u64> { b.supervisor.cut_off().map(|c| c.client).collect() };
+    for n in 1..=3 {
         b.fault_by(STORE, app, namer);
         b.all_up();
+        assert_eq!(cut(&b).len(), usize::from(n == 3));
     }
-    let cut: Vec<u64> = b.supervisor.cut_off().map(|c| c.client).collect();
-    assert_eq!(cut, [app]);
-    // For a second one, and then for a third.
+    assert_eq!(cut(&b), [namer]);
+    // Nor one that it did it to once, and that called itself once.
     b.fault_by(STORE, honest, namer);
     b.all_up();
-    assert_eq!(b.supervisor.cut_off().count(), 1);
-    b.fault_by(STORE, namer, namer);
+    b.fault_by(STORE, honest, honest);
     b.all_up();
-    assert_eq!(b.supervisor.cut_off().count(), 1, "it is its own");
-    // (There is no third client in this plan: it is put there.)
-    b.supervisor.rows[NAMER].through[STORE].add(ODD, b.now());
-    b.fault_by(STORE, honest, namer);
+    assert!(!cut(&b).contains(&honest));
+    assert_eq!(b.supervisor.rows[STORE].failures, Times::NONE);
+    b.down();
+}
+
+/// One whose work makes a service stop whoever does it asked for that.
+#[test]
+fn who_harms_through_several_is_cut_off() {
+    let mut b = Bench::new(18);
     b.all_up();
-    let cut: Vec<u64> = b.supervisor.cut_off().map(|c| c.client).collect();
-    assert_eq!(cut, [namer, app]);
+    let number = |b: &Bench, n: usize| b.cell(n).unwrap().number;
+    let (app, honest, namer) = (number(&b, 0), number(&b, 1), number(&b, NAMER));
+    b.fault_by(STORE, app, namer);
+    b.all_up();
+    b.fault_by(STORE, app, namer);
+    b.all_up();
+    assert_eq!(b.supervisor.cut_off().count(), 0);
+    b.fault_by(STORE, app, honest);
+    b.all_up();
+    let cut: Vec<_> = b.supervisor.cut_off().map(|c| (c.client, c.ways)).collect();
+    // Its way to the namer leads there as well.
+    assert_eq!(cut, [(app, 0b11)]);
+    b.down();
+}
+
+/// A fault at the work of somebody who can't have called counts for the
+/// service, whoever that is said to be for.
+#[test]
+fn without_a_caller_nobody_is_blamed() {
+    let mut b = Bench::new(19);
+    b.all_up();
+    let app = b.cell(0).unwrap().number;
+    let store = b.cell(STORE).unwrap().number;
+    for caller in [0, store] {
+        let before = b.supervisor.rows[STORE].failures;
+        b.fault_by(STORE, app, caller);
+        b.all_up();
+        assert_ne!(b.supervisor.rows[STORE].failures, before);
+    }
+    assert_eq!(b.supervisor.cut_off().count(), 0);
     b.down();
 }
 
 #[test]
-fn whom_it_was_for_is_counted_once_each() {
+fn whom_it_was_through_is_counted_once_each() {
     let mut through = Through::NONE;
-    for (at, whom, are) in [
+    for (at, caller, are) in [
         (1, 7, 1),
         (2, 7, 1),
         (3, 0, 2),
         (4, 7, 2),
-        (5, 9, 3),
         // The one of 3 goes.
-        (6, 11, 3),
-        (104, 11, 2),
-        (105, 9, 2),
-        (300, 9, 1),
+        (5, 9, 2),
+        (103, 9, 2),
+        (104, 9, 1),
+        (300, 7, 1),
     ] {
-        through.add(whom, at);
+        through.add(caller, at);
         assert_eq!(through.since(at, 100), are, "at {at}");
     }
 }

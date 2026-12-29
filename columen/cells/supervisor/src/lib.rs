@@ -48,9 +48,11 @@ use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 /// followed by another start.
 const FREE: usize = 5;
 /// How often a service can stop for one entry's calls within a minute
-/// before that is cut off from it; and for how many entries at the calls
-/// that one makes for them.
+/// before that is cut off from it.
 const HARMS: usize = 3;
+/// Through how many callers it can stop at work for another within that
+/// time before that one is cut off as well.
+const CALLERS: usize = 2;
 /// Milliseconds: the time those are counted in.
 const MINUTE: u64 = 60_000;
 /// Before the second start that follows a failure within a minute. It
@@ -222,13 +224,13 @@ impl<const N: usize> Times<N> {
     }
 }
 
-/// For whom a service stopped at one's calls: the last few entries, each
-/// once, with when that was last.
+/// Through whom a service stopped at work for one: the last callers,
+/// each once, with when that was last.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Through([(u64, usize); HARMS]);
+struct Through([(u64, usize); CALLERS]);
 
 impl Through {
-    const NONE: Through = Through([(0, 0); HARMS]);
+    const NONE: Through = Through([(0, 0); CALLERS]);
 
     /// How many of them it was within that time.
     fn since(&self, now: u64, within: u64) -> usize {
@@ -236,14 +238,14 @@ impl Through {
         self.0.iter().filter(recent).count()
     }
 
-    fn add(&mut self, whom: usize, now: u64) {
-        let known = self.0.iter_mut().find(|(at, of)| *at != 0 && *of == whom);
+    fn add(&mut self, caller: usize, now: u64) {
+        let known = self.0.iter_mut().find(|(at, of)| *at != 0 && *of == caller);
         let oldest = match known {
             Some(place) => Some(place),
             None => self.0.iter_mut().min_by_key(|(at, _)| *at),
         };
         if let Some(place) = oldest {
-            *place = (now.max(1), whom);
+            *place = (now.max(1), caller);
         }
     }
 }
@@ -264,9 +266,9 @@ pub struct Row {
     /// The names it uses that are to be taken from it: a bit for each.
     cut: u32,
     failures: Times<FREE>,
-    /// When one stopped at work that was this one's in the first place.
+    /// When one stopped at a call of this one's.
     harms: [Times<HARMS>; MOST_ENTRIES],
-    /// For whom one stopped at a call that this one made for another.
+    /// Through whom one stopped at work that was for this one.
     through: [Through; MOST_ENTRIES],
 }
 
@@ -852,35 +854,34 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// Entry `n` stopped at work for others. Whether it is put down to
     /// one of them, and not to itself (note §5a).
     ///
-    /// It counts against the one whose call it was in the first place.
-    /// Whoever made the last call, if that is another, may only have
-    /// passed on what it was asked, or may have sent something of its
-    /// own under that one's name: it is cut off once this was so for
-    /// several.
+    /// It counts against whoever made the call. For whom that one says
+    /// it was may be another who asked for nothing of the kind, so that
+    /// one is cut off only when it was so through several, who would
+    /// all have to lie.
     fn blame(&mut self, n: usize, fault: &Fault, now: u64) -> bool {
         let minute = self.millis(MINUTE);
-        let first = self.asked(fault.whom, n);
-        let caller = self.asked(fault.caller, n);
-        let Some(whom) = first.or(caller) else {
+        let Some(caller) = self.asked(fault.caller, n) else {
             return false;
         };
-        let harms = |rows: &mut [Row], client: usize| {
-            let harms = rows.get_mut(client)?.harms.get_mut(n)?;
+        let row = self.rows.get_mut(caller);
+        let harms = row.and_then(|row| row.harms.get_mut(n));
+        let often = harms.is_some_and(|harms| {
             harms.add(now);
-            Some(harms.since(now, minute))
-        };
-        if harms(self.rows, whom) >= Some(HARMS) {
-            self.cut_off_from(whom, n, fault, now);
+            harms.since(now, minute) >= HARMS
+        });
+        if often {
+            self.cut_off_from(caller, n, fault, now);
         }
-        if let Some(caller) = caller.filter(|caller| *caller != whom) {
-            let row = self.rows.get_mut(caller);
+        let whom = self.asked(fault.whom, n).filter(|whom| *whom != caller);
+        if let Some(whom) = whom {
+            let row = self.rows.get_mut(whom);
             let through = row.and_then(|row| row.through.get_mut(n));
             let several = through.is_some_and(|through| {
-                through.add(whom, now);
-                through.since(now, minute) >= HARMS
+                through.add(caller, now);
+                through.since(now, minute) >= CALLERS
             });
             if several {
-                self.cut_off_from(caller, n, fault, now);
+                self.cut_off_from(whom, n, fault, now);
             }
         }
         true
