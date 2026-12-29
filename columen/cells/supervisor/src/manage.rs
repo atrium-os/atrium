@@ -7,7 +7,8 @@
 //! time that new starts need.
 use crate::calls::{CUT_OFF, DONE_SO, LIST, REFUSED, START, STATE, STOP};
 use crate::{
-    Do, Failures, Part, Row, Stage, Supervisor, Then, Through, Times, Why, MINUTE, MOST_ENTRIES,
+    bit, Do, Failures, Part, Row, Stage, Supervisor, Then, Through, Times, Why, MINUTE,
+    MOST_ENTRIES,
 };
 use columen_abi::SlotAddr;
 use columen_rt::cap::{Cap, Reply};
@@ -237,10 +238,21 @@ impl<G: Gate> Supervisor<'_, G> {
             // It is due since it went down.
             Stage::Down(_) => Stage::Starting(Part::Above(0)),
             Stage::Ending(left, Then::Down(_)) => Stage::Ending(left, Then::Again(now)),
-            _ => return Some([0; 6]),
+            _ => return Some(self.without(n)),
         };
         row.forget();
-        Some([0; 6])
+        Some(self.without(n))
+    }
+
+    /// Who runs and has lost its way to entry `n`: a bit for each entry.
+    /// Only its next start has one again, and that is for whoever manages
+    /// to say, since a cell loses with its end what it had in memory.
+    fn without(&self, n: usize) -> [u64; 6] {
+        let rows = self.rows.iter().enumerate();
+        let lost = |(client, row): &(usize, &Row)| row.lost & self.plan.ways(*client, n) != 0;
+        let clients = rows.filter(lost);
+        let bits = clients.fold(0, |bits, (client, _)| bits | bit(client));
+        [u64::from(bits), 0, 0, 0, 0, 0]
     }
 }
 

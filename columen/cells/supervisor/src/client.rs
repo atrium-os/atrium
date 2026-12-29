@@ -134,11 +134,13 @@ impl Manager {
         self.ask(k, STOP, n, deadline).map(|_| ())
     }
 
-    /// Start it, if it is down.
+    /// Start it, if it is down. Who runs and has lost its way to it, a
+    /// bit for each entry: those have it again from their next start on.
     ///
     /// # Errors
     /// [`No::Refused`] if there is none.
-    pub fn start<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<(), No> {
-        self.ask(k, START, n, deadline).map(|_| ())
+    pub fn start<G: Gate>(self, k: &Kernel<'_, G>, n: u64, deadline: u64) -> Result<u64, No> {
+        let [without, ..] = self.ask(k, START, n, deadline)?;
+        Ok(without)
     }
 }

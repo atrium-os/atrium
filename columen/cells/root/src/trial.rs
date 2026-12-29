@@ -261,7 +261,7 @@ fn manages<G: Gate>(
     });
     said.check(
         "who-is-started-runs-anew",
-        start == Ok(()) && up.is_some_and(|s| s.epoch == 2 && s.number > number) && served,
+        start == Ok(0) && up.is_some_and(|s| s.epoch == 2 && s.number > number) && served,
     );
 
     // Between one request and the twentieth after it is a second at

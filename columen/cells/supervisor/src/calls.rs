@@ -35,7 +35,9 @@ pub const CUT_OFF: u16 = 3;
 /// answer comes at once, and [`STATE`] says when it is so.
 pub const STOP: u16 = 4;
 /// Start an entry that is down, with nothing held against it. Word:
-/// which. As for [`STOP`]; one that runs goes on.
+/// which. As for [`STOP`]; one that runs goes on. Its word says who runs
+/// and has lost its way to this one, a bit for each entry: they have it
+/// again when they are started again.
 pub const START: u16 = 5;
 /// The answer to one of these that was done. [`REFUSED`] to an entry that
 /// is not there and to what is no request, and to a second that comes

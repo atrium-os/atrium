@@ -1731,6 +1731,11 @@ fn whoever_manages_is_told_who_was_cut_off() {
     assert_eq!(told, [client, cut.server, ways, client, client, cut.at]);
     assert!(ways != 0 && cut.at >= at && cut.server % 32 == STORE as u64);
     assert_eq!(b.managed(CUT_OFF, 1), None);
+    // It has its way back when it is started again.
+    assert_eq!(b.managed(START, STORE).unwrap()[0], 1 << 1);
+    b.managed(STOP, 1).unwrap();
+    b.managed(START, 1).unwrap();
+    assert_eq!(b.managed(START, STORE).unwrap()[0], 0);
     b.down();
 }
 
@@ -1788,6 +1793,82 @@ fn a_stop_and_a_start_are_heard_at_any_step() {
         }
         b.down();
     }
+}
+
+#[test]
+fn a_stop_at_any_step_is_nobodys_failure() {
+    // Up to where a start is over, and an end.
+    for from_running in [false, true] {
+        let mut steps = 0;
+        loop {
+            let mut b = Bench::new(67);
+            if from_running {
+                b.all_up();
+                b.managed(STOP, STORE).unwrap();
+            }
+            for _ in 0..steps {
+                b.step();
+            }
+            let done = matches!(
+                (from_running, b.supervisor.rows[STORE].stage),
+                (false, Stage::Waiting(_)) | (true, Stage::Down(_))
+            );
+            // `look` holds every step against one that receives and no
+            // time of one that is gone.
+            for label in [START, STOP, START, STOP, STOP, START] {
+                b.managed(label, STORE).unwrap();
+                b.step();
+            }
+            b.all_up();
+            let [how, _, _, failures, ..] = b.managed(STATE, STORE).unwrap();
+            assert_eq!((how, failures), (How::Runs.raw(), 0), "after {steps}");
+            assert_eq!(b.supervisor.cut_off().count(), 0);
+            for row in b.supervisor.rows.iter() {
+                assert!(row.harms.iter().all(|t| *t == Times::NONE));
+            }
+            b.down();
+            if done {
+                break;
+            }
+            steps += 1;
+            assert!(steps < 500);
+        }
+        assert!(steps > 5);
+    }
+}
+
+#[test]
+fn a_start_says_who_has_no_way_there() {
+    let mut b = Bench::new(68);
+    b.all_up();
+    let uses = |n: usize| (0..MOST_USES).any(|i| b.plan.server(n, i) == Some(STORE));
+    let clients = (0..b.plan.entries().len()).filter(|n| uses(*n));
+    let clients: Vec<usize> = clients.collect();
+    assert!(clients.len() > 1);
+    // One that was never down is missed by nobody.
+    assert_eq!(b.managed(START, STORE), Some([0; 6]));
+    b.managed(STOP, STORE).unwrap();
+    b.all_up();
+    let mut without: u64 = clients.iter().map(|n| 1 << n).sum();
+    assert_eq!(b.managed(START, STORE), Some([without, 0, 0, 0, 0, 0]));
+    b.all_up();
+    // Nobody has lost its way to another.
+    for n in (0..b.plan.entries().len()).filter(|n| *n != STORE) {
+        assert_eq!(b.managed(START, n), Some([0; 6]));
+    }
+    // Each has it again when it is started again.
+    for n in clients {
+        assert_eq!(b.managed(START, STORE).unwrap()[0], without);
+        b.managed(STOP, n).unwrap();
+        b.managed(START, n).unwrap();
+        b.all_up();
+        let root = b.cell(n).unwrap().root;
+        let mut ways = b.within(root).into_values();
+        assert!(ways.any(|c| c.object == b.world.names[STORE]));
+        without &= !(1 << n);
+    }
+    assert_eq!(b.managed(START, STORE), Some([0; 6]));
+    b.down();
 }
 
 #[test]

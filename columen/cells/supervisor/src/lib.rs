@@ -313,6 +313,8 @@ pub struct Row {
     held: Option<u32>,
     /// The names it uses that are to be taken from it: a bit for each.
     cut: u32,
+    /// Those that were taken from the instance that runs, or are to be.
+    lost: u32,
     /// The time it had until it was ready is to be ended.
     early: bool,
     failures: Failures,
@@ -333,6 +335,7 @@ impl Row {
         reserve: Reserve::Unsure,
         held: None,
         cut: 0,
+        lost: 0,
         early: false,
         failures: Failures::NONE,
         harms: [Times::NONE; MOST_ENTRIES],
@@ -923,6 +926,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             row.stage = Stage::Ending(Left::Cell, then);
             row.due = now;
             row.cut = 0;
+            row.lost = 0;
             row.early = false;
         }
     }
@@ -1016,6 +1020,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             return;
         }
         row.cut |= ways;
+        row.lost |= ways;
         row.due = now;
         self.cut_off.rotate_right(1);
         if let Some(place) = self.cut_off.first_mut() {
@@ -1057,6 +1062,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         };
         if matches!(row.stage, Stage::Waiting(_) | Stage::Ready) {
             row.cut |= ways;
+            row.lost |= ways;
             row.due = now;
         }
     }
