@@ -66,6 +66,22 @@ impl Backend {
             Self::Native => "native",
         }
     }
+
+    /// Post-Stage-1.3 default backend (Decision D1):
+    /// - Atrium (FreeBSD) defaults to the native direct executor (`AGNP`),
+    ///   proven at 0.2785x vs. Vulkan on RDNA2 silicon (Gates 1.1–1.3 green).
+    /// - Development hosts (Linux/macOS) keep `vulkan` for Lavapipe/MoltenVK
+    ///   and Road 2 compatibility tests unless `--backend native` / `LUDUS_BACKEND=native` is passed.
+    fn default_for_platform() -> Self {
+        #[cfg(target_os = "freebsd")]
+        {
+            Self::Native
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            Self::Vulkan
+        }
+    }
 }
 
 fn parse_env_backend() -> io::Result<Option<Backend>> {
@@ -333,18 +349,21 @@ fn main() -> io::Result<()> {
         Some(v) => Backend::parse(v, "bad --backend")?,
         None => match parse_env_backend()? {
             Some(b) => b,
-            None => parse_marker_backend()?.unwrap_or(Backend::Vulkan),
+            None => parse_marker_backend()?.unwrap_or_else(Backend::default_for_platform),
         },
     };
 
-    let depth_prepass_marker = std::env::current_exe()
+    // Depth pre-pass defaults to on after Gate 1.1 (+14.5% faster on RDNA2 silicon);
+    // explicit `--depth-prepass off`, `LUDUS_DEPTH_PREPASS=0`, or a `no-depth-prepass`
+    // bundle marker disables it for A/B comparisons.
+    let no_depth_prepass_marker = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("depth-prepass")))
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("no-depth-prepass")))
         .is_some_and(|mark| mark.is_file());
     let depth_prepass = match opts.get("--depth-prepass").copied() {
         Some(v) => parse_cli_switch(v, "bad --depth-prepass")?,
         None => parse_env_switch("LUDUS_DEPTH_PREPASS", "bad LUDUS_DEPTH_PREPASS")?
-            .unwrap_or(depth_prepass_marker),
+            .unwrap_or(!no_depth_prepass_marker),
     };
     let time_parts_requested = match opts.get("--time-parts").copied() {
         Some(v) => parse_cli_switch(v, "bad --time-parts")?,
@@ -555,9 +574,7 @@ fn run_with_device<D: Device>(
     if let Some(dist) = shadow_distance {
         renderer.set_shadow_distance(dist);
     }
-    if depth_prepass {
-        renderer.set_depth_prepass(true);
-    }
+    renderer.set_depth_prepass(depth_prepass);
     let timing = hand_over || time_parts_requested;
     if timing {
         renderer.time_parts();

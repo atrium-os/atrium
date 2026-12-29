@@ -1239,7 +1239,7 @@ impl<D: Device> Renderer<D> {
             finish_stages,
             alpha_stages,
             finish,
-            depth_prepass: false,
+            depth_prepass: true,
             depth_cut_stage: shaders.depth_cut_fragment.to_vec(),
             depth_only_pipelines: None,
             depth_cut_pipelines: None,

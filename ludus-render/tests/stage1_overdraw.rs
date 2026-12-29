@@ -318,7 +318,10 @@ fn rich_overdraw_scene() -> Snapshot {
 fn depth_prepass_matches_forward_across_all_surface_kinds() {
     let _alone = common::alone();
     let mut renderer = make_renderer(WIDTH, HEIGHT);
-    assert!(!renderer.depth_prepass(), "depth pre-pass must default to off");
+    assert!(
+        renderer.depth_prepass(),
+        "depth pre-pass defaults to on after Gate 1.1 (+14.5% silicon)"
+    );
 
     let rich = rich_overdraw_scene();
     // Blended-only scene edge case: depth_prepass=true must skip empty pre-pass cleanly.
@@ -859,19 +862,30 @@ fn worker_cli_and_env_toggle_depth_prepass_and_log_gpu_parts() {
         .fold(0.0f32, f32::max);
     assert!(max_diff <= 1e-4, "worker A/B dump mismatch: max_diff={max_diff}");
 
-    // Case C: env var fallback LUDUS_DEPTH_PREPASS=1 LUDUS_TIME_PARTS=1
+    // Case C: default depth-prepass is on (Gate 1.1 +14.5% silicon), and LUDUS_DEPTH_PREPASS=0 disables it.
+    let (st_def, err_def) = run_worker_case(
+        &dir,
+        mesh_hash,
+        &[],
+        &[("LUDUS_TIME_PARTS", "1")],
+        None,
+        true,
+    );
+    assert!(st_def.success(), "case C default failed:\n{err_def}");
+    assert!(err_def.contains("ludus-worker: depth-prepass: on"), "default depth-prepass should be on:\n{err_def}");
+    assert!(err_def.contains("ludus-worker: parts-us "), "env time-parts ignored:\n{err_def}");
+    assert!(err_def.contains("ludus-worker: gpu-parts-us "), "env gpu-parts-us missing:\n{err_def}");
+
     let (st_c, err_c) = run_worker_case(
         &dir,
         mesh_hash,
         &[],
-        &[("LUDUS_DEPTH_PREPASS", "1"), ("LUDUS_TIME_PARTS", "1")],
+        &[("LUDUS_DEPTH_PREPASS", "0"), ("LUDUS_TIME_PARTS", "1")],
         None,
         true,
     );
-    assert!(st_c.success(), "case C failed:\n{err_c}");
-    assert!(err_c.contains("ludus-worker: depth-prepass: on"), "env depth-prepass ignored:\n{err_c}");
-    assert!(err_c.contains("ludus-worker: parts-us "), "env time-parts ignored:\n{err_c}");
-    assert!(err_c.contains("ludus-worker: gpu-parts-us "), "env gpu-parts-us missing:\n{err_c}");
+    assert!(st_c.success(), "case C env-off failed:\n{err_c}");
+    assert!(err_c.contains("ludus-worker: depth-prepass: off"), "env depth-prepass=0 ignored:\n{err_c}");
 
     // Case D: invalid CLI / env switches must fail loudly.
     for (args, env) in [

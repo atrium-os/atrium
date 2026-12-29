@@ -817,6 +817,7 @@ fn native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler() {
 
     // Baseline without depth pre-pass.
     let mut r_off = Renderer::new(spawn_native_device(W, H), &shaders, 512).unwrap();
+    r_off.set_depth_prepass(false);
     let f_off = r_off.render(&scene).unwrap();
     // Only toon.surface.spv compiled (for Kept::All) — 1 compile.
     assert_eq!(
@@ -1554,13 +1555,29 @@ fn ludus_worker_backend_cli_and_env_selection_and_zero_gpu_fds() {
     assert!(st_ovr.success(), "CLI override to native failed:\n{err_ovr}");
     assert!(err_ovr.contains("ludus-worker: backend: native"), "{err_ovr}");
 
-    // 4. Default (no --backend, no LUDUS_BACKEND) MUST remain vulkan, and --backend vulkan overrides LUDUS_BACKEND=native!
-    // Probe Vulkan unconditionally so a broken/missing ICD fails loudly instead of silently skipping D1.
+    // 4. Post-Gate-1.3 D1 default: FreeBSD/Atrium defaults to native; dev hosts
+    // (Linux/macOS) keep vulkan, and `--backend vulkan` overrides LUDUS_BACKEND=native!
     drop(Vulkan::new(64, 64).expect("a Vulkan adapter"));
-    let (st_def, err_def, _) = drive_worker(&dir, mesh_hash, &[], &[], None, true);
-    assert!(st_def.success(), "default vulkan failed:\n{err_def}");
-    assert!(err_def.contains("ludus-worker: backend: vulkan"), "{err_def}");
-    assert!(!err_def.contains("atrium-native"), "{err_def}");
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let (st_def, err_def, _) = drive_worker(&dir, mesh_hash, &[], &[], None, true);
+        assert!(st_def.success(), "dev-host default vulkan failed:\n{err_def}");
+        assert!(err_def.contains("ludus-worker: backend: vulkan"), "{err_def}");
+        assert!(!err_def.contains("atrium-native"), "{err_def}");
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let (st_def, err_def, _) = drive_worker(
+            &dir,
+            mesh_hash,
+            &[],
+            &[("LUDUS_NATIVE_GPU_SOCK", &sock_str)],
+            None,
+            true,
+        );
+        assert!(st_def.success(), "FreeBSD default native failed:\n{err_def}");
+        assert!(err_def.contains("ludus-worker: backend: native"), "{err_def}");
+    }
 
     let (st_vovr, err_vovr, _) = drive_worker(
         &dir,

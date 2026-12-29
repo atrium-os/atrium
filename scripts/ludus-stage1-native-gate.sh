@@ -1130,7 +1130,7 @@ if "ludus-worker: adapter:" not in stderr or "atrium-native" in stderr:
 print("default=vulkan verified")
 PY
     ); then
-        ok "live ludus-worker default backend remains vulkan ($wdef)"
+        ok "live ludus-worker dev-host default backend stays vulkan ($wdef; FreeBSD Atrium defaults to native)"
     else
         bad "live ludus-worker default backend check failed"
     fi
