@@ -313,7 +313,9 @@ impl Engine {
         }
         // What goes to a file, or opens a panel under the code, shows the code.
         if matches!(a, Act::Open(_) | Act::Tab(_) | Act::Problem(_) | Act::Crash(_) | Act::Frame(_) | Act::Definition | Act::References | Act::Reference(_)
-            | Act::LevelLine(_) | Act::ReplayCrash(_) | Act::Debug | Act::Panel(_) | Act::Task(_) | Act::Run | Act::CycleTab(_)) {
+            | Act::LevelLine(_) | Act::ReplayCrash(_) | Act::Debug | Act::Panel(_) | Act::CycleTab(_))
+            // A level's game is followed in the level's own view, over the panel.
+            || matches!(a, Act::Task(_) | Act::Run) && s.view != Main::Level {
             s.view = Main::Code;
         }
         match a {
@@ -1271,6 +1273,9 @@ impl Engine {
             Did::Undo => self.step_level(false, s),
             Did::Redo => self.step_level(true, s),
             Did::Save => self.save_level(s),
+            Did::Run => {
+                self.act(Act::Run, s);
+            }
         }
     }
 
@@ -4403,7 +4408,10 @@ mod tests {
             argv: vec!["sh".into(), "-c".into(), script.into()],
             cwd: String::new(),
         }];
-        e.act(Act::Task(0), &mut s);
+        // Asked for in the Level view, it is answered there.
+        s.view = Main::Level;
+        e.act(Act::Run, &mut s);
+        assert_eq!((s.view, s.panel, s.panel_open, s.running.is_some()), (Main::Level, Panel::Output, true, true));
         for _ in 0..300 {
             if s.ask.is_some() {
                 break;

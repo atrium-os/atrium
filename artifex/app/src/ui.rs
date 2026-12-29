@@ -570,7 +570,7 @@ pub fn handle_window_key(
     }
 }
 
-/// What a key asks of the Level view: save, undo and redo, as over the
+/// What a key asks of the Level view: save, undo, redo and Run, as over the
 /// picture. While a row is typed in, undo and redo are its field's.
 fn level_key(ev: &Event, typing: bool) -> Option<Act> {
     let Event::Key { kind, key: Key::Char, modifiers, chars } = ev else { return None };
@@ -579,6 +579,7 @@ fn level_key(ev: &Event, typing: bool) -> Option<Act> {
     }
     match chars.to_lowercase().as_str() {
         "s" => Some(Act::LevelSave),
+        "r" => Some(Act::Run),
         "z" if !typing && modifiers.shift => Some(Act::LevelRedo),
         "z" if !typing => Some(Act::LevelUndo),
         "y" if !typing => Some(Act::LevelRedo),
@@ -2278,11 +2279,11 @@ mod tests {
         // The view's own steps by their keys; the field keeps its undo.
         let ctrl = |chars: &str| Event::Key { kind: KeyEventKind::Down, key: Key::Char, modifiers: m(true, false), chars: chars.into() };
         let none = Mutable::with_dirty(0usize, Arc::new(std::sync::atomic::AtomicBool::new(true)));
-        assert!(handle_window_key(&ctrl("s"), &state, &none, &queue) && !handle_window_key(&ctrl("z"), &state, &none, &queue));
+        assert!(handle_window_key(&ctrl("s"), &state, &none, &queue) && handle_window_key(&ctrl("r"), &state, &none, &queue) && !handle_window_key(&ctrl("z"), &state, &none, &queue));
         s.level.as_mut().unwrap().editing = None;
         state.set(s.clone());
         assert!(handle_window_key(&ctrl("z"), &state, &none, &queue) && handle_window_key(&ctrl("y"), &state, &none, &queue));
-        assert_eq!(asked(), [Act::LevelSave, Act::LevelUndo, Act::LevelRedo]);
+        assert_eq!(asked(), [Act::LevelSave, Act::Run, Act::LevelUndo, Act::LevelRedo]);
         s.view = Main::Code;
         state.set(s.clone());
         assert!(!handle_window_key(&ctrl("z"), &state, &none, &queue), "the code's own");

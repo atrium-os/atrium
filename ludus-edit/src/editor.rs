@@ -54,10 +54,11 @@ pub enum Did {
     /// Took another tool by its key.
     Took(Tool),
     /// Asked by its keys for the last change to be undone, or done again,
-    /// or for the level to be saved.
+    /// or for the level to be saved, or its game to be run.
     Undo,
     Redo,
     Save,
+    Run,
 }
 
 /// Which model of the level: by its name, and which of those of that name,
@@ -639,6 +640,7 @@ impl Editor {
                     Z => did.push(Did::Undo),
                     Y => did.push(Did::Redo),
                     S => did.push(Did::Save),
+                    R => did.push(Did::Run),
                     _ => (),
                 },
                 Heard::Key { usage, pressed: true, .. } => match usage {

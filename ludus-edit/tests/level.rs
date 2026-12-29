@@ -415,7 +415,7 @@ fn a_thing_dragged_is_drawn_where_its_level_cooked_again_has_it_and_undone_is_as
     assert_eq!((editor.chosen(), editor.placing("crate-c")), (Some("crate-c"), Some(crate_c)));
     // Ctrl's keys are told, and Ctrl held lets a drag stand anywhere.
     let ctrl = |usage, modifiers| Heard::Key { usage, pressed: true, repeat: false, modifiers };
-    assert_eq!(editor.act(&[ctrl(0x1d, 1), ctrl(0x1d, 3), ctrl(0x1c, 0x10), ctrl(0x16, 1)]).unwrap(), [Did::Undo, Did::Redo, Did::Redo, Did::Save]);
+    assert_eq!(editor.act(&[ctrl(0x1d, 1), ctrl(0x1d, 3), ctrl(0x1c, 0x10), ctrl(0x16, 1), ctrl(0x15, 1)]).unwrap(), [Did::Undo, Did::Redo, Did::Redo, Did::Save, Did::Run]);
     let to = seen(&editor, Vec3::from(crate_c.at) + y * 1.33);
     editor.act(&[button(1, on, true, 1), Heard::Pointer { x: to.x, y: to.y }]).unwrap();
     let free = editor.placing("crate-c").unwrap().at[1];

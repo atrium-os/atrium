@@ -1474,6 +1474,8 @@ POLICY
         says 'lgame=Some\(false\)' 180 || true
         check "Run in Artifex starts the game, which says it can be followed" "1 1 2" \
             "$(said | grep -c 'lgame=Some(false)' || true) $(pgrep -x new-game | wc -l | tr -d ' ') $(pgrep -x ludus-worker | wc -l | tr -d ' ')"
+        # Run's output is put away, so that the panel has its height again.
+        click 1258 514
         still
         keep levelrun
         click 1010 66

@@ -4000,7 +4000,8 @@ saved or not. A text that is no level at that moment sends nothing. What the gam
 keeps is told in the line of status. *Follow the game*, over the picture while the
 game runs, puts each piece where the game has it (`Editor::follow`); nothing
 can be dragged then, and what the text says meanwhile shows once the game is
-left or ends. The game is the person's own code and still a peer: names, counts
+left or ends. Ctrl+R runs the game from the Level view too, in the picture or
+beside it, and the view stays: Run's question and output come up under it. The game is the person's own code and still a peer: names, counts
 and places are checked before they are used (`artifex/app/src/live.rs`).
 
 **Checks.** `ludus/tests/template.rs`: the new project's own rules against a real
