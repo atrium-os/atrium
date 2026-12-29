@@ -562,8 +562,7 @@ impl Cook<'_> {
         let (Some(placing), Some(name)) = (&self.placing, material.name()) else { return };
         let piece = &placing.piece.name;
         let mut said = self.surfaces.all.iter().rev().take_while(|one| one.piece == *piece);
-        // A name the reader would refuse is of no use to it.
-        if name.chars().any(char::is_control) || said.any(|one| one.at == at && one.material == name) {
+        if said.any(|one| one.at == at && one.material == name) {
             return;
         }
         let pbr = material.pbr_metallic_roughness();
@@ -579,7 +578,7 @@ impl Cook<'_> {
             opacity: if material.alpha_mode() == gltf::material::AlphaMode::Opaque { None } else { kept(a) },
             own: staged.map(|staged| staged.own),
         };
-        self.surfaces.all.push(Surface { piece: piece.clone(), material: name.to_owned(), at, file });
+        self.surfaces.tell(Surface { piece: piece.clone(), material: name.to_owned(), at, file });
     }
 
     /// Cook one primitive. Returns its geometry's place in the index, and

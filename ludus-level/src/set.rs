@@ -100,6 +100,7 @@ fn expect(level: &mut toml::Table, of: Of<'_>, path: &[&str], to: Option<toml::V
         Of::View => level.get_mut("view").and_then(toml::Value::as_table_mut),
         Of::Sun => level.get_mut("sun").and_then(toml::Value::as_table_mut),
         Of::Values => level.get_mut("values").and_then(toml::Value::as_table_mut),
+        // No two of a level's pieces and lights share a name.
         Of::Named(name) => level
             .iter_mut()
             .filter(|(kind, _)| matches!(kind.as_str(), "piece" | "light"))
@@ -410,6 +411,25 @@ start = [1, 2.5, 3]
         assert_eq!(added, headed.replace("# all\r\n", "# all\r\nmetallic = 0.5\r\n"));
         assert_eq!(made(headed, Of::Named("a"), &[(&["materials", "m", "roughness"], None)]), headed.replace("roughness = 1 # all\r\n", ""));
         assert_eq!(made(headed, Of::Named("b"), &[(&["scale"], to(3.0))]), format!("{headed}\nscale = 3"));
+    }
+
+    #[test]
+    fn a_key_taken_away_leaves_the_comments_and_the_lines_around_it() {
+        let lines = "format = 1 # one\n# the sky\nsky = [0, 0, 1]\n\n# a crate\n[[piece]]\nname = \"a\" # its name\n\n# where from\nfile = \"f\" # the file\n\
+            # how large\n\n  scale = 2\n\n# red, then\nmaterials.m = { colour = [1, 0, 0], roughness = 1 } # both\n# the last\nat = [0, 0, 1]";
+        for (of, path, gone) in [
+            (Of::Level, &["sky"] as &[&str], "sky = [0, 0, 1]\n"),
+            (Of::Named("a"), &["scale"], "  scale = 2\n"),
+            (Of::Named("a"), &["materials", "m", "colour"], "colour = [1, 0, 0], "),
+            (Of::Named("a"), &["materials", "m", "roughness"], ", roughness = 1"),
+            (Of::Named("a"), &["at"], "at = [0, 0, 1]"),
+        ] {
+            assert_eq!(lines.matches(gone).count(), 1, "{gone}");
+            let left = lines.replace(gone, "");
+            assert_eq!(made(lines, of, &[(path, None)]), left, "{path:?}");
+            let crlf = |text: &str| text.replace('\n', "\r\n");
+            assert_eq!(made(&crlf(lines), of, &[(path, None)]), crlf(&left), "{path:?}");
+        }
     }
 
     #[test]

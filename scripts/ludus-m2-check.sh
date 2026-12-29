@@ -74,6 +74,7 @@ ran "a placing changes its own numbers in a level's text alone, and undone gives
 ran "a key given another value is that key in a level's text alone, however the level is written" "
     a_change_of_a_key_is_that_key_in_the_text_and_no_more
     it_holds_for_other_ways_to_write_a_level
+    a_key_taken_away_leaves_the_comments_and_the_lines_around_it
     what_makes_no_level_is_refused"
 ran "a level whose text says another light, sky or finish is shown as its cook shows it, and undone is as it was" "
     surfaces_read_back_as_written_and_nothing_out_of_range_is_taken

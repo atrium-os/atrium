@@ -1156,8 +1156,8 @@ POLICY
         dev_id=dev.atriumdev.games.org.example.new-game
         check "a new project is Run from its workspace" 1 "$(grep -c "^$dev_id" "$output/newgame-run.txt" || true)"
         find "/var/lib/atrium/apps/$dev_id/assets" -exec ls -ld {} + >"$output/newgame-assets.txt" 2>&1 || true
-        check "its bundle holds the cooked level, byte for byte and nobody's but root's, and nothing half cooked" "same 0" \
-            "$(diff -r new-game/assets "/var/lib/atrium/apps/$dev_id/assets" >"$output/newgame-diff.txt" 2>&1 && echo same) $(find "/var/lib/atrium/apps/$dev_id/assets" \( ! -user root -o -perm +022 \) 2>/dev/null | wc -l | tr -d ' ')"
+        check "its bundle holds the cooked level, byte for byte and nobody's but root's, and nothing half cooked or for an editor alone" "same 0 0" \
+            "$(diff -r -x .surfaces.toml new-game/assets "/var/lib/atrium/apps/$dev_id/assets" >"$output/newgame-diff.txt" 2>&1 && echo same) $(find "/var/lib/atrium/apps/$dev_id/assets" \( ! -user root -o -perm +022 \) 2>/dev/null | wc -l | tr -d ' ') $(find "/var/lib/atrium/apps/$dev_id/assets" -name '.*' 2>/dev/null | wc -l | tr -d ' ')"
         waited=0
         while ! { pgrep -x new-game && pgrep -x ludus-worker; } >/dev/null 2>&1 && [ "$waited" -lt 90 ]; do
             sleep 1

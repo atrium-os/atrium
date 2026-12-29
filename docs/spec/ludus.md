@@ -3935,7 +3935,8 @@ field's.
 `ludus-cook` writes `.surfaces.toml` beside a level's index, with the name of
 each piece's materials, their place in the index and the file's own numbers.
 A bundle leaves dot files out. `ludus_edit::take` reads it like the rest, as
-something the workspace may have written, with every name and number checked.
+something the workspace may have written: every name and number is checked, and
+at most 4096 materials with names of up to 256 bytes are told of.
 
 **The picture.** `Editor::arrange` shows more than placings now: lights,
 sky, sun, first view and finishes, each made of the text as the cook makes them

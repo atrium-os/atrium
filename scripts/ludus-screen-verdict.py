@@ -264,11 +264,13 @@ def level():
     print(f"dragged, the ball is {risen} pixels higher")
     if not 44 < risen < 54:
         return "the ball is not where it was dragged"
-    # Blue where it was red, and nowhere else but where its light falls.
-    painted = [(x - x0, y - y0) for x, y in inside if blue[y][x][2] > 60 and blue[y][x][2] > 2 * max(blue[y][x][:2]) and after[y][x] != blue[y][x]]
-    red = ball(blue, LEVEL)[0]
-    print(f"given another colour, {len(painted)} pixels are blue and {red} are red")
-    if len(painted) < count / 2 or red > count / 10:
+    # Blue where the ball was red; its box, its handles and a glint lie over
+    # some of it.
+    was = [(x, y) for x, y in inside if ball([before[y][x:x + 1]], (0, 0, 1, 1))[0]]
+    painted = sum(b > 60 and b > 2 * max(r, g) for r, g, b in (blue[y][x] for x, y in was))
+    still = sum(b > 60 and b > 2 * max(r, g) for r, g, b in (after[y][x] for x, y in was))
+    print(f"given another colour, {painted} of the ball's {len(was)} pixels are blue; {still} were before")
+    if painted < 0.7 * len(was) or still > 0.2 * len(was):
         return "the ball does not have the colour it was given in the panel"
     if any(after[y][x] != wrong[y][x] for x, y in inside):
         return "undone, the picture is not as it was, or it changed when the level no longer cooked"

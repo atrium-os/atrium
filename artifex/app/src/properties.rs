@@ -76,7 +76,7 @@ impl Entry {
     }
 }
 
-const BODIES: &[&str] = &["File's", "None", "Fixed", "Moving"];
+const BODIES: &[&str] = &["File's", "None", "Fixed", "Moves"];
 const SHAPES: &[&str] = &["Box", "Ball"];
 const FLAG: &[&str] = &["No", "Yes"];
 
