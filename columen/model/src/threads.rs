@@ -736,6 +736,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.left = 0;
         s.whole = 0;
         s.owes = 0;
+        s.turns_owed = 0;
         s.period = None;
         s.ended = 0;
         s.until = None;
