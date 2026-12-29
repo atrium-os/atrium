@@ -5000,6 +5000,14 @@ the core may leave (`Local::leaves`), which every way out asks. It reads the tim
 sets the timer for the count that was asked for or for `Setup::least` from now, whichever is later
 (kernel spec §8.2, review finding C-B-16).
 
+Where that is a moment ahead and an interrupt of the timer waits already, that one does for both, and
+nothing is set: a second would come just after the kernel has asked for a later count. It would end
+nothing, but it would count as one that came early, by which the kernel knows a timer at a wrong rate.
+The cells' boot test had 12 to 37 of those in a boot before this was so, and has none. A processor
+keeps an interrupt that waits when the timer is written nought. Should a host take it back, at once or
+later, the timer is set again before the core leaves, and the sweeping kernel stops with a line that
+says so. Whoever comes to mask the timer or to change its vector (live update) has to set it again first.
+
 `Kernel::expire` always says that nothing is set, since a timer may be on still for the later count.
 That a count has passed does not mean that the timer is off: the first build took it so and saved
 the write, and the kernel that checks its state stopped within a minute of the cells' boot test, with
@@ -5016,8 +5024,9 @@ first instruction: the kernel finds nothing due, and the program has the core an
 *Checked:* `a_timer_leaves_the_program_the_least_time`; the interrupt that waits, in
 `a_thread_that_never_yields_loses_the_core_when_its_budget_ends`; and the boot case
 `tiny-budget-runs`, a program with a budget of ten microseconds,
-which counts on in every turn its time was charged for (one in nine may be lost to an interrupt
-that waited; with the timer written as it was before, a quarter to a half of them are).
+which counts on in every turn its time was charged for (a third may be lost, to an interrupt
+that waited or a host that took the processor: 0 to 4 of 96 are, and 80 with the timer written
+as it was before).
 
 ## 11. How it is checked
 

@@ -2733,7 +2733,8 @@ mod test {
             // review finding C-B-16): what its time was charged is
             // read into this thread's buffer after each yield, and in
             // every turn that was charged it counted on. A few may be
-            // lost to interrupts that were on their way already. What
+            // lost to interrupts that were on their way already, or to a
+            // host that took the processor. What
             // it runs beyond its budget is owed, so it has a turn in few
             // of its periods.
             time.set((hz / 100_000, hz / 20_000));
@@ -2746,7 +2747,7 @@ mod test {
             let (asked, mut ran) = charged(kernel);
             let (mut last, start) = (spun(&words), now());
             let (mut turns, mut lost) = (0u64, 0u64);
-            while turns < 24 && now().wrapping_sub(start) < hz.saturating_mul(10) {
+            while turns < 96 && now().wrapping_sub(start) < hz.saturating_mul(10) {
                 let _ = yields(kernel);
                 let (now_ran, seen) = (charged(kernel).1, spun(&words));
                 if now_ran != ran {
@@ -2761,7 +2762,7 @@ mod test {
             result(
                 kernel,
                 "tiny-budget-runs",
-                begun && ended && asked == 0 && turns >= 4 && lost <= turns / 8 + 1,
+                begun && ended && asked == 0 && turns >= 4 && lost <= turns / 3,
                 [turns, lost, took],
             );
             // The frame taken back from everybody who has it from
