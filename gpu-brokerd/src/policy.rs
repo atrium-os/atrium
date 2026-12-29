@@ -1,0 +1,379 @@
+//! GPU isolation allowlist (`PROVEN_GPUS`), multi-GPU placement policy
+//! (`docs/spec/gpu-placement.md`), per-user Curia GPU policy loading
+//! (`/var/db/atrium/<user>/gpu-policy.toml`), and atomic status output.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use atrium_gpu::amd::{
+    Caps, FEAT_ACCOUNT_PER_JAIL, FEAT_CACHE_ISOLATED, FEAT_RESET_CHARGED, ISA_AMD_RDNA2,
+    ISA_AMD_RDNA4,
+};
+use serde::Deserialize;
+
+use crate::proto::{TargetBudget, ThermalTier};
+
+/// Required capability floor for untrusted app sessions (spec §6.5).
+pub const REQUIRED_ISOLATION_FEATURES: u32 =
+    FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL | FEAT_CACHE_ISOLATED;
+
+/// Maximum per-user `gpu-policy.toml` file size (16 KiB, spec §6.3).
+pub const MAX_POLICY_FILE_BYTES: u64 = 16 * 1024;
+
+/// Isolation-proven GPU architecture allowlist (`(isa_family, isa_revision)`).
+/// Only architectures that have passed the Atrium GPU isolation & recovery
+/// gates are eligible for untrusted app minting; unattested GPUs still permit
+/// compositor-only scanout minting (spec §3.2.2a).
+pub const PROVEN_GPUS: &[(u32, u32)] = &[
+    (ISA_AMD_RDNA2, 0x1036), // Ryzen 7000/9000 gfx1036 iGPU
+    (ISA_AMD_RDNA4, 0x1201), // Radeon AI PRO R9700 gfx1201 dGPU
+];
+
+/// Evaluated device record used by multi-GPU placement.
+#[derive(Debug, Clone)]
+pub struct DevicePolicyInfo {
+    pub gpu_index: u32,
+    pub isa_family: u32,
+    pub isa_revision: u32,
+    pub isa_name: String,
+    pub vram_bytes: u64,
+    pub features: u32,
+    pub proven_isolation: bool,
+    pub is_integrated: bool,
+    pub drives_display: bool,
+    pub sleeping: bool,
+}
+
+impl DevicePolicyInfo {
+    pub fn from_caps(gpu_index: u32, caps: &Caps, drives_display: bool) -> Self {
+        let proven_isolation = is_gpu_proven(caps);
+        let is_integrated = caps.isa_family == ISA_AMD_RDNA2 && caps.vram_bytes <= (2u64 << 30);
+        Self {
+            gpu_index,
+            isa_family: caps.isa_family,
+            isa_revision: caps.isa_revision,
+            isa_name: caps.isa_name.clone(),
+            vram_bytes: caps.vram_bytes,
+            features: caps.features,
+            proven_isolation,
+            is_integrated,
+            drives_display,
+            sleeping: false,
+        }
+    }
+}
+
+/// Returns `true` iff `caps` passes BOTH the required kernel isolation feature
+/// floor AND the `PROVEN_GPUS` allowlist.
+pub fn is_gpu_proven(caps: &Caps) -> bool {
+    if (caps.features & REQUIRED_ISOLATION_FEATURES) != REQUIRED_ISOLATION_FEATURES {
+        return false;
+    }
+    PROVEN_GPUS
+        .iter()
+        .any(|&(fam, rev)| fam == caps.isa_family && rev == caps.isa_revision)
+}
+
+/// App manifest `[gpu] preference` hint (delivered via `Response::Door`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuPreference {
+    Auto,
+    LowPower,
+    HighPerformance,
+}
+
+impl GpuPreference {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("low-power") | Some("low_power") | Some("integrated") => Self::LowPower,
+            Some("high-performance") | Some("high_performance") | Some("discrete") => {
+                Self::HighPerformance
+            }
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Select the single physical GPU index for an app session (`gpu-placement.md` §3).
+/// Returns `None` if no GPU is isolation-proven (caller falls back to CPU executor).
+pub fn choose_app_gpu(
+    devices: &[DevicePolicyInfo],
+    pref: GpuPreference,
+    on_battery: bool,
+    thermal: ThermalTier,
+) -> Option<u32> {
+    let proven: Vec<&DevicePolicyInfo> = devices.iter().filter(|d| d.proven_isolation).collect();
+    if proven.is_empty() {
+        return None;
+    }
+    if proven.len() == 1 {
+        return Some(proven[0].gpu_index);
+    }
+
+    let prefer_igpu = match pref {
+        GpuPreference::LowPower => true,
+        GpuPreference::HighPerformance => thermal >= ThermalTier::Critical,
+        GpuPreference::Auto => on_battery || thermal >= ThermalTier::Throttling,
+    };
+
+    if prefer_igpu {
+        if let Some(d) = proven.iter().find(|d| d.is_integrated && d.drives_display) {
+            return Some(d.gpu_index);
+        }
+        if let Some(d) = proven.iter().find(|d| d.is_integrated) {
+            return Some(d.gpu_index);
+        }
+    } else {
+        if let Some(d) = proven.iter().find(|d| !d.is_integrated && !d.sleeping) {
+            return Some(d.gpu_index);
+        }
+        if let Some(d) = proven.iter().find(|d| !d.is_integrated) {
+            return Some(d.gpu_index);
+        }
+    }
+    proven
+        .iter()
+        .find(|d| d.drives_display)
+        .or_else(|| proven.first())
+        .map(|d| d.gpu_index)
+}
+
+/// Curia per-user GPU smoothness & quality policy (`/var/db/atrium/<user>/gpu-policy.toml`).
+#[derive(Debug, Clone, Deserialize)]
+struct RawGpuPolicy {
+    #[serde(default)]
+    target_smoothness: Option<String>,
+    #[serde(default)]
+    quality_bias: Option<String>,
+}
+
+/// Validate a single path component username (`[a-zA-Z0-9._-]`, never `.` or `..`).
+pub fn is_valid_username(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && user != "."
+        && user != ".."
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Read `/var/db/atrium/<user>/gpu-policy.toml` using `O_NOFOLLOW`, `is_file()`,
+/// and `<= 16 KiB` size bound. Missing or malformed files safely default to
+/// `(Match Display / VRR = 0 us, Balanced = 1)` per spec §6.3.
+pub fn load_user_target_budget(
+    db_root: &Path,
+    username: &str,
+    thermal: ThermalTier,
+) -> TargetBudget {
+    let default = TargetBudget {
+        target_frame_us: 0,
+        quality_bias: 1,
+        thermal_headroom_tier: thermal as u8,
+    };
+    if !is_valid_username(username) {
+        return default;
+    }
+    let path = db_root.join(username).join("gpu-policy.toml");
+    let Ok(bytes) = read_regular_nofollow(&path, MAX_POLICY_FILE_BYTES) else {
+        return default;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return default;
+    };
+    let Ok(raw) = toml::from_str::<RawGpuPolicy>(text) else {
+        return default;
+    };
+    let target_frame_us = match raw.target_smoothness.as_deref().map(str::trim) {
+        Some("60") => 16_667,
+        Some("120") => 8_333,
+        Some("battery") | Some("Battery") => 33_333,
+        _ => 0, // Match Display / VRR
+    };
+    let quality_bias = match raw.quality_bias.as_deref().map(str::trim) {
+        Some("fidelity") | Some("Fidelity") => 0,
+        Some("balanced") | Some("Balanced") => 1,
+        Some("responsive") | Some("Responsive") => 2,
+        Some("fixed") | Some("Fixed") => 3,
+        _ => 1,
+    };
+    TargetBudget {
+        target_frame_us,
+        quality_bias,
+        thermal_headroom_tier: thermal as u8,
+    }
+}
+
+fn read_regular_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: `c_path` is NUL-terminated; `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`
+    // refuses symlinks on the final path component and never leaks across exec.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid newly opened descriptor owned by this scope.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "policy file not a bounded regular file",
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "policy file grew past 16 KiB limit",
+        ));
+    }
+    Ok(buf)
+}
+
+/// Atomically publish `/var/run/atrium/gpu-broker-status/drawing` (`0644`, spec §6.5).
+pub fn write_drawing_status(status_dir: &Path, summary: &str) -> io::Result<()> {
+    let tmp = status_dir.join(".drawing.tmp");
+    let dst = status_dir.join("drawing");
+    fs::write(&tmp, summary.as_bytes())?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+    fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_caps(family: u32, rev: u32, features: u32, vram: u64) -> Caps {
+        Caps {
+            isa_family: family,
+            isa_revision: rev,
+            isa_name: if family == ISA_AMD_RDNA4 {
+                "gfx1201".into()
+            } else {
+                "gfx1036".into()
+            },
+            features,
+            vram_bytes: vram,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn proven_gpus_enforces_isolation_floor_and_allowlist() {
+        let good_rdna2 = mk_caps(ISA_AMD_RDNA2, 0x1036, REQUIRED_ISOLATION_FEATURES, 512 << 20);
+        assert!(is_gpu_proven(&good_rdna2));
+
+        let good_rdna4 = mk_caps(ISA_AMD_RDNA4, 0x1201, REQUIRED_ISOLATION_FEATURES, 32 << 30);
+        assert!(is_gpu_proven(&good_rdna4));
+
+        // Missing FEAT_CACHE_ISOLATED fails closed.
+        let unisolated = mk_caps(
+            ISA_AMD_RDNA2,
+            0x1036,
+            FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL,
+            512 << 20,
+        );
+        assert!(!is_gpu_proven(&unisolated));
+
+        // Unknown ISA revision fails closed.
+        let unknown = mk_caps(ISA_AMD_RDNA4, 0x9999, REQUIRED_ISOLATION_FEATURES, 8 << 30);
+        assert!(!is_gpu_proven(&unknown));
+    }
+
+    #[test]
+    fn multi_gpu_placement_respects_preference_battery_and_thermal() {
+        let igpu = DevicePolicyInfo::from_caps(
+            0,
+            &mk_caps(ISA_AMD_RDNA2, 0x1036, REQUIRED_ISOLATION_FEATURES, 512 << 20),
+            true,
+        );
+        let dgpu = DevicePolicyInfo::from_caps(
+            1,
+            &mk_caps(ISA_AMD_RDNA4, 0x1201, REQUIRED_ISOLATION_FEATURES, 32 << 30),
+            false,
+        );
+        let devs = [igpu, dgpu];
+
+        assert_eq!(
+            choose_app_gpu(&devs, GpuPreference::HighPerformance, false, ThermalTier::Nominal),
+            Some(1)
+        );
+        assert_eq!(
+            choose_app_gpu(&devs, GpuPreference::LowPower, false, ThermalTier::Nominal),
+            Some(0)
+        );
+        assert_eq!(
+            choose_app_gpu(&devs, GpuPreference::Auto, true, ThermalTier::Nominal),
+            Some(0)
+        );
+        assert_eq!(
+            choose_app_gpu(&devs, GpuPreference::Auto, false, ThermalTier::Throttling),
+            Some(0)
+        );
+        assert_eq!(
+            choose_app_gpu(&devs, GpuPreference::HighPerformance, false, ThermalTier::Critical),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn per_user_policy_rejects_symlinks_traversal_and_oversized_files() {
+        let base = std::env::temp_dir().join(format!("gpu-brokerd-pol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let user_dir = base.join("alice");
+        fs::create_dir_all(&user_dir).expect("mkdir");
+        fs::write(
+            user_dir.join("gpu-policy.toml"),
+            "target_smoothness = \"120\"\nquality_bias = \"responsive\"\n",
+        )
+        .expect("write");
+
+        let b = load_user_target_budget(&base, "alice", ThermalTier::Warm);
+        assert_eq!(b.target_frame_us, 8_333);
+        assert_eq!(b.quality_bias, 2);
+        assert_eq!(b.thermal_headroom_tier, ThermalTier::Warm as u8);
+
+        // Path traversal rejected -> default.
+        let bad = load_user_target_budget(&base, "../alice", ThermalTier::Nominal);
+        assert_eq!(bad.target_frame_us, 0);
+        assert_eq!(bad.quality_bias, 1);
+
+        // Symlink rejected -> default.
+        let bob_dir = base.join("bob");
+        fs::create_dir_all(&bob_dir).expect("mkdir bob");
+        std::os::unix::fs::symlink(
+            user_dir.join("gpu-policy.toml"),
+            bob_dir.join("gpu-policy.toml"),
+        )
+        .expect("symlink");
+        let sym = load_user_target_budget(&base, "bob", ThermalTier::Nominal);
+        assert_eq!(sym.target_frame_us, 0);
+        assert_eq!(sym.quality_bias, 1);
+
+        // Oversized (> 16 KiB) rejected -> default.
+        let carol_dir = base.join("carol");
+        fs::create_dir_all(&carol_dir).expect("mkdir carol");
+        let huge = "a".repeat((MAX_POLICY_FILE_BYTES as usize) + 16);
+        fs::write(carol_dir.join("gpu-policy.toml"), huge).expect("write huge");
+        let over = load_user_target_budget(&base, "carol", ThermalTier::Nominal);
+        assert_eq!(over.target_frame_us, 0);
+        assert_eq!(over.quality_bias, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
