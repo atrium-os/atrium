@@ -1,9 +1,9 @@
 # `gpu-brokerd` — Standalone GPU Control-Plane & Federation Broker (Stage 2a)
 
-> **Status:** Proposed specification (2026-12-29, Stage 2a — ready for adversarial review and sign-off).
+> **Status:** Proposed specification — **Rev. 3** (2026-12-29; adversarial review + re-review findings **B1–B5, H1–H6, M1–M4, L1–L2, R2-H1, R2-M1** all closed; **Ready for sign-off**).
 > **Decision lineage:** Implements Decision **D5** of [`docs/design/native-graphics-compute-stack.md`](../design/native-graphics-compute-stack.md) §2.1 & §7. Prerequisite **Stage 1.3** cleared on AMD RDNA2 silicon (`gfx1036`, `0ba4c75` / `d9cb4df`, `8/8 PASS`, native ratio `0.2785×`).
 > **Normative companions:** [`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) (§4.1, §7, §10), [`gpu-security-model.md`](gpu-security-model.md), [`gpu-placement.md`](gpu-placement.md), [`game-mode.md`](game-mode.md) (§2, §6, §8), [`atrium-memory-pressure.md`](atrium-memory-pressure.md), [`atrium-power-posture.md`](atrium-power-posture.md), [`gpu-power-management.md`](gpu-power-management.md), [`gpu-arbitration.md`](gpu-arbitration.md), [`fresco-recovery.md`](fresco-recovery.md).
-> **Implementation guard:** Do not create `gpu-brokerd/` or change `etc/services.d/` / `etc/jaild.policy.toml` / kernel control-node leases until this spec passes adversarial review and explicit sign-off.
+> **Implementation guard:** Do not create `gpu-brokerd/` or change `etc/services.d/` / `etc/jaild.policy.toml` / kernel control-node leases until Shankar signs off on this spec.
 
 ---
 
@@ -11,24 +11,24 @@
 
 ### 1.1 Why a single standalone broker
 
-Today GPU control authority is split awkwardly across two daemons:
+Today GPU control authority is split across two daemons:
 
-- [`frescod`](../../frescod/etc/services.d/40-atrium-frescod.toml) (`40-atrium-frescod.toml`, uid `65010` `_frescod`, devfs ruleset `23`) opens `/dev/atrium-gpu0` directly alongside `/dev/atrium-display0`, rendering desktop surfaces and (in [`game-mode.md`](game-mode.md) §6) acting as the target for GPU queue scheduling, eviction, and responsiveness leases.
-- [`aqueduct-gpu-host --transport broker`](../../aqueduct-gpu-host/etc/services.d/45-atrium-aqueduct-gpu.toml) (`45-atrium-aqueduct-gpu.toml`, uid `65014` `_aqueduct-gpu`, devfs ruleset `38`) holds `/dev/atrium-gpu0ctl`, mints per-app `device_fd`s for jailed executors (`org.atrium.aqueduct.gpu-native`, `org.atrium.aqueduct.gpu-direct`) and one-shot shader compilers (`org.atrium.shader-compile`), and lives inside the same binary that also contains the CPU/Vulkan executor code.
+- [`frescod`](../../frescod/etc/services.d/40-atrium-frescod.toml) (`40-atrium-frescod.toml`, uid `65010` `_frescod`, devfs ruleset `23`) opens `/dev/atrium-gpu0`, **`/dev/atrium-gpu0sched`**, and `/dev/atrium-display0` directly (`etc/atrium.devfs.rules:54-62`), rendering desktop surfaces, handling F6 contexts (`frescod/src/gpu_app.rs`), and driving Phase 3 Game Mode GPU arbitration (`SCHED_V2`, `RESP_LEASE`, `VRAM_EVICT` in `frescod/src/game_mode.rs`).
+- [`aqueduct-gpu-host --transport broker`](../../aqueduct-gpu-host/etc/services.d/45-atrium-aqueduct-gpu.toml) (`45-atrium-aqueduct-gpu.toml`, uid `65014` `_aqueduct-gpu`, devfs ruleset `38`) holds `/dev/atrium-gpu0ctl`, mints per-app `device_fd`s for jailed executors (`org.atrium.aqueduct.gpu-native`, `org.atrium.aqueduct.gpu-direct`) and one-shot shader compilers (`org.atrium.shader-compile`), and lives inside the same binary that also carries the CPU/Vulkan executor code.
 
 With Stage 1.3 proven on silicon and Atrium moving to the clean-room native stack as its primary 3D/compute path, splitting control authority between a display compositor (`frescod`) and a legacy Vulkan-era host binary (`aqueduct-gpu-host`) creates three concrete problems:
 
-1. **Blast radius:** `frescod` parses window protocols, input routing, surface lifecycles, and display commits; giving it cross-app GPU control (`SCHED`, `SET_QUOTA`, `VRAM_EVICT`, `POWERGATE`) violates single-responsibility isolation.
+1. **Blast radius:** `frescod` parses window protocols, input routing, surface lifecycles, and display commits; giving it `/dev/atrium-gpu0sched` and cross-app GPU control (`SCHED_V2`, `RESP_LEASE`, `VRAM_EVICT`) violates single-responsibility isolation.
 2. **Split brain:** GPU placement ([`gpu-placement.md`](gpu-placement.md)), `moderamend` Focus Leases ([`game-mode.md`](game-mode.md)), `memfed`/`memoryd` memory federation ([`atrium-memory-pressure.md`](atrium-memory-pressure.md)), and `opifexd` background AOT shader builds cannot coordinate cleanly when two unrelated daemons hold different halves of GPU authority.
 3. **Hostile attack surface in the control binary:** `aqueduct-gpu-host` links Vulkan/CPU executor dependencies that have no business living in the address space holding `/dev/atrium-gpu*ctl`.
 
-**`gpu-brokerd`** replaces both halves of GPU control authority with **one minimal, non-root, jailed Rust daemon** (`atrium-gpu-broker`, binary `/usr/local/bin/atrium-gpu-brokerd`).
+**`gpu-brokerd`** replaces both halves of GPU control authority (and retires `/dev/atrium-gpuNsched`) with **one minimal, non-root, jailed Rust daemon** (`atrium-gpu-broker`, binary `/usr/local/bin/atrium-gpu-brokerd`).
 
 ### 1.2 Hard Non-Goals (What `gpu-brokerd` NEVER Does)
 
 - **Zero rendering, zero shaders, zero GPU submission:** `gpu-brokerd` never creates a GPU VM, never allocates or maps a client BO, never compiles SPIR-V/GIR/ISA, never links `atrium-rdna4-compiler`, `atrium-rdna4-cmd`, or `ludus-render`, and never opens `/dev/atrium-display*`.
 - **Zero app payload parsing:** On app doors, `gpu-brokerd` peeks at most **4 bytes** (`MSG_PEEK | MSG_DONTWAIT`, never consuming them) to route between `AGNP` (native executor), `ASCC` (one-shot shader compiler), and Aqueduct (Road 2 compat / CPU fallback). Every protocol byte is parsed inside the per-app worker jail.
-- **Zero display modesetting or scanout:** `/dev/atrium-display*` stays exclusively with `frescod` (devfs ruleset `23`, kernel display lease).
+- **Zero display modesetting or scanout:** `/dev/atrium-display*` (and `/dev/atrium-bootfb0` emergency fallback) stays exclusively with `frescod` (devfs ruleset `23`, kernel display lease).
 - **Zero `PRIV_DRIVER` / root privileges:** `gpu-brokerd` runs strictly non-root inside its own jail with `children_max = 0`, no network, no access to user files or `arcad` secrets, and no direct `rctl(4)`/`pf(4)` access.
 - **Zero coupled cross-layer control loops:** Per [`energy-policy.md`](energy-policy.md) and [`game-mode.md`](game-mode.md) §6.4, `gpu-brokerd` forwards slow, one-directional policy leases (`FocusLease`, memory pressure watermarks, power posture) to the kernel driver's `cdevpriv` leases; it never runs a userspace SMU clock/frame-time feedback loop.
 
@@ -38,12 +38,12 @@ Every peer connecting to `gpu-brokerd` — app jails, worker jails, even a compr
 
 | Compromised component | Must NOT be able to achieve | Enforced by |
 |---|---|---|
-| **App jail** | Open `/dev/atrium-gpu*`, read/write another app's shader cache, forge `jail_id`/`uid`, exhaust GPU queues/VRAM, spawn unbounded compile workers, impersonate `frescod` or `moderamend`. | Per-jail `portcullis-doors`, `LOCAL_PEERCRED` match against door metadata, per-uid worker & compile caps, kernel `CLIENT_OPEN` quota + reset-ban accounting, separate non-`/atrium/sockets/` control sockets. |
-| **Native executor jail (`_aqueduct-gpu-app`)** | Mint clients, change quotas/priorities, touch `/dev/atrium-gpu*ctl`, run unattested shader ISA, read another persona/app's cache. | Zero `/dev` GPU nodes; receives only a minted `device_fd` (`control_fd` is never passable); kernel rejects control ioctls on client fds with `EPERM`; executor-only `0700` dirfd passed post-attach via `jaild` `extra_dir_passes`; sealed per-boot HMAC-SHA256 key verifies every compiled `.bin`. |
+| **App jail** | Open `/dev/atrium-gpu*`, read/write another app's or persona's shader cache, forge `jail_id`/`uid`, exhaust GPU queues/VRAM, spawn unbounded compile workers, impersonate `frescod` or `moderamend`. | Per-jail `portcullis-doors`, `LOCAL_PEERCRED` match against door metadata, per-uid worker & compile caps, kernel `CLIENT_OPEN` quota + reset-ban accounting, separate non-`/atrium/sockets/` control sockets. |
+| **Native executor jail (`_aqueduct-gpu-app`, uid `65015`)** | Mint clients, change quotas/priorities, touch `/dev/atrium-gpu*ctl`, run unattested wire shaders, traverse out of its leaf cache dir into sibling apps/personas. | Zero `/dev` GPU nodes; receives only a minted `device_fd` (control ioctls fail with `EPERM` on client fds); cache root is `0700` (`65014:65014`) while only the app's own `02770` (`65014:65014`) leaf dirfd is passed post-attach via `jaild` `extra_dir_passes`; sealed per-boot HMAC-SHA256 key verifies every wire `ShaderRef::Compiled` before execution or caching. |
 | **One-shot shader compiler (`org.atrium.shader-compile`)** | Touch any GPU fd, write/read shader cache, exfiltrate source over network, persist across compiles. | Spawned with `0` GPU fds, `0` cache dirfds, no network, tight `rctl` CPU/RAM/wall-clock caps; holds only the client socket and read-only sealed HMAC `memfd`. |
-| **Compromised `frescod`** | Issue `CLIENT_OPEN`, `SET_QUOTA`, `SCHED`, `VRAM_EVICT`, or `POWERGATE` against any app; open `/dev/atrium-gpu*ctl` or raw `/dev/atrium-gpu*`. | `atrium_display=23` unhides **only** `/dev/atrium-display*` (no `/dev/atrium-gpu*`); `frescod` receives only its own minted compositor `device_fd` from `gpu-brokerd`. |
-| **Compromised `gpu-brokerd`** | Grant `CRITICAL` compositor GPU priority to an arbitrary app; hijack `/dev/atrium-display*`; read user data or `arcad` secrets; disable hardware thermal/PPT limits; crash the kernel. | Kernel `compositor_lease` (§4) refuses `CRITICAL` queue creation outside `atrium-frescod:65010`; `display.N.lease` blocks display open; jail rootfs contains zero user/Arca paths; kernel enforces all thermal/PPT/ioctl bounds (§10.5 of ABI v2). |
-| **Compromised `moderamend`** | Suppress critical system alerts, starve `frescod` (`CRITICAL`) or Tier S1 daemons, lock GPU clocks permanently, exceed hardware thermal limits. | `gpu-brokerd` clamps every lease field to hard invariants, never lowers `frescod` below `CRITICAL`, binds all overrides to socket `EOF` + `5–10 s` TTL, and kernel `cdevpriv` leases auto-revert on close/expiry. |
+| **Compromised `frescod`** | Issue `CLIENT_OPEN`, `SET_QUOTA`, `SCHED_JAIL`, `RESP_LEASE`, or `VRAM_EVICT` against any app; open `/dev/atrium-gpu*ctl`, `/dev/atrium-gpu*sched`, or raw `/dev/atrium-gpu*`. | `atrium_display=23` unhides **only** `/dev/atrium-display*` (and `/dev/atrium-bootfb0` fallback); **both** `atrium-gpu0` and `atrium-gpu0sched` are removed and `/dev/atrium-gpuNsched` is retired; `frescod` receives only its own minted compositor `device_fd` from `gpu-brokerd`. |
+| **Compromised `gpu-brokerd`** | Grant `CRITICAL` compositor GPU priority to an arbitrary app; hijack `/dev/atrium-display*`; read user data or `arcad` secrets; disable hardware thermal/PPT limits; crash the kernel. | Kernel `compositor_lease` (§4) refuses `CRITICAL` queue creation/submit outside `atrium-frescod:65010`; `display.N.lease` blocks display open; jail rootfs contains zero user/Arca paths; kernel enforces all thermal/PPT/ioctl bounds (§10.5 of ABI v2). |
+| **Compromised `moderamend`** | Suppress critical system alerts, starve `frescod` (`CRITICAL`) or Tier S1 daemons, lock GPU clocks permanently, exceed hardware thermal limits. | `gpu-brokerd` clamps every lease field to hard invariants, never lowers `frescod` below `CRITICAL`, binds all overrides to socket `EOF` + `5–10 s` kernel `cdevpriv` TTL, and kernel auto-reverts on close/expiry. |
 
 ---
 
@@ -53,56 +53,110 @@ Every peer connecting to `gpu-brokerd` — app jails, worker jails, even a compr
 
 | Property | Value | Notes |
 |---|---|---|
-| Service manifest | `/etc/atrium/services.d/39-atrium-gpu-brokerd.toml` | Replaces `45-atrium-aqueduct-gpu.toml`; numbered `39` so it starts **before** `40-atrium-frescod.toml` (§3). |
+| Service manifest | `/etc/atrium/services.d/34-atrium-gpu-brokerd.toml` | Replaces `45-atrium-aqueduct-gpu.toml` (`39-` is already `opifex-sheetd`; `34-` launches before `35-lyrad` and `40-frescod` within `class = "login"`). Startup racing is eliminated by supervisor pre-bound `[[sockets]]` + bounded `frescod` retry/BootFb fallback — **deliberately NO hard `after = ["atrium-gpu-broker"]`** on `frescod` so a broker boot failure never puts `frescod` into `State::Held` (§3). |
 | Boot class | `class = "login"` | Same boot class as `frescod` (`fast-boot.md` §6.3) so login graphics can mint a compositor fd immediately. |
-| Jail name | `atrium-gpu-broker` | Pinned in `etc/jaild.policy.toml`. |
+| Jail name | `atrium-gpu-broker` | Pinned in `etc/jaild.policy.toml` and `portcullis/portcullis-doors/src/lib.rs` `SERVICES` (migrated atomically with `passwd` and `scripts/aqueduct-gpu-bundle.sh`). |
 | Binary | `/usr/local/bin/atrium-gpu-brokerd` | Pure-Rust, zero Vulkan/compiler/renderer dependencies. |
-| UID / GID | `65014` (`_gpu-broker`, retaining `_aqueduct-gpu` alias during migration) | Preserves existing uid `65014` in `etc/jaild.policy.toml` `allowed_system_uids` and existing `/var/cache/shaders` ownership. |
+| UID / GID | `65014` (`_gpu-broker`, migrated atomically from `_aqueduct-gpu` on uid `65014`) | Preserves existing uid/gid `65014` in `etc/jaild.policy.toml`, `_aqueduct-gpu-app` (`65015`) group `65014` membership, and `/var/lib/atrium/storage/jails/atrium-gpu-broker/shader-cache` ownership. |
 | `children_max` | `0` | Never spawns nested jails directly; all worker jails are launched via `portcullisd` `ExecInstance`. |
-| Devfs ruleset | `38` (`atrium_gpu_broker`) | Unhides **only** `atrium-gpu[0-9]*ctl` (`mode 0600 user 65014`) + baseline (`null`, `zero`, `random`, `urandom`, `fd/*`). **Never** unhides `/dev/atrium-gpu[0-9]*` client nodes or `/dev/atrium-display*`. |
-| Kernel lease | `dev.atrium_gpu.<unit>.broker_lease = "atrium-gpu-broker:65014"` | Written by `jaild` before starting the jail (exact analog of `dev.atrium_gpu_amd_display.N.lease`, unwritable from any jail). See §2.3 & §4. |
-| `rctl` ceiling | `memoryuse = 64M`, `pcpu = 50`, `openfiles = 512` | Minimal control-plane footprint; bounded FD table prevents FD-exhaustion DoS. |
+| `capabilities` | `instance_snapshot = true` | Grants read-only `InstanceSnapshot` + `ServiceSnapshot` lookup on `portcullisd` (§2.2, §4.2). |
+| Devfs ruleset | `38` (`atrium_gpu_broker`) | Unhides **only** `atrium-gpu[0-9]*ctl` (`mode 0600 user 65014`) + baseline (`null`, `zero`, `random`, `urandom`, `fd/*`). **Never** unhides `/dev/atrium-gpu[0-9]*` client nodes, `/dev/atrium-gpu[0-9]*sched`, or `/dev/atrium-display*`. |
+| Kernel lease (pin `38`) | `dev.atrium_gpu_amd.{0..3}.broker_lease`, `dev.atrium_gpu_amd_rdna2.{0..3}.broker_lease` | Written by `jaild` as `"atrium-gpu-broker:65014"` before starting the jail (`jaild` skips OIDs for unloaded drivers cleanly). Note: `compositor_lease` is pinned on ruleset **`23`** (`atrium-frescod:65010`), NOT ruleset `38` (§2.3, §4.2). |
+| `rctl` ceiling | `memoryuse = 64M`, `pcpu = 50` (and `GPU_MAX_DOORS = 256` inside the broker) | Minimal control-plane footprint; bounded door cap (`256`, below default FD limits and `portcullis-doors::MAX_DOORS = 1024`) prevents FD-exhaustion DoS. |
+| Host `rw_paths` (`etc/jaild.policy.toml`) | `/var/run/atrium/gpu-broker-compositor`, `/var/run/atrium/gpu-broker-ctl`, `/var/run/atrium/gpu-broker-status`, `/var/lib/atrium/storage/jails/atrium-gpu-broker/shader-cache` | Plus `ro_nullfs` mount of `/var/db/atrium` (validated per-user Curia GPU policy files only, §6.3) and `/atrium/sockets/portcullis.sock`. |
 
 ### 2.2 Separated Control & Client Sockets
 
-Following Atrium's least-privilege socket segregation rule (identical to `moderamend` in [`game-mode.md`](game-mode.md) §2.1), privileged endpoints **never** live inside the shared `/atrium/sockets/` directory:
+Following Atrium's least-privilege socket segregation rule (identical to `moderamend` in [`game-mode.md`](game-mode.md) §2.1), privileged endpoints **never** live inside `/atrium/sockets/` and are pre-bound by the `portcullisd` supervisor (`[[sockets]]`) so peers never race broker startup:
 
 | Socket path | Mounted in | Owner / Mode | Peer authentication | Purpose |
 |---|---|---|---|---|
-| Per-app `portcullis-doors` (`DOOR_ADD` over `portcullisd` control channel) | Individual app jail (`/atrium/sockets/gpu-door.sock`, compat symlink `/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock`) | Per-app door created by `portcullisd` | `LOCAL_PEERCRED` uid == door's authoritative `uid`; `jail_id`/`jail_gen`/`owner_uid`/`preference` supplied solely by `portcullisd` | App GPU sessions (`AGNP` native executor, `ASCC` one-shot shader compile, Aqueduct Road 2 compat). |
-| `/var/run/atrium/gpu-broker-compositor/compositor.sock` | **`atrium-frescod` ONLY** | `65014:65014`, `0666` inside `_gpu-broker`-owned dir mounted solely in `atrium-frescod` | `LOCAL_PEERCRED` `uid == 65010` + `portcullisd` `InstanceSnapshot` verifies `(jail_name == "atrium-frescod", jail_gen)` + kernel `compositor_lease` (§4) | Mints `frescod`'s compositor `device_fd` (`ATRIUM_GPU_CLIENT_COMPOSITOR`), reports display-reset/GPU-lost notices, exchanges scanout/placement topology. |
-| `/var/run/atrium/gpu-broker-ctl/moderamen.sock` | **`atrium-moderamend` ONLY** | `65014:65014`, `0666` inside dir mounted solely in `atrium-moderamend` | `LOCAL_PEERCRED` `uid == 65059` (`_moderamen`) + `InstanceSnapshot` `jail_name == "atrium-moderamend"` | One-way `FocusLease` directives (Tier U0/U1/U2 GPU priority, CWSR suspend of occluded U2, GPU responsiveness lease, compile concurrency cap). |
-| `/var/run/atrium/gpu-broker-ctl/memfed.sock` | **`atrium-memfed` and `atrium-memoryd` ONLY** | `65014:65014`, `0666` inside dir mounted solely in `atrium-memfed` & `atrium-memoryd` | `LOCAL_PEERCRED` `uid ∈ {50091 (_memfed), _memoryd}` + `InstanceSnapshot` | Reports per-jail GPU `system_bytes` (APU/GTT) & `vram_bytes` usage; accepts bounded `TRIM` / `VRAM_EVICT` pressure directives (§6.2). |
+| Per-app `portcullis-doors` (`/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock` inside each app jail's ro nullfs door mount) | Individual app jail (door created by `portcullisd` under `/var/run/atrium-doors/aqueduct-gpu/<jail>/`) | Per-app door created by `portcullisd` | `LOCAL_PEERCRED` `euid == door.uid`; authoritative `(jid, jail_gen, uid, owner_uid, gpu_preference)` delivered solely by `portcullisd` `Request::Doors` stream | App GPU sessions (`AGNP` native executor, `ASCC` one-shot shader compile, Aqueduct Road 2 compat). Preserves existing `/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock` client path with zero cross-mount symlink issues. |
+| `/var/run/atrium/gpu-broker-compositor/compositor.sock` | **`atrium-frescod` ONLY** | `65014:65014`, `0666` inside `_gpu-broker`-owned dir mounted solely in `atrium-frescod` | `LOCAL_PEERCRED` `euid == 65010` (`_frescod`) + `portcullisd` `ServiceSnapshot` verifies live `(jail_name == "atrium-frescod", jid, jail_gen)` + kernel `compositor_lease` (§4) | Mints `frescod`'s compositor `device_fd` (`ATRIUM_GPU_CLIENT_COMPOSITOR`), reports display-reset/GPU-lost notices, exchanges scanout/placement topology. |
+| `/var/run/atrium/gpu-broker-ctl/moderamen.sock` | **`atrium-moderamend` ONLY** | `65014:65014`, `0666` inside dir mounted solely in `atrium-moderamend` | `LOCAL_PEERCRED` `euid == 65059` (`_moderamen`) + `ServiceSnapshot` verifies `jail_name == "atrium-moderamend"` | One-way `FocusLease` directives (Tier U0/U1/U2 GPU priority/weights, CWSR suspend of occluded U2, GPU responsiveness lease, compile concurrency cap). |
+| `/var/run/atrium/gpu-broker-ctl/memfed.sock` | **`atrium-memfed` and `atrium-memoryd` ONLY** | `65014:65014`, `0666` inside dir mounted solely in `atrium-memfed` & `atrium-memoryd` | `LOCAL_PEERCRED` `euid ∈ {50091 (_memfed), 50090 (_memoryd)}` + `ServiceSnapshot` verifies `jail_name ∈ {"atrium-memfed", "atrium-memoryd"}` | Reports per-jail GPU `system_bytes` (APU/GTT) & `vram_bytes` usage; accepts bounded `SET_QUOTA(system_bytes)` / `TRIM` / `VRAM_EVICT` pressure directives (§6.2). |
 | `/var/run/atrium/gpu-broker-status/status.sock` | Read-only status consumers (`opifexd`, `curiad`, `forum-bar`, `artifex`) | `65014:65014`, `0666` | Read-only; returns non-sensitive aggregate state (no per-app internals across users) | Reports active GPU placement summary, thermal/budget state, and `compile_paused` signal for `opifexd` (§6.4). |
 
-### 2.3 Kernel Control-Node Lease (`broker_lease`) — Eliminating `PRIV_DRIVER` from the Broker
+### 2.3 Kernel Control-Node Lease (`broker_lease`) & Required ABI Additions
 
-[`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §4.1 already established that the non-root uid opening `/dev/atrium-gpu0ctl` may invoke `CLIENT_OPEN` without `PRIV_DRIVER`, while `SET_QUOTA`, `QUERY_USAGE`, `SCHED`, and `POWERGATE` still check `PRIV_DRIVER`. Under `gpu-brokerd` (non-root uid `65014`), we close that gap cleanly using the exact same kernel-lease pattern proven for `/dev/atrium-display0`:
+[`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §4.1 allows the non-root broker uid opening `/dev/atrium-gpu0ctl` to invoke `CLIENT_OPEN`, while `SET_QUOTA`, `QUERY_USAGE`, `SCHED`, and `POWERGATE` currently check `PRIV_DRIVER` (and on RDNA2 `atrium-gpu-amd/rdna2/fe/ioctl.rs:197-205`, those control ioctls currently return `EOPNOTSUPP`). Meanwhile, `/dev/atrium-gpu0sched` (`atrium-gpu-amd/module.c:458-468`) exposes `SCHED_V2`/`RESP_LEASE`/`VRAM_EVICT` to `frescod` without `PRIV_DRIVER`.
 
-1. Before launching `atrium-gpu-broker`, `jaild` (host root, jid 0) writes the host-only sysctl:
-   ```text
-   dev.atrium_gpu.<unit>.broker_lease = "atrium-gpu-broker:65014"
-   ```
-   (For existing `atrium-gpu-amd` / `atrium_gpu_amd_rdna2`, exposed under the driver's sysctl tree and pinned in `etc/jaild.policy.toml` `leases = [...]` alongside `id = 38`.)
-2. On `open("/dev/atrium-gpu<N>ctl", O_RDWR)` **and** on every control ioctl (`CLIENT_OPEN`, `SET_QUOTA`, `QUERY_USAGE`, `SCHED`, `VRAM_EVICT`, `RESPONSIVENESS_LEASE`), the kernel verifies:
-   - `td->td_ucred->cr_prison->pr_name == lease.jail_name` **and** `td->td_ucred->cr_ruid == lease.uid` (matching [`atrium-gpu-amd/ISOLATION.md`](../../atrium-gpu-amd/ISOLATION.md) "Display lease").
-   - Host root (`jid == 0`) is permitted **only** when `broker_lease` is unset (bring-up / standalone kernel tests); once `jaild` sets `broker_lease`, **no other jail and no passed fd** can invoke control ioctls — `control_fd` remains non-passable (`!DFLAG_PASSABLE`) and per-call credential-checked.
-3. **Never exposed to `gpu-brokerd`:** Raw register writes, overdrive/voltage/fan/PPT overrides, firmware loading, and unthrottled forced bus resets remain kernel-only. `DEVICE_RESET` is either refused to userspace or strictly gated behind kernel watchdog/escalation rules ([`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §10.1).
+Step 2a.1 unifies control authority cleanly in **both** `atrium-gpu-amd` (RDNA4) **and** `atrium-gpu-amd/rdna2` (RDNA2 `gfx1036`):
+
+1. **Kernel-enforced `broker_lease` (per-call credential check — no `PRIV_DRIVER`):**
+   - Before launching `atrium-gpu-broker`, `jaild` (host root, jid 0) writes the host-only (`!CTLFLAG_PRISON`) sysctl via pin `id = 38`:
+     ```text
+     dev.atrium_gpu_amd.<N>.broker_lease       = "atrium-gpu-broker:65014"
+     dev.atrium_gpu_amd_rdna2.<N>.broker_lease = "atrium-gpu-broker:65014"
+     ```
+     (for units `N ∈ 0..=3`; `jaild` ignores `ENOENT` for absent units/drivers).
+   - Because FreeBSD `cdevsw` devices do not have a fileops `!DFLAG_PASSABLE` flag (an opened devfs fd can be passed via `SCM_RIGHTS`), enforcement is **strictly per-ioctl** (matching `display_dev.c:1820-1841`): on `open("/dev/atrium-gpu<N>ctl", O_RDWR)` **and on every control ioctl**, the kernel checks:
+     - `td->td_ucred->cr_prison->pr_name == lease.jail_name`, AND
+     - `td->td_ucred->cr_uid == lease.uid && td->td_ucred->cr_ruid == lease.uid`.
+   - Passing a `control_fd` over `SCM_RIGHTS` to any other jail or uid grants **zero** control authority (`EPERM` on every ioctl). Host root (`jid == 0`) is permitted **only** when `broker_lease` is unset (bring-up and standalone kernel tests).
+   - **Never exposed to `gpu-brokerd`:** Raw register writes, overdrive/voltage/fan/PPT overrides, firmware loading, and unthrottled forced bus resets remain kernel-only.
+2. **Three targeted control-fd ABI additions (implemented in both RDNA4 and RDNA2):**
+   - **`ATRIUM_GPU_IOC_SCHED_JAIL` (`_IOW('A', 97, struct atrium_gpu_sched_jail)`):**
+     - Existing `ATRIUM_GPU_IOC_SCHED_V2` (`'A', 91`) requires `int32_t target_fd` (a live client fd in the caller's FD table), which `gpu-brokerd` does **not** hold because it closes minted `device_fd`s immediately after `SCM_RIGHTS` (§5.1).
+     - `SCHED_JAIL` addresses a client account by **`int32_t jail_id`** directly:
+       ```c
+       struct atrium_gpu_sched_jail {
+           uint32_t struct_size;
+           uint32_t flags;       /* 0 = apply/renew; 0x1 = release; 0x2 = suspend_occluded (CWSR) */
+           int32_t  jail_id;     /* target client jail; kernel refuses compositor_lease jail */
+           uint32_t priority;    /* ATRIUM_GPU_PRIORITY_LOW..HIGH (never CRITICAL) */
+           uint32_t weight;      /* 1..=10000 (turn-slice weight on RDNA2; MES weight on RDNA4) */
+           uint32_t ttl_ms;      /* 5000..=10000; 0 when releasing */
+       };
+       ```
+     - Bound to `control_fd`'s **`cdevpriv`** AND `ttl_ms` (`5000..=10000 ms`): closing `control_fd` or missing a heartbeat refresh automatically reverts the jail's priority/weight and resumes any suspended queues. The kernel unconditionally refuses `SCHED_JAIL` targeting the `compositor_lease` jail (`EPERM`).
+   - **`ATRIUM_GPU_IOC_ENUM_USAGE` (`_IOWR('A', 98, struct atrium_gpu_enum_usage)`):**
+     - Existing `ATRIUM_GPU_IOC_QUERY_USAGE` (`'A', 67`) is a fixed 88-byte struct for one `jail_id` with no enumeration mode and no reset-ban timer.
+     - `ENUM_USAGE` fills a caller-provided bounded array (max `256` entries) of live per-jail accounting records:
+       ```c
+       struct atrium_gpu_usage_entry {
+           int32_t  jail_id;
+           uint32_t owner_uid;
+           uint64_t vram_bytes;
+           uint64_t system_bytes;
+           uint64_t pinned_bytes;        /* scanout / kernel-pinned, never evictable */
+           uint64_t reclaimable_bytes;   /* evictable / non-pinned VRAM+GTT */
+           uint32_t active_queues;
+           uint32_t _pad;
+           uint64_t ban_until_monotonic_ns; /* 0 if not banned; CLOCK_MONOTONIC ns */
+       };
+       struct atrium_gpu_enum_usage {
+           uint32_t struct_size;
+           uint32_t flags;       /* must be 0 */
+           uint64_t entries_ptr; /* user pointer to atrium_gpu_usage_entry[capacity] */
+           uint32_t capacity;    /* max 256 */
+           uint32_t out_count;   /* entries written */
+       };
+       ```
+   - **`ATRIUM_GPU_IOC_VRAM_EVICT_JAIL` (`_IOWR('A', 99, struct atrium_gpu_vram_evict_jail)`):**
+     - Because FreeBSD `<sys/ioccom.h>` encodes `sizeof(struct)` inside the 32-bit `_IOWR` command code, growing `struct atrium_gpu_vram_evict` (`'A', 95`) in-place from 32 B to 40 B would mutate the command number and break legacy callers with `ENOTTY`.
+     - `'A', 99` defines a 40-byte zero-padding struct (`struct_size`, `max_priority`, `target_bytes`, `out_freed_bytes`, `out_evicted_bos`, `out_suspended_queues`, `int32_t target_jail`, `uint32_t _pad2`): `target_jail == -1` evicts all eligible `<= max_priority` contexts; `target_jail >= 0` restricts eviction to that specific jail (never touching `compositor_lease` or pinned scanout BOs). Legacy `'A', 95` remains untouched.
+   - **RDNA2 (`atrium-gpu-amd/rdna2/fe/ioctl.rs`) parity for Step 2a.1:** Implement `SET_QUOTA`, `QUERY_USAGE`, `ENUM_USAGE`, `SCHED_JAIL` (turn-slice weight), `RESP_LEASE` (SMU responsiveness lease), and `ATRIUM_GPU_CLIENT_COMPOSITOR` flag on RDNA2 so Gates B2–B5 run on `gfx1036` without `EOPNOTSUPP`.
+   - **Retire `/dev/atrium-gpuNsched`:** Once Step 2a.3 completes, remove `/dev/atrium-gpuNsched` creation from `atrium-gpu-amd/module.c` and remove both `atrium-gpu0` and `atrium-gpu0sched` from `atrium_display=23`.
 
 ### 2.4 Per-Boot HMAC Key & Executor-Only Shader Cache Handoff
 
-`gpu-brokerd` inherits and preserves Stage 1.2's hardened attestation and cache-isolation invariants:
+`gpu-brokerd` inherits and preserves Stage 1.2's hardened attestation and cache-isolation invariants (`aqueduct-gpu-host/src/broker.rs:1010-1067, 2639-2666`, `atrium-gpu-native-executor/src/cache.rs:129-196`):
 
-- **Per-boot HMAC-SHA256 key (`32` CSPRNG bytes from `getrandom(2)` / `arc4random_buf(3)`):** Created once in memory on startup inside a `memfd` sealed with `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` (never written to disk, never passed to any app jail or `frescod`). Passed read-only **only** to `org.atrium.shader-compile` (to sign compiled `.bin` blobs) and `org.atrium.aqueduct.gpu-native` / `org.atrium.aqueduct.gpu-direct` (to verify `.bin` blobs before mapping `READONLY | EXEC`).
-- **Executor-only shader cache directory:** `/var/cache/shaders/<app_key_hash>` is `0700` owned by `65014:65014` (`_gpu-broker`) with no mount inside any app or compiler jail. For each GPU executor spawn, `gpu-brokerd` opens the app's cache subdirectory (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, rejecting symlinks) and hands that single dirfd to `portcullisd` via post-attach `extra_dir_passes` (satisfying FreeBSD `chroot_refuse_vdir_fds`, proven in Stage 1.2 `d9cb4df`).
+- **Per-boot HMAC-SHA256 key (`32` CSPRNG bytes from `getrandom(2)` / `arc4random_buf(3)`):** Created once in memory on startup inside a `memfd` sealed with `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` (never written to disk, never deposited in `portcullisd`, never passed to any app jail or `frescod`). Passed read-only **only** to `org.atrium.shader-compile` (to authenticate wire-returned `CompiledShader` payloads) and `org.atrium.aqueduct.gpu-native` / `org.atrium.aqueduct.gpu-direct` (to verify wire `ShaderRef::Compiled` before execution or caching).
+- **On-disk shader cache permissions & persona isolation:**
+  - The cache root `/var/lib/atrium/storage/jails/atrium-gpu-broker/shader-cache` (mounted `/var/cache/shaders` inside `atrium-gpu-broker` only) is **`0700` owned by `65014:65014`** — zero app or compiler jail has any mount of it.
+  - Each per-app/per-persona leaf directory `/var/cache/shaders/<app_key_hash>` is **`02770` owned by `65014:65014`** (`SGID` + group-rwx), where `<app_key_hash>` is `SHA-256(owner_uid || canonical_app_scope || gpu_target)` (ensuring two personas of the same app never share cache directories).
+  - For each GPU executor spawn (which runs as uid `65015` `_aqueduct-gpu-app`, primary gid `65014`), `gpu-brokerd` validates `<app_key_hash>`, opens the single leaf directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` (verifying `uid == 65014`, `gid == 65014`, `mode & 0o777 == 0o770`), and hands that leaf dirfd to `portcullisd` via post-attach `extra_dir_passes` (satisfying FreeBSD `chroot_refuse_vdir_fds`, proven in Stage 1.2 `d9cb4df`). Because the parent root is `0700` (`65014:65014`), the executor (`65015:65014`) can read/write inside its own `02770` leaf dirfd via `openat`/`renameat` but gets `EACCES` on any parent traversal or sibling lookup.
+  - **On-disk vs. wire HMAC invariant:** Matching Stage 1.2 (`without_attestation()` in `atrium-gpu-native-executor/src/cache.rs:129-151`), the executor verifies the per-boot HMAC on the **wire** `ShaderRef::Compiled` payload first, then strips `attestation_mac` to `[0; 32]` before writing to its isolated executor-only cache directory (and verifies `attestation_mac == [0; 32]` plus SHA-256 code digest and compiler-version/target metadata on disk load). Thus warm shader caches survive both reboots and broker restarts without ever persisting the HMAC secret!
 
 ---
 
 ## 3. Boot & Service Start Order
 
-### 3.1 Strict Boot DAG
+### 3.1 Non-Blocking Boot DAG (Pre-Bound Sockets + Safe-Mode Login)
 
-Because `frescod` no longer opens `/dev/atrium-gpu0` directly and instead acquires its compositor `device_fd` from `gpu-brokerd`, **`gpu-brokerd` MUST start before `frescod`** (moving from `45-atrium-aqueduct-gpu.toml` to `39-atrium-gpu-brokerd.toml`):
+In `portcullisd` (`portcullis/portcullisd/src/boot_graph.rs:150-209`), putting a hard `after = ["atrium-gpu-broker"]` on `40-atrium-frescod.toml` would permanently transition `frescod` to `State::Held` if `gpu-brokerd` failed at boot — breaking `/dev/atrium-bootfb0` safe-mode login! Therefore `40-atrium-frescod.toml` MUST **not** declare a hard `after` on `atrium-gpu-broker`; instead boot coordination relies on three existing `portcullisd` guarantees: (1) manifest launch order within `class = "login"` starts `34-atrium-gpu-brokerd` ahead of `40-atrium-frescod`, (2) supervisor pre-bound `[[sockets]]` (`compositor.sock`) eliminates `ENOENT`/`ECONNREFUSED` races during parallel start, and (3) `frescod`'s bounded `1,500 ms` retry falls back to `/dev/atrium-bootfb0` if `gpu-brokerd` fails to accept/mint:
 
 ```text
   [1] Host kernel boot: GPU kmod(s) attach (/dev/atrium-gpu<N>ctl, /dev/atrium-display<N>)
@@ -113,133 +167,130 @@ Because `frescod` no longer opens `/dev/atrium-gpu0` directly and instead acquir
              │
   [3] atrium-volumes + portcullisd start (jid 0):
         • creates /var/run/atrium/gpu-broker-{compositor,ctl,status} dirs
-        • exposes /atrium/sockets/portcullis.sock (ExecInstance, InstanceSnapshot, Doors)
+        • pre-binds [[sockets]] for 34-atrium-gpu-brokerd.toml (compositor.sock,
+          moderamen.sock, memfed.sock, status.sock) so early connect() queues cleanly
+        • exposes /atrium/sockets/portcullis.sock (ExecInstance, InstanceSnapshot/ServiceSnapshot, Doors)
              │
-  [4] 39-atrium-gpu-brokerd.toml (class = "login"):
-        • jaild writes dev.atrium_gpu.<N>.broker_lease = "atrium-gpu-broker:65014"
-        • jaild writes dev.atrium_gpu.<N>.compositor_lease = "atrium-frescod:65010"
-        • gpu-brokerd opens /dev/atrium-gpu<N>ctl, probes QUERY_CAPS + isolation floor,
-          mints per-boot HMAC memfd, registers with portcullisd doors,
-          binds compositor.sock / moderamen.sock / memfed.sock / status.sock,
-          signals readiness (socket bound & listening)
+  [4] 34-atrium-gpu-brokerd.toml (class = "login", launched before 40-):
+        • jaild pin id=38 writes dev.atrium_gpu_amd*.{0..3}.broker_lease = "atrium-gpu-broker:65014"
+        • gpu-brokerd opens /dev/atrium-gpu<N>ctl, probes QUERY_CAPS + PROVEN_GPUS floor,
+          mints per-boot HMAC memfd, subscribes to portcullis-doors (Request::Doors),
+          begins accepting on supervisor-passed sockets
              │
-  [5] 40-atrium-frescod.toml (class = "login"):
-        • jaild writes dev.atrium_gpu_amd_display.<N>.lease = "atrium-frescod:65010"
+  [5] 40-atrium-frescod.toml (class = "login", NO hard `after` on gpu-brokerd):
+        • jaild pin id=23 writes:
+            - dev.atrium_gpu_amd_display.{0..3}.lease = "atrium-frescod:65010"
+            - dev.atrium_gpu_amd*.{0..3}.compositor_lease = "atrium-frescod:65010"
         • frescod opens /dev/atrium-display<N> directly (ruleset 23)
-        • frescod connects to /var/run/atrium/gpu-broker-compositor/compositor.sock
-          and requests its minted compositor device_fd (bounded retry; Tier-2 CPU fallback)
+        • frescod connects to pre-bound /var/run/atrium/gpu-broker-compositor/compositor.sock
+          and requests its minted compositor device_fd (bounded 1.5 s retry; BootFb fallback §3.2)
         • ostiarius probes frescod socket -> launches vestibulum (login screen)
              │
   [6] 50-atrium-memoryd / 51-atrium-memfed / 60-atrium-moderamend / opifexd:
-        • connect to memfed.sock / moderamen.sock / status.sock (bounded reconnect)
+        • connect to pre-bound memfed.sock / moderamen.sock / status.sock (bounded reconnect)
              │
   [7] User session & App jails (portcullisd):
-        • portcullisd delivers per-app door fd + (jail_id, jail_gen, uid, owner_uid, preference)
-          to gpu-brokerd before app process enters exec()
+        • portcullisd creates host-side door listener before app exec() and streams
+          Response::Door { jid, jail_gen, uid, owner_uid, jail, gpu_preference } to gpu-brokerd
 ```
 
-### 3.2 Readiness & Cold-Boot Resilience Rules
+### 3.2 Readiness, Cold-Boot Fallback & F6 Disposition
 
 1. **No circular dependencies:**
-   - `gpu-brokerd` depends ONLY on `jaild`, `portcullisd`, and the kernel GPU cdev(s). It **never** blocks startup waiting for `frescod`, `forum-wm`, `moderamend`, `memfed`, or `opifexd`.
-   - When `gpu-brokerd` later wants display-output placement hints from `forum-wm` ([`gpu-placement.md`](gpu-placement.md) §3.1), that query is optional and non-blocking (defaults to primary GPU if `forum-wm` is not yet running).
-2. **`frescod` cold-boot tolerance (no black screen if `gpu-brokerd` is slow or absent):**
-   - On startup, `frescod` attempts to connect to `compositor.sock` with bounded exponential backoff up to **`1,500 ms`** (`50, 100, 200, 400, 750 ms`).
-   - If `gpu-brokerd` is not reachable or reports zero proven GPUs (e.g., headless VM, unattested GPU, or rung-3 detach), `frescod` **never blocks login**: it boots immediately onto its **Tier-2 CPU renderer** (`atrium-display` scanout via CPU framebuffer / bootfb) and keeps a slow background retry (`2 s` interval, capped backoff) to adopt a minted GPU `device_fd` when `gpu-brokerd` becomes available.
-3. **Zero race between app launch and door registration:**
-   - `portcullisd` completes `DOOR_ADD` acknowledgement with `gpu-brokerd` before signaling the app jail's `exec` barrier (preserving existing `portcullis-doors` semantics). If `gpu-brokerd` is temporarily restarting during app launch, `portcullisd` retries `DOOR_ADD` for up to `2 s` before failing closed (`EAGAIN` / app falls back to CPU or reports GPU unavailable).
+   - `gpu-brokerd` depends ONLY on `jaild`, `portcullisd`, and `/dev/atrium-gpu<N>ctl`. It **never** blocks startup waiting for `frescod`, `forum-wm`, `moderamend`, `memfed`, or `opifexd`.
+   - Optional display-output placement queries to `forum-wm` ([`gpu-placement.md`](gpu-placement.md) §3.1) are non-blocking and default to the primary proven GPU if `forum-wm` is not yet reachable.
+2. **`frescod` cold-boot resilience — two distinct cases (fixing `Display` vs. `BootFb` scanout):**
+   - Even with `FRESCOD_RENDERER=compute` (Tier-2 CPU rendering), Display ABI v2 commits **GPU VRAM BO fds** (`System staging BO -> CP DMA -> VRAM BO -> /dev/atrium-display0`, `frescod/src/heads.rs:15-59`). Therefore `frescod` cannot drive `/dev/atrium-display0` without a `device_fd`. We split the two failure modes cleanly:
+     - **Case (a) — Unattested GPU (broker is up, GPU fails `PROVEN_GPUS` isolation):** `gpu-brokerd` refuses untrusted **app** doors (routing apps to the CPU executor), **but still mints a compositor-only `device_fd`** for `frescod` on the display-driving GPU so `frescod` can allocate scanout BOs and render the desktop via Tier-2 CPU → VRAM blit → `/dev/atrium-display0`.
+     - **Case (b) — Broker unavailable / crashed at boot / rung-3 GPU detach (Gate B2c):** `frescod` retries `compositor.sock` with bounded exponential backoff up to **`1,500 ms`** (`50, 100, 200, 400, 750 ms`). If minting still fails, `frescod` falls back to **`BootFb` (`/dev/atrium-bootfb0`)** — requiring two small changes in Step 2a.3: (1) unhide `atrium-bootfb0` (`mode 0666`) in `atrium_display=23`, and (2) update `frescod/src/bootfb_scanout/policy.rs:32-35` so `ScanoutMode::BootFb` is selected not only when `/dev/atrium-display0` is absent, but also when `compositor.sock` GPU minting fails and `/dev/atrium-bootfb0` is available. *(Hardware caveat: on bare metal after DCN takes over from EFI GOP, `/dev/atrium-bootfb0` may no longer be scanned out; true display-only dumb-buffer scanout without a GPU fd is tracked for Display ABI 3.x in `docs/spec/atrium-gpu-abi-v3.md`.)*
+3. **Disposition of `frescod/src/gpu_app.rs` (`FRESCOD_GPU_SOCK`, F6):**
+   - `frescod/src/gpu_app.rs:63-73` currently calls `Gpu::open()` on `/dev/atrium-gpu0` directly. Removing `/dev/atrium-gpu0` from `atrium_display=23` in Step 2a.3 requires migrating F6 cleanly:
+   - **Rule:** `frescod` never calls `Gpu::open()`. Any legacy F6 session still served during transition requests a per-app non-`CRITICAL` `device_fd` from `gpu-brokerd` over `compositor.sock` (`OP_MINT_F6_CLIENT { app_uid, app_jid }`, audited against `InstanceSnapshot`, capped at `<= 4` contexts per uid, with **no** `ATRIUM_GPU_CLIENT_COMPOSITOR` flag), until remaining F6 callers complete migration onto native `gpu-brokerd` doors (`AGNP`).
+4. **Zero race between app launch and door delivery:**
+   - `portcullis-doors` (`portcullis/portcullis-doors/src/lib.rs:259-331`) creates the host-side `UnixListener` before the app jail enters `exec()` and streams `Response::Door` to the subscribed `gpu-brokerd`. If `gpu-brokerd` is briefly restarting (`~50–200 ms`), incoming app `connect()` calls sit harmlessly in the kernel socket listen backlog and are accepted immediately once `gpu-brokerd` re-subscribes to `Request::Doors` (which replays every live door automatically!).
 
 ---
 
 ## 4. Kernel Compositor Authentication for `frescod`
 
-This section settles the critical open design question from [`docs/design/native-graphics-compute-stack.md`](../design/native-graphics-compute-stack.md) §7: **once `/dev/atrium-gpu*ctl` and GPU scheduling/eviction rights leave `frescod`, how does the kernel prove that a client requesting `CRITICAL` compositor priority and display-scanout buffer sharing is genuinely `frescod`, without trusting any self-asserted IPC field?**
+This settles how the kernel proves a client requesting `CRITICAL` compositor priority is genuinely `frescod`, even if `gpu-brokerd` itself is compromised, without trusting any self-asserted IPC field.
 
-### 4.1 The Threat Without Kernel Enforcement
+### 4.1 Three-Layer Kernel-Verified Compositor Authentication
 
-If `ATRIUM_GPU_CLIENT_COMPOSITOR` were merely a flag that `gpu-brokerd` could attach to any `CLIENT_OPEN` call without kernel cross-checking:
-
-- A bug or compromise inside `gpu-brokerd` could hand a `CRITICAL`-priority `device_fd` to an untrusted app jail, allowing that app to preempt the real compositor indefinitely and freeze the desktop.
-- Conversely, if `frescod` retained raw `/dev/atrium-gpu0` in `atrium_display=23`, `frescod` would bypass `gpu-brokerd`'s accounting, placement, and multi-GPU control completely.
-
-### 4.2 Three-Layer Kernel-Verified Compositor Authentication
-
-We mirror `jaild`'s already-shipped display lease (`dev.atrium_gpu_amd_display.0.lease = "atrium-frescod:65010"` in [`etc/jaild.policy.toml`](../../etc/jaild.policy.toml#L374-L379)) with a matching **kernel GPU compositor lease**:
+We mirror `jaild`'s already-shipped display lease (`dev.atrium_gpu_amd_display.0.lease = "atrium-frescod:65010"` in [`etc/jaild.policy.toml`](../../etc/jaild.policy.toml#L374-L379)) with a matching **kernel GPU compositor lease** pinned on ruleset `23`:
 
 1. **Layer 1 — Exclusive Socket Reachability:**
-   - `/var/run/atrium/gpu-broker-compositor/compositor.sock` is mounted **only** inside `atrium-frescod` (never in `/atrium/sockets/` and never in any app, renderer, or service jail).
-2. **Layer 2 — Broker Peer & Jail Verification:**
-   - On `accept()`, `gpu-brokerd` calls `getpeereid(fd)` (`LOCAL_PEERCRED`), requiring `euid == 65010` (`_frescod`).
-   - `gpu-brokerd` queries `portcullisd`'s read-only `InstanceSnapshot` to confirm `uid 65010` is currently running inside jail `atrium-frescod` and obtains its authoritative `(jid, jail_gen)`.
-   - `gpu-brokerd` enforces at most **one** live compositor session per GPU device (`COMPOSITOR_MINT` replaces any stale disconnected record only after the prior socket hits `EOF`).
-3. **Layer 3 — Kernel-Enforced `compositor_lease` on Both Mint AND Queue Creation:**
-   - Before starting `gpu-brokerd` and `frescod`, `jaild` (host root, jid 0) pins two host-only sysctls per GPU unit `<N>`:
+   - `/var/run/atrium/gpu-broker-compositor/compositor.sock` is pre-bound by `portcullisd` and mounted **only** inside `atrium-frescod` (never in `/atrium/sockets/` and never in any app, renderer, or other service jail).
+2. **Layer 2 — Broker Peer & Service-Jail Verification (`ServiceSnapshot`):**
+   - `portcullisd`'s read-only `InstanceSnapshot` currently skips system services (`portcullis/portcullisd/src/govern.rs:47`) and omits `jid: i32`. Step 2a.1 extends `portcullisd` with:
+     - `jid: i32` on `InstanceSnapshotEntry` (needed for `moderamend` `(jail_name, jail_gen) -> jid` resolution), AND
+     - `services: Vec<ServiceSnapshotEntry { jail_name, jid, jail_gen, uid }>` covering running system service jails (`atrium-frescod`, `atrium-moderamend`, `atrium-memfed`, `atrium-memoryd`), gated behind `allow_instance_snapshot = true`.
+   - On `accept()` on `compositor.sock`, `gpu-brokerd` calls `getpeereid(fd)` (`LOCAL_PEERCRED`), requiring `euid == 65010` (`_frescod`), and verifies against `ServiceSnapshot` that `uid 65010` matches the live `atrium-frescod` jail, retrieving its authoritative `(jid, jail_gen)`.
+   - `gpu-brokerd` allows at most **one** live compositor control connection at a time (a new connection replaces an old one only after the prior socket hits `EOF`).
+3. **Layer 3 — Kernel-Enforced `compositor_lease` on Both `CLIENT_OPEN` AND `QUEUE_CREATE(CRITICAL)`:**
+   - Before starting `atrium-frescod`, `jaild` pin **`id = 23`** writes (via `pin.leases`, host-only `!CTLFLAG_PRISON`):
      ```text
-     dev.atrium_gpu.<N>.broker_lease     = "atrium-gpu-broker:65014"
-     dev.atrium_gpu.<N>.compositor_lease = "atrium-frescod:65010"
+     dev.atrium_gpu_amd_display.{0..3}.lease    = "atrium-frescod:65010"
+     dev.atrium_gpu_amd.{0..3}.compositor_lease = "atrium-frescod:65010"
+     dev.atrium_gpu_amd_rdna2.{0..3}.compositor_lease = "atrium-frescod:65010"
      ```
-     (Both are unwritable from any jail — `CTLFLAG_PRISON` absent — and checked against `etc/jaild.policy.toml`'s pinned entries for rulesets `38` and `23`.)
    - When `gpu-brokerd` calls `ATRIUM_GPU_CLIENT_OPEN` with `flags |= ATRIUM_GPU_CLIENT_COMPOSITOR`:
-     - The kernel checks the **caller** matches `broker_lease` (`atrium-gpu-broker:65014`).
-     - The kernel resolves `jail_id` to its live `struct prison *` and checks `(pr->pr_name, owner_uid)` equals `compositor_lease` (`atrium-frescod:65010`). If not, `CLIENT_OPEN` fails with **`EPERM`**.
-     - The minted `device_fd` is tagged in-kernel with `client->is_compositor = true` and `client->bound_compositor_jid = pr->pr_id`, `client->bound_compositor_uid = 65010`.
+     - The kernel checks the **caller** matches `broker_lease` (`atrium-gpu-broker:65014`, checking `pr_name`, `cr_uid`, and `cr_ruid`).
+     - Under `allprison_lock`, the kernel calls `prison_find_child(&prison0, args.jail_id)`, verifies `pr != NULL && pr->pr_state == PRISON_STATE_ALIVE`, and checks `(pr->pr_name == compositor_lease.jail_name && args.owner_uid == compositor_lease.uid)`. Otherwise `CLIENT_OPEN` fails with **`EPERM`**.
+     - The minted `ClientFile` is tagged in-kernel with `is_compositor = true`.
    - **Per-call enforcement on `QUEUE_CREATE(priority == CRITICAL)` and `SUBMIT` on a `CRITICAL` queue:**
-     - The kernel verifies **both** `client->is_compositor == true` **and** that the **calling thread** (`curthread->td_ucred`) has `(cr_prison->pr_name == "atrium-frescod" && cr_ruid == 65010)`.
-     - Result: even if `gpu-brokerd` were compromised and passed a compositor `device_fd` to an app jail over `SCM_RIGHTS`, the app jail **cannot create or submit to a `CRITICAL` queue** (`EPERM`).
-   - **Scanout & `BO_IMPORT_SHARE` alignment:**
-     - `frescod` retains exclusive access to `/dev/atrium-display<N>` via `atrium_display=23` + `dev.atrium_gpu_amd_display.<N>.lease = "atrium-frescod:65010"`.
-     - Removing `/dev/atrium-gpu<N>` from `atrium_display=23` leaves `frescod` with zero direct GPU node access: it composites using its broker-minted `device_fd`, imports read-only app `share_fd`s (`BO_IMPORT_SHARE`) into its own VM, and commits scanout buffers to `/dev/atrium-display<N>` by fd ([`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §7).
-   - **Multi-GPU & Direct Scanout:**
-     - On a two-GPU machine (iGPU + dGPU), `frescod` requests one compositor `device_fd` per display-attached GPU it drives; each GPU independently enforces `compositor_lease`. Cross-device scanout copies use read-only system-memory `share_fd`s as specified in [`gpu-placement.md`](gpu-placement.md) §4.
+     - `atrium-gpu-amd/rs/uqueue.rs:208-210` (which currently checks `PRIV_DRIVER` for `PRIO_CRITICAL`) and `rdna2/fe/ioctl.rs` are updated to authorize `PRIO_CRITICAL` iff **`client->is_compositor == true` AND `compositor_lease_matches(curthread->td_ucred)`** (`cr_prison->pr_name == "atrium-frescod" && cr_uid == 65010 && cr_ruid == 65010`).
+     - Result: even if `gpu-brokerd` were fully compromised and passed a compositor `device_fd` over `SCM_RIGHTS` to an untrusted app jail, the kernel **refuses** `QUEUE_CREATE(CRITICAL)` and `SUBMIT` on `CRITICAL` queues with **`EPERM`** from any process outside `atrium-frescod:65010`!
+   - **Scanout & multi-GPU alignment:**
+     - `frescod` retains exclusive access to `/dev/atrium-display<N>` via `atrium_display=23` + `display.<N>.lease`. With both `atrium-gpu0` and `atrium-gpu0sched` removed from ruleset `23`, `frescod` composites using its broker-minted compositor `device_fd`, imports read-only app `share_fd`s (`BO_IMPORT_SHARE`), and commits scanout BOs by fd ([`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §7). On multi-GPU machines, `frescod` requests one compositor `device_fd` per display-attached GPU, each independently enforcing `compositor_lease`.
 
 ---
 
 ## 5. Broker Crash, Live-Hang & Recovery Protocol
 
-This section settles the second hard design question from [`docs/design/native-graphics-compute-stack.md`](../design/native-graphics-compute-stack.md) §7.
+### 5.1 Minted Client FDs Survive Broker Death
 
-### 5.1 Crucial Property: Minted Client FDs Survive Broker Death
-
-Unlike the legacy monolithic broker described in [`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §10.2 (where `frescod` itself held every app's GPU context, so a broker crash tore down every context at once), **`gpu-brokerd` does NOT hold client VMs, queues, or BOs**:
-
-- Once `gpu-brokerd` mints a `device_fd` via `ATRIUM_GPU_CLIENT_OPEN` and passes it over `SCM_RIGHTS` to `frescod` or an app's executor jail (`org.atrium.aqueduct.gpu-native` / `gpu-direct`), `gpu-brokerd` **immediately closes its own copy of `device_fd`**.
-- The kernel's client context is refcounted by the receiver's `device_fd` (and its derived `vm_fd` / `bo_fd` / `queue_fd`s, per ABI v2 §4), **not** by `control_fd`!
+Verified against `atrium-gpu-amd/rdna2/fe/ioctl.rs:129-143` and `atrium-gpu-amd/rs/ioctl.rs:212`: `ClientFile` refcounts its `Account` independently of `control_fd`. Once `gpu-brokerd` mints a `device_fd` via `CLIENT_OPEN` and passes it over `SCM_RIGHTS` to `frescod` or an app's executor jail, `gpu-brokerd` **immediately closes its own copy of `device_fd`**.
 
 **Consequence of a `gpu-brokerd` crash (`SIGSEGV` / `SIGKILL` / `panic`):**
 
 | Component | Behavior during `gpu-brokerd` crash & restart (`~50–200 ms`) |
 |---|---|
-| **Display & `frescod`** | **Zero black screen, zero modeset, zero frame drop.** `frescod`'s already-minted compositor `device_fd` and `/dev/atrium-display<N>` lease stay 100% open and functional! |
-| **Running 3D games / native executors** | **Keep rendering uninterrupted.** Their minted `device_fd`, VMs, queues, and BOs stay alive under their already-minted kernel quotas and reset-ban accounting! |
-| **Kernel `cdevpriv` federation leases** | Closing `control_fd` on broker death automatically releases `gpu-brokerd`'s transient `cdevpriv` responsiveness/clock-floor leases and restores default scheduler weights (fail-closed, zero stuck clocks or stuck throttles!). |
-| **New app launches / new shader compiles** | Temporarily paused during the brief restart window; `portcullisd` retries `DOOR_ADD` (up to `2 s`), and running apps' `ASCC` compile calls see `EOF` and retry cleanly once the door re-registers. |
+| **Display & `frescod`** | **Zero black screen, zero modeset, zero frame drop.** `frescod`'s minted compositor `device_fd` and `/dev/atrium-display<N>` lease stay open and functional. |
+| **Running 3D games / native executors** | **Keep rendering uninterrupted.** Their minted `device_fd`, VMs, queues, BOs, AOT shaders, and already-loaded pipelines stay alive under their kernel quotas and reset-ban accounting. |
+| **Kernel `cdevpriv` federation leases** | Closing `control_fd` on broker death automatically releases `gpu-brokerd`'s transient `cdevpriv` `SCHED_JAIL` and `RESP_LEASE` overrides, restoring baseline weights/clocks (`< 100 ms`, fail-closed). |
+| **New app connections / shader compiles** | Queue briefly in the pre-bound `[[sockets]]` / `portcullis-doors` kernel listen backlog and are accepted immediately once the restarted broker re-subscribes. |
 
 ### 5.2 Deterministic Recovery Sequence on Restart
 
-`portcullisd` supervises `39-atrium-gpu-brokerd.toml` (`restart = "always"`, bounded crash-loop budget: max **5 restarts in 60 s**, then enter degraded CPU-only mode and raise a `HIGH` system alert via `praecod`):
+`portcullisd` supervises `34-atrium-gpu-brokerd.toml` using Atrium's existing `restart = "always"` policy with `failure_budget_secs` and `min_lifetime_for_success_secs` (`portcullis/portcullisd/src/system_services.rs:248-352`). If the failure budget is exhausted (crash loop), `portcullisd` stops restarting, leaves already-minted sessions running, and emits a `HIGH` system alert via `praecod`.
 
-1. **Re-open control nodes:** `gpu-brokerd` re-opens `/dev/atrium-gpu<N>ctl` (still authorized by `jaild`'s persistent `broker_lease`, which survives restarts).
-2. **Reconcile live kernel accounting (no amnesia across restart):**
-   - `gpu-brokerd` calls `ATRIUM_GPU_QUERY_USAGE` (control-fd enumeration mode: `jail_id = -1` iterates active accounting records in the kernel) to rebuild its in-memory table of live client jails, active `vram_bytes` / `system_bytes` / `queues`, and active reset-ban timers (`ban_until_monotonic_ns`).
-   - Result: a hostile app **cannot** bypass a 60-second GPU reset ban or per-uid worker limit by triggering a broker restart!
-3. **Mint a fresh generation HMAC-SHA256 key (`key_gen += 1`):**
-   - The restarted `gpu-brokerd` generates a brand-new 32-byte CSPRNG key in a sealed `memfd`.
-   - Already-running executors keep verifying/running shaders they loaded before the crash; any **new** shader compiled after the restart is signed with the new key.
-   - **Cache-key handling across broker restart:** If an already-running executor asks the restarted broker for a *new* `ASCC` compile (rare mid-game pipeline creation), its HMAC tag will not match the old executor's old `memfd` key → the executor cleanly logs `hmac-generation-mismatch`, requests a fresh executor handoff or falls back to recompiling on reconnect. Previously persisted on-disk `.bin` blobs from the prior broker incarnation fail HMAC verification cleanly (`hmac-mismatch`, never trusted), triggering a clean one-shot recompile and atomic overwrite with the new key. (No secret key is ever persisted to disk or deposited in a supervisor fd store.)
-4. **Re-sync `portcullis-doors`:**
-   - `gpu-brokerd` reconnects to `portcullisd` and invokes `DOOR_RESYNC` (returning the live set of `(door_fd, jail_id, jail_gen, uid, owner_uid, gpu_preference)` for all currently running app jails that hold the GPU door capability).
-   - Existing app doors resume accepting new `AGNP`/`ASCC`/Aqueduct connections without restarting any app!
+On each clean restart:
+
+1. **Re-open control nodes:** `gpu-brokerd` re-opens `/dev/atrium-gpu<N>ctl` (authorized by `jaild`'s persistent `broker_lease`).
+2. **Reconcile live kernel accounting & reset-bans (no amnesia):**
+   - `gpu-brokerd` calls **`ATRIUM_GPU_IOC_ENUM_USAGE`** (§2.3) on each `control_fd` to rebuild its in-memory table of live client jails, active `vram_bytes` / `system_bytes` / `active_queues`, and active reset-ban timestamps (`ban_until_monotonic_ns`).
+   - Result: a hostile app **cannot** bypass a 60 s GPU reset ban or per-uid quota by crashing/restarting the broker.
+3. **Mint a fresh generation HMAC-SHA256 key (`key_gen += 1`) — wire vs. disk semantics:**
+   - The restarted `gpu-brokerd` generates a fresh 32-byte CSPRNG key in a sealed `memfd` (never persisted to disk or deposited in `portcullisd`).
+   - **On-disk shader cache survives untouched:** Because executor-only cached `.bin` blobs strip `attestation_mac` to `[0; 32]` (`without_attestation()`, §2.4), warm launches after a broker restart still get **100% cache hits** with zero recompiles!
+   - **Pre-crash live executors needing a *new* mid-game `ASCC` compile:** An executor started before the broker crash holds the old `key_gen` `memfd`, while a newly spawned `org.atrium.shader-compile` worker signs with `key_gen + 1`. To avoid poisoning a live game (`atrium-gpu-native-executor/src/session.rs:528-542`), `atrium-gpu-native-proto` adds a clean non-fatal `ERR_HMAC_GENERATION_STALE` reply (checked by comparing the 8-byte `key_gen` header on `ShaderRef::Compiled` *before* failing HMAC verification): `ludus-worker` catches `ERR_HMAC_GENERATION_STALE` and performs a transparent executor session reconnect (inheriting the new `key_gen` `memfd` and existing on-disk shader cache) rather than aborting the game.
+4. **Re-subscribe to `portcullis-doors`:**
+   - `gpu-brokerd` reconnects to `portcullisd` and sends `Request::Doors { service: "aqueduct-gpu" }`. `portcullis-doors` automatically streams every currently live door (`Response::Door`) with its authoritative `(jid, jail_gen, uid, owner_uid, jail, gpu_preference)` — no new `DOOR_RESYNC` verb is needed.
 5. **Reconnect federation peers:**
-   - `frescod`, `moderamend`, `memfed`, `memoryd`, and `opifexd` observe `EOF` on their respective broker sockets, keep operating cleanly with baseline defaults, and reconnect with bounded backoff (`100 ms → 2 s`).
-   - Upon reconnect, `moderamend` immediately replays any active `FocusLease` (if still live and valid), and `frescod` re-attaches its control notification stream (keeping its existing live `device_fd` unless the GPU reset generation advanced).
+   - `frescod`, `moderamend`, `memfed`, `memoryd`, and `opifexd` observe `EOF`, revert cleanly to baseline defaults, and reconnect to the pre-bound `[[sockets]]` with bounded backoff (`100 ms → 2 s`).
+   - Upon reconnect, `moderamend` replays any still-active `FocusLease`, and `frescod` re-attaches its control notification stream while keeping its existing live compositor `device_fd` (unless the GPU reset generation advanced).
 
-### 5.3 Live-Hang (`SIGSTOP` / Deadlock) Protection
+### 5.3 Live-Hang (`SIGSTOP` / Deadlock) & Reactor Concurrency Protection
 
-A crash closes fds immediately (`< 100 ms`), but a hung/deadlocked broker keeps fds open. Three independent bounds handle live hangs:
+A crash closes fds immediately (`< 100 ms`), whereas a hung broker keeps fds open. Three independent mechanisms cover live hangs and blocking stalls:
 
-1. **Kernel `cdevpriv` TTL (`5–10 s`):** Every transient priority override, CWSR suspend directive, and GPU responsiveness lease set via `control_fd` carries a kernel-enforced monotonic expiry (`<= 10 s`); if `gpu-brokerd` stops refreshing it, the kernel automatically reverts to baseline.
-2. **Supervisor watchdog ping:** `portcullisd`'s service supervisor sends a periodic lightweight health ping (every `5 s`, `2 s` timeout) over the supervisor control pipe; 3 consecutive missed pings trigger `SIGKILL` + restart (§5.2), preserving live `frescod` and app contexts.
-3. **Bounded non-blocking broker event loop:** `gpu-brokerd` is a single-threaded `kqueue(2)` event loop with strictly non-blocking sockets, bounded per-connection peek timers (`250 ms`), bounded in-flight `ExecInstance` queues (max `16` concurrent launches), and zero blocking disk I/O on the accept loop.
+1. **Kernel `cdevpriv` TTL (`5–10 s`):** Both `ATRIUM_GPU_IOC_SCHED_JAIL` and `ATRIUM_GPU_IOC_RESP_LEASE` enforce monotonic kernel expiry (`5000..=10000 ms`); if `gpu-brokerd` freezes, the kernel automatically reverts priorities, resumes suspended queues, and drops clock-floor leases within `<= 10 s`.
+2. **Non-blocking `kqueue` reactor + bounded launch worker pool (`<= 16` threads):**
+   - `ExecInstance` (`portcullisd` `round_trip`, `10–100 ms`), `CLIENT_OPEN` (can block briefly during GPU reset), and leaf cache `mkdir`/`openat` MUST NOT run inline on the accept/control `kqueue` reactor.
+   - The `kqueue` reactor thread handles strictly non-blocking `accept()`, 4-byte `MSG_PEEK | MSG_DONTWAIT`, timers, and control sockets (`compositor.sock`, `moderamen.sock`, `memfed.sock`, `status.sock`), dispatching blocking worker-launch jobs to a bounded thread pool (`<= 16` workers, bounded queue depth `<= 32`, backpressuring with `EAGAIN` when saturated).
+3. **Supervisor watchdog ping (explicit new `portcullisd` work in Step 2a.2):**
+   - Extend `portcullisd`'s service supervisor (`portcullis/portcullisd/src/supervisor.rs`) with an optional opt-in `watchdog_interval_secs = 5` / `watchdog_misses = 3` liveness probe over a supervisor-provided control pipe (or `status.sock` ping). Three consecutive missed responses (`15 s`) trigger `SIGKILL` + restart (§5.2), preserving all live `frescod` and app GPU contexts.
 
 ---
 
@@ -255,100 +306,109 @@ A crash closes fds immediately (`< 100 ms`), but a hung/deadlocked broker keeps 
                        └───▲────────▲────────┬──────┬───┘
                            │        │        │      │
        ┌───────────────────┘        │        │      └──────────────────┐
-       │ FocusLease (5-10s TTL)     │        │ Telemetry / usage       │ compile_paused
-       │ (moderamen.sock)           │        │ & TRIM/EVICT            │ (status.sock)
+       │ FocusLease (5-10s TTL)     │        │ ENUM_USAGE /            │ compile_paused
+       │ (moderamen.sock)           │        │ SET_QUOTA + TRIM/EVICT  │ (status.sock)
        │                            │        │ (memfed.sock)           ▼
 ┌──────┴───────┐            ┌───────┴────┐  ┌┴──────────────┐    ┌──────────┐
 │  moderamend  │            │  frescod   │  │ memfed /      │    │ opifexd  │
-│  (_moderamen)│            │ (_frescod) │  │ memoryd       │    │ (AOT bg  │
+│ (_moderamen) │            │ (_frescod) │  │ memoryd       │    │ (AOT bg  │
 └──────────────┘            └────────────┘  └───────────────┘    │ compiles)│
                                                                  └──────────┘
 ```
 
 ### 6.1 `moderamend` Focus Leases (`moderamen.sock`)
 
-Replaces the provisional direct `moderamend -> frescod` GPU scheduling/eviction wiring in [`game-mode.md`](game-mode.md) §6 (while keeping `moderamend -> frescod` strictly for **display** concerns: direct scanout, `KEEP_SCREEN_ON`, and vblank pacing!):
+Moves GPU scheduling, CWSR suspend, VRAM floor eviction, and `RESP_LEASE` out of `frescod/src/game_mode.rs` into `gpu-brokerd` (keeping `moderamend -> frescod` `fresco-gamemode.sock` strictly for **display** concerns: direct scanout, `KEEP_SCREEN_ON`, and vblank pacing):
 
 - **Wire message (`GpuFocusLease`, length-prefixed POD, max 4 KiB, `5–10 s` TTL):**
   - `lease_id: u64`
-  - `ttl_ms: u32` (clamped by broker to `[2_000, 10_000]`)
+  - `ttl_ms: u32` (clamped by broker to **`[5_000, 10_000]`**, matching `ATRIUM_GPU_RESP_LEASE_{MIN,MAX}_MS` in `atrium_gpu_amd_abi.h:628-629`)
   - `active_u0: [(jail_name, jail_gen); <= 16]` (focused game jail + its `worker_jails[]` + its Ludus render worker)
   - `companions_u1: [(jail_name, jail_gen); <= 32]` (same-owner active companions)
   - `occluded_u2: [(jail_name, jail_gen); <= 64]` (occluded background GPU jails)
   - `posture_hint: u8` (`0..=10`, matching `kern.sched.effective_power_policy`)
   - `target_period_us: u64` (display refresh / Curia Target FPS period)
-- **Actions taken by `gpu-brokerd` on `/dev/atrium-gpu<N>ctl`:**
-  1. **Queue tiers (on GPUs reporting `CAP_HW_PREEMPT` / MES priorities):**
-     - `frescod` remains unconditionally **`CRITICAL`** (broker refuses any directive attempting to alter `frescod` or Tier S1).
-     - `active_u0` jails → **`HIGH`** priority + generous quantum (`16–20 ms`).
-     - `companions_u1` jails → **`NORMAL`** (`10 ms`).
-     - `occluded_u2` jails → **`LOW`** (`1–2 ms`) + `MES SUSPEND` where hardware supports CWSR.
-     - On non-preemptible turn-managed GPUs (RDNA2 `gfx1036`), `gpu-brokerd` sets turn-slice weights (`U0 = 4096`, `U1 = 1024`, `U2 = 64`) and refuses to offload background compute onto the active iGPU.
-  2. **Shader compile concurrency cap:** While `FocusLease` is active, caps background `org.atrium.shader-compile` concurrency to `1` low-priority slot (on housekeeping cores) while reserving compile slots for `active_u0` so mid-game pipeline compiles never stall behind background apps.
-  3. **Driver-internal responsiveness lease:** Acquires/refreshes a `cdevpriv` responsiveness lease (`ttl_ms`) on `/dev/atrium-gpu<N>ctl` for `active_u0`. Per [`game-mode.md`](game-mode.md) §6.4, the kernel driver alone decides SMU clock floors from local submission activity and strictly enforces thermal/PPT/energy caps.
-  4. **Fail-closed expiry:** On `moderamen.sock` `EOF` or `ttl_ms` expiry without heartbeat refresh, `gpu-brokerd` immediately reverts all jail priorities/weights to `NORMAL`, resumes suspended queues, drops the responsiveness lease, and lifts the compile pause.
+- **Authoritative resolution & kernel actuation (`/dev/atrium-gpu<N>ctl`):**
+  1. `gpu-brokerd` resolves each `(jail_name, jail_gen)` to its live `jid` via `portcullisd` `InstanceSnapshot` (discarding any stale `jail_gen`, never accepting raw `jid`s from the wire, and unconditionally ignoring any entry matching `atrium-frescod` or Tier S1).
+  2. **Queue tiers via `ATRIUM_GPU_IOC_SCHED_JAIL`:**
+     - `frescod` remains unconditionally **`CRITICAL`** (kernel enforces this too).
+     - `active_u0` → **`HIGH`** priority + weight `4096`.
+     - `companions_u1` → **`NORMAL`** + weight `1024`.
+     - `occluded_u2` → **`LOW`** + weight `64` + `suspend_occluded` (`MES SUSPEND` where `CAP_HW_PREEMPT` / CWSR is supported).
+     - On non-preemptible turn-managed GPUs (RDNA2 `gfx1036`), `SCHED_JAIL` applies turn-slice weights (`4096 / 1024 / 64`) and refuses background compute offloading onto the active iGPU.
+  3. **Shader compile concurrency cap:** Caps background `org.atrium.shader-compile` concurrency to `1` slot while reserving compile slots for `active_u0`.
+  4. **Driver-internal responsiveness lease:** Acquires/refreshes `ATRIUM_GPU_IOC_RESP_LEASE` (`ttl_ms ∈ [5_000, 10_000]`) on `/dev/atrium-gpu<N>ctl`. Per [`game-mode.md`](game-mode.md) §6.4, the kernel driver alone governs SMU clock floors from local submission activity and strictly enforces thermal/PPT/energy caps.
+  5. **Fail-closed expiry:** On `moderamen.sock` `EOF` or `ttl_ms` expiry without heartbeat refresh, `gpu-brokerd` releases all `SCHED_JAIL` overrides and `RESP_LEASE` immediately (and the kernel's `cdevpriv` TTL independently enforces the same revert).
 
 ### 6.2 `memfed` / `memoryd` Unified APU & Discrete VRAM Federation (`memfed.sock`)
 
-Closes a real gap on unified-memory APUs (Ryzen `gfx1036`) and hybrid laptops: GPU `system_bytes` (GTT / unified APU allocations) consume the **exact same physical RAM** as CPU RSS, yet today `memfed` only sees CPU RSS via `/dev/pressure`!
+Fixes unified-memory APU (Ryzen `gfx1036`) RAM accounting **without** creating an `rctl memoryuse:sigkill` false-OOM or oscillation trap:
 
-1. **Unified APU & GTT accounting export (Broker → `memfed`):**
-   - `memfed` polls (or subscribes at `1–2 Hz`, bounded) `GET_GPU_MEM_USAGE` over `memfed.sock`.
-   - `gpu-brokerd` aggregates `ATRIUM_GPU_QUERY_USAGE` across all attached GPUs and returns per-jail `{ jail_name, jail_gen, vram_bytes, system_bytes, pinned_bytes, reclaimable_bytes }` (strictly bounded list, max `256` entries).
-   - **`memfed` accounting rule:** For every jail `J`, `effective_ram(J) = cpu_rss(J) + gpu_system_bytes(J)`. On an APU (where GPU allocations are `system_bytes`), an app cannot evade its `memfed` RAM budget by stashing 2 GiB of textures in GPU buffers!
-2. **VRAM & GTT pressure actuation (`memfed`/`memoryd` → Broker):**
-   - When system RAM PSI rises (or when discrete VRAM occupancy exceeds high-watermark `85%` during a `FocusLease`), `memfed`/`memoryd` sends a bounded `MEM_PRESSURE { target_jail, level: Trim | EvictOccluded, target_reclaim_bytes }`.
-   - `gpu-brokerd`:
-     - On **`Trim`**: forwards a non-blocking `EVENT_MEMORY_TRIM(level)` notification to the target app's native executor / `fresco-3d` worker (instructing the residency cache in [`native-graphics-compute-stack.md`](../design/native-graphics-compute-stack.md) §4.1 to LRU-evict cold texture mips / meshlet pages down to 64×64 tails).
-     - On **`EvictOccluded`** (discrete VRAM GPUs with `CAP_VRAM_EVICT`): issues `ATRIUM_GPU_VRAM_EVICT` on `/dev/atrium-gpu<N>ctl` for occluded Tier U2 jails first (`MES SUSPEND` → migrate non-pinned VRAM BOs to GTT), protecting `frescod` and Tier U0 VRAM floors.
-     - **Inviolable rule:** `gpu-brokerd` never evicts `frescod` scanout buffers or pinned Tier S0/S1 resources, and never drops a jail's `SET_QUOTA` below its currently resident bytes in a way that corrupts live mappings (`EDQUOT` applies to new allocations only).
+1. **Unified APU & GTT usage export (Broker → `memfed` / `memoryd`):**
+   - `memfed` (uid `50091`) and `memoryd` (uid `50090`) poll `GET_GPU_MEM_USAGE` at `<= 2 Hz` over `memfed.sock`.
+   - `gpu-brokerd` calls `ATRIUM_GPU_IOC_ENUM_USAGE` across attached GPUs, maps each `jid` to `(jail_name, jail_gen)` via `InstanceSnapshot`, and returns a bounded list (`<= 256` entries) of `{ jail_name, jail_gen, vram_bytes, system_bytes, pinned_bytes, reclaimable_bytes }`.
+2. **Decoupled CPU vs. GPU enforcement (preventing false `SIGKILL`s):**
+   - FreeBSD `rctl jail:<name>:memoryuse:sigkill` counts **only CPU RSS** inside the app jail, NOT kernel-wired GPU `system_bytes` allocated inside the separate executor jail (`memfed/src/main.rs:268-285`).
+   - **Rule:** `memfed` MUST **never** add `gpu_system_bytes(J)` to `cpu_rss(J)` and then shrink `J`'s CPU `rctl memoryuse:sigkill` cap below `cpu_rss(J) + floor_headroom` (which would immediately `SIGKILL` an app that is merely holding GPU textures!).
+   - Instead:
+     - **Global pool subtraction:** `memfed` subtracts `total_gpu_system_bytes` from the system's remaining global CPU RAM headroom so CPU budgeters see the true free physical RAM on an APU.
+     - **GPU-side quota & trim actuation (`memfed` / `memoryd` → Broker):** When physical RAM PSI rises or a jail's `gpu_system_bytes` exceeds its GPU budget share (or discrete VRAM exceeds `85%` during a `FocusLease`), `memfed`/`memoryd` sends a bounded directive over `memfed.sock`:
+       - **`SET_GPU_QUOTA { jail_name, jail_gen, system_bytes_cap }`:** `gpu-brokerd` applies `ATRIUM_GPU_IOC_SET_QUOTA` on `/dev/atrium-gpu<N>ctl` (soft-bounded: applies only to *new* allocations via `EDQUOT`, never corrupting live mappings or killing the process).
+       - **`MEM_PRESSURE { target_jail, level: Trim | EvictOccluded, target_reclaim_bytes }`:**
+         - On **`Trim`**: forwards a non-blocking `EVENT_MEMORY_TRIM(level)` notification to the target app's native executor / `fresco-3d` worker (instructing the residency cache in [`native-graphics-compute-stack.md`](../design/native-graphics-compute-stack.md) §4.1 to LRU-evict cold texture mips / meshlet pages down to 64×64 tails).
+         - On **`EvictOccluded`** (discrete VRAM GPUs with `CAP_VRAM_EVICT`): issues `ATRIUM_GPU_IOC_VRAM_EVICT_JAIL` (`'A', 99`) with `target_jail` for occluded Tier U2 jails first (`MES SUSPEND` → migrate non-pinned VRAM BOs to GTT), protecting `frescod` and Tier U0 VRAM floors.
+     - **Inviolable rule:** `gpu-brokerd` never evicts `frescod` scanout buffers or pinned Tier S0/S1 resources.
 
 ### 6.3 Laminar Deadlines & Curia Target FPS Coordination
 
 - **No double-sponsoring:** `frescod` continues to sponsor display-anchored CPU frame deadlines on `/dev/laminar` (`LAMIOC_SPONSOR_FOR` / `LAMIOC_UPDATE_FOR`), and `moderamend` continues to own `/dev/laminar-ctl` WFQ weights and CPU placement bias. `gpu-brokerd` does **not** open `/dev/laminar*`.
-- **Target FPS & Dynamic Resolution Scaling (DRS) budget handoff:**
-  - Curia writes per-app and global **Target Smoothness** (`Match Display / VRR`, `60`, `120`, `Battery`) and **Quality Bias** (`Fidelity`, `Balanced`, `Responsive`, `Fixed`) policy to its read-only config store (`/var/db/atrium/curia-gpu-policy.toml`, validated on reload).
-  - When minting an app's native executor session (and whenever Curia policy or display mode/VRR period changes), `gpu-brokerd` delivers a small immutable `TargetBudget { target_frame_us, quality_bias, thermal_headroom_tier }` hint to the app's `fresco-3d` worker — keeping the fast per-frame DRS loop local inside `fresco-3d` (reading hardware GPU timestamps + read-only thermal tier) with zero per-frame broker IPC!
-- **Coarse thermal headroom tier (side-channel safe):** `gpu-brokerd` reads device-wide thermal/throttle state from `/dev/atrium-gpu<N>ctl` and quantizes it to a coarse 2-bit enum (`Nominal | Warm | Throttling | Critical`, updated at `<= 1 Hz`) before forwarding to active sessions, preventing cross-tenant power/thermal side channels ([`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §5.15).
+- **Per-user Curia GPU policy (never cross-user, bounded reads):**
+  - Matching `curia/src/game_mode.rs:468` (`/var/db/atrium/<user>/game-mode.toml`), Curia stores per-user **Target Smoothness** (`Match Display / VRR`, `60`, `120`, `Battery`) and **Quality Bias** (`Fidelity`, `Balanced`, `Responsive`, `Fixed`) in **`/var/db/atrium/<user>/gpu-policy.toml`** (mounted `ro_nullfs` into `atrium-gpu-broker`).
+  - `gpu-brokerd` reads only the connecting app's own `owner` directory using `O_NOFOLLOW`, verifying `is_file()` and `size <= 16 KiB`, defaulting safely to `(Match Display, Balanced)` on missing/malformed files — never reading another user's policy.
+  - When minting an app's native executor session (and on Curia policy or display VRR cadence change), `gpu-brokerd` passes a compact `TargetBudget { target_frame_us, quality_bias, thermal_headroom_tier }` hint to the app's `fresco-3d` worker, keeping the fast per-frame DRS loop local inside `fresco-3d` with zero per-frame broker IPC.
+- **Coarse thermal headroom tier (side-channel safe):** `gpu-brokerd` reads device-wide thermal/throttle state from `/dev/atrium-gpu<N>ctl` and quantizes it to a coarse 2-bit enum (`Nominal | Warm | Throttling | Critical`, updated at `<= 1 Hz`), preventing cross-tenant power/thermal side channels ([`atrium-gpu-abi-v2.md`](atrium-gpu-abi-v2.md) §5.15).
 
 ### 6.4 `opifexd` Background AOT Shader Compile Pause (`status.sock`)
 
-When `opifexd` installs or updates a GPU-capable Insula bundle (or updates the GPU driver/compiler), it can pre-warm AOT shader caches in the background via `org.atrium.shader-compile`:
+When `opifexd` installs or updates a GPU-capable Insula bundle (or updates the GPU compiler), it can pre-warm AOT shader caches in the background:
 
-- `opifexd` connects to `/var/run/atrium/gpu-broker-status/status.sock` (read-only) and watches `{ compile_paused: bool, active_high_perf_sessions: u32, thermal_tier: u8 }`.
-- Whenever a `FocusLease` is active, or `thermal_tier >= Throttling`, or the system is in `powersave`/battery posture, `gpu-brokerd` sets `compile_paused = true` and additionally **enforces** the pause on its own side by refusing `opifexd`-originated low-priority `ASCC` compile requests with `EAGAIN` (`retry_after_ms`), so even a buggy batch scheduler cannot steal CPU/GPU headroom during gameplay.
-- Consistent with [`game-mode.md`](game-mode.md) §8.3, security-critical updates bypass only after the `24 h` max-deferral cap (and never run shader AOT compiles during active fullscreen play).
+- `opifexd` (`portcullis/opifex/src/daemon.rs`, host root) subscribes read-only to `/var/run/atrium/gpu-broker-status/status.sock`, receiving `{ compile_paused: bool, active_high_perf_sessions: u32, thermal_tier: u8 }`.
+- Whenever a `FocusLease` is active, or `thermal_tier >= Throttling`, or the system is in `powersave`/battery posture, `gpu-brokerd` sets `compile_paused = true`.
+- **Enforcement without violating `uid == 0` door refusal:** `opifexd` never connects as root to an app door (consistent with `broker.rs:993`, which refuses `uid == 0` and `Came::Shared`). Instead:
+  1. `opifexd` cooperatively defers launching background AOT shader builds whenever `compile_paused == true` (bounded by [`game-mode.md`](game-mode.md) §8.3's `24 h` max-deferral cap for security updates; `EOF`/`ECONNREFUSED` fails open to avoid blocking package installs when the broker is stopped).
+  2. When `opifexd` later delegates AOT compiles through a dedicated non-root `atrium-opifex-aot` worker door, `gpu-brokerd` additionally enforces `compile_paused` directly on that door by returning `EAGAIN` (`retry_after_ms`) during active gameplay.
 
 ### 6.5 Multi-GPU Placement ([`gpu-placement.md`](gpu-placement.md))
 
 `gpu-brokerd` is the single implementation home for [`gpu-placement.md`](gpu-placement.md):
 
-- Maintains the `PROVEN_GPUS` isolation allowlist (verifying `FEAT_RESET_CHARGED`, `FEAT_ACCOUNT_PER_JAIL`, `FEAT_CACHE_ISOLATED` from `QUERY_CAPS` on startup; refusing any unattested GPU).
-- Places each app session once at door open based on: (1) proven isolation, (2) display output ownership, (3) dGPU sleep state, (4) power posture / AC vs. battery, (5) manifest `[gpu] preference` hint delivered by `portcullisd`, and (6) coarse thermal headroom.
-- Exposes **one** physical GPU per standard app session (never PCI IDs or hardware fingerprints) so apps cannot bypass OS placement; logs every placement decision and reason to `/var/run/atrium/gpu-broker-status/drawing` (`0644` atomic rename inside broker-owned dir).
+- Maintains the `PROVEN_GPUS` isolation allowlist (verifying `FEAT_RESET_CHARGED`, `FEAT_ACCOUNT_PER_JAIL`, `FEAT_CACHE_ISOLATED` from `QUERY_CAPS` on startup; refusing any unattested GPU for untrusted app sessions while still allowing compositor-only scanout minting per §3.2.2a).
+- Places each app session once at door open based on: (1) proven isolation, (2) display output ownership, (3) dGPU sleep state, (4) power posture / AC vs. battery, (5) manifest `[gpu] preference` hint delivered on `Response::Door`, and (6) coarse thermal headroom.
+- Exposes **one** physical GPU per standard app session (never PCI IDs or hardware fingerprints) and logs placement decisions via atomic rename to `/var/run/atrium/gpu-broker-status/drawing` (`0644`).
 
 ---
 
 ## 7. Wire Protocols & Hard Security Bounds
 
-Every IPC socket served by `gpu-brokerd` uses little-endian length-prefixed frames (`[u32 magic][u16 version][u16 op][u32 len][payload]`, optional `SCM_RIGHTS` via `atrium-fdpass`):
+Every control IPC socket served by `gpu-brokerd` uses little-endian length-prefixed frames (`[u32 magic][u16 version][u16 op][u32 len][payload]`, optional `SCM_RIGHTS` via `atrium-fdpass`):
 
 | Limit | Hard bound | On violation |
 |---|---|---|
 | Max control frame size (`compositor.sock`, `moderamen.sock`, `memfed.sock`) | **`16 KiB`** | Reject, log, close peer immediately |
 | Max `status.sock` concurrent subscribers | **`32`** | Reject new connections (`EAGAIN`) |
-| Max protocol peek on app door | **`4 bytes`**, `250 ms` timeout, zero heap allocation | Default to Aqueduct on timeout; drop on error |
+| Max live `portcullis-doors` held by broker | **`256`** | Reject excess doors cleanly (well below FD limits & `MAX_DOORS = 1024`) |
+| Max protocol peek on app door | **`4 bytes`**, `250 ms` timeout, zero heap allocation | **0 bytes** on timeout → Aqueduct (compat); **stalled 1..=3-byte partial `AGNP`/`ASCC` prefix** on timeout → **fail closed** (`TimedOut`, drop peer, matching `broker.rs:163-165`); non-matching first byte → immediate Aqueduct |
 | Max concurrent GPU executors (global / per-uid) | **`64` global / `8` per-uid** | Refuse mint (`EAGAIN` / `EBUSY`) |
 | Max concurrent `org.atrium.shader-compile` jails (global / per-uid) | **`8` global / `2` per-uid** (`1` bg during `FocusLease`) | Queue-bounded (`<= 16`) then refuse `EAGAIN` |
-| Max `FocusLease` TTL | **`10,000 ms`** (clamped to `[2_000, 10_000]`) | Clamp or reject `EINVAL` |
+| Max `FocusLease` TTL | **`5,000..=10,000 ms`** (matches `ATRIUM_GPU_RESP_LEASE_{MIN,MAX}_MS`) | Reject `< 5_000` or `> 10_000` with `EINVAL` |
 | Max `FocusLease` jail entries (`U0` / `U1` / `U2`) | **`16` / `32` / `64`** | Reject `EINVAL`, drop peer |
-| Max `ExecInstance` in-flight launches | **`16`** | Bounded backpressure |
-| Per-app GPU quota defaults (configurable per manifest cap, never exceed host cap) | VRAM/GTT `min(manifest, 50% device)`, `max_vms = 4`, `max_queues = 8`, `max_syncobjs = 256`, `max_inflight = 64` | Kernel enforces `EDQUOT` |
-| Reset-ban policy | **`3` charged resets in `60 s` → `60 s` ban** (tracked in kernel + reconciled on broker restart) | Refuse `CLIENT_OPEN` with `EACCES` until ban expires |
+| Max blocking launch worker threads / queued launches | **`16` threads / `32` queued** | Bounded backpressure (`EAGAIN`), reactor never stalls |
+| Per-app GPU quota defaults (clamped by manifest & host cap) | VRAM/GTT `min(manifest, 50% device)`, `max_vms = 4`, `max_queues = 8`, `max_syncobjs = 256`, `max_inflight = 64` | Kernel enforces `EDQUOT` |
+| Reset-ban policy | **`3` charged resets in `60 s` → `60 s` ban** (tracked in kernel + reconciled via `ENUM_USAGE` on broker restart) | Refuse `CLIENT_OPEN` with `EACCES` until `ban_until_monotonic_ns` expires |
 
 **Mandatory coding invariants (checked in review & CI):**
 - Zero `unwrap()`, `expect()`, unchecked slicing, or unchecked `as` casts on any peer-controlled byte or length.
-- Every authority check (`getpeereid`, `InstanceSnapshot`, `broker_lease`, `compositor_lease`, `O_NOFOLLOW` cache dir open, `F_SEAL_*` memfd sealing) fails **closed** on any error.
+- Every authority check (`getpeereid`, `InstanceSnapshot`/`ServiceSnapshot`, `broker_lease`, `compositor_lease`, `O_NOFOLLOW` cache dir & policy reads, `F_SEAL_*` memfd sealing) fails **closed** on any error.
 - Zero `unsafe` blocks outside audited FFI wrappers (`libc::recv(MSG_PEEK)`, `ioctl`, `getpeereid`, `memfd`/`F_ADD_SEALS`), each carrying an explicit `SAFETY:` invariant comment.
 - Every control-protocol parser has a dedicated fuzz/adversarial corpus test (truncated frames, oversized lengths, bogus fds, unknown ops, duplicate/stale `jail_gen`, forged UIDs).
 
@@ -356,20 +416,28 @@ Every IPC socket served by `gpu-brokerd` uses little-endian length-prefixed fram
 
 ## 8. Migration Plan from `aqueduct-gpu-host --transport broker`
 
-Migration happens in **four incremental, reversible commits** (never breaking existing Stage 1 or `frescod` gates):
+Migration proceeds in **four incremental, reversible steps** (never breaking existing Stage 1 or `frescod` gates):
 
-1. **Step 2a.1 — Kernel `broker_lease` & `compositor_lease` (`atrium-gpu-amd` / `rdna2` + `jaild`):**
-   - Add `dev.atrium_gpu.<N>.broker_lease` and `dev.atrium_gpu.<N>.compositor_lease` sysctls (host-only, unwritable from jails) plus `ATRIUM_GPU_CLIENT_COMPOSITOR` flag validation on `CLIENT_OPEN` and `QUEUE_CREATE(CRITICAL)`.
-   - Add control-fd `QUERY_USAGE` enumeration (`jail_id = -1`) for crash reconciliation.
-   - Keep legacy `atrium_display=23` `/dev/atrium-gpu0` working behind a policy flag until Step 2a.3 passes on silicon.
-2. **Step 2a.2 — Standalone `gpu-brokerd` crate (`gpu-brokerd/`):**
-   - Extract the ~1.2 KLoC pure control-plane logic out of `aqueduct-gpu-host/src/broker.rs` (door routing, `AGNP`/`ASCC`/Aqueduct 4-byte peek, `CLIENT_OPEN`, per-boot sealed HMAC `memfd`, `extra_dir_passes` shader cache, `PROVEN_GPUS` placement).
-   - Add `compositor.sock`, `moderamen.sock`, `memfed.sock`, and `status.sock` servers with full `LOCAL_PEERCRED` + `InstanceSnapshot` verification, TTL timers, and crash-reconciliation state machine.
+1. **Step 2a.1 — Kernel Leases, Control ABI Additions & `portcullisd` Plumbing:**
+   - **Kernel (`atrium-gpu-amd` RDNA4 + `atrium-gpu-amd/rdna2` RDNA2):**
+     - Add host-only `broker_lease` and `compositor_lease` sysctls (`dev.atrium_gpu_amd.<N>.*`, `dev.atrium_gpu_amd_rdna2.<N>.*`) with per-ioctl `(pr_name, cr_uid, cr_ruid)` checks.
+     - Add `ATRIUM_GPU_CLIENT_COMPOSITOR` flag validation under `allprison_lock` (`PRISON_STATE_ALIVE`) and update `uqueue.rs` + `rdna2` so `PRIO_CRITICAL` requires `client->is_compositor && compositor_lease_matches(td_ucred)` (dropping `PRIV_DRIVER`).
+     - Implement `ATRIUM_GPU_IOC_SCHED_JAIL` (`'A', 97`), `ATRIUM_GPU_IOC_ENUM_USAGE` (`'A', 98`), `ATRIUM_GPU_IOC_VRAM_EVICT_JAIL` (`'A', 99`), and RDNA2 parity for `SET_QUOTA`/`QUERY_USAGE`/`ENUM_USAGE`/`SCHED_JAIL`/`RESP_LEASE`.
+   - **`portcullisd` & `portcullis-doors`:**
+     - Add `jid: i32` to `InstanceSnapshotEntry` and `services: Vec<ServiceSnapshotEntry>` to `InstanceSnapshot`.
+     - Extend `portcullis-doors` `Response::Door` with `{ jail_gen, owner_uid, gpu_preference }`.
+     - Add non-fatal `ERR_HMAC_GENERATION_STALE` + `key_gen` check in `atrium-gpu-native-proto` / `atrium-gpu-native-executor` / `ludus-render`.
+   - Keep legacy `atrium_display=23` (`atrium-gpu0` + `atrium-gpu0sched`) intact until Step 2a.3 passes on silicon.
+2. **Step 2a.2 — Standalone `gpu-brokerd` Crate & Supervisor Watchdog (`gpu-brokerd/`):**
+   - Extract the pure control-plane logic out of `aqueduct-gpu-host/src/broker.rs` (door subscription, 4-byte `AGNP`/`ASCC`/Aqueduct peek with fail-closed partial-prefix timeout, `CLIENT_OPEN`, per-boot sealed HMAC `memfd`, `02770` persona-isolated cache leaf dirfd via `extra_dir_passes`, `PROVEN_GPUS` placement).
+   - Build non-blocking `kqueue` reactor + `<= 16`-thread blocking launch pool + `compositor.sock`, `moderamen.sock`, `memfed.sock`, `status.sock` servers + `ENUM_USAGE` crash reconciliation.
+   - Add opt-in `watchdog_interval_secs` / `watchdog_misses` health-ping supervision in `portcullisd/src/supervisor.rs`.
    - Zero dependency on `ludus-render`, `atrium-rdna4-compiler`, `atrium-rdna4-cmd`, or `atrium-vk-icd`.
-3. **Step 2a.3 — `frescod`, `moderamend`, `memfed`, `opifexd` Cutover & Boot Order Flip:**
-   - Install `39-atrium-gpu-brokerd.toml` (replacing `45-atrium-aqueduct-gpu.toml`), update `etc/jaild.policy.toml` pin `id = 38` to `atrium-gpu-broker` + `/usr/local/bin/atrium-gpu-brokerd` + `broker_lease`/`compositor_lease`.
-   - Switch `frescod` to request its compositor `device_fd` over `compositor.sock` (with `1.5 s` bounded retry + Tier-2 CPU boot fallback) and remove `/dev/atrium-gpu0` from `atrium_display=23` in `etc/atrium.devfs.rules`.
-   - Wire `moderamend` GPU directives to `moderamen.sock`, `memfed` APU `system_bytes` accounting to `memfed.sock`, and `opifexd` compile pause to `status.sock`.
+3. **Step 2a.3 — Atomic Cutover (`frescod`, `moderamend`, `memfed`, `opifexd`, Devfs & Leases):**
+   - Install `34-atrium-gpu-brokerd.toml` with supervisor pre-bound `[[sockets]]` (replacing `45-atrium-aqueduct-gpu.toml`; **no** hard `after` on `40-atrium-frescod.toml` so BootFb fallback always runs if the broker fails), and atomically update `passwd` (`65014` `_gpu-broker`), `portcullis-doors` `SERVICES`, `etc/jaild.policy.toml` (pin `38` → `broker_lease`, pin `23` → `display.lease` + `compositor_lease`, `rw_paths`), and `scripts/aqueduct-gpu-bundle.sh`.
+   - Switch `frescod` to request its compositor `device_fd` over `compositor.sock` (with `1.5 s` bounded retry + `/dev/atrium-bootfb0` fallback), route/retire F6 `gpu_app.rs` (`OP_MINT_F6_CLIENT`), strip `/dev/atrium-gpu0sched` code from `frescod/src/game_mode.rs`, and update `etc/atrium.devfs.rules` `atrium_display=23` to **remove BOTH `atrium-gpu0` AND `atrium-gpu0sched`** (and unhide `atrium-bootfb0`).
+   - Retire `/dev/atrium-gpuNsched` in `atrium-gpu-amd/module.c`.
+   - Wire `moderamend` GPU directives to `moderamen.sock`, `memfed`/`memoryd` APU accounting + `SET_GPU_QUOTA`/`TRIM` to `memfed.sock`, and `opifexd` compile pause to `status.sock`.
 4. **Step 2a.4 — Retire `aqueduct-gpu-host --transport broker`:**
    - Keep `aqueduct-gpu-host --transport stdin` solely as the Road 2 Aqueduct/CPU executor worker (`org.atrium.aqueduct.gpu` / `gpu-direct`); delete the duplicated broker mode from `aqueduct-gpu-host`.
 
@@ -381,16 +449,31 @@ Every gate sources `scripts/lib/gate.sh` (`gate_begin` / `gate_end`) and must pa
 
 | Gate | Environment | What it proves (must fail on unfixed code) |
 |---|---|---|
-| **B1 · Host Unit, Fuzz & Boundary Audit** | Host (`cargo test` + `scripts/gpu-brokerd-host-check.sh`) | Wire parser fuzz tests on all 4 sockets (truncated, oversized, forged UID/jail, bad TTL); binary dependency audit proving `atrium-gpu-brokerd` links **zero** compiler/Vulkan/renderer crates; `scripts/licence-audit.py` 0 failing; `x86_64-unknown-freebsd` + `aarch64-unknown-freebsd` cross-builds clean. |
-| **B2 · Boot Order & Compositor Auth Gate** | FreeBSD guest VM (`scripts/gpu-brokerd-boot-vm-check.sh`) | `39-atrium-gpu-brokerd` starts before `40-atrium-frescod`; `frescod` has **no** `/dev/atrium-gpu*` in `/dev` yet successfully receives its minted `ATRIUM_GPU_CLIENT_COMPOSITOR` fd and renders; negative tests prove: (a) non-`frescod` jail connecting/impersonating `compositor.sock` gets `EACCES`/`EPERM`, (b) a compositor `device_fd` passed to another jail is **refused** `QUEUE_CREATE(CRITICAL)` by the kernel with `EPERM`, (c) `frescod` boots cleanly to Tier-2 CPU login if `gpu-brokerd` is stopped. |
-| **B3 · Crash & Live-Hang Recovery Gate** | FreeBSD guest + iGPU (`scripts/gpu-brokerd-crash-vm-check.sh`) | With `frescod` AND a live native Ludus 3D session rendering frames: (a) `SIGKILL` `gpu-brokerd` → `frescod` suffers **0 dropped frames / 0 black screens**, Ludus keeps rendering uninterrupted, supervisor restarts `gpu-brokerd`, `DOOR_RESYNC` restores new launches, prior 60 s reset-ban survives restart, stale `.bin` fails new HMAC key and cleanly recompiles; (b) `SIGSTOP` `gpu-brokerd` while a `FocusLease` is active → kernel `cdevpriv` TTL reverts priority/clock lease within `<= 10 s`, supervisor detects missed health pings and restarts broker cleanly. |
-| **B4 · OS Federation Gate** | FreeBSD guest + iGPU (`scripts/gpu-brokerd-federation-vm-check.sh`) | (a) `moderamend` `FocusLease` raises U0 / lowers U2 GPU weights & pauses `opifexd` background compiles, then reverts on lease drop or `SIGKILL` of `moderamend`; (b) `memfed` sees `effective_ram = cpu_rss + gpu_system_bytes` for an APU native executor allocating a 128 MiB GPU buffer, triggering `TRIM` at the right threshold; (c) Curia Target FPS change propagates `TargetBudget` to a live worker without restarting it. |
-| **B5 · Full Stage 1 Regression Parity** | AMD RDNA2 iGPU (`girivs-ubuntu`) | Re-run Stage 1 Gates 1.2 (`ludus-jails` 57/57) and 1.3 (native `atrium-native-gfx1036` vs. Vulkan alternating 3×600 frames + `si_quota` + `si_leftover` + `si_privreg`) through `gpu-brokerd`: zero regression in frame time, RSS, or isolation guarantees. |
+| **B1 · Host Unit, Fuzz & Boundary Audit** | Host (`cargo test` + `scripts/gpu-brokerd-host-check.sh`) | Wire parser fuzz tests on all 4 sockets (truncated, oversized, forged UID/jail, bad TTL `< 5000` / `> 10000`, stalled 1..3-byte `AGNP`/`ASCC` prefix fail-closed); binary dependency audit proving `atrium-gpu-brokerd` links **zero** compiler/Vulkan/renderer crates; `scripts/licence-audit.py` 0 failing; `x86_64-unknown-freebsd` + `aarch64-unknown-freebsd` cross-builds clean. |
+| **B2 · Boot Order, Devfs Strip & Compositor Auth Gate** | FreeBSD guest VM (`scripts/gpu-brokerd-boot-vm-check.sh`) | `34-atrium-gpu-brokerd` starts before `40-atrium-frescod`; `frescod` has **neither** `/dev/atrium-gpu*` **nor** `/dev/atrium-gpu*sched` in `/dev` yet receives its minted `ATRIUM_GPU_CLIENT_COMPOSITOR` fd and renders; negative tests prove: (a) non-`frescod` jail connecting to `compositor.sock` gets `EACCES`/`EPERM`, (b) a compositor `device_fd` passed to another jail is **refused** `QUEUE_CREATE(CRITICAL)` by the kernel with `EPERM`, (c) a `control_fd` passed to another jail is refused control ioctls (`EPERM`), (d) `frescod` falls back cleanly to `/dev/atrium-bootfb0` if `gpu-brokerd` is stopped (and still renders via Tier-2 on `/dev/atrium-display0` when an unattested GPU is rejected for apps). |
+| **B3 · Crash & Live-Hang Recovery Gate** | FreeBSD guest + RDNA2 iGPU (`scripts/gpu-brokerd-crash-vm-check.sh`) | With `frescod` AND a live native Ludus 3D session rendering frames: (a) `SIGKILL` `gpu-brokerd` → `frescod` suffers **0 dropped frames / 0 black screens**, Ludus keeps rendering uninterrupted, supervisor restarts `gpu-brokerd`, `Request::Doors` re-sync restores new launches, prior 60 s reset-ban survives via `ENUM_USAGE`, warm `.bin` cache still hits on restart, and a mid-game custom compile on a pre-crash executor triggers clean `ERR_HMAC_GENERATION_STALE` reconnect (not session poison); (b) `SIGSTOP` `gpu-brokerd` while a `FocusLease` is active → kernel `cdevpriv` TTL reverts priority/clock lease within `<= 10 s`, supervisor watchdog detects 3 missed pings and restarts broker cleanly. |
+| **B4 · OS Federation Gate** | FreeBSD guest + RDNA2 iGPU (`scripts/gpu-brokerd-federation-vm-check.sh`) | (a) `moderamend` `FocusLease` applies `SCHED_JAIL` weights & pauses `opifexd` background compiles, then reverts on lease drop or `SIGKILL` of `moderamend`; (b) `memfed` reads `gpu_system_bytes` for an APU native executor allocating a 128 MiB GPU buffer, adjusts global RAM headroom + sends `SET_GPU_QUOTA`/`TRIM` **without** false-`SIGKILL`ing the app's CPU `rctl memoryuse`; (c) per-user Curia `gpu-policy.toml` change propagates `TargetBudget` without restarting the worker and never leaks across users. |
+| **B5 · Full Stage 1 Regression Parity** | AMD RDNA2 iGPU (`girivs-ubuntu`) | Re-run Stage 1 Gates 1.2 (`scripts/ludus-jail-gate.sh`, full check set, 0 failed) and 1.3 (native `atrium-native-gfx1036` vs. Vulkan alternating 3×600 frames + `si_quota` + `si_leftover` + `si_privreg`) through `gpu-brokerd`: zero regression in frame time, RSS, or isolation guarantees. |
 
 ---
 
-## 10. Open Questions for Review & Sign-Off
+## 10. Decisions & Sign-Off Items (Recommended Answers Pre-Filled)
 
-1. **UID migration (`65014`):** Reuse uid `65014` (renaming `_aqueduct-gpu` → `_gpu-broker` with compatibility alias during migration) vs. allocating a fresh system uid (`65066`)? *Recommendation:* reuse `65014` to avoid `/var/cache/shaders` ownership migration churn and keep `etc/jaild.policy.toml` / `etc/atrium.devfs.rules` diffs minimal.
-2. **Broker-restart shader HMAC rotation:** When `gpu-brokerd` crashes and restarts with a fresh in-memory HMAC key, previously persisted `.bin` cache files fail HMAC verification and recompile cleanly on next launch (strongest security: zero key persistence anywhere). Acceptable, or should a future revision consider sealing the per-boot key in `portcullisd`? *Recommendation:* keep fresh key on restart — broker crashes should be rare, recompiling 7 shaders takes ~0.5 s, and zero key-sharing across processes keeps the key strictly confined to broker + compiler + executor.
-3. **`frescod` legacy `/dev/atrium-gpu0` removal timing:** Remove `/dev/atrium-gpu0` from `atrium_display=23` in the same PR as Step 2a.3 (once B2–B5 pass on RDNA2 silicon), or gate behind a one-release transitional flag? *Recommendation:* remove in Step 2a.3 once B2–B5 pass on RDNA2 silicon so no dual-authority window lingers on `main`.
+1. **Q1 — UID `65014` reuse vs. fresh UID `65066`:** **Recommendation: Reuse `65014`**, updating `passwd`, `portcullis-doors/src/lib.rs` `SERVICES`, `etc/jaild.policy.toml`, and `scripts/aqueduct-gpu-bundle.sh` atomically in Step 2a.3 (avoids `/var/cache/shaders` ownership migration and keeps `_aqueduct-gpu-app` (`65015`) group `65014` intact).
+2. **Q2 — HMAC rotation on broker restart:** **Recommendation: Fresh in-memory CSPRNG key on every restart (never persisted or deposited in `portcullisd`).** Because on-disk executor cache files store zeroed MACs (`without_attestation()`, §2.4), warm shader caches survive restarts with zero recompiles, while `ERR_HMAC_GENERATION_STALE` (§5.2.3) lets pre-crash live sessions reconnect cleanly if they ever request a new mid-game custom compile.
+3. **Q3 — `atrium_display=23` cutover timing:** **Recommendation: Remove BOTH `/dev/atrium-gpu0` AND `/dev/atrium-gpu0sched` (and retire `/dev/atrium-gpuNsched`) together in Step 2a.3** once Gates B2–B5 pass on RDNA2 silicon — leaving zero lingering dual-authority window on `main`.
+
+---
+
+## 11. Adversarial Review Closure Log (2026-12-29)
+
+All findings from the adversarial spec audit and re-review against live repository sources (`2f8c9a0`) are closed in Rev. 3:
+
+- **B1** (`/dev/atrium-gpu0sched` in `atrium_display=23` & `frescod/src/game_mode.rs`): Explicitly removed alongside `atrium-gpu0` and `/dev/atrium-gpuNsched` retired (§1.1, §1.3, §2.3, §4.1, §8 Step 2a.3, Gate B2, §10 Q3).
+- **B2** (`frescod` Tier-2 CPU Display BO requirement, missing `atrium-bootfb0` in ruleset `23`, F6 `gpu_app.rs`): Split unattested-GPU compositor-only minting from broker-down `BootFb` fallback (`atrium-bootfb0` unhidden + `bootfb_scanout/policy.rs` update) and explicitly specified F6 `OP_MINT_F6_CLIENT` / retirement (§3.2.2–§3.2.3, §8 Step 2a.3, Gate B2).
+- **B3** (ABI gaps on RDNA4 + RDNA2 `EOPNOTSUPP`): Specified `ATRIUM_GPU_IOC_SCHED_JAIL` (`'A', 97`), `ATRIUM_GPU_IOC_ENUM_USAGE` (`'A', 98`), `ATRIUM_GPU_IOC_VRAM_EVICT_JAIL` (`'A', 99`), and full RDNA2 `rdna2/fe/ioctl.rs` parity (§2.3, §5.2, §6.1–§6.2, §8 Step 2a.1).
+- **B4** (`InstanceSnapshot` excludes system services & omits `jid`): Specified `jid: i32` on `InstanceSnapshotEntry` + `ServiceSnapshotEntry` in `portcullisd` + `instance_snapshot = true` capability (§2.1, §2.2, §4.1, §8 Step 2a.1).
+- **B5** (`02770` leaf cache perms for uid `65015` gid `65014`, `pin.leases` placement, real driver sysctl OIDs): Fixed root `0700` / leaf `02770` permissions (§1.3, §2.4), placed `compositor_lease` on pin `id = 23` and `broker_lease` on pin `id = 38` (§2.1, §2.3, §3.1, §4.1), and used real `dev.atrium_gpu_amd*` OIDs.
+- **H1–H6:** Aligned wire-vs-disk HMAC semantics + `ERR_HMAC_GENERATION_STALE` reconnect (§2.4, §5.2.3, §10 Q2); fixed `!DFLAG_PASSABLE` → per-ioctl `(pr_name, cr_uid, cr_ruid)` + `uqueue.rs` `PRIO_CRITICAL` + `allprison_lock`/`PRISON_STATE_ALIVE` (§2.3, §4.1); replaced invented `DOOR_ADD`/`DOOR_RESYNC` with real `portcullis-doors` `Request::Doors`, pre-bound `[[sockets]]`, `failure_budget_secs`, and scoped watchdog ping (§3.1, §5.2, §5.3); fixed `memfed` APU decoupling to prevent `rctl memoryuse:sigkill` false OOM + added `_memoryd` uid `50090` (§2.2, §6.2); separated non-blocking `kqueue` reactor from `<= 16`-thread launch pool (§5.3, §7); fixed per-user `/var/db/atrium/<user>/gpu-policy.toml` + `opifexd` root-refusal alignment + persona cache hash + fail-closed partial 1..3-byte peek timeout (§2.4, §6.3, §6.4, §7).
+- **M1–M4 & L1–L2:** Clamped `FocusLease.ttl_ms` to `[5_000, 10_000]` (§6.1, §7); kept canonical `/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock` door path & listed `rw_paths` (§2.1, §2.2); generalized `atrium-gpu[0-9]*ctl` & units `0..=3` (§2.1, §2.3); moved manifest to unallocated `34-atrium-gpu-brokerd.toml` (§2.1, §3.1); added `GPU_MAX_DOORS = 256` (§2.1, §7) and removed hardcoded `57/57` count in Gate B5 (§9).
+- **Re-review R2-H1 & R2-M1:** Removed hard `after = ["atrium-gpu-broker"]` from `40-atrium-frescod.toml` so `boot_graph.rs` never places `frescod` into `State::Held` if `gpu-brokerd` fails at boot (§2.1, §3.1, §8 Step 2a.3); allocated dedicated `ATRIUM_GPU_IOC_VRAM_EVICT_JAIL` (`'A', 99`, 40 B) instead of mutating FreeBSD's `_IOWR('A', 95)` command number (§2.3, §6.2, §8 Step 2a.1). All 19 findings closed; reviewer verdict: **APPROVE**.
