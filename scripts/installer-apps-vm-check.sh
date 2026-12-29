@@ -37,7 +37,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 66
+gate_begin installer-apps 67
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -564,6 +564,10 @@ check "the first person gets their dock and window manager back with the seat, a
 painted "$W/two-back.png"; settled "$W/two-back.png"
 check "and finds the window that opened meanwhile, with its menu in the bar" "yes Menu test ($M): File Help" \
     "$(differs "$W/desk-before.png" "$W/two-back.png") $(got "$FC app-menu")"
+got "mv $SEAT $SEAT.away" > /dev/null; settled "$W/seat-gone.png"
+got "mv $SEAT.away $SEAT" > /dev/null; painted "$W/seat-back.png"; settled "$W/seat-back.png"
+check "a seat file that is gone shows nobody's windows, and they are there again with it" "yes yes" \
+    "$(differs "$W/two-back.png" "$W/seat-gone.png") $(same "$W/two-back.png" "$W/seat-back.png")"
 got "$FC app-menu-pick $M 0 2; sleep 5" > /dev/null
 signin $OTHER $OPASS > /dev/null; tell '{"op":"logout"}' > /dev/null
 await 40 "$G; [ \$(parts $OTHER | wc -l) = 0 ] && pgrep -qx vestibulum"

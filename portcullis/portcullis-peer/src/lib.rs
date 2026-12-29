@@ -449,9 +449,10 @@ impl AppRegistry {
     }
 
     /// The person whose session component `component_id` runs as `uid`. An
-    /// app installed under the same id is never one.
+    /// app installed under the same id is never one, nor is a
+    /// [`disputed`](Self::disputed) uid.
     pub fn person_of_component(&self, uid: u32, component_id: &str) -> Option<&str> {
-        self.map.get(&uid).filter(|e| e.session && e.app_id == component_id).map(|e| e.user.as_str())
+        self.map.get(&uid).filter(|e| !self.disputed(uid) && e.session && e.app_id == component_id).map(|e| e.user.as_str())
     }
 
     /// The session-component uid bound to `(user, component_id)`, if any.
@@ -1311,6 +1312,8 @@ mod tests {
         let r = AppRegistry::parse("50001 ana org.x.a\n50002 ana org.x.b\n50001 ben org.x.a\n50002 ana org.x.b\n");
         assert!(r.disputed(50001) && !r.disputed(50002));
         assert_eq!(r.people().collect::<Vec<_>>(), [(50002, "ana")]);
+        let r = AppRegistry::parse("50001 ana org.x.shelf session\n50001 ben org.x.shelf session\n50002 ana org.x.shelf session\n");
+        assert_eq!((r.person_of_component(50001, "org.x.shelf"), r.person_of_component(50002, "org.x.shelf")), (None, Some("ana")));
     }
 
     /// Review 2026-11-24 (H4): one non-UTF-8 byte used to empty the whole
