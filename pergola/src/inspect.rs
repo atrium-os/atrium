@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use crate::geom::{Point, Rect};
 use crate::node::{Node, NodeId, NodeTree};
 
-pub use atrium_inspect::{encode, Ask, Decoder, Item, Site, Tell, MAX_BOUNDS, MAX_FRAME, MAX_ITEMS};
+pub use atrium_inspect::{encode, Ask, Decoder, Item, Place, Site, Tell, Value, MAX_BOUNDS, MAX_FRAME, MAX_ITEMS};
 #[cfg(debug_assertions)]
 pub use atrium_inspect::Link;
 

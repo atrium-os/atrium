@@ -167,6 +167,9 @@ impl Rows {
     }
 }
 
+/// The head over the level's values.
+pub const VALUES: &str = "Values the game reads";
+
 /// The panel for `chosen`, or for the level where nothing of that name is
 /// chosen.
 pub fn entries(level: &Level, chosen: Option<&str>, surfaces: &Surfaces) -> Vec<Entry> {
@@ -241,7 +244,7 @@ pub fn entries(level: &Level, chosen: Option<&str>, surfaces: &Surfaces) -> Vec<
     }
     if !level.values.is_empty() {
         r.of = Of::Values;
-        r.head("Values the game reads");
+        r.head(VALUES);
     }
     for (name, value) in &level.values {
         let path = [name.as_str()];

@@ -246,7 +246,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             LUDUS_COOK="$root/ludus-cook/target/release/ludus-cook" CARGO_BUILD_JOBS="$jobs" RUSTUP_TOOLCHAIN="$toolchain" RUSTFLAGS= nice -n 19 \
                 "$root/sdk/target/debug/cargo-atrium" atrium bundle --arch "${target%%-*}" --sysroot "$S" --out "$stage/new-game-bundle") \
             >"$evidence/build-new-game.log" 2>&1 || { tail -20 "$evidence/build-new-game.log"; gate_abort "the new game project did not build"; }
-        mkdir -p "$stage/jail/new-game/bin"
+        # And as Run builds it, for a game Artifex follows: a dev build,
+        # with what is slow in one made fast, for a guest whose processor
+        # is emulated.
+        (cd "$stage/new-game" && CARGO_BUILD_JOBS="$jobs" RUSTUP_TOOLCHAIN="$toolchain" RUSTFLAGS= CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 nice -n 19 \
+            "$root/sdk/target/debug/cargo-atrium" atrium cross "${target%%-*}" --sysroot "$S") \
+            >>"$evidence/build-new-game.log" 2>&1 || { tail -20 "$evidence/build-new-game.log"; gate_abort "the new game project's dev build failed"; }
+        mkdir -p "$stage/jail/new-game/bin" "$stage/jail/new-game/dev"
+        cp "$stage/new-game/target/$target/debug/new-game" "$stage/jail/new-game/dev/"
         cp "$stage/new-game/atrium.toml" "$stage/new-game/level.toml" "$stage/jail/new-game/"
         cp -R "$stage/new-game/assets" "$stage/jail/new-game/"
         cp "$stage/new-game-bundle/bin/new-game" "$stage/jail/new-game/bin/"
@@ -508,7 +515,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 18 * newgame + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 22 * newgame + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -530,7 +537,10 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" level 2>&1 | tee "$evidence/level-verdict.txt" | tail -1)
             cat "$evidence/level-verdict.txt"
             check "the level is on the screen in Artifex, and the ball is marked when it is chosen" "level ok" "$verdict"
-            GATE_EXPECT=$((GATE_EXPECT + 2))
+            verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" live 2>&1 | tee "$evidence/live-verdict.txt" | tail -1)
+            cat "$evidence/live-verdict.txt"
+            check "Artifex shows its running game's ball where the game has it, and a value changed there is felt in the game" "live ok" "$verdict"
+            GATE_EXPECT=$((GATE_EXPECT + 3))
         fi
         if [ "$sound" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-sound-verdict.py" "$evidence/jail-evidence/lyra-mix.raw" \

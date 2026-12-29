@@ -3,12 +3,15 @@
 //! Needs `sh ludus-render/shaders/build.sh`, a Vulkan adapter, and
 //! `ludus-cook` named in LUDUS_COOK.
 
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use atrium_inspect::{encode, Ask, Decoder, Link, Place, Tell, Value};
 use fresco_3d::Assets;
+use ludus::live::Live;
 use ludus::prelude::*;
 use ludus::Index;
 use ludus_render::vulkan::Vulkan;
@@ -96,5 +99,87 @@ fn a_new_projects_level_cooks_and_plays_by_its_rules() {
     game.input().press(Button::ACTION);
     let back = run(&mut game, 2);
     assert!(back.distance(start) < 0.1, "{back}");
+    game.input().release(Button::ACTION);
+
+    // An editor follows it, and changes how hard a push is.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let mut editor = Editor { stream: ours, rx: Decoder::default() };
+    editor.stream.set_nonblocking(true).unwrap();
+    let mut live = Live::over(Link::new(theirs).unwrap(), &mut game);
+    let told = editor.told();
+    let [Tell::Game { values, things }] = &told[..] else { panic!("{told:?}") };
+    assert_eq!(values[..], [("push".to_owned(), Value::Number(0.05))]);
+    let which = |name: &str| u32::try_from(things.iter().position(|thing| thing == name).unwrap()).unwrap();
+    run(&mut game, 120);
+    let speed = |game: &Game| game.velocity(ball).unwrap().z;
+    game.input().press(Button::UP);
+    // One frame of a push, and one of a push ten times as hard: the very
+    // frame after the change.
+    let mut frame = |game: &mut Game| {
+        let was = speed(game);
+        live.hear(game).unwrap();
+        game.frame().unwrap();
+        live.tell(game);
+        speed(game) - was
+    };
+    let soft = frame(&mut game);
+    editor.ask(&Ask::Value { name: "push".into(), value: Value::Number(0.5) });
+    let hard = frame(&mut game);
+    // The floor takes as much of the one as of the other.
+    assert!(soft < 0.0 && (9.0..16.0).contains(&(hard / soft)), "{soft} then {hard}");
+    assert_eq!(game.values().number("push"), Ok(0.5));
+    assert_eq!(editor.told(), [], "a value that is taken is not spoken of");
+
+    // What the game cannot take stays as it is, and is said.
+    for (name, value) in [("push", Value::Text("hard".into())), ("push", Value::Number(f64::NAN)), ("pull", Value::Number(1.0))] {
+        editor.ask(&Ask::Value { name: name.into(), value });
+        frame(&mut game);
+        let told = editor.told();
+        assert!(matches!(&told[..], [Tell::Kept { name: kept, .. }] if kept == name), "{told:?}");
+    }
+    assert_eq!(game.values().number("push"), Ok(0.5));
+    assert!(!game.values().has("pull"));
+
+    // Asked to, it tells where everything is, and then what moves alone.
+    editor.ask(&Ask::Follow(true));
+    frame(&mut game);
+    let told = editor.told();
+    let [Tell::Places(all)] = &told[..] else { panic!("{told:?}") };
+    assert_eq!(all.len(), things.len());
+    let at = |places: &[Place], thing| places.iter().find(|place| place.thing == thing).map(|place| place.at);
+    assert_eq!(at(all, which("ball")), Some(game.transform(ball).unwrap().translation.into()));
+    std::thread::sleep(Duration::from_millis(40));
+    frame(&mut game);
+    let told = editor.told();
+    let [Tell::Places(moved)] = &told[..] else { panic!("{told:?}") };
+    assert_eq!(at(moved, which("ball")), Some(game.transform(ball).unwrap().translation.into()));
+    assert_eq!(at(moved, which("floor")), None);
+    editor.ask(&Ask::Follow(false));
+    std::thread::sleep(Duration::from_millis(40));
+    frame(&mut game);
+    assert_eq!(editor.told(), []);
+
+    // A frame that is none ends the link; the game goes on.
+    editor.stream.write_all(&[1, 0, 0, 0, 0xff]).unwrap();
+    assert!(live.hear(&mut game).is_err());
+    run(&mut game, 1);
     game.quit().unwrap();
+}
+
+/// The editor's end of the link.
+struct Editor {
+    stream: UnixStream,
+    rx: Decoder,
+}
+impl Editor {
+    fn ask(&mut self, ask: &Ask) {
+        self.stream.write_all(&encode(ask).unwrap()).unwrap();
+    }
+    fn told(&mut self) -> Vec<Tell> {
+        let mut buf = [0; 65536];
+        while let Ok(n @ 1..) = self.stream.read(&mut buf) {
+            self.rx.push(&buf[..n]);
+        }
+        std::iter::from_fn(|| self.rx.next().unwrap()).collect()
+    }
 }

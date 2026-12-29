@@ -206,6 +206,8 @@ pub enum Act {
     LevelHome,
     /// Take the tool the handles in the picture are of.
     LevelTool(ludus_edit::Tool),
+    /// Show the running game's things where they are, or stop.
+    LevelFollow,
     /// Undo the last change of `level.toml`, do it again, save it.
     LevelUndo,
     LevelRedo,
@@ -2180,6 +2182,26 @@ mod tests {
                 drop((state, queue));
             }
         }
+        // With its game running, the picture can show that instead, and the
+        // values are said to be live.
+        s.level.as_mut().unwrap().choose(None);
+        s.level.as_mut().unwrap().panel = vec![crate::properties::Entry::Head(crate::properties::VALUES.into())];
+        let follow = |app: &pergola::App<ArtifexView>| app.tree().iter().find_map(|(_, n)| match n {
+            Node::Text { content, rect, .. } if content == "Follow the game" => Some(*rect),
+            _ => None,
+        });
+        let (app, ..) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        assert!(follow(&app).is_none() && !shows(&app, "Values, live in the running game"));
+        s.level.as_mut().unwrap().game = Some(false);
+        let (mut app, _, _, queue, _) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        assert!(shows(&app, "Values, live in the running game"));
+        // Where scripts/ludus-jail-gate.sh presses it.
+        let at = pergola::geom::Point::new(1010.0, 66.0);
+        app.handle_event(Event::PointerDown { at });
+        app.handle_event(Event::PointerUp { at });
+        app.tick();
+        assert!(follow(&app).is_some() && queue.lock().unwrap().iter().any(|act| *act == Act::LevelFollow), "{:?}", follow(&app));
+        s.level.as_mut().unwrap().game = None;
         // The palette, over the view: the picture is away, and back after.
         let (mut app, state, ..) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
         state.set(State { palette: Some((String::new(), vec![])), ..s.clone() });

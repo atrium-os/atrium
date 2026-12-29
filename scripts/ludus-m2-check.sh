@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 32
+gate_begin ludus-m2 33
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -85,6 +85,8 @@ ran "a thing dragged by its handles is drawn where its level cooked again has it
     a_size_grows_from_the_things_own_origin_and_never_to_nothing
     a_handle_that_points_at_the_eye_is_not_taken_and_a_miss_takes_none
     a_thing_dragged_is_drawn_where_its_level_cooked_again_has_it_and_undone_is_as_it_was"
+ran "a running game that is followed is seen in the editor as it plays, and the level stands again once it is left" \
+    "a_followed_game_is_seen_as_it_plays_and_the_level_stands_again_once_it_is_left"
 ran "a cooked level is taken out of a workspace by its hashes, and no link, pipe or excess" \
     "a_level_is_taken_whole_once_and_nothing_put_in_its_place_is"
 ran "the scene index reads back, and a damaged one is refused" "
@@ -168,7 +170,7 @@ ran "clips mix into one stream, and the ball landing is heard" "
     the_sum_is_held_to_full_scale_and_voices_are_bounded
     a_clip_that_is_not_sound_is_refused
     the_ball_landing_is_heard_and_nothing_is_heard_before_it"
-ran "a new project's level cooks without a remark and plays by the template's rules" "
+ran "a new project's level cooks without a remark, plays by the template's rules, and feels a value an editor changes in the next frame" "
     a_new_projects_level_cooks_and_plays_by_its_rules"
 
 # A new project as its author has it: made, built and asked to Run by

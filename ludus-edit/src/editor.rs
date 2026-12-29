@@ -60,9 +60,14 @@ pub enum Did {
     Save,
 }
 
+/// Which model of the level: by its name, and which of those of that name,
+/// from nought, in the level's order.
+pub type Which = (String, u32);
+
 /// One model of a piece.
 struct Part {
     entity: Entity,
+    which: Which,
     /// Where the cooker put it.
     cooked: Transform,
     /// The box of its mesh, as the mesh was made.
@@ -176,6 +181,8 @@ pub struct Editor {
     drag: Option<Drag>,
     /// Ctrl is held: a drag does not snap.
     free: bool,
+    /// Where a running game has the models, while one is followed.
+    game_has: Option<std::collections::HashMap<Which, Transform>>,
 }
 
 /// The piece the model named `model` is part of: the piece of that name, or
@@ -237,12 +244,16 @@ impl Editor {
             all.sort_by_key(|(entity, _)| *entity);
             all.reverse();
         }
+        let mut named: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
         for model in &taken.index.models {
+            let before = named.entry(&model.name).or_default();
+            let which = (model.name.clone(), *before);
+            *before += 1;
             let Some((entity, cooked)) = entities.get_mut(&model.name).and_then(Vec::pop) else { continue };
             let of = piece_of(&model.name, level.pieces.iter().map(|piece| piece.name.as_str()));
             let Some(thing) = of.and_then(|of| things.iter_mut().find(|thing| thing.name == of)) else { continue };
             let shape = usize::try_from(model.geometry).ok().and_then(|at| taken.shapes.get(at).copied().flatten());
-            thing.parts.push(Part { entity, cooked, shape, material: model.material });
+            thing.parts.push(Part { entity, which, cooked, shape, material: model.material });
         }
         let textures = game.app.world().get_resource::<Textures>().map(|all| all.0.clone()).unwrap_or_default();
         for surface in &taken.surfaces.all {
@@ -317,6 +328,7 @@ impl Editor {
             glows,
             drag: None,
             free: false,
+            game_has: None,
         };
         editor.game.app.insert_resource(home);
         editor.game.settle()?;
@@ -445,14 +457,47 @@ impl Editor {
             light.position = to.at;
             self.game.link_mut().stage().set_light(*lamp, light).map_err(say)?;
         }
-        for (part, place) in thing.parts.iter().zip(&places) {
+        thing.now = to;
+        self.stand(i, places);
+        Ok(true)
+    }
+
+    /// Draw a thing's parts at `places`, but for those a followed game has
+    /// somewhere else.
+    fn stand(&mut self, i: usize, mut places: Vec<Transform>) {
+        let Some(thing) = self.things.get_mut(i) else { return };
+        for (part, place) in thing.parts.iter().zip(&mut places) {
+            if let Some(there) = self.game_has.as_ref().and_then(|all| all.get(&part.which)) {
+                *place = *there;
+            }
             if let Some(mut at) = self.game.app.world_mut().get_mut::<Transform>(part.entity) {
                 *at = *place;
             }
         }
-        thing.at = thing.round(&places, &to);
-        thing.now = to;
-        Ok(true)
+        thing.at = thing.round(&places, &thing.now);
+    }
+
+    /// Show the models a running game told of where it has them: from the
+    /// first call on the game is followed, and nothing can be dragged. What
+    /// a level says goes on being taken, and shows once `None` ends it.
+    pub fn follow(&mut self, told: Option<Vec<(Which, Transform)>>) -> Result<(), String> {
+        self.give_back()?;
+        let of: std::collections::HashSet<String> = match told {
+            Some(told) => {
+                let names = told.iter().map(|((name, _), _)| name.clone()).collect();
+                self.game_has.get_or_insert_default().extend(told);
+                names
+            }
+            None => self.game_has.take().unwrap_or_default().into_keys().map(|(name, _)| name).collect(),
+        };
+        for i in 0..self.things.len() {
+            let Some(thing) = self.things.get(i).filter(|thing| thing.parts.iter().any(|part| of.contains(&part.which.0))) else { continue };
+            // It stands so already, so it can.
+            if let Some(places) = thing.drawn_at(&thing.now) {
+                self.stand(i, places);
+            }
+        }
+        Ok(())
     }
 
     /// End a drag of a handle as if it had not been.
@@ -468,6 +513,10 @@ impl Editor {
 
     /// The chosen thing's handles from where the level is seen now.
     fn hand(&self) -> Option<Hand> {
+        // The game says where things are, and nobody else.
+        if self.game_has.is_some() {
+            return None;
+        }
         let thing = self.things.get(self.chosen?)?;
         // A light is a point: it can only be somewhere else.
         let tool = if thing.lamp.is_some() { Tool::Move } else { self.tool };

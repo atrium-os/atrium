@@ -3967,6 +3967,54 @@ or a piece: those are typed in the text. A body, a shape, and the numbers of a s
 the title draws with its own stage are in the text at once and in the picture
 after the next cook. Numbers are typed, not dragged, and there is no colour picker.
 
+### 9.41 M6, step 7: live play (as built)
+
+A game that Artifex's Run started is followed by Artifex while it plays: a
+value changed in `level.toml` is felt in the game's next frame, and the picture
+can show the game's things where they are now.
+
+**The link** is the inspector's (dev-tools.md §3.6): a socket portcullisd puts
+at the game's `ATRIUM_INSPECT_FD` for a Run and for nothing else, and frames of
+`atrium-inspect`. Three are new for a game. It tells `Game`, its level's values
+and the names of its things, when the level is open. It is asked `Value`, a name and
+what that is now, and answers `Kept` with a reason only when it doesn't take
+it. It is asked `Follow`, and then tells `Places`: all of its things once, and
+after that those that moved, at most thirty times a second and never while the
+editor has not taken the last telling.
+
+**The game's side** is `ludus::live`, which `ludus::play` runs by itself. Only a
+dev build looks for the socket, so a bundled game has no such door. It is read
+before each frame. A value must be of the kind the level started with, so that code
+that read it once can read it again: a number for a number, as many
+numbers, text of a length a level may hold. Another kind, and a name the game
+did not start with, wait for the next Run. A frame that can't be read ends the
+link and not the game.
+
+**A game reads its values when it needs them**, as `Res<Values>`, and doesn't keep
+them; one that keeps a value has the old one until it is started again. The
+template's `rules.rs` does so for `push`.
+
+**Artifex's side.** Whatever changes the open `level.toml`, the panel, typing or an
+undo, the values that differ from what the game has are sent on the next tick,
+saved or not. A text that is no level at that moment sends nothing. What the game
+keeps is told in the line of status. *Follow the game*, over the picture while the
+game runs, puts each piece where the game has it (`Editor::follow`); nothing
+can be dragged then, and what the text says meanwhile shows once the game is
+left or ends. The game is the person's own code and still a peer: names, counts
+and places are checked before they are used (`artifex/app/src/live.rs`).
+
+**Checks.** `ludus/tests/template.rs`: the new project's own rules against a real
+worker; a frame's push of the ball, the value sent, and the very next frame's push
+is that much harder. `ludus-edit`: the followed picture is the game's own,
+and left, the level's to the last bit. Artifex: each way to change a value
+sends it once. In a guest (`cloud-vm.sh test ludus-launch`) Run is pressed in
+Artifex, the ball is seen where the game has let it fall, and with `push` made
+negative in the panel the up arrow brings the ball nearer.
+
+**Left out.** Only values are sent: a changed place, body, light or material is in
+the game after the next Run. Things the game makes itself, and those it takes
+away, are not told of. A joint of a rig is not either; the rigged thing's place is.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

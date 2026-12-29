@@ -12,7 +12,7 @@ use std::time::Duration;
 use fresco_3d::Assets;
 use ludus::prelude::*;
 use ludus::Index;
-use ludus_edit::{Did, Editor, Folder, Taken, Tool};
+use ludus_edit::{Did, Editor, Folder, Taken, Tool, Which};
 use ludus_level::{edited, place, Level, Placing};
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
@@ -482,4 +482,60 @@ fn what_a_level_says_is_shown_as_its_cook_shows_it_and_undone_is_as_it_was() {
     editor.settle().unwrap();
     assert_eq!(differ(&plain, &shown.now()), 0);
     editor.quit().unwrap();
+}
+
+#[test]
+fn a_followed_game_is_seen_as_it_plays_and_the_level_stands_again_once_it_is_left() {
+    let dir = Dir::cooked("follow");
+    let index = Index::decode(&std::fs::read(dir.at("cooked/scene.ludus")).unwrap()).unwrap();
+    let (scene, shown) = worker(&dir.at("cooked/assets"));
+    let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+    let names: Vec<String> = index.models.iter().map(|model| model.name.clone()).collect();
+    let told = |game: &mut Game| -> Vec<(Which, Transform)> {
+        names.iter().map(|name| {
+            let entity = game.named(name).unwrap();
+            ((name.clone(), 0), game.transform(entity).unwrap())
+        }).collect()
+    };
+    let (mut editor, seen_now) = open(&dir);
+    let plain = seen_now.now();
+    let settle = |editor: &mut Editor| {
+        editor.settle().unwrap();
+        seen_now.now()
+    };
+    // The ball falls in the game, and so it does in the editor.
+    for frames in [10, 30] {
+        for _ in 0..frames {
+            game.frame().unwrap();
+        }
+        game.settle().unwrap();
+        editor.follow(Some(told(&mut game))).unwrap();
+        let theirs = settle(&mut editor);
+        assert_eq!(apart(&shown.now(), &theirs), 0, "after {frames} more frames");
+        assert!(apart(&plain, &theirs) > 100);
+    }
+    let playing = settle(&mut editor);
+    // Nothing is dragged then: a press where the ball's upward handle would
+    // be only chooses.
+    let ball = level().placing("ball").unwrap();
+    editor.choose(Some("ball")).unwrap();
+    settle(&mut editor);
+    let there = editor.bounds("ball").unwrap().centre();
+    assert!(there.y < ball.at[1] - 0.1, "{there}");
+    let on = seen(&editor, there + Vec3::Y);
+    let to = Heard::Pointer { x: on.x, y: on.y - 40.0 };
+    let did = editor.act(&[button(1, on, true, 0), to, button(1, on, false, 0)]).unwrap();
+    assert!(!did.iter().any(|did| matches!(did, Did::Placed(..))), "{did:?}");
+    editor.choose(None).unwrap();
+    // The level changes meanwhile: that shows once the game is left.
+    let mut other = level();
+    other.pieces.iter_mut().find(|piece| piece.name == "ball").unwrap().at[0] += 1.0;
+    editor.arrange(&other).unwrap();
+    assert_eq!(apart(&playing, &settle(&mut editor)), 0);
+    editor.follow(None).unwrap();
+    assert!(apart(&plain, &settle(&mut editor)) > 100);
+    editor.arrange(&level()).unwrap();
+    assert_eq!(differ(&plain, &settle(&mut editor)), 0);
+    editor.quit().unwrap();
+    game.quit().unwrap();
 }

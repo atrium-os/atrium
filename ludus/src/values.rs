@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::Resource;
-use ludus_scene::index::Setting;
+use ludus_scene::index::{Setting, MAX_TEXT};
 
 /// The level's values. A game reads one by its name and what it takes it
 /// for; one that is not there, or is something else, is an error that says
@@ -50,19 +50,46 @@ impl Values {
         }
     }
 
+    /// Take another value for `name` while the game runs. It must be what
+    /// the level's own is, so that a game that has read it once can read it
+    /// again: a number for a number, as many numbers, text for text.
+    pub(crate) fn give(&mut self, name: &str, new: Setting) -> Result<(), String> {
+        let had = self.0.get_mut(name).ok_or("the game started without it")?;
+        let fits = match (&*had, &new) {
+            (Setting::Number(_), Setting::Number(x)) => x.is_finite(),
+            (Setting::Flag(_), Setting::Flag(_)) => true,
+            (Setting::Text(_), Setting::Text(x)) => x.len() <= MAX_TEXT,
+            (Setting::Numbers(a), Setting::Numbers(b)) => a.len() == b.len() && b.iter().all(|x| x.is_finite()),
+            _ => false,
+        };
+        if !fits {
+            return Err(format!("the game started with {}", kind(had)));
+        }
+        *had = new;
+        Ok(())
+    }
+
+    /// Each with its name, in the order of the names.
+    pub(crate) fn all(&self) -> impl Iterator<Item = (&String, &Setting)> {
+        self.0.iter()
+    }
+
     fn get(&self, name: &str) -> Result<&Setting, String> {
         self.0.get(name).ok_or_else(|| format!("the level has no value \"{name}\""))
     }
 }
 
 fn not(name: &str, wanted: &str, is: &Setting) -> String {
-    let is = match is {
-        Setting::Number(_) => "a number",
-        Setting::Flag(_) => "true or false",
-        Setting::Text(_) => "text",
-        Setting::Numbers(_) => "a row of numbers",
-    };
-    format!("the level's value \"{name}\" is {is}, not {wanted}")
+    format!("the level's value \"{name}\" is {}, not {wanted}", kind(is))
+}
+
+fn kind(is: &Setting) -> String {
+    match is {
+        Setting::Number(_) => "a number".into(),
+        Setting::Flag(_) => "true or false".into(),
+        Setting::Text(_) => "text".into(),
+        Setting::Numbers(all) => format!("a row of {} numbers", all.len()),
+    }
 }
 
 #[cfg(test)]

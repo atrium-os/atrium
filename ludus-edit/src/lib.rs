@@ -16,7 +16,7 @@ mod hand;
 mod said;
 mod take;
 
-pub use editor::{Did, Editor};
+pub use editor::{Did, Editor, Which};
 pub use eye::Eye;
 pub use hand::{Tool, SNAP_DEGREES, SNAP_METRES, SNAP_SIZE};
 pub use take::{take, Folder, Bounds, Taken};
