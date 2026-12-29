@@ -46,10 +46,11 @@ use atrium_gpu_native_proto::fdpass::recv_share_fd;
 use atrium_gpu_native_proto::{
     compute_code_sha256, encode_header, read_response, vertex_attrs_for_pipeline,
     vertex_layout_hash, write_request, AotArchive, AotEntry, BlendMode, BufferUse, CompiledShader,
-    DrawDesc, Opcode, PassDesc, PipelineCreateDesc, ReadbackMode, Request, Response, RowsDesc,
-    ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget,
-    SystemShaderId, VaryingInterp, CAP_CPU_BACKEND, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-    DEFAULT_MRT_REMAP, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    DrawDesc, Opcode, PassDesc, PipelineCreateDesc, QualityBias, ReadbackMode, Request, Response,
+    RowsDesc, ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat,
+    ShareTarget, SystemShaderId, TargetBudget, ThermalTier, VaryingInterp, CAP_CPU_BACKEND,
+    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use atrium_rdna4_cmd::graphics::DepthStencilFormat;
 
@@ -580,7 +581,11 @@ fn full_cpu_pipeline_rows_skin_prepass_blend_show_and_export_share() {
             assert_eq!(shader_target, ShaderTarget::Gfx1036);
             assert_eq!(
                 caps_flags,
-                CAP_SHOW | CAP_TIMESTAMPS | CAP_CPU_BACKEND | CAP_EXPORT_SHARE
+                CAP_SHOW
+                    | CAP_TIMESTAMPS
+                    | CAP_CPU_BACKEND
+                    | CAP_EXPORT_SHARE
+                    | CAP_DYNAMIC_RENDER_SCALE
             );
             assert_eq!(adapter_name, "atrium-native-cpu");
         }
@@ -3038,4 +3043,332 @@ fn compiled_shader_stale_hmac_generation_returns_nonfatal_error_without_poisonin
         SessionOutcome::Poisoned(_)
     ));
 }
+
+#[test]
+fn target_budget_and_dynamic_render_scale_e2e() {
+    let target = ShaderTarget::Gfx1036;
+    let expected_budget = TargetBudget {
+        target_frame_us: 16_667,
+        quality_bias: QualityBias::Balanced,
+        thermal_tier: ThermalTier::Warm,
+    };
+
+    // 1. Live session: Handshake advertises CAP_DYNAMIC_RENDER_SCALE,
+    //    GetTargetBudget returns configured budget, and SetRenderScale(32, 24)
+    //    inside 64x48 upscales cleanly to full 64x48 output without cropping.
+    let (mut client, server) = UnixStream::pair().expect("UnixStream::pair");
+    let srv = thread::spawn(move || {
+        let mut backend = CpuBackend::new(target);
+        backend.set_target_budget(expected_budget);
+        let cache = ExecutorShaderCache::new();
+        cache.disable_path_fallback();
+        let ctx = SessionContext {
+            aot: None,
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+        serve_unix_stream(server, &mut backend, &ctx)
+    });
+
+    match rpc(
+        &mut client,
+        &Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: 64,
+            height: 48,
+            flags: 0,
+        },
+    ) {
+        Response::Handshake { caps_flags, .. } => {
+            assert_ne!(
+                caps_flags & CAP_DYNAMIC_RENDER_SCALE,
+                0,
+                "executor must advertise CAP_DYNAMIC_RENDER_SCALE"
+            );
+        }
+        other => panic!("expected Handshake response, got {other:?}"),
+    }
+
+    assert_eq!(
+        rpc(&mut client, &Request::GetTargetBudget),
+        Response::TargetBudget {
+            budget: expected_budget
+        }
+    );
+
+    // Upload fullscreen quad + show quad + shadow target + pipelines.
+    assert_eq!(
+        rpc(&mut client, &Request::CreateShadowTarget { id: 1, side: 8 }),
+        Response::Ok
+    );
+    let vb = pack_quad_vertices_32(-1.0, -1.0, 1.0, 1.0, 0.5);
+    let ib = pack_quad_indices();
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::CreateBuffer {
+                id: 1,
+                usage: BufferUse::Vertex,
+                total_bytes: vb.len() as u64,
+                data: vb,
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::CreateBuffer {
+                id: 2,
+                usage: BufferUse::Index,
+                total_bytes: ib.len() as u64,
+                data: ib,
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(scene_pipeline_desc(
+                    target, false, false, false, false, false, false, 701
+                )),
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 2,
+                desc: Box::new(shadow_pipeline_desc(target, false, 702)),
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 3,
+                desc: Box::new(show_pipeline_desc(target, 703)),
+            }
+        ),
+        Response::Ok
+    );
+
+    let shadow_pass = PassDesc {
+        pipeline: 2,
+        shadow: 1,
+        clear: [0.0; 4],
+        frame_constants: vec![],
+        depth_prepass: vec![],
+        draws: vec![],
+        show: None,
+        lights: None,
+        far_shadows: [None, None],
+    };
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(shadow_pass) }),
+        Response::RenderPass { .. }
+    ));
+
+    let mut frame = vec![0u8; 320];
+    frame[0..64].copy_from_slice(&identity_mat4_bytes());
+    // Pure ambient light = (0.5, 0.25, 0.75, 1.0) so lit quad is visibly distinct from black clear.
+    for (i, f) in [0.5f32, 0.25, 0.75, 1.0].iter().enumerate() {
+        frame[64 + i * 4..64 + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+    }
+    let mut draw_c = Vec::with_capacity(128);
+    draw_c.extend_from_slice(&identity_mat4_bytes());
+    for row in [
+        [1.0f32, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -2.0],
+    ] {
+        for f in row {
+            draw_c.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for f in [1.0f32, 1.0, 1.0] {
+        draw_c.extend_from_slice(&f.to_le_bytes());
+    }
+    draw_c.extend_from_slice(&1u32.to_le_bytes());
+
+    let make_scene_pass = || PassDesc {
+        pipeline: 1,
+        shadow: 1,
+        clear: [0.0, 0.0, 0.0, 1.0],
+        frame_constants: frame.clone(),
+        depth_prepass: vec![],
+        draws: vec![DrawDesc {
+            vertices: 1,
+            indices: 2,
+            index_count: 6,
+            constants: draw_c.clone(),
+            texture: None,
+            pipeline: Some(1),
+            rows: None,
+            joints: None,
+            own: None,
+        }],
+        show: Some(Box::new(DrawDesc {
+            vertices: 1,
+            indices: 2,
+            index_count: 6,
+            constants: vec![],
+            texture: None,
+            pipeline: Some(3),
+            rows: None,
+            joints: None,
+            own: None,
+        })),
+        lights: None,
+        far_shadows: [None, None],
+    };
+
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::SetReadback {
+                mode: ReadbackMode::Shown,
+            }
+        ),
+        Response::Ok
+    );
+
+    // Render at 100% (64x48) first.
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(make_scene_pass()) }),
+        Response::RenderPass { .. }
+    ));
+    let full_100 = match rpc(
+        &mut client,
+        &Request::ReadShown {
+            start_row: 0,
+            row_count: 48,
+        },
+    ) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("expected ReadShown, got {other:?}"),
+    };
+    assert_eq!(full_100.len(), 64 * 48 * 4);
+
+    // Scale down to 50% (32x24) inside the pre-allocated 64x48 surface and re-render.
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::SetRenderScale {
+                render_width: 32,
+                render_height: 24,
+            }
+        ),
+        Response::Ok
+    );
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(make_scene_pass()) }),
+        Response::RenderPass { .. }
+    ));
+    let scaled_50 = match rpc(
+        &mut client,
+        &Request::ReadShown {
+            start_row: 0,
+            row_count: 48,
+        },
+    ) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("expected ReadShown at 50% DRS, got {other:?}"),
+    };
+    assert_eq!(scaled_50.len(), 64 * 48 * 4);
+    // Bottom-right quadrant pixel (x=56, y=42) must still be lit (upscaled, not black/cropped!).
+    let br_off = (42 * 64 + 56) * 4;
+    assert!(
+        scaled_50[br_off] > 100 && scaled_50[br_off + 2] > 150,
+        "bottom-right pixel must be upscaled to full frame, got {:?}",
+        &scaled_50[br_off..br_off + 4]
+    );
+
+    // Scale back to 100% (64x48): output must be bit-exact with the initial 100% frame.
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::SetRenderScale {
+                render_width: 64,
+                render_height: 48,
+            }
+        ),
+        Response::Ok
+    );
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(make_scene_pass()) }),
+        Response::RenderPass { .. }
+    ));
+    let restored_100 = match rpc(
+        &mut client,
+        &Request::ReadShown {
+            start_row: 0,
+            row_count: 48,
+        },
+    ) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("expected ReadShown restored, got {other:?}"),
+    };
+    assert_eq!(
+        restored_100, full_100,
+        "restoring SetRenderScale to 100% must produce bit-exact output"
+    );
+
+    assert_eq!(rpc(&mut client, &Request::Shutdown), Response::Ok);
+    assert_eq!(srv.join().expect("join"), SessionOutcome::CleanExit);
+
+    // 2. Hostile out-of-bounds SetRenderScale immediately poisons and closes the session.
+    let (mut bad_client, bad_server) = UnixStream::pair().expect("UnixStream::pair");
+    let bad_srv = thread::spawn(move || {
+        let mut backend = CpuBackend::new(target);
+        let cache = ExecutorShaderCache::new();
+        cache.disable_path_fallback();
+        let ctx = SessionContext {
+            aot: None,
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+        serve_unix_stream(bad_server, &mut backend, &ctx)
+    });
+    assert!(matches!(
+        rpc(
+            &mut bad_client,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 64,
+                height: 48,
+                flags: 0,
+            }
+        ),
+        Response::Handshake { .. }
+    ));
+    assert!(matches!(
+        rpc(
+            &mut bad_client,
+            &Request::SetRenderScale {
+                render_width: 65,
+                render_height: 48,
+            }
+        ),
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        bad_srv.join().expect("join bad_srv"),
+        SessionOutcome::Poisoned(_)
+    ));
+}
+
 

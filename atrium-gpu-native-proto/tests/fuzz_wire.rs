@@ -14,12 +14,13 @@ use atrium_gpu_native_proto::{
     vertex_attrs_for_pipeline, vertex_format, vertex_layout_hash, AotArchive, AotCatalogEntry,
     AotEntry, BlendMode, BufferUse, CompileRequest, CompileResponse, CompiledShader, DescArrayDecl,
     DescArrayKind, DrawDesc, GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc,
-    ProtoError, ReadbackMode, Request, Response, RowsDesc, SessionValidator, ShaderAbi,
-    ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
-    ValidatorConfig, VaryingInterp, VertexAttrDesc, AOT_MAGIC, AOT_VERSION, ATTESTATION_KEY_BYTES,
-    ATTESTATION_MAC_BYTES, CAP_CPU_BACKEND, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-    COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION, DEFAULT_MRT_REMAP, FRAME_HEADER_BYTES, JOINTS_BLOCK,
-    MAX_FRAME_BYTES, OWN_BYTES, PROTOCOL_MAGIC, PROTOCOL_VERSION, ROW_BYTES,
+    ProtoError, QualityBias, ReadbackMode, Request, Response, RowsDesc, SessionValidator,
+    ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget,
+    SystemShaderId, TargetBudget, ThermalTier, ValidatorConfig, VaryingInterp, VertexAttrDesc,
+    AOT_MAGIC, AOT_VERSION, ATTESTATION_KEY_BYTES, ATTESTATION_MAC_BYTES, CAP_CPU_BACKEND,
+    CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION,
+    DEFAULT_MRT_REMAP, FRAME_HEADER_BYTES, JOINTS_BLOCK, MAX_FRAME_BYTES, OWN_BYTES,
+    PROTOCOL_MAGIC, PROTOCOL_VERSION, ROW_BYTES,
 };
 use sha2::{Digest, Sha256};
 
@@ -2619,3 +2620,172 @@ fn compile_ipc_trailing_eof_retries_eintr() {
     assert_eq!(got_resp, resp);
     assert!(r2.interrupted_once);
 }
+
+#[test]
+fn target_budget_and_render_scale_wire_and_validator() {
+    // 1. Round-trip GetTargetBudget, SetRenderScale, and Response::TargetBudget.
+    let req_get = Request::GetTargetBudget;
+    let get_frame = req_get.encode_frame().expect("encode GetTargetBudget");
+    assert_eq!(Request::decode_frame(&get_frame).expect("decode"), req_get);
+
+    let req_scale = Request::SetRenderScale {
+        render_width: 960,
+        render_height: 540,
+    };
+    let scale_frame = req_scale.encode_frame().expect("encode SetRenderScale");
+    assert_eq!(
+        Request::decode_frame(&scale_frame).expect("decode"),
+        req_scale
+    );
+
+    for bias in [
+        QualityBias::Fidelity,
+        QualityBias::Balanced,
+        QualityBias::Responsive,
+        QualityBias::Fixed,
+    ] {
+        for tier in [
+            ThermalTier::Nominal,
+            ThermalTier::Warm,
+            ThermalTier::Throttling,
+            ThermalTier::Critical,
+        ] {
+            let resp = Response::TargetBudget {
+                budget: TargetBudget {
+                    target_frame_us: 16_667,
+                    quality_bias: bias,
+                    thermal_tier: tier,
+                },
+            };
+            let frame = resp.encode_frame().expect("encode TargetBudget");
+            assert_eq!(Response::decode_frame(&frame).expect("decode"), resp);
+        }
+    }
+
+    // 2. Hostile tag rejection on wire bytes for QualityBias and ThermalTier.
+    let mut bad_bias = Response::TargetBudget {
+        budget: TargetBudget::default(),
+    }
+    .encode_frame()
+    .expect("encode");
+    // Layout: 12B header + 4B target_frame_us + 1B bias + 1B thermal_tier.
+    assert_eq!(bad_bias.len(), 18);
+    bad_bias[16] = 4;
+    assert!(matches!(
+        Response::decode_frame(&bad_bias),
+        Err(ProtoError::InvalidTag {
+            what: "QualityBias",
+            value: 4
+        })
+    ));
+
+    let mut bad_tier = Response::TargetBudget {
+        budget: TargetBudget::default(),
+    }
+    .encode_frame()
+    .expect("encode");
+    bad_tier[17] = 99;
+    assert!(matches!(
+        Response::decode_frame(&bad_tier),
+        Err(ProtoError::InvalidTag {
+            what: "ThermalTier",
+            value: 99
+        })
+    ));
+
+    // Truncated / trailing payloads fail cleanly.
+    assert!(Response::decode_frame(&bad_tier[..17]).is_err());
+    let mut trailing = scale_frame.clone();
+    trailing.push(0);
+    assert!(Request::decode_frame(&trailing).is_err());
+
+    // Over-cap target_frame_us (> 1_000_000 us) is rejected on both encode and decode.
+    let over_cap = Response::TargetBudget {
+        budget: TargetBudget {
+            target_frame_us: 1_000_001,
+            quality_bias: QualityBias::Balanced,
+            thermal_tier: ThermalTier::Nominal,
+        },
+    };
+    assert!(matches!(
+        over_cap.encode_frame(),
+        Err(ProtoError::CapExceeded {
+            what: "TargetBudget.target_frame_us",
+            ..
+        })
+    ));
+    let mut bad_us = Response::TargetBudget {
+        budget: TargetBudget::default(),
+    }
+    .encode_frame()
+    .expect("encode");
+    bad_us[12..16].copy_from_slice(&1_000_001u32.to_le_bytes());
+    assert!(matches!(
+        Response::decode_frame(&bad_us),
+        Err(ProtoError::CapExceeded {
+            what: "TargetBudget.target_frame_us",
+            ..
+        })
+    ));
+
+    // 3. Pre-handshake rejection poisons validator.
+    let mut pre = SessionValidator::new(ValidatorConfig::default());
+    assert!(pre.validate(&Request::GetTargetBudget).is_err());
+    assert!(pre.is_poisoned());
+
+    let mut pre2 = SessionValidator::new(ValidatorConfig::default());
+    assert!(pre2
+        .validate(&Request::SetRenderScale {
+            render_width: 64,
+            render_height: 64,
+        })
+        .is_err());
+    assert!(pre2.is_poisoned());
+
+    // 4. Post-handshake valid scale updates render_extent, out-of-bounds poisons session.
+    let mut v = SessionValidator::new(ValidatorConfig::default());
+    v.validate(&Request::Handshake {
+        client_version: PROTOCOL_VERSION,
+        width: 320,
+        height: 180,
+        flags: 0,
+    })
+    .expect("handshake");
+    assert_eq!(v.render_extent(), (320, 180));
+    v.validate(&Request::GetTargetBudget)
+        .expect("GetTargetBudget");
+    v.validate(&Request::SetRenderScale {
+        render_width: 224,
+        render_height: 126,
+    })
+    .expect("in-bounds SetRenderScale");
+    assert_eq!(v.render_extent(), (224, 126));
+
+    for (rw, rh) in [
+        (0, 180),
+        (320, 0),
+        (321, 180),
+        (320, 181),
+        (u32::MAX, 180),
+        (320, u32::MAX),
+    ] {
+        let mut bad = SessionValidator::new(ValidatorConfig::default());
+        bad.validate(&Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: 320,
+            height: 180,
+            flags: 0,
+        })
+        .expect("handshake");
+        assert!(
+            bad.validate(&Request::SetRenderScale {
+                render_width: rw,
+                render_height: rh,
+            })
+            .is_err(),
+            "SetRenderScale({rw}, {rh}) must be rejected"
+        );
+        assert!(bad.is_poisoned());
+    }
+}
+

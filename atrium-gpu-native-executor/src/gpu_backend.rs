@@ -20,8 +20,9 @@ use atrium_gpu::amd::{
 };
 use atrium_gpu_native_proto::{
     BufferUse, GpuParts, GpuTimestampInfo, PassDesc, ReadbackMode, ShaderTarget, ShareFormat,
-    ShareTarget, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, JOINTS_BLOCK, MAX_FRAME_CONSTANTS,
-    MAX_LIGHT_TABLE, OWN_BYTES, TEXTURE_GROUP_LEN,
+    ShareTarget, TargetBudget, ThermalTier, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW,
+    CAP_TIMESTAMPS, JOINTS_BLOCK, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, OWN_BYTES,
+    TEXTURE_GROUP_LEN,
 };
 use atrium_rdna4_cmd::descriptors::{
     gfx10_htile_bytes, ImageDescParams, GFX10_HTILE_ALIGN, GFX10_HTILE_EXPANDED,
@@ -35,15 +36,16 @@ use crate::pm4::{
     build_descriptor_table, build_graphics_pipeline_state, build_target_image_descriptor,
     build_target_sampler_descriptor, colour_target_image_params, compute_linear_mip_layout,
     d32_depth_attachment, depth_clear_op, emit_subpass_pm4, emit_timestamp_calibration_pm4,
-    material_sampler_params, nearest_clamp_sampler_params, null_ps_dwords, pack_ps_user_sgprs,
-    pack_vs_user_sgprs, resolve_lean_shown_remapped, rgba8_texture_image_params,
-    scatter_rgba8_mips, scene_color_attachments, shadow_image_params, DescriptorTableBindings,
-    EncodedDraw, LinearMipLayout, PreClearOp, PsUserSgprInputs, SubpassKind, SubpassPm4Spec,
-    VsUserSgprInputs,
+    linear_clamp_sampler_params, material_sampler_params, nearest_clamp_sampler_params,
+    null_ps_dwords, pack_ps_user_sgprs, pack_vs_user_sgprs, resolve_lean_shown_remapped,
+    rgba8_texture_image_params, scatter_rgba8_mips, scene_color_attachments, shadow_image_params,
+    DescriptorTableBindings, EncodedDraw, LinearMipLayout, PreClearOp, PsUserSgprInputs,
+    SubpassKind, SubpassPm4Spec, VsUserSgprInputs,
 };
 use crate::{
-    clear_shown_word, push_sample, shown_byte, summarize_percentiles, Backend, BackendError,
-    BackendResult, Kept, ReadbackStripe, ResolvedPipeline, ShareExport, TimingSnapshot,
+    clear_shown_word, load_env_target_budget, push_sample, shown_byte, summarize_percentiles,
+    Backend, BackendError, BackendResult, Kept, ReadbackStripe, ResolvedPipeline, ShareExport,
+    TimingSnapshot,
 };
 
 const EXEC_SLAB_BYTES: u64 = 1024 * 1024;
@@ -213,6 +215,8 @@ struct GpuHtile {
 struct GpuSurface {
     width: u32,
     height: u32,
+    render_width: u32,
+    render_height: u32,
     colour: MappedAlloc,
     colour_pitch: u32,
     colour_exportable: bool,
@@ -278,6 +282,8 @@ pub struct GpuBackend {
     gpu_parts: [Vec<u64>; 4],
     timestamp_info: GpuTimestampInfo,
     last_scene_us: Option<u64>,
+    target_budget: TargetBudget,
+    telemetry_cache: std::sync::Mutex<Option<(Instant, ThermalTier)>>,
 }
 
 impl Drop for GpuBackend {
@@ -518,6 +524,8 @@ impl GpuBackend {
                 calibration_ratio: None,
             },
             last_scene_us: None,
+            target_budget: load_env_target_budget(),
+            telemetry_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -1084,8 +1092,8 @@ impl GpuBackend {
                         let surf = self.surface.as_ref().ok_or("surface not initialized")?;
                         let params = colour_target_image_params(
                             surf.colour.gpu_va(),
-                            surf.width,
-                            surf.height,
+                            surf.render_width,
+                            surf.render_height,
                             surf.colour_pitch,
                             surf.colour.size(),
                         );
@@ -1104,7 +1112,13 @@ impl GpuBackend {
                         build_target_sampler_descriptor(self.target, &nearest_clamp_sampler_params())
                     }
                     (1, 0) if subpass == SubpassKind::Show => {
-                        build_target_sampler_descriptor(self.target, &nearest_clamp_sampler_params())
+                        let surf = self.surface.as_ref().ok_or("surface not initialized")?;
+                        let params = if surf.render_width < surf.width || surf.render_height < surf.height {
+                            linear_clamp_sampler_params()
+                        } else {
+                            nearest_clamp_sampler_params()
+                        };
+                        build_target_sampler_descriptor(self.target, &params)
                     }
                     (1, 0..=4) => {
                         let tex = self.resolve_material_texture(draw.texture, binding as usize)?;
@@ -1136,7 +1150,7 @@ impl Backend for GpuBackend {
     }
 
     fn caps_flags(&self, transport_supports_fdpass: bool) -> u32 {
-        let mut flags = CAP_SHOW | CAP_TIMESTAMPS;
+        let mut flags = CAP_SHOW | CAP_TIMESTAMPS | CAP_DYNAMIC_RENDER_SCALE;
         if transport_supports_fdpass {
             flags |= CAP_EXPORT_SHARE;
         }
@@ -1195,6 +1209,8 @@ impl Backend for GpuBackend {
         self.surface = Some(GpuSurface {
             width,
             height,
+            render_width: width,
+            render_height: height,
             colour,
             colour_pitch,
             colour_exportable,
@@ -1206,6 +1222,66 @@ impl Backend for GpuBackend {
             depth,
         });
         self.shown_written = false;
+        Ok(())
+    }
+
+    fn get_target_budget(&self) -> TargetBudget {
+        const TELEMETRY_CACHE_TTL: Duration = Duration::from_millis(250);
+        let mut budget = self.target_budget;
+        let now = Instant::now();
+        {
+            let guard = self
+                .telemetry_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, cached_tier)) = *guard {
+                if now.saturating_duration_since(ts) < TELEMETRY_CACHE_TTL {
+                    budget.thermal_tier = cached_tier;
+                    return budget;
+                }
+            }
+        }
+        if !self.gpu.is_null() {
+            // SAFETY: `self.gpu` points to the live heap-allocated `Gpu` for
+            // the entire lifetime of `GpuBackend`, and `query_telemetry` only
+            // issues a read-only ioctl on its fd.
+            let gpu_ref = unsafe { &*self.gpu };
+            if let Ok(telem) = gpu_ref.query_telemetry() {
+                let tier = match telem.out_thermal_tier {
+                    0 => ThermalTier::Nominal,
+                    1 => ThermalTier::Warm,
+                    2 => ThermalTier::Throttling,
+                    _ => ThermalTier::Critical,
+                };
+                budget.thermal_tier = tier;
+                let mut guard = self
+                    .telemetry_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = Some((now, tier));
+            }
+        }
+        budget
+    }
+
+    fn set_render_scale(&mut self, render_width: u32, render_height: u32) -> BackendResult<()> {
+        let surf = self
+            .surface
+            .as_mut()
+            .ok_or_else(|| BackendError::invalid("surface not initialized"))?;
+        if render_width == 0
+            || render_width > surf.width
+            || render_height == 0
+            || render_height > surf.height
+        {
+            return Err(BackendError::invalid(
+                "set_render_scale extent must be in 1..=surface extent",
+            ));
+        }
+        // Zero VRAM BO reallocation: reuse the pre-allocated surface targets
+        // with an updated viewport/scissor and Show sample extent.
+        surf.render_width = render_width;
+        surf.render_height = render_height;
         Ok(())
     }
 
@@ -1466,6 +1542,7 @@ impl Backend for GpuBackend {
                 rings_va: self.rings_va,
                 width: side,
                 height: side,
+                viewport: None,
                 color_attachments: Vec::new(),
                 depth_stencil: Some(d32_depth_attachment(z_va, side, side)),
                 depth_htile: htile_info.map(|(va, _)| DepthHtile {
@@ -1507,7 +1584,21 @@ impl Backend for GpuBackend {
         }
 
         let kept = Kept::for_mode(self.readback, pass.show.is_some());
-        let (w, h, colour_va, colour_pitch, shown_va, shown_pitch, vis_va, vis_pitch, z_va, z_bytes, htile_info) = {
+        let (
+            w,
+            h,
+            rw,
+            rh,
+            colour_va,
+            colour_pitch,
+            shown_va,
+            shown_pitch,
+            vis_va,
+            vis_pitch,
+            z_va,
+            z_bytes,
+            htile_info,
+        ) = {
             let s = self
                 .surface
                 .as_ref()
@@ -1515,6 +1606,8 @@ impl Backend for GpuBackend {
             (
                 s.width,
                 s.height,
+                s.render_width.clamp(1, s.width),
+                s.render_height.clamp(1, s.height),
                 s.colour.gpu_va(),
                 s.colour_pitch,
                 s.shown.gpu_va(),
@@ -1547,6 +1640,7 @@ impl Backend for GpuBackend {
                 rings_va: self.rings_va,
                 width: w,
                 height: h,
+                viewport: Some((rw, rh)),
                 color_attachments: Vec::new(),
                 depth_stencil: Some(d32_depth_attachment(z_va, w, h)),
                 depth_htile: htile_info.map(|(va, _)| DepthHtile {
@@ -1648,6 +1742,7 @@ impl Backend for GpuBackend {
             rings_va: self.rings_va,
             width: w,
             height: h,
+            viewport: Some((rw, rh)),
             color_attachments: scene_color_attachments(
                 kept,
                 w,
@@ -1705,6 +1800,7 @@ impl Backend for GpuBackend {
                 rings_va: self.rings_va,
                 width: w,
                 height: h,
+                viewport: None,
                 color_attachments: vec![show_att],
                 depth_stencil: None,
                 depth_htile: None,
@@ -1718,8 +1814,39 @@ impl Backend for GpuBackend {
                 push_sample(&mut self.cpu_parts[2], copy_start.elapsed().as_micros() as u64);
                 self.record_gpu_pass_us(3, 6, 7);
             }
-        } else if self.timing_enabled {
-            push_sample(&mut self.cpu_parts[2], 0);
+        } else {
+            if (rw < w || rh < h) && (kept == Kept::All || kept == Kept::Shown) {
+                if let Some(s) = self.surface.as_mut() {
+                    // Reverse-order in-place upscale from [0..rw, 0..rh] into [0..w, 0..h]
+                    // with zero allocation: since rw <= w and rh <= h, src_x <= x and src_y <= y.
+                    let dst = s.shown.mapped.as_mut_slice();
+                    let pitch = s.shown_pitch as usize;
+                    let wu = w as usize;
+                    let hu = h as usize;
+                    let rwu = rw as usize;
+                    let rhu = rh as usize;
+                    for y in (0..hu).rev() {
+                        let sy = (y * rhu) / hu;
+                        for x in (0..wu).rev() {
+                            let sx = (x * rwu) / wu;
+                            let src_off = sy * pitch + sx * 4;
+                            let dst_off = y * pitch + x * 4;
+                            if src_off != dst_off && dst_off + 4 <= dst.len() && src_off + 4 <= dst.len() {
+                                let px = [
+                                    dst[src_off],
+                                    dst[src_off + 1],
+                                    dst[src_off + 2],
+                                    dst[src_off + 3],
+                                ];
+                                dst[dst_off..dst_off + 4].copy_from_slice(&px);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.timing_enabled {
+                push_sample(&mut self.cpu_parts[2], 0);
+            }
         }
 
         let scene_us = cpu_start.elapsed().as_micros() as u64;
@@ -1780,23 +1907,43 @@ impl Backend for GpuBackend {
                 )?
             } else {
                 // Fallback when neither ReadbackMode::Shown nor a show draw wrote `s.shown`.
-                let colour_stripe = read_linear_stripe(
-                    s.colour.mapped.as_slice(),
-                    s.width,
-                    s.colour_pitch,
-                    16,
-                    start_row,
-                    row_count,
-                )?;
-                let mut data = Vec::with_capacity((s.width * row_count * 4) as usize);
-                for px in colour_stripe.data.as_chunks::<16>().0 {
-                    let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                    let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
-                    let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
-                    data.push(shown_byte(r));
-                    data.push(shown_byte(g));
-                    data.push(shown_byte(b));
-                    data.push(255);
+                if row_count == 0 {
+                    return Err(BackendError::invalid("readback row_count must be > 0"));
+                }
+                let end_row = start_row
+                    .checked_add(row_count)
+                    .ok_or_else(|| BackendError::invalid("readback row range overflow"))?;
+                if end_row > s.height {
+                    return Err(BackendError::invalid("readback row range out of bounds"));
+                }
+                let wu = s.width as usize;
+                let hu = s.height as usize;
+                let rwu = s.render_width.clamp(1, s.width) as usize;
+                let rhu = s.render_height.clamp(1, s.height) as usize;
+                let pitch = s.colour_pitch as usize;
+                let src = s.colour.mapped.as_slice();
+                let mut data = Vec::with_capacity((wu * (row_count as usize)) * 4);
+                for y in (start_row as usize)..(end_row as usize) {
+                    let sy = if rhu < hu { (y * rhu) / hu } else { y };
+                    let row_base = sy
+                        .checked_mul(pitch)
+                        .ok_or_else(|| BackendError::invalid("colour row offset overflow"))?;
+                    for x in 0..wu {
+                        let sx = if rwu < wu { (x * rwu) / wu } else { x };
+                        let off = row_base
+                            .checked_add(sx * 16)
+                            .ok_or_else(|| BackendError::invalid("colour pixel offset overflow"))?;
+                        let px = src
+                            .get(off..off + 16)
+                            .ok_or_else(|| BackendError::invalid("colour readback out of bounds"))?;
+                        let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                        let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
+                        let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
+                        data.push(shown_byte(r));
+                        data.push(shown_byte(g));
+                        data.push(shown_byte(b));
+                        data.push(255);
+                    }
                 }
                 ReadbackStripe {
                     start_row,

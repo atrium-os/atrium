@@ -94,6 +94,8 @@ pub struct SessionValidator {
     closed: bool,
     width: u32,
     height: u32,
+    render_width: u32,
+    render_height: u32,
     readback: ReadbackMode,
     rendered: bool,
     read_as: Option<ReadbackMode>,
@@ -127,6 +129,8 @@ impl SessionValidator {
             closed: false,
             width: 0,
             height: 0,
+            render_width: 0,
+            render_height: 0,
             readback: ReadbackMode::Check,
             rendered: false,
             read_as: None,
@@ -159,6 +163,11 @@ impl SessionValidator {
     /// Current validated framebuffer extent `(width, height)`, or `(0, 0)` pre-handshake.
     pub fn extent(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Active dynamic render extent `(render_width, render_height)` inside `extent()`.
+    pub fn render_extent(&self) -> (u32, u32) {
+        (self.render_width, self.render_height)
     }
 
     /// Validate `req` transactionally. Any error permanently poisons the session.
@@ -198,6 +207,8 @@ impl SessionValidator {
                     self.handshaken = true;
                     self.width = *width;
                     self.height = *height;
+                    self.render_width = *width;
+                    self.render_height = *height;
                     Ok(())
                 }
                 _ => Err(ProtoError::ProtocolState(
@@ -259,7 +270,24 @@ impl SessionValidator {
                 row_count,
             } => self.validate_readback(*start_row, *row_count, 4, false),
             Request::ExportShare { target } => self.validate_export_share(*target),
-            Request::SetTiming { .. } | Request::GetTiming => Ok(()),
+            Request::SetTiming { .. } | Request::GetTiming | Request::GetTargetBudget => Ok(()),
+            Request::SetRenderScale {
+                render_width,
+                render_height,
+            } => {
+                if *render_width == 0
+                    || *render_width > self.width
+                    || *render_height == 0
+                    || *render_height > self.height
+                {
+                    return Err(ProtoError::InvalidResource(
+                        "SetRenderScale extent must be in 1..=surface extent",
+                    ));
+                }
+                self.render_width = *render_width;
+                self.render_height = *render_height;
+                Ok(())
+            }
             Request::Shutdown => {
                 self.closed = true;
                 Ok(())

@@ -2,6 +2,7 @@
 //! (`docs/spec/gpu-placement.md`), per-user Curia GPU policy loading
 //! (`/var/db/atrium/<user>/gpu-policy.toml`), and atomic status output.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::FromRawFd;
@@ -22,6 +23,8 @@ pub const REQUIRED_ISOLATION_FEATURES: u32 =
 
 /// Maximum per-user `gpu-policy.toml` file size (16 KiB, spec §6.3).
 pub const MAX_POLICY_FILE_BYTES: u64 = 16 * 1024;
+/// Maximum per-app override sections allowed in `gpu-policy.toml`.
+pub const MAX_POLICY_APPS: usize = 256;
 
 /// Isolation-proven GPU architecture allowlist (`(isa_family, isa_revision)`).
 /// Only architectures that have passed the Atrium GPU isolation & recovery
@@ -153,6 +156,15 @@ pub fn choose_app_gpu(
         .map(|d| d.gpu_index)
 }
 
+/// Optional per-app quality override section `[apps."<app_id>"]`.
+#[derive(Debug, Clone, Deserialize)]
+struct RawAppGpuPolicy {
+    #[serde(default)]
+    target_smoothness: Option<String>,
+    #[serde(default)]
+    quality_bias: Option<String>,
+}
+
 /// Curia per-user GPU smoothness & quality policy (`/var/db/atrium/<user>/gpu-policy.toml`).
 #[derive(Debug, Clone, Deserialize)]
 struct RawGpuPolicy {
@@ -160,6 +172,8 @@ struct RawGpuPolicy {
     target_smoothness: Option<String>,
     #[serde(default)]
     quality_bias: Option<String>,
+    #[serde(default)]
+    apps: BTreeMap<String, RawAppGpuPolicy>,
 }
 
 /// Validate a single path component username (`[a-zA-Z0-9._-]`, never `.` or `..`).
@@ -173,12 +187,56 @@ pub fn is_valid_username(user: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Validate an Atrium app identifier token (`[a-zA-Z0-9._-]`, `1..=128` bytes).
+pub fn is_valid_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 128
+        && app_id != "."
+        && app_id != ".."
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Parse a Curia `target_smoothness` token into microseconds (`0` = Match Display / VRR).
+pub fn parse_target_smoothness(raw: &str) -> Option<u32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "match_display" | "match" | "vrr" | "0" => Some(0),
+        "60" => Some(16_667),
+        "120" => Some(8_333),
+        "battery" => Some(33_333),
+        _ => None,
+    }
+}
+
+/// Parse a Curia `quality_bias` token into wire bias (`0..=3`).
+pub fn parse_quality_bias(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fidelity" | "0" => Some(0),
+        "balanced" | "1" => Some(1),
+        "responsive" | "2" => Some(2),
+        "fixed" | "3" => Some(3),
+        _ => None,
+    }
+}
+
 /// Read `/var/db/atrium/<user>/gpu-policy.toml` using `O_NOFOLLOW`, `is_file()`,
 /// and `<= 16 KiB` size bound. Missing or malformed files safely default to
 /// `(Match Display / VRR = 0 us, Balanced = 1)` per spec §6.3.
 pub fn load_user_target_budget(
     db_root: &Path,
     username: &str,
+    thermal: ThermalTier,
+) -> TargetBudget {
+    load_user_target_budget_for_app(db_root, username, None, thermal)
+}
+
+/// Read `/var/db/atrium/<user>/gpu-policy.toml` and apply any valid per-app
+/// `[apps."<app_id>"]` override (`<= MAX_POLICY_APPS` entries).
+pub fn load_user_target_budget_for_app(
+    db_root: &Path,
+    username: &str,
+    app_id: Option<&str>,
     thermal: ThermalTier,
 ) -> TargetBudget {
     let default = TargetBudget {
@@ -199,19 +257,33 @@ pub fn load_user_target_budget(
     let Ok(raw) = toml::from_str::<RawGpuPolicy>(text) else {
         return default;
     };
-    let target_frame_us = match raw.target_smoothness.as_deref().map(str::trim) {
-        Some("60") => 16_667,
-        Some("120") => 8_333,
-        Some("battery") | Some("Battery") => 33_333,
-        _ => 0, // Match Display / VRR
-    };
-    let quality_bias = match raw.quality_bias.as_deref().map(str::trim) {
-        Some("fidelity") | Some("Fidelity") => 0,
-        Some("balanced") | Some("Balanced") => 1,
-        Some("responsive") | Some("Responsive") => 2,
-        Some("fixed") | Some("Fixed") => 3,
-        _ => 1,
-    };
+    if raw.apps.len() > MAX_POLICY_APPS {
+        return default;
+    }
+    let mut target_frame_us = raw
+        .target_smoothness
+        .as_deref()
+        .and_then(parse_target_smoothness)
+        .unwrap_or(0);
+    let mut quality_bias = raw
+        .quality_bias
+        .as_deref()
+        .and_then(parse_quality_bias)
+        .unwrap_or(1);
+
+    if let Some(id) = app_id {
+        if is_valid_app_id(id) {
+            if let Some(ov) = raw.apps.get(id) {
+                if let Some(us) = ov.target_smoothness.as_deref().and_then(parse_target_smoothness) {
+                    target_frame_us = us;
+                }
+                if let Some(bias) = ov.quality_bias.as_deref().and_then(parse_quality_bias) {
+                    quality_bias = bias;
+                }
+            }
+        }
+    }
+
     TargetBudget {
         target_frame_us,
         quality_bias,
@@ -412,6 +484,84 @@ mod tests {
         let over = load_user_target_budget(&base, "carol", ThermalTier::Nominal);
         assert_eq!(over.target_frame_us, 0);
         assert_eq!(over.quality_bias, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_app_gpu_policy_overrides_and_cap_enforced() {
+        let base =
+            std::env::temp_dir().join(format!("gpu-brokerd-pol-apps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let user_dir = base.join("alice");
+        fs::create_dir_all(&user_dir).expect("mkdir");
+        fs::write(
+            user_dir.join("gpu-policy.toml"),
+            r#"target_smoothness = "match_display"
+quality_bias = "balanced"
+
+[apps."org.atrium.cad"]
+quality_bias = "fixed"
+
+[apps."org.atrium.racer"]
+target_smoothness = "120"
+quality_bias = "responsive"
+"#,
+        )
+        .expect("write");
+
+        // Global default (match_display + balanced).
+        let g = load_user_target_budget(&base, "alice", ThermalTier::Nominal);
+        assert_eq!(g.target_frame_us, 0);
+        assert_eq!(g.quality_bias, 1);
+
+        // Partial override inherits global target_smoothness, locks quality_bias = Fixed (3).
+        let cad = load_user_target_budget_for_app(
+            &base,
+            "alice",
+            Some("org.atrium.cad"),
+            ThermalTier::Warm,
+        );
+        assert_eq!(cad.target_frame_us, 0);
+        assert_eq!(cad.quality_bias, 3);
+        assert_eq!(cad.thermal_headroom_tier, ThermalTier::Warm as u8);
+
+        // Full override: 120 FPS (8_333 us) + Responsive (2).
+        let racer = load_user_target_budget_for_app(
+            &base,
+            "alice",
+            Some("org.atrium.racer"),
+            ThermalTier::Throttling,
+        );
+        assert_eq!(racer.target_frame_us, 8_333);
+        assert_eq!(racer.quality_bias, 2);
+        assert_eq!(racer.thermal_headroom_tier, ThermalTier::Throttling as u8);
+
+        // Invalid app_id token falls back to global (ignores override).
+        let bad_id = load_user_target_budget_for_app(
+            &base,
+            "alice",
+            Some("../org.atrium.cad"),
+            ThermalTier::Nominal,
+        );
+        assert_eq!(bad_id.quality_bias, 1);
+
+        // > MAX_POLICY_APPS sections fail closed to safe default.
+        let mut bloated = String::from("target_smoothness = \"120\"\nquality_bias = \"fixed\"\n");
+        for i in 0..=MAX_POLICY_APPS {
+            bloated.push_str(&format!("[apps.a{i}]\nquality_bias = \"fixed\"\n"));
+        }
+        let bob_dir = base.join("bob");
+        fs::create_dir_all(&bob_dir).expect("mkdir bob");
+        fs::write(bob_dir.join("gpu-policy.toml"), bloated).expect("write bloated");
+        let capped = load_user_target_budget_for_app(
+            &base,
+            "bob",
+            Some("a0"),
+            ThermalTier::Nominal,
+        );
+        assert_eq!(capped.target_frame_us, 0);
+        assert_eq!(capped.quality_bias, 1);
 
         let _ = fs::remove_dir_all(&base);
     }

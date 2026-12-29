@@ -37,9 +37,10 @@ pub use shm::{copy_from_shm, copy_from_shm_ptr};
 pub use validator::{SessionValidator, ValidatorConfig};
 pub use wire::{
     read_request, read_response, write_request, write_response, BlendMode, BufferUse, DrawDesc,
-    GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc, ReadbackMode, Request,
-    Response, RowsDesc, ShareFormat, ShareTarget, CAP_CPU_BACKEND, CAP_EXPORT_SHARE, CAP_SHOW,
-    CAP_TIMESTAMPS,
+    GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc, QualityBias,
+    ReadbackMode, Request, Response, RowsDesc, ShareFormat, ShareTarget, TargetBudget, ThermalTier,
+    CAP_CPU_BACKEND, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
+    MAX_TARGET_FRAME_US,
 };
 
 /// Wire frame magic bytes (`AGNP`: Atrium GPU Native Protocol).

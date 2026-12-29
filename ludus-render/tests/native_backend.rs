@@ -1625,14 +1625,17 @@ mod hostile_wire {
     use atrium_gpu_native_proto::{
         read_request, spirv_words_sha256, vertex_attrs_for_pipeline, vertex_layout_hash,
         write_response, AotCatalogEntry, GpuParts as WireGpuParts,
-        GpuTimestampInfo as WireGpuTimestampInfo, Request, Response, ShaderStage, ShaderTarget,
-        ShareFormat, ShareTarget, SystemShaderId, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-        DEFAULT_MRT_REMAP, MAX_FRAME_BYTES, MAX_TEXTURE_BYTES, PROTOCOL_VERSION,
+        GpuTimestampInfo as WireGpuTimestampInfo, QualityBias as WireQualityBias, Request,
+        Response, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
+        TargetBudget as WireTargetBudget, ThermalTier as WireThermalTier,
+        CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
+        MAX_FRAME_BYTES, MAX_TEXTURE_BYTES, PROTOCOL_VERSION,
     };
     use ludus_render::device::{
         BufferUse, Device, Draw, Error, Pass, PipelineDesc, Readback,
     };
     use ludus_render::native::NativeDevice;
+    use ludus_render::quality::{QualityBias, TargetBudget, ThermalTier};
 
     const MOCK_W: u32 = 16;
     const MOCK_H: u32 = 16;
@@ -1684,7 +1687,7 @@ mod hostile_wire {
         Response::Handshake {
             server_version: PROTOCOL_VERSION,
             shader_target: ShaderTarget::Gfx1036,
-            caps_flags: CAP_SHOW | CAP_EXPORT_SHARE | CAP_TIMESTAMPS,
+            caps_flags: CAP_SHOW | CAP_EXPORT_SHARE | CAP_TIMESTAMPS | CAP_DYNAMIC_RENDER_SCALE,
             width: MOCK_W,
             height: MOCK_H,
             adapter_name: "mock-hostile-executor".to_string(),
@@ -1728,6 +1731,14 @@ mod hostile_wire {
                 last_scene_us: Some(42),
                 pipelines_made: 1,
             },
+            Request::GetTargetBudget => Response::TargetBudget {
+                budget: WireTargetBudget {
+                    target_frame_us: 16_667,
+                    quality_bias: WireQualityBias::Balanced,
+                    thermal_tier: WireThermalTier::Warm,
+                },
+            },
+            Request::SetRenderScale { .. } => Response::Ok,
             Request::MakeReady { .. } => Response::MakeReady { pipelines_made: 1 },
             Request::ReadColour {
                 start_row,
@@ -2300,5 +2311,52 @@ mod hostile_wire {
                 "poisoned Drop took too long to close socket: {elapsed:?}"
             );
         }
+    }
+
+    #[test]
+    fn native_device_target_budget_and_set_render_scale_prevalidation() {
+        let scale_reqs = Arc::new(AtomicUsize::new(0));
+        let scale_reqs_srv = Arc::clone(&scale_reqs);
+        let mut sess = MockSession::spawn(move |req| {
+            if let Request::SetRenderScale {
+                render_width,
+                render_height,
+            } = req
+            {
+                assert_eq!(*render_width, 12);
+                assert_eq!(*render_height, 10);
+                scale_reqs_srv.fetch_add(1, Ordering::AcqRel);
+            }
+            Some(Some(default_ok_response(req)))
+        });
+
+        let budget = sess.dev.target_budget().expect("target_budget must return Some");
+        assert_eq!(
+            budget,
+            TargetBudget {
+                target_frame_us: 16_667,
+                quality_bias: QualityBias::Balanced,
+                thermal_tier: ThermalTier::Warm,
+            }
+        );
+
+        // Out-of-bounds scale is caught locally as Error::Invalid without poisoning session!
+        assert!(matches!(sess.dev.set_render_scale(0, 10), Err(Error::Invalid(_))));
+        assert!(matches!(
+            sess.dev.set_render_scale(MOCK_W + 1, 10),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            sess.dev.set_render_scale(10, MOCK_H + 1),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(scale_reqs.load(Ordering::Acquire), 0);
+
+        // Valid scale crosses the wire cleanly and leaves session healthy.
+        sess.dev
+            .set_render_scale(12, 10)
+            .expect("valid SetRenderScale must succeed");
+        assert_eq!(scale_reqs.load(Ordering::Acquire), 1);
+        sess.finish();
     }
 }
