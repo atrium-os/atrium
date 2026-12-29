@@ -1,10 +1,10 @@
 # The first service on Columen: a log cell
 
-**Status: proposal, 2026-12-29, reviewed. Nothing is built, and the choice is not made.** The coordinator asked for a proposal while Shankar is away; Shankar can still name another service. Research track, as all of Columen.
+**Status: built (§13), 2026-12-29.** Shankar chose the log as the first service (2026-12-29, 13:04Z). The note was reviewed before it was built. Research track, as all of Columen.
 
 **Proposed name:** Acta (the *Acta diurna*, Rome's posted daily record), to be added to [NAMING.md](../NAMING.md) if it is taken. Below it is "the log".
 
-**Builds on:** the [supervisor](columen-supervisor.md), whose plan is still empty; the [loader](columen-loader.md); the [scheduler](columen-scheduler.md); the kernel spec for calls and reserves (§6).
+**Builds on:** the [supervisor](columen-supervisor.md), whose plan it is the first entry of; the [loader](columen-loader.md); the [scheduler](columen-scheduler.md); the kernel spec for calls and reserves (§6).
 
 ## 1. Which service, and why this one
 
@@ -88,7 +88,7 @@ The four cells below the supervisor say nothing either: when one of those stops,
 
 ## 9. What it costs
 
-16 KiB for each of up to 32 entries: 512 KiB, one 2 MiB chunk with its program's data beside its other chunks. A reserve of the least size the scheduler gives, used only from `Ready` to the first receive and for calls that were broken off; checked against the plan's sum. To be measured: a `Say` from end to end, and how much slower an honest caller gets beside one that floods.
+16 KiB for each of up to 32 entries: 512 KiB, one 2 MiB chunk with its program's data beside its other chunks. A reserve of 1 ms in 20, as the other servers' (§13 says why not less), used only from `Ready` to the first receive and for calls that were broken off; checked against the plan's sum. To be measured: a `Say` from end to end, and how much slower an honest caller gets beside one that floods.
 
 ## 10. How it is checked
 
@@ -119,5 +119,32 @@ No change of the kernel or its ABI is needed for 1 to 4.
 
 **For Shankar**
 
-- **Which service first.** Recommended: the log, then the device manager with a serial driver, then the disk and the store.
+- **Which service first.** Answered: the log. Then the device manager with a serial driver, then the disk and the store.
 - The name.
+
+## 13. As built (2026-12-29)
+
+Steps 1 to 4 of §11, without any change of the kernel.
+
+**Rights in a badge.** `columen_rt::badge::InstanceBadge`: the number in the low 44 bits, 20 rights above. The plan's `uses` have `rights`, refused beyond those bits when the plan is built. The supervisor masks the caller that `AT_WORK` names before it looks for whom to blame; one client of the host tests and the one that harms in the boot test have every right at the store, and are blamed, counted and cut off like one with none. A test of the log's sources finds the badge of a message taken apart in one place only.
+
+**The log** (`columen/cells/log`, package `columen-log`). `rings` keeps the lines, `Log::handle` decides, `client::Says` and `client::Reads` ask, and `Display` for a line writes out controls, letters that turn or hide others, backslashes and what is no UTF-8. A line has four words in front of its text, so a ring holds 64 of the longest lines and 512 empty ones. `Say` from a number without a start is refused as well: no instance has it.
+
+- After a line that failed `Says` is quiet for 50 times its deadline, which is a second for the 20 ms of the system's plan: a cell is not told how long a second is.
+- A server that says a line has to say anew what it takes with a message, since a call uses the same words. `Says` does it, for the `Serving` it is made with.
+
+**In the plans.** The log is the first entry of the system's plan, so an ordinary machine starts it now. In the trial's plan it is first too, and three cells say lines. What it needs of its own time is only the way from `Ready` to its first receive. **300 µs in 20 ms, the least there is, was too little for that on the software machine:** in 3 of 5 boots it took more than five seconds, and clients that wait for it before they are ready were started again. With 1 ms, as the other servers have, 3 of 3 boots are good. Whether less is enough on a processor is to be measured before the room on a core gets short.
+
+**Events.** `Events` (6) takes the number of an event and gives the first from there on: number, time, instance, and what in three words (`columen_supervisor::events::What`: runs, stopped by a fault at which instruction and whose call, ended for what it said or did not say in time, cut off from whom, down and why, told to stop, told to start). 64 are kept. A supervisor's numbers begin behind all that one before it can have made. It counts against the 20 requests in a second, so to read all of them takes three seconds.
+
+**Checks.** 11 host tests of the log (its rings against plain lists over 60,000 random calls), 2 new ones of the supervisor's events, and the supervisor's test of anything at any time now holds the last event of each entry against how it is. 47 planted faults: 44 found at first, the other three after a check was added (a refused line taken for one that was kept; what a server takes not said anew; events numbered from nought again by the next supervisor). Five new checks on a boot, and one boot with a fault planted for each of them failed those five and no other:
+
+| check | what must be so |
+|---|---|
+| `last-words-are-kept` | the store stops three times, each time right after a line: all three are there, by three instances, in order |
+| `who-says-too-much-pushes-out-its-own` | of 1000 lines of the greatest length the last 64 are there and 936 are counted as pushed out; none is lost |
+| `who-says-may-not-read` | without the right both `Read` and `Bounds` are refused |
+| `log-starts-again` | stopped and started: the next instance's numbers begin at its epoch, the old lines are gone, and a client that knows nothing of it says lines again |
+| `a-manager-is-told-what-happened` | the events name three faults of the store at that client's calls, then the cut, and the six starts of one that was given up |
+
+**Owed:** what a `Say` costs from end to end and beside one that floods, under KVM. **Not built:** step 5, memory that outlives an instance, before any service relies on reading the log after its own restart; rights to read for each entry, before any reader that is no test.

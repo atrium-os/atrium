@@ -114,7 +114,7 @@ One endpoint and one thread. Who speaks is told by the badge.
 | a cell | `Ready`, once | the epoch |
 | a cell | `Done`: it has nothing more to do | none; it is ended |
 | the kernel, for a cell | its fault | none; §5 |
-| whoever may manage | `List`, `State` of an entry, `CutOffs`, `Stop`, `Start` | §16 |
+| whoever may manage | `List`, `State` of an entry, `CutOffs`, `Stop`, `Start`, `Events` | §16, and for `Events` the [log's note](columen-log.md) §13 |
 
 - **A cell has one or two things to say in its life.** Anything else, or a second `Ready`, is taken for a failure and ends it. The supervisor runs on its own time and not on the caller's, so a cell that calls without a pause would use that up. So one call too many costs the cell its life and the supervisor one
   receive, and the restarts are bounded by §5.
