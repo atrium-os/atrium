@@ -39,6 +39,7 @@ pub mod trial;
 use calls::{DONE, HEARD, READY, REFUSED};
 use columen_abi::{Error as Status, Rights, SlotAddr, FOREVER, NO_WAIT};
 use columen_loader::client::{Asker as Loader, New, No as NotStarted, PART};
+use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
 use columen_rt::ipc::{self, Heard, Message, Nobody, Served};
 use columen_rt::record::Given;
@@ -73,7 +74,6 @@ const CALL: u64 = 1_000;
 /// How often a call to the kernel is made again within one step.
 const TRIES: u32 = 4;
 /// The bits of an instance's number that say its entry.
-const ENTRY_BITS: u32 = MOST_ENTRIES.trailing_zeros();
 const _: () = assert!(MOST_ENTRIES == 1 << ENTRY_BITS);
 /// The last start there can be.
 const LAST_START: u64 = LAST_NUMBER >> ENTRY_BITS;
@@ -640,6 +640,13 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         Asker::of_cell(number, asks).badge()
     }
 
+    /// What the entry may do at the service that this way leads to.
+    fn rights(entry: &Entry, way: u32) -> u32 {
+        let i = way.checked_sub(USES).and_then(|i| usize::try_from(i).ok());
+        let uses = i.and_then(|i| entry.uses.get(i));
+        uses.map_or(0, |uses| uses.rights)
+    }
+
     /// One step of a start: what comes after it.
     fn start(&mut self, n: usize, row: &Row, part: Part) -> Result<Stage, No> {
         let k = self.k;
@@ -673,7 +680,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                             Rights::WRITE.union(Rights::GRANT),
                             Self::asker(entry, row.number),
                         ),
-                        _ => (Rights::WRITE.union(Rights::GRANT), row.number),
+                        way => {
+                            let rights = Self::rights(entry, way);
+                            let badge = InstanceBadge::new(row.number, rights);
+                            let badge = badge.ok_or(No::Failed)?.raw();
+                            (Rights::WRITE.union(Rights::GRANT), badge)
+                        }
                     };
                     let from = SlotAddr::root(self.slot(n, way));
                     let to = self.way(n, way).index();
@@ -952,7 +964,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     fn at_work(&self, n: usize, instruction: u64) -> Fault {
         let at_work = self.own.loader.at_work(&self.k, Self::name(n), self.soon());
         let (caller, whom) = match at_work {
-            Ok(at_work) if !at_work.answered => (at_work.caller, at_work.whom),
+            // The badge it had here, of which its rights are no part of
+            // who it is; and the number of whoever's time it was.
+            Ok(at_work) if !at_work.answered => {
+                let caller = InstanceBadge::from_raw(at_work.caller);
+                (caller.number(), at_work.whom)
+            }
             _ => (0, 0),
         };
         Fault {

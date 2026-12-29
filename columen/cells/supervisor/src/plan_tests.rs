@@ -8,6 +8,7 @@ extern crate std;
 
 use crate::plan::*;
 use columen_abi::{ObjectType, Taking};
+use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Bounds, Class, Manifest};
 use std::boxed::Box;
 use std::vec::Vec;
@@ -65,6 +66,7 @@ const APP: Entry = Entry {
     uses: &[Uses {
         name: "files",
         number: 1,
+        rights: 0,
     }],
     ..SERVER
 };
@@ -93,10 +95,12 @@ fn a_plan_says_who_is_reached() {
         Uses {
             name: "files",
             number: 7,
+            rights: 0,
         },
         Uses {
             name: "names",
             number: 8,
+            rights: 0,
         },
     ];
     let both = Entry { uses, ..APP };
@@ -132,18 +136,22 @@ fn a_plan_with_a_fault_is_none() {
         &[Uses {
             name: "names",
             number: 1,
+            rights: 0,
         }][..],
         &[Uses {
             name: "filed",
             number: 1,
+            rights: 0,
         }],
         &[Uses {
             name: "file",
             number: 1,
+            rights: 0,
         }],
         &[Uses {
             name: "",
             number: 1,
+            rights: 0,
         }],
     ] {
         let app = Entry { uses, ..APP };
@@ -153,6 +161,7 @@ fn a_plan_with_a_fault_is_none() {
         let uses = |number| Uses {
             name: "files",
             number,
+            rights: 0,
         };
         Box::leak(Box::new([uses(a), uses(b)]))
     };
@@ -161,6 +170,18 @@ fn a_plan_with_a_fault_is_none() {
         (twice(3, 3), Some(Wrong::Number(1))),
         (twice(1, TO_SCHEDULER), Some(Wrong::Number(1))),
     ] {
+        assert_eq!(wrong(vec![SERVER, Entry { uses, ..APP }]), is);
+    }
+    for (rights, is) in [
+        (ALL_RIGHTS, None),
+        (ALL_RIGHTS + 1, Some(Wrong::Rights(1))),
+        (u32::MAX, Some(Wrong::Rights(1))),
+    ] {
+        let uses = Uses {
+            rights,
+            ..APP.uses[0]
+        };
+        let uses = Box::leak(Box::new([uses]));
         assert_eq!(wrong(vec![SERVER, Entry { uses, ..APP }]), is);
     }
     let silent = Entry {
@@ -177,7 +198,13 @@ fn nobody_waits_for_itself() {
         uses,
         ..SERVER
     };
-    let to = |name| -> &'static [Uses] { Box::leak(Box::new([Uses { name, number: 1 }])) };
+    let to = |name| -> &'static [Uses] {
+        Box::leak(Box::new([Uses {
+            name,
+            number: 1,
+            rights: 0,
+        }]))
+    };
     let circle = |last| vec![name(to("b"), "a"), name(to("c"), "b"), name(to(last), "c")];
     assert_eq!(wrong(circle("a")), Some(Wrong::Circle(0)));
     // Who only leads to one is in none.
@@ -215,6 +242,7 @@ fn what_is_given_fits() {
         .map(|number| Uses {
             name: "files",
             number,
+            rights: 0,
         })
         .collect();
     let many: &'static [Uses] = many.leak();

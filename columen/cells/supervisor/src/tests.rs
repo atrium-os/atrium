@@ -23,6 +23,7 @@ use columen_loader as loader;
 use columen_memory as memory;
 use columen_memory::calls::OPENER;
 use columen_memory::client::Opener;
+use columen_rt::badge::ALL_RIGHTS;
 use columen_rt::buffer::{Buffer, WORDS as BUFFER_WORDS};
 use columen_rt::cap::Frame;
 use columen_rt::memory::Untypeds;
@@ -405,10 +406,12 @@ const ODD: usize = 4;
 /// namer that uses the store, the store, and one that is not started
 /// again. The clients come first.
 fn plan() -> &'static Plan {
-    let uses = |names: &[&'static str]| -> &'static [Uses] {
-        let one = |(n, name): (usize, &&'static str)| Uses {
+    // With rights and without: nothing here goes by them but the badge.
+    let uses = |names: &[(&'static str, u32)]| -> &'static [Uses] {
+        let one = |(n, (name, rights)): (usize, &(&'static str, u32))| Uses {
             name,
             number: n as u32 + 1,
+            rights: *rights,
         };
         names.iter().enumerate().map(one).collect::<Vec<_>>().leak()
     };
@@ -444,7 +447,7 @@ fn plan() -> &'static Plan {
             most: 5,
         },
         serves: None,
-        uses: uses(&["namer", "store"]),
+        uses: uses(&[("namer", 0), ("store", ALL_RIGHTS)]),
         again: true,
     };
     let server = Entry {
@@ -459,14 +462,14 @@ fn plan() -> &'static Plan {
         Entry {
             name: "honest",
             file: file(1, 200),
-            uses: uses(&["store"]),
+            uses: uses(&[("store", 1 << 7)]),
             ..app
         },
         Entry {
             name: "namer",
             file: file(2, 5000),
             serves: serves("namer"),
-            uses: uses(&["store"]),
+            uses: uses(&[("store", 0)]),
             ..server
         },
         Entry {
@@ -843,7 +846,13 @@ impl Bench {
     }
 
     /// It stops at this work, which the kernel says of its thread.
-    fn fault_at(&mut self, n: usize, at_work: (u64, u64, bool)) -> Do {
+    fn fault_at(&mut self, n: usize, (caller, whom, answered): (u64, u64, bool)) -> Do {
+        // The kernel says the badge that one came with.
+        let entry = self.plan.entries().get((caller % 32) as usize);
+        let name = self.plan.entries()[n].serves.map(|s| s.name);
+        let uses = entry.and_then(|e| e.uses.iter().find(|uses| Some(uses.name) == name));
+        let badge = InstanceBadge::new(caller, uses.map_or(0, |uses| uses.rights));
+        let at_work = (badge.unwrap().raw(), whom, answered);
         let thread = self.cell(n).expect("it runs").thread;
         let mut objects = self.small.objects.borrow_mut();
         objects.get_mut(&thread).unwrap().thread.at_work = at_work;
@@ -966,7 +975,8 @@ impl Bench {
             let mut server = self.plan.entries().iter();
             let server = server.position(|e| e.serves.is_some_and(|s| s.name == uses.name));
             let server = server.unwrap();
-            let has = take(world.names[server], cell.number);
+            let badge = InstanceBadge::new(cell.number, uses.rights).unwrap();
+            let has = take(world.names[server], badge.raw());
             let down = matches!(self.supervisor.rows[server].stage, Stage::Down(_));
             let cut = self.supervisor.cut_off();
             let cut = cut

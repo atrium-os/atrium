@@ -1,9 +1,49 @@
-//! The plan of a system to run: nothing yet. The first services and
-//! drivers come here, each with what it may reach.
+//! The plan of a system to run: each service and driver, with what it may
+//! reach.
 
-use columen_supervisor::plan::{Entry, Machine, Plan};
+use crate::files::LOG;
+use columen_abi::Taking;
+use columen_scheduler::{Class, Manifest};
+use columen_supervisor::plan::{Entry, Machine, Plan, Serves, Time};
 
-const ENTRIES: &[Entry] = &[];
+/// Nothing is taken with a message.
+#[allow(clippy::panic, reason = "a wrong plan is no program")]
+const NOTHING: Taking = match Taking::new(0, false, false, 0) {
+    Some(taking) => taking,
+    None => panic!("no such filter"),
+};
+
+const ENTRIES: &[Entry] = &[
+    // The last lines of every entry (`docs/spec/columen-log.md`). It runs
+    // on its clients' time: its own is the least there is.
+    Entry {
+        name: "log",
+        file: LOG,
+        // Its program with the lines, an object's memory, and its own.
+        limit: 3,
+        slot_bits: 5,
+        stack_bits: 14,
+        account: false,
+        memory: true,
+        time: Time {
+            class: Class::Reserve,
+            budget: 300,
+            period: 20_000,
+        },
+        asks: Manifest {
+            window: false,
+            deadlines: 0,
+            most: 0,
+        },
+        serves: Some(Serves {
+            name: "log",
+            takes: NOTHING,
+            patience: 20,
+        }),
+        uses: &[],
+        again: true,
+    },
+];
 
 /// What is out on the core of a machine with one: the reserves of the
 /// memory manager, the loader and the scheduler, the supervisor's own

@@ -58,11 +58,13 @@ build() { # what the root task is to do
         cp "$BARE/columen-stand-in" "$RUN/started"
         [ "$(wc -c < "$RUN/started")" -gt 600000 ] || no "the large program is not large"
     fi
-    cells -p columen-memory -p columen-scheduler
+    cells -p columen-memory -p columen-scheduler -p columen-log
+    cp "$BARE/columen-log" "$RUN/log"
+    COLUMEN_CELL_LOG="$RUN/log" cells -p columen-supervisor
     COLUMEN_LOADER_FILES="$RUN/started" cells -p columen-loader
-    for cell in memory scheduler loader; do cp "$BARE/columen-$cell" "$RUN/$cell"; done
+    for cell in memory scheduler loader supervisor; do cp "$BARE/columen-$cell" "$RUN/$cell"; done
     COLUMEN_CELL_PROBE="$RUN/started" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader" \
-        COLUMEN_CELL_SCHEDULER="$RUN/scheduler" cells -p columen-root-task --features "$1"
+        COLUMEN_CELL_SCHEDULER="$RUN/scheduler" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor" cells -p columen-root-task --features "$1"
     cp "$BARE/columen-root-task" "$RUN/root"
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$CARGO_TARGET_DIR/columen-kernel-test-cells.inside" COLUMEN_ROOT="$RUN/root" \
         cargo build --quiet --release --manifest-path "$ROOT/columen/image/Cargo.toml" \

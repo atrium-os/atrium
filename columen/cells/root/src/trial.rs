@@ -8,27 +8,35 @@ use crate::supervisor::{Supervisor, ASKER, SUPERVISOR};
 use crate::tour::{Noted, Said};
 use crate::{Event, Root};
 use columen_abi::{Error as Status, Rights, FOREVER};
+use columen_log::calls::{Severity, EPOCH_AT, MAY_READ, MOST_TEXT};
+use columen_log::client::{Bounds, Reads};
 use columen_rt::arch::x86_64::counter;
+use columen_rt::badge::InstanceBadge;
 use columen_rt::cap::{Cap, Endpoint, Kernel};
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
-use columen_rt::start::INSTRUCTION;
+use columen_rt::start::{Service, INSTRUCTION};
 use columen_rt::{Error, Gate};
 use columen_scheduler::client::Way;
 use columen_scheduler::LAST_NUMBER;
 use columen_supervisor::calls::MANAGER;
 use columen_supervisor::client::{Manager, No, State};
 use columen_supervisor::manage::{How, RATE};
-use columen_supervisor::trial::{ASKS, BREAKS, BROKEN, HOLDS, HOPES, LOOK, LOUD, NEVER, ROLES};
+use columen_supervisor::trial::{
+    ASKS, BREAKS, BROKEN, HOLDS, HOPES, LAST_WORDS, LINES, LOOK, LOUD, NEVER, ROLES, WRITES,
+};
 use columen_supervisor::FIRST_NUMBER;
 
-/// The witness is the third of the trial's entries that serve.
-const WITNESS: usize = 2;
+/// The log is the first of the trial's entries that serve.
+const LOG: usize = 0;
+/// And the witness the fourth.
+const WITNESS: usize = 3;
 /// How often a cell that stops each time is started.
 const STARTS: u64 = 6;
 /// The times there are once everything is settled: the supervisor's, that
-/// of the one that asks, and the reserves of the store and the witness.
-const TIMES: u64 = 4;
+/// of the one that asks, and the reserves of the store, the witness and
+/// the log.
+const TIMES: u64 = 5;
 /// How long all of them may take, in nanoseconds.
 const PATIENCE: u64 = 90_000_000_000;
 
@@ -56,8 +64,10 @@ impl Seen {
         let [_, hoped, ..] = self.of(HOPES);
         let [_, _, loud, ..] = self.of(LOUD);
         let [_, never, ..] = self.of(NEVER);
+        let [_, wrote, ..] = self.of(WRITES);
         last == BROKEN.saturating_add(1)
             && hoped != 0
+            && wrote != 0
             && (loud, never) == (STARTS, STARTS)
             && self.times == TIMES
     }
@@ -283,6 +293,154 @@ fn manages<G: Gate>(
     Ok(())
 }
 
+/// The log, asked by whoever may read (docs/spec/columen-log.md §10).
+struct Lines {
+    by: Manager,
+    log: Reads,
+    until: u64,
+}
+
+impl Lines {
+    /// How many lines of an entry there are, all of them held against
+    /// what they must be, and which.
+    fn all<G: Gate>(
+        &self,
+        k: &Kernel<'_, G>,
+        entry: u64,
+        good: impl Fn(u64, &columen_log::rings::Line) -> bool,
+    ) -> Option<(u64, Bounds)> {
+        let bounds = self.log.bounds(k, entry, self.until).ok()?;
+        let (mut from, mut count) = (0, 0u64);
+        // A ring holds no more than 512.
+        for _ in 0..600u32 {
+            let Some((number, line)) = self.log.read(k, (entry, from), self.until).ok()? else {
+                return Some((count, bounds));
+            };
+            let is = InstanceBadge::from_raw(line.who).entry();
+            let theirs = u64::try_from(is).is_ok_and(|is| is == entry);
+            if !theirs || !good(count, &line) {
+                return None;
+            }
+            count = count.saturating_add(1);
+            from = number.saturating_add(1);
+        }
+        None
+    }
+
+    fn checks<G: Gate>(
+        &self,
+        root: &mut Root<'_, Noted<G>>,
+        said: &mut Said<'_, Noted<G>>,
+        seen: &Seen,
+    ) {
+        let k = root.k;
+        let entry = |name: &[u8]| entry_of(&k, self.by, name, self.until).unwrap_or(u64::MAX);
+        let (store, writes) = (entry(b"store"), entry(b"writes"));
+        let (asks, log) = (entry(b"asks"), entry(b"log"));
+
+        // Three instances of the store stopped, each at once after it had
+        // said so.
+        let last = self.all(&k, store, |n, line| {
+            let text = line.text.iter().flat_map(|word| word.to_le_bytes());
+            let length = usize::from(line.about.length);
+            line.code == n.saturating_add(1)
+                && line.about.severity == Severity::Error
+                && line.about.lost == 0
+                && text.take(length).eq(LAST_WORDS.bytes())
+        });
+        said.check(
+            "what-a-cell-said-last-is-there-after-it",
+            last.is_some_and(|(n, b)| n == BROKEN && (b.pushed, b.lost) == (0, 0)),
+        );
+        // One said more than a ring holds: its last lines are there, and
+        // how many are not is known.
+        let [_, _, refused, ..] = seen.of(WRITES);
+        let held = self.all(&k, writes, |_, line| {
+            usize::from(line.about.length) == MOST_TEXT && line.text == [WS; MOST_TEXT / 8]
+        });
+        let newest = held.and_then(|(_, b)| {
+            let from = b.next.saturating_sub(1);
+            let line = self.log.read(&k, (writes, from), self.until);
+            line.ok().flatten().map(|(_, line)| line.code)
+        });
+        said.check(
+            "who-says-too-much-pushes-out-its-own",
+            newest == LINES.checked_sub(1)
+                && held.is_some_and(|(n, b)| {
+                    n == 64
+                        && n.saturating_add(b.pushed) == LINES
+                        && b.next == (1 << EPOCH_AT) | LINES
+                        && b.oldest == b.next.saturating_sub(n)
+                        && b.lost == 0
+                }),
+        );
+        said.check("who-may-say-lines-may-not-read-them", refused == 1);
+
+        // Another comes in its place. What it kept is gone, as is said by
+        // the numbers, and who says lines goes on.
+        let before = self.by.state(&k, log, self.until);
+        let stop = self.by.stop(&k, log, self.until);
+        let start = self.by.start(&k, log, self.until);
+        let next = comes_to(root, (self.by, log), |s| s.how == How::Runs && s.epoch == 2);
+        let newer = before.is_ok_and(|b| next.is_some_and(|n| b.epoch == 1 && n.number > b.number));
+        let mut goes_on = false;
+        // Whoever was at it when it stopped is quiet for 25 seconds.
+        for _ in 0..400u32 {
+            let moment = root.within(100_000_000);
+            let _ = root.next(None, moment);
+            let any = self.all(&k, asks, |_, _| true);
+            goes_on = any.is_some_and(|(n, b)| n != 0 && b.oldest == 2 << EPOCH_AT);
+            if goes_on {
+                break;
+            }
+        }
+        let gone = self.log.bounds(&k, store, self.until);
+        said.check(
+            "the-log-starts-again-and-its-clients-go-on",
+            (stop, start) == (Ok(()), Ok(0))
+                && newer
+                && goes_on
+                && gone.is_ok_and(|b| (b.oldest, b.next) == (2 << EPOCH_AT, 2 << EPOCH_AT)),
+        );
+    }
+}
+
+/// Eight letters of the one that says too much.
+const WS: u64 = u64::from_le_bytes([b'w'; 8]);
+
+/// What the log has of all this.
+fn logged<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    it: &Supervisor,
+    seen: &Seen,
+) -> Result<(), Error> {
+    let k = root.k;
+    let (manages, by) = root.slots.take().ok_or(Error::NoSlot)?;
+    let (reads, way) = root.slots.take().ok_or(Error::NoSlot)?;
+    let log = it.names.get(LOG).ok_or(Error::NoSlot)?.slot();
+    let badge = InstanceBadge::new(1, MAY_READ).ok_or(Error::TooLong)?;
+    let own = root.own.root;
+    let ask = Rights::WRITE;
+    own.mint(&k, it.endpoint.slot(), manages, ask, MANAGER)?;
+    own.mint(&k, log, reads, ask, badge.raw())?;
+    let until = root.within(80_000_000_000);
+    let lines = Lines {
+        by: Manager(Cap::at(by)),
+        log: Reads(Service {
+            way: Cap::at(way),
+            patience: 0,
+        }),
+        until,
+    };
+    lines.checks(root, said, seen);
+    for slot in [manages, reads] {
+        own.delete(&k, slot)?;
+        root.slots.give_back(slot);
+    }
+    Ok(())
+}
+
 /// Make every check of the supervisor.
 pub(crate) fn run<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
@@ -350,6 +508,7 @@ pub(crate) fn run<G: Gate>(
     root.slots.give_back(place);
 
     manages(root, said, (&it, way), &first)?;
+    logged(root, said, &it, &first)?;
 
     // It stops itself, and the next one starts everything anew.
     let heard = make_it_fault(root);
@@ -395,7 +554,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 8 && down == Ok(()) && after == before && before.is_some(),
+        entries == 10 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

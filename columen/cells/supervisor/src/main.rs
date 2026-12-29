@@ -4,6 +4,10 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
+/// The files of the plan's cells, taken in by the build.
+mod files {
+    include!(concat!(env!("OUT_DIR"), "/FILES.rs"));
+}
 #[cfg(not(feature = "trial"))]
 mod system;
 #[cfg(feature = "trial")]

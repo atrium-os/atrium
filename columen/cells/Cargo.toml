@@ -5,7 +5,7 @@
 # in. Design: docs/spec/columen-cells.md.
 [workspace]
 resolver = "2"
-members = ["loader", "loads", "memory", "place", "probe", "root", "rt", "scheduler", "sha256", "small", "supervisor"]
+members = ["loader", "loads", "log", "memory", "place", "probe", "root", "rt", "scheduler", "sha256", "small", "supervisor"]
 
 [workspace.package]
 version = "0.0.1"

@@ -1,13 +1,16 @@
-//! The plan of the boot test: cells of one file, each of which finds in
-//! what it was given which it is (`columen_supervisor::trial`). Clients
-//! come before what they call, so that they are started first.
+//! The plan of the boot test: the log, and cells of one file, each of
+//! which finds in what it was given which it is
+//! (`columen_supervisor::trial`). The log comes first, as in the system's plan;
+//! else clients come before what they call, so that they are started
+//! first.
 
 use columen_abi::Taking;
+use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest};
 use columen_supervisor::plan::{Entry, Machine, Plan, Serves, Time, Uses};
 use columen_supervisor::trial as cell;
 
-include!(concat!(env!("OUT_DIR"), "/TRIAL.rs"));
+use crate::files::{LOG, TRIAL};
 
 const SHARED: Time = Time {
     class: Class::Shared,
@@ -31,12 +34,20 @@ const fn witness(role: u32) -> Uses {
     Uses {
         name: "witness",
         number: cell::WITNESS.saturating_add(role),
+        rights: 0,
     }
 }
 
 const TO_STORE: Uses = Uses {
     name: "store",
     number: cell::TO_STORE,
+    rights: 0,
+};
+
+const TO_LOG: Uses = Uses {
+    name: "log",
+    number: cell::TO_LOG,
+    rights: 0,
 };
 
 const APP: Entry = Entry {
@@ -54,7 +65,7 @@ const APP: Entry = Entry {
         most: 1,
     },
     serves: None,
-    uses: &[TO_STORE, witness(cell::ASKS)],
+    uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
     again: true,
 };
 
@@ -67,10 +78,38 @@ const fn serves(name: &'static str) -> Option<Serves> {
 }
 
 const ENTRIES: &[Entry] = &[
+    // As in the system's plan, but for how long its clients wait: a slow
+    // machine is to lose no line.
+    Entry {
+        name: "log",
+        file: LOG,
+        time: Time {
+            budget: 300,
+            ..RESERVE
+        },
+        asks: NO_TIMES,
+        memory: true,
+        limit: 3,
+        serves: Some(Serves {
+            name: "log",
+            takes: NOTHING,
+            patience: cell::TO_LOG_PATIENCE,
+        }),
+        uses: &[],
+        ..APP
+    },
     APP,
     Entry {
         name: "breaks",
-        uses: &[TO_STORE, witness(cell::BREAKS)],
+        // Every right there can be, of which the store knows none: it is
+        // blamed all the same.
+        uses: &[
+            Uses {
+                rights: ALL_RIGHTS,
+                ..TO_STORE
+            },
+            witness(cell::BREAKS),
+        ],
         again: false,
         ..APP
     },
@@ -80,6 +119,7 @@ const ENTRIES: &[Entry] = &[
             Uses {
                 name: "never",
                 number: cell::TO_NEVER,
+                rights: 0,
             },
             witness(cell::HOPES),
         ],
@@ -103,13 +143,19 @@ const ENTRIES: &[Entry] = &[
         ..APP
     },
     Entry {
+        name: "writes",
+        uses: &[TO_LOG, witness(cell::WRITES)],
+        again: false,
+        ..APP
+    },
+    Entry {
         name: "store",
         time: RESERVE,
         asks: NO_TIMES,
         memory: true,
         limit: 3,
         serves: serves("store"),
-        uses: &[witness(cell::STORE)],
+        uses: &[TO_LOG, witness(cell::STORE)],
         ..APP
     },
     Entry {
