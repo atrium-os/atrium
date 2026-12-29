@@ -40,6 +40,23 @@ ostiarius writes; it does not trust any client to tell it the screen is locked o
 - Window 0 (the WM's background) is drawn blank while locked; the pointer over it goes
   nowhere.
 
+### 3.1 Several people signed in (built 2026-12-29)
+
+Only the person the seat file names is at the machine; the others' programs run on. `Compositor::set_seat`
+follows that file the way `set_lock` follows the lock file, each frame and at once on a change:
+
+- **Windows.** A window whose owner's uid the launch registry gives to somebody else is off screen, by the same
+  mechanism as under the lock: apps, the bar, the dock and the notifications alike, and also one that opens while
+  its person is away. With nobody in the file (the login screen) that is every person's windows. The login screen
+  belongs to nobody, nor does a uid that is not in the registry (a trusted sheet, a system service). Without a
+  seat file there is no session layer and no rule. A registry that can't be read keeps what was known.
+- **Window managers.** Each person has one, on the same socket. The one of somebody who is away hears no key,
+  pointer or window event of the one in front, and frescod refuses what it asks for (a layout, a picture of the
+  screen, monitors, pads, the appearance). When it lists the windows it gets its own person's, so it forgets
+  nothing. On the way back it is told that a window appeared, and lays its person's windows out again.
+
+Not covered: a trusted sheet that an away person's app asks for is shown to the one in front.
+
 ## 4. As built (2026-11-13)
 
 - `fresco-scene-server/src/window/lock.rs` (`set_lock`, `locked_out`, the lock's keyboard

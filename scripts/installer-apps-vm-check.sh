@@ -37,7 +37,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 64
+gate_begin installer-apps 66
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -390,6 +390,15 @@ n = sum(1 for p in ImageChops.difference(a, b).convert("L").getdata() if p > 24)
 print("yes" if n < 40 else f"no, {n} pixels differ")
 PY
 }
+# differs A B: the second has a window over most of the screen that the first has not.
+differs() { python3 -I - "$1" "$2" <<'PY'
+import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(p).convert("RGB").crop((4, 42, 1276, 640)) for p in sys.argv[1:3])
+n = sum(1 for p in ImageChops.difference(a, b).convert("L").getdata() if p > 24)
+print("yes" if n > 300000 else f"no, {n} pixels differ")
+PY
+}
 # settled FILE: a picture of the screen once it has stopped changing.
 settled() {
     picture "$1"; _still=0
@@ -530,6 +539,10 @@ check "a second person signs in beside the first, each with a desktop in jails o
 settled "$W/two-before.png"
 app ping; await 90 "grep -q 'ping exits' $P/ping"; sleep 5; picture "$W/two-toast.png"
 check "a notification for the one who is away is not shown to the one in front" "1 no" "$(said ping 'ping posted') $(toast "$W/two-before.png" "$W/two-toast.png")"
+got "(su -l atrium -c 'timeout 900 portcullis launch $M' > $P/m4 2>&1 </dev/null &)"
+await 60 "grep -q '^COLOR' $P/m4"; settled "$W/two-window.png"
+check "a window that a program of theirs opens is not on that screen either, nor is its menu" "1 yes 0" \
+    "$(got "cat $P/m4" | grep -c '^COLOR') $(same "$W/two-before.png" "$W/two-window.png") $(got "$FC app-menu" | grep -c "$M")"
 got "$G; parts $OTHER" > "$W/two-other.log"
 got "$G; kill -9 \$(pids atrium forum-dock)" > /dev/null
 await 30 "grep -q 'forum-dock of atrium.s session ended.*when they are back' /var/log/atrium/atrium-ostiarius.log"
@@ -546,6 +559,10 @@ await 40 "$G; [ -n \"\$(pids atrium forum-dock)\" ]"
 got "$G; parts atrium" > "$W/two-one2.log"
 check "the first person gets their dock back with the seat, and keeps the rest" "atrium 4 3 same" \
     "$(got "cat $SEAT") $(wc -l < "$W/two-one2.log" | tr -d ' ') $(grep -cxF -f "$W/one.log" "$W/two-one2.log") $(got "$G; parts $OTHER" | cmp -s - "$W/two-other2.log" && echo same)"
+painted "$W/two-back.png"; settled "$W/two-back.png"
+check "and finds the window that opened meanwhile, with its menu in the bar" "yes Menu test ($M): File Help" \
+    "$(differs "$W/two-before.png" "$W/two-back.png") $(got "$FC app-menu")"
+got "$FC app-menu-pick $M 0 2; sleep 5" > /dev/null
 signin $OTHER $OPASS > /dev/null; tell '{"op":"logout"}' > /dev/null
 await 40 "$G; [ \$(parts $OTHER | wc -l) = 0 ] && pgrep -qx vestibulum"
 signin atrium "$PASS" > /dev/null
