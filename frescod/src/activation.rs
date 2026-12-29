@@ -481,12 +481,13 @@ pub enum Grants {
 
 impl Grants {
     /// Whether a press may go to `for_uid`, by the registry at `path`. One
-    /// that can't be read, or doesn't list `for_uid`, says no.
+    /// that can't be read, doesn't list `for_uid`, or lists it for two people,
+    /// says no.
     fn reach(&self, for_uid: u32, path: &str) -> bool {
         match self {
             Grants::Nobody => false,
             Grants::Anyone => true,
-            Grants::Person(p) => portcullis_peer::AppRegistry::load(path).is_ok_and(|r| r.resolve(for_uid).is_some_and(|(user, _)| user == p)),
+            Grants::Person(p) => portcullis_peer::AppRegistry::load(path).is_ok_and(|r| !r.disputed(for_uid) && r.resolve(for_uid).is_some_and(|(user, _)| user == p)),
         }
     }
 }
@@ -1029,6 +1030,9 @@ mod tests {
         let ana = Grants::Person("ana".into());
         assert!(ana.reach(50010, reg) && ana.reach(50007, reg), "her app, and her shelf itself (an alarm)");
         assert!(!ana.reach(50020, reg) && !ana.reach(50016, reg), "Ben's app and shelf");
+        portcullis_peer::register(reg, 50030, "ben", "org.test.mail").unwrap();
+        portcullis_peer::register(reg, 50030, "ana", "org.test.mail").unwrap();
+        assert!(!ana.reach(50030, reg), "listed for two people, it is neither's");
         assert!(!ana.reach(65019, reg) && !ana.reach(0, reg), "nobody the registry lists");
         assert!(!ana.reach(50010, d.to_str().unwrap()), "a registry that can't be read");
         assert!(!Grants::Nobody.reach(50010, reg) && Grants::Anyone.reach(50020, reg));
