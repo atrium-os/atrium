@@ -30,6 +30,10 @@ The cell that finds the machine's devices and hands each to one driver. It follo
 
 Bus mastering is off until the group has its domain, and message interrupts are set up by the manager, for the handlers it made.
 
+**Interrupts a driver could make up (C-DV-1, review).** A device can be told to write any interrupt message. What stops it is the kernel: with an IOMMU every group's messages are looked up in that group's own table from the boot on, an empty entry refuses, and no entry passes a message as it was sent (hardware layer's spec §5e). Without an IOMMU no device is handed out at all. So the worst a driver can do is ring its own group's handlers. On top of that, a page that holds the device's MSI-X table or its pending bits is not handed to the driver. A device that keeps registers its driver needs in the same page is refused in this version.
+
+**No translations kept in devices.** The IOMMU's entries never allow a device to ask for translations (ATS), so a detach has nothing to call back from a device. The manager leaves that capability off in the function as well.
+
 ## 4. Transfers
 
 A driver never holds a domain. The memory manager owns all data memory, a cell holds no frames, and a page a device can write must not be given to another cell while it can. So:
@@ -40,15 +44,21 @@ A driver never holds a domain. The memory manager owns all data memory, a cell h
 
 This is the one change to a finished cell. It comes after a driver without transfers works.
 
-## 5. When a driver ends
+## 5. When a driver ends, and before one begins
 
-For whatever reason, in this order, by the supervisor's step that ends an instance:
+**What guards memory is the detach, and nothing else:** the Device is revoked, and the kernel answers when the IOMMU has let go of the group. Bus mastering and the reset are not guards. They bring the device to rest, and matter for the next driver.
 
-1. `Leave(number)` to the device manager: bus mastering off; Device revoked (handlers gone, group detached, and the kernel answers when the IOMMU has); register pages revoked.
-2. The device is reset, if it has a function reset. After that the wait that PCI asks for (100 ms) is a time in the row, not a wait in the manager. One without a reset is marked so, and its driver has to be able to start from any state.
-3. Only then the memory manager's `End`, so that no page is anybody's while the device can write it.
+When an instance ends, for whatever reason, by the supervisor's step for that:
 
-If the manager does not answer, the supervisor does not go on to step 3: it stops the manager, whose Devices then go with the copies of the box, and then goes on. A driver that failed too often is given up as any cell is; its device stays off.
+1. `Leave(number)` to the device manager: Device revoked, waited for; register pages and handlers revoked; bus mastering off.
+2. Then the memory manager's `End`. From here on the pages may be anybody's.
+3. The reset, if the function has one, with the 100 ms that PCI asks for as a time in the manager's row. Nobody waits for it but the next claim of this device.
+
+If the manager does not answer, the supervisor stops it. The copies of the box are revoked with it, so every group is detached, and only when that is answered does step 2 go on.
+
+**A new manager trusts nothing it finds.** One that was stopped leaves devices with bus mastering on and their queues still programmed. They reach nothing while detached, but a new domain would let an old transfer into the new driver's pages. So at each of its starts, before the first attach, the manager turns bus mastering off and resets each function it will hand out. The same holds for every later attach: **no group is attached unless its functions were quieted since they last had a driver.** A function without a reset cannot be shown to be quiet: turning bus mastering on again may let the old queues run. It is not handed out a second time before the machine restarts, unless its driver's entry in the plan says that the device has a stop of its own, and that step is run with bus mastering off.
+
+A driver that failed too often is given up as any cell is; its device stays detached and off.
 
 ## 6. Which drivers
 
@@ -70,7 +80,7 @@ The log's note (§1) had a serial port as the first driver. PC serial ports are 
 ## 8. How it is checked
 
 - **Host.** The parser of configuration space over random bytes and over chains that run in a circle. The rows against a plain model: any order of claims, leaves and failures leaves each group with one driver at most, bus mastering off whenever there is no domain, and nothing handed out after `Leave`.
-- **Boot, with edu.** A driver reads its device's number and has an answer computed by it. It hears its interrupt. Its transfer arrives, and one to an address outside its pages does not. A driver that stops in the middle of a transfer is started again and works, and the page it had is not written afterwards. A second claimer is refused. The manager is stopped, and both come back.
+- **Boot, with edu.** A driver reads its device's number and has an answer computed by it. It hears its interrupt. Its transfer arrives, and one to an address outside its pages does not. A driver that stops in the middle of a transfer is started again and works, and the page it had is not written afterwards. The manager is stopped in the middle of a transfer, and the pages of the driver after that are never written by the old one. A second claimer is refused. The manager is stopped, and both come back.
 - Each with a planted fault that fails exactly that check.
 
 ## 9. Steps
@@ -85,4 +95,4 @@ The log's note (§1) had a serial port as the first driver. PC serial ports are 
 
 1. Is it right that the supervisor can copy the box though it never uses it? The other way is that the root task starts the device manager itself, as it does the three below the supervisor, and starts it again.
 2. The memory manager gets domains to map into (§4). Is a domain without its Device little enough to hand to it, and the other way round?
-3. Is it enough that a driver whose device has no reset is told so?
+3. A device without a reset is handed out once (§5). Is that the right default?
