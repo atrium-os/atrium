@@ -49,6 +49,10 @@ pub const FRONT: u16 = 5;
 /// nought. Only for whoever calls without a badge ([`crate::Asker`]).
 /// The asker's ways to the scheduler are gone before, or it could ask
 /// for another meanwhile.
+///
+/// With two words: of all askers with a number from the first to the
+/// second, for whoever starts cells after one that did not come to say
+/// which it had started.
 pub const LEAVE: u16 = 6;
 
 /// What the scheduler says to whoever started it, once, in a call: it

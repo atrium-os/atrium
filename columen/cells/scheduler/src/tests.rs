@@ -769,6 +769,10 @@ fn what_is_no_call_changes_nothing() {
         (0, LEAVE, &[5]),
         (0, LEAVE, &[]),
         (0, LEAVE, &[audio, 0]),
+        (0, LEAVE, &[0, 9]),
+        (0, LEAVE, &[3, 2]),
+        (0, LEAVE, &[1, 9, 9]),
+        (any, LEAVE, &[1, 9]),
         (audio, ASK, &[2, 3, 100, 100, 0]),
         // It does not say who is in front.
         (any, FRONT, &[any]),
@@ -946,6 +950,40 @@ fn all_times_of_one_asker_end_and_no_others() {
             assert_eq!(b.say(0, STATE, &[0]).1[2..4], [1, 6]);
         }
     }
+}
+
+/// The order that whoever starts cells keeps (supervisor's note §7)
+/// carries it all: `LEAVE` keeps no list of those that are gone, so one
+/// whose way is still somewhere has times again.
+#[test]
+fn whoever_has_the_way_still_asks_again() {
+    let mut b = Bench::new(53, 6);
+    let one = asker(1, 3, 75);
+    assert_eq!(b.deadline(one, 1, 100, 1000, 0), DONE);
+    b.leave(one);
+    assert_eq!(b.deadline(one, 1, 100, 1000, 0), DONE);
+    b.leave(one);
+    b.now.set(b.now.get() + 1000);
+    assert_eq!(b.say(one, STATE, &[0]).1[2], 0);
+}
+
+#[test]
+fn all_askers_in_a_range_leave() {
+    let mut b = Bench::new(54, 12);
+    let askers = [3, 4, 5, 9].map(|n| asker(n, 3, 20));
+    for badge in askers {
+        assert_eq!(b.deadline(badge, 1, 100, 1000, 0), DONE);
+        assert_eq!(b.say(badge, ASK, &[2, 1, 400, 400, 1]).0, DONE);
+    }
+    assert_eq!(b.say(0, ASK, &[1, 4, 50, 1000, 1]).0, DONE);
+    for left in [5, 4, 3, 2, 1, 0, 0] {
+        assert_eq!(b.say(0, LEAVE, &[4, 9]), (DONE, vec![left]));
+    }
+    b.now.set(b.now.get() + 1000);
+    for (badge, has) in askers.into_iter().zip([2, 0, 0, 0]) {
+        assert_eq!(b.say(badge, STATE, &[0]).1[2], has);
+    }
+    assert_eq!(b.say(0, STATE, &[0]).1[2], 1);
 }
 
 /// A time that never comes back does not keep the others out.

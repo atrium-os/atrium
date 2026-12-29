@@ -1,0 +1,422 @@
+//! What there is to start, and what each may reach
+//! (docs/spec/columen-supervisor.md §3).
+//!
+//! A plan is a `const` of the program: every name is looked up and
+//! every rule looked at when that is built, so a wrong one is no
+//! program, and the supervisor that runs has nothing to look up.
+
+use columen_abi::Taking;
+use columen_loader::{CELL_SLOT_BITS, MOST_ENTRIES as MOST_GIVEN, MOST_FILE, STACK_BITS};
+use columen_scheduler::{Class, Manifest, MOST_DEADLINE};
+
+/// The most entries of a plan.
+pub const MOST_ENTRIES: usize = 32;
+/// The most names one uses.
+pub const MOST_USES: usize = 8;
+/// The most cores a plan is made for. On a machine with more it fits
+/// too.
+pub const MOST_CORES: usize = 8;
+/// The number by which a cell knows its way to the scheduler. No name
+/// has it.
+pub const TO_SCHEDULER: u32 = 0;
+
+/// The least budget, and what a deadline's period is made shorter by, in
+/// microseconds: the scheduler's ([`columen_scheduler::Bounds::of`]).
+const LEAST: u32 = 300;
+const LATE: u32 = 150;
+
+/// The time a cell runs on, in microseconds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Time {
+    /// [`Class::Reserve`] for a server that runs on its callers' time.
+    pub class: Class,
+    /// So much of every period.
+    pub budget: u32,
+    /// See `budget`.
+    pub period: u32,
+}
+
+/// The name a cell receives on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Serves {
+    /// What others call it.
+    pub name: &'static str,
+    /// Which capabilities it takes with a message. Its runtime says so
+    /// to the kernel before it hears the first.
+    pub takes: Taking,
+    /// How long its clients wait for an answer at most, in
+    /// milliseconds: they stand in its queue while it is started again.
+    pub patience: u32,
+}
+
+/// A name a cell may call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Uses {
+    /// The name.
+    pub name: &'static str,
+    /// The number the cell knows it by, not [`TO_SCHEDULER`].
+    pub number: u32,
+}
+
+/// One service or app.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    /// What it is called where somebody reads it.
+    pub name: &'static str,
+    /// Its program's file.
+    pub file: &'static [u8],
+    /// The most chunks its account is to have.
+    pub limit: u32,
+    /// The slots of its CNode, as a power of two.
+    pub slot_bits: u8,
+    /// Its stack, likewise in bytes.
+    pub stack_bits: u8,
+    /// Whether it gets a way to its account.
+    pub account: bool,
+    /// What it runs on from the start.
+    pub time: Time,
+    /// What it may ask the scheduler for, that time included unless it
+    /// is a reserve. With room for no more than that it gets no way
+    /// there.
+    pub asks: Manifest,
+    /// The name it receives on, if any.
+    pub serves: Option<Serves>,
+    /// The names it may call.
+    pub uses: &'static [Uses],
+    /// Whether it is started again when it stops.
+    pub again: bool,
+}
+
+/// The machine a plan is made for, at least.
+#[derive(Clone, Copy, Debug)]
+pub struct Machine {
+    /// The parts in 100 that are out on each of its cores before the
+    /// first entry is started: the reserves of the cells below, and what
+    /// the scheduler sets aside for the front.
+    pub spoken: &'static [u32],
+}
+
+/// What is wrong with a plan, and with which of its entries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wrong {
+    /// More than [`MOST_ENTRIES`], or none.
+    Entries,
+    /// More than [`MOST_CORES`], or none.
+    Cores,
+    /// A size the loader does not make.
+    Size(usize),
+    /// More things to give it than it has slots for, or than its start
+    /// record has room for.
+    TooMuch(usize),
+    /// A time the scheduler does not give, or not by its own badge.
+    Time(usize),
+    /// Another serves that name before it.
+    Twice(usize),
+    /// A name nobody serves.
+    Nobody(usize),
+    /// Two names by one number, or one by [`TO_SCHEDULER`].
+    Number(usize),
+    /// It would wait for itself in the end.
+    Circle(usize),
+    /// Its clients would not wait for an answer.
+    Patience(usize),
+    /// No core has room for its time.
+    Full(usize),
+}
+
+/// A plan with nothing wrong in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    entries: &'static [Entry],
+    /// For each entry and each of its uses, who serves that.
+    servers: [[u8; MOST_USES]; MOST_ENTRIES],
+    /// For each entry, a bit for everybody its calls can lead to.
+    leads: [u32; MOST_ENTRIES],
+}
+
+/// The check, which runs when a plan is built.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    reason = "a plan is a `const`: what goes wrong here is an error of the build"
+)]
+impl Plan {
+    /// The plan these entries are.
+    ///
+    /// # Errors
+    /// What is wrong with it. To be asked in a `const`.
+    pub const fn new(entries: &'static [Entry], machine: &Machine) -> Result<Plan, Wrong> {
+        if entries.is_empty() || entries.len() > MOST_ENTRIES {
+            return Err(Wrong::Entries);
+        }
+        let mut plan = Plan {
+            entries,
+            servers: [[0; MOST_USES]; MOST_ENTRIES],
+            leads: [0; MOST_ENTRIES],
+        };
+        let mut n = 0;
+        while n < entries.len() {
+            if !entries[n].is_sized() {
+                return Err(Wrong::Size(n));
+            }
+            let gives = entries[n].gives() + entries[n].account as usize;
+            // In its record are its way to its parent and what is empty
+            // too, and in its CNode the kernel's own slot and that way.
+            let slots = 1usize << entries[n].slot_bits;
+            if entries[n].uses.len() > MOST_USES || gives > MOST_GIVEN - 2 || gives > slots - 2 {
+                return Err(Wrong::TooMuch(n));
+            }
+            if let Err(wrong) = plan.names(n) {
+                return Err(wrong);
+            }
+            n += 1;
+        }
+        // Whoever leads to `over` leads to all that `over` leads to.
+        let mut over = 0;
+        while over < entries.len() {
+            let mut n = 0;
+            while n < entries.len() {
+                if plan.leads[n] >> over & 1 == 1 {
+                    plan.leads[n] |= plan.leads[over];
+                }
+                n += 1;
+            }
+            over += 1;
+        }
+        let mut n = 0;
+        while n < entries.len() {
+            if plan.leads[n] >> n & 1 == 1 {
+                return Err(Wrong::Circle(n));
+            }
+            n += 1;
+        }
+        match plan.fits(machine) {
+            Ok(()) => Ok(plan),
+            Err(wrong) => Err(wrong),
+        }
+    }
+
+    /// Look up what entry `n` serves and uses.
+    const fn names(&mut self, n: usize) -> Result<(), Wrong> {
+        let entry = &self.entries[n];
+        if let Some(serves) = &entry.serves {
+            if serves.patience == 0 {
+                return Err(Wrong::Patience(n));
+            }
+            if let Some(first) = server(self.entries, serves.name) {
+                if first != n {
+                    return Err(Wrong::Twice(n));
+                }
+            }
+        }
+        let mut i = 0;
+        while i < entry.uses.len() {
+            let Uses { name, number } = entry.uses[i];
+            let mut before = 0;
+            while before < i {
+                if entry.uses[before].number == number {
+                    return Err(Wrong::Number(n));
+                }
+                before += 1;
+            }
+            if number == TO_SCHEDULER {
+                return Err(Wrong::Number(n));
+            }
+            let Some(to) = server(self.entries, name) else {
+                return Err(Wrong::Nobody(n));
+            };
+            self.servers[n][i] = to as u8;
+            self.leads[n] |= 1 << to;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether every time that is a part of a core has its place when
+    /// they are asked for in turn, each on the core with the most room,
+    /// which is how the scheduler gives them.
+    const fn fits(&self, machine: &Machine) -> Result<(), Wrong> {
+        let spoken = machine.spoken;
+        if spoken.is_empty() || spoken.len() > MOST_CORES {
+            return Err(Wrong::Cores);
+        }
+        let mut out = [u32::MAX; MOST_CORES];
+        let mut core = 0;
+        while core < spoken.len() {
+            out[core] = spoken[core];
+            core += 1;
+        }
+        let mut n = 0;
+        while n < self.entries.len() {
+            let Some(parts) = self.entries[n].parts() else {
+                return Err(Wrong::Time(n));
+            };
+            let (mut core, mut best) = (1, 0);
+            while core < spoken.len() {
+                if out[core] < out[best] {
+                    best = core;
+                }
+                core += 1;
+            }
+            out[best] = out[best].saturating_add(parts);
+            if parts != 0 && out[best] > MOST_DEADLINE {
+                return Err(Wrong::Full(n));
+            }
+            n += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Which entry serves that name first.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "as above"
+)]
+const fn server(entries: &[Entry], name: &str) -> Option<usize> {
+    let mut n = 0;
+    while n < entries.len() {
+        if let Some(serves) = &entries[n].serves {
+            if same(serves.name, name) {
+                return Some(n);
+            }
+        }
+        n += 1;
+    }
+    None
+}
+
+const fn same(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        match (a, b) {
+            ([], []) => return true,
+            ([x, more_a @ ..], [y, more_b @ ..]) if *x == *y => (a, b) = (more_a, more_b),
+            _ => return false,
+        }
+    }
+}
+
+impl Plan {
+    /// Its entries.
+    #[must_use]
+    pub const fn entries(&self) -> &'static [Entry] {
+        self.entries
+    }
+
+    /// Who serves the `i`th name that entry `n` uses.
+    #[must_use]
+    pub fn server(&self, n: usize, i: usize) -> Option<usize> {
+        self.entries.get(n)?.uses.get(i)?;
+        self.servers.get(n)?.get(i).map(|s| usize::from(*s))
+    }
+
+    /// Whether a call of entry `n` can have something done by `server`,
+    /// itself or through others.
+    #[must_use]
+    pub fn leads(&self, n: usize, server: usize) -> bool {
+        self.leads.get(n).is_some_and(|to| bit(server) & to != 0)
+    }
+
+    /// Which of the names that entry `n` uses lead to `server`: a bit
+    /// for each.
+    #[must_use]
+    pub fn ways(&self, n: usize, server: usize) -> u32 {
+        let leads = |i: &usize| {
+            let to = self.server(n, *i);
+            to.is_some_and(|to| to == server || self.leads(to, server))
+        };
+        (0..MOST_USES)
+            .filter(leads)
+            .fold(0, |ways, i| ways | bit(i))
+    }
+
+    /// How often `server` can be made to stop within a minute by those
+    /// whose calls lead to it before the last of them is cut off (note
+    /// §5a), if none of them is started again meanwhile.
+    #[must_use]
+    pub fn harm(&self, server: usize) -> u32 {
+        let who = self.leads.iter().filter(|to| bit(server) & **to != 0);
+        u32::try_from(who.count())
+            .unwrap_or(u32::MAX)
+            .saturating_mul(3)
+    }
+}
+
+/// The bit for this number of an entry or a use.
+pub(crate) fn bit(n: usize) -> u32 {
+    let n = u32::try_from(n).unwrap_or(u32::MAX);
+    1u32.checked_shl(n).unwrap_or(0)
+}
+
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    reason = "what the check above works with"
+)]
+impl Entry {
+    /// How many times its first one is to the scheduler.
+    const fn first_times(&self) -> u8 {
+        match self.time.class {
+            Class::Reserve => 0,
+            Class::Front => 2,
+            Class::Deadline | Class::Shared | Class::Background => 1,
+        }
+    }
+
+    /// Whether it gets a way to the scheduler.
+    #[must_use]
+    pub const fn has_scheduler(&self) -> bool {
+        self.asks.most > self.first_times()
+    }
+
+    /// How many things are given to it, its account not counted.
+    const fn gives(&self) -> usize {
+        self.uses.len() + self.serves.is_some() as usize + self.has_scheduler() as usize
+    }
+
+    /// The parts of a core that its time is, or nothing if the scheduler
+    /// would refuse it.
+    const fn parts(&self) -> Option<u32> {
+        let (class, asks) = (self.time.class, self.asks);
+        let (budget, period) = (self.time.budget, self.time.period);
+        // A slice is its own period.
+        let (longest, slice) = match class {
+            Class::Deadline | Class::Reserve => (100_000, false),
+            Class::Shared | Class::Front => (4_000, true),
+            Class::Background => (2_000, true),
+        };
+        if budget < LEAST || budget > period || period > longest || slice && budget != period {
+            return None;
+        }
+        // The kernel is told a shorter one for a deadline.
+        let period = match class {
+            Class::Deadline => period - LATE,
+            _ => period,
+        };
+        let parts = (budget * 100).div_ceil(period);
+        let may = match class {
+            Class::Reserve => true,
+            Class::Deadline => budget <= period && parts <= asks.deadlines as u32,
+            Class::Front => asks.window,
+            Class::Shared | Class::Background => true,
+        };
+        if !may || asks.most < self.first_times() {
+            return None;
+        }
+        Some(if slice { 0 } else { parts })
+    }
+
+    const fn is_sized(&self) -> bool {
+        let (slots, stack) = (self.slot_bits as u64, self.stack_bits as u64);
+        *CELL_SLOT_BITS.start() <= slots
+            && slots <= *CELL_SLOT_BITS.end()
+            && *STACK_BITS.start() <= stack
+            && stack <= *STACK_BITS.end()
+            && self.limit != 0
+            && !self.file.is_empty()
+            && self.file.len() as u64 <= MOST_FILE
+    }
+}

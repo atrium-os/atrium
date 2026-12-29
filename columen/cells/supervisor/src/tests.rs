@@ -1,0 +1,1627 @@
+//! The supervisor with the real loader, memory manager and scheduler
+//! behind it, all over the small kernel (`columen-small`). The cells
+//! it starts are played: they say what they should, or anything. What
+//! each one holds is held against the plan, slot by slot, after every
+//! step.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions
+)]
+extern crate std;
+
+use super::*;
+use crate::plan::{Machine, Serves, Time, Uses, MOST_USES};
+use columen_abi::boot::{Info, Memory};
+use columen_abi::{buffer as at, MessageInfo, ObjectType, Taking, Transfer, Trap, REPLIED};
+use columen_loader as loader;
+use columen_memory as memory;
+use columen_memory::calls::OPENER;
+use columen_memory::client::Opener;
+use columen_rt::buffer::{Buffer, WORDS as BUFFER_WORDS};
+use columen_rt::cap::Frame;
+use columen_rt::memory::Untypeds;
+use columen_rt::sheets::{Paper, Sheets, SHEET};
+use columen_rt::slots::Slots;
+use columen_rt::window::Fill;
+use columen_rt::Registers;
+use columen_scheduler as scheduler;
+use columen_scheduler::calls::ANY;
+use columen_scheduler::{Bounds, Manifest};
+use columen_sha256::Sha256;
+use columen_small::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::boxed::Box;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::vec::Vec;
+use std::{assert, assert_eq, vec};
+
+/// Counts of the time counter in a second.
+const HZ: u64 = 1_000_000;
+const MILLI: u64 = HZ / 1000;
+
+fn leak<T>(t: T) -> &'static mut T {
+    Box::leak(Box::new(t))
+}
+
+// ---- the window -----------------------------------------------------------
+
+type Bytes = Rc<RefCell<BTreeMap<Id, Vec<u8>>>>;
+
+/// The loader's window: what is written is kept by the frame it went to.
+struct Page {
+    gate: &'static Small,
+    bytes: Bytes,
+}
+
+impl Page {
+    fn of(&self, frame: Cap<Frame>) -> Id {
+        let at = self.gate.resolve(frame.slot().raw()).unwrap();
+        self.gate.cap(at).unwrap().object
+    }
+}
+
+impl Fill for Page {
+    fn frame<const N: usize, const S: usize>(
+        &mut self,
+        memory: &Untypeds<N>,
+        slots: &mut Slots<S>,
+        bits: u8,
+        _: &[u8],
+    ) -> Result<Cap<Frame>, Error> {
+        memory.make(&Kernel::new(self.gate), slots, bits)
+    }
+}
+
+impl Paper for Page {
+    fn write(&mut self, sheets: &Sheets, at: u64, bytes: &[u8]) -> Result<(), Error> {
+        for (n, byte) in (at as usize..).zip(bytes) {
+            let id = self.of(sheets.frame_on_a_host(n / SHEET).unwrap());
+            let mut all = self.bytes.borrow_mut();
+            all.entry(id).or_insert_with(|| vec![0; SHEET])[n % SHEET] = *byte;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, sheets: &Sheets, at: u64, into: &mut [u8]) -> Result<(), Error> {
+        for (n, byte) in (at as usize..).zip(into) {
+            let id = self.of(sheets.frame_on_a_host(n / SHEET).unwrap());
+            *byte = self.bytes.borrow()[&id][n % SHEET];
+        }
+        Ok(())
+    }
+}
+
+// ---- the machine ----------------------------------------------------------
+
+/// The loader's root CNode is [`CLIENTS`]; in it:
+const HERE: u32 = 1;
+const TO_MANAGER: u32 = 2;
+const EXEC: u32 = 3;
+const TRAP: u32 = 4;
+const LANDING: u32 = 7;
+/// The supervisor's:
+const TO_LOADER: u32 = 2;
+const TO_SCHEDULER_: u32 = 3;
+const HEARS: u32 = 4;
+const SPARE: u32 = 5;
+const MEMORY: u32 = 6;
+const NAMES: u32 = 10;
+const REPLIES: u32 = 50;
+const ROWS_AT: u32 = 100;
+/// The supervisor's number with the loader.
+const BADGE: u64 = 4;
+
+/// What goes wrong with one of the supervisor's own traps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Trouble {
+    /// It is not done.
+    Not,
+    /// It is done, and a call's answer does not come. (A method's always
+    /// does.)
+    Lost,
+}
+
+struct World {
+    small: &'static Small,
+    loader: RefCell<loader::Loader<'static, Small, Page>>,
+    scheduler: RefCell<scheduler::Scheduler<'static, Small>>,
+    /// The supervisor's message buffer.
+    buffer: [AtomicU64; BUFFER_WORDS],
+    now: &'static Cell<u64>,
+    /// After so many traps, this.
+    trouble: Cell<Option<(u32, Trouble)>>,
+    /// How many there were, and whether that came to pass.
+    traps: Cell<u32>,
+    /// Who is held by which Reply object: a thread, or somebody else.
+    held: RefCell<BTreeMap<Id, Id>>,
+    /// What was asked of the loader but for files: the label and words.
+    asked: RefCell<Vec<(u16, Vec<u64>)>>,
+    /// The root CNodes.
+    supervisor: Id,
+    schedulers: Id,
+    /// The endpoints.
+    to_loader: Id,
+    to_scheduler: Id,
+    to_supervisor: Id,
+    names: Vec<Id>,
+}
+
+impl World {
+    fn word(&self, n: u16) -> u64 {
+        self.buffer[usize::from(n)].load(Ordering::Relaxed)
+    }
+
+    /// The capabilities of a message, as they travel.
+    fn sent(&self, info: MessageInfo) -> Vec<(Place, Capability, Rights)> {
+        let one = |n: u16| {
+            let from = self.small.resolve(self.word(at::GIVEN + 2 * n)).unwrap();
+            let how = Transfer::from_raw(self.word(at::GIVEN + 2 * n + 1)).unwrap();
+            let Transfer::Copy(rights) = how else {
+                panic!("the supervisor gives nothing away");
+            };
+            (from, self.small.cap(from).unwrap(), rights)
+        };
+        (0..u16::from(info.caps())).map(one).collect()
+    }
+
+    fn call_loader(&self, badge: u64, r: &mut Registers) {
+        let info = MessageInfo::from_raw(r.info).unwrap();
+        for (n, (from, cap, rights)) in (0..).zip(self.sent(info)) {
+            if cap.object == self.to_supervisor {
+                assert_eq!(rights, Rights::WRITE);
+                assert_ne!(cap.badge, 0);
+            } else if self.names.contains(&cap.object) && cap.badge == 0 {
+                assert_eq!(rights, Rights::READ, "a server that can call itself");
+            } else if self.small.objects.borrow()[&cap.object].kind == ObjectType::Endpoint {
+                assert_eq!(rights, Rights::WRITE.union(Rights::GRANT));
+                assert_ne!(cap.badge, 0, "a way to the scheduler itself");
+            }
+            let to = place(CLIENTS, LANDING + n);
+            self.small
+                .hang(to, cap.object, cap.badge, false, Some(from));
+        }
+        let mut words = [0; loader::WORDS];
+        for (n, word) in words.iter_mut().enumerate().take(info.words().into()) {
+            *word = match n.checked_sub(6) {
+                None => r.words[n],
+                Some(beyond) => self.word(beyond as u16),
+            };
+        }
+        if info.label() != loader::calls::FILE {
+            let said = words[..usize::from(info.words())].to_vec();
+            self.asked.borrow_mut().push((info.label(), said));
+        }
+        self.small.root.set(CLIENTS);
+        let answer = self.loader.borrow_mut().handle(&loader::Request {
+            badge,
+            label: info.label(),
+            count: info.words().into(),
+            words,
+            caps: info.caps(),
+        });
+        self.small.root.set(self.supervisor);
+        Small::answer(r, None, answer.label, answer.words(), 0);
+    }
+
+    fn call_scheduler(&self, badge: u64, r: &mut Registers) -> scheduler::Answer {
+        let info = MessageInfo::from_raw(r.info).unwrap();
+        self.small.root.set(self.schedulers);
+        let answer = self.scheduler.borrow_mut().handle(&scheduler::Request {
+            badge,
+            label: info.label(),
+            count: info.words().into(),
+            words: r.words,
+        });
+        self.small.root.set(self.supervisor);
+        let caps = u8::from(answer.gift.is_some());
+        Small::answer(r, None, answer.label, answer.words(), caps);
+        answer
+    }
+
+    /// A question to the scheduler that is nobody's in the test.
+    fn times(&self, badge: u64) -> u64 {
+        let mut r = Registers::of(Trap::Call);
+        r.info = MessageInfo::new(scheduler::calls::STATE, 1, 0)
+            .unwrap()
+            .raw();
+        let answer = self.call_scheduler(badge, &mut r);
+        assert_eq!(answer.label, scheduler::calls::DONE);
+        answer.words()[2]
+    }
+}
+
+impl Gate for World {
+    fn enter(&self, r: &mut Registers) {
+        self.small.root.set(self.supervisor);
+        self.now.set(self.now.get() + 3);
+        let trouble = match self.trouble.get() {
+            Some((0, how)) => {
+                self.trouble.set(None);
+                Some(how)
+            }
+            other => {
+                self.trouble.set(other.map(|(n, how)| (n - 1, how)));
+                None
+            }
+        };
+        self.traps.set(self.traps.get() + 1);
+        let there = |raw| {
+            let at = self.small.resolve(raw);
+            at.and_then(|at| self.small.cap(at))
+        };
+        if r.trap == Trap::ReplyRecv.raw() {
+            let reply = there(r.capability).unwrap().object;
+            let there = self.held.borrow_mut().remove(&reply);
+            r.trap = match there {
+                Some(_) => u64::from(Status::NotReady.raw()) | REPLIED,
+                None => u64::from(Status::ReplyUsed.raw()),
+            };
+            return;
+        }
+        let to = there(r.capability).ok();
+        let to = to.filter(|c| self.small.objects.borrow()[&c.object].kind == ObjectType::Endpoint);
+        let Some(to) = to.filter(|_| r.trap == Trap::Call.raw()) else {
+            if trouble == Some(Trouble::Not) && r.trap == Trap::Call.raw() {
+                Small::answer(r, Some(Status::NoMemory), 0, &[], 0);
+                return;
+            }
+            return self.small.enter(r);
+        };
+        let now = self.now.get();
+        assert!(r.timeout > now && r.timeout <= now + HZ, "no deadline");
+        if trouble == Some(Trouble::Not) {
+            Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
+            return;
+        }
+        if to.object == self.to_loader {
+            self.call_loader(to.badge, r);
+        } else {
+            assert_eq!(to.object, self.to_scheduler, "it calls a cell");
+            let taking = Taking::from_raw(self.word(at::TAKING)).unwrap();
+            let into = self.word(at::TAKEN);
+            let answer = self.call_scheduler(to.badge, r);
+            if let Some(gift) = answer.gift.filter(|_| trouble.is_none()) {
+                assert!(taking.slots() == 1 && taking.kind(ObjectType::SchedContext));
+                let from = place(self.schedulers, gift.index());
+                let context = self.small.cap(from).unwrap().object;
+                let into = self.small.resolve(into).unwrap();
+                self.small.hang(into, context, 0, false, Some(from));
+            }
+        }
+        if trouble == Some(Trouble::Lost) {
+            Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
+        }
+    }
+}
+
+/// The memory manager as the loader meets it.
+fn manager(small: &'static Small, buffer: &'static [AtomicU64; BUFFER_WORDS]) -> Id {
+    let words = leak(boot(&[25, 27]));
+    let info = Info::read(words).unwrap();
+    for block in info.entries::<Memory>() {
+        small.put(block.slot, ObjectType::Untyped, block.bits, block.base);
+    }
+    let [chunks, held, endpoint, reply, root] = [10, 11, 12, 13, 14];
+    small.put(chunks, ObjectType::CNode, memory::CHUNKS_BITS, 0);
+    small.put(held, ObjectType::CNode, memory::HELD_BITS, 0);
+    small.put(endpoint, ObjectType::Endpoint, 0, 0);
+    small.put(reply, ObjectType::Reply, 0, 0);
+    small.hang(place(ROOT, root), ROOT, 0, false, None);
+    let own = memory::Own {
+        root: Cap::at(SlotAddr::root(root)),
+        chunks: Cap::at(SlotAddr::root(chunks)),
+        held: Cap::at(SlotAddr::root(held)),
+        endpoint: Cap::at(SlotAddr::root(endpoint)),
+        reply: Cap::at(SlotAddr::root(reply)),
+        landing: 15,
+    };
+    let (mut manager, _) = memory::Manager::over(
+        Kernel::new(small),
+        own,
+        Slots::of_boot(&info).unwrap(),
+        &Untypeds::of_boot(&info).unwrap(),
+        leak(vec![memory::Chunk::EMPTY; 100]),
+        leak(vec![memory::Account::EMPTY; memory::MOST_ACCOUNTS]),
+    );
+    let word = |n: u16| buffer[usize::from(n)].load(Ordering::Relaxed);
+    *small.server.borrow_mut() = Some(Box::new(move |g, badge, r| {
+        let info = MessageInfo::from_raw(r.info).unwrap();
+        if info.caps() != 0 {
+            let from = g.resolve(word(at::GIVEN)).unwrap();
+            let id = g.cap(from).unwrap().object;
+            g.hang(place(ROOT, 15), id, 0, false, Some(from));
+        }
+        let into = (word(at::TAKING) & 3 != 0).then(|| g.resolve(word(at::TAKEN)).unwrap());
+        g.root.set(ROOT);
+        let answer = manager.handle(&memory::Request {
+            badge,
+            label: info.label(),
+            count: info.words(),
+            word: r.words[0],
+            took: info.caps() != 0,
+        });
+        let gives = answer.gives();
+        if gives {
+            let held = g.cap(place(ROOT, 11)).unwrap().object;
+            g.moved(place(held, memory::HANDOUT), into.unwrap())
+                .unwrap();
+            while manager.settle(&answer, true).is_err() {}
+        }
+        g.root.set(CLIENTS);
+        Small::answer(r, None, answer.label, answer.words(), u8::from(gives));
+    }));
+    let id = small.cap(place(ROOT, endpoint)).unwrap().object;
+    let above = Some(place(ROOT, endpoint));
+    small.hang(place(CLIENTS, TO_MANAGER), id, OPENER | 2, false, above);
+    id
+}
+
+/// A program of one page, of which no two are the same.
+fn file(n: u8, length: usize) -> &'static [u8] {
+    let mut f = vec![0u8; 120];
+    f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    f[16] = 2;
+    f[18] = 62;
+    let low = columen_place::making::ROOM.0;
+    f[24..32].copy_from_slice(&low.to_le_bytes());
+    f[32] = 64;
+    f[54] = 56;
+    f[56] = 1;
+    f[64] = 1;
+    f[68] = 5;
+    for (to, word) in [
+        (72, 120),
+        (80, low),
+        (96, length as u64),
+        (104, length as u64),
+    ] {
+        f[to..to + 8].copy_from_slice(&u64::to_le_bytes(word));
+    }
+    f.extend((0..length).map(|i| (i as u8).wrapping_mul(7).wrapping_add(n)));
+    f.leak()
+}
+
+// ---- the plan -------------------------------------------------------------
+
+const STORE: usize = 3;
+const NAMER: usize = 2;
+const ODD: usize = 4;
+
+/// An app that uses both services, one that uses the store alone, a
+/// namer that uses the store, the store, and one that is not started
+/// again. The clients come first.
+fn plan() -> &'static Plan {
+    let uses = |names: &[&'static str]| -> &'static [Uses] {
+        let one = |(n, name): (usize, &&'static str)| Uses {
+            name,
+            number: n as u32 + 1,
+        };
+        names.iter().enumerate().map(one).collect::<Vec<_>>().leak()
+    };
+    let serves = |name| {
+        Some(Serves {
+            name,
+            takes: Taking::new(1, false, false, 1 << ObjectType::Frame.raw()).unwrap(),
+            patience: 700,
+        })
+    };
+    let shared = Time {
+        class: Class::Shared,
+        budget: 4_000,
+        period: 4_000,
+    };
+    let reserve = Time {
+        class: Class::Reserve,
+        budget: 1_000,
+        period: 20_000,
+    };
+    let app = Entry {
+        name: "app",
+        file: file(0, 3000),
+        limit: 4,
+        slot_bits: 5,
+        stack_bits: 14,
+        account: true,
+        time: shared,
+        asks: Manifest {
+            window: true,
+            deadlines: 10,
+            most: 5,
+        },
+        serves: None,
+        uses: uses(&["namer", "store"]),
+        again: true,
+    };
+    let server = Entry {
+        time: reserve,
+        asks: Manifest::default(),
+        account: false,
+        ..app
+    };
+    let entries = [
+        app,
+        Entry {
+            name: "honest",
+            file: file(1, 200),
+            uses: uses(&["store"]),
+            ..app
+        },
+        Entry {
+            name: "namer",
+            file: file(2, 5000),
+            serves: serves("namer"),
+            uses: uses(&["store"]),
+            ..server
+        },
+        Entry {
+            name: "store",
+            file: file(3, 1),
+            serves: serves("store"),
+            uses: &[],
+            ..server
+        },
+        Entry {
+            name: "odd",
+            file: file(4, 10),
+            time: Time {
+                class: Class::Deadline,
+                budget: 1_000,
+                period: 20_000,
+            },
+            asks: Manifest {
+                window: false,
+                deadlines: 6,
+                most: 1,
+            },
+            uses: &[],
+            again: false,
+            ..app
+        },
+    ];
+    let machine = Machine { spoken: &[23, 17] };
+    leak(Plan::new(leak(entries), &machine).unwrap())
+}
+
+// ---- the bench ------------------------------------------------------------
+
+/// A cell that runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Runs {
+    thread: Id,
+    root: Id,
+    number: u64,
+    /// Its entry.
+    n: usize,
+}
+
+struct Bench {
+    world: &'static World,
+    small: &'static Small,
+    plan: &'static Plan,
+    supervisor: Supervisor<'static, World>,
+    nobody: &'static Nobody,
+    /// Copies that cells handed on: the slot in [`Bench::stash`] and the
+    /// instance.
+    handed: BTreeMap<u32, u64>,
+    stash: Id,
+    /// Every thread there was, with its number.
+    seen: BTreeMap<Id, u64>,
+    free: u32,
+}
+
+fn supervisor(
+    world: &'static World,
+    plan: &'static Plan,
+    nobody: &'static Nobody,
+    starts: u64,
+) -> Supervisor<'static, World> {
+    let own = Own {
+        root: Cap::at(SlotAddr::root(HERE)),
+        loader: Loader(Cap::at(SlotAddr::root(TO_LOADER))),
+        scheduler: Way(Cap::at(SlotAddr::root(TO_SCHEDULER_))),
+        endpoint: Cap::at(SlotAddr::root(HEARS)),
+        names: NAMES,
+        replies: REPLIES,
+        nobody,
+        first: ROWS_AT,
+        starts,
+        hz: HZ,
+        now: leak(|| world.now.get()),
+    };
+    let k = Kernel::new(world).with(Buffer::over(&world.buffer));
+    let rows = leak(vec![Row::NEW; plan.entries().len()]);
+    Supervisor::over(k, own, plan, rows).unwrap()
+}
+
+impl Bench {
+    fn new(seed: u64) -> Bench {
+        let plan = plan();
+        let small: &'static Small = leak(Small::new(seed));
+        let words: &'static [AtomicU64; BUFFER_WORDS] =
+            leak([const { AtomicU64::new(0) }; BUFFER_WORDS]);
+        manager(small, words);
+
+        // The loader.
+        let here = |n| place(CLIENTS, n);
+        small.hang(here(HERE), CLIENTS, 0, false, None);
+        for (slot, kind) in [(EXEC, ObjectType::ExecGrant), (TRAP, ObjectType::Frame)] {
+            let mut thing = object(kind, 12, 1 << 50, None);
+            thing.sealed = true;
+            let id = small.fresh(thing);
+            small.hang(here(slot), id, 0, false, None);
+        }
+        let hashes = plan.entries().iter().map(|e| Sha256::of(e.file));
+        let own = loader::Own {
+            root: Cap::at(SlotAddr::root(HERE)),
+            manager: Opener(Cap::at(SlotAddr::root(TO_MANAGER))),
+            exec: Cap::at(SlotAddr::root(EXEC)),
+            trap_page: Cap::at(SlotAddr::root(TRAP)),
+            endpoint: Cap::at(SlotAddr::root(5)),
+            reply: Cap::at(SlotAddr::root(6)),
+            landing: LANDING,
+            first: 16,
+            allowed: leak(hashes.collect::<Vec<_>>()),
+            until: &|| 7,
+        };
+        let page = Page {
+            gate: small,
+            bytes: Bytes::default(),
+        };
+        let loader = loader::Loader::over(
+            Kernel::new(small).with(Buffer::over(words)),
+            own,
+            page,
+            leak((0..8).map(|_| loader::Row::EMPTY).collect::<Vec<_>>()),
+            leak([0; loader::ROOM_FOR_PIECE]),
+        );
+
+        // The scheduler.
+        let root = |bits| small.fresh(object(ObjectType::CNode, bits, 0, None));
+        let schedulers = root(14);
+        small.hang(place(schedulers, HERE), schedulers, 0, false, None);
+        let control = small.fresh(object(ObjectType::SchedControl, 0, 0, None));
+        small.hang(place(schedulers, 2), control, 0, false, None);
+        for n in 0..40 {
+            let id = small.fresh(object(ObjectType::SchedContext, 0, 0, None));
+            small.hang(place(schedulers, 10 + n), id, 0, true, None);
+        }
+        let now: &'static Cell<u64> = leak(Cell::new(HZ));
+        let own = scheduler::Own {
+            root: Cap::at(SlotAddr::root(HERE)),
+            control: Cap::at(SlotAddr::root(2)),
+            endpoint: Cap::at(SlotAddr::root(3)),
+            reply: Cap::at(SlotAddr::root(4)),
+            first: 10,
+            spoken: &[13, 7],
+            front: &[10, 10],
+            bounds: Bounds::of(HZ),
+            now: leak(|| now.get()),
+        };
+        let scheduler = scheduler::Scheduler::over(
+            Kernel::new(small).with(Buffer::over(&small.words)),
+            own,
+            leak(vec![scheduler::Row::EMPTY; 40]),
+            leak(vec![scheduler::shares::Share::EMPTY; 40]),
+        );
+
+        // The supervisor.
+        let supervisor_root = root(14);
+        let here = |n| place(supervisor_root, n);
+        small.hang(here(HERE), supervisor_root, 0, false, None);
+        let endpoint = || small.fresh(object(ObjectType::Endpoint, 0, 0, None));
+        let [to_loader, to_scheduler, to_supervisor] = [endpoint(), endpoint(), endpoint()];
+        small.hang(here(TO_LOADER), to_loader, BADGE, false, None);
+        small.hang(here(TO_SCHEDULER_), to_scheduler, 0, true, None);
+        small.hang(here(HEARS), to_supervisor, 0, true, None);
+        let mut names = Vec::new();
+        for (n, entry) in (0..).zip(plan.entries()) {
+            let id = endpoint();
+            names.push(id);
+            if entry.serves.is_some() {
+                small.hang(here(NAMES + n), id, 0, true, None);
+            }
+        }
+        for n in 0..=plan.entries().len() as u32 {
+            let id = small.fresh(object(ObjectType::Reply, 0, 0, None));
+            small.hang(here(REPLIES + n), id, 0, true, None);
+        }
+        let spare = root(4);
+        small.hang(here(SPARE), spare, 0, true, None);
+        let block = small.fresh(object(ObjectType::Untyped, 20, 1 << 40, None));
+        small.hang(here(MEMORY), block, 0, true, None);
+        let world: &'static World = leak(World {
+            small,
+            loader: RefCell::new(loader),
+            scheduler: RefCell::new(scheduler),
+            buffer: [const { AtomicU64::new(0) }; BUFFER_WORDS],
+            now,
+            trouble: Cell::new(None),
+            traps: Cell::new(0),
+            held: RefCell::default(),
+            asked: RefCell::default(),
+            supervisor: supervisor_root,
+            schedulers,
+            to_loader,
+            to_scheduler,
+            to_supervisor,
+            names,
+        });
+        let mut memory: Untypeds<1> = Untypeds::none();
+        memory.add(Cap::at(SlotAddr::root(MEMORY)), 20);
+        let mut slots: Slots<1> = Slots::of_cnode(SPARE, 4).unwrap();
+        let nobody = Nobody::make(&Kernel::new(world), &memory, &mut slots).unwrap();
+        let nobody: &'static Nobody = leak(nobody);
+        Bench {
+            world,
+            small,
+            plan,
+            supervisor: supervisor(world, plan, nobody, 0),
+            nobody,
+            handed: BTreeMap::new(),
+            stash: root(14),
+            seen: BTreeMap::new(),
+            free: 1,
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.world.now.get()
+    }
+
+    fn cells(&self) -> Vec<Runs> {
+        let objects = self.small.objects.borrow();
+        let threads = objects.iter().filter(|(_, o)| o.thread.runs);
+        let runs = threads.map(|(id, o)| {
+            let (to, number) = o.thread.faults.unwrap();
+            assert_eq!(to, self.world.to_supervisor);
+            Runs {
+                thread: *id,
+                root: o.thread.root.unwrap(),
+                number,
+                n: (number % 32) as usize,
+            }
+        });
+        runs.collect()
+    }
+
+    fn cell(&self, n: usize) -> Option<Runs> {
+        self.cells().into_iter().find(|c| c.n == n)
+    }
+
+    fn within(&self, cnode: Id) -> BTreeMap<u32, Capability> {
+        let caps = self.small.caps.borrow();
+        let within = caps.range(place(cnode, 0)..place(cnode + 1, 0));
+        within.map(|(p, c)| (p.index, c.clone())).collect()
+    }
+
+    /// One step: until when the supervisor would listen.
+    fn step(&mut self) -> u64 {
+        let until = self.supervisor.step();
+        self.look();
+        until
+    }
+
+    /// Steps until nothing is due.
+    fn settle(&mut self) -> u64 {
+        for _ in 0..5_000 {
+            let until = self.step();
+            if until != NO_WAIT {
+                return until;
+            }
+        }
+        panic!("it always has something to do");
+    }
+
+    /// The thread, or somebody else, says something with this badge.
+    fn say(&mut self, who: Id, badge: u64, said: Said) -> Do {
+        let reply = self.supervisor.own.replies + self.supervisor.reply;
+        let reply = self.small.cap(place(self.world.supervisor, reply)).unwrap();
+        self.threads_gone();
+        let mut held = self.world.held.borrow_mut();
+        assert!(
+            !held.contains_key(&reply.object),
+            "it cannot receive with that"
+        );
+        assert!(!held.values().any(|w| *w == who), "who is held speaks");
+        let done = self.supervisor.hear(badge, said);
+        if done == Do::Hold {
+            held.insert(reply.object, who);
+        }
+        drop(held);
+        self.look();
+        done
+    }
+
+    /// A Reply object lets go of a thread that is gone.
+    fn threads_gone(&self) {
+        let objects = self.small.objects.borrow();
+        let mut held = self.world.held.borrow_mut();
+        held.retain(|_, who| *who >= STRANGER || objects.contains_key(who));
+    }
+
+    fn says(&mut self, n: usize, said: Said) -> Do {
+        let cell = self.cell(n).expect("it runs");
+        self.say(cell.thread, cell.number, said)
+    }
+
+    /// Everybody that runs says that it is ready.
+    fn all_ready(&mut self) {
+        for cell in self.cells() {
+            if matches!(self.supervisor.rows[cell.n].stage, Stage::Waiting(_)) {
+                let epoch = self.supervisor.rows[cell.n].epoch;
+                let said = self.says(cell.n, Said::Call(READY, 0, 0));
+                assert_eq!(said, Do::Answer(HEARD, epoch));
+            }
+        }
+    }
+
+    /// Up to where all that can run runs and is ready.
+    fn all_up(&mut self) {
+        for _ in 0..100 {
+            let until = self.settle();
+            self.all_ready();
+            let up = |row: &Row| matches!(row.stage, Stage::Ready | Stage::Down(_));
+            if self.supervisor.rows.iter().all(up) {
+                return;
+            }
+            if until != FOREVER {
+                self.world.now.set(self.now().max(until));
+            }
+        }
+        panic!("they never run: {:?}", self.supervisor.rows);
+    }
+
+    fn fault(&mut self, n: usize, first: Option<u64>) -> Do {
+        let whom = first.unwrap_or(0);
+        self.fault_by(n, whom, whom)
+    }
+
+    fn fault_by(&mut self, n: usize, whom: u64, caller: u64) -> Do {
+        let instruction = 0x1234;
+        let fault = Fault {
+            instruction,
+            whom,
+            caller,
+        };
+        self.says(n, Said::Fault(fault))
+    }
+
+    /// A copy of something a cell has goes where the supervisor can't
+    /// see it.
+    fn hand_on(&mut self, cell: Runs, slot: u32) {
+        let from = place(cell.root, slot);
+        let Ok(cap) = self.small.cap(from) else {
+            return;
+        };
+        self.small.hang(
+            place(self.stash, self.free),
+            cap.object,
+            cap.badge,
+            false,
+            Some(from),
+        );
+        self.handed.insert(self.free, cell.number);
+        self.free += 1;
+    }
+
+    fn badge(&self, n: usize, number: u64) -> u64 {
+        Asker::of_cell(number, self.plan.entries()[n].asks).badge()
+    }
+
+    /// The cell asks for a time of its own.
+    fn asks(&mut self, cell: Runs, name: u64) -> bool {
+        let badge = self.badge(cell.n, cell.number);
+        let words = [name, Class::Shared.raw(), 4_000, 4_000, ANY];
+        self.schedule(badge, scheduler::calls::ASK, &words)
+    }
+
+    /// Somebody else's call to the scheduler: whether it was done.
+    fn schedule(&self, badge: u64, label: u16, words: &[u64]) -> bool {
+        let mut r = Registers::of(Trap::Call);
+        r.words[..words.len()].copy_from_slice(words);
+        r.info = MessageInfo::new(label, words.len() as u8, 0).unwrap().raw();
+        self.world.call_scheduler(badge, &mut r).label == scheduler::calls::DONE
+    }
+
+    /// What holds after every step.
+    fn look(&mut self) {
+        let cells = self.cells();
+        let world = self.world;
+        let mut entries = BTreeSet::new();
+        for cell in &cells {
+            assert!(entries.insert(cell.n), "two of {}", cell.n);
+            // A number is one thread's, and grows.
+            let before = self.seen.insert(cell.thread, cell.number);
+            let others = self.seen.iter().filter(|(id, _)| **id != cell.thread);
+            assert!(others.into_iter().all(|(_, n)| *n != cell.number));
+            assert!(before.is_none_or(|n| n == cell.number));
+            // Nothing else of an end begins before its thread is gone.
+            let stage = self.supervisor.rows[cell.n].stage;
+            let there = matches!(
+                stage,
+                Stage::Ready | Stage::Waiting(_) | Stage::Ending(Left::Cell, _)
+            );
+            assert!(there, "it runs still: {stage:?}");
+            self.holds(cell);
+        }
+        // Whatever was handed on is of nobody that is gone, once the
+        // next one is there.
+        let stash = self.within(self.stash);
+        self.handed.retain(|slot, _| stash.contains_key(slot));
+        for number in self.handed.values() {
+            let of = |cell: &&Runs| cell.n == (*number % 32) as usize;
+            if let Some(cell) = cells.iter().find(of) {
+                assert_eq!(cell.number, *number, "a dead one's way lives");
+            }
+        }
+        // Whoever stopped has no time once its end is over. (The odd
+        // one's is a deadline, which rests for a while.)
+        for number in self.seen.values() {
+            let n = (*number % 32) as usize;
+            let row = &self.supervisor.rows[n];
+            let over = row.number != *number || matches!(row.stage, Stage::Down(_));
+            if over && n != ODD {
+                assert_eq!(world.times(self.badge(n, *number)), 0, "times are left");
+            }
+        }
+    }
+
+    /// What a cell has is what its entry says, and nothing else.
+    fn holds(&self, cell: &Runs) {
+        let world = self.world;
+        let entry = &self.plan.entries()[cell.n];
+        let row = &self.supervisor.rows[cell.n];
+        assert_eq!(row.number, cell.number);
+        let mut slots: Vec<Capability> = self.within(cell.root).into_values().collect();
+        if matches!(row.stage, Stage::Ending(..)) {
+            // It may have lost its account by now, and has nothing new.
+            return;
+        }
+        let mut take = |object: Id, badge: u64| {
+            let one = slots
+                .iter()
+                .position(|c| (c.object, c.badge) == (object, badge));
+            one.map(|n| slots.remove(n)).is_some_and(|c| !c.owner)
+        };
+        assert!(take(world.to_supervisor, cell.number), "no way back");
+        let serves = take(world.names[cell.n], 0);
+        assert_eq!(serves, entry.serves.is_some());
+        let asks = take(world.to_scheduler, self.badge(cell.n, cell.number));
+        assert_eq!(asks, entry.asks.most > 1);
+        for (i, uses) in entry.uses.iter().enumerate() {
+            let mut server = self.plan.entries().iter();
+            let server = server.position(|e| e.serves.is_some_and(|s| s.name == uses.name));
+            let server = server.unwrap();
+            let has = take(world.names[server], cell.number);
+            let down = matches!(self.supervisor.rows[server].stage, Stage::Down(_));
+            let cut = self.supervisor.cut_off();
+            let cut = cut
+                .filter(|c| c.client == cell.number)
+                .any(|c| c.ways & 1 << i != 0);
+            let due = row.cut & 1 << i != 0;
+            // It has none back while it runs; one that is started by
+            // hand is there again for the next that starts.
+            assert!(has || down || cut, "{} has lost {}", entry.name, uses.name);
+            assert!(!has || due || !(down || cut), "it has {} still", uses.name);
+        }
+        let own = usize::from(entry.account);
+        assert_eq!(slots.len(), own, "{slots:?}");
+
+        let objects = self.small.objects.borrow();
+        let thread = &objects[&cell.thread].thread;
+        let (time, reserve) = (thread.time, thread.reserve);
+        let is_reserve = entry.time.class == Class::Reserve;
+        assert_eq!(
+            (time.is_none(), reserve.is_some()),
+            (is_reserve, is_reserve)
+        );
+        let time = objects[&time.or(reserve).unwrap()].time;
+        assert_ne!(time.budget, 0);
+        // At most one receives.
+        let caps = self.small.caps.borrow();
+        let receives = caps.iter().filter(|(p, c)| {
+            (c.object, c.badge) == (world.names[cell.n], 0)
+                && ![world.supervisor, self.stash].contains(&p.cnode)
+        });
+        assert_eq!(receives.count(), usize::from(entry.serves.is_some()));
+    }
+
+    /// End everything, for good.
+    fn down(&mut self) {
+        for n in 0..self.supervisor.rows.len() {
+            let now = self.now();
+            if !matches!(self.supervisor.rows[n].stage, Stage::Down(_)) {
+                self.supervisor.stop(n, Then::Down(Why::Done), now);
+            }
+        }
+        for _ in 0..100 {
+            let until = self.settle();
+            if until == FOREVER {
+                break;
+            }
+            self.world.now.set(self.now().max(until));
+        }
+        self.nothing_left();
+    }
+
+    /// Nothing of any cell is left with any of the three, nor a way of
+    /// one anywhere.
+    fn nothing_left(&mut self) {
+        assert_eq!(self.cells(), []);
+        assert!(self.within(self.stash).is_empty());
+        self.world.now.set(self.now() + HZ);
+        for number in self.seen.values() {
+            let n = (*number % 32) as usize;
+            assert_eq!(self.world.times(self.badge(n, *number)), 0);
+        }
+        // The manager's accounts.
+        let held = self.small.cap(place(ROOT, 11)).unwrap().object;
+        let calls = 1..1 + memory::MOST_ACCOUNTS as u32;
+        assert_eq!(self.within(held).range(calls).count(), 0);
+        // The reserves: every context is as it was once they rested.
+        for n in 0..40 {
+            let context = self.small.cap(place(self.world.schedulers, 10 + n));
+            let time = self.small.objects.borrow()[&context.unwrap().object].time;
+            assert_eq!((time.budget, time.bound), (0, 0));
+        }
+        // Its own slots: what the ways are made from, and no way.
+        let slots = self.within(self.world.supervisor);
+        for (slot, cap) in slots.range(ROWS_AT..) {
+            assert!((slot - ROWS_AT) % SLOTS_EACH < WAYS, "{cap:?} at {slot}");
+        }
+    }
+}
+
+/// From here on it is no thread of a cell's that speaks.
+const STRANGER: Id = 1 << 40;
+
+// ---- the tests ------------------------------------------------------------
+
+#[test]
+fn everybody_gets_what_the_plan_says() {
+    let mut b = Bench::new(1);
+    assert_eq!(b.cells(), []);
+    b.all_up();
+    let mut cells: Vec<usize> = b.cells().iter().map(|c| c.n).collect();
+    cells.sort_unstable();
+    assert_eq!(cells, [0, 1, 2, 3, 4]);
+    assert_eq!(b.settle(), FOREVER);
+    assert!(b.supervisor.rows.iter().all(|r| r.epoch == 1));
+    // The app is told the numbers it knows its ways by, and how long it
+    // waits for an answer; a server, what it takes: its start record has
+    // that from the loader.
+    let asked = b.world.asked.borrow();
+    let of = |name: u64| -> Vec<(u16, Vec<u64>)> {
+        let its = asked.iter().filter(|(l, w)| w[0] == name && *l < 5);
+        its.cloned().collect()
+    };
+    use loader::calls::{BEGIN, GIVE, START};
+    let service = u64::from(Given::Service.raw());
+    let app = b.plan.entries()[0].file.len() as u64;
+    assert_eq!(
+        of(1),
+        [
+            (BEGIN, vec![1, app, 4, 5, 14, 1]),
+            (GIVE, vec![1, service, 0]),
+            (GIVE, vec![1, service, 700 << 32 | 1]),
+            (GIVE, vec![1, service, 700 << 32 | 2]),
+            (START, vec![1, 0]),
+        ]
+    );
+    let store = b.plan.entries()[STORE].file.len() as u64;
+    let takes = 1 | 256 << ObjectType::Frame.raw();
+    assert_eq!(
+        of(4),
+        [
+            (BEGIN, vec![4, store, 4, 5, 14, 0]),
+            (GIVE, vec![4, u64::from(Given::Serves.raw()), takes]),
+            (START, vec![4, 1]),
+        ]
+    );
+    drop(asked);
+    b.down();
+}
+
+#[test]
+fn whoever_stops_is_there_again() {
+    let mut b = Bench::new(2);
+    b.all_up();
+    let before = b.cell(STORE).unwrap();
+    let others: Vec<Runs> = b.cells().into_iter().filter(|c| c.n != STORE).collect();
+    let reserve = |b: &Bench, c: Runs| b.small.objects.borrow()[&c.thread].thread.reserve;
+    let was = reserve(&b, before);
+    // All it was handed is handed on.
+    for slot in 1..32 {
+        b.hand_on(before, slot);
+    }
+    assert_eq!(b.handed.len(), 2);
+    let at = b.now();
+    assert_eq!(b.fault(STORE, None), Do::Hold);
+    b.all_up();
+    let after = b.cell(STORE).unwrap();
+    assert!(after.number > before.number);
+    assert!(b.now() - at < 50 * MILLI, "the first is at once");
+    assert_eq!(b.supervisor.rows[STORE].epoch, 2);
+    assert_eq!(reserve(&b, after), was, "its reserve stays");
+    assert!(b.within(b.stash).is_empty());
+    // Nobody else noticed.
+    let same: Vec<Runs> = b.cells().into_iter().filter(|c| c.n != STORE).collect();
+    assert_eq!(same, others);
+    b.down();
+}
+
+#[test]
+fn a_dead_ones_times_end_with_it() {
+    let mut b = Bench::new(3);
+    b.all_up();
+    let app = b.cell(0).unwrap();
+    // Five in all, with the one it started on.
+    let asked = (10..20).filter(|n| b.asks(app, *n)).count();
+    assert_eq!(asked, 4);
+    let badge = b.badge(0, app.number);
+    assert_eq!(b.world.times(badge), 5);
+    for slot in 1..32 {
+        b.hand_on(app, slot);
+    }
+    b.fault(0, None);
+    b.all_up();
+    assert_eq!(b.world.times(badge), 0);
+    let next = b.cell(0).unwrap();
+    assert_eq!(b.world.times(b.badge(0, next.number)), 1);
+    b.down();
+}
+
+#[test]
+fn it_backs_off_and_gives_up_at_the_sixth() {
+    let mut b = Bench::new(4);
+    b.all_up();
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        let at = b.now();
+        b.fault(STORE, None);
+        b.all_up();
+        waits.push((b.now() - at) / (50 * MILLI));
+    }
+    // In fifties of milliseconds.
+    assert_eq!(waits, [0, 2, 4, 8, 16]);
+    b.fault(STORE, None);
+    b.all_up();
+    assert_eq!(b.supervisor.rows[STORE].stage, Stage::Down(Why::Failed));
+    assert!(b.cell(STORE).is_none());
+    // Its clients live, and have no way there; the others stand. (What
+    // they have, `holds` looks at.)
+    assert_eq!(b.cells().len(), 4);
+    assert_eq!(b.settle(), FOREVER);
+    // One that starts now has none either.
+    b.fault(1, None);
+    b.all_up();
+    let honest = b.cell(1).unwrap();
+    let ways = b.within(honest.root).into_values();
+    assert_eq!(ways.filter(|c| c.object == b.world.names[STORE]).count(), 0);
+    b.down();
+}
+
+#[test]
+fn an_old_failure_is_forgotten() {
+    let mut b = Bench::new(5);
+    b.all_up();
+    for _ in 0..20 {
+        let at = b.now();
+        b.fault(STORE, None);
+        b.all_up();
+        // Five within any minute.
+        assert!(b.now() - at < 900 * MILLI);
+        b.world.now.set(at + 12_001 * MILLI);
+    }
+    assert_eq!(b.supervisor.rows[STORE].epoch, 21);
+    b.down();
+}
+
+#[test]
+fn who_is_never_ready_has_failed() {
+    let mut b = Bench::new(6);
+    b.settle();
+    let (at, first) = (b.now(), b.cell(0).unwrap());
+    for cell in b.cells().iter().filter(|c| c.n != 0) {
+        b.says(cell.n, Said::Call(READY, 0, 0));
+    }
+    let until = b.settle();
+    assert!(until > at && until <= at + 5_000 * MILLI);
+    b.world.now.set(until - 1);
+    assert_eq!(b.settle(), until);
+    assert_eq!(b.cell(0), Some(first));
+    b.world.now.set(until);
+    b.settle();
+    assert_ne!(b.cell(0), Some(first));
+    assert_eq!(b.supervisor.rows[0].failures.since(b.now(), HZ), 1);
+    b.all_up();
+    b.down();
+}
+
+#[test]
+fn a_cell_has_one_or_two_things_to_say() {
+    let mut b = Bench::new(7);
+    b.settle();
+    for n in 1..5 {
+        b.says(n, Said::Call(READY, 0, 0));
+    }
+    for said in [
+        Said::Call(READY, 1, 0),
+        Said::Call(READY, 0, 1),
+        Said::Call(0, 0, 0),
+        Said::Call(77, 0, 0),
+    ] {
+        let (at, before) = (b.now(), b.cell(0).unwrap());
+        assert_eq!(b.says(0, said), Do::Hold);
+        b.settle();
+        b.world.now.set(at + 1_000 * MILLI);
+        b.settle();
+        assert_ne!(b.cell(0).unwrap(), before);
+    }
+    b.world.now.set(b.now() + 61_000 * MILLI);
+    b.all_up();
+    // Not twice.
+    assert_eq!(b.says(1, Said::Call(READY, 0, 0)), Do::Hold);
+    // Whoever is to be there always is not done; the other is.
+    assert_eq!(b.says(ODD, Said::Call(DONE, 0, 0)), Do::Hold);
+    assert_eq!(b.says(NAMER, Said::Call(DONE, 0, 0)), Do::Hold);
+    b.all_up();
+    assert_eq!(b.supervisor.rows[ODD].stage, Stage::Down(Why::Done));
+    assert_eq!(b.supervisor.rows[NAMER].epoch, 2);
+    b.down();
+}
+
+#[test]
+fn one_that_is_not_to_be_started_again_stays_down() {
+    let mut b = Bench::new(8);
+    b.all_up();
+    b.fault(ODD, None);
+    b.all_up();
+    assert_eq!(b.supervisor.rows[ODD].stage, Stage::Down(Why::Failed));
+    assert_eq!(b.settle(), FOREVER);
+    b.down();
+}
+
+#[test]
+fn nobody_that_runs_is_heard() {
+    let mut b = Bench::new(9);
+    b.all_up();
+    let cells = b.cells();
+    let old = b.cell(0).unwrap();
+    b.fault(0, None);
+    b.all_up();
+    for badge in [0, 1, old.number, old.number + 5, 31, u64::MAX, 60 << 5] {
+        for said in [
+            Said::Call(READY, 0, 0),
+            Said::Call(DONE, 0, 0),
+            Said::Fault(Fault::default()),
+        ] {
+            assert_eq!(b.say(STRANGER, badge, said), Do::Answer(REFUSED, 0));
+        }
+    }
+    assert_eq!(b.settle(), FOREVER);
+    assert_eq!(b.cells().len(), cells.len());
+    b.down();
+}
+
+#[test]
+fn who_makes_a_service_stop_is_cut_off() {
+    let mut b = Bench::new(10);
+    b.all_up();
+    let (app, honest) = (b.cell(0).unwrap(), b.cell(1).unwrap());
+    for n in 1..=3 {
+        let at = b.now();
+        // The app asked first, maybe through the namer.
+        b.fault(STORE, Some(app.number));
+        b.all_up();
+        assert!(b.now() - at < 50 * MILLI, "it waits for another's fault");
+        assert_eq!(b.supervisor.cut_off().count(), usize::from(n == 3));
+        assert_eq!(b.supervisor.rows[STORE].epoch, n + 1);
+    }
+    let cut = *b.supervisor.cut_off().next().unwrap();
+    assert_eq!((cut.client, cut.ways), (app.number, 0b11));
+    assert_eq!(cut.fault.instruction, 0x1234);
+    // It lives, without its ways; the honest one has its own, and
+    // nothing was held against the store.
+    assert_eq!(b.cell(0), Some(app));
+    assert_eq!(b.cell(1), Some(honest));
+    let count = |b: &Bench, c: Runs| {
+        let slots = b.within(c.root).into_values();
+        slots.filter(|c| b.world.names.contains(&c.object)).count()
+    };
+    assert_eq!((count(&b, app), count(&b, honest)), (0, 1));
+    assert_eq!(b.supervisor.rows[STORE].failures, Times::NONE);
+    // Started again it has them.
+    b.fault(0, None);
+    b.all_up();
+    let next = b.cell(0).unwrap();
+    assert_eq!(count(&b, next), 2);
+    // Once more within the minute is once too often.
+    b.fault(STORE, Some(next.number));
+    b.all_up();
+    assert_eq!(count(&b, next), 0);
+    b.down();
+}
+
+#[test]
+fn only_those_who_can_have_asked_are_blamed() {
+    let mut b = Bench::new(11);
+    b.all_up();
+    let number = |b: &Bench, n: usize| b.cell(n).unwrap().number;
+    // No call of theirs leads there: the store's own, one that uses
+    // nothing, nobody, and a client of the namer that is none.
+    let odd = number(&b, ODD);
+    for (server, first) in [
+        (STORE, number(&b, STORE)),
+        (STORE, odd),
+        (STORE, 0x7fff_ffe0),
+        (STORE, 1),
+        (NAMER, number(&b, 1)),
+    ] {
+        let before = b.supervisor.rows[server].failures;
+        b.fault(server, Some(first));
+        assert_ne!(b.supervisor.rows[server].failures, before);
+        b.all_up();
+    }
+    // One that has gone is its entry's still.
+    let old = number(&b, 0);
+    b.fault(0, None);
+    b.all_up();
+    let before = b.supervisor.rows[NAMER].failures;
+    for _ in 0..3 {
+        b.fault(NAMER, Some(old));
+        b.all_up();
+    }
+    assert_eq!(b.supervisor.rows[NAMER].failures, before);
+    // What is there now did not ask for it.
+    assert_eq!(b.supervisor.cut_off().count(), 0);
+    let now = number(&b, 0);
+    b.fault(NAMER, Some(now));
+    b.all_up();
+    let cut = b.supervisor.cut_off().next().unwrap();
+    // The way to the namer, and not the one to the store.
+    assert_eq!((cut.client, cut.ways), (now, 0b01));
+    b.down();
+}
+
+/// Whoever stands between and does harm under others' names is found
+/// out, and one that only passes on is not blamed for it.
+#[test]
+fn who_harms_in_others_names_is_cut_off() {
+    let mut b = Bench::new(17);
+    b.all_up();
+    let number = |b: &Bench, n: usize| b.cell(n).unwrap().number;
+    let (app, honest, namer) = (number(&b, 0), number(&b, 1), number(&b, NAMER));
+    // One that asks for harm through the namer is cut off alone.
+    for _ in 0..3 {
+        b.fault_by(STORE, app, namer);
+        b.all_up();
+    }
+    let cut: Vec<u64> = b.supervisor.cut_off().map(|c| c.client).collect();
+    assert_eq!(cut, [app]);
+    // For a second one, and then for a third.
+    b.fault_by(STORE, honest, namer);
+    b.all_up();
+    assert_eq!(b.supervisor.cut_off().count(), 1);
+    b.fault_by(STORE, namer, namer);
+    b.all_up();
+    assert_eq!(b.supervisor.cut_off().count(), 1, "it is its own");
+    // (There is no third client in this plan: it is put there.)
+    b.supervisor.rows[NAMER].through[STORE].add(ODD, b.now());
+    b.fault_by(STORE, honest, namer);
+    b.all_up();
+    let cut: Vec<u64> = b.supervisor.cut_off().map(|c| c.client).collect();
+    assert_eq!(cut, [namer, app]);
+    b.down();
+}
+
+#[test]
+fn whom_it_was_for_is_counted_once_each() {
+    let mut through = Through::NONE;
+    for (at, whom, are) in [
+        (1, 7, 1),
+        (2, 7, 1),
+        (3, 0, 2),
+        (4, 7, 2),
+        (5, 9, 3),
+        // The one of 3 goes.
+        (6, 11, 3),
+        (104, 11, 2),
+        (105, 9, 2),
+        (300, 9, 1),
+    ] {
+        through.add(whom, at);
+        assert_eq!(through.since(at, 100), are, "at {at}");
+    }
+}
+
+#[test]
+fn harms_are_counted_within_a_minute() {
+    let mut b = Bench::new(12);
+    b.all_up();
+    let app = b.cell(0).unwrap();
+    for _ in 0..10 {
+        b.fault(STORE, Some(app.number));
+        b.all_up();
+        b.world.now.set(b.now() + 30_000 * MILLI);
+    }
+    assert_eq!(b.supervisor.cut_off().count(), 0);
+    assert_eq!(b.cell(0), Some(app));
+    b.down();
+}
+
+#[test]
+fn a_stranger_in_its_name_is_let_go() {
+    let mut b = Bench::new(13);
+    b.all_up();
+    // As often as there are Reply objects, and more.
+    for n in 0..12 {
+        let honest = b.cell(1).unwrap();
+        b.hand_on(honest, 1);
+        assert_eq!(
+            b.say(STRANGER + n, honest.number, Said::Call(READY, 0, 0)),
+            Do::Hold
+        );
+        b.all_up();
+        assert!(b.world.held.borrow().is_empty());
+        b.world.now.set(b.now() + 61_000 * MILLI);
+    }
+    b.down();
+}
+
+#[test]
+fn a_second_thread_is_let_go_on() {
+    let mut b = Bench::new(14);
+    b.all_up();
+    let app = b.cell(0).unwrap();
+    assert_eq!(b.fault(0, None), Do::Hold);
+    let more = b.say(STRANGER, app.number, Said::Fault(Fault::default()));
+    assert_eq!(more, Do::Answer(REFUSED, 0));
+    b.all_up();
+    b.down();
+}
+
+/// An end that takes the loader many calls is heard out.
+#[test]
+fn a_long_end_is_made_to_its_end() {
+    let mut b = Bench::new(18);
+    b.all_up();
+    b.fault(STORE, None);
+    b.small.slow.set((0, 100_000));
+    for _ in 0..50 {
+        assert_eq!(b.step(), NO_WAIT);
+    }
+    assert!(b.cell(STORE).is_some());
+    b.small.slow.set((0, 0));
+    b.all_up();
+    b.down();
+}
+
+/// Whoever finds no room for its time waits for it, and has not failed.
+#[test]
+fn a_full_machine_is_nobodys_failure() {
+    let mut b = Bench::new(19);
+    for name in [90, 91] {
+        let words = [name, Class::Reserve.raw(), 5_000, 10_000, ANY];
+        assert!(b.schedule(0, scheduler::calls::ASK, &words));
+    }
+    for _ in 0..200 {
+        let until = b.settle();
+        b.all_ready();
+        b.world
+            .now
+            .set(b.now().max(until.min(b.now() + 200 * MILLI)));
+    }
+    // Room for one: of 75 there are 13 and 7 out, 10 for the front and
+    // now 50 on each.
+    let up: Vec<usize> = b.cells().iter().map(|c| c.n).collect();
+    let apps = [0, 1].iter().all(|n| up.contains(n));
+    assert!(up.len() < 5 && apps, "{up:?}");
+    let none = |r: &Row| r.failures == Times::NONE;
+    assert!(b.supervisor.rows.iter().all(none));
+    for name in [90, 91] {
+        assert!(b.schedule(0, scheduler::calls::END, &[name]));
+    }
+    b.all_up();
+    assert_eq!(b.cells().len(), 5);
+    b.down();
+}
+
+/// Every trap of the supervisor's fails once, and every call of its is
+/// done once with nobody to hear the answer: at the start, and while a
+/// server is ended and started again.
+fn once(how: Trouble, part: u32) {
+    let whole = {
+        let mut b = Bench::new(15);
+        b.all_up();
+        b.fault(STORE, None);
+        b.fault(0, None);
+        b.all_up();
+        b.world.traps.get()
+    };
+    assert!(whole > 100, "{whole}");
+    for n in (0..whole).filter(|n| n % 4 == part) {
+        let mut b = Bench::new(15);
+        b.world.trouble.set(Some((n, how)));
+        b.all_up();
+        let two = [STORE, 0].map(|n| b.supervisor.rows[n].epoch);
+        b.fault(STORE, None);
+        b.fault(0, None);
+        b.all_up();
+        for (n, before) in [STORE, 0].into_iter().zip(two) {
+            assert!(b.supervisor.rows[n].epoch > before);
+        }
+        // All that are to be there are.
+        let up = |n: &usize| b.supervisor.rows[*n].stage == Stage::Ready;
+        assert_eq!((0..4).filter(up).count(), 4, "{how:?} at {n}");
+        b.down();
+    }
+}
+
+#[test]
+fn one_trap_fails_part_0() {
+    once(Trouble::Not, 0);
+}
+#[test]
+fn one_trap_fails_part_1() {
+    once(Trouble::Not, 1);
+}
+#[test]
+fn one_trap_fails_part_2() {
+    once(Trouble::Not, 2);
+}
+#[test]
+fn one_trap_fails_part_3() {
+    once(Trouble::Not, 3);
+}
+#[test]
+fn one_answer_is_lost_part_0() {
+    once(Trouble::Lost, 0);
+}
+#[test]
+fn one_answer_is_lost_part_1() {
+    once(Trouble::Lost, 1);
+}
+#[test]
+fn one_answer_is_lost_part_2() {
+    once(Trouble::Lost, 2);
+}
+#[test]
+fn one_answer_is_lost_part_3() {
+    once(Trouble::Lost, 3);
+}
+
+#[test]
+fn the_next_supervisor_ends_what_the_last_one_had() {
+    for steps in (0..200).step_by(7) {
+        let mut b = Bench::new(16);
+        for _ in 0..steps {
+            b.step();
+        }
+        let before = b.cells();
+        let starts = b.supervisor.starts;
+        // Whoever is above takes away what it had made for itself: every
+        // way goes with it.
+        let small = b.small;
+        for slot in b.within(b.world.supervisor).range(ROWS_AT..) {
+            let at = place(b.world.supervisor, *slot.0);
+            while small.strip(at).is_err() {}
+            if small.cap(at).is_ok() {
+                small.remove(at);
+            }
+        }
+        b.supervisor = supervisor(b.world, b.plan, b.nobody, starts);
+        b.handed.clear();
+        for _ in 0..5_000 {
+            // Not `look`: the cells that run are the last one's still.
+            if b.supervisor.step() != NO_WAIT {
+                break;
+            }
+            let left = b.cells();
+            for old in left.iter().filter(|c| before.contains(c)) {
+                let stage = b.supervisor.rows[old.n].stage;
+                assert!(matches!(stage, Stage::Ending(Left::Cell, _)), "{stage:?}");
+            }
+        }
+        assert!(b.cells().iter().all(|c| !before.contains(c)));
+        b.all_up();
+        assert_eq!(b.cells().len(), 5);
+        b.down();
+    }
+}
+
+/// Anything at any time.
+fn random(seed: u64) {
+    let mut b = Bench::new(seed);
+    let small = b.small;
+    let (mut up, mut strangers) = (0, 0);
+    for _ in 0..3_000 {
+        let cells = b.cells();
+        let dice = small.random(100);
+        let some = (!cells.is_empty()).then(|| cells[small.random(cells.len() as u64) as usize]);
+        let some = some.filter(|c| !b.world.held.borrow().values().any(|w| *w == c.thread));
+        match (dice, some) {
+            (0..60, _) => {
+                b.step();
+            }
+            (60..75, Some(cell)) => {
+                if matches!(b.supervisor.rows[cell.n].stage, Stage::Waiting(_)) {
+                    b.says(cell.n, Said::Call(READY, 0, 0));
+                }
+            }
+            (75, Some(cell)) => {
+                let first = match small.random(3) {
+                    0 => None,
+                    1 => Some(small.random(1 << 12)),
+                    _ => Some(cells[small.random(cells.len() as u64) as usize].number),
+                };
+                let caller = cells[small.random(cells.len() as u64) as usize].number;
+                b.fault_by(cell.n, first.unwrap_or(0), caller);
+            }
+            (76, Some(cell)) if small.random(4) == 0 => {
+                let label = small.random(4) as u16;
+                b.say(cell.thread, cell.number, Said::Call(label, 0, 0));
+            }
+            (79..84, Some(cell)) => {
+                b.asks(cell, small.random(8));
+            }
+            (84..90, Some(cell)) => {
+                let slot = small.random(8) as u32;
+                b.hand_on(cell, slot);
+            }
+            (90, Some(cell))
+                if small.random(4) == 0 && b.handed.values().any(|n| *n == cell.number) =>
+            {
+                strangers += 1;
+                b.say(STRANGER + strangers, cell.number, Said::Call(9, 0, 0));
+            }
+            (91..94, _) => b.world.now.set(b.now() + small.random(200 * MILLI)),
+            (94, _) if small.random(8) == 0 => {
+                b.world.now.set(b.now() + small.random(30_000 * MILLI))
+            }
+            (95..97, _) => {
+                let how = [Trouble::Not, Trouble::Lost][small.random(2) as usize];
+                b.world.trouble.set(Some((small.random(50) as u32, how)));
+            }
+            (97, _) => small
+                .slow
+                .set((small.random(20) as u32, small.random(60) as u32)),
+            (98, _) => small
+                .undeleted
+                .set((small.random(9) as u32, small.random(6) as u32)),
+            (99, _) => small.trouble.set([0, 0, 4][small.random(3) as usize]),
+            _ => {}
+        }
+        b.threads_gone();
+        up += b.cells().len();
+    }
+    assert!(up > 1_000, "hardly anything ran: {up}");
+    b.world.trouble.set(None);
+    small.trouble.set(0);
+    b.down();
+}
+
+#[test]
+fn anything_at_any_time_a() {
+    (100..110).for_each(random);
+}
+#[test]
+fn anything_at_any_time_b() {
+    (200..210).for_each(random);
+}
+#[test]
+fn anything_at_any_time_c() {
+    (300..310).for_each(random);
+}
+#[test]
+fn anything_at_any_time_d() {
+    (400..410).for_each(random);
+}
+
+const _: () = assert!(MOST_USES == 8);

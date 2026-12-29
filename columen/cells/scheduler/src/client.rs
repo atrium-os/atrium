@@ -147,12 +147,40 @@ impl Way {
         soon: impl Fn() -> u64,
     ) -> Result<(), No> {
         for _ in 0..STEPS {
-            let ([left, ..], _) = self.ask(k, (calls::LEAVE, &[badge]), None, soon())?;
-            if left == 0 {
+            if self.leave_step(k, badge, soon())? == 0 {
                 return Ok(());
             }
         }
         Err(No::NoEnd)
+    }
+
+    /// One call of [`Way::leave`]: how many are left.
+    ///
+    /// # Errors
+    /// The scheduler's.
+    pub fn leave_step<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        badge: u64,
+        deadline: u64,
+    ) -> Result<u64, No> {
+        self.ask(k, (calls::LEAVE, &[badge]), None, deadline)
+            .map(|([left, ..], _)| left)
+    }
+
+    /// One call to end all times of the askers with a number in this
+    /// range, as [`Way::leave_step`].
+    ///
+    /// # Errors
+    /// The scheduler's.
+    pub fn leave_all_step<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        (first, last): (u64, u64),
+        deadline: u64,
+    ) -> Result<u64, No> {
+        self.ask(k, (calls::LEAVE, &[first, last]), None, deadline)
+            .map(|([left, ..], _)| left)
     }
 
     /// End it, whatever thread has it.
@@ -166,12 +194,25 @@ impl Way {
         until: impl Fn() -> u64,
     ) -> Result<(), No> {
         for _ in 0..STEPS {
-            let ([left, ..], _) = self.ask(k, (calls::END, &[number]), None, until())?;
-            if left == 0 {
+            if self.end_step(k, number, until())? == 0 {
                 return Ok(());
             }
         }
         Err(No::NoEnd)
+    }
+
+    /// One call of [`Way::end`]: how much is left at least.
+    ///
+    /// # Errors
+    /// As [`Way::end`].
+    pub fn end_step<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        number: u64,
+        deadline: u64,
+    ) -> Result<u64, No> {
+        self.ask(k, (calls::END, &[number]), None, deadline)
+            .map(|([left, ..], _)| left)
     }
 
     /// Say which asker is in front, by its badge, or nobody. Whether

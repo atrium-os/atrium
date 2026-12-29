@@ -99,3 +99,17 @@ dependencies = [
  "columen-abi",
  "columen-rt",
 ]
+
+[[package]]
+name = "columen-supervisor"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-loader",
+ "columen-memory",
+ "columen-place",
+ "columen-rt",
+ "columen-scheduler",
+ "columen-sha256",
+ "columen-small",
+]

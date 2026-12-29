@@ -437,6 +437,17 @@ impl Bounds {
         })
     }
 
+    /// The parts of a core that a time with these words takes from what
+    /// deadlines can have, or nothing if they are none for the class.
+    #[must_use]
+    pub fn parts_of(&self, class: Class, (budget, period): (u64, u64)) -> Option<u32> {
+        let load = self.load(class, (budget, period))?;
+        self.hold(class, budget, period).then_some(match class {
+            Class::Deadline | Class::Reserve => parts(load.budget, load.period),
+            Class::Shared | Class::Background | Class::Front => 0,
+        })
+    }
+
     /// Whether these are words for the class.
     fn hold(&self, class: Class, budget: u64, period: u64) -> bool {
         let (longest, whole) = match class {
@@ -875,21 +886,26 @@ impl<'a, G: Gate> Scheduler<'a, G> {
             }
             (STATE, 1) => self.state(asker, first, now),
             (FRONT, 1) => self.choose_front(asker, first),
-            (LEAVE, 1) if asker.whole => self.leave(first),
+            (LEAVE, 1) if asker.whole => {
+                let badge = match first {
+                    0 => badge,
+                    first => Asker::from_badge(first).ok_or(Why::Refused)?.badge(),
+                };
+                self.leave(|row| row.badge == badge)
+            }
+            (LEAVE, 2) if asker.whole && first != 0 && first <= second => {
+                self.leave(|row| (first..=second).contains(&(row.badge >> NUMBER_AT)))
+            }
             _ => Err(Why::Refused),
         }
     }
 
-    /// One step of the end of all times of the asker with this badge, or
-    /// of the reserves: how much is left at least. Those that failed to
-    /// end come last, so that one does not keep the others.
-    fn leave(&mut self, badge: u64) -> Result<Answer, Why> {
-        let badge = match badge {
-            0 => Asker::WHOLE.badge(),
-            badge => Asker::from_badge(badge).ok_or(Why::Refused)?.badge(),
-        };
+    /// One step of the end of all times whose row says that it is of
+    /// those: how much is left at least. Those that failed to end come
+    /// last, so that one does not keep the others.
+    fn leave(&mut self, of: impl Fn(&Row) -> bool) -> Result<Answer, Why> {
         let at = |stage| {
-            let its = |row: &Row| (row.stage, row.badge) == (stage, badge);
+            let its = |row: &Row| row.stage == stage && of(row);
             (
                 self.rows.iter().position(its),
                 self.rows.iter().filter(|row| its(row)).count(),
@@ -1091,10 +1107,8 @@ impl<'a, G: Gate> Scheduler<'a, G> {
         if has.saturating_add(needs) > usize::from(asker.most) {
             return Err(Why::Limit);
         }
-        let more = match class {
-            Class::Deadline | Class::Reserve => parts(load.budget, load.period),
-            Class::Shared | Class::Background | Class::Front => 0,
-        };
+        let more = self.own.bounds.parts_of(class, (budget, period));
+        let more = more.ok_or(Why::Refused)?;
         let core = if core == ANY {
             let found = match class {
                 Class::Deadline => self.choose_for(asker, load, more, now),

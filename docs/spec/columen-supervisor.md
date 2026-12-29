@@ -75,7 +75,7 @@ A cell has stopped when its fault comes, when it says that it is done, when it i
 4. If its entry says so it is started again: a new instance on the **same endpoint**, with the next **epoch** in its start record. A server's first answer to a client carries the epoch, so a client learns that what it was told before is gone. (Each protocol says how; none
    is written yet.) It is the server's word and proves nothing: nobody takes it for who the server is.
 
-**Backing off.** The first new start is at once, the next after 100 ms, then twice as long each time, up to 10 s. A service that ran for a minute starts from the beginning. So the sixth failure can come 1.5 s after the first. At the sixth within a minute it is **failed**: it stays down until it is asked for, and its name
+**Backing off.** The first new start is at once, the next after 100 ms, then twice as long each time: 0, 0.1, 0.2, 0.4 and 0.8 s. What counts is how many there were in the last minute. So the sixth failure can come 1.5 s after the first. At the sixth within a minute it is **failed**: it stays down until it is asked for, and its name
 is taken from its clients by a revoke of what was minted from the endpoint, so that they get an error at once and nobody waits in the queue. **Nobody is ended for it:** a client keeps running and gets the error, also one that can do nothing without the service, and a
 service that then answers its own clients with errors has not failed. So one failure goes no further than its error does. A client has the name again when it is started again itself.
 
@@ -84,13 +84,15 @@ service that then answers its own clients with errors has not failed. So one fai
 From the review (C-SV-1, Medium-High): a client that sends the request that kills a server can send it again. Six within a minute and the service would be failed for everybody.
 
 - **A fault is put down to the first caller of the request that was being done,** if there was one, and not to the service. The first: if A calls X and X calls Y, and Y stops, then A had it done, and blaming X would only move the harm. All badges are instance numbers, so that is one number.
+- **Two badges** (the kernel thread's proposal, 2026-12-29, taken): with the time that was lent a client would get away, since it can let its call end before the fault, or send without waiting. So a thread keeps, from each message it takes until it waits for the next, who sent it and for whom, followed back to the first. A fault
+  counts against the first, A. But X may do harm of its own while it has a call of A's in hand, and A would be blamed. So it is counted against the caller X too, once for each A: X is cut off from Y when Y stopped at its calls for three different ones within a minute. A bad X so gets rid of two others at most, and a bad A alone can't get an honest X cut off.
+  A server that has several callers in hand at once is taken to be at work for the last one; ours take one at a time, and one that will not has to have a thread for each.
 - **The kernel has to say it.** The server's own word would be good for nothing: what stopped may have been taken over. A lying server could only blame its own clients, whom it can refuse anyway, but a mark it leaves is lost or stale just when it matters. Asked of the kernel thread: with the fault, the badge of the
   call by which the faulting thread's time was first lent, or nought.
 - **At the third within a minute that client is cut off:** its ways to every name from which the plan's uses lead to the service that stopped are revoked. It gets errors and lives on; it has them again when it is started again, and that counts as a new start for its own backing off. The service is started again at once and the fault does not count for it.
 - **Every cut-off is written down with its chain** (who, through which names, which service), and can be read by whoever manages: an honest A whose ordinary request meets a fault of X's is cut off too, and a pattern over several clients is how that shows.
 - When X calls Y on time of its own, X is the first caller. That is right: X chose to make the call.
-- A fault with nobody to blame counts for the service, as in §5. That is also what is left of the finding: a request that does its harm only after the answer, or one from many clients of whom each does it twice. Then the service is failed, which is the honest state of a service that cannot be kept up. The bound is the plan's clients of that service times the two that are free: it is
-  worked out with the plan's check and printed. So a cell that an app starts for itself gets no service's name but through the plan.
+- A fault with nobody to blame counts for the service, as in §5. That is also what is left of the finding: a request that does its harm only after the answer, or one from many clients of whom each does it twice. Then the service is failed, which is the honest state of a service that cannot be kept up. The bound is three for each of the plan's clients of that service, the third being the one after which it is cut off (`Plan::harm`). So a cell that an app starts for itself gets no service's name but through the plan.
 
 ## 5b. What is lost
 
@@ -125,7 +127,7 @@ One endpoint and one thread. Who speaks is told by the badge.
 - **Reserves for services.** Today only the root task sets reserves, with `SchedControl`, before the scheduler has it. A passive service needs one too. So the scheduler gets a fifth class, **`Reserve`**: a budget and a period at the servers' level (4), counted among the parts of the core as those of the three
   servers are, on the core with the most room (§23 there), asked for on the endpoint without a badge. The supervisor asks for it and passes it to `Start` as a reserve; the service never sees it.
 - **Ending another's times.** An asker names its times itself, so the supervisor cannot know which ones a dead cell had. One more call at the scheduler, **`LEAVE`**, with the badge of an instance: end all it has, one step a call, until nought. The instance's way to the scheduler is taken back *before* that, by a revoke of the supervisor's copy it was made from
-  (it may have handed it on, and a copy would outlive it), so nobody asks for more meanwhile. The scheduler keeps no list of the dead: the number is never given again. Who may is told by the endpoint **without a badge**, on which nobody else calls: the root task has one, which made the endpoint, and the supervisor has a copy, and nobody else may get one. Whoever has it can mint any badge anyway, so this gives them nothing new. The same holds for asking for `Reserve`,
+  (it may have handed it on, and a copy would outlive it), so nobody asks for more meanwhile. The order is what carries it: `End` at the loader first, so no thread of the instance is left that could be in a call; then the revoke; then `LEAVE`. The scheduler keeps no list of the dead: the number is never given again. Who may is told by the endpoint **without a badge**, on which nobody else calls: the root task has one, which made the endpoint, and the supervisor has a copy, and nobody else may get one. Whoever has it can mint any badge anyway, so this gives them nothing new. The same holds for asking for `Reserve`,
   which then needs no bit.
 
 ## 8. The principal table
@@ -166,3 +168,22 @@ sum that promises deadlines, since it is below them all, and it is promised noth
 Until now a call without a badge was refused for everything; the root task's own calls have one.
 
 Three tests more on the host, and the random calls have reserves and `LEAVE` among them. Twelve planted faults, all found (one only after the third test was written for it). Not yet used by anything on a boot: that comes with step 3.
+
+Added for step 2: `LEAVE` with two words ends the times of all askers with a number from the first to the second. A supervisor that is started after another does not know which instances that one had; it knows that all their numbers are below its own first.
+
+## 13. Step 2 as built (2026-12-29)
+
+`columen/cells/supervisor`: `plan.rs` (the plan and its check, all `const`), `lib.rs` (the rows and their steps), `calls.rs`. A library; its program comes with step 3.
+
+- **An instance's number** is a count of all starts with the entry in its last five bits (32 entries at most), so whose a badge is needs no table, also when the instance is gone. A supervisor is told how many starts there were before it.
+- **At the loader** a cell is named by its entry, not by its instance: there is one at a time, and the next supervisor finds what the last one had by it. Every entry begins with an end.
+- **For each way** (where it receives, to the supervisor, to the scheduler, each name) there are two slots: a copy with the owner's right that stays, and under it the way with the badge, of which the cell's is a copy. A revoke of the first takes the way and all that was handed on. 24 slots for each entry.
+- **A reserve belongs to the entry**, not to the instance: asked for once, given to the next instance as it is, ended when the entry is down. So a restart never waits for room, and what the last instance used up of it is not given again. Any other time is asked for by the instance's own badge and goes with it.
+- **No room for a time** is nobody's failure: it is asked for again every 100 ms.
+- **Whoever is heard and not answered is held** by the Reply object it came with, one for each entry and one more to receive with: a thread that faulted would run on if it were let go. If the way to the supervisor was handed on, it is another cell's thread that is held; it is let go at the end, or nothing could be received with that object again.
+- **An entry that is down** for whatever reason has its name taken from all that use it, and one that starts meanwhile has the slot and nothing in it: the error is the same for both.
+- In the start record the number of `Serves` is what the server takes with a message, as the kernel wants it, and that of `Service` is the number the cell knows the name by, with the milliseconds it waits for an answer from bit 32 on. The runtime does not read them yet: step 3.
+- **For whom a fault was** is worked out and tested, but comes as nought until the kernel says it. The caller comes through the loader, which has the thread.
+
+38 tests: seven of the plan's check, one of them against the scheduler's own rule for every class and many words; the others with the real loader, memory manager and scheduler over the small kernel, where after every step each cell that runs is held against the plan, slot by slot. Each of the supervisor's traps fails once and each answer is lost once, at a start and at a restart;
+a second supervisor takes over in the middle of a start; and 40 random runs in which cells say, fault, ask for times and hand on what they like. 37 planted faults: 35 found at once, two only after a test each was written (an end that takes the loader several calls; no room for a time). Found by the tests in the code itself: a supervisor that never rested once a name was taken from a cell that had not said that it is ready.
