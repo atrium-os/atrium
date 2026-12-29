@@ -3542,6 +3542,14 @@ type is added.
    - **Somebody always runs.** If all that are ready at a level owe turns, all give up as many
      as the one that owes the least, and that one runs: it is what going round would come to. One look does that for up to
      8 threads; of a longer queue in which the first 8 all owe more, the core passes over those, lets the lock go and looks on at once.
+     That ends: such a look takes one turn from each of the 8, nothing owes more than 255, and so there are at most 255 rounds of the queue.
+   - **One turn is given up once, whoever counts it.** With servers in between, two callers of one level can wait
+     for the same time, one further back than the other. A budget that ends then is counted for both, since neither
+     knows who will have the time when that level is next served. It is one slice, and the others of the level lost one turn by
+     it. So when the nearer one has the time back and gives a turn up at the front of the level, the caller further back owes one less as well:
+     it has waited all that while too, since it is that caller's time that stood back. What was counted before the
+     nearer one was called is the further one's alone, and stays. A chain whose first server is of
+     the caller's level gets 349 of 1000 at most, whenever it is stopped and started, where 333 is the share.
 8. **A lend changes no level (C-SC-2).** So a server's level must be at least that of its
    highest client, and whoever starts the server and the scheduler see to it: the kernel
    does not check, because it cannot know who will call, but it counts the calls and

@@ -49,7 +49,7 @@ impl<M: Mem> Kernel<M> {
             self.sweep_timed(t, self.timer_core(t)?)?;
         }
         let queues = matches!(wait, Some(Waiting::Calling(_) | Waiting::Receiving(..)));
-        self.sweep_blank_thread(t, timed, queues || queued.is_some())?;
+        self.sweep_blank_thread(t, timed, (queues, queued.is_some()))?;
         let (_, most) = self.priority_of(t)?;
         let from = match self.ranks_by(t)? {
             Some(s) => self.priority_of(s)?.1,

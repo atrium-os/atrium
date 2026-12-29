@@ -40,6 +40,29 @@ ostiarius writes; it does not trust any client to tell it the screen is locked o
 - Window 0 (the WM's background) is drawn blank while locked; the pointer over it goes
   nowhere.
 
+### 3.1 Several people signed in (built 2026-12-29)
+
+Only the person the seat file names is at the machine; the others' programs run on. `Compositor::set_seat`
+follows that file the way `set_lock` follows the lock file, each frame and at once on a change:
+
+- **Windows.** A window whose owner's uid the launch registry gives to somebody else is off screen, by the same
+  mechanism as under the lock: apps, the bar, the dock and the notifications alike, and also one that opens while
+  its person is away. With nobody in the file (the login screen) that is every person's windows. The login screen
+  and the system's accounts (uids below 1000 and above 65000: a trusted sheet, a system service) belong to
+  nobody and are shown. A uid from 1000 to 65000 that the registry doesn't list runs for the person whose own
+  account it is; one that is no account's, or that the registry lists for two people, is hidden and logged once.
+- **What is missing.** A seat file that is gone or can't be read is the login screen. Only where ostiarius never
+  opened a login screen (the registry has no `_login` session line) is there no session layer and no rule. A
+  registry that can't be read any more keeps what was known; one that never could hides every window but the
+  system's.
+- **Window managers.** Ostiarius ends the one of a person who leaves the seat ([ostiarius-privsep.md](ostiarius-privsep.md)).
+  frescod doesn't rely on that: the one of somebody who is away hears no key,
+  pointer or window event of the one in front, and frescod refuses what it asks for (a layout, a picture of the
+  screen, monitors, pads, the appearance). When it lists the windows it gets its own person's, so it forgets
+  nothing. On the way back it is told that a window appeared, and lays its person's windows out again.
+
+Not covered: a trusted sheet that an away person's app asks for is shown to the one in front.
+
 ## 4. As built (2026-11-13)
 
 - `fresco-scene-server/src/window/lock.rs` (`set_lock`, `locked_out`, the lock's keyboard

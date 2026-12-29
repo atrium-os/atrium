@@ -7100,6 +7100,11 @@ mod first_cell {
             w.hw.cpu_mut().msrs.pop();
         }
         NOW.with(|now| now.set(100));
+        // A little before its count, with the interrupt on its way.
+        w.hw.cpu_mut().msrs.extend([(0x6e0, 0), (0x827, 1 << 17)]);
+        assert_eq!(w.hw.agrees(&w.b.kernel), Ok(()));
+        w.hw.cpu_mut().msrs.pop();
+        w.hw.cpu_mut().msrs.pop();
         w.hw.cpu_mut().roots.push(KERNEL_ROOT);
         assert!(w.hw.agrees(&w.b.kernel).is_err());
         w.hw.cpu_mut().roots.pop();
@@ -7237,6 +7242,59 @@ mod first_cell {
             slots: [thread, sched, door, reply, nine],
             lent,
         }
+    }
+
+    /// The interrupt of a timer's earlier setting may come after the
+    /// timer was set for a later count. The kernel writes down then
+    /// that the timer is set for nothing, and turns it off, so that
+    /// this is so also where nothing is wanted of it any more.
+    #[test]
+    fn a_late_interrupt_of_an_earlier_setting_leaves_no_timer_on() {
+        let Pair {
+            mut w,
+            threads: [client, server, _],
+            slots: [_, _, door, reply, _],
+            ..
+        } = two_cores();
+        let trap = |w: &mut Runs, trap: Trap, until: u64| {
+            let set = [
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(door)),
+                (columen_abi::x86_64::SECOND, root(reply)),
+                (TIMEOUT, until),
+            ];
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+        };
+        let named = SlotName {
+            cnode: w.b.root,
+            index: (0..1 << 12)
+                .find(|i| cap(&w.b, *i).is_some_and(|c| c.object == client))
+                .unwrap(),
+        };
+        NOW.with(|now| now.set(100));
+        trap(&mut w, Trap::Recv, 5000);
+        assert_eq!(w.b.kernel.thread_on(0), Ok(Some(server)));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(5000)));
+        // Another core ends that wait, and the next is longer.
+        w.b.kernel.suspend(named).unwrap();
+        w.b.kernel.resume(named).unwrap();
+        trap(&mut w, Trap::Yield, 0);
+        assert_eq!(w.b.kernel.thread_on(0), Ok(Some(client)));
+        trap(&mut w, Trap::Recv, 9000);
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(9000)));
+        assert_eq!(w.hw.cpu().msrs.last(), Some(&(0x6e0, 9000)));
+        // Another core ends this one too, and only now the interrupt of
+        // the first setting is taken.
+        w.b.kernel.suspend(named).unwrap();
+        NOW.with(|now| now.set(5001));
+        assert_eq!(
+            w.enter(Entry::Interrupt(0xf1), CALL_FROM, &[], |_| panic!())
+                .0,
+            Went::Back
+        );
+        assert_eq!(w.b.kernel.armed(0), Ok(None));
+        assert_eq!(w.hw.agrees(&w.b.kernel), Ok(()));
     }
 
     /// The order of errors (kernel spec §6.1.2, review finding
