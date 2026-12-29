@@ -9,7 +9,10 @@ fn a_badge_is_a_number_and_rights() {
             let badge = InstanceBadge::new(number, rights).unwrap();
             assert_eq!(badge.number(), number);
             assert_eq!(u64::try_from(badge.entry()), Ok(number % 32));
-            assert_eq!(InstanceBadge::from_raw(badge.raw()), badge);
+            assert_eq!(InstanceBadge::from_raw(badge.raw()).raw(), badge.raw());
+            let bare = InstanceBadge::new(number, 0).unwrap();
+            let other = InstanceBadge::new(number ^ 32, rights).unwrap();
+            assert!(badge.same_instance(bare) && !badge.same_instance(other));
             for bit in 0..20 {
                 assert_eq!(badge.may(1 << bit), rights >> bit & 1 == 1);
             }
@@ -17,6 +20,6 @@ fn a_badge_is_a_number_and_rights() {
             assert_eq!(badge.may(ALL_RIGHTS), rights == ALL_RIGHTS);
         }
     }
-    assert_eq!(InstanceBadge::new(LAST_NUMBER + 1, 0), None);
-    assert_eq!(InstanceBadge::new(1, ALL_RIGHTS + 1), None);
+    assert!(InstanceBadge::new(LAST_NUMBER + 1, 0).is_none());
+    assert!(InstanceBadge::new(1, ALL_RIGHTS + 1).is_none());
 }

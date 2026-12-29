@@ -17,7 +17,10 @@ pub const ALL_RIGHTS: u32 = (1 << (u64::BITS - RIGHTS_AT)) - 1;
 pub const LAST_NUMBER: u64 = (1 << RIGHTS_AT) - 1;
 
 /// The badge an instance has at a service.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// Two of them have no `==`: it would say that one instance with
+/// different rights is two.
+#[derive(Clone, Copy, Debug)]
 pub struct InstanceBadge(u64);
 
 impl InstanceBadge {
@@ -45,6 +48,12 @@ impl InstanceBadge {
     #[must_use]
     pub const fn number(self) -> u64 {
         self.0 & LAST_NUMBER
+    }
+
+    /// Whether both are of the same instance, whatever each may do.
+    #[must_use]
+    pub const fn same_instance(self, other: InstanceBadge) -> bool {
+        self.number() == other.number()
     }
 
     /// Which entry of the plan it is an instance of.

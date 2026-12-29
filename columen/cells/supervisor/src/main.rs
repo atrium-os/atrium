@@ -41,6 +41,7 @@ mod program {
     use columen_rt::start::Started;
     use columen_scheduler::client::Way;
     use columen_supervisor::calls::{MOST_NAMES, NAMES_FROM, SERVES, TO_LOADER, TO_SCHEDULER};
+    use columen_supervisor::events::Ring;
     use columen_supervisor::plan::MOST_ENTRIES;
     use columen_supervisor::{Own, Row, Supervisor, SLOTS_EACH};
 
@@ -55,6 +56,7 @@ mod program {
 
     static THE_PLAN: columen_supervisor::plan::Plan = PLAN;
     static ROWS: Rows<Row, MOST_ENTRIES> = Rows::new();
+    static EVENTS: Rows<Ring, MOST_ENTRIES> = Rows::new();
 
     /// The words that account for its root CNode's slots.
     const WORDS: usize = 16;
@@ -149,7 +151,9 @@ mod program {
         };
         let rows = ROWS.take(Row::NEW)?;
         let rows = rows.get_mut(..THE_PLAN.entries().len())?;
-        let mut supervisor = Supervisor::over(k, own, &THE_PLAN, rows)?;
+        let events = EVENTS.take(Ring::NEW)?;
+        let events = events.get_mut(..THE_PLAN.entries().len())?;
+        let mut supervisor = Supervisor::over(k, own, &THE_PLAN, rows, events)?;
         supervisor.serve();
         None
     }

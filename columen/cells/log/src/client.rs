@@ -147,7 +147,8 @@ pub struct Bounds {
     pub next: u64,
     /// How many were pushed out by later ones.
     pub pushed: u64,
-    /// How many its cells said they could not say.
+    /// How many its cells said they could not say: their claim, which
+    /// nothing checks and which counts for their entry alone.
     pub lost: u64,
 }
 

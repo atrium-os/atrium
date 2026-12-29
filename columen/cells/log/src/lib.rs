@@ -29,7 +29,7 @@ pub const ASKED: usize = 2 + MOST_TEXT_WORDS;
 pub const TOLD: usize = 5 + MOST_TEXT_WORDS;
 
 /// A message, as it came.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Request {
     /// Whom it is from.
     pub who: InstanceBadge,

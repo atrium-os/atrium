@@ -291,8 +291,8 @@ fn manages<G: Gate>(
     );
     let mut happened = Happens::default();
     let mut from = 0;
-    // There are 64 at most.
-    for _ in 0..100u32 {
+    // There are 16 at most of each.
+    for _ in 0..200u32 {
         let Ok(event) = by.event(&k, from, until) else {
             break;
         };

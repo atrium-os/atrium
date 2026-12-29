@@ -444,7 +444,7 @@ pub struct Supervisor<'a, G: Gate> {
     /// Which Reply object holds nobody, and is received with.
     reply: u32,
     cut_off: [Option<CutOff>; KEPT],
-    events: Events,
+    events: Events<'a>,
     /// When the last requests to manage were done, and one that waits.
     managed: Times<{ manage::RATE }>,
     waits: Option<manage::Waits>,
@@ -452,14 +452,16 @@ pub struct Supervisor<'a, G: Gate> {
 
 impl<'a, G: Gate> Supervisor<'a, G> {
     /// One that starts everything. `rows` has a row for each entry of
-    /// the plan, or there is none.
+    /// the plan, and `events` a ring, or there is none.
     pub fn over(
         k: Kernel<'a, G>,
         own: Own<'a>,
         plan: &'a Plan,
         rows: &'a mut [Row],
+        events: &'a mut [events::Ring],
     ) -> Option<Self> {
-        (rows.len() == plan.entries().len()).then_some(Supervisor {
+        let entries = plan.entries().len();
+        ((rows.len(), events.len()) == (entries, entries)).then_some(Supervisor {
             k,
             own,
             plan,
@@ -467,7 +469,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             starts: own.starts,
             reply: 0,
             cut_off: [None; KEPT],
-            events: Events::after(own.starts),
+            events: Events::after(own.starts, events),
             managed: Times::NONE,
             waits: None,
         })
@@ -482,7 +484,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     fn note(&mut self, n: usize, what: What) {
         let entry = u64::try_from(n).unwrap_or(u64::MAX);
         let number = self.rows.get(n).map_or(0, |row| row.number.max(entry));
-        self.events.add((self.own.now)(), number, what);
+        self.events.add(n, (self.own.now)(), number, what);
     }
 
     fn millis(&self, n: u64) -> u64 {
@@ -981,7 +983,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// loader asks it for. A call that was answered is over: what comes
     /// after it is the service's own doing. And nobody is blamed for what
     /// could not be found out.
-    fn at_work(&self, n: usize, instruction: u64) -> Fault {
+    fn at_work(&mut self, n: usize, instruction: u64) -> Fault {
         let at_work = self.own.loader.at_work(&self.k, Self::name(n), self.soon());
         let (caller, whom) = match at_work {
             // The badge it had here, of which its rights are no part of
@@ -990,7 +992,11 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 let caller = InstanceBadge::from_raw(at_work.caller);
                 (caller.number(), at_work.whom)
             }
-            _ => (0, 0),
+            Ok(_) => (0, 0),
+            Err(_) => {
+                self.note(n, What::Unknown);
+                (0, 0)
+            }
         };
         Fault {
             instruction,
@@ -1060,7 +1066,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         row.lost |= ways;
         row.due = now;
         let number = row.number;
-        self.events.add(now, number, What::CutOff(server, ways));
+        let what = What::CutOff(server, ways);
+        self.events.add(client, now, number, what);
         self.cut_off.rotate_right(1);
         if let Some(place) = self.cut_off.first_mut() {
             *place = Some(CutOff {

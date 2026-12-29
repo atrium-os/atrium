@@ -556,7 +556,8 @@ fn supervisor(
     };
     let k = Kernel::new(world).with(Buffer::over(&world.buffer));
     let rows = leak(vec![Row::NEW; plan.entries().len()]);
-    Supervisor::over(k, own, plan, rows).unwrap()
+    let events = leak(vec![events::Ring::NEW; plan.entries().len()]);
+    Supervisor::over(k, own, plan, rows, events).unwrap()
 }
 
 impl Bench {
@@ -1477,6 +1478,32 @@ fn without_a_caller_nobody_is_blamed() {
     b.down();
 }
 
+/// If it can't be asked at whose work it stopped, nobody is blamed, and
+/// that is told.
+#[test]
+fn who_could_not_be_asked_is_told() {
+    for how in [Trouble::Not, Trouble::Lost] {
+        let mut b = Bench::new(67);
+        b.all_up();
+        let app = b.cell(0).unwrap().number;
+        let store = b.cell(STORE).unwrap().number;
+        for _ in 0..HARMS {
+            b.world.trouble.set(Some((0, how)));
+            b.fault(STORE, Some(app));
+            assert!(b.world.trouble.get().is_none());
+            b.all_up();
+        }
+        assert_eq!(b.supervisor.cut_off().count(), 0);
+        let is = [
+            (store, What::Runs(1)),
+            (store, What::Unknown),
+            (store, What::Fault(0x1234, 0)),
+        ];
+        assert_eq!(story(&mut b, STORE)[..3], is);
+        b.down();
+    }
+}
+
 /// What a service does after it has answered is its own doing, and
 /// neither its last caller's nor anybody's that one worked for.
 #[test]
@@ -1852,20 +1879,35 @@ fn whoever_manages_is_told_what_happened() {
     b.down();
 }
 
+/// What each did last is there, whatever another does.
 #[test]
-fn only_the_last_events_are_kept() {
-    let mut events = Events::after(7);
+fn only_the_last_events_of_each_are_kept() {
+    let rings = leak([events::Ring::NEW; 3]);
+    let mut events = Events::after(7, rings);
     assert_eq!(events.from(0), None);
-    for n in 0..200u64 {
-        events.add(n * 3, n << 5, What::Runs(n));
-        let oldest = 8 + (n + 1).saturating_sub(events::EVENTS as u64);
-        for from in [0, 8, oldest, 8 + n] {
-            let event = events.from(from).unwrap();
-            let number = from.max(oldest);
-            assert_eq!((event.number, event.at), (number, (number - 8) * 3));
+    let mut all = Vec::new();
+    for n in 0..400u64 {
+        // The second is quiet but now and then, the third always.
+        let entry = usize::from(n % 90 == 5);
+        events.add(entry, n * 3, n << 5, What::Runs(n));
+        all.push((entry, 8 + n));
+        let last = |entry| {
+            let its = all.iter().rev().filter(move |(e, _)| *e == entry);
+            its.take(events::EVENTS).map(|(_, number)| *number)
+        };
+        let mut is: Vec<u64> = last(0).chain(last(1)).collect();
+        is.sort_unstable();
+        let (mut from, mut told) = (0, Vec::new());
+        while let Some(event) = events.from(from) {
+            assert_eq!(event.at, (event.number - 8) * 3);
+            told.push(event.number);
+            from = event.number + 1;
         }
-        assert_eq!(events.from(9 + n), None);
+        assert_eq!(told, is);
     }
+    // Nobody's.
+    events.add(3, 0, 0, What::ToStop);
+    assert_eq!(events.from(8 + 400), None);
     let all = [
         What::Runs(u64::MAX),
         What::Fault(1, u64::MAX),
@@ -1878,6 +1920,7 @@ fn only_the_last_events_are_kept() {
         What::Down(Why::Stopped),
         What::ToStop,
         What::ToStart,
+        What::Unknown,
     ];
     let raw: BTreeSet<_> = all.iter().map(|what| what.raw()).collect();
     assert_eq!(raw.len(), all.len());
@@ -1886,7 +1929,7 @@ fn only_the_last_events_are_kept() {
     }
     for raw in [
         [0; 3],
-        [8, 0, 0],
+        [9, 0, 0],
         [1, 0, 1],
         [3, 4, 0],
         [3, 3, 1 << 16],

@@ -2,8 +2,9 @@
 //! supervisor would say if it could wait for a log.
 use crate::Why;
 
-/// How many are kept.
-pub const EVENTS: usize = 64;
+/// How many are kept of each entry: whatever happens to one, and however
+/// often, pushes out nothing of another's.
+pub const EVENTS: usize = 16;
 
 /// Why something was put down to a cell though it did not stop.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,6 +25,9 @@ pub enum What {
     /// It stopped by a fault: at that instruction, and at work for a call
     /// of that instance, or nought.
     Fault(u64, u64),
+    /// Whose call the fault was at that comes next could not be found
+    /// out, so nobody is blamed for it.
+    Unknown,
     /// It is ended for that.
     Wrong(Wrong),
     /// It was cut off from that instance, by these of its names: a bit
@@ -53,6 +57,7 @@ impl What {
             What::Down(Why::Stopped) => [5, 3, 0],
             What::ToStop => [6, 0, 0],
             What::ToStart => [7, 0, 0],
+            What::Unknown => [8, 0, 0],
         }
     }
 
@@ -71,6 +76,7 @@ impl What {
             [5, 3, 0] => What::Down(Why::Stopped),
             [6, 0, 0] => What::ToStop,
             [7, 0, 0] => What::ToStart,
+            [8, 0, 0] => What::Unknown,
             _ => return None,
         })
     }
@@ -91,27 +97,37 @@ pub struct Event {
     pub what: What,
 }
 
-/// The last ones.
+/// The last ones of an entry.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Events {
-    ring: [Option<Event>; EVENTS],
+pub struct Ring([Option<Event>; EVENTS]);
+
+impl Ring {
+    /// None yet.
+    pub const NEW: Ring = Ring([None; EVENTS]);
+}
+
+/// The last ones of all entries.
+#[derive(Debug)]
+pub(crate) struct Events<'a> {
+    rings: &'a mut [Ring],
     /// The number of the last.
     last: u64,
 }
 
-impl Events {
+impl<'a> Events<'a> {
     /// None yet; the first gets the number after this.
-    pub(crate) const fn after(last: u64) -> Events {
-        Events {
-            ring: [None; EVENTS],
-            last,
-        }
+    pub(crate) fn after(last: u64, rings: &'a mut [Ring]) -> Events<'a> {
+        Events { rings, last }
     }
 
-    pub(crate) fn add(&mut self, at: u64, instance: u64, what: What) {
+    /// This happened to entry `n`.
+    pub(crate) fn add(&mut self, n: usize, at: u64, instance: u64, what: What) {
         self.last = self.last.saturating_add(1);
-        self.ring.rotate_left(1);
-        if let Some(newest) = self.ring.last_mut() {
+        let Some(Ring(ring)) = self.rings.get_mut(n) else {
+            return;
+        };
+        ring.rotate_left(1);
+        if let Some(newest) = ring.last_mut() {
             *newest = Some(Event {
                 number: self.last,
                 at,
@@ -123,7 +139,8 @@ impl Events {
 
     /// The first there is from this number on.
     pub(crate) fn from(&self, number: u64) -> Option<Event> {
-        let mut all = self.ring.iter().flatten();
-        all.find(|event| event.number >= number).copied()
+        let all = self.rings.iter().flat_map(|Ring(ring)| ring).flatten();
+        let later = all.filter(|event| event.number >= number);
+        later.min_by_key(|event| event.number).copied()
     }
 }
