@@ -1603,12 +1603,13 @@ fn giving<G: Gate>(
     // Where a host took so much that even the least is over the limit, it
     // is looked at again: a time that is too long is so each time.
     let under = |k: &Kernel<'_, Noted<G>>, most| {
-        (1..SLOW_TRIES).fold(part(k), |least, _| {
+        (1..SLOW_TRIES).fold(part(k), |least, tries| {
             if least < most {
-                least
-            } else {
-                least.min(part(k))
+                return least;
             }
+            let line = Line::new().text("root away, again");
+            line.hex(u64::from(tries)).hex(least).say(k.gate);
+            least.min(part(k))
         })
     };
     let some = under(&k, 340);

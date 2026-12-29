@@ -28,7 +28,7 @@ const ENTRIES: &[Entry] = &[
         memory: true,
         time: Time {
             class: Class::Reserve,
-            budget: 310,
+            budget: 380,
             period: 20_000,
         },
         asks: Manifest {
