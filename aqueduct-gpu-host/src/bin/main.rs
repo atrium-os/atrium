@@ -897,11 +897,7 @@ fn serve_stdin(
         Err(e) => log::warn!("worker: session ended with error: {e}"),
     }
     if backend_kind == BackendKind::Rdna4Direct {
-        let s = aqueduct_gpu_host::broker::rdna4_isa_cache_stats();
-        log::info!(
-            "isa-cache: hits_mem={} hits_disk={} misses={} compiles={} rejects={} stores={}",
-            s.mem_hits, s.disk_hits, s.misses, s.compiles, s.rejects, s.stores,
-        );
+        aqueduct_gpu_host::broker::log_rdna4_isa_cache_delta(true);
     }
     Ok(())
 }

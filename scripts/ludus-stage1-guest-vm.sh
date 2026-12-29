@@ -282,12 +282,21 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ "${STAGE1_ALLOW_BUSY:-0}" != 1 ]; then
-    load1=$(sysctl -n vm.loadavg | awk '{ gsub(/[{}]/, ""); print $1 }')
-    echo "gate11-load1=$load1"
-    awk -v l="$load1" 'BEGIN { exit !(l + 0 <= 1.0) }' || {
-        echo "FAIL: guest load $load1 > 1.0 (set STAGE1_ALLOW_BUSY=1 to override)" >&2
-        exit 1
-    }
+    w=0
+    while :; do
+        load1=$(sysctl -n vm.loadavg | awk '{ gsub(/[{}]/, ""); print $1 }')
+        if awk -v l="$load1" 'BEGIN { exit !(l + 0 <= 1.0) }'; then
+            echo "gate11-load1=$load1 (settled after $((w * 5))s)"
+            break
+        fi
+        if [ "$w" -ge 36 ]; then
+            echo "gate11-load1=$load1"
+            echo "FAIL: guest load $load1 > 1.0 after 180s (set STAGE1_ALLOW_BUSY=1 to override)" >&2
+            exit 1
+        fi
+        sleep 5
+        w=$((w + 1))
+    done
 fi
 
 if [ "$STAGE1_FRAMES" -gt 12 ]; then
@@ -390,12 +399,22 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ "${STAGE1_ALLOW_BUSY:-0}" != 1 ]; then
-    load1=$(sysctl -n vm.loadavg | awk '{ gsub(/[{}]/, ""); print $1 }')
-    echo "gate13-load1=$load1"
-    awk -v l="$load1" 'BEGIN { exit !(l + 0 <= 1.0) }' || {
-        echo "FAIL: guest load $load1 > 1.0 (set STAGE1_ALLOW_BUSY=1 to override)" >&2
-        exit 1
-    }
+    # Wait for the 1-minute EWMA loadavg from Gate 1.1 to decay back <= 1.0.
+    w=0
+    while :; do
+        load1=$(sysctl -n vm.loadavg | awk '{ gsub(/[{}]/, ""); print $1 }')
+        if awk -v l="$load1" 'BEGIN { exit !(l + 0 <= 1.0) }'; then
+            echo "gate13-load1=$load1 (settled after $((w * 5))s)"
+            break
+        fi
+        if [ "$w" -ge 36 ]; then
+            echo "gate13-load1=$load1"
+            echo "FAIL: guest load $load1 > 1.0 after 180s (set STAGE1_ALLOW_BUSY=1 to override)" >&2
+            exit 1
+        fi
+        sleep 5
+        w=$((w + 1))
+    done
 fi
 
 attest_key="$out/run/attest.key"
@@ -524,12 +543,20 @@ if [ "$q_rc" -eq 124 ] || [ "$q_rc" -ge 128 ]; then
     echo "FAIL: si-quota terminated by timeout or signal (rc=$q_rc)" >>"$out/si-quota.txt"
 fi
 
-echo "gate13: si_leftover probe"
+echo "gate13: si_leftover isolation modes (excl, dummy, slots)"
+: >"$out/si-leftover.txt"
 l_rc=0
-timeout 180 "$kit/bin/si-leftover" >"$out/si-leftover.txt" 2>&1 || l_rc=$?
-if [ "$l_rc" -eq 124 ] || [ "$l_rc" -ge 128 ]; then
-    echo "FAIL: si-leftover terminated by timeout or signal (rc=$l_rc)" >>"$out/si-leftover.txt"
-fi
+for lmode in excl dummy slots; do
+    echo "=== si-leftover SI_LEFT_ONLY=$lmode ===" >>"$out/si-leftover.txt"
+    m_rc=0
+    SI_LEFT_ONLY="$lmode" timeout 60 "$kit/bin/si-leftover" >>"$out/si-leftover.txt" 2>&1 || m_rc=$?
+    if [ "$m_rc" -eq 124 ] || [ "$m_rc" -ge 128 ]; then
+        echo "FAIL: si-leftover ($lmode) terminated by timeout or signal (rc=$m_rc)" >>"$out/si-leftover.txt"
+    fi
+    if [ "$m_rc" -ne 0 ]; then
+        l_rc=$m_rc
+    fi
+done
 
 echo "gate13: fuzz_wire"
 f_rc=0
