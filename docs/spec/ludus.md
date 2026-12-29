@@ -3776,6 +3776,76 @@ far edge and came back while the up arrow was held.
 pinned to a commit from before the level cooker, and can move once this is
 on main).
 
+### 9.38 M6, step 4: the Level view in Artifex (as built)
+
+A project with a `level.toml` has a **Level** entry in Artifex's strip: its
+pieces and lights in a list, its picture beside it, and what the file says
+of the chosen one with a button to its line. It shows and does not change.
+
+**The picture is the game's.** The crate `ludus-edit` opens the cooked level
+with `ludus::Game` as a game does and then never runs a step: `Game::show`
+sends what changed and calls no system of the game's or the simulation's,
+so a ball that hangs over the floor stays there. `Editor` holds an eye that
+turns about a point (right drag turns, middle or Shift with right slides,
+the wheel comes nearer, F looks at the whole of what is chosen, Home goes
+back to the level's own view) and what is chosen, by a click (the worker's
+PICK) or by name; Escape chooses nothing. A piece is chosen whole: a model
+belongs to the longest piece name that is its name or stands before a slash
+in it. The chosen one has the twelve edges of its box in glowing bars, which
+are blended so that they cast no shadow, and which a click passes over. When
+nothing is chosen the marks leave no pixel behind.
+
+**What crosses from the workspace.** The workspace is not trusted, and its
+programs may change the cooked level while it is read. `ludus_edit::take`
+copies it into a folder of Artifex's own: every file opened beneath the
+folder that is open already, one name at a time, so that no link leads
+anywhere, no pipe waited for, sizes bounded by the index's and the scene's own limits, every file held
+to the hash that names it. The scene worker is given that folder and never
+the workspace's. Artifex parses `level.toml` and the scene index; no model
+or picture format, which are the cooker's, in the workspace, and the
+worker's, in its jail.
+
+**In Artifex** (`artifex/app/src/level.rs`). Opening the view, or *Cook
+again*, runs `cargo atrium level --json` in the workspace: the cook that
+`run` and `bundle` do, by itself. Cooks take turns by a lock on `assets/`,
+since a Run may cook at the same moment, and one that waits a minute for its
+turn says so and gives up. A level that does not cook is told
+in the cooker's words and the last picture stays. A thread of its own holds
+a second limend connection and the `Editor`, because the scene's channel is
+spoken to with waits that a window's loop cannot have; the window hands it
+the slot's place and the person's choices. Every answer bears the number of
+the request it is for, and the window drops those of a picture it has left.
+The picture is made for the
+place's size (at most 1920 by 1200) and keeps its pixels when the window
+changes; the view follows the new shape, so nothing looks squeezed. The
+picture ends when the view is left; the eye comes back with it. Anything of
+Artifex's own that covers the view, like the palette, takes the picture away
+while it is up, since a slot lies over its window. The manifest gained the
+`scene` embed.
+
+**Checks.** M2 gate, 28 items: the editor's picture equals the game's in
+every pixel, and stays so while a game would have let the ball fall; clicks
+choose the ball, two crates and the floor; the marks go without a trace; the
+eye moves as said and comes home to the same pixels; a link, a pipe, a
+folder, changed bytes and too much are refused by `take`. Artifex's own
+tests cover the list, the engine's side and the slot.
+In a guest (`cloud-vm.sh test ludus-launch`, jails 39 of 39 with seven new
+checks, and a new judge of the pictures): Artifex, installed and jailed like
+any app, offers the level of a new game's project, cooks it in the project's
+workspace and shows it by a worker in a jail and as a user of its own; a
+click on the ball in the picture chooses it and the bars round it are all
+that changes in the picture; a level gone wrong is told in the cooker's words
+over the picture that was there; with Artifex gone the worker goes too. That
+run was in the cloud, on an emulated processor without a GPU, so it says
+nothing of times; the first mark took it 7 s, for the shader that blended
+things need is built then. Pressing Allow, by which a person gives Artifex a
+workspace, is not part of it.
+
+**Left out**: a change made to `level.toml` by another program is seen when
+the view is opened or *Cook again* pressed. While the picture has the keys,
+Artifex's own shortcuts do not hear them, as with a plugin's panel. A level
+of thousands of pieces is listed without a search.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

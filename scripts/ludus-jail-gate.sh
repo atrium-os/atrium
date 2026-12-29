@@ -118,6 +118,10 @@ newgame=0
 # With LUDUS_GATE_SOUND=1 too, bin/lyrad and bin/choragusd in the kit and a
 # sound device in the guest, the audio service runs for that game, and what
 # reached the device is kept (LYRA_DUMP) for the host to judge.
+# And with Artifex in the kit too, and the tools a workspace cooks a level
+# with, the level of that project is opened in Artifex's Level view.
+editor=0
+[ "$newgame" = 1 ] && [ -x bin/artifex ] && [ -x bin/cargo-atrium ] && [ -x bin/ludus-cook ] && editor=1
 sound=0
 [ "$launch" = 1 ] && [ -x bin/lyrad ] && [ -x bin/choragusd ] && [ "${LUDUS_GATE_SOUND:-0}" = 1 ] && sound=1
 # With LUDUS_GATE_DRIVER=atrium, and lib/libatrium_vk_icd.so,
@@ -243,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 7 * editor + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1186,6 +1190,131 @@ POLICY
         [ "$GATE_FAILS" = 0 ] || {
             tail -25 "$output/portcullisd-tests.txt"
             cat "$output/newgame-workspace.txt" "$output/newgame-run.txt" "$output/newgame-diff.txt" "$output/keep-newgame.txt"
+            tail -15 "$display/limend.log"
+            tail -25 /var/log/atrium/portcullisd-ludus.log
+        } 2>/dev/null || true
+    fi
+    if [ "$editor" = 1 ]; then
+        # A game's level in Artifex (ludus.md §9.38), as its person opens
+        # it: Artifex installed like any app, everything in it by the
+        # pointer, but for one press this run does not cover: Allow, by
+        # which a person gives Artifex a workspace. What portcullisd writes
+        # on that press (ide.rs) is written here. The workspace has
+        # no Rust here: its `cargo` only finds `cargo atrium`, which is the
+        # tree's, with the tree's cooker beside it.
+        ide=org.atrium.artifex
+        tree=$work/$ide
+        install -d -m 0755 "$tree/bin"
+        install -m 0755 bin/artifex "$tree/bin/artifex"
+        install -m 0644 artifex.toml "$tree/atrium.toml"
+        : >"$tree/.trace"
+        echo 0,0 >"$tree/.at"
+        seal "$tree" "$ide" artifex artifex
+        person policy grant "$ide" >"$output/install/$ide-grant.txt" 2>&1 ||
+            gate_abort "the person's grant of $ide failed: $(tail -1 "$output/install/$ide-grant.txt")"
+        # What jaild shows of the clipboard and the install sheet to an app
+        # that asks for them: the services make these, and none runs here.
+        install -d -o root -g wheel -m 0755 /atrium/sockets/clipboard /atrium/sockets/opifex-sheet
+        person workspace new level --network none >"$output/editor-workspace.txt" 2>&1 || true
+        ws=/home/atriumdev/.atrium/workspaces/level
+        level=$ws/work/level.toml
+        tools=$ws/.state/root/usr/local/bin
+        install -d -m 0755 "$tools"
+        install -m 0755 bin/cargo-atrium bin/ludus-cook "$tools/"
+        printf '#!/bin/sh\nexec "cargo-$1" "$@"\n' >"$tools/cargo"
+        chmod 0755 "$tools/cargo"
+        cp -R new-game/atrium.toml new-game/level.toml new-game/art "$ws/work/"
+        chown -R "$(stat -f %u:%g "$ws/work")" "$ws/work"
+        chmod -R g+rwX "$ws/work"
+        (umask 077 && printf '%s\tlevel\n' "$ide" >/var/db/atrium/atriumdev/workspace-picks)
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 1500 /usr/local/bin/portcullis launch --no-prompt "$ide" </dev/null >"$output/editor.txt" 2>&1 3>&- &
+        ide_pid=$!
+        # What Artifex last said of itself, and a wait for it to say more:
+        # an extended regular expression, and seconds.
+        said() { grep '^artifex: choose=' "$output/editor.txt" 2>/dev/null | tail -1; }
+        says() {
+            waited=0
+            while ! said | grep -q -E "$1"; do
+                [ "$waited" -lt "$2" ] && kill -0 "$ide_pid" 2>/dev/null || return 1
+                sleep 1
+                waited=$((waited + 1))
+            done
+        }
+        # The seat's pointer, at a place on the screen; the window's corner
+        # is the screen's.
+        click() { printf 'MOVE %s %s\nBTN 1 1\nBTN 1 0\n' "$1" "$2" | nc -N -U "$display/inject.sock"; }
+        keep() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" "$1" >>"$output/keep-editor.txt" 2>&1 || true; }
+        # The first mark makes the worker build a shader, which takes seconds
+        # where the processor is emulated, and nothing here says that its
+        # frame has come. So wait until the screen has stood still a while.
+        still() {
+            last='' same=0 waited=0
+            while [ "$same" -lt 25 ] && [ "$waited" -lt 180 ]; do
+                sleep 1
+                waited=$((waited + 1))
+                now=$(cksum <"$display/screen.png" 2>/dev/null || true)
+                [ "$now" = "$last" ] && same=$((same + 1)) || same=0
+                last=$now
+            done
+        }
+        says 'strip=\[[^]]*Level' 120 || true
+        # The view's button in the strip down the left: 42 points apart.
+        nth=$(said | sed 's/.* strip=\[\([^]]*\)\].*/\1/' | tr ',' '\n' | grep -n '^Level$' | cut -d: -f1)
+        check "Artifex offers the level of a game's project" 1 "$([ -n "$nth" ] && echo 1 || echo "no: $(said | tail -c 400)")"
+        # Artifex speaks before its window is on the screen, so the pointer
+        # goes there first and the press waits until the compositor names a
+        # window under it.
+        waited=0
+        while [ "$waited" -lt 120 ]; do
+            printf 'MOVE 24 60\n' | nc -N -U "$display/inject.sock"
+            sleep 1
+            waited=$((waited + 1))
+            case $(grep 'inject MOVE' "$display/frescod.log" | tail -1) in *' -> window 0' | '') ;; *) break ;; esac
+        done
+        click 24 $((44 + 8 + 42 * (${nth:-1} - 1) + 18))
+        # The project's workspace starts, cooks, and the scene opens.
+        says 'level=Some\(\(5, false, Shown, None, None\)\)' 480 || true
+        check "its level is cooked in the workspace and drawn by the system's scene worker" "5, false, Shown, None, None" \
+            "$(said | sed -n 's/.*level=Some((\(.*\)))$/\1/p')"
+        ps -axo jid,uid,ucomm >"$output/processes-editor.txt"
+        check "Artifex and that worker are in jails of their own, as users of their own" ok "$(awk '
+            $3 == "ludus-worker" { wj = $1; wu = $2; workers++ }
+            $3 == "artifex" { aj = $1; au = $2; ides++ }
+            END { print (workers == 1 && ides == 1 && wj > 0 && aj > 0 && wj != aj && wu != au && wu != 0 && au != 0) ? "ok" : "workers " workers " artifex " ides " jails " wj " " aj " uids " wu " " au }' "$output/processes-editor.txt")"
+        still
+        keep level
+        # The ball, where the level's view has it in the picture, which
+        # lies right of the strip and the list and under two bars.
+        click $((348 + 466)) $((88 + 213))
+        says 'Shown, Some\("ball"\), None\)\)$' 60 || true
+        check "a click on the ball in the picture chooses it" 'Some("ball")' \
+            "$(said | sed -n 's/.*Shown, \(.*\), None))$/\1/p')"
+        still
+        keep levelball
+        # A piece whose node the art lacks, and the button Cook again.
+        cp "$level" "$work/level.toml"
+        sed 's/node = "ball"/node = "bell"/' "$work/level.toml" >"$level"
+        click 620 66
+        says 'has no node' 120 || true
+        check "a level gone wrong is told in the cooker's words, and the last picture stays" "Shown 1" \
+            "$(said | sed -n 's/.*level=Some((5, false, \([A-Za-z]*\),.*/\1/p') $(said | grep -c 'art/pieces.gltf has no node' || true)"
+        still
+        keep levelwrong
+        check "the screens were kept" 3 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
+        pkill -x artifex || true
+        waited=0
+        while pgrep -x 'ludus-worker|artifex' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "with Artifex gone, its worker went too" 0 "$(pgrep -x 'ludus-worker|artifex' 2>/dev/null | wc -l | tr -d ' ')"
+        wait "$ide_pid" 2>/dev/null || true
+        person workspace stop level >>"$output/editor-workspace.txt" 2>&1 || true
+        [ "$GATE_FAILS" = 0 ] || {
+            cat "$output/editor-workspace.txt" "$output/keep-editor.txt"
+            tail -c 6000 "$output/editor.txt"
             tail -15 "$display/limend.log"
             tail -25 /var/log/atrium/portcullisd-ludus.log
         } 2>/dev/null || true
