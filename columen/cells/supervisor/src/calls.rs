@@ -30,7 +30,7 @@ pub const STATE: u16 = 2;
 /// latest on; refused behind the last. Answer: the client's and the
 /// service's instance, a bit for each of the client's names that lead
 /// there, who made the call and for whom it was, and when.
-pub const CUT_OFF: u16 = 3;
+pub const CUT_OFFS: u16 = 3;
 /// End what runs of an entry, and start it no more. Word: which. The
 /// answer comes at once, and [`STATE`] says when it is so.
 pub const STOP: u16 = 4;

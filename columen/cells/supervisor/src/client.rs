@@ -1,5 +1,5 @@
 //! The way of whoever may manage to the supervisor.
-use crate::calls::{self, CUT_OFF, LIST, START, STATE, STOP};
+use crate::calls::{self, CUT_OFFS, LIST, START, STATE, STOP};
 use crate::manage::{How, MOST_NAME};
 use columen_abi::Taking;
 use columen_rt::cap::{Cap, Endpoint, Kernel};
@@ -123,7 +123,7 @@ impl Manager {
         n: u64,
         deadline: u64,
     ) -> Result<[u64; 6], No> {
-        self.ask(k, CUT_OFF, n, deadline)
+        self.ask(k, CUT_OFFS, n, deadline)
     }
 
     /// End it, and start it no more.

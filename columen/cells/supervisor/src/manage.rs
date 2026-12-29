@@ -5,7 +5,7 @@
 //! like all else. A second has room for [`RATE`] of them: one more waits
 //! for its answer, so that whoever asks without a pause can't use up the
 //! time that new starts need.
-use crate::calls::{CUT_OFF, DONE_SO, LIST, REFUSED, START, STATE, STOP};
+use crate::calls::{CUT_OFFS, DONE_SO, LIST, REFUSED, START, STATE, STOP};
 use crate::{
     bit, Do, Failures, Part, Row, Stage, Supervisor, Then, Through, Times, Why, MINUTE,
     MOST_ENTRIES,
@@ -160,7 +160,7 @@ impl<G: Gate> Supervisor<'_, G> {
             _ if !one => None,
             LIST => self.list(n),
             STATE => self.state(n, now),
-            CUT_OFF => self.told_cut_off(n),
+            CUT_OFFS => self.told_cut_off(n),
             STOP => self.say_stop(n, now),
             START => self.say_start(n, now),
             _ => None,

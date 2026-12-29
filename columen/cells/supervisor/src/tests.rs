@@ -14,7 +14,7 @@
 extern crate std;
 
 use super::*;
-use crate::calls::{CUT_OFF, DONE_SO, LIST, START, STATE, STOP};
+use crate::calls::{CUT_OFFS, DONE_SO, LIST, START, STATE, STOP};
 use crate::manage::{How, Request, MOST_NAME, RATE};
 use crate::plan::{Machine, Serves, Time, Uses, MOST_USES};
 use columen_abi::boot::{Info, Memory};
@@ -1716,7 +1716,7 @@ fn whoever_manages_is_told_what_there_is() {
 fn whoever_manages_is_told_who_was_cut_off() {
     let mut b = Bench::new(61);
     b.all_up();
-    assert_eq!(b.managed(CUT_OFF, 0), None);
+    assert_eq!(b.managed(CUT_OFFS, 0), None);
     let mut at = 0;
     for _ in 0..HARMS {
         let first = b.cell(1).unwrap().number;
@@ -1725,12 +1725,12 @@ fn whoever_manages_is_told_who_was_cut_off() {
         b.all_up();
     }
     let cut = b.supervisor.cut_off().next().copied().unwrap();
-    let told = b.managed(CUT_OFF, 0).unwrap();
+    let told = b.managed(CUT_OFFS, 0).unwrap();
     let client = b.cell(1).unwrap().number;
     let ways = u64::from(cut.ways);
     assert_eq!(told, [client, cut.server, ways, client, client, cut.at]);
     assert!(ways != 0 && cut.at >= at && cut.server % 32 == STORE as u64);
-    assert_eq!(b.managed(CUT_OFF, 1), None);
+    assert_eq!(b.managed(CUT_OFFS, 1), None);
     // It has its way back when it is started again.
     assert_eq!(b.managed(START, STORE).unwrap()[0], 1 << 1);
     b.managed(STOP, 1).unwrap();

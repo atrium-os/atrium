@@ -114,7 +114,7 @@ One endpoint and one thread. Who speaks is told by the badge.
 | a cell | `Ready`, once | the epoch |
 | a cell | `Done`: it has nothing more to do | none; it is ended |
 | the kernel, for a cell | its fault | none; §5 |
-| whoever may manage | `List`, `State` of an entry, `CutOff`, `Stop`, `Start` | §16 |
+| whoever may manage | `List`, `State` of an entry, `CutOffs`, `Stop`, `Start` | §16 |
 
 - **A cell has one or two things to say in its life.** Anything else, or a second `Ready`, is taken for a failure and ends it. The supervisor runs on its own time and not on the caller's, so a cell that calls without a pause would use that up. So one call too many costs the cell its life and the supervisor one
   receive, and the restarts are bounded by §5.
@@ -226,7 +226,7 @@ On a boot (§14's cells): one makes the store stop with each call, and has no wa
 |---|---|---|
 | `List` | which entry, from 0 | how many there are, its name (32 bytes at most) |
 | `State` | which | starts, runs, ends, or down (done, failed, stopped by hand); epoch; number of the last instance; failures in the last minute (it counts to five) |
-| `CutOff` | which, the latest first | the client's and the service's instance, the client's names that lead there, who called, for whom, when |
+| `CutOffs` | which, the latest first | the client's and the service's instance, the client's names that lead there, who called, for whom, when |
 | `Stop` | which | at once; it is ended and stays down. One that is down already stays as it is, so a failure is still told as one |
 | `Start` | which | at once: who runs and has lost its way to this one, a bit for each entry. One that is down is started, and its failures and what it did to services are forgotten. One that runs goes on |
 
