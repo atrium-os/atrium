@@ -18,7 +18,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::env;
-use std::io::{stdin, stdout};
+use std::fs::{File, OpenOptions};
+use std::io::{self, stdin, stdout, Read, Seek, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -38,7 +40,7 @@ use atrium_gpu_native_executor::session::{
     serve_rw, serve_unix_stream, SessionContext, SessionOutcome,
 };
 use atrium_gpu_native_executor::Backend;
-use atrium_gpu_native_proto::{AotArchive, ShaderTarget};
+use atrium_gpu_native_proto::{AotArchive, ShaderTarget, ATTESTATION_KEY_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendKind {
@@ -332,6 +334,175 @@ fn run_stdin_session<B: Backend>(
     }
 }
 
+fn is_dir_fd(fd: RawFd) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut st: libc::stat = {
+        // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
+        unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `fstat` safely returns `-1` (`EBADF`) if `fd` is not open.
+    unsafe { libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR }
+}
+
+fn is_exact_key_reg_fd(fd: RawFd) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut st: libc::stat = {
+        // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
+        unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `fstat` safely returns `-1` (`EBADF`) if `fd` is not open.
+    unsafe {
+        libc::fstat(fd, &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && st.st_size == ATTESTATION_KEY_BYTES as libc::off_t
+    }
+}
+
+fn read_key_from_reg_fd(fd: RawFd) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+    let mut st: libc::stat = {
+        // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
+        unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `st` is a valid output buffer for `fstat`.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(format!(
+            "fstat(attest_key_fd={fd}): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!("attestation key fd {fd} is not a regular file/memfd"));
+    }
+    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
+        return Err(format!(
+            "attestation key fd {fd} has size {} (expected {ATTESTATION_KEY_BYTES})",
+            st.st_size
+        ));
+    }
+    // SAFETY: `fd >= 3` was dedicated to the attestation key; wrapping in `OwnedFd`
+    // ensures it is closed immediately after reading the 32 bytes before confinement.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut file = File::from(owned);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek attestation key fd {fd}: {e}"))?;
+    let mut key = [0u8; ATTESTATION_KEY_BYTES];
+    file.read_exact(&mut key)
+        .map_err(|e| format!("read attestation key fd {fd}: {e}"))?;
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => return Err(format!("attestation key fd {fd} has trailing bytes")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("verify EOF on attestation key fd {fd}: {e}")),
+        }
+    }
+    drop(file);
+    Ok(key)
+}
+
+fn read_key_from_file(path: &Path) -> Result<[u8; ATTESTATION_KEY_BYTES], String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("open attestation key file {}: {e}", path.display()))?;
+    let mut st: libc::stat = {
+        // SAFETY: `libc::stat` is POD and overwritten by `fstat`.
+        unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `file` is an open descriptor and `st` is valid for writes.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(format!(
+            "fstat attestation key file {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "attestation key file {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[allow(clippy::useless_conversion)]
+    let mode = u32::from(st.st_mode);
+    // SAFETY: `geteuid` has no preconditions or failure modes.
+    let euid = unsafe { libc::geteuid() };
+    if (mode & 0o077) != 0 || (st.st_uid != euid && st.st_uid != 0) {
+        return Err(format!(
+            "attestation key file {} has insecure mode/owner (mode={:#o}, uid={})",
+            path.display(),
+            mode & 0o7777,
+            st.st_uid
+        ));
+    }
+    if st.st_size != ATTESTATION_KEY_BYTES as libc::off_t {
+        return Err(format!(
+            "attestation key file {} has size {} (expected {ATTESTATION_KEY_BYTES})",
+            path.display(),
+            st.st_size
+        ));
+    }
+    let mut key = [0u8; ATTESTATION_KEY_BYTES];
+    file.read_exact(&mut key)
+        .map_err(|e| format!("read attestation key file {}: {e}", path.display()))?;
+    drop(file);
+    Ok(key)
+}
+
+/// Load the optional per-boot 32-byte HMAC attestation key during single-threaded
+/// startup strictly BEFORE `UnixListener::bind`, `close_unexpected_fds`, and Capsicum.
+/// Returns `(key, env_required)`.
+fn load_attestation_key(
+    jailed_stdin: bool,
+    gpu_fd: Option<RawFd>,
+    cache_fd: Option<RawFd>,
+    jailed_fd4_dir: bool,
+) -> Result<(Option<[u8; ATTESTATION_KEY_BYTES]>, bool), String> {
+    let env_fd = env::var("ATRIUM_SHADER_ATTEST_KEY_FD").ok();
+    let env_file = env::var("ATRIUM_SHADER_ATTEST_KEY_FILE").ok();
+    let env_required = env::var("ATRIUM_SHADER_ATTEST_REQUIRED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    // SAFETY: Startup is strictly single-threaded before any worker threads exist.
+    unsafe {
+        env::remove_var("ATRIUM_SHADER_ATTEST_KEY_FD");
+        env::remove_var("ATRIUM_SHADER_ATTEST_KEY_FILE");
+        env::remove_var("ATRIUM_SHADER_ATTEST_REQUIRED");
+    }
+
+    let key = if let Some(raw_s) = env_fd.filter(|s| !s.trim().is_empty()) {
+        let fd = raw_s
+            .trim()
+            .parse::<RawFd>()
+            .map_err(|_| format!("invalid ATRIUM_SHADER_ATTEST_KEY_FD: {raw_s:?}"))?;
+        if fd < 3 || Some(fd) == gpu_fd || Some(fd) == cache_fd {
+            return Err(format!("invalid/aliasing ATRIUM_SHADER_ATTEST_KEY_FD: {fd}"));
+        }
+        Some(read_key_from_reg_fd(fd)?)
+    } else if let Some(path_s) = env_file.filter(|s| !s.trim().is_empty()) {
+        Some(read_key_from_file(Path::new(&path_s))?)
+    } else if jailed_stdin {
+        // Broker passes the sealed 32-byte key memfd at fd 5 (when cache dirfd is
+        // at fd 4) or fd 4 (when no cache dirfd was passed).
+        let cand: RawFd = if jailed_fd4_dir { 5 } else { 4 };
+        if Some(cand) != gpu_fd && Some(cand) != cache_fd && is_exact_key_reg_fd(cand) {
+            Some(read_key_from_reg_fd(cand)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((key, env_required))
+}
+
 fn run() -> Result<(), String> {
     let Some(cfg) = parse_args()? else {
         return Ok(());
@@ -352,7 +523,13 @@ fn run() -> Result<(), String> {
                     && cfg.cache_dir.is_none()
                     && env_cache_fd.is_none()
                     && gpu_raw_fd != 4
-                    && fd_is_open(4);
+                    && is_dir_fd(4);
+                let (attest_key, _env_required) = load_attestation_key(
+                    cfg.transport == Transport::Stdin,
+                    Some(gpu_raw_fd),
+                    env_cache_fd,
+                    jailed_fd4,
+                )?;
 
                 let listener = match &cfg.transport {
                     Transport::Listen(path) => {
@@ -392,10 +569,14 @@ fn run() -> Result<(), String> {
                 // Enter irreversible FreeBSD Capsicum confinement on the GPU device fd.
                 enter_confinement_gpu(backend.device_fd())?;
 
+                // Production hardware backend always fails closed on unauthenticated
+                // `ShaderRef::Compiled` (SystemAot continues working from the verified AOT archive).
                 let ctx = SessionContext {
                     aot: aot.as_ref(),
                     cache: &cache,
                     log_cache_stats: true,
+                    attestation_key: attest_key.as_ref(),
+                    require_attestation: true,
                 };
 
                 match listener {
@@ -403,13 +584,18 @@ fn run() -> Result<(), String> {
                         SessionOutcome::CleanExit => Ok(()),
                         SessionOutcome::Poisoned(reason) => Err(reason),
                     },
-                    Some(l) => match l.accept() {
-                        Ok((stream, _)) => match serve_unix_stream(stream, &mut backend, &ctx) {
-                            SessionOutcome::CleanExit => Ok(()),
-                            SessionOutcome::Poisoned(reason) => Err(reason),
-                        },
-                        Err(e) => Err(format!("accept failed: {e}")),
-                    },
+                    Some(l) => {
+                        for incoming in l.incoming() {
+                            match incoming {
+                                Ok(stream) => {
+                                    backend.reset_session();
+                                    let _ = serve_unix_stream(stream, &mut backend, &ctx);
+                                }
+                                Err(e) => return Err(format!("accept failed: {e}")),
+                            }
+                        }
+                        Ok(())
+                    }
                 }
             }
         }
@@ -418,7 +604,13 @@ fn run() -> Result<(), String> {
             let jailed_fd4 = cfg.transport == Transport::Stdin
                 && cfg.cache_dir.is_none()
                 && env_cache_fd.is_none()
-                && fd_is_open(4);
+                && is_dir_fd(4);
+            let (attest_key, env_required) = load_attestation_key(
+                cfg.transport == Transport::Stdin,
+                None,
+                env_cache_fd,
+                jailed_fd4,
+            )?;
 
             let aot = discover_and_load_aot(&cfg, cfg.explicit_target)?;
             let target = match (cfg.explicit_target, aot.as_ref()) {
@@ -453,14 +645,17 @@ fn run() -> Result<(), String> {
             let cache = ExecutorShaderCache::new();
             adopt_cache(&cache, &cfg, None, env_cache_fd, jailed_fd4);
 
-            if listener.is_none() {
-                enter_confinement_cpu()?;
-            }
+            // Enter Capsicum confinement unconditionally on FreeBSD (including
+            // `--backend cpu --listen`, since `accept(2)` on an already-bound
+            // listener fd is permitted in capability mode).
+            enter_confinement_cpu()?;
 
             let ctx = SessionContext {
                 aot: aot.as_ref(),
                 cache: &cache,
                 log_cache_stats: true,
+                attestation_key: attest_key.as_ref(),
+                require_attestation: env_required || attest_key.is_some(),
             };
 
             match listener {

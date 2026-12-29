@@ -312,12 +312,70 @@ fn aot_ludus_builds_and_roundtrips_both_targets() {
         let archive = AotArchive::decode(&raw).expect("decode generated AOT archive");
         archive.validate().expect("validate generated AOT archive");
         assert_eq!(archive.target, expected_target);
-        assert_eq!(archive.entries.len(), 47);
-        for id in 1..=47u16 {
+        assert_eq!(archive.entries.len(), 48);
+        for id in 1..=48u16 {
             assert!(
                 archive.get_by_id(SystemShaderId(id)).is_some(),
                 "missing SystemShaderId({id}) in {target_arg} archive"
             );
         }
+    }
+}
+
+#[test]
+fn cli_zero_arg_stdio_with_hmac_attestation_signs_compiled_shader() {
+    use std::os::unix::fs::PermissionsExt;
+    let shaders_dir = ludus_shaders_dir();
+    let words = read_spirv_words(&shaders_dir.join("depth.cut.frag.spv"))
+        .expect("read depth.cut.frag.spv");
+    let req = CompileRequest {
+        target: ShaderTarget::Gfx1036,
+        stage: ShaderStage::Fragment,
+        vertex_attrs: vec![],
+        ps_primitive_id: false,
+        ps_wave64: false,
+        mrt_remap: DEFAULT_MRT_REMAP,
+        spirv_words: words,
+    };
+    let req_bytes = encode_compile_request(&req).expect("encode request");
+
+    let key_path = unique_temp_path("attest-key.bin");
+    let key = [0x5au8; 32];
+    fs::write(&key_path, key).expect("write key");
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    // Invoke with ZERO CLI arguments (matching portcullisd bundle entry launch).
+    let mut child = Command::new(bin_path())
+        .env("ATRIUM_SHADER_ATTEST_KEY_FILE", &key_path)
+        .env("ATRIUM_SHADER_ATTEST_REQUIRED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn 0-arg atrium-shader-compile");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&req_bytes)
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait child");
+    let _ = fs::remove_file(&key_path);
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "0-arg stdio failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resp = decode_compile_response(&out.stdout).expect("decode response");
+    match resp {
+        CompileResponse::Ok(cs) => {
+            cs.validate(Some(ShaderTarget::Gfx1036)).expect("validate");
+            cs.verify_attestation(&key)
+                .expect("compiled shader must carry valid HMAC-SHA256 attestation");
+            assert!(cs.manifest.ps_uses_kill);
+        }
+        CompileResponse::Err(msg) => panic!("unexpected compile error: {msg}"),
     }
 }

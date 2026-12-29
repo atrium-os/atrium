@@ -307,15 +307,7 @@ impl ByteDiskCache {
         }
         // SAFETY: `geteuid` and `getegid` have no failure modes or preconditions.
         let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        let owner_or_group_ok = if (mode & 0o070) == 0 {
-            // Pure owner-only directory (e.g. 0700): must be owned by our effective uid.
-            st.st_uid == euid
-        } else {
-            // Group-accessible directory (e.g. 0770 / 02770): must match our effective gid
-            // (e.g. broker 65014:65014 dir passed to executor 65015:65014).
-            st.st_gid == egid
-        };
-        if !owner_or_group_ok {
+        if !Self::dirfd_owner_group_authorized(mode, st.st_uid, st.st_gid, euid, egid) {
             return Err(CacheError::InsecurePermissions {
                 mode,
                 uid: st.st_uid,
@@ -323,6 +315,28 @@ impl ByteDiskCache {
             });
         }
         Ok(())
+    }
+
+    /// Check owner/group authorization for a validated cache directory mode.
+    ///
+    /// - `0700` (no group bits): must be owned by `euid`.
+    /// - `0770` / `02770` (group bits set): must match `egid` AND be owned by
+    ///   `euid`, `root` (`0`), or the dedicated service account matching `egid`
+    ///   (e.g., broker `_aqueduct-gpu` `65014:65014` -> executor `_aqueduct-gpu-app`
+    ///   `65015:65014`), rejecting directories owned by unrelated UIDs in the group.
+    #[cfg(unix)]
+    fn dirfd_owner_group_authorized(
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        euid: u32,
+        egid: u32,
+    ) -> bool {
+        if (mode & 0o070) == 0 {
+            uid == euid
+        } else {
+            gid == egid && (uid == euid || uid == 0 || uid == egid)
+        }
     }
 
     /// Adopt an already-owned pre-opened cache directory descriptor (for example
@@ -1393,5 +1407,39 @@ mod tests {
         } else {
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dirfd_owner_group_authorization_rules() {
+        // 0700: only exact euid match is allowed.
+        assert!(ByteDiskCache::dirfd_owner_group_authorized(
+            0o700, 65015, 65014, 65015, 65014
+        ));
+        assert!(!ByteDiskCache::dirfd_owner_group_authorized(
+            0o700, 65014, 65014, 65015, 65014
+        ));
+        assert!(!ByteDiskCache::dirfd_owner_group_authorized(
+            0o700, 0, 0, 65015, 65014
+        ));
+
+        // 0770 / 02770: broker (65014:65014) -> executor (65015:65014), root, or self allowed.
+        assert!(ByteDiskCache::dirfd_owner_group_authorized(
+            0o2770, 65014, 65014, 65015, 65014
+        ));
+        assert!(ByteDiskCache::dirfd_owner_group_authorized(
+            0o770, 0, 65014, 65015, 65014
+        ));
+        assert!(ByteDiskCache::dirfd_owner_group_authorized(
+            0o770, 65015, 65014, 65015, 65014
+        ));
+
+        // 0770 / 02770: foreign UID sharing egid (or wrong gid) must be rejected.
+        assert!(!ByteDiskCache::dirfd_owner_group_authorized(
+            0o770, 9999, 65014, 65015, 65014
+        ));
+        assert!(!ByteDiskCache::dirfd_owner_group_authorized(
+            0o2770, 65014, 1000, 65015, 65014
+        ));
     }
 }

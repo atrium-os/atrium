@@ -31,6 +31,56 @@ pub const COMPILE_IPC_HEADER_BYTES: usize = 12;
 pub const DEFAULT_MRT_REMAP: [u8; 4] = [0, 1, 2, 3];
 /// SPIR-V magic word (`0x07230203`).
 pub const SPIRV_MAGIC_WORD: u32 = 0x0723_0203;
+/// Exact byte length of a per-boot shader attestation HMAC-SHA256 key.
+pub const ATTESTATION_KEY_BYTES: usize = 32;
+/// Exact byte length of a shader attestation HMAC-SHA256 tag.
+pub const ATTESTATION_MAC_BYTES: usize = 32;
+/// Domain separation prefix for `CompiledShader` HMAC-SHA256 attestation tags.
+const ATTESTATION_DOMAIN: &[u8] = b"atrium-shader-attest-v1";
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 over `msg` keyed by `key`.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let mut h = Sha256::new();
+        h.update(key);
+        let d = h.finalize();
+        k_block[..32].copy_from_slice(&d);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&out);
+    tag
+}
+
+/// Constant-time 32-byte equality comparison (no early exit on mismatch).
+#[inline(never)]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff: u8 = 0;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
 
 /// Supported `VkFormat` constants matching `atrium-rdna4-compiler::vertex_fetch`.
 pub mod vertex_format {
@@ -1000,6 +1050,12 @@ impl ShaderManifest {
 pub struct CompiledShader {
     pub manifest: ShaderManifest,
     pub code: Vec<u32>,
+    /// Per-boot HMAC-SHA256 provenance tag computed by `atrium-shader-compile`
+    /// over `(ATTESTATION_DOMAIN || manifest || code)` and verified by
+    /// `atrium-gpu-native-executor` before loading `ShaderRef::Compiled`.
+    /// Zeroed for read-only AOT archive entries (`ShaderRef::SystemAot`) and
+    /// executor-owned on-disk cache entries.
+    pub attestation_mac: [u8; ATTESTATION_MAC_BYTES],
 }
 
 impl CompiledShader {
@@ -1284,6 +1340,58 @@ impl CompiledShader {
         Ok(())
     }
 
+    /// Encode the canonical `(manifest || code)` payload without `attestation_mac`.
+    ///
+    /// Used both as the domain-separated HMAC-SHA256 input and as the
+    /// boot-independent key/body for executor-owned on-disk shader caches.
+    pub fn encode_unauthenticated_bytes(&self) -> Result<Vec<u8>> {
+        let mut w = Writer::new();
+        self.manifest.encode(&mut w)?;
+        w.write_vec_capped(&self.code, MAX_BINARY_DWORDS, "shader.code", |w, &dw| {
+            w.write_u32(dw)
+        })?;
+        Ok(w.into_bytes())
+    }
+
+    /// Compute the per-boot HMAC-SHA256 provenance tag over `(domain || manifest || code)`.
+    pub fn compute_attestation_mac(
+        &self,
+        key: &[u8; ATTESTATION_KEY_BYTES],
+    ) -> Result<[u8; ATTESTATION_MAC_BYTES]> {
+        let body = self.encode_unauthenticated_bytes()?;
+        let mut msg = Vec::with_capacity(ATTESTATION_DOMAIN.len() + body.len());
+        msg.extend_from_slice(ATTESTATION_DOMAIN);
+        msg.extend_from_slice(&body);
+        Ok(hmac_sha256(key, &msg))
+    }
+
+    /// Populate `self.attestation_mac` with the HMAC-SHA256 tag for `key`.
+    pub fn sign(&mut self, key: &[u8; ATTESTATION_KEY_BYTES]) -> Result<()> {
+        self.attestation_mac = self.compute_attestation_mac(key)?;
+        Ok(())
+    }
+
+    /// Verify `self.attestation_mac` in constant time against `key`.
+    ///
+    /// Fails closed on any mismatch or all-zero tag.
+    pub fn verify_attestation(&self, key: &[u8; ATTESTATION_KEY_BYTES]) -> Result<()> {
+        if ct_eq_32(&self.attestation_mac, &[0u8; ATTESTATION_MAC_BYTES]) {
+            return Err(ProtoError::ChecksumMismatch("shader attestation_mac"));
+        }
+        let expected = self.compute_attestation_mac(key)?;
+        if !ct_eq_32(&self.attestation_mac, &expected) {
+            return Err(ProtoError::ChecksumMismatch("shader attestation_mac"));
+        }
+        Ok(())
+    }
+
+    /// Return a clone with `attestation_mac` zeroed (for persistent executor-owned disk caches).
+    pub fn without_attestation(&self) -> Self {
+        let mut copy = self.clone();
+        copy.attestation_mac = [0u8; ATTESTATION_MAC_BYTES];
+        copy
+    }
+
     /// Encode this `CompiledShader` into a standalone byte vector.
     pub fn encode_bytes(&self) -> Result<Vec<u8>> {
         let mut w = Writer::new();
@@ -1303,13 +1411,19 @@ impl CompiledShader {
         self.manifest.encode(w)?;
         w.write_vec_capped(&self.code, MAX_BINARY_DWORDS, "shader.code", |w, &dw| {
             w.write_u32(dw)
-        })
+        })?;
+        w.write_raw(&self.attestation_mac)
     }
 
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let manifest = ShaderManifest::decode(r)?;
         let code = r.read_vec_capped(MAX_BINARY_DWORDS, 4, "shader.code", |r| r.read_u32())?;
-        Ok(Self { manifest, code })
+        let attestation_mac = r.read_fixed::<ATTESTATION_MAC_BYTES>()?;
+        Ok(Self {
+            manifest,
+            code,
+            attestation_mac,
+        })
     }
 }
 
@@ -1576,6 +1690,18 @@ fn decode_compile_request_payload(payload: &[u8]) -> Result<CompileRequest> {
     Ok(req)
 }
 
+fn ensure_stream_eof<R: Read>(r: &mut R) -> Result<()> {
+    let mut extra = [0u8; 1];
+    loop {
+        match r.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(ProtoError::TrailingBytes(1)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ProtoError::from(e)),
+        }
+    }
+}
+
 /// Read one bounded `ASCC`-framed `CompileRequest` from a stream (`stdin`), rejecting trailing bytes.
 pub fn read_compile_request<R: Read>(r: &mut R) -> Result<CompileRequest> {
     let mut hdr = [0u8; COMPILE_IPC_HEADER_BYTES];
@@ -1585,10 +1711,7 @@ pub fn read_compile_request<R: Read>(r: &mut R) -> Result<CompileRequest> {
     if !payload.is_empty() {
         r.read_exact(&mut payload)?;
     }
-    let mut extra = [0u8; 1];
-    if r.read(&mut extra)? != 0 {
-        return Err(ProtoError::TrailingBytes(1));
-    }
+    ensure_stream_eof(r)?;
     decode_compile_request_payload(&payload)
 }
 
@@ -1664,10 +1787,7 @@ pub fn read_compile_response<R: Read>(r: &mut R) -> Result<CompileResponse> {
     if !payload.is_empty() {
         r.read_exact(&mut payload)?;
     }
-    let mut extra = [0u8; 1];
-    if r.read(&mut extra)? != 0 {
-        return Err(ProtoError::TrailingBytes(1));
-    }
+    ensure_stream_eof(r)?;
     decode_compile_response_payload(&payload)
 }
 

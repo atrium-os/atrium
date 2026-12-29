@@ -1182,7 +1182,11 @@ mod tests {
             ps_col_export_comps: [4, 4, 2, 0],
             abi,
         };
-        CompiledShader { manifest, code }
+        CompiledShader {
+            manifest,
+            code,
+            attestation_mac: [0u8; 32],
+        }
     }
 
     #[test]

@@ -271,6 +271,7 @@ pub struct GpuBackend {
     device_lost: bool,
     readback: ReadbackMode,
     read_as: Option<ReadbackMode>,
+    shown_written: bool,
     pipelines_made: u64,
     timing_enabled: bool,
     cpu_parts: [Vec<u64>; 4],
@@ -495,6 +496,7 @@ impl GpuBackend {
             device_lost: false,
             readback: ReadbackMode::Check,
             read_as: None,
+            shown_written: false,
             pipelines_made: 0,
             timing_enabled: false,
             cpu_parts: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
@@ -506,6 +508,25 @@ impl GpuBackend {
             },
             last_scene_us: None,
         })
+    }
+
+    /// Clear per-session GPU resources between sequential `--backend gpu --listen`
+    /// harness connections while keeping the minted device, VM, queue, and exec slabs.
+    pub fn reset_session(&mut self) {
+        self.surface = None;
+        self.buffers.clear();
+        self.textures.clear();
+        self.groups.clear();
+        self.shadows.clear();
+        self.pipelines.clear();
+        self.readback = ReadbackMode::Check;
+        self.read_as = None;
+        self.shown_written = false;
+        self.pipelines_made = 0;
+        self.timing_enabled = false;
+        self.cpu_parts = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        self.gpu_parts = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        self.last_scene_us = None;
     }
 
     /// Return the underlying GPU device fd for `enter_capsicum`.
@@ -1173,6 +1194,7 @@ impl Backend for GpuBackend {
             visibility_pitch,
             depth,
         });
+        self.shown_written = false;
         Ok(())
     }
 
@@ -1692,6 +1714,7 @@ impl Backend for GpuBackend {
         let scene_us = cpu_start.elapsed().as_micros() as u64;
         self.last_scene_us = Some(scene_us);
         self.read_as = Some(self.readback);
+        self.shown_written = self.readback == ReadbackMode::Shown || pass.show.is_some();
         if self.timing_enabled {
             push_sample(&mut self.cpu_parts[1], scene_us);
         }
@@ -1735,7 +1758,7 @@ impl Backend for GpuBackend {
                 .surface
                 .as_ref()
                 .ok_or_else(|| BackendError::runtime("surface not initialized"))?;
-            let stripe = if self.read_as == Some(ReadbackMode::Shown) {
+            let stripe = if self.shown_written {
                 read_linear_stripe(
                     s.shown.mapped.as_slice(),
                     s.width,
@@ -1745,7 +1768,7 @@ impl Backend for GpuBackend {
                     row_count,
                 )?
             } else {
-                // Fallback when rendered in Check mode: encode COLOUR -> sRGB on the fly.
+                // Fallback when neither ReadbackMode::Shown nor a show draw wrote `s.shown`.
                 let colour_stripe = read_linear_stripe(
                     s.colour.mapped.as_slice(),
                     s.width,
@@ -1774,7 +1797,7 @@ impl Backend for GpuBackend {
             (stripe, s.height)
         };
         if self.timing_enabled
-            && self.read_as == Some(ReadbackMode::Shown)
+            && self.shown_written
             && start_row.saturating_add(row_count) == height
         {
             push_sample(&mut self.cpu_parts[3], started.elapsed().as_micros() as u64);
