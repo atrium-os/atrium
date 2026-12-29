@@ -302,7 +302,9 @@ def live():
     print(f"the game's ball is {count} pixels, its middle at height {rest}")
     if count < 40:
         return "the game's ball is not on the screen"
-    lowest = highest = rest
+    # The first way it goes: near enough, it falls off the edge, and the game
+    # puts it back up at its start.
+    first = 0
     for path in sorted(run.glob("pushed-live-*.png")):
         try:
             seen, middle = ball(png(path), window)
@@ -310,9 +312,9 @@ def live():
             print(f"{path.name}: {e}")
             continue
         print(f"{path.name}: {seen} pixels at {middle}")
-        if seen >= 40:
-            lowest, highest = max(lowest, middle), min(highest, middle)
-    if lowest < rest + 4 or highest < rest - 4:
+        if seen >= 40 and first == 0 and abs(middle - rest) >= 4:
+            first = middle - rest
+    if first <= 0:
         return "the ball did not come nearer while the up arrow was held: the game did not take the value"
     return None
 
