@@ -9,9 +9,10 @@ use pergola::theme::{font, radius, type_size, Semantic as Theme, Weight};
 use pergola::view::{Ctx, View};
 use pergola::widgets::{phosphor, Button};
 use pergola::Color;
+use atrium_chrome::{CapsuleTab, CapsuleTabs};
 
 use crate::composition::Level;
-use crate::ui::{em, mono, plain, style, text, Act, Queue, State};
+use crate::ui::{em, mono, plain, push, style, text, Act, Queue, State};
 
 /// Which view fills the window right of the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -698,7 +699,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queu
         y += para(ctx, x0 + em(36.0), y + em(8.0), e, lw - em(52.0), type_size::SM, Weight::Regular, t.text_primary(), 6) + em(8.0);
     }
     if v.unsaved {
-        y += para(ctx, x0 + em(16.0), y + em(8.0), "level.toml has changes that aren't saved: this is the saved level.",
+        y += para(ctx, x0 + em(16.0), y + em(8.0), "level.toml has changes that aren't saved. Ctrl+S in the picture saves them.",
                   lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(8.0);
     }
 
@@ -756,7 +757,27 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, q: &Queu
         Button::secondary(label).at(x, mid - em(14.0)).width(em(w)).on_click(plain(q, a)).render(ctx);
         x += em(w) + em(8.0);
     }
-    let hint = "Drag: right turns, middle slides. Wheel: nearer.";
+    // The tools of the handles in the picture, and the text's own steps.
+    use ludus_edit::Tool;
+    const TOOLS: [(Tool, &str); 3] = [(Tool::Move, "Move"), (Tool::Turn, "Turn"), (Tool::Size, "Size")];
+    let at = TOOLS.iter().position(|(tool, _)| *tool == v.tool).unwrap_or(0);
+    let tq = q.clone();
+    ctx.key(8906);
+    let tabs = CapsuleTabs::new(state.sibling(at), TOOLS.iter().map(|(_, label)| CapsuleTab::new(*label)).collect())
+        .at(x, mid - em(14.0))
+        .on_change(move |i| {
+            if let Some((tool, _)) = TOOLS.get(i) {
+                push(&tq, Act::LevelTool(*tool));
+            }
+        });
+    tabs.render(ctx);
+    x += tabs.natural_width() + em(8.0);
+    for (key, label, glyph, a) in [(8907, "Undo", phosphor::ARROW_COUNTER_CLOCKWISE, Act::LevelUndo), (8908, "Redo", phosphor::ARROW_CLOCKWISE, Act::LevelRedo), (8909, "Save", phosphor::FLOPPY_DISK, Act::LevelSave)] {
+        ctx.key(key);
+        Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, mid - em(14.0)).width(em(28.0)).on_click(plain(q, a)).render(ctx);
+        x += em(32.0);
+    }
+    let hint = "Drag a handle; Ctrl: no steps. Right drag turns the view.";
     let say = if v.cooking { "Cooking the level\u{2026}" } else { hint };
     text(ctx, x + em(8.0), mid, &fit(say, (p.x() + p.w() - x - em(20.0)).max(0.0), type_size::XS), type_size::XS, Weight::Regular, t.text_tertiary());
     ctx.add(Node::Rect { rect: Rect::new(p.x(), p.y() - 1.0, p.w(), 1.0), fill: t.border_default(), radius: 0.0 });

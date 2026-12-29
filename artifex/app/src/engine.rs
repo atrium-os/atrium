@@ -461,6 +461,15 @@ impl Engine {
             }
             Act::LevelFrame => self.tell_level(crate::level::Tell::Frame),
             Act::LevelHome => self.tell_level(crate::level::Tell::Home),
+            Act::LevelTool(tool) => {
+                if let Some(v) = s.level.as_mut() {
+                    v.tool = tool;
+                    self.tell_level(crate::level::Tell::Take(tool));
+                }
+            }
+            Act::LevelUndo => self.step_level(false, s),
+            Act::LevelRedo => self.step_level(true, s),
+            Act::LevelSave => self.save_level(s),
             Act::LevelLine(name) => {
                 let line = s.level.as_ref().and_then(|v| v.things.iter().find(|t| t.name == name)).map(|t| t.line);
                 if let Some(line) = line {
@@ -929,10 +938,7 @@ impl Engine {
     /// Read the project's level for the list, and have the workspace cook it
     /// for the picture.
     fn cook_level(&mut self, s: &mut State) {
-        let rel = level_rel(&s.project);
-        let unsaved = self.docs.iter().any(|d| d.rel == rel && d.cells.buffer.get_cloned().is_dirty());
         let Some(v) = s.level.as_mut() else { return };
-        v.unsaved = unsaved;
         self.list_level(v);
         if v.cooking || v.error.is_some() {
             return;
@@ -947,10 +953,93 @@ impl Engine {
         }
     }
 
-    /// The list of `level.toml` as it is now, and the level it says. One
-    /// that can't be read leaves the last list and says why.
+    /// Where among the open files the project's `level.toml` is.
+    fn level_doc(&self, project: &str) -> Option<usize> {
+        let rel = level_rel(project);
+        self.docs.iter().position(|d| d.rel == rel)
+    }
+
+    /// The person let go of a thing in the picture at `to`: change its
+    /// numbers in `level.toml`, which is opened if it isn't, as one step to
+    /// undo. The file is not saved by this.
+    fn place_level(&mut self, name: &str, to: &ludus_level::Placing, s: &mut State) {
+        let Some(project) = s.level.as_ref().map(|v| v.project.clone()) else { return };
+        if self.level_doc(&project).is_none() {
+            let back = self.active;
+            self.open(&level_rel(&project), s);
+            if back.is_some() {
+                self.active = back;
+            }
+            self.sync_tabs(s);
+        }
+        let Some(i) = self.level_doc(&project) else {
+            // Why is said by what didn't open it.
+            return self.arrange_level(s);
+        };
+        let mut b = self.docs[i].cells.buffer.get_cloned();
+        let text = b.to_string();
+        match ludus_level::place(&text, name, to) {
+            Ok(edits) => {
+                let chars = |at: usize| text.get(..at).map_or(0, |before| before.chars().count());
+                let parts = edits.into_iter().map(|e| (chars(e.range.start)..chars(e.range.end), e.text)).collect();
+                if b.replace(parts) {
+                    self.changed(i, b);
+                }
+            }
+            Err(e) => s.note = Some((format!("Can't place {name}: {e}"), true)),
+        }
+        self.arrange_level(s);
+    }
+
+    /// Undo or redo a change of the open `level.toml`.
+    fn step_level(&mut self, redo: bool, s: &mut State) {
+        let Some(i) = s.level.as_ref().and_then(|v| self.level_doc(&v.project)) else { return };
+        let mut b = self.docs[i].cells.buffer.get_cloned();
+        if if redo { b.redo() } else { b.undo() } {
+            self.changed(i, b);
+            self.arrange_level(s);
+        }
+    }
+
+    fn save_level(&mut self, s: &mut State) {
+        if let Some(i) = s.level.as_ref().and_then(|v| self.level_doc(&v.project)) {
+            self.save_doc(i, s);
+        }
+        if let Some(v) = s.level.as_mut() {
+            self.list_level(v);
+        }
+    }
+
+    /// The list and the picture as the text now has it.
+    fn arrange_level(&mut self, s: &mut State) {
+        let Some(v) = s.level.as_mut() else { return };
+        if let Some(level) = self.list_level(v) {
+            self.tell_level(crate::level::Tell::Arrange(Box::new(level)));
+        }
+    }
+
+    /// An open file's text is now `b`: whoever reads it along is told.
+    fn changed(&mut self, i: usize, b: CodeBuffer) {
+        let Some(d) = self.docs.get_mut(i) else { return };
+        let (path, text) = (d.cells.path.clone(), b.to_string());
+        if let Some(srv) = d.lang.and_then(lsp::server_for).and_then(|(k, _)| self.servers.get_mut(k)) {
+            if srv.client.is_open(&path) {
+                srv.client.did_change(&path, &text);
+            }
+        }
+        self.plugins.change(&path, b.version(), &text);
+        d.lsp_sent = b.version();
+        d.cells.buffer.set(b);
+    }
+
+    /// The list of `level.toml` as it is now, open or else saved, and the
+    /// level it says. One that can't be read leaves the last list and says
+    /// why.
     fn list_level(&mut self, v: &mut crate::level::LevelView) -> Option<ludus_level::Level> {
-        match crate::level::read(&self.root, &v.project) {
+        let open = self.level_doc(&v.project).map(|i| self.docs[i].cells.buffer.get_cloned());
+        v.unsaved = open.as_ref().is_some_and(|b| b.is_dirty());
+        let text = open.map_or_else(|| crate::level::saved(&self.root, &v.project), |b| Ok(b.to_string()));
+        match text.and_then(|text| crate::level::read(&text)) {
             Ok((level, things)) => {
                 v.things = things;
                 v.error = None;
@@ -977,7 +1066,15 @@ impl Engine {
             return;
         }
         // Read again: the file may have changed since the cook was asked for.
-        let Some(level) = self.list_level(v) else { return };
+        // What was cooked is the file as it is saved.
+        let level = match crate::level::saved(&self.root, project).and_then(|text| crate::level::read(&text)) {
+            Ok((level, _)) => level,
+            Err(e) => {
+                v.error = Some(e);
+                return;
+            }
+        };
+        let now = self.list_level(v);
         if !on_show {
             return;
         }
@@ -989,13 +1086,18 @@ impl Engine {
         self.level_asked += 1;
         self.level_shown = Some(self.level_asked);
         let of = crate::level::Project { work: self.root.clone(), folder: project.to_string() };
+        let ahead = now.filter(|now| *now != level);
         self.tell_level(crate::level::Tell::Show { id: self.level_asked, of, level: Box::new(level) });
+        if let Some(now) = ahead {
+            self.tell_level(crate::level::Tell::Arrange(Box::new(now)));
+        }
     }
 
     /// What the level's thread answered; and end the picture when its view
     /// is left.
     fn read_level(&mut self, s: &mut State) {
         use crate::level::{Picture, Told};
+        use ludus_edit::Did;
         if self.level_shown.is_some() && (s.view != Main::Level || s.level.is_none()) {
             self.level_shown = None;
             self.tell_level(crate::level::Tell::Close);
@@ -1003,8 +1105,7 @@ impl Engine {
                 v.picture = Picture::None;
             }
         }
-        let Some(link) = &self.level else { return };
-        loop {
+        while let Some(link) = &self.level {
             let told = match link.told.try_recv() {
                 Ok(told) => told,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -1015,8 +1116,16 @@ impl Engine {
             match told.told {
                 Told::Shown => v.picture = Picture::Shown,
                 Told::Failed(e) => v.picture = Picture::Failed(e),
-                Told::Chose(name) => v.choose(name),
+                Told::Did(Did::Chose(name)) => v.choose(name),
+                Told::Did(Did::Took(tool)) => v.tool = tool,
+                Told::Did(Did::Placed(name, to)) => self.place_level(&name, &to, s),
+                Told::Did(Did::Undo) => self.step_level(false, s),
+                Told::Did(Did::Redo) => self.step_level(true, s),
+                Told::Did(Did::Save) => self.save_level(s),
             }
+        }
+        if self.level.is_none() {
+            return;
         }
         self.level = None;
         if let Some(v) = s.level.as_mut() {
@@ -1794,8 +1903,13 @@ impl Engine {
     }
 
     fn save(&mut self, s: &mut State) {
-        let Some(i) = self.active else { return };
-        let d = &mut self.docs[i];
+        if let Some(i) = self.active {
+            self.save_doc(i, s);
+        }
+    }
+
+    fn save_doc(&mut self, i: usize, s: &mut State) {
+        let Some(d) = self.docs.get_mut(i) else { return };
         let mut b = d.cells.buffer.get_cloned();
         let path = d.cells.path.clone();
         let text = b.to_string();
@@ -2356,14 +2470,7 @@ impl Engine {
                 }
                 files += 1;
                 changes += n;
-                if let Some(srv) = d.lang.and_then(lsp::server_for).and_then(|(k, _)| self.servers.get_mut(k)) {
-                    if srv.client.is_open(&path) {
-                        srv.client.did_change(&path, &b.to_string());
-                    }
-                }
-                self.plugins.change(&path, b.version(), &b.to_string());
-                d.lsp_sent = b.version();
-                d.cells.buffer.set(b);
+                self.changed(i, b);
             }
         }
         if back.is_some() {
@@ -3483,6 +3590,8 @@ mod tests {
     #[test]
     fn a_games_level_is_listed_cooked_and_shown_and_its_thread_heard() {
         use crate::level::{Answer, Link, Picture, Tell, Told};
+        use ludus_edit::{Did, Tool};
+        use ludus_level::Placing;
         let (d, mut e, mut s) = setup("level");
         let p = d.join("proj/game");
         std::fs::create_dir_all(&p).unwrap();
@@ -3517,7 +3626,7 @@ mod tests {
         let v = s.level.clone().unwrap();
         assert_eq!((v.picture, v.error), (Picture::Starting, None));
         answer.send(Answer { id: 1, told: Told::Shown }).unwrap();
-        answer.send(Answer { id: 1, told: Told::Chose(Some("lamp".into())) }).unwrap();
+        answer.send(Answer { id: 1, told: Told::Did(Did::Chose(Some("lamp".into()))) }).unwrap();
         e.tick(&mut s);
         let v = s.level.clone().unwrap();
         assert_eq!((v.picture, v.chosen.as_deref()), (Picture::Shown, Some("lamp")));
@@ -3537,7 +3646,7 @@ mod tests {
         s.view = Main::Level;
         e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
         assert!(matches!(tells.try_recv(), Ok(Tell::Show { id: 2, .. })));
-        for told in [Told::Shown, Told::Failed("late".into()), Told::Chose(None)] {
+        for told in [Told::Shown, Told::Failed("late".into()), Told::Did(Did::Chose(None))] {
             answer.send(Answer { id: 1, told }).unwrap();
         }
         e.tick(&mut s);
@@ -3550,21 +3659,76 @@ mod tests {
         e.tick(&mut s);
         assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Close]);
 
-        // Unsaved changes are told of; a piece that is gone isn't chosen.
+        // A drag changes the text and nothing else, unsaved, in the file that
+        // is opened for it; the picture is arranged as the text says.
+        s.view = Main::Level;
+        e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
+        assert!(matches!(tells.try_recv(), Ok(Tell::Show { id: 3, .. })));
+        let i = e.level_doc("game").unwrap();
+        e.close(i, &mut s);
+        let to = Placing { at: [1.25, 0.0, -2.0], turn: [0.0, 45.0, 0.0], scale: [1.0; 3] };
+        answer.send(Answer { id: 3, told: Told::Did(Did::Placed("crate".into(), to)) }).unwrap();
+        e.tick(&mut s);
+        let now = |e: &Engine| e.docs[e.level_doc("game").unwrap()].cells.buffer.get_cloned().to_string();
+        let placed = level.replace("name = \"crate\"\n", "name = \"crate\"\nat = [1.25, 0, -2]\nturn = [0, 45, 0]\n");
+        assert_eq!(now(&e), placed);
+        assert_eq!(std::fs::read_to_string(p.join("level.toml")).unwrap(), level, "not saved by itself");
+        let v = s.level.clone().unwrap();
+        assert!(v.unsaved && v.things[0].about.contains(&"At 1.25, 0, -2".to_string()), "{v:?}");
+        let arranged = |tell: Option<Tell>| match tell {
+            Some(Tell::Arrange(level)) => level.placing("crate").unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(arranged(tells.try_recv().ok()), to);
+        // One undo takes it all back, by the picture's keys or the bar's.
+        answer.send(Answer { id: 3, told: Told::Did(Did::Undo) }).unwrap();
+        e.tick(&mut s);
+        assert_eq!(now(&e), level);
+        assert_eq!(arranged(tells.try_recv().ok()).at, [0.0; 3]);
+        e.act(Act::LevelRedo, &mut s);
+        assert_eq!((now(&e), arranged(tells.try_recv().ok())), (placed.clone(), to));
+        // A level cooked meanwhile is the saved one, arranged as the text.
+        e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
+        assert!(matches!(tells.try_recv(), Ok(Tell::Show { id: 4, level, .. }) if level.pieces[0].at == [0.0; 3]));
+        assert_eq!(arranged(tells.try_recv().ok()), to);
+        answer.send(Answer { id: 4, told: Told::Did(Did::Save) }).unwrap();
+        e.tick(&mut s);
+        assert_eq!(std::fs::read_to_string(p.join("level.toml")).unwrap(), placed);
+        assert!(!s.level.as_ref().unwrap().unsaved);
+        // A placing the text can't take: told, and the picture goes back.
+        answer.send(Answer { id: 4, told: Told::Did(Did::Placed("crate".into(), Placing { at: [9e9, 0.0, 0.0], ..to })) }).unwrap();
+        e.tick(&mut s);
+        assert!(s.note.as_ref().is_some_and(|n| n.1 && n.0.contains("crate")), "{:?}", s.note);
+        assert_eq!((now(&e), arranged(tells.try_recv().ok())), (placed, to));
+        // The tool, taken by either side.
+        answer.send(Answer { id: 4, told: Told::Did(Did::Took(Tool::Size)) }).unwrap();
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().tool, Tool::Size);
+        e.act(Act::LevelTool(Tool::Turn), &mut s);
+        assert_eq!((s.level.as_ref().unwrap().tool, tells.try_iter().collect::<Vec<_>>()), (Tool::Turn, vec![Tell::Take(Tool::Turn)]));
+        e.act(Act::LevelUndo, &mut s);
+        e.act(Act::LevelSave, &mut s);
+        assert_eq!(std::fs::read_to_string(p.join("level.toml")).unwrap(), level);
+        e.act(Act::LevelLine("lamp".into()), &mut s);
+        e.tick(&mut s);
+        assert_eq!(tells.try_iter().last(), Some(Tell::Close));
+
+        // Unsaved changes are told of, and the list is of the text as it
+        // is now; a piece that is gone isn't chosen.
         let doc = e.active_doc().unwrap();
         let mut b = doc.buffer.get_cloned();
         b.insert("# ");
         doc.buffer.set(b);
         e.act(Act::View(Main::Level), &mut s);
         assert!(s.level.as_ref().unwrap().unsaved);
-        std::fs::write(p.join("level.toml"), level.replace("crate", "box")).unwrap();
+        doc.buffer.set(CodeBuffer::new(&level.replace("crate", "box")));
         e.wait_jobs(&mut s);
         e.act(Act::LevelReload, &mut s);
         assert_eq!(s.level.as_ref().unwrap().chosen, None);
         assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Choose(None)]);
         e.wait_jobs(&mut s);
         // One that is wrong is told in the reader's words and not cooked.
-        std::fs::write(p.join("level.toml"), "format = 9").unwrap();
+        doc.buffer.set(CodeBuffer::new("format = 9"));
         e.act(Act::LevelReload, &mut s);
         let v = s.level.clone().unwrap();
         assert!(!v.cooking && v.error.as_ref().unwrap().contains("format") && v.things.len() == 2, "{v:?}");
