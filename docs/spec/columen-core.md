@@ -1529,8 +1529,9 @@ compare both words of every Reply object with the model's after every step.
   core as the step began (`Kernel::waited`, the levels read in `turn_begins`, since the step may have woken others by then), and makes it one at least.
   `ready_join` puts one that owes at the tail. `take` asks `whose_turn` of the first thread it could run: who comes to the front gives one up, and goes to the
   tail again if it owes more; if all in the queue do, as many as the one that owes the least are taken off each first. A turn given up is taken off
-  every lender of the same level further back as well, whose turn it is too (`gives_up_turns`). At most `MOST_PASSED` are passed over in one look: 8, and 2 in the
-  build the comparison uses, so that three threads are a long queue there.
+  every lender of the same level further back as well, whose turn it is too (`gives_up_turns`; kernel spec §8.3 point 7 says why). At most `MOST_PASSED`, 8, are passed over in one look.
+  A build for tests can ask for fewer (`Kernel::pass_over`, `State::pass_over`): the comparison takes 2 or 1, so that few threads are a long queue there.
+  The unit tests of `ready.rs` have exactly 8, 9 and 11 threads that owe at the kernel's own 8.
 - `met_below` counts the meetings of a call or a fault with a lower receiver. It is a
   counter only: the model has none.
 

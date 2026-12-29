@@ -7430,6 +7430,14 @@ review: with everybody owing, looks went round with nothing running. Now all giv
 - **Plants:** 12 of 12 in the kernel noticed for the two together: what a caller further back of the same level owes not taken off, a slice counted that
   ended as the first other came, a turn given up by joining, counted whether anybody waits or not, one mark in place of a count, counted
   at the server's own level too, wiped by `Unbind`, not brought back by the answer, left with a server that was cut off, lost as the pair goes over, no common part taken off, and one too few given up at the front.
+- **The review of 261c3851f asked for three more** (tests and words only, the kernel is as it was):
+  - *Why does a caller further back owe one less when the nearer one gives a turn up?* Both counted the same slice, which cost their level one turn
+    (kernel design §8.3 point 7). The worst-moment test has the chain with its first server at the caller's level too: 349 of 1000 at most, 333 is the share.
+  - *Queues at the kernel's own limit.* The comparison has 1 or 2 where the kernel has 8, so the unit tests of `ready.rs` have exactly 8 that owe (one look, the first
+    of those that owe the least runs, the others have given up as many) and 9 (nobody runs in the first look, the ninth is in front, and the second look runs one).
+  - *Looking on ends.* 11 threads that owe up to 255 each: every look that runs nobody takes 8 turns off, and the number of looks has a bound. In the walks a look
+    that runs nobody has to leave fewer threads or fewer turns.
+  - **Plants:** 5 of 5: room for 7, a look that gives nothing up, no common part, back to the front of the queue, a long queue taken for a short one.
 - **Left:** more than 255 slices in one call are not counted, and time that is moved to another core takes what it owes along.
 
 ### The sweep of the checking build (C-D10, 2026-12-28)

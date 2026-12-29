@@ -27,13 +27,8 @@ use crate::wait::Answered;
 /// How many threads one look at a queue passes over for a turn they
 /// owe. If all of a level owe one and are no more than this, they give
 /// them up alike and one runs; of a longer queue the core looks on
-/// after letting the lock go. A build for tests passes over two, so
-/// that three threads are a long queue.
-pub const MOST_PASSED: usize = if cfg!(feature = "free-dispatch") {
-    2
-} else {
-    8
-};
+/// after letting the lock go.
+pub const MOST_PASSED: usize = 8;
 
 /// How many threads with nowhere to run one look at a queue stops:
 /// each is work under the kernel's lock that a program can line up
@@ -325,6 +320,7 @@ impl<M: Mem> Kernel<M> {
             return Ok(Some(first));
         }
         let mut there: [Option<Header>; MOST_PASSED] = [None; MOST_PASSED];
+        let room = self.room_to_pass();
         let (mut n, mut least) = (0usize, u8::MAX);
         let mut at = Some(first);
         // No more are passed by for their registers than there are cores.
@@ -332,7 +328,7 @@ impl<M: Mem> Kernel<M> {
             let Some(t) = at else { break };
             if !self.registers_elsewhere(core, t)? {
                 // One more than there is room for: a long queue.
-                let Some(place) = there.get_mut(n) else {
+                let Some(place) = there.iter_mut().take(room).nth(n) else {
                     least = 0;
                     break;
                 };
@@ -361,6 +357,22 @@ impl<M: Mem> Kernel<M> {
             self.ready_insert(core, t, false)?;
         }
         Ok(None)
+    }
+
+    /// [`MOST_PASSED`], or fewer where a test asked for that.
+    fn room_to_pass(&self) -> usize {
+        #[cfg(any(test, feature = "free-dispatch"))]
+        return self.passes;
+        #[cfg(not(any(test, feature = "free-dispatch")))]
+        MOST_PASSED
+    }
+
+    /// From now on one look passes over no more than this many, of at
+    /// most [`MOST_PASSED`]: for a comparison in which few threads are
+    /// to be a long queue.
+    #[cfg(any(test, feature = "free-dispatch"))]
+    pub fn pass_over(&mut self, most: usize) {
+        self.passes = most;
     }
 
     fn ready_insert(&mut self, core: u32, t: Header, front: bool) -> Result<(), Fault> {
@@ -850,5 +862,168 @@ impl<M: Mem> Kernel<M> {
         }
         self.settle(Some(core), hw)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
+mod tests {
+    extern crate std;
+    use super::MOST_PASSED;
+    use crate::check::Keys;
+    use crate::cores::{CoreMemory, Never};
+    use crate::handle::Header;
+    use crate::kernel::{Boot, Kernel, Progress, SlotName};
+    use crate::mem::{ArrayMem, Phys};
+    use columen_abi::ObjectType;
+    use std::{vec, vec::Vec};
+
+    /// One core, and as many threads of one level that are ready and
+    /// owe this many turns, in this order.
+    fn ready(owed: &[u8]) -> (Kernel<ArrayMem<21000>>, Vec<Header>) {
+        let at = |offset: u64| Phys::new(0x10_0000 + offset).unwrap();
+        let boot = Boot {
+            root_header: at(0x22000),
+            root_body: at(0x20000),
+            root_slot_bits: 6,
+            untyped_header: at(0x22040),
+            untyped_base: at(0),
+            untyped_bits: 17,
+            controls: None,
+            sched_control: Some(at(0x22080)),
+            devices: &[],
+            cores: Some(CoreMemory {
+                base: at(0x220c0),
+                cores: 1,
+                record_full: 2,
+                vectors: 2,
+            }),
+            kernel_half: None,
+            irq_control: None,
+            published: None,
+            groups: None,
+            owned: &[],
+            more: &[],
+        };
+        let control = boot.sched_control_index();
+        let mem = ArrayMem::new(at(0), 0);
+        let (mut k, root) = Kernel::boot(mem, Keys::new(1, 2), boot).unwrap();
+        let name = |index: u32| SlotName { cnode: root, index };
+        let untyped = name(crate::kernel::BOOT_UNTYPED_INDEX);
+        let (space, first) = (name(10), 11u32);
+        k.retype(untyped, ObjectType::AddressSpace, 0, &[space])
+            .unwrap();
+        let table = name(9);
+        k.retype(untyped, ObjectType::PageTable, 0, &[table])
+            .unwrap();
+        k.map_table(table, space, 0, 1).unwrap();
+        // Threads first: they are large, and lie where their size divides.
+        let n = u32::try_from(owed.len()).unwrap();
+        for (kind, after) in [(ObjectType::Thread, 0), (ObjectType::SchedContext, 1)] {
+            for i in 0..n {
+                let dst = name(first + 2 * i + after);
+                k.retype(untyped, kind, 0, &[dst]).unwrap();
+            }
+        }
+        let mut threads = Vec::new();
+        for (i, turns) in (0u32..).zip(owed) {
+            let (t, s) = (name(first + 2 * i), name(first + 2 * i + 1));
+            k.set_space(t, space).unwrap();
+            let own = name(crate::kernel::ROOT_CNODE_INDEX);
+            assert_eq!(k.set_root(t, own, 5), Ok(Progress::Done));
+            k.bind_sched(t, s).unwrap();
+            k.configure_sched(name(control), s, true).unwrap();
+            let object = |k: &Kernel<_>, at| k.cap(k.slot(at).unwrap()).unwrap().unwrap().object;
+            k.set_time_owes(object(&k, s), *turns).unwrap();
+            k.resume(t).unwrap();
+            threads.push(object(&k, t));
+        }
+        k.start_core(0).unwrap();
+        (k, threads)
+    }
+
+    /// Looks once; who runs then, and what each owes.
+    fn look(k: &mut Kernel<ArrayMem<21000>>, threads: &[Header]) -> (Option<usize>, Vec<u8>) {
+        assert_eq!(k.look_again(0, &mut Never), Ok(true));
+        let on = k.thread_on(0).unwrap();
+        let on = on.map(|on| threads.iter().position(|t| *t == on).unwrap());
+        (
+            on,
+            threads.iter().map(|t| k.turns_owed(*t).unwrap()).collect(),
+        )
+    }
+
+    /// As many as one look passes over give up their turns alike in
+    /// that look, and the first of those that owe the least runs.
+    #[test]
+    fn eight_that_owe_turns_give_them_up_in_one_look() {
+        let owed = [9, 4, 255, 3, 3, 7, 5, 3];
+        assert_eq!(owed.len(), MOST_PASSED);
+        let (mut k, threads) = ready(&owed);
+        let ran = look(&mut k, &threads);
+        // Those behind the one that runs have not come to the front.
+        assert_eq!(ran, (Some(3), vec![6, 1, 252, 0, 1, 5, 3, 1]));
+        assert_eq!(k.ready_head(0), Ok(Some(threads[4])));
+    }
+
+    /// With one more behind them the core passes over the first eight,
+    /// and looks on, with the ninth in front.
+    #[test]
+    fn of_nine_that_owe_turns_the_first_eight_are_passed_and_the_core_looks_on() {
+        let (mut k, threads) = ready(&[2; MOST_PASSED + 1]);
+        let mut left = vec![1; MOST_PASSED];
+        left.push(2);
+        assert_eq!(look(&mut k, &threads), (None, left));
+        assert_eq!(k.ready_head(0), Ok(Some(threads[MOST_PASSED])));
+        assert_eq!(k.is_idle(0), Ok(false));
+        let mut left = vec![1; MOST_PASSED + 1];
+        left[0] = 0;
+        assert_eq!(look(&mut k, &threads), (Some(0), left));
+        // One of the nine that owes no more than the turn it gives up
+        // by coming to the front runs in the first look.
+        let (mut k, threads) = ready(&[2, 2, 2, 1, 2, 2, 2, 2, 2]);
+        let left = vec![1, 1, 1, 0, 2, 2, 2, 2, 2];
+        assert_eq!(look(&mut k, &threads), (Some(3), left));
+    }
+
+    /// Looking on ends: each look that runs nobody takes a turn from
+    /// every thread it passes over, so there are no more than 255
+    /// rounds of the queue, whatever its threads owe.
+    #[test]
+    fn a_core_that_looks_on_has_somebody_to_run_in_the_end() {
+        const N: usize = 11;
+        let mut most = 0;
+        for seed in 0..40usize {
+            let owes = |i: usize| match seed % 4 {
+                0 => 255,
+                1 => 255 - i % 2 * 200,
+                _ => (1 + (seed + 7) * (i + 3) * 37 % 255).max(2),
+            };
+            let owed: Vec<u8> = (0..N).map(|i| u8::try_from(owes(i)).unwrap()).collect();
+            let (mut k, threads) = ready(&owed);
+            let sum = |owed: &[u8]| owed.iter().map(|o| usize::from(*o)).sum::<usize>();
+            let mut left = sum(&owed);
+            let mut looks = 1;
+            let least = usize::from(*owed.iter().min().unwrap());
+            loop {
+                let (on, owed) = look(&mut k, &threads);
+                if on.is_some() {
+                    break;
+                }
+                assert_eq!(sum(&owed), left - MOST_PASSED, "{seed}: {owed:?}");
+                left = sum(&owed);
+                looks += 1;
+            }
+            assert!(
+                looks <= (least * N).div_ceil(MOST_PASSED) + 1,
+                "{looks}, {least}"
+            );
+            most = most.max(looks);
+        }
+        assert!(most > 255);
     }
 }
