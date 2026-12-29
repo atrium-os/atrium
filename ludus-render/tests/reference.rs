@@ -2937,6 +2937,10 @@ fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_t
             last = next;
         }
         common::say(&format!("spot shadows, {name}: {}", changes.join("; ")));
+        // Spots that cast none any more light what they were kept from.
+        let open = renderer.render(&through).unwrap();
+        let (compared, wrong) = sheer_lighting(&open, &through, &through);
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} pixels still in a shadow no spot casts");
         drop(renderer);
         let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
         // The shadows are there: the frame is not the scene lit through

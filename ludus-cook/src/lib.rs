@@ -24,7 +24,7 @@ use base64::Engine;
 use fresco_3d::{cook_skinned_geometry, cook_texture, MAX_GEOMETRY_TRIANGLES, MAX_TEXTURE_SIDE};
 use glam::{Mat4, Quat, Vec3};
 use gltf::khr_lights_punctual::Kind;
-use ludus_level::{Change, Level, Piece};
+use ludus_level::{Change, Level, Piece, Surface, Surfaces, SURFACES};
 use ludus_scene::clip::{self, Clip, Track};
 use ludus_scene::index::{
     Body, Camera, ClipRef, Finish, Index, Joint, Look, Material, Model, Setting, Shape, Skin, Sun, MAX_JOINTS, MAX_NAME,
@@ -211,6 +211,8 @@ struct Cook<'a> {
     geometry_bytes: u64,
     texture_bytes: u64,
     notes: Vec<String>,
+    /// The materials of a level's pieces, a piece's one after another.
+    surfaces: Surfaces,
 }
 
 /// One vertex's skin as it is cooked: four joints of the cooked skin and
@@ -426,10 +428,10 @@ impl Cook<'_> {
             },
             _ => Change::default(),
         };
-        if let Some((_, known)) =
-            self.file.materials.get(&material.index()).and_then(|made| made.iter().find(|(with, _)| *with == change))
-        {
-            return Ok(*known);
+        let known = self.file.materials.get(&material.index()).and_then(|made| made.iter().find(|(with, _)| *with == change));
+        if let Some(at) = known.map(|(_, at)| *at) {
+            self.surface(material, at);
+            return Ok(at);
         }
         let which = material.name().map_or("a material".to_owned(), |n| format!("material {n}"));
         let pbr = material.pbr_metallic_roughness();
@@ -550,7 +552,33 @@ impl Cook<'_> {
             self.index.finishes.push(Finish { material: at, ..finish });
         }
         self.file.materials.entry(material.index()).or_default().push((change, at));
+        self.surface(material, at);
         Ok(at)
+    }
+
+    /// Keep for an editor that the piece being cooked has `material`, which
+    /// is the index's number `at`, and what its file says of it.
+    fn surface(&mut self, material: &gltf::Material<'_>, at: u32) {
+        let (Some(placing), Some(name)) = (&self.placing, material.name()) else { return };
+        let piece = &placing.piece.name;
+        let mut said = self.surfaces.all.iter().rev().take_while(|one| one.piece == *piece);
+        if said.any(|one| one.at == at && one.material == name) {
+            return;
+        }
+        let pbr = material.pbr_metallic_roughness();
+        let kept = |x: f32| x.is_finite().then(|| x.clamp(0.0, 1.0));
+        let colour = |[r, g, b]: [f32; 3]| Some([kept(r)?, kept(g)?, kept(b)?]);
+        let [r, g, b, a] = pbr.base_color_factor();
+        let staged = material.extras().as_ref().and_then(|raw| serde_json::from_str::<MaterialExtras>(raw.get()).ok()?.ludus);
+        let file = Change {
+            colour: colour([r, g, b]),
+            metallic: kept(pbr.metallic_factor()),
+            roughness: kept(pbr.roughness_factor()),
+            emissive: colour(material.emissive_factor()),
+            opacity: if material.alpha_mode() == gltf::material::AlphaMode::Opaque { None } else { kept(a) },
+            own: staged.map(|staged| staged.own),
+        };
+        self.surfaces.tell(Surface { piece: piece.clone(), material: name.to_owned(), at, file });
     }
 
     /// Cook one primitive. Returns its geometry's place in the index, and
@@ -1227,6 +1255,7 @@ impl<'a> Cook<'a> {
             geometry_bytes: 0,
             texture_bytes: 0,
             notes: Vec::new(),
+            surfaces: Surfaces::default(),
         }
     }
 
@@ -1239,6 +1268,11 @@ impl<'a> Cook<'a> {
         let encoded = self.index.encode().map_err(|e| Error(format!("scene index: {e}")))?;
         let path = self.out.join("scene.ludus");
         fs::write(&path, encoded).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        if !self.surfaces.all.is_empty() {
+            let path = self.out.join(SURFACES);
+            let text = self.surfaces.write().map_err(|e| Error(e.to_string()))?;
+            fs::write(&path, text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        }
         Ok(Report {
             index: self.index,
             geometry_bytes: self.geometry_bytes,
