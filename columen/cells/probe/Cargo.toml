@@ -18,6 +18,12 @@ path = "src/stand_in.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "columen-free"
+path = "src/free.rs"
+test = false
+bench = false
+
 # As the runtime's.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

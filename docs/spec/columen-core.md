@@ -1789,6 +1789,33 @@ only once it is posted, never for its own core, and for the IOMMU only where it 
 walks, wherever such an object is held by one record alone, the core is taken out of those the record waits for, and the
 sweep must say so; each of the four comes about.
 
+## 4z. Programs that run freely (2026-12-29)
+
+A walk that chooses a call and then looks for somebody to make it reaches only the states its author thought of asking for. Here programs run,
+and a program picks its next trap from its own state. There are two of these, one beside the model and one on the machine.
+
+**Beside the model** (`columen/lockstep/tests/lockstep/free.rs`). Three cores run programs. A maker builds a cell from memory of its own in 31
+steps, lets it run, and takes the memory back with one revoke, most often while another core runs the cell or a server runs on its time; then
+it builds the next one from the same memory. A server answers calls and is the cell's supervisor: it stops it, starts it, reads its registers and deletes it.
+A client calls with deadlines. The cell calls, serves, makes and unmakes objects of its own, faults, and makes another system's calls. Every program errs now and
+then. Between any two entries processors read memory, interrupts come late, and timers fire; budgets are small in two worlds of three. The model
+makes every step too, and the sweep (§4w) looks at everything after each.
+
+**On the machine** (`scripts/columen-cells-free.sh`). Five cells of one program (`columen/cells/probe/src/free.rs`) run on three cores under the root task
+(`columen/cells/root/src/free.rs`), on the kernel that sweeps its whole state every 64th entry. A cell makes any method the runtime has, on what it has or on
+what it has not; it gives and takes capabilities; a second thread of its own serves the others on their time. The root task answers, stops and moves cells, gives them
+other budgets, takes shared objects from all of them, and takes cells down and builds them again. What is asked: no sweep finds a fault, the machine never stops, every
+cell can be taken down whatever it did, and no slot or grant of it is left. There is no model beside it. What it has instead is the real entry code, address
+translation, timers and interrupts, and cores that run at the same moment.
+
+The machine's half found C-FW-2 on its first day: a program could stop the machine by a jump into the kernel's half. It runs on the kernel without the sweep too
+(`COLUMEN_FREE_KERNEL=test-cells`): a sweep takes 30 to 50 ms on the software machine, in which nobody else is in the kernel, and without it the same programs
+do some ten times as much in the same time. Three minutes with the sweep (software machine, 29 December 2026): 831 cells begun and all of them ended, 23,953 traps of
+theirs told of, 27 of 45 methods answered, 6,118 sweeps, all whole. Of three faults planted in the kernel two were seen by the sweep within 40 s (time taken back that stays bound; a revoke that does
+not tell the core that runs what it took); a stop that goes by a record already answered was not, it changes no state the sweep judges, and the walk beside the model finds it.
+
+**What neither does:** devices and DMA; priorities chosen by a program; a second SchedContext.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

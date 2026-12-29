@@ -97,7 +97,7 @@ whole directory of the crate, tests included:
 
 **Unsafe in `columen/cells/rt`: 59** lines (2 of them in its tests; 2 are `hold` and `held`, which put a word into one vector register and read it for a boot check: a program for that target is built without those registers, so only the kernel's switches could change it in between).
 **Unsafe in `columen/cells/root`: 8** lines.
-**Unsafe in `columen/cells/probe`: 2** lines.
+**Unsafe in `columen/cells/probe`: 4** lines (2 of them in the program that does as it likes, `src/free.rs`: a word touched at an address where nothing of the program is, and the way into the kernel for its second thread).
 
 Of the architecture crate's, eight came with more processors (step H4; two of them are `Io::halt`, for a core that stops where it has only the ports, and `Io::read_word`, which reads the power management timer's count): `lock.rs`
 shares a value between cores (`unsafe impl Sync`) and makes a reference to it from

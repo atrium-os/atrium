@@ -2323,9 +2323,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     // lent: the thread that ran on it runs on this
                     // core, where the lender's deadline is kept, and
                     // the core stops running it there and then
-                    // (kernel spec §6.2, review finding C-L-1).
+                    // (kernel spec §6.2, review finding C-L-1). So does
+                    // a thread whose top table was taken, as at a call
+                    // of its own (C-FW-3).
+                    let reload = self.rules.reload_roots;
                     let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
-                    if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                    if run.is_some_and(|r| {
+                        !Self::runs(&self.caps, r) || (reload && !Self::rooted(&self.caps, r))
+                    }) {
                         *run = None;
                     }
                 }
@@ -2357,8 +2362,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // The time the core ran on: whoever has it at the end of the
         // step goes on with the core's turn (kernel spec §8.3), but
         // for a thread that gave its turn up or whose budget ended.
+        let yields = matches!(step, JoinStep::Yield { .. }) && outcome == JoinOutcome::Stepped;
         let mut turn = core
-            .filter(|_| !matches!(step, JoinStep::Yield { .. }))
+            .filter(|_| !yields)
             .and_then(|c| ran.get(c).copied().flatten()?.sched);
         if let Some(core) = core.filter(|c| entered && (!self.is_waiting(*c) || stood_down(*c))) {
             let counting = self.counting.get(core).copied().flatten();
@@ -2768,10 +2774,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if core >= K || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
                 }
-                match self.running.get_mut(core).and_then(Option::take) {
-                    Some(_) => Ok(JoinOutcome::Stepped),
-                    None => Err(JoinError::NotEnabled),
-                }
+                let run = self.running.get_mut(core).and_then(Option::take);
+                let r = run.ok_or(JoinError::NotEnabled)?;
+                // A thread that was stopped yielded nothing, as it
+                // made no call: it goes from the core for having been
+                // stopped, its turn still its own, and yields when it
+                // next runs (review finding C-FW-1).
+                let stopped = !Self::runs(&self.caps, r)
+                    || (self.rules.reload_roots && !Self::rooted(&self.caps, r));
+                Ok(if stopped {
+                    JoinOutcome::Fault
+                } else {
+                    JoinOutcome::Stepped
+                })
             }
             JoinStep::Touch { core, slot } => {
                 if core >= K || self.is_waiting(core) {

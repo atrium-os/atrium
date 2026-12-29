@@ -505,6 +505,11 @@ mod test {
         "mov r10, -1",
         "call qword ptr [rsp]",
         "jmp 2b",
+        // Where a thread goes on that is to jump to an address no
+        // page of a program can be at.
+        ".global columen_test_jumps",
+        "columen_test_jumps:",
+        "jmp rax",
     );
     // A program of another system, for an address space of its own:
     // it makes two system calls by numbers of that system, the second
@@ -591,6 +596,7 @@ mod test {
         fn columen_test_times_out();
         fn columen_test_serves();
         fn columen_test_faults();
+        fn columen_test_jumps();
         fn columen_test_ints();
         fn columen_test_foreign();
         fn columen_test_foreign_back();
@@ -3056,6 +3062,40 @@ mod test {
                         "called-by-and-for-whom",
                         numbered == 0 && asked == 0 && whom == [BADGE, NUMBER, 0],
                         [asked, whom[0], whom[1]],
+                    );
+                    // The thread, held at its fault, is sent to jump
+                    // into the kernel's half. It faults there, with
+                    // its next instruction at that address, and is
+                    // answered: it makes the same fault again, and
+                    // the machine goes on (review finding C-FW-2).
+                    // Then it is put back where it was.
+                    const THERE: u64 = 0xffff_8000_0000_1234;
+                    let moves_to = |rax: u64, instruction: u64| {
+                        write(image(0), rax);
+                        write(image(16), instruction);
+                        kernel.method(thread, Method::ThreadWriteRegisters)
+                    };
+                    let got = kernel.method(thread, Method::ThreadReadRegisters);
+                    let was = [read(image(0)), read(image(16))];
+                    let sent = moves_to(THERE, begins_at(columen_test_jumps));
+                    let jumped = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let again = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let [rax, instruction] = was;
+                    let back = kernel.method(thread, Method::ThreadReadRegisters)
+                        | moves_to(rax, instruction) << 8;
+                    let home = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                    let there = |heard: [u64; 8], count: u64| {
+                        heard == [0, BADGE, kind(Fault::Page), THERE, THERE, 0b101, 14, count]
+                    };
+                    result(
+                        kernel,
+                        "fault-in-the-kernels-half-made-again",
+                        [got, sent, back] == [0; 3]
+                            && there(jumped, 5)
+                            && there(again, 6)
+                            && home[1..4] == [BADGE, kind(Fault::UndefinedInstruction), second[3]]
+                            && home[7] == 7,
+                        [jumped[3], again[0], again[7]],
                     );
                 }
                 // The handler moves the thread on (kernel spec

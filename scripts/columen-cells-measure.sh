@@ -10,6 +10,10 @@
 #            build the root task that runs the loads instead
 #            (columen/cells/root/src/loads.rs), for
 #            scripts/columen-cells-loads.sh
+#        sh scripts/columen-cells-measure.sh build-free IMAGE
+#            build the root task that runs cells which do as they like
+#            (columen/cells/root/src/free.rs), on the kernel that checks
+#            its whole state, for scripts/columen-cells-free.sh
 #        sh scripts/columen-cells-measure.sh run IMAGE [BOOTS]
 #            boot it, one after the other (3), and say the numbers
 #   VAAHANA_BIN, VAAHANA_UEFI_X86   the emulator and its firmware
@@ -29,7 +33,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/columen-toolchain.sh"
 
 no() { echo "columen-cells-measure: $*" >&2; exit 1; }
-[ $# -ge 2 ] || no "build IMAGE, build-loads IMAGE, or run IMAGE [BOOTS]"
+[ $# -ge 2 ] || no "build IMAGE, build-loads IMAGE, build-free IMAGE, or run IMAGE [BOOTS]"
 case "$2" in /*) IMAGE="$2" ;; *) IMAGE="$PWD/$2" ;; esac
 
 build() { # what the root task is to do
@@ -39,7 +43,9 @@ build() { # what the root task is to do
     mkdir "$LOCK" 2>/dev/null || no "another run holds $LOCK (remove it if none runs)"
     RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-cells-measure.XXXXXX")"
     trap 'rm -rf "$RUN"; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
-    COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" --test-cells > "$RUN/image.log" 2>&1 \
+    KIND=test-cells
+    [ "$1" != free ] || KIND="${COLUMEN_FREE_KERNEL:-test-cells-sweep}"
+    COLUMEN_IMAGE_DIR="$CARGO_TARGET_DIR" sh "$ROOT/scripts/columen-image.sh" "--$KIND" > "$RUN/image.log" 2>&1 \
         || { cat "$RUN/image.log" >&2; no "the kernel's test image did not build"; }
     cd "$RUN"
     columen_toolchain || no "no toolchain"
@@ -53,6 +59,9 @@ build() { # what the root task is to do
     if [ "$1" = loads ]; then
         cells -p columen-loads --bin columen-loads
         cp "$BARE/columen-loads" "$RUN/started"
+    elif [ "$1" = free ]; then
+        cells -p columen-probe --bin columen-free
+        cp "$BARE/columen-free" "$RUN/started"
     else
         COLUMEN_STAND_IN=large cells -p columen-probe --bin columen-stand-in
         cp "$BARE/columen-stand-in" "$RUN/started"
@@ -64,7 +73,7 @@ build() { # what the root task is to do
     COLUMEN_CELL_PROBE="$RUN/started" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader" \
         COLUMEN_CELL_SCHEDULER="$RUN/scheduler" cells -p columen-root-task --features "$1"
     cp "$BARE/columen-root-task" "$RUN/root"
-    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$CARGO_TARGET_DIR/columen-kernel-test-cells.inside" COLUMEN_ROOT="$RUN/root" \
+    RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$CARGO_TARGET_DIR/columen-kernel-$KIND.inside" COLUMEN_ROOT="$RUN/root" \
         cargo build --quiet --release --manifest-path "$ROOT/columen/image/Cargo.toml" \
         -p columen-image-boot-x86_64 --target x86_64-unknown-uefi
     cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/columen-boot.efi" "$IMAGE"
@@ -115,6 +124,7 @@ EOF
 case "$1" in
     build) build measure ;;
     build-loads) build loads ;;
+    build-free) build free ;;
     run) run "${3:-3}" ;;
-    *) no "build IMAGE, build-loads IMAGE, or run IMAGE [BOOTS]" ;;
+    *) no "build IMAGE, build-loads IMAGE, build-free IMAGE, or run IMAGE [BOOTS]" ;;
 esac
