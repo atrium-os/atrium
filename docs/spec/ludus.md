@@ -4016,7 +4016,9 @@ Artifex, the ball is seen where the game has let it fall, and with `push` made
 negative in the panel the up arrow brings the ball nearer. The display of
 that check gives every client a renderer of its own, as an installed system does:
 without that, the game's picture was drawn in Artifex's window (§9.32, *Slot
-numbers are one client's*).
+numbers are one client's*). The first run so found that such a system showed no
+scene at all: a renderer was not told when its hidden window was bound into a slot
+(fixed in the compositor, [fresco-f4-split.md](fresco-f4-split.md)).
 
 **Left out.** Only values are sent: a changed place, body, light or material is in
 the game after the next Run. Things the game makes itself, and those it takes
