@@ -428,6 +428,7 @@ fn plan() -> &'static Plan {
         slot_bits: 5,
         stack_bits: 14,
         account: true,
+        memory: false,
         time: shared,
         asks: Manifest {
             window: true,
@@ -442,6 +443,7 @@ fn plan() -> &'static Plan {
         time: reserve,
         asks: Manifest::default(),
         account: false,
+        memory: true,
         ..app
     };
     let entries = [
@@ -712,6 +714,8 @@ impl Bench {
         for _ in 0..5_000 {
             let until = self.step();
             if until != NO_WAIT {
+                let early = self.supervisor.rows.iter().any(|row| row.early);
+                assert!(!early || until != FOREVER, "it never ends that time");
                 return until;
             }
         }
@@ -755,8 +759,14 @@ impl Bench {
         for cell in self.cells() {
             if matches!(self.supervisor.rows[cell.n].stage, Stage::Waiting(_)) {
                 let epoch = self.supervisor.rows[cell.n].epoch;
+                let whole = self.world.trouble.get().is_none();
                 let said = self.says(cell.n, Said::Call(READY, 0, 0));
-                assert_eq!(said, Do::Answer(HEARD, epoch));
+                // Only one that has a reserve needs others for it: if
+                // it can't have that, it is started once more.
+                let entry = &self.plan.entries()[cell.n];
+                if whole || entry.time.class != Class::Reserve || said != Do::Hold {
+                    assert_eq!(said, Do::Answer(HEARD, epoch));
+                }
             }
         }
     }
@@ -811,7 +821,10 @@ impl Bench {
     }
 
     fn badge(&self, n: usize, number: u64) -> u64 {
-        Asker::of_cell(number, self.plan.entries()[n].asks).badge()
+        // One that has a reserve has one time by it while it starts.
+        let mut asks = self.plan.entries()[n].asks;
+        asks.most = asks.most.max(1);
+        Asker::of_cell(number, asks).badge()
     }
 
     /// The cell asks for a time of its own.
@@ -910,19 +923,25 @@ impl Bench {
             assert!(has || down || cut, "{} has lost {}", entry.name, uses.name);
             assert!(!has || due || !(down || cut), "it has {} still", uses.name);
         }
-        let own = usize::from(entry.account);
+        let own = usize::from(entry.account) + usize::from(entry.memory);
         assert_eq!(slots.len(), own, "{slots:?}");
 
         let objects = self.small.objects.borrow();
         let thread = &objects[&cell.thread].thread;
         let (time, reserve) = (thread.time, thread.reserve);
-        let is_reserve = entry.time.class == Class::Reserve;
+        // Until it is ready it has a time to run on instead.
+        let is_ready = matches!(row.stage, Stage::Ready);
+        let is_reserve = entry.time.class == Class::Reserve && is_ready;
         assert_eq!(
             (time.is_none(), reserve.is_some()),
             (is_reserve, is_reserve)
         );
         let time = objects[&time.or(reserve).unwrap()].time;
         assert_ne!(time.budget, 0);
+        if entry.time.class == Class::Reserve && entry.asks.most == 0 && !row.early {
+            let has = self.world.times(self.badge(cell.n, cell.number));
+            assert_eq!(has, u64::from(!is_ready), "the time of its start");
+        }
         // At most one receives.
         let caps = self.small.caps.borrow();
         let receives = caps.iter().filter(|(p, c)| {
@@ -1002,6 +1021,7 @@ fn everybody_gets_what_the_plan_says() {
         its.cloned().collect()
     };
     use loader::calls::{BEGIN, GIVE, START};
+    // 700 milliseconds are 10.7 times 2^16 counts.
     let service = u64::from(Given::Service.raw());
     let app = b.plan.entries()[0].file.len() as u64;
     assert_eq!(
@@ -1009,8 +1029,8 @@ fn everybody_gets_what_the_plan_says() {
         [
             (BEGIN, vec![1, app, 4, 5, 14, 1]),
             (GIVE, vec![1, service, 0]),
-            (GIVE, vec![1, service, 700 << 32 | 1]),
-            (GIVE, vec![1, service, 700 << 32 | 2]),
+            (GIVE, vec![1, service, 11 << 32 | 1]),
+            (GIVE, vec![1, service, 11 << 32 | 2]),
             (START, vec![1, 0]),
         ]
     );
@@ -1020,8 +1040,9 @@ fn everybody_gets_what_the_plan_says() {
         of(4),
         [
             (BEGIN, vec![4, store, 4, 5, 14, 0]),
+            (GIVE, vec![4, u64::from(Given::Memory.raw()), 0]),
             (GIVE, vec![4, u64::from(Given::Serves.raw()), takes]),
-            (START, vec![4, 1]),
+            (START, vec![4, 0]),
         ]
     );
     drop(asked);
@@ -1040,7 +1061,8 @@ fn whoever_stops_is_there_again() {
     for slot in 1..32 {
         b.hand_on(before, slot);
     }
-    assert_eq!(b.handed.len(), 2);
+    // Where it receives, its way back, its memory.
+    assert_eq!(b.handed.len(), 3);
     let at = b.now();
     assert_eq!(b.fault(STORE, None), Do::Hold);
     b.all_up();
@@ -1139,7 +1161,7 @@ fn who_is_never_ready_has_failed() {
     b.world.now.set(until);
     b.settle();
     assert_ne!(b.cell(0), Some(first));
-    assert_eq!(b.supervisor.rows[0].failures.since(b.now(), HZ), 1);
+    assert_eq!(b.supervisor.rows[0].failures.0.since(b.now(), HZ), 1);
     b.all_up();
     b.down();
 }
@@ -1236,7 +1258,7 @@ fn who_makes_a_service_stop_is_cut_off() {
         slots.filter(|c| b.world.names.contains(&c.object)).count()
     };
     assert_eq!((count(&b, app), count(&b, honest)), (0, 1));
-    assert_eq!(b.supervisor.rows[STORE].failures, Times::NONE);
+    assert_eq!(b.supervisor.rows[STORE].failures, Failures::NONE);
     // Started again it has them.
     b.fault(0, None);
     b.all_up();
@@ -1311,7 +1333,7 @@ fn who_harms_in_others_names_is_cut_off() {
     b.fault_by(STORE, honest, honest);
     b.all_up();
     assert!(!cut(&b).contains(&honest));
-    assert_eq!(b.supervisor.rows[STORE].failures, Times::NONE);
+    assert_eq!(b.supervisor.rows[STORE].failures, Failures::NONE);
     b.down();
 }
 
@@ -1454,7 +1476,7 @@ fn a_full_machine_is_nobodys_failure() {
     let up: Vec<usize> = b.cells().iter().map(|c| c.n).collect();
     let apps = [0, 1].iter().all(|n| up.contains(n));
     assert!(up.len() < 5 && apps, "{up:?}");
-    let none = |r: &Row| r.failures == Times::NONE;
+    let none = |r: &Row| r.failures == Failures::NONE;
     assert!(b.supervisor.rows.iter().all(none));
     for name in [90, 91] {
         assert!(b.schedule(0, scheduler::calls::END, &[name]));
@@ -1599,7 +1621,8 @@ fn random(seed: u64) {
                 let label = small.random(4) as u16;
                 b.say(cell.thread, cell.number, Said::Call(label, 0, 0));
             }
-            (79..84, Some(cell)) => {
+            // One with a reserve and no more has no way there.
+            (79..84, Some(cell)) if b.plan.entries()[cell.n].asks.most > 0 => {
                 b.asks(cell, small.random(8));
             }
             (84..90, Some(cell)) => {

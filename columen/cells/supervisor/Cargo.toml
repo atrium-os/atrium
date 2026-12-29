@@ -6,6 +6,17 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "columen-supervisor"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# In place of the system's plan, that of the boot test, which is made of
+# cells of the tests' own. Never in a system to run.
+trial = []
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

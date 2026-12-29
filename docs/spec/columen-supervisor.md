@@ -1,13 +1,13 @@
 # The supervisor cell
 
-The next of the service cells of [columen-cells.md](columen-cells.md) §9, after the scheduler. A design note (2026-12-29), for review;
-nothing is built. Its base is the accepted system design ([atrium-microkernel-system.md](atrium-microkernel-system.md) §2, §3, §9).
+The next of the service cells of [columen-cells.md](columen-cells.md) §9, after the scheduler. A design note (2026-12-29), reviewed;
+built as far as §14 says. Its base is the accepted system design ([atrium-microkernel-system.md](atrium-microkernel-system.md) §2, §3, §9).
 
 ## 1. What it is
 
 The cell that starts every service and app, decides what each may reach, hears when one stops, and starts it again. It is what `jaild` and
 `portcullisd` are today. Until now the root task did this by hand for its checks. With the supervisor the root task starts four cells
-(memory manager, loader, scheduler, supervisor) and then only waits.
+(memory manager, loader, scheduler, supervisor) and then waits, and starts the last of them again when it stops (§5b).
 
 Several things that are built wait for it: whoever says `End` for an asker that is gone (loader §8c), the badges that say what an app may
 ask of the scheduler (scheduler §24), and the restarts that the system design promises (§9.1).
@@ -19,7 +19,7 @@ instance of an app, a person who is told, updates.
 
 | capability | rights | for |
 |---|---|---|
-| its account with the memory manager | as every cell that has one | its own objects |
+| a chunk of memory for objects | as any cell whose entry says so | its Reply objects |
 | the endpoints of the services, one for each name in the plan | a copy with the owner's right | to hand them out and to take them back. They are made by the root task in an account of its own, so they outlive the supervisor too, and the root task can take the supervisor's copies away when it is replaced |
 | the loader's endpoint | an asker's way of its own number | the cells. It reaches those it began and no others |
 | the scheduler's endpoint, without a badge | call, and mint | a badge for each cell with what its entry allows, and no more |
@@ -40,7 +40,7 @@ What there is to start is a table that is built in, the **plan**: one entry for 
 |---|---|
 | name, file | the file's bytes are in the supervisor's own program, as read-only data. The loader has their hashes on its list, and the supervisor's own |
 | account's limit, sizes of its CNode and stack | as `Begin` wants them |
-| time | a reserve (a passive server) or a class, with budget and period; and what its scheduler badge allows (window, parts for deadlines, how many times) |
+| time | a reserve (a passive server; it starts on a shared time all the same, §4) or a class, with budget and period; and what its scheduler badge allows (window, parts for deadlines, how many times) |
 | serves | the names of the endpoints it receives on. In this form one at most, as cells have one thread. With each: which kinds of capability it takes with a message, and how many (none has to be written too), and the deadline its clients call it with |
 | uses | the names it may call, each with the number it knows it by |
 | when it stops | start again, or leave it |
@@ -59,6 +59,7 @@ What there is to start is a table that is built in, the **plan**: one entry for 
    entry in front, of its way to the scheduler (44 bits, which at a thousand starts a second last 500 years).
 3. The time from the scheduler, then `Begin`, `File` until all is there, `Give` for each endpoint, `Start`, `Step`. Then its copy of the time is deleted, if the cell keeps its own way.
 4. A server says `Ready` once. One that has not within its patience has failed.
+5. **A passive server starts on a shared time of its own**, asked for by its instance's badge, and gets its reserve in place of that when it says `Ready`; then the shared one is ended. On its reserve alone it could not call a server that has used up its own: nothing is lent from a reserve, and the call fails with `NotConfigured`. So two passive servers could not say a word to each other at their start; and a start would take as long as the reserve is small. **The rule that stays:** once ready, a passive server calls another only at work for a client, whose time it then runs on and lends further. One that has work of its own is no passive server and gets a class.
 
 A server gets the receive right on its endpoint and not the owner's, so it cannot mint clients of its own or end the endpoint. A client gets call and grant with the badge. For each name a cell uses the supervisor keeps a copy with that badge, and the cell's comes from that one: so it can
 take one client's way to one service back (§5a), which costs it a slot for each.
@@ -68,7 +69,7 @@ take one client's way to one service back (§5a), which costs it a slot for each
 A cell has stopped when its fault comes, when it says that it is done, when it is not ready in time, or when it says anything else (§6). Then:
 
 1. Its instance is marked dead. From here nothing it said counts.
-2. `End` at the loader until nought is left: its thread, memory and Reply objects go. **A caller whose request was being done is let go** by the end of the Reply object with `Cancelled`; callers in the queue stay there and are served by the next
+2. `End` at the loader until nought is left: its thread, memory and Reply objects go. **A caller whose request was being done is let go** by the end of the Reply object with `PeerGone`; callers in the queue stay there and are served by the next
    instance, or leave by the deadline that every call to a service has.
    No new instance is given the endpoint before this is done: there is never a second receiver.
 3. Its times at the scheduler end, those it asked for itself too.
@@ -91,13 +92,14 @@ From the review (C-SV-1, Medium-High): a client that sends the request that kill
 - **At the third within a minute that client is cut off:** its ways to every name from which the plan's uses lead to the service that stopped are revoked. It gets errors and lives on; it has them again when it is started again, and that counts as a new start for its own backing off. The service is started again at once and the fault does not count for it.
 - **Every cut-off is written down with its chain** (who, through which names, which service), and can be read by whoever manages: an honest A whose ordinary request meets a fault of X's is cut off too, and a pattern over several clients is how that shows.
 - When X calls Y on time of its own, X is both. That is right: X chose to make the call.
+- **A fault after the answer is the service's own.** The kernel says whether the last call it took was answered already; then neither the caller nor whom it was for is blamed (reviewer, 2026-12-29).
 - A fault with nobody to blame counts for the service, as in §5. That is also what is left of the finding: a request that does its harm only after the answer, or one from many clients of whom each does it twice. Then the service is failed, which is the honest state of a service that cannot be kept up. The bound is three for each of the plan's clients of that service, the third being the one after which it is cut off (`Plan::harm`). So a cell that an app starts for itself gets no service's name but through the plan.
 
 ## 5b. What is lost
 
 **What is not kept:** a new instance starts with nothing. State that must survive (system §9.1) needs memory that belongs to somebody else, and is for the first service that has any.
 
-**When the supervisor itself stops.** The root task hears of it, starts it again with the same badge at the loader, and up to a limit as in §5. The new one asks the loader and the scheduler to end what its number still has, and starts the plan from the
+**When the supervisor itself stops.** The root task hears of it, starts it again with the same badge at the loader, and up to a limit as in §5: after the sixth stop within a minute the machine stops, as it does without a scheduler. The new one asks the loader and the scheduler to end what its number still has, and starts the plan from the
 beginning. So every cell above it restarts, on the same endpoints. The system design wants running cells to run on (§9.2). That needs the supervisor's rows outside of it as well, and is a step of its own after this one works; it is written here so that nobody takes the first form for the promised one.
 
 If one of the three below it stops, the machine stops, as today.
@@ -140,7 +142,7 @@ rule of system §3: marked dead *before* the capabilities go. **It comes with th
   step. After each: every cell holds what its entry names and nothing else, slot by slot; no two instances had one number; at most one receiver on an endpoint, looked at in the moment of `Give`; after the end of all, the books of the three are as they were.
 - **The plan's check** against plans with each fault: a circle, a name twice, a name nobody serves, too much of a core.
 - **The backing off** against a clock of the test's own.
-- **On a boot,** with the probe as service and clients: the clients are started first and are served; the server is made to fault while it has a request, the one caller gets `Cancelled`, the one in the queue is served by the next instance, with a new epoch; a server that faults always is failed after the sixth time and its clients get an error;
+- **On a boot,** with the probe as service and clients: the clients are started first and are served; the server is made to fault while it has a request, the one caller gets `PeerGone`, the one in the queue is served by the next instance, with a new epoch; a server that faults always is failed after the sixth time and its clients get an error;
   a client that always sends the killing request is cut off and gets an error, while an honest one beside it is served all the time;
   a cell that calls the supervisor without a pause is ended, and another is started again meanwhile; a cell that kept a time of its own leaves none behind; the supervisor is made to fault and everything is there again.
 - Faults planted for each, beside an unchanged copy that must pass.
@@ -186,3 +188,21 @@ Added for step 2: `LEAVE` with two words ends the times of all askers with a num
 
 40 tests: seven of the plan's check, one of them against the scheduler's own rule for every class and many words; the others with the real loader, memory manager and scheduler over the small kernel, where after every step each cell that runs is held against the plan, slot by slot. Each of the supervisor's traps fails once and each answer is lost once, at a start and at a restart;
 a second supervisor takes over in the middle of a start; and 40 random runs in which cells say, fault, ask for times and hand on what they like. 41 planted faults: 39 found at once, two only after a test each was written (an end that takes the loader several calls; no room for a time). Found by the tests in the code itself: a supervisor that never rested once a name was taken from a cell that had not said that it is ready.
+
+## 14. Step 3 as built (2026-12-29)
+
+- **The program** (`supervisor/src/main.rs`) has its plan built in: `system.rs`, empty until there is a service, or `trial_plan.rs` with the feature `trial`, which only the boot test builds. Its file for the test is stripped, as the loader copies all of it.
+- **Its start** (`root/src/supervisor.rs`): the root task starts it from its own image, like the other three, and not through the loader. It makes the sixteen names' endpoints and the supervisor's own from its own memory, so they outlive it, and asks the scheduler for its time, 2 ms in 20. It keeps that time, and binds the next supervisor to it. Each start gets a **generation**, from which its count of starts begins (2^24 starts each), so no number comes twice.
+- **The runtime** reads what the start record says of a service: `Serving` (the endpoint, and the filter to set before the first receive) and `Service` (the way, and how long to wait). The patience is there in units of 2^16 counts, not in milliseconds: a cell has no rate to work those out with.
+- **`memory` in an entry:** who receives needs a Reply object, and so a chunk of its account's memory to make it from.
+- **The loader's `RETIME`** has a second word, whether the new time is a reserve: that is how a passive server gets its reserve (§4). A start whose reserve could not be put in place has failed, as any start.
+- **Until it is ready** an instance's shared time counts among those its entry lets it have: one that may have one can ask for it after its start.
+
+On a boot, fifteen checks, with eight cells of one program (`columen-trial`), a witness among them that is told what each saw: whoever asks without a pause is served by three instances one after the other, with no error; whoever makes the service stop is let go with `PeerGone`, twice; one that stops each time is started six times and then whoever hopes for it has an error; one that says too much is ended, six times;
+one that holds a second time of its own gets no third and leaves none; then the supervisor is made to fault, is started again, and all of it once more with new numbers; at the end the scheduler has as many times free as before.
+
+On the host 41 tests of the supervisor, with the loader's, the runtime's and the plan's for what is new. 22 planted faults for this step, all found, two of them only after a check was added (a shared time that is never ended after the start; a service's number of which only the low bits were compared). One more, without the delete of the shared time's slot, changed nothing, since `LEAVE` has emptied it: that delete is gone.
+
+**What it takes on a slow machine:** in software the supervisor makes about one step in each of its periods, so a restart takes some seconds there. The clients of the test wait 15 s. To be measured under KVM, with whether 2 ms in 20 is enough.
+
+**Not yet:** whose fault it was (the kernel's four words and a loader call to read them for a held cell), so today every fault counts for the service; the calls to manage (step 4).

@@ -73,7 +73,13 @@ pub struct Entry {
     pub stack_bits: u8,
     /// Whether it gets a way to its account.
     pub account: bool,
-    /// What it runs on from the start.
+    /// Whether it gets a chunk of its account's memory for kernel objects
+    /// of its own. Who receives needs one, for the Reply object.
+    pub memory: bool,
+    /// What it runs on. If that is a reserve it has a shared time as well
+    /// from its start until it is ready: on a reserve it could not call
+    /// others that have no more themselves (kernel spec §6.2e), and its
+    /// start would be as slow as the reserve is small.
     pub time: Time,
     /// What it may ask the scheduler for, that time included unless it
     /// is a reserve. With room for no more than that it gets no way
@@ -99,7 +105,7 @@ pub struct Machine {
 /// What is wrong with a plan, and with which of its entries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Wrong {
-    /// More than [`MOST_ENTRIES`], or none.
+    /// More than [`MOST_ENTRIES`].
     Entries,
     /// More than [`MOST_CORES`], or none.
     Cores,
@@ -118,6 +124,8 @@ pub enum Wrong {
     Number(usize),
     /// It would wait for itself in the end.
     Circle(usize),
+    /// It is to receive, and has no memory for what that takes.
+    Memory(usize),
     /// Its clients would not wait for an answer.
     Patience(usize),
     /// No core has room for its time.
@@ -147,7 +155,7 @@ impl Plan {
     /// # Errors
     /// What is wrong with it. To be asked in a `const`.
     pub const fn new(entries: &'static [Entry], machine: &Machine) -> Result<Plan, Wrong> {
-        if entries.is_empty() || entries.len() > MOST_ENTRIES {
+        if entries.len() > MOST_ENTRIES {
             return Err(Wrong::Entries);
         }
         let mut plan = Plan {
@@ -201,6 +209,9 @@ impl Plan {
     const fn names(&mut self, n: usize) -> Result<(), Wrong> {
         let entry = &self.entries[n];
         if let Some(serves) = &entry.serves {
+            if !entry.memory {
+                return Err(Wrong::Memory(n));
+            }
             if serves.patience == 0 {
                 return Err(Wrong::Patience(n));
             }
@@ -374,7 +385,10 @@ impl Entry {
 
     /// How many things are given to it, its account not counted.
     const fn gives(&self) -> usize {
-        self.uses.len() + self.serves.is_some() as usize + self.has_scheduler() as usize
+        self.uses.len()
+            + self.serves.is_some() as usize
+            + self.memory as usize
+            + self.has_scheduler() as usize
     }
 
     /// The parts of a core that its time is, or nothing if the scheduler

@@ -1,0 +1,49 @@
+//! What the cells of the boot test say to each other. They are started
+//! by a supervisor whose plan is theirs (`src/trial_plan.rs`), and one
+//! of them, the witness, is told how it went by the others and tells
+//! the root task's tour. Never in a system to run.
+
+/// A cell knows the witness by this number and, added to it, which of
+/// the cells it is itself.
+pub const WITNESS: u32 = 0x100;
+/// Asks the store for ever.
+pub const ASKS: u32 = 0;
+/// Makes the store stop, so many times, and is done.
+pub const BREAKS: u32 = 1;
+/// How many.
+pub const BROKEN: u64 = 2;
+/// The service.
+pub const STORE: u32 = 2;
+/// Another, which stops each time it is started.
+pub const NEVER: u32 = 3;
+/// Asks that one until there is nobody to ask.
+pub const HOPES: u32 = 4;
+/// Says that it is ready twice.
+pub const LOUD: u32 = 5;
+/// Asks for a time of its own, and is done.
+pub const HOLDS: u32 = 6;
+/// How many there are.
+pub const ROLES: usize = 7;
+
+/// How long each waits for an answer at most, in milliseconds: longer
+/// than a service takes to be there again on a slow machine.
+pub const PATIENCE: u32 = 15_000;
+/// How many slices of 2 milliseconds that is.
+pub const PATIENCE_SLICES: u64 = 7_500;
+
+/// The numbers a cell knows the services by.
+pub const TO_STORE: u32 = 1;
+/// See [`TO_STORE`].
+pub const TO_NEVER: u32 = 2;
+
+/// To a service. The answer: its epoch.
+pub const ASK: u16 = 1;
+/// To a service: that it stop. There is no answer.
+pub const STOP: u16 = 2;
+
+/// To the witness: who tells it, and four words. They are in place of
+/// what that one told it before.
+pub const TELL: u16 = 1;
+/// To the witness. Word: who. Answer: the number of the instance that
+/// told it last, how often it was told, and the four words.
+pub const LOOK: u16 = 2;

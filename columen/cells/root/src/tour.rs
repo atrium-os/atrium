@@ -100,13 +100,13 @@ impl<G: Gate> Gate for Noted<G> {
 }
 
 /// How each check went, said as it is made.
-struct Said<'g, G: Gate> {
+pub(crate) struct Said<'g, G: Gate> {
     gate: &'g G,
     failed: u64,
 }
 
 impl<G: Gate> Said<'_, G> {
-    fn check(&mut self, name: &str, good: bool) {
+    pub(crate) fn check(&mut self, name: &str, good: bool) {
         let line = Line::new().text("root ").text(name);
         if good {
             line.text(" ok").say(self.gate);
@@ -118,7 +118,7 @@ impl<G: Gate> Said<'_, G> {
 
     /// A step that is to succeed; the reason it did not is said on a
     /// line before.
-    fn done<T>(&mut self, name: &str, result: Result<T, Error>) -> Option<T> {
+    pub(crate) fn done<T>(&mut self, name: &str, result: Result<T, Error>) -> Option<T> {
         if let Err(e) = &result {
             self.why(e);
         }
@@ -126,7 +126,7 @@ impl<G: Gate> Said<'_, G> {
         result.ok()
     }
 
-    fn why(&self, e: &Error) {
+    pub(crate) fn why(&self, e: &Error) {
         let (word, number) = match e {
             Error::Kernel(e) => ("kernel", u64::from(e.raw())),
             Error::Spent(e) => ("spent", u64::from(e.raw())),
@@ -1657,7 +1657,7 @@ fn giving<G: Gate>(
     // The cell stands still without a time: its asker gets it another.
     let given = ask_of(&it, &k, 1, Some(here));
     let time = Cap::at(bench.time);
-    let retimed = bench.loader.asker.retime(&k, LOADED, time, soon());
+    let retimed = bench.loader.asker.retime(&k, LOADED, (time, None), soon());
     let back = part(&k);
     parts(off, back, 0);
     said.check(
@@ -1769,6 +1769,10 @@ fn giving<G: Gate>(
             && late.is_ok_and(|(rounds, missed, _)| rounds == ROUNDS && missed > 0)
             && ended == Ok(()),
     );
+    if let Err(e) = crate::trial::run(root, said, &bench.loader, &it) {
+        said.why(&e);
+        said.check("supervisor", false);
+    }
     for core in 0..root.cores.count {
         let spent = it.interrupt_time(&k, core).unwrap_or(u64::MAX);
         let line = Line::new().text("root interrupts").hex(u64::from(core));
@@ -2104,10 +2108,12 @@ fn chosen<G: Gate>(
     let given = app.time(&k, shared, (slice, slice), Some(here), bench.time, soon());
     given.map_err(no_time)?;
     asker
-        .retime(&k, ONE, Cap::at(bench.time), soon())
+        .retime(&k, ONE, (Cap::at(bench.time), None), soon())
         .map_err(not)?;
     root.own.root.delete(&k, bench.time.index())?;
-    asker.retime(&k, OTHER, front_time, soon()).map_err(not)?;
+    asker
+        .retime(&k, OTHER, (front_time, None), soon())
+        .map_err(not)?;
     let alone = front_time.consumed(&k)?.pair;
     app.change(&k, 1, (slice, slice), soon()).map_err(no_time)?;
     let paired = front_time.consumed(&k)?.pair;
@@ -2680,9 +2686,9 @@ fn retimed_short<G: Gate>(
     // loader cannot take it away then, and says so.
     let asker = bench.loader.asker;
     let bound = Error::Kernel(Status::AlreadyMapped).word();
-    let kept = asker.retime(&k, LOADED, time, soon()) == Err(NoCell::Failed(bound));
+    let kept = asker.retime(&k, LOADED, (time, None), soon()) == Err(NoCell::Failed(bound));
     time.unbind(&k)?;
-    let again = asker.retime(&k, LOADED, time, soon());
+    let again = asker.retime(&k, LOADED, (time, None), soon());
     let state = asker.state(&k, soon());
     let ended = asker.end(&k, LOADED, &soon);
     root.own.root.revoke(&k, time.slot().index())?;

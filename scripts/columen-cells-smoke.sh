@@ -10,8 +10,10 @@
 #   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
 #                          root task from, for a planted fault; it
 #                          stands where its paths to ../abi hold
-#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (90; the
-#                          software machine takes 40 to 55)
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (240; the
+#                          software machine takes about 100)
+#   COLUMEN_CELLS_SWEPT_TIMEOUT  the same with the kernel that checks its
+#                          whole state (600)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
 #   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
 #                          time (1; nine before a push)
@@ -46,6 +48,8 @@ cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-
 goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front an-app-has-one-share
 who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
+supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell
+supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again no-number-twice all-it-started-is-ended
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
 half-a-cell-leaves-nothing
@@ -105,13 +109,24 @@ root_task() { # features, where to
 }
 RUSTFLAGS="-D warnings -C relocation-model=static" \
     cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
-    -p columen-probe -p columen-memory -p columen-scheduler --target x86_64-unknown-none >&2 \
+    -p columen-probe -p columen-memory -p columen-scheduler -p columen-supervisor --target x86_64-unknown-none >&2 \
     || gate_abort "the root task's cells did not build"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-probe" "$RUN/probe"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-memory" "$RUN/memory"
 cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-scheduler" "$RUN/scheduler"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-supervisor" "$RUN/supervisor"
+# Without its symbols: the trial starts it forty times, on a tenth of a
+# core of a machine that is itself a program.
+objcopy -S "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-trial" "$RUN/trial"
+# The supervisor whose plan is the trial's: cells of one file.
+COLUMEN_CELL_TRIAL="$RUN/trial" RUSTFLAGS="-D warnings -C relocation-model=static" \
+    cargo build --quiet --release --locked --manifest-path "$SOURCE/Cargo.toml" \
+    -p columen-supervisor --features trial --target x86_64-unknown-none >&2 \
+    || gate_abort "the supervisor of the trial did not build"
+cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-supervisor" "$RUN/supervisor-trial"
 # The loader with a list of the probe, and of the probe with its first
-# segment to be written and run (the byte the tour changes); and the
+# segment to be written and run (the byte the tour changes), and of the
+# trial; and the
 # loader to run, whose list is empty: there is no cell to load yet.
 cp "$RUN/probe" "$RUN/both"
 printf '\007' | dd of="$RUN/both" bs=1 seek=68 conv=notrunc 2>/dev/null
@@ -123,18 +138,18 @@ cells_loader() { # the files on its list, where to
     cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-loader" "$2"
 }
 cells_loader "" "$RUN/loader-empty"
-cells_loader "$RUN/probe:$RUN/both" "$RUN/loader"
+cells_loader "$RUN/probe:$RUN/both:$RUN/trial" "$RUN/loader"
 bytes_of() { od -An -v -tx1 "$1" | tr -d ' \n'; }
 listed() { # loader
     n=0
-    for file in probe both; do
+    for file in probe both trial; do
         bytes_of "$1" | grep -q "$(sha256sum "$RUN/$file" | cut -d' ' -f1)" && n=$((n + 1))
     done
     echo "$n"
 }
-check "the loader holds the hashes of its two files, and the one to run holds neither" 2,0 \
+check "the loader holds the hashes of its three files, and the one to run holds none" 3,0 \
     "$(listed "$RUN/loader"),$(listed "$RUN/loader-empty")"
-export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-empty" COLUMEN_CELL_SCHEDULER="$RUN/scheduler"
+export COLUMEN_CELL_PROBE="$RUN/probe" COLUMEN_CELL_MEMORY="$RUN/memory" COLUMEN_CELL_LOADER="$RUN/loader-empty" COLUMEN_CELL_SCHEDULER="$RUN/scheduler" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor"
 # The same root tasks with something in the memory manager's place that
 # is late, says nothing, or stops.
 for how in late silent stops; do
@@ -148,17 +163,18 @@ COLUMEN_CELL_MEMORY="$RUN/late" root_task "--features test-kernel" "$RUN/root-la
 COLUMEN_CELL_MEMORY="$RUN/silent" root_task "" "$RUN/root-silent"
 COLUMEN_CELL_MEMORY="$RUN/stops" root_task "" "$RUN/root-stops"
 root_task "" "$RUN/ordinary"
-COLUMEN_CELL_LOADER="$RUN/loader" root_task "--features test-kernel" "$RUN/test"
+COLUMEN_CELL_LOADER="$RUN/loader" COLUMEN_CELL_SUPERVISOR="$RUN/supervisor-trial" \
+    root_task "--features test-kernel" "$RUN/test"
 
 # The trap instruction is in the trap page and nowhere in a program;
 # the test kernel's trap number is in no root task to run.
 calls() { objdump -d --no-show-raw-insn "$1" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true; }
 says() { od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c ' 01 00 57 7e ' || true; }
-check "no program has a trap instruction of its own" 0,0,0,0,0,0 \
-    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler")"
+check "no program has a trap instruction of its own" 0,0,0,0,0,0,0,0 \
+    "$(calls "$RUN/ordinary"),$(calls "$RUN/test"),$(calls "$RUN/probe"),$(calls "$RUN/memory"),$(calls "$RUN/loader"),$(calls "$RUN/scheduler"),$(calls "$RUN/supervisor"),$(calls "$RUN/trial")"
 check "the root task to run cannot say a line, and the one here can" 0,1 "$(says "$RUN/ordinary"),$(says "$RUN/test")"
 check "no part of it is both written and run" 0 \
-    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
+    "$(readelf -lW "$RUN/ordinary" "$RUN/test" "$RUN/probe" "$RUN/memory" "$RUN/loader" "$RUN/scheduler" "$RUN/supervisor" "$RUN/trial" | awk '$1 == "LOAD"' | grep -cE ' RWE ' || true)"
 
 loader() { # root task, where to, kernel
     RUSTFLAGS="-D warnings" COLUMEN_KERNEL="${3:-$KERNEL}" COLUMEN_ROOT="$1" \
@@ -217,7 +233,7 @@ LINES
     echo "$whole"
 }
 # One after the other: the first is judged by its times too.
-boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-90}" "$RUN/test.log"
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-240}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
@@ -252,7 +268,7 @@ clean=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
-    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-90}" "$RUN/test.log"
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-240}" "$RUN/test.log"
     cp "$RUN/test.log" "$LOG.$boot_no"
     paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \
@@ -266,7 +282,7 @@ if [ "$clean" -eq "$BOOTS" ] && [ "$again" -le "$allowed" ]; then
 else
     bad "$clean of $BOOTS boots are clean, and $again tried a deadline again (at most $allowed)"
 fi
-# The root task to run starts the memory manager and the loader, and waits. It has no way to
+# The root task to run starts its four cells, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and
 # were it to leave its core, the run would end through the exit port.
 trouble='^columen.*\(STOP\|PANIC\|is stopped by\|left the core\)'
@@ -279,7 +295,7 @@ wait
 # The kernel that checks itself takes its time over it, so of this run
 # only the kernel is asked: that it went to its end, and that every
 # sweep on the way and the last one found the state whole.
-boot "$RUN/swept.efi" "${COLUMEN_CELLS_SWEPT_TIMEOUT:-150}" "$RUN/swept.log"
+boot "$RUN/swept.efi" "${COLUMEN_CELLS_SWEPT_TIMEOUT:-600}" "$RUN/swept.log"
 cp "$RUN/swept.log" "$LOG.swept"
 grep -a '^columen: TEST the state was swept' "$RUN/swept.log" || true
 swept=$(sed -n 's/^columen: TEST the state was swept \([0-9]*\) times and is whole: .*/\1/p' "$RUN/swept.log")

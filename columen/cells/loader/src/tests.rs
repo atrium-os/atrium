@@ -747,7 +747,8 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         (badge, STATE, vec![name], vec![time, parent]),
         (badge, RETIME, vec![name], vec![]),
         (badge, RETIME, vec![name], vec![time, parent]),
-        (badge, RETIME, vec![name, 0], vec![time]),
+        (badge, RETIME, vec![name, 2], vec![time]),
+        (badge, RETIME, vec![name, 0, 0], vec![time]),
         (other, RETIME, vec![name], vec![time]),
     ];
     if cell.how != How::Running {
@@ -770,7 +771,12 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
     if other != 3 - badge || !both {
         assert_eq!(b.ask(other, END, &[name], &[]), (DONE, vec![0]));
     }
-    assert!(everything(b) == before, "nonsense changed something");
+    // One that failed goes step by step, with every call for another.
+    let goes = matches!(cell.how, How::Broken | How::Ending);
+    assert!(
+        goes || everything(b) == before,
+        "nonsense changed something"
+    );
 }
 
 fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
@@ -960,7 +966,13 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
                     }
                 }
                 cell.time = b.thing(ObjectType::SchedContext);
-                let (label, _) = b.ask(badge, RETIME, &[name], &[cell.time]);
+                // What it was, or as is said.
+                let mut words = vec![name];
+                if g.random(2) == 0 {
+                    cell.reserve = g.random(2) == 0;
+                    words.push(u64::from(cell.reserve));
+                }
+                let (label, _) = b.ask(badge, RETIME, &words, &[cell.time]);
                 assert_eq!(label, DONE);
                 b.runs(badge, name, all, &cell);
                 Some((RETIME, label))

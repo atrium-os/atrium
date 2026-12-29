@@ -56,6 +56,7 @@ dependencies = [
  "columen-memory",
  "columen-rt",
  "columen-scheduler",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -70,6 +71,7 @@ dependencies = [
  "columen-place",
  "columen-rt",
  "columen-scheduler",
+ "columen-supervisor",
 ]
 
 [[package]]

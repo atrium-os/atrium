@@ -34,6 +34,7 @@ const SERVER: Entry = Entry {
     slot_bits: 5,
     stack_bits: 14,
     account: true,
+    memory: true,
     time: Time {
         class: Class::Reserve,
         budget: 1_000,
@@ -121,7 +122,7 @@ fn a_plan_says_who_is_reached() {
 #[test]
 fn a_plan_with_a_fault_is_none() {
     assert_eq!(wrong(vec![SERVER, NAMES, APP]), None);
-    assert_eq!(wrong(vec![]), Some(Wrong::Entries));
+    assert_eq!(wrong(vec![]), None);
     let alone = Entry { uses: &[], ..APP };
     assert_eq!(wrong(vec![alone; 32]), None);
     assert_eq!(wrong(vec![alone; 33]), Some(Wrong::Entries));
@@ -222,9 +223,25 @@ fn what_is_given_fits() {
         slot_bits: 4,
         ..APP
     };
-    // Eight names, the scheduler, the account: ten of fourteen.
+    // Eight names, the scheduler, memory, the account: eleven of
+    // fourteen.
     assert_eq!(wrong(vec![SERVER, with(8)]), None);
     assert_eq!(wrong(vec![SERVER, with(9)]), Some(Wrong::TooMuch(1)));
+}
+
+#[test]
+fn who_receives_has_memory() {
+    let without = Entry {
+        memory: false,
+        ..SERVER
+    };
+    assert_eq!(wrong(vec![APP, SERVER]), None);
+    assert_eq!(wrong(vec![APP, without]), Some(Wrong::Memory(1)));
+    let app = Entry {
+        memory: false,
+        ..APP
+    };
+    assert_eq!(wrong(vec![app, SERVER]), None);
 }
 
 /// The scheduler's own rule for the words, and the plan's: whoever takes

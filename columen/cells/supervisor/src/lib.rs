@@ -32,6 +32,7 @@ pub mod plan;
 mod plan_tests;
 #[cfg(test)]
 mod tests;
+pub mod trial;
 
 use calls::{DONE, HEARD, READY, REFUSED};
 use columen_abi::{Error as Status, Rights, SlotAddr, FOREVER, NO_WAIT};
@@ -39,9 +40,10 @@ use columen_loader::client::{Asker as Loader, New, No as NotStarted, PART};
 use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
 use columen_rt::ipc::{self, Heard, Message, Nobody, Served};
 use columen_rt::record::Given;
+use columen_rt::start::service_number;
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
-use columen_scheduler::{Asker, Class, LAST_NUMBER};
+use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
 use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
 /// How many failures there can be within a minute, of which each is
@@ -73,6 +75,13 @@ const ENTRY_BITS: u32 = MOST_ENTRIES.trailing_zeros();
 const _: () = assert!(MOST_ENTRIES == 1 << ENTRY_BITS);
 /// The last start there can be.
 const LAST_START: u64 = LAST_NUMBER >> ENTRY_BITS;
+/// The least number an instance can have.
+pub const FIRST_NUMBER: u64 = 1 << ENTRY_BITS;
+/// How many starts one supervisor can make, as a power of two: the next
+/// one counts on from the next multiple, since nobody knows how many
+/// the last one made ([`Own::starts`]).
+pub const STARTS_BITS: u32 = 24;
+const _: () = assert!(1 << STARTS_BITS < LAST_START);
 
 /// What an instance is handed, each under a copy of the supervisor's
 /// with the owner's right, so that all that was made of it can be taken
@@ -86,9 +95,17 @@ const WAYS: u32 = 11;
 const _: () = assert!(MOST_USES == 8 && USES + 8 == WAYS);
 /// Where its time is, behind the ways and what has the badge of each.
 const TIME: u32 = 2 * WAYS;
+/// Where that is which it has until it is ready, if the other is a
+/// reserve.
+const EARLY: u32 = TIME + 1;
+/// The slice of that, in microseconds.
+const EARLY_SLICE: u32 = 4_000;
+/// The number of the time that an instance asks for by its own badge:
+/// what it runs on from the start.
+const FIRST_TIME: u64 = 1;
 /// How many slots there are for each entry.
 pub const SLOTS_EACH: u32 = 24;
-const _: () = assert!(TIME < SLOTS_EACH);
+const _: () = assert!(EARLY < SLOTS_EACH);
 
 /// What the supervisor works with.
 #[derive(Clone, Copy)]
@@ -112,8 +129,8 @@ pub struct Own<'a> {
     pub nobody: &'a Nobody,
     /// The first of [`SLOTS_EACH`] empty slots for each entry.
     pub first: u32,
-    /// How many starts there were before, those of a supervisor before
-    /// this one included.
+    /// How many starts there were before at most, those of a supervisor
+    /// before this one included: a multiple of `2^`[`STARTS_BITS`].
     pub starts: u64,
     /// How many counts of the time counter a second has.
     pub hz: u64,
@@ -134,6 +151,8 @@ enum Part {
     Begin,
     /// Its file, from here on.
     File(usize),
+    /// Memory of its own.
+    Memory,
     /// Where it receives.
     Serves,
     /// Its way to the scheduler.
@@ -224,6 +243,30 @@ impl<const N: usize> Times<N> {
     }
 }
 
+/// How often something failed of late, and so how long to wait before it
+/// is started again (note §5). The root task goes by it for the
+/// supervisor, as that does for its cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Failures(Times<FREE>);
+
+impl Failures {
+    /// None yet.
+    pub const NONE: Failures = Failures(Times::NONE);
+
+    /// One more, now: how long to wait, or nothing if it is to stay
+    /// down. All in counts of the time counter, of which there are
+    /// `hz` in a second.
+    pub fn one_more(&mut self, now: u64, hz: u64) -> Option<u64> {
+        let millis = |n: u64| hz.checked_div(1000).unwrap_or(0).saturating_mul(n);
+        let step = millis(BACK_OFF);
+        let before = self.0.since(now, millis(MINUTE));
+        self.0.add(now);
+        let twice = |n: u32| step.saturating_mul(1u64.checked_shl(n).unwrap_or(u64::MAX));
+        let wait = u32::try_from(before).ok()?.checked_sub(1).map_or(0, twice);
+        (before < FREE).then_some(wait)
+    }
+}
+
 /// Through whom a service stopped at work for one: the last callers,
 /// each once, with when that was last.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,7 +308,9 @@ pub struct Row {
     held: Option<u32>,
     /// The names it uses that are to be taken from it: a bit for each.
     cut: u32,
-    failures: Times<FREE>,
+    /// The time it had until it was ready is to be ended.
+    early: bool,
+    failures: Failures,
     /// When one stopped at a call of this one's.
     harms: [Times<HARMS>; MOST_ENTRIES],
     /// Through whom one stopped at work that was for this one.
@@ -283,7 +328,8 @@ impl Row {
         reserve: Reserve::Unsure,
         held: None,
         cut: 0,
-        failures: Times::NONE,
+        early: false,
+        failures: Failures::NONE,
         harms: [Times::NONE; MOST_ENTRIES],
         through: [Through::NONE; MOST_ENTRIES],
     };
@@ -292,7 +338,7 @@ impl Row {
     fn due(&self) -> u64 {
         match self.stage {
             Stage::Down(_) => FOREVER,
-            Stage::Waiting(_) | Stage::Ready if self.cut != 0 => self.due,
+            Stage::Waiting(_) | Stage::Ready if self.cut != 0 || self.early => self.due,
             Stage::Waiting(until) => until,
             Stage::Ready => FOREVER,
             Stage::Starting(_) | Stage::Ending(..) => self.due,
@@ -470,6 +516,18 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 };
                 (row.stage, wait)
             }
+            Stage::Ready if row.early => {
+                let way = Way(Cap::at(self.way(n, SCHEDULER)));
+                let done = match way.end_step(&self.k, FIRST_TIME, self.soon()) {
+                    // There is none: it ended it itself.
+                    Err(NoTime::Refused) => Ok(0),
+                    done => done,
+                };
+                if let (Ok(0), Some(row)) = (&done, self.rows.get_mut(n)) {
+                    row.early = false;
+                }
+                (row.stage, if done.is_ok() { 0 } else { ONCE_MORE })
+            }
             Stage::Waiting(_) => return self.failed(n, now),
             Stage::Ready | Stage::Down(_) => return,
         };
@@ -539,6 +597,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         match way {
             SERVES => entry.serves.and_then(|_| name(n)),
             PARENT => Some(self.own.endpoint.slot()),
+            // With a reserve and no more it never asks for a time.
             SCHEDULER => Some(self.own.scheduler.0.slot()),
             way => {
                 let i = usize::try_from(way.checked_sub(USES)?).ok()?;
@@ -547,9 +606,20 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         }
     }
 
+    /// The next way after this one that entry `n` has: a step is not
+    /// spent on what is not there.
+    fn way_after(&self, n: usize, entry: &Entry, way: u32) -> Option<u32> {
+        let mut ways = way.saturating_add(1)..WAYS;
+        ways.find(|way| self.source(n, entry, *way).is_some())
+    }
+
     /// The badge that the instance has at the scheduler.
     fn asker(entry: &Entry, number: u64) -> u64 {
-        Asker::of_cell(number, entry.asks).badge()
+        // One that has a reserve has another time by it at its start,
+        // also if it gets no way there itself.
+        let most = entry.asks.most.max(1);
+        let asks = Manifest { most, ..entry.asks };
+        Asker::of_cell(number, asks).badge()
     }
 
     /// One step of a start: what comes after it.
@@ -558,10 +628,6 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let root = self.own.root;
         let entry = self.plan.entries().get(n).ok_or(No::Failed)?;
         let (loader, name) = (self.own.loader, Self::name(n));
-        let after = |way: u32, next: fn(u32) -> Part, then: Part| match way.saturating_add(1) {
-            WAYS => then,
-            way => next(way),
-        };
         let next = match part {
             Part::Above(way) => {
                 if way == 0 {
@@ -577,7 +643,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                         other => other?,
                     }
                 }
-                after(way, Part::Above, Part::Way(PARENT))
+                let next = self.way_after(n, entry, way);
+                next.map_or(Part::Way(PARENT), Part::Above)
             }
             Part::Way(way) => {
                 if self.source(n, entry, way).is_some() {
@@ -594,7 +661,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     let to = self.way(n, way).index();
                     self.at_once(|| root.mint(&k, from, to, rights, badge))?;
                 }
-                after(way, Part::Way, Part::Time)
+                let next = self.way_after(n, entry, way);
+                next.map_or(Part::Time, Part::Way)
             }
             Part::Time => {
                 self.time(n, row, entry)?;
@@ -615,9 +683,15 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 let piece = rest.get(..PART).unwrap_or(rest);
                 let before = u64::try_from(from).map_err(|_| No::Failed)?;
                 match loader.part(&k, name, before, piece, self.soon())? {
-                    0 => Part::Serves,
+                    0 => Part::Memory,
                     _ => Part::File(from.saturating_add(piece.len())),
                 }
+            }
+            Part::Memory => {
+                if entry.memory {
+                    loader.memory(&k, name, self.soon())?;
+                }
+                Part::Serves
             }
             Part::Serves => {
                 if let Some(serves) = entry.serves {
@@ -643,7 +717,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     let server = self.plan.server(n, i).ok_or(No::Failed)?;
                     let server = self.plan.entries().get(server);
                     let patience = server.and_then(|e| e.serves).ok_or(No::Failed)?.patience;
-                    let number = u64::from(patience) << 32 | u64::from(uses.number);
+                    let patience = self.millis(u64::from(patience));
+                    let number = service_number(uses.number, patience);
                     let from = self.way(n, USES.saturating_add(way));
                     let give = (from, Rights::WRITE.union(Rights::GRANT));
                     loader.give(&k, name, (Given::Service, number), give, self.soon())?;
@@ -652,8 +727,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 _ => Part::Start,
             },
             Part::Start => {
-                let time = Cap::at(SlotAddr::root(self.slot(n, TIME)));
-                let time = (time, entry.time.class == Class::Reserve);
+                let slot = match entry.time.class {
+                    Class::Reserve => EARLY,
+                    _ => TIME,
+                };
+                // It is no reserve: that comes when it is ready.
+                let time = (Cap::at(SlotAddr::root(self.slot(n, slot))), false);
                 let parent = Cap::at(self.way(n, PARENT));
                 match loader.first(&k, name, time, parent, self.soon())? {
                     0 => return Ok(self.runs()),
@@ -676,7 +755,9 @@ impl<'a, G: Gate> Supervisor<'a, G> {
 
     /// A new instance: its number.
     fn begin(&mut self, n: usize) -> Result<(), No> {
-        let start = self.starts.checked_add(1).filter(|s| *s <= LAST_START);
+        let last = self.own.starts | ((1 << STARTS_BITS) - 1);
+        let start = self.starts.checked_add(1);
+        let start = start.filter(|s| *s <= last.min(LAST_START));
         let start = start.ok_or(No::Failed)?;
         let entry = u64::try_from(n).map_err(|_| No::Failed)?;
         let row = self.rows.get_mut(n).ok_or(No::Failed)?;
@@ -691,39 +772,43 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// other is asked for by the instance's own badge, and goes with it.
     fn time(&mut self, n: usize, row: &Row, entry: &Entry) -> Result<(), No> {
         let k = self.k;
+        let hz = self.own.hz;
         let micros = |n: u32| {
-            let counts = u128::from(self.own.hz).saturating_mul(u128::from(n));
+            let counts = u128::from(hz).saturating_mul(u128::from(n));
             u64::try_from(counts.div_ceil(1_000_000)).unwrap_or(u64::MAX)
         };
         let words = (micros(entry.time.budget), micros(entry.time.period));
-        let into = SlotAddr::root(self.slot(n, TIME));
-        let reserve = entry.time.class == Class::Reserve;
-        let (way, name) = if reserve {
-            match row.reserve {
-                Reserve::Yes => return Ok(()),
-                Reserve::No => {}
-                // An end makes it sure.
-                Reserve::Unsure => return Err(No::Failed),
-            }
-            self.set_reserve(n, Reserve::Unsure);
-            (self.own.scheduler, Self::name(n))
-        } else {
-            (Way(Cap::at(self.way(n, SCHEDULER))), 1)
+        let into = [TIME, EARLY].map(|slot| SlotAddr::root(self.slot(n, slot)));
+        let [into, early] = into;
+        let own = Way(Cap::at(self.way(n, SCHEDULER)));
+        let no = |answer| match answer {
+            NoTime::Limit => No::Room,
+            _ => No::Failed,
         };
-        let what = (name, entry.time.class);
-        let answer = way.time(&k, what, words, None, into, self.soon());
-        if reserve {
-            match answer {
-                Ok(_) => self.set_reserve(n, Reserve::Yes),
-                Err(NoTime::Limit | NoTime::Refused) => self.set_reserve(n, Reserve::No),
-                Err(_) => {}
+        if entry.time.class != Class::Reserve {
+            let what = (FIRST_TIME, entry.time.class);
+            let answer = own.time(&k, what, words, None, into, self.soon());
+            return answer.map(|_| ()).map_err(no);
+        }
+        match row.reserve {
+            Reserve::Yes => {}
+            Reserve::No => {
+                self.set_reserve(n, Reserve::Unsure);
+                let (way, what) = (self.own.scheduler, (Self::name(n), Class::Reserve));
+                let answer = way.time(&k, what, words, None, into, self.soon());
+                match answer {
+                    Ok(_) => self.set_reserve(n, Reserve::Yes),
+                    Err(NoTime::Limit | NoTime::Refused) => self.set_reserve(n, Reserve::No),
+                    Err(_) => {}
+                }
+                answer.map_err(no)?;
             }
+            // An end makes it sure.
+            Reserve::Unsure => return Err(No::Failed),
         }
-        match answer {
-            Ok(_) => Ok(()),
-            Err(NoTime::Limit) => Err(No::Room),
-            Err(_) => Err(No::Failed),
-        }
+        let (what, slice) = ((FIRST_TIME, Class::Shared), micros(EARLY_SLICE));
+        let answer = own.time(&k, what, (slice, slice), None, early, self.soon());
+        answer.map(|_| ()).map_err(no)
     }
 
     /// The Reply object of an instance whose thread and ways are gone
@@ -762,10 +847,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             }
             Left::Way(way) => {
                 self.take_back(n, way)?;
-                match way.saturating_add(1) {
-                    WAYS => Left::Times,
-                    way => Left::Way(way),
-                }
+                let next = self.way_after(n, entry, way);
+                next.map_or(Left::Times, Left::Way)
             }
             Left::Times => {
                 self.let_go(n, row);
@@ -778,7 +861,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     // Of a supervisor before this one: which it started
                     // last is not known, so of all of them.
                     let last = (before << ENTRY_BITS).saturating_add(bit_mask(ENTRY_BITS));
-                    Some(scheduler.leave_all_step(&k, (1 << ENTRY_BITS, last), soon))
+                    Some(scheduler.leave_all_step(&k, (FIRST_NUMBER, last), soon))
                 } else {
                     None
                 };
@@ -825,28 +908,20 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             row.stage = Stage::Ending(Left::Cell, then);
             row.due = now;
             row.cut = 0;
+            row.early = false;
         }
     }
 
     /// It stopped, and it was nobody else's doing.
     fn failed(&mut self, n: usize, now: u64) {
-        let minute = self.millis(MINUTE);
-        let step = self.millis(BACK_OFF);
         let again = self.plan.entries().get(n).is_some_and(|e| e.again);
+        let hz = self.own.hz;
         let Some(row) = self.rows.get_mut(n) else {
             return;
         };
-        let before = row.failures.since(now, minute);
-        row.failures.add(now);
-        let wait = match u32::try_from(before) {
-            Ok(0) => 0,
-            Ok(n) => step.saturating_mul(1u64.checked_shl(n.saturating_sub(1)).unwrap_or(u64::MAX)),
-            Err(_) => u64::MAX,
-        };
-        let then = if again && before < FREE {
-            Then::Again(now.saturating_add(wait))
-        } else {
-            Then::Down(Why::Failed)
+        let then = match row.failures.one_more(now, hz) {
+            Some(wait) if again => Then::Again(now.saturating_add(wait)),
+            _ => Then::Down(Why::Failed),
         };
         self.stop(n, then, now);
     }
@@ -966,8 +1041,11 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         }
         match (row.stage, said) {
             (Stage::Waiting(_), Said::Call(READY, 0, 0)) => {
-                row.stage = Stage::Ready;
-                return Do::Answer(HEARD, row.epoch);
+                let epoch = row.epoch;
+                if self.is_ready(n, now) {
+                    return Do::Answer(HEARD, epoch);
+                }
+                self.failed(n, now);
             }
             (Stage::Waiting(_) | Stage::Ready, Said::Call(DONE, 0, 0)) => {
                 // Whoever is to be there always has not done with it.
@@ -990,6 +1068,29 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             _ => {}
         }
         self.hold(n)
+    }
+
+    /// Entry `n` says that it is ready. If it is to have a reserve, that
+    /// comes in the place of what it ran on. Whether it could be given.
+    fn is_ready(&mut self, n: usize, now: u64) -> bool {
+        let entries = self.plan.entries();
+        let passive = entries.get(n).map(|e| e.time.class) == Some(Class::Reserve);
+        if passive {
+            let reserve = Cap::at(SlotAddr::root(self.slot(n, TIME)));
+            let (loader, time) = (self.own.loader, (reserve, Some(true)));
+            let given = loader.retime(&self.k, Self::name(n), time, self.soon());
+            if given.is_err() {
+                return false;
+            }
+        }
+        if let Some(row) = self.rows.get_mut(n) {
+            row.stage = Stage::Ready;
+            if passive {
+                row.early = true;
+                row.due = now;
+            }
+        }
+        true
     }
 
     /// Keep the thread that was heard where it is, until the cell is

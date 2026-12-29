@@ -47,7 +47,9 @@ pub const END: u16 = 6;
 /// being ended.
 pub const STATE: u16 = 7;
 /// Other time for a cell that runs, in place of what it has or had: a
-/// reserve if that was one. Word: the cell. With one capability, as the
+/// reserve if that was one, or as a second word says (1 or 0): a server
+/// starts on a time to run on, and has only a reserve once it is ready.
+/// Word: the cell. With one capability, as the
 /// first of [`START`]. The cell runs on whatever the answer is, but
 /// after [`FAILED`] it may have no time: this can be asked again. It
 /// fails while the cell still has a time that the loader's capability to

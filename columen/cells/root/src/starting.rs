@@ -25,6 +25,9 @@ pub enum Time {
     /// Only for when it is left with work and no time: a server's,
     /// which runs on that of whoever calls it.
     Reserve(u64, u64),
+    /// To run on, from the scheduler. It is bound to no thread, stays
+    /// where it is, and outlives the cell.
+    Given(Cap<Sched>),
 }
 
 /// What a cell is started with.
@@ -173,7 +176,7 @@ impl<G: Gate> Root<'_, G> {
                 .give_memory(&k, number, &self.memory, memory_bits)?;
             let memory = Untypeds::of(block, memory_bits);
             let mut new = Making::begin(&k, memory, (parts, PARTS_BITS), (own, slot_bits))?;
-            let sched: Cap<Sched> = new.memory.make(&k, &mut new.slots, 0)?;
+            let of_its_own: Cap<Sched> = new.memory.make(&k, &mut new.slots, 0)?;
             let (ready, time) = fill(self, &mut new)?;
             // The one capability it begins with: to call the root
             // task, and to be heard of when it faults, with its
@@ -181,8 +184,13 @@ impl<G: Gate> Root<'_, G> {
             let way = self.grants.give(&k, number, self.endpoint, Rights::WRITE)?;
             new.cnode
                 .mint(&k, way.slot(), PARENT, Rights::WRITE, number)?;
-            let (Time::Own(budget, period) | Time::Reserve(budget, period)) = time;
-            self.give_time(sched, (budget, period))?;
+            let sched = match time {
+                Time::Own(budget, period) | Time::Reserve(budget, period) => {
+                    self.give_time(of_its_own, (budget, period))?;
+                    of_its_own
+                }
+                Time::Given(sched) => sched,
+            };
             new.thread(&k, &ready, sched, matches!(time, Time::Reserve(..)))?;
             new.thread.resume(&k)?;
             self.look_after(Cell {

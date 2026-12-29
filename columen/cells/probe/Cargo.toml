@@ -18,6 +18,12 @@ path = "src/stand_in.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "columen-trial"
+path = "src/trial.rs"
+test = false
+bench = false
+
 # As the runtime's.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -43,3 +49,4 @@ columen-abi = { path = "../../abi" }
 columen-memory = { path = "../memory" }
 columen-rt = { path = "../rt" }
 columen-scheduler = { path = "../scheduler" }
+columen-supervisor = { path = "../supervisor" }

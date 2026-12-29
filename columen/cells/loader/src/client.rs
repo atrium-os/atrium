@@ -269,7 +269,8 @@ impl Asker {
 
     /// Other time for a cell that runs, as [`Asker::start`] has it. It is
     /// what a cell needs whose time came from a scheduler that was
-    /// started again: that time is gone, and the cell stands still.
+    /// started again: that time is gone, and the cell stands still. It is
+    /// a reserve if the last one was, or as `reserve` says.
     ///
     /// # Errors
     /// The loader's; [`No::Refused`] if the cell does not run. It can
@@ -278,13 +279,15 @@ impl Asker {
         self,
         k: &Kernel<'_, G>,
         cell: u64,
-        time: Cap<Sched>,
+        (time, reserve): (Cap<Sched>, Option<bool>),
         deadline: u64,
     ) -> Result<(), No> {
+        let words = [cell, u64::from(reserve == Some(true))];
+        let count = if reserve.is_some() { 2 } else { 1 };
         let change = Rights::READ.union(Rights::WRITE);
         let message = Message {
             label: calls::RETIME,
-            words: &[cell],
+            words: words.get(..count).unwrap_or(&[]),
             caps: &[(time.slot(), Transfer::Copy(change))],
         };
         self.ask(k, &message, deadline).map(|_| ())
