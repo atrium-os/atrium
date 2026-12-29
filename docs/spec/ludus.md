@@ -3771,10 +3771,9 @@ game and its worker each had a jail and a user of their own, limend gave the
 `dev.` app its scene without more being asked, and the ball rolled off the
 far edge and came back while the up arrow was held.
 
-**Left out**: the press that Artifex's Run asks for is not in that check;
-`recipes/org.atrium.system.sdk-tools` does not build `ludus-cook` yet (it is
-pinned to a commit from before the level cooker, and can move once this is
-on main).
+**Left out**: the press that Artifex's Run asks for is not in that check.
+`recipes/org.atrium.system.sdk-tools` builds `ludus-cook` beside
+`cargo-atrium`; the recipe is checked, and no package has been built by it.
 
 ### 9.38 M6, step 4: the Level view in Artifex (as built)
 
