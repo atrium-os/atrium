@@ -43,6 +43,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::path::{Component, Path};
 
 use serde::Deserialize;
@@ -386,6 +387,162 @@ pub fn lines(text: &str) -> Vec<(String, usize)> {
     found.into_iter().map(|(_, name, line)| (name, line)).collect()
 }
 
+/// Where a piece or a light stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placing {
+    pub at: [f32; 3],
+    /// Degrees, as [`Piece::turn`]. A light has none.
+    pub turn: [f32; 3],
+    pub scale: [f32; 3],
+}
+impl From<&Piece> for Placing {
+    fn from(piece: &Piece) -> Self {
+        Self { at: piece.at, turn: piece.turn, scale: piece.scale.each() }
+    }
+}
+impl From<&Light> for Placing {
+    fn from(light: &Light) -> Self {
+        Self { at: light.at, turn: [0.0; 3], scale: [1.0; 3] }
+    }
+}
+impl Level {
+    /// Where the piece or the light of that name stands.
+    pub fn placing(&self, name: &str) -> Option<Placing> {
+        let piece = self.pieces.iter().find(|piece| piece.name == name).map(Placing::from);
+        piece.or_else(|| self.lights.iter().find(|light| light.name == name).map(Placing::from))
+    }
+}
+
+/// A replacement in a level's text: the bytes it is for, and what stands
+/// there after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+/// What puts the piece or the light `name` of a level's text at `to`: the
+/// numbers that change and no other byte, in the order of the text. It is
+/// empty where the text says so already. The level that the edits make
+/// differs from the one before in that placing alone, or they are refused.
+pub fn place(text: &str, name: &str, to: &Placing) -> Result<Vec<Edit>, Error> {
+    type Number = toml::Spanned<toml::Value>;
+    #[derive(Deserialize)]
+    struct Stands {
+        name: toml::Spanned<String>,
+        at: Option<toml::Spanned<[Number; 3]>>,
+        turn: Option<toml::Spanned<[Number; 3]>>,
+        scale: Option<Number>,
+    }
+    #[derive(Deserialize)]
+    struct All {
+        #[serde(default)]
+        piece: Vec<Stands>,
+        #[serde(default)]
+        light: Vec<Stands>,
+    }
+    let mut level = Level::parse(text)?;
+    let Some(from) = level.placing(name) else { return refuse(format!("the level has no \"{name}\"")) };
+    let all: All = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
+    let Some(stands) = all.piece.iter().chain(&all.light).find(|one| one.name.get_ref() == name) else {
+        return refuse(format!("the level has no \"{name}\""));
+    };
+    let mut edits = Vec::new();
+    // A key that is not there is written after the one before it.
+    let mut after = stands.name.span();
+    let mut written = String::new();
+    let mut numbers = |key: &str, has: Option<&toml::Spanned<[Number; 3]>>, was: [f32; 3], is: [f32; 3]| {
+        if let Some(has) = has {
+            for ((number, was), is) in has.get_ref().iter().zip(was).zip(is) {
+                if was != is {
+                    edits.push(Edit { range: number.span(), text: said(is) });
+                }
+            }
+            after = has.span();
+        } else if was != is {
+            written += &format!("\0{key} = {}", array(is));
+        }
+    };
+    numbers("at", stands.at.as_ref(), from.at, to.at);
+    numbers("turn", stands.turn.as_ref(), from.turn, to.turn);
+    if from.scale != to.scale {
+        let [x, y, z] = to.scale;
+        let one = x == y && y == z;
+        match &stands.scale {
+            Some(has) => match has.get_ref() {
+                toml::Value::Array(_) => {
+                    // Its numbers have no places of their own here.
+                    edits.push(Edit { range: has.span(), text: array(to.scale) });
+                }
+                _ => edits.push(Edit { range: has.span(), text: if one { said(x) } else { array(to.scale) } }),
+            },
+            None => written += &format!("\0scale = {}", if one { said(x) } else { array(to.scale) }),
+        }
+    }
+    if !written.is_empty() {
+        edits.push(beside(text, after, &written));
+    }
+    edits.sort_by_key(|edit| edit.range.start);
+
+    // Whatever the text looks like, what comes of it is read again.
+    let after = Level::parse(&edited(text, &edits)?)?;
+    if let Some(piece) = level.pieces.iter_mut().find(|piece| piece.name == name) {
+        (piece.at, piece.turn, piece.scale) = (to.at, to.turn, Scale::Each(to.scale));
+    } else if let Some(light) = level.lights.iter_mut().find(|light| light.name == name) {
+        light.at = to.at;
+    }
+    let plain = |mut level: Level| {
+        level.pieces.iter_mut().for_each(|piece| piece.scale = Scale::Each(piece.scale.each()));
+        level
+    };
+    if plain(after) != plain(level) {
+        return refuse(format!("\"{name}\" cannot be placed in this text"));
+    }
+    Ok(edits)
+}
+
+/// `text` with `edits` made, which are in its order.
+pub fn edited(text: &str, edits: &[Edit]) -> Result<String, Error> {
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for edit in edits {
+        let kept = text.get(from..edit.range.start);
+        out += kept.ok_or_else(|| Error("an edit is outside the text".into()))?;
+        out += &edit.text;
+        from = edit.range.end;
+    }
+    out += text.get(from..).ok_or_else(|| Error("an edit is outside the text".into()))?;
+    Ok(out)
+}
+
+/// `keys`, each behind a nought, put after the value at `value`: on lines of
+/// their own like its, or beside it in a table of one line.
+fn beside(text: &str, value: Range<usize>, keys: &str) -> Edit {
+    let rest = text.get(value.end..).unwrap_or("");
+    let line = rest.split('\n').next().unwrap_or("");
+    let bare = line.trim_start();
+    if !(bare.is_empty() || bare.starts_with('#')) {
+        return Edit { range: value.end..value.end, text: keys.replace('\0', ", ") };
+    }
+    let start = text.get(..value.start).and_then(|before| before.rfind('\n')).map_or(0, |at| at + 1);
+    let indent: String = text.get(start..).unwrap_or("").chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
+    let (line, end) = match line.strip_suffix('\r') {
+        Some(line) => (line, "\r\n"),
+        None => (line, "\n"),
+    };
+    let at = value.end + line.len();
+    Edit { range: at..at, text: keys.replace('\0', &format!("{end}{indent}")) }
+}
+
+/// A number as short as says it.
+fn said(x: f32) -> String {
+    // Not a negative nought.
+    (x + 0.0).to_string()
+}
+fn array(all: [f32; 3]) -> String {
+    format!("[{}]", all.map(said).join(", "))
+}
+
 impl Piece {
     fn check(&self, what: &str) -> Result<(), Error> {
         let path = Path::new(&self.file);
@@ -549,5 +706,73 @@ start = [1, 2.5, 3]
         let many: String = (0..=MAX_VALUES).map(|i| format!("v{i} = 1\n")).collect();
         assert!(Level::parse(&format!("format = 1\n[values]\n{many}")).unwrap_err().to_string().contains("at most 1024"));
         assert!(Level::parse(&" ".repeat(MAX_BYTES + 1)).unwrap_err().to_string().contains("bytes"));
+    }
+
+    /// Numbers that give every case of a placing: snapped, long, large,
+    /// small, a negative nought.
+    fn some() -> [Placing; 5] {
+        let rest = Placing { at: [0.0; 3], turn: [0.0; 3], scale: [1.0; 3] };
+        [
+            rest,
+            Placing { at: [3.25, -0.5, 0.1], ..rest },
+            Placing { turn: [0.0, 45.0, -0.0], ..rest },
+            Placing { scale: [0.05; 3], ..rest },
+            Placing { at: [1e6, 1e-6, -7.0], turn: [12.5, -179.9, 1.0 / 3.0], scale: [2.0, 1.0, 0.75] },
+        ]
+    }
+
+    #[test]
+    fn an_edit_changes_one_placing_and_undone_gives_every_byte_back() {
+        let template = include_str!("../../sdk/templates/game/level.toml");
+        let odd = "format = 1\npiece = [ {name = 'a', file = \"f\"}, { file = \"f\", name = \"b\" , turn = [ 1, 2 ,3 ] } ]\n";
+        let tables = "format = 1\r\n[[piece]]\r\n  name = \"a\" # its name\r\n  file = \"f\"\r\n  at = [ 1, # x\r\n    2.50, 3 ]\r\n[[light]]\r\nname = \"b\"\r\npower = [1,1,1]\r\nrange = 2\r\nat = [0, 0, 0]";
+        let last = "format = 1\n[[piece]]\nfile = \"f\"\nname = \"a\"";
+        for text in [template, WHOLE, odd, tables, last] {
+            let level = Level::parse(text).unwrap();
+            let names = level.pieces.iter().map(|p| (&p.name, false)).chain(level.lights.iter().map(|l| (&l.name, true)));
+            for (name, light) in names {
+                for mut to in some() {
+                    if light {
+                        (to.turn, to.scale) = ([0.0; 3], [1.0; 3]);
+                    }
+                    let edits = place(text, name, &to).unwrap();
+                    let new = edited(text, &edits).unwrap();
+                    assert_eq!(Level::parse(&new).unwrap().placing(name), Some(to), "{new}");
+                    assert_eq!(place(&new, name, &to).unwrap(), [], "{new}");
+                    // Undone as an editor does it: what stood there, put back.
+                    let (mut back, mut moved) = (Vec::new(), 0isize);
+                    for edit in &edits {
+                        let start = edit.range.start.checked_add_signed(moved).unwrap();
+                        back.push(Edit { range: start..start + edit.text.len(), text: text[edit.range.clone()].into() });
+                        moved += edit.text.len() as isize - edit.range.len() as isize;
+                    }
+                    assert_eq!(edited(&new, &back).unwrap(), text);
+                }
+            }
+        }
+        // As a person would have written it.
+        let to = |text: &str, name: &str, to: Placing| edited(text, &place(text, name, &to).unwrap()).unwrap();
+        assert_eq!(to(last, "a", some()[2]), format!("{last}\nturn = [0, 45, 0]"));
+        assert_eq!(to(last, "a", some()[3]), format!("{last}\nscale = 0.05"));
+        assert!(to(odd, "a", some()[1]).contains("{name = 'a', at = [3.25, -0.5, 0.1], file"));
+        let spaced = to(tables, "a", Placing { at: [1.0, 4.0, 3.0], ..some()[2] });
+        assert!(spaced.contains("  at = [ 1, # x\r\n    4, 3 ]\r\n  turn = [0, 45, 0]\r\n[[light]]"), "{spaced}");
+    }
+
+    #[test]
+    fn a_placing_the_level_cannot_hold_is_refused() {
+        let rest = some()[0];
+        for (name, to, why) in [
+            ("nobody", rest, "no \"nobody\""),
+            ("crate", Placing { at: [f32::NAN, 0.0, 0.0], ..rest }, ""),
+            ("crate", Placing { at: [2e6, 0.0, 0.0], ..rest }, "at most"),
+            ("crate", Placing { scale: [1.0, 0.0, 1.0], ..rest }, "nothing would be left"),
+            // A light has no turn to write.
+            ("spot", Placing { turn: [0.0, 9.0, 0.0], ..rest }, ""),
+        ] {
+            let said = place(WHOLE, name, &to).unwrap_err().to_string();
+            assert!(said.contains(why), "{said}");
+        }
+        assert!(place("format = 2", "a", &rest).is_err());
     }
 }
