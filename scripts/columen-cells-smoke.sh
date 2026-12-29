@@ -66,7 +66,7 @@ handler-issued handler-bell handler-ack tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=17; else MORE=16; fi
+if [ "$ACCEL" = kvm ]; then MORE=19; else MORE=16; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -267,6 +267,10 @@ if [ "$ACCEL" = kvm ]; then
     # The boot is content with one whole quarter in three tries, since the
     # software machine can take time away. Here none may be lost.
     check "a cell whose time was changed by cut calls has a whole quarter, three times of three" 3 "$(quarters "$LOG")"
+    # The boot makes these again when the host took time away.
+    check "nobody waits for one that takes nothing, and an app has one share, at the first try" 1,1 \
+        "$(grep -a -c '^COLUMEN-TEST root hog ' "$LOG" || true),$(grep -a -c '^COLUMEN-TEST root by app' "$LOG" || true)"
+    check "nobody is quick who is not in front, not once" 1 "$(grep -a -c '^COLUMEN-TEST root chosen strays 0$' "$LOG" || true)"
 fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # A miss of a deadline can be a pause of the machine, and the boot tries
