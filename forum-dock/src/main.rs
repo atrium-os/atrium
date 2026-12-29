@@ -643,18 +643,25 @@ fn overlay_spec(ds: &DockState, screen_h: f32) -> (u32, u32, u32) {
     ((pw.ceil() as u32).max(48), (ph.ceil() as u32).max(24), margin.round() as u32)
 }
 
-/// How often the dock asks a forum-wm that isn't there yet.
+/// How often the dock looks for a forum-wm that isn't there yet, how often
+/// it says so, and when it stops waiting.
 const WM_RETRY: Duration = Duration::from_millis(500);
+const WM_SAY: Duration = Duration::from_secs(10);
+const WM_WAIT: Duration = Duration::from_secs(30);
 
 fn overlay_thread(shared: SharedRef, to_apps: Sender<ToApps>) {
     // The session's parts start side by side, and again after a crash, so the
     // dock can be up first, by seconds on a slow machine. Until forum-wm
     // answers, the wallpaper's dock stands in for the floating one.
-    let mut said = false;
-    while launch::dock_size_pct().is_none() {
-        if !said {
-            eprintln!("forum-dock: forum-wm doesn't answer yet; the dock is on the wallpaper until it does");
-            said = true;
+    let (began, mut said) = (Instant::now(), None::<Instant>);
+    while let Some(e) = launch::wm_absent() {
+        if began.elapsed() >= WM_WAIT {
+            eprintln!("forum-dock: WARNING: no forum-wm after {} s ({e}); going on without waiting for it", WM_WAIT.as_secs());
+            break;
+        }
+        if said.is_none_or(|t| t.elapsed() >= WM_SAY) {
+            eprintln!("forum-dock: waiting for forum-wm ({e}); the dock is on the wallpaper meanwhile");
+            said = Some(Instant::now());
         }
         std::thread::sleep(WM_RETRY);
     }
