@@ -5342,6 +5342,8 @@ struct CoreSeen {
     timed_out: u64,
     expired_most: u64,
     expired_for_nothing: u64,
+    /// Interrupts of a timer that came before its count.
+    strays: u64,
     /// Steps that left counts out of a budget's charge.
     uncounted: u64,
     expired_idle: u64,
@@ -8894,7 +8896,6 @@ impl World {
         // that runs nobody leaves fewer threads, or fewer turns owed.
         if m && cored.joined.running(core).is_none() && !cored.joined.is_idle(core) {
             LOOKED_ON.set(LOOKED_ON.get() + 1);
-
             let now = self.left_to_pass(core);
             assert!(now < left, "core {core} looked for nothing: {left}, {now}");
         }
@@ -8919,6 +8920,16 @@ impl World {
     /// With queues: the core's timer, whose time has come, interrupts
     /// it. Whether it did.
     fn expire(&mut self, core: usize) -> bool {
+        self.fires(JoinStep::Expire { core }, core)
+    }
+
+    /// The same before its count: the interrupt of an earlier
+    /// setting. The timer stands as it was set last.
+    fn stray(&mut self, core: usize) -> bool {
+        self.fires(JoinStep::Stray { core }, core)
+    }
+
+    fn fires(&mut self, step: JoinStep, core: usize) -> bool {
         self.serve_before(core);
         let cored = self.cored.as_deref_mut().unwrap();
         let idle = cored.joined.is_idle(core);
@@ -8931,7 +8942,7 @@ impl World {
             .map(ObjId)
             .filter_map(|s| Some((s, cored.joined.caps().filled_at(s)?)))
             .collect();
-        match cored.joined.step(JoinStep::Expire { core }) {
+        match cored.joined.step(step) {
             Ok(JoinOutcome::Stepped) => {}
             Err(JoinError::NotEnabled) => return false,
             other => panic!("{other:?} from a timer"),
@@ -8943,7 +8954,10 @@ impl World {
         }
         // A timer that has fired is set for nothing until it is set
         // again, and the core is in the kernel now, where it sets it.
-        cored.hw.armed[core] = None;
+        match step {
+            JoinStep::Stray { .. } => cored.seen.strays += 1,
+            _ => cored.hw.armed[core] = None,
+        }
         cored.hw.retime[core] = false;
         let ended = entry("a timer", || {
             self.kernel.expire(core as u32, &mut cored.hw).unwrap()
@@ -16357,6 +16371,7 @@ fn threads_and_registers_on_cores(serve_first: bool, ready: bool, registers: boo
         total.timed_out += s.timed_out;
         total.expired_most += s.expired_most;
         total.expired_for_nothing += s.expired_for_nothing;
+        total.strays += s.strays;
         total.expired_idle += s.expired_idle;
         total.retimed += s.retimed;
         wakes += cored.hw.wakes;
@@ -19092,7 +19107,7 @@ fn clock_step(w: &mut World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) {
                 .collect();
             match rng.pick(&due) {
                 Some(c) if rng.chance(85) => w.expire(c),
-                _ => w.expire(core),
+                _ => w.expire(core) || w.stray(core),
             };
         }
         75..=80 => {
@@ -19151,6 +19166,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
         total.timed_out += s.timed_out;
         total.expired_most += s.expired_most;
         total.expired_for_nothing += s.expired_for_nothing;
+        total.strays += s.strays;
         total.expired_idle += s.expired_idle;
         total.retimed += s.retimed;
         total.halted += s.halted;
@@ -19163,7 +19179,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
             "{total:?}"
         );
         assert!(
-            total.expired_for_nothing > 0 && total.expired_idle > 0,
+            total.expired_for_nothing > 0 && total.expired_idle > 0 && total.strays > worlds,
             "{total:?}"
         );
         assert!(total.retimed > 0 && total.halted > 0, "{total:?}");

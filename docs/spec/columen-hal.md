@@ -4414,7 +4414,9 @@ left out as before.
   timer that came before every count the timer had been set for since it last
   fired (`FLOOR` and `EARLY` in the core's block, `Kernel::early`; the
   earliest since the last fire, since an interrupt of a timer set earlier may
-  be on its way when the timer is set later). A timer that runs faster than
+  be on its way when the timer is set later). At an interrupt that comes before the
+  count written down the core turns the timer off before it sets it anew: the
+  register may hold a later count still (review finding C-T-19). A timer that runs faster than
   the kernel believes shows there and nowhere else: a budget's timer that
   finds some of the budget left (§10y) fires at its count and is not counted.
   The test image says the sum as it ends, and the boot test wants nought, in

@@ -1754,7 +1754,7 @@ wrong by a little is a state that another order of calls could have made.
   before it, for as long as their object is the same one. And what a context owes grows by no more than what was run on
   it in that step, but where its budget is made smaller than what was used of it. A boot has no memory for the last values and does not ask.
 - *What a core has beside the memory* is compared with the block the kernel keeps for it: that the top table it has loaded
-  is the one of what it runs, and that its timer is set for the count written down, or fired after it
+  is the one of what it runs, and that its timer is set for the count written down, or fired after it (or just before, with its interrupt on the way: C-T-19)
   (`Machine::agrees` in the hardware layer). Each core asks that of itself, under the lock, at every entry of an image that
   sweeps. No other core has to stop for it: what a core holds without the lock is its own, and at an entry of its own it is
   between two of them.

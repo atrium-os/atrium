@@ -872,7 +872,6 @@ impl<M: Mem> Kernel<M> {
     clippy::indexing_slicing
 )]
 mod tests {
-    extern crate std;
     use super::MOST_PASSED;
     use crate::check::Keys;
     use crate::cores::{CoreMemory, Never};
@@ -880,11 +879,10 @@ mod tests {
     use crate::kernel::{Boot, Kernel, Progress, SlotName};
     use crate::mem::{ArrayMem, Phys};
     use columen_abi::ObjectType;
-    use std::{vec, vec::Vec};
 
     /// One core, and as many threads of one level that are ready and
     /// owe this many turns, in this order.
-    fn ready(owed: &[u8]) -> (Kernel<ArrayMem<21000>>, Vec<Header>) {
+    fn ready<const N: usize>(owed: [u8; N]) -> (Kernel<ArrayMem<21000>>, [Header; N]) {
         let at = |offset: u64| Phys::new(0x10_0000 + offset).unwrap();
         let boot = Boot {
             root_header: at(0x22000),
@@ -929,8 +927,8 @@ mod tests {
                 k.retype(untyped, kind, 0, &[dst]).unwrap();
             }
         }
-        let mut threads = Vec::new();
-        for (i, turns) in (0u32..).zip(owed) {
+        let threads = core::array::from_fn(|i| {
+            let (turns, i) = (owed[i], u32::try_from(i).unwrap());
             let (t, s) = (name(first + 2 * i), name(first + 2 * i + 1));
             k.set_space(t, space).unwrap();
             let own = name(crate::kernel::ROOT_CNODE_INDEX);
@@ -938,23 +936,23 @@ mod tests {
             k.bind_sched(t, s).unwrap();
             k.configure_sched(name(control), s, true).unwrap();
             let object = |k: &Kernel<_>, at| k.cap(k.slot(at).unwrap()).unwrap().unwrap().object;
-            k.set_time_owes(object(&k, s), *turns).unwrap();
+            k.set_time_owes(object(&k, s), turns).unwrap();
             k.resume(t).unwrap();
-            threads.push(object(&k, t));
-        }
+            object(&k, t)
+        });
         k.start_core(0).unwrap();
         (k, threads)
     }
 
     /// Looks once; who runs then, and what each owes.
-    fn look(k: &mut Kernel<ArrayMem<21000>>, threads: &[Header]) -> (Option<usize>, Vec<u8>) {
+    fn look<const N: usize>(
+        k: &mut Kernel<ArrayMem<21000>>,
+        threads: &[Header; N],
+    ) -> (Option<usize>, [u8; N]) {
         assert_eq!(k.look_again(0, &mut Never), Ok(true));
         let on = k.thread_on(0).unwrap();
         let on = on.map(|on| threads.iter().position(|t| *t == on).unwrap());
-        (
-            on,
-            threads.iter().map(|t| k.turns_owed(*t).unwrap()).collect(),
-        )
+        (on, threads.map(|t| k.turns_owed(t).unwrap()))
     }
 
     /// As many as one look passes over give up their turns alike in
@@ -963,10 +961,10 @@ mod tests {
     fn eight_that_owe_turns_give_them_up_in_one_look() {
         let owed = [9, 4, 255, 3, 3, 7, 5, 3];
         assert_eq!(owed.len(), MOST_PASSED);
-        let (mut k, threads) = ready(&owed);
+        let (mut k, threads) = ready(owed);
         let ran = look(&mut k, &threads);
         // Those behind the one that runs have not come to the front.
-        assert_eq!(ran, (Some(3), vec![6, 1, 252, 0, 1, 5, 3, 1]));
+        assert_eq!(ran, (Some(3), [6, 1, 252, 0, 1, 5, 3, 1]));
         assert_eq!(k.ready_head(0), Ok(Some(threads[4])));
     }
 
@@ -974,19 +972,19 @@ mod tests {
     /// and looks on, with the ninth in front.
     #[test]
     fn of_nine_that_owe_turns_the_first_eight_are_passed_and_the_core_looks_on() {
-        let (mut k, threads) = ready(&[2; MOST_PASSED + 1]);
-        let mut left = vec![1; MOST_PASSED];
-        left.push(2);
+        let (mut k, threads) = ready([2; MOST_PASSED + 1]);
+        let mut left = [1; MOST_PASSED + 1];
+        left[MOST_PASSED] = 2;
         assert_eq!(look(&mut k, &threads), (None, left));
         assert_eq!(k.ready_head(0), Ok(Some(threads[MOST_PASSED])));
         assert_eq!(k.is_idle(0), Ok(false));
-        let mut left = vec![1; MOST_PASSED + 1];
+        let mut left = [1; MOST_PASSED + 1];
         left[0] = 0;
         assert_eq!(look(&mut k, &threads), (Some(0), left));
         // One of the nine that owes no more than the turn it gives up
         // by coming to the front runs in the first look.
-        let (mut k, threads) = ready(&[2, 2, 2, 1, 2, 2, 2, 2, 2]);
-        let left = vec![1, 1, 1, 0, 2, 2, 2, 2, 2];
+        let (mut k, threads) = ready([2, 2, 2, 1, 2, 2, 2, 2, 2]);
+        let left = [1, 1, 1, 0, 2, 2, 2, 2, 2];
         assert_eq!(look(&mut k, &threads), (Some(3), left));
     }
 
@@ -1003,8 +1001,8 @@ mod tests {
                 1 => 255 - i % 2 * 200,
                 _ => (1 + (seed + 7) * (i + 3) * 37 % 255).max(2),
             };
-            let owed: Vec<u8> = (0..N).map(|i| u8::try_from(owes(i)).unwrap()).collect();
-            let (mut k, threads) = ready(&owed);
+            let owed: [u8; N] = core::array::from_fn(|i| u8::try_from(owes(i)).unwrap());
+            let (mut k, threads) = ready(owed);
             let sum = |owed: &[u8]| owed.iter().map(|o| usize::from(*o)).sum::<usize>();
             let mut left = sum(&owed);
             let mut looks = 1;
