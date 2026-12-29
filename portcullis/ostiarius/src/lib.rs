@@ -311,6 +311,9 @@ impl Run {
     }
 }
 
+/// The part that only the person in front has running.
+const WINDOW_MANAGER: &str = "org.atrium.forum-wm";
+
 /// A part of somebody's session: the window manager, the bar, the dock.
 struct Part {
     spec: LaunchSpec,
@@ -623,6 +626,9 @@ impl<L: Launcher> Ostiarius<L> {
     fn part_ended(&mut self, human: &str, i: usize) -> Result<(), String> {
         let in_front = self.active_human().as_deref() == Some(human);
         let Some(part) = self.sessions.get_mut(human).and_then(|parts| parts.get_mut(i)) else { return Ok(()) };
+        if part.down {
+            return Ok(()); // ended by us, and cleared away
+        }
         part.run.early = part.run.early_now();
         part.down = true;
         let (app_id, jail) = (part.spec.app_id.clone(), part.jail.name.clone());
@@ -630,6 +636,24 @@ impl<L: Launcher> Ostiarius<L> {
             if in_front { "" } else { " when they are back" });
         self.clear(&jail);
         if in_front { self.launch_part(human, i) } else { Ok(()) }
+    }
+
+    /// There is one window manager at a time, `human`'s: it serves the bar,
+    /// the dock and the apps at paths that name nobody. Those of the others
+    /// end here, and are launched again when their person is back; their
+    /// apps, and the rest of their desktop, run on.
+    fn rest_other_window_managers(&mut self, human: &str) {
+        let mut jails = Vec::new();
+        for (_, parts) in self.sessions.iter_mut().filter(|(h, _)| *h != human) {
+            for p in parts.iter_mut().filter(|p| p.spec.app_id == WINDOW_MANAGER && !p.down) {
+                p.down = true;
+                p.run.early = 0;
+                jails.push(p.jail.name.clone());
+            }
+        }
+        for jail in jails {
+            self.clear(&jail);
+        }
     }
 
     /// Launch part `i` of `human`'s session, which has ended, again.
@@ -681,11 +705,13 @@ impl<L: Launcher> Ostiarius<L> {
     /// have no live session yet, launch their layer (via the TCB, as the human;
     /// only Forum gets `window-management`). If they already have one — a
     /// fast-user-switch — just rebind: their session is reactivated, and whoever was
-    /// active stays ALIVE but detached (the seat now points elsewhere). So a second
+    /// active stays ALIVE but detached (the seat now points elsewhere), all but
+    /// their window manager. So a second
     /// `login` does not tear the first session down — that is FUS.
     pub fn login(&mut self, human: &str, frontend: Frontend) -> Result<(), String> {
         seat::set_active_at(&self.seat_path, human).map_err(|e| format!("bind seat: {e}"))?;
         let _ = seat::set_locked_at(&seat::locked_path(&self.seat_path), None);
+        self.rest_other_window_managers(human);
         if !self.sessions.contains_key(human) {
             let mut parts = Vec::new();
             // Launch each session component; a single one failing (e.g. audio with
@@ -1548,7 +1574,7 @@ mod tests {
         let mut live = o.live_sessions();
         live.sort();
         assert_eq!(live, vec!["alice", "bob"], "BOTH sessions alive — alice not torn down");
-        assert!(o.launcher.torn_down.is_empty(), "FUS tears nothing down");
+        assert_eq!(o.launcher.torn_down, ["app-org-atrium-forum-wm-alice"], "only her window manager rests");
         assert!(o.launcher.launched.len() > after_alice, "bob's layer was launched");
     }
 
@@ -1567,14 +1593,15 @@ mod tests {
     }
 
     #[test]
-    fn switching_back_to_a_live_session_relaunches_nothing() {
+    fn switching_back_to_a_live_session_relaunches_its_window_manager_only() {
         let mut o = Ostiarius::new(MockLauncher::default()).with_seat_path(seat_file("fus2"));
         o.login("alice", Frontend::Gui).unwrap();
         o.login("bob", Frontend::Gui).unwrap();
         let n = o.launcher.launched.len();
         o.login("alice", Frontend::Gui).unwrap(); // switch back to alice's live session
         assert_eq!(o.active_human().as_deref(), Some("alice"));
-        assert_eq!(o.launcher.launched.len(), n, "alice's session already live → no relaunch");
+        let again: Vec<_> = o.launcher.launched[n..].iter().map(|s| (s.app_id.as_str(), s.owner.as_str())).collect();
+        assert_eq!(again, [(WINDOW_MANAGER, "alice")], "the rest of alice's session is live");
     }
 
     #[test]
@@ -1734,6 +1761,8 @@ mod tests {
         let docks = runs(&seen, dock);
         let (alices, bobs) = (docks[0].clone(), docks[1].clone());
         assert_ne!(alices.jail.name, bobs.jail.name);
+        assert_eq!(o.launcher.torn_down, ["app-org-atrium-forum-wm-alice"], "hers rests while he is in front");
+        o.launcher.torn_down.clear();
         // Bob is in front: his comes back at once, in the place of his own.
         o.ended(bobs.nth).unwrap();
         assert_eq!(o.launcher.torn_down, [bobs.jail.name.clone()]);
@@ -1747,12 +1776,19 @@ mod tests {
         o.login("bob", Frontend::Gui).unwrap();
         assert_eq!(o.launcher.launched.len(), n, "he misses nothing");
         o.login("alice", Frontend::Gui).unwrap();
-        assert_eq!(o.launcher.launched.len(), n + 1, "it, and nothing else");
+        let owners = |o: &Ostiarius<MockLauncher>| o.launcher.launched[n..].iter().map(|s| (s.app_id.clone(), s.owner.clone())).collect::<Vec<_>>();
+        assert_eq!(owners(&o), ["org.atrium.forum-wm", dock].map(|a| (a.to_string(), "alice".to_string())), "these two, her window manager first");
         let again = runs(&seen, dock).pop().unwrap();
         assert_eq!((again.jail.name.as_str(), again.pause.as_secs()), (alices.jail.name.as_str(), 2));
+        // Each hand-over starts one window manager; that the one it replaced
+        // has ended is no news.
+        let wm = "org.atrium.forum-wm";
+        let hers = runs(&seen, wm).pop().unwrap();
         o.login("bob", Frontend::Gui).unwrap();
+        o.ended(hers.nth).unwrap();
         o.login("alice", Frontend::Gui).unwrap();
-        assert_eq!(o.launcher.launched.len(), n + 1, "once");
+        assert_eq!(owners(&o)[2..], ["bob", "alice"].map(|h| (wm.to_string(), h.to_string())));
+        assert_eq!(runs(&seen, wm).pop().unwrap().pause.as_secs(), 1);
         // Her sign-out ends hers only.
         o.launcher.torn_down.clear();
         o.logout().unwrap();

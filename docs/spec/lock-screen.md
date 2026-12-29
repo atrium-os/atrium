@@ -50,7 +50,8 @@ follows that file the way `set_lock` follows the lock file, each frame and at on
   its person is away. With nobody in the file (the login screen) that is every person's windows. The login screen
   belongs to nobody, nor does a uid that is not in the registry (a trusted sheet, a system service). Without a
   seat file there is no session layer and no rule. A registry that can't be read keeps what was known.
-- **Window managers.** Each person has one, on the same socket. The one of somebody who is away hears no key,
+- **Window managers.** Ostiarius ends the one of a person who leaves the seat ([ostiarius-privsep.md](ostiarius-privsep.md)).
+  frescod doesn't rely on that: the one of somebody who is away hears no key,
   pointer or window event of the one in front, and frescod refuses what it asks for (a layout, a picture of the
   screen, monitors, pads, the appearance). When it lists the windows it gets its own person's, so it forgets
   nothing. On the way back it is told that a window appeared, and lays its person's windows out again.
