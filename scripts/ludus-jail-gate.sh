@@ -467,6 +467,9 @@ tree=$work/$worker
 install -d -m 0755 "$tree/bin" "$tree/shaders" "$tree/tmp" "$tree/lib" "$tree/usr/local/share/vulkan/icd.d"
 install -m 0755 bin/ludus-worker "$tree/bin/ludus-worker"
 install -m 0644 shaders/*.spv "$tree/shaders/"
+# ludus-jail-gate.sh exercises the Road 2 Vulkan ICD (software / atrium-vk-icd)
+# and Gate 1.2 ISA cache path; FreeBSD ludus-worker now defaults to native.
+printf 'vulkan\n' >"$tree/backend"
 # For a measurement only: the worker reads frames back both ways by turns
 # and says how long each took.
 [ "${LUDUS_GATE_READBACK_COMPARE:-0}" != 1 ] || : >"$tree/readback-compare"

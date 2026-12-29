@@ -332,7 +332,7 @@ export VK_ICD_FILENAMES ATRIUM_VK_ICD_SOCKET
 r=1
 while [ "$r" -le "$STAGE1_RUNS" ]; do
     echo "gate11: run $r arm off"
-    LUDUS_TIME_PARTS=1 LUDUS_DEPTH_PREPASS=0 \
+    LUDUS_BACKEND=vulkan LUDUS_TIME_PARTS=1 LUDUS_DEPTH_PREPASS=0 \
         "$kit/bin/ludus-yard" \
         --bundle "$kit/bundle-lit" \
         --worker "$kit/bin/ludus-worker" \
@@ -341,7 +341,7 @@ while [ "$r" -le "$STAGE1_RUNS" ]; do
         --extent "$STAGE1_EXTENT" \
         --input "$out/input" >"$out/arm-off-$r.log.out" 2>"$out/arm-off-$r.log"
     echo "gate11: run $r arm on"
-    LUDUS_TIME_PARTS=1 LUDUS_DEPTH_PREPASS=1 \
+    LUDUS_BACKEND=vulkan LUDUS_TIME_PARTS=1 LUDUS_DEPTH_PREPASS=1 \
         "$kit/bin/ludus-yard" \
         --bundle "$kit/bundle-lit" \
         --worker "$kit/bin/ludus-worker" \
