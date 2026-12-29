@@ -1627,6 +1627,18 @@ That is why a plant that charges the bound context changes nothing.
   is said for a wait that begins twice or ends without having begun, for a core that takes a
   thread while it waits, and for more waited than the time that is counted with it.
 
+## 4x. Who pays for a call that was cut (2026-12-29; kernel spec §6.2e)
+
+- **Words.** `thread::CUT_FOR` (140, 141): the context a server goes on for on its reserve, by address and stamp. `sched::CUT_LEFT` (bits 48 to 63 of `TIMER`): how much more reserves may
+  charge that context, in parts of its budget (`cut_unit`: the budget over 2^16, and one). The core's block has `COUNT_CUT` (39, 40): the mark as the core last counted.
+- **Set** by `unlend` with `cut`, which `leave_place` tells from two things: the Reply object still names who took the caller (`TAKER`: an answer has cleared it first), and capabilities still name the Reply object.
+  `cut_off` marks one server and adds its bound to `CUT_LEFT`.
+- **Cleared** in `recv_until` where it comes to wait, meets a caller (or takes that caller's mark over, both on reserves) or is told of bits (`hears_bits`); with the reserve; and by `owes_for_cut` when the bound is used up.
+- **Charged** by `charge_core` after the reserve was, from `COUNT_CUT`: `OWES` and `RAN` of the context, nothing else. `counts_cut` writes `COUNT_CUT` as a core takes a thread and after each
+  count; `cut_owner` is what it should be, which the sweep asks too.
+- **`begins`** takes what is owed off a budget that starts as a period went by, at most half of it.
+- The work of a cut grows by a few words for each of the eight servers a context can be lent through at most.
+
 ## 4w. The sweep of the checking build (C-D10)
 
 Kernel spec §11 has a build that checks its own state. A call finds a damaged link only where it
@@ -1723,6 +1735,7 @@ handed out. The comparison with the model holds the same helpers against the mod
 | what time has done to it: what is left, when it ends, what it owes and ran | 2 to 4, 12, 14 to 15 | all | context |
 | whether a period runs | 5 | 33 | context |
 | how many turns it owes, which is known only while it runs | 5 | 40 to 47 | context |
+| how much more it may be charged for calls cut from it | 5 | 48 to 63 | context |
 | counts nobody owes | 10 | 8 to 63 | context |
 | its level is one up to its most | 13 | 0 to 15 | context |
 | how often it was out of time | 13 | 16 to 63 | context |

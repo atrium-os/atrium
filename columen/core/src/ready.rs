@@ -711,6 +711,7 @@ impl<M: Mem> Kernel<M> {
             }
             let counted = self.counted(t)?;
             self.set_count(block, counted)?;
+            self.counts_cut(block, me)?;
             self.set_block_word(block, cb::SINCE, self.time)?;
             // What the core waited for was another thread's call, or
             // this one's before it had this budget.

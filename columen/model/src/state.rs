@@ -644,6 +644,13 @@ pub(crate) struct Obj {
     /// waits with the time it lent: how many that time will owe when
     /// it comes back.
     pub(crate) turns_owed: u8,
+    /// Thread: the SchedContext a call was cut from that this server
+    /// goes on with on its reserve, which owes what that costs
+    /// (kernel spec §6.2e).
+    pub(crate) cut_for: Option<(ObjId, u64)>,
+    /// SchedContext: how much more reserves may charge it for calls
+    /// cut from it, in parts of its budget ([`crate::clock`]).
+    pub(crate) cut_left: u16,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -762,6 +769,8 @@ impl Obj {
         forgiven: 0,
         emptied: 0,
         turns_owed: 0,
+        cut_for: None,
+        cut_left: 0,
         holds: None,
         lent: None,
         outer: None,

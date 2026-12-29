@@ -7483,3 +7483,27 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
 - **Owed:** worlds in which programs run freely.
 - **Left:** a fault that needs cores to contend
   may hide behind the time a sweep takes.
+
+### Who pays for a call that was broken off (C-L-4 and C-SC-18, Medium, built 2026-12-29)
+
+C-L-4 was closed as a kernel finding with a rule for servers: ask whether the caller is still there. The cells thread then counted what is left of it (C-SC-18): a program that breaks off its own calls
+had 17 to 74 of 1000 of a core on top of its time, from the reserves of the memory manager and the loader; up to six tenths of its own time by the design. The reviewer put the two together: what a
+reserve spends on finishing such a call is owed, as debt, by the context the call was cut from.
+
+**Built (kernel spec §6.2e, core spec §4x).** Each server that loses lent time by a cut is marked with that context; while it runs on its reserve a core charges the context what it charges the reserve; the mark goes as the
+server comes to receive.
+
+- **The reviewer's condition:** the total for one call has an end, not only the debt at one moment, or a server that never comes back would take its caller's time in every period. The bound is one budget, the smaller of the
+  reserve's and the context's. The mark is dropped there.
+- **Different from the design note:** the charge is debt only and never comes off the budget that runs. Taking it from there would have needed the core that runs the
+  context to be told, and what it had run by then and not yet counted would have been forgiven past 150 µs. A budget that starts because its period went by now repays, too.
+  A server that gives its Reply object away marks nobody.
+- **Tests:** `a_call_broken_off_is_paid_by_the_time_it_was_cut_from` (10 counts of finishing are 10 of debt, and 390 of the next 400; an answered call and a Reply object given away are none),
+  `a_server_that_never_comes_back_costs_a_broken_off_call_one_budget`, `a_call_broken_off_through_two_servers_is_paid_for_both`, `work_for_a_broken_off_call_is_paid_where_it_is_handed_on`,
+  `the_time_a_call_was_cut_from_may_go_or_change_hands`, and `calls_broken_off_at_random_are_paid_alike_in_both`: 60 worlds of a caller, two servers in a row and a fourth thread that stops, starts and changes
+  them, where the walks before met a marked server in a few dozen states and never a debt.
+- **The sweep** asks that a marked server has a reserve and does not wait to receive, that a core charges whom its thread goes on for, and that only a budget owes.
+- **Plants:** 14 of 14 in the kernel noticed: an answer or a Reply object given away marks, the server that had the time or the one in between not marked, the mark outlives its bound, no bound, the bound by
+  the context's budget only, the mark kept over a receive, not taken over, taken over from a caller that has time of its own, read after the step in place of as last counted, no repaying of a period that went by, not counted as run, kept without a reserve.
+  A fifteenth changed nothing and showed a line that was there twice; it is gone.
+- **The control of the sweep** picks among the kinds of objects half of the time now, and the number of a core's record and its vectors' words more often: words that are seldom there came too seldom to say anything about them.

@@ -169,6 +169,12 @@ impl<M: Mem> Kernel<M> {
         if let Some(r) = h.reserve(&self.mem, self.keys)? {
             r.set_reserve(&mut self.mem, None)?;
             h.set_reserve(&mut self.mem, None)?;
+            let server = if h.kind(&self.mem)? == ObjectType::Thread {
+                h
+            } else {
+                r
+            };
+            self.set_cut_for(server, None)?;
         }
         let other = h.sched(&self.mem, self.keys)?;
         let thread = match kind {
