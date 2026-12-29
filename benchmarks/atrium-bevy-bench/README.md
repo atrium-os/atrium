@@ -9,9 +9,10 @@ The entire scene builder, deterministic camera flythrough, animation logic, and 
 | Feature | Renderer | Purpose |
 |---|---|---|
 | `--features desktop` *(default)* | Stock `bevy_render` (`wgpu` → Vulkan/Metal) | Run and visually inspect on Linux (RADV/Lavapipe) or macOS (Metal) first; serves as the native-OS reference baseline. |
-| `--no-default-features --features atrium-core` | Pure `bevy/3d_api` (zero `wgpu`, zero `winit`) | Cross-compiles cleanly to FreeBSD `x86_64` / `aarch64`; ready for the `bevy_atrium` (`fresco-3d` → `atrium-gpu-native-executor`) plugin. |
+| `--no-default-features --features atrium-native` | Clean-room `bevy-atrium` (`fresco-3d` → `ludus-render` → `atrium-gpu-native-executor`) | Renders the full Bevy 3D scene directly on Atrium's native retained graphics stack (zero `wgpu`, zero `winit`, zero Vulkan); cross-compiles cleanly to FreeBSD `x86_64` / `aarch64`. |
+| `--no-default-features --features atrium-core` | Pure `bevy/3d_api` (ECS-only) | Minimal renderer-free ECS/scene harness. |
 
-## Quick start (Linux / macOS)
+## Quick start (Linux / macOS / Atrium)
 
 ```sh
 cd benchmarks/atrium-bevy-bench
@@ -24,6 +25,10 @@ cargo run --release -- --preset high --extent 1920x1080 --frames 300 --warmup 30
 
 # Headless offscreen benchmark (works with Lavapipe or RADV without X11/Wayland)
 cargo run --release -- --preset med --headless --extent 640x360 --frames 60 --warmup 10
+
+# Atrium clean-room native retained 3D stack (zero wgpu/Vulkan) with PPM frame dump
+cargo run --release --no-default-features --features atrium-native -- \
+  --preset low --extent 320x180 --frames 10 --warmup 2 --json /tmp/atrium.json --dump-ppm /tmp/atrium.ppm
 
 # Load an external permissive glTF/GLB stress scene (e.g. Intel New Sponza or Bistro)
 cargo run --release -- --gltf /path/to/NewSponza_Main_glTF_003.gltf --lights 32 --frames 300

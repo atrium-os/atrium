@@ -29,7 +29,7 @@ desktop-wayland = ["desktop", "bevy/wayland"]
 
 # Renderer-agnostic Bevy 3d_api core (zero wgpu, zero winit, zero libudev).
 # Cross-compiles cleanly to FreeBSD x86_64/aarch64 and serves as the shared
-# ECS + scene target for the upcoming `bevy_atrium` (fresco-3d) plugin.
+# ECS + scene core used by the `bevy-atrium` (`fresco-3d`) native plugin.
 atrium-core = [
     "bevy/std",
     "bevy/default_app",
@@ -40,6 +40,12 @@ atrium-core = [
     "bevy/bevy_animation",
 ]
 
+# Full Atrium clean-room native retained 3D renderer (`bevy-atrium` -> `fresco-3d`
+# -> `ludus-render::Renderer<NativeDevice>` -> `atrium-gpu-native-executor`).
+# Zero wgpu, zero winit, zero Vulkan; cross-compiles to FreeBSD x86_64/aarch64.
+atrium-native = ["atrium-core", "dep:bevy-atrium"]
+
 [dependencies]
 bevy = { version = "0.20.1", default-features = false }
+bevy-atrium = { path = "../../bevy-atrium", optional = true }
 wgpu-types = "30"
