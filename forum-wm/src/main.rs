@@ -1138,8 +1138,12 @@ fn serve_forum_ctl(
         }
     }
     eprintln!("forum-wm: serving forum-ctl on {path}");
+    let mut registry = forum_wm::peers::RegistryCache::new(portcullis_peer::DEFAULT_REGISTRY);
     for stream in listener.incoming() {
         let mut s = match stream { Ok(s) => s, Err(_) => continue };
+        if anothers(&mut registry, &s) {
+            continue;
+        }
         if let Some(uid) = peer_uid(&s) {
             eprintln!("forum-wm: forum-ctl: chrome connected (uid {uid})");
         }
@@ -1204,8 +1208,12 @@ fn spawn_settings_server(core: Core, wake_pipe: Option<Arc<WakePipe>>) {
     };
     eprintln!("forum-wm: serving settings on {}", path.display());
     std::thread::spawn(move || {
+        let mut registry = forum_wm::peers::RegistryCache::new(portcullis_peer::DEFAULT_REGISTRY);
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            if anothers(&mut registry, &s) {
+                continue;
+            }
             let limit = Some(std::time::Duration::from_secs(5));
             let _ = s.set_read_timeout(limit);
             let _ = s.set_write_timeout(limit);
@@ -1255,6 +1263,9 @@ fn spawn_capture_server() {
         let mut registry = forum_wm::peers::RegistryCache::new(registry_path.clone());
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            if anothers(&mut registry, &s) {
+                continue;
+            }
             // Admission here, before any thread: the caller must be a
             // launched app instance with no ask open, and only so many
             // asks are served at once.
@@ -1399,6 +1410,9 @@ fn spawn_status_server() {
         let slots = forum_wm::peers::Slots::default();
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            if anothers(&mut registry, &s) {
+                continue;
+            }
             // Named here, before any thread: an app the registry doesn't
             // know is refused at once, and only so many items are served.
             let uid = peer_uid(&s);
@@ -1458,6 +1472,14 @@ fn serve_status(mut s: std::os::unix::net::UnixStream, conn: u64, app_id: String
         }
     }
     forum_wm::status::closed(conn);
+}
+
+/// Whether `s` comes from a program of somebody else than this forum-wm's
+/// person ([`forum_wm::peers::anothers`]).
+fn anothers(registry: &mut forum_wm::peers::RegistryCache, s: &std::os::unix::net::UnixStream) -> bool {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    peer_uid(s).is_some_and(|uid| forum_wm::peers::anothers(registry.get(), me, uid))
 }
 
 /// The connecting peer's uid (getpeereid over the UDS) — for the log line only;
