@@ -735,7 +735,10 @@ def check_pixel_ref():
     ):
         die("pixel-reference.txt contains crash, failure, or panic")
     if not allow_software:
-        adapters = [m.group(1).strip() for m in re.finditer(r"^native-adapter:\s*(.+)$", text, re.M)]
+        adapters = [
+            m.group(1).strip()
+            for m in re.finditer(r"(?:^|\.\.\.\s+)native-adapter:\s*(.+)$", text, re.M)
+        ]
         if not adapters:
             die("pixel-reference.txt missing 'native-adapter:' hardware verification line")
         for adapter in adapters:
@@ -1868,11 +1871,15 @@ else
 fi
 
 if [ -n "$kit_dir" ] && [ -x "$kit_dir/bin/si-leftover" ]; then
-    probe_rc=0
-    timeout 180 "$kit_dir/bin/si-leftover" >"$work/si-leftover.txt" 2>&1 || probe_rc=$?
-    if [ "$probe_rc" -eq 124 ] || [ "$probe_rc" -ge 128 ]; then
-        echo "FAIL: si-leftover terminated by timeout or signal (rc=$probe_rc)" >>"$work/si-leftover.txt"
-    fi
+    : >"$work/si-leftover.txt"
+    for lmode in excl dummy slots; do
+        echo "=== si-leftover SI_LEFT_ONLY=$lmode ===" >>"$work/si-leftover.txt"
+        probe_rc=0
+        SI_LEFT_ONLY="$lmode" timeout 60 "$kit_dir/bin/si-leftover" >>"$work/si-leftover.txt" 2>&1 || probe_rc=$?
+        if [ "$probe_rc" -eq 124 ] || [ "$probe_rc" -ge 128 ]; then
+            echo "FAIL: si-leftover ($lmode) terminated by timeout or signal (rc=$probe_rc)" >>"$work/si-leftover.txt"
+        fi
+    done
 fi
 if out=$(analyze_native_logs_py check-leftover "$work" 0 2>&1); then
     ok "si_leftover isolation probe ($out)"

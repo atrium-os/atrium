@@ -85,6 +85,58 @@ impl Drop for Memory {
     }
 }
 
+/// Read `len` bytes starting at offset 0 from a shared-memory or GPU BO share
+/// descriptor via a read-only `MAP_SHARED` mapping (works on both `memfd` and
+/// FreeBSD RDNA2/RDNA4 `ShareFile` fds, which implement `fo_mmap` rather than
+/// `lseek`/`read`).
+#[cfg(unix)]
+pub(crate) fn read_mapped_bytes(fd: &OwnedFd, len: usize) -> io::Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    struct UnmapGuard {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+    impl Drop for UnmapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` is a live `mmap` of `self.len` bytes created
+            // below and unmapped exactly once when this guard drops.
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+    // SAFETY: `fd` is a valid open descriptor and `len > 0`; `mmap` places a
+    // fresh read-only mapping owned by this function until `UnmapGuard` drops.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = UnmapGuard { ptr, len };
+    // SAFETY: `ptr` is valid for `len` readable bytes while `_guard` is alive,
+    // and we copy out into an owned `Vec<u8>` before unmapping.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_mapped_bytes(_fd: &OwnedFd, _len: usize) -> io::Result<Vec<u8>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "mmap readback is only supported on Unix",
+    ))
+}
+
 /// What one frame is called on its way: which object, and the frame's number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sent {

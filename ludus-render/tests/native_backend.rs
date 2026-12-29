@@ -22,7 +22,7 @@
 
 mod common;
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1045,11 +1045,10 @@ fn native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_
     assert_eq!(exported_col.format, ShareFormat::Rgba32F);
     assert_eq!(exported_col.stride_bytes, W * 16);
     assert_eq!(exported_col.size_bytes, u64::from(W) * u64::from(H) * 16);
-    let col_fd = exported_col.fd.expect("expected SCM_RIGHTS fd for Colour");
-    let mut col_file = std::fs::File::from(col_fd);
-    col_file.seek(SeekFrom::Start(0)).unwrap();
-    let mut first_px_bytes = [0u8; 16];
-    col_file.read_exact(&mut first_px_bytes).unwrap();
+    assert!(exported_col.fd.is_some(), "expected SCM_RIGHTS fd for Colour");
+    let first_px_bytes = exported_col
+        .read_bytes(16)
+        .expect("mmap read ExportShare(Colour)");
     let first_px = [
         f32::from_le_bytes(first_px_bytes[0..4].try_into().unwrap()),
         f32::from_le_bytes(first_px_bytes[4..8].try_into().unwrap()),
@@ -1081,12 +1080,17 @@ fn native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_
         .expect("export_share Shown");
     assert_eq!(exported_shown.format, ShareFormat::Rgba8Unorm);
     assert_eq!(exported_shown.stride_bytes, W * 4);
-    let shown_fd = exported_shown.fd.expect("expected SCM_RIGHTS fd for Shown");
-    let mut shown_file = std::fs::File::from(shown_fd);
-    shown_file.seek(SeekFrom::Start(0)).unwrap();
-    let mut fd_bytes = Vec::new();
-    shown_file.read_to_end(&mut fd_bytes).unwrap();
-    assert_eq!(fd_bytes, shown, "ExportShare(Shown) fd bytes must match read_shown exactly");
+    assert!(
+        exported_shown.fd.is_some(),
+        "expected SCM_RIGHTS fd for Shown"
+    );
+    let fd_bytes = exported_shown
+        .read_bytes(shown.len())
+        .expect("mmap read ExportShare(Shown)");
+    assert_eq!(
+        fd_bytes, shown,
+        "ExportShare(Shown) fd bytes must match read_shown exactly"
+    );
 }
 
 #[test]

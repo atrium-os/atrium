@@ -110,6 +110,26 @@ pub struct ExportedShare {
     pub fd: Option<OwnedFd>,
 }
 
+impl ExportedShare {
+    /// Read the first `len` bytes from the exported share descriptor via a
+    /// read-only `mmap` (supports both `memfd` and FreeBSD GPU BO `ShareFile`
+    /// descriptors, which are `mmap`-only and reject `lseek`/`read`).
+    pub fn read_bytes(&self, len: usize) -> Result<Vec<u8>> {
+        let fd = self
+            .fd
+            .as_ref()
+            .ok_or(Error::Invalid("ExportedShare carries no descriptor"))?;
+        let req = u64::try_from(len).map_err(|_| Error::Invalid("ExportedShare length overflow"))?;
+        if req > self.size_bytes {
+            return Err(Error::Invalid(
+                "ExportedShare read length exceeds exported size_bytes",
+            ));
+        }
+        crate::shared::read_mapped_bytes(fd, len)
+            .map_err(|e| Error::Device(format!("mmap ExportedShare failed: {e}")))
+    }
+}
+
 /// Which render-pass attachment layout is active for a scene pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kept {

@@ -2897,9 +2897,17 @@ before `IRET` (c).
   restored: the user's two segments as constants whatever was saved; the flags
   cut to those a program can set itself with interrupts on, so never I/O
   privilege, virtual 8086 or the virtual interrupt pair; the stack pointer as
-  saved; refused if the instruction pointer is at or above `1 << 47`, which is
-  what `SYSCALL` at the last bytes of the user's half saves, or if a base is not
-  canonical), `canonical`. 3 more tests.
+  saved; the instruction pointer as saved if it is canonical, and else, as
+  `SYSCALL` at the last bytes of the user's half saves it, the first address of
+  the kernel's half; refused only if a base is not canonical), `canonical`.
+  3 more tests.
+  **A program's next instruction keeps no core in the kernel** (review finding
+  C-FW-2, High). A jump to an address of the kernel's faults with that address as
+  the next instruction. Until 29 December 2026 `leave` refused every one at or
+  above `1 << 47`, and the image stopped the machine for it, so any program whose
+  fault was then answered could stop everything. `IRETQ` to ring 3 takes every
+  canonical address, and the fetch from the kernel's half faults there, in the
+  program. What a holder of the thread may write (`clean`) is as strict as it was.
 - `paging.rs`: the top 16 bytes of a call stack are kept (`Stacks::enter`,
   `Stacks::kept`): the last word is the image's, and the first frame ends below
   it. Every word of a call stack is filled with `STACK_FILL` at boot.

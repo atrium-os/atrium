@@ -60,6 +60,9 @@ mod program {
     fn instead<G: columen_rt::Gate>(
         root: &mut Root<'_, columen_root_task::tour::Noted<G>>,
     ) -> Option<Result<(), columen_rt::Error>> {
+        if cfg!(feature = "free") {
+            return Some(columen_root_task::free::run(root));
+        }
         #[cfg(feature = "loads")]
         let does = columen_root_task::loads::run;
         #[cfg(not(feature = "loads"))]
