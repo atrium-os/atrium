@@ -51,6 +51,8 @@ pub enum Act {
     Tab(usize),
     CloseTab(usize),
     Save,
+    /// The active file's text as it is on disk now, as a step to undo.
+    Reread,
     Task(usize),
     /// The project's Run task (Ctrl+R).
     Run,

@@ -3858,7 +3858,12 @@ must differ from the level before in that one placing and in nothing else, or
 the edit is refused. Artifex makes them as one change of its own open buffer
 of the file, which it opens for this if need be, behind the view. So the
 Level view and the code share one history, one drag is one step to undo, and
-the file is written by a save and never by a drag.
+the file is written by a save and never by a drag. A file that another
+program changed is read again while nothing here is unsaved; if something is,
+a save is refused once with that said, and the person either saves again,
+over the other's, or takes the file's text (*Read the file again* in the
+palette), which Undo gives back. That holds for every file open in Artifex;
+closing or running with such a file stops there too.
 
 **The handles** (`ludus-edit/src/hand.rs`) are drawn by the worker like the
 marks: glowing, blended, without a shadow, and the same size in the picture at any
@@ -3884,7 +3889,8 @@ gives the same bytes. `ludus-edit`: a ball, a lamp and a tipped crate
 dragged by the pointer are drawn as the same level cooked again from the
 edited text draws them (up to 12 pixels of rounding), and undone the
 picture is the first one exactly. Artifex: a drag, undo, redo, save and
-refused placing through the engine.
+refused placing through the engine, and a file changed meanwhile by another
+program.
 In a guest (`cloud-vm.sh test ludus-launch`): the ball dragged up by its
 arrow with the seat's pointer stands three steps higher in the picture; saved,
 one line of the file differs; undone and saved, the file is the same byte for
@@ -3893,8 +3899,8 @@ byte.
 **Left out**: a thing dragged by itself instead of its handle; dropping it
 onto what lies below; copying and removing. Lights inside a piece's own
 glTF file follow it only at the next cook. A handle inside a large thing is
-hidden by it from some sides. A file changed by another program while
-Artifex has it open is not read again, as for any open file.
+hidden by it from some sides. Another program's change to an open
+file is noticed when the file is opened, saved, listed or placed in, not at once.
 
 ## 10. Where it will not work
 

@@ -727,7 +727,9 @@ start = [1, 2.5, 3]
         let odd = "format = 1\npiece = [ {name = 'a', file = \"f\"}, { file = \"f\", name = \"b\" , turn = [ 1, 2 ,3 ] } ]\n";
         let tables = "format = 1\r\n[[piece]]\r\n  name = \"a\" # its name\r\n  file = \"f\"\r\n  at = [ 1, # x\r\n    2.50, 3 ]\r\n[[light]]\r\nname = \"b\"\r\npower = [1,1,1]\r\nrange = 2\r\nat = [0, 0, 0]";
         let last = "format = 1\n[[piece]]\nfile = \"f\"\nname = \"a\"";
-        for text in [template, WHOLE, odd, tables, last] {
+        // A key that is quoted, and a name that is written by escapes.
+        let quoted = "format = 1\n[[piece]]\n\"name\" = \"\\u0061\" # name = \"b\"\nfile = \"f\"\n";
+        for text in [template, WHOLE, odd, tables, last, quoted] {
             let level = Level::parse(text).unwrap();
             let names = level.pieces.iter().map(|p| (&p.name, false)).chain(level.lights.iter().map(|l| (&l.name, true)));
             for (name, light) in names {
@@ -774,5 +776,7 @@ start = [1, 2.5, 3]
             assert!(said.contains(why), "{said}");
         }
         assert!(place("format = 2", "a", &rest).is_err());
+        // An inline table over lines is no TOML 1.0: refused whole.
+        assert!(place("format = 1\npiece = [ {\n name = \"a\",\n file = \"f\"\n} ]\n", "a", &rest).is_err());
     }
 }
