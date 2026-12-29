@@ -1,0 +1,18 @@
+[package]
+name        = "ludus-edit"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "A Ludus level under an editor's hands: its cooked form taken from a workspace, shown by the game's own renderer without the game running, looked at from anywhere, one piece of it chosen."
+
+[dependencies]
+aqueduct    = { path = "../aqueduct" }
+fresco-3d   = { path = "../fresco-3d" }
+ludus       = { path = "../ludus" }
+ludus-level = { path = "../ludus-level" }
+ludus-scene = { path = "../ludus-scene" }
+libc        = "0.2"
+
+[dev-dependencies]
+ludus-render = { path = "../ludus-render" }

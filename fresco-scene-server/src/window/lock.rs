@@ -9,6 +9,10 @@
 //! runs after every change to the z-order, so a window created or shown
 //! while locked never reaches the screen; unlocking puts the hidden ones
 //! back in the order they had.
+//!
+//! Notification windows are kept off screen the same way while their
+//! person is not the one at the machine: each signed-in person has a shelf
+//! of their own, and only the seated person's draws.
 
 use super::{Compositor, DisplayEvent, WindowId};
 
@@ -27,6 +31,10 @@ impl Compositor {
                 }
                 let mut restored = Vec::new();
                 for id in std::mem::take(&mut self.lock_hidden) {
+                    if self.windows.contains_key(&id) && self.kept_out(id) {
+                        self.lock_hidden.push(id);
+                        continue;
+                    }
                     let Some(w) = self.windows.get_mut(&id) else { continue };
                     if !w.hidden {
                         continue;
@@ -49,6 +57,23 @@ impl Compositor {
         }
     }
 
+    /// Show the notification windows of `uids` only. Called by frescod as
+    /// the seat's file says; repeating it is harmless.
+    pub fn set_notifiers(&mut self, uids: Vec<u32>) {
+        self.notifiers = Some(uids);
+        self.apply_lock();
+        self.layer_notifications();
+    }
+
+    /// Whether window `id` may not be on screen now: the lock's, or a
+    /// notification of somebody who isn't at the machine.
+    fn kept_out(&self, id: WindowId) -> bool {
+        self.locked_out(id)
+            || self.notifiers.as_ref().is_some_and(|n| {
+                self.windows.get(&id).is_some_and(|w| w.role == fresco_protocol::WmRole::Notification && !n.contains(&w.owner_uid))
+            })
+    }
+
     /// Whether the screen is locked.
     pub fn locked(&self) -> bool {
         self.lock.is_some()
@@ -64,14 +89,14 @@ impl Compositor {
         !self.windows.get(&id).is_some_and(|w| w.owner_uid != 0 && uids.contains(&w.owner_uid))
     }
 
-    /// Take every locked-out window off screen, and bring back those the
-    /// lock hid that are allowed now (a window whose owner uid was not yet
+    /// Take every kept-out window off screen, and bring back those hidden
+    /// here that are allowed now (a window whose owner uid was not yet
     /// known when it was created).
     pub(super) fn apply_lock(&mut self) {
-        if self.lock.is_none() {
+        if self.lock.is_none() && self.notifiers.is_none() {
             return;
         }
-        let out: Vec<WindowId> = self.z_order.iter().copied().filter(|&id| self.locked_out(id)).collect();
+        let out: Vec<WindowId> = self.z_order.iter().copied().filter(|&id| self.kept_out(id)).collect();
         let mut hidden_now = Vec::new();
         for id in out {
             self.z_order.retain(|&z| z != id);
@@ -95,7 +120,7 @@ impl Compositor {
         for window_id in hidden_now {
             self.emit(DisplayEvent::WindowVisibilityChanged { window_id, visible: false });
         }
-        let back: Vec<WindowId> = self.lock_hidden.iter().copied().filter(|&id| self.windows.contains_key(&id) && !self.locked_out(id)).collect();
+        let back: Vec<WindowId> = self.lock_hidden.iter().copied().filter(|&id| self.windows.contains_key(&id) && !self.kept_out(id)).collect();
         let mut shown_now = Vec::new();
         for id in back {
             self.lock_hidden.retain(|&h| h != id);
@@ -133,6 +158,40 @@ impl Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_seated_persons_notifications_are_on_screen() {
+        // Ana's shelf (uid 71) and Ben's (72), with an app's window.
+        let (mut c, a, _, l) = setup();
+        let mut shelf = |c: &mut Compositor, uid| {
+            let id = c.create(uid, (100, 100));
+            let w = c.windows.get_mut(&id).unwrap();
+            (w.owner_uid, w.role) = (uid, fresco_protocol::WmRole::Notification);
+            id
+        };
+        let (ana, ben) = (shelf(&mut c, 71), shelf(&mut c, 72));
+        let on = |c: &Compositor, id| c.z_order.contains(&id) && !c.windows[&id].hidden;
+        c.set_notifiers(vec![71]);
+        assert!(on(&c, ana) && !on(&c, ben) && on(&c, a));
+        // One that opens while its person is away never gets there.
+        let late = shelf(&mut c, 72);
+        c.set_notifiers(vec![71]);
+        assert!(!on(&c, late));
+        c.raise(ben);
+        assert!(!on(&c, ben), "raising it doesn't bring it back");
+        // The lock comes and goes; Ben's stay away.
+        c.set_lock(Some(vec![500]));
+        assert!(!on(&c, ana) && !on(&c, ben) && on(&c, l));
+        c.set_lock(None);
+        assert!(on(&c, ana) && !on(&c, ben) && !on(&c, late) && on(&c, a));
+        // Ben takes the seat: his come back on top, Ana's go.
+        c.set_notifiers(vec![72]);
+        assert!(!on(&c, ana) && on(&c, ben) && on(&c, late));
+        let at = |id| c.z_order.iter().position(|&z| z == id);
+        assert!(at(ben) > at(a));
+        c.set_notifiers(vec![]);
+        assert!(!on(&c, ana) && !on(&c, ben) && on(&c, a));
+    }
 
     /// Windows a (uid 1001, the user's app), b (1001), l (500, the lock
     /// screen); a has focus.

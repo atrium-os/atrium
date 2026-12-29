@@ -741,7 +741,10 @@ pub struct Compositor {
     /// The lock screen (docs/spec/lock-screen.md §3): while `Some`, only
     /// windows of these owner uids are on screen. See `lock.rs`.
     lock: Option<Vec<u32>>,
-    /// Windows the lock took off screen, bottom to top.
+    /// Whose notification windows are on screen: `None` anyone's (no
+    /// session layer), else only these owner uids'. See `lock.rs`.
+    notifiers: Option<Vec<u32>>,
+    /// Windows the lock or `notifiers` took off screen, bottom to top.
     lock_hidden: Vec<WindowId>,
 }
 
@@ -881,6 +884,7 @@ impl Compositor {
             output_scales: Vec::new(),
             popup_grants: Vec::new(),
             lock: None,
+            notifiers: None,
             lock_hidden: Vec::new(),
         }
     }

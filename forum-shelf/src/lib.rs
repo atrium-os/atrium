@@ -30,6 +30,10 @@ pub use praeco::seat::SeatState;
 /// At most this many toasts on screen; older ones wait in the queue.
 pub const VISIBLE: usize = 3;
 pub const TOAST_W: f32 = 340.0;
+/// The first toast's distance from the top of the notification band. The band
+/// begins under frescod's 24-point strip, and Forum's bar reaches below that:
+/// a toast clears the bar and leaves the usual 8 points.
+pub const TOAST_TOP: f32 = pergola::theme::shell::BAR_H - 24.0 + 8.0;
 pub const LOW_MS: f64 = 3000.0;
 pub const NORMAL_MS: f64 = 5000.0;
 
@@ -741,7 +745,7 @@ impl View for ShelfView {
         let w = self.w.get_cloned();
         let tw = TOAST_W.min(w - 16.0).max(0.0);
         let col = ctx.push(Node::vstack(
-            Rect::new((w - tw - 8.0).max(0.0), 8.0, tw, 0.0),
+            Rect::new((w - tw - 8.0).max(0.0), TOAST_TOP, tw, 0.0),
             8.0,
         ));
         ctx.set_flex(

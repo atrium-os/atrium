@@ -300,6 +300,43 @@ fn a_shelf_launched_as_an_app_hears_only_its_persons_notifications() {
     assert!(matches!(any_event(&mut shelf), Event::Posted(n) if n.id == id));
 }
 
+/// Two people signed in, each with a shelf the session layer started.
+#[test]
+fn a_persons_own_shelf_neither_hears_nor_answers_for_another() {
+    const BOB_APP: u32 = 1005;
+    const SHELF: u32 = 901;
+    const BOBS_SHELF: u32 = 902;
+    let resolve = |uid: u32| match uid {
+        BOB_APP => Some(("bob".to_string(), "org.atrium.mail".to_string())),
+        SHELF => Some(("shankar".to_string(), "org.atrium.forum-shelf".to_string())),
+        BOBS_SHELF => Some(("bob".to_string(), "org.atrium.forum-shelf".to_string())),
+        // An app installed under the shelf's id.
+        ROGUE => Some(("bob".to_string(), "org.atrium.forum-shelf".to_string())),
+        _ => None,
+    };
+    let frescod = Fake::default();
+    let s = Shared::with(Box::new(resolve), Vec::new(), Box::new(|_| None), Box::new(frescod.clone()));
+    assert_eq!(rpc(&mut conn(&s, SHELF), op::SUBSCRIBE, &[]).0, status::NOT_ALLOWED, "no session layer, no shelf");
+    s.set_person_of_shelf(Box::new(|uid| match uid {
+        SHELF => Some("shankar".into()),
+        BOBS_SHELF => Some("bob".into()),
+        _ => None,
+    }));
+    assert_eq!(rpc(&mut conn(&s, ROGUE), op::SUBSCRIBE, &[]).0, status::NOT_ALLOWED, "an app under the shelf's id is none");
+    let mut bobs = conn(&s, BOBS_SHELF);
+    assert_eq!(rpc(&mut bobs, op::SUBSCRIBE, &[]).0, status::OK);
+    assert_eq!(any_event(&mut bobs), Event::Person { user: "bob".into() });
+    let (_, id) = post_actions(&mut conn(&s, BOB_APP), &[("archive", "Archive")]);
+    assert!(matches!(any_event(&mut bobs), Event::Posted(n) if n.id == id));
+    let mut other = conn(&s, SHELF);
+    assert_eq!(rpc(&mut other, op::SUBSCRIBE, &[]).0, status::OK);
+    assert_eq!(any_event(&mut other), Event::Person { user: "shankar".into() });
+    assert!(other.recv_message_or_timeout(Duration::from_millis(300)).unwrap().is_none(), "bob's is not in the history");
+    let press = frescod.mint(BOB_APP, kind::GRANTED);
+    assert_eq!(act(&mut conn(&s, SHELF), id, "archive", press), status::NOT_YOURS);
+    assert_eq!(act(&mut conn(&s, BOBS_SHELF), id, "archive", press), status::NOT_RUNNING, "and the press is still there for bob");
+}
+
 fn reminder_conn(
     s: &std::sync::Arc<Shared>,
     mailbox: &std::sync::Arc<praeco::reminders::Mailbox>,

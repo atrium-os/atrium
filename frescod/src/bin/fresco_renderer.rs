@@ -427,7 +427,7 @@ fn main() {
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
     frontend.lock().unwrap().set_display_mode(sw, sh, refresh);
     // Roles are frescod's to grant: pass a notification ask on.
-    frontend.lock().unwrap().set_notification_uids(None);
+    frontend.lock().unwrap().set_notification_may(None);
     frontend.lock().unwrap().set_chrome_may(None);
     let redraw = redraw::RedrawSignal::new();
     let state = Arc::new(Mutex::new(State::default()));

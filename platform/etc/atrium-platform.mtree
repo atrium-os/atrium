@@ -6,6 +6,23 @@
         sockets
             arca            uid=65020 gid=65020
             ..
+            # choragusd's, one per audio capability; an app's jail sees only its own.
+            audio           uid=65017 gid=65017
+            ..
+            audio-attribution uid=65017 gid=65017
+            ..
+            audio-capture   uid=65017 gid=65017
+            ..
+            audio-control   uid=65017 gid=65017
+            ..
+            audio-device    uid=65017 gid=65017
+            ..
+            audio-gamemode  uid=65017 gid=65017
+            ..
+            audio-monitor   uid=65017 gid=65017
+            ..
+            clipboard       uid=65039 gid=65039
+            ..
             # forum-wm's four, bound for it by portcullisd: root's folders.
             display-settings
             ..
@@ -21,11 +38,26 @@
             ..
             fresco-wm       uid=65010 gid=65010
             ..
+            # lyrad binds here; only choragusd may reach it.
+            lyrad           uid=65016 gid=65017 mode=0750
+            ..
+            media-control   uid=65017 gid=65017
+            ..
+            monstrator      uid=65038 gid=65038
+            ..
+            notify          uid=65019 gid=65019
+            ..
+            # The install sheet's, which the image does not carry: monstratord
+            # mounts the folder and finds nobody there.
+            opifex-sheet
+            ..
             ostiarius       uid=50093 gid=50093
             ..
             ostiarius-lock  uid=50093 gid=50093
             ..
             portcullis
+            ..
+            praeco-alarm    uid=65019 gid=65019
             ..
             sigillum
             ..
@@ -69,6 +101,9 @@
                 # The marker of a system nobody has signed in to yet.
                 oobe        uid=50093 gid=50093 mode=0700
                 ..
+            ..
+            # People's volumes.
+            choragus        uid=65017 gid=65017 mode=0700
             ..
         ..
         lib
