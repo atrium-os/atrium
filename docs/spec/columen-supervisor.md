@@ -41,13 +41,13 @@ What there is to start is a table that is built in, the **plan**: one entry for 
 | name, file | the file's bytes are in the supervisor's own program, as read-only data. The loader has their hashes on its list, and the supervisor's own |
 | account's limit, sizes of its CNode and stack | as `Begin` wants them |
 | time | a reserve (a passive server) or a class, with budget and period; and what its scheduler badge allows (window, parts for deadlines, how many times) |
-| serves | the names of the endpoints it receives on. In this form one at most, as cells have one thread |
+| serves | the names of the endpoints it receives on. In this form one at most, as cells have one thread. With each: which kinds of capability it takes with a message, and how many (none has to be written too), and the deadline its clients call it with |
 | uses | the names it may call, each with the number it knows it by |
 | when it stops | start again, or leave it |
 
 - **Names are looked up when the plan is built, not while the machine runs.** A cell is handed the endpoints its entry names, at its start, and there is nobody to ask for more. So there is no name
   service, and "what can this cell reach" is read from its entry.
-- **The plan is checked when it is built** (`const`, so a wrong one is no program): each name is served by one entry; nobody uses a name nobody serves; the uses form no circle, since passive
+- **The plan is checked when it is built** (`const`, so a wrong one is no program): each name is served by one entry; nobody uses a name nobody serves; an entry that serves says what it takes and its clients' deadline (clients have the grant right, so a server without a filter could be filled up; the runtime sets the filter from the start record, before the first receive); the uses form no circle, since passive
   servers that call each other in a circle wait for ever; every size is in the loader's bounds; reserves and deadlines fit the cores together, by the scheduler's own rule.
 - `atrium.toml` becomes such an entry by a tool on the build host later. No parser runs in this cell: text from outside does not belong in the cell with the most authority. With apps that are installed
   while the machine runs, the parsing gets a cell of its own, which hands over an entry of fixed size.
@@ -69,13 +69,15 @@ A cell has stopped when its fault comes, when it says that it is done, when it i
 
 1. Its instance is marked dead. From here nothing it said counts.
 2. `End` at the loader until nought is left: its thread, memory and Reply objects go. **A caller whose request was being done is let go** by the end of the Reply object with `Cancelled`; callers in the queue stay there and are served by the next
-   instance, or leave by their own deadline.
+   instance, or leave by the deadline that every call to a service has.
+   No new instance is given the endpoint before this is done: there is never a second receiver.
 3. Its times at the scheduler end, those it asked for itself too.
 4. If its entry says so it is started again: a new instance on the **same endpoint**, with the next **epoch** in its start record. A server's first answer to a client carries the epoch, so a client learns that what it was told before is gone. (Each protocol says how; none
-   is written yet.)
+   is written yet.) It is the server's word and proves nothing: nobody takes it for who the server is.
 
-**Backing off.** The first new start is at once, the next after 100 ms, then twice as long each time, up to 10 s. A service that ran for a minute starts from the beginning. At the sixth failure within a minute it is **failed**: it stays down until it is asked for, and its name
-is taken from its clients by a revoke of what was minted from the endpoint, so that they get an error at once and do not wait for ever. They have it again only when they are started again themselves; clients that can live without a service say so in their entry and are not ended.
+**Backing off.** The first new start is at once, the next after 100 ms, then twice as long each time, up to 10 s. A service that ran for a minute starts from the beginning. So the sixth failure can come 1.5 s after the first. At the sixth within a minute it is **failed**: it stays down until it is asked for, and its name
+is taken from its clients by a revoke of what was minted from the endpoint, so that they get an error at once and nobody waits in the queue. **Nobody is ended for it:** a client keeps running and gets the error, also one that can do nothing without the service, and a
+service that then answers its own clients with errors has not failed. So one failure goes no further than its error does. A client has the name again when it is started again itself.
 
 ## 5a. Whose fault it was
 
@@ -118,9 +120,10 @@ One endpoint and one thread. Who speaks is told by the badge.
 
 - **Its own.** It is an active cell: a deadline of 2 ms in 20, so that busy apps cannot keep a service down. Files are loaded on it too. When it is used up in a call the loader waits with it until the next period, up to 18 ms; the loader has no other client but the root task. To be measured.
 - **Reserves for services.** Today only the root task sets reserves, with `SchedControl`, before the scheduler has it. A passive service needs one too. So the scheduler gets a fifth class, **`Reserve`**: a budget and a period at the servers' level (4), counted among the parts of the core as those of the three
-  servers are, on the core with the most room (§23 there), allowed by a bit and the parts in the badge that only the supervisor sets for itself. The supervisor asks for it and passes it to `Start` as a reserve; the service never sees it.
-- **Ending another's times.** An asker names its times itself, so the supervisor cannot know which ones a dead cell had. One more call at the scheduler, for a badge that has the right to mint askers: **`LEAVE`**, with the badge of an instance: end all it has, one step a call, until nought. Calls with that badge
-  are refused from then on (its number is never given again).
+  servers are, on the core with the most room (§23 there), asked for on the endpoint without a badge. The supervisor asks for it and passes it to `Start` as a reserve; the service never sees it.
+- **Ending another's times.** An asker names its times itself, so the supervisor cannot know which ones a dead cell had. One more call at the scheduler, **`LEAVE`**, with the badge of an instance: end all it has, one step a call, until nought. Calls with that badge
+  are refused from then on (its number is never given again). Who may is told by the endpoint **without a badge**, on which nobody else calls: the root task has one, which made the endpoint, and the supervisor has a copy, and nobody else may get one. Whoever has it can mint any badge anyway, so this gives them nothing new. The same holds for asking for `Reserve`,
+  which then needs no bit.
 
 ## 8. The principal table
 
@@ -130,7 +133,7 @@ rule of system §3: marked dead *before* the capabilities go. **It comes with th
 ## 9. How it is checked
 
 - **On a host,** with the real loader, memory manager and scheduler behind it over the small kernel, as the loader's test has the manager: random plans; cells that say anything at any time; faults at random, also in the middle of a start; every call to the three failing once, and once done with its answer lost; time cut short at each
-  step. After each: every cell holds what its entry names and nothing else, slot by slot; no two instances had one number; at most one receiver on an endpoint; after the end of all, the books of the three are as they were.
+  step. After each: every cell holds what its entry names and nothing else, slot by slot; no two instances had one number; at most one receiver on an endpoint, looked at in the moment of `Give`; after the end of all, the books of the three are as they were.
 - **The plan's check** against plans with each fault: a circle, a name twice, a name nobody serves, too much of a core.
 - **The backing off** against a clock of the test's own.
 - **On a boot,** with the probe as service and clients: the clients are started first and are served; the server is made to fault while it has a request, the one caller gets `Cancelled`, the one in the queue is served by the next instance, with a new epoch; a server that faults always is failed after the sixth time and its clients get an error;
@@ -148,9 +151,7 @@ rule of system §3: marked dead *before* the capabilities go. **It comes with th
 
 Each step is reviewed, and each push to `main` needs Shankar's word.
 
-## 11. Questions for the review
+## 11. The review (2026-12-29)
 
-- **S1** and **S2** are answered (2026-12-29) and taken in: the endpoints come from the root task's account (§2), and the supervisor runs on its own time, since a fault would lend it the time of the cell it is about to end.
-- **S3.** Are callers in the queue of a dead server rightly left there for the next one? A client without a deadline waits through the whole backing off, up to a minute, before the revoke lets it go.
-- **S4.** `LEAVE` lets one badge end every asker's times. The scheduler could instead tell who may by the endpoint without a badge, which only the supervisor has. That is less code and one badge fewer.
-- **S5.** Is the deadline class right for the supervisor, or its own level at 5 beside the root task with a small budget?
+Nothing falls. Taken in: C-SV-1 (§5a); the endpoints from the root task's account (S1); its own time, with a limit for whoever manages (S2); callers stay in the queue, with a deadline that the plan says (S3); `LEAVE` by the endpoint without a badge (S4); the deadline class (S5); one receiver
+at any time; no client is ended for a service; the epoch is no identity; what a server takes is in the plan.
