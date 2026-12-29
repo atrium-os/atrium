@@ -579,7 +579,7 @@ if [ "$mode" = "host" ]; then
     check_extent "$extent"
     check_pos_uint FRAMES "$frames"
     preflight_vk_icd
-    gate_begin ludus-stage1-overdraw-host 10
+    gate_begin ludus-stage1-overdraw-host 11
     work=$(mktemp -d "${TMPDIR:-/tmp}/ludus-stage1-overdraw.XXXXXX")
     trap 'rm -rf "$work"' EXIT
 
@@ -657,7 +657,11 @@ if [ "$mode" = "host" ]; then
         bad "end-to-end lit yard arm B (depth-prepass on) ran and logged parts-us + gpu-parts-us"
     fi
 
-    analyze_logs_py host "$work" 1 || true
+    if analyze_logs_py host "$work" 1; then
+        ok "host overdraw analyzer parsed both arms cleanly"
+    else
+        bad "host overdraw analyzer failed"
+    fi
     gate_end
     exit 0
 fi

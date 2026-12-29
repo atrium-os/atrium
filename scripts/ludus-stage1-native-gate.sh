@@ -712,6 +712,17 @@ def check_pixel_ref():
         re.M,
     ):
         die("pixel-reference.txt contains crash, failure, or panic")
+    if not allow_software:
+        adapters = [m.group(1).strip() for m in re.finditer(r"^native-adapter:\s*(.+)$", text, re.M)]
+        if not adapters:
+            die("pixel-reference.txt missing 'native-adapter:' hardware verification line")
+        for adapter in adapters:
+            if not (adapter.startswith("atrium-native-") or adapter.startswith("atrium-gpu-native")):
+                die(f"pixel-reference.txt reported non-native adapter '{adapter}'")
+            low = adapter.lower()
+            for tok in SOFTWARE_TOKENS:
+                if tok in low:
+                    die(f"pixel-reference.txt ran on software/CPU adapter '{adapter}' (hardware GPU required)")
     m = re.search(r"test result:\s*ok\.\s*(\d+) passed;\s*0 failed", text)
     if m and int(m.group(1)) >= 1:
         print(f"pixel-reference ok ({m.group(1)} passed)")
@@ -1012,7 +1023,7 @@ if [ "$mode" = "host" ]; then
         bad "ludus-render Vulkan Lavapipe tests failed"
     fi
 
-    # 6. ludus-render Native backend integration tests with real 47-entry AOT archive.
+    # 6. ludus-render Native backend integration tests with real 48-entry AOT archive.
     exec_bin="$root/atrium-gpu-native-executor/target/release/atrium-gpu-native-executor"
     aot_file="$work/ludus-gfx1036.aota"
     exec_built=0
@@ -1038,7 +1049,7 @@ if [ "$mode" = "host" ]; then
             cargo test --locked --release --test native_backend -- --nocapture --test-threads=1
         ) >"$work/native-test.log" 2>&1 \
         && pn=$(reconcile_cargo_log "$work/native-test.log" 5); then
-        ok "ludus-render NativeDevice integration suite with 47-entry AOT ($pn)"
+        ok "ludus-render NativeDevice integration suite with 48-entry AOT ($pn)"
     else
         bad "ludus-render NativeDevice integration suite failed"
     fi
@@ -1346,7 +1357,7 @@ EOF
         else
             printf 'V1\nV2\nV3\nN1\nN2\nN3\n' >"$d/run-order.txt"
         fi
-        printf 'test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' >"$d/pixel-reference.txt"
+        printf 'native-adapter: %s\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' "$n_adapter" >"$d/pixel-reference.txt"
         printf 'PASS: VMs: 2, then EDQUOT\nPASS: queues: 4, then EDQUOT\nPASS: 64 MiB BOs: 16, then EDQUOT\n' >"$d/si-quota.txt"
         printf 'PASS: direct WRITE_DATA\nQUEUE_CREATE: Device busy\n' >"$d/si-privreg.txt"
         printf 'GATE clear PASS\nGATE reuse PASS\n' >"$d/si-leftover.txt"
@@ -1358,6 +1369,8 @@ EOF
     make_synth_dir "$work/synth-slow"      10500 "atrium-vk-icd (amd:0x1036)" "atrium-native-Gfx1036" "native" "alt"
     make_synth_dir "$work/synth-sw"        10100 "llvmpipe (LLVM 20.1.2)"     "atrium-native-cpu"     "native" "alt"
     make_synth_dir "$work/synth-sw-native" 10100 "atrium-vk-icd (amd:0x1036)" "atrium-gpu-native-cpu" "native" "alt"
+    make_synth_dir "$work/synth-sw-pixel"  10100 "atrium-vk-icd (amd:0x1036)" "atrium-native-Gfx1036" "native" "alt"
+    printf 'native-adapter: atrium-native-cpu\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' >"$work/synth-sw-pixel/pixel-reference.txt"
     make_synth_dir "$work/synth-swap"      10100 "atrium-vk-icd (amd:0x1036)" "atrium-native-Gfx1036" "vulkan" "alt"
     make_synth_dir "$work/synth-grp"       10100 "atrium-vk-icd (amd:0x1036)" "atrium-native-Gfx1036" "native" "grp"
     make_synth_dir "$work/synth-sigkill"   10200 "atrium-vk-icd (amd:0x1036)" "atrium-native-Gfx1036" "native" "alt"
@@ -1368,11 +1381,12 @@ EOF
     if sh "$0" --analyze-logs "$work/synth-slow"      >"$work/sslow.out"     2>&1; then selftest_ok=0; fi
     if sh "$0" --analyze-logs "$work/synth-sw"        >"$work/ssw.out"       2>&1; then selftest_ok=0; fi
     if sh "$0" --analyze-logs "$work/synth-sw-native" >"$work/sswnative.out" 2>&1; then selftest_ok=0; fi
+    if sh "$0" --analyze-logs "$work/synth-sw-pixel"  >"$work/sswpixel.out"  2>&1; then selftest_ok=0; fi
     if sh "$0" --analyze-logs "$work/synth-swap"      >"$work/sswap.out"     2>&1; then selftest_ok=0; fi
     if sh "$0" --analyze-logs "$work/synth-grp"       >"$work/sgrp.out"      2>&1; then selftest_ok=0; fi
     if sh "$0" --analyze-logs "$work/synth-sigkill"   >"$work/ssigkill.out"  2>&1; then selftest_ok=0; fi
     if [ "$selftest_ok" -eq 1 ]; then
-        ok "--analyze-logs self-tests (1.02x pass; 1.05x D8 fail, software/cpu fail, swapped arm fail, grouped order fail, SIGKILL fail)"
+        ok "--analyze-logs self-tests (1.02x pass; 1.05x D8 fail, software/cpu arm & pixel fail, swapped arm fail, grouped order fail, SIGKILL fail)"
     else
         bad "--analyze-logs self-tests failed"
     fi
@@ -1386,7 +1400,16 @@ fi
 # Mode 2: --silicon (Wave 4 Gate 1.3 on quiet hardware iGPU)
 # ==============================================================================
 work=$(mktemp -d "${TMPDIR:-/tmp}/ludus-stage1-native-silicon.XXXXXX")
-trap 'rm -rf "$work"' EXIT INT TERM
+silicon_exec_pid=
+cleanup_silicon() {
+    if [ -n "${silicon_exec_pid:-}" ]; then
+        kill "$silicon_exec_pid" 2>/dev/null || true
+        wait "$silicon_exec_pid" 2>/dev/null || true
+        silicon_exec_pid=
+    fi
+    rm -rf "$work"
+}
+trap cleanup_silicon EXIT INT TERM
 
 gate_begin ludus-stage1-native-silicon $((11 + 2 * runs))
 
@@ -1423,6 +1446,7 @@ exec_bin="$root/atrium-gpu-native-executor/target/release/atrium-gpu-native-exec
 worker_bin="$root/ludus-render/target/release/ludus-worker"
 cook_bin="$root/ludus-cook/target/release/ludus-cook"
 yard_bin="$root/ludus-yard/target/release/ludus-yard"
+mint_exec=${GPU_MINT_EXEC:-bin/gpu-mint-exec}
 aot_file="$work/ludus-gfx1036.aota"
 silicon_built=0
 if sh "$root/ludus-render/shaders/build.sh" >"$work/build-shaders.log" 2>&1 \
@@ -1441,6 +1465,38 @@ if sh "$root/ludus-render/shaders/build.sh" >"$work/build-shaders.log" 2>&1 \
     ok "silicon artifacts built and lit yard cooked"
 else
     bad "silicon artifact build or yard cook failed"
+fi
+
+# Start or attach to the real hardware native GPU executor (never CPU backend).
+silicon_native_sock=
+silicon_attest_key=
+if [ "$silicon_built" -eq 1 ]; then
+    if [ -n "${LUDUS_NATIVE_GPU_SOCK:-}" ] && [ -S "$LUDUS_NATIVE_GPU_SOCK" ]; then
+        # Caller provided a live minted broker door socket.
+        silicon_native_sock="$LUDUS_NATIVE_GPU_SOCK"
+    elif [ -x "$mint_exec" ]; then
+        silicon_attest_key="$work/attest.key"
+        (umask 077 && dd if=/dev/urandom bs=32 count=1 of="$silicon_attest_key" >/dev/null 2>&1)
+        silicon_native_sock="$work/native-gpu.sock"
+        ATRIUM_SHADER_ATTEST_KEY_FILE="$silicon_attest_key" \
+        "$mint_exec" 0 "$exec_bin" \
+            --backend gpu \
+            --aot "$aot_file" \
+            --listen "$silicon_native_sock" \
+            >"$work/silicon-native-exec.log" 2>&1 &
+        silicon_exec_pid=$!
+        wait_i=0
+        while [ ! -S "$silicon_native_sock" ] && [ "$wait_i" -lt 200 ]; do
+            if ! kill -0 "$silicon_exec_pid" 2>/dev/null; then
+                break
+            fi
+            sleep 0.05
+            wait_i=$((wait_i + 1))
+        done
+        if [ ! -S "$silicon_native_sock" ]; then
+            silicon_native_sock=
+        fi
+    fi
 fi
 
 # Capture big-play-cleans.txt BEFORE alternating arms.
@@ -1465,32 +1521,81 @@ run_silicon_arm() {
         echo "$arm_tag" >>"$work/run-order.txt"
         return 1
     fi
+    if [ "$backend_val" = "native" ] && { [ -z "$silicon_native_sock" ] || [ ! -S "$silicon_native_sock" ]; }; then
+        echo "FAIL: hardware native GPU executor socket unavailable (set LUDUS_NATIVE_GPU_SOCK or GPU_MINT_EXEC)" >"$log_path"
+        echo "$arm_tag" >>"$work/run-order.txt"
+        return 1
+    fi
     rc=0
-    if [ "$(uname -s)" = "FreeBSD" ] && [ -x /usr/bin/time ]; then
-        LUDUS_BACKEND="$backend_val" \
-        LUDUS_TIME_PARTS=1 \
-        ATRIUM_SHADER_COMPILE_BIN="$comp_bin" \
-        ATRIUM_SHADER_COMPILE="$comp_bin" \
-        /usr/bin/time -l \
+    if [ -n "$silicon_attest_key" ]; then
+        if [ "$(uname -s)" = "FreeBSD" ] && [ -x /usr/bin/time ]; then
+            LUDUS_BACKEND="$backend_val" \
+            LUDUS_TIME_PARTS=1 \
+            LUDUS_NATIVE_GPU_SOCK="$silicon_native_sock" \
+            LUDUS_NATIVE_SOCKET="$silicon_native_sock" \
+            ATRIUM_SHADER_COMPILE_BIN="$comp_bin" \
+            ATRIUM_SHADER_COMPILE="$comp_bin" \
+            ATRIUM_SHADER_ATTEST_KEY_FILE="$silicon_attest_key" \
+            /usr/bin/time -l \
+                "$yard_bin" \
+                --bundle "$work/yard-cooked" \
+                --worker "$worker_bin" \
+                --shaders "$root/ludus-render/shaders" \
+                --extent "$extent" \
+                --frames "$frames" \
+                >"$log_path" 2>&1 || rc=$?
+        else
+            LUDUS_BACKEND="$backend_val" \
+            LUDUS_TIME_PARTS=1 \
+            LUDUS_NATIVE_GPU_SOCK="$silicon_native_sock" \
+            LUDUS_NATIVE_SOCKET="$silicon_native_sock" \
+            ATRIUM_SHADER_COMPILE_BIN="$comp_bin" \
+            ATRIUM_SHADER_COMPILE="$comp_bin" \
+            ATRIUM_SHADER_ATTEST_KEY_FILE="$silicon_attest_key" \
             "$yard_bin" \
-            --bundle "$work/yard-cooked" \
-            --worker "$worker_bin" \
-            --shaders "$root/ludus-render/shaders" \
-            --extent "$extent" \
-            --frames "$frames" \
-            >"$log_path" 2>&1 || rc=$?
+                --bundle "$work/yard-cooked" \
+                --worker "$worker_bin" \
+                --shaders "$root/ludus-render/shaders" \
+                --extent "$extent" \
+                --frames "$frames" \
+                >"$log_path" 2>&1 || rc=$?
+        fi
     else
-        LUDUS_BACKEND="$backend_val" \
-        LUDUS_TIME_PARTS=1 \
-        ATRIUM_SHADER_COMPILE_BIN="$comp_bin" \
-        ATRIUM_SHADER_COMPILE="$comp_bin" \
-        "$yard_bin" \
-            --bundle "$work/yard-cooked" \
-            --worker "$worker_bin" \
-            --shaders "$root/ludus-render/shaders" \
-            --extent "$extent" \
-            --frames "$frames" \
-            >"$log_path" 2>&1 || rc=$?
+        # Caller-supplied live broker door: unset local compiler env overrides so
+        # `NativeDevice` routes `ASCC` compiles through the broker door with its
+        # in-memory per-boot HMAC key.
+        if [ "$(uname -s)" = "FreeBSD" ] && [ -x /usr/bin/time ]; then
+            env -u ATRIUM_SHADER_COMPILE_BIN -u ATRIUM_SHADER_COMPILE \
+                -u LUDUS_SHADER_COMPILE_BIN -u ATRIUM_SHADER_ATTEST_KEY_FILE \
+                -u ATRIUM_SHADER_ATTEST_KEY_FD \
+                LUDUS_BACKEND="$backend_val" \
+                LUDUS_TIME_PARTS=1 \
+                LUDUS_NATIVE_GPU_SOCK="$silicon_native_sock" \
+                LUDUS_NATIVE_SOCKET="$silicon_native_sock" \
+                /usr/bin/time -l \
+                    "$yard_bin" \
+                    --bundle "$work/yard-cooked" \
+                    --worker "$worker_bin" \
+                    --shaders "$root/ludus-render/shaders" \
+                    --extent "$extent" \
+                    --frames "$frames" \
+                    >"$log_path" 2>&1 || rc=$?
+        else
+            env -u ATRIUM_SHADER_COMPILE_BIN -u ATRIUM_SHADER_COMPILE \
+                -u LUDUS_SHADER_COMPILE_BIN -u ATRIUM_SHADER_ATTEST_KEY_FILE \
+                -u ATRIUM_SHADER_ATTEST_KEY_FD \
+                LUDUS_BACKEND="$backend_val" \
+                LUDUS_TIME_PARTS=1 \
+                LUDUS_NATIVE_GPU_SOCK="$silicon_native_sock" \
+                LUDUS_NATIVE_SOCKET="$silicon_native_sock" \
+                "$yard_bin" \
+                    --bundle "$work/yard-cooked" \
+                    --worker "$worker_bin" \
+                    --shaders "$root/ludus-render/shaders" \
+                    --extent "$extent" \
+                    --frames "$frames" \
+                    >"$log_path" 2>&1 || rc=$?
+        fi
     fi
     echo "$arm_tag" >>"$work/run-order.txt"
     return "$rc"
@@ -1523,11 +1628,11 @@ else
     echo "FAIL: atrium-shader-compile --sandbox-check failed" >>"$work/fd-audit.txt"
 fi
 fd_out=
-if [ "$silicon_built" -eq 1 ] && [ -x "$worker_bin" ] \
-    && fd_out=$(audit_live_worker_fds "$worker_bin" "$root/ludus-render/shaders" "$comp_bin" "" 1 2>&1); then
+if [ "$silicon_built" -eq 1 ] && [ -x "$worker_bin" ] && [ -n "$silicon_native_sock" ] && [ -S "$silicon_native_sock" ] \
+    && fd_out=$(audit_live_worker_fds "$worker_bin" "$root/ludus-render/shaders" "$comp_bin" "$silicon_native_sock" 1 2>&1); then
     printf '%s\n' "$fd_out" >>"$work/fd-audit.txt"
 else
-    printf 'FAIL: live ludus-worker fd audit failed (%s)\n' "${fd_out:-no output}" >>"$work/fd-audit.txt"
+    printf 'FAIL: live ludus-worker fd audit failed (%s)\n' "${fd_out:-no hardware native socket}" >>"$work/fd-audit.txt"
 fi
 
 # Hardware-only adapter & arm integrity check.
@@ -1537,24 +1642,63 @@ else
     bad "hardware adapters and alternating arm integrity: $out"
 fi
 
-# Pixel-reference check on native vs fresco-3d CPU oracle.
-if [ "$silicon_built" -eq 1 ] \
-    && (
-        cd "$root/ludus-render" && \
-        ATRIUM_SHADER_COMPILE_BIN="$comp_bin" \
-        ATRIUM_SHADER_COMPILE="$comp_bin" \
-        cargo test --locked --release --test native_backend -- --nocapture --test-threads=1
-    ) >"$work/pixel-reference.txt" 2>&1 \
-    && reconcile_cargo_log "$work/pixel-reference.txt" 5 >/dev/null \
+# Pixel-reference check on REAL hardware native executor vs fresco-3d CPU oracle.
+# `LUDUS_NATIVE_REQUIRE_HW=1` connects directly to `$silicon_native_sock` and
+# fails immediately if any software/CPU adapter is reported.
+run_silicon_pixel_tests() {
+    if [ -n "$silicon_attest_key" ]; then
+        (
+            cd "$root/ludus-render" && \
+            LUDUS_NATIVE_GPU_SOCK="$silicon_native_sock" \
+            LUDUS_NATIVE_SOCKET="$silicon_native_sock" \
+            LUDUS_NATIVE_REQUIRE_HW=1 \
+            ATRIUM_SHADER_COMPILE_BIN="$comp_bin" \
+            ATRIUM_SHADER_COMPILE="$comp_bin" \
+            ATRIUM_SHADER_ATTEST_KEY_FILE="$silicon_attest_key" \
+            cargo test --locked --release --test native_backend -- \
+                native_aot_zero_compiles_and_pixel_parity_against_vulkan_and_cpu_oracle \
+                native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler \
+                native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_socket \
+                native_timing_calibration_and_invalid_call_resilience \
+                --exact --nocapture --test-threads=1
+        )
+    else
+        (
+            cd "$root/ludus-render" && \
+            env -u ATRIUM_SHADER_COMPILE_BIN -u ATRIUM_SHADER_COMPILE \
+                -u LUDUS_SHADER_COMPILE_BIN -u ATRIUM_SHADER_ATTEST_KEY_FILE \
+                -u ATRIUM_SHADER_ATTEST_KEY_FD \
+                LUDUS_NATIVE_GPU_SOCK="$silicon_native_sock" \
+                LUDUS_NATIVE_SOCKET="$silicon_native_sock" \
+                LUDUS_NATIVE_REQUIRE_HW=1 \
+                cargo test --locked --release --test native_backend -- \
+                    native_aot_zero_compiles_and_pixel_parity_against_vulkan_and_cpu_oracle \
+                    native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler \
+                    native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_socket \
+                    native_timing_calibration_and_invalid_call_resilience \
+                    --exact --nocapture --test-threads=1
+        )
+    fi
+}
+if [ "$silicon_built" -eq 1 ] && [ -n "$silicon_native_sock" ] && [ -S "$silicon_native_sock" ] \
+    && run_silicon_pixel_tests >"$work/pixel-reference.txt" 2>&1 \
+    && reconcile_cargo_log "$work/pixel-reference.txt" 4 >/dev/null \
     && out=$(analyze_native_logs_py check-pixel "$work" 0 2>&1); then
-    ok "native pixel-reference checks vs fresco-3d CPU oracle ($out)"
+    ok "native hardware pixel-reference checks vs fresco-3d CPU oracle ($out)"
 else
-    bad "native pixel-reference checks failed"
+    bad "native hardware pixel-reference checks failed"
+fi
+
+# Stop our standalone hardware native executor before running isolation probes
+# so its minted GPU fd does not interfere with si_quota / si_privreg / si_leftover.
+if [ -n "${silicon_exec_pid:-}" ]; then
+    kill "$silicon_exec_pid" 2>/dev/null || true
+    wait "$silicon_exec_pid" 2>/dev/null || true
+    silicon_exec_pid=
 fi
 
 # Isolation probes: si_quota, si_privreg, si_leftover (run AFTER timing arms so
 # si_privreg's 60s reset holdback cannot perturb timing).
-mint_exec=${GPU_MINT_EXEC:-bin/gpu-mint-exec}
 if [ -n "$kit_dir" ] && [ -x "$kit_dir/bin/si-quota" ] && [ -x "$mint_exec" ]; then
     probe_rc=0
     timeout 120 "$mint_exec" 0 "$kit_dir/bin/si-quota" >"$work/si-quota.txt" 2>&1 || probe_rc=$?

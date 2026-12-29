@@ -312,6 +312,7 @@ fn convert_binary(
     let compiled = CompiledShader {
         manifest,
         code: bin.code,
+        attestation_mac: [0u8; 32],
     };
     compiled
         .validate(Some(target))
@@ -441,8 +442,9 @@ pub struct LudusAotSpec {
     pub mrt_remap: [u8; 4],
 }
 
-/// Complete specification of all 47 Ludus AOT entries:
-/// - `SystemShaderId(1..=26)`: all 26 Ludus system shaders in `ShaderFiles::with_scene_of` order.
+/// Complete specification of all 48 Ludus AOT entries:
+/// - `SystemShaderId(1..=26)` + `SystemShaderId(48)`: all 27 Ludus system shaders
+///   in `ShaderFiles::with_scene_of` order (including `depth.cut.frag.spv`).
 /// - `SystemShaderId(27..=47)`: 21 lean `mrt_remap` variants (`Colour` + `Shown` on 8 opaque/cut FS,
 ///   `Colour` on 5 blended FS).
 pub fn ludus_aot_specs() -> Vec<LudusAotSpec> {
@@ -657,7 +659,7 @@ pub fn ludus_aot_specs() -> Vec<LudusAotSpec> {
         },
     ];
 
-    let lean: [LudusAotSpec; 21] = [
+    let lean: [LudusAotSpec; 22] = [
         // 8 opaque/cut scene fragment shaders × 2 (Colour + Shown) = 16
         LudusAotSpec {
             id: SystemShaderId(27),
@@ -828,9 +830,18 @@ pub fn ludus_aot_specs() -> Vec<LudusAotSpec> {
             layout: None,
             mrt_remap: MRT_REMAP_COLOUR,
         },
+        // Stage 1.1 depth pre-pass cutout fragment shader.
+        LudusAotSpec {
+            id: SystemShaderId(48),
+            filename: "depth.cut.frag.spv",
+            name: "depth.cut.frag",
+            stage: ShaderStage::Fragment,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
     ];
 
-    let mut all = Vec::with_capacity(47);
+    let mut all = Vec::with_capacity(48);
     all.extend_from_slice(&base);
     all.extend_from_slice(&lean);
     all
@@ -858,7 +869,7 @@ pub fn read_spirv_words(path: &Path) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-/// Compile all 26 Ludus system `.spv` shaders (47 entries including lean MRT
+/// Compile all 27 Ludus system `.spv` shaders (48 entries including lean MRT
 /// variants) for `target` into a validated `AotArchive`.
 pub fn build_ludus_archive(shaders_dir: &Path, target: ShaderTarget) -> Result<AotArchive, String> {
     let specs = ludus_aot_specs();
@@ -935,8 +946,8 @@ mod tests {
     #[test]
     fn all_26_ludus_shaders_compile_gfx1036() {
         let arch = ludus_archive(ShaderTarget::Gfx1036);
-        assert_eq!(arch.entries.len(), 47);
-        for id in 1..=26u16 {
+        assert_eq!(arch.entries.len(), 48);
+        for id in (1..=26u16).chain(std::iter::once(48u16)) {
             let entry = arch
                 .get_by_id(SystemShaderId(id))
                 .unwrap_or_else(|| panic!("missing SystemShaderId({id})"));
@@ -947,7 +958,7 @@ mod tests {
             assert!(entry.shader.manifest.abi.gfx10);
             assert_eq!(entry.shader.manifest.scratch_dwords, 0);
             assert!(entry.shader.manifest.abi.user_sgprs_usize() <= 16);
-            let expect_kill = matches!(id, 17 | 18 | 26);
+            let expect_kill = matches!(id, 17 | 18 | 26 | 48);
             assert_eq!(
                 entry.shader.manifest.ps_uses_kill, expect_kill,
                 "ps_uses_kill mismatch for id {id} ({})",
@@ -959,8 +970,8 @@ mod tests {
     #[test]
     fn all_26_ludus_shaders_compile_gfx12() {
         let arch = ludus_archive(ShaderTarget::Gfx12);
-        assert_eq!(arch.entries.len(), 47);
-        for id in 1..=26u16 {
+        assert_eq!(arch.entries.len(), 48);
+        for id in (1..=26u16).chain(std::iter::once(48u16)) {
             let entry = arch
                 .get_by_id(SystemShaderId(id))
                 .unwrap_or_else(|| panic!("missing SystemShaderId({id})"));
@@ -1057,6 +1068,9 @@ mod tests {
             (23, 26),
             (24, 26),
             (25, 26),
+            (1, 48),
+            (4, 48),
+            (7, 48),
         ];
         for target in [ShaderTarget::Gfx1036, ShaderTarget::Gfx12] {
             let arch = ludus_archive(target);
@@ -1080,7 +1094,7 @@ mod tests {
             let arch = ludus_archive(target);
             let encoded = arch.encode().unwrap();
             let decoded = AotArchive::decode(&encoded).unwrap();
-            assert_eq!(decoded.entries.len(), 47);
+            assert_eq!(decoded.entries.len(), 48);
             for (a, b) in arch.entries.iter().zip(decoded.entries.iter()) {
                 assert_eq!(a.shader.manifest.abi.gfx10, b.shader.manifest.abi.gfx10);
                 assert_eq!(

@@ -24,12 +24,13 @@ pub use aot::{AotArchive, AotCatalogEntry, AotEntry, SystemShaderId};
 pub use error::{ProtoError, Result};
 pub use framing::{decode_header, encode_header, read_frame, write_frame, FrameHeader, Opcode};
 pub use shader::{
-    compute_code_sha256, decode_compile_request, decode_compile_response, encode_compile_request,
-    encode_compile_response, read_compile_request, read_compile_response, spirv_words_sha256,
-    vertex_attrs_for_pipeline, vertex_format, vertex_layout_hash, write_compile_request,
-    write_compile_response, CompileRequest, CompileResponse, CompiledShader, DescArrayDecl,
-    DescArrayKind, ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, VaryingInterp,
-    VertexAttrDesc, COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION, DEFAULT_MRT_REMAP,
+    compute_code_sha256, ct_eq_32, decode_compile_request, decode_compile_response,
+    encode_compile_request, encode_compile_response, hmac_sha256, read_compile_request,
+    read_compile_response, spirv_words_sha256, vertex_attrs_for_pipeline, vertex_format,
+    vertex_layout_hash, write_compile_request, write_compile_response, CompileRequest,
+    CompileResponse, CompiledShader, DescArrayDecl, DescArrayKind, ShaderAbi, ShaderManifest,
+    ShaderRef, ShaderStage, ShaderTarget, VaryingInterp, VertexAttrDesc, ATTESTATION_KEY_BYTES,
+    ATTESTATION_MAC_BYTES, COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION, DEFAULT_MRT_REMAP,
 };
 pub use shm::{copy_from_shm, copy_from_shm_ptr};
 pub use validator::{SessionValidator, ValidatorConfig};
