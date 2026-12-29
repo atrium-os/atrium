@@ -38,7 +38,7 @@ impl<M: Mem> Kernel<M> {
             ObjectType::Reply | ObjectType::Notification => (a, b, c) == (0, 0, 0),
             ObjectType::SchedContext => {
                 let fields = [ADDRESS, header::HAS_TIME, header::SCHED_CORE];
-                (b, c) == (0, 0) && spare(a, &fields) == 0
+                c == 0 && spare(a, &fields) == 0
             }
             // A link and the stamp of what it leads to.
             ObjectType::AddressSpace | ObjectType::Device => {

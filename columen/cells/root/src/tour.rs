@@ -24,8 +24,8 @@ use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
 use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
 use columen_rt::cap::{
-    CNode, Cap, DmaDomain, Endpoint, Frame, Handler, Kernel, Notification, PageTable, Place, Reply,
-    Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
+    CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, Kernel, Notification, PageTable,
+    Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
 };
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
@@ -100,13 +100,13 @@ impl<G: Gate> Gate for Noted<G> {
 }
 
 /// How each check went, said as it is made.
-struct Said<'g, G: Gate> {
+pub(crate) struct Said<'g, G: Gate> {
     gate: &'g G,
     failed: u64,
 }
 
 impl<G: Gate> Said<'_, G> {
-    fn check(&mut self, name: &str, good: bool) {
+    pub(crate) fn check(&mut self, name: &str, good: bool) {
         let line = Line::new().text("root ").text(name);
         if good {
             line.text(" ok").say(self.gate);
@@ -118,7 +118,7 @@ impl<G: Gate> Said<'_, G> {
 
     /// A step that is to succeed; the reason it did not is said on a
     /// line before.
-    fn done<T>(&mut self, name: &str, result: Result<T, Error>) -> Option<T> {
+    pub(crate) fn done<T>(&mut self, name: &str, result: Result<T, Error>) -> Option<T> {
         if let Err(e) = &result {
             self.why(e);
         }
@@ -126,7 +126,7 @@ impl<G: Gate> Said<'_, G> {
         result.ok()
     }
 
-    fn why(&self, e: &Error) {
+    pub(crate) fn why(&self, e: &Error) {
         let (word, number) = match e {
             Error::Kernel(e) => ("kernel", u64::from(e.raw())),
             Error::Spent(e) => ("spent", u64::from(e.raw())),
@@ -317,7 +317,10 @@ fn exchange<G: Gate>(
     said.check("second-fault-is-its-own", expected);
     if let Some(cell) = root.cell(NUMBER).copied() {
         let faults = cell.thread.read_faults(&k);
-        said.check("second-faults-read", faults == Ok((1, true)));
+        said.check(
+            "second-faults-read",
+            faults.is_ok_and(|f| (f.count, f.heard) == (1, true)),
+        );
         // Its time was taken: there is nothing left to take.
         said.check(
             "second-has-no-time",
@@ -1657,7 +1660,7 @@ fn giving<G: Gate>(
     // The cell stands still without a time: its asker gets it another.
     let given = ask_of(&it, &k, 1, Some(here));
     let time = Cap::at(bench.time);
-    let retimed = bench.loader.asker.retime(&k, LOADED, time, soon());
+    let retimed = bench.loader.asker.retime(&k, LOADED, (time, None), soon());
     let back = part(&k);
     parts(off, back, 0);
     said.check(
@@ -1704,7 +1707,7 @@ fn giving<G: Gate>(
     }
     said.check(
         "an-app-has-one-share",
-        first.is_ok_and(|part| (440..=560).contains(&part)),
+        first.is_ok_and(|ran| (440..=560).contains(&ran.first)),
     );
     // One of four that calls servers without a pause has a quarter as
     // well: each slice that ends while a server works on it is a turn
@@ -1720,8 +1723,25 @@ fn giving<G: Gate>(
         if let Err(e) = &part {
             said.why(e);
         }
+        let part = part.map(|ran| ran.first);
         said.check(name, part.is_ok_and(|part| (220..=280).contains(&part)));
     }
+    // One that breaks its calls off has the loader go on on its reserve
+    // for it, and that is charged to its time (scheduler's note §27). It
+    // breaks them off so soon that what it runs itself is about as much as
+    // that. So with it it comes to twice what the reserves had, and to that
+    // once where the kernel doesn't charge it: the line is in the middle.
+    let cuts = by_app(root, bench, (&it, milli, Some(CUTS_OFF)), &soon);
+    if let Err(e) = &cuts {
+        said.why(e);
+    }
+    let pays = |ran: Ran| {
+        let its = ran.all.saturating_mul(ran.first) / 1000;
+        ran.first <= 280
+            && ran.reserves > ran.long / 100
+            && its.saturating_mul(2) >= ran.reserves.saturating_mul(3)
+    };
+    said.check("who-breaks-off-pays-for-it", cuts.is_ok_and(pays));
 
     // A deadline beside this task, which works without a pause at the
     // level of the programs that share, and calls the loader.
@@ -1769,6 +1789,10 @@ fn giving<G: Gate>(
             && late.is_ok_and(|(rounds, missed, _)| rounds == ROUNDS && missed > 0)
             && ended == Ok(()),
     );
+    if let Err(e) = crate::trial::run(root, said, &bench.loader, &it) {
+        said.why(&e);
+        said.check("supervisor", false);
+    }
     for core in 0..root.cores.count {
         let spent = it.interrupt_time(&k, core).unwrap_or(u64::MAX);
         let line = Line::new().text("root interrupts").hex(u64::from(core));
@@ -2104,10 +2128,12 @@ fn chosen<G: Gate>(
     let given = app.time(&k, shared, (slice, slice), Some(here), bench.time, soon());
     given.map_err(no_time)?;
     asker
-        .retime(&k, ONE, Cap::at(bench.time), soon())
+        .retime(&k, ONE, (Cap::at(bench.time), None), soon())
         .map_err(not)?;
     root.own.root.delete(&k, bench.time.index())?;
-    asker.retime(&k, OTHER, front_time, soon()).map_err(not)?;
+    asker
+        .retime(&k, OTHER, (front_time, None), soon())
+        .map_err(not)?;
     let alone = front_time.consumed(&k)?.pair;
     app.change(&k, 1, (slice, slice), soon()).map_err(no_time)?;
     let paired = front_time.consumed(&k)?.pair;
@@ -2147,19 +2173,33 @@ fn chosen<G: Gate>(
     Ok(fine && quicks.iter().all(|n| *n >= 2))
 }
 
+/// What [`by_app`] saw, in counts but for the first.
+#[derive(Clone, Copy)]
+struct Ran {
+    /// What the first one had of what all had, in 1000.
+    first: u64,
+    /// What all of them had.
+    all: u64,
+    /// What the reserves of the loader and the memory manager had
+    /// meanwhile, which nobody lent.
+    reserves: u64,
+    /// How long it was.
+    long: u64,
+}
+
 /// Three cells of one app and one of another, all of which always have
 /// work, on one core: a half for each app, and not three quarters and
 /// one (scheduler's note §25). What each ran is the kernel's own count.
 ///
 /// Or, with `calls`, four apps with a cell each, of which the first calls
 /// the loader in the way the probe knows by that number: a quarter for
-/// each. Answers what the first had, in 1000.
+/// each.
 fn by_app<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
     bench: &Bench,
     (it, milli, calls): (&Scheduler, u64, Option<u64>),
     soon: impl Fn() -> u64,
-) -> Result<u64, Error> {
+) -> Result<Ran, Error> {
     /// The cells: the first is an app, the others are the other.
     const CELLS: [u64; 4] = [31, 32, 33, 34];
     let cheats = calls == Some(CHEATS);
@@ -2242,7 +2282,21 @@ fn by_app<G: Gate>(
         let started = bench.start_with(root, cell, service, Cap::at(parent_at), &soon);
         started.map_err(not)?;
     }
-    let mut heard = root.next(None, soon());
+    // One that breaks its calls off waits by a call to here, which is
+    // answered until the measuring begins.
+    let next = |root: &mut Root<'_, Noted<G>>, answer: Option<&Message<'_>>, until| {
+        let mut heard = root.next(answer, until);
+        for _ in 0..1000 {
+            match &heard {
+                Ok(Event::Called(m)) if m.badge == CELLS[0] && m.label == WAITS => {
+                    heard = root.next(Some(&Message::empty(STAY)), until);
+                }
+                _ => break,
+            }
+        }
+        heard
+    };
+    let mut heard = next(root, None, soon());
     // The one that calls says nothing itself.
     let say = CELLS.len().saturating_sub(usize::from(calls.is_some()));
     for n in 1..=say {
@@ -2256,7 +2310,7 @@ fn by_app<G: Gate>(
         } else {
             soon()
         };
-        heard = root.next(Some(&Message::empty(STAY)), until);
+        heard = next(root, Some(&Message::empty(STAY)), until);
     }
     if !refused(&heard, Status::TimedOut) {
         return Err(Error::BadAnswer(2));
@@ -2278,11 +2332,21 @@ fn by_app<G: Gate>(
         let until = counter().saturating_add(milli.saturating_mul(of));
         let _ = ipc::call(&k, nobody, &nothing, until);
     };
+    // What the reserves of the two servers had that work for the caller.
+    // (The scheduler works on its own as well.)
+    let spent = |root: &Root<'_, Noted<G>>| {
+        let of = |n| root.cell(n).and_then(|cell| cell.sched.consumed(&k).ok());
+        let all = [MANAGER, LOADER].map(|n| of(n).map_or(0, |has| has.ran));
+        all.iter().fold(0u64, |sum, n| sum.saturating_add(*n))
+    };
     // Three looks, and then what they are worth.
     rest(400);
+    let (spent_before, from) = (spent(root), counter());
     let (before, helped) = ran()?;
     rest(800);
     let (after, still) = ran()?;
+    let long = counter().saturating_sub(from);
+    let reserves = spent(root).saturating_sub(spent_before);
     let mut parts = [0u64; 4];
     for (parts, (after, before)) in parts.iter_mut().zip(after.iter().zip(before)) {
         *parts = after.saturating_sub(before);
@@ -2303,6 +2367,10 @@ fn by_app<G: Gate>(
     } else {
         line
     };
+    line.say(k.gate);
+    let line = Line::new().text("root by reserve").hex(reserves);
+    line.text(" all").hex(all).say(k.gate);
+    let line = Line::new().text("root by reserve in").hex(long);
     line.say(k.gate);
     for (cell, way) in CELLS.into_iter().zip(ways) {
         if cheats && cell == CELLS[0] {
@@ -2335,7 +2403,12 @@ fn by_app<G: Gate>(
     // And a helper that stopped at an error would help nobody.
     let helped = !cheats || still > helped;
     if whole && helped {
-        Ok(of(parts[0]))
+        Ok(Ran {
+            first: of(parts[0]),
+            all,
+            reserves,
+            long,
+        })
     } else {
         Err(Error::BadAnswer(all))
     }
@@ -2344,6 +2417,10 @@ fn by_app<G: Gate>(
 /// The number of the cell that helps the one below, and the way of
 /// calling that is.
 const CHEATS: u64 = 9;
+/// The way of calling of one that breaks its calls off.
+const CUTS_OFF: u64 = 12;
+/// What that one's call to here says.
+const WAITS: u16 = 9;
 /// The one that calls the loader without a pause, as its asker.
 const CALLER: u64 = 78;
 /// And of that one.
@@ -2680,9 +2757,9 @@ fn retimed_short<G: Gate>(
     // loader cannot take it away then, and says so.
     let asker = bench.loader.asker;
     let bound = Error::Kernel(Status::AlreadyMapped).word();
-    let kept = asker.retime(&k, LOADED, time, soon()) == Err(NoCell::Failed(bound));
+    let kept = asker.retime(&k, LOADED, (time, None), soon()) == Err(NoCell::Failed(bound));
     time.unbind(&k)?;
-    let again = asker.retime(&k, LOADED, time, soon());
+    let again = asker.retime(&k, LOADED, (time, None), soon());
     let state = asker.state(&k, soon());
     let ended = asker.end(&k, LOADED, &soon);
     root.own.root.revoke(&k, time.slot().index())?;
@@ -2916,6 +2993,13 @@ fn tour<G: Gate>(
             && second(None) == Ok(())
             && places() == Ok([None, None]),
     );
+    said.done(
+        "time-has-a-number",
+        root.control
+            .as_ref()
+            .ok_or(Error::NoSlot)
+            .and_then(|control| control.set_number(&k, share, NUMBER)),
+    );
     let mut image = [0u64; columen_rt::buffer::IMAGE];
     for (n, word) in image.iter_mut().enumerate().take(16) {
         *word = u64::try_from(n).unwrap_or(0).wrapping_add(0x100);
@@ -2932,7 +3016,14 @@ fn tour<G: Gate>(
     );
     said.check(
         "thread-had-no-fault",
-        thread.read_faults(&k) == Ok((0, false)),
+        thread.read_faults(&k)
+            == Ok(Faults {
+                count: 0,
+                heard: false,
+                called_by: 0,
+                works_for: 0,
+                answered: false,
+            }),
     );
 
     let (_, bound_at) = spare(&mut slots)?;

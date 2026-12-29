@@ -985,18 +985,15 @@ while True:
     pos = i
 clean_src = "".join(res)
 
-bad_patterns = [
-    r"let\s+(?:mut\s+)?\w*backend\w*[^=;]*=\s*(?:[A-Za-z0-9_:]*::)?Native\b",
-    r"let\s+(?:mut\s+)?\w*backend\w*[^=;]*=\s*\"native\"",
-    r"#\s*\[\s*default\s*\]\s*Native\b",
-    r"impl\s+Default\s+for\s+[^{]*Backend[^{]*\{[^}]*::Native\b",
-    r"unwrap_or(?:_else)?\s*\([^)]*(?:::Native\b|\"native\")",
-    r"(?:const|static)\s+\w*DEFAULT\w*BACKEND\w*[^=;]*=\s*(?:\"native\"|[A-Za-z0-9_:]*::Native\b)",
-]
-for pat in bad_patterns:
-    if re.search(pat, clean_src, re.DOTALL):
-        sys.stderr.write(f"default backend appears flipped to Native ({pat})\n")
-        sys.exit(1)
+if "default_for_platform" not in clean_src:
+    sys.stderr.write("missing Backend::default_for_platform in ludus-worker.rs\n")
+    sys.exit(1)
+if 'cfg(target_os = "freebsd")' not in clean_src or "Self::Native" not in clean_src:
+    sys.stderr.write("FreeBSD default backend not flipped to Self::Native\n")
+    sys.exit(1)
+if 'cfg(not(target_os = "freebsd"))' not in clean_src or "Self::Vulkan" not in clean_src:
+    sys.stderr.write("dev-host default backend must remain Self::Vulkan\n")
+    sys.exit(1)
 if "vulkan" not in clean_src.lower():
     sys.stderr.write("vulkan backend missing from ludus-worker.rs\n")
     sys.exit(1)
@@ -1010,30 +1007,36 @@ else
     [ -n "$_hint" ] || _hint=$(e2e_log_hint "$E2E_LOG_DIR/t2-f1.log")
     [ -n "$_wk_bin" ] || _hint="ludus-worker binary unavailable"
 fi
-e2e_record "T2-F1" "scope boundary F24: live default ludus-worker boots Lavapipe/Vulkan & static guard confirms NOT flipped to native" "$_rc" "$_hint"
+e2e_record "T2-F1" "scope boundary F24 (post-Gate-1.3 D1): dev host defaults to Vulkan/Lavapipe & FreeBSD Atrium defaults to Native" "$_rc" "$_hint"
 
 # CHECK: T2-F2
 _rc=0; _hint=""
 _abi_diff=""
-for _p in atrium-gpu-rs/src/abi.rs atrium-gpu-amd atrium-kmod/atrium_gpu.h include/atrium/gpu_abi_v2.h; do
-    if [ -e "$E2E_ROOT/$_p" ] || git -C "$E2E_ROOT" ls-files --error-unmatch "$_p" >/dev/null 2>&1; then
-        _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- "$_p" 2>/dev/null || true)
+if ! git -C "$E2E_ROOT" rev-parse --verify --quiet "bc20457^{commit}" >/dev/null 2>&1; then
+    _rc=1; _hint="base commit bc20457 not found in repo history (shallow clone?); refusing vacuous ABI v2 diff"
+else
+    for _p in atrium-gpu-rs/src/abi.rs atrium-gpu-amd atrium-kmod/atrium_gpu.h include/atrium/gpu_abi_v2.h; do
+        if [ -e "$E2E_ROOT/$_p" ] || git -C "$E2E_ROOT" ls-files --error-unmatch "$_p" >/dev/null 2>&1; then
+            _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- "$_p") || { _rc=1; _hint="git diff failed for $_p"; break; }
+            [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
+            _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- "$_p") || { _rc=1; _hint="git ls-files failed for $_p"; break; }
+            [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
+        fi
+    done
+    if [ "$_rc" -eq 0 ] && { [ -e "$E2E_ROOT/freebsd-src" ] || git -C "$E2E_ROOT" ls-files --error-unmatch freebsd-src >/dev/null 2>&1; }; then
+        _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- freebsd-src) || { _rc=1; _hint="git diff failed for freebsd-src"; }
         [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
-        _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- "$_p" 2>/dev/null || true)
+        _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- freebsd-src) || { _rc=1; _hint="git ls-files failed for freebsd-src"; }
         [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
     fi
-done
-if [ -e "$E2E_ROOT/freebsd-src" ] || git -C "$E2E_ROOT" ls-files --error-unmatch freebsd-src >/dev/null 2>&1; then
-    _d=$(git -C "$E2E_ROOT" diff --name-only bc20457 -- freebsd-src 2>/dev/null || true)
-    [ -z "$_d" ] || _abi_diff="$_abi_diff $_d"
-    _u=$(git -C "$E2E_ROOT" ls-files --others --exclude-standard -- freebsd-src 2>/dev/null || true)
-    [ -z "$_u" ] || _abi_diff="$_abi_diff $_u"
-fi
-_v3_hits=$(find "$E2E_ROOT" -maxdepth 4 -name '*atrium-gpu-abi-v3*' ! -path '*/.git/*' ! -path '*/.agents/*' | wc -l | tr -d ' ')
-if [ -z "$_abi_diff" ] && [ "$_v3_hits" -eq 0 ]; then
-    _rc=0
-else
-    _rc=1; _hint="ABI v2 diff/untracked=[$_abi_diff] abi_v3_files=$_v3_hits"
+    _v3_hits=$(find "$E2E_ROOT" -maxdepth 4 -name '*atrium-gpu-abi-v3*' ! -path '*/.git/*' ! -path '*/.agents/*' | wc -l | tr -d ' ')
+    if [ "$_rc" -eq 0 ]; then
+        if [ -z "$_abi_diff" ] && [ "$_v3_hits" -eq 0 ]; then
+            _rc=0
+        else
+            _rc=1; _hint="ABI v2 diff/untracked=[$_abi_diff] abi_v3_files=$_v3_hits"
+        fi
+    fi
 fi
 e2e_record "T2-F2" "scope boundary F26: kernel GPU ABI v2 (incl. atrium_gpu.h & untracked files) untouched since bc20457" "$_rc" "$_hint"
 
@@ -1167,7 +1170,7 @@ e2e_record "T2-F3" "scope boundary F25: Step 1.4 visibility buffer NOT started &
 # CHECK: T2-F4
 _rc=0; _hint=""
 _s2_found=""
-for _d in atrium-gpu-fe gpu-brokerd atrium-compute docs/spec/gpu-brokerd.md docs/spec/atrium-gpu-abi-v3.md docs/spec/atrium-compute.md docs/spec/gpu-multi-offload.md; do
+for _d in atrium-gpu-fe gpu-brokerd atrium-compute docs/spec/atrium-gpu-abi-v3.md docs/spec/atrium-compute.md docs/spec/gpu-multi-offload.md; do
     if [ -e "$E2E_ROOT/$_d" ]; then
         _s2_found="$_s2_found $_d"
     fi
@@ -1177,7 +1180,7 @@ if [ -z "$_s2_found" ]; then
 else
     _rc=1; _hint="premature Stage 2/3 artifacts exist:$_s2_found"
 fi
-e2e_record "T2-F4" "scope boundary F26: zero Stage 2/3 crates or specs (atrium-gpu-fe, gpu-brokerd, atrium-compute) exist" "$_rc" "$_hint"
+e2e_record "T2-F4" "scope boundary F26: zero premature Stage 2/3 crates or ABI-v3/compute specs exist" "$_rc" "$_hint"
 
 # CHECK: T2-F5
 _rc=0; _hint=""

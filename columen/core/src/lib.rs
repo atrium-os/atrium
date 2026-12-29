@@ -50,6 +50,7 @@ mod tables;
 mod threads;
 mod tree;
 mod wait;
+mod whom;
 
 pub use addr::Reach;
 pub use check::Keys;
@@ -92,3 +93,4 @@ pub const CHECKING: bool = cfg!(any(test, feature = "checking"));
 #[cfg(any(test, feature = "checking"))]
 pub use sweep::{Broken, Count, Rule, Swept};
 pub use wait::{Accept, Answered, Give, Kinds, Message, Names, MAX_MESSAGE_CAPS, MESSAGE_WORDS};
+pub use whom::Whom;

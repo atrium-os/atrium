@@ -88,10 +88,11 @@ impl ExecutorShaderCache {
     }
 
     /// Compute the domain-separated 32-byte cache key over the full canonical
-    /// encoded `CompiledShader` bytes and target so no two distinct
-    /// `CompiledShader`s or `ShaderManifest`s can ever collide.
+    /// unauthenticated `(manifest || code)` bytes and target so no two distinct
+    /// `CompiledShader`s or `ShaderManifest`s can ever collide, while allowing
+    /// verified executor-owned on-disk entries to persist across reboots.
     pub fn key_for_compiled(&self, cs: &CompiledShader) -> Option<[u8; 32]> {
-        let canonical = cs.encode_bytes().ok()?;
+        let canonical = cs.encode_unauthenticated_bytes().ok()?;
         Some(self.inner.compute_key(
             b"compiled-shader-v2",
             &[&[cs.manifest.target as u8], &canonical],
@@ -100,7 +101,8 @@ impl ExecutorShaderCache {
 
     /// Look up a validated `CompiledShader` in the cache, or persist it on miss.
     ///
-    /// The incoming `cs` MUST already have passed `cs.validate(Some(expected_target))`.
+    /// The incoming `cs` MUST already have passed `cs.validate(Some(expected_target))`
+    /// and (when required) `cs.verify_attestation(key)`.
     /// Any tampered, truncated, wrong-key, wrong-target, manifest-mismatched, or
     /// corrupted on-disk record is safely rejected (`rejects += 1, misses += 1`)
     /// and replaced with the validated wire shader without panicking.
@@ -124,7 +126,8 @@ impl ExecutorShaderCache {
             return cached;
         }
 
-        if let Some(record) = encode_record(&key, expected_target, cs) {
+        let stripped = cs.without_attestation();
+        if let Some(record) = encode_record(&key, expected_target, &stripped) {
             self.inner.store_bytes(key, &record);
         }
         cs.clone()
@@ -145,7 +148,7 @@ pub fn encode_record(
     target: ShaderTarget,
     cs: &CompiledShader,
 ) -> Option<Vec<u8>> {
-    let payload = cs.encode_bytes().ok()?;
+    let payload = cs.without_attestation().encode_bytes().ok()?;
     let total = RECORD_HEADER_BYTES.checked_add(payload.len())?;
     if total > MAX_CACHE_ENTRY_BYTES {
         return None;
@@ -186,6 +189,11 @@ pub fn decode_and_verify_record(
     let payload = raw.get(RECORD_HEADER_BYTES..)?;
     let decoded = CompiledShader::decode_bytes(payload).ok()?;
     decoded.validate(Some(expected_target)).ok()?;
+    // On-disk records store canonical zeroed attestation_mac so every byte is
+    // strictly verified and entries survive reboots across key rotations.
+    if decoded.attestation_mac != [0u8; atrium_gpu_native_proto::ATTESTATION_MAC_BYTES] {
+        return None;
+    }
     if decoded.manifest.code_sha256 != expected.manifest.code_sha256 {
         return None;
     }

@@ -1,0 +1,376 @@
+//! The plan's check against plans with one thing wrong each.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+extern crate std;
+
+use crate::plan::*;
+use columen_abi::{ObjectType, Taking};
+use columen_rt::badge::ALL_RIGHTS;
+use columen_scheduler::{Bounds, Class, Manifest};
+use std::boxed::Box;
+use std::vec::Vec;
+use std::{assert, assert_eq, vec};
+
+const TAKES: Taking = match Taking::new(1, false, false, 1 << ObjectType::Frame.raw()) {
+    Some(taking) => taking,
+    None => panic!(),
+};
+const MACHINE: Machine = Machine { spoken: &[13, 7] };
+
+const fn serves(name: &'static str) -> Option<Serves> {
+    Some(Serves {
+        name,
+        takes: TAKES,
+        patience: 500,
+    })
+}
+
+const SERVER: Entry = Entry {
+    name: "files",
+    file: b"a file",
+    limit: 4,
+    slot_bits: 5,
+    stack_bits: 14,
+    account: true,
+    memory: true,
+    time: Time {
+        class: Class::Reserve,
+        budget: 1_000,
+        period: 10_000,
+    },
+    asks: Manifest {
+        window: false,
+        deadlines: 0,
+        most: 0,
+    },
+    serves: serves("files"),
+    uses: &[],
+    again: true,
+};
+const APP: Entry = Entry {
+    name: "app",
+    time: Time {
+        class: Class::Shared,
+        budget: 4_000,
+        period: 4_000,
+    },
+    asks: Manifest {
+        window: true,
+        deadlines: 0,
+        most: 4,
+    },
+    serves: None,
+    uses: &[Uses {
+        name: "files",
+        number: 1,
+        rights: 0,
+    }],
+    ..SERVER
+};
+/// In front of the files: the same through another.
+const NAMES: Entry = Entry {
+    name: "names",
+    serves: serves("names"),
+    uses: APP.uses,
+    ..SERVER
+};
+/// A good one is a program.
+const GOOD: Plan = match Plan::new(&[APP, NAMES, SERVER], &MACHINE) {
+    Ok(plan) => plan,
+    Err(_) => panic!(),
+};
+
+fn wrong(entries: Vec<Entry>) -> Option<Wrong> {
+    Plan::new(Box::leak(entries.into_boxed_slice()), &MACHINE).err()
+}
+
+#[test]
+fn a_plan_says_who_is_reached() {
+    assert_eq!(GOOD.server(0, 0), Some(2));
+    assert_eq!((GOOD.server(0, 1), GOOD.server(2, 0)), (None, None));
+    let uses: &[Uses] = &[
+        Uses {
+            name: "files",
+            number: 7,
+            rights: 0,
+        },
+        Uses {
+            name: "names",
+            number: 8,
+            rights: 0,
+        },
+    ];
+    let both = Entry { uses, ..APP };
+    let one = Entry {
+        uses: &uses[1..],
+        ..APP
+    };
+    let plan = Plan::new(
+        Box::leak(Box::new([both, one, NAMES, SERVER, APP])),
+        &MACHINE,
+    );
+    let plan = plan.unwrap();
+    // Itself, or through the names: both ways lead to the files.
+    let ways: Vec<u32> = (0..5).map(|n| plan.ways(n, 3)).collect();
+    assert_eq!(ways, [0b11, 1, 1, 0, 1]);
+    let ways: Vec<u32> = (0..5).map(|n| plan.ways(n, 2)).collect();
+    assert_eq!(ways, [0b10, 1, 0, 0, 0]);
+    assert!(plan.leads(1, 3) && !plan.leads(3, 1) && !plan.leads(4, 2));
+    assert_eq!((plan.harm(3), plan.harm(2), plan.harm(0)), (12, 6, 0));
+    assert_eq!((plan.ways(9, 3), plan.ways(40, 40)), (0, 0));
+}
+
+#[test]
+fn a_plan_with_a_fault_is_none() {
+    assert_eq!(wrong(vec![SERVER, NAMES, APP]), None);
+    assert_eq!(wrong(vec![]), None);
+    let alone = Entry { uses: &[], ..APP };
+    assert_eq!(wrong(vec![alone; 32]), None);
+    assert_eq!(wrong(vec![alone; 33]), Some(Wrong::Entries));
+    assert_eq!(wrong(vec![SERVER, SERVER]), Some(Wrong::Twice(1)));
+    assert_eq!(wrong(vec![NAMES, APP]), Some(Wrong::Nobody(0)));
+    for uses in [
+        &[Uses {
+            name: "names",
+            number: 1,
+            rights: 0,
+        }][..],
+        &[Uses {
+            name: "filed",
+            number: 1,
+            rights: 0,
+        }],
+        &[Uses {
+            name: "file",
+            number: 1,
+            rights: 0,
+        }],
+        &[Uses {
+            name: "",
+            number: 1,
+            rights: 0,
+        }],
+    ] {
+        let app = Entry { uses, ..APP };
+        assert_eq!(wrong(vec![SERVER, app]), Some(Wrong::Nobody(1)));
+    }
+    let twice = |a, b| -> &'static [Uses] {
+        let uses = |number| Uses {
+            name: "files",
+            number,
+            rights: 0,
+        };
+        Box::leak(Box::new([uses(a), uses(b)]))
+    };
+    for (uses, is) in [
+        (twice(1, 2), None),
+        (twice(3, 3), Some(Wrong::Number(1))),
+        (twice(1, TO_SCHEDULER), Some(Wrong::Number(1))),
+    ] {
+        assert_eq!(wrong(vec![SERVER, Entry { uses, ..APP }]), is);
+    }
+    for (rights, is) in [
+        (ALL_RIGHTS, None),
+        (ALL_RIGHTS + 1, Some(Wrong::Rights(1))),
+        (u32::MAX, Some(Wrong::Rights(1))),
+    ] {
+        let uses = Uses {
+            rights,
+            ..APP.uses[0]
+        };
+        let uses = Box::leak(Box::new([uses]));
+        assert_eq!(wrong(vec![SERVER, Entry { uses, ..APP }]), is);
+    }
+    let silent = Entry {
+        serves: SERVER.serves.map(|s| Serves { patience: 0, ..s }),
+        ..SERVER
+    };
+    assert_eq!(wrong(vec![silent]), Some(Wrong::Patience(0)));
+}
+
+#[test]
+fn nobody_waits_for_itself() {
+    let name = |uses: &'static [Uses], name| Entry {
+        serves: serves(name),
+        uses,
+        ..SERVER
+    };
+    let to = |name| -> &'static [Uses] {
+        Box::leak(Box::new([Uses {
+            name,
+            number: 1,
+            rights: 0,
+        }]))
+    };
+    let circle = |last| vec![name(to("b"), "a"), name(to("c"), "b"), name(to(last), "c")];
+    assert_eq!(wrong(circle("a")), Some(Wrong::Circle(0)));
+    // Who only leads to one is in none.
+    assert_eq!(wrong(circle("b")), Some(Wrong::Circle(1)));
+    assert_eq!(wrong(circle("c")), Some(Wrong::Circle(2)));
+    let mut open = circle("d");
+    open.push(name(&[], "d"));
+    assert_eq!(wrong(open.clone()), None);
+    // In any order.
+    open.reverse();
+    assert_eq!(wrong(open.clone()), None);
+    open[0].uses = to("a");
+    assert_eq!(wrong(open), Some(Wrong::Circle(0)));
+}
+
+#[test]
+fn what_is_given_fits() {
+    let sized = |change: fn(&mut Entry)| {
+        let mut entry = SERVER;
+        change(&mut entry);
+        wrong(vec![entry])
+    };
+    let faults: [fn(&mut Entry); 6] = [
+        |e| e.slot_bits = 3,
+        |e| e.slot_bits = 14,
+        |e| e.stack_bits = 11,
+        |e| e.stack_bits = 17,
+        |e| e.limit = 0,
+        |e| e.file = &[],
+    ];
+    for fault in faults {
+        assert_eq!(sized(fault), Some(Wrong::Size(0)));
+    }
+    let many: Vec<Uses> = (1..=9)
+        .map(|number| Uses {
+            name: "files",
+            number,
+            rights: 0,
+        })
+        .collect();
+    let many: &'static [Uses] = many.leak();
+    let with = |count: usize| Entry {
+        uses: &many[..count],
+        slot_bits: 4,
+        ..APP
+    };
+    // Eight names, the scheduler, memory, the account: eleven of
+    // fourteen.
+    assert_eq!(wrong(vec![SERVER, with(8)]), None);
+    assert_eq!(wrong(vec![SERVER, with(9)]), Some(Wrong::TooMuch(1)));
+}
+
+#[test]
+fn who_receives_has_memory() {
+    let without = Entry {
+        memory: false,
+        ..SERVER
+    };
+    assert_eq!(wrong(vec![APP, SERVER]), None);
+    assert_eq!(wrong(vec![APP, without]), Some(Wrong::Memory(1)));
+    let app = Entry {
+        memory: false,
+        ..APP
+    };
+    assert_eq!(wrong(vec![app, SERVER]), None);
+}
+
+/// The scheduler's own rule for the words, and the plan's: whoever takes
+/// one of them that the other refuses is found here.
+#[test]
+fn a_time_is_one_the_scheduler_gives() {
+    let bounds = Bounds::of(1_000_000);
+    let mut given = 0;
+    for class in Class::ALL.into_iter().chain([Class::Reserve]) {
+        for budget in [0, 1, 299, 300, 301, 2_000, 2_001, 4_000, 4_001, 20_000] {
+            for period in [
+                0, 299, 300, 450, 2_000, 2_001, 4_000, 4_001, 20_000, 100_000, 100_001,
+            ] {
+                let entry = Entry {
+                    time: Time {
+                        class,
+                        budget,
+                        period,
+                    },
+                    asks: Manifest {
+                        window: true,
+                        deadlines: 75,
+                        most: 2,
+                    },
+                    serves: None,
+                    uses: &[],
+                    ..SERVER
+                };
+                let words = (u64::from(budget), u64::from(period));
+                let parts = bounds.parts_of(class, words);
+                let is = match parts {
+                    Some(parts) if parts <= 68 => None,
+                    // A deadline is more than its badge says before it
+                    // is more than there is.
+                    Some(parts) if parts > 75 && class == Class::Deadline => Some(Wrong::Time(0)),
+                    Some(_) => Some(Wrong::Full(0)),
+                    None => Some(Wrong::Time(0)),
+                };
+                assert_eq!(wrong(vec![entry]), is, "{class:?} {budget} in {period}");
+                given += u32::from(is.is_none());
+            }
+        }
+    }
+    assert!(given > 50, "{given}");
+}
+
+#[test]
+fn what_it_starts_on_is_within_what_it_may_have() {
+    let asks = |class, window, deadlines, most| {
+        let (budget, period) = match class {
+            Class::Deadline | Class::Reserve => (1_000, 10_150),
+            _ => (2_000, 2_000),
+        };
+        let entry = Entry {
+            time: Time {
+                class,
+                budget,
+                period,
+            },
+            asks: Manifest {
+                window,
+                deadlines,
+                most,
+            },
+            ..SERVER
+        };
+        (wrong(vec![entry]).is_none(), entry.has_scheduler())
+    };
+    assert_eq!(asks(Class::Reserve, false, 0, 0), (true, false));
+    assert_eq!(asks(Class::Reserve, false, 0, 1), (true, true));
+    assert_eq!(asks(Class::Shared, false, 0, 0), (false, false));
+    assert_eq!(asks(Class::Shared, false, 0, 1), (true, false));
+    assert_eq!(asks(Class::Background, false, 0, 2), (true, true));
+    assert_eq!(asks(Class::Front, true, 0, 1), (false, false));
+    assert_eq!(asks(Class::Front, true, 0, 2), (true, false));
+    assert_eq!(asks(Class::Front, false, 0, 3), (false, true));
+    assert_eq!(asks(Class::Deadline, false, 9, 1), (false, false));
+    assert_eq!(asks(Class::Deadline, false, 10, 1), (true, false));
+}
+
+#[test]
+fn all_times_have_their_place() {
+    let part = |budget| Entry {
+        time: Time {
+            class: Class::Reserve,
+            budget,
+            period: 10_000,
+        },
+        serves: None,
+        ..SERVER
+    };
+    // 13 and 7 are out: 62 and 68 are left, and the most room is first.
+    assert_eq!(wrong(vec![part(6_800), part(6_200)]), None);
+    assert_eq!(wrong(vec![part(6_801)]), Some(Wrong::Full(0)));
+    assert_eq!(wrong(vec![part(6_200), part(6_300)]), Some(Wrong::Full(1)));
+    assert_eq!(wrong(vec![part(6_200), part(6_200), part(600)]), None);
+    // Who shares takes no part.
+    let app = Entry { uses: &[], ..APP };
+    assert_eq!(wrong(vec![part(6_800), part(6_200), app]), None);
+    let none = Machine { spoken: &[] };
+    assert_eq!(Plan::new(&[SERVER], &none).err(), Some(Wrong::Cores));
+    let more = Machine { spoken: &[0; 9] };
+    assert_eq!(Plan::new(&[SERVER], &more).err(), Some(Wrong::Cores));
+}

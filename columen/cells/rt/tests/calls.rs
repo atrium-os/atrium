@@ -243,9 +243,19 @@ fn every_wrapper_writes_what_the_table_says() {
     }
     words[0].store(3, Ordering::Relaxed);
     words[1].store(1, Ordering::Relaxed);
-    assert_eq!(t.read_faults(&k), Ok((3, true)));
+    words[2].store(7, Ordering::Relaxed);
+    words[3].store(8, Ordering::Relaxed);
+    let faults = |heard| cap::Faults {
+        count: 3,
+        heard,
+        called_by: 7,
+        works_for: 8,
+        answered: true,
+    };
+    words[4].store(1, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Ok(faults(true)));
     words[1].store(0, Ordering::Relaxed);
-    assert_eq!(t.read_faults(&k), Ok((3, false)));
+    assert_eq!(t.read_faults(&k), Ok(faults(false)));
     words[1].store(2, Ordering::Relaxed);
     assert_eq!(t.read_faults(&k), Err(Error::BadAnswer(2)));
     check(&gate, Method::ThreadReadFaults, &[]);
@@ -294,6 +304,8 @@ fn every_wrapper_writes_what_the_table_says() {
         Method::SchedControlSetSecond,
         &[s(2).raw(), s(3).raw()],
     );
+    ctl.set_number(&k, Cap::at(s(2)), 0x77).unwrap();
+    check(&gate, Method::SchedControlSetNumber, &[s(2).raw(), 0x77]);
     ctl.interrupt_time(&k, 2).unwrap();
     check(&gate, Method::SchedControlInterruptTime, &[2]);
 

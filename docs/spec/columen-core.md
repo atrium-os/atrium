@@ -1639,6 +1639,14 @@ That is why a plant that charges the bound context changes nothing.
 - **`begins`** takes what is owed off a budget that starts as a period went by, at most half of it.
 - The work of a cut grows by a few words for each of the eight servers a context can be lent through at most.
 
+## 4y. For whom a thread works (2026-12-29; kernel spec §4.3c)
+
+- **Words.** `thread::CALLED_BY` (142) and `thread::WORKS_FOR` (143), in the thread, and `thread::TOOK` (144): the birth stamp of the Reply object it took the message with, `ANSWERED` once that caller was answered (`was_answered`, by the thread that object names as its taker); the number of a SchedContext in word 5 of its header, since its body is full: it is
+  under the header's check, and the header is cleared when the object is made. The two of a pair have the same (rule `Pair` of the sweep).
+- **Written** at the three places where a thread takes a message (`call_as` with a receiver that waits, `recv_until` with a caller that waits, `send_now`), by `takes_from` with the badge and
+  `makes_for(maker)`. That is asked before the meeting lends anything: after it the maker has no time of its own.
+- **Cleared** where `recv_until` comes to wait and in `hears_bits`, beside `CUT_FOR`.
+
 ## 4w. The sweep of the checking build (C-D10)
 
 Kernel spec §11 has a build that checks its own state. A call finds a damaged link only where it
@@ -1717,6 +1725,7 @@ handed out. The comparison with the model holds the same helpers against the mod
 | a seal is the owner's word | 1 | 56 | frame header |
 | the slot its destruction looks at next | 5 | 0 to 17 | cnode header |
 | which core its time is on is the owner's word | 4 | 53 to 58 | context header |
+| its number is the owner's word | 5 | all | context header |
 | which entries of its group's table are its own | 4 | 13 to 25 | handler header |
 | whether an interrupt came is the device's to say | 5 | 0 to 15 | handler header |
 | a table names what it was in when that has gone | 4 to 5 | all | table header |
@@ -1746,6 +1755,7 @@ handed out. The comparison with the model holds the same helpers against the mod
 | when it joined a queue | 124, 139 | all | thread |
 | counts faults, and what it has yet to be told | 132 | 0 to 31, 58 to 60 | thread |
 | its level is one up to its most | 135 | 0 to 15 | thread |
+| who called it, for whom and with what, which says nothing of anything else | 142 to 144 | all | thread |
 | place in a queue it may have left | 137 to 138 | all | thread |
 | who has yet to answer | 0 | all | core |
 | what the call that waits returns | 1 | all | core |
@@ -1778,6 +1788,33 @@ capabilities name it, or a record that this core has yet to answer (rule `Core`,
 only once it is posted, never for its own core, and for the IOMMU only where it names something of a device. In the
 walks, wherever such an object is held by one record alone, the core is taken out of those the record waits for, and the
 sweep must say so; each of the four comes about.
+
+## 4z. Programs that run freely (2026-12-29)
+
+A walk that chooses a call and then looks for somebody to make it reaches only the states its author thought of asking for. Here programs run,
+and a program picks its next trap from its own state. There are two of these, one beside the model and one on the machine.
+
+**Beside the model** (`columen/lockstep/tests/lockstep/free.rs`). Three cores run programs. A maker builds a cell from memory of its own in 31
+steps, lets it run, and takes the memory back with one revoke, most often while another core runs the cell or a server runs on its time; then
+it builds the next one from the same memory. A server answers calls and is the cell's supervisor: it stops it, starts it, reads its registers and deletes it.
+A client calls with deadlines. The cell calls, serves, makes and unmakes objects of its own, faults, and makes another system's calls. Every program errs now and
+then. Between any two entries processors read memory, interrupts come late, and timers fire; budgets are small in two worlds of three. The model
+makes every step too, and the sweep (§4w) looks at everything after each.
+
+**On the machine** (`scripts/columen-cells-free.sh`). Five cells of one program (`columen/cells/probe/src/free.rs`) run on three cores under the root task
+(`columen/cells/root/src/free.rs`), on the kernel that sweeps its whole state every 64th entry. A cell makes any method the runtime has, on what it has or on
+what it has not; it gives and takes capabilities; a second thread of its own serves the others on their time. The root task answers, stops and moves cells, gives them
+other budgets, takes shared objects from all of them, and takes cells down and builds them again. What is asked: no sweep finds a fault, the machine never stops, every
+cell can be taken down whatever it did, and no slot or grant of it is left. There is no model beside it. What it has instead is the real entry code, address
+translation, timers and interrupts, and cores that run at the same moment.
+
+The machine's half found C-FW-2 on its first day: a program could stop the machine by a jump into the kernel's half. It runs on the kernel without the sweep too
+(`COLUMEN_FREE_KERNEL=test-cells`): a sweep takes 30 to 50 ms on the software machine, in which nobody else is in the kernel, and without it the same programs
+do some ten times as much in the same time. Three minutes with the sweep (software machine, 29 December 2026): 831 cells begun and all of them ended, 23,953 traps of
+theirs told of, 27 of 45 methods answered, 6,118 sweeps, all whole. Of three faults planted in the kernel two were seen by the sweep within 40 s (time taken back that stays bound; a revoke that does
+not tell the core that runs what it took); a stop that goes by a record already answered was not, it changes no state the sweep judges, and the walk beside the model finds it.
+
+**What neither does:** devices and DMA; priorities chosen by a program; a second SchedContext.
 
 ## 5. Order of building
 

@@ -10,13 +10,14 @@ use std::thread;
 use atrium_gpu_native_proto::{
     compute_code_sha256, copy_from_shm, copy_from_shm_ptr, decode_compile_request,
     decode_compile_response, decode_header, encode_compile_request, encode_compile_response,
-    spirv_words_sha256, vertex_attrs_for_pipeline, vertex_format, vertex_layout_hash, AotArchive,
-    AotCatalogEntry, AotEntry, BlendMode, BufferUse, CompileRequest, CompileResponse,
-    CompiledShader, DescArrayDecl, DescArrayKind, DrawDesc, GpuParts, GpuTimestampInfo,
-    LightsDesc, PassDesc, PipelineCreateDesc, ProtoError, ReadbackMode, Request, Response,
-    RowsDesc, SessionValidator, ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget,
-    ShareFormat, ShareTarget, SystemShaderId, ValidatorConfig, VaryingInterp, VertexAttrDesc,
-    AOT_MAGIC, AOT_VERSION, CAP_CPU_BACKEND, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
+    hmac_sha256, read_compile_request, read_compile_response, spirv_words_sha256,
+    vertex_attrs_for_pipeline, vertex_format, vertex_layout_hash, AotArchive, AotCatalogEntry,
+    AotEntry, BlendMode, BufferUse, CompileRequest, CompileResponse, CompiledShader, DescArrayDecl,
+    DescArrayKind, DrawDesc, GpuParts, GpuTimestampInfo, LightsDesc, PassDesc, PipelineCreateDesc,
+    ProtoError, ReadbackMode, Request, Response, RowsDesc, SessionValidator, ShaderAbi,
+    ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
+    ValidatorConfig, VaryingInterp, VertexAttrDesc, AOT_MAGIC, AOT_VERSION, ATTESTATION_KEY_BYTES,
+    ATTESTATION_MAC_BYTES, CAP_CPU_BACKEND, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
     COMPILE_IPC_MAGIC, COMPILE_IPC_VERSION, DEFAULT_MRT_REMAP, FRAME_HEADER_BYTES, JOINTS_BLOCK,
     MAX_FRAME_BYTES, OWN_BYTES, PROTOCOL_MAGIC, PROTOCOL_VERSION, ROW_BYTES,
 };
@@ -106,7 +107,11 @@ fn make_valid_vs(target: ShaderTarget, rows: bool, skin: Option<u32>) -> Compile
         ps_col_export_comps: [0; 4],
         abi,
     };
-    let cs = CompiledShader { manifest, code };
+    let cs = CompiledShader {
+        manifest,
+        code,
+        attestation_mac: [0u8; 32],
+    };
     cs.validate(Some(target)).expect("valid VS fixture");
     cs
 }
@@ -164,7 +169,11 @@ fn make_valid_fs(target: ShaderTarget, mrt_remap: [u8; 4], kill: bool) -> Compil
         ps_col_export_comps: [4, 0, 0, 0],
         abi,
     };
-    let cs = CompiledShader { manifest, code };
+    let cs = CompiledShader {
+        manifest,
+        code,
+        attestation_mac: [0u8; 32],
+    };
     cs.validate(Some(target)).expect("valid FS fixture");
     cs
 }
@@ -222,7 +231,11 @@ fn make_valid_cs(target: ShaderTarget) -> CompiledShader {
         ps_col_export_comps: [0; 4],
         abi,
     };
-    let cs = CompiledShader { manifest, code };
+    let cs = CompiledShader {
+        manifest,
+        code,
+        attestation_mac: [0u8; 32],
+    };
     cs.validate(Some(target)).expect("valid CS fixture");
     cs
 }
@@ -2456,4 +2469,153 @@ fn regression_bug3_hostile_manifest_wire_and_clear_hardening() {
         }),
     })
     .expect("finite clear colour must succeed");
+}
+
+#[test]
+fn hmac_sha256_rfc4231_and_shader_attestation() {
+    // RFC 4231 Test Case 1: key = 20 bytes of 0x0b, data = "Hi There"
+    let tag1 = hmac_sha256(&[0x0bu8; 20], b"Hi There");
+    let exp1: [u8; 32] = [
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+        0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+        0x2e, 0x32, 0xcf, 0xf7,
+    ];
+    assert_eq!(tag1, exp1);
+
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let tag2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    let exp2: [u8; 32] = [
+        0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+        0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+        0x64, 0xec, 0x38, 0x43,
+    ];
+    assert_eq!(tag2, exp2);
+
+    // RFC 4231 Test Case 6 (key > 64-byte block): 131 bytes of 0xaa
+    let tag6 = hmac_sha256(
+        &[0xaau8; 131],
+        b"Test Using Larger Than Block-Size Key - Hash Key First",
+    );
+    let exp6: [u8; 32] = [
+        0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f, 0x0d, 0x8a, 0x26, 0xaa, 0xcb, 0xf5,
+        0xb7, 0x7f, 0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14, 0x05, 0x46, 0x04, 0x0f,
+        0x0e, 0xe3, 0x7f, 0x54,
+    ];
+    assert_eq!(tag6, exp6);
+
+    let key = [0x42u8; ATTESTATION_KEY_BYTES];
+    let other_key = [0x99u8; ATTESTATION_KEY_BYTES];
+    let mut cs = make_valid_fs(ShaderTarget::Gfx1036, DEFAULT_MRT_REMAP, false);
+    // Unsigned (all-zero) MAC must fail verification.
+    assert!(matches!(
+        cs.verify_attestation(&key),
+        Err(ProtoError::ChecksumMismatch(_))
+    ));
+
+    cs.sign(&key).expect("sign compiled shader");
+    cs.verify_attestation(&key)
+        .expect("signed shader must verify with matching key");
+
+    // Round-trip over wire preserves attestation MAC.
+    let encoded = cs.encode_bytes().expect("encode");
+    let decoded = CompiledShader::decode_bytes(&encoded).expect("decode");
+    assert_eq!(decoded.attestation_mac, cs.attestation_mac);
+    decoded
+        .verify_attestation(&key)
+        .expect("decoded shader must still verify");
+
+    // Wrong key fails.
+    assert!(matches!(
+        decoded.verify_attestation(&other_key),
+        Err(ProtoError::ChecksumMismatch(_))
+    ));
+
+    // Forged ISA with valid recomputed code_sha256 still fails HMAC verification.
+    let mut forged = decoded.clone();
+    forged.code[0] ^= 0x0000_0001;
+    forged.manifest.code_sha256 = compute_code_sha256(&forged.code);
+    forged
+        .validate(Some(ShaderTarget::Gfx1036))
+        .expect("forged shader has valid sha256 and manifest");
+    assert!(
+        matches!(
+            forged.verify_attestation(&key),
+            Err(ProtoError::ChecksumMismatch(_))
+        ),
+        "forged ISA with recomputed code_sha256 must fail HMAC attestation"
+    );
+
+    // Tampered manifest field (e.g. vgprs) fails HMAC verification.
+    let mut bad_manifest = decoded.clone();
+    bad_manifest.manifest.vgprs += 4;
+    assert!(matches!(
+        bad_manifest.verify_attestation(&key),
+        Err(ProtoError::ChecksumMismatch(_))
+    ));
+
+    // Stripped copy zeroes MAC for persistent boot-independent disk cache.
+    let stripped = decoded.without_attestation();
+    assert_eq!(stripped.attestation_mac, [0u8; ATTESTATION_MAC_BYTES]);
+    assert_eq!(
+        stripped.encode_unauthenticated_bytes().unwrap(),
+        decoded.encode_unauthenticated_bytes().unwrap()
+    );
+}
+
+#[test]
+fn compile_ipc_trailing_eof_retries_eintr() {
+    struct EintrAtEofReader {
+        data: Vec<u8>,
+        pos: usize,
+        interrupted_once: bool,
+    }
+    impl std::io::Read for EintrAtEofReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.data.len() {
+                let n = (self.data.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if !self.interrupted_once {
+                self.interrupted_once = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "simulated EINTR at EOF",
+                ));
+            }
+            Ok(0)
+        }
+    }
+
+    let req = CompileRequest {
+        target: ShaderTarget::Gfx1036,
+        stage: ShaderStage::Fragment,
+        vertex_attrs: vec![],
+        ps_primitive_id: false,
+        ps_wave64: false,
+        mrt_remap: DEFAULT_MRT_REMAP,
+        spirv_words: vec![0x0723_0203, 0x0001_0000, 0, 1, 0],
+    };
+    let req_bytes = encode_compile_request(&req).expect("encode req");
+    let mut r1 = EintrAtEofReader {
+        data: req_bytes,
+        pos: 0,
+        interrupted_once: false,
+    };
+    let got_req = read_compile_request(&mut r1).expect("read_compile_request must retry EINTR");
+    assert_eq!(got_req, req);
+    assert!(r1.interrupted_once);
+
+    let resp = CompileResponse::Err("synthetic".into());
+    let resp_bytes = encode_compile_response(&resp).expect("encode resp");
+    let mut r2 = EintrAtEofReader {
+        data: resp_bytes,
+        pos: 0,
+        interrupted_once: false,
+    };
+    let got_resp =
+        read_compile_response(&mut r2).expect("read_compile_response must retry EINTR");
+    assert_eq!(got_resp, resp);
+    assert!(r2.interrupted_once);
 }

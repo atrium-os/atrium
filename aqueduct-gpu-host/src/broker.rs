@@ -71,12 +71,23 @@ pub const DEVICE_WORKER_APP: &str = "org.atrium.aqueduct.gpu-direct";
 /// client (zero Vulkan, zero shader compiler).
 pub const NATIVE_DEVICE_WORKER_APP: &str = "org.atrium.aqueduct.gpu-native";
 
+/// The one-shot jailed shader compiler bundle (`atrium-shader-compile`),
+/// spawned with NO GPU device fd and NO cache directory, receiving only the
+/// client socket and a sealed read-only memfd containing the broker's per-boot
+/// 32-byte HMAC attestation key.
+pub const SHADER_COMPILE_WORKER_APP: &str = "org.atrium.shader-compile";
+
 /// 4-byte wire magic opening every `atrium-gpu-native-proto` frame (`AGNP`).
 /// Disjoint from Aqueduct envelopes, whose byte 0 is always `ENVELOPE_VERSION` (1).
 pub const NATIVE_WIRE_MAGIC: [u8; 4] = *b"AGNP";
 
+/// 4-byte wire magic opening every one-shot shader compile request (`ASCC`).
+/// Disjoint from Aqueduct envelopes (byte 0 == 1) and `AGNP`.
+pub const SHADER_COMPILE_WIRE_MAGIC: [u8; 4] = *b"ASCC";
+
 /// Bounded wait when peeking the first 4 bytes of a door connection to choose
-/// between `DEVICE_WORKER_APP` (Aqueduct) and `NATIVE_DEVICE_WORKER_APP` (`AGNP`).
+/// between `DEVICE_WORKER_APP` (Aqueduct), `NATIVE_DEVICE_WORKER_APP` (`AGNP`),
+/// and `SHADER_COMPILE_WORKER_APP` (`ASCC`).
 const PROTOCOL_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Wire protocol spoken by a client connecting through its jail's door.
@@ -86,6 +97,8 @@ pub enum ClientProtocol {
     Aqueduct,
     /// Native GPU executor wire protocol (`AGNP` magic; `atrium-gpu-native-proto`).
     Native,
+    /// One-shot jailed shader compiler IPC (`ASCC` magic; zero GPU device fd).
+    ShaderCompile,
 }
 
 enum PeekStep {
@@ -113,11 +126,17 @@ fn peek_magic_once(client: &UnixStream) -> io::Result<PeekStep> {
         }
         if n > 0 {
             let got = usize::try_from(n).unwrap_or(0).min(4);
-            if buf[..got] != NATIVE_WIRE_MAGIC[..got] {
+            let matches_native = buf[..got] == NATIVE_WIRE_MAGIC[..got];
+            let matches_compile = buf[..got] == SHADER_COMPILE_WIRE_MAGIC[..got];
+            if !matches_native && !matches_compile {
                 return Ok(PeekStep::Protocol(ClientProtocol::Aqueduct));
             }
             if got == 4 {
-                return Ok(PeekStep::Protocol(ClientProtocol::Native));
+                return Ok(PeekStep::Protocol(if matches_native {
+                    ClientProtocol::Native
+                } else {
+                    ClientProtocol::ShaderCompile
+                }));
             }
             return Ok(PeekStep::Partial);
         }
@@ -131,17 +150,18 @@ fn peek_magic_once(client: &UnixStream) -> io::Result<PeekStep> {
 }
 
 /// Peek up to 4 bytes on `client` via `MSG_PEEK | MSG_DONTWAIT` (never consuming
-/// any bytes and allocating nothing) to distinguish `AGNP` native clients from
-/// Aqueduct clients.
+/// any bytes and allocating nothing) to distinguish `AGNP` native clients and
+/// `ASCC` one-shot shader-compile clients from Aqueduct clients.
 ///
-/// - Returns `Ok(ClientProtocol::Aqueduct)` immediately if byte 0 != `b'A'` or
-///   if any prefix mismatches `NATIVE_WIRE_MAGIC`, or if `timeout` elapses with
-///   0 bytes sent (preserving compatibility with idle/lazy Aqueduct clients).
-/// - Returns `Ok(ClientProtocol::Native)` immediately once all 4 bytes equal
-///   `NATIVE_WIRE_MAGIC` (including when the peer has already half-closed via
-///   `shutdown(SHUT_WR)`).
+/// - Returns `Ok(ClientProtocol::Aqueduct)` immediately if any prefix matches
+///   neither `NATIVE_WIRE_MAGIC` nor `SHADER_COMPILE_WIRE_MAGIC`, or if
+///   `timeout` elapses with 0 bytes sent (preserving compatibility with
+///   idle/lazy Aqueduct clients).
+/// - Returns `Ok(ClientProtocol::Native)` on `AGNP` and
+///   `Ok(ClientProtocol::ShaderCompile)` on `ASCC` (including when the peer has
+///   already half-closed via `shutdown(SHUT_WR)`).
 /// - Returns `Err` immediately on EOF / `POLLHUP` (including peer close after a
-///   partial `AGNP` prefix), I/O error, door stop, or a partial `AGNP` prefix
+///   partial `AGNP`/`ASCC` prefix), I/O error, door stop, or a partial prefix
 ///   (1..=3 bytes) that stalls past `timeout`.
 pub fn peek_client_protocol(
     client: &UnixStream,
@@ -308,6 +328,42 @@ pub fn disable_rdna4_isa_cache_path_fallback() {
 /// Return a snapshot of RDNA4 ISA cache counters (for worker exit diagnostics).
 pub fn rdna4_isa_cache_stats() -> crate::tier3_common::isa_cache::CacheStats {
     crate::tier3_rdna4::isa_cache::stats()
+}
+
+/// Log the incremental delta in RDNA4 ISA cache counters since the last log
+/// emission. Summing all `isa-cache:` lines emitted by a worker equals its
+/// exact cumulative `CacheStats` without double-counting, while ensuring
+/// telemetry lands immediately even if the jail is torn down before EOF.
+/// When `force_if_unlogged` is true and no line has been logged yet in this
+/// process, emits a single all-zero summary line.
+pub fn log_rdna4_isa_cache_delta(force_if_unlogged: bool) {
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<(crate::tier3_common::isa_cache::CacheStats, bool)>> =
+        OnceLock::new();
+    let cur = rdna4_isa_cache_stats();
+    let lock = STATE.get_or_init(|| {
+        Mutex::new((crate::tier3_common::isa_cache::CacheStats::default(), false))
+    });
+    let Ok(mut guard) = lock.lock() else { return };
+    let (prev, logged_any) = &mut *guard;
+    if cur == *prev {
+        if force_if_unlogged && !*logged_any {
+            *logged_any = true;
+            log::info!("isa-cache: hits_mem=0 hits_disk=0 misses=0 compiles=0 rejects=0 stores=0");
+        }
+        return;
+    }
+    let d_mem = cur.mem_hits.saturating_sub(prev.mem_hits);
+    let d_disk = cur.disk_hits.saturating_sub(prev.disk_hits);
+    let d_miss = cur.misses.saturating_sub(prev.misses);
+    let d_comp = cur.compiles.saturating_sub(prev.compiles);
+    let d_rej = cur.rejects.saturating_sub(prev.rejects);
+    let d_store = cur.stores.saturating_sub(prev.stores);
+    *prev = cur;
+    *logged_any = true;
+    log::info!(
+        "isa-cache: hits_mem={d_mem} hits_disk={d_disk} misses={d_miss} compiles={d_comp} rejects={d_rej} stores={d_store}",
+    );
 }
 
 /// Derive a stable canonical application scope from a door's `jail` name.
@@ -927,6 +983,9 @@ pub fn device_for(device: bool, came: &Came, uid: u32) -> std::result::Result<Op
 /// `ClientProtocol::Native` additionally requires `device == true`, a door
 /// jail (`Some(jid)`), and an enabled `native_app`: it never falls back to CPU
 /// `WORKER_APP` and never serves `Came::Shared`.
+/// `ClientProtocol::ShaderCompile` requires a door jail (`jid > 0`, `uid != 0`)
+/// and an enabled `native_app`, and ALWAYS returns `None` for the accounting
+/// jail so `org.atrium.shader-compile` NEVER receives a GPU device fd.
 pub fn select_worker_app<'a>(
     app: &'a str,
     native_app: Option<&'a str>,
@@ -956,6 +1015,96 @@ pub fn select_worker_app<'a>(
             };
             Ok((native, Some(jail_id)))
         }
+        ClientProtocol::ShaderCompile => {
+            let Came::Door { jid: door_jid, .. } = came else {
+                return Err(format!(
+                    "uid {uid}: shader-compile worker refused on shared socket (door required)"
+                ));
+            };
+            if *door_jid <= 0 {
+                return Err(format!(
+                    "uid {uid}: jail {door_jid} is not an app's jail for shader-compile"
+                ));
+            }
+            if uid == 0 {
+                return Err("uid 0: shader-compile worker refused for root".into());
+            }
+            if native_app.is_none() {
+                return Err(format!(
+                    "uid {uid}: shader-compile worker is not enabled on this broker"
+                ));
+            }
+            // NEVER mint a GPU device fd for `org.atrium.shader-compile`.
+            Ok((SHADER_COMPILE_WORKER_APP, None))
+        }
+    }
+}
+
+/// Generate a cryptographically random 32-byte per-boot HMAC-SHA256 attestation
+/// key stored strictly in broker memory (never written to disk, never exposed
+/// to untrusted app or scene-worker jails).
+pub fn generate_per_boot_attest_key() -> io::Result<[u8; 32]> {
+    let mut key = [0u8; 32];
+    #[cfg(target_os = "freebsd")]
+    {
+        // SAFETY: `key` is a valid 32-byte writable buffer; `arc4random_buf` cannot fail.
+        unsafe { libc::arc4random_buf(key.as_mut_ptr().cast(), key.len()) };
+        return Ok(key);
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        f.read_exact(&mut key)?;
+        Ok(key)
+    }
+}
+
+/// Create a fresh read-only sealed anonymous memfd containing the 32-byte
+/// per-boot HMAC key, rewound to offset 0, for passing to either
+/// `org.atrium.aqueduct.gpu-native` or `org.atrium.shader-compile`.
+pub fn make_sealed_key_fd(key: &[u8; 32]) -> io::Result<OwnedFd> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use std::ffi::CString;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::FromRawFd;
+
+        let name = CString::new("atrium-shader-attest-key")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid memfd name"))?;
+        // SAFETY: `name` is a valid NUL-terminated C string; `memfd_create` returns
+        // a new owned fd or `-1` on error.
+        let raw = unsafe {
+            libc::memfd_create(
+                name.as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw >= 0` is a freshly created fd owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut file = std::fs::File::from(owned);
+        file.write_all(key)?;
+        file.seek(SeekFrom::Start(0))?;
+        let seals = libc::F_SEAL_WRITE
+            | libc::F_SEAL_SHRINK
+            | libc::F_SEAL_GROW
+            | libc::F_SEAL_SEAL;
+        // SAFETY: `file` is open and valid; sealing makes the key immutable & read-only.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from(file))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = key;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "sealed key memfd unsupported on this platform",
+        ))
     }
 }
 
@@ -990,11 +1139,12 @@ impl Proc {
         uid: u32,
         came: &Came,
         door: Option<&Arc<AtomicBool>>,
+        shader_attest_key: &[u8; 32],
         client: UnixStream,
     ) -> io::Result<Proc> {
         match launch {
             WorkerLaunch::Unconfined { exe, args } => {
-                let _ = door;
+                let _ = (door, shader_attest_key);
                 let mut cmd = Command::new(exe);
                 cmd.args(args)
                     .stdin(Stdio::from(OwnedFd::from(client)))
@@ -1052,7 +1202,8 @@ impl Proc {
                 ..
             } => {
                 // Only peek connections arriving through a jail's door; shared-socket
-                // connections never route to `org.atrium.aqueduct.gpu-native`.
+                // connections never route to `org.atrium.aqueduct.gpu-native` or
+                // `org.atrium.shader-compile`.
                 let protocol = match came {
                     Came::Door { .. } => peek_client_protocol(
                         &client,
@@ -1089,6 +1240,9 @@ impl Proc {
                                         ClientProtocol::Native => {
                                             open_native_client_cache_dir(root, uid, scope)
                                         }
+                                        ClientProtocol::ShaderCompile => unreachable!(
+                                            "ShaderCompile never mints a GPU device"
+                                        ),
                                     };
                                     match opened {
                                         Ok(fd) => Some(fd),
@@ -1113,7 +1267,22 @@ impl Proc {
                 } else {
                     None
                 };
-                jail(target_app, instance, client.into(), minted, cache_dir)
+                let attest_key_fd = match protocol {
+                    ClientProtocol::Native | ClientProtocol::ShaderCompile => {
+                        Some(make_sealed_key_fd(shader_attest_key)?)
+                    }
+                    ClientProtocol::Aqueduct => None,
+                };
+                let stdout_is_client = protocol == ClientProtocol::ShaderCompile;
+                jail(
+                    target_app,
+                    instance,
+                    client.into(),
+                    stdout_is_client,
+                    minted,
+                    cache_dir,
+                    attest_key_fd,
+                )
             }
         }
     }
@@ -1247,14 +1416,17 @@ pub fn mint_device(_uid: u32, _jail: i32, _limits: ClientLimits) -> io::Result<M
 }
 
 /// Ask portcullisd to run `app` as `instance` with `stdin` (the client
-/// socket) as its stdin, `device` at fd 3 when given, and `cache_dir` at fd 4
-/// when given. Same protocol as frescod's renderer jails.
+/// socket) as its stdin (and stdout when `stdout_is_client` is true, e.g. for
+/// `org.atrium.shader-compile`), plus optional extra descriptors (`device`,
+/// `cache_dir`, `attest_key_fd`) starting at fd 3.
 fn jail(
     app: &str,
     instance: &str,
     stdin: OwnedFd,
+    stdout_is_client: bool,
     device: Option<Minted>,
     cache_dir: Option<OwnedFd>,
+    attest_key_fd: Option<OwnedFd>,
 ) -> io::Result<Proc> {
     use portcullis_ipc::{read_response, round_trip, send_fds, write_request, Request, Response};
     let path = portcullis_ipc::resolve_socket_path()
@@ -1285,15 +1457,24 @@ fn jail(
         Response::Error { message } => return Err(io::Error::other(message)),
         other => return Err(io::Error::other(format!("unexpected reply: {other:?}"))),
     }
-    // stdout and stderr both go to our stderr (the service log): a
-    // worker prints nothing on stdout, and the broker's jail has no
-    // /dev/null to offer.
-    match (&device, &cache_dir) {
-        (Some(d), Some(c)) => send_fds(&s, &[stdin.as_raw_fd(), 2, 2, d.as_raw_fd(), c.as_raw_fd()])?,
-        (Some(d), None) => send_fds(&s, &[stdin.as_raw_fd(), 2, 2, d.as_raw_fd()])?,
-        (None, _) => send_fds(&s, &[stdin.as_raw_fd(), 2, 2])?,
+    // For GPU executors, stdout and stderr both go to our stderr (the service log);
+    // for `org.atrium.shader-compile`, stdout is the client socket (`ASCC` reply).
+    let stdout_fd = if stdout_is_client { stdin.as_raw_fd() } else { 2 };
+    let mut fds = Vec::with_capacity(6);
+    fds.push(stdin.as_raw_fd());
+    fds.push(stdout_fd);
+    fds.push(2);
+    if let Some(ref d) = device {
+        fds.push(d.as_raw_fd());
+        if let Some(ref c) = cache_dir {
+            fds.push(c.as_raw_fd());
+        }
     }
-    drop((stdin, device, cache_dir));
+    if let Some(ref k) = attest_key_fd {
+        fds.push(k.as_raw_fd());
+    }
+    send_fds(&s, &fds)?;
+    drop((stdin, device, cache_dir, attest_key_fd));
     s.set_read_timeout(None)?;
     let exited = Arc::new(AtomicBool::new(false));
     {
@@ -1368,12 +1549,22 @@ pub struct Broker {
     launch: WorkerLaunch,
     served: Mutex<Served>,
     next: std::sync::atomic::AtomicU64,
+    /// Random per-boot 32-byte HMAC-SHA256 key shared exclusively with
+    /// `org.atrium.shader-compile` and `org.atrium.aqueduct.gpu-native`.
+    shader_attest_key: [u8; 32],
 }
 
 impl Broker {
     /// A broker that starts workers as `launch` says.
     pub fn new(launch: WorkerLaunch) -> Arc<Broker> {
-        Arc::new(Broker { launch, served: Mutex::default(), next: std::sync::atomic::AtomicU64::new(1) })
+        let shader_attest_key = generate_per_boot_attest_key()
+            .expect("OS CSPRNG failed while generating broker per-boot shader attestation key");
+        Arc::new(Broker {
+            launch,
+            served: Mutex::default(),
+            next: std::sync::atomic::AtomicU64::new(1),
+            shader_attest_key,
+        })
     }
 
     fn served(&self) -> std::sync::MutexGuard<'_, Served> {
@@ -1432,8 +1623,16 @@ impl Broker {
         // Named by a counter that never repeats, so a slow-to-go jail
         // can't block the next client.
         let instance = format!("gpu{}", self.next.fetch_add(1, Ordering::Relaxed));
-        let started = Proc::spawn(&self.launch, &instance, uid, &came, door, client)
-            .and_then(|p| p.stopper().map(|stopper| (p, stopper)));
+        let started = Proc::spawn(
+            &self.launch,
+            &instance,
+            uid,
+            &came,
+            door,
+            &self.shader_attest_key,
+            client,
+        )
+        .and_then(|p| p.stopper().map(|stopper| (p, stopper)));
         let (mut proc_, stopper) = match started {
             Ok(x) => x,
             Err(e) => {
@@ -2524,5 +2723,79 @@ mod tests {
                 "org.atrium.shader-compile.toml must not mention {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn shader_compile_protocol_peek_routing_and_sealed_key_memfd() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+
+        // 1. `ASCC` peek (including after half-close) resolves to ClientProtocol::ShaderCompile
+        //    without consuming any bytes.
+        let (mut cli, srv) = UnixStream::pair().unwrap();
+        cli.write_all(b"ASCC\x01\x00\x00\x00").unwrap();
+        cli.shutdown(Shutdown::Write).unwrap();
+        let proto = peek_client_protocol(&srv, std::time::Duration::from_millis(50), None).unwrap();
+        assert_eq!(proto, ClientProtocol::ShaderCompile);
+        let mut got = [0u8; 4];
+        (&srv).read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ASCC");
+
+        // 2. `select_worker_app` routes `ShaderCompile` on a door jail to
+        //    `org.atrium.shader-compile` with `None` accounting jail (zero GPU fd!),
+        //    and refuses `Came::Shared`, `uid == 0`, and disabled native_app.
+        let door = Came::Door {
+            jid: 7,
+            uid: 1001,
+            jail: "org_atrium_ludus_worker_1".into(),
+        };
+        let (app, jid) = select_worker_app(
+            DEVICE_WORKER_APP,
+            Some(NATIVE_DEVICE_WORKER_APP),
+            true,
+            &door,
+            1001,
+            ClientProtocol::ShaderCompile,
+        )
+        .unwrap();
+        assert_eq!(app, SHADER_COMPILE_WORKER_APP);
+        assert_eq!(jid, None, "shader-compile must NEVER receive a minted GPU device");
+
+        assert!(select_worker_app(
+            DEVICE_WORKER_APP,
+            Some(NATIVE_DEVICE_WORKER_APP),
+            true,
+            &Came::Shared,
+            1001,
+            ClientProtocol::ShaderCompile,
+        )
+        .is_err());
+        assert!(select_worker_app(
+            DEVICE_WORKER_APP,
+            Some(NATIVE_DEVICE_WORKER_APP),
+            true,
+            &door,
+            0,
+            ClientProtocol::ShaderCompile,
+        )
+        .is_err());
+        assert!(select_worker_app(
+            DEVICE_WORKER_APP,
+            None,
+            true,
+            &door,
+            1001,
+            ClientProtocol::ShaderCompile,
+        )
+        .is_err());
+
+        // 3. Per-boot random key + sealed read-only memfd round-trip.
+        let key = generate_per_boot_attest_key().unwrap();
+        let fd = make_sealed_key_fd(&key).unwrap();
+        let mut f = std::fs::File::from(fd);
+        let mut read_back = [0u8; 32];
+        f.read_exact(&mut read_back).unwrap();
+        assert_eq!(read_back, key);
+        assert!(f.write_all(&[0u8; 4]).is_err(), "sealed key memfd must be read-only");
     }
 }

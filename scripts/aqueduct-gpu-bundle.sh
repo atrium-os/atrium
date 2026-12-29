@@ -136,9 +136,10 @@ install -d -m 0700 -o _aqueduct-gpu -g _aqueduct-gpu "$SHADER_CACHE"
 J=/var/lib/atrium/jails/aqueduct-gpu
 mkdir -p $J/dev $J/libexec $J/lib $J/usr/lib $J/usr/local/bin $J/atrium/sockets $J/var/cache/shaders
 
-ensure_worker_descriptors_two() {
+ensure_worker_descriptors() {
     section_hdr=$1
-    if ! awk -v hdr="$section_hdr" '
+    want_desc=$2
+    if ! awk -v hdr="$section_hdr" -v want="$want_desc" '
         {
             trimmed = $0
             sub(/^[ \t]+/, "", trimmed)
@@ -146,23 +147,23 @@ ensure_worker_descriptors_two() {
         }
         trimmed == hdr { on = 1; next }
         trimmed ~ /^\[/ { on = 0 }
-        on && /^[ \t]*descriptors[ \t]*=[ \t]*2[ \t]*(#.*)?$/ { found = 1 }
+        on && $0 ~ "^[ \t]*descriptors[ \t]*=[ \t]*" want "[ \t]*(#.*)?$" { found = 1 }
         END { exit !found }
     ' "$P"; then
         TMP_P=$(mktemp /tmp/atrium-policy.XXXXXX)
-        awk -v hdr="$section_hdr" '
+        awk -v hdr="$section_hdr" -v want="$want_desc" '
             {
                 trimmed = $0
                 sub(/^[ \t]+/, "", trimmed)
                 sub(/[ \t]*(#.*)?$/, "", trimmed)
             }
             trimmed == hdr { on = 1; saw = 0; blanks = ""; print; next }
-            on && trimmed ~ /^\[/ { if (!saw) print "descriptors = 2"; printf "%s", blanks; blanks = ""; on = 0 }
+            on && trimmed ~ /^\[/ { if (!saw) print "descriptors = " want; printf "%s", blanks; blanks = ""; on = 0 }
             on && /^[ \t]*$/ { blanks = blanks $0 "\n"; next }
-            on && /^[ \t]*descriptors[ \t]*=/ { printf "%s", blanks; blanks = ""; print "descriptors = 2"; saw = 1; next }
+            on && /^[ \t]*descriptors[ \t]*=/ { printf "%s", blanks; blanks = ""; print "descriptors = " want; saw = 1; next }
             on { printf "%s", blanks; blanks = ""; print; next }
             { print }
-            END { if (on) { if (!saw) print "descriptors = 2"; printf "%s", blanks } }
+            END { if (on) { if (!saw) print "descriptors = " want; printf "%s", blanks } }
         ' "$P" >"$TMP_P"
         install -S -o root -g wheel -m 0644 "$TMP_P" "$P"
         rm -f "$TMP_P"
@@ -194,8 +195,10 @@ descriptors = 2
 T
     chown root:wheel $P && chmod 644 $P
 else
-    ensure_worker_descriptors_two '[workers."org.atrium.aqueduct.gpu-direct"]'
+    ensure_worker_descriptors '[workers."org.atrium.aqueduct.gpu-direct"]' 2
 fi
+# `descriptors = 3`: minted GPU device (fd 3), per-app persistent shader cache
+# dirfd (fd 4), and sealed read-only per-boot HMAC attestation key memfd (fd 5).
 if ! grep -qE '^[[:space:]]*\[workers\."org\.atrium\.aqueduct\.gpu-native"\][[:space:]]*(#.*)?$' "$P" 2>/dev/null; then
     cat >> $P <<'T'
 
@@ -203,22 +206,50 @@ if ! grep -qE '^[[:space:]]*\[workers\."org\.atrium\.aqueduct\.gpu-native"\][[:s
 callers     = ["_aqueduct-gpu"]
 run_as      = "_aqueduct-gpu-app"
 concurrent  = 64
-descriptors = 2
+descriptors = 3
 T
     chown root:wheel $P && chmod 644 $P
 else
-    ensure_worker_descriptors_two '[workers."org.atrium.aqueduct.gpu-native"]'
+    ensure_worker_descriptors '[workers."org.atrium.aqueduct.gpu-native"]' 3
 fi
+# `descriptors = 1`: sealed read-only per-boot HMAC attestation key memfd (fd 3)
+# passed by `_aqueduct-gpu` on `ASCC` door connections (NEVER a GPU fd;
+# `[sysfil.profiles.shader-compiler]` blocks `ioctl` at the kernel level).
+# Always replace any existing stanza cleanly so legacy `caller_apps` /
+# `per_instance` entries are never combined with `descriptors = 1` (which
+# `portcullis-policy::check_worker_rules()` rightly rejects).
 if ! grep -qE '^[[:space:]]*\[workers\."org\.atrium\.shader-compile"\][[:space:]]*(#.*)?$' "$P" 2>/dev/null; then
     cat >> $P <<'T'
 
 [workers."org.atrium.shader-compile"]
-caller_apps  = ["org.atrium.ludus.worker"]
-run_as       = "_aqueduct-gpu-app"
-per_instance = true
-concurrent   = 16
-descriptors  = 0
+callers     = ["_aqueduct-gpu"]
+run_as      = "_aqueduct-gpu-app"
+concurrent  = 16
+descriptors = 1
 T
     chown root:wheel $P && chmod 644 $P
+else
+    TMP_P=$(mktemp /tmp/atrium-policy.XXXXXX)
+    awk '
+        {
+            trimmed = $0
+            sub(/^[ \t]+/, "", trimmed)
+            sub(/[ \t]*(#.*)?$/, "", trimmed)
+        }
+        trimmed == "[workers.\"org.atrium.shader-compile\"]" {
+            print "[workers.\"org.atrium.shader-compile\"]"
+            print "callers     = [\"_aqueduct-gpu\"]"
+            print "run_as      = \"_aqueduct-gpu-app\""
+            print "concurrent  = 16"
+            print "descriptors = 1"
+            skip = 1
+            next
+        }
+        skip && trimmed ~ /^\[/ { print ""; skip = 0 }
+        skip { next }
+        { print }
+    ' "$P" >"$TMP_P"
+    install -S -o root -g wheel -m 0644 "$TMP_P" "$P"
+    rm -f "$TMP_P"
 fi
 echo "aqueduct-gpu-bundle: installed $(du -sh $B | cut -f1)"

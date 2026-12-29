@@ -868,6 +868,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // and meets its error when it is made again.
         let sent = budget != had;
         let mut met = None;
+        let whom = self.makes_for(caller)?;
         let wait = match found {
             Some((receiver, theirs)) => {
                 let Some(Wait::Receiving {
@@ -891,6 +892,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 r.wait = None;
                 r.until = None;
                 r.answer = Some(Ok(badge));
+                self.takes_from(receiver, (badge, whom), Some(reply.1))?;
                 self.obj_mut(reply.0)?.holds = Some((caller, born));
                 self.met(reply.0)?;
                 self.taken_by(reply.0, receiver)?;
@@ -1084,6 +1086,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         r.heard = true;
         // Whatever it went on with is behind it.
         r.cut_for = None;
+        self.takes_from(receiver, (0, 0), None)?;
         Ok(true)
     }
 
@@ -1193,6 +1196,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
                     self.met(reply.0)?;
                     self.taken_by(reply.0, receiver)?;
+                    let whom = self.makes_for(caller)?;
                     self.lend(caller, receiver, reply)?;
                     // Both on reserves: the work goes on for the
                     // time the caller's was cut from.
@@ -1201,6 +1205,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     r.cut_for = c.cut_for.filter(|_| goes_on);
                     r.answer = Some(Ok(badge));
                     r.heard = false;
+                    self.takes_from(receiver, (badge, whom), Some(reply.1))?;
                     return Ok(Progress::Done);
                 }
                 Err(Error::Internal) => return Err(Error::Internal),
@@ -1270,6 +1275,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         t.answer = None;
         t.heard = false;
         t.cut_for = None;
+        self.takes_from(receiver, (0, 0), None)?;
         self.obj_mut(reply.0)?.holds = Some((receiver, born));
         self.wait_has_deadline(receiver, until)?;
         Ok(Progress::Done)
@@ -1370,6 +1376,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 Err(e) => answer = Err(e),
             }
         }
+        self.was_answered(pcap.obj)?;
         let p = self.obj_mut(pcap.obj)?;
         p.holds = None;
         p.taker = None;
@@ -1402,11 +1409,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         items: &[(SlotRef, Give)],
         budget: u32,
     ) -> Result<Progress, Error> {
-        self.send_from(None, via, items, budget)
+        self.send_from((None, false), via, items, budget)
     }
 
-    /// [`State::send_now`] by the thread `sender`, with a message
-    /// that may be long (`Some`): the words registers do not hold
+    /// [`State::send_now`] by the thread `from.0`, with a message
+    /// that may be long (`from.1`): the words registers do not hold
     /// are in the sender's message buffer and go into the receiver's.
     ///
     /// # Errors
@@ -1415,7 +1422,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// waits has none, which then still waits.
     pub fn send_from(
         &mut self,
-        long: Option<ObjId>,
+        from: (Option<ObjId>, bool),
         via: SlotRef,
         items: &[(SlotRef, Give)],
         mut budget: u32,
@@ -1424,7 +1431,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let endpoint = self.cap(via)?.ok_or(Error::EmptySlot)?.obj;
         let carries = items.iter().any(Option::is_some);
         let badge = Self::sender(self.cap(via)?.ok_or(Error::EmptySlot)?, endpoint, carries)?;
-        if long.is_some_and(|sender| self.thread_buffer(sender).is_none()) {
+        let (sender, long) = from;
+        if long && sender.and_then(|t| self.thread_buffer(t)).is_none() {
             return Err(Error::NotConfigured);
         }
         let ep = (endpoint, self.obj(endpoint)?.born);
@@ -1447,7 +1455,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         };
         match self
-            .takes_words(receiver, long.is_some())
+            .takes_words(receiver, long)
             .and_then(|()| self.hand_over(items, into, accept))
         {
             Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
@@ -1455,10 +1463,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         self.obj_mut(reply.0)?.holds = None;
         self.stop_listening(receiver)?;
+        let whom = sender.map_or(Ok(0), |t| self.makes_for(t))?;
         let r = self.obj_mut(receiver)?;
         r.wait = None;
         r.until = None;
         r.answer = Some(Ok(badge));
+        self.takes_from(receiver, (badge, whom), None)?;
         self.first_again(receiver)?;
         self.woke(receiver)?;
         Ok(Progress::Done)

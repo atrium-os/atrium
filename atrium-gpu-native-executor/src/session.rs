@@ -24,7 +24,7 @@ use atrium_gpu_native_proto::fdpass::send_share_fd;
 use atrium_gpu_native_proto::{
     decode_header, write_response, AotArchive, CompiledShader, ProtoError, Request, Response,
     SessionValidator, ShaderRef, ShaderStage, ShaderTarget, SystemShaderId, ValidatorConfig,
-    FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_STRING_BYTES, PROTOCOL_VERSION,
+    ATTESTATION_KEY_BYTES, FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_STRING_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::cache::ExecutorShaderCache;
@@ -47,6 +47,12 @@ pub struct SessionContext<'a> {
     pub cache: &'a ExecutorShaderCache,
     /// Whether to emit the `isa-cache:` line to stderr on session exit.
     pub log_cache_stats: bool,
+    /// Optional per-boot 32-byte HMAC-SHA256 key shared with `atrium-shader-compile`
+    /// to authenticate wire-relayed `ShaderRef::Compiled` binaries.
+    pub attestation_key: Option<&'a [u8; ATTESTATION_KEY_BYTES]>,
+    /// When `true` (always on `--backend gpu`), reject any `ShaderRef::Compiled`
+    /// if `attestation_key` is absent or verification fails.
+    pub require_attestation: bool,
 }
 
 /// Run a hostile wire session over a Unix stream socket (`SCM_RIGHTS` enabled).
@@ -261,6 +267,8 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                     ctx.aot,
                     ctx.cache,
                     target,
+                    ctx.attestation_key,
+                    ctx.require_attestation,
                 ) {
                     Ok(r) => r,
                     Err(e) => {
@@ -439,6 +447,8 @@ pub fn resolve_and_validate_pipeline(
     aot: Option<&AotArchive>,
     cache: &ExecutorShaderCache,
     expected_target: ShaderTarget,
+    attestation_key: Option<&[u8; ATTESTATION_KEY_BYTES]>,
+    require_attestation: bool,
 ) -> Result<ResolvedPipeline, BackendError> {
     let vs = resolve_shader_ref(
         &desc.vertex,
@@ -446,6 +456,8 @@ pub fn resolve_and_validate_pipeline(
         aot,
         cache,
         expected_target,
+        attestation_key,
+        require_attestation,
     )?;
     let fs = match &desc.fragment {
         Some(fref) => Some(resolve_shader_ref(
@@ -454,6 +466,8 @@ pub fn resolve_and_validate_pipeline(
             aot,
             cache,
             expected_target,
+            attestation_key,
+            require_attestation,
         )?),
         None => None,
     };
@@ -488,6 +502,8 @@ fn resolve_shader_ref(
     aot: Option<&AotArchive>,
     cache: &ExecutorShaderCache,
     expected_target: ShaderTarget,
+    attestation_key: Option<&[u8; ATTESTATION_KEY_BYTES]>,
+    require_attestation: bool,
 ) -> Result<CompiledShader, BackendError> {
     match sref {
         ShaderRef::SystemAot(sid) => {
@@ -508,6 +524,21 @@ fn resolve_shader_ref(
                 .map_err(|e| BackendError::invalid(e.to_string()))?;
             if cs.manifest.stage != expected_stage {
                 return Err(BackendError::invalid("compiled shader stage mismatch"));
+            }
+            match attestation_key {
+                Some(key) => {
+                    cs.verify_attestation(key).map_err(|_| {
+                        BackendError::invalid(
+                            "compiled shader failed per-boot HMAC-SHA256 attestation",
+                        )
+                    })?;
+                }
+                None if require_attestation => {
+                    return Err(BackendError::invalid(
+                        "compiled shader rejected: no per-boot attestation key configured",
+                    ));
+                }
+                None => {}
             }
             let resolved = cache.lookup_or_store_compiled(cs, expected_target);
             if resolved.manifest.stage != expected_stage || resolved.manifest != cs.manifest {

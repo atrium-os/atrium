@@ -61,6 +61,9 @@ impl<M: Mem> Kernel<M> {
         }
         f.set_reserve(&mut self.mem, Some(s))?;
         s.set_reserve(&mut self.mem, Some(f))?;
+        // A pair is one maker's time.
+        let number = f.number(&self.mem)?;
+        s.set_number(&mut self.mem, number)?;
         self.set_sched_flag(f, sched::FIRST, true)?;
         self.set_sched_flag(s, sched::RESTS, true)?;
         self.timer_remove(s)?;

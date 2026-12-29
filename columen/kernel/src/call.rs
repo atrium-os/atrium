@@ -582,15 +582,22 @@ fn invoke_other<M: Mem, H: Hardware>(
         // buffer makes neither call.
         Method::ThreadReadRegisters => read_registers(k, hw, on),
         Method::ThreadWriteRegisters => write_registers(k, hw, on),
-        // Two words in the caller's message buffer: the count, and 1
-        // if the faults are reported anywhere, 0 if not.
+        // Five words in the caller's message buffer: the count, 1 if
+        // the faults are reported anywhere and 0 if not, who called
+        // the thread, for whom, and 1 if that call was answered.
         Method::ThreadReadFaults => {
             let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
             if k.thread_buffer(caller)?.is_none() {
                 return Err(Error::NotConfigured.into());
             }
-            let (heard, count) = k.read_faults(on)?;
-            let words = [u64::from(count), u64::from(heard)];
+            let ((heard, count), whom) = k.read_faults(on)?;
+            let words = [
+                count.into(),
+                heard.into(),
+                whom.called_by,
+                whom.works_for,
+                whom.answered.into(),
+            ];
             for (n, word) in (buffer::MESSAGE..).zip(words) {
                 k.buffer_store(caller, n, word)?;
             }
@@ -703,6 +710,10 @@ fn invoke_other<M: Mem, H: Hardware>(
         Method::SchedControlSetSecond => {
             let (first, second) = (m.slot(k, root, 0)?, m.slot_or_none(k, root, 1)?);
             k.set_second(on, first, second).map(done)
+        }
+        Method::SchedControlSetNumber => {
+            let sched = m.slot(k, root, 0)?;
+            k.set_number(on, sched, m.small(1)?).map(done)
         }
         Method::IrqControlIssueHandler => {
             let (untyped, device) = (m.slot(k, root, 0)?, m.slot(k, root, 1)?);
@@ -1364,7 +1375,7 @@ fn answer<M: Mem, H: Enters>(
                 None => late.map_or(0, |e| u64::from(e.raw())),
             },
             Trapped::Fault => return Ok(Went::Fault(Why::TrapOutsideTrapPage)),
-            Trapped::Dispatch(_) => return Ok(Went::Unbuilt("trap dispatch")),
+            Trapped::Dispatch(entry) => return dispatched(k, hw, core, entry),
         },
         Ok(Ran::Preempted) => u64::from(Error::Preempted.raw()),
         Err(error) => u64::from(error.raw()),
@@ -1414,6 +1425,32 @@ fn answer<M: Mem, H: Enters>(
         None => {}
     }
     settled(k, hw, core, yields)
+}
+
+/// The thread trapped from outside its trap page, and its address
+/// space asked for such traps: it goes on at `entry` in that page
+/// (kernel spec §5.2, trap dispatch). Nothing but the instruction
+/// pointer is written. The processor left the address after the trap in
+/// `rcx` and the flags in `r11`, and both are the thread's own values,
+/// as is every other register: the kernel says nothing here that the
+/// program does not know. Registers that have left belong to a thread
+/// that is being destroyed, as for an answer.
+fn dispatched<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    core: u32,
+    entry: u64,
+) -> Result<Went, Fault> {
+    match hw.registers_mut() {
+        Some(r) => r.instruction = entry,
+        None if k.running(core)?.thread.is_some() => {
+            return Ok(Went::Unbuilt(
+                "a trap to send on, and no registers of its thread",
+            ))
+        }
+        None => {}
+    }
+    settled(k, hw, core, false)
 }
 
 /// The last thing a core does for a call: the thread that asked to

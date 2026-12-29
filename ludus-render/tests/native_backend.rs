@@ -1,9 +1,9 @@
 //! Stage 1 Track E (Step 1.3) integration tests for `NativeDevice` (F17) and
 //! `ludus-worker --backend native|vulkan` (F18):
-//! - Real 47-entry AOT archive (`atrium-shader-compile --aot-ludus`) with 0
-//!   runtime compiles across all 26 Ludus system shaders + pixel/visibility
-//!   parity against `fresco-3d` CPU oracle and Lavapipe Vulkan
-//! - Depth pre-pass (`depth.cut.frag.spv` compiled once) and custom `STAGE_ASSET`
+//! - Real 48-entry AOT archive (`atrium-shader-compile --aot-ludus`) with 0
+//!   runtime compiles across all 27 Ludus system shaders (including `depth.cut.frag.spv`)
+//!   + pixel/visibility parity against `fresco-3d` CPU oracle and Lavapipe Vulkan
+//! - Depth pre-pass (AOT `SystemShaderId(48)`) and custom `STAGE_ASSET`
 //!   (`toon.surface.spv`) via one-shot `atrium-shader-compile --stdio`, including
 //!   mixed AOT + custom pass under `Readback::Shown` (`Kept::Shown` remap agreement)
 //!   and `compare_readbacks` toggling
@@ -22,7 +22,7 @@
 
 mod common;
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -189,7 +189,73 @@ fn toolchain() -> &'static TestToolchain {
     })
 }
 
+fn is_software_adapter_name(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    ["llvmpipe", "lavapipe", "software", "swiftshader", "cpu"]
+        .iter()
+        .any(|tok| lo.contains(tok))
+}
+
+fn require_hw_socket() -> Option<PathBuf> {
+    let req = std::env::var("LUDUS_NATIVE_REQUIRE_HW")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if !req {
+        return None;
+    }
+    let sock = std::env::var_os("LUDUS_NATIVE_GPU_SOCK")
+        .or_else(|| std::env::var_os("LUDUS_NATIVE_SOCKET"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .expect("LUDUS_NATIVE_REQUIRE_HW=1 requires LUDUS_NATIVE_GPU_SOCK to be set");
+    Some(sock)
+}
+
+fn hw_compiler_bin() -> Option<PathBuf> {
+    let has_key = std::env::var_os("ATRIUM_SHADER_ATTEST_KEY_FILE")
+        .or_else(|| std::env::var_os("ATRIUM_SHADER_ATTEST_KEY_FD"))
+        .is_some_and(|v| !v.is_empty());
+    if !has_key {
+        // Live broker door (`LUDUS_NATIVE_GPU_SOCK` without local key file): let
+        // `NativeDevice` route `ASCC` compiles through the broker door so
+        // `org.atrium.shader-compile` signs them with the broker's per-boot HMAC key.
+        return None;
+    }
+    for var in ["ATRIUM_SHADER_COMPILE_BIN", "ATRIUM_SHADER_COMPILE"] {
+        if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(p);
+            assert!(
+                pb.is_file(),
+                "{var} points to missing compiler binary: {}",
+                pb.display()
+            );
+            return Some(pb);
+        }
+    }
+    Some(toolchain().compiler_bin.clone())
+}
+
 fn spawn_native_device(w: u32, h: u32) -> NativeDevice {
+    if let Some(sock) = require_hw_socket() {
+        let dev = NativeDevice::connect_socket_with_compiler(
+            &sock,
+            hw_compiler_bin(),
+            w,
+            h,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "connect hardware native executor at {} failed: {e}",
+                sock.display()
+            )
+        });
+        assert!(
+            !is_software_adapter_name(&dev.name()),
+            "LUDUS_NATIVE_REQUIRE_HW=1 refused software/CPU native adapter {:?}",
+            dev.name()
+        );
+        return dev;
+    }
     let tc = toolchain();
     NativeDevice::spawn_executor(
         w,
@@ -615,9 +681,11 @@ fn native_aot_zero_compiles_and_pixel_parity_against_vulkan_and_cpu_oracle() {
         "expected non-zero AOT hits"
     );
 
-    // 2. Compare simple sunlit shadow scene against fresco-3d CPU oracle AND Lavapipe Vulkan.
+    // 2. Compare simple sunlit shadow scene against fresco-3d CPU oracle AND Vulkan.
     native_r.set_readback(Readback::Check);
     let native_simple = native_r.render(&simple).unwrap();
+    // Release the native GPU session before opening Vulkan on single-owner hardware queues.
+    drop(native_r);
 
     let oracle_vis = primary_at(&simple, W as usize, H as usize).unwrap();
     let oracle_col = shaded_at(&simple, W as usize, H as usize).unwrap();
@@ -749,6 +817,7 @@ fn native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler() {
 
     // Baseline without depth pre-pass.
     let mut r_off = Renderer::new(spawn_native_device(W, H), &shaders, 512).unwrap();
+    r_off.set_depth_prepass(false);
     let f_off = r_off.render(&scene).unwrap();
     // Only toon.surface.spv compiled (for Kept::All) — 1 compile.
     assert_eq!(
@@ -756,16 +825,18 @@ fn native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler() {
         1,
         "expected exactly 1 runtime compile for toon.surface.spv under Kept::All"
     );
+    drop(r_off);
 
     // With depth pre-pass across alone + rows + skin cut-out + toon.surface.spv.
     let mut r_on = Renderer::new(spawn_native_device(W, H), &shaders, 512).unwrap();
     r_on.set_depth_prepass(true);
     let f_on = r_on.render(&scene).unwrap();
-    // depth.cut.frag.spv compiled ONCE across alone/rows/skin + toon.surface.spv ONCE = 2!
+    // depth.cut.frag.spv resolves from the 48-entry AOT archive (SystemShaderId(48))
+    // with 0 runtime compiles across alone/rows/skin; only custom toon.surface.spv compiles once!
     assert_eq!(
         r_on.device().runtime_compiles(),
-        2,
-        "expected depth.cut.frag.spv compiled only ONCE across alone/rows/skin + toon.surface.spv"
+        1,
+        "expected 0 runtime compiles for AOT depth.cut.frag.spv and 1 for custom toon.surface.spv"
     );
 
     let (vis_diff, max_err, _) = compare_frames(
@@ -825,21 +896,40 @@ fn native_depth_prepass_and_custom_stage_asset_via_one_shot_compiler() {
 #[test]
 fn native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_socket() {
     let _alone = common::alone();
-    let dir = TempDir::new("unix-sock");
-    let sock_path = dir.0.join("exec.sock");
-    let _server = spawn_listening_executor(&sock_path);
-    let tc = toolchain();
+    let _dir_guard;
+    let _server;
+    let hw_mode = require_hw_socket().is_some();
+    let (sock_path, compiler_opt) = if let Some(hw_sock) = require_hw_socket() {
+        _dir_guard = None;
+        _server = None;
+        (hw_sock, hw_compiler_bin())
+    } else {
+        let tc = toolchain();
+        let dir = TempDir::new("unix-sock");
+        let p = dir.0.join("exec.sock");
+        let srv = spawn_listening_executor(&p);
+        _dir_guard = Some(dir);
+        _server = Some(srv);
+        (p, Some(tc.compiler_bin.clone()))
+    };
 
     // 1. 1920x1080 RGBA32F is 33,177,600 bytes (> 16 MiB MAX_FRAME_BYTES), forcing row-striped ReadColour!
     const W: u32 = 1920;
     const H: u32 = 1080;
     let mut dev = NativeDevice::connect_socket_with_compiler(
         &sock_path,
-        Some(tc.compiler_bin.clone()),
+        compiler_opt,
         W,
         H,
     )
     .expect("connect_socket to listening executor");
+    if hw_mode {
+        assert!(
+            !is_software_adapter_name(&dev.name()),
+            "LUDUS_NATIVE_REQUIRE_HW=1 refused software/CPU adapter {:?}",
+            dev.name()
+        );
+    }
 
     // Chunked > 16 MiB buffer upload.
     let big_len = 17 * 1024 * 1024;
@@ -956,11 +1046,10 @@ fn native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_
     assert_eq!(exported_col.format, ShareFormat::Rgba32F);
     assert_eq!(exported_col.stride_bytes, W * 16);
     assert_eq!(exported_col.size_bytes, u64::from(W) * u64::from(H) * 16);
-    let col_fd = exported_col.fd.expect("expected SCM_RIGHTS fd for Colour");
-    let mut col_file = std::fs::File::from(col_fd);
-    col_file.seek(SeekFrom::Start(0)).unwrap();
-    let mut first_px_bytes = [0u8; 16];
-    col_file.read_exact(&mut first_px_bytes).unwrap();
+    assert!(exported_col.fd.is_some(), "expected SCM_RIGHTS fd for Colour");
+    let first_px_bytes = exported_col
+        .read_bytes(16)
+        .expect("mmap read ExportShare(Colour)");
     let first_px = [
         f32::from_le_bytes(first_px_bytes[0..4].try_into().unwrap()),
         f32::from_le_bytes(first_px_bytes[4..8].try_into().unwrap()),
@@ -992,12 +1081,17 @@ fn native_large_chunked_uploads_row_striped_readback_and_export_share_over_unix_
         .expect("export_share Shown");
     assert_eq!(exported_shown.format, ShareFormat::Rgba8Unorm);
     assert_eq!(exported_shown.stride_bytes, W * 4);
-    let shown_fd = exported_shown.fd.expect("expected SCM_RIGHTS fd for Shown");
-    let mut shown_file = std::fs::File::from(shown_fd);
-    shown_file.seek(SeekFrom::Start(0)).unwrap();
-    let mut fd_bytes = Vec::new();
-    shown_file.read_to_end(&mut fd_bytes).unwrap();
-    assert_eq!(fd_bytes, shown, "ExportShare(Shown) fd bytes must match read_shown exactly");
+    assert!(
+        exported_shown.fd.is_some(),
+        "expected SCM_RIGHTS fd for Shown"
+    );
+    let fd_bytes = exported_shown
+        .read_bytes(shown.len())
+        .expect("mmap read ExportShare(Shown)");
+    assert_eq!(
+        fd_bytes, shown,
+        "ExportShare(Shown) fd bytes must match read_shown exactly"
+    );
 }
 
 #[test]
@@ -1461,13 +1555,29 @@ fn ludus_worker_backend_cli_and_env_selection_and_zero_gpu_fds() {
     assert!(st_ovr.success(), "CLI override to native failed:\n{err_ovr}");
     assert!(err_ovr.contains("ludus-worker: backend: native"), "{err_ovr}");
 
-    // 4. Default (no --backend, no LUDUS_BACKEND) MUST remain vulkan, and --backend vulkan overrides LUDUS_BACKEND=native!
-    // Probe Vulkan unconditionally so a broken/missing ICD fails loudly instead of silently skipping D1.
+    // 4. Post-Gate-1.3 D1 default: FreeBSD/Atrium defaults to native; dev hosts
+    // (Linux/macOS) keep vulkan, and `--backend vulkan` overrides LUDUS_BACKEND=native!
     drop(Vulkan::new(64, 64).expect("a Vulkan adapter"));
-    let (st_def, err_def, _) = drive_worker(&dir, mesh_hash, &[], &[], None, true);
-    assert!(st_def.success(), "default vulkan failed:\n{err_def}");
-    assert!(err_def.contains("ludus-worker: backend: vulkan"), "{err_def}");
-    assert!(!err_def.contains("atrium-native"), "{err_def}");
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let (st_def, err_def, _) = drive_worker(&dir, mesh_hash, &[], &[], None, true);
+        assert!(st_def.success(), "dev-host default vulkan failed:\n{err_def}");
+        assert!(err_def.contains("ludus-worker: backend: vulkan"), "{err_def}");
+        assert!(!err_def.contains("atrium-native"), "{err_def}");
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let (st_def, err_def, _) = drive_worker(
+            &dir,
+            mesh_hash,
+            &[],
+            &[("LUDUS_NATIVE_GPU_SOCK", &sock_str)],
+            None,
+            true,
+        );
+        assert!(st_def.success(), "FreeBSD default native failed:\n{err_def}");
+        assert!(err_def.contains("ludus-worker: backend: native"), "{err_def}");
+    }
 
     let (st_vovr, err_vovr, _) = drive_worker(
         &dir,

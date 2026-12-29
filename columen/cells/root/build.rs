@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     take_in("MEMORY", "COLUMEN_CELL_MEMORY", machine)?;
     take_in("LOADER_IMAGE", "COLUMEN_CELL_LOADER", machine)?;
     take_in("SCHEDULER_IMAGE", "COLUMEN_CELL_SCHEDULER", machine)?;
+    take_in("SUPERVISOR_IMAGE", "COLUMEN_CELL_SUPERVISOR", machine)?;
     if env::var_os("CARGO_FEATURE_TEST_KERNEL").is_some() {
         take_in("PROBE", "COLUMEN_CELL_PROBE", machine)?;
         whole("PROBE_FILE", "COLUMEN_CELL_PROBE")?;

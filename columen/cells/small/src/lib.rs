@@ -119,6 +119,9 @@ pub struct Thread {
     pub registers: bool,
     /// Whether it was resumed.
     pub runs: bool,
+    /// What a test says it was at: who called it last, for whom that was,
+    /// and whether it has answered.
+    pub at_work: (u64, u64, bool),
 }
 
 pub struct Small {
@@ -159,12 +162,16 @@ pub struct Small {
     pub made: Cell<u32>,
     /// Which SchedContext goes on on which (kernel spec §8.4).
     pub pairs: RefCell<BTreeMap<Id, Id>>,
+    /// For whom threads work on a context of their own, as was said.
+    pub numbers: RefCell<BTreeMap<Id, u64>>,
     /// How many of those were ended by a call that says so.
     pub parted: Cell<u32>,
     /// The caller's message buffer, for what `SchedContext.Consumed`
     /// says: of its words only what was run, and the last, its place in
     /// a pair.
     pub words: [AtomicU64; WORDS],
+    /// Another one, for what `Thread.ReadFaults` says.
+    pub reader: Cell<Option<&'static [AtomicU64; WORDS]>>,
     /// What threads ran on each SchedContext.
     pub ran: RefCell<BTreeMap<Id, u64>>,
     /// Every time a context was told, in the order of the calls, and
@@ -224,9 +231,11 @@ impl Small {
             traps: Cell::new(0),
             made: Cell::new(0),
             pairs: RefCell::default(),
+            numbers: RefCell::default(),
             parted: Cell::new(0),
             ran: RefCell::default(),
             words: [const { AtomicU64::new(0) }; WORDS],
+            reader: Cell::new(None),
             told: RefCell::default(),
         };
         for id in [ROOT, CLIENTS] {
@@ -646,6 +655,21 @@ impl Small {
                 (time.level, time.most) = (level as u8, most as u8);
                 let told = (sched.object, *time, self.traps.get());
                 self.told.borrow_mut().push(told);
+                Ok(())
+            }
+            Method::SchedControlSetNumber => {
+                self.of_kind(at, ObjectType::SchedControl)?;
+                let sched = self.of_kind(self.resolve(r.words[0])?, ObjectType::SchedContext)?;
+                self.numbers.borrow_mut().insert(sched.object, r.words[1]);
+                Ok(())
+            }
+            Method::ThreadReadFaults => {
+                let thread = self.of_kind(at, ObjectType::Thread)?;
+                let buffer = Buffer::over(self.reader.get().unwrap_or(&self.words));
+                let (caller, whom, answered) = self.objects.borrow()[&thread.object].thread.at_work;
+                for (n, word) in [1, 1, caller, whom, u64::from(answered)].iter().enumerate() {
+                    buffer.put_word(n, *word).unwrap();
+                }
                 Ok(())
             }
             Method::SchedControlSetSecond => {

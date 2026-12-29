@@ -28,8 +28,8 @@ pub mod client;
 mod tests;
 
 use calls::{
-    BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, REFUSED, RETIME, START,
-    STATE, STEP,
+    AT_WORK, BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, REFUSED, RETIME,
+    START, STATE, STEP,
 };
 use columen_abi::{
     Access, Error as Status, ObjectType, Rights, SlotAddr, Taking, FOREVER, PAGE_SIZE,
@@ -431,8 +431,26 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             }),
             (STEP, []) => self.on(n, 1, |own, at, row| own.step(at, row)),
             (END, []) => self.on(n, 1, |own, _, row| own.end(row)),
-            (RETIME, []) => self.on(n, 0, |own, at, row| {
-                own.retime(at, row, request.caps).map(|()| 0)
+            (AT_WORK, []) => {
+                let mut at_work = [0; 3];
+                let mut answer = self.on(n, 0, |own, _, row| {
+                    let making = row.making.as_ref().ok_or(Why::Refused)?;
+                    if row.stage != Stage::Running {
+                        return Err(Why::Refused);
+                    }
+                    let says = making.thread.read_faults(&own.k)?;
+                    at_work = [says.called_by, says.works_for, u64::from(says.answered)];
+                    Ok(0)
+                });
+                if answer.label == DONE {
+                    answer.words = at_work;
+                    answer.count = 3;
+                }
+                answer
+            }
+            (RETIME, reserve @ ([] | [0..=1])) => self.on(n, 0, |own, at, row| {
+                let reserve = reserve.first().map(|reserve| *reserve == 1);
+                own.retime(at, row, reserve, request.caps).map(|()| 0)
             }),
             _ => refused,
         }
@@ -825,12 +843,19 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
 
     /// Other time for a cell that runs. What it had may be gone, and
     /// where this fails it may have none: it can be made again.
-    fn retime(&mut self, at: u32, row: &mut Row, caps: u8) -> Result<(), Why> {
+    fn retime(
+        &mut self,
+        at: u32,
+        row: &mut Row,
+        reserve: Option<bool>,
+        caps: u8,
+    ) -> Result<(), Why> {
         if row.stage != Stage::Running || caps != 1 {
             return Err(Why::Refused);
         }
         let k = &self.k;
-        let (sched, reserve) = row.time.ok_or(Why::Refused)?;
+        let (sched, was) = row.time.ok_or(Why::Refused)?;
+        let reserve = reserve.unwrap_or(was);
         let thread = row.making.as_ref().ok_or(Why::Refused)?.thread;
         match sched.unbind(k) {
             // Whoever gave it took it back, or it was moved on.
@@ -841,6 +866,7 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         let index = sched.slot().index();
         again(BUSY_TRIES, || parts.delete(k, index), || ipc::yield_now(k))?;
         parts.move_in(k, SlotAddr::root(self.own.landing), index)?;
+        row.time = Some((sched, reserve));
         if reserve {
             thread.set_reserve(k, sched)?;
         } else {

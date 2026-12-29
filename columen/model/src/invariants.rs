@@ -912,7 +912,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// The two of a pair of SchedContexts name each other; one is the
     /// first and one is current; both have time and are on one core;
-    /// neither is a reserve; the one that rests is nobody's and on no
+    /// neither is a reserve; they have one number; the one that rests is nobody's and on no
     /// timer; somebody has the pair or it was never bound; and whoever
     /// has it is held only while neither has time, until the earlier
     /// of the two is filled (kernel spec §8.4).
@@ -930,7 +930,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             && x.second == Some((id, o.born))
             && x.is_first != o.is_first
             && x.rests != o.rests
-            && x.core == o.core;
+            && x.core == o.core
+            && x.number == o.number;
         if !pair || !o.budget || o.caps == 0 || o.reserve.is_some() {
             return bad;
         }
@@ -1120,6 +1121,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
+        let took = o.whom != (0, 0) || o.took != 0;
+        if (receives || !is_thread) && took {
+            return bad;
+        }
+        if o.number != 0 && o.kind != Some(Kind::SchedContext) {
+            return bad;
+        }
         if !is_thread && (o.faults != 0 || o.heard) {
             return bad;
         }

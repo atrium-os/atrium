@@ -145,7 +145,7 @@ fi
 
 # The game, from the guest's own disk, twice: nothing held, and right held.
 for run in still pushed; do
-    vssh "cd /root/ludus-guest/kit && timeout 300 ./ludus-yard --bundle bundle --worker ./ludus-worker --shaders shaders \
+    vssh "cd /root/ludus-guest/kit && LUDUS_BACKEND=vulkan timeout 300 ./ludus-yard --bundle bundle --worker ./ludus-worker --shaders shaders \
         --frames 300 --extent 640x360 --input $run.input --dump-last $run.frame >$run.out 2>$run.err; echo \$? >$run.rc" || true
     for part in out err rc frame; do
         vssh "cat /root/ludus-guest/kit/$run.$part" >"$evidence/$run.$part" 2>/dev/null || true

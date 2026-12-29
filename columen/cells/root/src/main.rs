@@ -39,13 +39,19 @@ mod program {
             Ok(memory) => memory,
             Err(e) => stop_saying(2, e.word()),
         };
-        if let Err(e) = root.start_loader(&memory) {
-            stop_saying(4, e.word())
-        }
-        if let Err(e) = root.start_scheduler() {
-            stop_saying(5, e.word())
-        }
-        stop_saying(3, root.serve().word())
+        let loader = match root.start_loader(&memory) {
+            Ok(loader) => loader,
+            Err(e) => stop_saying(4, e.word()),
+        };
+        let scheduler = match root.start_scheduler() {
+            Ok(scheduler) => scheduler,
+            Err(e) => stop_saying(5, e.word()),
+        };
+        let mut supervisor = match root.start_supervisor(&loader, &scheduler) {
+            Ok(supervisor) => supervisor,
+            Err(e) => stop_saying(6, e.word()),
+        };
+        stop_saying(3, root.serve(&mut supervisor).word())
     }
 
     /// What a root task that is built for something else than the
@@ -54,6 +60,9 @@ mod program {
     fn instead<G: columen_rt::Gate>(
         root: &mut Root<'_, columen_root_task::tour::Noted<G>>,
     ) -> Option<Result<(), columen_rt::Error>> {
+        if cfg!(feature = "free") {
+            return Some(columen_root_task::free::run(root));
+        }
         #[cfg(feature = "loads")]
         let does = columen_root_task::loads::run;
         #[cfg(not(feature = "loads"))]

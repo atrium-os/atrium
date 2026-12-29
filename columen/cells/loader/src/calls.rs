@@ -47,12 +47,21 @@ pub const END: u16 = 6;
 /// being ended.
 pub const STATE: u16 = 7;
 /// Other time for a cell that runs, in place of what it has or had: a
-/// reserve if that was one. Word: the cell. With one capability, as the
+/// reserve if that was one, or as a second word says (1 or 0): a server
+/// starts on a time to run on, and has only a reserve once it is ready.
+/// Word: the cell. With one capability, as the
 /// first of [`START`]. The cell runs on whatever the answer is, but
 /// after [`FAILED`] it may have no time: this can be asked again. It
 /// fails while the cell still has a time that the loader's capability to
 /// was revoked: whoever has that one unbinds it first.
 pub const RETIME: u16 = 8;
+
+/// At whose work a cell is that runs, which is for one that stopped:
+/// what the kernel says of its thread. Word: the cell. Answer: the badge
+/// of the call it took last (nought for none), the number of whoever that
+/// was for in the first place, by the time it ran on, and 1 if the call
+/// was answered already.
+pub const AT_WORK: u16 = 9;
 
 /// The most words of a file in one message.
 pub const MOST_PART: usize = columen_rt::buffer::MOST_WORDS + 6 - 2;
