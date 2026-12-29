@@ -54,8 +54,7 @@ pub struct Taken {
     pub assets: PathBuf,
     /// Each of the index's geometries, as its mesh was made.
     pub(crate) shapes: Vec<Option<Bounds>>,
-    /// The cube the editor draws its marks with, by its hash.
-    pub(crate) cube: [u8; 32],
+    pub(crate) tools: Tools,
 }
 
 fn name(hash: &[u8; 32]) -> String {
@@ -150,13 +149,61 @@ fn shape(cooked: &[u8]) -> Option<Bounds> {
     }))
 }
 
+/// The editor's own shapes, by their hashes in [`Taken::assets`].
+#[derive(Clone, Copy, Debug)]
+pub struct Tools {
+    /// Of side one about the origin.
+    pub cube: [u8; 32],
+    /// From -1/2 to its tip at 1/2 along z, its foot one across.
+    pub cone: [u8; 32],
+    /// Of radius one about z, as thick as [`RING`].
+    pub ring: [u8; 32],
+}
+/// How thick a ring of radius one is.
+pub const RING: f32 = 0.02;
+
+fn made(what: &str, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<u8>, String> {
+    let positions: Vec<[f32; 3]> = positions.iter().map(Vec3::to_array).collect();
+    fresco_3d::cook_geometry(&positions, triangles, None, None).map_err(|e| format!("the editor's {what}: {e}"))
+}
+
+fn cone() -> Result<Vec<u8>, String> {
+    const ROUND: u32 = 20;
+    let mut points = vec![Vec3::new(0.0, 0.0, 0.5), Vec3::new(0.0, 0.0, -0.5)];
+    let mut triangles = Vec::new();
+    for i in 0..ROUND {
+        let angle = i as f32 / ROUND as f32 * std::f32::consts::TAU;
+        points.push(Vec3::new(angle.cos() / 2.0, angle.sin() / 2.0, -0.5));
+        let (here, next) = (2 + i, 2 + (i + 1) % ROUND);
+        triangles.extend([[0, here, next], [1, next, here]]);
+    }
+    made("cone", &points, &triangles)
+}
+
+fn ring() -> Result<Vec<u8>, String> {
+    const ROUND: u32 = 64;
+    const THICK: u32 = 6;
+    let turn = |i: u32, of: u32| (i as f32 / of as f32 * std::f32::consts::TAU).sin_cos();
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    for i in 0..ROUND {
+        for k in 0..THICK {
+            let ((sin, cos), (up, out)) = (turn(i, ROUND), turn(k, THICK));
+            let radius = 1.0 + RING / 2.0 * out;
+            points.push(Vec3::new(cos * radius, sin * radius, RING / 2.0 * up));
+            let at = |i: u32, k: u32| (i % ROUND) * THICK + k % THICK;
+            let [a, b, c, d] = [at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1)];
+            triangles.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    made("ring", &points, &triangles)
+}
+
 /// A cube of side one about the origin.
 fn cube() -> Result<Vec<u8>, String> {
     let half = Bounds { low: Vec3::splat(-0.5), high: Vec3::splat(0.5) };
-    let positions = half.corners().map(|c| c.to_array());
     let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
     let triangles: Vec<[u32; 3]> = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
-    fresco_3d::cook_geometry(&positions, &triangles, None, None).map_err(|e| format!("the marks' cube: {e}"))
+    made("cube", &half.corners(), &triangles)
 }
 
 /// Take the level cooked into `cooked` (its `scene.ludus` and `assets/`)
@@ -172,8 +219,9 @@ pub fn take(cooked: &Folder, own: &Path) -> Result<Taken, String> {
     std::fs::create_dir_all(own).map_err(say)?;
 
     let (blobs, mine) = (cooked.folder("assets")?, Folder::open(own, [])?);
-    let cube = cube()?;
-    let marks = aqueduct::cas::hash(&cube);
+    let own_shapes = [cube()?, cone()?, ring()?];
+    let own_names = own_shapes.each_ref().map(|shape| aqueduct::cas::hash(shape));
+    let [cube, cone, ring] = own_names;
     // Clips move a game's figures and are not read by a scene.
     let named: BTreeSet<[u8; 32]> =
         index.geometries.iter().chain(&index.textures).chain(index.looks.iter().map(|look| &look.stage)).copied().collect();
@@ -201,8 +249,10 @@ pub fn take(cooked: &Folder, own: &Path) -> Result<Taken, String> {
             shapes.insert(*hash, shape(&bytes));
         }
     }
-    keep(own, &marks, &cube)?;
-    let kept: BTreeSet<String> = named.iter().chain([&marks]).map(name).collect();
+    for (hash, shape) in own_names.iter().zip(&own_shapes) {
+        keep(own, hash, shape)?;
+    }
+    let kept: BTreeSet<String> = named.iter().chain(&own_names).map(name).collect();
     for entry in std::fs::read_dir(own).map_err(say)? {
         let entry = entry.map_err(say)?;
         if !entry.file_name().to_str().is_some_and(|n| kept.contains(n)) {
@@ -213,5 +263,5 @@ pub fn take(cooked: &Folder, own: &Path) -> Result<Taken, String> {
         }
     }
     let shapes = index.geometries.iter().map(|hash| shapes.get(hash).copied().flatten()).collect();
-    Ok(Taken { index, assets: own.to_path_buf(), shapes, cube: marks })
+    Ok(Taken { index, assets: own.to_path_buf(), shapes, tools: Tools { cube, cone, ring } })
 }
