@@ -2299,20 +2299,29 @@ mod first_cell {
                 assert_eq!(m.memory.words.borrow().clone(), before, "{refused:x?}");
             }
             // Past the check, the words are kept as given, and the
-            // way out is where they are refused.
+            // way out is where the bases are refused.
             b.kernel
                 .write_registers(&mut Loads::default(), thread, &registers::words(&bad))
                 .unwrap();
             let read = registers::read(b.kernel.mem(), area).unwrap();
             assert_eq!(read, bad);
-            // But for the stack pointer: a program can load any
-            // value there itself and trap, so the way out takes what
-            // it finds, and the program faults on its own stack.
-            assert_eq!(
-                registers::leave(&read).is_err(),
-                !matches!(refused, registers::Refused::Stack(_)),
-                "{refused:x?}"
-            );
+            // But for the stack pointer and the next instruction: a
+            // program can bring both to any value itself, so the way
+            // out takes what it finds, and the program faults: the
+            // instruction is one the processor takes, and never a
+            // program's (review finding C-FW-2).
+            let out = registers::leave(&read);
+            if let registers::Refused::FsBase(_) | registers::Refused::GsBase(_) = refused {
+                assert!(out.is_err(), "{refused:x?}");
+            } else {
+                assert_eq!(
+                    out.unwrap().rip,
+                    match refused {
+                        registers::Refused::Instruction(_) => registers::NOWHERE,
+                        _ => good.instruction,
+                    }
+                );
+            }
             first::write_registers(&mut b.kernel, &mut real(), thread, &kept)
                 .unwrap()
                 .unwrap();
@@ -3294,14 +3303,23 @@ mod first_cell {
         // They are the machine's from then on, for the thread's first
         // entry to replace.
         assert_eq!(w.hw.registers_mut().map(|r| r.instruction), Some(ENTRY));
-        // Registers no thread may leave with are refused at the door.
+        // A next instruction the processor does not take keeps nobody
+        // here: the thread leaves for one it takes and faults at
+        // (review finding C-FW-2). A base it does not take is
+        // refused at the door.
         w.hw.arrive(registers::Registers {
             instruction: 1 << 47,
             ..Default::default()
         });
+        let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
+        assert_eq!(frame.rip, registers::NOWHERE);
+        w.hw.arrive(registers::Registers {
+            fs_base: 1 << 47,
+            ..Default::default()
+        });
         assert_eq!(
             w.hw.depart(w.b.kernel.mem(), w.cell.thread),
-            Err(Depart::Registers(registers::Refused::Instruction(1 << 47)))
+            Err(Depart::Registers(registers::Refused::FsBase(1 << 47)))
         );
     }
 

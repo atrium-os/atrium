@@ -22,6 +22,8 @@ measure = ["test-kernel"]
 # In place of the checks it runs the loads the scheduling is compared
 # with Laminar's by.
 loads = ["test-kernel", "dep:columen-loads"]
+# In place of the checks it runs cells that do as they like.
+free = ["test-kernel"]
 
 # As the runtime's.
 [lints.rust]

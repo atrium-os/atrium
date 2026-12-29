@@ -9,6 +9,8 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(feature = "test-kernel")]
+pub mod free;
 pub mod grants;
 pub mod loader;
 #[cfg(feature = "loads")]
