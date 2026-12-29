@@ -217,6 +217,9 @@ pub(crate) mod header {
     /// SchedContext: the core its time is on, which is the core its
     /// thread runs on.
     pub(crate) const SCHED_CORE: Field = Field::new(53, 6);
+    /// SchedContext: the number its threads work for (kernel spec
+    /// §4.3c), which is the word of whoever holds the SchedControl.
+    pub(crate) const SCHED_NUMBER: u64 = KIND_B;
     pub(crate) const CHECK: u64 = 7;
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 57);
@@ -498,8 +501,17 @@ pub(crate) mod thread {
     /// with on its reserve, by address and birth stamp: it owes what
     /// that costs (kernel spec §6.2e). Nought for none.
     pub(crate) const CUT_FOR: u64 = 140;
-    const _: () =
-        assert!(MESSAGE + 6 == FAULTS && (CUT_FOR + 2) * 8 <= crate::kernel::THREAD_REGISTERS);
+    /// Who called it, by the badge of the message it took last, and
+    /// for whom (kernel spec §4.3c); nought while it waits to receive.
+    pub(crate) const CALLED_BY: u64 = 142;
+    pub(crate) const WORKS_FOR: u64 = 143;
+    /// And the birth stamp of the Reply object it took that message
+    /// with, if there is an answer to give; `ANSWERED` once it was
+    /// given. A stamp is never nought and never so high.
+    pub(crate) const TOOK: u64 = 144;
+    pub(crate) const ANSWERED: u64 = u64::MAX;
+    const _: () = assert!(CUT_FOR + 2 == CALLED_BY && MESSAGE + 6 == FAULTS);
+    const _: () = assert!((TOOK + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(SCHED == 6 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS

@@ -1639,6 +1639,14 @@ That is why a plant that charges the bound context changes nothing.
 - **`begins`** takes what is owed off a budget that starts as a period went by, at most half of it.
 - The work of a cut grows by a few words for each of the eight servers a context can be lent through at most.
 
+## 4y. For whom a thread works (2026-12-29; kernel spec §4.3c)
+
+- **Words.** `thread::CALLED_BY` (142) and `thread::WORKS_FOR` (143), in the thread, and `thread::TOOK` (144): the birth stamp of the Reply object it took the message with, `ANSWERED` once that caller was answered (`was_answered`, by the thread that object names as its taker); the number of a SchedContext in word 5 of its header, since its body is full: it is
+  under the header's check, and the header is cleared when the object is made.
+- **Written** at the three places where a thread takes a message (`call_as` with a receiver that waits, `recv_until` with a caller that waits, `send_now`), by `takes_from` with the badge and
+  `makes_for(maker)`. That is asked before the meeting lends anything: after it the maker has no time of its own.
+- **Cleared** where `recv_until` comes to wait and in `hears_bits`, beside `CUT_FOR`.
+
 ## 4w. The sweep of the checking build (C-D10)
 
 Kernel spec §11 has a build that checks its own state. A call finds a damaged link only where it
@@ -1717,6 +1725,7 @@ handed out. The comparison with the model holds the same helpers against the mod
 | a seal is the owner's word | 1 | 56 | frame header |
 | the slot its destruction looks at next | 5 | 0 to 17 | cnode header |
 | which core its time is on is the owner's word | 4 | 53 to 58 | context header |
+| its number is the owner's word | 5 | all | context header |
 | which entries of its group's table are its own | 4 | 13 to 25 | handler header |
 | whether an interrupt came is the device's to say | 5 | 0 to 15 | handler header |
 | a table names what it was in when that has gone | 4 to 5 | all | table header |
@@ -1746,6 +1755,7 @@ handed out. The comparison with the model holds the same helpers against the mod
 | when it joined a queue | 124, 139 | all | thread |
 | counts faults, and what it has yet to be told | 132 | 0 to 31, 58 to 60 | thread |
 | its level is one up to its most | 135 | 0 to 15 | thread |
+| who called it, for whom and with what, which says nothing of anything else | 142 to 144 | all | thread |
 | place in a queue it may have left | 137 to 138 | all | thread |
 | who has yet to answer | 0 | all | core |
 | what the call that waits returns | 1 | all | core |

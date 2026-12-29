@@ -1120,6 +1120,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
+        let took = o.whom != (0, 0) || o.took != 0;
+        if (receives || !is_thread) && took {
+            return bad;
+        }
+        if o.number != 0 && o.kind != Some(Kind::SchedContext) {
+            return bad;
+        }
         if !is_thread && (o.faults != 0 || o.heard) {
             return bad;
         }

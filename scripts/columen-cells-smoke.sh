@@ -53,7 +53,7 @@ frame-unmap frame-seal sealed-is-not-written table-unmap
 no-table-no-map map-with-tables copy-owner mint no-second-badge move copy signal wait
 wait-is-over a-copy-owns-nothing revoke revoked delete deleted
 send-to-nobody reply-holds-nobody thread-space thread-root
-thread-listens reserve-needs-time thread-reserve nobody-ran-on-it levels-up-to-the-most a-second-time thread-registers thread-registers-read
+thread-listens reserve-needs-time thread-reserve nobody-ran-on-it levels-up-to-the-most a-second-time time-has-a-number thread-registers thread-registers-read
 thread-had-no-fault grant-bind interrupt-time domain-made
 device-issued domain-table device-attached device-detached
 handler-issued handler-bell handler-ack tour-taken-back every-method

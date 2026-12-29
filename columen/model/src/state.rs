@@ -651,6 +651,16 @@ pub(crate) struct Obj {
     /// SchedContext: how much more reserves may charge it for calls
     /// cut from it, in parts of its budget ([`crate::clock`]).
     pub(crate) cut_left: u16,
+    /// SchedContext: the number the holder of the SchedControl gave it
+    /// (kernel spec §4.3c).
+    pub(crate) number: u64,
+    /// Thread: who called it, by the badge of the message it took last,
+    /// and for whom; nought once it waits to receive the next.
+    pub(crate) whom: (u64, u64),
+    /// Thread: when the Reply object was made that it took that message
+    /// with, and one, if there is an answer to give; all ones once it
+    /// was given.
+    pub(crate) took: u64,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -771,6 +781,9 @@ impl Obj {
         turns_owed: 0,
         cut_for: None,
         cut_left: 0,
+        number: 0,
+        whom: (0, 0),
+        took: 0,
         holds: None,
         lent: None,
         outer: None,

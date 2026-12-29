@@ -2965,6 +2965,9 @@ mod test {
                     // with whether they are reported (no).
                     let asked = kernel.method(thread, Method::ThreadReadFaults);
                     let counted = [read(image(0)), read(image(1))];
+                    const NUMBER: u64 = 0x4242_0000_0051;
+                    let words = [at(sched), NUMBER];
+                    let numbered = kernel.call(control, Method::SchedControlSetNumber, &words);
                     let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
                     let again = kernel.method(thread, Method::ThreadResume);
                     let third = kernel.heard(Trap::Recv, (door, reply), until);
@@ -2977,6 +2980,17 @@ mod test {
                             && third[3] == second[3]
                             && third[4..] == [0, 0, 6, 4],
                         [third[0], third[2], third[7]],
+                    );
+                    // Of itself this thread now reads that it was
+                    // called through that badge, for the number the
+                    // other's time was given before (§4.3c).
+                    let asked = kernel.method(own, Method::ThreadReadFaults);
+                    let whom = [read(image(2)), read(image(3)), read(image(4))];
+                    result(
+                        kernel,
+                        "called-by-and-for-whom",
+                        numbered == 0 && asked == 0 && whom == [BADGE, NUMBER, 0],
+                        [asked, whom[0], whom[1]],
                     );
                 }
                 // The handler moves the thread on (kernel spec

@@ -575,6 +575,13 @@ pub enum KernelCall {
         /// The one it names from now on, or none.
         second: Option<SlotRef>,
     },
+    /// `SchedControl.SetNumber` (kernel spec §4.3c).
+    SetNumber {
+        /// The SchedControl capability.
+        control: SlotRef,
+        sched: SlotRef,
+        number: u64,
+    },
     /// Set (`Some`) or clear a thread's reserve.
     SetReserve {
         thread: SlotRef,
@@ -2077,8 +2084,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 done(caps.reply_from(from, reply, item.as_slice()).map(|_| ()))
             }
             KernelCall::SendNow { via, budget, long } => {
-                let from = long.then(|| by.ok_or(Error::NotConfigured)).transpose()?;
-                caps.send_from(from, via, &[], budget)
+                if long && by.is_none() {
+                    return Err(Error::NotConfigured);
+                }
+                caps.send_from((by, long), via, &[], budget)
             }
             KernelCall::Signal { via } => done(caps.signal(via).map(|_| ())),
             // The thread's own state, then the capability it names
@@ -2087,7 +2096,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let sender = by.ok_or(Error::NotConfigured)?;
                 let root = caps.thread_root(sender).ok_or(Error::NotConfigured)?;
                 let via = caps.resolve(root, via, Reach::Use)?;
-                caps.send_from(long.then_some(sender), via, &[], budget)
+                caps.send_from((Some(sender), long), via, &[], budget)
             }
             KernelCall::SignalBy { at } => {
                 let signaller = by.ok_or(Error::NotConfigured)?;
@@ -2163,6 +2172,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 first,
                 second,
             } => done(caps.set_second(control, first, second)),
+            KernelCall::SetNumber {
+                control,
+                sched,
+                number,
+            } => done(caps.set_number(control, sched, number)),
             KernelCall::SetPriority {
                 thread,
                 level,

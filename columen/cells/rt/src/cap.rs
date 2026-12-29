@@ -557,22 +557,48 @@ impl Cap<Thread> {
     }
 
     /// `Thread.ReadFaults`, through the caller's message buffer: how
-    /// many faults the thread has had, and whether they are reported
-    /// anywhere.
+    /// many faults the thread has had, whether they are reported
+    /// anywhere, who called it, for whom it works and whether it has
+    /// answered.
     ///
     /// # Errors
     /// [`Error::NoBuffer`] without a buffer, before any trap; the
     /// kernel's; [`Error::BadAnswer`] for a second word that is
     /// neither yes nor no.
-    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<(u64, bool), Error> {
+    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Faults, Error> {
         let buffer = k.buffer.ok_or(Error::NoBuffer)?;
         k.done(self.slot, Method::ThreadReadFaults, &[])?;
-        match buffer.word(1) {
-            0 => Ok((buffer.word(0), false)),
-            1 => Ok((buffer.word(0), true)),
+        let flag = |n| match buffer.word(n) {
+            0 => Ok(false),
+            1 => Ok(true),
             other => Err(Error::BadAnswer(other)),
-        }
+        };
+        Ok(Faults {
+            count: buffer.word(0),
+            heard: flag(1)?,
+            called_by: buffer.word(2),
+            works_for: buffer.word(3),
+            answered: flag(4)?,
+        })
     }
+}
+
+/// What [`Cap::read_faults`] says of a thread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Faults {
+    /// How many it has had.
+    pub count: u64,
+    /// Whether they are reported anywhere.
+    pub heard: bool,
+    /// Who called it: the badge of the message it took last, nought
+    /// when it waits for the next.
+    pub called_by: u64,
+    /// For whom: a number the holder of the SchedControl gave out
+    /// ([`Cap::set_number`]), nought for nobody.
+    pub works_for: u64,
+    /// Whether that call was answered: what the thread does since is
+    /// its own doing.
+    pub answered: bool,
 }
 
 /// What [`Cap::consumed`] says of a SchedContext.
@@ -714,6 +740,24 @@ impl Cap<SchedControl> {
                 Arg::Slot(first.slot),
                 Arg::SlotOrNone(second.map(|s| s.slot)),
             ],
+        )
+    }
+
+    /// `SchedControl.SetNumber`: whom threads work for whose own time
+    /// `sched` is; nought for nobody (kernel spec §4.3c).
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_number<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        number: u64,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::SchedControlSetNumber,
+            &[Arg::Slot(sched.slot), Arg::Value(number)],
         )
     }
 
@@ -1111,4 +1155,5 @@ pub const OFFERED: &[Method] = &[
     Method::SchedControlInterruptTime,
     Method::SchedControlSetPriority,
     Method::SchedControlSetSecond,
+    Method::SchedControlSetNumber,
 ];

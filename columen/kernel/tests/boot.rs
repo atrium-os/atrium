@@ -5858,15 +5858,15 @@ mod first_cell {
             assert_eq!(w.call(weak, method, &[]), error(Error::NoRights));
         }
         assert_eq!(image(&w), [0xfeed; 20]);
-        // How many faults it has had, and whether they are reported:
-        // two words and not one more, for whoever may read the
+        // How many faults it has had, and whether they are reported, who called it, for whom and
+        // whether that was answered: five words and not one more, for whoever may read the
         // thread, owner or not.
         assert_eq!(
             w.call(sched, Method::ThreadReadFaults, &[]),
             error(Error::BadMethod)
         );
         assert_eq!(w.call(weak, Method::ThreadReadFaults, &[]), 0);
-        assert_eq!(image(&w)[..3], [0, 1, 0xfeed]);
+        assert_eq!(image(&w)[..6], [0, 1, 0, 0, 0, 0xfeed]);
         assert_eq!(
             w.call(
                 own,
@@ -5876,7 +5876,7 @@ mod first_cell {
             0
         );
         assert_eq!(w.call(own, Method::ThreadReadFaults, &[]), 0);
-        assert_eq!(image(&w)[..3], [0, 0, 0xfeed]);
+        assert_eq!(image(&w)[..6], [0, 0, 0, 0, 0, 0xfeed]);
         // How long threads ran on a SchedContext, what is left of its
         // budget, how often nothing was, what nobody owes and its
         // place in a pair: five words. Nothing has run on this one.
