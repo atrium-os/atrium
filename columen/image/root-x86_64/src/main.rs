@@ -2727,6 +2727,43 @@ mod test {
                     && ended,
                 [second[0], heard.1, served],
             );
+            // A thread with a budget of ten microseconds, which on a
+            // slow machine is less than the kernel's way out to it,
+            // runs all the same when it has the core (kernel spec §8.2,
+            // review finding C-B-16): what its time was charged is
+            // read into this thread's buffer after each yield, and in
+            // every turn that was charged it counted on. A few may be
+            // lost to interrupts that were on their way already. What
+            // it runs beyond its budget is owed, so it has a turn in few
+            // of its periods.
+            time.set((hz / 100_000, hz / 20_000));
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+            let charged = |kernel: Kernel| {
+                let status = kernel.method(sched, Method::SchedContextConsumed);
+                (status, read(word(place, buffer::MESSAGE)))
+            };
+            let (asked, mut ran) = charged(kernel);
+            let (mut last, start) = (spun(&words), now());
+            let (mut turns, mut lost) = (0u64, 0u64);
+            while turns < 24 && now().wrapping_sub(start) < hz.saturating_mul(10) {
+                let _ = yields(kernel);
+                let (now_ran, seen) = (charged(kernel).1, spun(&words));
+                if now_ran != ran {
+                    turns = turns.wrapping_add(1);
+                    lost = lost.wrapping_add(u64::from(seen == last));
+                }
+                (ran, last) = (now_ran, seen);
+            }
+            let took = now().wrapping_sub(start);
+            let ended = end(kernel);
+            time.set((columen_abi::ENDLESS, 0));
+            result(
+                kernel,
+                "tiny-budget-runs",
+                begun && ended && asked == 0 && turns >= 4 && lost <= turns / 8 + 1,
+                [turns, lost, took],
+            );
             // The frame taken back from everybody who has it from
             // this capability: this thread has no buffer again.
             let revoked = kernel.call(root, Method::CNodeRevoke, &[u64::from(mine)]);

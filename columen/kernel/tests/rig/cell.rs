@@ -172,6 +172,7 @@ pub fn real() -> Real {
             watches: None,
             interrupts: None,
             once: None,
+            least: 0,
         },
     )
     .unwrap()
@@ -430,6 +431,7 @@ pub fn runs_in(
             watches,
             interrupts,
             once: None,
+            least: 0,
         },
     )
     .unwrap();
@@ -521,6 +523,9 @@ impl Runs {
         )
         .unwrap();
         assert_eq!(self.hw.broken(), None);
+        if !matches!(went, Went::Waiting(_)) {
+            self.hw.leaves();
+        }
         // The registers of the thread that came in: on the core
         // still, or, when the core found nothing to run and
         // set its idle word, saved in the thread.
