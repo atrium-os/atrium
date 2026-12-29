@@ -18,6 +18,7 @@ pub mod fuzz;
 pub mod git;
 pub mod iconedit;
 pub mod inspector;
+pub mod level;
 pub mod lsp;
 pub mod package;
 pub mod palette;

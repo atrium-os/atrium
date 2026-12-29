@@ -242,7 +242,7 @@ pub trait Hardware {
 
 /// The hardware of a core that has not started: there is nothing to
 /// tell it.
-struct Never;
+pub(crate) struct Never;
 
 impl Hardware for Never {
     fn interrupt(&mut self, _: u64) {}

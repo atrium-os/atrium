@@ -420,6 +420,12 @@ impl Link {
     pub fn scene(&mut self) -> &mut Scene {
         &mut self.scene
     }
+    /// The scene, for edits of a game's or an editor's own that the next
+    /// frame commits with the rest.
+    pub fn stage(&mut self) -> &mut Scene {
+        self.staged = true;
+        &mut self.scene
+    }
     pub fn sent_bytes(&self) -> u64 {
         self.scene.sent_bytes()
     }
@@ -658,6 +664,15 @@ impl Game {
             self.settle()?;
         }
         self.app.update();
+        self.link_mut().picks = 0;
+        link_fault(self.link())
+    }
+
+    /// Send what changed as one version, and run nothing else: no system of
+    /// the game's and no step of the simulation. For an editor, where a
+    /// level is looked at and does not play.
+    pub fn show(&mut self) -> Result<(), String> {
+        self.app.world_mut().run_system_cached(draw).map_err(|e| e.to_string())?;
         self.link_mut().picks = 0;
         link_fault(self.link())
     }

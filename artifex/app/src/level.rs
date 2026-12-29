@@ -1,0 +1,481 @@
+//! The Level view (docs/spec/ludus.md §9.38): a game project's `level.toml`
+//! as a list and as a picture. The workspace's own `cargo atrium level`
+//! cooks it; a thread here takes the cooked level into a folder of
+//! Artifex's own ([`ludus_edit::take`]) and has the system's scene worker
+//! draw it in a slot of the window. Artifex reads the text of `level.toml`
+//! and the cooked index, and never a model or a picture.
+//!
+//! The thread holds a limend connection of its own, because the scene's
+//! channel is spoken to with waits a window's loop can't have.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+use limen::client::Parent;
+use limen::proto::{EmbedId, ParentEvent, WindowToken};
+use ludus::system;
+use ludus_edit::{Did, Editor, Eye, Folder};
+use ludus_level::{Level, Scale};
+use pergola::slot::{SlotBinder, SlotKey};
+
+/// The file a level is written in.
+pub const SOURCE: &str = "level.toml";
+/// Where `cargo atrium level` puts it, in the project.
+const COOKED: [&str; 2] = ["assets", "level"];
+/// The slot the picture is shown in.
+pub const SLOT: SlotKey = 0x6172_7466_6c65_766c;
+/// Between two looks at what the person does over the picture.
+const PACE: Duration = Duration::from_millis(12);
+/// The picture is at most this large, in pixels.
+const LARGEST: [f32; 2] = [1920.0, 1200.0];
+/// Bytes of scene data the worker may be sent, as for a game.
+const SCENE_LIMIT: usize = 64 << 20;
+
+/// A piece or a light, as the list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thing {
+    pub name: String,
+    pub light: bool,
+    /// The line of `level.toml` that names it, from nought.
+    pub line: usize,
+    /// What the file says of it, a line each.
+    pub about: Vec<String>,
+}
+
+/// The picture.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Picture {
+    #[default]
+    None,
+    Starting,
+    Shown,
+    Failed(String),
+}
+
+/// The Level view's project.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LevelView {
+    pub project: String,
+    pub things: Vec<Thing>,
+    /// What is wrong with the level, in the cooker's words or the reader's.
+    pub error: Option<String>,
+    /// `level.toml` is open with changes the picture doesn't have.
+    pub unsaved: bool,
+    pub cooking: bool,
+    pub picture: Picture,
+    pub chosen: Option<String>,
+    /// The list's first row.
+    pub top: usize,
+}
+
+/// Rows a chosen thing is kept within, below the list's first.
+const NEAR: usize = 8;
+
+impl LevelView {
+    pub fn chosen(&self) -> Option<&Thing> {
+        let name = self.chosen.as_deref()?;
+        self.things.iter().find(|t| t.name == name)
+    }
+
+    /// Choose `name`, and bring it into the list's view.
+    pub fn choose(&mut self, name: Option<String>) {
+        self.chosen = name.filter(|n| self.things.iter().any(|t| t.name == *n));
+        let at = self.chosen.as_deref().and_then(|n| self.things.iter().position(|t| t.name == n));
+        if let Some(at) = at.filter(|at| *at < self.top || *at - self.top > NEAR) {
+            self.top = at.saturating_sub(NEAR / 2);
+        }
+    }
+}
+
+/// Does the project in `dir` have a level?
+pub fn has(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(SOURCE)).is_ok_and(|m| m.is_file())
+}
+
+pub fn cook_argv() -> Vec<String> {
+    ["cargo", "atrium", "level", "--json"].iter().map(|a| a.to_string()).collect()
+}
+
+/// A number as the list shows it: at most three places, none for nothing.
+fn number(v: f32) -> String {
+    let s = format!("{v:.3}");
+    match s.trim_end_matches('0').trim_end_matches('.') {
+        "-0" => "0".into(),
+        s => s.into(),
+    }
+}
+fn numbers(v: [f32; 3]) -> String {
+    v.map(number).join(", ")
+}
+
+/// A project's folder, `project` beneath the workspace's `work`.
+fn folder(work: &Path, project: &str) -> Result<Folder, String> {
+    Folder::open(work, project.split('/').filter(|name| !name.is_empty()))
+}
+
+/// The level of `project` in `work`, and its things for the list.
+pub fn read(work: &Path, project: &str) -> Result<(Level, Vec<Thing>), String> {
+    let limit = u64::try_from(ludus_level::MAX_BYTES).unwrap_or(u64::MAX);
+    let bytes = folder(work, project)?.read(SOURCE, limit)?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{SOURCE} isn't UTF-8 text"))?;
+    let level = Level::parse(&text).map_err(|e| format!("{SOURCE}: {e}"))?;
+    let lines: std::collections::HashMap<String, usize> = ludus_level::lines(&text).into_iter().collect();
+    let line = |name: &str| lines.get(name).copied().unwrap_or(0);
+    let mut things = Vec::with_capacity(level.pieces.len() + level.lights.len());
+    for p in &level.pieces {
+        let mut about = vec![match &p.node {
+            Some(node) => format!("{node} in {}", p.file),
+            None => format!("All of {}", p.file),
+        }];
+        about.push(format!("At {}", numbers(p.at)));
+        if p.turn != [0.0; 3] {
+            about.push(format!("Turned {} degrees", numbers(p.turn)));
+        }
+        match p.scale {
+            Scale::Even(1.0) => {}
+            Scale::Even(s) => about.push(format!("Scale {}", number(s))),
+            Scale::Each(s) => about.push(format!("Scale {}", numbers(s))),
+        }
+        things.push(Thing { name: p.name.clone(), light: false, line: line(&p.name), about });
+    }
+    for l in &level.lights {
+        let kind = if l.spot.is_some() { "Spot light" } else { "Lamp" };
+        let about = vec![format!("{kind}, reaches {} m", number(l.range)), format!("At {}", numbers(l.at)), format!("{} W", numbers(l.power))];
+        things.push(Thing { name: l.name.clone(), light: true, line: line(&l.name), about });
+    }
+    Ok((level, things))
+}
+
+/// `cargo atrium level --json`'s answer: what the cooker said against it.
+pub fn read_cook(buf: &[u8]) -> Result<(), String> {
+    let v = crate::assets::json(buf)?;
+    match v.get("ok").and_then(|ok| ok.as_bool()) {
+        Some(true) => Ok(()),
+        _ => Err(crate::assets::error_of(&v).unwrap_or_else(|| "cargo atrium level gave no reason".into())),
+    }
+}
+
+/// A project: its workspace's `work`, and its folder there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub work: PathBuf,
+    pub folder: String,
+}
+
+/// What the window's side asks of the thread.
+#[derive(Debug, PartialEq)]
+pub enum Tell {
+    /// Show the level cooked in this project, in place of any other. What
+    /// is answered of it bears its `id`.
+    Show { id: u64, of: Project, level: Box<Level> },
+    /// The slot's place in the window, in its surface pixels.
+    Place(Option<[f32; 4]>),
+    Choose(Option<String>),
+    /// Look at the whole of what is chosen, or of the level.
+    Frame,
+    /// Back to the level's own view.
+    Home,
+    /// End the picture; the eye is kept for the next [`Tell::Show`].
+    Close,
+}
+
+/// What the thread answers, and of which [`Tell::Show`]: a scene can take
+/// long to open, and by then the window may have asked for another.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub id: u64,
+    pub told: Told,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Told {
+    Shown,
+    Failed(String),
+    /// The person chose this in the picture.
+    Chose(Option<String>),
+}
+
+/// The window's side of the thread.
+pub struct Link {
+    pub tell: Sender<Tell>,
+    pub told: Receiver<Answer>,
+}
+
+impl Link {
+    /// Start the thread for the window named by `window`; it keeps what it
+    /// takes out of workspaces in `own`.
+    pub fn start(window: WindowToken, own: PathBuf) -> std::io::Result<Self> {
+        let (tell, tells) = channel();
+        let (answer, told) = channel();
+        std::thread::Builder::new().name("level".into()).spawn(move || run(window, &own, &tells, &answer))?;
+        Ok(Link { tell, told })
+    }
+}
+
+/// The window's slots: the picture's place goes to the thread, every other
+/// slot is a plugin's.
+pub struct Slots {
+    pub plugins: Option<Box<dyn SlotBinder>>,
+    pub level: Option<Sender<Tell>>,
+}
+
+impl SlotBinder for Slots {
+    fn place(&mut self, window_id: u32, key: SlotKey, rect: Option<[f32; 4]>) {
+        if key == SLOT {
+            if let Some(level) = &self.level {
+                let _ = level.send(Tell::Place(rect));
+            }
+        } else if let Some(p) = &mut self.plugins {
+            p.place(window_id, key, rect);
+        }
+    }
+}
+
+/// The picture's size for a place this large: its pixels, or the same shape
+/// within [`LARGEST`].
+fn extent([_, _, w, h]: [f32; 4]) -> (u32, u32) {
+    let k = (LARGEST[0] / w).min(LARGEST[1] / h).min(1.0);
+    // A cast of a float saturates, and no side is less than one.
+    ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32)
+}
+
+/// A picture on show, and the connection it lasts as long as.
+struct On {
+    parent: Parent,
+    embed: EmbedId,
+    editor: Editor,
+}
+
+impl On {
+    fn open(window: WindowToken, own: &Path, of: &Project, level: &Level, rect: [f32; 4]) -> Result<Self, String> {
+        let taken = {
+            let mut cooked = folder(&of.work, &of.folder)?;
+            for name in COOKED {
+                cooked = cooked.folder(name)?;
+            }
+            ludus_edit::take(&cooked, own)?
+        };
+        let mut parent = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
+        let size = extent(rect);
+        let ask = system::Ask { window, assets: Some(&taken.assets), extent: size, scene_limit: SCENE_LIMIT };
+        let granted = system::scene(&mut parent, &ask).map_err(|e| format!("the scene didn't start: {e}"))?;
+        let editor = Editor::open(granted.scene, &taken, level, size)?;
+        Ok(On { parent, embed: granted.embed, editor })
+    }
+
+    fn place(&mut self, rect: Option<[f32; 4]>) -> Result<(), String> {
+        if let Some([_, _, w, h]) = rect {
+            self.editor.shaped(w, h);
+        }
+        self.parent.place(self.embed, rect).map_err(|e| format!("limend: {e:?}"))
+    }
+
+    /// Hear the person and limend, and show what changed.
+    fn step(&mut self) -> Result<Vec<Did>, String> {
+        while let Some(event) = self.parent.poll(Duration::ZERO).map_err(|e| format!("limend: {e:?}"))? {
+            match event {
+                ParentEvent::ChildLost { embed } | ParentEvent::Detached { embed, .. } if embed == self.embed => {
+                    return Err("the scene's worker stopped".into());
+                }
+                _ => {}
+            }
+        }
+        let did = self.editor.hear()?;
+        self.editor.show()?;
+        Ok(did)
+    }
+}
+
+/// The thread: until the window's side is gone.
+fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<Answer>) {
+    let mut on: Option<On> = None;
+    let mut wanted: Option<(u64, Project, Box<Level>)> = None;
+    // The last one asked for that was tried.
+    let mut id = 0;
+    let mut rect = None;
+    let mut chosen: Option<String> = None;
+    // Whose level was seen last, and from where.
+    let mut seen: Option<(Project, Option<Eye>)> = None;
+    loop {
+        let mut next = if on.is_some() {
+            match tells.recv_timeout(PACE) {
+                Ok(tell) => Some(tell),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match tells.recv() {
+                Ok(tell) => Some(tell),
+                Err(_) => return,
+            }
+        };
+        let mut said = Ok(());
+        while let Some(tell) = next {
+            match tell {
+                Tell::Show { id, of, level } => wanted = Some((id, of, level)),
+                Tell::Place(to) => {
+                    rect = to;
+                    if let Some(on) = &mut on {
+                        said = said.and(on.place(to));
+                    }
+                }
+                Tell::Choose(name) => {
+                    if let Some(on) = &mut on {
+                        on.editor.choose(name.as_deref());
+                    }
+                    chosen = name;
+                }
+                Tell::Frame => {
+                    if let Some(on) = &mut on {
+                        on.editor.frame();
+                    }
+                }
+                Tell::Home => {
+                    if let Some(on) = &mut on {
+                        on.editor.home();
+                    }
+                }
+                Tell::Close => {
+                    wanted = None;
+                    leave(&mut on, &mut seen);
+                }
+            }
+            next = tells.try_recv().ok();
+        }
+        // A level waits until its place is known, for the picture's size.
+        if let (Some(at), Some((new_id, of, level))) = (rect, wanted.take_if(|_| rect.is_some())) {
+            leave(&mut on, &mut seen);
+            id = new_id;
+            said = On::open(window, own, &of, &level, at).and_then(|mut new| {
+                let eye = seen.take().filter(|(last, _)| *last == of).and_then(|(_, eye)| eye);
+                new.editor.see_from(eye);
+                new.editor.choose(chosen.as_deref());
+                new.place(Some(at))?;
+                new.editor.settle()?;
+                seen = Some((of, eye));
+                on = Some(new);
+                let _ = answer.send(Answer { id, told: Told::Shown });
+                Ok(())
+            });
+        }
+        let did = match (said, &mut on) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(on)) => on.step(),
+            (Ok(()), None) => Ok(Vec::new()),
+        };
+        match did {
+            Ok(did) => {
+                for Did::Chose(name) in did {
+                    chosen.clone_from(&name);
+                    let _ = answer.send(Answer { id, told: Told::Chose(name) });
+                }
+            }
+            Err(e) => {
+                leave(&mut on, &mut seen);
+                let _ = answer.send(Answer { id, told: Told::Failed(e) });
+            }
+        }
+    }
+}
+
+/// End the picture, keeping where it was seen from.
+fn leave(on: &mut Option<On>, seen: &mut Option<(Project, Option<Eye>)>) {
+    if let Some(on) = on.take() {
+        if let Some((_, eye)) = seen {
+            *eye = on.editor.seen_from();
+        }
+        // The worker ends with its channel, whether or not it answers.
+        let _ = on.editor.quit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_is_listed_as_its_file_says_it() {
+        let d = std::env::temp_dir().join(format!("artifex-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!has(&d));
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/templates/game/level.toml"), d.join(SOURCE)).unwrap();
+        assert!(has(&d));
+        let (level, things) = read(&d, "").unwrap();
+        assert_eq!(things.len(), level.pieces.len() + level.lights.len());
+        let text = std::fs::read_to_string(d.join(SOURCE)).unwrap();
+        for t in &things {
+            assert!(text.lines().nth(t.line).unwrap().contains(&format!("\"{}\"", t.name)), "{t:?}");
+        }
+        let ball = things.iter().find(|t| t.name == "ball").unwrap();
+        assert_eq!((ball.light, ball.about[0].as_str()), (false, "ball in art/pieces.gltf"));
+        std::fs::write(d.join(SOURCE), "format = 1\n[[light]]\nname = \"lamp\"\nat = [1, 2.5, -0.0001]\npower = [60, 60, 60]\nrange = 8\n[[piece]]\nname = \"all\"\nfile = \"a.glb\"\nturn = [0, 45, 0]\nscale = 2\n").unwrap();
+        let (_, things) = read(&d, "").unwrap();
+        assert_eq!(things, [
+            Thing { name: "all".into(), light: false, line: 7, about: vec!["All of a.glb".into(), "At 0, 0, 0".into(), "Turned 0, 45, 0 degrees".into(), "Scale 2".into()] },
+            Thing { name: "lamp".into(), light: true, line: 2, about: vec!["Lamp, reaches 8 m".into(), "At 1, 2.5, 0".into(), "60, 60, 60 W".into()] },
+        ]);
+        std::fs::write(d.join(SOURCE), "format = 1\npieces = 3\n").unwrap();
+        assert!(read(&d, "").unwrap_err().starts_with("level.toml: "));
+        std::fs::remove_file(d.join(SOURCE)).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", d.join(SOURCE)).unwrap();
+        assert!(!has(&d) && read(&d, "").is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_cooks_answer_is_its_last_line() {
+        assert_eq!(read_cook(b"cooked it before\n{\"ok\":true,\"said\":\"cooked 5 models\"}\n"), Ok(()));
+        assert_eq!(read_cook(b"{\"ok\":false,\"error\":\"piece x\"}\n"), Err("piece x".into()));
+        assert!(read_cook(b"{}").is_err());
+        assert!(read_cook(b"error: no such command: `atrium`\n").unwrap_err().contains("no such command"));
+    }
+
+    #[test]
+    fn a_large_place_gets_a_picture_of_its_shape_and_none_is_empty() {
+        assert_eq!(extent([5.0, 5.0, 800.0, 600.0]), (800, 600));
+        assert_eq!(extent([0.0, 0.0, 3840.0, 1200.0]), (1920, 600));
+        assert_eq!(extent([0.0, 0.0, 1000.0, 2400.0]), (500, 1200));
+        assert_eq!(extent([0.0, 0.0, 9000.0, 0.5]), (1920, 1));
+    }
+
+    #[test]
+    fn each_slot_goes_to_its_own() {
+        struct Plugins(Sender<SlotKey>);
+        impl SlotBinder for Plugins {
+            fn place(&mut self, _: u32, key: SlotKey, _: Option<[f32; 4]>) {
+                self.0.send(key).unwrap();
+            }
+        }
+        let ((plugins, placed), (level, tells)) = (channel(), channel());
+        let mut slots = Slots { plugins: Some(Box::new(Plugins(plugins))), level: Some(level) };
+        slots.place(1, crate::plugins::PANEL_SLOT, None);
+        slots.place(1, SLOT, Some([1.0, 2.0, 3.0, 4.0]));
+        slots.place(1, SLOT, None);
+        assert_eq!(placed.try_iter().collect::<Vec<_>>(), [crate::plugins::PANEL_SLOT]);
+        assert_eq!(tells.try_iter().collect::<Vec<_>>(), [Tell::Place(Some([1.0, 2.0, 3.0, 4.0])), Tell::Place(None)]);
+    }
+
+    #[test]
+    fn a_level_that_cannot_be_shown_says_so_once_its_place_is_known_and_the_thread_ends_with_the_window() {
+        let d = std::env::temp_dir().join(format!("artifex-level-run-{}", std::process::id()));
+        let ((tell, tells), (answer, told)) = (channel(), channel());
+        let own = d.join("own");
+        std::fs::create_dir_all(d.join("game/assets/level")).unwrap();
+        let thread = std::thread::spawn(move || run([0; 16], &own, &tells, &answer));
+        let level = Level::parse("format = 1").unwrap();
+        tell.send(Tell::Show { id: 7, of: Project { work: d.clone(), folder: "game".into() }, level: Box::new(level) }).unwrap();
+        assert!(told.recv_timeout(Duration::from_millis(100)).is_err(), "no place yet");
+        tell.send(Tell::Place(Some([0.0, 0.0, 300.0, 200.0]))).unwrap();
+        let said = told.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(&said, Answer { id: 7, told: Told::Failed(e) } if e.contains("scene.ludus")), "{said:?}");
+        // Once: a level that failed isn't tried again by itself.
+        tell.send(Tell::Place(None)).unwrap();
+        tell.send(Tell::Place(Some([0.0, 0.0, 300.0, 200.0]))).unwrap();
+        assert!(told.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(tell);
+        thread.join().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

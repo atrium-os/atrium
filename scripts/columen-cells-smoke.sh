@@ -10,8 +10,8 @@
 #   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
 #                          root task from, for a planted fault; it
 #                          stands where its paths to ../abi hold
-#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (60; it
-#                          takes about five)
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (90; the
+#                          software machine takes 40 to 55)
 #   COLUMEN_VAAHANA_EXTRA  words added to the emulator's command line
 #   COLUMEN_CELLS_BOOTS    how many times the test image boots, one at a
 #                          time (1; nine before a push)
@@ -44,6 +44,7 @@ scheduler-started scheduler-has-room scheduler-state time-is-given cell-on-a-giv
 cell-on-another-core ended-on-another-core times-outlast-the-scheduler scheduler-starts-again
 cell-goes-on-with-another-time time-ends-with-the-cell who-shares-waits-for-the-root-task
 goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not-before only-who-is-chosen-is-in-front an-app-has-one-share
+who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again
@@ -216,7 +217,7 @@ LINES
     echo "$whole"
 }
 # One after the other: the first is judged by its times too.
-boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-90}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
@@ -253,7 +254,7 @@ clean=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
-    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-60}" "$RUN/test.log"
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-90}" "$RUN/test.log"
     cp "$RUN/test.log" "$LOG.$boot_no"
     paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \

@@ -52,7 +52,7 @@ install -m 0644 "$HERE/choragus/etc/services.d/36-atrium-choragusd.toml" /etc/at
 R=/var/lib/atrium/jails/lyrad
 for d in dev libexec lib usr/lib usr/local/bin atrium/sockets; do install -d "$R/$d"; done
 R=/var/lib/atrium/jails/choragusd
-for d in dev libexec lib usr/lib usr/local/bin atrium/sockets atrium/sockets/audio-gamemode var/db/atrium var/db/choragus var/run/atrium; do install -d "$R/$d"; done
+for d in dev libexec lib usr/lib usr/local/bin usr/local/share/atrium atrium/sockets atrium/sockets/audio-gamemode var/db/atrium var/db/choragus var/run/atrium; do install -d "$R/$d"; done
 # Users' volumes (lyra-v1.md §7): only choragusd reads or writes them.
 install -d -o _choragus -g _choragus -m 0700 /var/db/choragus
 [ -e "$R/var/run/atrium/app-registry" ] || : > "$R/var/run/atrium/app-registry"

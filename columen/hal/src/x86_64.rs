@@ -435,7 +435,10 @@ impl<C: Cpu> Machine<C> {
         let right = match kernel.armed(self.core).map_err(|_| LOST)? {
             None => set == 0,
             Some(at) => {
-                let fired = set == 0 && self.time() >= at;
+                // A hypervisor's may fire a little before its count;
+                // how early is judged where the interrupt is taken.
+                let fired =
+                    set == 0 && (self.time() >= at || self.timer_bit(crate::apic::msr::REQUESTED));
                 fired || set == at.saturating_sub(self.offset).max(1)
             }
         };
@@ -542,7 +545,12 @@ impl<C: Cpu> Machine<C> {
     /// device's, so [`Machine::handled`] answers for it first.
     #[must_use]
     pub fn timer_fired(&self) -> bool {
-        let register = crate::apic::msr::IN_SERVICE.saturating_add(u32::from(TIMER_VECTOR / 32));
+        self.timer_bit(crate::apic::msr::IN_SERVICE)
+    }
+
+    /// The timer's vector in eight registers of a bit for each.
+    fn timer_bit(&self, first: u32) -> bool {
+        let register = first.saturating_add(u32::from(TIMER_VECTOR / 32));
         self.cpu.read_msr(register) >> (TIMER_VECTOR % 32) & 1 == 1
     }
 

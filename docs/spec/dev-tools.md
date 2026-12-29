@@ -345,6 +345,10 @@ through a temporary and a rename, and refuses a linked `assets/` or
 `vm-artifex-check.sh` draws one of each shape, reorders, saves, and checks
 the saved icon is decoded and passes the dock's check.
 
+A project with a `level.toml` (a Ludus game) also has a **Level** view: its
+pieces and lights listed, and its picture drawn by the system's scene worker
+([ludus.md](ludus.md) §9.38).
+
 ### 3.6 Debugging in Artifex after the redesign, and inspecting an app's UI (Shankar, 2026-11-25)
 
 Breakpoints (gutter, F9), F5 Debug and Continue, F10/F11/Shift+F11 and a

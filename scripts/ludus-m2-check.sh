@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 26
+gate_begin ludus-m2 28
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -38,7 +38,7 @@ ok "the cooker, the worker and the game built"
 
 : >"$log"
 # One thread: the tests share the adapter.
-for crate in ludus-scene ludus-level ludus-cook ludus ludus-yard; do
+for crate in ludus-scene ludus-level ludus-cook ludus ludus-edit ludus-yard; do
     (cd "$root/$crate" && cargo test --locked --release -- --test-threads=1 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
@@ -65,6 +65,10 @@ ran() {
     done
     check "$1" "$want" "$got"
 }
+ran "a level under the editor is the game's own picture, looked round in and chosen from without a trace" \
+    "the_editors_picture_of_a_level_is_the_games_and_nothing_in_it_falls a_click_chooses_the_piece_under_it_and_its_marks_leave_no_trace the_eye_turns_slides_and_comes_nearer_and_home_is_the_levels_own_view"
+ran "a cooked level is taken out of a workspace by its hashes, and no link, pipe or excess" \
+    "a_level_is_taken_whole_once_and_nothing_put_in_its_place_is"
 ran "the scene index reads back, and a damaged one is refused" "
     an_index_reads_back_as_written
     a_damaged_index_is_refused_wherever_it_is_cut_or_changed"

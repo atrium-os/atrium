@@ -108,7 +108,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
     {
         let mut fe = lock_or_recover(&frontend);
-        fe.set_notification_uids(Some(notify::uids().to_vec()));
+        fe.set_notification_may(Some(Box::new(notify::may)));
         fe.set_chrome_may(Some(Box::new(notify::chrome_may)));
         fe.set_display_mode(dw, dh, refresh_mhz);
         fe.set_display_modes(
@@ -136,7 +136,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
 
     let redraw = redraw::RedrawSignal::new();
     activation::set_redraw(redraw.clone());
-    lock::watch(comp.clone(), redraw.clone());
+    lock::watch(comp.clone(), redraw.clone(), notify::shown);
     viewed::set_redraw(redraw.clone());
     let _ = socket_server::CHROME_PRESS.set(viewed::press_live);
     route::watch(redraw.clone());

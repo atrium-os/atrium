@@ -322,7 +322,13 @@ impl Cpu for Wired {
     // reads as what was written.
     fn read_msr(&self, msr: u32) -> u64 {
         let set = self.msrs.iter().rev().find(|(m, _)| *m == msr);
-        set.map_or(0, |(_, value)| if msr == 0x6e0 { *value } else { 0 })
+        set.map_or(0, |(_, value)| {
+            if matches!(msr, 0x6e0 | 0x827) {
+                *value
+            } else {
+                0
+            }
+        })
     }
     fn time(&self) -> u64 {
         let step = STEP.with(std::cell::Cell::get);

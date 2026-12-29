@@ -548,6 +548,12 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(own, cb::FLOOR, again)?;
         self.set_block_word(own, cb::FLOOR_SET, self.time)?;
         self.set_block_word(own, cb::ARMED, 0)?;
+        // It is on still, if this was the interrupt of an earlier
+        // setting, and nothing may be wanted of it at the end of
+        // this step (review finding C-T-19).
+        if again != 0 || armed.checked_sub(1).is_some_and(|at| at > self.time) {
+            hw.timer(core, None);
+        }
         let mut ended = 0u8;
         while ended < MOST_EXPIRED {
             let Some(t) = self.timer_first(core)? else {

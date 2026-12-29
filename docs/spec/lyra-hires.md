@@ -70,6 +70,10 @@ lyrad logs every change: `lyrad: bit-perfect: stream 3 at 192000 Hz, S32` or
 - **Hardware volume:** done, see §8.
 - **Show it.** A `FromEngine::BitPerfect { stream }` event for choragusd and a badge in the
   Forum bar's output menu.
+- **One opener, on purpose.** With `hw.snd.vchans_enable=0` and `bitperfect=1` sound(4) neither mixes nor converts,
+  so lyrad is the only program that can have the card open, and it must open it at a rate and format the card has.
+  The installed image sets both at each boot (`rc.d/atrium-platform`), for `pcm0` to `pcm15`: a seventeenth device and
+  later ones are left as FreeBSD has them.
 - **bitperfect on hot-plug.** `lyra-service.sh` sets `dev.pcm.N.bitperfect=1` for the cards
   present at start. A DAC plugged in later needs it from dispensatord when it hands the card to
   lyrad (device-assignment.md, the `pcm` rule).

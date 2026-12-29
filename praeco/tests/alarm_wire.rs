@@ -10,11 +10,14 @@ use aqueduct::Connection;
 use praeco::alarm_desk::{serve, Ctx, Desk, Slots, PER_POSTER, PER_SURFACE, POSTERS};
 use praeco::alarms::*;
 use praeco::proto::{op, status, CLASS};
+use praeco::server::ShelfOf;
 
 const T: u64 = 1_766_400_000_000;
 const CLOCK: u32 = 3001;
 const OTHER: u32 = 3002;
 const SHELF: u32 = 500;
+/// Ravi's own shelf, his session's.
+const RAVIS: u32 = 501;
 const PRESS: [u8; 16] = [0x5e; 16];
 const LOCK: u32 = 600;
 
@@ -40,7 +43,7 @@ impl World {
             };
             let on_seat = |o: &str| *seat.lock().unwrap() == o;
             let clock = || now.load(Ordering::SeqCst);
-            let ctx = Ctx { desk: &desk, shelves: &[SHELF], poster: &poster, on_seat: &on_seat, now: &clock, pressed: &|press, by| press == PRESS && by == SHELF, lock_surface: &|u| u == LOCK, locked: &|o: &str| o == "mina" && locked.load(Ordering::SeqCst) };
+            let ctx = Ctx { desk: &desk, shelf: &|u| (u == SHELF).then_some(ShelfOf::Everyone).or_else(|| (u == RAVIS).then(|| ShelfOf::Person("ravi".into()))), poster: &poster, on_seat: &on_seat, now: &clock, pressed: &|press, by| press == PRESS && (by == SHELF || by == RAVIS), lock_surface: &|u| u == LOCK, locked: &|o: &str| o == "mina" && locked.load(Ordering::SeqCst) };
             let _ = serve(Connection::wrap(b).unwrap(), uid, &ctx);
         });
         Connection::wrap(a).unwrap()
@@ -152,6 +155,24 @@ fn the_shelf_hears_the_cards() {
 }
 
 #[test]
+fn a_persons_own_shelf_has_nothing_to_do_with_anothers_alarm() {
+    let w = World::new();
+    let mut theirs = w.connect(RAVIS);
+    assert_eq!(ask(&mut theirs, op::ALARM_LISTEN, &[]).0, status::OK);
+    let first: Vec<Card> = postcard::from_bytes(&theirs.recv_message().unwrap().payload).unwrap();
+    assert!(first.is_empty());
+    let mut c = w.connect(CLOCK);
+    let (_, tok) = ask(&mut c, op::POST_ALARM, &post(1));
+    let mut s = w.connect(RAVIS);
+    let stop = postcard::to_stdvec(&Act { token: tok, snooze: false, press: PRESS }).unwrap();
+    assert_eq!(ask(&mut s, op::ALARM_ACT, &stop).0, status::NOT_YOURS);
+    assert_eq!(ask(&mut s, op::ALARM_UNHEARD, &tok.to_le_bytes()).0, status::NOT_YOURS);
+    assert!(answer(&mut c).is_none(), "it keeps ringing for mina");
+    assert!(theirs.recv_message_or_timeout(Duration::from_millis(1200)).unwrap().is_none(), "ravi's shelf shows no card");
+    assert_eq!(act(&w, tok, false), status::OK);
+}
+
+#[test]
 fn the_client_posts_and_hears_its_answer() {
     let w = World::new();
     let dir = std::env::temp_dir().join(format!("praeco-alarm-{}", std::process::id()));
@@ -164,7 +185,7 @@ fn the_client_posts_and_hears_its_answer() {
         let (s, _) = listener.accept().unwrap();
         let poster = |_| Some(Poster { owner: "mina".into(), app: "org.atrium.clock".into(), persona: "personal".into() });
         let clock = || now.load(Ordering::SeqCst);
-        let ctx = Ctx { desk: &desk, shelves: &[], poster: &poster, on_seat: &|_| true, now: &clock, pressed: &|_, _| false, lock_surface: &|_| false, locked: &|_| false };
+        let ctx = Ctx { desk: &desk, shelf: &|_| None, poster: &poster, on_seat: &|_| true, now: &clock, pressed: &|_, _| false, lock_surface: &|_| false, locked: &|_| false };
         let _ = serve(Connection::wrap(s).unwrap(), CLOCK, &ctx);
     });
     let mut r = praeco::client::post_alarm(&path, &AlarmPost { id: 7, due_ms: T, label: "tea".into(), snooze_secs: 300 }).unwrap();

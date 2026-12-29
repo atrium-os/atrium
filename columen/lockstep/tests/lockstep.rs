@@ -187,6 +187,12 @@ fn body_name(kind: ObjectType) -> &'static str {
 std::thread_local! {
     /// The most turns a thread owed.
     static MOST_OWED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// How many threads one look at a queue passes over in the worlds
+    /// made from now on: few, so that a few are a long queue.
+    static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(columen_model::MOST_PASSED) };
+    /// How many looks at a queue ran nobody and are to be followed by
+    /// another.
+    static LOOKED_ON: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// In how many steps a thread owed a turn.
     static HAD_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Those of them that have the time from another caller.
@@ -1223,6 +1229,8 @@ impl World {
             place_of: HashMap::new(),
             traps: HashMap::new(),
         };
+        w.model.pass_over(PASSES.get());
+        w.kernel.pass_over(PASSES.get());
         if cores {
             // Handed what each core runs, until `keep_queues`.
             w.kernel.free_dispatch();
@@ -5627,6 +5635,8 @@ struct CoreSeen {
     timed_out: u64,
     expired_most: u64,
     expired_for_nothing: u64,
+    /// Interrupts of a timer that came before its count.
+    strays: u64,
     /// Steps that left counts out of a budget's charge.
     uncounted: u64,
     expired_idle: u64,
@@ -9148,9 +9158,22 @@ impl World {
         assert!(self.take(0));
     }
 
+    /// How many threads wait in the core's queue, and with them the
+    /// turns they owe.
+    fn left_to_pass(&self, core: usize) -> u64 {
+        let mut left = 0;
+        let mut next = self.kernel.ready_head(core as u32).unwrap();
+        while let Some(t) = next {
+            left += 1 + u64::from(self.kernel.turns_owed(t).unwrap());
+            next = self.kernel.ready_after(t).unwrap();
+        }
+        left
+    }
+
     /// With queues: a core that runs nothing and has not set its idle
     /// word looks at its queue. Whether it could.
     fn take(&mut self, core: usize) -> bool {
+        let left = self.left_to_pass(core);
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::Take { core }) {
             Ok(JoinOutcome::Stepped) => true,
@@ -9163,6 +9186,13 @@ impl World {
         cored.say(format!("core {core} looks at its queue: {m}"));
         assert_eq!(m, k, "core {core} looks at its queue");
         cored.seen.looked_again += u64::from(m);
+        // It is to look once more. That comes to an end: each look
+        // that runs nobody leaves fewer threads, or fewer turns owed.
+        if m && cored.joined.running(core).is_none() && !cored.joined.is_idle(core) {
+            LOOKED_ON.set(LOOKED_ON.get() + 1);
+            let now = self.left_to_pass(core);
+            assert!(now < left, "core {core} looked for nothing: {left}, {now}");
+        }
         self.after_step(&format!("core {core} looked at its queue"));
         m
     }
@@ -9184,6 +9214,16 @@ impl World {
     /// With queues: the core's timer, whose time has come, interrupts
     /// it. Whether it did.
     fn expire(&mut self, core: usize) -> bool {
+        self.fires(JoinStep::Expire { core }, core)
+    }
+
+    /// The same before its count: the interrupt of an earlier
+    /// setting. The timer stands as it was set last.
+    fn stray(&mut self, core: usize) -> bool {
+        self.fires(JoinStep::Stray { core }, core)
+    }
+
+    fn fires(&mut self, step: JoinStep, core: usize) -> bool {
         self.serve_before(core);
         let cored = self.cored.as_deref_mut().unwrap();
         let idle = cored.joined.is_idle(core);
@@ -9196,7 +9236,7 @@ impl World {
             .map(ObjId)
             .filter_map(|s| Some((s, cored.joined.caps().filled_at(s)?)))
             .collect();
-        match cored.joined.step(JoinStep::Expire { core }) {
+        match cored.joined.step(step) {
             Ok(JoinOutcome::Stepped) => {}
             Err(JoinError::NotEnabled) => return false,
             other => panic!("{other:?} from a timer"),
@@ -9208,7 +9248,10 @@ impl World {
         }
         // A timer that has fired is set for nothing until it is set
         // again, and the core is in the kernel now, where it sets it.
-        cored.hw.armed[core] = None;
+        match step {
+            JoinStep::Stray { .. } => cored.seen.strays += 1,
+            _ => cored.hw.armed[core] = None,
+        }
         cored.hw.retime[core] = false;
         let ended = entry("a timer", || {
             self.kernel.expire(core as u32, &mut cored.hw).unwrap()
@@ -16622,6 +16665,7 @@ fn threads_and_registers_on_cores(serve_first: bool, ready: bool, registers: boo
         total.timed_out += s.timed_out;
         total.expired_most += s.expired_most;
         total.expired_for_nothing += s.expired_for_nothing;
+        total.strays += s.strays;
         total.expired_idle += s.expired_idle;
         total.retimed += s.retimed;
         wakes += cored.hw.wakes;
@@ -19357,7 +19401,7 @@ fn clock_step(w: &mut World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) {
                 .collect();
             match rng.pick(&due) {
                 Some(c) if rng.chance(85) => w.expire(c),
-                _ => w.expire(core),
+                _ => w.expire(core) || w.stray(core),
             };
         }
         75..=80 => {
@@ -19416,6 +19460,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
         total.timed_out += s.timed_out;
         total.expired_most += s.expired_most;
         total.expired_for_nothing += s.expired_for_nothing;
+        total.strays += s.strays;
         total.expired_idle += s.expired_idle;
         total.retimed += s.retimed;
         total.halted += s.halted;
@@ -19428,7 +19473,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
             "{total:?}"
         );
         assert!(
-            total.expired_for_nothing > 0 && total.expired_idle > 0,
+            total.expired_for_nothing > 0 && total.expired_idle > 0 && total.strays > worlds,
             "{total:?}"
         );
         assert!(total.retimed > 0 && total.halted > 0, "{total:?}");
@@ -20546,15 +20591,22 @@ fn several_that_owe_turns_go_alike_in_both() {
     for seed in 1..=8u64 {
         BY_TRAPS.set(seed % 2 == 0);
         let rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        // In half of them a look passes over one thread, and two that
+        // owe turns are a long queue.
+        let few = seed % 4 < 2;
+        PASSES.set(if few { 1 } else { columen_model::MOST_PASSED });
         let served = 60 + seed * 13;
         a_chain_beside_loads((5, 6), served, 0, 0, Some(rng), (&[], 0));
     }
     assert!(MOST_OWED.get() > 3);
+    println!("{} looks ran nobody", LOOKED_ON.get());
+    assert!(LOOKED_ON.get() > 0);
 }
 
 /// Whenever the caller is stopped and started, or its time is taken
 /// from it and given back, while it owes turns: it gains nothing by it
-/// (review finding C-SC-20).
+/// (review finding C-SC-20). Also where the first server is of its own
+/// level, and so gives up the turns before the caller does.
 #[test]
 fn no_moment_to_stop_a_caller_sheds_a_turn_it_owes() {
     let ways: [Way; 2] = [
@@ -20562,16 +20614,16 @@ fn no_moment_to_stop_a_caller_sheds_a_turn_it_owes() {
         &[|_, s| Op::UnbindSched(s), Op::BindSched],
     ];
     let mut most = 0;
-    for way in ways {
+    for (way, levels) in ways.into_iter().flat_map(|w| [(w, (5, 6)), (w, (0, 6))]) {
         for percent in [2, 20, 100] {
             for served in [45, 80, 160] {
-                let ran = a_chain_beside_loads((5, 6), served, 0, 0, None, (way, percent));
+                let ran = a_chain_beside_loads(levels, served, 0, 0, None, (way, percent));
                 let share = ran[0] * 1000 / ran.iter().sum::<u64>();
                 most = most.max(share);
                 for other in &ran[1..] {
                     assert!(
                         ran[0] <= other + served + 2 * 40,
-                        "{percent} {served}: {ran:?}"
+                        "{levels:?} {percent} {served}: {ran:?}"
                     );
                 }
             }

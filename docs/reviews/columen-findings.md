@@ -7448,6 +7448,14 @@ review: with everybody owing, looks went round with nothing running. Now all giv
 - **Plants:** 12 of 12 in the kernel noticed for the two together: what a caller further back of the same level owes not taken off, a slice counted that
   ended as the first other came, a turn given up by joining, counted whether anybody waits or not, one mark in place of a count, counted
   at the server's own level too, wiped by `Unbind`, not brought back by the answer, left with a server that was cut off, lost as the pair goes over, no common part taken off, and one too few given up at the front.
+- **The review of 261c3851f asked for three more** (tests and words only, the kernel is as it was):
+  - *Why does a caller further back owe one less when the nearer one gives a turn up?* Both counted the same slice, which cost their level one turn
+    (kernel design §8.3 point 7). The worst-moment test has the chain with its first server at the caller's level too: 349 of 1000 at most, 333 is the share.
+  - *Queues at the kernel's own limit.* The comparison has 1 or 2 where the kernel has 8, so the unit tests of `ready.rs` have exactly 8 that owe (one look, the first
+    of those that owe the least runs, the others have given up as many) and 9 (nobody runs in the first look, the ninth is in front, and the second look runs one).
+  - *Looking on ends.* 11 threads that owe up to 255 each: every look that runs nobody takes 8 turns off, and the number of looks has a bound. In the walks a look
+    that runs nobody has to leave fewer threads or fewer turns.
+  - **Plants:** 5 of 5: room for 7, a look that gives nothing up, no common part, back to the front of the queue, a long queue taken for a short one.
 - **Left:** more than 255 slices in one call are not counted, and time that is moved to another core takes what it owes along.
 
 ### The sweep of the checking build (C-D10, 2026-12-28)
@@ -7465,6 +7473,16 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
   what it saw: a new word nobody asks about fails the test. The list made the sweep ask more: a thread's revoke, turns that are over,
   bits no field has, a table that is installed nowhere, and all of a core's record, of which it had only counted the holds.
 - **Control on the machine:** an image that changes one bit of the first program's thread stops at the next sweep and names the rule.
+- **C-T-19 (Low, found by the sweep in one of three of the cells' boots of main 261c3851f):** a core's timer could stay on for a count that the kernel had written down as none.
+  A timer is set, then set again for a later count, and the interrupt of the first setting was on its way. As it is taken the kernel notes that nothing is set, and the
+  register was written again only if something was wanted at the end of that step. If another core had ended that wait meanwhile, nothing was. A program saw one needless interrupt at
+  most, and no wait was lost or ended early. `expire` turns the timer off now unless the count that is written down has come. The host test
+  (`a_late_interrupt_of_an_earlier_setting_leaves_no_timer_on`) stops with the same words as that boot without the change. The check itself was
+  too strict in one place: a hypervisor's timer may fire a little before its count (1 to 3 times in a boot under KVM), and a core that comes
+  in for something else just then has the interrupt on its way still. That is taken for fired now. The comparison with the model never had such an interrupt: a core's timer fired there at its count and at
+  no other time. The walks have them now (`JoinStep::Stray`), at any time and with any setting, and compare what the timer is set for after each: five of them fail without the change, and
+  five failed with its first version, which looked only for an earlier setting and would have missed a timer that a hypervisor fires early.
+  The new steps also showed a word the sweep did not judge: of a thread in a queue of ready ones, the link up in an endpoint's tree has to be zero (`Blank` asks that now).
 - **The kernel that ships** is built without it: the image does not build with the feature on, and the image script looks for the
   sweep's words in every image.
 - **The review (2026-12-28)** found it sound and asked for two things, both done. *A reading of its own:* `sweep/view.rs` reads each header a second time by

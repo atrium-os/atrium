@@ -59,6 +59,8 @@ Commands:
       tables named worker:x or core:x in Cargo.toml, with function =
       mylib::f). Stops at the first crash; the
       input is saved in fuzz/crashes/<target>/. --json: one event a line.
+  level [--json]
+      Cook a game's level.toml into assets/level/, as run and bundle do.
   registry verify <folder or https URL> [--keys <dir or .pem>]
       Check the SDK registry's index against the platform keys
       (default /etc/atrium/platform-keys): index.sig over index.files,
@@ -85,6 +87,7 @@ fn main() -> ExitCode {
         Some("worker") => cmd_worker(&args[1..]),
         Some("bundle") => cmd_bundle(&args[1..]),
         Some("icon") => cmd_icon(&args[1..]),
+        Some("level") => cmd_level(&args[1..]),
         None | Some("help") | Some("-h") | Some("--help") => {
             println!("{HELP}");
             ExitCode::SUCCESS
@@ -94,6 +97,28 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Cook the project's level and nothing else: what an editor shows is what
+/// `run` and `bundle` would carry.
+fn cmd_level(args: &[String]) -> ExitCode {
+    let json = match args {
+        [] => false,
+        [only] if only == "--json" => true,
+        _ => {
+            eprintln!("cargo atrium level [--json]: run it in the project folder");
+            return ExitCode::from(2);
+        }
+    };
+    let cooked = cargo_atrium::level::cook(Path::new("."))
+        .and_then(|said| said.ok_or_else(|| format!("no {} here", cargo_atrium::level::SOURCE)));
+    match &cooked {
+        Ok(said) if json => println!("{}", serde_json::json!({"ok": true, "said": said})),
+        Err(e) if json => println!("{}", serde_json::json!({"ok": false, "error": e})),
+        Ok(said) => println!("{said}"),
+        Err(e) => eprintln!("cargo atrium level: {e}"),
+    }
+    if cooked.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn cmd_icon(args: &[String]) -> ExitCode {

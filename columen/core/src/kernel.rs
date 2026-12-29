@@ -589,6 +589,9 @@ pub struct Kernel<M: Mem> {
     zero_step: u64,
     #[cfg(any(test, feature = "free-dispatch"))]
     pub(crate) free: bool,
+    /// How many threads one look passes over ([`Kernel::pass_over`]).
+    #[cfg(any(test, feature = "free-dispatch"))]
+    pub(crate) passes: usize,
 }
 
 impl<M: Mem> Kernel<M> {
@@ -921,6 +924,8 @@ impl<M: Mem> Kernel<M> {
                 zero_step: columen_abi::ZERO_STEP,
                 #[cfg(any(test, feature = "free-dispatch"))]
                 free: false,
+                #[cfg(any(test, feature = "free-dispatch"))]
+                passes: crate::ready::MOST_PASSED,
             },
             root,
         ))

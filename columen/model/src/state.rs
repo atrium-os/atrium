@@ -894,6 +894,9 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// written, and states of worlds that never ask for them do not
     /// differ by them.
     pub(crate) queues: bool,
+    /// How many threads one look at a queue passes over
+    /// ([`State::pass_over`]).
+    pub(crate) passes: usize,
     /// The count of the time counter ([`State::advance`]).
     pub(crate) time: u64,
     /// The next number to give a wait with a deadline.
@@ -981,6 +984,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             handler_cores: crate::irq::MOST_CORES_U8,
             turn: 0,
             queues: false,
+            passes: crate::ready::MOST_PASSED,
             time: 0,
             timed_waits: 0,
             most_owed: u64::MAX,

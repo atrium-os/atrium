@@ -1,6 +1,7 @@
 # Forum shelf — notification toasts. A Forum chrome app: it subscribes to
-# praecod (only Forum's uid may) and draws toasts in Fresco's notification
-# layer (frescod grants the role only to uids in FRESCOD_NOTIFY_UIDS).
+# praecod and draws toasts in Fresco's notification layer. praecod and frescod
+# know it by its launch registry line, and praecod tells it only what is its
+# person's (tabula.md §5).
 # It holds no window-management.
 [app]
 id          = "org.atrium.forum-shelf"

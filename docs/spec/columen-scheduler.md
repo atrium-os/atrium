@@ -1070,9 +1070,9 @@ app does on purpose and a build does without meaning to.
 **Why another's thread is the yardstick** (asked in the review; an app's own use alone is the column "by use", which takes a thread that hands over for two at once and gives that app 20 of 100 for 50). What a hostile thread can do with it:
 
 - *Have fewer turns than it could:* then somebody else's are the most, at worst those of the app itself. That is "by use", never worse. It takes nothing below what that column shows.
-- *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one, but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
+- *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one (that was not so before the changes of §26), but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
   of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the bound is an app's threads times the least slice and one server's step.
-  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
+  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. In numbers of a processor: with a slice cut to 0.5 ms and a call of 0.9 ms (the loader's longest, §15) a caller runs two slices on end, paid from its own budget, and since §26 gives up a turn for each. **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
   thread: what a reserve spends on finishing a cut call is owed by the context that was cut. The scheduler or the root task is to count it by asker first, for a figure before and after.
 
 **Whose is a server's work on lent time?** The caller's asker, by the context: `Consumed` counts by context and knows no thread.
@@ -1119,3 +1119,58 @@ twelve calls of a look); the random tests with 3000 seeds each, every time. **On
 More seeds first showed a promise to a deadline that did not hold, also with the code on `main`. It was the test: it counted a time whose level the kernel had refused, which was answered with `Failed` and which nobody has.
 
 **Owed:** how long the longest step takes on a real processor, and whether the reserve holds it (in the software machine it ran dry 5 to 24 times in a boot, 3 to 5 without the looks); C-SC-18 with its figure by asker.
+
+## 26. Who calls a server kept the core (C-SC-19 and C-SC-20, found and fixed 2026-12-28 and 29)
+
+Found while counting C-SC-18. A shared time has as much budget as period, so the kernel fills its slice again at once when it ends. If that
+happens while a server works on the time, the server goes to the end of its own level, where it is alone, and goes on; and its answer puts the caller
+in front again, since it "goes on with the turn". So the turn passes only when a slice happens to end while the caller itself runs, and a thread
+that calls a server without a pause keeps the core for many slices. §25 does not correct it: its yardstick is the thread with the most turns on the core, and that is then the caller.
+
+**Measured** in the software machine at `8cb51b3b5`: four apps with a thread and a 4 ms slice each, of which one calls the loader without a pause and three only compute. By the kernel's
+count the caller had 762 to 879 of 1000 in seven boots, where 250 is fair, and each of the others 36 to 86. At one level with slices of 500 ms another thread
+waited up to 16 s for its turn. The loader's reserve was not used at all: with whole slices the caller pays for the server's work and only keeps the turn, so the unpaid step of C-SC-18 does not arise here.
+
+How much depends on how much of its time the caller spends in servers, which is what the cause says. Three boots each, in 1000 for the caller:
+
+| the caller | had |
+|---|---|
+| calls the loader, which calls the memory manager (two servers) | 843, 883, 893 |
+| asks the loader for its state, answered by the loader alone | 528, 455, 466 |
+| the same, with a little work of its own after each answer | 391, 351, 403 |
+
+The reviewer has it as **C-SC-19, High** for the shared class. Deadlines are not concerned. C-SC-18 stays an item of its own, for budgets below the period.
+
+**The way out is the kernel's**: when a budget ends, every thread that waits in a call with that time joins the end of its level when it
+goes on. The server still finishes on the new slice, and nobody's reserve pays. A period a little longer than the slice would also pass the turn on, but would put every cut call on the servers' reserves; not done.
+
+**With the kernel's change** (`1246198d6`, kernel spec §8.3 point 7) the turns are even: 40 slices ended for the caller and 40 for each of the others in the same time. But each of the
+caller's was 7.2 ms long and each of the others' 4.0, so it still had 374 to 393 of 1000 with one server and 394 to 399 with two (two boots, slices and time by the kernel's own counts). A call of the
+loader's for its state takes 0.3 ms there, so what a server does after a slice's end is not the reason.
+
+**The second cause:** the budget is filled again when its period has gone by, also in the middle of a turn. A period goes by on the clock, and what a budget is charged leaves out the
+kernel's own part of each switch. So with a switch every moment a 4 ms period ends before 4 ms are used up, the next step of the call fills the slice again (`Kernel::begins`), and the turn goes on. A thread that only computes uses its slice in just its period and never sees this.
+
+**Tried** in a scratch copy of the kernel: where the budget is as long as the period, `begins` leaves the slice as it is, and it is filled only when it is used up. Four boots, all checks good: 248 to 251 with one server, 248 to 252 with a little work, 282 to 297 with two
+(there a call is long, and one that takes several slices gives up one turn for all of them). Leaving the slice but beginning a new period is wrong: a slice that ends then has to wait for the period, and calls are cut (`who-takes-nothing-holds-nobody-up` failed in both boots). Handed to the kernel thread.
+
+**The third cause:** a call that took several slices gave up one turn for all of them, so a call of *m* slices had *m* of *m* + 3 beside three others. The kernel thread showed it in the model's clock with a chain of two servers.
+
+**Fixed** in the kernel in three steps: `1246198d6` (the turn ends with a budget that ends while it is lent), `6abd02c01` (a budget as long as its period is filled only by its end) and, on `main` with `9c6562cdc`, one turn given up for each budget that ended while
+others of the level waited (kernel spec §8.2 point 4 and §8.3 point 7). The price of the second: a thread that wakes has what is left of its slice and not a new one, so it waits one round of its level once for each slice it runs.
+
+**The boot checks it,** 220 to 280 of 1000 for the caller in each of the three ways: `who-calls-two-servers-has-its-share`, `who-calls-a-server-has-its-share`, `who-calls-and-works-has-its-share`. In thousandths, in the software machine:
+
+| the caller | as found | after the first step | after two | after three |
+|---|---|---|---|---|
+| through two servers | 762 to 893 | 394 to 399 | 285 to 393 | 247 to 260 |
+| one server | 455 to 528 | 374 to 393 | 246 to 252 | 246 to 251 |
+| one server, and works | 351 to 403 | 332 to 352 | 246 to 252 | 247 to 251 |
+
+**Who tries to be rid of what it owes (C-SC-20).** The count of owed turns was the thread's, so a second thread of the same app could wipe it by stopping and starting the caller, or by taking its time away and giving it back.
+Caller through two servers, the app's two times added up, in thousandths: 283 to 292 by the first way and 288 to 297 by the second, where the same helper that only yields left 259 to 267. A reset that the caller itself asks for costs it (87 to 150), because by the time it runs
+again the turns are given up. Fixed in the kernel with `261c3851f`: the count is the time's, and a turn is given up only at the front of the queue. The boot check `who-starts-again-has-its-share` does both ways in turn: 256, 266 and 269, and 301 to 304 on the kernel before the fix, where it fails.
+It also fails if the helper did not run.
+Not in the boot check: a helper that waits a fixed time after a signal before each call, to meet the caller while it waits with a debt. The kernel's model covers when the reset comes instead (at 2, 20 and 100 % of the steps at which the caller is queued, calls of one to four slices: it never gains).
+
+**Owed:** the same under KVM.

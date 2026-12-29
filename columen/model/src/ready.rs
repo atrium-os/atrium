@@ -279,13 +279,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let level = self.obj(first)?.level;
         let (core, _) = self.obj(first)?.queued.ok_or(Error::Internal)?;
         let mut there = [None; MOST_PASSED];
+        let room = self.passes;
         let mut long = false;
         for _ in 0..=MOST_PASSED {
             let next = self.first_of(core, |t| {
                 let same = self.objs.get(usize::from(t.0));
                 same.is_some_and(|o| o.level == level) && !there.contains(&Some(t)) && may(t)
             });
-            match (next, there.iter_mut().find(|p| p.is_none())) {
+            match (next, there.iter_mut().take(room).find(|p| p.is_none())) {
                 (Some(t), Some(place)) => *place = Some(t),
                 (Some(_), None) => long = true,
                 (None, _) => {}
@@ -315,6 +316,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.obj_mut(t)?.queued = Some((core, turn));
         }
         Ok(None)
+    }
+
+    /// From now on one look at a queue passes over no more than this
+    /// many, of at most [`MOST_PASSED`].
+    pub fn pass_over(&mut self, most: usize) {
+        self.passes = most;
     }
 
     /// The thread gives up this many of the turns it owes: its level's

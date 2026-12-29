@@ -2,10 +2,11 @@
 //! click or Enter in it asks Monstrator to open a link (the first argument,
 //! else `link-probe.url` in its bundle, else the confined gate's fixture page) with that press. Prints
 //! `link-probe: up`, then `link-probe: opened` or `link-probe: not opened:
-//! <why>` for each ask. Ctrl-V pastes from Tabula with that press instead
-//! (with the bundle's `clipboard` capability) and prints `link-probe:
-//! pasted` or `link-probe: paste refused: <reply>`. Exits after
-//! five idle minutes.
+//! <why>` for each ask. Ctrl-C copies its link and Ctrl-V pastes, with that
+//! press (and the bundle's `clipboard` capability): `link-probe: copied`,
+//! `link-probe: pasted "<text>"` or `... refused: <why>`. With `[[links]]` in
+//! the bundle it prints `link-probe: given <url>` for each link it is handed.
+//! Exits after five idle minutes.
 use std::time::{Duration, Instant};
 
 use fresco_client::{Connection, Event};
@@ -19,25 +20,32 @@ fn draw(c: &mut Connection, w: f32, h: f32) {
     let _ = fr.finish();
 }
 
-/// Ask Tabula for `text/plain` with the press `token`.
+/// Paste text from Tabula with the press `token`.
 fn paste(token: [u8; 16]) {
-    use tabula::proto::{op, Get, Reply, CLASS};
-    let path = std::env::var("TABULA_SOCKET").unwrap_or_else(|_| "/atrium/sockets/clipboard/clipboard.sock".into());
-    let go = || -> Result<Reply, String> {
-        let mut c = aqueduct::Connection::connect(&path).map_err(|e| format!("the clipboard: {e}"))?;
-        let payload = postcard::to_stdvec(&Get { token, accept: vec!["text/plain".into()] }).map_err(|e| e.to_string())?;
-        c.send_message(CLASS, op::GET, aqueduct::flag::RESPONSE_EXPECTED, &payload).map_err(|e| e.to_string())?;
-        loop {
-            let m = c.recv_message_or_timeout(Duration::from_secs(2)).map_err(|e| e.to_string())?.ok_or("the clipboard did not answer")?;
-            if m.flags & aqueduct::flag::IS_RESPONSE != 0 && m.op == op::GET {
-                return postcard::from_bytes(&m.payload).map_err(|e| e.to_string());
-            }
+    match pergola::clipboard::paste_text_with(token) {
+        Ok(Some(t)) => println!("link-probe: pasted {t:?}"),
+        Ok(None) => println!("link-probe: paste refused: nothing there"),
+        Err(e) => println!("link-probe: paste refused: {e:?}"),
+    }
+}
+
+/// Copy `text` with the press `token`.
+fn copy(token: [u8; 16], text: &str) {
+    match pergola::clipboard::copy_text_with(token, text) {
+        Ok(()) => println!("link-probe: copied"),
+        Err(e) => println!("link-probe: copy refused: {e:?}"),
+    }
+}
+
+/// Print the links other apps' presses bring here (`[[links]]` in the manifest).
+fn take_links() {
+    let Ok(Some(mut ch)) = atrium_open::Channel::connect() else { return };
+    loop {
+        match ch.recv_any(None) {
+            Ok(Some(atrium_open::Message::Link(url))) => println!("link-probe: given {url}"),
+            Ok(_) => {}
+            Err(e) => return println!("link-probe: the document channel: {e}"),
         }
-    };
-    match go() {
-        Ok(Reply::Got { .. }) => println!("link-probe: pasted"),
-        Ok(r) => println!("link-probe: paste refused: {r:?}"),
-        Err(e) => println!("link-probe: paste refused: {e}"),
     }
 }
 
@@ -62,6 +70,7 @@ fn main() {
     let k = c.window_scale(id);
     draw(&mut c, w * k, h * k);
     println!("link-probe: up");
+    std::thread::spawn(take_links);
     let mut idle = Instant::now();
     while idle.elapsed() < Duration::from_secs(300) {
         let ev = match c.poll_event() {
@@ -72,11 +81,11 @@ fn main() {
             }
             Err(e) => return println!("link-probe: frescod: {e}"),
         };
-        // Ctrl-V (either hand): a paste.
-        if let Event::Key { hid_usage: 0x19, pressed: true, repeat: false, modifiers, activation, .. } = ev {
+        // Ctrl-C and Ctrl-V (either hand).
+        if let Event::Key { hid_usage: key @ (0x06 | 0x19), pressed: true, repeat: false, modifiers, activation, .. } = ev {
             if modifiers & 0x11 != 0 {
                 idle = Instant::now();
-                paste(activation);
+                if key == 0x06 { copy(activation, &url) } else { paste(activation) }
                 continue;
             }
         }
