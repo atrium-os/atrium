@@ -1171,5 +1171,6 @@ others of the level waited (kernel spec §8.2 point 4 and §8.3 point 7). The pr
 Caller through two servers, the app's two times added up, in thousandths: 283 to 292 by the first way and 288 to 297 by the second, where the same helper that only yields left 259 to 267. A reset that the caller itself asks for costs it (87 to 150), because by the time it runs
 again the turns are given up. Fixed in the kernel with `261c3851f`: the count is the time's, and a turn is given up only at the front of the queue. The boot check `who-starts-again-has-its-share` does both ways in turn: 256, 266 and 269, and 301 to 304 on the kernel before the fix, where it fails.
 It also fails if the helper did not run.
+Not in the boot check: a helper that waits a fixed time after a signal before each call, to meet the caller while it waits with a debt. The kernel's model covers when the reset comes instead (at 2, 20 and 100 % of the steps at which the caller is queued, calls of one to four slices: it never gains).
 
 **Owed:** the same under KVM.
