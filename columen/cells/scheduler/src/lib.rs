@@ -74,7 +74,7 @@ const PROMISE_STEPS: u32 = 16_000;
 /// hypervisor that has nothing else to do it was 28 to 55, and up to
 /// 129 on a machine with an IOMMU, which this has to hold for as well;
 /// to be measured without a hypervisor (spec §16).
-const LATE_MICROS: u64 = 150;
+const LATE_MICROS: u64 = 155;
 /// The levels (spec §16): the higher runs first. What is not named
 /// here has nought.
 pub mod levels {
@@ -380,7 +380,7 @@ pub struct Bounds {
 impl Bounds {
     /// The ones there are, for a time counter of so many counts a
     /// second: no period of a deadline over 100 milliseconds, slices of
-    /// 4 milliseconds at most, or 2 in the background, and 150 microseconds
+    /// 4 milliseconds at most, or 2 in the background, and 155 microseconds
     /// that a thread can be late by. No budget is under
     /// twice that: what is overrun is paid back, and more than half of
     /// a budget costs its thread a period.

@@ -104,6 +104,10 @@ const TIME: u32 = 2 * WAYS;
 const EARLY: u32 = TIME + 1;
 /// The slice of that, in microseconds.
 const EARLY_SLICE: u32 = 4_000;
+/// How many milliseconds it keeps that once it is ready, for its way to
+/// its first receive: if it is not there by then, it goes on by its
+/// reserve.
+const EARLY_LEFT: u64 = 100;
 /// The number of the time that an instance asks for by its own badge:
 /// what it runs on from the start.
 const FIRST_TIME: u64 = 1;
@@ -1160,7 +1164,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     }
 
     /// Entry `n` says that it is ready. If it is to have a reserve, that
-    /// comes in the place of what it ran on. Whether it could be given.
+    /// comes beside what it ran on, which is ended a moment later. Whether
+    /// it could be given.
     fn is_ready(&mut self, n: usize, now: u64) -> bool {
         let entries = self.plan.entries();
         let passive = entries.get(n).map(|e| e.time.class) == Some(Class::Reserve);
@@ -1172,11 +1177,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 return false;
             }
         }
+        let left = now.saturating_add(self.millis(EARLY_LEFT));
         if let Some(row) = self.rows.get_mut(n) {
             row.stage = Stage::Ready;
             if passive {
                 row.early = true;
-                row.due = now;
+                row.due = left;
             }
         }
         true

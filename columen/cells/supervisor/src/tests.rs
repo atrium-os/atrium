@@ -48,6 +48,8 @@ use std::{assert, assert_eq, vec};
 /// Counts of the time counter in a second.
 const HZ: u64 = 1_000_000;
 const MILLI: u64 = HZ / 1000;
+/// How long a server keeps the time of its start beside its reserve.
+const LEFT: u64 = 100 * MILLI;
 
 fn leak<T>(t: T) -> &'static mut T {
     Box::leak(Box::new(t))
@@ -828,15 +830,18 @@ impl Bench {
         }
     }
 
-    /// Up to where all that can run runs and is ready.
+    /// Up to where all that can run runs, is ready, and has no more than
+    /// it is to have.
     fn all_up(&mut self) {
         for _ in 0..100 {
-            let until = self.settle();
+            self.settle();
             self.all_ready();
-            let up = |row: &Row| matches!(row.stage, Stage::Ready | Stage::Down(_));
+            let is = |row: &Row| matches!(row.stage, Stage::Ready | Stage::Down(_));
+            let up = |row: &Row| is(row) && !row.early;
             if self.supervisor.rows.iter().all(up) {
                 return;
             }
+            let until = self.settle();
             if until != FOREVER {
                 self.world.now.set(self.now().max(until));
             }
@@ -1032,13 +1037,18 @@ impl Bench {
         // Until it is ready it has a time to run on instead.
         let is_ready = matches!(row.stage, Stage::Ready);
         let is_reserve = entry.time.class == Class::Reserve && is_ready;
+        // And that is beside its reserve for a moment more.
+        let left = is_reserve && row.early && thread.time.is_some();
         assert_eq!(
             (time.is_none(), reserve.is_some()),
-            (is_reserve, is_reserve)
+            (is_reserve && !left, is_reserve)
         );
+        assert!(!row.early || row.due <= self.now() + LEFT);
         let time = objects[&time.or(reserve).unwrap()].time;
-        assert_ne!(time.budget, 0);
+        // It has nothing while the scheduler ends that time.
+        assert!(time.budget != 0 || left);
         if entry.time.class == Class::Reserve && entry.asks.most == 0 && !row.early {
+            assert!(!is_ready || thread.time.is_none(), "it keeps that time");
             let has = self.world.times(self.badge(cell.n, cell.number));
             assert_eq!(has, u64::from(!is_ready), "the time of its start");
         }
@@ -1171,7 +1181,7 @@ fn whoever_stops_is_there_again() {
     b.all_up();
     let after = b.cell(STORE).unwrap();
     assert!(after.number > before.number);
-    assert!(b.now() - at < 50 * MILLI, "the first is at once");
+    assert!(b.now() - at < LEFT + 50 * MILLI, "the first is at once");
     assert_eq!(b.supervisor.rows[STORE].epoch, 2);
     assert_eq!(reserve(&b, after), was, "its reserve stays");
     assert!(b.within(b.stash).is_empty());
@@ -1206,15 +1216,15 @@ fn a_dead_ones_times_end_with_it() {
 fn it_backs_off_and_gives_up_at_the_sixth() {
     let mut b = Bench::new(4);
     b.all_up();
-    let mut waits = Vec::new();
-    for _ in 0..5 {
+    let waits = [(); 5].map(|()| {
         let at = b.now();
         b.fault(STORE, None);
         b.all_up();
-        waits.push((b.now() - at) / (50 * MILLI));
-    }
-    // In fifties of milliseconds.
-    assert_eq!(waits, [0, 2, 4, 8, 16]);
+        (b.now() - at) / (50 * MILLI)
+    });
+    // In fifties of milliseconds, with the two that it keeps the time of
+    // its start.
+    assert_eq!(waits.map(|n| n - 2), [0, 2, 4, 8, 16]);
     b.fault(STORE, None);
     b.all_up();
     assert_eq!(b.supervisor.rows[STORE].stage, Stage::Down(Why::Failed));
@@ -1241,7 +1251,7 @@ fn an_old_failure_is_forgotten() {
         b.fault(STORE, None);
         b.all_up();
         // Five within any minute.
-        assert!(b.now() - at < 900 * MILLI);
+        assert!(b.now() - at < LEFT + 900 * MILLI);
         b.world.now.set(at + 12_001 * MILLI);
     }
     assert_eq!(b.supervisor.rows[STORE].epoch, 21);
@@ -1256,8 +1266,11 @@ fn who_is_never_ready_has_failed() {
     for cell in b.cells().iter().filter(|c| c.n != 0) {
         b.says(cell.n, Said::Call(READY, 0, 0));
     }
+    // The others give back what they started on.
+    assert!(b.settle() <= b.now() + LEFT);
+    b.world.now.set(b.now() + LEFT);
     let until = b.settle();
-    assert!(until > at && until <= at + 5_000 * MILLI);
+    assert!(until > at + LEFT && until <= at + 5_000 * MILLI);
     b.world.now.set(until - 1);
     assert_eq!(b.settle(), until);
     assert_eq!(b.cell(0), Some(first));
@@ -1345,7 +1358,10 @@ fn who_makes_a_service_stop_is_cut_off() {
         // The app asked first, maybe through the namer.
         b.fault(STORE, Some(app.number));
         b.all_up();
-        assert!(b.now() - at < 50 * MILLI, "it waits for another's fault");
+        assert!(
+            b.now() - at < LEFT + 50 * MILLI,
+            "it waits for another's fault"
+        );
         assert_eq!(b.supervisor.cut_off().count(), usize::from(n == 3));
         assert_eq!(b.supervisor.rows[STORE].epoch, n + 1);
     }
@@ -1516,7 +1532,7 @@ fn after_the_answer_nobody_is_blamed() {
         b.fault_at(STORE, (namer, app, true));
         b.all_up();
         let row = &b.supervisor.rows[STORE];
-        assert_eq!(row.failures.0.since(b.now(), HZ), n);
+        assert_eq!(row.failures.0.since(b.now(), 10 * HZ), n);
     }
     assert_eq!(b.supervisor.cut_off().count(), 0);
     let whole = |row: &Row| row.harms == [Times::NONE; MOST_ENTRIES];

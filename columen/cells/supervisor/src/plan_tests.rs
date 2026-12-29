@@ -279,9 +279,9 @@ fn a_time_is_one_the_scheduler_gives() {
     let bounds = Bounds::of(1_000_000);
     let mut given = 0;
     for class in Class::ALL.into_iter().chain([Class::Reserve]) {
-        for budget in [0, 1, 299, 300, 301, 2_000, 2_001, 4_000, 4_001, 20_000] {
+        for budget in [0, 1, 309, 310, 311, 2_000, 2_001, 4_000, 4_001, 20_000] {
             for period in [
-                0, 299, 300, 450, 2_000, 2_001, 4_000, 4_001, 20_000, 100_000, 100_001,
+                0, 309, 310, 465, 2_000, 2_001, 4_000, 4_001, 20_000, 100_000, 100_001,
             ] {
                 let entry = Entry {
                     time: Time {
@@ -320,7 +320,7 @@ fn a_time_is_one_the_scheduler_gives() {
 fn what_it_starts_on_is_within_what_it_may_have() {
     let asks = |class, window, deadlines, most| {
         let (budget, period) = match class {
-            Class::Deadline | Class::Reserve => (1_000, 10_150),
+            Class::Deadline | Class::Reserve => (1_000, 10_155),
             _ => (2_000, 2_000),
         };
         let entry = Entry {

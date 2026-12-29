@@ -19,7 +19,7 @@ const SHARED: Time = Time {
 };
 const RESERVE: Time = Time {
     class: Class::Reserve,
-    budget: 1_000,
+    budget: 310,
     period: 20_000,
 };
 

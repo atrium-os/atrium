@@ -436,9 +436,9 @@ back later (C-B-11). The parts of §6 stay as a second limit: 75 of 100, less th
 - **`T` is shorter than what was asked for by `late`** (§14), for the kernel and in the books, so that a release that is late by that much
   and the next one on time find a whole budget.
 - **The least budget is twice `late`** (C-B-12), or a thread that is overrun loses every other period.
-- **`late` is 150 microseconds until it is measured** without a hypervisor (review finding C-SC-8: 100 was too little with an IOMMU). One value for every machine, the larger one. The kernel thread's figures under KVM on a
+- **`late` is 155 microseconds until it is measured** without a hypervisor (review finding C-SC-8: 100 was too little with an IOMMU). One value for every machine, the larger one. The kernel thread's figures under KVM on a
   quiet host: 26 to 36 for the longest hold (up to 110 in the boots with an IOMMU), and 2 to 19 for a budget run past its end, so up to 129 together. No budget is
-  below 300. In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
+  below 310. The last 5 are the timer's: since 2026-12-29 the kernel sets it that far ahead at the least, so that whoever is given the core runs (C-B-16). In a hypervisor's guest nothing bounds it, so there the promise is as good as the host.
 - **Waiting for the kernel's lock is the waiting thread's own time (C-SC-7),** also when another core holds it. The kernel reads the
   counter for what it leaves out only when it has the lock (`began` in `kernel/src/call.rs`), so the wait
   is charged to the thread that runs, and it is within its budget: `C_j` has to be asked for with one longest hold for each call it

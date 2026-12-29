@@ -842,7 +842,9 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
     }
 
     /// Other time for a cell that runs. What it had may be gone, and
-    /// where this fails it may have none: it can be made again.
+    /// where this fails it may have none: it can be made again. A reserve
+    /// goes beside a time of its own that it runs on, which whoever gave
+    /// it ends.
     fn retime(
         &mut self,
         at: u32,
@@ -857,7 +859,8 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
         let (sched, was) = row.time.ok_or(Why::Refused)?;
         let reserve = reserve.unwrap_or(was);
         let thread = row.making.as_ref().ok_or(Why::Refused)?.thread;
-        match sched.unbind(k) {
+        let beside = reserve && !was;
+        match if beside { Ok(()) } else { sched.unbind(k) } {
             // Whoever gave it took it back, or it was moved on.
             Ok(()) | Err(Error::Kernel(Status::EmptySlot | Status::NotMapped)) => {}
             Err(e) => return Err(e.into()),
