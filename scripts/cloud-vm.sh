@@ -395,7 +395,8 @@ disposable_test() {
         ludus-driver) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; LUDUS_GUEST_SHOW=1; LUDUS_GUEST_LAUNCH=1; LUDUS_GUEST_SOUND=1; LUDUS_GUEST_DRIVER=atrium; VAAHANA_EXTRA="${VAAHANA_EXTRA:-} --hda none"; export LUDUS_GUEST_JAILS LUDUS_GUEST_SHOW LUDUS_GUEST_LAUNCH LUDUS_GUEST_SOUND LUDUS_GUEST_DRIVER VAAHANA_EXTRA ;;
         ludus-gamemode) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; LUDUS_GUEST_SHOW=1; LUDUS_GUEST_LAUNCH=1; LUDUS_GUEST_SOUND=1; LUDUS_GUEST_DRIVER=atrium; LUDUS_GUEST_GAMEMODE=1; VAAHANA_EXTRA="${VAAHANA_EXTRA:-} --hda none"; export LUDUS_GUEST_GAMEMODE LUDUS_GUEST_JAILS LUDUS_GUEST_SHOW LUDUS_GUEST_LAUNCH LUDUS_GUEST_SOUND LUDUS_GUEST_DRIVER VAAHANA_EXTRA ;;
         ludus-igpu) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; LUDUS_GUEST_SHOW=1; LUDUS_GUEST_LAUNCH=1; LUDUS_GUEST_SOUND=1; LUDUS_GUEST_DRIVER=igpu; LUDUS_GUEST_GAMEMODE=1; VAAHANA_EXTRA="${VAAHANA_EXTRA:-} --hda none --vfio ${LUDUS_IGPU_PCI:-0000:7c:00.0}"; export LUDUS_GUEST_GAMEMODE LUDUS_GUEST_JAILS LUDUS_GUEST_SHOW LUDUS_GUEST_LAUNCH LUDUS_GUEST_SOUND LUDUS_GUEST_DRIVER VAAHANA_EXTRA ;;
-        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus|ludus-jails|ludus-show|ludus-launch|ludus-sound|ludus-driver|ludus-gamemode|ludus-igpu [gate arguments]" ;;
+        ludus-stage1-igpu) gate=ludus-stage1-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_DRIVER=igpu; VAAHANA_EXTRA="${VAAHANA_EXTRA:-} --vfio ${LUDUS_IGPU_PCI:-0000:7c:00.0}"; export LUDUS_GUEST_DRIVER VAAHANA_EXTRA ;;
+        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus|ludus-jails|ludus-show|ludus-launch|ludus-sound|ludus-driver|ludus-gamemode|ludus-igpu|ludus-stage1-igpu [gate arguments]" ;;
     esac
     shift
     if [ "$HOST_OS" = Darwin ] && [ "${_VAAHANA_LOCKED:-0}" != 1 ]; then
@@ -427,7 +428,7 @@ PY
     # packages on the host, every sum right, before a guest is booted;
     # LUDUS_GUEST_PKGS=network asks for the package servers instead.
     case "$gate" in
-        ludus-guest-vm.sh)
+        ludus-guest-vm.sh|ludus-stage1-guest-vm.sh)
             case "${LUDUS_GUEST_PKGS:-}" in
                 network) ;;
                 "") die "LUDUS_GUEST_PKGS must name the guest's package set (scripts/ludus-guest-pkgs.py fetch DIR), or be 'network'" ;;
@@ -466,7 +467,7 @@ PY
         case "$gate" in
             sheets-vm.sh) set -- "$VMDIR/sheets.png" ;;
             navigator-*) set -- "$VMDIR/screenshots" ;;
-            ludus-guest-vm.sh) set -- "$VMDIR/ludus" ;;
+            ludus-guest-vm.sh|ludus-stage1-guest-vm.sh) set -- "$VMDIR/ludus" ;;
         esac
     fi
     sh "$ROOT/scripts/$gate" "$@" >"$VMDIR/gate.log" 2>&1
