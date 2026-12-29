@@ -1926,20 +1926,20 @@ impl Engine {
         };
     }
 
-    /// Another program's version of an open file, if it isn't what Artifex
-    /// last read or wrote.
-    fn changed_on_disk(&self, i: usize) -> Option<Vec<u8>> {
+    /// The mark of what stands in an open file's place, if it isn't what
+    /// Artifex last read or wrote. One that is gone is no other version.
+    fn changed_on_disk(&self, i: usize) -> Option<u64> {
         let d = self.docs.get(i)?;
-        on_disk(&d.cells.path).filter(|now| fingerprint(now) != d.disk)
+        mark_on_disk(&d.cells.path).filter(|now| *now != d.disk)
     }
 
     /// Take the text on disk into an open file, as one step to undo.
     fn reread(&mut self, i: usize) -> bool {
         let Some(d) = self.docs.get_mut(i) else { return false };
         let Some(bytes) = on_disk(&d.cells.path) else { return false };
-        d.disk = fingerprint(&bytes);
-        d.told = None;
+        let disk = fingerprint(&bytes);
         let Ok(text) = String::from_utf8(bytes) else { return false };
+        (d.disk, d.told) = (disk, None);
         let mut b = d.cells.buffer.get_cloned();
         // Only what differs, so that the caret stays where it was.
         let (old, new): (Vec<char>, Vec<char>) = (b.to_string().chars().collect(), text.chars().collect());
@@ -1977,7 +1977,7 @@ impl Engine {
     /// Write an open file. One that another program changed since is left as
     /// it is, and so is the text here: the person is told, and decides.
     fn save_doc(&mut self, i: usize, s: &mut State) -> bool {
-        let other = self.changed_on_disk(i).map(|now| fingerprint(&now));
+        let other = self.changed_on_disk(i);
         let Some(d) = self.docs.get_mut(i) else { return false };
         if other.is_some() {
             d.told = other;
@@ -3448,13 +3448,26 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
-/// What is at `path` now. `None`: no file Artifex would open.
+/// The text file at `path` now, if it is one Artifex would open.
 fn on_disk(path: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > FILE_MAX {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+/// What is at `path` now, to tell a change by: a file's [`fingerprint`], or
+/// one of what else stands there. `None`: nothing does.
+fn mark_on_disk(path: &Path) -> Option<u64> {
+    if let Some(bytes) = on_disk(path) {
+        return Some(fingerprint(&bytes));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Some(fingerprint(format!("{:?} {} {:?}", m.file_type(), m.len(), m.modified().ok()).as_bytes())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(fingerprint(e.to_string().as_bytes())),
+    }
 }
 
 /// A JSON-RPC server's argv, its stderr thrown away: a workspace command's
@@ -3568,13 +3581,17 @@ fn write_icon(dir: &Path, rel: &str, svg: &str) -> Result<(), String> {
 /// a rename would hand it to Artifex (`work` is shared through the
 /// person's files group). One that isn't group-writable is still replaced.
 fn save_file(path: &Path, text: &str, title: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok();
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // What isn't a plain file, as a link put there since, is replaced and
+    // never written through.
+    let meta = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file());
     // SAFETY: `geteuid()` takes no arguments and cannot fail.
     let euid = unsafe { libc::geteuid() };
     let ours = meta.as_ref().is_none_or(|m| m.uid() == euid);
     if !ours {
-        match std::fs::write(path, text) {
+        let in_place = std::fs::OpenOptions::new().write(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+        match in_place {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
             r => return r,
         }
@@ -3841,6 +3858,35 @@ mod tests {
         std::fs::write(p.join("level.toml"), &third).unwrap();
         e.act(Act::LevelSave, &mut s);
         assert_eq!(disk(), third);
+        e.act(Act::LevelSave, &mut s);
+        assert_eq!(disk(), now(&e));
+        // Bytes that are no text can't be taken, and are not written over by
+        // the next save for having been looked at.
+        let i = e.level_doc("game").unwrap();
+        let mut b = e.docs[i].cells.buffer.get_cloned();
+        b.insert("#");
+        e.docs[i].cells.buffer.set(b);
+        std::fs::write(p.join("level.toml"), [0xffu8, 0]).unwrap();
+        e.active = Some(i);
+        e.act(Act::Reread, &mut s);
+        assert!(s.note.as_ref().is_some_and(|n| n.1), "{:?}", s.note);
+        e.act(Act::LevelSave, &mut s);
+        assert_eq!(std::fs::read(p.join("level.toml")).unwrap(), [0xff, 0]);
+        // A link in its place is another version too, and what it leads to
+        // is never written.
+        std::fs::remove_file(p.join("level.toml")).unwrap();
+        std::fs::write(p.join("other"), "theirs").unwrap();
+        std::os::unix::fs::symlink("other", p.join("level.toml")).unwrap();
+        e.act(Act::LevelSave, &mut s);
+        assert!(p.join("level.toml").is_symlink() && s.note.as_ref().is_some_and(|n| n.0.starts_with("Not saved")));
+        e.act(Act::LevelSave, &mut s);
+        assert_eq!((disk(), p.join("level.toml").is_symlink()), (now(&e), false));
+        assert_eq!(std::fs::read_to_string(p.join("other")).unwrap(), "theirs");
+        // One that was deleted is written back.
+        let mut b = e.docs[i].cells.buffer.get_cloned();
+        b.insert("#");
+        e.docs[i].cells.buffer.set(b);
+        std::fs::remove_file(p.join("level.toml")).unwrap();
         e.act(Act::LevelSave, &mut s);
         assert_eq!(disk(), now(&e));
         // As it was before all this.

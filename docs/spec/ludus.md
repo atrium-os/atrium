@@ -3894,7 +3894,7 @@ program.
 In a guest (`cloud-vm.sh test ludus-launch`): the ball dragged up by its
 arrow with the seat's pointer stands three steps higher in the picture; saved,
 one line of the file differs; undone and saved, the file is the same byte for
-byte.
+byte (jails 42 of 42, guest 13 of 13; in the cloud, on an emulated processor).
 
 **Left out**: a thing dragged by itself instead of its handle; dropping it
 onto what lies below; copying and removing. Lights inside a piece's own
