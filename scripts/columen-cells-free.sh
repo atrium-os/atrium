@@ -19,7 +19,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
 
 BOOTS="${1:-1}"
-gate_begin columen-cells-free $((BOOTS * 6))
+gate_begin columen-cells-free $((BOOTS * 7))
 ACCEL="${COLUMEN_ACCEL:-soft}"
 case "$ACCEL" in kvm | soft) ;; *) gate_abort "COLUMEN_ACCEL is kvm or soft, not $ACCEL" ;; esac
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary (VAAHANA_BIN)"
@@ -54,6 +54,8 @@ while [ "$n" -lt "$BOOTS" ]; do
     # A run in which little happened says little.
     check "the cells did a good deal: 5000 traps, 50 cells begun, 20 faults" 1 \
         "$([ "$(seen traps)" -ge 5000 ] && [ "$(seen begun)" -ge 50 ] && [ "$(seen faults)" -ge 20 ] && echo 1 || echo 0)"
+    check "levels were given 100 times, times linked 20, and 50 traps were made by chance alone" 1 \
+        "$([ "$(seen ranked)" -ge 100 ] && [ "$(seen linked)" -ge 20 ] && [ "$(seen raw)" -ge 50 ] && echo 1 || echo 0)"
     check "of the 45 methods they had an answer from 24 or more" 1 "$([ "$(seen methods)" -ge 24 ] && echo 1 || echo 0)"
 done
 gate_end

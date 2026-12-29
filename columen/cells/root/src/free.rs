@@ -24,6 +24,8 @@ const SEED: Option<&str> = option_env!("COLUMEN_FREE_SEED");
 const CELLS: u64 = 5;
 /// The first one's number.
 const FIRST: u64 = 10;
+/// The cells' levels are below this, the root task's own is above.
+const LEVELS: u64 = 5;
 /// How often a cell is asked to end before that is a failure.
 const TRIES: u32 = 100_000;
 
@@ -91,6 +93,9 @@ struct Shared {
     peers: (u32, Cap<Endpoint>),
     bell: (u32, Cap<Notification>),
     frame: (u32, Cap<Frame>),
+    /// Time that is linked to that of one cell after another, as its
+    /// second. No cell has it.
+    second: (u32, Cap<Sched>),
 }
 
 /// What was seen.
@@ -106,6 +111,11 @@ struct Seen {
     methods: u64,
     /// Calls that a cell's second thread answered.
     served: u64,
+    /// Traps of theirs by chance alone.
+    raw: u64,
+    /// Levels given, and pairs of times linked.
+    ranked: u64,
+    linked: u64,
     meddled: u64,
     tries: u64,
 }
@@ -123,11 +133,12 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
     let end = clock.after(counter(), nanos).ok_or(Error::BadAnswer(2))?;
     let mut dice = Dice(number(SEED, 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut one = || root.slots.take().ok_or(Error::NoSlot);
-    let (peers, bell, frame) = (one()?, one()?, one()?);
+    let (peers, bell, frame, second) = (one()?, one()?, one()?, one()?);
     let shared = Shared {
         peers: (peers.0, root.memory.make_at(&k, peers.1, 0)?),
         bell: (bell.0, root.memory.make_at(&k, bell.1, 0)?),
         frame: (frame.0, root.memory.make_at(&k, frame.1, 12)?),
+        second: (second.0, root.memory.make_at(&k, second.1, 0)?),
     };
     let left = root.slots.free();
     let mut seen = Seen::default();
@@ -159,12 +170,13 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
         match event {
             Ok(Event::Called(m)) => {
                 seen.calls = seen.calls.saturating_add(1);
-                if m.label == 1 && m.words == 4 {
-                    let [traps, went, methods, served, _, _] = m.first;
+                if m.label == 1 && m.words == 5 {
+                    let [traps, went, methods, served, raw, _] = m.first;
                     seen.traps = seen.traps.saturating_add(traps);
                     seen.went = seen.went.saturating_add(went);
                     seen.methods |= methods;
                     seen.served = seen.served.saturating_add(served);
+                    seen.raw = seen.raw.saturating_add(raw);
                 }
                 answer = match dice.below(8) {
                     // Its caller finds that nobody answers.
@@ -191,7 +203,12 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
     for cell in 0..CELLS {
         take_down(root, &mut seen, FIRST.saturating_add(cell))?;
     }
-    for index in [shared.peers.0, shared.bell.0, shared.frame.0] {
+    for index in [
+        shared.peers.0,
+        shared.bell.0,
+        shared.frame.0,
+        shared.second.0,
+    ] {
         let own = root.own.root;
         again(TRIES, || own.delete(&k, index), || ipc::yield_now(&k))?;
     }
@@ -205,6 +222,9 @@ pub fn run<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<(), Error> {
         ("went", seen.went),
         ("methods", u64::from(seen.methods.count_ones())),
         ("served", seen.served),
+        ("raw", seen.raw),
+        ("ranked", seen.ranked),
+        ("linked", seen.linked),
         ("meddled", seen.meddled),
         ("tries", seen.tries),
     ] {
@@ -277,9 +297,20 @@ fn begin<G: Gate>(
                 let to = Cap::<columen_rt::cap::CNode>::at(SlotAddr::root(own));
                 let _ = to.copy(&k, cell.sched.slot(), has::TIME, Rights::ALL);
                 let _ = root.give_time_on(cell.sched, time, first_core);
+                ranks(root, dice, seen, cell.sched);
             }
         }
         Err(_) => seen.not_begun = seen.not_begun.saturating_add(1),
+    }
+}
+
+/// Give the time a level and a most, both below the root task's own.
+fn ranks<G: Gate>(root: &Root<'_, Noted<G>>, dice: &mut Dice, seen: &mut Seen, sched: Cap<Sched>) {
+    let level = u8::try_from(dice.below(LEVELS)).unwrap_or(0);
+    let most = u8::try_from(dice.below(LEVELS)).unwrap_or(0).max(level);
+    if let Some(control) = root.control.as_ref() {
+        let went = control.set_priority(&root.k, sched, (level, most));
+        seen.ranked = seen.ranked.saturating_add(u64::from(went.is_ok()));
     }
 }
 
@@ -333,7 +364,30 @@ fn meddle<G: Gate>(
         return;
     };
     seen.meddled = seen.meddled.saturating_add(1);
-    match dice.below(16) {
+    match dice.below(22) {
+        16..19 => ranks(root, dice, seen, cell.sched),
+        // One second for all: it goes from the cell that had it.
+        19..21 => {
+            let core = root.core_after(dice.core());
+            let second = shared.second.1;
+            for sched in [cell.sched, second] {
+                let _ = root.give_time_on(sched, dice.time(), core);
+            }
+            if let Some(control) = root.control.as_ref() {
+                for n in 0..CELLS {
+                    if let Some(had) = root.cell(FIRST.saturating_add(n)) {
+                        let _ = control.set_second(&k, had.sched, None);
+                    }
+                }
+                let went = control.set_second(&k, cell.sched, Some(second));
+                seen.linked = seen.linked.saturating_add(u64::from(went.is_ok()));
+            }
+        }
+        21 => {
+            if let Some(control) = root.control.as_ref() {
+                let _ = control.set_second(&k, cell.sched, None);
+            }
+        }
         0 | 1 => {
             let _ = cell.thread.suspend(&k);
         }

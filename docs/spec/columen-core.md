@@ -1814,7 +1814,20 @@ do some ten times as much in the same time. Three minutes with the sweep (softwa
 theirs told of, 27 of 45 methods answered, 6,118 sweeps, all whole. Of three faults planted in the kernel two were seen by the sweep within 40 s (time taken back that stays bound; a revoke that does
 not tell the core that runs what it took); a stop that goes by a record already answered was not, it changes no state the sweep judges, and the walk beside the model finds it.
 
-**What neither does:** devices and DMA; priorities chosen by a program; a second SchedContext.
+**Levels and pairs (the reviewer's first condition).** In half of the worlds beside the model every thread has a level, and the server is a scheduler as well: it gives the time of the cell, of the
+client and of itself a level and a most, sets the level of a thread on the authority of another, and links a second budget to one of these times and cuts it again. The cell sets its own level within
+its most. Every call then lends time from one level to another, now and then the time of a pair. On the machine the root task gives cells levels below its own and moves one second budget from cell to cell.
+
+**By chance alone (its second).** In a quarter of the worlds the cell and the client make any method on anything they can name, with arguments of any kind and any number. Before many traps of all
+worlds goes one that is wrong on purpose, with random words for its header, address and arguments (`World::probe`), and a trap with a number that is none carries any such number, those included that are a trap's but for one bit.
+On the machine a cell makes traps of which no word comes from a list: trap numbers, addresses, headers and arguments of every size.
+
+**At every entry (its third).** The checking kernel asks before the work of each entry whether any core runs a thread that may not run there and that the core was not told of (`Kernel::sweep_runs`); the whole sweep
+comes at one entry in 64, and by then the core may have come in by itself. Both read the records on their own: the kernel's own reading, `told_to_stop`, was believed before, and so a fault in it was not seen.
+
+With all three, three minutes on the machine (29 December 2026, the seventh seed): 719 cells begun and all ended, 18,731 traps told of and 561 of them by chance alone, 2,306 levels given, 750 pairs linked, 5,315 sweeps, all whole.
+
+**What neither does:** devices and DMA. They come with the device manager.
 
 ## 5. Order of building
 

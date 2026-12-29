@@ -15,6 +15,21 @@ use crate::sweep::{must, spare, Check, Rule, Swept};
 use crate::tree::MOST_HEIGHT;
 
 impl<M: Mem> Kernel<M> {
+    /// What every core runs, alone: that no core goes on with a thread
+    /// whose stop is done and which it has nothing left to answer for.
+    /// Small enough to be asked at every entry, where the whole sweep
+    /// is made at one of many, and the core may have come in and
+    /// stopped by then.
+    ///
+    /// # Errors
+    /// The first rule found broken, and where.
+    pub fn sweep_runs(&self) -> Result<(), crate::sweep::Broken> {
+        for core in self.telling() {
+            self.sweep_run(core, self.block(core)?)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn sweep_cores(
         &self,
         boot: impl Iterator<Item = Phys> + Clone,
@@ -170,12 +185,15 @@ impl<M: Mem> Kernel<M> {
             must(
                 self.pair(block, cb::COUNT_CUT)? == self.cut_owner(r.thread, counted)?
                     || self.has_record(block)?
-                    || self.told_to_stop(core, r.thread)?,
+                    || self.told_of(core, r.thread)?,
                 Rule::Core,
                 block,
             )?;
+            // By a reading of the records of its own: a call that took
+            // an answered record for one still to come would tell the
+            // core nothing, and be believed here too.
             must(
-                self.still_runs(core, r)? || self.told_to_stop(core, r.thread)?,
+                self.still_runs(core, r)? || self.told_of(core, r.thread)?,
                 Rule::Core,
                 block,
             )?;
@@ -280,12 +298,9 @@ impl<M: Mem> Kernel<M> {
             Rule::Core,
             block,
         )?;
-        // Nobody asks for registers that are not there.
-        must(
-            self.block_word(block, cb::ASKED)? == 0 || self.registers_of(block)?.is_some(),
-            Rule::Core,
-            block,
-        )?;
+        // Whether the registers it was asked for are still there is
+        // not judged: a core that comes in by itself lets them go
+        // with its answer, and the interrupt that asked comes after.
         must(
             cb::IOMMU.set(waiting, 0).unwrap_or(waiting) & !parties == 0
                 && (!none || self.block_word(block, cb::SERIAL)? == 0),

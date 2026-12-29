@@ -337,6 +337,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// The caller whose time the SchedContext is while it is lent. For
+    /// checkers.
+    #[must_use]
+    pub fn first_lender_of(&self, sched: ObjId) -> Option<ObjId> {
+        self.first_lender(sched).ok().flatten()
+    }
+
     /// The thread the SchedContext was first lent by, if it is lent.
     pub(crate) fn first_lender(&self, sched: ObjId) -> Result<Option<ObjId>, Error> {
         let mut at = self.obj(sched)?.lent;
