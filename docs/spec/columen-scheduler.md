@@ -1072,8 +1072,7 @@ app does on purpose and a build does without meaning to.
 - *Have fewer turns than it could:* then somebody else's are the most, at worst those of the app itself. That is "by use", never worse. It takes nothing below what that column shows.
 - *Have more turns than a thread that is always ready:* turns come from the queue, and nobody has two in one (that was not so before the changes of §26), but for a call to a server: that goes on at the server's level when the slice is used up. So at most the length of one server's step a turn. With steps
   of 0.1 ms and slices of 0.5 ms the simulation gives 28, 35, 35 for three equal apps of which two have eight threads, and one of those calls all the time. With 0.5 ms it would be 19, 39, 39: the bound is an app's threads times the least slice and one server's step.
-  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. In numbers of a processor: with a slice cut to 0.5 ms and a call of 0.9 ms (the loader's longest, §15) a caller runs two slices on end, paid from its own budget, and since §26 gives up a turn for each. **Open, Medium, C-SC-18:** the step beyond the slice is on the server's reserve and nobody pays for it, so such callers also draw on the reserve that others' cut calls need. To be asked of the kernel
-  thread: what a reserve spends on finishing a cut call is owed by the context that was cut. The scheduler or the root task is to count it by asker first, for a figure before and after.
+  The yardstick is not the cause (all numbers change by the same factor) but the least slice: nothing shorter is left to tell. In numbers of a processor: with a slice cut to 0.5 ms and a call of 0.9 ms (the loader's longest, §15) a caller runs two slices on end, paid from its own budget, and since §26 gives up a turn for each. (This said that the step beyond the slice is on the server's reserve and nobody pays for it, C-SC-18. It is not: measured in §27.)
 
 **Whose is a server's work on lent time?** The caller's asker, by the context: `Consumed` counts by context and knows no thread.
 
@@ -1118,7 +1117,7 @@ twelve calls of a look); the random tests with 3000 seeds each, every time. **On
 
 More seeds first showed a promise to a deadline that did not hold, also with the code on `main`. It was the test: it counted a time whose level the kernel had refused, which was answered with `Failed` and which nobody has.
 
-**Owed:** how long the longest step takes on a real processor, and whether the reserve holds it (in the software machine it ran dry 5 to 24 times in a boot, 3 to 5 without the looks); C-SC-18 with its figure by asker.
+**Owed:** how long the longest step takes on a real processor, and whether the reserve holds it (in the software machine it ran dry 5 to 24 times in a boot, 3 to 5 without the looks); C-SC-18 with its figure by asker (done, §27).
 
 ## 26. Who calls a server kept the core (C-SC-19 and C-SC-20, found and fixed 2026-12-28 and 29)
 
@@ -1174,3 +1173,25 @@ It also fails if the helper did not run.
 Not in the boot check: a helper that waits a fixed time after a signal before each call, to meet the caller while it waits with a debt. The kernel's model covers when the reset comes instead (at 2, 20 and 100 % of the steps at which the caller is queued, calls of one to four slices: it never gains).
 
 **Owed:** the same under KVM.
+
+## 27. What a server's reserve does for whom (C-SC-18, measured 2026-12-29)
+
+**A slice that ends in the middle of a call costs the server nothing.** The server keeps the caller's time and goes on when that is filled again, at once for a shared time and in the next period for a deadline (kernel spec §6.2b). Its reserve is used only when the call
+itself ends early: by the caller's own deadline for it, or because its time is taken or its cell ended.
+
+One asker beside three that only compute, on one core, in the software machine at `f4785bb31`; what each had in 1000 of a core for 0.8 s, and the reserves of the loader and the memory manager in the same time, by the kernel's counts:
+
+| the asker calls loader and memory manager without a pause | its own time | the two reserves | boots |
+|---|---|---|---|
+| shared, 4 ms | 227 to 240 | 0 | 3 |
+| in front, 0.5 ms (without and with waits) | 6 to 15 of the small budget; the second was not counted | 0 | 3 and 3 |
+| deadline, 0.5 ms in 5 (without and with waits) | 94 to 99 | 0 | 3 and 3 |
+| **and breaks off each call after 0 to 1.5 million counts:** | | | |
+| shared, 4 ms | 106 to 119 | 49, 64, 74 | 3 |
+| shared, 0.5 ms | 38 to 40 | 17, 20, 24 | 3 |
+| deadline, 0.5 ms in 5 | 99 to 101 | 43, 52, 58 | 3 |
+
+So who breaks off its calls gets up to six tenths of its own time on top, unpaid. The shared one still has less in all (at most 193) than the 250 it has by calling properly; only a deadline gains, and only work that nobody hears the end of. The most it can come to is
+the reserves' own size, 125 of 1000 of a core for each of the two servers, on whichever cores they are. What it does to others is the older finding C-L-4: they wait while the server ends the request at its reserve's rate. That was not measured here.
+
+Whether the kernel should charge that work to the time that was cut is asked of the reviewer. The scheduler needs nothing for it.
