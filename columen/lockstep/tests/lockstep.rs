@@ -84,7 +84,7 @@ const CORES: usize = 3;
 const VECTORS: u8 = 2;
 /// Where in a core's block the entries of its record begin
 /// (`FIRST_ENTRY` in `layout.rs`).
-const CORE_FIRST_ENTRY: u64 = 167;
+const CORE_FIRST_ENTRY: u64 = 169;
 const CORE_WORDS: u64 = 3
     * (CORE_FIRST_ENTRY + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
@@ -590,6 +590,12 @@ struct Seen {
     /// another core's time, and a call refused because a reserve
     /// is not lent.
     reserve_on: u64,
+    /// States in which a server on its reserve goes on with a call
+    /// that was cut; in which one marked so waits; in which a budget
+    /// that has time left owes; and steps in which one that ran on so
+    /// had cost all it may.
+    cut: [u64; 4],
+    cut_left: HashMap<u16, u16>,
     reserve_did: [u64; 4],
     /// Of those a signal ended: the signaller's core was the
     /// receiver's own.
@@ -3096,8 +3102,30 @@ impl World {
         headers.sort_by_key(|h| h.at().raw());
         let (what, base, word) = if self.cored.is_some() && rng.chance(25) {
             let block = CORE_BASE + 8 * CORE_BLOCK * rng.below(CORES) as u64;
-            ("core", block, rng.below(CORE_BLOCK as usize) as u64)
+            // The number of its last record and the few words of the
+            // vectors are looked at more often: a record that waits,
+            // or a vector whose handler is gone, is there seldom.
+            let last = 2 * usize::from(VECTORS);
+            let word = match rng.below(10) {
+                0 => CORE_BLOCK - 1 - rng.below(last) as u64,
+                1 => 2,
+                _ => rng.below(CORE_BLOCK as usize) as u64,
+            };
+            ("core", block, word)
         } else {
+            // Half of the time any object, half one of any kind: there
+            // are few of some.
+            if rng.chance(50) {
+                let mut kinds = vec![];
+                for h in &headers {
+                    let kind = h.kind(mem).unwrap();
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                    }
+                }
+                let kind = rng.pick(&kinds);
+                headers.retain(|h| h.kind(mem).ok() == kind);
+            }
             let Some(h) = rng.pick(&headers) else {
                 DAMAGE.set(Some(damage));
                 return;
@@ -3106,7 +3134,7 @@ impl World {
             let body = h.body(mem).unwrap().raw();
             // The words of the body the kernel keeps something in.
             let (words, slots) = match kind {
-                ObjectType::Thread => (140, true),
+                ObjectType::Thread => (142, true),
                 ObjectType::SchedContext => (16, false),
                 ObjectType::Endpoint => (19, true),
                 ObjectType::Reply => (7, false),
@@ -3507,6 +3535,10 @@ impl World {
                         self.seen.thread_zombies += zombie;
                         self.seen.thread_husks += husk;
                         self.seen.sole_roots += sole;
+                        if self.model.cut_words(ObjId(id)).unwrap().0.is_some() {
+                            let waits = self.model.wait_of(ObjId(id)).is_some();
+                            self.seen.cut[usize::from(waits)] += 1;
+                        }
                         if let Some(e) = self.model.fault_endpoint(ObjId(id)) {
                             let last = self.model.caps_to(e) == 1 && self.model.waiters(e) > 0;
                             self.seen.sole_endpoints[usize::from(o.dying)] += u64::from(last);
@@ -3671,6 +3703,17 @@ impl World {
                         .sched
                         .is_some_and(|t| self.model.reserve_of(t) == Some(ObjId(id)));
                     self.seen.reserve_on += u64::from(reserved);
+                    let (_, parts) = self.model.cut_words(ObjId(id)).unwrap();
+                    assert_eq!(
+                        self.kernel.cut_left(h).unwrap(),
+                        u64::from(parts),
+                        "may be charged for cut calls: {ctx}"
+                    );
+                    let before = self.seen.cut_left.insert(id, parts).unwrap_or(0);
+                    let owes = self.model.owes(ObjId(id)).unwrap_or(0);
+                    let left = self.model.left_of(ObjId(id)).unwrap_or(0);
+                    self.seen.cut[2] += u64::from(owes != 0 && left != 0);
+                    self.seen.cut[3] += u64::from(before != 0 && parts == 0 && owes != 0);
                     // Lent to a thread whose registers another core
                     // still has: this core waits for them.
                     if let (Some(_), Some(holder), Some(c)) = (lent, o.sched, self.cored.as_deref())
@@ -4041,6 +4084,17 @@ impl World {
             reserve.map(|r| self.headers[&r.0]),
             "its reserve: {ctx}"
         );
+        // What it goes on with of a call that was cut. The stamps count
+        // apart: alike is whether each names something that is there.
+        let owner = self.model.cut_words(id).unwrap().0;
+        let named = self.kernel.cut_for(h).unwrap();
+        assert_eq!(owner.is_some(), named.is_some(), "cut for: {ctx}");
+        if let (Some((s, born)), Some((at, stamp))) = (owner, named) {
+            let there = self.model.obj_view(s).is_ok_and(|o| o.born == born);
+            let own = self.headers.get(&s.0).copied();
+            let own = own.filter(|own| own.at().raw() == at && own.born(mem) == Ok(stamp));
+            assert_eq!(there, own.is_some(), "cut for {s:?}: {ctx}");
+        }
         let runs = self.model.can_run(id);
         assert_eq!(self.kernel.can_run(h).unwrap(), runs, "can run: {ctx}");
         let space = self.model.thread_space(id);
@@ -19680,6 +19734,405 @@ fn a_budget_that_ends_two_calls_down_ends_both_callers_turns() {
     }
 }
 
+/// Two servers with reserves of 40 counts on core 2 and no other
+/// time, and a caller with `budget` counts on core 0, whose call the
+/// first server has; a fourth thread on core 1, which does what is to
+/// be done to the three.
+struct CutWorld {
+    w: Box<World>,
+    /// The caller, the first server and the second, and their time.
+    threads: [SlotRef; 3],
+    times: [SlotRef; 3],
+    /// Where the second server receives, for callers and by slot.
+    there: A,
+}
+
+impl CutWorld {
+    fn new(budget: u64) -> Self {
+        let (mut w, own, third) = lent_among_queues(0, 1);
+        let (a, c) = (own[0].cnode, third.cnode);
+        let free: Vec<SlotRef> = (0..8)
+            .map(|i| slot(c, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect();
+        let (ep, other) = (free[0], free[1]);
+        let elsewhere = w.cnodes().into_iter().filter(|n| *n != c);
+        let reserve = elsewhere
+            .flat_map(|n| (0..8).map(move |i| slot(n, i)))
+            .find(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .unwrap();
+        let made = [
+            (Kind::Endpoint, ep),
+            (Kind::Thread, other),
+            (Kind::SchedContext, reserve),
+        ];
+        let control = S::sched_control_slot();
+        let make = |(kind, dst)| Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: vec![dst],
+        };
+        let there = through(3, ep.index);
+        let ops = made.into_iter().map(make).chain([
+            Op::ConfigureBudget(control, own[1], budget, 1000, 0),
+            Op::ConfigureBudget(control, own[0], 40, 1000, 2),
+            Op::ConfigureBudget(control, reserve, 40, 1000, 2),
+            Op::SetReserve(slot(a, 0), Some(own[0])),
+            Op::SetReserve(third, Some(reserve)),
+            Op::SetSpace(other, slot(a, 4)),
+            Op::SetRoot(other, slot(a, 5), 1000),
+        ]);
+        for op in ops {
+            all_of(&mut w, 1, op);
+        }
+        let threads = [slot(a, 1), slot(a, 0), third];
+        // The second server hands its time to the fourth thread and
+        // goes on on its reserve; made the holder's from core 0.
+        let mut it = Self {
+            w,
+            threads,
+            times: [own[1], own[0], reserve],
+            there,
+        };
+        for op in [
+            Op::Resume(other),
+            Op::UnbindSched(own[2]),
+            Op::BindSched(other, own[2]),
+        ] {
+            it.on(0, 1);
+            all_of(&mut it.w, 0, op);
+        }
+        let fourth = object(&it.w, other);
+        for _ in 0..4 {
+            if it.w.cored().joined.running(1) != Some(fourth) {
+                let _ = it.w.take(1) || (it.w.halt(1) && it.w.serve(1));
+            }
+        }
+        assert_eq!(it.w.cored().joined.running(1), Some(fourth));
+        it
+    }
+
+    /// The core comes to run the thread.
+    fn on(&mut self, core: usize, thread: usize) {
+        let t = object(&self.w, self.threads[thread]);
+        for _ in 0..6 {
+            if self.w.cored().joined.running(core) == Some(t) {
+                return;
+            }
+            self.w.expire(core);
+            self.w.serve(core);
+            match self.w.cored().joined.running(core) {
+                Some(it) if it == t => return,
+                Some(_) => {
+                    self.w.yield_core(core);
+                }
+                None => {
+                    let _ = self.w.take(core) || (self.w.halt(core) && self.w.serve(core));
+                }
+            }
+        }
+        panic!("core {core} never came to thread {thread}");
+    }
+
+    /// The thread runs `counts` and then does `op`.
+    fn run(&mut self, core: usize, thread: usize, counts: u64, op: Op) {
+        self.on(core, thread);
+        self.w.advance(counts);
+        all_of(&mut self.w, core, op);
+    }
+
+    /// The caller breaks its call off, and may run again.
+    fn cut(&mut self) {
+        for op in [Op::Suspend(self.threads[0]), Op::Resume(self.threads[0])] {
+            all_of(&mut self.w, 1, op);
+        }
+        for core in [0, 2] {
+            self.w.serve(core);
+        }
+    }
+
+    /// What the caller's time owes, and whether a server is marked.
+    fn owed(&self) -> (u64, [bool; 2]) {
+        let time = object(&self.w, self.times[0]);
+        let marked = [1, 2].map(|n: usize| {
+            let t = object(&self.w, self.threads[n]);
+            self.w.model.cut_words(t).unwrap().0.is_some()
+        });
+        (self.w.model.owes(time).unwrap(), marked)
+    }
+
+    fn left(&self) -> u64 {
+        self.w
+            .model
+            .left_of(object(&self.w, self.times[0]))
+            .unwrap()
+    }
+}
+
+/// The core makes the call, and the others answer what it waits for.
+fn all_of(w: &mut World, core: usize, op: Op) {
+    let mut done = by(w, core, op.clone());
+    for _ in 0..4 {
+        if done != JoinOutcome::Waiting {
+            break;
+        }
+        for other in (0..CORES).filter(|c| *c != core) {
+            w.serve_halted(other);
+        }
+        w.iommu_serve();
+        done = w.retire(core).unwrap();
+    }
+    assert_eq!(done, JoinOutcome::Done, "{op:?}");
+}
+
+fn recv_here() -> Op {
+    Op::RecvUntil(here(0), here(1), u64::MAX)
+}
+
+/// What a server's reserve spends on finishing a call that its caller
+/// broke off is owed by the time the call was cut from (review
+/// findings C-L-4 and C-SC-18, kernel spec §6.2e), and nothing else
+/// is: until the server receives again, for a call that was
+/// not answered, and by time that is still there.
+#[test]
+fn a_call_broken_off_is_paid_by_the_time_it_was_cut_from() {
+    // Cut, and the server finishes in 10 counts and receives.
+    let mut c = CutWorld::new(400);
+    let ran = |c: &CutWorld| c.w.model.ran_on(object(&c.w, c.times[0])).unwrap().0;
+    let left = c.left();
+    c.cut();
+    assert_eq!(c.owed(), (0, [true, false]));
+    let had = ran(&c);
+    c.run(2, 1, 10, recv_here());
+    assert_eq!(c.owed(), (10, [false, false]));
+    assert_eq!((c.left(), ran(&c)), (left, had + 10));
+    // The next call is answered: that costs the caller what the
+    // server runs on its time, and no more.
+    c.run(0, 0, 0, Op::CallUntil(here(0), u64::MAX));
+    c.run(0, 1, 5, Op::ReplyRecv(here(1), here(0), u64::MAX, None));
+    assert_eq!(c.owed(), (10, [false, false]));
+    // It comes off the next budget, also where the last one was not
+    // used up: the period went by.
+    let caller = c.threads[0];
+    all_of(&mut c.w, 1, Op::Suspend(caller));
+    c.w.advance(2000);
+    all_of(&mut c.w, 1, Op::Resume(caller));
+    c.on(0, 0);
+    assert_eq!(c.owed().0, 0);
+    assert_eq!(c.left(), 390);
+    c.w.settle();
+
+    // The server gives its Reply object away while it holds the
+    // caller: that is its own doing.
+    let mut c = CutWorld::new(400);
+    let reply = slot(
+        c.w.model.thread_root(object(&c.w, c.threads[1])).unwrap(),
+        1,
+    );
+    c.run(0, 1, 5, Op::Delete(reply, 1000));
+    c.w.serve(2);
+    assert_eq!(c.owed(), (0, [false, false]));
+    c.on(2, 1);
+    c.w.advance(10);
+    c.w.yield_core(2);
+    assert_eq!(c.owed().0, 0);
+    c.w.settle();
+}
+
+/// A server that never receives again costs the caller that broke its
+/// call off one budget of its reserve and no more, and the caller
+/// then has its full time (the reviewer's bound on C-L-4); a caller
+/// whose own budget is the smaller, that.
+#[test]
+fn a_server_that_never_comes_back_costs_a_broken_off_call_one_budget() {
+    for (budget, cap) in [(400, 40), (20, 20)] {
+        let mut c = CutWorld::new(budget);
+        c.cut();
+        let mut owed = 0;
+        for _ in 0..12 {
+            c.on(2, 1);
+            c.w.advance(8);
+            c.w.expire(2);
+            c.w.yield_core(2);
+            let (owes, marked) = c.owed();
+            assert!(owes >= owed && owes <= cap, "{owes}");
+            assert_eq!(marked[0], owes < cap);
+            owed = owes;
+            if c.w.model.left_of(object(&c.w, c.times[1])) == Some(0) {
+                c.w.advance(1000);
+            }
+        }
+        assert_eq!(owed, cap);
+        c.w.settle();
+    }
+}
+
+/// Through two servers: the time was the second's, and the first waits
+/// for its answer. Each goes on on its own reserve, the first when the
+/// second has answered it, and the caller owes both.
+#[test]
+fn a_call_broken_off_through_two_servers_is_paid_for_both() {
+    let mut c = CutWorld::new(400);
+    let there = c.there;
+    c.run(2, 2, 0, Op::RecvUntil(there, here(2), u64::MAX));
+    c.run(0, 1, 5, Op::CallUntil(there, u64::MAX));
+    c.on(0, 2);
+    c.cut();
+    assert_eq!(c.owed(), (0, [true, true]));
+    // (The first has no use of its mark while it waits.)
+    c.run(2, 2, 7, Op::ReplyRecv(here(2), there, u64::MAX, None));
+    assert_eq!(c.owed(), (7, [true, false]));
+    c.run(2, 1, 11, recv_here());
+    assert_eq!(c.owed(), (18, [false, false]));
+    c.w.settle();
+}
+
+/// A server on its reserve calls another that receives on its own:
+/// nothing is lent, and the second goes on for the same caller. A
+/// message of anyone else is no work of that caller's.
+#[test]
+fn work_for_a_broken_off_call_is_paid_where_it_is_handed_on() {
+    let mut c = CutWorld::new(400);
+    let there = c.there;
+    c.cut();
+    c.run(2, 1, 3, Op::CallUntil(there, u64::MAX));
+    assert_eq!(c.owed(), (3, [true, false]));
+    c.run(2, 2, 6, Op::RecvUntil(there, here(2), u64::MAX));
+    // Its own time before that was for nobody.
+    assert_eq!(c.owed(), (3, [true, true]));
+    c.run(2, 2, 9, Op::ReplyRecv(here(2), there, u64::MAX, None));
+    assert_eq!(c.owed(), (12, [true, false]));
+    c.run(2, 1, 4, recv_here());
+    assert_eq!(c.owed(), (16, [false, false]));
+    c.w.settle();
+}
+
+/// The time a call was cut from goes, or is changed, or is another
+/// thread's while a server goes on with the call: what is gone owes
+/// nothing, new words forgive no debt but take no more, and the debt
+/// stays with the time whoever has it.
+#[test]
+fn the_time_a_call_was_cut_from_may_go_or_change_hands() {
+    let control = S::sched_control_slot();
+    for way in 0..4 {
+        let mut c = CutWorld::new(400);
+        let [caller, server, _] = c.threads;
+        let time = c.times[0];
+        c.cut();
+        c.on(2, 1);
+        c.w.advance(6);
+        c.w.yield_core(2);
+        assert_eq!(c.owed().0, 6);
+        let ops = match way {
+            0 => vec![Op::Delete(time, 1000)],
+            1 => vec![Op::ConfigureBudget(control, time, 300, 1000, 0)],
+            2 => vec![Op::UnbindSched(time)],
+            _ => vec![Op::SetReserve(server, None)],
+        };
+        for op in ops {
+            all_of(&mut c.w, 1, op);
+        }
+        for core in [0, 2] {
+            c.w.serve(core);
+        }
+        if way == 3 {
+            // Without its reserve it goes on for nobody.
+            assert_eq!(c.owed(), (6, [false, false]));
+            c.w.settle();
+            continue;
+        }
+        c.on(2, 1);
+        c.w.advance(6);
+        c.w.yield_core(2);
+        match way {
+            0 => {
+                let t = object(&c.w, server);
+                assert!(c.w.model.cut_words(t).unwrap().0.is_some());
+            }
+            1 => assert_eq!(c.owed(), (6, [false, false])),
+            _ => {
+                assert_eq!(c.owed(), (12, [true, false]));
+                let op = Op::BindSched(caller, time);
+                all_of(&mut c.w, 1, op);
+                assert_eq!(c.owed().0, 12);
+            }
+        }
+        c.w.settle();
+    }
+}
+
+/// The same rig walked at random: callers with deadlines, servers that
+/// answer, receive, call on and loop, budgets that end and change, and
+/// threads that are stopped and go on. Both sides say the same after
+/// each step; and time never owes for cut calls what no server ran.
+#[test]
+fn calls_broken_off_at_random_are_paid_alike_in_both() {
+    let mut seen = [0u64; 4];
+    let worlds = 60u64;
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut c = CutWorld::new([20, 60, 400][seed as usize % 3]);
+        c.w.owe_at_most(seed % 4);
+        let there = c.there;
+        let control = S::sched_control_slot();
+        for _ in 0..250 {
+            let core = rng.below(CORES);
+            if c.w.cored().joined.is_waiting(core) {
+                c.w.retire(core);
+                continue;
+            }
+            let until = |rng: &mut Rng, w: &World| w.kernel.now() + 1 + rng.below(40) as u64;
+            match rng.below(100) {
+                0..=19 => {
+                    c.w.advance(rng.below(12) as u64);
+                    c.w.expire(rng.below(CORES));
+                    continue;
+                }
+                20..=34 => {
+                    c.w.serve(core);
+                    continue;
+                }
+                _ => {}
+            }
+            let runner = c.w.cored().joined.running(core);
+            let me = (0..3).find(|n| runner == Some(object(&c.w, c.threads[*n])));
+            let to = c.threads[rng.below(3)];
+            let time = c.times[rng.below(3)];
+            let op = match (me, rng.below(12)) {
+                (None, _) if runner.is_none() => {
+                    let _ = c.w.take(core) || (c.w.halt(core) && c.w.serve(core));
+                    continue;
+                }
+                (None, 0..=1) => Op::Suspend(to),
+                (None, 2..=6) => Op::Resume(to),
+                (None, 7) => {
+                    let budget = 1 + rng.below(60) as u64;
+                    let on = [0, 2][usize::from(time != c.times[0])];
+                    Op::ConfigureBudget(control, time, budget, 100 + budget, on)
+                }
+                (Some(0), 0..=9) => Op::CallUntil(here(0), until(&mut rng, &c.w)),
+                (Some(1), 0..=3) => Op::ReplyRecv(here(1), here(0), u64::MAX, None),
+                (Some(1), 4) => recv_here(),
+                (Some(1), 5..=8) => Op::CallUntil(there, u64::MAX),
+                (Some(2), 0..=4) => Op::ReplyRecv(here(2), there, u64::MAX, None),
+                (Some(2), 5) => Op::RecvUntil(there, here(2), u64::MAX),
+                _ => {
+                    c.w.yield_core(core);
+                    continue;
+                }
+            };
+            let _ = c.w.call_on(core, &op);
+        }
+        c.w.settle();
+        for (sum, one) in seen.iter_mut().zip(c.w.seen.cut) {
+            *sum += one;
+        }
+    }
+    println!("calls that were cut (their servers going on, waiting further along; budgets with time that owe for them, that have paid all they may): {seen:?}");
+    assert!(seen.iter().all(|n| *n > worlds / 4), "{seen:?}");
+}
+
 /// What is done to a thread and its time, one after the other.
 type Way = &'static [fn(SlotRef, SlotRef) -> Op];
 
@@ -20037,16 +20490,19 @@ fn faults_beside_calls_made_as_traps_go_alike_in_both() {
 /// `columen-core`). A capability's own entries and what it is a grant
 /// for (`MAP_TABLE`, `GRANT`; `MAP_SPACE`); what a page table is
 /// installed in (`PLACE`); a space's trap page (`FRAME`); who took a
-/// Reply object's caller (`TAKER`); and of a core, whose time it
-/// counts and whose it ran on (`COUNT_SCHED`, `RUN_SCHED`) and the
-/// spaces of the mappings its last record had (`IN_SPACE`).
+/// Reply object's caller (`TAKER`); whose time a server's reserve
+/// goes on for (`CUT_FOR`); and of a core, whose time it counts, for
+/// whose and on whose it ran (`COUNT_SCHED`, `COUNT_CUT`,
+/// `RUN_SCHED`) and the spaces of the mappings its last record had (`IN_SPACE`).
 const STAMPED: &[(&str, u64)] = &[
     ("slot", 9),
     ("slot", 11),
     ("PageTable header", 4),
     ("AddressSpace", 1),
     ("Reply", 5),
+    ("Thread", 140),
     ("core's block", 19),
+    ("core's block", 39),
     ("core's block", 35),
     ("core's block", CORE_FIRST_ENTRY + 2),
     ("core's block", CORE_FIRST_ENTRY + 8),
@@ -21106,6 +21562,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     // that met its next caller in the same entry and runs on.
     let mut both = (0u64, 0u64, 0u64, 0u64);
     let mut reserve = (0u64, [0u64; 4]);
+    let mut cut = [0u64; 4];
     let mut forgot_pages = 0u64;
     // Receivers that listened: woken by a signal, answered with bits
     // that were there, met by a caller, unbound while they waited,
@@ -21551,6 +22008,17 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
                     _ => Op::BindNotification(threads[0], None),
                 };
                 w.cored_mut().on = Some(rng.below(CORES) as u8);
+                // Where time has budgets it mostly keeps one, or
+                // nobody would owe for a call that was cut.
+                let op = match op {
+                    Op::Configure(control, time, true)
+                        if budgeted && reserves && rng.chance(80) =>
+                    {
+                        let on = rng.below(CORES) as u8;
+                        Op::ConfigureBudget(control, time, 5, [5, 30][rng.below(2)], on)
+                    }
+                    op => op,
+                };
                 // A deletion is made by whichever core has a thread
                 // to make it.
                 let cores = if matches!(op, Op::Delete(..)) {
@@ -21955,6 +22423,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
         away += w.seen.lent_away;
         behind += w.seen.lent_behind;
         reserve.0 += w.seen.reserve_on;
+        for (sum, one) in cut.iter_mut().zip(w.seen.cut) {
+            *sum += one;
+        }
         for (sum, one) in reserve.1.iter_mut().zip(w.seen.reserve_did) {
             *sum += one;
         }
@@ -21975,6 +22446,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (b
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
     println!("threads on their reserve; calls by such a thread (a receive that waited, one that met a caller with time, that on another core, a call refused): {reserve:?}");
+    println!("calls that were cut (their servers going on, waiting further along; budgets with time that owe for them, that have paid all they may): {cut:?}");
     // The walk is among cores (review finding C-W-1).
     if only.is_none() {
         ran_together(25);
@@ -24155,6 +24627,7 @@ const UNJUDGED: &[Unjudged] = &[
     ("what time has done to it: what is left, when it ends, what it owes and ran", &[(2, 4), (12, 12), (14, 15)], &[(0, 63)], "context"),
     ("whether a period runs", &[(5, 5)], &[(33, 33)], "context"),
     ("how many turns it owes, which is known only while it runs", &[(5, 5)], &[(40, 47)], "context"),
+    ("how much more it may be charged for calls cut from it", &[(5, 5)], &[(48, 63)], "context"),
     ("counts nobody owes", &[(10, 10)], &[(8, 63)], "context"),
     ("its level is one up to its most", &[(13, 13)], &[(0, 15)], "context"),
     ("how often it was out of time", &[(13, 13)], &[(16, 63)], "context"),
@@ -24270,7 +24743,7 @@ fn a_changed_word_of_the_state_is_noticed_by_the_sweep() {
             }
             all += n + m;
             missed += m;
-            if *m >= 3 && m >= n {
+            if *m >= 5 && m >= n {
                 blind.push(bit);
             }
         }

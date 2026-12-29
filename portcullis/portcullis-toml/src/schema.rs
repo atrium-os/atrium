@@ -1285,6 +1285,7 @@ mod merge_tests {
         assert_eq!(caps("syscalls = \"gpu-client\"").restricted(), vec!["syscalls = gpu-client"]);
         assert_eq!(caps("syscalls = \"gpu-device-executor\"").restricted(), vec!["syscalls = gpu-device-executor"]);
         assert!(caps("syscalls = \"renderer\"").restricted().is_empty());
+        assert!(caps("syscalls = \"shader-compiler\"").restricted().is_empty());
     }
 
     #[test]

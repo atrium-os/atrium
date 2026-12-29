@@ -107,8 +107,15 @@ impl<M: Mem> Kernel<M> {
     /// The Reply object `reply` lets its caller go: a SchedContext
     /// lent through it is taken from whoever has it and bound to
     /// `caller`, if that thread can have it. Reply objects further
-    /// along the chain forget it.
-    pub(crate) fn unlend(&mut self, reply: Header, caller: Option<Header>) -> Result<(), Fault> {
+    /// along the chain forget it. Where the call was `cut`, by
+    /// nobody's answer, each server that loses the time goes on for
+    /// it on its reserve (kernel spec §6.2e).
+    pub(crate) fn unlend(
+        &mut self,
+        reply: Header,
+        caller: Option<Header>,
+        cut: bool,
+    ) -> Result<(), Fault> {
         let Some(s) = reply.lent(&self.mem, self.keys)? else {
             return Ok(());
         };
@@ -139,6 +146,9 @@ impl<M: Mem> Kernel<M> {
                 if self.turns_lent(t)? != 0 {
                     self.set_turns_lent(t, 0)?;
                 }
+                if cut && top != reply {
+                    self.cut_off(t, s)?;
+                }
             }
             top.set_lent(&mut self.mem, None)?;
             top.set_lent_outer(&mut self.mem, None)?;
@@ -157,6 +167,9 @@ impl<M: Mem> Kernel<M> {
         if let Some(holder) = s.sched(&self.mem, self.keys)? {
             // As for a thread whose SchedContext is unbound.
             self.give_up(holder)?;
+            if cut {
+                self.cut_off(holder, s)?;
+            }
             self.timer_stays(holder, s.sched_core(&self.mem)?)?;
             holder.set_sched(&mut self.mem, None)?;
             s.set_sched(&mut self.mem, None)?;
@@ -289,6 +302,7 @@ impl<M: Mem> Kernel<M> {
         }
         r.set_reserve(&mut self.mem, None)?;
         t.set_reserve(&mut self.mem, None)?;
+        self.set_cut_for(t, None)?;
         if ranked {
             self.ranks(t)?;
         }

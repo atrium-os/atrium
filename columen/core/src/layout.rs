@@ -494,8 +494,12 @@ pub(crate) mod thread {
     /// Since when it has been in a queue of ready threads without a
     /// break, by the time counter; says nothing in none.
     pub(crate) const READY_AT: u64 = 139;
+    /// The SchedContext a call was cut from that this server goes on
+    /// with on its reserve, by address and birth stamp: it owes what
+    /// that costs (kernel spec §6.2e). Nought for none.
+    pub(crate) const CUT_FOR: u64 = 140;
     const _: () =
-        assert!(MESSAGE + 6 == FAULTS && (READY_AT + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+        assert!(MESSAGE + 6 == FAULTS && (CUT_FOR + 2) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(SCHED == 6 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS
@@ -557,6 +561,9 @@ pub(crate) mod sched {
     /// How many turns of its level whoever has it has yet to give up
     /// (kernel spec §8.3 point 7).
     pub(crate) const TURNS_OWED: Field = Field::new(40, 8);
+    /// How much more reserves may charge it for calls cut from it, in
+    /// parts of its budget (`cut_unit`, kernel spec §6.2e).
+    pub(crate) const CUT_LEFT: Field = Field::new(48, 16);
     /// The budget the period that runs counts by. `BUDGET` may have
     /// been changed since: a larger one counts from the next period
     /// on, a smaller one at once (review finding C-B-10).
@@ -569,8 +576,8 @@ pub(crate) mod sched {
     pub(crate) const RANK: u64 = 13;
     pub(crate) const EMPTIED: Field = Field::new(16, 48);
     /// What threads ran on it past the end of its budget, as far as
-    /// it has not come off a later one: nought unless `LEFT` is
-    /// (review finding C-B-11).
+    /// it has not come off a later one (review finding C-B-11), and
+    /// what reserves ran for calls cut from it (kernel spec §6.2e).
     pub(crate) const OWES: u64 = 14;
     /// How many counts threads have run on it since it was made.
     pub(crate) const RAN: u64 = 15;
@@ -749,11 +756,15 @@ pub(crate) mod core_block {
     /// counted (review findings C-SC-14 and C-SC-15).
     pub(crate) const WAITS_FROM: u64 = 37;
     pub(crate) const WAITED: u64 = 38;
+    /// The SchedContext that owes what the core counts, if it counts
+    /// on the reserve of a server that goes on with a call cut from it:
+    /// the thread's `CUT_FOR` as the core last counted.
+    pub(crate) const COUNT_CUT: u64 = 39;
     /// Words 39 to 166, which stay: for each level the first and the
     /// last thread of the core's queue of ready threads of that
     /// level, by header (0 for none).
-    pub(crate) const READY_ENDS: u64 = 39;
-    pub(crate) const FIRST_ENTRY: u64 = 167;
+    pub(crate) const READY_ENDS: u64 = 41;
+    pub(crate) const FIRST_ENTRY: u64 = 169;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -813,7 +824,8 @@ pub(crate) mod core_block {
             && ASKED < RUN_SCHED
             && RUN_SCHED + 2 == WAITS_FROM
             && WAITS_FROM + 1 == WAITED
-            && WAITED + 1 == READY_ENDS
+            && WAITED + 1 == COUNT_CUT
+            && COUNT_CUT + 2 == READY_ENDS
             && crate::rank::MOST_LEVEL == 63
             && READY_ENDS + 2 * 64 == FIRST_ENTRY
     );

@@ -1,9 +1,14 @@
-//! The Level view (docs/spec/ludus.md §9.38): a game project's `level.toml`
+//! The Level view (docs/spec/ludus.md §9.38, §9.39): a game project's `level.toml`
 //! as a list and as a picture. The workspace's own `cargo atrium level`
 //! cooks it; a thread here takes the cooked level into a folder of
 //! Artifex's own ([`ludus_edit::take`]) and has the system's scene worker
 //! draw it in a slot of the window. Artifex reads the text of `level.toml`
 //! and the cooked index, and never a model or a picture.
+//!
+//! The text is the truth of where things stand. A drag in the picture comes
+//! back as a placing, the window changes those numbers in the open
+//! `level.toml`, and the picture is arranged as the text then says; undoing
+//! the change of the text arranges it back.
 //!
 //! The thread holds a limend connection of its own, because the scene's
 //! channel is spoken to with waits a window's loop can't have.
@@ -15,7 +20,7 @@ use std::time::Duration;
 use limen::client::Parent;
 use limen::proto::{EmbedId, ParentEvent, WindowToken};
 use ludus::system;
-use ludus_edit::{Did, Editor, Eye, Folder};
+use ludus_edit::{Did, Editor, Eye, Folder, Tool};
 use ludus_level::{Level, Scale};
 use pergola::slot::{SlotBinder, SlotKey};
 
@@ -60,11 +65,13 @@ pub struct LevelView {
     pub things: Vec<Thing>,
     /// What is wrong with the level, in the cooker's words or the reader's.
     pub error: Option<String>,
-    /// `level.toml` is open with changes the picture doesn't have.
+    /// `level.toml` is open with changes that aren't saved.
     pub unsaved: bool,
     pub cooking: bool,
     pub picture: Picture,
     pub chosen: Option<String>,
+    /// What the handles in the picture do.
+    pub tool: Tool,
     /// The list's first row.
     pub top: usize,
 }
@@ -114,13 +121,17 @@ fn folder(work: &Path, project: &str) -> Result<Folder, String> {
     Folder::open(work, project.split('/').filter(|name| !name.is_empty()))
 }
 
-/// The level of `project` in `work`, and its things for the list.
-pub fn read(work: &Path, project: &str) -> Result<(Level, Vec<Thing>), String> {
+/// The text of the level of `project` in `work`, as it is saved.
+pub fn saved(work: &Path, project: &str) -> Result<String, String> {
     let limit = u64::try_from(ludus_level::MAX_BYTES).unwrap_or(u64::MAX);
     let bytes = folder(work, project)?.read(SOURCE, limit)?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{SOURCE} isn't UTF-8 text"))?;
-    let level = Level::parse(&text).map_err(|e| format!("{SOURCE}: {e}"))?;
-    let lines: std::collections::HashMap<String, usize> = ludus_level::lines(&text).into_iter().collect();
+    String::from_utf8(bytes).map_err(|_| format!("{SOURCE} isn't UTF-8 text"))
+}
+
+/// The level a text says, and its things for the list.
+pub fn read(text: &str) -> Result<(Level, Vec<Thing>), String> {
+    let level = Level::parse(text).map_err(|e| format!("{SOURCE}: {e}"))?;
+    let lines: std::collections::HashMap<String, usize> = ludus_level::lines(text).into_iter().collect();
     let line = |name: &str| lines.get(name).copied().unwrap_or(0);
     let mut things = Vec::with_capacity(level.pieces.len() + level.lights.len());
     for p in &level.pieces {
@@ -176,24 +187,29 @@ pub enum Tell {
     Frame,
     /// Back to the level's own view.
     Home,
+    /// Take this tool.
+    Take(Tool),
+    /// Put everything where this level has it. It is of the text as it is
+    /// now, which may be ahead of the one that was cooked.
+    Arrange(Box<Level>),
     /// End the picture; the eye is kept for the next [`Tell::Show`].
     Close,
 }
 
 /// What the thread answers, and of which [`Tell::Show`]: a scene can take
 /// long to open, and by then the window may have asked for another.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct Answer {
     pub id: u64,
     pub told: Told,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Told {
     Shown,
     Failed(String),
-    /// The person chose this in the picture.
-    Chose(Option<String>),
+    /// What the person did in the picture.
+    Did(Did),
 }
 
 /// The window's side of the thread.
@@ -295,6 +311,8 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
     let mut id = 0;
     let mut rect = None;
     let mut chosen: Option<String> = None;
+    let mut tool = Tool::default();
+    let mut arranged: Option<Box<Level>> = None;
     // Whose level was seen last, and from where.
     let mut seen: Option<(Project, Option<Eye>)> = None;
     loop {
@@ -313,7 +331,10 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
         let mut said = Ok(());
         while let Some(tell) = next {
             match tell {
-                Tell::Show { id, of, level } => wanted = Some((id, of, level)),
+                Tell::Show { id, of, level } => {
+                    wanted = Some((id, of, level));
+                    arranged = None;
+                }
                 Tell::Place(to) => {
                     rect = to;
                     if let Some(on) = &mut on {
@@ -322,7 +343,7 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
                 }
                 Tell::Choose(name) => {
                     if let Some(on) = &mut on {
-                        on.editor.choose(name.as_deref());
+                        said = said.and(on.editor.choose(name.as_deref()));
                     }
                     chosen = name;
                 }
@@ -334,6 +355,19 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
                 Tell::Home => {
                     if let Some(on) = &mut on {
                         on.editor.home();
+                    }
+                }
+                Tell::Take(took) => {
+                    if let Some(on) = &mut on {
+                        said = said.and(on.editor.take_tool(took));
+                    }
+                    tool = took;
+                }
+                Tell::Arrange(level) => {
+                    // One that is still to open is arranged once it has.
+                    match &mut on {
+                        Some(on) if wanted.is_none() => said = said.and(on.editor.arrange(&level)),
+                        _ => arranged = Some(level),
                     }
                 }
                 Tell::Close => {
@@ -350,7 +384,11 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
             said = On::open(window, own, &of, &level, at).and_then(|mut new| {
                 let eye = seen.take().filter(|(last, _)| *last == of).and_then(|(_, eye)| eye);
                 new.editor.see_from(eye);
-                new.editor.choose(chosen.as_deref());
+                new.editor.take_tool(tool)?;
+                new.editor.choose(chosen.as_deref())?;
+                if let Some(level) = arranged.take() {
+                    new.editor.arrange(&level)?;
+                }
                 new.place(Some(at))?;
                 new.editor.settle()?;
                 seen = Some((of, eye));
@@ -366,9 +404,13 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
         };
         match did {
             Ok(did) => {
-                for Did::Chose(name) in did {
-                    chosen.clone_from(&name);
-                    let _ = answer.send(Answer { id, told: Told::Chose(name) });
+                for did in did {
+                    match &did {
+                        Did::Chose(name) => chosen.clone_from(name),
+                        Did::Took(took) => tool = *took,
+                        _ => (),
+                    }
+                    let _ = answer.send(Answer { id, told: Told::Did(did) });
                 }
             }
             Err(e) => {
@@ -402,7 +444,7 @@ mod tests {
         assert!(!has(&d));
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/templates/game/level.toml"), d.join(SOURCE)).unwrap();
         assert!(has(&d));
-        let (level, things) = read(&d, "").unwrap();
+        let (level, things) = saved(&d, "").and_then(|text| read(&text)).unwrap();
         assert_eq!(things.len(), level.pieces.len() + level.lights.len());
         let text = std::fs::read_to_string(d.join(SOURCE)).unwrap();
         for t in &things {
@@ -411,16 +453,16 @@ mod tests {
         let ball = things.iter().find(|t| t.name == "ball").unwrap();
         assert_eq!((ball.light, ball.about[0].as_str()), (false, "ball in art/pieces.gltf"));
         std::fs::write(d.join(SOURCE), "format = 1\n[[light]]\nname = \"lamp\"\nat = [1, 2.5, -0.0001]\npower = [60, 60, 60]\nrange = 8\n[[piece]]\nname = \"all\"\nfile = \"a.glb\"\nturn = [0, 45, 0]\nscale = 2\n").unwrap();
-        let (_, things) = read(&d, "").unwrap();
+        let (_, things) = saved(&d, "").and_then(|text| read(&text)).unwrap();
         assert_eq!(things, [
             Thing { name: "all".into(), light: false, line: 7, about: vec!["All of a.glb".into(), "At 0, 0, 0".into(), "Turned 0, 45, 0 degrees".into(), "Scale 2".into()] },
             Thing { name: "lamp".into(), light: true, line: 2, about: vec!["Lamp, reaches 8 m".into(), "At 1, 2.5, 0".into(), "60, 60, 60 W".into()] },
         ]);
         std::fs::write(d.join(SOURCE), "format = 1\npieces = 3\n").unwrap();
-        assert!(read(&d, "").unwrap_err().starts_with("level.toml: "));
+        assert!(saved(&d, "").and_then(|text| read(&text)).unwrap_err().starts_with("level.toml: "));
         std::fs::remove_file(d.join(SOURCE)).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.join(SOURCE)).unwrap();
-        assert!(!has(&d) && read(&d, "").is_err());
+        assert!(!has(&d) && saved(&d, "").and_then(|text| read(&text)).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

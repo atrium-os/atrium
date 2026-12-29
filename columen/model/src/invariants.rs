@@ -1067,14 +1067,27 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if !whole || (out && !o.rests && (filled.is_none() || filled != o.period)) {
                 return bad;
             }
-            // Something is owed only where nothing is left.
-            if o.owes != 0 && !out {
-                return bad;
-            }
             if o.slice.is_none() && (o.left != 0 || o.period.is_some()) {
                 return bad;
             }
-        } else if o.slice.is_some() || o.left != 0 || o.owes != 0 || o.period.is_some() {
+            // Only a budget owes, for what ran past it or for calls cut
+            // from it.
+            let counted = o.budget && o.slice.is_some();
+            if !counted && (o.owes != 0 || o.cut_left != 0) {
+                return bad;
+            }
+        } else if o.slice.is_some()
+            || o.left != 0
+            || o.owes != 0
+            || o.cut_left != 0
+            || o.period.is_some()
+        {
+            return bad;
+        }
+        // A server goes on for a call that was cut on its reserve, and
+        // not while it waits to receive the next.
+        let receives = matches!(o.wait, Some(crate::wait::Wait::Receiving { .. }));
+        if o.cut_for.is_some() && (!is_thread || o.reserve.is_none() || receives) {
             return bad;
         }
         // A thread being destroyed is one no longer: all that is left of

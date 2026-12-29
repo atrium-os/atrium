@@ -53,6 +53,13 @@ pub const FOREVER: u64 = u64::MAX;
 /// count that is reached.
 pub const MOST_PERIOD: u64 = 1 << 62;
 
+/// Of a budget, the part by which it is kept how much more reserves
+/// may charge for calls cut from it: a whole budget is no more than
+/// 2^16 of them.
+const fn cut_unit(budget: u64) -> u64 {
+    (budget >> 16).saturating_add(1)
+}
+
 /// A period's budget where `owed` was run too much before it: the
 /// budget, what is left of it, and what is owed still. Where more
 /// than half of it would go the period goes by, and the thread has
@@ -242,7 +249,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 (whole, whole.saturating_sub(used), s.owes)
             }
             // Taken from the budget as that was filled, or since.
-            (Some(_), None, None) => repaid(budget, used),
+            (Some(_), None, None) => repaid(budget, used.saturating_add(s.owes)),
             // The period has ended, and nothing has looked yet.
             (Some(_), None, Some(_)) => repaid(budget, s.owes),
             (None, _, _) => (budget, budget, 0),
@@ -275,6 +282,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.left = left;
         s.whole = whole;
         s.owes = owes;
+        s.cut_left = 0;
         // The last period, if there was one, ended when it did.
         s.ended = s.period.filter(|end| *end <= now).unwrap_or(s.ended);
         s.emptied = s.emptied.saturating_add(u64::from(left == 0));
@@ -449,7 +457,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let ended = match s.period {
             Some(end) if now < end || budget == period => return Ok(()),
             Some(end) => {
-                s.left = budget;
+                // What is owed for calls it was cut from comes off, but
+                // never more than half: the thread is on its way.
+                let pays = s.owes.min(budget / 2);
+                s.owes = s.owes.saturating_sub(pays);
+                s.left = budget.saturating_sub(pays);
                 s.whole = budget;
                 end
             }
@@ -558,6 +570,88 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             _ => self.fill(sched)?,
         }
         Ok(true)
+    }
+
+    /// `server` had the time of `sched`, or waits further along for one
+    /// that had, and the call was cut off. What its reserve spends
+    /// until it comes to receive again is owed by `sched`, up to one
+    /// budget of either (kernel spec §6.2e). Time without an end owes
+    /// nothing.
+    pub(crate) fn cut_off(&mut self, server: ObjId, sched: ObjId) -> Result<(), Error> {
+        let budget = |id: ObjId| self.slice_of(id).map_or(0, |(budget, _)| budget);
+        let t = self.obj(server)?;
+        let Some((reserve, _)) = t.reserve else {
+            return Ok(());
+        };
+        let (whole, most) = (budget(sched), budget(reserve));
+        if whole == 0 || most == 0 {
+            return Ok(());
+        }
+        let parts = whole.min(most).div_ceil(cut_unit(whole));
+        let s = self.obj_mut(sched)?;
+        let more = u64::from(s.cut_left).saturating_add(parts);
+        s.cut_left = u16::try_from(more).unwrap_or(u16::MAX);
+        let born = s.born;
+        self.obj_mut(server)?.cut_for = Some((sched, born));
+        Ok(())
+    }
+
+    /// What a core that takes the thread on `counted` is to charge
+    /// besides: the time the call was cut from that the thread
+    /// goes on with, if `counted` is its reserve.
+    #[must_use]
+    pub fn cut_for(&self, thread: ObjId, counted: (ObjId, u64)) -> Option<(ObjId, u64)> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        t.cut_for.filter(|_| t.reserve == Some(counted))
+    }
+
+    /// The mark of a thread, and what more reserves may charge a
+    /// SchedContext. For checkers.
+    #[must_use]
+    pub fn cut_words(&self, id: ObjId) -> Option<(Option<(ObjId, u64)>, u16)> {
+        self.objs
+            .get(usize::from(id.0))
+            .map(|o| (o.cut_for, o.cut_left))
+    }
+
+    /// The reserve was charged `used` counts, run for a call that was
+    /// cut from the time `owner` names: that time owes them, as far as
+    /// it is there and has not paid enough for such calls. Its next
+    /// budgets repay it. Once it has, the server goes on for nobody.
+    ///
+    /// # Errors
+    /// `Internal` if the reserve's thread is none.
+    pub fn owes_for_cut(
+        &mut self,
+        owner: (ObjId, u64),
+        reserve: (ObjId, u64),
+        used: u64,
+    ) -> Result<(), Error> {
+        let there = self.objs.get(usize::from(owner.0 .0));
+        let Some(s) = there.filter(|s| s.kind == Some(Kind::SchedContext) && s.born == owner.1)
+        else {
+            return Ok(());
+        };
+        let Some((budget, _)) = s.slice.filter(|(budget, _)| *budget != 0) else {
+            return Ok(());
+        };
+        let unit = cut_unit(budget);
+        let owed = used.min(u64::from(s.cut_left).saturating_mul(unit));
+        let parts = u16::try_from(owed.div_ceil(unit)).map_err(|_| Error::Internal)?;
+        let s = self.obj_mut(owner.0)?;
+        s.owes = s.owes.saturating_add(owed);
+        s.ran = s.ran.saturating_add(owed);
+        s.cut_left = s.cut_left.saturating_sub(parts);
+        if s.cut_left != 0 {
+            return Ok(());
+        }
+        let r = self.objs.get(usize::from(reserve.0 .0));
+        let of = r.filter(|r| r.kind == Some(Kind::SchedContext) && r.born == reserve.1);
+        if let Some((server, _)) = of.and_then(|r| r.reserve) {
+            let t = self.obj_mut(server)?;
+            t.cut_for = t.cut_for.filter(|on| *on != owner);
+        }
+        Ok(())
     }
 
     /// How many turns of its level the thread has yet to give up, or, as

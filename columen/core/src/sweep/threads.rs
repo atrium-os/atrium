@@ -63,6 +63,13 @@ impl<M: Mem> Kernel<M> {
             Rule::Level,
             t.at(),
         )?;
+        // It goes on with a call that was cut on its reserve, until it
+        // waits to receive the next (kernel spec §6.2e).
+        let stamp = self.thread_load(t, thread::CUT_FOR.saturating_add(1))?;
+        let goes_on = self.cut_for(t)?.is_some();
+        must(goes_on || stamp == 0, Rule::Pair, t.at())?;
+        let may = !receives && t.reserve(&self.mem, self.keys)?.is_some();
+        must(!goes_on || may, Rule::Pair, t.at())?;
         // With a reserve it is never left with no time and no wait,
         // and it does not wait to receive on it (kernel spec §6.2b).
         if t.reserve(&self.mem, self.keys)?.is_some() {
@@ -99,7 +106,7 @@ impl<M: Mem> Kernel<M> {
                         self.sched_load(s, sched::BUDGET)? | self.sched_load(s, sched::PERIOD)?;
                     left == 0 && owes == 0 && whole == 0 && set == 0 && !runs
                 }
-            } && (owes == 0 || left == 0),
+            },
             Rule::Budget,
             s.at(),
         )?;
@@ -107,6 +114,13 @@ impl<M: Mem> Kernel<M> {
         let forgiven = sched::FORGIVEN.get(self.sched_load(s, sched::DEPTH)?);
         let ran = self.sched_load(s, sched::RAN)?;
         must(owes.saturating_add(forgiven) <= ran, Rule::Budget, s.at())?;
+        // Only a budget pays for calls cut from it, and owes at all.
+        let pays = time && slice.is_some();
+        must(
+            pays || (owes == 0 && self.cut_left(s)? == 0),
+            Rule::Budget,
+            s.at(),
+        )?;
         let out = time && slice.is_some() && left == 0;
         must(!timed || (out && runs && !rests), Rule::Timer, s.at())?;
         // Out of time it is on its core's timer until its period ends.

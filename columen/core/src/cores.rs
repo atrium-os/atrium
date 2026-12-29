@@ -1044,14 +1044,19 @@ impl<M: Mem> Kernel<M> {
 
     // ---- what a core runs ----
 
-    fn pair(&self, block: Phys, n: u64) -> Result<Option<(u64, u64)>, Fault> {
+    pub(crate) fn pair(&self, block: Phys, n: u64) -> Result<Option<(u64, u64)>, Fault> {
         let bad = Fault::BadAddress(block.raw());
         let at = self.block_word(block, n)?;
         let born = self.block_word(block, n.checked_add(1).ok_or(bad)?)?;
         Ok((at != 0).then_some((at, born)))
     }
 
-    fn set_pair(&mut self, block: Phys, n: u64, to: Option<(u64, u64)>) -> Result<(), Fault> {
+    pub(crate) fn set_pair(
+        &mut self,
+        block: Phys,
+        n: u64,
+        to: Option<(u64, u64)>,
+    ) -> Result<(), Fault> {
         let bad = Fault::BadAddress(block.raw());
         let (at, born) = to.unwrap_or((0, 0));
         self.set_block_word(block, n, at)?;

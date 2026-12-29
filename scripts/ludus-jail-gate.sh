@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 7 * editor + 2 * sound + 4 * own + own * launch + 17 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 10 * editor + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -561,10 +561,14 @@ if [ "$own" = 1 ]; then
     cmp "/var/lib/atrium/apps/$gpu/bin/atrium-spv-compile" "$kit/bin/atrium-spv-compile" ||
         gate_abort "the installed shader compiler is not the kit's"
     if [ "${LUDUS_GATE_DISPOSABLE:-}" = 1 ]; then
-        for entry in _aqueduct-gpu:65014 _aqueduct-gpu-app:65015; do
-            id "${entry%:*}" >/dev/null 2>&1 ||
-                pw useradd "${entry%:*}" -u "${entry#*:}" -d /nonexistent -s /usr/sbin/nologin
-        done
+        pw groupshow _aqueduct-gpu >/dev/null 2>&1 || pw groupadd _aqueduct-gpu -g 65014
+        id _aqueduct-gpu >/dev/null 2>&1 ||
+            pw useradd _aqueduct-gpu -u 65014 -g _aqueduct-gpu -d /nonexistent -s /usr/sbin/nologin
+        if id _aqueduct-gpu-app >/dev/null 2>&1; then
+            pw usermod _aqueduct-gpu-app -g _aqueduct-gpu
+        else
+            pw useradd _aqueduct-gpu-app -u 65015 -g _aqueduct-gpu -d /nonexistent -s /usr/sbin/nologin
+        fi
     fi
     if [ "$igpu" = 1 ]; then
         # The executor that drives the GPU: the same host program under the
@@ -659,7 +663,7 @@ POLICY
 callers = ["_aqueduct-gpu"]
 run_as = "_aqueduct-gpu-app"
 concurrent = 64
-descriptors = 1
+descriptors = 2
 POLICY
         install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
     fi
@@ -668,8 +672,12 @@ POLICY
     install -o root -g wheel -m 0755 bin/aqueduct-gpu-host /usr/local/bin/atrium-aqueduct-gpu
     install -o root -g wheel -m 0755 bin/gpu-doors-probe /usr/local/bin/atrium-gpu-doors-probe
     bj=/var/lib/atrium/jails/aqueduct-gpu
+    shader_cache=/var/lib/atrium/storage/jails/atrium-aqueduct-gpu/shader-cache
     install -d -o root -g wheel -m 0755 "$bj" "$bj/dev" "$bj/libexec" "$bj/lib" "$bj/usr" "$bj/usr/lib" "$bj/usr/local" \
-        "$bj/usr/local/bin" "$bj/atrium" "$bj/atrium/sockets"
+        "$bj/usr/local/bin" "$bj/atrium" "$bj/atrium/sockets" "$bj/var" "$bj/var/cache" "$bj/var/cache/shaders"
+    install -d -o root -g wheel -m 0755 /var/lib/atrium/storage /var/lib/atrium/storage/jails /var/lib/atrium/storage/jails/atrium-aqueduct-gpu
+    test ! -L "$shader_cache" || gate_abort "shader cache root is a symlink"
+    install -d -o _aqueduct-gpu -g _aqueduct-gpu -m 0700 "$shader_cache"
     install -d -o _aqueduct-gpu -g _aqueduct-gpu -m 0755 /atrium/sockets/aqueduct-gpu
     # The two games of the first stage draw at once, which the GPU's one
     # graphics queue does not take: for them the service file says the CPU
@@ -752,14 +760,26 @@ fi
 # The ordinary way. No supervisor: limend, as its own user, starts the
 # worker for a game the person launched, and the game asks it for its scene.
 if [ "$igpu" = 1 ]; then
-    # The rule that lets the broker pass the device, as the launch broker
-    # will read it: a policy tool older than the field drops it on a rewrite.
-    if ! awk -v rule="[workers.\"$gpu_direct\"]" '$0 == rule { on = 1; next } /^\[/ { on = 0 } on && /^descriptors = 1$/ { found = 1 } END { exit !found }' "$policy"; then
-        awk -v rule="[workers.\"$gpu_direct\"]" '{ print } $0 == rule { print "descriptors = 1" }' "$policy" >"$work/policy"
+    # The rule that lets the broker pass the device (fd 3) and persistent shader
+    # cache dirfd (fd 4): upgrade any stale descriptors line in place.
+    if ! awk -v rule="[workers.\"$gpu_direct\"]" '$0 == rule { on = 1; next } /^\[/ { on = 0 } on && /^[ \t]*descriptors[ \t]*=[ \t]*2[ \t]*$/ { found = 1 } END { exit !found }' "$policy"; then
+        awk -v rule="[workers.\"$gpu_direct\"]" '
+            $0 == rule { on = 1; saw = 0; blanks = ""; print; next }
+            on && /^\[/ { if (!saw) print "descriptors = 2"; printf "%s", blanks; blanks = ""; on = 0 }
+            on && /^[ \t]*$/ { blanks = blanks $0 "\n"; next }
+            on && /^[ \t]*descriptors[ \t]*=/ { printf "%s", blanks; blanks = ""; print "descriptors = 2"; saw = 1; next }
+            on { printf "%s", blanks; blanks = ""; print; next }
+            { print }
+            END { if (on) { if (!saw) print "descriptors = 2"; printf "%s", blanks } }
+        ' "$policy" >"$work/policy"
         install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
     fi
-    sed -n "/^\[workers\.\"$gpu_direct\"\]/,/^\$/p" "$policy" >"$output/igpu-rule.txt"
-    grep -q '^descriptors = 1$' "$output/igpu-rule.txt" || gate_abort "the executor's worker rule does not allow the device descriptor"
+    awk -v rule="[workers.\"$gpu_direct\"]" '
+        $0 == rule { on = 1; print; next }
+        on && /^\[/ { exit }
+        on { print }
+    ' "$policy" >"$output/igpu-rule.txt"
+    grep -Eq '^[ \t]*descriptors[ \t]*=[ \t]*2[ \t]*$' "$output/igpu-rule.txt" || gate_abort "the executor's worker rule does not allow the device and cache descriptors"
     # From here the driver's socket is served for the GPU, by the broker
     # as a system ships it: the service file unchanged, nothing set. It
     # finds the GPU itself, at the control node its jail's devfs ruleset
@@ -770,6 +790,9 @@ if [ "$igpu" = 1 ]; then
     [ -c /dev/atrium-gpu0ctl ] || gate_abort "the GPU driver has no control node (/dev/atrium-gpu0ctl)"
     stop_broker
     cp "$broker_log" "$output/gpu-broker.log" 2>/dev/null || true
+    # Clear any prior run's cached binaries so Play 1 is guaranteed cold.
+    test ! -L "$shader_cache" || gate_abort "shader cache root is a symlink"
+    find "$shader_cache" -mindepth 1 -maxdepth 2 -delete 2>/dev/null || true
     igpu_broker_uid=65014
     start_broker "$kit/$broker_file"
     {
@@ -782,6 +805,9 @@ if [ "$igpu" = 1 ]; then
         "0 65014 1 1 1" "$(if cmp -s "$work/services/$broker_file" "$kit/$broker_file"; then grep -c 'AQUEDUCT_\|worker-device' "$work/services/$broker_file" || true; else echo differs; fi) $(broker_uids) $(grep -c "broker: workers are $gpu_direct jails from portcullisd" "$broker_log") $(grep -c 'each worker gets a minted GPU device descriptor' "$broker_log") $(/usr/local/bin/atrium-aqueduct-gpu --drawing 2>/dev/null | grep -c '^gpu: ')"
     check "the control node is the broker's in its own jail alone, and root's on the host" \
         "root wheel 600|65014 600|0" "$(sed -n 's/^host: //p' "$output/igpu-nodes.txt")|$(sed -n "s/^broker's jail: //p" "$output/igpu-nodes.txt")|$(sed -n "s/^client node in the broker's jail: //p" "$output/igpu-nodes.txt")"
+    check "the persistent shader cache root is 0700 for the broker alone, with the executor sharing its primary group" \
+        "no 65014 65014 700 65014" \
+        "$([ -L "$shader_cache" ] && echo yes || echo no) $(stat -f '%u %g %Lp' "$shader_cache" 2>&1) $(id -g _aqueduct-gpu-app 2>/dev/null || true)"
 
     # The doors. An app that has one and never uses it stays while the
     # gate looks: who may connect, who may have the doors, what a restarted
@@ -1113,11 +1139,78 @@ POLICY
             echo "jail $root"
             ls "$root/dev" 2>&1
         done >"$output/igpu-executor-dev.txt"
+        # Inspect game and scene-worker jail roots and mount tables while live:
+        # neither jail mounts or exposes the persistent shader cache.
+        game_jid=$(awk '$3 == "yard" { print $1; exit }' "$output/processes-launch.txt")
+        worker_jid=$(awk '$3 == "ludus-worker" { print $1; exit }' "$output/processes-launch.txt")
+        worker_uid=$(awk '$3 == "ludus-worker" { print $2; exit }' "$output/processes-launch.txt")
+        {
+            for target_label in "game:$game_jid" "worker:$worker_jid"; do
+                lbl=${target_label%:*} jid=${target_label#*:}
+                jroot=$(jls -j "$jid" path 2>/dev/null || true)
+                echo "$lbl jroot ${jroot:-missing}"
+                if [ -n "$jroot" ] && [ ! -e "$jroot/var/cache/shaders" ]; then
+                    echo "$lbl no-mountpoint ok"
+                else
+                    echo "$lbl no-mountpoint FAIL"
+                fi
+                if [ -n "$jroot" ] && [ "$(mount | awk -v p="$jroot" '$3 == p || index($3, p "/") == 1' | grep -Ec 'shader-cache|var/cache/shaders' || true)" = 0 ]; then
+                    echo "$lbl no-mount ok"
+                else
+                    echo "$lbl no-mount FAIL"
+                fi
+            done
+        } >"$output/igpu-cache-jail-isolation.txt" 2>&1 || true
     fi
     rctl >"$output/rctl-launch.txt" 2>&1 || true
     LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" launch >"$output/keep-launch.txt" 2>&1 || true
     launch_rc=0
     wait "$launched" || launch_rc=$?
+    if [ "$igpu" = 1 ]; then
+        # Wait for Play 1's direct GPU executor to finish flushing its isa-cache line
+        # before starting Play 2, then snapshot cold stats and run negative host probes.
+        waited=0
+        while pgrep -f aqueduct-gpu-direct-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        grep 'isa-cache:' "$broker_log" >"$output/igpu-cache-cold.txt" 2>/dev/null || true
+        cold_cache_lines=$(wc -l < "$output/igpu-cache-cold.txt" | tr -d ' ')
+        find "$shader_cache" -type f -name '*.bin' >"$output/igpu-cache-files-cold.txt" 2>/dev/null || true
+        sample_bin=$(head -1 "$output/igpu-cache-files-cold.txt" 2>/dev/null || true)
+        sample_bin=${sample_bin:-$shader_cache/none.bin}
+        probe_denied() {
+            who_lbl=$1 u_spec=$2 g_spec=$3 op_lbl=$4
+            shift 4
+            p_rc=0
+            p_err=$(/usr/sbin/chroot -u "$u_spec" -g "$g_spec" -G "$g_spec" / "$@" 2>&1 >/dev/null) || p_rc=$?
+            if printf '%s\n' "$p_err" | grep -q 'Permission denied'; then
+                p_perm=1
+            else
+                p_perm=0
+            fi
+            echo "host $who_lbl $op_lbl rc $p_rc perm $p_perm"
+        }
+        {
+            probe_denied atriumdev atriumdev "$group" ls /bin/ls "$shader_cache"
+            probe_denied atriumdev atriumdev "$group" read /bin/cat "$sample_bin"
+            probe_denied atriumdev atriumdev "$group" write /usr/bin/touch "$shader_cache/evil"
+            probe_denied atriumdev atriumdev "$group" symlink /bin/ln -s /etc/passwd "$shader_cache/evil.bin"
+            if [ -n "${worker_uid:-}" ] && [ "$worker_uid" -ge 50000 ] 2>/dev/null; then
+                probe_denied worker "$worker_uid" "$worker_uid" ls /bin/ls "$shader_cache"
+                probe_denied worker "$worker_uid" "$worker_uid" read /bin/cat "$sample_bin"
+                probe_denied worker "$worker_uid" "$worker_uid" write /usr/bin/touch "$shader_cache/evil"
+                probe_denied worker "$worker_uid" "$worker_uid" symlink /bin/ln -s /etc/passwd "$shader_cache/evil.bin"
+            else
+                echo "host worker uid FAIL (${worker_uid:-empty})"
+            fi
+            if [ ! -e "$shader_cache/evil" ] && [ ! -L "$shader_cache/evil.bin" ]; then
+                echo "host clean ok"
+            else
+                echo "host clean FAIL"
+            fi
+        } >>"$output/igpu-cache-jail-isolation.txt" 2>&1 || true
+    fi
     # Again: the game's own data outlives the play, so the second starts
     # the ball where the first left it.
     again_rc=0
@@ -1275,8 +1368,8 @@ POLICY
         done
         click 24 $((44 + 8 + 42 * (${nth:-1} - 1) + 18))
         # The project's workspace starts, cooks, and the scene opens.
-        says 'level=Some\(\(5, false, Shown, None, None\)\)' 480 || true
-        check "its level is cooked in the workspace and drawn by the system's scene worker" "5, false, Shown, None, None" \
+        says 'level=Some\(\(5, false, Shown, None, None, None\)\)' 480 || true
+        check "its level is cooked in the workspace and drawn by the system's scene worker" "5, false, Shown, None, None, None" \
             "$(said | sed -n 's/.*level=Some((\(.*\)))$/\1/p')"
         ps -axo jid,uid,ucomm >"$output/processes-editor.txt"
         check "Artifex and that worker are in jails of their own, as users of their own" ok "$(awk '
@@ -1288,13 +1381,40 @@ POLICY
         # The ball, where the level's view has it in the picture, which
         # lies right of the strip and the list and under two bars.
         click $((348 + 466)) $((88 + 213))
-        says 'Shown, Some\("ball"\), None\)\)$' 60 || true
+        says 'Shown, Some\("ball"\), None, Some\("At 0, 2, 0"\)\)\)$' 60 || true
         check "a click on the ball in the picture chooses it" 'Some("ball")' \
-            "$(said | sed -n 's/.*Shown, \(.*\), None))$/\1/p')"
+            "$(said | sed -n 's/.*Shown, \(Some("[a-z]*")\), None, .*/\1/p')"
         still
         keep levelball
-        # A piece whose node the art lacks, and the button Cook again.
+        # The ball dragged by the arrow over it, which stands from 2.5 to
+        # 4.1 metres over the middle: from 3.2 to 3.95. The picture has the
+        # keys since the click in it.
         cp "$level" "$work/level.toml"
+        printf 'MOVE 814 222\nBTN 1 1\nMOVE 814 200\nMOVE 814 180\nMOVE 814 169\nBTN 1 0\n' | nc -N -U "$display/inject.sock"
+        says 'Some\("At 0, 2\.75, 0"\)' 60 || true
+        check "the ball dragged up by its arrow stands three steps higher in the text" 1 \
+            "$(said | grep -c 'Shown, Some("ball"), None, Some("At 0, 2.75, 0")))$' || true)"
+        still
+        keep levelup
+        # Ctrl with a key, as the seat sends it; then a wait for the file.
+        ctrl() { printf 'KEY 0xe0 1 1\nKEY %s 1 1\nKEY %s 0 1\nKEY 0xe0 0 0\n' "$1" "$1" | nc -N -U "$display/inject.sock"; }
+        changes() { diff "$work/level.toml" "$level" | grep '^[<>]' | tr '\n' ' '; }
+        until_changes() {
+            waited=0
+            while [ "$(changes)" != "$1" ] && [ "$waited" -lt 60 ]; do
+                sleep 1
+                waited=$((waited + 1))
+            done
+        }
+        ctrl 0x16
+        until_changes '< at = [0, 2, 0] > at = [0, 2.75, 0] '
+        check "saved by Ctrl+S, that number is all that changed in the file" '< at = [0, 2, 0] > at = [0, 2.75, 0] ' "$(changes)"
+        ctrl 0x1d
+        says 'Some\("At 0, 2, 0"\)' 60 || true
+        ctrl 0x16
+        until_changes ''
+        check "undone and saved, the file is the same, byte for byte" same "$(cmp -s "$work/level.toml" "$level" && echo same || changes)"
+        # A piece whose node the art lacks, and the button Cook again.
         sed 's/node = "ball"/node = "bell"/' "$work/level.toml" >"$level"
         click 620 66
         says 'has no node' 120 || true
@@ -1302,7 +1422,7 @@ POLICY
             "$(said | sed -n 's/.*level=Some((5, false, \([A-Za-z]*\),.*/\1/p') $(said | grep -c 'art/pieces.gltf has no node' || true)"
         still
         keep levelwrong
-        check "the screens were kept" 3 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
+        check "the screens were kept" 4 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelup.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
         pkill -x artifex || true
         waited=0
         while pgrep -x 'ludus-worker|artifex' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
@@ -1318,6 +1438,14 @@ POLICY
             tail -15 "$display/limend.log"
             tail -25 /var/log/atrium/portcullisd-ludus.log
         } 2>/dev/null || true
+    fi
+    if [ "$igpu" = 1 ]; then
+        waited=0
+        while pgrep -f aqueduct-gpu-direct-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        grep 'isa-cache:' "$broker_log" 2>/dev/null | tail -n +"$((cold_cache_lines + 1))" >"$output/igpu-cache-warm.txt" || true
     fi
     if [ "$mode" = 1 ]; then
         # Game Mode, switched on the way a person's desktop does it: the
@@ -1592,7 +1720,36 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             "$(grep -c '^jail ' "$output/igpu-executor-dev.txt" 2>/dev/null || true) $(grep -c 'atrium-gpu' "$output/igpu-executor-dev.txt" 2>/dev/null || true)"
         check "during a play, of the game's, the worker's, the executor's and the broker's jails only the broker's was shown the control node" "1 0 1" \
             "$(grep -c "^ctl yes $broker_jail\$" "$output/igpu-ctl-play.txt" 2>/dev/null || true) $(grep '^ctl yes ' "$output/igpu-ctl-play.txt" 2>/dev/null | grep -vc " $broker_jail\$" || true) $(grep -c '^ctl no ' "$output/igpu-ctl-play.txt" 2>/dev/null | awk '{ print ($1 >= 3) }')"
-        [ "$GATE_FAILS" = 0 ] || tail -30 "$broker_log" 2>/dev/null || true
+        parse_isa_cache() {
+            awk '
+                /isa-cache:/ {
+                    lines++
+                    for (i = 1; i <= NF; i++) {
+                        if ($i ~ /^hits_disk=/) { sub(/^hits_disk=/, "", $i); d += $i + 0 }
+                        else if ($i ~ /^compiles=/) { sub(/^compiles=/, "", $i); c += $i + 0 }
+                        else if ($i ~ /^rejects=/) { sub(/^rejects=/, "", $i); r += $i + 0 }
+                    }
+                }
+                END { printf "%d %d %d %d\n", lines + 0, c + 0, d + 0, r + 0 }
+            ' "$1" 2>/dev/null || echo "0 0 0 0"
+        }
+        cold_sum=$(parse_isa_cache "$output/igpu-cache-cold.txt")
+        warm_sum=$(parse_isa_cache "$output/igpu-cache-warm.txt")
+        persisted_bins=$(wc -l < "$output/igpu-cache-files-cold.txt" 2>/dev/null | tr -d ' ' || echo 0)
+        check "persistent executor-owned shader cache compiles on cold Play 1 and hits disk with 0 compiles on warm Play 2" \
+            "1 1 1 1 1 1 1 1 1" \
+            "$(printf '%s %s %s\n' "$cold_sum" "$persisted_bins" "$warm_sum" | awk '{
+                printf "%d %d %d %d %d %d %d %d %d",
+                    ($1 >= 1), ($2 > 0), ($3 == 0), ($4 == 0), ($5 > 0),
+                    ($6 >= 1), ($7 == 0), ($8 > 0), ($9 == 0)
+            }')"
+        check "app and scene-worker jails do not mount the shader cache and app users receive Permission denied on read/write/symlink" \
+            "4 8 1" \
+            "$(grep -Ec '^(game|worker) (no-mountpoint|no-mount) ok$' "$output/igpu-cache-jail-isolation.txt" 2>/dev/null || true) $(grep -Ec '^host (atriumdev|worker) (ls|read|write|symlink) rc [1-9][0-9]* perm 1$' "$output/igpu-cache-jail-isolation.txt" 2>/dev/null || true) $(grep -c '^host clean ok$' "$output/igpu-cache-jail-isolation.txt" 2>/dev/null || true)"
+        [ "$GATE_FAILS" = 0 ] || {
+            tail -30 "$broker_log" 2>/dev/null || true
+            cat "$output/igpu-cache-cold.txt" "$output/igpu-cache-warm.txt" "$output/igpu-cache-jail-isolation.txt" 2>/dev/null || true
+        }
         # The reset in the middle of the fourth play: it was caused on the
         # game's own account, the executor was held back and said so, and
         # the play still ended with every frame it committed on the screen.

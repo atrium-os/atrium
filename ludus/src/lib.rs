@@ -35,9 +35,11 @@ use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
-pub use level::Level;
+pub use level::{Lamps, Level};
 pub use ludus_scene::index::{self, Index};
 pub use ludus_scene::Scene;
+/// The mathematics that [`Transform`](prelude::Transform) and [`View`] are in.
+pub use bevy_math;
 /// The most [`Game::pick`]s a game may make between two frames: each waits
 /// for the worker, which draws nothing meanwhile.
 pub const MAX_PICKS: u32 = 16;

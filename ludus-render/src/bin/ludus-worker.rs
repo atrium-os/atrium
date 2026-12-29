@@ -3,7 +3,7 @@
 //!
 //!   ludus-worker --token HEX32 --generation N --scene-limit BYTES
 //!       --shaders DIR [--assets DIR] [--extent WxH] [--shadow-side N] [--shadow-distance METRES|none]
-//!       [--dump-last FILE]
+//!       [--backend vulkan|native] [--depth-prepass on|off] [--time-parts on|off] [--dump-last FILE]
 //!   ludus-worker --supervised stdout --shaders DIR [--extent WxH] ...
 //!
 //! Supervised, its standard output is a second Unix socket to whoever
@@ -37,14 +37,87 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use ludus_render::device::Device;
 use ludus_render::display::Display;
+use ludus_render::native::NativeDevice;
 use ludus_render::vulkan::Vulkan;
 use ludus_render::input::Queue;
 use ludus_render::worker::{serve_shown, Config, Show};
 use ludus_render::{Frame, Renderer};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Vulkan,
+    Native,
+}
+
+impl Backend {
+    fn parse(value: &str, bad_msg: &'static str) -> io::Result<Self> {
+        match value {
+            "vulkan" => Ok(Self::Vulkan),
+            "native" => Ok(Self::Native),
+            _ => Err(err(bad_msg)),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::Native => "native",
+        }
+    }
+}
+
+fn parse_env_backend() -> io::Result<Option<Backend>> {
+    match std::env::var("LUDUS_BACKEND") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(err("bad LUDUS_BACKEND")),
+        Ok(v) if v.is_empty() => Ok(None),
+        Ok(v) => Backend::parse(v.as_str(), "bad LUDUS_BACKEND").map(Some),
+    }
+}
+
+fn parse_marker_backend() -> io::Result<Option<Backend>> {
+    let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("backend")))
+    else {
+        return Ok(None);
+    };
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(err("bad backend marker"));
+    }
+    Backend::parse(trimmed, "bad backend marker").map(Some)
+}
+
 fn err(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn parse_cli_switch(value: &str, bad_msg: &'static str) -> io::Result<bool> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(err(bad_msg)),
+    }
+}
+
+fn parse_env_switch(var: &str, bad_msg: &'static str) -> io::Result<Option<bool>> {
+    match std::env::var(var) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(err(bad_msg)),
+        Ok(v) if v.is_empty() => Ok(None),
+        Ok(v) => match v.as_str() {
+            "1" | "on" => Ok(Some(true)),
+            "0" | "off" => Ok(Some(false)),
+            _ => Err(err(bad_msg)),
+        },
+    }
 }
 
 
@@ -241,6 +314,9 @@ fn main() -> io::Result<()> {
                 | "--extent"
                 | "--shadow-side"
                 | "--shadow-distance"
+                | "--backend"
+                | "--depth-prepass"
+                | "--time-parts"
                 | "--dump-last"
                 | "--supervised"
         );
@@ -252,6 +328,28 @@ fn main() -> io::Result<()> {
         return Err(err("missing argument value"));
     }
     let need = |key: &str| opts.get(key).copied().ok_or(err("missing argument"));
+
+    let backend = match opts.get("--backend").copied() {
+        Some(v) => Backend::parse(v, "bad --backend")?,
+        None => match parse_env_backend()? {
+            Some(b) => b,
+            None => parse_marker_backend()?.unwrap_or(Backend::Vulkan),
+        },
+    };
+
+    let depth_prepass_marker = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("depth-prepass")))
+        .is_some_and(|mark| mark.is_file());
+    let depth_prepass = match opts.get("--depth-prepass").copied() {
+        Some(v) => parse_cli_switch(v, "bad --depth-prepass")?,
+        None => parse_env_switch("LUDUS_DEPTH_PREPASS", "bad LUDUS_DEPTH_PREPASS")?
+            .unwrap_or(depth_prepass_marker),
+    };
+    let time_parts_requested = match opts.get("--time-parts").copied() {
+        Some(v) => parse_cli_switch(v, "bad --time-parts")?,
+        None => parse_env_switch("LUDUS_TIME_PARTS", "bad LUDUS_TIME_PARTS")?.unwrap_or(false),
+    };
 
     let supervised = match opts.get("--supervised").copied() {
         None => None,
@@ -316,8 +414,94 @@ fn main() -> io::Result<()> {
         }
     };
 
-    let shaders = ludus_render::ShaderFiles::read(Path::new(need("--shaders")?))?;
-    let device = Vulkan::new(width, height).map_err(io::Error::other)?;
+    let shaders_dir = Path::new(need("--shaders")?);
+    let shaders = ludus_render::ShaderFiles::read(shaders_dir)?;
+    let shadow_distance = match opts.get("--shadow-distance").copied() {
+        None => None,
+        Some("none") => Some(None),
+        Some(metres) => Some(Some(
+            metres
+                .parse()
+                .ok()
+                .filter(|m: &f32| (1.0..=10_000.0).contains(m))
+                .ok_or(err("bad shadow distance"))?,
+        )),
+    };
+    let run_cfg = RunConfig {
+        backend,
+        width,
+        height,
+        shadow_side,
+        shadow_distance,
+        depth_prepass,
+        time_parts_requested,
+        measure,
+        shaders_dir,
+        dump_last: opts.get("--dump-last").copied().map(Path::new),
+        token,
+        generation,
+        grant,
+        assets,
+        display,
+        embedded,
+        supervised,
+    };
+    match backend {
+        Backend::Vulkan => {
+            let device = Vulkan::new(width, height).map_err(io::Error::other)?;
+            run_with_device(device, &shaders, run_cfg)
+        }
+        Backend::Native => {
+            let device = NativeDevice::new(width, height).map_err(io::Error::other)?;
+            run_with_device(device, &shaders, run_cfg)
+        }
+    }
+}
+
+struct RunConfig<'a> {
+    backend: Backend,
+    width: u32,
+    height: u32,
+    shadow_side: u32,
+    shadow_distance: Option<Option<f32>>,
+    depth_prepass: bool,
+    time_parts_requested: bool,
+    measure: Option<Vec<u8>>,
+    shaders_dir: &'a Path,
+    dump_last: Option<&'a Path>,
+    token: [u8; 16],
+    generation: u64,
+    grant: usize,
+    assets: Option<fresco_3d::Assets>,
+    display: Option<OwnedFd>,
+    embedded: bool,
+    supervised: Option<UnixStream>,
+}
+
+fn run_with_device<D: Device>(
+    device: D,
+    shaders: &ludus_render::ShaderFiles,
+    cfg: RunConfig<'_>,
+) -> io::Result<()> {
+    let RunConfig {
+        backend,
+        width,
+        height,
+        shadow_side,
+        shadow_distance,
+        depth_prepass,
+        time_parts_requested,
+        measure,
+        shaders_dir,
+        dump_last,
+        token,
+        generation,
+        grant,
+        assets,
+        display,
+        embedded,
+        supervised,
+    } = cfg;
     let mut renderer = Renderer::new(
         device,
         &shaders.shaders(),
@@ -325,11 +509,9 @@ fn main() -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
 
-    // Which adapter draws is evidence: a result without it means little.
-    let adapter = {
-        use ludus_render::device::Device;
-        renderer.device().name()
-    };
+    // Which backend and adapter draw is evidence: a result without them means little.
+    let adapter = renderer.device().name();
+    eprintln!("ludus-worker: backend: {}", backend.as_str());
     eprintln!("ludus-worker: adapter: {adapter}");
     let display = match display {
         None if embedded => {
@@ -360,7 +542,7 @@ fn main() -> io::Result<()> {
         }
         _ => UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?),
     };
-    let keep = opts.contains_key("--dump-last");
+    let keep = dump_last.is_some();
     // A frame that is only shown is read back as it is shown; one that is
     // kept for a check or a dump, as drawn and with its visibility.
     if display.is_some() && !keep {
@@ -370,14 +552,14 @@ fn main() -> io::Result<()> {
     if measure.is_some() && !hand_over && display.is_some() && !keep {
         renderer.compare_readbacks(30);
     }
-    match opts.get("--shadow-distance").copied() {
-        None => {}
-        Some("none") => renderer.set_shadow_distance(None),
-        Some(metres) => renderer.set_shadow_distance(Some(
-            metres.parse().ok().filter(|m: &f32| (1.0..=10_000.0).contains(m)).ok_or(err("bad shadow distance"))?,
-        )),
+    if let Some(dist) = shadow_distance {
+        renderer.set_shadow_distance(dist);
     }
-    if hand_over {
+    if depth_prepass {
+        renderer.set_depth_prepass(true);
+    }
+    let timing = hand_over || time_parts_requested;
+    if timing {
         renderer.time_parts();
     }
     // And one that holds the file `scene-probe`, naming this worker's own
@@ -392,9 +574,31 @@ fn main() -> io::Result<()> {
         .and_then(|mark| std::fs::read_to_string(mark).ok())
         .is_some_and(|extent| extent.trim() == format!("{width}x{height}"));
     if probe {
-        let plain = Path::new(need("--shaders")?);
-        renderer.probe(plain, &plain.join("probe"), PROBE_FROM, PROBE_RUN)?;
+        renderer.probe(shaders_dir, &shaders_dir.join("probe"), PROBE_FROM, PROBE_RUN)?;
         eprintln!("ludus-worker: probing the scene pass at {width}x{height} from frame {PROBE_FROM}");
+    }
+    if timing || probe || depth_prepass {
+        eprintln!("ludus-worker: depth-prepass: {}", if depth_prepass { "on" } else { "off" });
+    }
+    if timing || probe {
+        match renderer.calibrate_gpu_timestamps() {
+            Ok(Some(info)) => {
+                let ratio = match info.calibration_ratio {
+                    Some(r) => format!("{r:.4}"),
+                    None => "none".to_string(),
+                };
+                eprintln!(
+                    "ludus-worker: gpu-timestamps valid_bits {} period_ns {:.3} calibration_ratio {}",
+                    info.valid_bits, info.period_ns, ratio
+                );
+            }
+            Ok(None) => {
+                eprintln!("ludus-worker: gpu-timestamps unavailable");
+            }
+            Err(why) => {
+                eprintln!("ludus-worker: gpu-timestamps calibration-failed: {why}");
+            }
+        }
     }
     let mut out = Out { display, keep, last: None };
     serve_shown(stream, Config { token, generation, grant, assets }, &mut renderer, &mut out)?;
@@ -418,6 +622,20 @@ fn main() -> io::Result<()> {
         eprintln!(
             "ludus-worker: parts-us shadow {shadows} {shadow} scene {scenes} {scene} copy {copies} {copy} read {reads} {read}"
         );
+        if let Some(gpu) = renderer.gpu_parts() {
+            let fmt = |(count, [low, median, high]): (usize, [u64; 3])| {
+                format!("{count} median {median} p10 {low} p90 {high}")
+            };
+            eprintln!(
+                "ludus-worker: gpu-parts-us shadow {} depth-prepass {} scene-colour {} show {}",
+                fmt(gpu.shadow),
+                fmt(gpu.depth_prepass),
+                fmt(gpu.scene_colour),
+                fmt(gpu.show),
+            );
+        } else {
+            eprintln!("ludus-worker: gpu-parts-us unavailable");
+        }
     }
     // Which frames were the longest, and whether pipelines were made in them.
     if let Some((frames, longest)) = renderer.longest() {
@@ -435,7 +653,7 @@ fn main() -> io::Result<()> {
             "ludus-worker: readback-us check {checks} p10 {c10} median {c50} p90 {c90} shown {showns} p10 {s10} median {s50} p90 {s90}"
         );
     }
-    if let (Some(path), Some(colour)) = (opts.get("--dump-last"), last) {
+    if let (Some(path), Some(colour)) = (dump_last, last) {
         let mut out = io::BufWriter::new(File::create(path)?);
         out.write_all(&width.to_le_bytes())?;
         out.write_all(&height.to_le_bytes())?;

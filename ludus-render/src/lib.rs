@@ -7,6 +7,7 @@
 pub mod device;
 pub mod display;
 pub mod input;
+pub mod native;
 mod shared;
 mod scene;
 pub mod vulkan;
