@@ -83,10 +83,7 @@ const ENTRIES: &[Entry] = &[
     Entry {
         name: "log",
         file: LOG,
-        time: Time {
-            budget: 300,
-            ..RESERVE
-        },
+        time: RESERVE,
         asks: NO_TIMES,
         memory: true,
         limit: 3,

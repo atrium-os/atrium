@@ -5,7 +5,8 @@
 //! like all else. A second has room for [`RATE`] of them: one more waits
 //! for its answer, so that whoever asks without a pause can't use up the
 //! time that new starts need.
-use crate::calls::{CUT_OFFS, DONE_SO, LIST, REFUSED, START, STATE, STOP};
+use crate::calls::{CUT_OFFS, DONE_SO, EVENTS, LIST, REFUSED, START, STATE, STOP};
+use crate::events::What;
 use crate::{
     bit, Do, Failures, Part, Row, Stage, Supervisor, Then, Through, Times, Why, MINUTE,
     MOST_ENTRIES,
@@ -152,7 +153,8 @@ impl<G: Gate> Supervisor<'_, G> {
             label: REFUSED,
             words: [0; 6],
         };
-        let Ok(n) = usize::try_from(request.first) else {
+        let from = request.first;
+        let Ok(n) = usize::try_from(from) else {
             return refused;
         };
         let one = (request.words, request.caps) == (1, 0);
@@ -163,6 +165,7 @@ impl<G: Gate> Supervisor<'_, G> {
             CUT_OFFS => self.told_cut_off(n),
             STOP => self.say_stop(n, now),
             START => self.say_start(n, now),
+            EVENTS => self.told_event(from),
             _ => None,
         };
         words.map_or(refused, |words| Told {
@@ -216,12 +219,24 @@ impl<G: Gate> Supervisor<'_, G> {
         ])
     }
 
+    fn told_event(&self, from: u64) -> Option<[u64; 6]> {
+        let event = self.events.from(from)?;
+        let [which, first, second] = event.what.raw();
+        Some([event.number, event.at, event.instance, which, first, second])
+    }
+
     /// It is ended and stays down. Whoever uses its name has an error, as
     /// for any that is down.
     fn say_stop(&mut self, n: usize, now: u64) -> Option<[u64; 6]> {
-        let row = self.rows.get_mut(n)?;
+        let row = self.rows.get(n)?;
         let down = Then::Down(Why::Stopped);
-        match row.stage {
+        let stage = row.stage;
+        let is_told = matches!(stage, Stage::Ending(_, then) if then == down);
+        if !is_told && !matches!(stage, Stage::Down(_)) {
+            self.note(n, What::ToStop);
+        }
+        let row = self.rows.get_mut(n)?;
+        match stage {
             Stage::Down(_) => {}
             // It goes on where it is.
             Stage::Ending(left, _) => row.stage = Stage::Ending(left, down),
@@ -241,6 +256,7 @@ impl<G: Gate> Supervisor<'_, G> {
             _ => return Some(self.without(n)),
         };
         row.forget();
+        self.note(n, What::ToStart);
         Some(self.without(n))
     }
 

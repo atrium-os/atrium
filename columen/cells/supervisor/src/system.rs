@@ -15,7 +15,8 @@ const NOTHING: Taking = match Taking::new(0, false, false, 0) {
 
 const ENTRIES: &[Entry] = &[
     // The last lines of every entry (`docs/spec/columen-log.md`). It runs
-    // on its clients' time: its own is the least there is.
+    // on its clients' time; its own is for the way from `Ready` to its
+    // first receive, which on less a slow machine can take seconds for.
     Entry {
         name: "log",
         file: LOG,
@@ -27,7 +28,7 @@ const ENTRIES: &[Entry] = &[
         memory: true,
         time: Time {
             class: Class::Reserve,
-            budget: 300,
+            budget: 1_000,
             period: 20_000,
         },
         asks: Manifest {

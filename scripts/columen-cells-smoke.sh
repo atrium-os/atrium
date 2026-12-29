@@ -49,8 +49,8 @@ goes-on-past-its-small-budget nobody-puts-itself-in-front quick-in-front-and-not
 who-calls-two-servers-has-its-share who-calls-a-server-has-its-share who-calls-and-works-has-its-share who-starts-again-has-its-share who-breaks-off-pays-for-it
 deadline-is-kept-beside-busy-ones a-late-one-is-seen
 supervisor-started whoever-asks-is-served-by-the-next who-made-it-stop-is-let-go who-stops-each-time-is-given-up who-says-too-much-is-ended its-times-end-with-a-cell a-cell-says-at-whose-work-it-is
-a-manager-is-told-what-there-is a-manager-is-told-who-was-cut-off who-is-stopped-stays-down who-is-started-runs-anew who-asks-without-a-pause-waits
-what-a-cell-said-last-is-there-after-it who-says-too-much-pushes-out-its-own who-may-say-lines-may-not-read-them the-log-starts-again-and-its-clients-go-on
+a-manager-is-told-what-there-is a-manager-is-told-who-was-cut-off a-manager-is-told-what-happened who-is-stopped-stays-down who-is-started-runs-anew who-asks-without-a-pause-waits
+last-words-are-kept who-says-too-much-pushes-out-its-own who-says-may-not-read log-starts-again
 supervisor-stops supervisor-starts-again served-again let-go-again given-up-again ended-again times-end-again no-number-twice all-it-started-is-ended
 cells-outlast-the-loader ended-without-the-loader
 cell-started cell-is-whole cell-ends cell-started-again cell-begins-afresh cell-ends-again

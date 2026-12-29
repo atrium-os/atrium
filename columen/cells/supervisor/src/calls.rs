@@ -39,6 +39,10 @@ pub const STOP: u16 = 4;
 /// and has lost its way to this one, a bit for each entry: they have it
 /// again when they are started again.
 pub const START: u16 = 5;
+/// What happened of late. Word: the number of an event. Answer: the first
+/// from that one on, or refused if there is none yet: its number, when,
+/// the instance, and [`crate::events::What`] in three words.
+pub const EVENTS: u16 = 6;
 /// The answer to one of these that was done. [`REFUSED`] to an entry that
 /// is not there and to what is no request, and to a second that comes
 /// while one waits for its turn ([`crate::manage::RATE`]).

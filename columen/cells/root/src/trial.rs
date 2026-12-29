@@ -19,12 +19,14 @@ use columen_rt::start::{Service, INSTRUCTION};
 use columen_rt::{Error, Gate};
 use columen_scheduler::client::Way;
 use columen_scheduler::LAST_NUMBER;
-use columen_supervisor::calls::MANAGER;
+use columen_supervisor::calls::{MANAGER, READY};
 use columen_supervisor::client::{Manager, No, State};
+use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BREAKS, BROKEN, HOLDS, HOPES, LAST_WORDS, LINES, LOOK, LOUD, NEVER, ROLES, WRITES,
 };
+use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
 
 /// The log is the first of the trial's entries that serve.
@@ -213,6 +215,37 @@ fn comes_to<G: Gate>(
     None
 }
 
+/// What the supervisor says that happened to the store and the loud one.
+#[derive(Default, PartialEq, Eq)]
+struct Happens {
+    /// The store stopped at a call of the one that makes it.
+    stopped: u64,
+    /// That one was cut off from it.
+    cut: u64,
+    /// The loud one said what it had not to say.
+    spoke: u64,
+    /// It was given up.
+    given_up: u64,
+    /// All else but that they were ready.
+    odd: u64,
+}
+
+impl Happens {
+    fn add(&mut self, event: &Happened, (store, loud): (bool, bool), breaks: u64) {
+        let count = match event.what {
+            What::Runs(_) => return,
+            What::Fault(at, caller) if store && at != 0 && caller == breaks => &mut self.stopped,
+            // Before the third time it is not cut off.
+            What::CutOff(..) if event.instance == breaks && self.stopped == BROKEN => &mut self.cut,
+            What::Wrong(Wrong::Said(READY)) if loud => &mut self.spoke,
+            What::Down(Why::Failed) if loud && self.spoke == STARTS => &mut self.given_up,
+            _ if store || loud => &mut self.odd,
+            _ => return,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
 /// What whoever may manage asks for (note §6).
 fn manages<G: Gate>(
     root: &mut Root<'_, Noted<G>>,
@@ -251,6 +284,35 @@ fn manages<G: Gate>(
             ways != 0 && [client, caller, whom] == [breaks; 3]
         }) && by.cut_off(&k, 1, until) == Err(No::Refused),
     );
+
+    let (store, loud) = (
+        entry_of(&k, by, b"store", until),
+        entry_of(&k, by, b"loud", until),
+    );
+    let mut happened = Happens::default();
+    let mut from = 0;
+    // There are 64 at most.
+    for _ in 0..100u32 {
+        let Ok(event) = by.event(&k, from, until) else {
+            break;
+        };
+        from = event.number.saturating_add(1);
+        let line = Line::new().text("root event").hex(event.number);
+        let line = line.hex(event.at).hex(event.instance);
+        let what = event.what.raw();
+        what.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+        let entry = InstanceBadge::from_raw(event.instance).entry();
+        let entry = u64::try_from(entry).ok();
+        happened.add(&event, (entry == store, entry == loud), breaks);
+    }
+    let all = Happens {
+        stopped: BROKEN,
+        cut: 1,
+        spoke: STARTS,
+        given_up: 1,
+        odd: 0,
+    };
+    said.check("a-manager-is-told-what-happened", happened == all);
 
     let stop = by.stop(&k, asks, until);
     let down = comes_to(root, (by, asks), |s| s.how == How::Stopped);
@@ -349,7 +411,7 @@ impl Lines {
                 && text.take(length).eq(LAST_WORDS.bytes())
         });
         said.check(
-            "what-a-cell-said-last-is-there-after-it",
+            "last-words-are-kept",
             last.is_some_and(|(n, b)| n == BROKEN && (b.pushed, b.lost) == (0, 0)),
         );
         // One said more than a ring holds: its last lines are there, and
@@ -374,7 +436,7 @@ impl Lines {
                         && b.lost == 0
                 }),
         );
-        said.check("who-may-say-lines-may-not-read-them", refused == 1);
+        said.check("who-says-may-not-read", refused == 1);
 
         // Another comes in its place. What it kept is gone, as is said by
         // the numbers, and who says lines goes on.
@@ -396,7 +458,7 @@ impl Lines {
         }
         let gone = self.log.bounds(&k, store, self.until);
         said.check(
-            "the-log-starts-again-and-its-clients-go-on",
+            "log-starts-again",
             (stop, start) == (Ok(()), Ok(0))
                 && newer
                 && goes_on

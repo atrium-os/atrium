@@ -28,6 +28,7 @@
 
 pub mod calls;
 pub mod client;
+pub mod events;
 pub mod manage;
 pub mod plan;
 #[cfg(test)]
@@ -47,6 +48,7 @@ use columen_rt::start::service_number;
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
 use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
+use events::{Events, What, Wrong};
 use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
 /// How many failures there can be within a minute, of which each is
@@ -442,6 +444,7 @@ pub struct Supervisor<'a, G: Gate> {
     /// Which Reply object holds nobody, and is received with.
     reply: u32,
     cut_off: [Option<CutOff>; KEPT],
+    events: Events,
     /// When the last requests to manage were done, and one that waits.
     managed: Times<{ manage::RATE }>,
     waits: Option<manage::Waits>,
@@ -464,6 +467,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             starts: own.starts,
             reply: 0,
             cut_off: [None; KEPT],
+            events: Events::after(own.starts),
             managed: Times::NONE,
             waits: None,
         })
@@ -472,6 +476,13 @@ impl<'a, G: Gate> Supervisor<'a, G> {
     /// Whom it cut off, the latest first.
     pub fn cut_off(&self) -> impl Iterator<Item = &CutOff> {
         self.cut_off.iter().flatten()
+    }
+
+    /// This happened now to the last instance of entry `n`.
+    fn note(&mut self, n: usize, what: What) {
+        let entry = u64::try_from(n).unwrap_or(u64::MAX);
+        let number = self.rows.get(n).map_or(0, |row| row.number.max(entry));
+        self.events.add((self.own.now)(), number, what);
     }
 
     fn millis(&self, n: u64) -> u64 {
@@ -515,7 +526,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 Ok(next) => (next, 0),
                 Err(No::Room) => (row.stage, NO_ROOM),
                 Err(No::Again) => (row.stage, 0),
-                Err(No::Failed) => return self.failed(n, now),
+                Err(No::Failed) => return self.wrong(n, Wrong::Start, now),
             },
             Stage::Ending(left, then) => match self.end(n, &row, left, then) {
                 Ok(next) => (next, 0),
@@ -546,7 +557,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 }
                 (row.stage, if done.is_ok() { 0 } else { ONCE_MORE })
             }
-            Stage::Waiting(_) => return self.failed(n, now),
+            Stage::Waiting(_) => return self.wrong(n, Wrong::Late, now),
             Stage::Ready | Stage::Down(_) => return,
         };
         let wait = self.millis(wait);
@@ -563,7 +574,10 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             // It goes on as it was.
             _ if core::mem::discriminant(&next) == core::mem::discriminant(&was) => {}
             Stage::Waiting(_) => self.cut_from_down(n),
-            Stage::Down(_) => self.cut_all_from(n),
+            Stage::Down(why) => {
+                self.note(n, What::Down(why));
+                self.cut_all_from(n);
+            }
             _ => {}
         }
     }
@@ -943,6 +957,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         }
     }
 
+    /// It is ended for this, which it did itself.
+    fn wrong(&mut self, n: usize, wrong: Wrong, now: u64) {
+        self.note(n, What::Wrong(wrong));
+        self.failed(n, now);
+    }
+
     /// It stopped, and it was nobody else's doing.
     fn failed(&mut self, n: usize, now: u64) {
         let again = self.plan.entries().get(n).is_some_and(|e| e.again);
@@ -1039,11 +1059,13 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         row.cut |= ways;
         row.lost |= ways;
         row.due = now;
+        let number = row.number;
+        self.events.add(now, number, What::CutOff(server, ways));
         self.cut_off.rotate_right(1);
         if let Some(place) = self.cut_off.first_mut() {
             *place = Some(CutOff {
                 at: now,
-                client: row.number,
+                client: number,
                 server,
                 ways,
                 fault: *fault,
@@ -1098,21 +1120,25 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             (Stage::Waiting(_), Said::Call(READY, 0, 0)) => {
                 let epoch = row.epoch;
                 if self.is_ready(n, now) {
+                    self.note(n, What::Runs(epoch));
                     return Do::Answer(HEARD, epoch);
                 }
-                self.failed(n, now);
+                self.wrong(n, Wrong::Start, now);
             }
             (Stage::Waiting(_) | Stage::Ready, Said::Call(DONE, 0, 0)) => {
                 // Whoever is to be there always has not done with it.
                 if self.plan.entries().get(n).is_some_and(|e| e.again) {
-                    self.failed(n, now);
+                    self.wrong(n, Wrong::Said(DONE), now);
                 } else {
                     self.stop(n, Then::Down(Why::Done), now);
                 }
             }
-            (Stage::Waiting(_) | Stage::Ready, Said::Call(..)) => self.failed(n, now),
+            (Stage::Waiting(_) | Stage::Ready, Said::Call(label, ..)) => {
+                self.wrong(n, Wrong::Said(label), now);
+            }
             (Stage::Waiting(_) | Stage::Ready, Said::Fault(instruction)) => {
                 let fault = self.at_work(n, instruction);
+                self.note(n, What::Fault(instruction, fault.caller));
                 if self.blame(n, &fault, now) {
                     self.stop(n, Then::Again(now), now);
                 } else {

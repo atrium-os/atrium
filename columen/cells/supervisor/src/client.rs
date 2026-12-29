@@ -1,5 +1,6 @@
 //! The way of whoever may manage to the supervisor.
-use crate::calls::{self, CUT_OFFS, LIST, START, STATE, STOP};
+use crate::calls::{self, CUT_OFFS, EVENTS, LIST, START, STATE, STOP};
+use crate::events::{Event, What};
 use crate::manage::{How, MOST_NAME};
 use columen_abi::Taking;
 use columen_rt::cap::{Cap, Endpoint, Kernel};
@@ -124,6 +125,21 @@ impl Manager {
         deadline: u64,
     ) -> Result<[u64; 6], No> {
         self.ask(k, CUT_OFFS, n, deadline)
+    }
+
+    /// What happened: the first event from this number on.
+    ///
+    /// # Errors
+    /// [`No::Refused`] if there is none yet.
+    pub fn event<G: Gate>(self, k: &Kernel<'_, G>, from: u64, deadline: u64) -> Result<Event, No> {
+        let [number, at, instance, what @ ..] = self.ask(k, EVENTS, from, deadline)?;
+        let [which, ..] = what;
+        Ok(Event {
+            number,
+            at,
+            instance,
+            what: What::from_raw(what).ok_or(No::Answer(which))?,
+        })
     }
 
     /// End it, and start it no more.
