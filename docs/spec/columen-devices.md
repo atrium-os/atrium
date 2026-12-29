@@ -77,7 +77,7 @@ The log's note (§1) had a serial port as the first driver. PC serial ports are 
 
 1. Nothing that steps 1 to 4 wait for.
 2. For the serial driver: an object for a range of I/O ports, and that the kernel lets go of the port it logs to, or a second port.
-3. A test with a planted fault: a group attached with no interrupt table is refused, or its messages are.
+3. A test with a planted fault, that a message does not pass where a table is missing: there is one (`--smoke-open`, C-H5-21, hardware layer's spec §5e), in every run of `scripts/columen-smoke.sh`. It is for AMD's unit only; for Intel's there is nothing yet.
 4. For faults and storms: the IOMMU's log is readable in test kernels only. A notification of the manager's when a group was refused something, and which, would let it end a driver whose device misbehaves. `Ack` already tells a driver of its own storm.
 
 ## 8. How it is checked
