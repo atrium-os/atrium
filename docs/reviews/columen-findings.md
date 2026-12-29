@@ -7430,8 +7430,10 @@ sixty-fourth entry of a kernel built for it, and once before that kernel's machi
   memory and for memory that was cleared, unused bits beside links, a slot's word for a zombie's revoke, whether a period runs, and what a core's record names (nothing asked that of it before).
 - **Also done:** counts that only grow are compared from step to step in the walks, and each core of an image that sweeps compares its loaded table and its timer with
   what is written down for it, at every entry. That stands for the sweep with every core stopped: what a core holds without the lock is only its own, so
-  it can ask it of itself. The first boot found a mistake in the new reading of headers that no walk has a case of: the root CNode lies on a slot's
+  it can ask it of itself. The review found that half right, since what it holds names shared objects: the sweep now asks that each is alive, or named by a record
+  that core has yet to answer, and each of the four kinds is taken from its record in the walks and noticed. The first boot found a mistake in the new reading of headers that no walk has a case of: the root CNode lies on a slot's
   size and not on its own.
-- **Owed:** a debt no larger than what was late, and worlds in which programs run freely.
-- **Left:** what a context owes is not compared between two sweeps; a fault that needs cores to contend
+- **Debt:** the sweep asks that a context owes no more than was run on it, and the walks that no step adds more to the debt than it ran.
+- **Owed:** worlds in which programs run freely.
+- **Left:** a fault that needs cores to contend
   may hide behind the time a sweep takes.

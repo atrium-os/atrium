@@ -191,6 +191,10 @@ std::thread_local! {
     static HAD_TURN_BETWEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How often a thread came before one that was ready before it.
     static FIRST_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How often a core used what was gone but for the record that told
+    /// it, by which of the four it was: the thread it ran, the space, the
+    /// top table, the thread whose registers it had.
+    static TOLD: std::cell::RefCell<[u64; 4]> = const { std::cell::RefCell::new([0; 4]) };
     static DAMAGE: std::cell::RefCell<Option<Damage>> = const { std::cell::RefCell::new(None) };
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The most work of one entry in this test's worlds, and which.
@@ -2954,6 +2958,9 @@ impl World {
             .count();
         assert_eq!(swept.objects as usize, objects, "objects after {after}");
         self.grows(after);
+        if self.cored.is_some() {
+            self.untell();
+        }
         if DAMAGE.with_borrow(Option::is_some) {
             self.damage();
         }
@@ -2966,6 +2973,7 @@ impl World {
         let mem = self.kernel.mem();
         let load = |at: u64, n: u64| mem.load(Phys::new(at + 8 * n).unwrap()).unwrap();
         let mut now = std::collections::HashMap::new();
+        let mut owed = vec![];
         for h in self.headers.values() {
             // One that ended in this step is not there any more.
             let Ok(kind) = h.kind(mem) else { continue };
@@ -2991,6 +2999,26 @@ impl World {
                 now.insert((block, 0, word), load(block, word));
             }
         }
+        // No more comes to be owed, or owed by nobody, than was run. A
+        // budget made smaller than what was used of it is owed what was
+        // run on it before.
+        let smaller = after.contains("ConfigureBudget(");
+        for ((at, born, _), ran) in now.iter().filter(|((_, _, word), _)| *word == 15) {
+            let Some(h) = self.headers.values().find(|h| h.at().raw() == *at) else {
+                continue;
+            };
+            if h.kind(mem) != Ok(ObjectType::SchedContext) {
+                continue;
+            }
+            let owes = load(h.body(mem).unwrap().raw(), 14);
+            let was = |word| self.grown.get(&(*at, *born, word)).copied().unwrap_or(0);
+            let more = |word, is: u64| is.saturating_sub(was(word));
+            assert!(
+                smaller || more(14, owes) + more(10, now[&(*at, *born, 10)]) <= more(15, *ran),
+                "owed more than was run, at {at:x} after {after}"
+            );
+            owed.push(((*at, *born, 14), owes));
+        }
         for (count, value) in &now {
             let before = self.grown.get(count).copied().unwrap_or(0);
             assert!(
@@ -2998,7 +3026,51 @@ impl World {
                 "{count:x?} was {before} before {after}, is {value}"
             );
         }
+        now.extend(owed);
         self.grown = now;
+    }
+
+    /// Where a core still uses an object that no capability names and
+    /// only one record holds, take the core out of those the record
+    /// waits for: the object would go while the core uses it, and the
+    /// sweep says so.
+    fn untell(&mut self) {
+        let word = |n: u64| Phys::new(CORE_BASE + 8 * n).unwrap();
+        for (core, (n, loaded)) in (0..CORES as u64).flat_map(|core| {
+            [4, 6, 8, 10]
+                .into_iter()
+                .enumerate()
+                .map(move |l| (core, l))
+        }) {
+            let mem = self.kernel.mem();
+            let at = mem.load(word(CORE_BLOCK * core + loaded)).unwrap();
+            let Some(h) = self.headers.values().find(|h| h.at().raw() == at) else {
+                continue;
+            };
+            if h.caps(mem) != Ok(0) || h.holds(mem) != Ok(1) {
+                continue;
+            }
+            let waiting = |other: u64| word(CORE_BLOCK * other);
+            let bit = 1 << core;
+            let tell: Vec<(u64, u64)> = (0..CORES as u64)
+                .map(|other| (other, mem.load(waiting(other)).unwrap()))
+                .filter(|(_, w)| w & bit != 0)
+                .collect();
+            for (other, w) in &tell {
+                self.kernel
+                    .mem_mut()
+                    .store(waiting(*other), w & !bit)
+                    .unwrap();
+            }
+            let boot = self.boot_headers.iter().copied();
+            let found = self.kernel.sweep(boot, Count::One(u32::MAX));
+            for (other, w) in &tell {
+                self.kernel.mem_mut().store(waiting(*other), *w).unwrap();
+            }
+            let found = found.expect_err("a core uses what nothing holds for it");
+            assert_eq!(found.rule, Rule::Core);
+            TOLD.with_borrow_mut(|told| told[n] += 1);
+        }
     }
 
     /// Change one bit of one word of the kernel's state, have it swept,
@@ -15975,6 +16047,8 @@ fn three_cores_that_answer_first_take_threads_from_their_queues_alike_in_both() 
 #[test]
 fn three_cores_that_answer_first_run_threads_alike_in_both() {
     threads_on_cores(true, false);
+    let told = TOLD.take();
+    assert!(told.iter().all(|n| *n != 0), "{told:?}");
 }
 
 /// A thread at the head of a queue whose registers another core

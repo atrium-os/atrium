@@ -79,7 +79,8 @@ pub enum Rule {
     Blank,
     /// A level is that of the time it comes from.
     Level,
-    /// A budget's words agree.
+    /// A budget's words agree, and no more is owed, or owed by nobody,
+    /// than was run.
     Budget,
     /// A reserve and its thread, and a pair of contexts.
     Pair,

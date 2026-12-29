@@ -102,6 +102,10 @@ impl<M: Mem> Kernel<M> {
             Rule::Budget,
             s.at(),
         )?;
+        // What is owed, and what nobody owes, was run on it.
+        let forgiven = sched::FORGIVEN.get(self.sched_load(s, sched::DEPTH)?);
+        let ran = self.sched_load(s, sched::RAN)?;
+        must(owes.saturating_add(forgiven) <= ran, Rule::Budget, s.at())?;
         let out = time && slice.is_some() && left == 0;
         must(!timed || (out && runs && !rests), Rule::Timer, s.at())?;
         // Out of time it is on its core's timer until its period ends.

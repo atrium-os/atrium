@@ -25,7 +25,8 @@ impl<M: Mem> Kernel<M> {
             let block = self.block(core)?;
             self.sweep_queues(core, block, &mut ready)?;
             self.sweep_run(core, block)?;
-            self.sweep_record(block)?;
+            self.sweep_loaded(core, block)?;
+            self.sweep_record(core, block)?;
             self.sweep_vectors(core, block)?;
             timed = timed.saturating_add(self.sweep_timer(core, block)?);
             // Time without an end on this core.
@@ -187,10 +188,64 @@ impl<M: Mem> Kernel<M> {
         )
     }
 
+    /// What the core has loaded and goes on using with no lock is there
+    /// for as long as it does: each object is one that capabilities
+    /// name, or one that a record names which this core has yet to
+    /// answer. Those are the thread it runs, the address space and the
+    /// top table it runs it in, and the thread whose registers it has.
+    fn sweep_loaded(&self, core: u32, block: Phys) -> Check {
+        for (n, kind) in [
+            (cb::RUN_THREAD, ObjectType::Thread),
+            (cb::RUN_SPACE, ObjectType::AddressSpace),
+            (cb::RUN_ROOT, ObjectType::PageTable),
+            (cb::REGISTERS, ObjectType::Thread),
+        ] {
+            let at = self.block_word(block, n)?;
+            let born = self.block_word(block, n.saturating_add(1))?;
+            if at == 0 {
+                continue;
+            }
+            let Some(h) = Header::lookup(&self.mem, self.keys, at, born)? else {
+                return must(false, Rule::Core, block);
+            };
+            let lives = h.caps(&self.mem)? != 0 && !h.is_dying(&self.mem)?;
+            must(
+                h.kind(&self.mem)? == kind && (lives || self.told_of(core, (at, born))?),
+                Rule::Core,
+                block,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether a record this core has yet to answer names the object.
+    fn told_of(&self, core: u32, name: (u64, u64)) -> Result<bool, Fault> {
+        for other in self.telling() {
+            let block = self.block(other)?;
+            let waiting = self.block_word(block, cb::WAITING)?;
+            if waiting.checked_shr(core).unwrap_or(0) & 1 == 0 {
+                continue;
+            }
+            let state = self.block_word(block, cb::STATE)?;
+            for i in 0..cb::ENTRIES.get(state) {
+                let e = self.entry(block, i)?;
+                if (e.object, e.born) == name {
+                    return Ok(true);
+                }
+            }
+            for i in 0..cb::THREADS.get(state) {
+                if self.thread_name(block, i)? == name {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The record waits for parties there are and says nothing past
     /// its entries and its names; without one, nothing at all. What is
     /// a yes or a no is one of the two, and an idle core runs nothing.
-    fn sweep_record(&self, block: Phys) -> Check {
+    fn sweep_record(&self, core: u32, block: Phys) -> Check {
         let config = self.cores.ok_or(Fault::Corrupt(block))?;
         let state = self.block_word(block, cb::STATE)?;
         let parties = 1u64
@@ -198,6 +253,23 @@ impl<M: Mem> Kernel<M> {
             .map_or(u64::MAX, |n| n.saturating_sub(1));
         let waiting = self.block_word(block, cb::WAITING)?;
         let none = !self.has_record(block)?;
+        // Whoever has yet to answer was told by a record that was
+        // posted, never by the core itself, and the IOMMU only of what
+        // is a device's.
+        let own = 1u64.checked_shl(core).unwrap_or(0);
+        let posted = self.block_word(block, cb::SERIAL)? != 0 && cb::THEN.get(state) != 0;
+        let device = cb::IOMMU.get(waiting) == 0 || cb::DEVICE.get(state) != 0;
+        must(
+            (waiting == 0 || posted) && waiting & own == 0 && device,
+            Rule::Core,
+            block,
+        )?;
+        // Nobody asks for registers that are not there.
+        must(
+            self.block_word(block, cb::ASKED)? == 0 || self.registers_of(block)?.is_some(),
+            Rule::Core,
+            block,
+        )?;
         must(
             cb::IOMMU.set(waiting, 0).unwrap_or(waiting) & !parties == 0
                 && (!none || self.block_word(block, cb::SERIAL)? == 0),
