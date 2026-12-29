@@ -1,0 +1,121 @@
+# The first service on Columen: a log cell
+
+**Status: proposal, 2026-12-29. Nothing is built, and the choice is not made.** The coordinator asked for a proposal while Shankar is away; Shankar can still name another service. Research track, as all of Columen.
+
+**Proposed name:** Acta (the *Acta diurna*, Rome's posted daily record), to be added to [NAMING.md](../NAMING.md) if it is taken. Below it is "the log".
+
+**Builds on:** the [supervisor](columen-supervisor.md), whose plan is still empty; the [loader](columen-loader.md); the [scheduler](columen-scheduler.md); the kernel spec for calls and reserves (§6).
+
+## 1. Which service, and why this one
+
+What is there: a kernel, the root task, memory manager, loader, scheduler and supervisor. The supervisor can start and restart services, and there are none.
+
+| candidate | what it gives | what it waits for | place |
+|---|---|---|---|
+| **log**: keeps the last lines of every cell | every later service and driver can say what went wrong. Today a cell on an ordinary kernel can't say anything at all (`SAY` is in test kernels only), and of a cell that stopped nobody can read why | nothing | **first** |
+| **serial console driver** | the first driver, and the way for the log's lines to leave the machine | x86 serial ports are I/O ports, for which the kernel has no object. A PCI or memory-mapped one needs the device manager | second, with the device manager |
+| **store** (Tessera) in memory only | files: the plan's programs need not be built into the supervisor; what most services stand on | a way to share memory between cells, state that survives a restart, the principal table, and the rest of Tessera's decoders in Rust. Without a disk nothing it keeps lasts | the first big one, after the driver of a disk |
+| **block driver** (virtio) | the disk | the device manager; DMA behind an IOMMU for a virtio device | before the store |
+| **verifier** | takes the right to make code runnable from the loader | worth it once programs come from files; today the loader has a fixed list of hashes | with the store |
+| **Arca** (secrets) | keys that are used and never read | a disk to keep them on, persons and personas | after the store |
+| **clock** | the time of day | a hardware clock, so a driver. Counting time needs no service: a cell can read the counter | later |
+| **name service** | | the plan does its job, on purpose (supervisor §3) | not at all |
+
+**The log first, for three reasons.** It waits for nothing. The two hard ones after it, the device manager and the first driver, are much slower to build without it. And it is small, a few hundred lines, but has what every service will need, so those things are settled on something that may fail without harm: many clients that do not trust each other, a right to read apart from the right to write, and state that outlives the instance.
+
+**What it is not:** nothing a person sees. With no console its lines can be read by a cell on the machine and by nobody else until the serial driver is there. In a test kernel a reader passes them to `SAY`.
+
+**If Shankar would rather see something sooner:** the device manager with a serial or framebuffer driver is the runner-up. It means asking the kernel thread for more first, and building it without a log.
+
+## 2. What it does
+
+- It keeps, in memory, the last lines of each entry of the plan, and gives them to whoever may read.
+- **One ring for each entry**, of a fixed size (16 KiB), and not one for all: a cell that writes without a pause pushes out its own old lines and nobody else's. The ring belongs to the entry and not to the instance, so the last lines of an instance that stopped are there when the next one runs.
+- **Who said it is told by the badge** and not by the line. The badge holds the instance's number, its low five bits are the entry, and the name of an entry is asked of the supervisor (`List`). So the principal table is not needed yet: it is needed when an answer depends on a person or a persona.
+- **The log puts the time on each line**, the processor's counter when it took it.
+- It parses nothing. A line is a severity, a number and some bytes.
+
+## 3. What it hears
+
+| who | call | words | answer |
+|---|---|---|---|
+| whoever has the name | `Say` | severity (1 to 4); a code of the cell's own; length; up to 224 bytes | the epoch |
+| who may read | `Read` | an entry; a line's number | the first line from that number on: its number, time, instance, severity, code, length, bytes. Nothing if there is none yet |
+| who may read | `Bounds` | an entry | the number of its oldest line and the next one's; how many were pushed out |
+
+- A line's number grows by one within its entry. **A gap is seen:** who asks for line 10 and gets line 14 knows that four are gone. Numbers begin at the epoch times 2^40, so none is used again after a restart.
+- Everything else, a length beyond the limit, an unknown entry or a capability in the message is `Refused` and changes nothing.
+- **Bytes stay as they came and are hostile.** Whoever shows them escapes what is not printable, so that no cell steers the reader's terminal. The client library does it, in one place.
+
+## 4. Saying a line must not hurt who says it
+
+- **It is a call, on the caller's time.** The log is a passive server: a cell that writes a lot spends its own time on it, also when it breaks its calls off (C-L-4). A `Send` without an answer would run on the log's reserve, which is everybody's, so there is none.
+- **It costs two switches between cells**, some tens of microseconds. A thread with a deadline, such as audio, does not log from its loop: it keeps its lines and says them from another thread, or later. The library says so.
+- **A line is never worth a failure.** The library's `say` returns nothing. The call has a short deadline (20 ms); if it fails, the line is dropped and counted, for the next second no other is tried, and the first line after that says how many were lost. So a service with a dead log runs on nearly as fast as with one.
+- **Nobody waits long in its queue.** Work for each call is bounded by one line. So whoever floods it delays another by one line for each thread that floods.
+
+## 5. Who may read
+
+A cell can receive on one endpoint only, so "may write" and "may read" can't be two names. **The right goes into the badge:** an entry's `uses` gets a few bits of rights, which the supervisor puts above the instance's number (bits 44 and up; the number has 44, as at the scheduler). A service sees both and nobody can change them. The supervisor does not know what a service's bits mean.
+
+This is for all services and not just the log, and it touches one thing that is built: what the loader says of a stopped cell's caller (`AT_WORK`) is a badge, so the supervisor must take the number out of it before it looks for whom to blame. A test for it comes first.
+
+In the plan the only readers are the tests'. Later: the `cell` command.
+
+## 6. What the supervisor knows goes another way
+
+The most useful lines are the supervisor's: this cell stopped, with this fault, at that one's work; it was started again; it was given up. **It does not say them to the log.** It waits for nobody it starts (supervisor §6), and that the log itself stopped could not be said there.
+
+It keeps the last 64 events in its own memory, and whoever manages reads them with a new call, `Events`, as `CutOffs` today. A reader puts both together by time. Each event is a time, an entry, an instance, what happened, and two words of detail.
+
+The four cells below the supervisor say nothing either: when one of those stops, the machine stops, and the kernel says why.
+
+## 7. When it stops
+
+- It starts with nothing it must fetch, so it is there again at once. Its clients lose at most the lines of that moment.
+- **In the first form its rings are gone with it.** That is the wrong thing for a log and is accepted for one step only.
+- **Then: memory that outlives the instance** (supervisor §5b). The loader keeps an account of its own for a cell's number, which `End` leaves alone, and maps its pages into every new instance. They survive a new start of the supervisor as well, since the numbers there stay the same. The store and Arca will want the same.
+- **What the last instance left is hostile input:** it may have stopped in the middle of a line or after writing anything anywhere. The new one checks each ring, takes what is whole and empties the rest. A ring must not be able to stop the next instance too: it would be given up after the sixth time.
+- The manager maps an account's pages into one address space today. How it is to be another one later is for the note of that step, with the reviewer.
+
+## 8. Private things
+
+- **No secrets in a line.** That is a rule for who writes; the log can't check it.
+- Lines are in memory only and gone when the machine is switched off. Nothing goes to a disk before it is settled whose key it lies under.
+- **Apps get no way to it in this form**, only services of the system. What an app of a persona says belongs to that persona, and keeping those apart needs the principal table.
+
+## 9. What it costs
+
+16 KiB for each of up to 32 entries: 512 KiB, one 2 MiB chunk with its program's data beside its other chunks. A reserve of the least size the scheduler gives, used only from `Ready` to the first receive and for calls that were broken off; checked against the plan's sum. To be measured: a `Say` from end to end, and how much slower an honest caller gets beside one that floods.
+
+## 10. How it is checked
+
+- **On a host:** the rings against a plain list as a model, with random calls of random askers, lengths at every limit, full rings, wrap-around. One that floods leaves every other ring as it was. Every message that is no request changes nothing. Later: rings of random bytes for a new instance to start with.
+- **On a boot:** cells of the trial say lines and a reader finds them under the right entry and instance; the last line of a cell that then faults is there after its end; one that floods pushes out nobody else's; who may only write is refused a `Read`; the log is made to fault, its clients go on, and what they lost is counted; the supervisor's events name the fault.
+- Faults planted for each check, beside an unchanged copy that must pass.
+
+## 11. Order of building
+
+1. Rights in a badge (§5), in the plan and the supervisor, and the blame rule's test for it.
+2. The log's logic as a library, with its model test, and the client library.
+3. Its program, in the trial's plan and as the first entry of the real one; the boot checks.
+4. The supervisor's `Events`.
+5. Memory that outlives an instance: a note of its own, then the rings in it.
+
+After that the device manager and the first driver, whose note begins with what the kernel has to give for a serial port.
+
+No change of the kernel or its ABI is needed for 1 to 4.
+
+## 12. Questions
+
+**For the reviewer**
+
+- **L1.** Rights above bit 44 of every service's badge (§5): is there anything besides `AT_WORK` that takes a badge for a number?
+- **L2.** The supervisor keeps its own events (§6). Is that better than letting it `Send` to the log without waiting?
+- **L3.** Is it right to accept the loss of the rings in steps 2 to 4 (§7), or should the lasting memory come first?
+- **L4.** A client that stops the log with a line is cut off from it after the third time (supervisor §5a) and is then silent, which is just when one would want to hear it. The events still tell of it. Enough?
+
+**For Shankar**
+
+- **Which service first.** Recommended: the log, then the device manager with a serial driver, then the disk and the store.
+- The name.
