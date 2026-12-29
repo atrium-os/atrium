@@ -18,7 +18,7 @@ The cell that finds the machine's devices and hands each to one driver. It follo
 | **driver** | for its own group only: the pages of its registers, its interrupt handlers, a way to ask | configuration space, a control, the Device, a domain |
 
 - The device manager is trusted for what the IOMMU gives: who holds `IommuControl` decides what a device reaches. It is small for that reason, parses nothing but configuration space (bytes a device wrote, so each length and each link is bounded), and has no clients but drivers and the supervisor. Its limits are fixed: 256 functions, 48 capabilities in a function's chain (four bytes each) and 480 in the extended one (eight bytes each), which is as many as fit without one lying in another. A machine with more functions, or a function whose chain is longer, points outside its page or runs in a circle, is refused and said, never cut short: of the machine nothing is handed out, of the function's group nothing.
-- **How the box gets there without passing the supervisor.** At each start of the device manager the supervisor names the cell to the root task. The root task asks the loader, which made the cell, whether it runs the device manager's file, by its hash, and has the loader place the copy. Another file is refused, whatever the supervisor says of it. So a supervisor that has been taken over can start and stop the manager and lie to it about who claims what, but holds no `IommuControl` at any time.
+- **How the box gets there without passing the supervisor.** At each start of the device manager the supervisor names the cell to the root task. The root task asks the loader, which made the cell, whether it runs the device manager's file, by its hash, and has the loader place the copy. Another file is refused, whatever the supervisor says of it. Three conditions (review): the hash is of what the loader mapped and sealed for that instance, not of a file it was shown; the instance is named by its number with its start in it, and one that is no longer that is refused, so the box never goes to whoever has the cell now; and the root task is the parent of every copy. It revokes the last one before it gives the next, and at the supervisor's word when the manager ends, before any driver's memory goes back (§5), and needs neither of the two for that. So a supervisor that has been taken over can start and stop the manager and lie to it about who claims what, but holds no `IommuControl` at any time.
 - **Neither of the two has both:** the device manager holds Devices and no pages of cells, the memory manager holds domains and no Device. A check of the plan and of the start record says so.
 - It is an ordinary entry of the plan, a passive server, and may stop. The box is untouched by that. Its copies are revoked, with them every Device and handler, so its drivers lose their devices, stop at the next touch and are started again. That is coarse, and right for a first version.
 - **One driver for each group, never two**, since the IOMMU cannot keep two of a group apart.
@@ -75,9 +75,10 @@ The log's note (§1) had a serial port as the first driver. PC serial ports are 
 
 ## 7. What is asked of the kernel
 
-1. Nothing for steps 1 to 4.
+1. Nothing that steps 1 to 4 wait for.
 2. For the serial driver: an object for a range of I/O ports, and that the kernel lets go of the port it logs to, or a second port.
-3. For faults and storms: the IOMMU's log is readable in test kernels only. A notification of the manager's when a group was refused something, and which, would let it end a driver whose device misbehaves. `Ack` already tells a driver of its own storm.
+3. A test with a planted fault: a group attached with no interrupt table is refused, or its messages are.
+4. For faults and storms: the IOMMU's log is readable in test kernels only. A notification of the manager's when a group was refused something, and which, would let it end a driver whose device misbehaves. `Ack` already tells a driver of its own storm.
 
 ## 8. How it is checked
 
