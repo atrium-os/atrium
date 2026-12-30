@@ -1716,7 +1716,7 @@ impl<D: Device> Renderer<D> {
         if snapshot.emitters.is_empty() {
             return Ok(draws);
         }
-        if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
+        if self.readback.is_shown_target() && self.sprays()?.show.is_none() {
             self.unshown = self.unshown.saturating_add(1);
             return Ok(draws);
         }
@@ -2636,7 +2636,7 @@ impl<D: Device> Renderer<D> {
             if sheer.is_empty() {
                 self.blended_left_out = 0;
             } else {
-                if self.readback == Readback::Shown && self.sprays()?.show.is_none() {
+                if self.readback.is_shown_target() && self.sprays()?.show.is_none() {
                     return Err(Error::Unsupported("showing a frame with blended surfaces: sampling the colour target"));
                 }
                 {
@@ -2666,8 +2666,8 @@ impl<D: Device> Renderer<D> {
             // not a particle lives in this one: what the frames are drawn
             // with does not change when the first is born.
             let blends = !snapshot.emitters.is_empty() || blended != 0;
-            let show = match (&self.sprays, blends, self.readback) {
-                (Some(sprays), true, Readback::Shown) if sprays.show.is_some() || !sprayed.is_empty() || blended != 0 => {
+            let show = match (&self.sprays, blends, self.readback.is_shown_target()) {
+                (Some(sprays), true, true) if sprays.show.is_some() || !sprayed.is_empty() || blended != 0 => {
                     let pipeline =
                         sprays.show.ok_or(Error::Unsupported("showing a frame with particles: sampling the colour target"))?;
                     Some(Draw {
@@ -2858,6 +2858,16 @@ impl<D: Device> Renderer<D> {
             keep
         });
         result?;
+        if self.readback == Readback::None {
+            return Ok(Frame {
+                colour: Vec::new(),
+                visibility: Vec::new(),
+                shown: Vec::new(),
+                uploaded_bytes: uploaded,
+                lights_left_out: self.lights_left_out as u64,
+                blended_left_out: self.blended_left_out as u64,
+            });
+        }
         if self.readback == Readback::Shown {
             let mut shown = Vec::new();
             self.device.read_shown(&mut shown)?;
@@ -2871,6 +2881,20 @@ impl<D: Device> Renderer<D> {
             .map(|[id, distance]| id.checked_sub(1).map(|i| (i, f32::from_bits(distance))))
             .collect();
         Ok(Frame { colour, visibility, shown: Vec::new(), uploaded_bytes: uploaded, lights_left_out: self.lights_left_out as u64, blended_left_out: self.blended_left_out as u64 })
+    }
+
+    /// Read back the last rendered frame's 8-bit shown RGBA pixels on demand.
+    ///
+    /// Useful after rendering timed frames with [`Readback::None`] on devices
+    /// that retain the last shown surface (`NativeDevice`), avoiding per-frame
+    /// GPU→CPU copies while still supporting final-frame dumps.
+    pub fn read_shown_last(&mut self) -> Result<Vec<u8>> {
+        if self.frame == 0 {
+            return Err(Error::Invalid("no frame has been rendered yet"));
+        }
+        let mut shown = Vec::new();
+        self.device.read_shown(&mut shown)?;
+        Ok(shown)
     }
 }
 
@@ -3466,5 +3490,16 @@ mod tests {
         // A level no wider than that sphere goes into the map whole, as before.
         let small = sun_view(&SUN, &[ground(2.0), cube(along(4.0 * radius))], 4096, Some(near)).unwrap();
         assert_eq!((small.fade, small.casts), ([0.0; 2], vec![true, true]));
+    }
+
+    #[test]
+    fn read_shown_last_fails_closed_before_first_render() {
+        let mut renderer = Renderer::new(Unsampled::default(), &no_shaders(), 64)
+            .expect("unsampled renderer");
+        renderer.set_readback(Readback::None);
+        let err = renderer
+            .read_shown_last()
+            .expect_err("read_shown_last must fail closed before any frame renders");
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
     }
 }

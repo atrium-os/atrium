@@ -26,13 +26,20 @@ cargo run --release -- --preset high --extent 1920x1080 --frames 300 --warmup 30
 # Headless offscreen benchmark (works with Lavapipe or RADV without X11/Wayland)
 cargo run --release -- --preset med --headless --extent 640x360 --frames 60 --warmup 10
 
-# Atrium clean-room native retained 3D stack (zero wgpu/Vulkan) with PPM frame dump
+# Atrium clean-room native retained 3D stack (zero wgpu/Vulkan, readback-free during
+# timed frames; final frame fetched once on demand for --dump-ppm)
 cargo run --release --no-default-features --features atrium-native -- \
   --preset low --extent 320x180 --frames 10 --warmup 2 --json /tmp/atrium.json --dump-ppm /tmp/atrium.ppm
+
+# Live Atrium desktop window via frescod double-buffered SHM
+cargo run --release --no-default-features --features atrium-native -- \
+  --preset med --extent 1280x720 --present --quality auto
 
 # Load an external permissive glTF/GLB stress scene (e.g. Intel New Sponza or Bistro)
 cargo run --release -- --gltf /path/to/NewSponza_Main_glTF_003.gltf --lights 32 --frames 300
 ```
+
+> **Timing note (`atrium-native`):** `frame_us` excludes `--warmup` frames, whereas `cpu_parts_us` (`shadow`, `scene`, `copy`, `read`) and `gpu_parts_us` (`shadow`, `depth_prepass`, `scene_colour`, `show`) accumulate across all rendered frames from startup (including warmup).
 
 ## Presets
 

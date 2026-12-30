@@ -20,9 +20,11 @@ pub use extract::{
 };
 pub use material::{AtriumAlpha, AtriumMaterial};
 pub use plugin::{
-    write_rgba8_ppm, AtriumFrameStats, AtriumNativeConfig, AtriumNativePlugin, AtriumRenderSet,
-    AtriumTransport, MAX_SURFACE_EXTENT,
+    capture_last_frame, refresh_timing_stats, write_rgba8_ppm, AtriumFrameStats,
+    AtriumNativeConfig, AtriumNativePlugin, AtriumPresentTarget, AtriumRenderSet, AtriumTransport,
+    MAX_SURFACE_EXTENT,
 };
+pub use ludus_render::device::{GpuParts, GpuTimestampInfo};
 pub use ludus_render::{
     QualityBias, QualityDecision, TargetBudget, ThermalTier,
 };
