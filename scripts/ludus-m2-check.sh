@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 33
+gate_begin ludus-m2 36
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -135,6 +135,23 @@ ran "animations cook to clips, two clips blend to values worked by hand, and a c
     clips_move_on_loop_or_hold_and_cross_fade_by_the_clock
     a_clip_played_on_a_rig_is_the_mesh_bent_by_hand_at_that_time
     the_waver_sways_by_its_cooked_clip_and_costs_its_joints"
+ran "a face's targets cook, are weighed by the game or a clip, and are the mesh changed by hand" "
+    morph_targets_cook_to_the_vertices_they_move_with_names_weights_and_clips
+    two_pieces_of_one_face_share_its_targets_and_clips
+    clips_of_weights_blend_by_their_shares_and_rest_where_they_say_nothing
+    a_morph_weighed_by_the_game_is_the_mesh_changed_by_hand_and_costs_its_weights"
+ran "a limb reaches where a drawing puts it, feet stand on a slope, and the yard's walker stands on its ramp" "
+    two_bones_go_where_a_drawing_puts_them
+    a_limb_reaches_its_target_and_its_end_keeps_its_turn
+    feet_stand_on_a_slope_as_the_pose_stands_on_level_ground
+    the_walker_stands_with_both_feet_on_the_ramp_and_falls_when_the_ball_comes"
+ran "a rig let go falls, bends no farther than its joints, hangs or lies at rest, and leaves nothing behind" "
+    a_chain_let_go_hangs_straight_down_from_its_hook
+    a_knee_bends_as_far_as_its_limit_and_no_farther
+    a_fall_ends_on_the_floor_at_rest_and_leaves_with_its_component
+    parts_that_start_inside_one_another_are_not_thrown_apart
+    a_limp_rig_may_go_in_any_order
+    a_ragdoll_that_is_none_changes_nothing"
 ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
     a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
     the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step"

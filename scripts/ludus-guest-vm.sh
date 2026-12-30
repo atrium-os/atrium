@@ -16,7 +16,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-guest 8
+gate_begin ludus-guest 9
 evidence=${1:-$(mktemp -d "${TMPDIR:-/tmp}/ludus-guest.XXXXXX")}
 mkdir -p "$evidence"
 printf 'Evidence: %s\n' "$evidence"
@@ -57,11 +57,16 @@ lit=
 python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-figure" --figure --fountain --toon $lit >/dev/null
 "$root/ludus-cook/target/release/ludus-cook" "$stage/authoring-figure/yard.gltf" "$stage/kit/bundle-figure" >"$evidence/cook-figure.log" ||
     gate_abort "the yard with its waver, fountain and toon ball did not cook: $(tail -3 "$evidence/cook-figure.log")"
+# And the yard with its walker, felled by the ball on the way to the goal.
+python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring-walker" --walker >/dev/null
+"$root/ludus-cook/target/release/ludus-cook" "$stage/authoring-walker/yard.gltf" "$stage/kit/bundle-walker" >"$evidence/cook-walker.log" ||
+    gate_abort "the yard with its walker did not cook: $(tail -3 "$evidence/cook-walker.log")"
 cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
 cp "$root"/ludus-render/shaders/*.spv "$stage/kit/shaders/"
 [ "$probe_stages" = 0 ] || cp -R "$root/ludus-render/shaders/probe" "$stage/kit/shaders/probe"
 : >"$stage/kit/still.input"
 printf '60 press right\n150 release right\n' >"$stage/kit/pushed.input"
+printf '60 press left\n128 release left\n128 press right\n196 release right\n196 press down\n' >"$stage/kit/felled.input"
 ok "shaders, guest programs and the cooked yard built on the host"
 
 # Stage onto the guest's local disk, and check every byte arrived.
@@ -143,9 +148,12 @@ if [ -n "$drivers" ]; then ok "the guest has a Vulkan loader and driver: $(echo 
     gate_abort "the guest has no Vulkan loader and driver (see $evidence/pkg.log)"
 fi
 
-# The game, from the guest's own disk, twice: nothing held, and right held.
-for run in still pushed; do
-    vssh "cd /root/ludus-guest/kit && LUDUS_BACKEND=vulkan timeout 300 ./ludus-yard --bundle bundle --worker ./ludus-worker --shaders shaders \
+# The game, from the guest's own disk: nothing held, right held, and the
+# way over the ramp, where the walker stands.
+for run in still pushed felled; do
+    bundle=bundle
+    [ "$run" != felled ] || bundle=bundle-walker
+    vssh "cd /root/ludus-guest/kit && LUDUS_BACKEND=vulkan timeout 300 ./ludus-yard --bundle $bundle --worker ./ludus-worker --shaders shaders \
         --frames 300 --extent 640x360 --input $run.input --dump-last $run.frame >$run.out 2>$run.err; echo \$? >$run.rc" || true
     for part in out err rc frame; do
         vssh "cat /root/ludus-guest/kit/$run.$part" >"$evidence/$run.$part" 2>/dev/null || true
@@ -182,6 +190,23 @@ set -- $verdict
 check "bodies come to rest where they should on the guest" 1 "${1:-0}"
 check "held input moves the ball and no input does not" 1 "${2:-0}"
 check "moves send placements alone and the last commit is drawn" 1 "${3:-0}"
+# The walker stood until the ball came, and 50 steps later its hips are
+# lower by far than the 1.05 m they stood at and no bone is longer.
+fell=$(python3 - "$evidence/felled.out" <<'PY'
+import math, sys
+try:
+    lines = [line.split() for line in open(sys.argv[1])]
+    at = {w[1]: [float(x) for x in w[2:5]] for w in lines if w and w[0] == "at"}
+    step = [int(w[1]) for w in lines if w and w[0] == "fallen"]
+    bones = [("hip", "knee", 0.42), ("knee", "ankle", 0.42), ("arm", "elbow", 0.28)]
+    whole = all(abs(math.dist(at[f"walker-{a}.{side}"], at[f"walker-{b}.{side}"]) - long) < 1e-3
+                for a, b, long in bones for side in "lr")
+    print(int(len(step) == 1 and 196 < step[0] < 300), int(at["walker-hips"][1] < 0.9), int(whole))
+except Exception as e:
+    print("0 0 0", e)
+PY
+)
+check "the walker stands on the ramp until the ball fells it, whole" "0 1 1 1" "$(cat "$evidence/felled.rc" 2>/dev/null || echo none) $fell"
 vssh 'uname -srm; freebsd-version' >"$evidence/guest.txt" 2>&1 || true
 
 # With LUDUS_GUEST_JAILS=1, go on to the jail gate: the same programs as
@@ -516,19 +541,19 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
     check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 24 * newgame + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
-    GATE_EXPECT=9
+    GATE_EXPECT=10
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
         tar -C "$evidence/jail-evidence" -xf "$evidence/jail-evidence.tar" 2>/dev/null || true
         verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" 2>&1 | tee "$evidence/screen-verdict.txt" | tail -1)
         cat "$evidence/screen-verdict.txt"
         check "both scenes are on the screen in their games' windows, and one goes with its game" "screen ok" "$verdict"
-        GATE_EXPECT=10
+        GATE_EXPECT=11
         if [ "$launch" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" launch 2>&1 | tee "$evidence/launch-verdict.txt" | tail -1)
             cat "$evidence/launch-verdict.txt"
             check "the launched game's scene is on the screen in its window" "launch ok" "$verdict"
-            GATE_EXPECT=11
+            GATE_EXPECT=12
         fi
         if [ "$newgame" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" newgame 2>&1 | tee "$evidence/newgame-verdict.txt" | tail -1)

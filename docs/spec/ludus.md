@@ -399,7 +399,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M4 | A first small playable game on the R9700 through our driver | Frame-time percentiles from at least three runs; Game Mode on; no GPU handle in the game jail |
 | M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
 | M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
-| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls | One fixture each; the yard's figure places its feet on the ramp |
+| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls (design §9.43) | One fixture each; the yard's figure places its feet on the ramp |
 | M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
@@ -1601,9 +1601,9 @@ starts them. Nothing here is ruled out except where it says so.
 | Full material model: metallic, roughness, normal maps, occlusion, emission, alpha modes (§4.2) | **M5.1** | Next after M5: real game art needs it before anything else here |
 | Point and spot lights, with range and cone (§4.2) | **M5.1** | With the material model: clustered lights, per §5.2 |
 | Shadows past the shadow distance (cascades, or a second coarser map) | **M5.1** | A level that needs shadows beyond the fitted map's 20 m |
-| Morph targets | **M5.2** | A game with faces; a cooked blob of position deltas and a weights record beside the pose |
-| Inverse kinematics | **M5.2** | Runtime only, on M5's poses; foot placement first |
-| Ragdolls | **M5.2** | rapier's joints driving M5's pose records |
+| Morph targets | **M5.2** | Built: §9.44 |
+| Inverse kinematics | **M5.2** | Built: §9.45 |
+| Ragdolls | **M5.2** | Built: §9.46 |
 | Per-instance culling and level of detail on the GPU | The scene kernel, §5.5 stage 1 (D8) | A scene where drawing every row of a batch costs measured frame time |
 | Skinning in one compute pass for both passes | A follow-up to M5's skins | A timing in which skinning twice (scene and shadow) shows |
 | Animation sampled in the worker (clip, time, weights on the wire) | A follow-up to M5's animation (D9) | A game near a hundred animated characters, where pose bytes a frame matter |
@@ -1865,7 +1865,7 @@ is the pose of §9.17, the joints that moved.
   under a node scaled unevenly is refused because keys cannot hold that.
   Cubic-spline channels are sampled 60 times a second into straight
   runs, and the report says so. A channel that moves a node that is no
-  joint of a cooked skin, or morph weights, is left out and named.
+  joint of a cooked skin is left out and named (weights: §9.44).
 - **Playing** (`ludus::anim`). `Clips::load` reads a level's clips
   through a function the game gives it, and takes a clip only if its
   bytes hash to its name and it was cooked for a skin of that size. An
@@ -4078,6 +4078,111 @@ the pictures' verdicts; the script outside still expected 48 and is put right.)
 until the next cook. Placing a new piece from art not yet in the level is typed in
 the text, and drawn after a cook. One thing is chosen at a time. Setting down
 can miss a gap narrower than a grid cell.
+
+### 9.43 M5.2: characters, second pass (design)
+
+Shankar's pick, 2026-12-30. Three steps, in this order, each with a fixture worked by
+hand. None of them needs a new shader, a new device call or a change to a backend: a
+morph is worked out on the worker's CPU before the mesh is uploaded, and the other two
+are the game's own work on the joints it already sends (§9.17).
+
+1. **Morph targets** (§9.44): a face that smiles, a chest that breathes.
+2. **Inverse kinematics** (§9.45): a limb of two bones put where it should end, and feet
+   placed on the ground they stand on.
+3. **Ragdolls** (§9.46): a rig handed to the physics, and taken back.
+
+The alternative for morphs, adding targets up in a vertex shader, was not taken: it needs
+a storage buffer of deltas read by vertex number on every backend, and the iGPU's
+compiler is the one part of the road that keeps refusing things. The CPU's cost is one pass
+over the vertices a target moves, only in frames where a weight changed.
+
+### 9.44 M5.2, step 1: morph targets (as built)
+
+**The rule.** Each position is the mesh's plus, over the targets in their order, the
+weight times the target's change; each normal likewise. A position's part stays within a
+million metres and a normal's within 1,000. A pose moves the result, as it would the mesh.
+
+**In the scene.** Two records. `TARGETS_ASSET` (0x101c) names a blob of the title's store
+(`LUDUSMOR`): for each target the vertices it moves, rising, their changes and, if the
+mesh has normals, the normals' changes. `MORPH` (0x101d) names a geometry, its targets and how
+many weights follow; the weights come and are replaced as a pose's joints are (`DATA`,
+`ROWS`). A model, a skinned model or a batch names the morph where it would name the
+geometry. 128 targets a mesh, weights up to 16 either way, and 4,194,304 changed vertices
+over all morphs of a scene, counted before the first is added up. The mesh a morph makes is
+charged to the scene's grant beside the mesh it is made from.
+
+The worker adds the targets up once for each new set of weights and hands the renderer an
+ordinary mesh; with every weight at zero that is the mesh itself. So drawing, shadows, picking and
+bounds needed no change. The renderer sends a changed mesh to the device whole, triangles too.
+
+**Cooked.** glTF's targets with their position and normal; tangents are left out and named.
+Names are the mesh's `extras.targetNames` (Blender writes them). A model starts at its
+node's weights, or else its mesh's. An animation of weights is a clip (track path 3, one number
+a key) for each part of the mesh. Two nodes of one mesh share its targets, so if one animation
+weighs them in two ways the first is kept and the other named. A body's shape is that of the mesh with
+no target added.
+
+**In a game.** A model whose mesh has targets has a `Morph`: `weights`, and `weigh("smile",
+0.7)`. A `MorphAnimator` plays the level's clips on it, with the layers and fades of an
+`Animator`. A frame sends the weights that changed, four bytes each. A weight that is no number
+is drawn as none, one out of range as the nearest in range.
+
+**Checks.** By hand at three weights of one target and two of another, with normals, the mesh replaced
+under the morph, a pose above it (`fresco-3d`). The renderer's picture and shadow after each change against the
+reference and against a renderer that never saw another shape: no pixel differs from
+the second. A morphed and bent arm against the same arm changed by hand: 0 of 57,600 pixels
+differ; with one target left out, 648 and 117. The fixture is `make-face.py`.
+
+### 9.45 M5.2, step 2: limbs that reach, feet on the ground (as built)
+
+`ludus::limb`. **A reach** bends a limb of two bones. For bones u and l and an end d
+away (held between |u − l| and u + l), the middle joint goes (u² + d² − l²) / 2d along
+the way there and √(u² − that²) to the side a pole points to. The end keeps its turn or
+takes one given. Joints between the three stay on their bones. `Rig::reach` does it for
+a game's own ends: a hand on a rail.
+
+**A stance** is a component that names the hips and each leg's hip, knee and ankle, the sole's
+height under the ankle, and the way the knees point. Every step, after the clips and the bodies,
+a ray goes down past each ankle, half a metre either way of the level ground the pose
+was made for (`Physics::ray`, which a game may use too). The foot goes as high over what is
+found as the pose has it over level ground, leaning with it, so a foot lifted by a walk stays
+lifted. The hips sink or rise until the leg with the farthest to go is as long as the pose
+has it; the others bend. New ground is taken to over about a fifteenth of a second. A pose
+nobody renews is stood once, not again on top of itself, so standing sends nothing. A foot
+that finds no ground is left as posed.
+
+**Checks.** The 3-4-5 triangle, too far, too near; a limb of half-metre bones under turned
+hips, by hand in three reaches; a figure turned a quarter on a slope of 3 in 4; the yard's
+`walker` (`make-yard.py --walker`) across the ramp, where its ankles are within a millimetre of
+where the ramp's own equation puts them, and three hundred steps send its thirteen joints once.
+
+### 9.46 M5.2, step 3: ragdolls (as built)
+
+`ludus::Ragdoll` lists parts: a joint, where its capsule ends, how thick it is and how it bends
+(a ball to an angle, a hinge between two, or held to the world). `fall` makes a body for each,
+hung from the nearest listed joint above it, in the pose the rig is in and at a speed given, and
+returns `Limp` for the entity. Limits count from the way the skin rests. While a rig is limp its
+animator and stance leave it alone, the entity's own body is out of the world, and each
+step writes the parts' joints from the bodies. Bones keep their lengths: only a part that hangs from
+nothing is moved, the rest are turned. Taking `Limp` off, or the entity away, takes the bodies with it.
+
+Parts that are inside one another at the start (two thighs) never meet; all others do. A part
+slower than 2 cm a second for two seconds is at rest, and then nothing is sent. The rig's joints must
+be scaled evenly; a list that makes no sense is refused with nothing changed.
+
+**Checks.** A chain of three let go sideways hangs straight down from its hook, to 3 cm in 3 m; a
+hinge stops at an eighth of a turn; a fall ends on the floor, still, and leaves nothing in the world; crossed parts
+with no weight do not move; twelve lists refused; a limp rig taken down in
+any order (its entity, a body, the physics or the world first) leaves no body and does not panic. In the yard the ball rolled over the ramp fells the walker,
+and the action button stands it up where it was.
+
+**The whole of M5.2, 2026-12-30.** `ludus-m1-check.sh` 33 of 33, `ludus-m2-check.sh` 36 of 36, and
+`ludus-launch` on a FreeBSD guest in the cloud (an emulated processor, software Vulkan): 15 of 15, the
+walker's fall played there too. Morphs have been drawn on the host only, and none of it on a real GPU.
+
+**Left out.** Getting up is a jump to the next pose: no fade from the pose on the floor. No muscles: a
+limp rig does not try to hold a pose. The entity's `Transform` stays where the figure fell; a game that
+wants it to walk on from there reads `Limp::body`. Parts are listed in the game's code, not in the level.
 
 ## 10. Where it will not work
 
