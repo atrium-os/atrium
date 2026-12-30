@@ -716,9 +716,7 @@ flush_fail_sysctl(SYSCTL_HANDLER_ARGS)
 		return (err);
 	if (v != 1)
 		return (EINVAL);
-	mtx_lock(&sc->inv_mtx);
-	sc->inject |= RDNA2_INJECT_HUB_WEDGE;
-	mtx_unlock(&sc->inv_mtx);
+	atomic_set_int(&sc->inject, RDNA2_INJECT_HUB_WEDGE);
 	return (0);
 }
 

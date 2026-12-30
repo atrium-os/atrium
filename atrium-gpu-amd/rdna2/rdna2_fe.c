@@ -1168,7 +1168,7 @@ fe_q_inject_fail(struct rdna2_softc *sc)
 
 	mtx_lock(&sc->hq_mtx);
 	fail = (sc->inject & RDNA2_INJECT_QNEW_FAIL) != 0;
-	sc->inject &= ~RDNA2_INJECT_QNEW_FAIL;
+	atomic_clear_int(&sc->inject, RDNA2_INJECT_QNEW_FAIL);
 	mtx_unlock(&sc->hq_mtx);
 	if (fail)
 		device_printf(sc->dev, "fe: inject: this queue is not made\n");
