@@ -138,6 +138,16 @@ rdna2_trail_step(const char *what, uint32_t a, uint32_t b)
 		DELAY(MIN(trail_us, 20000));
 }
 
+/* The trail's first line is said when the module loads, before any device is touched, so its path can be checked first. */
+static void
+trail_load(void *arg __unused)
+{
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail", &rdna2_trail);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
+	RDNA2_STEP("load", rdna2_trail, trail_us);
+}
+SYSINIT(rdna2_trail_load, SI_SUB_KLD, SI_ORDER_ANY, trail_load, NULL);
+
 /*
  * Read and parse the discovery table through the MM_INDEX window of `regs`.
  * 0, or ENXIO when this is not a part the table describes.
@@ -844,6 +854,7 @@ rdna2_attach(device_t dev)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail", &rdna2_trail);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
+	RDNA2_STEP("attach", 0, 0);
 	if (rdna2_trail != 0)
 		device_printf(dev, "trail %d, %d us a step: TEST BEHAVIOUR\n",
 		    rdna2_trail, trail_us);
