@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 16 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 16 * newgame + 23 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1653,17 +1653,26 @@ POLICY
         # Artifex's own window has the keys again, and Ctrl+R runs.
         click 200 700
         # A press that reaches the compositor late is refused: ask again.
-        tries=0
-        while [ "$tries" -lt 5 ] && ! said | grep -q 'note=Some("Running dev'; do
-            tries=$((tries + 1))
-            ctrl 0x15
-            says 'ask=Some\("[^"]*"\)' 120 || true
-            still
-            click 1120 548
-            says 'note=Some\("(Running|Can.t Run)' 60 || true
-            says 'running=None' 60 || true
-        done
-        says 'lgame=Some\(false\)' 180 || true
+        runs() {
+            tries=0
+            while [ "$tries" -lt 5 ] && ! pgrep -x new-game >/dev/null; do
+                tries=$((tries + 1))
+                ctrl 0x15
+                says 'ask=Some\("[^"]*"\)' 120 || true
+                still
+                click 1120 548
+                says 'note=Some\("(Running|Can.t Run)' 60 || true
+                says 'running=None' 60 || true
+                # Artifex's word may still be of the Run before.
+                waited=0
+                while ! pgrep -x new-game >/dev/null && [ "$waited" -lt 30 ]; do
+                    sleep 1
+                    waited=$((waited + 1))
+                done
+            done
+            says 'lgame=Some\(false\)' 180 || true
+        }
+        runs
         check "Run in Artifex starts the game, which says it can be followed" "1 1 2" \
             "$(said | grep -c 'lgame=Some(false)' || true) $(pgrep -x new-game | wc -l | tr -d ' ') $(pgrep -x ludus-worker | wc -l | tr -d ' ')"
         # Run's output is put away, so that the panel has its height again.
@@ -1699,6 +1708,68 @@ POLICY
         says 'lgame=None' 60 || true
         check "with the game gone, Artifex says so and shows the level on" "1 1" \
             "$(said | grep -c 'lgame=None' || true) $(said | grep -c 'level=Some((5, false, Shown,' || true)"
+        # A new level (§9.52): its name as it is offered, and Enter. Then all
+        # of the art's one file, which no level has, and a cube out of it.
+        # The game's window may still go: a press on it is not Artifex's.
+        still
+        tries=0
+        while [ "$tries" -lt 3 ] && ! said | grep -q -E 'ladd=Some\(\("", [0-9]+, Some\(false\)'; do
+            tries=$((tries + 1))
+            click 318 70
+            says 'ladd=Some\(\("", [0-9]+, Some\(false\)' 30 || true
+        done
+        grep inject "$display/frescod.log" | tail -4
+        key 0x28
+        says 'ladd=Some\(\("2-new".* level=Some\(\(0, false, Shown, None, None, None\)\)$' 240 || true
+        made=$ws/work/levels/2-new.toml
+        pieces() { grep -c '^\[\[piece\]\]$' "$1" 2>/dev/null || true; }
+        check "a new level is made and shown with nothing in it, and has the first one's values" "1 0 1" \
+            "$(said | grep -c 'ladd=Some(("2-new".* level=Some((0, false, Shown, None, None, None))$' || true) $(pieces "$made") $(grep -c '^push = ' "$made" 2>/dev/null || true)"
+        click 200 112
+        says 'ladd=Some\(\("2-new", 0, None, Some\(3\)' 120 || true
+        click 150 149
+        says 'level=Some\(\(1, false, Shown, Some\("pieces"\), None, Some\("At [^"]*"\)\)\)$' 240 || true
+        still
+        click 150 177
+        says 'level=Some\(\(2, false, Shown, Some\("cube"\), None, Some\("At [^"]*"\)\)\)$' 120 || true
+        still
+        keep levelart
+        check "pieces taken from the art are cooked and shown before anything is saved" "1 0" \
+            "$(said | grep -c 'level=Some((2, false, Shown, Some("cube"), None, Some("At ' || true) $(pieces "$made")"
+        click 200 112
+        says 'ladd=Some\(\("2-new", 1, None, None' 60 || true
+        ctrl 0x04
+        says 'ladd=Some\(\("2-new", 2, ' 60 || true
+        ctrl 0x07
+        says 'ladd=Some\(\("2-new", 2, .* level=Some\(\(4, false, Shown, Some\("cube-2"\)' 60 || true
+        ctrl 0x16
+        waited=0
+        while [ "$(pieces "$made")" != 4 ] && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        still
+        keep levelnew
+        check "both chosen and copied as one, the four are saved" "cube cube-2 pieces pieces-2 1" "$(sed -n 's/^name = "\(.*\)"$/\1/p' "$made" | sort | tr '\n' ' ')$(said | grep -c 'ladd=Some(("2-new", 2, ' || true)"
+        # Back at the first, a copy of it, Run from there: the game begins
+        # in that one, which Artifex says by following it.
+        click 286 70
+        says 'ladd=Some\(\("", .* level=Some\(\(5, false, Shown,' 240 || true
+        click 254 70
+        says 'ladd=Some\(\("", [0-9]+, Some\(false\)' 60 || true
+        click 267 152
+        says 'ladd=Some\(\("", [0-9]+, Some\(true\)' 60 || true
+        click 298 112
+        says 'ladd=Some\(\("3-new", .* level=Some\(\(5, false, Shown,' 240 || true
+        click 200 700
+        runs
+        still
+        keep levelthird
+        check "a Run begins with the level on show, a copy of the first" "1 1 5" \
+            "$(said | grep -c 'ladd=Some(("3-new", .*lgame=Some(false)' || true) $(pgrep -x new-game | wc -l | tr -d ' ') $(pieces "$ws/work/levels/3-new.toml")"
+        check "the screens of the new levels were kept" 3 \
+            "$(ls "$output"/run/screen-levelart.png "$output"/run/screen-levelnew.png "$output"/run/screen-levelthird.png 2>/dev/null | wc -l | tr -d ' ')"
+        pkill -x new-game || true
         pkill -x artifex || true
         waited=0
         while pgrep -x 'ludus-worker|artifex' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do

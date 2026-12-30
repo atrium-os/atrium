@@ -685,7 +685,7 @@ fn panel_row_h() -> f32 {
 /// Where the Level view's panel goes at the foot of its list, and each
 /// entry of it that is in view: its number, and its place.
 pub fn level_panel(v: &crate::level::LevelView, area: Rect) -> (Rect, Vec<(usize, Rect)>) {
-    let button = if v.chosen().is_some() { em(48.0) } else { em(6.0) };
+    let button = if v.lead().is_some() { em(48.0) } else { em(6.0) };
     let rh = panel_row_h();
     let title = em(34.0);
     let whole = title + v.panel.len() as f32 * rh + button;
@@ -708,8 +708,13 @@ fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutab
     ctx.key(8910);
     let panel = ctx.push(Node::Rect { rect: at, fill: Color::TRANSPARENT, radius: 0.0 });
     ctx.add(Node::Rect { rect: Rect::new(at.x(), at.y(), at.w(), 1.0), fill: t.border_default(), radius: 0.0 });
-    let title = v.chosen.as_deref().unwrap_or("Nothing is chosen");
-    text(ctx, at.x() + em(16.0), at.y() + em(18.0), &fit(title, at.w() - em(32.0), type_size::SM), type_size::SM, Weight::Semibold, t.text_primary());
+    // Of several the rows are the last one's, which leads the others.
+    let title = match (v.leads(), v.chosen.len()) {
+        (None, _) => "Nothing is chosen".to_owned(),
+        (Some(name), 1) => name.to_owned(),
+        (Some(name), n) => format!("{n} chosen; the rows are of {name}"),
+    };
+    text(ctx, at.x() + em(16.0), at.y() + em(18.0), &fit(&title, at.w() - em(32.0), type_size::SM), type_size::SM, Weight::Semibold, t.text_primary());
     let fits = rows.len();
     for (i, r) in rows {
         let Some(entry) = v.panel.get(i) else { continue };
@@ -765,7 +770,7 @@ fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutab
             }
         }
     }
-    if let Some(c) = v.chosen() {
+    if let Some(c) = v.lead() {
         ctx.key(8905);
         Button::secondary(if v.at.is_empty() { "Show in level.toml" } else { "Show in its file" }).at(at.x() + em(16.0), at.y() + at.h() - em(42.0)).width(em(170.0))
             .on_click(plain(q, Act::LevelLine(c.name.clone()))).render(ctx);
@@ -794,6 +799,64 @@ fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutab
     ctx.pop();
 }
 
+/// The name and the beginning of a new level, `at` this place and as wide;
+/// how high it is.
+fn new_level(ctx: &mut Ctx, copy: bool, state: &pergola::Mutable<State>, field: &pergola::Mutable<pergola::text_edit::TextEdit>, q: &Queue, at: Rect) -> f32 {
+    use pergola::widgets::{Segmented, TextField};
+    let t = ctx.theme;
+    let (x, mut y, w) = (at.x(), at.y(), at.w());
+    let (enter, leave, make, name) = (q.clone(), q.clone(), q.clone(), field.clone());
+    ctx.key(8919);
+    TextField::new(field.clone()).key(8919).at(x, y).width(w - em(76.0)).autofocus(true)
+        .on_submit(move |text| push(&enter, Act::LevelMake(text.to_string())))
+        .on_escape(move || push(&leave, Act::LevelNew)).render(ctx);
+    ctx.key(8920);
+    Button::secondary("Make").active(true).at(x + w - em(68.0), y).width(em(68.0)).on_click(move || push(&make, Act::LevelMake(name.get_cloned().text().to_string()))).render(ctx);
+    y += em(42.0);
+    let which = q.clone();
+    ctx.key(8921);
+    Segmented::new(state.sibling(usize::from(copy)), ["Empty", "Copy of this one"]).at(x, y).width(w).height(em(28.0))
+        .on_change(move |to| push(&which, Act::LevelNewCopy(to == 1))).render(ctx);
+    y += em(36.0);
+    y += para(ctx, x, y + em(6.0), "Levels are played in the order of their names.", w, type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(12.0);
+    y - at.y()
+}
+
+/// What of the project's art can be placed, in the list's place.
+fn art_rows(ctx: &mut Ctx, art: &crate::level::Art, q: &Queue, at: Rect, fits: usize) {
+    let t = ctx.theme;
+    let said = match &art.error {
+        Some(e) => Some(e.as_str()),
+        None if !art.rows.is_empty() => None,
+        None if art.asking => Some("Looking for glTF files\u{2026}"),
+        None => Some("The project has no glTF files. Put a .gltf or .glb in its folder."),
+    };
+    if let Some(said) = said {
+        para(ctx, at.x() + em(16.0), at.y() + em(10.0), said, at.w() - em(32.0), type_size::SM, Weight::Regular, t.text_secondary(), 4);
+        return;
+    }
+    for (n, offer) in art.rows.iter().skip(art.top).take(fits).enumerate() {
+        ctx.key(20_000 + (art.top + n) as u64);
+        let r = Rect::new(at.x() + em(8.0), at.y() + n as f32 * em(28.0), at.w() - em(16.0), em(26.0));
+        let x = r.x() + em(8.0) + offer.depth as f32 * em(14.0);
+        let label = offer.node.as_deref().unwrap_or(&offer.file);
+        let glyph = if offer.node.is_some() { phosphor::CUBE } else { phosphor::STACK };
+        let (glyph, faint) = if offer.problem.is_some() { (phosphor::WARNING, t.text_tertiary()) } else { (glyph, t.text_primary()) };
+        if offer.problem.is_none() {
+            row(ctx, r, false, t, q, Act::LevelPiece(offer.file.clone(), offer.node.clone()));
+        } else {
+            ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::SM });
+        }
+        icon(ctx, x, r.y() + em(13.0), glyph, 14.0, t.text_secondary());
+        let label = match &offer.problem {
+            Some(why) => format!("{label}: {why}"),
+            None => label.to_owned(),
+        };
+        text(ctx, x + em(22.0), r.y() + em(13.0), &fit(&label, r.x() + r.w() - x - em(26.0), type_size::SM), type_size::SM, Weight::Regular, faint);
+        ctx.pop();
+    }
+}
+
 /// The Level view: what `level.toml` has on the left with its panel below,
 /// and the level's picture on the right, which the
 /// system's scene worker draws. `covered`: something of Artifex's own is
@@ -807,10 +870,10 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
     ctx.add(Node::Rect { rect: Rect::new(x0, y0, lw, area.h()), fill: t.bg_surface(), radius: 0.0 });
     ctx.add(Node::Rect { rect: Rect::new(x0 + lw - 1.0, y0, 1.0, area.h()), fill: t.border_default(), radius: 0.0 });
     text(ctx, x0 + em(16.0), y0 + em(26.0), "Level", type_size::MD, Weight::Semibold, t.text_primary());
+    // Which of the project's levels it is, between the ways to its
+    // neighbours, and to a new one.
+    let mut x = x0 + lw - em(16.0) - em(28.0);
     if !v.further.is_empty() {
-        // Which of the project's levels it is, between the ways to its
-        // neighbours.
-        let mut x = x0 + lw - em(16.0) - em(28.0);
         for (key, label, glyph, to) in [(8916, "Next level", phosphor::CARET_RIGHT, v.beside()[1]), (8915, "Level before", phosphor::CARET_LEFT, v.beside()[0])] {
             if let Some(to) = to {
                 ctx.key(key);
@@ -819,37 +882,59 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
             x -= em(32.0);
         }
         let name = if v.at.is_empty() { "first" } else { &v.at };
-        text(ctx, x0 + em(64.0), y0 + em(26.0), &fit(name, x + em(28.0) - x0 - em(64.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
+        text(ctx, x0 + em(64.0), y0 + em(26.0), &fit(name, x - x0 - em(68.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
     }
+    ctx.key(8917);
+    Button::ghost("New level").compact().icon(phosphor::PLUS).tooltip("New level").active(v.naming.is_some()).at(x, y0 + em(14.0)).width(em(28.0)).on_click(plain(q, Act::LevelNew)).render(ctx);
     let mut y = y0 + em(52.0);
+    if let Some(copy) = v.naming {
+        y += new_level(ctx, copy, state, field, q, Rect::new(x0 + em(16.0), y, lw - em(32.0), 0.0));
+    }
     if let Some(e) = &v.error {
         icon(ctx, x0 + em(16.0), y + em(8.0), phosphor::WARNING, 14.0, t.warning_fg());
         y += para(ctx, x0 + em(36.0), y + em(8.0), e, lw - em(52.0), type_size::SM, Weight::Regular, t.text_primary(), 6) + em(8.0);
     }
+    let mut foot = level_panel(v, area).0.h();
     if v.unsaved {
-        y += para(ctx, x0 + em(16.0), y + em(8.0), &format!("{} has changes that aren't saved. Ctrl+S saves them.", v.file()),
-                  lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(8.0);
+        // Under the list, whose rows stay where they are when it comes.
+        foot += em(40.0);
+        para(ctx, x0 + em(16.0), y1 - foot + em(12.0), &format!("{} has changes that aren't saved. Ctrl+S saves them.", v.file()),
+             lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2);
     }
-
-    let foot = level_panel(v, area).0.h();
     level_said(ctx, v, state, field, q, area);
+
+    if v.error.is_none() || v.art.is_some() {
+        ctx.key(8918);
+        let label = if v.art.is_some() { "Back to the list" } else { "Add a piece" };
+        Button::secondary(label).active(v.art.is_some()).at(x0 + em(16.0), y).width(lw - em(32.0)).on_click(plain(q, Act::LevelArt)).render(ctx);
+        y += em(40.0);
+    }
 
     // The list, which the wheel scrolls.
     let room = (y1 - foot - y - em(4.0)).max(0.0);
     let fits = (room / em(28.0)).floor() as usize;
     ctx.key(8900);
     let list = ctx.push(Node::Rect { rect: Rect::new(x0, y, lw - 1.0, room), fill: Color::TRANSPARENT, radius: 0.0 });
-    if v.things.is_empty() && v.error.is_none() {
-        para(ctx, x0 + em(16.0), y + em(10.0), &format!("No pieces yet. A [[piece]] in {} places a node of a glTF file.", v.file()),
+    if let Some(art) = &v.art {
+        art_rows(ctx, art, q, Rect::new(x0, y, lw - 1.0, room), fits);
+    } else if v.things.is_empty() && v.error.is_none() {
+        para(ctx, x0 + em(16.0), y + em(10.0), "Nothing stands in it yet. Add a piece from the project's glTF files, or a light below.",
              lw - em(32.0), type_size::SM, Weight::Regular, t.text_secondary(), 3);
     }
-    for (i, thing) in v.things.iter().enumerate().skip(v.top).take(fits) {
+    for (i, thing) in v.things.iter().enumerate().skip(v.top).take(if v.art.is_some() { 0 } else { fits }) {
         ctx.key(9000 + i as u64);
         let r = Rect::new(x0 + em(8.0), y + (i - v.top) as f32 * em(28.0), lw - em(16.0), em(26.0));
-        let chosen = v.chosen.as_deref() == Some(thing.name.as_str());
-        row(ctx, r, chosen, t, q, Act::LevelChoose((!chosen).then(|| thing.name.clone())));
+        let chosen = v.chosen.contains(&thing.name);
+        let alone = chosen && v.chosen.len() == 1;
+        row(ctx, r, chosen, t, q, Act::LevelChoose((!alone).then(|| thing.name.clone())));
         icon(ctx, r.x() + em(8.0), r.y() + em(13.0), if thing.light { phosphor::SUN } else { phosphor::CUBE }, 14.0, t.text_secondary());
-        text(ctx, r.x() + em(30.0), r.y() + em(13.0), &fit(&thing.name, r.w() - em(38.0), type_size::SM), type_size::SM, Weight::Regular, t.text_primary());
+        text(ctx, r.x() + em(30.0), r.y() + em(13.0), &fit(&thing.name, r.w() - em(66.0), type_size::SM), type_size::SM, Weight::Regular, t.text_primary());
+        if !(v.chosen.is_empty() || alone) {
+            // Once one is chosen, each other can join it.
+            ctx.key(12_000 + i as u64);
+            let (label, glyph) = if chosen { ("Let go of this one", phosphor::CHECK) } else { ("Choose this one too", phosphor::PLUS) };
+            Button::ghost(label).compact().icon(glyph).tooltip(label).at(r.x() + r.w() - em(28.0), r.y() + em(1.0)).width(em(26.0)).on_click(plain(q, Act::LevelAlso(thing.name.clone()))).render(ctx);
+        }
         ctx.pop();
     }
     let st = state.clone();
@@ -857,8 +942,12 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
         let pergola::interaction::ScrollKind::Wheel { dy, .. } = input.kind else { return };
         let mut s = st.get_cloned();
         if let Some(v) = s.level.as_mut() {
-            let most = v.things.len().saturating_sub(fits) as isize;
-            v.top = (v.top as isize + (dy / em(28.0)).round() as isize).clamp(0, most) as usize;
+            let (top, len) = match &mut v.art {
+                Some(art) => (&mut art.top, art.rows.len()),
+                None => (&mut v.top, v.things.len()),
+            };
+            let most = len.saturating_sub(fits) as isize;
+            *top = (*top as isize + (dy / em(28.0)).round() as isize).clamp(0, most) as usize;
         }
         st.set(s);
     });
@@ -869,7 +958,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
     let mid = y0 + (p.y() - y0) / 2.0;
     let mut x = p.x() + em(10.0);
     for (key, label, w, a) in [(8901, "Whole level", 104.0, Act::LevelFrame), (8902, "Level's view", 104.0, Act::LevelHome), (8903, "Cook again", 104.0, Act::LevelReload)] {
-        let label = if key == 8901 && v.chosen.is_some() { "Look at it" } else { label };
+        let label = if key == 8901 && !v.chosen.is_empty() { "Look at it" } else { label };
         ctx.key(key);
         Button::secondary(label).at(x, mid - em(16.0)).width(em(w)).on_click(plain(q, a)).render(ctx);
         x += em(w) + em(8.0);
@@ -906,7 +995,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
             x += em(32.0);
         }
     }
-    let hint = if v.game == Some(true) { "The running game's things, where they are now." } else { "Drag it or a handle; Ctrl: no steps. Right drag turns the view." };
+    let hint = if v.game == Some(true) { "The running game's things, where they are now." } else { "Drag it or a handle; Ctrl: no steps. Shift chooses more. Right drag turns the view." };
     let say = if v.cooking { "Cooking the level\u{2026}" } else { hint };
     text(ctx, x + em(8.0), mid, &fit(say, (p.x() + p.w() - x - em(20.0)).max(0.0), type_size::XS), type_size::XS, Weight::Regular, t.text_tertiary());
     ctx.add(Node::Rect { rect: Rect::new(p.x(), p.y() - 1.0, p.w(), 1.0), fill: t.border_default(), radius: 0.0 });

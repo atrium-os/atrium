@@ -7,11 +7,13 @@ use std::ops::Range;
 use toml_edit::{ImDocument, Item, Table, TableLike};
 
 use crate::set::{difference, literal, one, prune, read, set, written, Of};
-use crate::{edited, place, refuse, Edit, Error, Level, Placing, Value};
+use crate::{array, edited, place, refuse, Edit, Error, Level, Placing, Value};
 
 /// What a level can be given.
 #[derive(Clone, Debug, PartialEq)]
 pub enum New<'a> {
+    /// A node of a glTF file of the project, or all of the file.
+    Piece { name: &'a str, file: &'a str, node: Option<&'a str>, at: [f32; 3] },
     /// A lamp that shines every way, of a room's strength.
     Light { name: &'a str, at: [f32; 3] },
     /// The cone of the light of that name: it shines down.
@@ -121,17 +123,24 @@ pub fn add(text: &str, new: &New<'_>) -> Result<Vec<Edit>, Error> {
     let row = |of: &[f32; 3]| literal(&Value::Numbers(of.iter().map(|x| short(*x)).collect()));
     let mut out = text.to_owned();
     match new {
-        New::Light { name, at } => {
+        New::Piece { name, at, .. } | New::Light { name, at } => {
             if level.placing(name).is_some() {
                 return refuse(format!("another piece or light is named \"{name}\""));
             }
-            let keys = [
-                ("name", literal(&Value::Text((*name).into()))?),
-                ("at", row(at)?),
-                ("power", "[300, 300, 300]".to_owned()),
-                ("range", "10".to_owned()),
-            ];
-            let keys = keys.map(|(key, value)| format!("{key} = {value}"));
+            let text_of = |said: &str| literal(&Value::Text(said.into()));
+            let mut keys = vec![("name", text_of(name)?)];
+            let kind = if let New::Piece { file, node, .. } = new {
+                keys.push(("file", text_of(file)?));
+                if let Some(node) = node {
+                    keys.push(("node", text_of(node)?));
+                }
+                keys.push(("at", row(at)?));
+                "piece"
+            } else {
+                keys.extend([("at", row(at)?), ("power", "[300, 300, 300]".to_owned()), ("range", "10".to_owned())]);
+                "light"
+            };
+            let keys: Vec<String> = keys.into_iter().map(|(key, value)| format!("{key} = {value}")).collect();
             let made = read(&keys.join("\n"))?;
             let last = |kind: &str| match root.get(kind)? {
                 Item::ArrayOfTables(all) => all.iter().last().map(Found::Headed),
@@ -141,20 +150,22 @@ pub fn add(text: &str, new: &New<'_>) -> Result<Vec<Edit>, Error> {
                 }
                 _ => None,
             };
-            match (last("light"), last("piece")) {
+            let block = || format!("[[{kind}]]{end}{}", keys.join(end));
+            // After the last of its kind, or a first light after the pieces.
+            match (last(kind), last("piece").filter(|_| kind == "light")) {
                 (Some(Found::Inline(one)), _) => {
                     let at = one.span().ok_or_else(odd)?.end;
                     out.insert_str(at, &format!(", {{ {} }}", keys.join(", ")));
                 }
                 // `light = []`, which no header may follow.
-                (None, _) if root.contains_key("light") => return Err(odd()),
+                (None, _) if root.contains_key(kind) => return Err(odd()),
                 (Some(near), _) | (None, Some(near @ Found::Headed(_))) => {
                     let whole = near.whole().ok_or_else(odd)?;
-                    after_block(&mut out, text, &whole, &format!("[[light]]{end}{}", keys.join(end)));
+                    after_block(&mut out, text, &whole, &block());
                 }
-                _ => at_end(&mut out, &format!("[[light]]{end}{}", keys.join(end))),
+                _ => at_end(&mut out, &block()),
             }
-            let all = wanted.entry("light").or_insert_with(|| toml::Value::Array(Vec::new()));
+            let all = wanted.entry(kind).or_insert_with(|| toml::Value::Array(Vec::new()));
             all.as_array_mut().ok_or_else(odd)?.push(toml::Value::Table(made));
         }
         New::Spot(name) => {
@@ -211,6 +222,34 @@ pub fn add(text: &str, new: &New<'_>) -> Result<Vec<Edit>, Error> {
         }
     }
     held(&out, wanted, odd).map(|out| difference(text, &out))
+}
+
+/// The edits of `text` that do `step` for each of `all` in turn, every one
+/// on what the last left, as one change of it: all of them, or none and why.
+pub fn each<T>(text: &str, all: impl IntoIterator<Item = T>, mut step: impl FnMut(&str, T) -> Result<Vec<Edit>, Error>) -> Result<Vec<Edit>, Error> {
+    let mut out = text.to_owned();
+    for one in all {
+        out = edited(&out, &step(&out, one)?)?;
+    }
+    Ok(difference(text, &out))
+}
+
+/// The value a game's menu calls a level by, which each says for itself.
+const TITLE: &str = "title";
+
+/// The text of a new level of the game `like` is of: its sky, its sun and
+/// its values, which the game's rules read, and nothing standing in it.
+pub fn fresh(like: &Level) -> Result<String, Error> {
+    let mut out = format!("format = {}\nsky = {}\n", like.format, array(like.sky));
+    if let Some(sun) = &like.sun {
+        out += &format!("\n[sun]\nfrom = {}\nirradiance = {}\n", array(sun.from), array(sun.irradiance));
+    }
+    let values = like.values.iter().filter(|(name, _)| *name != TITLE);
+    for (i, (name, value)) in values.enumerate() {
+        out += &format!("{}{} = {}\n", if i == 0 { "\n[values]\n" } else { "" }, written(name), literal(value)?);
+    }
+    Level::parse(&out)?;
+    Ok(out)
 }
 
 /// `out`, if it is a level and says what is `wanted`.
@@ -453,6 +492,17 @@ mod tests {
             let bare = edited(&spot, &set(&spot, Of::Named("new lamp"), &[(&["spot"], None)]).unwrap()).unwrap();
             assert_eq!(bare.trim_end(), out.trim_end());
 
+            for node in [Some("tall \"box\""), None] {
+                let piece = New::Piece { name: "new crate", file: "art/more.glb", node, at: [0.25, 0.0, -3.00004] };
+                let out = given(text, &piece);
+                let after = Level::parse(&out).unwrap();
+                let new = after.pieces.last().unwrap();
+                assert_eq!((new.name.as_str(), new.file.as_str(), new.node.as_deref(), new.at), ("new crate", "art/more.glb", node, [0.25, 0.0, -3.0]), "{out}");
+                assert_eq!((&after.pieces[..level.pieces.len()], &after.lights, &after.values), (&*level.pieces, &level.lights, &level.values));
+                let gone = edited(&out, &remove(&out, Of::Named("new crate")).unwrap()).unwrap();
+                assert_eq!(gone.trim_end(), text.trim_end());
+            }
+
             let out = given(text, &New::Value("jump \"height\"", Value::Numbers(vec![1.0, 2.5])));
             assert_eq!(Level::parse(&out).unwrap().values.get("jump \"height\""), Some(&Value::Numbers(vec![1.0, 2.5])), "{out}");
         }
@@ -467,11 +517,46 @@ mod tests {
             // Before the first piece, whose comment stays its own.
             assert!(out.find("[view]") < out.find("[[piece]]").or(Some(usize::MAX)), "{out}");
         }
+        // A level with nothing in it begins as the one before does.
+        for text in [TEMPLATE, YARD, INLINE, "format = 1\n[values]\ntitle = \"One\"\n\"jump height\" = [1, 2.5]\n"] {
+            let level = Level::parse(text).unwrap();
+            let new = Level::parse(&fresh(&level).unwrap()).unwrap();
+            assert!(new.pieces.is_empty() && new.lights.is_empty() && new.view.is_none() && !new.values.contains_key("title"));
+            assert_eq!((new.sky, &new.sun), (level.sky, &level.sun));
+            assert!(level.values.iter().all(|(name, value)| name == "title" || new.values.get(name) == Some(value)), "{new:?}");
+        }
         // A light that has a cone written by dotted keys or by a table.
         for spot in ["spot.towards = [0, -1, 0]\nspot.cone = [1, 2]\n", "[light.spot]\ntowards = [0, -1, 0]\ncone = [1, 2]\n"] {
             let bare = "format = 1\n[[light]]\nname = \"l\"\nat = [0, 0, 0]\npower = [1, 1, 1]\nrange = 2\n";
             let text = format!("{bare}{spot}");
             assert_eq!(edited(&text, &set(&text, Of::Named("l"), &[(&["spot"], None)]).unwrap()).unwrap(), bare);
+        }
+    }
+
+    #[test]
+    fn many_are_changed_as_one_and_all_or_none() {
+        for text in [TEMPLATE, YARD, TABLES, INLINE] {
+            let level = Level::parse(text).unwrap();
+            let all = names(&level);
+            let to = |i: usize| at(i as f32);
+            let copied = each(text, all.iter().enumerate(), |text, (i, name)| copy(text, name, &format!("{name} too"), &to(i))).unwrap();
+            assert_eq!(copied.len(), 1, "one step to undo");
+            let out = edited(text, &copied).unwrap();
+            let after = Level::parse(&out).unwrap();
+            assert_eq!(names(&after).len(), 2 * all.len());
+            assert!(all.iter().enumerate().all(|(i, name)| after.placing(&format!("{name} too")).unwrap().at == to(i).at));
+            let back = each(&out, &all, |text, name| remove(text, Of::Named(&format!("{name} too")))).unwrap();
+            assert_eq!(edited(&out, &back).unwrap().trim_end(), text.trim_end());
+            // One that cannot be leaves them all.
+            let bad = [all[0], "nobody"];
+            assert!(each(text, bad, |text, name| remove(text, Of::Named(name))).is_err());
+            // Placed all at once, each is where it is placed alone.
+            let places: Vec<_> = all.iter().enumerate().map(|(i, name)| (*name, to(i))).collect();
+            let together = edited(text, &crate::place_all(text, &places).unwrap()).unwrap();
+            let one_by_one = each(text, &places, |text, (name, to)| place(text, name, to)).unwrap();
+            assert_eq!(together, edited(text, &one_by_one).unwrap());
+            assert!(crate::place_all(text, &[places[0], ("nobody", at(0.0))]).is_err());
+            assert!(crate::place_all(text, &[places[0], (all[0], at(9.0))]).is_err(), "one thing is in one place");
         }
     }
 

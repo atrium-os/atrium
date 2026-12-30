@@ -353,6 +353,8 @@ list changes the rest: body, materials, lights, sky and the game's values (§9.4
 and set down there, and lights and values added (§9.42).
 While the project's game runs, started by Artifex's Run, a changed value is
 sent to it at once, and Follow the game shows its things where they are (§9.41).
+New levels are made there, pieces are placed from the project's art, several things are changed at once, and a
+Run begins with the level on show (§9.52).
 
 ### 3.6 Debugging in Artifex after the redesign, and inspecting an app's UI (Shankar, 2026-11-25)
 

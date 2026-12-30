@@ -1,10 +1,10 @@
 //! A cooked level, out of a workspace and into the editor's own folder.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use ludus::prelude::*;
@@ -73,6 +73,12 @@ pub struct Folder {
     path: PathBuf,
 }
 
+/// Gives `file`'s group the bits `more` beside what its mode has.
+fn shared(file: &File, more: u32) -> std::io::Result<()> {
+    let mode = file.metadata()?.permissions().mode();
+    file.set_permissions(Permissions::from_mode(mode | more))
+}
+
 impl Folder {
     /// The folder `names`, one in the other, beneath `root`, which is the
     /// system's to choose and may be reached by links.
@@ -99,12 +105,50 @@ impl Folder {
         let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: `dir` is an open descriptor and `c` a C string, and both
         // outlive the call.
-        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), c.as_ptr(), flags) };
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), c.as_ptr(), flags, 0o666) };
         if fd < 0 {
             return Err(say(&std::io::Error::last_os_error()));
         }
         // SAFETY: openat just made this descriptor, and nothing else has it.
         Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// The folder `name` in this one, made if there is none, for the
+    /// workspace's group to write in as in every folder of its own.
+    pub fn make(&self, name: &str) -> Result<Self, String> {
+        let say = |e: &dyn std::fmt::Display| format!("{}: {e}", self.path.join(name).display());
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(say(&"not a name in a folder"));
+        }
+        let c = std::ffi::CString::new(name).map_err(|e| say(&e))?;
+        // SAFETY: `dir` is an open descriptor and `c` a C string, and both
+        // outlive the call.
+        if unsafe { libc::mkdirat(self.dir.as_raw_fd(), c.as_ptr(), 0o777) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != ErrorKind::AlreadyExists {
+                return Err(say(&e));
+            }
+            return self.folder(name);
+        }
+        let made = self.folder(name)?;
+        shared(&made.dir, 0o070).map_err(|e| say(&e))?;
+        Ok(made)
+    }
+
+    /// Write `bytes` to the file `name` in it, which is not there yet: what
+    /// is, a link as well, is left as it is and refused. The workspace's
+    /// group may write it, too.
+    pub fn write_new(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let mut file = self.at(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+        file.write_all(bytes).and_then(|()| shared(&file, 0o060)).map_err(|e| {
+            // By its name: whoever else has the folder may have put another
+            // there meanwhile, which was theirs to lose.
+            if let Ok(c) = std::ffi::CString::new(name) {
+                // SAFETY: as in `at`; the file is the one just made.
+                unsafe { libc::unlinkat(self.dir.as_raw_fd(), c.as_ptr(), 0) };
+            }
+            format!("{}: {e}", self.path.join(name).display())
+        })
     }
 
     /// The bytes of the plain file `name` in it, at most `limit`. Nothing

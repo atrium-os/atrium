@@ -12,7 +12,7 @@ use std::time::Duration;
 use fresco_3d::Assets;
 use ludus::prelude::*;
 use ludus::Index;
-use ludus_edit::{Did, Editor, Folder, Taken, Tool, Which};
+use ludus_edit::{Bounds, Did, Editor, Folder, Taken, Tool, Which};
 use ludus_level::{edited, place, Level, Placing};
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
@@ -175,7 +175,7 @@ fn a_click_chooses_the_piece_under_it_and_its_marks_leave_no_trace() {
         // The floor by a corner where nothing stands on it.
         let point = if name == "floor" { Vec3::new(-2.5, 0.0, 2.0) } else { at.centre() };
         let place = seen(&editor, point);
-        assert_eq!(editor.act(&[button(1, place, true, 0), button(1, place, false, 0)]).unwrap(), [Did::Chose(Some(name.into()))]);
+        assert_eq!(editor.act(&[button(1, place, true, 0), button(1, place, false, 0)]).unwrap(), [Did::Chose(vec![name.into()])]);
         assert_eq!(editor.chosen(), Some(name));
         editor.settle().unwrap();
         // The marks glow at the box's corner nearest the eye.
@@ -198,7 +198,7 @@ fn a_click_chooses_the_piece_under_it_and_its_marks_leave_no_trace() {
     // A point outside the picture says nothing.
     assert_eq!(editor.act(&[button(1, Vec2::new(-5.0, 3.0), true, 0)]).unwrap(), []);
     assert_eq!(editor.chosen(), Some("floor"));
-    assert_eq!(editor.act(&[button(1, Vec2::new(1.0, 1.0), true, 0)]).unwrap(), [Did::Chose(None)]);
+    assert_eq!(editor.act(&[button(1, Vec2::new(1.0, 1.0), true, 0)]).unwrap(), [Did::Chose(vec![])]);
     editor.settle().unwrap();
     assert_eq!(differ(&plain, &shown.now()), 0);
     // By name, as the list does it, and let go by Escape.
@@ -206,7 +206,7 @@ fn a_click_chooses_the_piece_under_it_and_its_marks_leave_no_trace() {
     editor.settle().unwrap();
     let marked = differ(&plain, &shown.now());
     assert!((20..5000).contains(&marked), "{marked} pixels");
-    assert_eq!(editor.act(&[key(0x29)]).unwrap(), [Did::Chose(None)]);
+    assert_eq!(editor.act(&[key(0x29)]).unwrap(), [Did::Chose(vec![])]);
     editor.choose(Some("no such piece")).unwrap();
     editor.settle().unwrap();
     assert_eq!((editor.chosen(), differ(&plain, &shown.now())), (None, 0));
@@ -386,7 +386,8 @@ fn a_thing_dragged_is_drawn_where_its_level_cooked_again_has_it_and_undone_is_as
 
         editor.act(&held).unwrap();
         let did = editor.act(&[button(1, to, false, 0)]).unwrap();
-        let [Did::Placed(who, placed)] = did.as_slice() else { panic!("{name}: {did:?}") };
+        let [Did::Placed(all)] = did.as_slice() else { panic!("{name}: {did:?}") };
+        let [(who, placed)] = all.as_slice() else { panic!("{name}: {all:?}") };
         assert_eq!(who, name);
         if let Some(want) = want {
             assert_eq!(*placed, want, "{name}");
@@ -623,10 +624,10 @@ fn what_is_new_or_gone_in_a_level_is_shown_as_its_cook_shows_it_and_undone_is_as
     // A click finds a copy by its own name, and what is away not at all.
     editor.arrange(&Level::parse(&copied).unwrap()).unwrap();
     let at = seen(&editor, Vec3::new(1.5, 0.5, 2.0));
-    assert_eq!(editor.act(&[button(1, at, true, 0), button(1, at, false, 0)]).unwrap(), [Did::Chose(Some("crate-a-2".into()))]);
+    assert_eq!(editor.act(&[button(1, at, true, 0), button(1, at, false, 0)]).unwrap(), [Did::Chose(vec!["crate-a-2".into()])]);
     editor.arrange(&level).unwrap();
     let hit = editor.act(&[button(1, at, true, 0), button(1, at, false, 0)]).unwrap();
-    assert_eq!(hit, [Did::Chose(Some("floor".into()))]);
+    assert_eq!(hit, [Did::Chose(vec!["floor".into()])]);
     // A piece of a file that was never cooked waits for a cook.
     let other = text.replace("node = \"ball\"", "node = \"cone\"").replace("name = \"ball\"", "name = \"new\"");
     editor.arrange(&Level::parse(&other).unwrap()).unwrap();
@@ -646,11 +647,12 @@ fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_
     let on = Vec3::new(2.75, 1.25, 0.55);
     let (from, to) = (seen(&editor, on), seen(&editor, on + Vec3::new(-2.0, 0.0, 1.0)));
     let drag = |from: Vec2, to: Vec2| [button(1, from, true, 0), Heard::Pointer { x: to.x, y: to.y }, button(1, to, false, 0)];
-    assert_eq!(editor.act(&drag(from, to)).unwrap(), [Did::Chose(Some("crate-b".into()))]);
+    assert_eq!(editor.act(&drag(from, to)).unwrap(), [Did::Chose(vec!["crate-b".into()])]);
     let moved = Placing { at: [1.0, 1.5, 1.0], ..stands("crate-b") };
     // The point under the pointer is on the crate, wherever on it.
     let did = editor.act(&drag(from, to)).unwrap();
-    let [Did::Placed(who, at)] = did.as_slice() else { panic!("{did:?}") };
+    let [Did::Placed(all)] = did.as_slice() else { panic!("{did:?}") };
+    let [(who, at)] = all.as_slice() else { panic!("{all:?}") };
     assert!(who == "crate-b" && at.at[1] == moved.at[1] && Vec3::from(at.at).distance(moved.at.into()) < 0.4, "{at:?}");
     assert!(at.at[0] % 0.25 == 0.0 && at.at[2] % 0.25 == 0.0, "{at:?}");
     // A click on it moves nothing, and with another tool neither does a drag.
@@ -664,13 +666,13 @@ fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_
     editor.arrange(&level).unwrap();
     let end = key(0x4d);
     editor.choose(Some("ball")).unwrap();
-    assert_eq!(editor.act(&[end]).unwrap(), [Did::Placed("ball".into(), Placing { at: [0.0, 0.5, 0.0], ..stands("ball") })]);
+    assert_eq!(editor.act(&[end]).unwrap(), [Did::Placed(vec![("ball".into(), Placing { at: [0.0, 0.5, 0.0], ..stands("ball") })])]);
     assert_eq!(editor.placing("ball").unwrap().at, [0.0, 0.5, 0.0]);
     editor.choose(Some("crate-b")).unwrap();
     let mut up = level.clone();
     up.pieces.iter_mut().find(|p| p.name == "crate-b").unwrap().at[1] = 4.0;
     editor.arrange(&up).unwrap();
-    assert_eq!(editor.act(&[end]).unwrap(), [Did::Placed("crate-b".into(), stands("crate-b"))]);
+    assert_eq!(editor.act(&[end]).unwrap(), [Did::Placed(vec![("crate-b".into(), stands("crate-b"))])]);
     for (name, says) in [("floor", "nothing below"), ("lamp", "nothing to stand on")] {
         editor.choose(Some(name)).unwrap();
         assert!(matches!(editor.act(&[end]).unwrap().as_slice(), [Did::Not(why)] if why.contains(says)), "{name}");
@@ -679,7 +681,7 @@ fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_
     let ctrl_d = Heard::Key { usage: 0x07, pressed: true, repeat: false, modifiers: 1 };
     editor.arrange(&level).unwrap();
     editor.choose(Some("crate-a")).unwrap();
-    assert_eq!(editor.act(&[ctrl_d]).unwrap(), [Did::Copy("crate-a".into(), Placing { at: [4.0, 0.5, 0.0], ..stands("crate-a") })]);
+    assert_eq!(editor.act(&[ctrl_d]).unwrap(), [Did::Copy(vec![("crate-a".into(), Placing { at: [4.0, 0.5, 0.0], ..stands("crate-a") })])]);
     // A key held down does it once.
     let held = |usage, modifiers| Heard::Key { usage, pressed: true, repeat: true, modifiers };
     assert_eq!(editor.act(&[held(0x07, 1), held(0x4d, 0), held(0x4c, 0), held(0x1d, 1)]).unwrap(), [Did::Undo]);
@@ -688,10 +690,10 @@ fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_
     (second.name, second.at) = ("x".into(), [4.0, 0.5, 0.0]);
     two.pieces.push(second);
     editor.arrange(&two).unwrap();
-    assert_eq!(editor.ask(Ask::Copy).unwrap(), Some(Did::Copy("crate-a".into(), Placing { at: [5.0, 0.5, 0.0], ..stands("crate-a") })));
-    assert_eq!(editor.act(&[key(0x4c)]).unwrap(), [Did::Remove("crate-a".into())]);
+    assert_eq!(editor.ask(Ask::Copy).unwrap(), Some(Did::Copy(vec![("crate-a".into(), Placing { at: [5.0, 0.5, 0.0], ..stands("crate-a") })])));
+    assert_eq!(editor.act(&[key(0x4c)]).unwrap(), [Did::Remove(vec!["crate-a".into()])]);
     editor.choose(Some("lamp")).unwrap();
-    assert_eq!(editor.ask(Ask::Copy).unwrap(), Some(Did::Copy("lamp".into(), Placing { at: [0.0, 1.5, 2.0], ..stands("lamp") })));
+    assert_eq!(editor.ask(Ask::Copy).unwrap(), Some(Did::Copy(vec![("lamp".into(), Placing { at: [0.0, 1.5, 2.0], ..stands("lamp") })])));
     editor.choose(None).unwrap();
     assert_eq!(editor.act(&[ctrl_d, key(0x4c), end]).unwrap(), []);
     // A light over what is looked at; and the view of it, as a level's.
@@ -712,6 +714,191 @@ fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_
     // While a game is followed it alone moves things.
     editor.follow(Some(Vec::new())).unwrap();
     assert!(matches!(editor.ask(Ask::Down).unwrap(), Some(Did::Not(_))));
+    editor.quit().unwrap();
+}
+
+#[test]
+fn several_are_chosen_moved_turned_sized_copied_set_down_and_removed_as_one() {
+    use ludus_edit::Ask;
+    const SHIFT: u8 = 0x02;
+    let text = furnished();
+    let level = Level::parse(&text).unwrap();
+    let (_dir, mut editor, shown) = open_text("several", &text);
+    let plain = shown.now();
+    let stands = |name: &str| level.placing(name).unwrap();
+    let names = |all: &[&str]| all.iter().map(|name| (*name).to_owned()).collect::<Vec<String>>();
+    let middle = |editor: &Editor, name: &str| seen(editor, editor.bounds(name).unwrap().centre());
+    let click = |at: Vec2, modifiers| [button(1, at, true, modifiers), button(1, at, false, modifiers)];
+
+    // With Shift a press adds one, or takes it back out; on nothing it
+    // changes nothing.
+    let (ball, tipped) = (middle(&editor, "ball"), middle(&editor, "crate-c"));
+    assert_eq!(editor.act(&click(ball, 0)).unwrap(), [Did::Chose(names(&["ball"]))]);
+    assert_eq!(editor.act(&click(tipped, SHIFT)).unwrap(), [Did::Chose(names(&["ball", "crate-c"]))]);
+    assert_eq!(editor.act(&click(Vec2::ONE, SHIFT)).unwrap(), []);
+    assert_eq!(editor.act(&click(ball, SHIFT)).unwrap(), [Did::Chose(names(&["crate-c"]))]);
+
+    // A frame drawn with Shift adds what is wholly in it: the two crates,
+    // and not the floor under them.
+    editor.choose(None).unwrap();
+    let pair = names(&["crate-a", "crate-b"]);
+    let corners: Vec<Vec2> = pair.iter().flat_map(|name| editor.bounds(name).unwrap().corners()).map(|at| seen(&editor, at)).collect();
+    let low = corners.iter().copied().reduce(Vec2::min).unwrap() - 3.0;
+    let high = corners.iter().copied().reduce(Vec2::max).unwrap() + 3.0;
+    let frame = |a: Vec2, b: Vec2| [button(1, a, true, SHIFT), Heard::Pointer { x: b.x, y: b.y }];
+    assert_eq!(editor.act(&frame(high, low)).unwrap(), []);
+    editor.settle().unwrap();
+    let drawn = shown.now();
+    let lit = |x: f32, y: f32| {
+        let [r, g, b, _] = drawn[(y.round() as i32 * SIZE.0 as i32 + x.round() as i32) as usize];
+        r > 0.8 && g < 0.6 && b < 0.3
+    };
+    let along = (0..20).filter(|k| (-1..=1).any(|off| lit(low.x + (high.x - low.x) * *k as f32 / 20.0, low.y + off as f32))).count();
+    assert!(along >= 18, "{along} of 20 places on the frame's edge glow");
+    // Escape takes the frame away, and what it would have chosen.
+    assert_eq!(editor.act(&[key(0x29), button(1, low, false, SHIFT)]).unwrap(), []);
+    editor.settle().unwrap();
+    assert_eq!((editor.chosen(), differ(&plain, &shown.now())), (None, 0));
+    editor.act(&frame(high, low)).unwrap();
+    assert_eq!(editor.act(&[button(1, low, false, SHIFT)]).unwrap(), [Did::Chose(pair.clone())]);
+
+    // Dragged by either, by a ring and by the corner: both go, and stand
+    // as the text that is told of it cooks.
+    let on = |name: &str, by: Vec3| Vec3::from(stands(name).at) + by;
+    let every = Vec3::ONE.normalize();
+    let ring = |editor: &Editor, degrees: f32| {
+        // Of several, the ring goes round all of them from the last one's
+        // own place.
+        let at = on("crate-b", Vec3::ZERO);
+        let corners = pair.iter().flat_map(|name| editor.bounds(name).unwrap().corners());
+        let radius = corners.map(|c| c.distance(at)).fold(0.0, f32::max) * 1.1;
+        at + Vec3::new(degrees.to_radians().sin(), 0.0, degrees.to_radians().cos()) * radius.max(editor.view().origin.distance(at) * 0.13)
+    };
+    let far = |editor: &Editor| {
+        let at = on("crate-b", Vec3::ZERO);
+        pair.iter().flat_map(|name| editor.bounds(name).unwrap().corners()).map(|c| (c - at).dot(every)).fold(0.0, f32::max)
+    };
+    for tool in [Tool::Move, Tool::Turn, Tool::Size] {
+        editor.take_tool(tool).unwrap();
+        let (from, to) = match tool {
+            Tool::Move => (Vec3::new(2.75, 1.25, 0.55), Vec3::new(1.75, 1.25, 1.55)),
+            Tool::Turn => (ring(&editor, 20.0), ring(&editor, 62.0)),
+            Tool::Size => (on("crate-b", every * (far(&editor) + 0.3)), on("crate-b", every * (far(&editor) + 0.3) * 1.25)),
+        };
+        let (from, to) = (seen(&editor, from), seen(&editor, to));
+        let held = [button(1, from, true, 0), Heard::Pointer { x: to.x, y: to.y }];
+        editor.act(&held).unwrap();
+        assert!(pair.iter().any(|name| editor.placing(name) != level.placing(name)), "{tool:?}: they did not follow the pointer");
+        assert_eq!(editor.act(&[key(0x29), button(1, to, false, 0)]).unwrap(), []);
+        assert!(pair.iter().all(|name| editor.placing(name) == level.placing(name)), "{tool:?}: given back");
+        editor.act(&held).unwrap();
+        let did = editor.act(&[button(1, to, false, 0)]).unwrap();
+        let [Did::Placed(all)] = did.as_slice() else { panic!("{tool:?}: {did:?}") };
+        let place = |name: &str| all.iter().find(|(who, _)| who == name).map_or(stands(name), |(_, at)| *at);
+        let (a, b, was) = (place("crate-a"), place("crate-b"), stands("crate-b"));
+        // They stand to each other as they did.
+        let apart_was = Vec3::from(stands("crate-a").at) - Vec3::from(was.at);
+        let apart_now = Vec3::from(a.at) - Vec3::from(b.at);
+        match tool {
+            Tool::Move => assert!(b.at != was.at && b.at[0] % 0.25 == 0.0 && apart_now.distance(apart_was) < 1e-3, "{all:?}"),
+            Tool::Turn => {
+                assert_eq!((b.at, b.turn), (was.at, [0.0, was.turn[1] + 45.0, 0.0]));
+                assert_eq!(a.turn[1], stands("crate-a").turn[1] + 45.0);
+                assert!(apart_now.distance(Quat::from_rotation_y(45f32.to_radians()) * apart_was) < 1e-3, "{all:?}");
+            }
+            Tool::Size => {
+                assert!(b.at == was.at && b.scale[0] > was.scale[0] * 1.1, "{all:?}");
+                assert!(apart_now.distance(apart_was * (b.scale[0] / was.scale[0])) < 1e-3, "{all:?}");
+            }
+        }
+        editor.choose(None).unwrap();
+        editor.settle().unwrap();
+        let here = shown.now();
+        let all: Vec<(&str, Placing)> = all.iter().map(|(name, at)| (name.as_str(), *at)).collect();
+        let new = edited(&text, &ludus_level::place_all(&text, &all).unwrap()).unwrap();
+        let (_dir, other, cooked) = open_text("several-again", &new);
+        let off = apart(&here, &cooked.now());
+        assert!(off <= 12, "{tool:?}: {off} pixels are not the cooked level's");
+        other.quit().unwrap();
+        editor.arrange(&level).unwrap();
+        editor.choose(pair.iter().map(String::as_str)).unwrap();
+    }
+    editor.take_tool(Tool::Move).unwrap();
+
+    // Set down as they stand to each other: the lower is stopped first. The
+    // lamp goes with them.
+    let mut up = level.clone();
+    for piece in up.pieces.iter_mut().filter(|piece| pair.contains(&piece.name)) {
+        piece.at[1] += 2.5;
+    }
+    editor.arrange(&up).unwrap();
+    editor.choose(["lamp", "crate-b", "crate-a"]).unwrap();
+    let down = editor.act(&[key(0x4d)]).unwrap();
+    let lamp = Placing { at: [-1.0, -1.0, 2.0], ..stands("lamp") };
+    assert_eq!(down, [Did::Placed(vec![("lamp".into(), lamp), ("crate-b".into(), stands("crate-b")), ("crate-a".into(), stands("crate-a"))])]);
+    // Copied, clear of all of them and by as much each.
+    editor.arrange(&level).unwrap();
+    editor.choose(pair.iter().map(String::as_str)).unwrap();
+    let Some(Did::Copy(copies)) = editor.ask(Ask::Copy).unwrap() else { panic!() };
+    let by: Vec<Vec3> = copies.iter().map(|(name, at)| Vec3::from(at.at) - Vec3::from(stands(name).at)).collect();
+    assert!(copies.len() == 2 && by[0].distance(by[1]) < 1e-3 && by[0].x >= 1.0 && by[0].y == 0.0, "{copies:?}");
+    // A press on one of them that drags nothing chooses it alone.
+    let at = middle(&editor, "crate-b");
+    assert_eq!(editor.act(&click(at, 0)).unwrap(), [Did::Chose(names(&["crate-b"]))]);
+    // Everything, and what is left of it once some are gone.
+    let all: Vec<String> = level.pieces.iter().map(|p| p.name.clone()).chain(["lamp".into()]).collect();
+    let ctrl_a = Heard::Key { usage: 0x04, pressed: true, repeat: false, modifiers: 1 };
+    let did = editor.act(&[ctrl_a]).unwrap();
+    let [Did::Chose(now)] = did.as_slice() else { panic!("{did:?}") };
+    assert_eq!((now.first().map(String::as_str), now.len()), (Some("crate-b"), all.len()));
+    let did = editor.act(&[key(0x4c)]).unwrap();
+    assert!(matches!(did.as_slice(), [Did::Remove(gone)] if gone.len() == all.len()), "{did:?}");
+    let mut less = level.clone();
+    less.pieces.retain(|piece| !pair.contains(&piece.name));
+    editor.arrange(&less).unwrap();
+    assert_eq!(editor.all_chosen().count(), all.len() - 2);
+    // Chosen one after the other they leave no more of a mark than none.
+    editor.arrange(&level).unwrap();
+    editor.choose(None).unwrap();
+    editor.settle().unwrap();
+    assert_eq!(differ(&plain, &shown.now()), 0);
+    editor.quit().unwrap();
+}
+
+#[test]
+fn a_new_piece_goes_where_one_looks_and_stands_on_what_is_there() {
+    let text = furnished();
+    let level = Level::parse(&text).unwrap();
+    let (_dir, mut editor, _shown) = open_text("stand", &text);
+    // Of side one, about a point a quarter over its foot.
+    let shape = Bounds { low: Vec3::new(-0.5, -0.25, -0.5), high: Vec3::new(0.5, 0.75, 0.5) };
+    let stood = |editor: &mut Editor| match editor.stand_new(shape).unwrap() {
+        Did::Piece(at) => at,
+        other => panic!("{other:?}"),
+    };
+    // On the crate that is looked at, whichever of its sides shows.
+    editor.choose(Some("crate-b")).unwrap();
+    editor.frame();
+    let top = editor.bounds("crate-b").unwrap().high.y;
+    let at = stood(&mut editor);
+    assert!((at[1] - 0.25 - top).abs() < 2e-3 && at[0] % 0.25 == 0.0 && at[2] % 0.25 == 0.0, "{at:?} on {top}");
+    assert!(Vec3::from(at).with_y(0.0).distance(Vec3::from(level.placing("crate-b").unwrap().at).with_y(0.0)) < 1.0, "{at:?}");
+    // On the floor where nothing else is.
+    let mut bare = level.clone();
+    bare.pieces.retain(|piece| piece.name == "floor");
+    editor.arrange(&bare).unwrap();
+    let floor = editor.bounds("floor").unwrap().high.y;
+    let at = stood(&mut editor);
+    assert!((at[1] - 0.25 - floor).abs() < 2e-3, "{at:?} on {floor}");
+    // With nothing there at all, where the eye looks.
+    bare.pieces.clear();
+    editor.arrange(&bare).unwrap();
+    let at = stood(&mut editor);
+    assert!(at.iter().all(|x| x.abs() < 100.0), "{at:?}");
+    editor.quit().unwrap();
+    // A new level, in which nothing stands, is a level to be shown too.
+    let (_dir, mut editor, _shown) = open_text("fresh", &ludus_level::fresh(&level).unwrap());
+    assert_eq!(stood(&mut editor)[1], 0.25);
     editor.quit().unwrap();
 }
 
