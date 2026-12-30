@@ -100,6 +100,22 @@ pub const FAULT_REPORT: u64 = 1 << 32;
 /// brought holds nobody.
 pub const NOTIFIED: u64 = 1 << 33;
 
+/// The answer of `Device.Refused` (kernel spec §7.5). How many
+/// accesses were refused is its low half.
+pub mod refused {
+    /// Where the number of the function that made the last of them
+    /// begins: 16 bits.
+    pub const FUNCTION_SHIFT: u32 = 32;
+    /// The last of them was a write.
+    pub const WRITE: u64 = 1 << 48;
+    /// An IOMMU lost some of what it had to say: there may have been
+    /// more than are counted, of this group or not.
+    pub const LOST: u64 = 1 << 49;
+    /// The group's IOMMU cannot interrupt: the handler may never be
+    /// signalled, and whoever wants to know asks from time to time.
+    pub const SILENT: u64 = 1 << 50;
+}
+
 /// The message that reports a fault (spec §4.3a): the label is the
 /// [`Fault`], the words are these, and no capability goes with it.
 /// The thread waits as a caller does. Whatever ends the wait, it runs
@@ -481,8 +497,8 @@ numbered! {
         /// What the IOMMU refused the device's group since this was
         /// last asked, and while a handler for it was there to hear
         /// (kernel spec §7.5): how many accesses in the low half, the
-        /// last one's function above it, and in bit 48 whether it was
-        /// a write. The count begins anew.
+        /// last one's function above it, and the marks of [`refused`].
+        /// The count begins anew.
         DeviceRefused = 0x0d00, "Refused";
         /// The address of the last access that the last answer of
         /// `Refused` counted.

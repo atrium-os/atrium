@@ -234,6 +234,7 @@ pub fn start<W: Words, R: Raw>(
         answer: 0,
         events: 0,
         seen: 0,
+        silent: false,
     }; MAX_IOMMUS];
     let mut count = 0usize;
     let mut looks = 0u32;
@@ -242,17 +243,19 @@ pub fn start<W: Words, R: Raw>(
     for (found, place) in iommus.units().iter().zip(units.iter_mut()) {
         let refused = |e| Why::Unit(found.base, e);
         let commands = at.wrapping_add(amdvi::TABLE_BYTES);
-        let unit = Unit {
+        let mut unit = Unit {
             registers: found.base,
             table: at,
             commands,
             answer: commands.wrapping_add(PAGE),
             events: commands.wrapping_add(2 * PAGE),
             seen: commands.wrapping_add(PAGE).wrapping_add(SEEN),
+            silent: false,
         };
         // Where it says that it wrote to its log: before it can.
         let to = u8::try_from(boot).ok().filter(|to| *to != u8::MAX);
         if !to.is_some_and(|to| io.1.set_message(unit.registers, to, UNITS_VECTOR)) {
+            unit.silent = true;
             silent = silent.saturating_add(1);
         }
         iommu::start(&mut io, &unit).map_err(refused)?;

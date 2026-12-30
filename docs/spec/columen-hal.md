@@ -5056,9 +5056,16 @@ Kernel spec §7.5; this replaces two sentences of "The unit's log (H5-10), as bu
   **The function must be allowed to write memory** (the command register's bus master bit): without it no message is sent and nothing says so. The first boot waited for ever for that reason, and a board's firmware need not have set the bit either.
 - **On the interrupt** the mark in the status register is taken away first and the logs are read after, to the end they had then: what is logged in between sends another. All 256 events of a unit at most, in one hold: 512 loads from ordinary memory
   and about as many register accesses as units.
-- **A new holder** (`listen`): the logs are read to the end, then the group's words begin at nought, then the bit is cleared.
+  A log that was full is started again by whoever reads it (the interrupt or a question), and every group that is heard gets the mark `Noted::lost`. A question reads the whole log too:
+  a full one that is read in part is never started again, and the unit says nothing more. The boot test found that.
+- **Interrupts for nobody** (`iommu::vain`): one word for each unit, after what is counted of its log. 32 in a row that told no group anything, and the control register is written without the log's interrupt (0x1005);
+  `iommu::speak` writes 0x100d again at a question or when a handler of a group behind that unit is switched on. It takes the unit's mark away first, so that the next event makes a new one, and the logs are read after it, never before.
+  A log started again keeps the register as it was.
+- **A new holder** (`device_begins`, at the issue of the Device): the logs are read to the end, then the group's words begin at nought. `listen` (a handler begins, or `Ack` after a storm) reads the logs, keeps the count and clears the bit.
+- **The unit reads the entry again** at every change of the bit: the command that invalidates it is posted with the change, and a host test looks for it (C-RF-1).
 - **The boot test** drives it with the emulator's `edu`: the write that no longer arrives wakes the program that waits; the answer has the function, the direction and the page; five that nobody answers for leave the source off, and a sixth is not even counted; after `Ack` the next is told;
   then a write is refused, the handler and the Device are deleted, another write is refused, the group is issued again and its new handler hears of neither, and hears of the next.
+  Before that, the storm of the interrupt's test runs on at a unit that refuses it, for nobody: the program that hears the group is signalled with the mark alone, asks once, and the second question finds nothing.
 - **Not run under KVM nor on a board yet.**
 
 ## 11. How it is checked

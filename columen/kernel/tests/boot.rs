@@ -3177,9 +3177,11 @@ mod first_cell {
         }
         assert!(quiet(&w));
         assert_eq!(waits(&mut w)[0], nothing);
-        assert_eq!(asks(&mut w)[0] & 0xffff_ffff, 3);
+        // The order is wait, acknowledge, ask: the count is still
+        // there after the second.
         assert_eq!(w.call(handler, Method::IrqHandlerAck, &[]), 0);
         assert!(!quiet(&w));
+        assert_eq!(asks(&mut w)[0] & 0xffff_ffff, 3);
         logs(&w, number, 0, 0x4000);
         interrupts(&mut w);
         assert_eq!(waits(&mut w), [0, 1]);
