@@ -42,6 +42,8 @@ pub struct BenchMetrics {
     pub reported: bool,
     /// Effective depth pre-pass setting on `atrium-native` (includes env overrides).
     pub depth_prepass: Option<bool>,
+    /// Effective Step 1.4 Visibility Buffer setting on `atrium-native`.
+    pub visbuf: Option<bool>,
     /// True when full-frame readback ran on every measured frame (e.g. `--present`).
     pub per_frame_readback: bool,
     /// Whether `frescod` presentation negotiated shared memory (`Some(true/false)` when presenting).
@@ -74,6 +76,7 @@ impl BenchMetrics {
             ready_to_report: false,
             reported: false,
             depth_prepass: None,
+            visbuf: None,
             per_frame_readback: false,
             present_shared_memory: None,
             cpu_parts: None,
@@ -184,6 +187,9 @@ pub fn format_json_report(
     let mut extra = String::new();
     if let Some(dp) = metrics.depth_prepass {
         extra.push_str(&format!(",\n  \"depth_prepass\": {dp}"));
+    }
+    if let Some(vb) = metrics.visbuf {
+        extra.push_str(&format!(",\n  \"visbuf\": {vb}"));
     }
     if let Some(shm) = metrics.present_shared_memory {
         extra.push_str(&format!(",\n  \"present_shared_memory\": {shm}"));

@@ -322,6 +322,28 @@ fn run_app(mut cfg: BenchConfig) -> ExitCode {
         Some("1") | Some("on") | Some("true") => true,
         _ => cfg.depth_prepass,
     };
+    native_cfg.visbuf = if cfg.visbuf_explicit {
+        cfg.visbuf
+    } else {
+        match std::env::var("LUDUS_VISBUF") {
+            Ok(v) => match v.as_str() {
+                "0" | "off" | "false" => false,
+                "1" | "on" | "true" => true,
+                other => {
+                    eprintln!(
+                        "atrium-bevy-bench: invalid LUDUS_VISBUF={other:?}; expected 0|1|on|off|true|false"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(std::env::VarError::NotPresent) => cfg.visbuf,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                eprintln!("atrium-bevy-bench: LUDUS_VISBUF must be valid UTF-8");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    cfg.visbuf = native_cfg.visbuf;
     // Headless benchmark frames run readback-free (`Readback::None`); `--dump-ppm`
     // fetches the final frame once on demand via `capture_last_frame`.
     native_cfg.keep_last_frame = false;
@@ -352,6 +374,7 @@ fn run_app(mut cfg: BenchConfig) -> ExitCode {
     let mut bench_metrics = BenchMetrics::new(&cfg, backend_label);
     bench_metrics.defer_report = true;
     bench_metrics.depth_prepass = Some(native_cfg.depth_prepass);
+    bench_metrics.visbuf = Some(native_cfg.visbuf);
     bench_metrics.per_frame_readback = native_cfg.present.is_enabled();
 
     let shared_summary = SharedAtriumSummary(std::sync::Arc::new(std::sync::Mutex::new(

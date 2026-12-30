@@ -466,6 +466,16 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                     return fail_and_close(writer, e.code, &e.message);
                 }
             },
+            Request::SetVisbuf { enabled } => match backend.set_visbuf(enabled) {
+                Ok(()) => {
+                    if let Err(e) = send_response(writer, &Response::Ok) {
+                        return SessionOutcome::Poisoned(format!("write reply failed: {e}"));
+                    }
+                }
+                Err(e) => {
+                    return fail_and_close(writer, e.code, &e.message);
+                }
+            },
             Request::Shutdown => {
                 let _ = send_response(writer, &Response::Ok);
                 return SessionOutcome::CleanExit;

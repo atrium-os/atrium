@@ -20,6 +20,7 @@ Everything verifiable without physical AMD silicon or a booted FreeBSD guest is 
 | Stage 2b Steps 2b.1–2b.2 (ABI v3 headers + `#![no_std]` `atrium-gpu-fe`) | `sh scripts/gpu-abi-v3-host-check.sh` (**Gate V1: 9/9 PASS**) | Host-verified (`09cc9f3`); **needs Step 2b.3 / Gate V2 on Linux box** |
 | Stage 3A + 3B (System Quality Control + zero-alloc DRS) | `sh scripts/native-quality-host-check.sh` (**7/7 PASS**) | Host-verified (`961072d`); **needs live-silicon DRS + telemetry check** |
 | Engine adapter `bevy-atrium` + `atrium-bevy-bench --features atrium-native` | `sh scripts/bevy-atrium-host-check.sh` (**6/6 PASS**) | Host-verified (`15299b6`); **needs Linux RADV baseline + RDNA2 silicon run** |
+| Stage 1 Step 1.4 (Visibility Buffer + Tile Compute Shading, OFF by default) | `sh scripts/ludus-visbuf-host-check.sh` (**8/8 PASS**, `0` spills `gfx1036`/`gfx12`, `0/14400` `>1 LSB`) | Host-verified; **needs §4.5 RDNA2 silicon A/B (`--visbuf off` vs `on`, D8 bar `>= 25%`)** |
 
 The Linux box thread needs to execute **four sequential tracks** below (Track 1 needs **no VM / no VFIO** and can run immediately; Tracks 3–4 boot VFIO iGPU guests and require explicit user approval first).
 
@@ -252,6 +253,32 @@ Copy JSON reports + PPMs back to `$EVID/atrium-bevy-rdna2/` and record:
 - Optionally pass `--present` (or `--fresco-socket <PATH>`, mutually exclusive with `--headless`) when `frescod` is running in the Atrium guest to render live into a decorated double-buffered sealed-`memfd` SHM desktop window and record `present_hand_over_us`.
 - Visually inspect the `low`/`med`/`high` PPMs (or verify pixel stats + linear PBR lighting parity vs. Linux `desktop`).
 - **Step 1.4 Decision Check (D3):** Also run an A/B depth pre-pass timing check (`--preset high --depth-prepass off` vs. `on`) to measure pure GPU `scene_colour` vs. `depth_prepass + scene_colour` via `gpu_parts_us` without readback noise.
+
+### 4.5 Step 1.4 Visibility Buffer Silicon A/B (Decision D8)
+
+> **Important:** Rebuild the 58-entry `ludus-gfx1036.aota` archive (`SystemShaderId(49..=58)`) from the current tree (Step 3.2) and stage updated `atrium-gpu-native-executor`, `ludus-worker`, and `atrium-bevy-bench` binaries before running `--visbuf on` (older 48-entry AOT archives intentionally fail closed on `SetVisbuf(true)`).
+
+Alternate `--visbuf off` (forward + reverse-Z depth pre-pass) and `--visbuf on` (Step 1.4 VisBuf raster + 8×8 tile classify + 3-class indirect compute shade) for `>= 3` runs per arm on a quiet host (`1m loadavg <= 1.0`):
+
+```sh
+# Inside the FreeBSD RDNA2 guest (or via scripts/vssh) on a quiet host:
+for run in 1 2 3; do
+  for arm in off on; do
+    LUDUS_SHADERS_DIR=/root/stage/shaders \
+    LUDUS_NATIVE_GPU_AOT=/root/stage/aot/ludus-gfx1036.aota \
+    /root/stage/bin/atrium-bevy-bench \
+      --preset high --extent 1920x1080 \
+      --frames 300 --warmup 30 --quality fixed --visbuf "$arm" \
+      --json "/root/stage/bevy-visbuf-${arm}-run${run}.json" \
+      --dump-ppm "/root/stage/bevy-visbuf-${arm}-run${run}.ppm"
+  done
+done
+```
+
+Evaluate against **Decision D8** (`docs/design/native-graphics-compute-stack.md` §8):
+1. **Pixel parity:** Verify `--visbuf on` vs. `--visbuf off` PPM frames match within published tolerance (no missing/black tiles, cutout/translucent/lights intact).
+2. **Scene-pass GPU time:** Compare median `(gpu_parts_us.depth + gpu_parts_us.scene)` across the 3 runs of `--visbuf on` vs. `--visbuf off` (`visbuf` stays **OFF by default** unless the scene pass is `>= 25%` faster on silicon).
+3. Record exact `atrium_gpu_amd_rdna2.ko` MD5, `compiles = 0`, `gpu_parts_us`, `cpu_parts_us`, `frame_us`, and RSS in `$EVID/step14-visbuf-rdna2/`.
 
 **Shutdown & cleanup:** Stop the disposable VM cleanly with `scripts/vshutdown` and remove its temporary `.raw` disk with `scripts/disposable-vm-cleanup.py` once evidence is copied off.
 

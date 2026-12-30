@@ -827,7 +827,7 @@ fn frescod_socket_present_delivers_shm_frames_and_preserves_hand_over_on_close()
                     );
                 }
                 OP_WINDOW_PRESENT => {
-                    if shm_frames >= 3 {
+                    if shm_frames >= 4 {
                         let close = WindowCloseRequestedEvent { window_id: id };
                         let _ = c.send_message(
                             CLASS_DISPLAY,
@@ -919,4 +919,148 @@ fn frescod_socket_present_delivers_shm_frames_and_preserves_hand_over_on_close()
     let shm_frames = compositor.join().expect("join mock compositor");
     assert!(shm_frames >= 3, "compositor should receive >=3 SHM frames, got {shm_frames}");
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn visbuf_matches_forward_on_bevy_pbr_cutout_translucent_and_lights() {
+    let tc = build_toolchain();
+
+    let render_arm = |visbuf: bool| -> Vec<u8> {
+        let mut cfg = AtriumNativeConfig::new(64, 48, &tc.shaders_dir);
+        cfg.shadow_side = 64;
+        cfg.depth_prepass = true;
+        cfg.visbuf = visbuf;
+        cfg.keep_last_frame = true;
+        cfg.time_parts = true;
+        cfg.transport = AtriumTransport::SpawnCpu {
+            executor_bin: Some(tc.executor_bin.clone()),
+            compiler_bin: Some(tc.compiler_bin.clone()),
+            aot_path: Some(tc.aot_path.clone()),
+            target: Some(ShaderTarget::Gfx1036),
+            cache_dir: None,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
+            bevy::image::ImagePlugin::default(),
+            AtriumNativePlugin::new(cfg),
+        ));
+
+        let (cube_h, plane_h) = {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            (
+                meshes.add(Cuboid::new(1.4, 1.4, 1.4)),
+                meshes.add(Plane3d::default().mesh().size(12.0, 12.0)),
+            )
+        };
+        let checker_img = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            let mut data = Vec::with_capacity(4 * 4 * 4);
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let on = (x + y) % 2 == 0;
+                    if on {
+                        data.extend_from_slice(&[230, 140, 60, 255]);
+                    } else {
+                        data.extend_from_slice(&[40, 90, 210, 32]);
+                    }
+                }
+            }
+            images.add(Image::new(
+                Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                data,
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::MAIN_WORLD,
+            ))
+        };
+
+        // Ground plane (near-plane-clipped vertices stress homogeneous barycentrics!),
+        // bare PBR cube, textured cutout cube, and translucent trailing cube.
+        app.world_mut().spawn((
+            Mesh3d(plane_h),
+            Transform::from_xyz(0.0, -1.0, 0.0),
+            AtriumMaterial::pbr([0.22, 0.26, 0.30, 1.0], 0.0, 0.8),
+        ));
+        app.world_mut().spawn((
+            Mesh3d(cube_h.clone()),
+            Transform::from_xyz(-1.1, 0.0, 0.0),
+            AtriumMaterial::pbr([0.85, 0.25, 0.2, 1.0], 0.3, 0.4),
+        ));
+        let mut cut_mat = AtriumMaterial::pbr([1.0, 1.0, 1.0, 1.0], 0.1, 0.5);
+        cut_mat.base_color_texture = Some(checker_img);
+        cut_mat.alpha = AtriumAlpha::Cutout(0.5);
+        app.world_mut().spawn((
+            Mesh3d(cube_h.clone()),
+            Transform::from_xyz(1.1, 0.0, 0.0),
+            cut_mat,
+        ));
+        let mut sheer_mat = AtriumMaterial::pbr([0.2, 0.85, 0.9, 0.45], 0.0, 0.2);
+        sheer_mat.alpha = AtriumAlpha::Blended;
+        app.world_mut().spawn((
+            Mesh3d(cube_h),
+            Transform::from_xyz(0.0, 0.2, 1.2).with_scale(Vec3::splat(0.65)),
+            sheer_mat,
+        ));
+
+        app.world_mut().spawn((
+            DirectionalLight {
+                illuminance: 18_000.0,
+                ..default()
+            },
+            Transform::from_xyz(4.0, 6.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        app.world_mut().spawn((
+            PointLight {
+                intensity: 50_000.0,
+                range: 12.0,
+                color: Color::srgb(1.0, 0.75, 0.45),
+                ..default()
+            },
+            Transform::from_xyz(-2.0, 2.5, 2.0),
+        ));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 1.2, 4.2).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+
+        app.update();
+        let stats = app.world().resource::<AtriumFrameStats>().clone();
+        assert_eq!(stats.last_error, None, "visbuf={visbuf} render error");
+        assert_eq!(stats.frames_rendered, 1);
+        stats.last_shown_rgba.expect("last_shown_rgba")
+    };
+
+    let fwd = render_arm(false);
+    let vb = render_arm(true);
+    assert_eq!(fwd.len(), 64 * 48 * 4);
+    assert_eq!(fwd.len(), vb.len());
+
+    let distinct: HashSet<[u8; 3]> = vb
+        .chunks_exact(4)
+        .map(|px| [px[0], px[1], px[2]])
+        .collect();
+    assert!(
+        distinct.len() > 15,
+        "VisBuf Bevy frame must have rich shaded colours, got {} distinct RGBs",
+        distinct.len()
+    );
+
+    let max_diff = fwd
+        .iter()
+        .zip(vb.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "Bevy VisBuf vs Forward max sRGB channel diff {max_diff} exceeds 1 LSB"
+    );
 }

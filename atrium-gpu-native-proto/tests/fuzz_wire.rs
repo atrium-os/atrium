@@ -2839,3 +2839,51 @@ fn target_budget_sealed_tail_roundtrip_and_rejects_malformed() {
     bad_res7[7] = 0x80;
     assert!(TargetBudget::decode_sealed_tail(&bad_res7).is_err());
 }
+
+#[test]
+fn set_visbuf_roundtrip_and_validation() {
+    use atrium_gpu_native_proto::{Opcode, CAP_VISBUF};
+
+    assert_eq!(CAP_VISBUF, 1 << 5);
+    assert_eq!(Opcode::SetVisbuf as u16, 0x0017);
+    assert_eq!(Opcode::from_u16(0x0017).expect("opcode"), Opcode::SetVisbuf);
+    assert!(Opcode::SetVisbuf.is_request());
+
+    for enabled in [false, true] {
+        let req = Request::SetVisbuf { enabled };
+        let frame = req.encode_frame().expect("encode SetVisbuf");
+        let decoded = Request::decode_frame(&frame).expect("decode SetVisbuf");
+        assert_eq!(decoded, req);
+    }
+
+    // Reject non-boolean payload byte (> 1) and trailing bytes.
+    let mut bad_bool = Request::SetVisbuf { enabled: true }
+        .encode_frame()
+        .expect("encode");
+    *bad_bool.last_mut().unwrap() = 2;
+    assert!(Request::decode_frame(&bad_bool).is_err());
+    assert!(Request::decode_payload(Opcode::SetVisbuf, &[1, 0]).is_err());
+    assert!(Request::decode_payload(Opcode::SetVisbuf, &[]).is_err());
+
+    // Pre-handshake SetVisbuf is rejected and poisons the session.
+    let mut pre = SessionValidator::new(ValidatorConfig::default());
+    assert!(pre.validate(&Request::SetVisbuf { enabled: true }).is_err());
+    assert!(pre.is_poisoned());
+
+    // Post-handshake SetVisbuf toggles cleanly before Shutdown, rejected after Shutdown.
+    let mut v = SessionValidator::new(ValidatorConfig::default());
+    v.validate(&Request::Handshake {
+        client_version: PROTOCOL_VERSION,
+        width: 128,
+        height: 128,
+        flags: 0,
+    })
+    .expect("handshake");
+    v.validate(&Request::SetVisbuf { enabled: true })
+        .expect("enable visbuf");
+    v.validate(&Request::SetVisbuf { enabled: false })
+        .expect("disable visbuf");
+    v.validate(&Request::Shutdown).expect("shutdown");
+    assert!(v.validate(&Request::SetVisbuf { enabled: true }).is_err());
+    assert!(v.is_poisoned());
+}

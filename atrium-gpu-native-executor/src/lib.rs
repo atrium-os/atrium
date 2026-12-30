@@ -270,6 +270,9 @@ pub trait Backend {
     /// Adjust the active dynamic render extent inside the pre-allocated surface
     /// without reallocating any framebuffer backing storage.
     fn set_render_scale(&mut self, render_width: u32, render_height: u32) -> BackendResult<()>;
+
+    /// Toggle Step 1.4 Visibility Buffer + tile-classified compute shading.
+    fn set_visbuf(&mut self, enabled: bool) -> BackendResult<()>;
 }
 
 /// Parse optional broker-provided target budget environment variables

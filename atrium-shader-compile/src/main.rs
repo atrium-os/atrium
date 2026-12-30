@@ -414,7 +414,7 @@ fn run_aot_ludus(args: &[String]) -> ExitCode {
         }
     };
 
-    // Round-trip verify whole-archive SHA-256, every entry manifest, and all 48 system IDs.
+    // Round-trip verify whole-archive SHA-256, every entry manifest, and all 58 system IDs.
     let verified = match AotArchive::decode(&encoded) {
         Ok(v) => v,
         Err(e) => {
@@ -422,7 +422,7 @@ fn run_aot_ludus(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    for id in 1..=48u16 {
+    for id in 1..=58u16 {
         if verified.get_by_id(SystemShaderId(id)).is_none() {
             eprintln!("--aot-ludus: missing SystemShaderId({id}) after decode");
             return ExitCode::from(2);
