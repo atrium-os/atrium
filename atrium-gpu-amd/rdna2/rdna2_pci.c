@@ -605,6 +605,24 @@ me_cntl_sysctl(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
+/* RLC_PG_CNTL as it reads now: bit 0 set, the RLC may gate GFX. Root. */
+static int
+pg_cntl_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	v = rdna2_pg_cntl(sc);
+	rdna2_gfx_put(sc);
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
 /* The same for a flag, read as SYSCTL_ADD_BOOL gives it. */
 static int
 priv_bool_sysctl(SYSCTL_HANDLER_ARGS)
@@ -812,7 +830,9 @@ rdna2_detach(device_t dev)
 	/* The reset clears gfx_loaded, so what was up is noted here. */
 	loaded = sc->regs != NULL && sc->gfx_loaded;
 	if (loaded)
-		(void)rdna2_gfxoff_forbid(sc, "detach");
+		if (rdna2_gfxoff_forbid(sc, "detach") == 0 &&
+		    rdna2_rlc_running(sc))
+			(void)rdna2_pg_off(sc, "detach");
 	if (sc->regs != NULL)
 		rdna2_sdma_stop(sc);
 	if (sc->regs != NULL)
@@ -1025,6 +1045,14 @@ rdna2_attach(device_t dev)
 	    "times GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pings", CTLFLAG_RD, &sc->pings, 0,
+	    "wakes whose KIQ fence landed (kenv wake_ping)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ping_max_us", CTLFLAG_RD, &sc->ping_max_us, 0,
+	    "the slowest of them");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
 	{
@@ -1109,6 +1137,11 @@ rdna2_attach(device_t dev)
 	    "gds_zero_failed", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    &sc->gds_zero_failed, 0, priv_uint_sysctl, "IU",
 	    "jobs that should have zeroed GDS (attach, recovery) and failed");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    pg_cntl_sysctl, "IU",
+	    "RLC_PG_CNTL: bit 0 set, the RLC may power-gate GFX (root)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "safe_timeouts", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
@@ -1345,6 +1378,11 @@ rdna2_attach(device_t dev)
 				/* RLC autoload runs on its own; give it 100 ms. */
 				pause("rdna2rl", hz / 10);
 				rdna2_report_state(sc, "post-autoload");
+				/* An earlier run may have left it on. */
+				if (rdna2_pg_off(sc, "attach") != 0) {
+					rdna2_detach(dev);
+					return (ENXIO);
+				}
 				/*
 				 * kenv hw.atrium_rdna2.gmc: 1 GART + IH (stage
 				 * 3); 2 the CP check, its fault; 3 a fence by

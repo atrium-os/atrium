@@ -358,6 +358,8 @@ struct rdna2_softc {
 	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
 	 */
 	bool			gfxoff_on;
+	bool			gfx_lost;	/* a ping failed: no GC again */
+	u_int			pings, ping_max_us;	/* wake_ping: landed */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's
@@ -367,7 +369,8 @@ struct rdna2_softc {
 	 * GDS job runs in RLC safe mode from its queue's start to its fence. 8:
 	 * kenv gfxoff turns on clock gating alone (GFXOFF never allowed). 16: a
 	 * throwaway job (a NOP) on a queue of its own runs before a GDS job.
-	 * 32: all of GFXOFF set up, but the SMU is never sent AllowGfxOff.
+	 * 32: all of GFXOFF set up, but the SMU is never sent AllowGfxOff. 64:
+	 * GFXOFF allowed, but RLC power gating (GFX_PG_ENABLE) left off.
 	 */
 	int			hq_try;
 	/*
@@ -575,6 +578,8 @@ struct rdna2_softc {
 #define RDNA2_INJECT_SLOT_FAIL	0x8000000
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
+/* A wake's ping (kenv wake_ping) is queued but its doorbell not rung. */
+#define RDNA2_INJECT_PING_LOST	0x10000000
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
@@ -626,6 +631,8 @@ int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
+int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
+uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
 void	rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr);
 uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);

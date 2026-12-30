@@ -337,7 +337,7 @@ static void	gq_me_halt(struct rdna2_softc *);
 static int	gq_program(struct rdna2_softc *, struct rdna2_hq *);
 static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *);
 static void	gq_report(struct rdna2_softc *, struct rdna2_hq *, const char *);
-static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *);
+static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *, bool);
 static void	hq_put(struct rdna2_softc *, struct rdna2_hq *, const uint32_t *,
 		    u_int, struct rdna2_hq *);
 
@@ -955,11 +955,12 @@ hq_fence_pkt(uint32_t *f, const struct rdna2_hq *q, uint32_t seq, bool irq)
 /*
  * Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. For a
  * virtual queue `vq` its own fence goes first, with no interrupt: whoever sees
- * the ring's sees the queue's.
+ * the ring's sees the queue's. A `ping` (rdna2_kiq_ping) is polled for: its
+ * fence raises no interrupt.
  */
 static void
-hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
-    u_int n, struct rdna2_hq *vq)
+hq_put_as(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
+    u_int n, struct rdna2_hq *vq, bool ping)
 {
 	uint32_t *ring = q->page[HQ_RING];
 	uint32_t f[2 * HQ_FENCE_DW];
@@ -972,21 +973,29 @@ hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
 		hq_fence_pkt(f, vq, ++vq->seq, false);
 		nf = HQ_FENCE_DW;
 	}
-	hq_fence_pkt(f + nf, q, ++q->seq, true);
+	hq_fence_pkt(f + nf, q, ++q->seq, !ping);
 	nf += HQ_FENCE_DW;
 	for (i = 0; i < nf; i++)
 		ring[(q->wptr + n + i) & (HQ_RING_DW - 1)] = f[i];
 	q->wptr += n + nf;
-	hq_kick(sc, q);
+	hq_kick(sc, q, ping);
+}
+
+static void
+hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
+    u_int n, struct rdna2_hq *vq)
+{
+	hq_put_as(sc, q, dw, n, vq, false);
 }
 
 /*
  * The write pointer to the CP (gfx_v10_0_ring_set_wptr_compute/_gfx): the
  * doorbell; without one, polled memory (compute) or the HQD's register
- * (graphics). hq_mtx held.
+ * (graphics). hq_mtx held. A ping's doorbell leaves trail=3's window open: the
+ * job that the window is for comes after it.
  */
 static void
-hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
+hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q, bool ping)
 {
 	volatile uint32_t *wb = hq_wb(q);
 
@@ -996,10 +1005,12 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (sc->db_on) {
 		wmb();
 		RDNA2_STEP("doorbell", q->db, q->wptr);
-		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0)
+		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0 &&
+		    (!ping || (sc->inject & RDNA2_INJECT_PING_LOST) == 0))
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
-		rdna2_trail_wake(false);
+		if (!ping)
+			rdna2_trail_wake(false);
 	} else if (q->gfx) {
 		grbm_select(sc, 0, 0, 0, 0);
 		gc_w(sc, CP_GFX_HQD_WPTR, q->wptr);
@@ -1814,7 +1825,7 @@ rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us)
 		mtx_unlock(&sc->hq_mtx);
 		return (ENOSPC);
 	}
-	hq_put(sc, k, nop, nitems(nop), NULL);
+	hq_put_as(sc, k, nop, nitems(nop), NULL, true);
 	seq = k->seq;
 	while (!rdna2_hq_done(k, seq)) {
 		if (sbinuptime() >= end) {
@@ -2023,7 +2034,7 @@ gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	ring[q->wptr++] = 0x8000;
 	ring[q->wptr++] = 0x8000;
 	q->wptr += rdna2_ce_put(sc, ring + q->wptr);
-	hq_kick(sc, q);
+	hq_kick(sc, q, false);
 	/*
 	 * The preamble fills most of the ring: the first submission has room
 	 * once the CP has read it, within 100 ms.
