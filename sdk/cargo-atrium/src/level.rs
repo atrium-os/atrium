@@ -3,7 +3,9 @@
 //! `bundle`, where `ludus::play` finds it in the bundle. The cooker is a
 //! program of its own, `ludus-cook`: this finds it, runs it into a folder
 //! beside the last cooked level and puts the new one in its place only when
-//! it is whole.
+//! it is whole. Each further level, `levels/NAME.toml`, is cooked with it
+//! into `assets/level/more/NAME/`; the game has them in the order of their
+//! names, after the first.
 
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,13 @@ use std::time::{Duration, Instant};
 
 /// The level a project's author writes.
 pub const SOURCE: &str = "level.toml";
+/// Where the further ones are, each `NAME.toml`.
+pub const FURTHER: &str = "levels";
+/// The most further levels a project has, and the longest name of one.
+const MOST: usize = 31;
+const LONGEST: usize = 32;
+/// Where the cooked ones are, in the folder of the first.
+const MORE: &str = "more";
 /// Where the cooked one goes, in the project and in the bundle.
 pub const COOKED: &str = "assets/level";
 /// The one being cooked and the one being replaced. Dot names: a bundle
@@ -62,8 +71,73 @@ fn turn(assets: &Path, wait: Duration) -> Result<std::fs::File, String> {
     }
 }
 
-/// Cook the project's level with `cooker`. What the cooker said comes back;
-/// when it refuses, the last cooked level stays as it was.
+/// The names of a project's further levels, in their order. A file there
+/// that is no `.toml` is the author's own; one that is and could not be a
+/// level is said and not left out.
+pub fn further(proj: &Path) -> Result<Vec<String>, String> {
+    let dir = proj.join(FURTHER);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        _ => crate::icon::real_dir(&dir, false)?,
+    }
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{FURTHER}: {e}"))? {
+        let entry = entry.map_err(|e| format!("{FURTHER}: {e}"))?;
+        let file = entry.file_name();
+        let shown = file.to_string_lossy();
+        let Some(name) = shown.strip_suffix(".toml").filter(|name| !name.starts_with('.')) else { continue };
+        let plain = (1..=LONGEST).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !plain {
+            return Err(format!("{FURTHER}/{shown}: a level's name is 1 to {LONGEST} of a-z, 0-9 and -"));
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            return Err(format!("{FURTHER}/{shown}: not a file"));
+        }
+        names.push(name.to_owned());
+        if names.len() > MOST {
+            return Err(format!("{FURTHER}: more than {MOST} levels"));
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Cook the level `source` of a project into `to`, which is not there yet.
+/// Every level names its files from the project's folder.
+fn cook_one(proj: &Path, cooker: &Path, source: &str, to: &Path) -> Result<String, String> {
+    let run = Command::new(cooker).arg(proj.join(source)).arg(to).arg("--beside").arg(proj).output()
+        .map_err(|e| format!("{}: {e}", cooker.display()))?;
+    if !run.status.success() {
+        let said = String::from_utf8_lossy(&run.stderr);
+        return Err(match said.trim() {
+            "" => format!("{source} was not cooked: ludus-cook ended with {}", run.status),
+            said => format!("{source} was not cooked: {said}"),
+        });
+    }
+    if !to.join("scene.ludus").is_file() {
+        return Err(format!("{} wrote no level", cooker.display()));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).trim_end().to_string())
+}
+
+/// Cook all of a project's levels into `cooking`.
+fn cook_all(proj: &Path, cooker: &Path, cooking: &Path) -> Result<String, String> {
+    let further = further(proj)?;
+    let mut said = cook_one(proj, cooker, SOURCE, cooking)?;
+    let more = cooking.join(MORE);
+    if !further.is_empty() {
+        std::fs::create_dir(&more).map_err(|e| format!("{}: {e}", more.display()))?;
+    }
+    for name in further {
+        let source = format!("{FURTHER}/{name}.toml");
+        let its = cook_one(proj, cooker, &source, &more.join(&name))?;
+        said.push_str(&format!("\n{source}: {its}"));
+    }
+    Ok(said)
+}
+
+/// Cook the project's levels with `cooker`. What the cooker said comes back;
+/// when it refuses one, the last cooked levels stay as they were.
 fn cook_with(proj: &Path, cooker: &Path) -> Result<String, String> {
     let assets = proj.join("assets");
     crate::icon::real_dir(&assets, true)?;
@@ -71,33 +145,22 @@ fn cook_with(proj: &Path, cooker: &Path) -> Result<String, String> {
     let (cooked, cooking, replaced) = (proj.join(COOKED), proj.join(COOKING), proj.join(REPLACED));
     let cut_short = [&cooking, &replaced].iter().any(|dir| std::fs::symlink_metadata(dir).is_ok());
     clear(&cooking)?;
-    let run = Command::new(cooker).arg(proj.join(SOURCE)).arg(&cooking).output()
-        .map_err(|e| format!("{}: {e}", cooker.display()))?;
-    if !run.status.success() {
+    let said = cook_all(proj, cooker, &cooking).inspect_err(|_| {
         let _ = clear(&cooking);
-        let said = String::from_utf8_lossy(&run.stderr);
-        return Err(match said.trim() {
-            "" => format!("{SOURCE} was not cooked: ludus-cook ended with {}", run.status),
-            said => format!("{SOURCE} was not cooked: {said}"),
-        });
-    }
-    if !cooking.join("scene.ludus").is_file() {
-        return Err(format!("{} wrote no level", cooker.display()));
-    }
+    })?;
     clear(&replaced)?;
     if std::fs::symlink_metadata(&cooked).is_ok() {
         std::fs::rename(&cooked, &replaced).map_err(|e| format!("{}: {e}", cooked.display()))?;
     }
     std::fs::rename(&cooking, &cooked).map_err(|e| format!("{}: {e}", cooked.display()))?;
     clear(&replaced)?;
-    let said = String::from_utf8_lossy(&run.stdout);
     Ok(match cut_short {
-        true => format!("an earlier cook of {SOURCE} was cut short; cooked it again\n{}", said.trim_end()),
-        false => said.trim_end().to_string(),
+        true => format!("an earlier cook of {SOURCE} was cut short; cooked it again\n{said}"),
+        false => said,
     })
 }
 
-/// Cook the level of the project in `proj`, if it has one.
+/// Cook the levels of the project in `proj`, if it has a first one.
 pub fn cook(proj: &Path) -> Result<Option<String>, String> {
     if !proj.join(SOURCE).is_file() {
         return Ok(None);
@@ -154,6 +217,55 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(proj.join("assets")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["level"]);
         assert_eq!(crate::icon::asset_files(&proj).unwrap(), ["assets/level/assets/blob", "assets/level/scene.ludus"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn further_levels_are_cooked_with_the_first_all_or_none() {
+        let d = dir("further");
+        let cooker = stand_in(&d);
+        std::fs::create_dir(d.join(FURTHER)).unwrap();
+        std::fs::write(d.join(SOURCE), "one").unwrap();
+        for (name, text) in [("3-c", "three"), ("2-b", "two")] {
+            std::fs::write(d.join(format!("levels/{name}.toml")), text).unwrap();
+        }
+        std::fs::write(d.join("levels/notes.md"), "bad").unwrap();
+        assert_eq!(cook_with(&d, &cooker).unwrap(), "cooked 1 models\nlevels/2-b.toml: cooked 1 models\nlevels/3-c.toml: cooked 1 models");
+        let cooked = |name: &str| std::fs::read_to_string(d.join(COOKED).join(name).join("scene.ludus")).ok();
+        let all = || ["", "more/2-b", "more/3-c"].map(cooked);
+        let whole = ["one", "two", "three"].map(|text| Some(text.to_owned()));
+        assert_eq!(all(), whole);
+        // One that is refused leaves them all.
+        std::fs::write(d.join(SOURCE), "new").unwrap();
+        std::fs::write(d.join("levels/3-c.toml"), "bad").unwrap();
+        let said = cook_with(&d, &cooker).unwrap_err();
+        assert!(said.starts_with("levels/3-c.toml was not cooked: piece"), "{said}");
+        assert_eq!(all(), whole);
+        // One that is gone is gone from the game.
+        std::fs::remove_file(d.join("levels/3-c.toml")).unwrap();
+        cook_with(&d, &cooker).unwrap();
+        assert_eq!(all(), [Some("new".to_owned()), Some("two".to_owned()), None]);
+        // What could be no level, or is a link, is said.
+        std::fs::write(d.join("levels/Bad name.toml"), "x").unwrap();
+        assert!(cook_with(&d, &cooker).unwrap_err().contains("Bad name.toml: a level's name"));
+        std::fs::remove_file(d.join("levels/Bad name.toml")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", d.join("levels/4-d.toml")).unwrap();
+        assert!(cook_with(&d, &cooker).unwrap_err().contains("4-d.toml: not a file"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_folder_two_make_at_once_is_there_for_both() {
+        let d = dir("both");
+        for n in 0..300 {
+            let made = d.join(format!("assets-{n}"));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for one in [(); 4].map(|()| s.spawn(|| { start.wait(); crate::icon::real_dir(&made, true) })) {
+                    assert_eq!(one.join().unwrap(), Ok(()));
+                }
+            });
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 

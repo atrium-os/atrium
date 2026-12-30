@@ -212,6 +212,8 @@ pub enum Act {
     LevelUndo,
     LevelRedo,
     LevelSave,
+    /// Show another of the project's levels, by name.
+    LevelOpen(String),
     /// Cook the level again.
     LevelReload,
     /// Ask the picture for a copy of what is chosen, a light, a view.
@@ -2189,6 +2191,9 @@ mod tests {
         }
     }
 
+    /// The button to the next level, in a window of 1280 by 720.
+    const NEXT_LEVEL: (f32, f32) = (318.0, 70.0);
+
     #[test]
     fn the_level_view_lists_its_things_and_gives_the_picture_way_to_what_covers_it() {
         use crate::level::{LevelView, Picture, Thing, SLOT};
@@ -2233,6 +2238,23 @@ mod tests {
         app.tick();
         assert!(follow(&app).is_some() && queue.lock().unwrap().iter().any(|act| *act == Act::LevelFollow), "{:?}", follow(&app));
         s.level.as_mut().unwrap().game = None;
+        // A game of several levels says which it is, and has the way on.
+        assert!(!shows(&app, "first"));
+        let v = s.level.as_mut().unwrap();
+        v.further = vec!["2-marsh".into(), "3-mountain".into()];
+        let (mut app, _, _, queue, _) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        assert!(shows(&app, "first"));
+        // Where scripts/ludus-jail-gate.sh presses it.
+        let at = pergola::geom::Point::new(NEXT_LEVEL.0, NEXT_LEVEL.1);
+        app.handle_event(Event::PointerDown { at });
+        app.handle_event(Event::PointerUp { at });
+        app.tick();
+        assert!(queue.lock().unwrap().iter().any(|act| *act == Act::LevelOpen("2-marsh".into())), "{:?}", queue.lock().unwrap());
+        s.level.as_mut().unwrap().at = "3-mountain".into();
+        let (app, ..) = make_headless(s.clone(), (1024.0, 640.0), pergola::theme::Semantic::DARK);
+        assert!(shows(&app, "3-mountain"));
+        s.level.as_mut().unwrap().further.clear();
+        s.level.as_mut().unwrap().at.clear();
         // The palette, over the view: the picture is away, and back after.
         let (mut app, state, ..) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
         state.set(State { palette: Some((String::new(), vec![])), ..s.clone() });
@@ -2261,7 +2283,7 @@ mod tests {
         use crate::level::{LevelView, Picture};
         use crate::properties::{Entry, Show};
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdk/templates/game/level.toml")).unwrap();
-        let (level, things) = crate::level::read(&text).unwrap();
+        let (level, things) = crate::level::read("", &text).unwrap();
         let file = ludus_level::Change { colour: Some([0.2, 0.4, 1.0]), roughness: Some(0.5), ..Default::default() };
         let ball = things.iter().find(|t| t.name == "ball").unwrap().name.clone();
         let surfaces = ludus_level::Surfaces { all: vec![ludus_level::Surface { piece: ball.clone(), material: "paint".into(), at: 0, file }] };

@@ -275,7 +275,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         # built with is named in full, and its window is as small.
         mkdir -p "$stage/lamplighter"
         cp -R "$root/lamplighter/Cargo.toml" "$root/lamplighter/Cargo.lock" "$root/lamplighter/atrium.toml" "$root/lamplighter/level.toml" \
-            "$root/lamplighter/art" "$root/lamplighter/src" "$stage/lamplighter/"
+            "$root/lamplighter/levels" "$root/lamplighter/art" "$root/lamplighter/src" "$stage/lamplighter/"
         (cd "$stage/lamplighter" && sed -i.bak "s#path = \"\.\./#path = \"$root/#" Cargo.toml && ! cmp -s Cargo.toml Cargo.toml.bak &&
             sed -i.bak 's/sound: true,/sound: true, size: (480, 270),/' src/main.rs && ! cmp -s src/main.rs src/main.rs.bak &&
             LUDUS_COOK="$root/ludus-cook/target/release/ludus-cook" CARGO_BUILD_JOBS="$jobs" RUSTUP_TOOLCHAIN="$toolchain" RUSTFLAGS= nice -n 19 \
@@ -283,7 +283,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             >"$evidence/build-lamplighter.log" 2>&1 || { tail -20 "$evidence/build-lamplighter.log"; gate_abort "Lamplighter did not build"; }
         mkdir -p "$stage/jail/lamplighter/bin"
         cp "$stage/lamplighter/atrium.toml" "$stage/lamplighter/level.toml" "$stage/jail/lamplighter/"
-        cp -R "$stage/lamplighter/assets" "$stage/jail/lamplighter/"
+        cp -R "$stage/lamplighter/assets" "$stage/lamplighter/levels" "$stage/jail/lamplighter/"
+        # The first level again, with the whole of it before the gate: a key
+        # held down comes home, and the next one is from the game's bundle.
+        mkdir "$stage/jail/lamplighter-near"
+        python3 "$root/scripts/ludus-near-the-gate.py" "$stage/lamplighter/level.toml" "$stage/lamplighter/near.toml" &&
+            "$root/ludus-cook/target/release/ludus-cook" "$stage/lamplighter/near.toml" "$stage/jail/lamplighter-near/level" \
+                >>"$evidence/build-lamplighter.log" 2>&1 || gate_abort "Lamplighter's level before the gate did not cook"
+        cp -R "$stage/lamplighter/assets/level/more" "$stage/jail/lamplighter-near/level/"
         cp "$stage/lamplighter-bundle/bin/lamplighter" "$stage/jail/lamplighter/bin/"
         # And as Run builds it, for a game Artifex follows: a dev build,
         # with what is slow in one made fast, for a guest whose processor
@@ -304,6 +311,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         built=$(sed -n -E 's/.*"name":"portcullisd".*"executable":"([^"]+)".*/\1/p' "$evidence/build-portcullisd-tests.json" | tail -1)
         [ -n "$built" ] && [ -x "$built" ] || gate_abort "portcullisd's tests were not built"
         cp "$built" "$stage/jail/bin/portcullisd-tests"
+        # frescod's tests of what a person saw when they pressed: it runs on
+        # FreeBSD alone.
+        (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo test --release -j "$jobs" --target "$target" --bin frescod --no-run --message-format=json \
+            >"$evidence/build-frescod-tests.json") \
+            >"$evidence/build-frescod-tests.log" 2>&1 || { tail -20 "$evidence/build-frescod-tests.log"; gate_abort "frescod's tests did not cross-build"; }
+        built=$(sed -n -E 's/.*"name":"frescod".*"executable":"([^"]+)".*/\1/p' "$evidence/build-frescod-tests.json" | tail -1)
+        [ -n "$built" ] && [ -x "$built" ] || gate_abort "frescod's tests were not built"
+        cp "$built" "$stage/jail/bin/frescod-tests"
         # Artifex, for that project's level in its Level view, and what the
         # workspace cooks it with.
         # Its grammars are C, built by a clang that knows the guest.
@@ -554,7 +569,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 29 * newgame + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 34 * newgame + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=10
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -579,13 +594,16 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" menu 2>&1 | tee "$evidence/menu-verdict.txt" | tail -1)
             cat "$evidence/menu-verdict.txt"
             check "its title page and its pause stand beside the scene, and in the pause nothing moves" "menu ok" "$verdict"
+            verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" levels 2>&1 | tee "$evidence/levels-verdict.txt" | tail -1)
+            cat "$evidence/levels-verdict.txt"
+            check "home in one level, the next is on the screen, and the figure walks there with the keys still the game's" "levels ok" "$verdict"
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" level 2>&1 | tee "$evidence/level-verdict.txt" | tail -1)
             cat "$evidence/level-verdict.txt"
             check "the level is on the screen in Artifex, and the ball is marked when it is chosen" "level ok" "$verdict"
             verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" live 2>&1 | tee "$evidence/live-verdict.txt" | tail -1)
             cat "$evidence/live-verdict.txt"
             check "Artifex shows its running game's ball where the game has it, and a value changed there is felt in the game" "live ok" "$verdict"
-            GATE_EXPECT=$((GATE_EXPECT + 5))
+            GATE_EXPECT=$((GATE_EXPECT + 6))
         fi
         if [ "$sound" = 1 ]; then
             verdict=$(python3 "$root/scripts/ludus-sound-verdict.py" "$evidence/jail-evidence/lyra-mix.raw" \

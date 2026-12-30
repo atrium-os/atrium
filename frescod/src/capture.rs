@@ -106,7 +106,7 @@ fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u3
         // look, too) is grey; frescod's own surfaces aren't client windows.
         for l in layers.iter_mut() {
             let client = u16::try_from(l.id).ok().is_some_and(|k| c.windows.contains_key(&k));
-            if client && !keep.contains(&l.id) {
+            if client && !keep.contains(&capture::judged_as(&c, l.id)) {
                 l.excluded = true;
             }
         }

@@ -8,7 +8,11 @@
 fn main() {}
 
 #[cfg(target_os = "none")]
+mod reads;
+
+#[cfg(target_os = "none")]
 mod program {
+    use crate::reads::Reads as ReadsFiles;
     use columen_abi::{Access, Error as Status, FOREVER};
     use columen_devices::calls::WROTE;
     use columen_devices::client::{Devices, No as NoDevice, Piece};
@@ -300,6 +304,33 @@ mod program {
                     }
                     if at != 0 || wrong != 0 {
                         tell([at, lost, wrong, new.into()])?;
+                    }
+                    let pause = witness.patience.checked_div(100)?;
+                    let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
+                }
+            }
+            READS => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
+                let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                let shared = Shared::of_record(record, With::Service(TO_FILES))?;
+                let mut space = started.own_space()?;
+                let (frame, bits) = (shared.frame, shared.bits);
+                let mapped = space.map(&memory, &mut slots, frame, bits, Access::Write);
+                let reads = ReadsFiles::new(k, to(TO_FILES)?, mapped.ok()?);
+                let (mut fine, mut lost, mut wrong) = (0u64, 0u64, 0);
+                loop {
+                    if wrong == 0 {
+                        match reads.round() {
+                            Ok(()) => fine = fine.saturating_add(1),
+                            // The store or the disk's driver ended under
+                            // way, or it took too long.
+                            Err(0) => lost = lost.saturating_add(1),
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    if fine != 0 || wrong != 0 {
+                        tell([fine, lost, wrong, 0])?;
                     }
                     let pause = witness.patience.checked_div(100)?;
                     let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));

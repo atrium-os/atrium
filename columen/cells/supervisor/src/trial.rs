@@ -44,8 +44,10 @@ pub const COSTS: u32 = 12;
 /// the last word there, and what reads of so many sectors into it cost
 /// ([`WIDE_READS`]).
 pub const WIDE: u32 = 13;
+/// Reads the files on a volume for ever.
+pub const READS: u32 = 14;
 /// How many there are.
-pub const ROLES: usize = 14;
+pub const ROLES: usize = 15;
 
 /// How many interrupts the driver may have of it.
 pub const INTERRUPTS: u8 = 2;
@@ -93,6 +95,59 @@ pub const DISK: Description = Description::Pci {
     device: 0x1042,
     which: 1,
 };
+/// The disk after that, on which is a volume of files that the script
+/// (`scripts/columen-cells-volume.py`) made. Nobody writes to it.
+pub const FILES_DISK: Description = Description::Pci {
+    vendor: 0x1af4,
+    device: 0x1042,
+    which: 2,
+};
+/// The names there in the reader's own directory, and in which it may not
+/// look.
+pub mod volume {
+    /// A file: its name, how many bytes it has, and which chunks of 4 KiB
+    /// of it are a hole. Its `n`th eight bytes are those of
+    /// [`super::sector_word`] of the file's number, which is its place in
+    /// the row.
+    pub type File = (&'static [u8], usize, core::ops::Range<usize>);
+
+    /// Within its manifest, a list of chunks, a tree of chunks, and one
+    /// with the largest chunk there is.
+    pub const FILES: [File; 5] = [
+        (b"small", 100, 0..0),
+        (b"list", 40_001, 0..0),
+        (b"tree", 130_000, 5..8),
+        (b"large", 270_000, 0..0),
+        (b"in/two/steps", 5_000, 0..0),
+    ];
+    /// The first is a program.
+    pub const PROGRAM: usize = 0;
+    /// As long as this, of which the script spoiled the chunk that begins
+    /// there. Its number is the next one.
+    pub const HURT: (&[u8], usize, usize) = (b"hurt", 20_000, 8192);
+    /// A file with nothing in it.
+    pub const EMPTY: &[u8] = b"empty";
+    /// A link, and to where: out of the directory.
+    pub const LINK: (&[u8], &[u8]) = (b"link", b"../secret");
+    /// A directory with so many names, which are the numbers up to that.
+    pub const MANY: (&[u8], u64) = (b"many", 100);
+    /// When everything there was changed, in nanoseconds since 1970.
+    pub const CHANGED: u64 = 1_700_000_000_000_000_000;
+}
+/// How much the reader shares with the store, and the store with the disk:
+/// bytes as a power of two.
+pub const FILES_SHARE: u8 = 16;
+/// See [`FILES_SHARE`].
+pub const FILES_DISK_SHARES: u8 = 18;
+/// The numbers by which the store knows its disk and the log
+/// (`columen_tessera`).
+pub const FILES_TO_DISK: u32 = 1;
+/// See [`FILES_TO_DISK`].
+pub const FILES_LOG: u32 = 2;
+/// The reader's rights there: to read, in the place of
+/// [`crate::places::TRIAL`] (`columen_files::calls::reads`).
+pub const FILES_READS: u32 = 1;
+
 /// The numbers by which the disk driver knows the device manager and the
 /// log, and the rights it knows (`columen_disk::calls`).
 pub const DISKS_DEVICES: u32 = 1;
@@ -170,6 +225,9 @@ pub const TO_DISK: u32 = 5;
 pub const TO_DISK_TO_READ: u32 = 6;
 /// See [`TO_STORE`]. The same, and it may do nothing there.
 pub const TO_DISK_FOR_NOTHING: u32 = 7;
+
+/// See [`TO_STORE`]. The files.
+pub const TO_FILES: u32 = 8;
 
 /// To a service. The answer: its epoch.
 pub const ASK: u16 = 1;

@@ -49,6 +49,8 @@ pub struct Made {
     /// One for each lantern lit, each higher than the last.
     pub lit: Vec<Clip>,
     pub gate: Clip,
+    /// A rotten plank under a foot.
+    pub creak: Clip,
     pub home: Clip,
 }
 
@@ -65,6 +67,7 @@ impl Made {
             blow: made(0.35, |t| 1.5 * stone_and(&mut stone, t))?,
             lit: (0..lanterns).map(|n| bells(1.6, &[(0.0, tone(n)), (0.09, tone(n) * 1.5)])).collect::<Option<_>>()?,
             gate: made(1.4, |t| 0.8 * (std::f32::consts::TAU * 70.0 * t).sin() * (0.6 + 0.4 * (std::f32::consts::TAU * 14.0 * t).sin()))?,
+            creak: made(0.3, |t| 0.5 * (std::f32::consts::TAU * (150.0 + 240.0 * t) * t).sin().powi(5) + 0.5 * mid())?,
             home: bells(3.0, &[(0.0, 392.0), (0.16, 490.0), (0.32, 588.0), (0.48, 784.0)])?,
         })
     }

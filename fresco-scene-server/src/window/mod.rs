@@ -1848,7 +1848,7 @@ impl Compositor {
             && c.kept_by.is_none_or(|p| p == parent)
             && (!self.windows.values().any(|w| w.slot.is_some_and(|s| s.parent == child))
                 || (kind == k::SHEET && c.slot.is_some_and(|s| s.kind == k::SHEET && s.parent == parent)))
-            && matches!(kind, k::PLAIN | k::CREDENTIAL | k::ISLAND | k::SHEET)
+            && matches!(kind, k::PLAIN | k::CREDENTIAL | k::ISLAND | k::SHEET | k::UNDER)
             // One sheet per parent.
             && (kind != k::SHEET || !self.windows.iter().any(|(&id, w)| id != child && w.slot.is_some_and(|s| s.parent == parent && s.kind == k::SHEET)))
             && rect.is_none_or(|r| r.iter().all(|v| v.is_finite()) && r[2] >= 1.0 && r[3] >= 1.0);
@@ -1922,8 +1922,8 @@ impl Compositor {
 
     /// Put each slot where its parent says, at its size clipped to the
     /// parent, right above its parent (so the parent cannot draw over
-    /// it). A parent's slots stack plain below credential, then by `z`,
-    /// then by window id. A slot whose parent is off screen, or that the
+    /// it), or for `UNDER` right below. A parent's slots stack plain below
+    /// credential, then by `z`, then by window id. A slot whose parent is off screen, or that the
     /// parent's edge clips away entirely, is off screen too.
     pub fn place_slots(&mut self) {
         let mut slots: Vec<(WindowId, Slot)> =
@@ -1936,6 +1936,8 @@ impl Compositor {
             (outer_sheet, c.kind == kind::SHEET, c.kind == kind::CREDENTIAL, c.z, id)
         };
         slots.sort_by(|a, b| rank(b.0, &b.1).cmp(&rank(a.0, &a.1)));
+        // By parent, the lowest window placed under it so far.
+        let mut lowest: std::collections::HashMap<WindowId, WindowId> = Default::default();
         for (id, c) in slots {
             let Some((ppos, psize, pscale)) = self.windows.get(&c.parent).map(|p| (p.pos, p.size, p.scale_milli)) else {
                 self.windows.get_mut(&id).unwrap().slot = None;
@@ -1969,7 +1971,13 @@ impl Compositor {
             }
             let (x, y) = if c.kind == fresco_protocol::slot::kind::SHEET { (x, y) } else { (x.max(0.0), y.max(0.0)) };
             self.windows.get_mut(&id).unwrap().pos = (ppos.0 + x, ppos.1 + y);
-            self.z_order.insert(at + 1, id);
+            if c.kind == fresco_protocol::slot::kind::UNDER {
+                let over = lowest.insert(c.parent, id).unwrap_or(c.parent);
+                let at = self.z_order.iter().position(|&w| w == over).unwrap_or(at);
+                self.z_order.insert(at, id);
+            } else {
+                self.z_order.insert(at + 1, id);
+            }
         }
         for (i, &id) in self.z_order.iter().enumerate() {
             if let Some(w) = self.windows.get_mut(&id) {
@@ -3129,6 +3137,55 @@ mod notification_tests {
         // Clear again: it has them back.
         c.shown = Some(vec![layer(p, [0, 0, 800, 600]), layer(island, [100, 100, 300, 200])]);
         assert_eq!(c.keyboard_window(), island as u32);
+    }
+
+    #[test]
+    fn a_slot_under_its_parent_shows_and_is_pressed_only_through_it() {
+        use fresco_protocol::slot::{kind, refusal};
+        let mut c = Compositor::new();
+        let below = c.create(9, (800, 600));
+        let p = c.create(1, (800, 600));
+        let [scene, next, cred, plain] = [2, 3, 4, 5].map(|o| {
+            let w = c.create(o, (10, 10));
+            c.hide(w);
+            w
+        });
+        let r = Some([0.0, 0.0, 800.0, 600.0]);
+        assert_eq!(c.bind_slot(scene, p, kind::UNDER, r, 1), Ok(()));
+        assert_eq!(c.bind_slot(cred, p, kind::CREDENTIAL, Some([10.0, 10.0, 200.0, 40.0]), 0), Ok(()));
+        assert_eq!(c.bind_slot(plain, p, kind::PLAIN, Some([400.0, 0.0, 100.0, 100.0]), 0), Ok(()));
+        assert_eq!(c.bind_slot(next, p, kind::UNDER, r, 0), Ok(()));
+        let own = |c: &Compositor| c.z_order[c.z_order.iter().position(|&w| w == below).unwrap() + 1..].to_vec();
+        assert_eq!(own(&c), vec![next, scene, p, plain, cred]);
+        assert_eq!(c.windows[&scene].size, (800.0, 600.0));
+        // Placed again and raised, they stay where they are.
+        assert_eq!(c.bind_slot(scene, p, kind::UNDER, r, 1), Ok(()));
+        c.raise(below);
+        c.raise(p);
+        assert_eq!(own(&c), vec![next, scene, p, plain, cred]);
+
+        // The parent has a menu in its left half, and is clear elsewhere.
+        let layer = |id, alpha: Option<AlphaProbe>| ShownLayer { id, rect: [0, 0, 800, 600], alpha };
+        let menu: AlphaProbe = std::sync::Arc::new(|x, _| if x < 400 { 160 } else { 0 });
+        c.shown = Some(vec![layer(below, None), layer(scene, None), layer(p, Some(menu))]);
+        assert_eq!(c.pointer_target(100.0, 300.0).0, p);
+        assert_eq!(c.pointer_target(600.0, 300.0), (scene, (600.0, 300.0)));
+        c.raise(p);
+        assert_eq!(c.keyboard_window(), u32::from(p));
+        c.press_focus(scene);
+        assert_eq!(c.keyboard_window(), u32::from(scene));
+        c.press_focus(p);
+        assert_eq!(c.keyboard_window(), u32::from(p));
+
+        // No window goes under a slot, and it goes with its parent.
+        let other = c.create(6, (10, 10));
+        c.hide(other);
+        assert_eq!(c.bind_slot(other, cred, kind::UNDER, r, 0), Err(refusal::INVALID));
+        c.hide(p);
+        c.place_slots();
+        assert!(!c.z_order.contains(&scene) && !c.z_order.contains(&next));
+        assert!(c.destroy(p, 1));
+        assert!(c.windows[&scene].hidden && c.windows[&scene].slot.is_none());
     }
 
     #[test]

@@ -15,6 +15,8 @@ irradiance = [2.6, 1.35, 0.75]
 
 # Numbers the rules read by name (src/rules.rs), sixty times a second.
 [values]
+# What the menu calls it.
+title = "The island"
 # How fast the lamplighter walks and jumps, in metres a second.
 walk = 4.0
 jump = 5.0
@@ -26,6 +28,8 @@ hurts = 2.0
 # How long they lie, and how long until the next boulder, in seconds.
 lies = 1.6
 boulders = 2.6
+# Where the lamplighter is on the way of the boulders, from and to, along z.
+lane = [-14.5, -32.5]
 # How near to a lantern lights it, in metres.
 reach = 1.5
 

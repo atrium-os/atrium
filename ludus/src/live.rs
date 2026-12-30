@@ -15,7 +15,7 @@ use bevy_ecs::prelude::*;
 use bevy_transform::components::Transform;
 use ludus_scene::index::{self, Setting};
 
-use crate::{Drawn, Game, Rig, Values};
+use crate::{Drawn, Game, Levels, Rig, Values};
 
 /// Between two tellings of where things are.
 const PACE: Duration = Duration::from_millis(33);
@@ -59,15 +59,13 @@ fn setting(value: Value) -> Setting {
 
 impl Live {
     /// The link to the editor that started this program, if one did and
-    /// this is a dev build. Call it before the game adds things of its own.
-    pub fn from_env(game: &mut Game) -> Option<Self> {
-        if !cfg!(debug_assertions) {
-            return None;
-        }
-        Some(Self::over(Link::from_env()?, game))
+    /// this is a dev build.
+    pub fn link() -> Option<Link> {
+        if cfg!(debug_assertions) { Link::from_env() } else { None }
     }
 
-    /// Tell the editor behind `link` of the level just opened.
+    /// Tell the editor behind `link` of the level just opened, before the
+    /// game adds things of its own.
     pub fn over(mut link: Link, game: &mut Game) -> Self {
         let world = game.app.world_mut();
         let mut named = world.query_filtered::<(Entity, &Name), Or<(With<Drawn>, With<Rig>)>>();
@@ -76,8 +74,14 @@ impl Live {
         things.sort_by_key(|(entity, _)| *entity);
         let (things, names) = things.into_iter().unzip();
         let values = game.values().all().map(|(name, is)| (name.clone(), value(is))).collect();
-        link.send(&Tell::Game { values, things: names });
+        let level = game.app.world().resource::<Levels>().name().to_owned();
+        link.send(&Tell::Game { level, values, things: names });
         Self { link, things, told: None, due: Instant::now() }
+    }
+
+    /// The link again, for the next level.
+    pub fn into_link(self) -> Link {
+        self.link
     }
 
     /// Take what the editor asked for since the last frame, without

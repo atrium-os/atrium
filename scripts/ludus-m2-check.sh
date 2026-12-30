@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 40
+gate_begin ludus-m2 43
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -40,6 +40,20 @@ ok "the cooker, the worker and the game built"
 # One thread: the tests share the adapter.
 for crate in ludus-scene ludus-level ludus-cook ludus ludus-edit ludus-yard lamplighter; do
     (cd "$root/$crate" && cargo test --locked --release -- --test-threads=1 2>&1) >>"$log" || {
+        grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
+        gate_abort "$crate tests failed"
+    }
+done
+# How the scene lies in the game's window is the compositor's and limend's.
+for crate in fresco-scene-server limen; do
+    (cd "$root/$crate" && cargo test --locked under 2>&1) >>"$log" || {
+        grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
+        gate_abort "$crate tests failed"
+    }
+done
+# Several levels in a project are cargo-atrium's to cook and Artifex's to show.
+for crate in sdk/cargo-atrium artifex/app; do
+    (cd "$root/$crate" && cargo test --locked level 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
     }
@@ -114,6 +128,7 @@ ran "a level written as text cooks to the scene its glTF cooks to, plays the sam
     the_yard_written_as_a_level_plays_as_its_gltf_does_and_its_value_is_the_push"
 ran "the runtime simulates once its level is on show, takes input and draws by placements alone" "
     no_step_runs_before_the_level_is_on_show
+    a_press_too_quick_for_any_step_is_met_by_one_and_only_one
     a_scene_never_shown_is_not_a_lost_worker
     a_ball_falls_rests_and_is_drawn_by_placements_alone
     held_input_moves_the_ball_and_no_input_does_not
@@ -172,19 +187,38 @@ ran "a game with a menu begins, is paused and ended from it, keeps the volume an
     a_key_taken_from_another_leaves_none_without_one
     kept_choices_that_are_none_are_not_believed
     a_stick_pushed_and_held_is_one_step_and_a_pointer_chooses_what_it_is_on
-    a_page_fits_any_window_and_the_scene_beside_it_keeps_its_shape
+    a_page_fits_any_window
     a_menu_names_only_what_a_key_does
     the_menus_keys_never_reach_the_game_nor_the_games_the_menu
     a_game_nobody_looks_at_is_paused_and_one_an_editor_follows_is_not
     the_level_stands_a_moment_behind_the_title_and_then_time_does
     what_is_held_goes_on_where_it_stopped_and_the_volume_is_over_all
     a_game_that_stands_still_draws_on_and_makes_up_for_none_of_it"
+ran "a scene asked for so lies right below its game's window, is seen and pressed where that is clear, and no other slot does" "
+    a_slot_under_its_parent_shows_and_is_pressed_only_through_it
+    a_scene_under_a_window_is_in_its_picture_and_a_slot_over_it_is_not
+    nothing_but_a_games_scene_goes_under_its_parent
+    a_scene_goes_under_its_window_only_when_asked_for_so"
 ran "Lamplighter opens in the editor, is played from its first lantern to its gate, its water and its restart lead back, and its best time is kept" "
     it_is_played_from_the_first_lantern_to_the_gate
     a_whole_games_level_opens_and_a_lantern_moved_in_it_is_where_it_cooks
     the_water_costs_time_and_leads_back_to_the_last_lantern
     their_steps_are_heard
     a_best_time_that_is_none_is_not_believed"
+ran "its marsh and its mountain are played from the first lantern to the gate, and a rotten plank gives way and is back" "
+    the_marsh_is_crossed_on_planks_that_give_way
+    the_mountain_is_climbed_under_the_boulders
+    a_rotten_plank_holds_a_moment_sinks_and_is_back"
+ran "a game's levels cook all or none, come in the order of their names, are chosen in its menu, and each opens in the editor" "
+    a_level_in_a_folder_of_its_own_names_its_files_from_another
+    further_levels_are_cooked_with_the_first_all_or_none
+    a_folder_two_make_at_once_is_there_for_both
+    levels_are_in_the_order_of_their_names_and_a_broken_one_is_said_at_once
+    levels_the_player_came_to_can_be_gone_back_to_in_the_next_play_too
+    a_level_the_player_chose_is_waited_for_and_begins_with_nothing_held
+    a_level_that_does_not_open_leaves_the_one_that_is_played
+    further_levels_are_found_by_their_names_and_gone_through_in_order
+    a_further_level_is_opened_changed_in_its_own_file_and_followed_while_it_is_played"
 ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
     a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
     the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step"

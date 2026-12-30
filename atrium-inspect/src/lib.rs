@@ -73,10 +73,12 @@ pub enum Tell {
     Picked(u32),
     /// What is drawn changed since the last [`Tell::Tree`].
     Changed,
-    /// This is a game (`ludus::live`), which has no tree: the values of
-    /// its level as it has them, and its things by their names. Two of one
-    /// name are in the level's own order.
-    Game { values: Vec<(String, Value)>, things: Vec<String> },
+    /// This is a game (`ludus::live`), which has no tree: which of its
+    /// levels it has open (a further one by its file's name without
+    /// `.toml`, the first by nothing), the values of that level as it has
+    /// them, and its things by their names. Two of one name are in the
+    /// level's own order. Told again when it opens another.
+    Game { level: String, values: Vec<(String, Value)>, things: Vec<String> },
     /// The game did not take the value `name`, and why.
     Kept { name: String, why: String },
     /// Where things are now that were elsewhere when last told.

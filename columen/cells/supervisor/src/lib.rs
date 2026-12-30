@@ -34,6 +34,7 @@ pub mod client;
 pub mod devices;
 pub mod events;
 pub mod manage;
+pub mod places;
 pub mod plan;
 #[cfg(test)]
 mod plan_tests;
@@ -1534,6 +1535,10 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         };
         let told = match done {
             Do::Tell(told) => told,
+            Do::Answer(HEARD, epoch) => manage::Told {
+                label: HEARD,
+                words: [epoch, self.own.hz, 0, 0, 0, 0],
+            },
             Do::Answer(label, word) => told_one(label, word),
             Do::Hold => return Ok(()),
         };

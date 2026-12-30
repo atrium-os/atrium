@@ -28,8 +28,16 @@ use pergola::slot::{SlotBinder, SlotKey};
 
 use crate::properties::{Entry, Key, Row};
 
-/// The file a level is written in.
+/// The file a project's first level is written in, and the folder of the
+/// further ones, each in a file of its name.
 pub const SOURCE: &str = "level.toml";
+const FURTHER: &str = "levels";
+/// Where the further ones are cooked, in the first's folder.
+const MORE: &str = "more";
+/// The most further ones, and the longest name of one, as `cargo atrium
+/// level` takes them.
+const MOST: usize = 31;
+const LONGEST: usize = 32;
 /// Where `cargo atrium level` puts it, in the project.
 const COOKED: [&str; 2] = ["assets", "level"];
 /// The slot the picture is shown in.
@@ -64,6 +72,10 @@ pub enum Picture {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LevelView {
     pub project: String,
+    /// The one of its levels on show: its name, or none for the first.
+    pub at: String,
+    /// The names of the further ones, in the order they are played.
+    pub further: Vec<String>,
     pub things: Vec<Thing>,
     /// What is wrong with the level, in the cooker's words or the reader's.
     pub error: Option<String>,
@@ -117,6 +129,47 @@ impl LevelView {
     }
 }
 
+impl LevelView {
+    /// The file it is written in, in the project.
+    pub fn file(&self) -> String {
+        file(&self.at)
+    }
+
+    /// The levels before and after it, by name.
+    pub fn beside(&self) -> [Option<&str>; 2] {
+        let all = || std::iter::once("").chain(self.further.iter().map(String::as_str));
+        match all().position(|name| name == self.at) {
+            Some(at) => [at.checked_sub(1).and_then(|at| all().nth(at)), all().nth(at + 1)],
+            // Its file is gone.
+            None => [Some(""), None],
+        }
+    }
+}
+
+/// The file the level `at` is written in, in its project.
+pub fn file(at: &str) -> String {
+    if at.is_empty() { SOURCE.into() } else { format!("{FURTHER}/{at}.toml") }
+}
+
+/// The further levels of the project in `dir`, in the order they are
+/// played. What is wrong with one is for the cook to say.
+pub fn further(dir: &Path) -> Vec<String> {
+    let dir = dir.join(FURTHER);
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let plain = |name: &&str| (1..=LONGEST).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".toml").filter(plain)?.to_owned()))
+        .collect();
+    names.sort();
+    names.truncate(MOST);
+    names
+}
+
 /// Does the project in `dir` have a level?
 pub fn has(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(SOURCE)).is_ok_and(|m| m.is_file())
@@ -131,16 +184,17 @@ fn folder(work: &Path, project: &str) -> Result<Folder, String> {
     Folder::open(work, project.split('/').filter(|name| !name.is_empty()))
 }
 
-/// The text of the level of `project` in `work`, as it is saved.
-pub fn saved(work: &Path, project: &str) -> Result<String, String> {
+/// The text of the level `at` of `project` in `work`, as it is saved.
+pub fn saved(work: &Path, project: &str, at: &str) -> Result<String, String> {
     let limit = u64::try_from(ludus_level::MAX_BYTES).unwrap_or(u64::MAX);
-    let bytes = folder(work, project)?.read(SOURCE, limit)?;
-    String::from_utf8(bytes).map_err(|_| format!("{SOURCE} isn't UTF-8 text"))
+    let folder = folder(work, project)?;
+    let bytes = if at.is_empty() { folder.read(SOURCE, limit)? } else { folder.folder(FURTHER)?.read(&format!("{at}.toml"), limit)? };
+    String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8 text", file(at)))
 }
 
-/// The level a text says, and its things for the list.
-pub fn read(text: &str) -> Result<(Level, Vec<Thing>), String> {
-    let level = Level::parse(text).map_err(|e| format!("{SOURCE}: {e}"))?;
+/// The level the text of `at` says, and its things for the list.
+pub fn read(at: &str, text: &str) -> Result<(Level, Vec<Thing>), String> {
+    let level = Level::parse(text).map_err(|e| format!("{}: {e}", file(at)))?;
     let lines: std::collections::HashMap<String, usize> = ludus_level::lines(text).into_iter().collect();
     let line = |name: &str| lines.get(name).copied().unwrap_or(0);
     let thing = |name: &String, light| Thing { name: name.clone(), light, line: line(name) };
@@ -158,11 +212,13 @@ pub fn read_cook(buf: &[u8]) -> Result<(), String> {
     }
 }
 
-/// A project: its workspace's `work`, and its folder there.
+/// A level of a project: its workspace's `work`, the project's folder
+/// there, and the level's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub work: PathBuf,
     pub folder: String,
+    pub level: String,
 }
 
 /// What the window's side asks of the thread.
@@ -268,11 +324,14 @@ impl On {
             for name in COOKED {
                 cooked = cooked.folder(name)?;
             }
+            if !of.level.is_empty() {
+                cooked = cooked.folder(MORE)?.folder(&of.level)?;
+            }
             ludus_edit::take(&cooked, own)?
         };
         let mut parent = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
         let size = extent(rect);
-        let ask = system::Ask { window, assets: Some(&taken.assets), extent: size, scene_limit: SCENE_LIMIT };
+        let ask = system::Ask { window, assets: Some(&taken.assets), extent: size, scene_limit: SCENE_LIMIT, under: false, z: 0 };
         let granted = system::scene(&mut parent, &ask).map_err(|e| format!("the scene didn't start: {e}"))?;
         let editor = Editor::open(granted.scene, &taken, level, size)?;
         Ok(On { parent, embed: granted.embed, editor, surfaces: taken.surfaces })
@@ -454,7 +513,7 @@ mod tests {
         assert!(!has(&d));
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/templates/game/level.toml"), d.join(SOURCE)).unwrap();
         assert!(has(&d));
-        let (level, things) = saved(&d, "").and_then(|text| read(&text)).unwrap();
+        let (level, things) = saved(&d, "", "").and_then(|text| read("", &text)).unwrap();
         assert_eq!(things.len(), level.pieces.len() + level.lights.len());
         let text = std::fs::read_to_string(d.join(SOURCE)).unwrap();
         for t in &things {
@@ -463,16 +522,43 @@ mod tests {
         let ball = things.iter().find(|t| t.name == "ball").unwrap();
         assert!(!ball.light);
         std::fs::write(d.join(SOURCE), "format = 1\n[[light]]\nname = \"lamp\"\nat = [1, 2.5, -0.0001]\npower = [60, 60, 60]\nrange = 8\n[[piece]]\nname = \"all\"\nfile = \"a.glb\"\nturn = [0, 45, 0]\nscale = 2\n").unwrap();
-        let (_, things) = saved(&d, "").and_then(|text| read(&text)).unwrap();
+        let (_, things) = saved(&d, "", "").and_then(|text| read("", &text)).unwrap();
         assert_eq!(things, [
             Thing { name: "all".into(), light: false, line: 7 },
             Thing { name: "lamp".into(), light: true, line: 2 },
         ]);
         std::fs::write(d.join(SOURCE), "format = 1\npieces = 3\n").unwrap();
-        assert!(saved(&d, "").and_then(|text| read(&text)).unwrap_err().starts_with("level.toml: "));
+        assert!(saved(&d, "", "").and_then(|text| read("", &text)).unwrap_err().starts_with("level.toml: "));
         std::fs::remove_file(d.join(SOURCE)).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.join(SOURCE)).unwrap();
-        assert!(!has(&d) && saved(&d, "").and_then(|text| read(&text)).is_err());
+        assert!(!has(&d) && saved(&d, "", "").and_then(|text| read("", &text)).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn further_levels_are_found_by_their_names_and_gone_through_in_order() {
+        let d = std::env::temp_dir().join(format!("artifex-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("levels/4-folder.toml")).unwrap();
+        let bad = "format = 1\npieces = 3\n";
+        for name in ["3-c.toml", "2-b.toml", "Not Plain.toml", "notes.md", ".toml"] {
+            std::fs::write(d.join("levels").join(name), bad).unwrap();
+        }
+        std::os::unix::fs::symlink("2-b.toml", d.join("levels/5-link.toml")).unwrap();
+        let mut v = LevelView { further: further(&d), ..Default::default() };
+        assert_eq!((v.further.as_slice(), v.beside()), (&["2-b".to_owned(), "3-c".to_owned()][..], [None, Some("2-b")]));
+        v.at = "2-b".into();
+        assert_eq!((v.file().as_str(), v.beside()), ("levels/2-b.toml", [Some(""), Some("3-c")]));
+        v.at = "3-c".into();
+        assert_eq!(v.beside(), [Some("2-b"), None]);
+        v.at = "gone".into();
+        assert_eq!(v.beside(), [Some(""), None]);
+        assert_eq!(saved(&d, "", "2-b").unwrap(), bad);
+        assert!(read("2-b", bad).unwrap_err().starts_with("levels/2-b.toml: "));
+        assert!(saved(&d, "", "5-link").is_err() && saved(&d, "", "gone").is_err());
+        std::fs::remove_dir_all(d.join("levels")).unwrap();
+        std::os::unix::fs::symlink("/etc", d.join("levels")).unwrap();
+        assert!(further(&d).is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -517,7 +603,7 @@ mod tests {
         std::fs::create_dir_all(d.join("game/assets/level")).unwrap();
         let thread = std::thread::spawn(move || run([0; 16], &own, &tells, &answer));
         let level = Level::parse("format = 1").unwrap();
-        tell.send(Tell::Show { id: 7, of: Project { work: d.clone(), folder: "game".into() }, level: Box::new(level) }).unwrap();
+        tell.send(Tell::Show { id: 7, of: Project { work: d.clone(), folder: "game".into(), level: String::new() }, level: Box::new(level) }).unwrap();
         assert!(told.recv_timeout(Duration::from_millis(100)).is_err(), "no place yet");
         tell.send(Tell::Place(Some([0.0, 0.0, 300.0, 200.0]))).unwrap();
         let said = told.recv_timeout(Duration::from_secs(10)).unwrap();

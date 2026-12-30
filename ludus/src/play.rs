@@ -13,20 +13,23 @@
 //! ```
 //!
 //! The window is ordinary app graphics from the game's own jail. The scene
-//! in it is another window, the worker's, bound into this one by limend:
-//! the game never sees its pixels, and a click there takes the keys there.
+//! is another window, the worker's, which limend binds right below this
+//! one: it shows where this one is transparent, so the game's text and menu
+//! stand over it. The game never sees its pixels, and a click there takes
+//! the keys there.
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use atrium_inspect::Link;
 use bevy_ecs::prelude::Resource;
 use bevy_math::Vec2;
 use fresco_client::{Connection, Event, JAILED_FRESCO_SOCKET};
 use fresco_protocol::{RectParams, WindowHints};
 use limen::client::Parent;
-use limen::proto::ParentEvent;
+use limen::proto::{EmbedId, ParentEvent};
 use pergola_gamepad::{Change, Pads};
 
 use crate::live::Live;
@@ -34,26 +37,23 @@ use crate::menu::{self, Asked, Controls, Front, Menu, Page, Pressed};
 use crate::save::Saves;
 use crate::sound::{Clip, Mixer, Sounds, System};
 use crate::anim::Clips;
-use crate::{system, Button, Clock, Game, Heard, Index, Input, TICK_RATE};
+use crate::{levels, system, Button, Clock, Game, Heard, Index, Input, Levels, TICK_RATE};
 
-/// Where in a game's bundle its cooked level is: `ludus-cook`'s
-/// `scene.ludus` and `assets/`, as `cargo atrium` puts them there.
-pub const LEVEL: &str = "assets/level";
-/// The largest scene index a game reads.
-const MAX_INDEX: u64 = 16 << 20;
 /// How many bytes of scene a game asks to hold.
 const SCENE_LIMIT: usize = 64 << 20;
 /// The smallest a game's scene may be made, in points.
 const SMALLEST: (u32, u32) = (320, 180);
 /// The largest a scene may be asked for, a side, in points.
 const LARGEST: u32 = 4096;
-/// The margins of a window with a line of text: at the sides and below, and
-/// above, where the line is.
+/// The margins of a window whose scene lies above it: at the sides and
+/// below, and above, where a line of text has room.
 const MARGIN: u32 = 16;
 const HEADER: u32 = 40;
 /// The menu's colours: the ground, the line that is chosen, what is bright
 /// and what is not. Linear light, as Fresco takes colours.
 const PAGE: [[f32; 3]; 4] = [[0.0060, 0.0086, 0.0137], [0.0242, 0.0467, 0.0887], [0.887, 0.913, 0.930], [0.342, 0.407, 0.491]];
+/// How much of the scene the ground hides, under the page and beside it.
+const VEIL: [f32; 2] = [0.82, 0.45];
 /// The pointer's first button, as Fresco numbers them.
 const FIRST: u8 = 1;
 /// How long nobody has the keys before the game is paused, in seconds and
@@ -74,9 +74,11 @@ pub struct Opening<'a> {
     pub title: &'a str,
     /// The scene's size in points, a side at most 4,096.
     pub scene: (u32, u32),
-    /// Room above the scene for a line of text ([`Window::line`]), and a
-    /// border around it. Without, the scene fills the window.
-    pub line: bool,
+    /// The scene fills the window and lies right below it, and what
+    /// [`Window::line`] writes stands over it: it is to be asked for with
+    /// `under` ([`system::Ask`]). Without, the scene lies above the window,
+    /// with a border and the line's own room around it.
+    pub over: bool,
     /// Where to stand, with no title bar and no smaller than it opens: for
     /// a test that knows where everything is. The window manager places and
     /// frames any other window.
@@ -91,11 +93,13 @@ pub struct Window {
     token: [u8; 16],
     /// The system's font, once something was written in it.
     font: Option<u32>,
-    /// There is room for a line of text above the scene.
-    lined: bool,
+    /// The scene is right below this window, not above it.
+    over: bool,
+    /// The scene is on show, so that a window over it may be clear.
+    up: bool,
     /// The whole window, in points.
     size: (f32, f32),
-    /// What is on show beside the scene.
+    /// What this window shows of its own.
     shown: Option<Shown>,
     /// The pads that are this window's while it has the keys.
     pads: Pads,
@@ -112,8 +116,9 @@ enum Shown {
 pub struct Happened {
     /// Keys and pad buttons that went down (`true`) or up, in order.
     pub presses: Vec<(bool, Pressed)>,
-    /// Where the pointer is in the window beside the scene, in points, if
-    /// it moved, and whether its first button went down there.
+    /// Where the pointer is in the window, in points, if it moved over
+    /// something the window shows, and whether its first button went down
+    /// there. Over the scene itself it is the scene's ([`Input::pointer`]).
     pub pointer: Option<(Vec2, bool)>,
     /// The keys came to this window (`true`) or left it, if they moved.
     pub focus: Option<bool>,
@@ -140,7 +145,7 @@ impl Happened {
 impl Window {
     pub fn open(opening: &Opening<'_>) -> Result<Self, String> {
         let (w, h) = (opening.scene.0.clamp(1, LARGEST), opening.scene.1.clamp(1, LARGEST));
-        let (width, height) = if opening.line { (w + 2 * MARGIN, h + HEADER + MARGIN) } else { (w, h) };
+        let (width, height) = if opening.over { (w, h) } else { (w + 2 * MARGIN, h + HEADER + MARGIN) };
         let io = |what: &str, e: std::io::Error| format!("window: {what}: {e}");
         let mut display = Connection::connect(JAILED_FRESCO_SOCKET).map_err(|e| io("connect", e))?;
         display.set_read_timeout(Some(WAIT)).map_err(|e| io("timeout", e))?;
@@ -164,9 +169,31 @@ impl Window {
                 _ => (),
             }
         };
-        let mut window = Self { display, id, token, font: None, lined: opening.line, size, shown: None, pads: Pads::new() };
-        window.line(opening.title)?;
+        let mut window = Self { display, id, token, font: None, over: opening.over, up: false, size, shown: None, pads: Pads::new() };
+        // Over the scene nothing is written but what the game writes.
+        window.line(if opening.over { "" } else { opening.title })?;
         Ok(window)
+    }
+
+    /// The scene is on show: a window over it is clear from now on, and
+    /// until then it hides that nothing is there yet.
+    pub fn reveal(&mut self) -> Result<(), String> {
+        if self.up {
+            return Ok(());
+        }
+        self.up = true;
+        self.again()
+    }
+    /// Hide what is under the window until [`Window::reveal`].
+    fn cover(&mut self) -> Result<(), String> {
+        self.up = false;
+        self.again()
+    }
+    fn again(&mut self) -> Result<(), String> {
+        match self.shown.take() {
+            Some(shown) => self.draw(shown),
+            None => Ok(()),
+        }
     }
 
     /// What names this window to limend, for a scene to be put in it.
@@ -174,34 +201,21 @@ impl Window {
         self.token
     }
 
-    /// The scene's place in the window while the game plays, in points: x,
-    /// y, width, height.
+    /// The scene's place in the window, in points: x, y, width, height.
     fn scene_at(&self) -> [f32; 4] {
-        let (x, y, bottom) = if self.lined { (MARGIN as f32, HEADER as f32, MARGIN as f32) } else { (0.0, 0.0, 0.0) };
+        let (x, y, bottom) = if self.over { (0.0, 0.0, 0.0) } else { (MARGIN as f32, HEADER as f32, MARGIN as f32) };
         [x, y, (self.size.0 - 2.0 * x).max(1.0), (self.size.1 - y - bottom).max(1.0)]
     }
 
-    /// The scene's place in the window while the game plays, in the
-    /// window's surface pixels.
+    /// The scene's place in the window, in the window's surface pixels.
     pub fn scene_rect(&self) -> [f32; 4] {
         let k = self.display.window_scale(self.id);
         self.scene_at().map(|side| side * k)
     }
-    /// The scene's place now: beside a page if one is on show, and nowhere
-    /// if there is no room beside it.
-    fn scene_now(&self) -> Option<[f32; 4]> {
-        let Some(Shown::Page(page)) = &self.shown else { return Some(self.scene_rect()) };
-        let k = self.display.window_scale(self.id);
-        self.beside(page).scene.map(|scene| scene.map(|side| side * k))
-    }
-    fn beside(&self, page: &Page) -> menu::Layout {
-        let [_, _, w, h] = self.scene_at();
-        menu::layout(self.size, (w, h), page.lines.len())
-    }
     /// The line of the page on show that is at a place in the window.
     fn line_at(&self, at: Vec2) -> Option<usize> {
         let Some(Shown::Page(page)) = &self.shown else { return None };
-        self.beside(page).line_at(at, page.lines.len())
+        menu::layout(self.size, page.lines.len()).line_at(at, page.lines.len())
     }
 
     /// The scene's size in points.
@@ -211,9 +225,9 @@ impl Window {
         ((w.round() as u32).min(LARGEST), (h.round() as u32).min(LARGEST))
     }
 
-    /// Draw the window's own picture, with `line` above the scene where
-    /// there is room for one: the game's 2D, which is ordinary app drawing
-    /// and never the worker's. A line already on show costs nothing.
+    /// Draw the window's own picture, with `line` over the scene or above
+    /// it: the game's 2D, which is ordinary app drawing and never the
+    /// worker's. A line already on show costs nothing.
     pub fn line(&mut self, line: &str) -> Result<(), String> {
         if matches!(&self.shown, Some(Shown::Line(shown)) if shown == line) {
             return Ok(());
@@ -232,69 +246,70 @@ impl Window {
     fn draw(&mut self, what: Shown) -> Result<(), String> {
         let io = |e: std::io::Error| format!("window: draw: {e}");
         let k = self.display.window_scale(self.id);
-        let rect = |x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]| RectParams {
+        let rect = |x: f32, y: f32, w: f32, h: f32, [r, g, b]: [f32; 3], a: f32| RectParams {
             x: x * k,
             y: y * k,
             w: w * k,
             h: h * k,
-            r: rgb[0],
-            g: rgb[1],
-            b: rgb[2],
-            a: 1.0,
+            r,
+            g,
+            b,
+            a,
             radius: 0.0,
         };
         let [x, y, w, h] = self.scene_at();
-        let beside = match &what {
-            Shown::Page(page) => Some(self.beside(page)),
-            Shown::Line(_) => None,
-        };
-        if beside.is_some() || self.lined {
-            if self.font.is_none() {
+        let font = match self.font {
+            Some(font) => font,
+            // Nothing is written, so a system without the font will do.
+            None if matches!(&what, Shown::Line(line) if line.is_empty()) => 0,
+            None => {
                 let font = self.display.font_open("system-sans").map_err(io)?.font_id;
                 if font == 0 {
                     return Err("window: the system font is not available".into());
                 }
-                self.font = Some(font);
+                *self.font.insert(font)
             }
-        }
+        };
         let mut frame = self.display.frame().map_err(io)?;
-        match (&what, beside, self.font) {
-            (Shown::Page(page), Some(at), Some(font)) => {
-                let [ground, chosen, bright, dim] = PAGE;
-                let four = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
-                let text = |frame: &mut fresco_client::FrameBuilder<'_>, size: f32, x: f32, y: f32, rgb, text: &str| {
-                    // An empty run is no run.
-                    if text.is_empty() { Ok(()) } else { frame.text_run(font, size * at.size * k, x * k, y * k, four(rgb), text).map(|_| ()).map_err(io) }
-                };
-                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, ground)).map_err(io)?;
-                if let Some([x, y, w, h]) = at.scene {
-                    // What shows there until the scene does.
-                    frame.rect(rect(x, y, w, h, [0.0; 3])).map_err(io)?;
-                }
+        let text = |frame: &mut fresco_client::FrameBuilder<'_>, size: f32, x: f32, y: f32, [r, g, b]: [f32; 3], a: f32, text: &str| {
+            // An empty run is no run.
+            if text.is_empty() { Ok(()) } else { frame.text_run(font, size * k, x * k, y * k, [r, g, b, a], text).map(|_| ()).map_err(io) }
+        };
+        let [ground, chosen, bright, dim] = PAGE;
+        if self.over && !self.up {
+            frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.0; 3], 1.0)).map_err(io)?;
+        }
+        match &what {
+            Shown::Page(page) => {
+                let at = menu::layout(self.size, page.lines.len());
+                frame.rect(rect(0.0, 0.0, at.page, self.size.1, ground, VEIL[0])).map_err(io)?;
+                frame.rect(rect(at.page, 0.0, (self.size.0 - at.page).max(0.0), self.size.1, ground, VEIL[1])).map_err(io)?;
                 let left = 32.0 * at.size;
-                text(&mut frame, 30.0, left, 30.0 * at.size, bright, &page.title)?;
-                text(&mut frame, 14.0, left, 76.0 * at.size, dim, &page.about)?;
+                text(&mut frame, 30.0 * at.size, left, 30.0 * at.size, bright, 1.0, &page.title)?;
+                text(&mut frame, 14.0 * at.size, left, 76.0 * at.size, dim, 1.0, &page.about)?;
                 for (n, line) in page.lines.iter().enumerate() {
                     let top = at.first + at.high * n as f32;
                     if n == page.at {
-                        frame.rect(rect(left / 2.0, top, at.page - left, at.high * 0.9, chosen)).map_err(io)?;
+                        frame.rect(rect(left / 2.0, top, at.page - left, at.high * 0.9, chosen, 1.0)).map_err(io)?;
                     }
                     let rgb = if n == page.at { bright } else { dim };
-                    text(&mut frame, 18.0, left, top + 8.0 * at.size, rgb, &line.name)?;
-                    text(&mut frame, 18.0, at.page * 0.56, top + 8.0 * at.size, rgb, &line.value)?;
+                    let size = 18.0 * at.size;
+                    text(&mut frame, size, left, top + 8.0 * at.size, rgb, 1.0, &line.name)?;
+                    text(&mut frame, size, at.page * 0.56, top + 8.0 * at.size, rgb, 1.0, &line.value)?;
                 }
                 let foot = at.first + at.high * page.lines.len() as f32 + 14.0 * at.size;
-                text(&mut frame, 13.0, left, foot, dim, &page.foot)?;
+                text(&mut frame, 13.0 * at.size, left, foot, dim, 1.0, &page.foot)?;
             }
-            (Shown::Line(line), _, Some(font)) if self.lined => {
-                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.92, 0.94, 0.95])).map_err(io)?;
+            Shown::Line(line) if self.over => {
+                // Dark behind bright, to be read on any picture.
+                text(&mut frame, 17.0, 17.5, 13.5, [0.0; 3], 0.85, line)?;
+                text(&mut frame, 17.0, 16.0, 12.0, bright, 1.0, line)?;
+            }
+            Shown::Line(line) => {
+                frame.rect(rect(0.0, 0.0, self.size.0, self.size.1, [0.92, 0.94, 0.95], 1.0)).map_err(io)?;
                 // A dark border one point outside the scene; the scene covers its inside.
-                frame.rect(rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [0.20, 0.25, 0.28])).map_err(io)?;
-                frame.text_run(font, 15.0 * k, x * k, 12.0 * k, [0.08, 0.12, 0.18, 1.0], line.as_str()).map_err(io)?;
-            }
-            // What shows until the scene does.
-            _ => {
-                frame.rect(rect(x, y, w, h, [0.0; 3])).map_err(io)?;
+                frame.rect(rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, [0.20, 0.25, 0.28], 1.0)).map_err(io)?;
+                text(&mut frame, 15.0, x, 12.0, [0.08, 0.12, 0.18], 1.0, line)?;
             }
         }
         frame.finish().map_err(io)?;
@@ -351,9 +366,7 @@ impl Window {
         }
         out.pad(&self.pads, &pad);
         if out.resized {
-            if let Some(shown) = self.shown.take() {
-                self.draw(shown)?;
-            }
+            self.again()?;
         }
         Ok(out)
     }
@@ -390,11 +403,20 @@ impl Player {
         self.keys != [false; 2]
     }
 
+    /// The player is in another level: what was held is not held there, and
+    /// the scene's window, with the keys if it had them, is gone. They are
+    /// the game's window's then.
+    fn goes_on(&mut self) {
+        self.held.clear();
+        self.keys = [self.here(), false];
+    }
+
     /// Let go of all the player holds.
     fn let_go(&mut self, input: &mut Input) {
         for button in std::mem::take(&mut self.held) {
             input.release(button);
         }
+        input.forget();
         input.set_stick(Vec2::ZERO);
     }
 
@@ -441,6 +463,8 @@ struct Around {
     tap: Option<Instant>,
     /// Frames the level still stands behind the title page.
     stands: u32,
+    /// The player chose another level, which is not open yet.
+    waits: bool,
 }
 
 /// What the loop is to do after [`Around::take`].
@@ -449,11 +473,13 @@ struct Told {
     quit: bool,
     /// The menu has something to be heard.
     tick: bool,
+    /// The player chose this level.
+    level: Option<usize>,
 }
 
 impl Around {
     fn new(front: Front, minds: bool) -> Self {
-        Self { front, minds, away: None, tap: None, stands: STANDS }
+        Self { front, minds, away: None, tap: None, stands: STANDS, waits: false }
     }
 
     /// Give what the player did to the menu if it is open, and else to the
@@ -501,6 +527,7 @@ impl Around {
                     input.press(Button::AGAIN);
                     self.tap = Some(now + TAP);
                 }
+                Asked::Level(at) => told.level = Some(at),
                 Asked::Loud => told.tick = true,
                 Asked::Go | Asked::Moved => (),
             }
@@ -513,8 +540,17 @@ impl Around {
         told
     }
 
+    /// Level `at` is open.
+    fn goes_on(&mut self, at: usize) {
+        (self.waits, self.tap) = (false, None);
+        self.front.opened(at);
+    }
+
     /// Whether the game's time stands still in this frame.
     fn still(&mut self) -> bool {
+        if self.waits {
+            return true;
+        }
         if !self.front.is_open() {
             self.stands = 0;
             return false;
@@ -529,7 +565,7 @@ pub struct Settings<'a> {
     pub title: &'a str,
     /// How large its scene opens, in points.
     pub size: (u32, u32),
-    /// A line of text above the scene: the game's [`Headline`].
+    /// A line of text over the scene: the game's [`Headline`].
     pub line: bool,
     /// The game is heard: its [`Sounds`]. It needs the `audio` capability,
     /// and plays on in silence where the system has no sound.
@@ -544,7 +580,7 @@ impl Default for Settings<'_> {
     }
 }
 
-/// The line of text above the scene, for a game's systems to write.
+/// The line of text over the scene, for a game's systems to write.
 #[derive(Resource, Default, Clone, Debug, PartialEq)]
 pub struct Headline(pub String);
 
@@ -556,63 +592,137 @@ pub fn bundle() -> PathBuf {
     exe.parent().and_then(Path::parent).unwrap_or(Path::new("/")).to_path_buf()
 }
 
-/// The scene index of the cooked level in `level`.
-fn index(level: &Path) -> Result<Index, String> {
-    let path = level.join("scene.ludus");
-    let say = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let mut bytes = Vec::new();
-    let file = std::fs::File::open(&path).map_err(|e| say(&e))?;
-    file.take(MAX_INDEX + 1).read_to_end(&mut bytes).map_err(|e| say(&e))?;
-    if bytes.len() as u64 > MAX_INDEX {
-        return Err(say(&"too large"));
-    }
-    Index::decode(&bytes).map_err(|e| say(&e))
+/// A level whose worker runs, before it is a game.
+struct Ready {
+    limend: Parent,
+    granted: system::Granted,
+    index: Index,
+    clips: Clips,
 }
 
-/// Play the level in this program's bundle ([`LEVEL`]): open its window, have the system
-/// start its scene, build the level, let `rules` add the game's systems,
-/// which find its movements in [`Clips`], and run by the wall clock until the player closes the window.
-pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(), String>) -> Result<(), String> {
+/// Have the system start a scene in `window`, `at` this place, for the level
+/// cooked into `level`: what of a level's opening takes long and needs
+/// nothing of the game's. Each level has a connection of its own to limend,
+/// which keeps the scene for as long as that lasts.
+fn fetch(level: &Path, window: [u8; 16], extent: (u32, u32), at: [f32; 4], z: u8) -> Result<Ready, String> {
+    let index = levels::index(level)?;
+    let assets = level.join("assets");
+    let clips = Clips::of_level(&index, &assets)?;
+    let mut limend = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
+    let ask = system::Ask { window, assets: Some(&assets), extent, scene_limit: SCENE_LIMIT, under: true, z };
+    let granted = system::scene(&mut limend, &ask).map_err(|e| format!("scene: {e}"))?;
+    limend.place(granted.embed, Some(at)).map_err(|e| format!("limend: place: {e:?}"))?;
+    Ok(Ready { limend, granted, index, clips })
+}
+
+/// A level being played, and what keeps its scene.
+struct Stage {
+    game: Game,
+    limend: Parent,
+    embed: EmbedId,
+    /// Under the window, the higher is over the lower.
+    z: u8,
+}
+
+impl Stage {
+    /// Make the level a game by `rules`, and wait until it can be seen.
+    /// `link` becomes the game's end of it, `live`, on the way, and one of
+    /// the two still has it if the level does not open.
+    fn open(
+        ready: Ready,
+        z: u8,
+        levels: Levels,
+        link: &mut Option<Link>,
+        live: &mut Option<Live>,
+        rules: &mut impl FnMut(&mut Game) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let mut game = Game::open(ready.granted.scene, &ready.index, Clock::Wall).map_err(|e| e.to_string())?;
+        game.listen().map_err(|e| e.to_string())?;
+        game.app.insert_resource(ready.clips);
+        game.app.insert_resource(levels);
+        *live = link.take().map(|link| Live::over(link, &mut game));
+        rules(&mut game)?;
+        game.settle()?;
+        Ok(Self { game, limend: ready.limend, embed: ready.granted.embed, z })
+    }
+
+    fn place(&mut self, window: &Window) -> Result<(), String> {
+        self.limend.place(self.embed, Some(window.scene_rect())).map_err(|e| format!("limend: place: {e:?}"))
+    }
+
+    /// Let go of the level. The one behind it shows from then on.
+    fn leave(mut self) {
+        // What this can't say, the end of the connection does.
+        let _ = self.limend.detach(self.embed);
+        // The worker is told to go already, and may be gone.
+        let _ = self.game.quit();
+    }
+}
+
+/// The level that is to come, being fetched beside the play.
+struct Coming {
+    at: usize,
+    z: u8,
+    ready: JoinHandle<Result<Ready, String>>,
+}
+
+/// How long the player reads that a level did not open.
+const SAID: Duration = Duration::from_secs(6);
+
+/// The level the player or the game asked for did not open. The one being
+/// played goes on, and this is what the player is told.
+fn refused(levels: &mut Levels, around: Option<&mut Around>, why: &str) -> String {
+    let title = levels.asked().map_or("The next level", |at| levels.title_of(at)).to_owned();
+    eprintln!("ludus: {title} did not open: {why}");
+    levels.refuse();
+    if let Some(around) = around {
+        around.waits = false;
+    }
+    format!("{title} did not open. The game goes on here.")
+}
+
+/// Play the levels in this program's bundle ([`levels::FIRST`]): open its
+/// window, have the system start the scene, build the level, let `rules` add
+/// the game's systems, which find its movements in [`Clips`], and run by the
+/// wall clock until the player closes the window. A system that asks for
+/// another level ([`Levels::go`]) has it opened in the same way behind the
+/// one on show, `rules` called for it, and the old one let go. If it does not
+/// open, the player is told and the play goes on in the old one.
+pub fn play(settings: &Settings<'_>, mut rules: impl FnMut(&mut Game) -> Result<(), String>) -> Result<(), String> {
     if let Some(Button(none)) = settings.menu.as_ref().and_then(menu::unknown) {
         return Err(format!("the menu offers keys for button {none}, which no key is"));
     }
-    let level = bundle().join(LEVEL);
-    let index = index(&level)?;
-    let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, line: settings.line, at: None })?;
-    // limend keeps the scene for as long as this connection lasts.
-    let mut limend = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
-    let granted = system::scene(
-        &mut limend,
-        &system::Ask {
-            window: window.token(),
-            assets: Some(&level.join("assets")),
-            extent: window.scene(),
-            scene_limit: SCENE_LIMIT,
-        },
-    )
-    .map_err(|e| format!("scene: {e}"))?;
-    let embed = granted.embed;
-    let place = |window: &Window, limend: &mut Parent| {
-        limend.place(embed, window.scene_now()).map_err(|e| format!("limend: place: {e:?}"))
-    };
-    place(&window, &mut limend)?;
-    let mut game = Game::open(granted.scene, &index, Clock::Wall).map_err(|e| e.to_string())?;
-    game.listen().map_err(|e| e.to_string())?;
-    game.app.insert_resource(Clips::of_level(&index, &level.join("assets"))?);
+    let levels = Levels::read(&bundle().join(levels::FIRST))?;
     // Only in a dev build that an editor's Run started.
-    let mut live = Live::from_env(&mut game);
-    rules(&mut game)?;
+    let mut link = Live::link();
     // The editor that started a game follows its play: no title is in the
-    // way, and looking at the editor is no reason to pause.
+    // way, looking at the editor is no reason to pause, and every level can
+    // be gone to.
+    let edited = link.is_some();
+    let mut first = 0;
     let mut around = settings.menu.as_ref().map(|menu| {
         let mut front = Front::new(settings.title, menu, Saves::of_this_game());
-        if live.is_some() {
+        first = front.levels(levels.titles(), edited);
+        if edited {
             front.go();
         }
-        Around::new(front, live.is_none())
+        Around::new(front, !edited)
     });
+    let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, over: true, at: None })?;
+    let dir = levels.dir(first).ok_or("there is no first level")?;
+    let ready = fetch(dir, window.token(), window.scene(), window.scene_rect(), u8::MAX)?;
+    let mut live = None;
+    let mut stage = Stage::open(ready, u8::MAX, levels.at(first), &mut link, &mut live, &mut rules)?;
+    if let Some(around) = &mut around {
+        around.front.opened(first);
+    }
+    let mut coming: Option<Coming> = None;
+    let mut said: Option<(String, Instant)> = None;
+    window.reveal()?;
     let ticks = Clip::struck(660.0, 0.12);
-    let (mut open, mut paged) = (false, None);
+    let mut open = false;
+    // The line was the engine's own, in the last frame.
+    let mut lined = false;
 
     let mut mixer = None;
     if settings.sound {
@@ -631,23 +741,26 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
             break;
         }
         if happened.resized {
-            place(&window, &mut limend)?;
+            stage.place(&window)?;
         }
-        while let Some(event) = limend.poll(Duration::ZERO).map_err(|e| format!("limend: {e:?}"))? {
+        while let Some(event) = stage.limend.poll(Duration::ZERO).map_err(|e| format!("limend: {e:?}"))? {
             if matches!(event, ParentEvent::ChildLost { .. } | ParentEvent::Detached { .. }) {
                 return Err("the scene worker is gone".into());
             }
         }
-        game.hear().map_err(|e| e.to_string())?;
+        stage.game.hear().map_err(|e| e.to_string())?;
         if let Some(around) = &mut around {
             let line = happened.pointer.and_then(|(at, _)| window.line_at(at));
-            let told = around.take(&mut player, &mut game.input(), &happened, line, Instant::now());
+            let told = around.take(&mut player, &mut stage.game.input(), &happened, line, Instant::now());
             if told.quit {
                 break;
             }
+            if let Some(to) = told.level {
+                around.waits |= stage.game.app.world_mut().resource_mut::<Levels>().go(to);
+            }
             let controls = around.front.controls();
-            if game.app.world().resource::<Controls>() != controls {
-                game.app.insert_resource(controls.clone());
+            if stage.game.app.world().resource::<Controls>() != controls {
+                stage.game.app.insert_resource(controls.clone());
             }
             if let Some(mixer) = &mut mixer {
                 mixer.set_volume(around.front.volume());
@@ -656,16 +769,16 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
                     mixer.play_over(tick, 0.6);
                 }
             }
-            game.stand_still(around.still());
+            stage.game.stand_still(around.still());
         } else {
-            player.take(&mut game.input(), &happened);
+            player.take(&mut stage.game.input(), &happened);
         }
-        if let Some(Err(gone)) = live.as_mut().map(|live| live.hear(&mut game)) {
+        if let Some(Err(gone)) = live.as_mut().map(|live| live.hear(&mut stage.game)) {
             eprintln!("ludus: the editor: {gone}; the game plays on without it");
             live = None;
         }
-        game.frame()?;
-        let heard = game.app.world_mut().resource_mut::<Sounds>().take();
+        stage.game.frame()?;
+        let heard = stage.game.app.world_mut().resource_mut::<Sounds>().take();
         if let Some(mixer) = &mut mixer {
             // What the level does behind the title page is not heard.
             for (clip, gain) in heard.into_iter().filter(|_| !open) {
@@ -673,27 +786,71 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
             }
             mixer.pump();
         }
-        let now = &game.app.world().resource::<Headline>().0;
+        let now = &stage.game.app.world().resource::<Headline>().0;
+        // One the player chose is waited for; one the game asked for is
+        // opened behind its play.
+        let levels = stage.game.app.world().resource::<Levels>();
+        let waited = around.as_ref().is_some_and(|around| around.waits);
+        let next = if waited { levels.asked().map(|to| levels.title_of(to)) } else { None };
+        said.take_if(|(_, at)| at.elapsed() > SAID);
+        let told = next.is_some() || said.is_some();
+        let now = next.or(said.as_ref().map(|(line, _)| line.as_str())).unwrap_or(now);
         let page = around.as_ref().and_then(|around| around.front.page(now));
         let opened = page.is_some();
         match page {
             Some(page) => window.page(page)?,
-            None if settings.line => window.line(now)?,
-            None if open => window.line("")?,
+            None if settings.line || told => window.line(now)?,
+            None if open || lined => window.line("")?,
             None => (),
         }
-        if opened != open || opened && paged != window.scene_now() {
-            place(&window, &mut limend)?;
-        }
-        (open, paged) = (opened, window.scene_now());
+        (open, lined) = (opened, told);
         if let Some(live) = &mut live {
-            live.tell(&mut game);
+            live.tell(&mut stage.game);
+        }
+        let asked = stage.game.app.world().resource::<Levels>().asked();
+        if let (Some(at), None) = (asked, &coming) {
+            let dir = stage.game.app.world().resource::<Levels>().dir(at).ok_or("the level asked for is none")?.to_path_buf();
+            let z = stage.z.wrapping_sub(1);
+            if z > stage.z {
+                // It cannot be behind the old one, so neither is seen.
+                window.cover()?;
+            }
+            let (token, extent, place) = (window.token(), window.scene(), window.scene_rect());
+            let ready = std::thread::Builder::new().name("next level".into()).spawn(move || fetch(&dir, token, extent, place, z));
+            coming = Some(Coming { at, z, ready: ready.map_err(|e| format!("the next level: {e}"))? });
+        }
+        if let Some(next) = coming.take_if(|next| next.ready.is_finished()) {
+            let mut link = live.take().map(Live::into_link);
+            let opened = next.ready.join().unwrap_or_else(|_| Err("opening it broke down".into())).and_then(|ready| {
+                let levels = stage.game.app.world_mut().resource_mut::<Levels>().next(next.at);
+                let mut new = Stage::open(ready, next.z, levels, &mut link, &mut live, &mut rules)?;
+                // The window may have another size by now.
+                new.place(&window)?;
+                Ok(new)
+            });
+            match opened {
+                Ok(new) => {
+                    std::mem::replace(&mut stage, new).leave();
+                    player.goes_on();
+                    if let Some(around) = &mut around {
+                        around.goes_on(next.at);
+                    }
+                    said = None;
+                }
+                Err(why) => {
+                    let line = refused(&mut stage.game.app.world_mut().resource_mut::<Levels>(), around.as_mut(), &why);
+                    said = Some((line, Instant::now()));
+                    // The editor was told of the one that is not to be.
+                    live = live.take().map(Live::into_link).or(link).map(|link| Live::over(link, &mut stage.game));
+                }
+            }
+            window.reveal()?;
         }
         // A frame that came late does not make the next ones hurry.
         due = (due + pace).max(Instant::now());
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }
-    game.quit().map(|_| ()).map_err(|e| e.to_string())
+    stage.game.quit().map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -728,6 +885,7 @@ mod tests {
         scene(&mut input, &[Heard::Focus { gained: true }]);
         assert_eq!(player.take(&mut input, &window(&[], Some(false))), 0);
         assert!(input.held(Button::RIGHT));
+        input.met();
         scene(&mut input, &[Heard::Key { usage: RIGHT, pressed: false, repeat: false, modifiers: 0 }]);
         player.take(&mut input, &window(&[], None));
         assert!(!input.held(Button::RIGHT));
@@ -753,7 +911,10 @@ mod tests {
             let mut happened = Happened::default();
             happened.pad(pads, &changes);
             player.take(&mut input, &happened);
-            (input.way(), input.held(Button::ACTION))
+            let now = (input.way(), input.held(Button::ACTION));
+            // A step of the game between every two looks.
+            input.met();
+            now
         };
         let changes = pads.connect(3, 0x045e, 0x028e, 16, 2, "a pad");
         assert_eq!(look(&pads, changes), (Vec2::ZERO, false));
@@ -819,6 +980,7 @@ mod tests {
         assert!(!seat.around.front.is_open() && seat.input.held(Button::AGAIN));
         seat.look(100, &Happened::default(), None);
         assert!(seat.input.held(Button::AGAIN));
+        seat.input.met();
         seat.look(161, &Happened::default(), None);
         assert!(!seat.input.held(Button::AGAIN));
         // The mouse on the last line quits.
@@ -854,6 +1016,52 @@ mod tests {
     }
 
     #[test]
+    fn a_level_that_does_not_open_leaves_the_one_that_is_played() {
+        let none = std::env::temp_dir().join("ludus-no-such-level");
+        let why = fetch(&none, [0; 16], (8, 8), [0.0; 4], 0).err().unwrap();
+        assert!(why.contains("scene.ludus"), "{why}");
+        let mut seat = Seat::new(true);
+        seat.around.front.go();
+        seat.around.waits = true;
+        assert!(seat.around.still());
+        let mut levels = Levels::default();
+        assert!(levels.go(0));
+        assert_eq!(refused(&mut levels, Some(&mut seat.around), &why), "Level 1 did not open. The game goes on here.");
+        assert!(!seat.around.still(), "the game goes on");
+        assert_eq!((levels.open(), levels.asked()), (0, None));
+        assert!(!levels.go(0), "not at once again");
+    }
+
+    #[test]
+    fn a_level_the_player_chose_is_waited_for_and_begins_with_nothing_held() {
+        let mut seat = Seat::new(true);
+        seat.around.front.levels(vec!["One".into(), "Two".into()], true);
+        seat.look(0, &window(&[], Some(true)), None);
+        // Down to the levels, in, down to the second, and there.
+        for pressed in [Pressed::Key(0x51), ENTER, Pressed::Key(0x51)] {
+            assert_eq!(seat.down(1, pressed), Told::default());
+        }
+        let told = seat.down(2, ENTER);
+        assert_eq!((told, seat.around.front.is_open()), (Told { level: Some(1), ..Default::default() }, false));
+        seat.around.waits = true;
+        assert!(seat.around.still());
+        // The player clicked the old scene, and holds a key as it goes.
+        scene(&mut seat.input, &[Heard::Focus { gained: true }]);
+        seat.look(3, &window(&[(true, Button::UP)], Some(false)), None);
+        seat.around.goes_on(1);
+        seat.player.goes_on();
+        seat.input = Input::default();
+        assert!(!seat.around.still() && seat.player.held.is_empty());
+        // Nobody left, so the new level is not paused.
+        for now in [500, 1000, 1500, 2000] {
+            seat.look(now, &Happened::default(), None);
+        }
+        assert!(!seat.around.front.is_open());
+        seat.look(2100, &window(&[(true, Button::UP)], None), None);
+        assert!(seat.input.held(Button::UP));
+    }
+
+    #[test]
     fn the_level_stands_a_moment_behind_the_title_and_then_time_does() {
         let mut seat = Seat::new(true);
         let still = (0..STANDS + 5).map(|_| seat.around.still()).collect::<Vec<_>>();
@@ -862,16 +1070,5 @@ mod tests {
         assert!(!seat.around.still());
         seat.down(1, ESCAPE);
         assert!(seat.around.still(), "a pause holds at once");
-    }
-
-    #[test]
-    fn a_bundle_without_a_level_or_with_a_broken_one_says_which_file() {
-        let dir = std::env::temp_dir().join(format!("ludus-play-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(index(&dir).unwrap_err().contains("scene.ludus"));
-        std::fs::write(dir.join("scene.ludus"), b"not a scene").unwrap();
-        assert!(index(&dir).unwrap_err().contains("scene.ludus"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

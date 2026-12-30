@@ -139,8 +139,9 @@ impl Screen {
         let usage = match key {
             "enter" => 0x28,
             "escape" => 0x29,
+            "space" => 0x2c,
             "up" => KEY_UP,
-            _ => return Err("the key enter, escape or up".into()),
+            _ => return Err("the key enter, escape, space or up".into()),
         };
         self.input(&[format!("KEY {usage} 1"), format!("KEY {usage} 0")])
     }
@@ -148,8 +149,11 @@ impl Screen {
     /// key is let go whether or not a picture could be kept.
     fn push(&self, out: &Path, name: &str) -> Result<()> {
         self.input(&[format!("KEY {KEY_UP} 1")])?;
+        // A guest without a processor of its own is slow; some checks hold
+        // the key so many times as long.
+        let times = std::env::var("LUDUS_GATE_HOLD").ok().and_then(|n| n.parse().ok()).unwrap_or(1).clamp(1, 10);
         let kept = (0..LOOKS).try_for_each(|look| {
-            std::thread::sleep(LOOK_EVERY);
+            std::thread::sleep(LOOK_EVERY * times);
             fs::copy(self.dir.join("screen.png"), out.join(format!("pushed-{name}-{look}.png"))).map(|_| ())
         });
         self.input(&[format!("KEY {KEY_UP} 0")])?;

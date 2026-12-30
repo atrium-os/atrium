@@ -107,7 +107,7 @@ fn a_new_projects_level_cooks_and_plays_by_its_rules() {
     editor.stream.set_nonblocking(true).unwrap();
     let mut live = Live::over(Link::new(theirs).unwrap(), &mut game);
     let told = editor.told();
-    let [Tell::Game { values, things }] = &told[..] else { panic!("{told:?}") };
+    let [Tell::Game { level: _, values, things }] = &told[..] else { panic!("{told:?}") };
     assert_eq!(values[..], [("push".to_owned(), Value::Number(0.05))]);
     let which = |name: &str| u32::try_from(things.iter().position(|thing| thing == name).unwrap()).unwrap();
     run(&mut game, 120);

@@ -61,10 +61,13 @@ pub struct Options {
     /// The GLSL compiler a surface stage is built with: `glslangValidator`
     /// by name or by path. Run only for a scene with a stage.
     pub glslang: PathBuf,
+    /// The folder a level's files are named from: without one, the folder
+    /// the level is in.
+    pub beside: Option<PathBuf>,
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { environment: [0.25, 0.3, 0.4], glslang: "glslangValidator".into() }
+        Self { environment: [0.25, 0.3, 0.4], glslang: "glslangValidator".into(), beside: None }
     }
 }
 
@@ -1555,12 +1558,13 @@ pub fn cook(source: &Path, out: &Path, options: &Options) -> Result<Report> {
 
 /// Cook the level at `source` (`level.toml`, `ludus_level`) into `out`,
 /// which must not exist yet or be empty. The files its pieces come from are
-/// beside it. The level says its own sky: `options.environment` is not
+/// beside it, or in `options.beside`. The level says its own sky: `options.environment` is not
 /// read.
 pub fn cook_level(source: &Path, out: &Path, options: &Options) -> Result<Report> {
     let text = String::from_utf8(read(source)?).map_err(|_| Error(format!("{}: not text", source.display())))?;
     let level = Level::parse(&text).map_err(|e| Error(format!("{}: {e}", source.display())))?;
-    let base: PathBuf = source.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let its = || source.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let base = options.beside.clone().unwrap_or_else(its);
 
     // Every file is read once, before anything is written.
     let mut files: BTreeMap<&str, (gltf::Document, File)> = BTreeMap::new();

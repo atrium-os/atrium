@@ -767,7 +767,7 @@ fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutab
     }
     if let Some(c) = v.chosen() {
         ctx.key(8905);
-        Button::secondary("Show in level.toml").at(at.x() + em(16.0), at.y() + at.h() - em(42.0)).width(em(170.0))
+        Button::secondary(if v.at.is_empty() { "Show in level.toml" } else { "Show in its file" }).at(at.x() + em(16.0), at.y() + at.h() - em(42.0)).width(em(170.0))
             .on_click(plain(q, Act::LevelLine(c.name.clone()))).render(ctx);
         use ludus_edit::Ask;
         let mut x = at.x() + em(188.0);
@@ -807,13 +807,27 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
     ctx.add(Node::Rect { rect: Rect::new(x0, y0, lw, area.h()), fill: t.bg_surface(), radius: 0.0 });
     ctx.add(Node::Rect { rect: Rect::new(x0 + lw - 1.0, y0, 1.0, area.h()), fill: t.border_default(), radius: 0.0 });
     text(ctx, x0 + em(16.0), y0 + em(26.0), "Level", type_size::MD, Weight::Semibold, t.text_primary());
+    if !v.further.is_empty() {
+        // Which of the project's levels it is, between the ways to its
+        // neighbours.
+        let mut x = x0 + lw - em(16.0) - em(28.0);
+        for (key, label, glyph, to) in [(8916, "Next level", phosphor::CARET_RIGHT, v.beside()[1]), (8915, "Level before", phosphor::CARET_LEFT, v.beside()[0])] {
+            if let Some(to) = to {
+                ctx.key(key);
+                Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, y0 + em(14.0)).width(em(28.0)).on_click(plain(q, Act::LevelOpen(to.to_string()))).render(ctx);
+            }
+            x -= em(32.0);
+        }
+        let name = if v.at.is_empty() { "first" } else { &v.at };
+        text(ctx, x0 + em(64.0), y0 + em(26.0), &fit(name, x + em(28.0) - x0 - em(64.0), type_size::SM), type_size::SM, Weight::Regular, t.text_secondary());
+    }
     let mut y = y0 + em(52.0);
     if let Some(e) = &v.error {
         icon(ctx, x0 + em(16.0), y + em(8.0), phosphor::WARNING, 14.0, t.warning_fg());
         y += para(ctx, x0 + em(36.0), y + em(8.0), e, lw - em(52.0), type_size::SM, Weight::Regular, t.text_primary(), 6) + em(8.0);
     }
     if v.unsaved {
-        y += para(ctx, x0 + em(16.0), y + em(8.0), "level.toml has changes that aren't saved. Ctrl+S saves them.",
+        y += para(ctx, x0 + em(16.0), y + em(8.0), &format!("{} has changes that aren't saved. Ctrl+S saves them.", v.file()),
                   lw - em(32.0), type_size::XS, Weight::Regular, t.text_secondary(), 2) + em(8.0);
     }
 
@@ -826,7 +840,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
     ctx.key(8900);
     let list = ctx.push(Node::Rect { rect: Rect::new(x0, y, lw - 1.0, room), fill: Color::TRANSPARENT, radius: 0.0 });
     if v.things.is_empty() && v.error.is_none() {
-        para(ctx, x0 + em(16.0), y + em(10.0), "No pieces yet. A [[piece]] in level.toml places a node of a glTF file.",
+        para(ctx, x0 + em(16.0), y + em(10.0), &format!("No pieces yet. A [[piece]] in {} places a node of a glTF file.", v.file()),
              lw - em(32.0), type_size::SM, Weight::Regular, t.text_secondary(), 3);
     }
     for (i, thing) in v.things.iter().enumerate().skip(v.top).take(fits) {

@@ -46,14 +46,39 @@ struct Play {
     dir: Dir,
 }
 
-/// The game, with what `best` is the save of the best time from before.
+fn cook(source: &str, out: &Path) {
+    let cooker = std::env::var_os("LUDUS_COOK").expect("LUDUS_COOK names ludus-cook");
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cook = Command::new(cooker).arg(project.join(source)).arg(out).arg("--beside").arg(project).output().unwrap();
+    assert!(cook.status.success(), "{}", String::from_utf8_lossy(&cook.stderr));
+}
+
+/// The further islands, as `cargo atrium` finds them.
+const FURTHER: [&str; 2] = ["2-marsh", "3-mountain"];
+
+/// The game on its first island, with what `best` is the save of the best
+/// time from before.
 fn open(name: &str, best: Option<&[u8]>) -> Play {
     let dir = Dir::new(name);
-    let level = dir.0.join("level");
-    let cooker = std::env::var_os("LUDUS_COOK").expect("LUDUS_COOK names ludus-cook");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("level.toml");
-    let cook = Command::new(cooker).arg(source).arg(&level).output().unwrap();
-    assert!(cook.status.success(), "{}", String::from_utf8_lossy(&cook.stderr));
+    cook("level.toml", &dir.0.join("level"));
+    begin(dir, best, Levels::default())
+}
+/// All of them as in the game's bundle, on island `at`.
+fn island(name: &str, at: usize) -> Play {
+    let dir = Dir::new(name);
+    let first = dir.0.join("level");
+    cook("level.toml", &first);
+    std::fs::create_dir(first.join("more")).unwrap();
+    for name in FURTHER {
+        cook(&format!("levels/{name}.toml"), &first.join("more").join(name));
+    }
+    let levels = Levels::read(&first).unwrap();
+    begin(dir, None, levels.at(at))
+}
+
+fn begin(dir: Dir, best: Option<&[u8]>, levels: Levels) -> Play {
+    let first = dir.0.join("level");
+    let level = if levels.name().is_empty() { first } else { first.join("more").join(levels.name()) };
     let index = Index::decode(&std::fs::read(level.join("scene.ludus")).unwrap()).unwrap();
     let assets = Assets::new(std::fs::File::open(level.join("assets")).unwrap().into());
     let keep = std::env::var_os("LUDUS_EVIDENCE").map(PathBuf::from);
@@ -74,6 +99,7 @@ fn open(name: &str, best: Option<&[u8]>) -> Play {
     });
     let mut game = Game::open(Scene::connect(ours).unwrap(), &index, Clock::Stepped).unwrap();
     game.app.insert_resource(Clips::of_level(&index, &level.join("assets")).unwrap());
+    game.app.insert_resource(levels);
     let saves = Saves::at(dir.0.join("saves"));
     if let Some(best) = best {
         saves.write("best", best).unwrap();
@@ -204,7 +230,8 @@ impl Play {
 }
 
 /// From lantern to lantern, and home: x, z, and the run before the jump.
-const WAY: [&[(f32, f32, f32)]; 6] = [
+type Way = &'static [&'static [(f32, f32, f32)]];
+const ISLAND: Way = &[
     &[(2.3, -1.6, 0.0)],
     &[
         (0.0, -2.8, 0.0),
@@ -222,46 +249,82 @@ const WAY: [&[(f32, f32, f32)]; 6] = [
     &[(3.6, -48.5, 0.0), (0.3, -48.5, 0.8), (0.0, -53.5, 0.0), (0.0, -58.5, 0.0), (-2.2, -60.2, 0.0)],
     &[(0.0, -62.0, 0.0), (0.0, -63.6, 0.0), (0.0, -67.0, 0.0)],
 ];
+const MARSH: Way = &[
+    &[(-2.3, -2.4, 0.0)],
+    &[(0.0, -4.0, 0.0), (0.0, -15.5, 0.0), (1.7, -18.4, 0.0)],
+    &[(-1.6, -21.6, 0.0), (-2.0, -24.6, 0.8), (-1.6, -24.2, 0.0), (0.6, -27.4, 0.8), (0.4, -27.0, 0.0), (-1.4, -30.4, 0.8), (-0.8, -33.4, 0.8), (-1.8, -35.6, 0.0)],
+    &[(3.0, -36.2, 0.0), (9.3, -36.4, 0.0)],
+    &[(2.8, -36.2, 0.0), (0.0, -38.0, 0.0), (0.0, -43.6, 0.0), (0.3, -46.6, 0.4), (0.0, -52.0, 3.0), (0.0, -56.0, 3.4), (-2.3, -57.2, 0.0)],
+    &[(2.0, -59.0, 0.0)],
+    &[(0.0, -60.4, 0.0), (0.0, -66.0, 0.0)],
+];
+const MOUNTAIN: Way = &[
+    &[(2.3, -1.8, 0.0)],
+    &[(0.0, -4.6, 0.0), (0.0, -17.0, 0.0), (-1.7, -19.0, 0.0)],
+    &[(0.8, -23.2, 0.0), (1.2, -26.2, 0.6), (1.0, -25.8, 0.0), (-1.0, -29.0, 0.8), (-0.6, -28.8, 0.0), (0.6, -32.0, 0.7), (1.9, -32.8, 0.0)],
+    &[(0.0, -36.0, 0.0), (0.0, -50.6, 0.0), (1.7, -51.4, 0.0)],
+    &[(0.0, -55.6, 0.0), (0.0, -62.2, 0.0), (-6.4, -62.2, 0.0)],
+    &[(0.0, -62.2, 0.0), (0.0, -71.5, 0.0), (-2.0, -72.8, 0.0)],
+    &[(2.0, -74.0, 0.0)],
+    &[(0.0, -75.4, 0.0), (0.0, -81.0, 0.0)],
+];
 
-#[test]
-fn it_is_played_from_the_first_lantern_to_the_gate() {
-    let mut play = open("whole", None);
+/// From the first step of an island to its gate, on which its best time
+/// is kept as `kept`.
+fn whole(mut play: Play, way: Way, called: &str, kept: &str) {
+    let pictures = if kept == "best" { String::new() } else { format!("{kept}-") };
+    let lanterns = way.len() - 1;
     play.frames(60);
     // Nothing is lit, the clock waits and the line says what to do.
-    assert_eq!((play.course().state, play.course().ticks, play.course().lanterns()), (State::Waits, 0, 5));
+    assert_eq!((play.course().state, play.course().ticks, play.course().lanterns()), (State::Waits, 0, lanterns));
     assert_eq!(play.shining(), 0);
-    assert!(play.line().starts_with("Light the 5 lanterns"), "{}", play.line());
-    play.picture("0-start");
+    assert!(play.line().starts_with(&format!("Light the {lanterns} lanterns")), "{}", play.line());
+    play.picture(&format!("{pictures}0-start"));
 
     // The gate stands in the way until they are all lit.
     let closed = play.at("bars");
-    for (n, way) in WAY.iter().enumerate() {
-        if n == 5 {
+    for (n, way) in way.iter().enumerate() {
+        if n == lanterns {
             play.frames(90);
             assert!(play.at("bars").y < closed.y - 2.5, "the gate is open");
         } else {
             assert_eq!((play.course().lanterns_lit(), play.at("bars")), (n, closed));
         }
         play.part(way);
-        if n < 5 {
+        if n < lanterns {
             assert_eq!(play.course().lanterns_lit(), n + 1, "at {}", play.feet());
             play.frames(1);
             assert_eq!(play.shining(), n + 1);
             let (post, flame) = (play.at(&format!("lantern-{}", n + 1)), play.at(&format!("flame-{}", n + 1)));
             assert!(flame.distance(post) < 2.0, "the flame is in its lantern: {flame}");
             play.frames(30);
-            play.picture(&format!("{}-lantern", n + 1));
+            play.picture(&format!("{pictures}{}-lantern", n + 1));
         }
     }
     assert_eq!(play.course().state, State::Home(true));
     let ticks = play.course().ticks;
+    eprintln!("{called}: home in {:.1} s with {} falls", f64::from(ticks) / 60.0, play.course().falls);
     assert_eq!(play.course().best, Some(ticks));
     play.frames(30);
     assert_eq!(play.course().ticks, ticks, "the clock has stopped");
     assert!(play.line().starts_with("Home in"), "{}", play.line());
-    play.picture("6-home");
-    let kept = Saves::at(play.dir.0.join("saves")).read("best").unwrap();
-    assert_eq!(kept.as_deref(), Some(&ticks.to_le_bytes()[..]));
+    play.picture(&format!("{pictures}home"));
+    let save = Saves::at(play.dir.0.join("saves")).read(kept).unwrap();
+    assert_eq!(save.as_deref(), Some(&ticks.to_le_bytes()[..]));
+
+    // The jump goes on to the next island, and from the last to the first.
+    let levels = |play: &Play| {
+        let levels = play.game.app.world().resource::<Levels>();
+        (levels.title().to_owned(), levels.asked(), levels.count(), levels.after())
+    };
+    let (title, asked, count, after) = levels(&play);
+    assert_eq!((title.as_str(), asked), (called, None));
+    // However quick the press.
+    play.game.input().press(Button::ACTION);
+    play.game.input().release(Button::ACTION);
+    play.frames(1);
+    assert_eq!(levels(&play).1, if count > 1 { after.or(Some(0)) } else { None });
+    assert_eq!(play.course().state, State::Home(true), "and this one stays as it is until then");
 
     // Again: all is as it was, but for the best time.
     play.game.input().press(Button::AGAIN);
@@ -271,7 +334,49 @@ fn it_is_played_from_the_first_lantern_to_the_gate() {
     assert_eq!((play.course().state, play.course().lanterns_lit(), play.course().best), (State::Waits, 0, Some(ticks)));
     assert_eq!((play.shining(), play.at("bars")), (0, closed));
     assert!(play.feet().distance(Vec3::new(0.0, 0.0, 3.0)) < 0.1, "{}", play.feet());
-    assert!(play.at("crate-1").distance(Vec3::new(-0.38, 0.37, -4.5)) < 0.1);
+    play.game.quit().unwrap();
+}
+
+#[test]
+fn it_is_played_from_the_first_lantern_to_the_gate() {
+    let mut play = open("whole", None);
+    play.frames(60);
+    let stands = play.at("crate-1");
+    assert!(stands.distance(Vec3::new(-0.38, 0.37, -4.5)) < 0.1);
+    whole(play, ISLAND, "Level 1", "best");
+}
+
+#[test]
+fn the_marsh_is_crossed_on_planks_that_give_way() {
+    whole(island("marsh", 1), MARSH, "The marsh", "best-2-marsh");
+}
+
+#[test]
+fn the_mountain_is_climbed_under_the_boulders() {
+    whole(island("mountain", 2), MOUNTAIN, "The mountain", "best-3-mountain");
+}
+
+#[test]
+fn a_rotten_plank_holds_a_moment_sinks_and_is_back() {
+    let mut play = island("plank", 1);
+    play.frames(30);
+    let up = play.at("rotten-1");
+    assert!(play.go(0.0, -8.1, 0.0));
+    // It bears whoever trod on it for less than a second.
+    let mut fell = None;
+    for frame in 0..400u32 {
+        play.frames(1);
+        if fell.is_none() && matches!(play.course().state, State::Lies(_)) {
+            fell = Some(frame);
+        }
+        if frame == 100 {
+            assert!(play.at("rotten-1").y < up.y - 1.5, "it is gone");
+        }
+    }
+    assert!(fell.is_some_and(|frame| (20..120).contains(&frame)), "{fell:?}");
+    assert_eq!(play.at("rotten-1"), up);
+    // They stand where the way began, since no lantern was lit.
+    assert!(play.feet().distance(Vec3::new(0.0, 0.0, 3.0)) < 0.1, "{}", play.feet());
     play.game.quit().unwrap();
 }
 

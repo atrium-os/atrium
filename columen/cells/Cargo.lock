@@ -7,6 +7,10 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
+name = "columen-blake3"
+version = "0.0.1"
+
+[[package]]
 name = "columen-devices"
 version = "0.0.1"
 dependencies = [
@@ -31,6 +35,14 @@ dependencies = [
 [[package]]
 name = "columen-elf"
 version = "0.0.1"
+
+[[package]]
+name = "columen-files"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
 
 [[package]]
 name = "columen-loader"
@@ -86,6 +98,7 @@ dependencies = [
  "columen-abi",
  "columen-devices",
  "columen-disk",
+ "columen-files",
  "columen-log",
  "columen-memory",
  "columen-rt",
@@ -153,3 +166,22 @@ dependencies = [
  "columen-sha256",
  "columen-small",
 ]
+
+[[package]]
+name = "columen-tessera"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-blake3",
+ "columen-disk",
+ "columen-files",
+ "columen-log",
+ "columen-rt",
+ "columen-sha256",
+ "columen-supervisor",
+ "tessera-decode",
+]
+
+[[package]]
+name = "tessera-decode"
+version = "0.1.0"
