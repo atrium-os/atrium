@@ -2212,8 +2212,19 @@ hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 	err = kiq_send(sc, p, nitems(p));
 	RDNA2_STEP("unmapped", q->slot, err);
 	if (err != 0) {
-		if (err == ETIMEDOUT)
-			(void)rdna2_gfx_silent(sc, "an unmap");
+		/* With GFXOFF in use GFX may be off: no register is read. */
+		if (err == ETIMEDOUT && !rdna2_gfx_silent(sc, "an unmap")) {
+			uint32_t act, deq, st;
+
+			grbm_select(sc, q->me, q->pipe, q->queue, 0);
+			act = gc_r(sc, CP_HQD_ACTIVE);
+			deq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST);
+			st = gc_r(sc, CP_HQD_HQ_STATUS0);
+			grbm_select(sc, 0, 0, 0, 0);
+			device_printf(sc->dev, "hq: pipe %u queue %u not "
+			    "unmapped: ACTIVE %#x DEQUEUE_REQUEST %#x "
+			    "HQ_STATUS0 %#x\n", q->pipe, q->queue, act, deq, st);
+		}
 		return (err);
 	}
 	grbm_select(sc, q->me, q->pipe, q->queue, 0);
