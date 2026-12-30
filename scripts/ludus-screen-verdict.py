@@ -22,6 +22,13 @@ scene; and pushed-newgame-N.png, taken while the up arrow was held, one of
 which must show the ball further away, which is higher. The last line is
 `newgame ok` or `newgame FAIL: why`.
 
+    ludus-screen-verdict.py RUN_DIRECTORY lamplighter
+
+judges screen-lamplighter.png and pushed-lamplighter-N.png the same way:
+the figure in its red coat stands in the scene, and while the up arrow is
+held it stays in the picture and most of the rest changes, since the view
+goes along. The last line is `lamplighter ok` or `lamplighter FAIL: why`.
+
     ludus-screen-verdict.py RUN_DIRECTORY level
 
 judges screen-level.png and screen-level{ball,up,set,copy,wrong}.png with
@@ -239,6 +246,36 @@ def new_game():
     return None
 
 
+def lamplighter():
+    run = Path(sys.argv[1])
+    window = window_of_the_scene(run / "geometry-lamplighter.tsv")
+    screen = png(run / "screen-lamplighter.png")
+    x0, y0, w, h = window
+    inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(screen))) for x in range(max(x0, 0), min(x0 + w, len(screen[0])))]
+    colours = len({screen[y][x] for x, y in inside})
+    count, _ = ball(screen, window)
+    print(f"window {window}: {colours} colours; the figure's coat is {count} pixels")
+    if colours < 200:
+        return "the scene is nearly one colour: not a rendered frame"
+    if count < 60:
+        return "the figure is not on the screen"
+    most = 0.0
+    for path in sorted(run.glob("pushed-lamplighter-*.png")):
+        try:
+            now = png(path)
+            seen, _ = ball(now, window)
+        except (ValueError, zlib.error, struct.error) as e:
+            print(f"{path.name}: {e}")
+            continue
+        moved = sum(max(abs(a - b) for a, b in zip(screen[y][x], now[y][x])) > 12 for x, y in inside) / max(len(inside), 1)
+        print(f"{path.name}: coat {seen} pixels, {moved:.0%} of the picture is another")
+        if seen >= 60:
+            most = max(most, moved)
+    if most < 0.15:
+        return "the figure did not walk on while the up arrow was held"
+    return None
+
+
 def level():
     run = Path(sys.argv[1])
     if window_of_the_scene(run / "geometry-level.tsv") != (0, 0, 1280, 720):
@@ -327,7 +364,7 @@ def live():
 
 
 if __name__ == "__main__":
-    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "level": ("level", level), "live": ("live", live)}.get(
+    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "lamplighter": ("lamplighter", lamplighter), "level": ("level", level), "live": ("live", live)}.get(
         "".join(sys.argv[2:3]), ("screen", main))
     try:
         why = judge()

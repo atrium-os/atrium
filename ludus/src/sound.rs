@@ -143,6 +143,25 @@ impl Mixer {
     }
 }
 
+/// What a game's systems want heard: [`crate::play::play`] takes it to the
+/// player's ears once a frame.
+#[derive(bevy_ecs::prelude::Resource, Default)]
+pub struct Sounds(Vec<(Clip, f32)>);
+
+impl Sounds {
+    /// Have `clip` start with this frame, at `gain` (0 to 1). No more start
+    /// in one frame than can sound at once.
+    pub fn play(&mut self, clip: &Clip, gain: f32) {
+        if self.0.len() < VOICES {
+            self.0.push((clip.clone(), gain));
+        }
+    }
+    /// What was asked for since the last call.
+    pub fn take(&mut self) -> Vec<(Clip, f32)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
 /// An output that keeps everything it is given: for a check, or to write a
 /// game's sound to a file. It wants `per_pump` frames each time.
 pub struct Capture {

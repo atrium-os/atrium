@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 36
+gate_begin ludus-m2 39
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -38,7 +38,7 @@ ok "the cooker, the worker and the game built"
 
 : >"$log"
 # One thread: the tests share the adapter.
-for crate in ludus-scene ludus-level ludus-cook ludus ludus-edit ludus-yard; do
+for crate in ludus-scene ludus-level ludus-cook ludus ludus-edit ludus-yard lamplighter; do
     (cd "$root/$crate" && cargo test --locked --release -- --test-threads=1 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
@@ -132,6 +132,7 @@ ran "animations cook to clips, two clips blend to values worked by hand, and a c
     a_track_holds_steps_goes_straight_between_keys_and_turns_the_shorter_way
     animations_cook_to_clips_keyed_for_the_cooked_joints
     two_clips_blend_to_values_worked_by_hand
+    a_levels_clips_are_bounded_together
     clips_move_on_loop_or_hold_and_cross_fade_by_the_clock
     a_clip_played_on_a_rig_is_the_mesh_bent_by_hand_at_that_time
     the_waver_sways_by_its_cooked_clip_and_costs_its_joints"
@@ -152,6 +153,25 @@ ran "a rig let go falls, bends no farther than its joints, hangs or lies at rest
     parts_that_start_inside_one_another_are_not_thrown_apart
     a_limp_rig_may_go_in_any_order
     a_ragdoll_that_is_none_changes_nothing"
+ran "a figure walks where it is asked, climbs what it may, jumps as high as its speed says, shoves what is loose and rises where it fell" "
+    it_goes_as_fast_as_asked_the_way_asked_and_turns_there
+    a_jump_is_as_high_as_its_speed_says_and_lands
+    it_still_jumps_a_moment_after_the_edge_and_once
+    it_climbs_steps_and_slopes_it_may_and_no_others
+    it_shoves_what_is_loose_and_stops_at_what_is_not_and_falls_off_edges
+    a_ball_rolled_at_it_strikes_it_at_the_balls_speed_and_a_still_crate_does_not
+    it_is_placed_by_its_feet_and_leaves_with_its_component
+    a_walker_may_go_in_any_order
+    a_figure_the_level_turned_faces_where_it_is_drawn
+    a_body_put_back_stands_and_is_turned_as_it_was_and_is_at_rest"
+ran "a pad's cross and stick go the way the keys do" "
+    a_pads_cross_and_stick_go_the_way_the_keys_do_and_are_let_go_with_it"
+ran "Lamplighter opens in the editor, is played from its first lantern to its gate, its water and its restart lead back, and its best time is kept" "
+    it_is_played_from_the_first_lantern_to_the_gate
+    a_whole_games_level_opens_and_a_lantern_moved_in_it_is_where_it_cooks
+    the_water_costs_time_and_leads_back_to_the_last_lantern
+    their_steps_are_heard
+    a_best_time_that_is_none_is_not_believed"
 ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
     a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
     the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step"
@@ -229,7 +249,7 @@ json_users() {
 parsers_all=$parsers
 parsers='gltf|gltf-json|image|png|zune-jpeg|base64|ludus-level'
 found=0
-for crate in ludus-scene ludus ludus-yard; do
+for crate in ludus-scene ludus ludus-yard lamplighter; do
     found=$((found + $(links "$crate")))
 done
 check "the runtime and the game link no parser of an authoring format, a level's among them" 0 "$found"

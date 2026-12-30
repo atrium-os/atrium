@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use ludus::play::{play, Settings};
 
 fn main() -> ExitCode {
-    match play(&Settings { title: "{{title}}", size: (1280, 720) }, rules::rules) {
+    match play(&Settings { title: "{{title}}", ..Settings::default() }, rules::rules) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{{name}}: {e}");

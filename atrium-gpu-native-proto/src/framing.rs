@@ -9,7 +9,7 @@ use crate::{FRAME_HEADER_BYTES, MAX_FRAME_BYTES, PROTOCOL_MAGIC, PROTOCOL_VERSIO
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Opcode {
-    // Requests (0x0001..=0x0016, 22 ops)
+    // Requests (0x0001..=0x0017, 23 ops)
     Handshake = 0x0001,
     CreateBuffer = 0x0002,
     WriteBuffer = 0x0003,
@@ -32,6 +32,7 @@ pub enum Opcode {
     Shutdown = 0x0014,
     GetTargetBudget = 0x0015,
     SetRenderScale = 0x0016,
+    SetVisbuf = 0x0017,
 
     // Responses (0x8000..=0x80FF, 12 ops)
     ReplyOk = 0x8000,
@@ -74,6 +75,7 @@ impl Opcode {
             0x0014 => Ok(Self::Shutdown),
             0x0015 => Ok(Self::GetTargetBudget),
             0x0016 => Ok(Self::SetRenderScale),
+            0x0017 => Ok(Self::SetVisbuf),
             0x8000 => Ok(Self::ReplyOk),
             0x8001 => Ok(Self::ReplyHandshake),
             0x800B => Ok(Self::ReplyMakeReady),

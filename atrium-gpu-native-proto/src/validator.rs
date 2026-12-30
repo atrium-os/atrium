@@ -288,6 +288,7 @@ impl SessionValidator {
                 self.render_height = *render_height;
                 Ok(())
             }
+            Request::SetVisbuf { .. } => Ok(()),
             Request::Shutdown => {
                 self.closed = true;
                 Ok(())

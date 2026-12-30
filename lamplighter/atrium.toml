@@ -1,0 +1,14 @@
+# Lamplighter: a small game made with Ludus (docs/spec/ludus.md §9.47).
+[app]
+id = "org.atrium.lamplighter"
+name = "Lamplighter"
+version = "0.1.0"
+entry = "bin/lamplighter"
+
+# A window, with the 3D scene in it, and sound. The system draws the scene
+# in a jail of its own, so a game asks for no GPU.
+[capabilities]
+graphics = "fresco"
+embeds = ["scene"]
+audio = true
+network = "none"

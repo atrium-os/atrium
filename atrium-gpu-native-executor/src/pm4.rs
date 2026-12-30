@@ -24,7 +24,7 @@ use atrium_rdna4_cmd::graphics::{
     RenderPassBuilder, RenderPassDesc, Scissor, VaryingDesc, VaryingInterp, Viewport,
     MAX_COLOR_ATTACHMENTS,
 };
-use atrium_rdna4_cmd::Blob;
+use atrium_rdna4_cmd::{gfx10, Blob, Dispatch, IndirectDispatch};
 
 use crate::Kept;
 
@@ -60,6 +60,8 @@ pub enum SubpassKind {
     Shadow,
     /// Reverse-Z (`CompareOp::Greater`, clear `0.0`) depth-only scene pre-pass.
     DepthPrepass,
+    /// Step 1.4 Reverse-Z Visibility Buffer raster pass (`Rg32Uint` MRT0 + `D32Sfloat`).
+    VisBuf,
     /// Reverse-Z scene colour pass (`Kept::{All, Colour, Shown}`).
     ///
     /// `lean_shown_remapped` applies when `kept == Kept::Shown` and indicates
@@ -447,6 +449,37 @@ pub fn colour_target_image_params(
     }
 }
 
+/// Build an `ImageDescParams` for a linear 2D storage image (`uimage2D`/`image2D`).
+pub fn storage_image_params(
+    va: u64,
+    width: u32,
+    height: u32,
+    pitch_bytes: u32,
+    format: ImageFormat,
+    byte_size: u64,
+) -> ImageDescParams {
+    ImageDescParams {
+        va,
+        width,
+        height,
+        format,
+        pitch_bytes,
+        usage: ImageUsage::Storage,
+        view_type: ImageViewType::Tex2D,
+        base_level: 0,
+        last_level: 0,
+        mip_levels: 1,
+        array_layers: 1,
+        base_array_layer: 0,
+        byte_size: Some(byte_size),
+        sw_mode: SW_MODE_LINEAR,
+        samples: 1,
+        dcc: false,
+        swizzle_override: None,
+        htile_va: None,
+    }
+}
+
 /// Resource resolver callbacks used to pack a shader's descriptor table.
 pub struct DescriptorTableBindings<'a> {
     /// Resolve `(set, binding)` → `(buffer_va, buffer_size_bytes)`.
@@ -457,10 +490,23 @@ pub struct DescriptorTableBindings<'a> {
     pub sampler: &'a dyn Fn(u32, u32) -> Result<[u32; 4], &'static str>,
 }
 
-/// Pack a shader's descriptor table bytes according to `abi`.
+/// Pack a shader's descriptor table bytes according to `abi` (no bindless arrays).
 pub fn build_descriptor_table(
     abi: &ShaderAbi,
     bindings: &DescriptorTableBindings<'_>,
+) -> Result<Vec<u8>, &'static str> {
+    build_descriptor_table_with_arrays(abi, bindings, &|_, _| {
+        Err("shader declares descriptor_arrays without array resolver")
+    })
+}
+
+/// Pack a shader's descriptor table bytes according to `abi`, including 16-byte
+/// bindless descriptor-array headers `[base_va_lo, base_va_hi, count, stride]`
+/// at `abi.try_desc_array_offset(idx)`.
+pub fn build_descriptor_table_with_arrays(
+    abi: &ShaderAbi,
+    bindings: &DescriptorTableBindings<'_>,
+    desc_array: &dyn Fn(u32, u32) -> Result<(u64, u32, u32), &'static str>,
 ) -> Result<Vec<u8>, &'static str> {
     let layout = DescriptorTableLayout::try_new(
         abi.buffers.len(),
@@ -491,6 +537,22 @@ pub fn build_descriptor_table(
         .map_err(|_| "descriptor table byte length overflow")? as usize;
     if bytes.len() < full_len {
         bytes.resize(full_len, 0);
+    }
+    for (idx, decl) in abi.descriptor_arrays.iter().enumerate() {
+        let (base_va, count, stride) = desc_array(decl.set, decl.binding)?;
+        let off = abi
+            .try_desc_array_offset(idx)
+            .map_err(|_| "descriptor array header offset overflow")? as usize;
+        let end = off
+            .checked_add(16)
+            .ok_or("descriptor array header end overflow")?;
+        let slot = bytes
+            .get_mut(off..end)
+            .ok_or("descriptor array header slot out of bounds")?;
+        slot[0..4].copy_from_slice(&(base_va as u32).to_le_bytes());
+        slot[4..8].copy_from_slice(&((base_va >> 32) as u32).to_le_bytes());
+        slot[8..12].copy_from_slice(&count.to_le_bytes());
+        slot[12..16].copy_from_slice(&stride.to_le_bytes());
     }
     if abi.buffer_sizes {
         for (idx, sz) in buf_sizes.iter().enumerate() {
@@ -590,6 +652,36 @@ pub fn pack_ps_user_sgprs(inp: &PsUserSgprInputs<'_>) -> Result<Vec<u32>, &'stat
     Ok(sgprs)
 }
 
+/// Inputs required to pack compute user SGPRs (`COMPUTE_USER_DATA_0..15`).
+pub struct CsUserSgprInputs<'a> {
+    pub abi: &'a ShaderAbi,
+    pub desc_table_va: u64,
+    pub direct_buffer_vas: &'a [u64],
+    pub push_va: u64,
+    pub push_bytes: &'a [u8],
+    pub num_workgroups: [u32; 3],
+}
+
+/// Pack compute user SGPRs in exact `ShaderAbi` order (`<= 16` dwords).
+pub fn pack_cs_user_sgprs(inp: &CsUserSgprInputs<'_>) -> Result<Vec<u32>, &'static str> {
+    let mut sgprs = Vec::with_capacity(16);
+    pack_resources_and_push(
+        &mut sgprs,
+        inp.abi,
+        inp.desc_table_va,
+        inp.direct_buffer_vas,
+        inp.push_va,
+        inp.push_bytes,
+    )?;
+    if inp.abi.num_workgroups {
+        sgprs.extend_from_slice(&inp.num_workgroups);
+    }
+    if sgprs.len() > 16 {
+        return Err("CS user SGPRs exceed hardware limit of 16");
+    }
+    Ok(sgprs)
+}
+
 fn pack_resources_and_push(
     sgprs: &mut Vec<u32>,
     abi: &ShaderAbi,
@@ -680,7 +772,14 @@ pub fn build_graphics_pipeline_state(
     let varyings = build_varyings(&vs.manifest, fs.map(|f| &f.manifest))?;
 
     let is_shadow = !desc.depth_only && (desc.fragment.is_none() || desc.cut);
-    let depth_stencil = if desc.show {
+    let depth_stencil = if subpass == SubpassKind::VisBuf {
+        DepthStencilState {
+            depth_test_enable: true,
+            depth_write_enable: true,
+            depth_compare_op: CompareOp::Greater,
+            ..Default::default()
+        }
+    } else if desc.show {
         DepthStencilState {
             depth_test_enable: false,
             depth_write_enable: false,
@@ -719,7 +818,7 @@ pub fn build_graphics_pipeline_state(
 
     let blend_attachments = match subpass {
         SubpassKind::Shadow | SubpassKind::DepthPrepass => Vec::new(),
-        SubpassKind::Show => vec![BlendAttachmentState::default()],
+        SubpassKind::Show | SubpassKind::VisBuf => vec![BlendAttachmentState::default()],
         SubpassKind::SceneColour {
             kept,
             lean_shown_remapped,
@@ -886,7 +985,7 @@ pub enum PreClearOp {
     HtileFill { va: u64, bytes: u64, word: u32 },
 }
 
-/// Single indexed draw command encoded into a sub-pass IB.
+/// Single indexed or non-indexed draw command encoded into a sub-pass IB.
 #[derive(Debug, Clone)]
 pub struct EncodedDraw {
     pub pipeline: GraphicsPipelineState,
@@ -895,6 +994,9 @@ pub struct EncodedDraw {
     pub max_index_count: u32,
     pub instance_count: u32,
     pub first_instance: u32,
+    /// When `true`, emits `DRAW_INDEX_AUTO` with `vertex_count = index_count`
+    /// (used by Step 1.4 VisBuf vertex-pulling draws).
+    pub non_indexed: bool,
 }
 
 /// Complete specification for one sub-pass PM4 command buffer.
@@ -965,14 +1067,23 @@ pub fn emit_subpass_pm4(spec: &SubpassPm4Spec) -> Result<Vec<u32>, &'static str>
 
     for draw in &spec.draws {
         rp.set_pipeline(&draw.pipeline)?;
-        rp.draw_indexed(
-            draw.index_va,
-            IndexType::U32,
-            draw.index_count,
-            draw.max_index_count.max(draw.index_count),
-            draw.instance_count.max(1),
-            draw.first_instance,
-        )?;
+        if draw.non_indexed {
+            rp.draw(
+                draw.index_count,
+                draw.instance_count.max(1),
+                0,
+                draw.first_instance,
+            )?;
+        } else {
+            rp.draw_indexed(
+                draw.index_va,
+                IndexType::U32,
+                draw.index_count,
+                draw.max_index_count.max(draw.index_count),
+                draw.instance_count.max(1),
+                draw.first_instance,
+            )?;
+        }
     }
 
     if let Some((_, ts_end)) = spec.timestamps {
@@ -987,6 +1098,104 @@ pub fn emit_subpass_pm4(spec: &SubpassPm4Spec) -> Result<Vec<u32>, &'static str>
     blob.pad(8);
     if blob.dw.is_empty() {
         return Err("RenderPassBuilder emitted empty PM4 stream");
+    }
+    Ok(blob.dw)
+}
+
+/// One compute shader stage inside the Step 1.4 VisBuf classify + indirect shade IB.
+#[derive(Debug, Clone)]
+pub struct VisBufComputeStage {
+    pub shader_va: u64,
+    pub vgprs: u32,
+    pub lds_bytes: u32,
+    pub user_sgprs: Vec<u32>,
+    pub threads: [u32; 3],
+}
+
+/// Specification for the Step 1.4 VisBuf compute IB (`vis_classify` direct ->
+/// `CS_PARTIAL_FLUSH` + `ACQUIRE_MEM` -> 3x `vis_shade.{plain,bare,finish}` indirect).
+#[derive(Debug, Clone)]
+pub struct VisBufComputePm4Spec {
+    pub target: ShaderTarget,
+    pub classify: VisBufComputeStage,
+    pub classify_groups: [u32; 3],
+    pub shade_classes: [VisBufComputeStage; 3],
+    /// GPU VA of the 4x16B `VisDispatchArgsBuf` (`args[k]` at `dispatch_args_va + k * 16`).
+    pub dispatch_args_va: u64,
+    pub timestamps: Option<(u64, u64)>,
+}
+
+/// Emit a complete 8-dword-padded GFX-ring PM4 IB for Step 1.4 tile classification
+/// and indirect per-class shading (`DISPATCH_DIRECT` + barrier + 3x `DISPATCH_INDIRECT`).
+pub fn emit_visbuf_compute_pm4(spec: &VisBufComputePm4Spec) -> Result<Vec<u32>, &'static str> {
+    if spec.classify_groups.contains(&0) {
+        return Err("vis_classify workgroup dimensions must be non-zero");
+    }
+    if spec.dispatch_args_va == 0 || (spec.dispatch_args_va & 3) != 0 {
+        return Err("vis_dispatch_args VA must be non-zero and 4B-aligned");
+    }
+
+    let mut blob = Blob::default();
+    blob.acquire_all();
+    if let Some((ts_start, _)) = spec.timestamps {
+        blob.write_timestamp(ts_start, false)?;
+    }
+
+    // 1. Direct compute dispatch for `vis_classify.comp` on the GFX ring.
+    let classify_disp = Dispatch {
+        shader_va: spec.classify.shader_va,
+        vgprs: spec.classify.vgprs.max(1),
+        user_sgprs: spec.classify.user_sgprs.clone(),
+        threads: spec.classify.threads,
+        groups: spec.classify_groups,
+        wave32: true,
+        wgp_mode: false,
+        lds_bytes: spec.classify.lds_bytes,
+        scratch: None,
+    };
+    let mut comp = Blob::compute();
+    if spec.target.is_gfx10() {
+        gfx10::emit_dispatch_at(&mut comp, &classify_disp, [0, 0, 0]).map_err(|e| e.0)?;
+    } else {
+        atrium_rdna4_cmd::emit_dispatch(&mut comp, &classify_disp);
+    }
+    blob.dw.extend_from_slice(&comp.dw);
+
+    // 2. Make `VisDispatchArgsBuf` and `VisTileListsBuf` globally visible before indirect launch.
+    blob.cs_partial_flush().acquire_all();
+
+    // 3. Indirect compute dispatch for each of the 3 material classes (`plain`, `bare`, `finish`).
+    for (k, stage) in spec.shade_classes.iter().enumerate() {
+        let indirect_va = spec
+            .dispatch_args_va
+            .checked_add((k as u64) * 16)
+            .ok_or("vis_dispatch_args offset overflow")?;
+        let ind = IndirectDispatch {
+            shader_va: stage.shader_va,
+            vgprs: stage.vgprs.max(1),
+            user_sgprs: stage.user_sgprs.clone(),
+            threads: stage.threads,
+            indirect_va,
+            wave32: true,
+            wgp_mode: false,
+            lds_bytes: stage.lds_bytes,
+            scratch: None,
+        };
+        if spec.target.is_gfx10() {
+            gfx10::emit_dispatch_indirect_gfx(&mut blob, &ind).map_err(|e| e.0)?;
+        } else {
+            atrium_rdna4_cmd::emit_dispatch_indirect_gfx(&mut blob, &ind)?;
+        }
+    }
+
+    // 4. Drain compute writes to `out_colour`/`out_shown`/`out_pick` before trailing draws or readback.
+    blob.cs_partial_flush().acquire_all();
+    if let Some((_, ts_end)) = spec.timestamps {
+        blob.write_timestamp(ts_end, false)?;
+    }
+    blob.pad(8);
+    if blob.dw.is_empty() {
+        return Err("emit_visbuf_compute_pm4 emitted empty PM4 stream");
     }
     Ok(blob.dw)
 }
@@ -1343,6 +1552,7 @@ mod tests {
                     max_index_count: 3,
                     instance_count: 1,
                     first_instance: 0,
+                    non_indexed: false,
                 }],
             })
             .unwrap();
@@ -1396,6 +1606,7 @@ mod tests {
                     max_index_count: 3,
                     instance_count: 1,
                     first_instance: 0,
+                    non_indexed: false,
                 }],
             })
             .unwrap();
@@ -1572,6 +1783,195 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn visbuf_raster_compute_and_bindless_table_pm4_both_targets() {
+        use atrium_gpu_native_proto::{DescArrayDecl, DescArrayKind};
+
+        for target in [ShaderTarget::Gfx1036, ShaderTarget::Gfx12] {
+            let mut vs = dummy_shader(target, ShaderStage::Vertex, vec![0], vec![], false);
+            vs.manifest.abi.vertex_attributes.clear();
+            let fs = dummy_shader(
+                target,
+                ShaderStage::Fragment,
+                vec![],
+                vec![(0, ProtoVaryingInterp::Flat)],
+                false,
+            );
+            let desc = PipelineCreateDesc {
+                vertex: ShaderRef::Compiled(Box::new(vs.clone())),
+                fragment: Some(ShaderRef::Compiled(Box::new(fs.clone()))),
+                vertex_stride: 32,
+                uv_offset: Some(12),
+                normal_offset: Some(20),
+                draw_constants: 80,
+                rows: false,
+                skin_offset: None,
+                blend: None,
+                show: false,
+                own: false,
+                finish: false,
+                cut: false,
+                depth_only: false,
+                depth_equal: false,
+            };
+            let vs_sgprs = pack_vs_user_sgprs(&VsUserSgprInputs {
+                abi: &vs.manifest.abi,
+                rings_va: 0x0010_0000,
+                base_vertex: 0,
+                base_instance: 0,
+                desc_table_va: 0x0020_0000,
+                direct_buffer_vas: &[],
+                push_va: 0x0021_0000,
+                push_bytes: &[],
+                vertex_ptr_va: 0,
+            })
+            .unwrap();
+            let ps_sgprs = pack_ps_user_sgprs(&PsUserSgprInputs {
+                abi: &fs.manifest.abi,
+                desc_table_va: 0x0020_1000,
+                direct_buffer_vas: &[],
+                push_va: 0x0021_0000,
+                push_bytes: &[],
+            })
+            .unwrap();
+            let pipe = build_graphics_pipeline_state(
+                target,
+                SubpassKind::VisBuf,
+                &desc,
+                &vs,
+                Some(&fs),
+                0x1000_0000,
+                0x1000_1000,
+                vs_sgprs,
+                ps_sgprs,
+            )
+            .unwrap();
+            assert_eq!(pipe.depth_stencil.depth_compare_op, CompareOp::Greater);
+            assert!(pipe.depth_stencil.depth_write_enable);
+            assert_eq!(pipe.blend_attachments.len(), 1);
+
+            let w = 64u32;
+            let h = 64u32;
+            let vb_pitch = ColorFormat::Rg32Uint.checked_aligned_pitch_bytes(w).unwrap();
+            let vis_att = ColorAttachment {
+                va: 0x0300_0000,
+                width: w,
+                height: h,
+                pitch_bytes: vb_pitch,
+                format: ColorFormat::Rg32Uint,
+                sample_count: 1,
+                tiled_64kb: false,
+                dcc: false,
+                mip_level: 0,
+                mip_levels: 1,
+                layer: 0,
+                layers: 1,
+            };
+            let raster_dw = emit_subpass_pm4(&SubpassPm4Spec {
+                target,
+                rings_va: 0x0010_0000,
+                width: w,
+                height: h,
+                viewport: Some((w, h)),
+                color_attachments: vec![vis_att],
+                depth_stencil: Some(d32_depth_attachment(0x0400_0000, w, h)),
+                depth_htile: None,
+                pre_clears: vec![PreClearOp::DmaFill {
+                    va: 0x0300_0000,
+                    bytes: u64::from(vb_pitch) * u64::from(h),
+                    value: 0,
+                }],
+                timestamps: Some((0x0600_0010, 0x0600_0018)),
+                draws: vec![EncodedDraw {
+                    pipeline: pipe,
+                    index_va: 0,
+                    index_count: 3,
+                    max_index_count: 3,
+                    instance_count: 1,
+                    first_instance: 0,
+                    non_indexed: true,
+                }],
+            })
+            .unwrap();
+            assert!(!raster_dw.is_empty());
+            assert_eq!(raster_dw.len() % 8, 0);
+
+            // Bindless descriptor array header encoding.
+            let mut cs_abi = dummy_shader(target, ShaderStage::Compute, vec![], vec![], false)
+                .manifest
+                .abi;
+            cs_abi.push = false;
+            cs_abi.descriptor_arrays = vec![
+                DescArrayDecl {
+                    set: 1,
+                    binding: 0,
+                    kind: DescArrayKind::Buffer,
+                    max_count: Some(64),
+                },
+                DescArrayDecl {
+                    set: 1,
+                    binding: 3,
+                    kind: DescArrayKind::CombinedImageSampler,
+                    max_count: Some(64),
+                },
+            ];
+            let tbl = build_descriptor_table_with_arrays(
+                &cs_abi,
+                &DescriptorTableBindings {
+                    buffer: &|_, _| Ok((0x0900_0000, 64)),
+                    image: &|_, _| Ok([0; 8]),
+                    sampler: &|_, _| Ok([0; 4]),
+                },
+                &|set, binding| match (set, binding) {
+                    (1, 0) => Ok((0x0A00_0000, 4, 16)),
+                    (1, 3) => Ok((0x0B00_0000, 8, 48)),
+                    _ => Err("unexpected array binding"),
+                },
+            )
+            .unwrap();
+            let off0 = cs_abi.try_desc_array_offset(0).unwrap() as usize;
+            let off1 = cs_abi.try_desc_array_offset(1).unwrap() as usize;
+            assert_eq!(u32::from_le_bytes(tbl[off0 + 8..off0 + 12].try_into().unwrap()), 4);
+            assert_eq!(u32::from_le_bytes(tbl[off0 + 12..off0 + 16].try_into().unwrap()), 16);
+            assert_eq!(u32::from_le_bytes(tbl[off1 + 8..off1 + 12].try_into().unwrap()), 8);
+            assert_eq!(u32::from_le_bytes(tbl[off1 + 12..off1 + 16].try_into().unwrap()), 48);
+
+            let cs_sgprs = pack_cs_user_sgprs(&CsUserSgprInputs {
+                abi: &cs_abi,
+                desc_table_va: 0x0020_2000,
+                direct_buffer_vas: &[],
+                push_va: 0,
+                push_bytes: &[],
+                num_workgroups: [8, 8, 1],
+            })
+            .unwrap();
+            assert_eq!(cs_sgprs.len(), 2);
+
+            let stage = |va: u64, lds: u32| VisBufComputeStage {
+                shader_va: va,
+                vgprs: 32,
+                lds_bytes: lds,
+                user_sgprs: cs_sgprs.clone(),
+                threads: [8, 8, 1],
+            };
+            let comp_dw = emit_visbuf_compute_pm4(&VisBufComputePm4Spec {
+                target,
+                classify: stage(0x1001_0000, 4),
+                classify_groups: [8, 8, 1],
+                shade_classes: [
+                    stage(0x1002_0000, 0),
+                    stage(0x1003_0000, 0),
+                    stage(0x1004_0000, 0),
+                ],
+                dispatch_args_va: 0x0C00_0000,
+                timestamps: Some((0x0600_0020, 0x0600_0028)),
+            })
+            .unwrap();
+            assert!(!comp_dw.is_empty());
+            assert_eq!(comp_dw.len() % 8, 0);
         }
     }
 }

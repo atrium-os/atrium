@@ -81,6 +81,8 @@ pub struct AtriumNativeConfig {
     pub shaders_dir: PathBuf,
     /// Enable depth pre-pass (default `true`, matching Stage 1.1 silicon result).
     pub depth_prepass: bool,
+    /// Enable Step 1.4 Visibility Buffer + tile-classified compute shading (default `false`, Decision D8).
+    pub visbuf: bool,
     /// Enable live §5 System Quality Control (`Renderer::set_live_quality_sync`).
     pub quality_auto: bool,
     /// Optional explicit §5 [`TargetBudget`] applied directly (useful for host DRS tests).
@@ -107,6 +109,7 @@ impl AtriumNativeConfig {
             shadow_side: 512,
             shaders_dir: shaders_dir.into(),
             depth_prepass: true,
+            visbuf: false,
             quality_auto: false,
             target_budget_override: None,
             keep_last_frame: true,
@@ -280,6 +283,11 @@ fn init_native_renderer(cfg: &AtriumNativeConfig) -> Result<NativeRendererState,
     };
     renderer.set_readback(readback);
     renderer.set_depth_prepass(cfg.depth_prepass);
+    if cfg.visbuf {
+        renderer
+            .set_visbuf(true)
+            .map_err(|e| format!("Renderer::set_visbuf(true): {e}"))?;
+    }
     if cfg.time_parts {
         renderer.time_parts();
     }

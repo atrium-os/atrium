@@ -633,6 +633,9 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'sta
         }
     }
 
+    if !b.is_compute() {
+        return emit_dispatch_indirect_gfx(b, d);
+    }
     emit_compute_state(
         b,
         d.shader_va,
@@ -648,18 +651,79 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'sta
     let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
         | (1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT)
         | if d.wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
-    if b.is_compute() {
-        b.packet(
-            op::DISPATCH_INDIRECT,
-            &[d.indirect_va as u32, (d.indirect_va >> 32) as u32, initiator],
-        );
-    } else {
-        b.packet(
-            op::SET_BASE,
-            &[1, d.indirect_va as u32, (d.indirect_va >> 32) as u32],
-        );
-        b.packet(op::DISPATCH_INDIRECT, &[0, initiator]);
+    b.packet(
+        op::DISPATCH_INDIRECT,
+        &[d.indirect_va as u32, (d.indirect_va >> 32) as u32, initiator],
+    );
+    Ok(())
+}
+
+/// Append a GFX12 indirect compute dispatch onto a **graphics-ring** `Blob`,
+/// tagging `COMPUTE_*` `SET_SH_REG` and `DISPATCH_INDIRECT` packets with
+/// `shader_type = 1` (compute) while keeping `SET_BASE` on the graphics stream.
+pub fn emit_dispatch_indirect_gfx(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'static str> {
+    use regs::compute_dispatch_initiator;
+    if d.shader_va == 0
+        || d.shader_va & 0xff != 0
+        || d.shader_va.checked_add(256).is_none_or(|e| e > VA_LIMIT)
+    {
+        return Err("invalid compute shader VA");
     }
+    if d.indirect_va == 0
+        || d.indirect_va & 3 != 0
+        || d.indirect_va.checked_add(12).is_none_or(|e| e > VA_LIMIT)
+    {
+        return Err("invalid indirect dispatch buffer VA");
+    }
+    if !(1..=256).contains(&d.vgprs) {
+        return Err("invalid compute VGPR count");
+    }
+    if d.user_sgprs.len() > 16 {
+        return Err("compute user_sgprs exceed 16");
+    }
+    if d.threads.contains(&0) {
+        return Err("compute thread count must be non-zero");
+    }
+    if d.lds_bytes > 64 * 1024 {
+        return Err("LDS exceeds 64 KiB per workgroup");
+    }
+    if let Some(s) = d.scratch {
+        if s.va == 0
+            || s.va & 0xff != 0
+            || s.wave_bytes == 0
+            || s.wave_bytes % SCRATCH_WAVE_UNIT != 0
+            || !(1..=MAX_SCRATCH_WAVES_PER_SE).contains(&s.waves)
+            || s.va.checked_add(s.bytes() * 4).is_none_or(|e| e > VA_LIMIT)
+        {
+            return Err("invalid scratch ring parameters");
+        }
+    }
+    let mut sh = Blob::compute();
+    emit_compute_state(
+        &mut sh,
+        d.shader_va,
+        d.vgprs,
+        &d.user_sgprs,
+        d.threads,
+        [0; 3],
+        d.wave32,
+        d.wgp_mode,
+        d.lds_bytes,
+        d.scratch,
+    );
+    b.dw.extend_from_slice(&sh.dw);
+    let mut base = Blob::default();
+    base.packet(
+        op::SET_BASE,
+        &[1, d.indirect_va as u32, (d.indirect_va >> 32) as u32],
+    );
+    b.dw.extend_from_slice(&base.dw);
+    let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
+        | (1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT)
+        | if d.wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
+    let mut launch = Blob::compute();
+    launch.packet(op::DISPATCH_INDIRECT, &[0, initiator]);
+    b.dw.extend_from_slice(&launch.dw);
     Ok(())
 }
 
@@ -685,6 +749,30 @@ mod w18_tests {
         dma.dma_copy(u64::MAX - 4, u64::MAX - 4, 16);
         assert!(!dma.dw.is_empty());
         assert_eq!(checked_dma_advance(u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn gfx12_dispatch_indirect_gfx_ring_sets_shader_type_compute() {
+        let ind = IndirectDispatch {
+            shader_va: 0x0001_0000_0000,
+            vgprs: 16,
+            user_sgprs: vec![0x1111_2222, 0x3333_4444],
+            threads: [8, 8, 1],
+            indirect_va: 0x0002_0000_1000,
+            wave32: true,
+            wgp_mode: false,
+            lds_bytes: 0,
+            scratch: None,
+        };
+        let mut bg_direct = Blob::default();
+        dispatch_indirect(&mut bg_direct, &ind).unwrap();
+        let mut bg_explicit = Blob::default();
+        emit_dispatch_indirect_gfx(&mut bg_explicit, &ind).unwrap();
+        assert_eq!(bg_direct.dw, bg_explicit.dw);
+        let n = bg_direct.dw.len();
+        assert_ne!(bg_direct.dw[0] & (1 << 1), 0, "SET_SH_REG must have shader_type=1");
+        assert_eq!(bg_direct.dw[n - 7], Blob::default().header(op::SET_BASE, 3));
+        assert_eq!(bg_direct.dw[n - 3], Blob::compute().header(op::DISPATCH_INDIRECT, 2));
     }
 }
 

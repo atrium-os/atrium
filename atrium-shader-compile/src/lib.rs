@@ -442,11 +442,13 @@ pub struct LudusAotSpec {
     pub mrt_remap: [u8; 4],
 }
 
-/// Complete specification of all 48 Ludus AOT entries:
-/// - `SystemShaderId(1..=26)` + `SystemShaderId(48)`: all 27 Ludus system shaders
+/// Complete specification of all 58 Ludus AOT entries:
+/// - `SystemShaderId(1..=26)` + `SystemShaderId(48)`: all 27 Ludus forward system shaders
 ///   in `ShaderFiles::with_scene_of` order (including `depth.cut.frag.spv`).
 /// - `SystemShaderId(27..=47)`: 21 lean `mrt_remap` variants (`Colour` + `Shown` on 8 opaque/cut FS,
 ///   `Colour` on 5 blended FS).
+/// - `SystemShaderId(49..=58)`: 10 Step 1.4 Visibility Buffer + tile-classified compute
+///   shading shaders (`vis*.vert`, `vis*.frag`, `vis_classify.comp`, `vis_shade.{plain,bare,finish}.comp`).
 pub fn ludus_aot_specs() -> Vec<LudusAotSpec> {
     let base: [LudusAotSpec; 26] = [
         LudusAotSpec {
@@ -841,9 +843,95 @@ pub fn ludus_aot_specs() -> Vec<LudusAotSpec> {
         },
     ];
 
-    let mut all = Vec::with_capacity(48);
+    let visbuf: [LudusAotSpec; 10] = [
+        // Stage 1.4 Visibility Buffer vertex-pulling geometry pass (layout: None -> SSBO vertex pull).
+        LudusAotSpec {
+            id: SystemShaderId(49),
+            filename: "vis.vert.spv",
+            name: "vis.vert",
+            stage: ShaderStage::Vertex,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(50),
+            filename: "vis.rows.vert.spv",
+            name: "vis.rows.vert",
+            stage: ShaderStage::Vertex,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(51),
+            filename: "vis.cut.vert.spv",
+            name: "vis.cut.vert",
+            stage: ShaderStage::Vertex,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(52),
+            filename: "vis.cut.rows.vert.spv",
+            name: "vis.cut.rows.vert",
+            stage: ShaderStage::Vertex,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(53),
+            filename: "vis.frag.spv",
+            name: "vis.frag",
+            stage: ShaderStage::Fragment,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(54),
+            filename: "vis.cut.frag.spv",
+            name: "vis.cut.frag",
+            stage: ShaderStage::Fragment,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        // Stage 1.4 8x8 tile classifier + 3 material-class compute shading shaders.
+        LudusAotSpec {
+            id: SystemShaderId(55),
+            filename: "vis_classify.comp.spv",
+            name: "vis_classify.comp",
+            stage: ShaderStage::Compute,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(56),
+            filename: "vis_shade.plain.comp.spv",
+            name: "vis_shade.plain.comp",
+            stage: ShaderStage::Compute,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(57),
+            filename: "vis_shade.bare.comp.spv",
+            name: "vis_shade.bare.comp",
+            stage: ShaderStage::Compute,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+        LudusAotSpec {
+            id: SystemShaderId(58),
+            filename: "vis_shade.finish.comp.spv",
+            name: "vis_shade.finish.comp",
+            stage: ShaderStage::Compute,
+            layout: None,
+            mrt_remap: DEFAULT_MRT_REMAP,
+        },
+    ];
+
+    let mut all = Vec::with_capacity(base.len() + lean.len() + visbuf.len());
     all.extend_from_slice(&base);
     all.extend_from_slice(&lean);
+    all.extend_from_slice(&visbuf);
     all
 }
 
@@ -869,8 +957,8 @@ pub fn read_spirv_words(path: &Path) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-/// Compile all 27 Ludus system `.spv` shaders (48 entries including lean MRT
-/// variants) for `target` into a validated `AotArchive`.
+/// Compile all 37 Ludus system `.spv` shaders (58 entries including lean MRT
+/// variants and Step 1.4 VisBuf shaders) for `target` into a validated `AotArchive`.
 pub fn build_ludus_archive(shaders_dir: &Path, target: ShaderTarget) -> Result<AotArchive, String> {
     let specs = ludus_aot_specs();
     let mut loaded: HashMap<&'static str, Vec<u32>> = HashMap::new();
@@ -944,10 +1032,10 @@ mod tests {
     }
 
     #[test]
-    fn all_26_ludus_shaders_compile_gfx1036() {
+    fn all_ludus_shaders_compile_gfx1036() {
         let arch = ludus_archive(ShaderTarget::Gfx1036);
-        assert_eq!(arch.entries.len(), 48);
-        for id in (1..=26u16).chain(std::iter::once(48u16)) {
+        assert_eq!(arch.entries.len(), 58);
+        for id in (1..=26u16).chain(48..=58u16) {
             let entry = arch
                 .get_by_id(SystemShaderId(id))
                 .unwrap_or_else(|| panic!("missing SystemShaderId({id})"));
@@ -956,9 +1044,13 @@ mod tests {
                 .validate(Some(ShaderTarget::Gfx1036))
                 .expect("valid gfx1036 shader");
             assert!(entry.shader.manifest.abi.gfx10);
-            assert_eq!(entry.shader.manifest.scratch_dwords, 0);
+            assert_eq!(
+                entry.shader.manifest.scratch_dwords, 0,
+                "gfx1036 scratch spill in id {id} ({})",
+                entry.name
+            );
             assert!(entry.shader.manifest.abi.user_sgprs_usize() <= 16);
-            let expect_kill = matches!(id, 17 | 18 | 26 | 48);
+            let expect_kill = matches!(id, 17 | 18 | 26 | 48 | 54);
             assert_eq!(
                 entry.shader.manifest.ps_uses_kill, expect_kill,
                 "ps_uses_kill mismatch for id {id} ({})",
@@ -968,10 +1060,10 @@ mod tests {
     }
 
     #[test]
-    fn all_26_ludus_shaders_compile_gfx12() {
+    fn all_ludus_shaders_compile_gfx12() {
         let arch = ludus_archive(ShaderTarget::Gfx12);
-        assert_eq!(arch.entries.len(), 48);
-        for id in (1..=26u16).chain(std::iter::once(48u16)) {
+        assert_eq!(arch.entries.len(), 58);
+        for id in (1..=26u16).chain(48..=58u16) {
             let entry = arch
                 .get_by_id(SystemShaderId(id))
                 .unwrap_or_else(|| panic!("missing SystemShaderId({id})"));
@@ -980,6 +1072,11 @@ mod tests {
                 .validate(Some(ShaderTarget::Gfx12))
                 .expect("valid gfx12 shader");
             assert!(!entry.shader.manifest.abi.gfx10);
+            assert_eq!(
+                entry.shader.manifest.scratch_dwords, 0,
+                "gfx12 scratch spill in id {id} ({})",
+                entry.name
+            );
             assert!(entry.shader.manifest.abi.user_sgprs_usize() <= 16);
         }
     }
@@ -1071,6 +1168,10 @@ mod tests {
             (1, 48),
             (4, 48),
             (7, 48),
+            (49, 53),
+            (50, 53),
+            (51, 54),
+            (52, 54),
         ];
         for target in [ShaderTarget::Gfx1036, ShaderTarget::Gfx12] {
             let arch = ludus_archive(target);
@@ -1094,7 +1195,7 @@ mod tests {
             let arch = ludus_archive(target);
             let encoded = arch.encode().unwrap();
             let decoded = AotArchive::decode(&encoded).unwrap();
-            assert_eq!(decoded.entries.len(), 48);
+            assert_eq!(decoded.entries.len(), 58);
             for (a, b) in arch.entries.iter().zip(decoded.entries.iter()) {
                 assert_eq!(a.shader.manifest.abi.gfx10, b.shader.manifest.abi.gfx10);
                 assert_eq!(
