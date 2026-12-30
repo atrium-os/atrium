@@ -24,6 +24,8 @@ pub mod save;
 pub mod sound;
 pub mod system;
 mod level;
+pub mod limb;
+mod limp;
 mod morph;
 mod physics;
 mod values;
@@ -37,6 +39,8 @@ use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
+pub use limb::Stance;
+pub use limp::{Bend, Limp, Part, Ragdoll};
 pub use level::{finish_of, Lamps, Level, Textures};
 pub use ludus_scene::index::{self, Index};
 pub use ludus_scene::Scene;
@@ -54,7 +58,7 @@ pub use values::Values;
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Look, Morph, MorphAnimator, Physics, Rig, Row, Simulate, Spray, Values, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Simulate, Spray, Stance, Values, View};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -643,7 +647,7 @@ impl Game {
         app.add_systems(FixedUpdate, (anim::animate, morph::animate).in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, spray.in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
-        app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
+        app.add_systems(FixedUpdate, (physics::settle, limp::settle, limb::stand).chain().in_set(Simulate::Settle));
         app.add_systems(PostUpdate, draw.in_set(Draw));
 
         let mut link = Link {

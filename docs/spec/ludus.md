@@ -1601,9 +1601,9 @@ starts them. Nothing here is ruled out except where it says so.
 | Full material model: metallic, roughness, normal maps, occlusion, emission, alpha modes (§4.2) | **M5.1** | Next after M5: real game art needs it before anything else here |
 | Point and spot lights, with range and cone (§4.2) | **M5.1** | With the material model: clustered lights, per §5.2 |
 | Shadows past the shadow distance (cascades, or a second coarser map) | **M5.1** | A level that needs shadows beyond the fitted map's 20 m |
-| Morph targets | **M5.2** | A game with faces; a cooked blob of position deltas and a weights record beside the pose |
-| Inverse kinematics | **M5.2** | Runtime only, on M5's poses; foot placement first |
-| Ragdolls | **M5.2** | rapier's joints driving M5's pose records |
+| Morph targets | **M5.2** | Built: §9.44 |
+| Inverse kinematics | **M5.2** | Built: §9.45 |
+| Ragdolls | **M5.2** | Built: §9.46 |
 | Per-instance culling and level of detail on the GPU | The scene kernel, §5.5 stage 1 (D8) | A scene where drawing every row of a batch costs measured frame time |
 | Skinning in one compute pass for both passes | A follow-up to M5's skins | A timing in which skinning twice (scene and shadow) shows |
 | Animation sampled in the worker (clip, time, weights on the wire) | A follow-up to M5's animation (D9) | A game near a hundred animated characters, where pose bytes a frame matter |
@@ -1865,7 +1865,7 @@ is the pose of §9.17, the joints that moved.
   under a node scaled unevenly is refused because keys cannot hold that.
   Cubic-spline channels are sampled 60 times a second into straight
   runs, and the report says so. A channel that moves a node that is no
-  joint of a cooked skin, or morph weights, is left out and named.
+  joint of a cooked skin is left out and named (weights: §9.44).
 - **Playing** (`ludus::anim`). `Clips::load` reads a level's clips
   through a function the game gives it, and takes a clip only if its
   bytes hash to its name and it was cooked for a skin of that size. An
@@ -4132,6 +4132,52 @@ under the morph, a pose above it (`fresco-3d`). The renderer's picture and shado
 reference and against a renderer that never saw another shape: no pixel differs from
 the second. A morphed and bent arm against the same arm changed by hand: 0 of 57,600 pixels
 differ; with one target left out, 648 and 117. The fixture is `make-face.py`.
+
+### 9.45 M5.2, step 2: limbs that reach, feet on the ground (as built)
+
+`ludus::limb`. **A reach** bends a limb of two bones. For bones u and l and an end d
+away (held between |u − l| and u + l), the middle joint goes (u² + d² − l²) / 2d along
+the way there and √(u² − that²) to the side a pole points to. The end keeps its turn or
+takes one given. Joints between the three stay on their bones. `Rig::reach` does it for
+a game's own ends: a hand on a rail.
+
+**A stance** is a component that names the hips and each leg's hip, knee and ankle, the sole's
+height under the ankle, and the way the knees point. Every step, after the clips and the bodies,
+a ray goes down past each ankle, half a metre either way of the level ground the pose
+was made for (`Physics::ray`, which a game may use too). The foot goes as high over what is
+found as the pose has it over level ground, leaning with it, so a foot lifted by a walk stays
+lifted. The hips sink or rise until the leg with the farthest to go is as long as the pose
+has it; the others bend. New ground is taken to over about a fifteenth of a second. A pose
+nobody renews is stood once, not again on top of itself, so standing sends nothing. A foot
+that finds no ground is left as posed.
+
+**Checks.** The 3-4-5 triangle, too far, too near; a limb of half-metre bones under turned
+hips, by hand in three reaches; a figure turned a quarter on a slope of 3 in 4; the yard's
+`walker` (`make-yard.py --walker`) across the ramp, where its ankles are within a millimetre of
+where the ramp's own equation puts them, and three hundred steps send its thirteen joints once.
+
+### 9.46 M5.2, step 3: ragdolls (as built)
+
+`ludus::Ragdoll` lists parts: a joint, where its capsule ends, how thick it is and how it bends
+(a ball to an angle, a hinge between two, or held to the world). `fall` makes a body for each,
+hung from the nearest listed joint above it, in the pose the rig is in and at a speed given, and
+returns `Limp` for the entity. Limits count from the way the skin rests. While a rig is limp its
+animator and stance leave it alone, the entity's own body is out of the world, and each
+step writes the parts' joints from the bodies. Bones keep their lengths: only a part that hangs from
+nothing is moved, the rest are turned. Taking `Limp` off, or the entity away, takes the bodies with it.
+
+Parts that are inside one another at the start (two thighs) never meet; all others do. A part
+slower than 2 cm a second for two seconds is at rest, and then nothing is sent. The rig's joints must
+be scaled evenly; a list that makes no sense is refused with nothing changed.
+
+**Checks.** A chain of three let go sideways hangs straight down from its hook, to 3 cm in 3 m; a
+hinge stops at an eighth of a turn; a fall ends on the floor, still, and leaves nothing in the world; crossed parts
+with no weight do not move; twelve lists refused. In the yard the ball rolled over the ramp fells the walker,
+and the action button stands it up where it was.
+
+**Left out.** Getting up is a jump to the next pose: no fade from the pose on the floor. No muscles: a
+limp rig does not try to hold a pose. The entity's `Transform` stays where the figure fell; a game that
+wants it to walk on from there reads `Limp::body`. Parts are listed in the game's code, not in the level.
 
 ## 10. Where it will not work
 

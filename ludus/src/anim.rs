@@ -279,7 +279,7 @@ fn sample(track: &Track, time: f32) -> [f32; 4] {
 
 /// Move every animator on by one simulation step and pose its rig. A rig
 /// whose animator plays nothing is left as it is, for the game to pose.
-pub(crate) fn animate(time: Res<Time<Fixed>>, mut rigs: Query<(&mut Animator, &mut Rig)>) {
+pub(crate) fn animate(time: Res<Time<Fixed>>, mut rigs: Query<(&mut Animator, &mut Rig), Without<crate::Limp>>) {
     let step = time.delta_secs();
     for (mut animator, mut rig) in &mut rigs {
         if animator.layers.is_empty() {
