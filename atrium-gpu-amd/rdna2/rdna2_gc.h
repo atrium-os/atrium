@@ -102,6 +102,7 @@
 #define CP_HQD_ACTIVE		0x1fab
 #define CP_HQD_VMID		0x1fac
 #define CP_HQD_PERSISTENT_STATE	0x1fad
+#define CP_HQD_QUANTUM		0x1fb0
 #define CP_HQD_PQ_BASE		0x1fb1
 #define CP_HQD_PQ_BASE_HI	0x1fb2
 #define CP_HQD_PQ_RPTR		0x1fb3

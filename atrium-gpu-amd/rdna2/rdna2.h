@@ -361,6 +361,8 @@ struct rdna2_softc {
 	bool			gfx_lost;	/* a ping failed: no GC again */
 	u_int			pings, ping_max_us;	/* wake_ping: landed */
 	u_int			pg_ons, pg_offs;	/* hq_try 256: done */
+	u_int			hq_maps, hq_map_us;	/* hq_try 512: by the */
+	u_int			hq_unmaps, hq_unmap_us;	/* KIQ; the slowest */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's
@@ -374,7 +376,8 @@ struct rdna2_softc {
 	 * GFXOFF allowed, but RLC power gating (GFX_PG_ENABLE) left off. 128:
 	 * a wake's ping is queued but its doorbell not rung (it is lost).
 	 * 256: RLC power gating on only while nobody holds GFX (set just
-	 * before AllowGfxOff, cleared after the wake).
+	 * before AllowGfxOff, cleared after the wake); a wake always pings.
+	 * 512: a compute queue's MQD is filled, and the KIQ maps and unmaps it.
 	 */
 	int			hq_try;
 	/*

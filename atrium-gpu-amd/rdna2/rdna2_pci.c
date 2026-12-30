@@ -1068,6 +1068,22 @@ rdna2_attach(device_t dev)
 	    "times it was cleared after a wake (hq_try 256)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_maps", CTLFLAG_RD, &sc->hq_maps, 0,
+	    "compute queues the KIQ mapped (hq_try 512)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_map_us", CTLFLAG_RD, &sc->hq_map_us, 0,
+	    "the slowest of them");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_unmaps", CTLFLAG_RD, &sc->hq_unmaps, 0,
+	    "compute queues the KIQ unmapped");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_unmap_us", CTLFLAG_RD, &sc->hq_unmap_us, 0,
+	    "the slowest of them");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
 	{

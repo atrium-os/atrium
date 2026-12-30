@@ -287,6 +287,22 @@ gfx_pg(struct rdna2_softc *sc, bool on)
 	return (err);
 }
 
+/*
+ * Power gating on, for the AllowGfxOff that follows. If it fails, no allow is
+ * sent and no wake would clear it, so it is cleared here, or GFX is given up.
+ */
+static bool
+gfx_pg_allow(struct rdna2_softc *sc)
+{
+	if (gfx_pg(sc, true) == 0)
+		return (true);
+	if (gfx_pg(sc, false) != 0) {
+		sc->gfx_off = sc->gfx_lost = true;
+		gfx_give_up(sc);
+	}
+	return (false);
+}
+
 uint32_t
 rdna2_pg_cntl(struct rdna2_softc *sc)
 {
@@ -332,7 +348,7 @@ gfx_allow(void *arg, int pending __unused)
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
 	    (sc->hq_try & (8 | 32)) == 0 &&
-	    ((sc->hq_try & 256) == 0 || gfx_pg(sc, true) == 0)) {
+	    ((sc->hq_try & 256) == 0 || gfx_pg_allow(sc))) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
 		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)
@@ -355,7 +371,8 @@ gfx_ping(struct rdna2_softc *sc)
 	int err;
 
 	sc->gfx_off = true;
-	err = rdna2_kiq_ping(sc, MIN(rdna2_wake_ping, 1000), &us);
+	err = rdna2_kiq_ping(sc, rdna2_wake_ping > 0 ?
+	    MIN(rdna2_wake_ping, 1000) : 100, &us);
 	RDNA2_STEP("pinged us", us, err);
 	if (err == 0) {
 		sc->gfx_off = false;
@@ -387,7 +404,8 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 			gfx_give_up(sc);
 		else {
 			sc->gfxoff_wakes++;
-			if (rdna2_wake_ping > 0)
+			/* 256 touches the RLC next, so it needs the ping. */
+			if (rdna2_wake_ping > 0 || (sc->hq_try & 256) != 0)
 				gfx_ping(sc);
 			if (rdna2_wake_us > 0) {	/* a trial */
 				DELAY(MIN(rdna2_wake_us, 50000));
@@ -463,7 +481,7 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_cg", &sc->gfxoff_cg);
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
-	if (rdna2_wake_ping > 0) {
+	if (rdna2_wake_ping > 0 || (sc->hq_try & 256) != 0) {
 		sx_slock(&sc->reset_sx);
 		err = rdna2_hq_kiq_ensure(sc);
 		sx_sunlock(&sc->reset_sx);

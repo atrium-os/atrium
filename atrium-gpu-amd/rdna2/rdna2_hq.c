@@ -336,6 +336,8 @@ static int	hq_create(struct rdna2_softc *, struct rdna2_hq *, u_int, u_int,
 static void	gq_me_halt(struct rdna2_softc *);
 static int	gq_program(struct rdna2_softc *, struct rdna2_hq *);
 static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *);
+static int	hq_map(struct rdna2_softc *, struct rdna2_hq *);
+static int	hq_unmap(struct rdna2_softc *, struct rdna2_hq *);
 static void	gq_report(struct rdna2_softc *, struct rdna2_hq *, const char *);
 static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *, bool);
 static void	hq_put(struct rdna2_softc *, struct rdna2_hq *, const uint32_t *,
@@ -444,6 +446,78 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 	sc->mec_on = false;
 }
 
+/* struct v10_compute_mqd (v10_structs.h), dword offsets: the CP_HQD part follows
+ * the registers from CP_MQD_BASE_ADDR, which is dword 128. */
+#define CMQD_HEADER		0
+#define CMQD_PIPELINESTAT_ENABLE 11
+#define CMQD_THREAD_MGMT_SE0	23
+#define CMQD_THREAD_MGMT_SE1	24
+#define CMQD_THREAD_MGMT_SE2	26
+#define CMQD_THREAD_MGMT_SE3	27
+#define CMQD_MISC_RESERVED	32
+#define CMQD_REG(r)		(128 + (r) - CP_MQD_BASE_ADDR)
+#define CMQD_DWORDS		512
+CTASSERT(CMQD_DWORDS * 4 <= PAGE_SIZE);
+CTASSERT(CMQD_REG(CP_HQD_PQ_WPTR_HI) == 183);
+
+/*
+ * gfx_v10_0_compute_mqd_init: everything MAP_QUEUES loads into the HQD, and what
+ * the CP has to restore it from. The queue's HQD is selected and not active (its
+ * registers give the fields amdgpu reads too); hq_mtx held.
+ */
+static void
+hq_mqd_init(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint32_t *m = q->page[HQ_MQD];
+	uint64_t ring = hq_gart(q, HQ_RING), eop = hq_gart(q, HQ_EOP);
+	uint64_t mqd = hq_gart(q, HQ_MQD), wbg = hq_gart(q, HQ_WB);
+	uint32_t v;
+
+	memset(m, 0, CMQD_DWORDS * 4);
+	m[CMQD_HEADER] = 0xc0310800;
+	m[CMQD_PIPELINESTAT_ENABLE] = 1;
+	m[CMQD_THREAD_MGMT_SE0] = m[CMQD_THREAD_MGMT_SE1] = 0xffffffff;
+	m[CMQD_THREAD_MGMT_SE2] = m[CMQD_THREAD_MGMT_SE3] = 0xffffffff;
+	m[CMQD_MISC_RESERVED] = 3;
+	m[CMQD_REG(CP_HQD_EOP_BASE_ADDR)] = (uint32_t)(eop >> 8);
+	m[CMQD_REG(CP_HQD_EOP_BASE_ADDR_HI)] = (uint32_t)(eop >> 40);
+	m[CMQD_REG(CP_HQD_EOP_CONTROL)] =
+	    (gc_r(sc, CP_HQD_EOP_CONTROL) & ~0x3fu) |
+	    (uint32_t)(ffs(GFX10_MEC_HPD_SIZE / 4) - 2);
+	/* DOORBELL_SOURCE and DOORBELL_HIT cleared with the offset. */
+	v = gc_r(sc, CP_HQD_PQ_DOORBELL_CONTROL) &
+	    ~(0x0ffffffcu | 0x10000000u | HQD_DOORBELL_EN | 0x80000000u);
+	m[CMQD_REG(CP_HQD_PQ_DOORBELL_CONTROL)] = sc->db_on ?
+	    v | HQD_DOORBELL_OFFSET(q->db) | HQD_DOORBELL_EN : v;
+	m[CMQD_REG(CP_MQD_BASE_ADDR)] = (uint32_t)mqd & 0xfffffffc;
+	m[CMQD_REG(CP_MQD_BASE_ADDR_HI)] = (uint32_t)(mqd >> 32);
+	m[CMQD_REG(CP_MQD_CONTROL)] = gc_r(sc, CP_MQD_CONTROL) & ~0xfu;
+	m[CMQD_REG(CP_HQD_PQ_BASE)] = (uint32_t)(ring >> 8);
+	m[CMQD_REG(CP_HQD_PQ_BASE_HI)] = (uint32_t)(ring >> 40);
+	v = gc_r(sc, CP_HQD_PQ_CONTROL) & ~(0x3fu | 0x3f00u | 0xf0000000u);
+	v |= (uint32_t)(ffs(HQ_RING_DW) - 2);		/* QUEUE_SIZE */
+	v |= (uint32_t)(ffs(PAGE_SIZE / 4) - 2) << 8;	/* RPTR_BLOCK_SIZE */
+	v |= 0x10000000 | 0x40000000 | 0x80000000;	/* UNORD, PRIV, KMD */
+	m[CMQD_REG(CP_HQD_PQ_CONTROL)] = v;
+	m[CMQD_REG(CP_HQD_PQ_RPTR_REPORT_ADDR)] =
+	    (uint32_t)(wbg + WB_RPTR) & 0xfffffffc;
+	m[CMQD_REG(CP_HQD_PQ_RPTR_REPORT_ADDR_HI)] =
+	    (uint32_t)(wbg >> 32) & 0xffff;
+	m[CMQD_REG(CP_HQD_PQ_WPTR_POLL_ADDR)] =
+	    (uint32_t)(wbg + WB_WPTR) & 0xfffffff8;
+	m[CMQD_REG(CP_HQD_PQ_WPTR_POLL_ADDR_HI)] =
+	    (uint32_t)(wbg >> 32) & 0xffff;
+	m[CMQD_REG(CP_HQD_PERSISTENT_STATE)] =
+	    (gc_r(sc, CP_HQD_PERSISTENT_STATE) & ~0x3ff00u) | (0x53u << 8);
+	/* MIN_IB_AVAIL_SIZE 3 */
+	m[CMQD_REG(CP_HQD_IB_CONTROL)] = gc_r(sc, CP_HQD_IB_CONTROL) |
+	    0x00300000u;
+	m[CMQD_REG(CP_HQD_QUANTUM)] = 1u | (1u << 4) | (1u << 8);
+	/* MAP_QUEUES activates a queue itself; the KIQ is loaded by hand. */
+	m[CMQD_REG(CP_HQD_ACTIVE)] = q->kiq ? 1 : 0;
+	wmb();
+}
+
 /* gfx_v10_0_kiq_init_register, the MQD's values inline, ring empty. */
 /*
  * A trial (kenv slow_at, bits; slow_us): a wait at one place of programming a
@@ -488,6 +562,13 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 		grbm_select(sc, 0, 0, 0, 0);
 		hq_mark_bad(sc, q, "would not drain before programming", false);
 		return (err);
+	}
+	if ((sc->hq_try & 512) != 0) {
+		hq_mqd_init(sc, q);
+		if (!q->kiq) {
+			grbm_select(sc, 0, 0, 0, 0);
+			return (hq_map(sc, q));
+		}
 	}
 	gc_w(sc, CP_HQD_PQ_RPTR, 0);
 	gc_w(sc, CP_HQD_PQ_DOORBELL_CONTROL, 0);
@@ -543,6 +624,12 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_VMID, 0);
 	gc_w(sc, CP_HQD_PERSISTENT_STATE, (gc_r(sc, CP_HQD_PERSISTENT_STATE) &
 	    ~0x3ff00u) | (0x53u << 8));
+	if ((sc->hq_try & 512) != 0) {	/* the KIQ: the rest of its MQD */
+		const uint32_t *m = q->page[HQ_MQD];
+
+		gc_w(sc, CP_HQD_IB_CONTROL, m[CMQD_REG(CP_HQD_IB_CONTROL)]);
+		gc_w(sc, CP_HQD_QUANTUM, m[CMQD_REG(CP_HQD_QUANTUM)]);
+	}
 	hq_slow(sc, SLOW_BEFORE_INIT);
 	gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_INIT_FETCHER);
 	hq_slow(sc, SLOW_INIT_TO_ACTIVE);
@@ -668,6 +755,10 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	}
 	RDNA2_STEP("pages ready", q->slot, 0);
 	if ((err = rdna2_gart_flush(sc)) != 0)
+		return (err);
+	/* A compute queue is mapped by the KIQ, so that one comes first. */
+	if (kind == 0 && (sc->hq_try & 512) != 0 &&
+	    (err = rdna2_hq_kiq_ensure(sc)) != 0)
 		return (err);
 	mtx_lock(&sc->hq_mtx);
 	rdna2_mec_enable(sc);
@@ -1520,6 +1611,15 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		}
 		goto out;
 	}
+	/*
+	 * An idle queue the KIQ mapped is unmapped by it. Whatever that leaves
+	 * active, a queue with work on it and the KIQ itself go by registers.
+	 */
+	if ((sc->hq_try & 512) != 0 && !q->kiq && rdna2_hq_done(q, q->seq) &&
+	    (unmap = hq_unmap(sc, q)) != 0)
+		device_printf(sc->dev, "hq: pipe %u queue %u: UNMAP_QUEUES "
+		    "failed (%d); stopped by registers\n", q->pipe, q->queue,
+		    unmap);
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		fence = rdna2_hq_landed(q);	/* before the kill */
@@ -1901,6 +2001,84 @@ rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery)
 	seq = k->seq;
 	mtx_unlock(&sc->hq_mtx);
 	return (rdna2_hq_wait(sc, k, seq, 1000));
+}
+
+/*
+ * gfx10_kiq_map_queues for a compute queue (engine 0, ME field 0 is MEC1): the
+ * CP loads the HQD from the MQD and activates it. If the KIQ does not answer, it
+ * may still map the queue later, so the slot is not used again before a GPU
+ * reset. hq_mtx held.
+ */
+static int
+hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint64_t mqd = hq_gart(q, HQ_MQD), wptr = hq_gart(q, HQ_WB) + WB_WPTR;
+	sbintime_t t0 = sbinuptime();
+	uint32_t p[7], active;
+	int err;
+
+	if (!sc->db_on)
+		return (ENXIO);
+	p[0] = PACKET3(PACKET3_MAP_QUEUES, 5);
+	p[1] = (q->queue << 13) | (q->pipe << 16) | (1u << 29);
+	p[2] = (uint32_t)q->db << 2;
+	p[3] = (uint32_t)mqd;
+	p[4] = (uint32_t)(mqd >> 32);
+	p[5] = (uint32_t)wptr;
+	p[6] = (uint32_t)(wptr >> 32);
+	err = kiq_send(sc, p, nitems(p));
+	RDNA2_STEP("mapped", q->slot, err);
+	if (err != 0) {
+		if (err == ETIMEDOUT)
+			hq_mark_bad(sc, q, "the KIQ did not map it", false);
+		return (err);
+	}
+	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	active = gc_r(sc, CP_HQD_ACTIVE);
+	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
+	grbm_select(sc, 0, 0, 0, 0);
+	if ((active & 1) == 0) {
+		device_printf(sc->dev, "hq: pipe %u queue %u: not active after "
+		    "MAP_QUEUES\n", q->pipe, q->queue);
+		return (EIO);
+	}
+	/* gfx_v10_0_set_compute_eop_interrupt_state(1, pipe, enable). */
+	gc_w(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe,
+	    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe) | TIME_STAMP_INT_ENABLE);
+	sc->hq_maps++;
+	sc->hq_map_us = MAX(sc->hq_map_us, (u_int)sbttous(sbinuptime() - t0));
+	return (0);
+}
+
+/* PREEMPT_QUEUES (action 0) for an idle compute queue. hq_mtx held. */
+static int
+hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	sbintime_t t0 = sbinuptime();
+	uint32_t p[6];
+	int err, us;
+
+	p[0] = PACKET3(PACKET3_UNMAP_QUEUES, 4);
+	p[1] = 1u << 29;
+	p[2] = (uint32_t)q->db << 2;
+	p[3] = p[4] = p[5] = 0;
+	err = kiq_send(sc, p, nitems(p));
+	RDNA2_STEP("unmapped", q->slot, err);
+	if (err != 0)
+		return (err);
+	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	for (us = 0; us < 10000; us++) {
+		if ((gc_r(sc, CP_HQD_ACTIVE) & 1) == 0)
+			break;
+		DELAY(1);
+	}
+	grbm_select(sc, 0, 0, 0, 0);
+	if (us == 10000)
+		return (EBUSY);
+	sc->hq_unmaps++;
+	sc->hq_unmap_us = MAX(sc->hq_unmap_us,
+	    (u_int)sbttous(sbinuptime() - t0));
+	return (0);
 }
 
 /* gfx_v10_0_gfx_mqd_init, HQD reset values where amdgpu reads them. */
