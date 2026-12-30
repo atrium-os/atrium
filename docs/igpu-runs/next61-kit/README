@@ -1,0 +1,3 @@
+next61: two guests. Guest 0 (repeat.sh): next58's checks that must pass again before rdna2-vgq goes to main, on 984738f50 itself (mod-vgq.ko).
+Guest 1 (arms.sh): next60's trial with a baseline reading and a fourth arm (mod-trial.ko, branch rdna2-gate-probe). Replaces next60, which never ran.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 50m -- env LIMIT=2900 bash run.sh   (crash recording on; it can freeze the host)
