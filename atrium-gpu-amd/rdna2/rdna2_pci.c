@@ -725,8 +725,6 @@ rdna2_detach(device_t dev)
 	/* Leave GFX as the platform had it, so bring-up can run again. */
 	if (sc->regs != NULL && sc->gfx_loaded)
 		(void)rdna2_gfx_reset(sc, "detach");
-	if (loaded)
-		(void)rdna2_gfxoff_forbid(sc, "after detach's reset");
 	if (sc->doorbell != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, sc->doorbell_rid,
 		    sc->doorbell);
@@ -836,8 +834,17 @@ rdna2_attach(device_t dev)
 	rdna2_indirect_init(sc);
 	device_printf(dev, "indirect pair %s\n",
 	    sc->indirect_ok ? "self-checked" : "not available");
-	/* Before any GC register: an earlier run may have left GFX down. */
-	if (rdna2_gfxoff_forbid(sc, "attach") != 0) {
+	/*
+	 * Before any GC register: an earlier run may have left GFX down. Not
+	 * after a detach: it disallowed GFXOFF, then reset GFX, and the SMU
+	 * never answered DisallowGfxOff sent 2 ms after such a reset, nor
+	 * anything after it (2026-12-30).
+	 */
+	if (rdna2_psp_ring_gone(sc)) {
+		device_printf(dev, "gfxoff: attach: the last driver detached; "
+		    "GFX is as its reset left it\n");
+		sc->gfx_off = false;
+	} else if (rdna2_gfxoff_forbid(sc, "attach") != 0) {
 		rdna2_detach(dev);
 		return (ENXIO);
 	}

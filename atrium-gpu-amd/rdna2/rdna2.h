@@ -613,6 +613,7 @@ int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
+bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);
 int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
 uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
 void	rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr);
