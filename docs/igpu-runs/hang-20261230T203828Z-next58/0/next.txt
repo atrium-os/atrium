@@ -1,0 +1,87 @@
+module: mod-vgq.ko 4834e97a8ff775092c3623dc70039d55
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- qs1
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- qi1
+RESULT: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 300 of 300 gaps, 0 lost, 0 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+GATE idlejob-off PASS
+GATE idlejob-landed PASS
+GATE idlejob-kept PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- qs2
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- qi2
+RESULT: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 300 of 300 gaps, 0 lost, 0 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+GATE idlejob-off PASS
+GATE idlejob-landed PASS
+GATE idlejob-kept PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- qs3
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- qi3
+RESULT: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 300 of 300 gaps, 0 lost, 0 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+GATE idlejob-off PASS
+GATE idlejob-landed PASS
+GATE idlejob-kept PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- qb1
+RESULT: idlejob: after 100 us read 0xd8a70ff8, not 0xd8a70ff8
+RESULT: idlejob: after 200 us read 0xa8413766, not 0xa8413766
+RESULT: idlejob: after 300 us read 0xf65e9bdd, not 0xf65e9bdd
+RESULT: idlejob: after 400 us read 0x74d8247b, not 0x74d8247b
+RESULT: idlejob: after 600 us read 0xdca981dc, not 0xdca981dc
+RESULT: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 45 of 45 gaps, 0 lost, 45 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+GATE idlejob-off PASS
+GATE idlejob-landed PASS
+GATE idlejob-kept FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+gate ok: all 12 compute places at once, and no 13th, 3 of 3
+REPORT run 1: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 300 of 300 gaps, 0 lost, 0 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+REPORT run 2: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 300 of 300 gaps, 0 lost, 0 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+REPORT run 3: idlejob: (a queue is made after each gap, so the real idle is a little longer) setup 0; 300 of 300 gaps, 0 lost, 0 wrong, 0 gaps ran long; RLC_PG_CNTL 0 -> 0; gfxoff_allows 0 -> 0; gpu_resets +0
+gate ok: jobs after idle gaps, power gating off: every one lands and GDS keeps its word, 3 of 3
+gate ok: its control fails
+REPORT queues by the KIQ, run 1: 29 maps, slowest 5332 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 2: 29 maps, slowest 6955 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 3: 29 maps, slowest 4911 us; 29 unmaps, slowest 31 us
+gate ok: the KIQ mapped and unmapped them (12 at attach, 13 in the test, at least), and never failed to
+gate ok: witness, and 7 runs
+VGQ quick: PASS, 5 of 5 checks ran, 0 failed
+next.sh done

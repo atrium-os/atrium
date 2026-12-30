@@ -1,0 +1,610 @@
+module: mod-vgq.ko 4834e97a8ff775092c3623dc70039d55
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- gin1
+RESULT: turninno: setup 0; A's job 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +1; A's mint 16, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turninno PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 1
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gas1
+RESULT: turnasked: setup 0; A's job -1, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +0, spared_jobs +1; A's mint 0, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turnasked PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 153
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- glo1
+RESULT: turnlost: setup 0, the endless job 5, the one behind it 5, gpu_resets +1
+PASS: gpr turnlost: a job the stuck ring dropped reads EIO
+GATE turnlost PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 114
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gsh1
+RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 272 ms; at most 0 from level at any step; the driver's log in order -1
+PASS: timed turnshare: two clients of one uid share one place in the round (0 from level, want 3 at most; log -1, want -1)
+GATE turnshare PASS
+GATE turnshare-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 173
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gco1
+RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 269 ms; at most 1 from level at any step; the driver's log in order -1
+PASS: timed turncomporder: the compositor goes after every app's turn (1 from level, want 3 at most; log -1, want -1)
+GATE turncomporder PASS
+GATE turncomporder-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 178
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rf1
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+PASS: lds-cu ringfail: B's job, dropped behind it, fails as another account's doing (Operation canceled)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rfc1
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+FAIL: lds-cu ringfail: B's job, dropped behind it, fails as another account's doing (DONE)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- csp1
+RESULT: copyspare: setup 0, child 0; 40 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+PASS: gpr copies lost to another account's reset read ECANCELED, never the culprit's own
+GATE copyspare PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- chg1
+RESULT: copyhang: setup 0; A's hung copy 5, its other client's 5, B's 85, B's next on that queue 0; gpu_resets +0, copy_charges +1, spared_jobs +1, B's mint 0
+PASS: gpr a copy lost to another account's engine reset reads ECANCELED, every one of the culprit's account EIO
+GATE copyhang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kb1
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gb1
+RESULT: gdsblock: want made; first owner 0; second made, last error 0; gds_zero_failed 1 -> 2
+PASS: gpr GDS that could not be zeroed holds up the next owner only where a client may read it
+GATE gdsblock PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gbo1
+RESULT: gdsblock: want blocked; first owner 5; second not made, last error 5; gds_zero_failed 1 -> 4
+PASS: gpr GDS that could not be zeroed holds up the next owner only where a client may read it
+GATE gdsblock PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wa1
+RESULT: gdsreg: setup 0; root's word reads back, by the kernel's registers 0xffffffff; A's job 0: began 1, read 0 (root's 0xba290ef3), went on 1, then root read 0xba290ef3 (A's 0xb62e2283); after the handover root read 0xba290ef3; B's job 0 read 0, went on 1; 
+GATE gdsreg-method PASS
+GATE gdsreg-reach FAIL
+GATE gdsreg-crossed PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 122
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wb1
+RESULT: gdsreg: setup 0; root's word reads back, by the kernel's registers 0xffffffff; A's job 0: began 1, read 0 (root's 0xd9a3b6e4), went on 1, then root read 0xd9a3b6e4 (A's 0xddc31683); after the handover root read 0xd9a3b6e4; B's job 0 read 0, went on 1; 
+GATE gdsreg-method PASS
+GATE gdsreg-reach FAIL
+GATE gdsreg-crossed PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 118
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gin2
+RESULT: turninno: setup 0; A's job 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +1; A's mint 16, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turninno PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 1
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gas2
+RESULT: turnasked: setup 0; A's job -1, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +0, spared_jobs +1; A's mint 0, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turnasked PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 112
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- glo2
+RESULT: turnlost: setup 0, the endless job 5, the one behind it 5, gpu_resets +1
+PASS: gpr turnlost: a job the stuck ring dropped reads EIO
+GATE turnlost PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 115
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gsh2
+RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 273 ms; at most 0 from level at any step; the driver's log in order -1
+PASS: timed turnshare: two clients of one uid share one place in the round (0 from level, want 3 at most; log -1, want -1)
+GATE turnshare PASS
+GATE turnshare-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 172
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gco2
+RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 266 ms; at most 1 from level at any step; the driver's log in order -1
+PASS: timed turncomporder: the compositor goes after every app's turn (1 from level, want 3 at most; log -1, want -1)
+GATE turncomporder PASS
+GATE turncomporder-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 164
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rf2
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+PASS: lds-cu ringfail: B's job, dropped behind it, fails as another account's doing (Operation canceled)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rfc2
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+FAIL: lds-cu ringfail: B's job, dropped behind it, fails as another account's doing (DONE)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- csp2
+RESULT: copyspare: setup 0, child 0; 40 and 45 submissions sent; the culprit's copies 0, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+PASS: gpr copies lost to another account's reset read ECANCELED, never the culprit's own
+GATE copyspare PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- chg2
+RESULT: copyhang: setup 0; A's hung copy 5, its other client's 5, B's 85, B's next on that queue 0; gpu_resets +0, copy_charges +1, spared_jobs +1, B's mint 0
+PASS: gpr a copy lost to another account's engine reset reads ECANCELED, every one of the culprit's account EIO
+GATE copyhang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kb2
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gb2
+RESULT: gdsblock: want made; first owner 0; second made, last error 0; gds_zero_failed 1 -> 2
+PASS: gpr GDS that could not be zeroed holds up the next owner only where a client may read it
+GATE gdsblock PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gbo2
+RESULT: gdsblock: want blocked; first owner 5; second not made, last error 5; gds_zero_failed 1 -> 4
+PASS: gpr GDS that could not be zeroed holds up the next owner only where a client may read it
+GATE gdsblock PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wa2
+RESULT: gdsreg: setup 0; root's word reads back, by the kernel's registers 0xffffffff; A's job 0: began 1, read 0 (root's 0xe24e03cc), went on 1, then root read 0xe24e03cc (A's 0x79851170); after the handover root read 0xe24e03cc; B's job 0 read 0, went on 1; 
+GATE gdsreg-method PASS
+GATE gdsreg-reach FAIL
+GATE gdsreg-crossed PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 117
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wb2
+RESULT: gdsreg: setup 0; root's word reads back, by the kernel's registers 0xffffffff; A's job 0: began 1, read 0 (root's 0x573027cc), went on 1, then root read 0x573027cc (A's 0xa2194297); after the handover root read 0x573027cc; B's job 0 read 0, went on 1; 
+GATE gdsreg-method PASS
+GATE gdsreg-reach FAIL
+GATE gdsreg-crossed PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 112
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gin3
+RESULT: turninno: setup 0; A's job 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +1; A's mint 16, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turninno PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 1
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gas3
+RESULT: turnasked: setup 0; A's job -1, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +0, spared_jobs +1; A's mint 0, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turnasked PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 116
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- glo3
+RESULT: turnlost: setup 0, the endless job 5, the one behind it 5, gpu_resets +1
+PASS: gpr turnlost: a job the stuck ring dropped reads EIO
+GATE turnlost PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 118
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gsh3
+RESULT: turnshare: error 0; when the third client's 24 jobs were done the first two had 24 together, after 273 ms; at most 0 from level at any step; the driver's log in order -1
+PASS: timed turnshare: two clients of one uid share one place in the round (0 from level, want 3 at most; log -1, want -1)
+GATE turnshare PASS
+GATE turnshare-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 230
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gco3
+RESULT: turncomporder: error 0; when the third client's 24 jobs were done the first two had 23 together, after 267 ms; at most 1 from level at any step; the driver's log in order -1
+PASS: timed turncomporder: the compositor goes after every app's turn (1 from level, want 3 at most; log -1, want -1)
+GATE turncomporder PASS
+GATE turncomporder-wrong FAIL
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 128
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rf3
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+PASS: lds-cu ringfail: B's job, dropped behind it, fails as another account's doing (Operation canceled)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rfc3
+PASS: lds-cu ringfail: the ring's reset failed and the GPU was reset (gpu_resets 0 -> 1)
+PASS: lds-cu ringfail: A's endless job fails (Input/output error)
+FAIL: lds-cu ringfail: B's job, dropped behind it, fails as another account's doing (DONE)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- csp3
+RESULT: copyspare: setup 0, child 0; 40 and 40 submissions sent; the culprit's copies 5, B's 60, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +0, B's mint 0
+FAIL: gpr copies lost to another account's reset read ECANCELED, never the culprit's own
+GATE copyspare FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- chg3
+RESULT: copyhang: setup 0; A's hung copy 5, its other client's 5, B's 85, B's next on that queue 0; gpu_resets +0, copy_charges +1, spared_jobs +1, B's mint 0
+PASS: gpr a copy lost to another account's engine reset reads ECANCELED, every one of the culprit's account EIO
+GATE copyhang PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kb3
+RESULT: killbusy: kill 1: the queue did not stop, a GPU reset
+RESULT: killbusy: 40 kills, 1 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gb3
+RESULT: gdsblock: want made; first owner 0; second made, last error 0; gds_zero_failed 1 -> 2
+PASS: gpr GDS that could not be zeroed holds up the next owner only where a client may read it
+GATE gdsblock PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gbo3
+RESULT: gdsblock: want blocked; first owner 5; second not made, last error 5; gds_zero_failed 1 -> 4
+PASS: gpr GDS that could not be zeroed holds up the next owner only where a client may read it
+GATE gdsblock PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wa3
+RESULT: gdsreg: setup 0; root's word reads back, by the kernel's registers 0xffffffff; A's job 0: began 1, read 0 (root's 0xa79d189), went on 1, then root read 0xa79d189 (A's 0xe00a8907); after the handover root read 0xa79d189; B's job 0 read 0, went on 1; gpu
+GATE gdsreg-method PASS
+GATE gdsreg-reach FAIL
+GATE gdsreg-crossed PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 125
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wb3
+RESULT: gdsreg: setup 0; root's word reads back, by the kernel's registers 0xffffffff; A's job 0: began 1, read 0 (root's 0x7138ce81), went on 1, then root read 0x7138ce81 (A's 0x5f0a801e); after the handover root read 0x7138ce81; B's job 0 read 0, went on 1; 
+GATE gdsreg-method PASS
+GATE gdsreg-reach FAIL
+GATE gdsreg-crossed PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 117
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-main.ko 2651e8992fa296dc94b90c4f58a4b4cd
+-- kbm1
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kbm2
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kbm3
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-main.ko 2651e8992fa296dc94b90c4f58a4b4cd
+-- ttm1
+RESULT: turntime one account: error 0, 35.7 us a job (submit to landed); clean 120 us last, 120 longest
+PASS: gpr turntime ran
+GATE turntime-one PASS
+RESULT: turntime two accounts: error 0, 89.2 us a job (submit to landed); clean 49 us last, 120 longest
+PASS: gpr turntime ran
+GATE turntime-two PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 120
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- htm1
+RESULT: handtime: 100 changes of owner, 0 waits; opening 207 us median, 285 longest; open, job and close 1366 us median, 1712 longest
+PASS: gpr handtime ran
+GATE handtime PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-vgq.ko 4834e97a8ff775092c3623dc70039d55
+-- tt1
+RESULT: turntime one account: error 0, 35.5 us a job (submit to landed); clean 109 us last, 109 longest
+PASS: gpr turntime ran
+GATE turntime-one PASS
+RESULT: turntime two accounts: error 0, 89.5 us a job (submit to landed); clean 46 us last, 109 longest
+PASS: gpr turntime ran
+GATE turntime-two PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 109
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ht1
+RESULT: handtime: 100 changes of owner, 0 waits; opening 238 us median, 369 longest; open, job and close 1372 us median, 1774 longest
+PASS: gpr handtime ran
+GATE handtime PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-vgq.ko 4834e97a8ff775092c3623dc70039d55
+-- tt2
+RESULT: turntime one account: error 0, 36.5 us a job (submit to landed); clean 92 us last, 92 longest
+PASS: gpr turntime ran
+GATE turntime-one PASS
+RESULT: turntime two accounts: error 0, 91.0 us a job (submit to landed); clean 62 us last, 92 longest
+PASS: gpr turntime ran
+GATE turntime-two PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 92
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ht2
+RESULT: handtime: 100 changes of owner, 0 waits; opening 234 us median, 349 longest; open, job and close 1351 us median, 1790 longest
+PASS: gpr handtime ran
+GATE handtime PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-main.ko 2651e8992fa296dc94b90c4f58a4b4cd
+-- ttm2
+RESULT: turntime one account: error 0, 35.8 us a job (submit to landed); clean 114 us last, 114 longest
+PASS: gpr turntime ran
+GATE turntime-one PASS
+RESULT: turntime two accounts: error 0, 80.3 us a job (submit to landed); clean 50 us last, 114 longest
+PASS: gpr turntime ran
+GATE turntime-two PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 114
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- htm2
+RESULT: handtime: 100 changes of owner, 0 waits; opening 207 us median, 314 longest; open, job and close 1357 us median, 1670 longest
+PASS: gpr handtime ran
+GATE handtime PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-main.ko 2651e8992fa296dc94b90c4f58a4b4cd
+-- ttm3
+RESULT: turntime one account: error 0, 35.7 us a job (submit to landed); clean 110 us last, 110 longest
+PASS: gpr turntime ran
+GATE turntime-one PASS
+RESULT: turntime two accounts: error 0, 92.1 us a job (submit to landed); clean 49 us last, 110 longest
+PASS: gpr turntime ran
+GATE turntime-two PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 110
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- htm3
+RESULT: handtime: 100 changes of owner, 0 waits; opening 208 us median, 279 longest; open, job and close 1358 us median, 1770 longest
+PASS: gpr handtime ran
+GATE handtime PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+module: mod-vgq.ko 4834e97a8ff775092c3623dc70039d55
+-- tt3
+RESULT: turntime one account: error 0, 35.6 us a job (submit to landed); clean 108 us last, 108 longest
+PASS: gpr turntime ran
+GATE turntime-one PASS
+RESULT: turntime two accounts: error 0, 92.4 us a job (submit to landed); clean 48 us last, 121 longest
+PASS: gpr turntime ran
+GATE turntime-two PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 121
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ht3
+RESULT: handtime: 100 changes of owner, 0 waits; opening 235 us median, 382 longest; open, job and close 1360 us median, 1882 longest
+PASS: gpr handtime ran
+GATE handtime PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+gate ok: ringfail: the culprit's job reads EIO and the other account's ECANCELED; the control reads DONE, 3 of 3 each
+gate FAIL: copies in flight at another account's reset read ECANCELED; the culprit's last is EIO or done, 3 of 3
+gate ok: a hung copy engine: both of the culprit's clients read EIO, the other account ECANCELED, no GPU reset, 3 of 3
+REPORT busy apps killed, this module, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 3: RESULT: killbusy: 40 kills, 1 GPU resets, error 0
+REPORT busy apps killed, main, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+gate ok: both kill counts ran, 3 of 3 each
+REPORT first GDS reads that failed: 
+gate ok: turninno, turnasked and turnlost as on next44, 3 of 3 each
+gate ok: GDS that is never zeroed: the next owner runs with the clients' ranges closed, gets nothing where a client may have one, 3 of 3 each
+gate ok: a client's own packets reach GDS by its registers from neither queue family, 3 of 3 each
+gate ok: turnshare and turncomporder, and neither charges anyone, 3 of 3 each
+awk: syntax error at source line 1
+ context is
+	{a[NR]=$1} END{print NR >>>  == <<< 
+awk: illegal statement at source line 1
+awk: syntax error at source line 1
+ context is
+	{a[NR]=$1} END{print NR >>>  == <<< 
+awk: illegal statement at source line 1
+awk: syntax error at source line 1
+ context is
+	{a[NR]=$1} END{print NR >>>  == <<< 
+awk: illegal statement at source line 1
+awk: syntax error at source line 1
+ context is
+	{a[NR]=$1} END{print NR >>>  == <<< 
+awk: illegal statement at source line 1
+REPORT handover, ttm run 1: turntime two accounts: error 0, 89.2 us a job (submit to landed); clean 49 us last, 120 longest
+REPORT handover, ttm run 2: turntime two accounts: error 0, 80.3 us a job (submit to landed); clean 50 us last, 114 longest
+REPORT handover, ttm run 3: turntime two accounts: error 0, 92.1 us a job (submit to landed); clean 49 us last, 110 longest
+REPORT handover, tt run 1: turntime two accounts: error 0, 89.5 us a job (submit to landed); clean 46 us last, 109 longest
+REPORT handover, tt run 2: turntime two accounts: error 0, 91.0 us a job (submit to landed); clean 62 us last, 92 longest
+REPORT handover, tt run 3: turntime two accounts: error 0, 92.4 us a job (submit to landed); clean 48 us last, 121 longest
+REPORT handover, htm run 1: handtime: 100 changes of owner, 0 waits; opening 207 us median, 285 longest; open, job and close 1366 us median, 1712 longest
+REPORT handover, htm run 2: handtime: 100 changes of owner, 0 waits; opening 207 us median, 314 longest; open, job and close 1357 us median, 1670 longest
+REPORT handover, htm run 3: handtime: 100 changes of owner, 0 waits; opening 208 us median, 279 longest; open, job and close 1358 us median, 1770 longest
+REPORT handover, ht run 1: handtime: 100 changes of owner, 0 waits; opening 238 us median, 369 longest; open, job and close 1372 us median, 1774 longest
+REPORT handover, ht run 2: handtime: 100 changes of owner, 0 waits; opening 234 us median, 349 longest; open, job and close 1351 us median, 1790 longest
+REPORT handover, ht run 3: handtime: 100 changes of owner, 0 waits; opening 235 us median, 382 longest; open, job and close 1360 us median, 1882 longest
+REPORT handover, middle of 3: turns on  us a job, main ; turns off  us an owner, main 
+awk: syntax error at source line 1
+ context is
+	BEGIN{exit !( >>>  <= <<< 
+awk: illegal statement at source line 1
+gate FAIL: a handover with turns on costs no more than on main (middle of 3 runs, 15 % for the spread: 91 to 98 us on next44)
+REPORT handover, middle with turns off:  us against main's  us, within main's plus 10 ms; slowest single change 1882 us, main's 1770 us
+gate ok: turns off: no single change of owner took 100 ms or more
+gate ok: with turns off both ran, 3 of 3 each
+gate ok: after every run: no two owners' work at once, the GPU never given up, the constant engine running, no switch with turns off
+gate ok: all 57 client runs finished, 57 of them, none refused by its guard, each after its slots took a queue; the module was the one named
+gate ok: witness (watch 1): no reversal, sleep under a mutex, assert, panic or freed-ring KASSERT in the whole run
+VGQ follow (next45): FAIL, 14 of 14 checks ran, 2 failed
+next.sh done

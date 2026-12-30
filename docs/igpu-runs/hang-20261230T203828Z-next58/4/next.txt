@@ -1,0 +1,1001 @@
+module: mod-vgq.ko 4834e97a8ff775092c3623dc70039d55
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- wk1
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 8 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wkt1
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 4 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 189
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- drg1
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 126
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gli1
+RESULT: turnlimit: setup 0; A's job 5, B's 0 after 363 ms (at most 600), B's next 0; gpu_resets +0, hang_kills +1, overruns +1, charges +0, A's mint 0
+PASS: gpr turns: B's waiting job runs, soon after (limit: 0, 363 ms)
+GATE turnlimit-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (limit: 5, +0)
+GATE turnlimit-a PASS
+PASS: gpr turns: charged as meant (limit: +0, mint 0)
+GATE turnlimit-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 172
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gfa1
+RESULT: turnfault: setup 0; A's job 5, B's 0 after 11 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +0, A's mint 0
+PASS: gpr turns: B's waiting job runs, soon after (fault: 0, 11 ms)
+GATE turnfault-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (fault: 5, +0)
+GATE turnfault-a PASS
+PASS: gpr turns: charged as meant (fault: +0, mint 0)
+GATE turnfault-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 99
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ghg1
+RESULT: turnhang: setup 0; A's job 5, B's 0 after 212 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (hang: 0, 212 ms)
+GATE turnhang-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (hang: 5, +0)
+GATE turnhang-a PASS
+PASS: gpr turns: charged as meant (hang: +1, mint 16)
+GATE turnhang-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 180
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- chh1
+RESULT: turnhang: setup 0; A's job 5, B's 0 after 233 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (hang: 0, 233 ms)
+GATE turnhang-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (hang: 5, +0)
+GATE turnhang-a PASS
+PASS: gpr turns: charged as meant (hang: +1, mint 16)
+GATE turnhang-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 118
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- grs1
+RESULT: turnreset: setup 0; A's job 5, B's 0 after 1683 ms (at most 3000), B's next 0; gpu_resets +1, hang_kills +0, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (reset: 0, 1683 ms)
+GATE turnreset-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (reset: 5, +1)
+GATE turnreset-a PASS
+PASS: gpr turns: charged as meant (reset: +1, mint 16)
+GATE turnreset-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 143
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ks1
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 0 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 3817 ms after; the job before it Input/output error; its next job Input/output error
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hc1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ho1
+FAIL: lds-cu hangclose: another account after a stuck graphics queue closed (B's first job Input/output error after 102 ms (want < 2000), its second queue's Input/output error after 102 ms; gpu_resets 0 -> 1)
+RESULT: hangother: A's close took 1675 ms; B's first job had run 102 ms after it returned, 1777 ms after it began
+GATE hang-other FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gh1
+RESULT: gfxhang hang: setup ok; the job reads Input/output error after 1350 ms; the other queue's still runs; gpu_resets 0 -> 0, hang_kills 0 -> 1, ih_faults 0 -> 0, fault_left 0 -> 0 (another VMID's 0 -> 0); the next graphics queue's job done (step none), 102
+PASS: lds-cu gfxhang: the graphics job reads EIO, for the reason meant (hang: 5 after 1350 ms, faults +0)
+GATE gfxhang-eio PASS
+PASS: lds-cu gfxhang: killed without a GPU reset, and counted (hang: 0 -> 0, hang_kills +1)
+GATE gfxhang-noreset PASS
+PASS: lds-cu gfxhang: another queue's running work is untouched (hang: 60)
+GATE gfxhang-other PASS
+PASS: lds-cu gfxhang: the next graphics queue's job is right, with no fault left latched (hang: 0 at none, 1024 words, fault_left +0)
+GATE gfxhang-next PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kb1
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- sb1
+RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+PASS: gpr stopmany ran
+GATE stopmany-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gas1
+RESULT: turnasked: setup 0; A's job -1, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +0, spared_jobs +1; A's mint 0, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turnasked PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 119
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ki1
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+RESULT: wakejob: setup 0, gpu_resets +1
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rw1
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- drr1
+RESULT: turndraw: error 5, 0 of 150 draws exact (0 pixels, 0 words each, the first in 0), the log out of order; switches +0, overlap +0, gpu_resets +0
+FAIL: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact FAIL
+FAIL: gpr turndraw: in order, one owner at a time
+GATE turndraw-order FAIL
+FAIL: gpr turndraw: the state is put back at every handover (+0)
+GATE turndraw-switches FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wk2
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 8 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wkt2
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 4 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 169
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- drg2
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 134
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gli2
+RESULT: turnlimit: setup 0; A's job 5, B's 0 after 333 ms (at most 600), B's next 0; gpu_resets +0, hang_kills +1, overruns +1, charges +0, A's mint 0
+PASS: gpr turns: B's waiting job runs, soon after (limit: 0, 333 ms)
+GATE turnlimit-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (limit: 5, +0)
+GATE turnlimit-a PASS
+PASS: gpr turns: charged as meant (limit: +0, mint 0)
+GATE turnlimit-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 195
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gfa2
+RESULT: turnfault: setup 0; A's job 5, B's 0 after 12 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +0, A's mint 0
+PASS: gpr turns: B's waiting job runs, soon after (fault: 0, 12 ms)
+GATE turnfault-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (fault: 5, +0)
+GATE turnfault-a PASS
+PASS: gpr turns: charged as meant (fault: +0, mint 0)
+GATE turnfault-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 131
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ghg2
+RESULT: turnhang: setup 0; A's job 5, B's 0 after 220 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (hang: 0, 220 ms)
+GATE turnhang-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (hang: 5, +0)
+GATE turnhang-a PASS
+PASS: gpr turns: charged as meant (hang: +1, mint 16)
+GATE turnhang-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 193
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- chh2
+RESULT: turnhang: setup 0; A's job 5, B's 0 after 233 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (hang: 0, 233 ms)
+GATE turnhang-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (hang: 5, +0)
+GATE turnhang-a PASS
+PASS: gpr turns: charged as meant (hang: +1, mint 16)
+GATE turnhang-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 99
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- grs2
+RESULT: turnreset: setup 0; A's job 5, B's 0 after 1681 ms (at most 3000), B's next 0; gpu_resets +1, hang_kills +0, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (reset: 0, 1681 ms)
+GATE turnreset-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (reset: 5, +1)
+GATE turnreset-a PASS
+PASS: gpr turns: charged as meant (reset: +1, mint 16)
+GATE turnreset-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 144
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ks2
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 0 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 3816 ms after; the job before it Input/output error; its next job Input/output error
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hc2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ho2
+FAIL: lds-cu hangclose: another account after a stuck graphics queue closed (B's first job Input/output error after 102 ms (want < 2000), its second queue's Input/output error after 102 ms; gpu_resets 0 -> 1)
+RESULT: hangother: A's close took 1673 ms; B's first job had run 102 ms after it returned, 1775 ms after it began
+GATE hang-other FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gh2
+RESULT: gfxhang hang: setup ok; the job reads Input/output error after 1349 ms; the other queue's still runs; gpu_resets 0 -> 0, hang_kills 0 -> 1, ih_faults 0 -> 0, fault_left 0 -> 0 (another VMID's 0 -> 0); the next graphics queue's job done (step none), 102
+PASS: lds-cu gfxhang: the graphics job reads EIO, for the reason meant (hang: 5 after 1349 ms, faults +0)
+GATE gfxhang-eio PASS
+PASS: lds-cu gfxhang: killed without a GPU reset, and counted (hang: 0 -> 0, hang_kills +1)
+GATE gfxhang-noreset PASS
+PASS: lds-cu gfxhang: another queue's running work is untouched (hang: 60)
+GATE gfxhang-other PASS
+PASS: lds-cu gfxhang: the next graphics queue's job is right, with no fault left latched (hang: 0 at none, 1024 words, fault_left +0)
+GATE gfxhang-next PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kb2
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- sb2
+RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+PASS: gpr stopmany ran
+GATE stopmany-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gas2
+RESULT: turnasked: setup 0; A's job -1, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +0, spared_jobs +1; A's mint 0, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turnasked PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 107
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ki2
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+RESULT: wakejob: setup 0, gpu_resets +1
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rw2
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- drr2
+RESULT: turndraw: error 5, 0 of 150 draws exact (0 pixels, 0 words each, the first in 0), the log out of order; switches +0, overlap +0, gpu_resets +0
+FAIL: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact FAIL
+FAIL: gpr turndraw: in order, one owner at a time
+GATE turndraw-order FAIL
+FAIL: gpr turndraw: the state is put back at every handover (+0)
+GATE turndraw-switches FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wk3
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 8 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 8 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- wkt3
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 4 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 4 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 186
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- drg3
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 146
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gli3
+RESULT: turnlimit: setup 0; A's job 5, B's 0 after 364 ms (at most 600), B's next 0; gpu_resets +0, hang_kills +1, overruns +1, charges +0, A's mint 0
+PASS: gpr turns: B's waiting job runs, soon after (limit: 0, 364 ms)
+GATE turnlimit-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (limit: 5, +0)
+GATE turnlimit-a PASS
+PASS: gpr turns: charged as meant (limit: +0, mint 0)
+GATE turnlimit-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 181
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gfa3
+RESULT: turnfault: setup 0; A's job 5, B's 0 after 12 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +0, A's mint 0
+PASS: gpr turns: B's waiting job runs, soon after (fault: 0, 12 ms)
+GATE turnfault-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (fault: 5, +0)
+GATE turnfault-a PASS
+PASS: gpr turns: charged as meant (fault: +0, mint 0)
+GATE turnfault-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 106
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ghg3
+RESULT: turnhang: setup 0; A's job 5, B's 0 after 213 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (hang: 0, 213 ms)
+GATE turnhang-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (hang: 5, +0)
+GATE turnhang-a PASS
+PASS: gpr turns: charged as meant (hang: +1, mint 16)
+GATE turnhang-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 140
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- chh3
+RESULT: turnhang: setup 0; A's job 5, B's 0 after 231 ms (at most 1500), B's next 0; gpu_resets +0, hang_kills +1, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (hang: 0, 231 ms)
+GATE turnhang-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (hang: 5, +0)
+GATE turnhang-a PASS
+PASS: gpr turns: charged as meant (hang: +1, mint 16)
+GATE turnhang-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 129
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- grs3
+RESULT: turnreset: setup 0; A's job 5, B's 0 after 1683 ms (at most 3000), B's next 0; gpu_resets +1, hang_kills +0, overruns +0, charges +1, A's mint 16
+PASS: gpr turns: B's waiting job runs, soon after (reset: 0, 1683 ms)
+GATE turnreset-b PASS
+PASS: gpr turns: A's job fails, never done, with the GPU resets meant (reset: 5, +1)
+GATE turnreset-a PASS
+PASS: gpr turns: charged as meant (reset: +1, mint 16)
+GATE turnreset-charge PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 176
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ks3
+RESULT: sib-cs-cs: a compute queue closed, a compute queue beside it: its job reads Input/output error 3 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-cs-cs PASS
+RESULT: sib-gfx-cs: a graphics queue closed, a compute queue beside it: its job reads Input/output error 0 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a graphics queue closed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-gfx-cs PASS
+RESULT: sib-cs-gfx: a compute queue closed, a graphics queue beside it: its job reads Input/output error 3816 ms after; the job before it Input/output error; its next job Input/output error
+FAIL: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue closed, a graphics queue beside it: setup ok, Input/output error)
+GATE sib-cs-gfx FAIL
+RESULT: sib-hang: a compute queue the hang check killed, a compute queue beside it: its job reads Input/output error 2 ms after; the job before it done; its next job done
+PASS: lds-cu killsib: the other queue's killed job reads EIO, and that queue runs on (a compute queue the hang check killed, a compute queue beside it: setup ok, Input/output error)
+GATE sib-hang PASS
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hc3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ho3
+FAIL: lds-cu hangclose: another account after a stuck graphics queue closed (B's first job Input/output error after 103 ms (want < 2000), its second queue's Input/output error after 102 ms; gpu_resets 0 -> 1)
+RESULT: hangother: A's close took 1676 ms; B's first job had run 103 ms after it returned, 1779 ms after it began
+GATE hang-other FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gh3
+RESULT: gfxhang hang: setup ok; the job reads Input/output error after 1349 ms; the other queue's still runs; gpu_resets 0 -> 0, hang_kills 0 -> 1, ih_faults 0 -> 0, fault_left 0 -> 0 (another VMID's 0 -> 0); the next graphics queue's job done (step none), 102
+PASS: lds-cu gfxhang: the graphics job reads EIO, for the reason meant (hang: 5 after 1349 ms, faults +0)
+GATE gfxhang-eio PASS
+PASS: lds-cu gfxhang: killed without a GPU reset, and counted (hang: 0 -> 0, hang_kills +1)
+GATE gfxhang-noreset PASS
+PASS: lds-cu gfxhang: another queue's running work is untouched (hang: 60)
+GATE gfxhang-other PASS
+PASS: lds-cu gfxhang: the next graphics queue's job is right, with no fault left latched (hang: 0 at none, 1024 words, fault_left +0)
+GATE gfxhang-next PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- kb3
+RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+PASS: gpr killbusy ran
+GATE killbusy-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- sb3
+RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+PASS: gpr stopmany ran
+GATE stopmany-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gas3
+RESULT: turnasked: setup 0; A's job -1, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +0, spared_jobs +1; A's mint 0, B's 0
+PASS: gpr a job lost to a reset its account did not owe reads ECANCELED and costs its account nothing else
+GATE turnasked PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 71
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- ki3
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+RESULT: wakejob: setup 0, gpu_resets +1
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- rw3
+RESULT: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+RESULT: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+RESULT: wakejob: setup 0, gpu_resets +0
+PASS: gpr wakejob ran
+GATE wakejob-ran PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- drr3
+RESULT: turndraw: error 5, 0 of 150 draws exact (0 pixels, 0 words each, the first in 0), the log out of order; switches +0, overlap +0, gpu_resets +0
+FAIL: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact FAIL
+FAIL: gpr turndraw: in order, one owner at a time
+GATE turndraw-order FAIL
+FAIL: gpr turndraw: the state is put back at every handover (+0)
+GATE turndraw-switches FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so1
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so2
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so3
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so4
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so5
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so6
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so7
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so8
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so9
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so10
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so11
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so12
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so13
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so14
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so15
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so16
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so17
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so18
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so19
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so20
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so21
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so22
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so23
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so24
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- so25
+RESULT: slots: 12 queues of 12, 12 ran a job, the next 16; one given back and taken again 0; gpu_resets +0
+PASS: gpr slots: every slot runs, one more is refused without a reset
+GATE slots PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+REPORT wk run 1: wakejob: first job after GFX was off, a queue made before: 0 of 8 failed
+REPORT wk run 1: wakejob: first job after GFX was off, a new queue: 0 of 8 failed
+REPORT wk run 1: wakejob: first job after GFX was off, a new owner: 0 of 8 failed
+REPORT wk run 1: wakejob: first job after GFX was off, GDS read: 0 of 8 failed
+REPORT wk run 1: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 8 failed
+REPORT wk run 1: wakejob: setup 0, gpu_resets +0
+REPORT wk run 2: wakejob: first job after GFX was off, a queue made before: 0 of 8 failed
+REPORT wk run 2: wakejob: first job after GFX was off, a new queue: 0 of 8 failed
+REPORT wk run 2: wakejob: first job after GFX was off, a new owner: 0 of 8 failed
+REPORT wk run 2: wakejob: first job after GFX was off, GDS read: 0 of 8 failed
+REPORT wk run 2: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 8 failed
+REPORT wk run 2: wakejob: setup 0, gpu_resets +0
+REPORT wk run 3: wakejob: first job after GFX was off, a queue made before: 0 of 8 failed
+REPORT wk run 3: wakejob: first job after GFX was off, a new queue: 0 of 8 failed
+REPORT wk run 3: wakejob: first job after GFX was off, a new owner: 0 of 8 failed
+REPORT wk run 3: wakejob: first job after GFX was off, GDS read: 0 of 8 failed
+REPORT wk run 3: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 8 failed
+REPORT wk run 3: wakejob: setup 0, gpu_resets +0
+REPORT wkt run 1: wakejob: first job after GFX was off, a queue made before: 0 of 4 failed
+REPORT wkt run 1: wakejob: first job after GFX was off, a new queue: 0 of 4 failed
+REPORT wkt run 1: wakejob: first job after GFX was off, a new owner: 0 of 4 failed
+REPORT wkt run 1: wakejob: first job after GFX was off, GDS read: 0 of 4 failed
+REPORT wkt run 1: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 4 failed
+REPORT wkt run 1: wakejob: setup 0, gpu_resets +0
+REPORT wkt run 2: wakejob: first job after GFX was off, a queue made before: 0 of 4 failed
+REPORT wkt run 2: wakejob: first job after GFX was off, a new queue: 0 of 4 failed
+REPORT wkt run 2: wakejob: first job after GFX was off, a new owner: 0 of 4 failed
+REPORT wkt run 2: wakejob: first job after GFX was off, GDS read: 0 of 4 failed
+REPORT wkt run 2: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 4 failed
+REPORT wkt run 2: wakejob: setup 0, gpu_resets +0
+REPORT wkt run 3: wakejob: first job after GFX was off, a queue made before: 0 of 4 failed
+REPORT wkt run 3: wakejob: first job after GFX was off, a new queue: 0 of 4 failed
+REPORT wkt run 3: wakejob: first job after GFX was off, a new owner: 0 of 4 failed
+REPORT wkt run 3: wakejob: first job after GFX was off, GDS read: 0 of 4 failed
+REPORT wkt run 3: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 4 failed
+REPORT wkt run 3: wakejob: setup 0, gpu_resets +0
+REPORT ki run 1: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+REPORT ki run 1: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+REPORT ki run 1: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+REPORT ki run 1: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+REPORT ki run 1: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+REPORT ki run 1: wakejob: setup 0, gpu_resets +1
+REPORT ki run 2: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+REPORT ki run 2: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+REPORT ki run 2: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+REPORT ki run 2: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+REPORT ki run 2: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+REPORT ki run 2: wakejob: setup 0, gpu_resets +1
+REPORT ki run 3: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+REPORT ki run 3: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+REPORT ki run 3: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+REPORT ki run 3: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+REPORT ki run 3: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+REPORT ki run 3: wakejob: setup 0, gpu_resets +1
+REPORT rw run 1: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+REPORT rw run 1: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+REPORT rw run 1: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+REPORT rw run 1: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+REPORT rw run 1: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+REPORT rw run 1: wakejob: setup 0, gpu_resets +0
+REPORT rw run 2: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+REPORT rw run 2: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+REPORT rw run 2: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+REPORT rw run 2: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+REPORT rw run 2: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+REPORT rw run 2: wakejob: setup 0, gpu_resets +0
+REPORT rw run 3: wakejob: first job after GFX was off, a queue made before: 0 of 2 failed
+REPORT rw run 3: wakejob: first job after GFX was off, a new queue: 0 of 2 failed
+REPORT rw run 3: wakejob: first job after GFX was off, a new owner: 0 of 2 failed
+REPORT rw run 3: wakejob: first job after GFX was off, GDS read: 0 of 2 failed
+REPORT rw run 3: wakejob: first job after GFX was off, GDS read 20 ms after the wake: 0 of 2 failed
+REPORT rw run 3: wakejob: setup 0, gpu_resets +0
+gate ok: first jobs after GFX was off: none lost, five kinds, turns off and on, 3 of 3 each
+gate FAIL: three accounts' draws by turns after GFX was off, and after a GPU reset: exact, 3 of 3 each
+gate ok: graphics by turns: a job killed at the limit, a VM fault, a 4 s hang: B runs, A pays, 3 of 3 each
+gate ok: compute by turns: a 4 s hang found with B waiting, 3 of 3
+gate ok: a close that leaves a reset owed: one reset, A charged, B's job lands, 3 of 3
+gate FAIL: turns off: killsib, hangclose, hangother, gfxhang, 3 of 3 each
+REPORT compute stops, kb run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, kb run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, kb run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, sb run 1: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+REPORT compute stops, sb run 2: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+REPORT compute stops, sb run 3: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+gate ok: both stop counts ran, 3 of 3 each
+gate ok: a reset root asked for under a job: ECANCELED, counted, no one charged, the queue runs on, 3 of 3
+gate FAIL: a KIQ silent inside a hold: one GPU reset, the device lives, every job after it lands, 3 of 3
+gate ok: after a GPU reset GFX goes off and wakes again, and no first job is lost, 3 of 3
+gate ok: soak: 25 attaches of 10 wakes, no job lost, then every place at once
+gate ok: after every run: each wake pinged and answered, no GC access refused, the GPU never given up, the KIQ silent only where told
+REPORT allows put off for an owed reset: 
+REPORT wakes: 1367, no freeze: the rate is below 0.22 % (95 %); slowest ping 80 us, slowest map 10100 us, slowest unmap 47 us
+gate FAIL: all 79 runs finished, 79 of them, none refused by its guard, each after 12 slots took a queue; the module was the one named
+gate ok: witness: no reversal, sleep under a mutex, assert or panic
+VGQ on: FAIL, 14 of 14 checks ran, 4 failed
+next.sh done

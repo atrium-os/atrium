@@ -1,0 +1,453 @@
+module: mod-vgq.ko 162545dcf72d3d0e77a9302a723d498e
+kernel FreeBSD 16.0-CURRENT #0 atrium-os-n292422-0f17f096a1f1: Sat 
+-- pj1
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- pj2
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- pr1
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- pr2
+RESULT: gfxjob: a queue kept open: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +0
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+== the probe
+gqprobe: preamble: rptr 0 of 957 not read; HQD ACTIVE 0x1 RPTR 0 WPTR 0x3bd DB_CTL 0xc0000458 DB_RANGE 0x458 POLL 0x900100 ME_CNTL 0
+gqprobe: CP_STAT 0x81008000 BUSY 0 STALLED1 0xc00 STALLED3 0 CPF_STATUS 0x94000003 GRBM 0xa0003028 INT_CNTL0 0x43c0000 INT_STATUS0 0 RLC_STAT 0 GPM_STAT 0x140016 CGCG 0x363f PG 0x1
+gqprobe: preamble: no: the same doorbell again (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: RLC safe mode in and out (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: the write pointer by register (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: coarse clock gating off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: CP and RLC memory sleep off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: all clock gating off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: RLC power gating off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: NOTHING HELPED
+gqprobe: preamble: rptr 0 of 957 not read; HQD ACTIVE 0x1 RPTR 0 WPTR 0x3bd DB_CTL 0xc0000458 DB_RANGE 0x458 POLL 0x900100 ME_CNTL 0
+gqprobe: CP_STAT 0x81008000 BUSY 0 STALLED1 0xc00 STALLED3 0 CPF_STATUS 0x94000003 GRBM 0xa0003028 INT_CNTL0 0x4000000 INT_STATUS0 0 RLC_STAT 0 GPM_STAT 0xb40016 CGCG 0x363c PG 0
+gqprobe: preamble: no: the same doorbell again (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: RLC safe mode in and out (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: the write pointer by register (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: coarse clock gating off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: CP and RLC memory sleep off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: all clock gating off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: no: RLC power gating off (rptr 0, HQD WPTR 0x3bd)
+gqprobe: preamble: NOTHING HELPED
+REPORT probe, test 0xc cg 1: preamble: NOTHING HELPED
+-- dn1
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 94
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- dn2
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 122
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- dn3
+RESULT: turndraw: error 0, 150 of 150 draws exact (1024 pixels, 131072 words each, the first in 159744), the log in order; switches +150, overlap +0, gpu_resets +0
+PASS: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact PASS
+PASS: gpr turndraw: in order, one owner at a time
+GATE turndraw-order PASS
+PASS: gpr turndraw: the state is put back at every handover (+150)
+GATE turndraw-switches PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 100
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- do1
+RESULT: turndraw: error 5, 0 of 150 draws exact (0 pixels, 0 words each, the first in 0), the log out of order; switches +0, overlap +0, gpu_resets +0
+FAIL: gpr turndraw: three accounts' draws are all exact
+GATE turndraw-exact FAIL
+FAIL: gpr turndraw: in order, one owner at a time
+GATE turndraw-order FAIL
+FAIL: gpr turndraw: the state is put back at every handover (+0)
+GATE turndraw-switches FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjoff1
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcoff1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjon1
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcon1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjcg1
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hccg1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjpg1
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcpg1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjna1
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcna1
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjoff2
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcoff2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjon2
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcon2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjcg2
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hccg2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjpg2
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcpg2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjna2
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcna2
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjoff3
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcoff3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjon3
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcon3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjcg3
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hccg3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjpg3
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 2 of 2 ran, then done
+RESULT: gfxjob: gpu_resets +0
+PASS: gpr gfxjob: graphics alone, after idle
+GATE gfxjob PASS
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcpg3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: ok)
+exit 0
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- gjna3
+RESULT: gfxjob: a queue kept open: 2 of 2 ran, then done
+RESULT: gfxjob: a new queue: 0 of 2 ran, then Input/output error
+RESULT: gfxjob: gpu_resets +1
+FAIL: gpr gfxjob: graphics alone, after idle
+GATE gfxjob FAIL
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+-- hcna3
+PASS: lds-cu hangclose: a compute queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+PASS: lds-cu hangclose: the next queue runs a job (hangclose: a compute queue closed under an endless job: ok)
+PASS: lds-cu hangclose: a graphics queue closed under an endless job (its completion: Operation canceled; gpu_resets 0 -> 0)
+FAIL: lds-cu hangclose: the next queue runs a job (hangclose: a graphics queue closed under an endless job: Input/output error)
+exit 1
+dev.atrium_gpu_amd_rdna2.0.gpu_dead: 0
+dev.atrium_gpu_amd_rdna2.0.turn_us_max: 0
+dev.atrium_gpu_amd_rdna2.0.turn_overlap: 0
+dev.atrium_gpu_amd_rdna2.0.turn_foreign: 0
+REPORT arm off: gfxjob ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm off: hangclose ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm on: gfxjob ran on in 0 of 3; stuck or unread rings: 6
+REPORT arm on: hangclose ran on in 0 of 3; stuck or unread rings: 9
+REPORT arm cg: gfxjob ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm cg: hangclose ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm pg: gfxjob ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm pg: hangclose ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm na: gfxjob ran on in 0 of 3; stuck or unread rings: 6
+REPORT arm na: hangclose ran on in 0 of 3; stuck or unread rings: 9
+gate ok: control, gfxoff off: graphics alone and hangclose, 3 of 3
+gate ok: fix: draws by turns after a GPU reset, gating after the preamble, 3 of 3
+gate ok: its control, gating first, fails
+gate ok: fix: dead ranges (gmc 6) off the KIQ's queue, 5 kinds, 3 of 3
+gate ok: all 38 runs finished, 38 of them, none refused by its guard, each after 12 slots took a queue
+gate ok: witness: no reversal, sleep under a mutex, assert or panic
+VGQ gate: PASS, 6 of 6 checks ran, 0 failed
+next.sh done

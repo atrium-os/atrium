@@ -1,0 +1,21 @@
+21:46:13.744 guest 0: gate: start
+21:46:40.447 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:46:41.568 guest 0: reboot into the atrium kernel
+21:47:06.904 guest 0: the run
+REPORT probe, test 0xc cg 1: preamble: NOTHING HELPED
+REPORT arm off: gfxjob ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm off: hangclose ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm on: gfxjob ran on in 0 of 3; stuck or unread rings: 6
+REPORT arm on: hangclose ran on in 0 of 3; stuck or unread rings: 9
+REPORT arm cg: gfxjob ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm cg: hangclose ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm pg: gfxjob ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm pg: hangclose ran on in 3 of 3; stuck or unread rings: 0
+REPORT arm na: gfxjob ran on in 0 of 3; stuck or unread rings: 6
+REPORT arm na: hangclose ran on in 0 of 3; stuck or unread rings: 9
+VGQ gate: PASS, 6 of 6 checks ran, 0 failed
+21:54:02.843 guest 0: gate: rc 0
+21:54:10.931 down; iGPU driver: vfio-pci
+21:54:10.229 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:54:10.351 host healthy after guest 0
+21:54:10.391 finished and the host did not freeze; every part passed

@@ -1,0 +1,3 @@
+next59: one guest, about 12 minutes. next58's graphics faults with gfxoff=1: what makes a graphics ring not be read, and the two fixes (gate.sh says what decides).
+mod-vgq.ko is built from branch rdna2-gate-probe (rdna2-vgq's fixes, and on top the probe and kenv gfxoff_test, trial only).
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 30m -- env LIMIT=2400 bash run.sh   (crash recording on; it can freeze the host)

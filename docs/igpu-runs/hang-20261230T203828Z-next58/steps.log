@@ -1,0 +1,78 @@
+20:39:28.520 guest 0: quick: start
+20:39:55.168 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+20:39:55.983 guest 0: reboot into the atrium kernel
+20:40:21.290 guest 0: the run
+REPORT queues by the KIQ, run 1: 29 maps, slowest 5332 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 2: 29 maps, slowest 6955 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 3: 29 maps, slowest 4911 us; 29 unmaps, slowest 31 us
+VGQ quick: PASS, 5 of 5 checks ran, 0 failed
+20:42:40.696 guest 0: quick: rc 0
+20:42:47.859 down; iGPU driver: vfio-pci
+20:42:47.874 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+20:42:47.887 host healthy after guest 0
+20:42:47.892 guest 1: full: start
+20:43:14.513 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+20:43:15.276 guest 1: reboot into the atrium kernel
+20:43:43.578 guest 1: the run
+gate FAIL: dead ranges: no inject and the forced race read right, the three old behaviours are seen, the fence moved in each race and late run, 3 of 3
+REPORT compute stops, this module, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+VGQ full (next44): FAIL, 55 of 55 checks ran, 1 failed
+21:09:54.929 guest 1: full: rc 1
+21:10:02.102 down; iGPU driver: vfio-pci
+21:10:02.115 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:10:02.125 host healthy after guest 1
+21:10:02.130 guest 2: follow: start
+21:10:28.742 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:10:29.760 guest 2: reboot into the atrium kernel
+21:10:56.495 guest 2: the run
+gate FAIL: copies in flight at another account's reset read ECANCELED; the culprit's last is EIO or done, 3 of 3
+REPORT busy apps killed, this module, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 3: RESULT: killbusy: 40 kills, 1 GPU resets, error 0
+REPORT busy apps killed, main, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT handover, middle of 3: turns on  us a job, main ; turns off  us an owner, main 
+gate FAIL: a handover with turns on costs no more than on main (middle of 3 runs, 15 % for the spread: 91 to 98 us on next44)
+REPORT handover, middle with turns off:  us against main's  us, within main's plus 10 ms; slowest single change 1882 us, main's 1770 us
+VGQ follow (next45): FAIL, 14 of 14 checks ran, 2 failed
+21:16:53.477 guest 2: follow: rc 1
+21:17:00.222 down; iGPU driver: vfio-pci
+21:17:00.238 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:17:00.251 host healthy after guest 2
+21:17:00.257 guest 3: lost: start
+21:17:26.985 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:17:28.966 guest 3: reboot into the atrium kernel
+21:17:56.444 guest 3: the run
+VGQ lost: PASS, 2 of 2 checks ran, 0 failed
+21:18:05.552 guest 3: lost: rc 0
+21:18:12.726 down; iGPU driver: vfio-pci
+21:18:12.743 iGPU after guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:18:12.757 host healthy after guest 3
+21:18:12.762 guest 4: on: start
+21:18:39.339 iGPU at the start of guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:18:40.913 guest 4: reboot into the atrium kernel
+21:19:08.385 guest 4: the run
+gate FAIL: three accounts' draws by turns after GFX was off, and after a GPU reset: exact, 3 of 3 each
+gate FAIL: turns off: killsib, hangclose, hangother, gfxhang, 3 of 3 each
+REPORT compute stops, kb run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, kb run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, kb run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT compute stops, sb run 1: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+REPORT compute stops, sb run 2: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+REPORT compute stops, sb run 3: RESULT: stopmany: 40 stops, 0 GPU resets, error 0
+gate FAIL: a KIQ silent inside a hold: one GPU reset, the device lives, every job after it lands, 3 of 3
+REPORT allows put off for an owed reset: 
+REPORT wakes: 1367, no freeze: the rate is below 0.22 % (95 %); slowest ping 80 us, slowest map 10100 us, slowest unmap 47 us
+gate FAIL: all 79 runs finished, 79 of them, none refused by its guard, each after 12 slots took a queue; the module was the one named
+VGQ on: FAIL, 14 of 14 checks ran, 4 failed
+21:36:48.869 guest 4: on: rc 1
+21:36:56.401 down; iGPU driver: vfio-pci
+21:36:56.572 iGPU after guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+21:36:56.714 host healthy after guest 4
+21:36:56.755 finished and the host did not freeze;  full:1 follow:1 on:1
