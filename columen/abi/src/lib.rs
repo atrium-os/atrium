@@ -216,7 +216,7 @@ impl Trap {
 
 numbered! {
     /// The kinds of object (spec §3.2): twelve made from untyped memory,
-    /// and six control objects that the kernel makes at boot and `Retype`
+    /// and eight control objects that the kernel makes at boot and `Retype`
     /// never does.
     pub enum ObjectType: u8 {
         /// A power-of-two range of physical memory.
@@ -262,6 +262,9 @@ numbered! {
         IrqControl = 37, "IrqControl";
         /// Control object: the right to hand out processor time.
         SchedControl = 38, "SchedControl";
+        /// Control object: the machine's I/O ports, on x86-64 alone. The
+        /// badge of a capability to it is a range of them ([`ports`]).
+        IoPorts = 39, "IoPorts";
     }
 }
 
@@ -563,6 +566,14 @@ numbered! {
         /// The two of a pair have one number: setting either's sets
         /// both, and the second takes the first's as they are linked.
         SchedControlSetNumber = 0x2604, "SetNumber";
+
+        /// Read 1, 2 or 4 bytes from I/O ports, all of them in the
+        /// capability's range; the answer is the value. Refused with
+        /// `BadArgument` for a port outside the range and for one of
+        /// those the kernel keeps for itself (kernel spec §7.4).
+        IoPortsRead = 0x2700, "Read";
+        /// Write 1, 2 or 4 bytes to I/O ports, likewise.
+        IoPortsWrite = 0x2701, "Write";
     }
 }
 
@@ -634,6 +645,7 @@ impl Method {
             | Method::SchedControlSetPriority
             | Method::SchedControlSetSecond
             | Method::SchedControlSetNumber => ObjectType::SchedControl,
+            Method::IoPortsRead | Method::IoPortsWrite => ObjectType::IoPorts,
         }
     }
 }
@@ -1385,6 +1397,7 @@ pub mod pair {
 
 pub mod arguments;
 pub mod boot;
+pub mod ports;
 pub mod rate;
 
 /// What a test image's kernel and its first program share, and no

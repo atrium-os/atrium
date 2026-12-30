@@ -173,6 +173,7 @@ fn root(books: &Books, bits: u8) -> Root<'_, Books> {
             exec: Cap::at(at(13)),
             iommu: Cap::at(at(14)),
             irq: Cap::at(at(15)),
+            ports: None,
             trap_page: Cap::at(at(16)),
             core: 0,
         },

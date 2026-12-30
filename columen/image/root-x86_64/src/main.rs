@@ -768,6 +768,83 @@ mod test {
         }
     }
 
+    /// The machine's I/O ports (kernel spec §7.4), with the port of
+    /// the first serial line that the kernel leaves alone: a driver's
+    /// range is minted from an owner's copy, reads back what was
+    /// written, reaches nothing beside it, and is gone with the
+    /// owner's revoke; and what the kernel keeps nobody reaches.
+    fn ports(kernel: Kernel, info: &Info<'_>) {
+        use columen_abi::{ports::Ports, Rights};
+        let error = |e: Error| u64::from(e.raw());
+        const SCRATCH: u16 = 0x3ff;
+        let slot = |what| object(info, what).map_or(0, |o| o.slot);
+        let (every, root) = (slot(What::IoPorts), slot(What::Root));
+        let end = info.header().free_end;
+        let (owner, driver) = (end.wrapping_sub(1), end.wrapping_sub(2));
+        let all = u64::from(Rights::ALL.raw());
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let port = u64::from(SCRATCH);
+        let one = Ports::new(SCRATCH, 1).map_or(0, Ports::raw);
+        let copied = kernel.call(
+            root,
+            Method::CNodeCopyOwner,
+            &[at(every), u64::from(owner), all],
+        );
+        let mint = |from: u32, to: u32, range: u64| {
+            kernel.call(
+                root,
+                Method::CNodeMint,
+                &[at(from), u64::from(to), all, range],
+            )
+        };
+        let minted = mint(owner, driver, one);
+        let mut seen = [0; 2];
+        for (seen, byte) in seen.iter_mut().zip([0x5a, 0xa5]) {
+            let wrote = kernel.call(driver, Method::IoPortsWrite, &[port, 1, byte]);
+            *seen = match kernel.asked(driver, Method::IoPortsRead, &[port, 1]) {
+                (0, Some(read)) if wrote == 0 => read,
+                (status, _) => status | wrote << 32,
+            };
+        }
+        result(
+            kernel,
+            "port-read-back",
+            copied == 0 && minted == 0 && seen == [0x5a, 0xa5],
+            [copied | minted << 32, seen[0], seen[1]],
+        );
+        let bad = error(Error::BadArgument);
+        let beside = kernel.call(driver, Method::IoPortsRead, &[port - 1, 1]);
+        let across = kernel.call(driver, Method::IoPortsRead, &[port, 2]);
+        let spare = end.wrapping_sub(3);
+        let wider = mint(driver, spare, Ports::ALL.raw());
+        result(
+            kernel,
+            "port-range-holds",
+            [beside, across, wider] == [bad; 3],
+            [beside, across, wider],
+        );
+        // Three the kernel keeps on every machine, or because it
+        // writes there itself: the first with its last byte.
+        let space = kernel.call(owner, Method::IoPortsRead, &[0xcf5, 4]);
+        let reset = kernel.call(owner, Method::IoPortsWrite, &[0xcf9, 1, 0]);
+        let line = kernel.call(owner, Method::IoPortsRead, &[0x3f8, 1]);
+        result(
+            kernel,
+            "port-kept",
+            [space, reset, line] == [bad; 3],
+            [space, reset, line],
+        );
+        let revoked = kernel.call(root, Method::CNodeRevoke, &[u64::from(owner)]);
+        let gone = kernel.call(driver, Method::IoPortsRead, &[port, 1]);
+        let deleted = kernel.call(root, Method::CNodeDelete, &[u64::from(owner)]);
+        result(
+            kernel,
+            "port-revoked",
+            [revoked, gone, deleted] == [0, error(Error::EmptySlot), 0],
+            [revoked, gone, deleted],
+        );
+    }
+
     /// The processor's count of time, which a deadline is a count
     /// of.
     fn now() -> u64 {
@@ -2369,6 +2446,7 @@ mod test {
             rate_slot != 0 && again == error(Error::WrongKind) && sealed == error(Error::WrongKind),
             [again, sealed, 0],
         );
+        ports(kernel, info);
         // A deadline that has passed is an answer at once, nought
         // only asks, and bits that are there win over both.
         let late = kernel.wait_until(bell, now().wrapping_sub(1)).0;

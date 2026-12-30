@@ -5028,6 +5028,22 @@ which counts on in every turn its time was charged for (a third may be lost, to 
 that waited or a host that took the processor: 0 to 4 of 96 are, and 80 with the timer written
 as it was before).
 
+### 10zn. As built (I/O ports for drivers, 2026-12-30)
+
+Kernel spec §7.4. The range is the kernel proper's (core spec §4za); which ports nobody gets is this layer's.
+
+- **`ports.rs`** has the list. `ALWAYS` is what every PC has, with a word for each on why. `Kept::read` adds what the
+  fixed description table names, from the short form and the long: the port that calls the firmware, the event, control and general event
+  blocks with the lengths the table says, reset, and the two sleep registers. A field the table is too short for names nothing; an address that is nought or is no port's
+  neither. The timer is not kept: a read of it changes nothing and a write is ignored. With no room to say more ranges than 24, every port is kept.
+- **`Machine::port_read` and `port_write`** ask the list about every port an access touches, make the access or refuse, and count the refusals (`kept_asked`). They are the only way from a
+  program's call to an `IN` or `OUT`; the instructions are in `arch-x86_64` (`Io::read_wide`, `write_wide`), one for each width.
+- **The access is made with the lock held**, in the call. Nothing it could be waited for by another core is asked of it afterwards.
+- **A test image keeps its own serial line**, but for the last port (the scratch register, which the kernel never touches), and the port that ends the run. The boot test uses
+  that one port: a driver's range of one, written and read back twice; the port before it, two bytes across its end and a wider range refused; three kept ports refused and counted; and
+  after the owner's revoke, nothing (`port-read-back`, `port-range-holds`, `port-kept`, `port-revoked`).
+- **Not run on a real board, nor yet under KVM.** What an access costs there is to be measured with the others.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

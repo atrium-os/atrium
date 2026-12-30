@@ -16,6 +16,7 @@
 #![no_std]
 #![cfg(target_arch = "x86_64")]
 
+use columen_abi::ports::Width;
 use columen_hal::features::control::Registers;
 use columen_hal::paging::{DEVICES, DIRECT, MOST_DEVICES, MOST_DIRECT, WINDOW};
 use columen_hal::ram::Words;
@@ -393,8 +394,9 @@ impl Ports for Io {
     fn read(&mut self, port: u16) -> u8 {
         let byte: u8;
         // SAFETY: IN reads a device's register and no memory. The
-        // ports the kernel reads are the serial port's, where reading
-        // the line status has no effect on the device.
+        // ports the kernel reads for itself are the serial port's,
+        // where reading the line status has no effect on the device;
+        // the others are those of [`Io::read_wide`].
         unsafe {
             asm!("in al, dx", in("dx") port, out("al") byte,
                  options(nomem, nostack, preserves_flags));
@@ -404,8 +406,9 @@ impl Ports for Io {
 
     fn write(&mut self, port: u16, byte: u8) {
         // SAFETY: OUT writes a device's register and no memory. The
-        // ports the kernel writes are the serial port's and, under an
-        // emulator, the port that ends the run.
+        // ports the kernel writes for itself are the serial port's
+        // and, under an emulator, the port that ends the run; the
+        // others are those of [`Io::write_wide`].
         unsafe {
             asm!("out dx, al", in("dx") port, in("al") byte,
                  options(nomem, nostack, preserves_flags));
@@ -420,12 +423,59 @@ impl Io {
     pub fn read_word(&mut self, port: u16) -> u32 {
         let word: u32;
         // SAFETY: IN reads a device's register and no memory; the
-        // one port the kernel reads so is a counter's.
+        // one port the kernel reads so for itself is a counter's, and
+        // the others are those of [`Io::read_wide`].
         unsafe {
             asm!("in eax, dx", in("dx") port, out("eax") word,
                  options(nomem, nostack, preserves_flags));
         }
         word
+    }
+
+    /// Read this many bytes at a port a program asked for, through a
+    /// capability to it: one the kernel does not keep for itself.
+    #[must_use]
+    pub fn read_wide(&mut self, port: u16, width: Width) -> u32 {
+        match width {
+            Width::One => u32::from(Ports::read(self, port)),
+            Width::Two => {
+                let half: u16;
+                // SAFETY: IN reads a device's register and no memory.
+                // What that does to the device is the business of
+                // whoever has its ports; none is the kernel's.
+                unsafe {
+                    asm!("in ax, dx", in("dx") port, out("ax") half,
+                         options(nomem, nostack, preserves_flags));
+                }
+                u32::from(half)
+            }
+            Width::Four => self.read_word(port),
+        }
+    }
+
+    /// Write them, likewise: the low bytes of `value`.
+    pub fn write_wide(&mut self, port: u16, width: Width, value: u32) {
+        let [low, second, ..] = value.to_le_bytes();
+        match width {
+            Width::One => Ports::write(self, port, low),
+            Width::Two => {
+                let half = u16::from_le_bytes([low, second]);
+                // SAFETY: OUT writes a device's register and no
+                // memory of its own. A device that is told so to
+                // reach memory is behind an IOMMU, and the old DMA
+                // controller, which is not, is among the ports the
+                // kernel keeps, as is what resets the machine.
+                unsafe {
+                    asm!("out dx, ax", in("dx") port, in("ax") half,
+                         options(nomem, nostack, preserves_flags));
+                }
+            }
+            // SAFETY: as above.
+            Width::Four => unsafe {
+                asm!("out dx, eax", in("dx") port, in("eax") value,
+                     options(nomem, nostack, preserves_flags));
+            },
+        }
     }
 
     /// Send the processor with the number `id` at its interrupt

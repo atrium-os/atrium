@@ -917,6 +917,14 @@ impl columen_hal::x86_64::Cpu for Core {
             crate::Devices::of_the_boot().write64(at, word);
         }
     }
+
+    fn port_in(&mut self, port: u16, width: columen_abi::ports::Width) -> u32 {
+        self.io().read_wide(port, width)
+    }
+
+    fn port_out(&mut self, port: u16, width: columen_abi::ports::Width, value: u32) {
+        self.io().write_wide(port, width, value);
+    }
 }
 
 // Thirty-two calls whose returns are never taken: each leaves its

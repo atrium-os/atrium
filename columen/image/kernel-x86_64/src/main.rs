@@ -191,6 +191,22 @@ mod emulator {
     pub const STOPPED: u8 = 0x11;
 }
 
+/// The I/O ports this image keeps: the machine's and, in a test image,
+/// which goes on writing after the boot, the port that ends the run
+/// and the serial line's, but for that one's last, which the kernel
+/// never touches and a program under test does.
+fn kept(facts: &columen_kernel::Facts) -> columen_hal::ports::Kept {
+    #[cfg_attr(not(feature = "test"), allow(unused_mut))]
+    let mut ports = facts.ports;
+    #[cfg(feature = "test")]
+    for (first, count) in [(emulator::EXIT, 4), (COM1, 7)] {
+        if let Some(range) = columen_abi::ports::Ports::new(first, count) {
+            ports.keep(range);
+        }
+    }
+    ports
+}
+
 // A thread runs on the core its time is on, from that core's queue
 // of ready threads, and in no other way: the calls that put a thread
 // of a caller's choosing on a core are not in this image.
@@ -201,10 +217,12 @@ const _: () = assert!(columen_core::CHECKING == cfg!(feature = "sweep"));
 
 /// The pages the boot is asked for: for what all cores share, and
 /// for each core's own state.
-const SHARED_PAGES: u64 = if cfg!(feature = "sweep") { 5 } else { 4 };
+const SHARED_PAGES: u64 = if cfg!(feature = "sweep") { 6 } else { 5 };
 // One that outgrows its pages is refused as the kernel boots; here it
 // does not build.
-const _: () = assert!(size_of::<Shared>() as u64 <= SHARED_PAGES * columen_hal::paging::PAGE);
+const _: () =
+    assert!(size_of::<Locked<Shared>>() as u64 <= SHARED_PAGES * columen_hal::paging::PAGE);
+const _: () = assert!(size_of::<Local>() as u64 <= OWN_PAGES * columen_hal::paging::PAGE);
 const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
 /// Of a core's pages, the first are for what it is started with,
 /// the rest for its own state.
@@ -233,6 +251,10 @@ struct Shared {
     /// The most interrupts of one core's timer that a host took back.
     #[cfg(feature = "test")]
     taken_back: u64,
+    /// The most accesses to ports the kernel keeps that programs asked
+    /// for on one core.
+    #[cfg(feature = "test")]
+    kept_asked: u64,
     /// By the trap's number: how many went on to another thread, the
     /// sum of the kernel proper for them, and the least of one.
     #[cfg(feature = "test")]
@@ -925,6 +947,7 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
         interrupts,
         once: facts.once,
         least: facts.least,
+        ports: kept(&facts),
     };
     let memory = core.memory();
     Hw::new(core, &setup).and_then(|mut hw| {
@@ -1672,6 +1695,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         interrupts,
         once: facts.once,
         least: facts.least,
+        ports: kept(&facts),
     };
     // The smoke image that shows a device's interrupt arriving where
     // nothing holds it back: the third word of every entry, which
@@ -1752,6 +1776,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 kinds: [[0; 5]; 8],
                 #[cfg(feature = "test")]
                 taken_back: 0,
+                #[cfg(feature = "test")]
+                kept_asked: 0,
                 #[cfg(feature = "test")]
                 traps: [[0, 0, u64::MAX]; 7],
                 #[cfg(feature = "sweep")]
@@ -2206,6 +2232,7 @@ fn user(
     #[cfg(feature = "test")]
     {
         shared.taken_back = shared.taken_back.max(local.hw.taken_back());
+        shared.kept_asked = shared.kept_asked.max(local.hw.kept_asked());
     }
     #[cfg(feature = "test")]
     let ran_before = shared
@@ -2648,6 +2675,9 @@ fn finish(local: &mut Local) -> ! {
     // How many interrupts of a timer a host took back.
     #[cfg(feature = "test")]
     let taken_back = local.lock().ok().map(|shared| shared.taken_back);
+    // And how often a program asked for a port the kernel keeps.
+    #[cfg(feature = "test")]
+    let kept_asked = local.lock().ok().map(|shared| shared.kept_asked);
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
@@ -2847,6 +2877,12 @@ fn finish(local: &mut Local) -> ! {
             serial.text("columen: TEST ");
             serial.decimal(taken_back);
             serial.text(" interrupts of a timer waited and were taken back by a host, on one core at most\n");
+        }
+        if let Some(kept_asked) = kept_asked {
+            serial.text("columen: TEST ");
+            serial.decimal(kept_asked);
+            serial
+                .text(" accesses to ports the kernel keeps were asked for, on one core at most\n");
         }
         if let Some((early, by, far, late)) = early {
             // How late the kernel ended a wait or a budget at most:

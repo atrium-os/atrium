@@ -141,6 +141,36 @@ impl Table {
         }
         self.at.checked_add(u64::from(offset)).ok_or(bad)
     }
+
+    /// The byte at `offset`, or nothing where the table ends before.
+    pub(crate) fn byte(&self, mem: &impl Bytes, offset: u32) -> Result<Option<u8>, Error> {
+        let Ok(at) = self.within(offset, 1) else {
+            return Ok(None);
+        };
+        let [byte] = bytes(mem, at)?;
+        Ok(Some(byte))
+    }
+
+    /// The four bytes at `offset`, likewise.
+    pub(crate) fn word(&self, mem: &impl Bytes, offset: u32) -> Result<Option<u32>, Error> {
+        let at = self.within(offset, 4).ok();
+        at.map(|at| u32_at(mem, at)).transpose()
+    }
+
+    /// The address in the long form at `offset`, likewise: the space
+    /// it is in, how many bits are there, and where.
+    pub(crate) fn address(
+        &self,
+        mem: &impl Bytes,
+        offset: u32,
+    ) -> Result<Option<(u8, u8, u64)>, Error> {
+        let Ok(at) = self.within(offset, 12) else {
+            return Ok(None);
+        };
+        let [space, bits]: [u8; 2] = bytes(mem, at)?;
+        let address = u64_at(mem, at.checked_add(4).ok_or(Error::NotMemory(at))?)?;
+        Ok(Some((space, bits, address)))
+    }
 }
 
 /// The root table (XSDT), found through the root pointer the loader
@@ -1180,6 +1210,79 @@ pub(crate) mod tests {
         );
         // One that ends inside the long form has none.
         assert_eq!(read(&fixed(216, 0x608, 4, 0, None)), timer(0x608, false));
+    }
+
+    #[test]
+    fn the_ports_the_fixed_table_names_are_kept() {
+        use crate::ports::Kept;
+        use columen_abi::ports::Width;
+        // One block at a time, in the short form and in the long.
+        let read = |len: usize, put: &[(usize, &[u8])]| {
+            let mut body = vec![0u8; len - 36];
+            for (at, what) in put {
+                body[at - 36..at - 36 + what.len()].copy_from_slice(what);
+            }
+            let image = Image {
+                base: BASE,
+                bytes: table(b"FACP", &body),
+            };
+            Kept::read(&image, &Table::at(&image, BASE).unwrap()).unwrap()
+        };
+        let long = |space: u8, bits: u8, port: u64| {
+            let mut g = vec![space, bits, 0, 0];
+            g.extend_from_slice(&port.to_le_bytes());
+            g
+        };
+        let kept = |k: &Kept, first: u16, count: u16| {
+            for port in first - 1..=first + count {
+                let inside = (first..first + count).contains(&port);
+                assert_eq!(k.touches(port, Width::One), inside, "{port:#x}");
+            }
+        };
+        for (short, form, length) in [
+            (48, 0, 0),
+            (56, 148, 88),
+            (60, 160, 88),
+            (64, 172, 89),
+            (68, 184, 89),
+            (72, 196, 90),
+            (80, 220, 92),
+            (84, 232, 93),
+            (0, 116, 0),
+            (0, 244, 0),
+            (0, 256, 0),
+        ] {
+            let says: &[u8] = &[8];
+            let count = if length == 0 { 1 } else { 8 };
+            let length = if length == 0 { 53 } else { length };
+            if short != 0 {
+                let k = read(276, &[(short, &[0, 0x60, 0, 0]), (length, says)]);
+                kept(&k, 0x6000, count);
+            }
+            if form != 0 {
+                let k = read(276, &[(form, &long(1, 32, 0x7000)), (length, says)]);
+                kept(&k, 0x7000, count.max(4));
+                // In memory it is no port.
+                let k = read(276, &[(form, &long(0, 32, 0x7000)), (length, says)]);
+                assert_eq!(k, Kept::ALWAYS);
+            }
+        }
+        // The first version's table ends before the long forms.
+        let k = read(
+            116,
+            &[(48, &[0xb7, 0, 0, 0]), (64, &[4, 6, 0, 0]), (89, &[2])],
+        );
+        kept(&k, 0xb7, 1);
+        kept(&k, 0x604, 2);
+        // No ports: nought, and past the last; one that would reach
+        // past it is kept as far as there are ports.
+        let k = read(
+            276,
+            &[(56, &[0, 0, 1, 0]), (88, &[4]), (116, &long(1, 8, 0))],
+        );
+        assert_eq!(k, Kept::ALWAYS);
+        let k = read(276, &[(56, &[0xfe, 0xff, 0, 0]), (88, &[0xff])]);
+        assert!(k.touches(0xffff, Width::One) && !k.touches(0xfffd, Width::One));
     }
 
     /// The root pointer at `BASE`, then the root table, then the
