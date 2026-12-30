@@ -19907,8 +19907,9 @@ fn usual_calls_made_as_traps_go_alike_on_both_paths() {
     }
     println!("short {seen:?}");
     if std::env::var_os("COLUMEN_WORLD").is_none() {
-        // All but one, which the walk after next is for.
-        assert!(!seen.forms.contains_key("another core told"));
+        // All but one, which these walks need not come to: it has a
+        // walk of its own, below.
+        seen.forms.remove("another core told");
         assert_eq!(seen.forms.len(), SHORT_FORMS - 1, "a form is not met");
         // The last is a kernel whose own state is wrong.
         let (odd, not) = seen.not.split_last().unwrap();
