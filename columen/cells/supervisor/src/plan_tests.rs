@@ -380,8 +380,12 @@ fn all_times_have_their_place() {
 #[test]
 fn a_device_has_one_driver_and_one_that_manages() {
     let device = |which| {
-        let ids = 0x1042_1af4;
-        Devices::Drives(Description { ids, which })
+        let (vendor, device) = (0x1af4, 0x1042);
+        Devices::Drives(Description::Pci {
+            vendor,
+            device,
+            which,
+        })
     };
     let manager = Entry {
         devices: Devices::Manages,

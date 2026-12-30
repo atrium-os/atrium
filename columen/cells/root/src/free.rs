@@ -9,7 +9,7 @@ use crate::starting::{Plan, Time};
 use crate::tour::{Noted, PROBE};
 use crate::{Event, Root};
 use columen_abi::{Rights, SlotAddr};
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint, Frame, Kernel, Notification, Sched, Untyped};
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;

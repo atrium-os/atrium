@@ -194,7 +194,7 @@ fn anything_at_all_is_read_to_an_end() {
         page.0[3] &= !(0x7f << 16);
         if n % 2 == 0 {
             // Links that stay where they must, so that it goes far.
-            for at in 0x40 / 4..0x100 / 4 {
+            for at in (0x40..0x100).step_by(4).map(|at| at / 4) {
                 let kind = [0x05, 0x09, 0x10, 0x11][random.below(4) as usize];
                 let next = 0x40 + 4 * random.below(48) as u32;
                 page.0[at] = page.0[at] & 0xff70_0000 | next << 8 | kind;
@@ -410,7 +410,8 @@ impl Bench {
     }
 
     fn expect(&mut self, number: u64, ids: u32, which: u64) -> u16 {
-        self.ask(SUPERVISOR, EXPECT, &[number, ids.into(), which]).0
+        self.ask(SUPERVISOR, EXPECT, &[number, PCI, ids.into(), which])
+            .0
     }
 }
 
@@ -438,6 +439,9 @@ fn a_driver_has_its_own_device_and_no_other() {
     assert_eq!(b.expect(one, EDU, 0), ABSENT);
     assert_eq!(b.expect(one, EDU, 1), DONE);
     assert_eq!(b.expect(one, EDU, 2), ABSENT);
+    // On something that is no PCI this one knows nothing.
+    let other = b.ask(SUPERVISOR, EXPECT, &[one, PCI + 1, EDU.into(), 1]);
+    assert_eq!(other.0, ABSENT);
     let claimed = b.ask(badge(one, MAY_CLAIM), CLAIM, &[]);
     assert_eq!(claimed, (DONE, vec![EDU.into(), CLASS.into(), 0b1001, 0]));
     let config = |at: u64| [at];
@@ -459,7 +463,7 @@ fn a_driver_has_its_own_device_and_no_other() {
     ] {
         assert_eq!(b.ask(who, CLAIM, &[]), REFUSES);
         assert_eq!(b.ask(who, CONFIG, &config(0)), REFUSES);
-        assert_eq!(b.ask(who, EXPECT, &[two, DISK.into(), 0]), REFUSES);
+        assert_eq!(b.ask(who, EXPECT, &[two, PCI, DISK.into(), 0]), REFUSES);
         assert_eq!(b.ask(who, LEAVE, &[one]), REFUSES);
     }
     // A second for the same, one after the other in the same group, and a

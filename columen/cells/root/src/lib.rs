@@ -9,6 +9,9 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod device_tests;
+pub mod devices;
 #[cfg(feature = "test-kernel")]
 pub mod free;
 pub mod grants;
@@ -32,7 +35,7 @@ mod trial;
 
 use columen_abi::boot::{Info, Processor, What};
 use columen_abi::FOREVER;
-use columen_rt::arch::x86_64::{counter, Seed};
+use columen_rt::arch::own::{counter, Seed};
 use columen_rt::cap::{
     CNode, Cap, Endpoint, ExecGrant, Frame, IoPorts, IommuControl, IrqControl, Kernel, Reply,
     Sched, Space as SpaceKind, Thread,
@@ -42,7 +45,10 @@ use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Nobody, Report
 use columen_rt::memory::{Space, Untypeds, BUSY_TRIES, MOST_BLOCKS};
 use columen_rt::slots::Slots;
 use columen_rt::start::{own_buffer, Boot};
+use columen_rt::window::Window;
 use columen_rt::{again, Error, Gate};
+use columen_supervisor::calls::{BOX_DONE, BOX_REFUSED, GIVE_BOX, TAKE_BOX};
+use devices::DeviceBox;
 use grants::{Grants, GRANT_SLOT_BITS};
 use loader::LOADER;
 use memory::MANAGER;
@@ -70,6 +76,10 @@ pub const KEPT_BITS: u8 = 24;
 /// The most cells the root task looks after. It starts the few
 /// everything else is started by, not every cell of a system.
 pub const MOST_CELLS: usize = 16;
+
+/// How long the loader has to say where the device box goes, in
+/// nanoseconds.
+const OPEN_WITHIN: u64 = 500_000_000;
 
 /// The label of the answer to a call the root task does not serve.
 pub const NOT_SERVED: u16 = 0xffff;
@@ -201,6 +211,8 @@ pub struct Root<'a, G: Gate> {
     /// not be taken back at once. Its row stays, and goes with the
     /// cell's others.
     pub unsettled: u32,
+    /// What there is for devices.
+    pub devices: DeviceBox,
     cells: [Option<Cell>; MOST_CELLS],
 }
 
@@ -254,6 +266,17 @@ impl<'a, G: Gate> Root<'a, G> {
         let endpoint = memory.make(&k, &mut slots, 0)?;
         let nobody = Nobody::make(&k, &memory, &mut slots)?;
         let reply = memory.make(&k, &mut slots, 0)?;
+        let devices = {
+            let (index, _) = slots.take().ok_or(Error::NoSlot)?;
+            let (hand, _) = slots.take().ok_or(Error::NoSlot)?;
+            // SAFETY: the gate and the address space are the real ones, as
+            // above, and nothing else is ever mapped or used at
+            // `WINDOW_AT`.
+            let window = unsafe { Window::over(k, WINDOW_AT, &mut space, &memory, &mut slots) };
+            let mut window = window.ok_or(Error::Kernel(columen_abi::Error::BadArgument))?;
+            let of = (own.root, own.iommu, own.irq);
+            DeviceBox::pack(&k, of, boot.info(), (index, hand), (&memory, &mut window))?
+        };
         Ok(Root {
             k,
             own,
@@ -270,6 +293,7 @@ impl<'a, G: Gate> Root<'a, G> {
             seed,
             clock: boot.clock(),
             unsettled: 0,
+            devices,
             cells: [None; MOST_CELLS],
         })
     }
@@ -441,14 +465,42 @@ impl<'a, G: Gate> Root<'a, G> {
         Ok(taken)
     }
 
+    /// Do what a cell asks for: the label of the answer. Only the
+    /// supervisor asks for anything, which is where the device box is to be.
+    fn called(&mut self, call: &Incoming) -> u16 {
+        let words = call.first.get(..usize::from(call.words)).unwrap_or(&[]);
+        let k = self.k;
+        let done = match (call.badge, call.label, words) {
+            (SUPERVISOR, GIVE_BOX, [cell, account]) => {
+                let until = self.within(OPEN_WITHIN);
+                self.devices.give(&k, (*cell, *account), until)
+            }
+            (SUPERVISOR, TAKE_BOX, []) => self.devices.take(&k),
+            _ => return NOT_SERVED,
+        };
+        done.map_or(BOX_REFUSED, |()| BOX_DONE)
+    }
+
+    /// Wait until the time counter reaches `deadline`, and serve meanwhile:
+    /// back with what else there is to hear of, or `TimedOut`.
+    ///
+    /// # Errors
+    /// As [`Root::next`].
+    pub fn pause(&mut self, deadline: u64) -> Result<Event, Error> {
+        let mut answer = None;
+        loop {
+            match self.next(answer.as_ref(), deadline)? {
+                Event::Called(call) => answer = Some(Message::empty(self.called(&call))),
+                other => return Ok(other),
+            }
+        }
+    }
+
     /// Serve for ever: what the program does when it has started what
     /// it starts. The supervisor is started again when it stops. Back only
     /// with an error that stays, or `PeerGone` when one of the three
     /// below it has stopped, or it too often.
     pub fn serve(&mut self, supervisor: &mut Supervisor) -> Error {
-        // No service of the root task's is designed yet, so every
-        // call has the same answer.
-        let no = Message::empty(NOT_SERVED);
         let mut answer = None;
         let mut failed = 0u32;
         let stays = Error::Kernel(columen_abi::Error::PeerGone);
@@ -464,9 +516,9 @@ impl<'a, G: Gate> Root<'a, G> {
                     }
                 }
             }
-            match self.next(answer, again.unwrap_or(FOREVER)) {
-                Ok(Event::Called(_)) => {
-                    answer = Some(&no);
+            match self.next(answer.as_ref(), again.unwrap_or(FOREVER)) {
+                Ok(Event::Called(call)) => {
+                    answer = Some(Message::empty(self.called(&call)));
                     failed = 0;
                 }
                 // Nothing goes on without these: who holds which memory

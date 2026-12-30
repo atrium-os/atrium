@@ -5,9 +5,7 @@
 //! Who asks, the badge says, and with it which device: a driver names
 //! none.
 
-/// The right to have the device that the supervisor's plan names for the
-/// entry.
-pub const MAY_CLAIM: u32 = 1;
+pub use columen_supervisor::devices::MAY_CLAIM;
 
 /// What the driver's device is. Answer: its vendor and the vendor's
 /// number for it, its revision and class, a bit for each of its ranges of

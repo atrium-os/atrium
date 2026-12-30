@@ -8,7 +8,7 @@ use columen_memory::calls::{MASTER, READY};
 use columen_memory::client::Opener;
 use columen_memory::Needs;
 use columen_place::Image;
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint};
 use columen_rt::ipc::Message;
 use columen_rt::record::{Entry, Given, MOST_GIVEN};

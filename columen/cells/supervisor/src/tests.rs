@@ -149,6 +149,8 @@ struct World {
     traps: Cell<u32>,
     /// Who is held by which Reply object: a thread, or somebody else.
     held: RefCell<BTreeMap<Id, Id>>,
+    /// Who says next that it is ready: a thread and its badge.
+    says: Cell<Option<(Id, u64)>>,
     /// What was asked of the loader but for files: the label and words.
     asked: RefCell<Vec<(u16, Vec<u64>)>>,
     /// Who was answered that waited: the label and words.
@@ -270,9 +272,24 @@ impl Gate for World {
             let at = self.small.resolve(raw);
             at.and_then(|at| self.small.cap(at))
         };
+        if r.trap == Trap::Recv.raw() {
+            let reply = there(r.second).unwrap().object;
+            let Some((who, badge)) = self.says.take() else {
+                let now = self.now.get();
+                self.now.set(now.max(r.timeout.min(now + MILLI)));
+                r.trap = u64::from(Status::TimedOut.raw());
+                return;
+            };
+            let before = self.held.borrow_mut().insert(reply, who);
+            assert_eq!(before, None, "it cannot receive with that");
+            Small::answer(r, None, READY, &[], 0);
+            r.capability = badge;
+            return;
+        }
         if r.trap == Trap::ReplyRecv.raw() {
             let reply = there(r.capability).unwrap().object;
             let there = self.held.borrow_mut().remove(&reply);
+            self.others.answered(there);
             if let Some(who) = there.filter(|who| *who >= MANAGES) {
                 let label = MessageInfo::from_raw(r.info).unwrap().label();
                 self.late.borrow_mut().push((who, label, r.words));
@@ -688,6 +705,7 @@ impl Bench {
             trouble: Cell::new(None),
             traps: Cell::new(0),
             held: RefCell::default(),
+            says: Cell::new(None),
             asked: RefCell::default(),
             late: RefCell::default(),
             supervisor: supervisor_root,

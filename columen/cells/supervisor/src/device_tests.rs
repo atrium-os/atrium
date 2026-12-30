@@ -3,7 +3,7 @@
 //! played, and hold every call against what they know.
 use super::*;
 use crate::calls::{BOX_DONE, GIVE_BOX, TAKE_BOX};
-use crate::devices::{ABSENT, DONE as LET, EXPECT, LEAVE, REFUSED as REFUSES, SUPERVISOR};
+use crate::devices::{ABSENT, DONE as LET, EXPECT, LEAVE, PCI, REFUSED as REFUSES, SUPERVISOR};
 use crate::events::Wrong as Did;
 
 /// The entries of [`with_devices`]. The drivers come first.
@@ -12,18 +12,21 @@ const LOST: usize = 1;
 const NETWORK: usize = 2;
 const MANAGER: usize = 3;
 
-const THE_DISK: Description = Description {
-    ids: 0x1042_1af4,
-    which: 0,
-};
+const THE_DISK: Description = disk(0);
+
+const fn disk(which: u32) -> Description {
+    Description::Pci {
+        vendor: 0x1af4,
+        device: 0x1042,
+        which,
+    }
+}
 /// The same again.
-const THE_NETWORK: Description = Description {
-    which: 1,
-    ..THE_DISK
-};
+const THE_NETWORK: Description = disk(1);
 /// It is not in the machine.
-const NOT_THERE: Description = Description {
-    ids: 0xdead_beef,
+const NOT_THERE: Description = Description::Pci {
+    vendor: 0xbeef,
+    device: 0xdead,
     which: 0,
 };
 
@@ -44,6 +47,9 @@ pub struct Others {
     known: RefCell<BTreeMap<u64, Description>>,
     /// Whether that one can hear.
     hears: Cell<bool>,
+    /// Who has not been told yet that it was heard to be ready, so that it
+    /// hears nobody.
+    waits: Cell<Option<Id>>,
     /// It gives no answer.
     silent: Cell<bool>,
     /// The device that is not there has come.
@@ -62,6 +68,7 @@ impl Others {
             out: Cell::new(None),
             known: RefCell::default(),
             hears: Cell::new(false),
+            waits: Cell::new(None),
             silent: Cell::new(false),
             came: Cell::new(false),
             given: Cell::new(0),
@@ -116,15 +123,17 @@ impl Others {
         } else if Some(to.object) == self.manager {
             assert_eq!(to.badge, SUPERVISOR);
             assert!(self.hears.get(), "nobody hears that");
+            assert_eq!(self.waits.get(), None, "it waits for its answer");
             if self.silent.get() {
                 Small::answer(r, Some(Status::TimedOut), 0, &[], 0);
                 return true;
             }
             let mut known = self.known.borrow_mut();
             match (info.label(), words) {
-                (EXPECT, &[number, ids, which]) => {
-                    let device = Description {
-                        ids: ids as u32,
+                (EXPECT, &[number, PCI, ids, which]) => {
+                    let device = Description::Pci {
+                        vendor: ids as u16,
+                        device: (ids >> 16) as u16,
                         which: which as u32,
                     };
                     let has = known.iter().any(|(n, d)| *n != number && *d == device);
@@ -148,6 +157,13 @@ impl Others {
         };
         Small::answer(r, None, label, &[], 0);
         true
+    }
+
+    /// This thread was answered.
+    pub fn answered(&self, thread: Option<Id>) {
+        if thread == self.waits.get() {
+            self.waits.set(None);
+        }
     }
 
     fn taken(&self) {
@@ -430,4 +446,35 @@ fn the_next_supervisor_begins_without_devices() {
         b.drives();
         b.down();
     }
+}
+
+/// Whoever says that it is ready is answered before anything else is
+/// done: the next thing may be a call to it.
+#[test]
+fn who_is_ready_is_answered_before_it_is_asked() {
+    let mut b = bench(78);
+    for _ in 0..5_000 {
+        if b.supervisor
+            .rows
+            .iter()
+            .all(|row| matches!(row.stage, Stage::Ready | Stage::Down(_)))
+        {
+            break;
+        }
+        let cells = b.cells();
+        let mut waiting = cells
+            .iter()
+            .filter(|c| matches!(b.supervisor.rows[c.n].stage, Stage::Waiting(_)));
+        if let Some(cell) = waiting.next() {
+            b.world.says.set(Some((cell.thread, cell.number)));
+            if cell.n == MANAGER {
+                b.world.others.waits.set(Some(cell.thread));
+            }
+        }
+        let _ = b.supervisor.turn();
+        b.world.others.hears.set(b.stage(MANAGER) == Stage::Ready);
+    }
+    assert_eq!(b.stage(MANAGER), Stage::Ready);
+    assert_eq!(b.supervisor.rows[MANAGER].epoch, 1);
+    b.drives();
 }

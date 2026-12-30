@@ -23,7 +23,7 @@ use columen_loader::client::{Asker, New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
-use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
+use columen_rt::arch::own::{counter, held, hold, nought_then};
 use columen_rt::cap::{
     CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, IoPorts, Kernel, Notification,
     PageTable, Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,

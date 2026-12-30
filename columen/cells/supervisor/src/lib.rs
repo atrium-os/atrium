@@ -46,7 +46,7 @@ use columen_abi::{Error as Status, Rights, SlotAddr, FOREVER, NO_WAIT};
 use columen_loader::client::{Asker as Loader, New, No as NotStarted, PART};
 use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
-use columen_rt::ipc::{self, Heard, Message, Nobody, Served};
+use columen_rt::ipc::{self, Heard, Message, Nobody};
 use columen_rt::record::Given;
 use columen_rt::start::service_number;
 use columen_rt::{again, Error, Gate};
@@ -1354,16 +1354,10 @@ impl<'a, G: Gate> Supervisor<'a, G> {
 
     /// Serve for ever. Back only with an error that stays.
     pub fn serve(&mut self) -> Error {
-        let mut answer = None;
         let mut failed = 0u32;
         loop {
-            let until = self.step();
-            match self.next(answer.take(), until) {
-                Ok(what) => {
-                    failed = 0;
-                    answer = what;
-                }
-                Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => failed = 0,
+            match self.turn() {
+                Ok(()) | Err(Error::Kernel(Status::NotReady | Status::TimedOut)) => failed = 0,
                 Err(e) => {
                     failed = failed.saturating_add(1);
                     if failed >= SERVE_TRIES {
@@ -1375,52 +1369,40 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         }
     }
 
-    /// Give the last answer and listen until then.
-    fn next(
-        &mut self,
-        answer: Option<manage::Told>,
-        until: u64,
-    ) -> Result<Option<manage::Told>, Error> {
+    /// One step, and then whatever is heard before the next is due, which
+    /// is answered at once: the next step may call the very one that waits
+    /// for that answer.
+    fn turn(&mut self) -> Result<(), Error> {
+        let until = self.step();
         let k = self.k;
         let reply: Cap<Reply> =
             Cap::at(SlotAddr::root(self.own.replies.saturating_add(self.reply)));
-        let endpoint = self.own.endpoint;
-        let served: Served = match answer {
-            None => ipc::recv(&k, endpoint, reply, until),
-            Some(told) => {
-                let message = Message {
-                    label: told.label,
-                    words: &told.words,
-                    caps: &[],
-                };
-                ipc::reply_recv(&k, reply, endpoint, &message, until)?
-            }
-        };
-        let (badge, said) = match served.heard? {
+        let done = match ipc::recv(&k, self.own.endpoint, reply, until).heard? {
             Heard::Message(m) if m.badge == calls::MANAGER => {
                 let [first, ..] = m.first;
-                let request = manage::Request {
+                self.manage(manage::Request {
                     label: m.label,
                     words: m.words,
                     caps: m.caps,
                     first,
-                };
-                return Ok(match self.manage(request) {
-                    Do::Tell(told) => Some(told),
-                    Do::Answer(label, word) => Some(told_one(label, word)),
-                    Do::Hold => None,
-                });
+                })
             }
-            Heard::Message(m) => (m.badge, Said::Call(m.label, m.words, m.caps)),
-            Heard::Fault(report) => (report.badge, Said::Fault(report.instruction)),
+            Heard::Message(m) => self.hear(m.badge, Said::Call(m.label, m.words, m.caps)),
+            Heard::Fault(report) => self.hear(report.badge, Said::Fault(report.instruction)),
             // Its thread listens to no notification.
-            Heard::Notified(_) => return Ok(None),
+            Heard::Notified(_) => Do::Hold,
         };
-        Ok(match self.hear(badge, said) {
-            Do::Answer(label, word) => Some(told_one(label, word)),
-            Do::Tell(told) => Some(told),
-            Do::Hold => None,
-        })
+        let told = match done {
+            Do::Tell(told) => told,
+            Do::Answer(label, word) => told_one(label, word),
+            Do::Hold => return Ok(()),
+        };
+        let message = Message {
+            label: told.label,
+            words: &told.words,
+            caps: &[],
+        };
+        ipc::hand_over(&k, reply, self.own.nobody, &message).map(|_| ())
     }
 }
 

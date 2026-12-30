@@ -16,7 +16,7 @@ mod program {
     use columen_devices::{PAGE_BITS, ROWS};
     use columen_log::calls::Severity;
     use columen_log::client::Says;
-    use columen_rt::arch::x86_64::{counter, stop, TrapPage};
+    use columen_rt::arch::own::{counter, stop, TrapPage};
     use columen_rt::cap::{Cap, Endpoint, Frame, Kernel, Reply, Untyped};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};
@@ -26,6 +26,7 @@ mod program {
     use columen_rt::slots::Slots;
     use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Started};
     use columen_supervisor::calls::{HEARD, READY};
+    use columen_supervisor::devices::TO_LOG;
 
     cell_entry!(main);
 
@@ -43,8 +44,6 @@ mod program {
     static BUSES: Rows<Option<Bus>, ROWS> = Rows::new();
     static FUNCTIONS: Rows<Function, ROWS> = Rows::new();
 
-    /// The number it knows the log by.
-    const TO_LOG: u32 = 1;
     /// How often in a row its receive may fail before that is its end.
     const TRIES: u32 = 10_000;
 

@@ -1,6 +1,6 @@
 //! How a program begins, and how a thread of its own is begun.
 
-use crate::arch::x86_64::{self as arch, TrapPage};
+use crate::arch::own::{self as arch, TrapPage};
 use crate::buffer::{Buffer, IMAGE, MOST_CAPS};
 use crate::cap::{self, Cap, Endpoint, Frame, Kernel};
 use crate::clock::Clock;
@@ -451,7 +451,7 @@ macro_rules! cell_entry {
             let started = unsafe { $crate::start::Started::take(at) };
             match started {
                 Some(started) => $main(started),
-                None => $crate::arch::x86_64::stop(),
+                None => $crate::arch::own::stop(),
             }
         }
     };
@@ -473,7 +473,7 @@ macro_rules! root_entry {
             let boot = unsafe { $crate::start::Boot::take(at) };
             match boot {
                 Some(boot) => $main(boot),
-                None => $crate::arch::x86_64::stop(),
+                None => $crate::arch::own::stop(),
             }
         }
     };

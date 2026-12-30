@@ -12,12 +12,19 @@ use columen_rt::{Error, Gate};
 pub const SUPERVISOR: u64 = 1;
 
 /// The instance of this number is to have that device. Words: the number,
-/// the device's vendor and number as [`Description::ids`] has them, and
-/// which of several.
+/// and the device as [`Description::raw`] says it.
 pub const EXPECT: u16 = 0x100;
 /// That instance is to be ended: nothing is left to it. Word: its number.
 /// Done too if it had nothing.
 pub const LEAVE: u16 = 0x101;
+
+/// The number by which the manager knows the log, if it is to say what it
+/// found.
+pub const TO_LOG: u32 = 1;
+
+/// The right a driver's badge has to have at the manager, to be told of
+/// its device and be given what is of it.
+pub const MAY_CLAIM: u32 = 1;
 
 /// The answer: done.
 pub const DONE: u16 = 0;
@@ -28,13 +35,57 @@ pub const REFUSED: u16 = 1;
 pub const ABSENT: u16 = 2;
 
 /// Which device an entry of the plan is a driver of.
+///
+/// By how the machine names it: a machine may have devices that are on no
+/// bus of this kind, which will be another way here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Description {
-    /// Its vendor, and above bit 16 the vendor's number for it.
-    pub ids: u32,
-    /// Which of those that are the same, by where they are: from nought.
-    pub which: u32,
+pub enum Description {
+    /// A function of the PCI, on whatever machine has that.
+    Pci {
+        /// Its vendor.
+        vendor: u16,
+        /// The vendor's number for it.
+        device: u16,
+        /// Which of those that are the same, by where they are: from
+        /// nought.
+        which: u32,
+    },
 }
+
+impl Description {
+    /// As it is said in a message: which of these it is, and two words.
+    #[must_use]
+    pub fn raw(self) -> [u64; 3] {
+        let Description::Pci {
+            vendor,
+            device,
+            which,
+        } = self;
+        let ids = u64::from(device) << 16 | u64::from(vendor);
+        [PCI, ids, which.into()]
+    }
+
+    /// Whether they are the same.
+    #[must_use]
+    pub const fn is(self, other: Description) -> bool {
+        let Description::Pci {
+            vendor,
+            device,
+            which,
+        } = self;
+        let Description::Pci {
+            vendor: v,
+            device: d,
+            which: w,
+        } = other;
+        vendor == v && device == d && which == w
+    }
+}
+
+/// The first word of a [`Description`] of a function of the PCI; the next
+/// is its vendor and, above bit 16, the vendor's number for it, as its
+/// configuration space has them.
+pub const PCI: u64 = 1;
 
 /// What the manager said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,7 +153,8 @@ impl Devices {
         device: Description,
         deadline: u64,
     ) -> Result<Expected, Error> {
-        let words = [number, device.ids.into(), device.which.into()];
+        let [kind, what, which] = device.raw();
+        let words = [number, kind, what, which];
         match ask(k, self.0, (EXPECT, &words), deadline)? {
             DONE => Ok(Expected::Done),
             ABSENT => Ok(Expected::Absent),

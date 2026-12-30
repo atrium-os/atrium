@@ -30,7 +30,7 @@ mod program {
     use crate::trial_plan::PLAN;
     use columen_abi::{Rights, SlotAddr, FOREVER};
     use columen_loader::client::Asker;
-    use columen_rt::arch::x86_64::{counter, stop};
+    use columen_rt::arch::own::{counter, stop};
     use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message, Nobody};

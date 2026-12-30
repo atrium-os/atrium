@@ -267,7 +267,7 @@ impl Plan {
                 let mut before = 0;
                 while before < n {
                     if let Devices::Drives(other) = entries[before].devices {
-                        if other.ids == device.ids && other.which == device.which {
+                        if other.is(device) {
                             return Err(Wrong::Devices(n));
                         }
                     }

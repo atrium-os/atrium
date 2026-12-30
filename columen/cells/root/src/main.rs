@@ -10,9 +10,9 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_root_task::Root;
-    use columen_rt::arch::x86_64::stop;
+    use columen_rt::arch::own::stop;
     #[cfg(not(feature = "test-kernel"))]
-    use columen_rt::arch::x86_64::stop_saying;
+    use columen_rt::arch::own::stop_saying;
     use columen_rt::root_entry;
     use columen_rt::start::Boot;
 

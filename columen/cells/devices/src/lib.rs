@@ -21,7 +21,7 @@ mod tests;
 use calls::{CLAIM, CONFIG, DONE, MAY_CLAIM, REFUSED};
 use columen_abi::boot::{Config, Device, Function, Identity};
 use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
-use columen_supervisor::devices::{ABSENT, EXPECT, LEAVE, SUPERVISOR};
+use columen_supervisor::devices::{ABSENT, EXPECT, LEAVE, PCI, SUPERVISOR};
 use contents::MOST_FUNCTIONS;
 use pci::Bad;
 
@@ -203,7 +203,9 @@ impl<'a, S: Space> Manager<'a, S> {
         let words = request.words.get(..count).unwrap_or(&[]);
         if request.badge == SUPERVISOR {
             return Answer::of(match (request.label, words) {
-                (EXPECT, [number, ids, which]) => self.expect(*number, *ids, *which),
+                // Of another kind of device this knows none.
+                (EXPECT, [_, kind, ..]) if *kind != PCI => ABSENT,
+                (EXPECT, [number, _, ids, which]) => self.expect(*number, *ids, *which),
                 (LEAVE, [number]) => self.leave(*number),
                 _ => REFUSED,
             });
