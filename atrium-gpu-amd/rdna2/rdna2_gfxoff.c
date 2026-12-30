@@ -344,6 +344,9 @@ gfx_ping(struct rdna2_softc *sc)
 	sc->gfx_off = true;
 	err = rdna2_kiq_ping(sc, GFX_PING_MS, &us);
 	if (err == 0) {
+		mtx_lock(&sc->hq_mtx);
+		sc->wake_tlb = ++sc->tlb_seq;
+		mtx_unlock(&sc->hq_mtx);
 		sc->gfx_off = false;
 		sc->pings++;
 		sc->ping_max_us = MAX(sc->ping_max_us, us);

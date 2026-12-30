@@ -680,6 +680,35 @@ turn_log_sysctl(SYSCTL_HANDLER_ARGS)
  */
 #define PRIV_CANARY	0x0051		/* GC segment 0 */
 
+/*
+ * priv_canary_sel: another register in its place, of those that decide whose
+ * memory a VMID reaches. Root may write 1 and 2, which nothing uses unless 15
+ * VMs live: the page table base of VMID 15 and engine 0's range. 3 and 4 are
+ * the request of the graphics ring's engine, and SH_MEM_BASES (VMID 0's).
+ */
+static const uint16_t priv_canary_regs[] = {
+	PRIV_CANARY, 0x1667 + 15 * 2, 0x1643, 0x161f + 4, SH_MEM_BASES
+};
+#define PRIV_SEL_WRITE_MAX	2
+
+static int
+priv_canary_sel_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = sc->priv_sel;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (v >= nitems(priv_canary_regs))
+		return (EINVAL);
+	sc->priv_sel = v;
+	return (0);
+}
+
 static int
 priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -690,13 +719,15 @@ priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 	if (!sc->fe_on || sc->gpu_dead)
 		return (ENXIO);
 	rdna2_gfx_get(sc);
-	v = gc_r(sc, PRIV_CANARY);
+	v = gc_r(sc, priv_canary_regs[sc->priv_sel]);
 	rdna2_gfx_put(sc);
 	err = sysctl_handle_int(oidp, &v, 0, req);
 	if (err != 0 || req->newptr == NULL)
 		return (err);
+	if (sc->priv_sel > PRIV_SEL_WRITE_MAX)
+		return (EPERM);		/* in use: read only */
 	rdna2_gfx_get(sc);
-	gc_w(sc, PRIV_CANARY, v);
+	gc_w(sc, priv_canary_regs[sc->priv_sel], v);
 	rdna2_gfx_put(sc);
 	return (0);
 }
@@ -705,7 +736,8 @@ static int
 priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	struct rdna2_softc *sc = arg1;
-	u_int v = sc->ip.gc.base[0] + PRIV_CANARY;	/* absolute dword */
+	u_int v = sc->ip.gc.base[0] +		/* absolute dword */
+	    priv_canary_regs[sc->priv_sel];
 
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
@@ -1002,6 +1034,30 @@ rdna2_attach(device_t dev)
 	    "times GFX was held on again after GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_kiq", CTLFLAG_RD, &sc->flush_kiq, 0,
+	    "TLB flushes through the KIQ");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_reg", CTLFLAG_RD, &sc->flush_reg, 0,
+	    "TLB flushes by registers (no KIQ, or a reset owed)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_ring", CTLFLAG_RD, &sc->flush_ring, 0,
+	    "page table base writes and flushes on clients' rings");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_us_max", CTLFLAG_RD, &sc->flush_us_max, 0,
+	    "the slowest TLB flush through the KIQ, us");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "vmids_dead", CTLFLAG_RD, &sc->vmids_dead, 0,
+	    "VMIDs kept until a GPU reset: their last flush failed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "cq_parked", CTLFLAG_RD, &sc->cq_nparked, 0,
+	    "copy queues' windows kept until a GPU reset");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,
 	    "wakes after which the KIQ answered");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
@@ -1228,6 +1284,10 @@ rdna2_attach(device_t dev)
 	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    priv_canary_sysctl, "IU", "a dummy register no client IB may "
 	    "write (root may)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "priv_canary_sel", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
+	    0, priv_canary_sel_sysctl, "IU", "which register priv_canary is");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,

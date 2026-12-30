@@ -1069,6 +1069,45 @@ read right and no fault is latched, and writing and flushing then no longer help
 Which part of the cure works is still to be split. (Trial code on branch
 `rdna2-gate-probe`.)
 
+**Page tables and TLB flushes (built 2026-12-31, not run on the iGPU yet).** The
+driver used to write a VMID's page table base, and to flush its TLBs, only by
+registers from the CPU. amdgpu does both from the ring before a job that needs
+it, and flushes from the CPU through the KIQ, "necessary for GFXOFF". So does
+this driver now, with `gfxoff` on or off:
+
+- *On the ring* (`rdna2_vmflush_put`): a client's queue writes its VMID's base and
+  flushes, before its first job and before the first one after the VMID's tables
+  changed, a GPU reset, or a wake of GFX (`vmid_tlb`, `wake_tlb`). On graphics the
+  PFP does it and then waits for the ME (`PFP_SYNC_ME`); on compute the ME does.
+- *From the CPU* (`hub_flush_both`): GFXHUB through the KIQ. By registers only while
+  there is no KIQ, or a GPU reset is owed or running. If the KIQ does not answer
+  within 100 ms the flush has failed and a GPU reset is owed; registers are not
+  tried after it.
+- *One owner an engine* on GFXHUB:
+
+  | engine | owner |
+  |---|---|
+  | 0 | free |
+  | 1 | kept for SDMA0 |
+  | 2, 3 | the firmware |
+  | 4 | the graphics ring |
+  | 5 to 16 | compute, pipes 1 to 3, four queues each |
+  | 17 | the CPU's flushes, by the KIQ or by registers |
+
+  There is none left for compute queues on pipe 0, so no client gets one, with or
+  without a doorbell BAR.
+- *Nothing is freed under a failed flush.* Until a GPU reset has completed, a
+  destroyed VM keeps its VMID and tables (`vmids_dead`), a copy queue its window
+  (`cq_parked`), and BO pages wait with those parked for a GL2 flush
+  (`gl2_parked_pages`). The first two are bounded by the VMIDs and the window slots;
+  past `RDNA2_GL2_PARKED_MAX` pages no new BO is given out.
+- *Checks owed*: the graphics fault above 3 of 3 with `gfxoff=1`; `si_privreg` with
+  `sel` 1 to 4 (a client's IB can't write a page table base, a flush engine or
+  `SH_MEM_BASES`); inject 0x20000000 (a flush the KIQ never finishes) and
+  0x10000000 (no flush on the ring, the negative control); the full set; the
+  handover against main. Counters: `flush_kiq`, `flush_reg`, `flush_ring`,
+  `flush_us_max`.
+
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the
 tick, so GFXOFF refuses to start without doorbells). Code:

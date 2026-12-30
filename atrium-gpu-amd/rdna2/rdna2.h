@@ -419,6 +419,23 @@ struct rdna2_softc {
 	uint32_t		vmids_used;
 	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
 	uint64_t		vmid_last[16];	/* each VMID's last page number */
+	/*
+	 * When what the hubs may hold for a VMID last changed: a new VM, new
+	 * PTEs, a GPU reset (vmid_tlb), or a wake of GFX (wake_tlb). Numbers of
+	 * tlb_seq, which starts at 1. A queue older than either writes the page
+	 * table base and flushes before its next job (rdna2_vmflush_put). hq_mtx.
+	 */
+	uint64_t		tlb_seq, vmid_tlb[16], wake_tlb;
+	u_int			flush_kiq, flush_reg, flush_ring;	/* counts */
+	u_int			flush_us_max;	/* the slowest through the KIQ */
+	/*
+	 * VMIDs of destroyed VMs whose last flush failed: they and their tables
+	 * stay taken until a GPU reset completes. vm_sx.
+	 */
+	uint32_t		vmids_dead;
+	u_int			priv_sel;	/* sysctl priv_canary_sel */
+	struct rdna2_cq		*cq_parked;	/* the same for IB windows; sdma_mtx */
+	u_int			cq_nparked;
 	bitstr_t		*pt_used;
 	u_int			pt_live;
 	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
@@ -584,6 +601,10 @@ struct rdna2_softc {
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
+/* No page table base or TLB flush on a client's ring (rdna2_vmflush_put). */
+#define RDNA2_INJECT_NO_RING_FLUSH 0x10000000
+/* The first client flush through the KIQ waits for an ack that never comes. */
+#define RDNA2_INJECT_KIQ_FLUSH_LOST 0x20000000
 /* A wake's ping is queued but its doorbell not rung: it is lost (gfx_ping). */
 #define RDNA2_INJECT_PING_LOST	0x80000000u
 /*
@@ -652,6 +673,13 @@ void	rdna2_gmc_stop(struct rdna2_softc *sc);
 int	rdna2_gfxhub_restore(struct rdna2_softc *sc);
 int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
+#define RDNA2_VMFLUSH_DW	19	/* the most rdna2_vmflush_put writes */
+u_int	rdna2_vmflush_put(struct rdna2_softc *sc, const struct rdna2_hq *q,
+	    u_int vmid, uint32_t *p);
+u_int	rdna2_pkt_reg_req_ack(uint32_t *p, uint32_t req, uint32_t ack,
+	    uint32_t val, uint32_t ref, bool pfp);
+int	rdna2_kiq_req_ack(struct rdna2_softc *sc, uint32_t req, uint32_t ack,
+	    uint32_t val, uint32_t ref, struct rdna2_hq **k, uint32_t *seq);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
 #define	GFXHUB_FAULT_VMID(st)	(((st) >> 20) & 0xf)
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
@@ -705,6 +733,7 @@ struct rdna2_hq {
 	uint32_t	wptr;		/* dwords written, wraps */
 	uint32_t	seq;		/* last fence issued */
 	u_int		vmid;		/* the VM its client IBs run in */
+	uint64_t	tlb_seq;	/* of its last flush on the ring; 0 none */
 	u_int		resets;
 	int32_t		blame;		/* jail a reset it causes is charged to; 0 none */
 	uint32_t	blame_uid;	/* and that app's own uid; RDNA2_NO_UID none */
@@ -979,6 +1008,7 @@ int	rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 int	rdna2_vm_unmap(struct rdna2_softc *sc, struct rdna2_vm *vm,
 	    uint64_t va);
 int	rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm);
+uint64_t rdna2_vm_pd(struct rdna2_softc *sc, u_int vmid);
 int	rdna2_vm_restore(struct rdna2_softc *sc);
 void	rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
 	    uint64_t last_pfn);

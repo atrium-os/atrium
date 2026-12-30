@@ -339,6 +339,9 @@ static size_t	fe_bo_pages(const struct rdna2_fe_bo *bo);
  * meanwhile counts too (it ends with its own flush, gpu_resets_ok), and so
  * does the device going dead (bus mastering is off by then).
  *
+ * EAGAIN too while a TLB flush has failed and no reset has completed since
+ * (hub_wedged): the hub may still hold translations of any page freed now.
+ *
  * Never waits for a recovery: recoveries need vm_sx and reset_sx, which
  * callers may hold. EAGAIN when no flush can run now (a reset in
  * progress) or one timed out on a live KIQ, which asks for a recovery;
@@ -361,6 +364,10 @@ fe_gl2_sync(struct rdna2_softc *sc)
 		    sc->gpu_dead) {
 			mtx_unlock(&sc->gl2_mtx);
 			return (0);
+		}
+		if (sc->hub_wedged) {
+			mtx_unlock(&sc->gl2_mtx);
+			return (EAGAIN);
 		}
 		if (sc->gl2_busy) {
 			if (ticks - deadline >= 0) {
@@ -1415,35 +1422,42 @@ int
 rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
     uint32_t dw, u_int vmid, uint32_t *seq)
 {
-	uint32_t buf[ACQUIRE_MEM_DW + 4], *ib = buf;
-	u_int n = nitems(buf);
+	uint32_t p[RDNA2_VMFLUSH_DW + ACQUIRE_MEM_DW + 4];
+	uint64_t tlb;
+	u_int n;
 	int err;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	/* A kill finds the VMID's queues by it (hq_kill_mark). */
 	KASSERT(q->vmid == vmid, ("rdna2: VMID %u's work on VMID %u's queue",
 	    vmid, q->vmid));
-	rdna2_pkt_acquire_all(buf);
-	if ((sc->inject & RDNA2_INJECT_NO_CACHE) != 0) {
-		ib += ACQUIRE_MEM_DW;	/* the negative control: none */
-		n -= ACQUIRE_MEM_DW;
-	}
-	rdna2_pkt_ib(buf + ACQUIRE_MEM_DW, va, dw, vmid);
-	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
-	if (q->gfx)
-		buf[ACQUIRE_MEM_DW + 3] &= ~INDIRECT_BUFFER_VALID;
-	/* A test: the client's IB goes to the constant engine instead. */
-	if (q->gfx && (sc->turn_test & RDNA2_TURN_TEST_CE_IB) != 0)
-		buf[ACQUIRE_MEM_DW] = PACKET3(PACKET3_INDIRECT_BUFFER_CNST, 2);
-	q->ran_gen = sc->gpu_resets + 1;
 	if (q->ring != NULL) {
 		if (!q->live)
 			return (EIO);
 		if ((err = rdna2_switch_put(sc, q)) != 0)
 			return (err);
-		return (rdna2_hq_submit_locked(sc, q->ring, ib, n, seq, q));
 	}
-	return (rdna2_hq_submit_locked(sc, q, ib, n, seq, NULL));
+	n = rdna2_vmflush_put(sc, q, vmid, p);
+	tlb = n != 0 ? ++sc->tlb_seq : q->tlb_seq;
+	if ((sc->inject & RDNA2_INJECT_NO_CACHE) == 0) {
+		rdna2_pkt_acquire_all(p + n);
+		n += ACQUIRE_MEM_DW;	/* the negative control: none */
+	}
+	rdna2_pkt_ib(p + n, va, dw, vmid);
+	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
+	if (q->gfx)
+		p[n + 3] &= ~INDIRECT_BUFFER_VALID;
+	/* A test: the client's IB goes to the constant engine instead. */
+	if (q->gfx && (sc->turn_test & RDNA2_TURN_TEST_CE_IB) != 0)
+		p[n] = PACKET3(PACKET3_INDIRECT_BUFFER_CNST, 2);
+	n += 4;
+	q->ran_gen = sc->gpu_resets + 1;
+	err = q->ring != NULL ?
+	    rdna2_hq_submit_locked(sc, q->ring, p, n, seq, q) :
+	    rdna2_hq_submit_locked(sc, q, p, n, seq, NULL);
+	if (err == 0)
+		q->tlb_seq = tlb;
+	return (err);
 }
 
 static int
@@ -1526,6 +1540,8 @@ struct rdna2_cq {
 	u_int		next;		/* submissions so far */
 	struct rdna2_cq_track t;	/* on the ring; sdma_mtx */
 	void		*page[RDNA2_FE_CQ_PAGES];
+	struct rdna2_cq	*park_next;	/* sc->cq_parked */
+	u_int		park_resets;	/* gpu_resets_ok when parked */
 	int32_t		blame;		/* as rdna2_hq's: its app; 0 none */
 	uint32_t	blame_uid;
 };
@@ -1841,11 +1857,43 @@ rdna2_fe_sdma_stuck(struct rdna2_softc *sc)
 	return (rdna2_sdma_next());
 }
 
+static void	fe_cq_release(struct rdna2_softc *sc, struct rdna2_cq *q);
+
+/*
+ * Copy queues whose window's flush failed go once a GPU reset has completed
+ * since, or the device is dead (`all`: bus mastering is off). At most one a slot.
+ */
+static void
+fe_cq_unpark(struct rdna2_softc *sc, bool all)
+{
+	struct rdna2_cq **pp, *q, *done = NULL;
+	const u_int now = atomic_load_acq_int(&sc->gpu_resets_ok);
+
+	mtx_lock(&sc->sdma_mtx);
+	for (pp = &sc->cq_parked; (q = *pp) != NULL;) {
+		if (!all && !sc->gpu_dead && q->park_resets == now) {
+			pp = &q->park_next;
+			continue;
+		}
+		*pp = q->park_next;
+		q->park_next = done;
+		done = q;
+		sc->cq_nparked--;
+	}
+	mtx_unlock(&sc->sdma_mtx);
+	while ((q = done) != NULL) {
+		done = q->park_next;
+		fe_cq_release(sc, q);
+	}
+}
+
 static void
 fe_cq_free(struct rdna2_softc *sc, void *p)
 {
 	struct rdna2_cq *q = p;
 	u_int i;
+
+	int err = 0;
 
 	fe_cq_stop(sc, q, false);
 	if (q->slot != ~0u && q->page[RDNA2_FE_CQ_PAGES - 1] != NULL) {
@@ -1853,9 +1901,30 @@ fe_cq_free(struct rdna2_softc *sc, void *p)
 		for (i = 0; i < RDNA2_FE_CQ_PAGES; i++)
 			(void)rdna2_vm_unmap(sc, q->vm, q->va +
 			    (uint64_t)i * PAGE_SIZE);
-		(void)rdna2_vm_flush(sc, q->vm);
+		/* The PTEs are gone: any reset completed from here on will do. */
+		q->park_resets = atomic_load_acq_int(&sc->gpu_resets_ok);
+		err = rdna2_vm_flush(sc, q->vm);
 		sx_xunlock(&sc->vm_sx);
 	}
+	q->vm = NULL;
+	if (err != 0) {
+		/* The hub may still hold its pages: they and the slot wait. */
+		mtx_lock(&sc->sdma_mtx);
+		sc->cq_live[q->slot] = NULL;
+		q->park_next = sc->cq_parked;
+		sc->cq_parked = q;
+		sc->cq_nparked++;
+		mtx_unlock(&sc->sdma_mtx);
+		return;
+	}
+	fe_cq_release(sc, q);
+}
+
+static void
+fe_cq_release(struct rdna2_softc *sc, struct rdna2_cq *q)
+{
+	u_int i;
+
 	for (i = 0; i < RDNA2_FE_CQ_PAGES; i++)
 		if (q->page[i] != NULL)
 			contigfree(q->page[i], PAGE_SIZE, M_RDNA2FE);
@@ -2197,8 +2266,10 @@ fe_task(void *arg, int pending __unused)
 		rdna2_rs_fe_service(sc, 0);
 	}
 	rdna2_turn_run(sc);
-	if (!sc->recovering)
+	if (!sc->recovering) {
 		fe_gl2_drain(sc);
+		fe_cq_unpark(sc, false);
+	}
 }
 
 /* From the IH handler (any context). */
@@ -2361,6 +2432,10 @@ rdna2_fe_stop(struct rdna2_softc *sc)
 		if (sc->gpu_dead || fe_gl2_sync(sc) != 0)
 			pci_disable_busmaster(sc->dev);
 		rdna2_fe_gl2_unpark(sc, true);
+	}
+	if (sc->cq_parked != NULL) {
+		pci_disable_busmaster(sc->dev);
+		fe_cq_unpark(sc, true);
 	}
 	fe_vq_ring_free(sc);		/* the KIQ, which unmaps it, still runs */
 	rdna2_rs_fe_free(sc->fe_state);

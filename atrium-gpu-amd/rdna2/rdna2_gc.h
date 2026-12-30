@@ -17,6 +17,7 @@
 #define PACKET3_WAIT_REG_MEM	0x3c
 #define PACKET3_INDIRECT_BUFFER	0x3f
 #define PACKET3_INDIRECT_BUFFER_CNST 0x33	/* the constant engine's */
+#define PACKET3_PFP_SYNC_ME	0x42
 #define PACKET3_RELEASE_MEM	0x49
 #define PACKET3_DMA_DATA	0x50
 #define PACKET3_ACQUIRE_MEM	0x58
@@ -33,6 +34,7 @@
 #define SET_SH_REG_START	0x2c00		/* absolute dword offset */
 #define WRITE_DATA_DST_MEM	(5u << 8)
 #define WR_CONFIRM		(1u << 20)
+#define WRITE_DATA_PFP		(1u << 30)	/* ENGINE_SEL; 0 is the ME */
 #define INDIRECT_BUFFER_VALID	(1u << 23)
 /* gfx_v10_0_ring_emit_fence's cache actions. */
 #define RELEASE_MEM_GCR		((1u << 22) | (1u << 21) | (1u << 13) | \

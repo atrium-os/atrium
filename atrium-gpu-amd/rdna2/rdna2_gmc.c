@@ -26,6 +26,7 @@
  * one, rdna2_ih_drain is called to poll it. Either way it prints each entry.
  */
 #include "rdna2.h"
+#include "rdna2_gc.h"
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -85,7 +86,20 @@
 #define INV_L2_PDE1		0x00200000
 #define INV_L2_PDE2		0x00400000
 #define INV_L1_PTES		0x00800000
+#define INV_REQ(vmid)		((1u << (vmid)) | INV_L2_PTES | INV_L2_PDE0 | \
+				    INV_L2_PDE1 | INV_L2_PDE2 | INV_L1_PTES)
+/*
+ * GFXHUB's invalidation engines, one owner each (amdgpu_gmc.c): 2 and 3 are the
+ * firmware's, 17 is hub_flush_both's (under inv_mtx, by the KIQ or by
+ * registers), and a ring that flushes for itself has its own. Two owners on one
+ * engine left a hub never acking again. 0 is free.
+ */
+#define INV_ENG_SDMA		1	/* kept for SDMA0, which does not flush yet */
+#define INV_ENG_GFX		4	/* the one graphics ring */
+#define INV_ENG_COMPUTE		5	/* to 16: pipes 1 to 3, queues 0 to 3 */
 #define INV_ENG_GART		17
+CTASSERT(INV_ENG_COMPUTE + (RDNA2_HQ_PIPES - 1) * RDNA2_HQ_QUEUES ==
+    INV_ENG_GART);
 #define NUM_CTX			16
 
 struct hub_gen {
@@ -313,8 +327,7 @@ hub_flush(struct hub *h, u_int vmid)
 		if (us == 100000)
 			return (ETIMEDOUT);
 	}
-	hw(h, g->inv_req + e, (1u << vmid) | INV_L2_PTES | INV_L2_PDE0 |
-	    INV_L2_PDE1 | INV_L2_PDE2 | INV_L1_PTES);
+	hw(h, g->inv_req + e, INV_REQ(vmid));
 	for (us = 0; us < 100000; us++) {
 		if (hr(h, g->inv_ack + e) & (1u << vmid))
 			break;
@@ -429,32 +442,79 @@ rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
 	}
 }
 
-/* Flush one VMID's TLBs on both hubs (HDP first: the tables were written
- * through BAR0). */
 /*
- * Both hubs, for `vmid`. One invalidation engine serves every caller (VM
- * maps from clients, GART maps for new queues, the self-tests), so one
- * flush runs at a time: two interleaved on one engine left the R9700's
- * GFXHUB never acking again (amdgpu's gmc.invalidate_lock). Once a flush
- * times out the hub is taken as wedged and every later flush fails at
- * once with EIO, until the GPU reset the client node's service task then
- * does (rdna2_recover.c), or the one at detach.
+ * Flush one VMID's TLBs on both hubs, HDP first: the tables were written through
+ * BAR0. One flush at a time (inv_mtx): two interleaved on one engine left the
+ * R9700's GFXHUB never acking again (amdgpu's gmc.invalidate_lock).
+ *
+ * GFXHUB is flushed by the KIQ once that runs, as amdgpu does for GFXOFF
+ * (gmc_v10_0_flush_gpu_tlb). By registers only before there is a KIQ and while a
+ * GPU reset is owed or running; the caller holds GFX on in both. A KIQ that does
+ * not answer has failed this flush: registers are not tried after it, for its
+ * request may still be on engine 17.
+ *
+ * Once a flush times out the hub is taken as wedged and every later flush fails
+ * at once with EIO, until the GPU reset the client node's service task then does
+ * (rdna2_recover.c), or the one at detach. Until then nothing the VMID could
+ * reach may be freed.
  */
 static int
 hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 {
+	struct rdna2_hq *k = NULL;
 	struct hub h;
-	int err = 0;
+	sbintime_t t0;
+	uint32_t seq = 0, ref = 1u << vmid;
+	bool lost = false, gc;
+	int err = 0, kerr = ENXIO;
+	u_int us;
 
+	mtx_assert(&sc->hq_mtx, MA_NOTOWNED);
+	mtx_lock(&sc->hq_mtx);
 	mtx_lock(&sc->inv_mtx);
 	if (sc->hub_wedged) {
 		mtx_unlock(&sc->inv_mtx);
+		mtx_unlock(&sc->hq_mtx);
 		return (EIO);
 	}
 	rdna2_hdp_flush(sc);
-	if (hub_open(sc, false, &h) && hub_flush(&h, vmid) != 0)
+	sc->vmid_tlb[vmid] = ++sc->tlb_seq;
+	t0 = sbinuptime();
+	gc = hub_open(sc, true, &h);
+	if (gc) {
+		const uint32_t r = (uint32_t)(h.base / 4) + INV_ENG_GART *
+		    h.g->eng_distance;
+
+		if (vmid != 0 && sc->kiq != NULL &&
+		    (sc->inject & RDNA2_INJECT_KIQ_FLUSH_LOST) != 0) {
+			sc->inject &= ~RDNA2_INJECT_KIQ_FLUSH_LOST;
+			ref = 1u << 31;		/* no VMID's */
+			lost = true;
+		}
+		kerr = rdna2_kiq_req_ack(sc, r + h.g->inv_req, r + h.g->inv_ack,
+		    INV_REQ(vmid), ref, &k, &seq);
+	}
+	mtx_unlock(&sc->hq_mtx);
+	if (lost)
+		device_printf(sc->dev, "gmc: inject: a flush through the KIQ "
+		    "waits for no VMID's ack (%d)\n", kerr);
+	if (kerr == 0) {
+		while (!rdna2_hq_done(k, seq) && kerr == 0) {
+			if (sbinuptime() - t0 > 100 * SBT_1MS)
+				kerr = ETIMEDOUT;
+			DELAY(1);
+		}
+		us = (u_int)((sbinuptime() - t0) / SBT_1US);
+		sc->flush_us_max = MAX(sc->flush_us_max, us);
+		sc->flush_kiq++;
+	} else if (kerr == ENXIO && gc) {
+		kerr = hub_flush(&h, vmid);
+		sc->flush_reg++;
+	} else if (!gc)
+		kerr = 0;
+	if (kerr != 0)
 		err = ETIMEDOUT;
-	if (hub_open(sc, true, &h) && hub_flush(&h, vmid) != 0)
+	if (hub_open(sc, false, &h) && hub_flush(&h, vmid) != 0)
 		err = ETIMEDOUT;
 	if (vmid != 0 && (sc->inject & RDNA2_INJECT_HUB_WEDGE) != 0) {
 		sc->inject &= ~RDNA2_INJECT_HUB_WEDGE;
@@ -463,15 +523,68 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 	}
 	if (err != 0) {
 		sc->hub_wedged = true;
-		device_printf(sc->dev, "gmc: TLB flush of VMID %u timed out; "
+		device_printf(sc->dev, "gmc: TLB flush of VMID %u timed out%s; "
 		    "the hub is wedged: client work is refused until a "
-		    "GPU reset\n", vmid);
+		    "GPU reset\n", vmid, k != NULL && kerr != 0 ?
+		    " (the KIQ did not answer)" : "");
 		if (hub_open(sc, true, &h))
 			hub_report(&h, "at the wedge");
 		rdna2_fe_kick(sc, 0);	/* the service task resets GFX */
 	}
 	mtx_unlock(&sc->inv_mtx);
 	return (err);
+}
+
+/*
+ * What a client's ring needs before a job of `vmid`, or nothing: the VMID's page
+ * table base written again and its TLBs flushed by the ring itself, on the
+ * ring's own engine (gmc_v10_0_emit_flush_gpu_tlb; the graphics PFP does it, and
+ * then waits for the ME). With clock and power gating on, a new graphics queue's
+ * first IB was never fetched without it. In the ring, which is the kernel's:
+ * an IB of a client may not write these registers (si_privreg). At most
+ * RDNA2_VMFLUSH_DW dwords; the caller sets q->tlb_seq once they are written.
+ * hq_mtx held.
+ */
+u_int
+rdna2_vmflush_put(struct rdna2_softc *sc, const struct rdna2_hq *q, u_int vmid,
+    uint32_t *p)
+{
+	const struct rdna2_hq *r = q->ring != NULL ? q->ring : q;
+	const uint64_t pd = rdna2_vm_pd(sc, vmid);
+	struct hub h;
+	uint32_t b;
+	u_int n = 0, i, eng;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (q->tlb_seq > sc->vmid_tlb[vmid] && q->tlb_seq > sc->wake_tlb)
+		return (0);
+	if (pd == 0 || (sc->inject & RDNA2_INJECT_NO_RING_FLUSH) != 0 ||
+	    !hub_open(sc, true, &h))
+		return (0);
+	/* rdna2_hq_slot_ok gives no client a queue of pipe 0. */
+	KASSERT(r->gfx || (r->pipe >= 1 && r->pipe < RDNA2_HQ_PIPES &&
+	    r->queue < RDNA2_HQ_QUEUES), ("rdna2: no engine for pipe %u queue "
+	    "%u", r->pipe, r->queue));
+	eng = r->gfx ? INV_ENG_GFX : INV_ENG_COMPUTE +
+	    (r->pipe - 1) * RDNA2_HQ_QUEUES + r->queue;
+	b = (uint32_t)(h.base / 4);
+	for (i = 0; i < 2; i++) {
+		p[n++] = PACKET3(PACKET3_WRITE_DATA, 3);
+		p[n++] = WR_CONFIRM | (r->gfx ? WRITE_DATA_PFP : 0);
+		p[n++] = b + h.g->ctx0_base_lo + vmid * h.g->ctx_addr_distance +
+		    i;
+		p[n++] = 0;
+		p[n++] = (uint32_t)(pd >> (32 * i));
+	}
+	n += rdna2_pkt_reg_req_ack(p + n, b + h.g->inv_req + eng *
+	    h.g->eng_distance, b + h.g->inv_ack + eng * h.g->eng_distance,
+	    INV_REQ(vmid), 1u << vmid, r->gfx);
+	if (r->gfx) {
+		p[n++] = PACKET3(PACKET3_PFP_SYNC_ME, 0);
+		p[n++] = 0;
+	}
+	sc->flush_ring++;
+	return (n);
 }
 
 int

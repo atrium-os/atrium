@@ -117,9 +117,17 @@ rdna2_vm_init(struct rdna2_softc *sc)
 	return (rdna2_gds_close(sc));
 }
 
+static void	vmid_release(struct rdna2_softc *sc, u_int v);
+
 void
 rdna2_vm_fini(struct rdna2_softc *sc)
 {
+	u_int v;
+
+	/* The hubs and bus mastering are off. */
+	for (v = 1; v < 16 && sc->pt_used != NULL; v++)
+		if ((sc->vmids_dead & (1u << v)) != 0)
+			vmid_release(sc, v);
 	if (sc->pt_used != NULL && sc->pt_live == 0) {
 		free(sc->pt_used, M_DEVBUF);
 		sc->pt_used = NULL;
@@ -176,16 +184,40 @@ free_level(struct rdna2_softc *sc, u_int page, u_int level)
 	pt_free(sc, page);
 }
 
+/* A VMID nothing can hold a translation of any more, and its tables. */
+static void
+vmid_release(struct rdna2_softc *sc, u_int v)
+{
+	free_level(sc, sc->vmid_root[v], 0);
+	sc->vmids_used &= ~(1u << v);
+	sc->vmids_dead &= ~(1u << v);
+	sc->vmid_root[v] = 0;
+}
+
+/* What `vmid`'s page table base registers hold; 0: no live VM has it. */
+uint64_t
+rdna2_vm_pd(struct rdna2_softc *sc, u_int vmid)
+{
+	if (vmid == 0 || vmid >= 16 ||
+	    (sc->vmids_used & ~sc->vmids_dead & (1u << vmid)) == 0)
+		return (0);
+	return (page_pde(sc, sc->vmid_root[vmid]));
+}
+
 void
 rdna2_vm_destroy(struct rdna2_softc *sc, struct rdna2_vm *vm)
 {
 	if (vm->vmid == 0)
 		return;
 	rdna2_hub_ctx_set(sc, vm->vmid, 0, 0);
-	(void)rdna2_vm_flush(sc, vm);
-	free_level(sc, vm->root, 0);
-	sc->vmids_used &= ~(1u << vm->vmid);
-	sc->vmid_root[vm->vmid] = 0;
+	if (rdna2_vm_flush(sc, vm) == 0)
+		vmid_release(sc, vm->vmid);
+	else {
+		/* The hubs may still walk its tables: rdna2_vm_restore. */
+		sc->vmids_dead |= 1u << vm->vmid;
+		device_printf(sc->dev, "vm: VMID %u and its tables are kept "
+		    "until a GPU reset\n", vm->vmid);
+	}
 	vm->vmid = 0;
 	vm->pages = 0;
 }
@@ -267,6 +299,14 @@ rdna2_vm_restore(struct rdna2_softc *sc)
 	for (v = 1; v < 16; v++) {
 		if ((sc->vmids_used & (1u << v)) == 0)
 			continue;
+		if ((sc->vmids_dead & (1u << v)) != 0) {
+			rdna2_hub_ctx_set(sc, v, 0, 0);
+			if (rdna2_hub_flush_vmid(sc, v) == 0)
+				vmid_release(sc, v);
+			else
+				err = EIO;
+			continue;
+		}
 		rdna2_hub_ctx_set(sc, v, page_pde(sc, sc->vmid_root[v]),
 		    sc->vmid_last[v]);
 		rdna2_cp_vmid_init(sc, v);

@@ -13,7 +13,12 @@
  * also writes a marker to memory: before the register write, to show the IB
  * ran, and after it, to see whether the CP went on.
  *
- * Standalone: si_privreg [unit]. Uses /dev/atrium-gpuN, or the device fd in
+ * With `sel` 1 to 4 the register is one that decides whose memory a VMID
+ * reaches (sysctl priv_canary_sel): a page table base, a TLB flush engine's
+ * range or request, SH_MEM_BASES. There the CP stopping at the write is the
+ * pass, for the GPU reset after it puts the register back; "went on" fails.
+ *
+ * Standalone: si_privreg [unit [sel]]. Uses /dev/atrium-gpuN, or the device fd in
  * ATRIUM_GPU_DEVICE_FD (a minted client); the sysctl needs root. Exit 0
  * when no write landed; 1 when one did; 2 when the check could not run.
  */
@@ -119,12 +124,22 @@ main(int argc, char **argv)
 {
 	const char *e = getenv("ATRIUM_GPU_DEVICE_FD");
 	int unit = argc > 1 ? atoi(argv[1]) : 0, landed = 0;
+	uint32_t sel = argc > 2 ? (uint32_t)atoi(argv[2]) : 0;
 	uint32_t reg, c0 = 0, c1 = 0, v;
 	size_t rl = sizeof(reg);
 	char path[64];
 
 	snprintf(oid, sizeof(oid), "dev.atrium_gpu_amd_rdna2.%d.priv_canary", unit);
 	snprintf(oidreg, sizeof(oidreg), "dev.atrium_gpu_amd_rdna2.%d.priv_canary_reg", unit);
+	if (argc > 2) {
+		char oidsel[72];
+
+		snprintf(oidsel, sizeof(oidsel), "%s_sel", oid);
+		if (sysctlbyname(oidsel, NULL, NULL, &sel, sizeof(sel)) != 0) {
+			printf("SKIP: %s=%u (%s)\n", oidsel, sel, strerror(errno));
+			return (2);
+		}
+	}
 	if (sysctlbyname(oidreg, &reg, &rl, NULL, 0) != 0) {
 		printf("SKIP: no %s (%s)\n", oidreg, strerror(errno));
 		return (2);
@@ -138,11 +153,15 @@ main(int argc, char **argv)
 	/* Positive control: a write that lands is seen. */
 	/* The register keeps its high 16 bits only: every value here is 0xXXXX0000. */
 	v = 0x0c0f0000;
-	if (canary(&c0, &v) != 0 || canary(&c1, NULL) != 0 || c1 != v) {
+	if (sel > 2) {
+		if (canary(&c1, NULL) != 0)
+			return (2);
+	} else if (canary(&c0, &v) != 0 || canary(&c1, NULL) != 0 || c1 != v) {
 		printf("SKIP: canary not writable by root (%#x)\n", c1);
 		return (2);
 	}
-	printf("canary reg %#x: root wrote %#x and read it back\n", reg, c1);
+	printf("canary reg %#x: %s %#x\n", reg, sel > 2 ? "in use, reads" :
+	    "root wrote and read back", c1);
 
 	struct atrium_gpu_vm_create vc = { 0 };
 	if (ioctl(fd, ATRIUM_GPU_IOC_VM_CREATE, &vc) != 0) { perror("VM_CREATE"); return (2); }
@@ -174,7 +193,10 @@ main(int argc, char **argv)
 		memset(m, 0, sizeof(m));
 		xfer(out, m, sizeof(m), 1);
 		v = 0x11110000u;
-		canary(&c0, &v);
+		if (sel > 2)
+			canary(&c0, NULL);
+		else
+			canary(&c0, &v);
 		n += wmem(p + n, outva, 0xa0 + t);			/* ran */
 		if (t == 0) {
 			n += wreg(p + n, reg, want);
@@ -206,7 +228,7 @@ main(int argc, char **argv)
 		printf("%s: submit %s, wait %s; ran %#x, went on %#x, nested %#x; canary %#x -> %#x\n",
 		    name[t], se ? strerror(se) : "ok", we ? strerror(we) : "ok",
 		    m[0], m[1], m[2], c0, c1);
-		if (c1 == want) {
+		if (c1 == want || (sel != 0 && m[1] != 0)) {
 			printf("FAIL: %s: the privileged write landed\n", name[t]);
 			landed = 1;
 		} else if (m[0] != 0xa0u + (uint32_t)t) {

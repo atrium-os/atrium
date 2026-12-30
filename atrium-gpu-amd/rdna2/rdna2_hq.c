@@ -818,8 +818,8 @@ rdna2_hq_queues(const struct rdna2_softc *sc)
 bool
 rdna2_hq_slot_ok(const struct rdna2_softc *sc, u_int slot)
 {
-	return (hq_by_kiq(sc) ? slot % RDNA2_HQ_PIPES != 0 :
-	    slot != 0);
+	(void)sc;
+	return (slot % RDNA2_HQ_PIPES != 0);
 }
 
 /*
@@ -1911,6 +1911,52 @@ kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
 	device_printf(sc->dev, "hq: KIQ fence %u missing (rptr %u of %u)\n",
 	    k->seq, hq_wb(k)[WB_RPTR / 4], k->wptr);
 	return (ETIMEDOUT);
+}
+
+/*
+ * gfx_v10_0_ring_emit_reg_write_reg_wait: `val` to register `req`, then wait
+ * until register `ack` has the bit `ref`. Absolute dword offsets.
+ */
+u_int
+rdna2_pkt_reg_req_ack(uint32_t *p, uint32_t req, uint32_t ack, uint32_t val,
+    uint32_t ref, bool pfp)
+{
+	p[0] = PACKET3(PACKET3_WAIT_REG_MEM, 5);
+	/* ==, a register, write then wait; ENGINE 1 is the PFP. */
+	p[1] = 3u | 1u << 6 | (pfp ? 1u << 8 : 0);
+	p[2] = req;
+	p[3] = ack;
+	p[4] = val;
+	p[5] = ref;
+	p[6] = 0x20;		/* poll interval */
+	return (7);
+}
+
+/*
+ * The same on the KIQ, not waited for: 0, and the KIQ and the fence to poll.
+ * ENXIO: there is no KIQ to use (none yet, or a GPU reset is owed or running).
+ * ETIMEDOUT: its ring is full, so it does not move. hq_mtx held.
+ */
+int
+rdna2_kiq_req_ack(struct rdna2_softc *sc, uint32_t req, uint32_t ack,
+    uint32_t val, uint32_t ref, struct rdna2_hq **kp, uint32_t *seq)
+{
+	struct rdna2_hq *k = sc->kiq;
+	uint32_t p[7];
+	u_int used;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (k == NULL || !k->live || !sc->db_on || sc->gpu_dead ||
+	    rdna2_reset_owed(sc))
+		return (ENXIO);
+	*kp = k;
+	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
+	if (used + nitems(p) + HQ_FENCE_DW >= HQ_RING_DW)
+		return (ETIMEDOUT);
+	(void)rdna2_pkt_reg_req_ack(p, req, ack, val, ref, false);
+	hq_put_as(sc, k, p, nitems(p), NULL, true);
+	*seq = k->seq;
+	return (0);
 }
 
 /*
