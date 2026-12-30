@@ -66,6 +66,7 @@ r=1; while [ $r -le $ROUNDS ]; do
 grep -a -i -c -E 'lock order reversal|panic|KASSERT|non-sleepable' /root/out/dmesg-all.txt | sed 's/^/REPORT witness lines: /'
 for a in ctl3 map3 fix3 pgon3 pgmap3 oldpg oldmap soak lost; do awk -v a=$a '$2==a{n++; j+=$6; l+=$8; if($4~/^other/)o++; if($16+0>m)m=$16+0} END{if(n)print "ARM " a ": lost " l+0 " of " j " jobs, " n " attaches, odd " o+0 ", slowest ping " m+0 " us"}' /root/out/ones; done
 grep -a -h "its MQD says\|before the job it was" /root/out/dmesg-all.txt | sed "s/^[^:]*: //; s/pipe [0-9]* queue [0-9]*: //" | sort | uniq -c | sort -rn | head -12 | sed "s/^/REGS /"
+echo "REPORT queues stopped by registers after an unmap: $(grep -a -c "stopped by registers" /root/out/dmesg-all.txt)"
 echo "REPORT $M $WHAT: $NR runs, bad $BAD"
 # The arm "lost" passes only if the ping was seen lost and nothing else went wrong; the driver says so itself.
 if [ "$WHAT" = lost ]; then grep -a -c 'PING LOST: no answer from the KIQ after a wake (60,' /root/out/dmesg-all.txt | grep -qx 1 && grep -q '^ONE lost 1 other-ping ' /root/out/ones && { echo "REPORT the lost ping was caught"; exit 0; }; exit 1; fi

@@ -28,8 +28,8 @@ state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PC
 LIMIT=${LIMIT:-9000}; GUEST_MAX=1740
 arm() { cat $D/2/ones 2>/dev/null | awk -v a=$1 '$2==a{n++; l+=$8} END{print n+0, l+0}'; }
 gate() { local a b c m; read -r a b < <(arm map3); read -r c m < <(arm ctl3); say "gate: map3 lost $b of $a, ctl3 lost $m of $c"; [ $a = 14 ] && [ $c = 14 ] && [ $b -le 1 ] && [ $m -ge 9 ]; }
-# realping DIR ARMS: did a guest other than the deliberate one lose a ping?
-realping() { [ $2 != lost ] && cat $1/ones $1/next.txt 2>/dev/null | grep -a -q '^ONE .* other-ping '; }
+# realping DIR ARMS: did a guest other than the deliberate one lose a ping, or did the driver give GFX up (a silent KIQ with GFXOFF on)?
+realping() { [ $2 != lost ] && cat $1/ones $1/next.txt $1/dmesg-all.txt $1/serial.log 2>/dev/null | grep -a -q -E '^ONE .* other-(ping|dead) |KIQ SILENT|PING LOST'; }
 # number, module, trail, rounds, arms (next.sh).
 while read -r n m t r a <&3; do [ $n -ge ${FROM:-0} ] || continue	# FROM=2: go on after guest 1
   [ $((SECONDS + GUEST_MAX)) -le $LIMIT ] || { say "guest $n: not started, $((SECONDS / 60)) min gone and a guest can take $((GUEST_MAX / 60)): stopped cleanly"; exit 1; }
@@ -45,11 +45,11 @@ while read -r n m t r a <&3; do [ $n -ge ${FROM:-0} ] || continue	# FROM=2: go o
   if [ $w = each ]; then $G run "kenv hw.atrium_rdna2.trail=$t && kldload /boot/atrium/atrium_gpu_amd_rdna2.ko && kldunload atrium_gpu_amd_rdna2" > $R/load.txt 2>&1
     L=$(grep -a -m1 -E '^@s [0-9]+ cpu[0-9]+ load '"$t 0\$" $R/trail.log); [ -n "$L" ] || { say "guest $n: NO TRAIL from the driver at load: stopped before any attach: $(tail -1 $R/load.txt)"; $G down $R; exit 1; }; say "guest $n: trail path ok: $L"; fi
   say "guest $n: the run"; timeout 900 $G run "DRY=${DRY:-} sh /root/next.sh $m $t $r $a > /root/next.txt 2>&1"; rc=$?
-  $G get /root/next.txt $R/; $G get '/root/out/*' $R/; grep -E "^ARM|^REGS|^REPORT lost" $R/next.txt | tee -a $D/steps.log; say "guest $n: rc $rc; $(grep '^REPORT.*runs' $R/next.txt)"
+  $G get /root/next.txt $R/; $G get '/root/out/*' $R/; grep -E "^ARM|^REGS|^REPORT lost|^REPORT queues" $R/next.txt | tee -a $D/steps.log; say "guest $n: rc $rc; $(grep '^REPORT.*runs' $R/next.txt)"
   # And the steps of the run itself: SMU messages, PSP commands and doorbells.
   if [ $w = each ]; then X=$(for s in 'smu>' 'psp>' doorbell; do echo "$s $(grep -a -c "^@s .* $s" $R/trail.log)"; done; [ $a = all ] && echo "reads $(grep -a -c '^@r' $R/trail.log)"); X=$(echo "$X" | tr '\n' ' '); say "guest $n: trail lines: $X"
     [ "${DRY:-}" = 1 ] || ! echo " $X " | grep -q ' 0 ' || { say "guest $n: a kind of trail line is missing: stopped"; $G down $R; exit 1; }; fi
-  say "$($G down $R)"; realping $R $a && { say "guest $n: A PING WAS REALLY LOST: everything stops. THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)"; exit 1; }
+  say "$($G down $R)"; realping $R $a && { say "guest $n: A PING WAS REALLY LOST OR THE KIQ WENT SILENT: everything stops. THE HOST NEEDS A POWER CYCLE before the next iGPU guest (the reset at a guest's exit is not a full one)"; exit 1; }
   [ $rc = 0 ] || [ "${DRY:-}" = 1 ] || { say "guest $n: stopped here, to look first"; exit 1; }; state "after guest $n"; health $n
 done 3< <([ "${DRY:-}" = 1 ] && echo "1 mod-wake.ko 1 1 ${DRYA:-all}" || cat <<L
 0 mod-wake.ko 1 1 quick
