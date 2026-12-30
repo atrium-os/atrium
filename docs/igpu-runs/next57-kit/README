@@ -1,0 +1,8 @@
+next57 (2026-12-31): the long run, GFXOFF and RLC power gating on. It may freeze the host.
+next56: with power gating alone, queues mapped by the KIQ from a filled MQD (hq_try 512) lost 0 of 14 first jobs, the old setup 14 of 14.
+Guest 0: the queue setup with GFXOFF never allowed, so a setup fault shows first. Guest 1: a ping lost on purpose must be caught.
+Guest 2: 14 rounds of ctl3 (old setup) and map3 (new) after a GFXOFF wake, trail=3. Gate: map3 loses at most 1 of 14, ctl3 at least 9 (17 of 21 in next51).
+Guests 3 to 5: soak of 512 with wake_ping=100 at normal speed (trail=1), 25 attaches each, 10 wakes an attach: 750 wakes, each followed by a job on a new queue.
+How many wakes mean something: both freezes came at trail=1, at the 5th and the 7th wake: 2 in about 32 wakes at normal speed (95 % interval 0.8 to 21 %). None came in about 290 wakes at trail=3. Counting all of them it is 2 in about 320, 0.6 %. 450 clean wakes would happen by
+chance 3 times in 100 at 0.8 %, 750 about once in 100 at 0.6 %. Under 100 clean wakes say little. It has no control arm: the old setup is not soaked.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 60m -- env LIMIT=3600 bash run.sh. capture.sh on first, off after. Expected: about 40 minutes.

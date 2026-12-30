@@ -795,6 +795,11 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	q->queue = queue;
 	q->kiq = kind == 1;
 	q->gfx = kind == 2;
+	/*
+	 * This index (pages, doorbell, hq_live) counts by pipe first. The slot in
+	 * hq_slots, hq_bad and rdna2_hq_slot_ok counts by queue first: pipe +
+	 * queue * RDNA2_HQ_PIPES. Not the same number, except on the diagonal.
+	 */
 	q->slot = q->gfx ? RDNA2_HQ_GFX_SLOT : pipe * RDNA2_HQ_QUEUES + queue;
 	q->db = q->gfx ? DB_GFX_RING0 * 2 : (DB_MEC_RING0 + q->slot) * 2;
 	CTASSERT(DB_MEC_RING0 + RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES <=
