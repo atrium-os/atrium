@@ -1,0 +1,7 @@
+next54 is next53 plus SET_RESOURCES on the KIQ before the first MAP_QUEUES: next53 stopped at map3s attach (2026-12-30), the KIQ did not answer it.
+Guest 0, first: pgmap3 and oldmap once each, GFXOFF never allowed, so another setup fault shows within minutes.
+next54 (2026-12-31). next51: RLC power gating alone loses a new queue's first job after idle (21 of 21); our compute queues had an all-zero MQD.
+hq_try 512 fills the MQD as Linux does and lets the KIQ map and unmap the queue.
+Guest 1 loses a ping on purpose. Guests 2 and 3: seven rounds each of ctl3, map3, fix3, pgon3, pgmap3. Guest 4: jobs on one existing queue after short gaps, with and without 512.
+Gate before the soak: pgmap3 and map3 lose at most 1 of 14 each, pgon3 at least 12 of 14. Guests 5 to 7 soak 512 with wake_ping=100, 77 attaches each.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 90m -- env LIMIT=5400 bash run.sh. It may freeze the host: capture.sh on first, off after.
