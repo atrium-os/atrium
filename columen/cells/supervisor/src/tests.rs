@@ -1834,6 +1834,18 @@ fn the_next_supervisor_ends_what_the_last_one_had() {
         let before = b.cells();
         let starts = b.supervisor.starts;
         b.next_supervisor();
+        // What they share is gone, so whoever touches it stops, at work for
+        // another or not. That is nobody's failure.
+        for old in &before {
+            for whom in &before {
+                let mut objects = b.small.objects.borrow_mut();
+                let thread = &mut objects.get_mut(&old.thread).unwrap().thread;
+                thread.at_work = (whom.number, whom.number, false);
+                drop(objects);
+                let said = b.supervisor.hear(old.number, Said::Fault(0x1234));
+                assert_eq!(said, Do::Answer(REFUSED, 0));
+            }
+        }
         for _ in 0..5_000 {
             // Not `look`: the cells that run are the last one's still.
             if b.supervisor.step() != NO_WAIT {
@@ -1851,6 +1863,11 @@ fn the_next_supervisor_ends_what_the_last_one_had() {
         let first = b.supervisor.events.from(0).unwrap().number;
         assert_eq!(first, starts + 1);
         assert_eq!(b.cells().len(), 5);
+        assert_eq!(b.supervisor.cut_off().count(), 0);
+        for row in b.supervisor.rows.iter() {
+            assert_eq!((row.failures, row.epoch), (Failures::NONE, 1));
+            assert!(row.harms.iter().all(|times| *times == Times::NONE));
+        }
         b.down();
     }
 }

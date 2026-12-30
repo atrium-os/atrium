@@ -83,6 +83,8 @@ No new `unsafe`: `Mapped` is what is used for device registers and buffers alrea
 
 *What it brings:* the boot measures both ways, a read of three sectors in the message, and of 3, 8 and 128 sectors in the region.
 
+*Under KVM* (2026-12-30, 63d6e9100, Ryzen 9 9900X at 4.4 thousand million counts a second, the kernel with its tests, Vaahana's disk; middle of 101): a read costs 142 µs for 3 sectors and 141 µs for 8 in the region, and 141 µs for one sector in the message. Of that, 62 to 79 µs is what a call costs that never gets to the device. So up to 4 KiB the size costs nothing that can be seen. What 128 sectors cost, and three by message, is not known: the kernel cut the line it was in, which is in two since.
+
 ## 9. Not in this step
 
 - **Memory that a program shares when it wants to**, such as a window's picture with the compositor: made while it runs, of the size it asks for, given to somebody it names. That needs the memory manager and a way to take it back that the other side survives. The kind in the start record and the rules of §4 are the same; who makes the memory is not.

@@ -94,7 +94,7 @@ Where these registers are, a device says in its configuration space, which the d
 
 1. Queue, request and transport, on the host. *Done.*
 2. The driver with the service, and the boot. *Done.*
-3. What a call costs, and what four in a row cost, on a real processor when we may run there. That number decides about more requests at a time and about shared memory.
+3. What a call costs on a real processor: measured on 2026-12-30, figures in [columen-shared-memory.md](columen-shared-memory.md) §8. Owed: what four in a row cost, which decides about more requests at a time.
 
    The boot tells it in counts of the time counter (`COLUMEN-TEST root trial c`, four words, each the middle one of 101 and above bit 32 the least): a call that the driver answers by itself, a read of one sector and of three, a write of three. `trial d` has the same for what is shared: how many instances of the client were there before, and reads of 3, 8 and 128 sectors.
 

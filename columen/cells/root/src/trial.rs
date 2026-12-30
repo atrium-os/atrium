@@ -119,8 +119,11 @@ fn settled<G: Gate>(
             let line = Line::new().text("root trial times");
             line.hex(seen.times).say(k.gate);
             for (role, told) in (0u64..).zip(&seen.told) {
-                let line = Line::new().text("root trial").hex(role);
-                told.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+                // Two to a line: more would be cut off at its end.
+                for (part, some) in (0u64..).zip(told.chunks(2)) {
+                    let line = Line::new().text("root trial").hex(role).hex(part);
+                    some.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+                }
             }
             return seen;
         }

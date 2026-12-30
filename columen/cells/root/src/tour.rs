@@ -1724,7 +1724,7 @@ fn giving<G: Gate>(
         said.why(e);
     }
     said.check("only-who-is-chosen-is-in-front", chosen == Ok(true));
-    let half = |ran: &Ran| (440..=560).contains(&ran.first);
+    let half = |part: &u64| (440..=560).contains(part);
     let mut first = by_app(root, bench, (&it, milli, None), &soon);
     for _ in 1..SLOW_TRIES {
         if !matches!(&first, Ok(ran) if !half(ran)) {
@@ -1735,7 +1735,7 @@ fn giving<G: Gate>(
     if let Err(e) = &first {
         said.why(e);
     }
-    said.check("an-app-has-one-share", first.is_ok_and(|ran| half(&ran)));
+    said.check("an-app-has-one-share", first.is_ok_and(|part| half(&part)));
     // One of four that calls servers without a pause has a quarter as
     // well: each slice that ends while a server works on it is a turn
     // (scheduler's note §26), also where one call takes several, as one
@@ -1750,25 +1750,23 @@ fn giving<G: Gate>(
         if let Err(e) = &part {
             said.why(e);
         }
-        let part = part.map(|ran| ran.first);
         said.check(name, part.is_ok_and(|part| (220..=280).contains(&part)));
     }
     // One that breaks its calls off has the loader go on on its reserve
-    // for it, and that is charged to its time (scheduler's note §27). It
-    // breaks them off so soon that what it runs itself is about as much as
-    // that. So with it it comes to twice what the reserves had, and to that
-    // once where the kernel doesn't charge it: the line is in the middle.
-    let cuts = by_app(root, bench, (&it, milli, Some(CUTS_OFF)), &soon);
+    // for it, and that is charged to its time (scheduler's note §27): so
+    // it has no more than the others here, and what it is charged for each
+    // call is looked at by itself.
+    let share = by_app(root, bench, (&it, milli, Some(CUTS_OFF)), &soon);
+    if let Err(e) = &share {
+        said.why(e);
+    }
+    let cuts = cut_in_turn(root, bench, (&it, milli), &soon);
     if let Err(e) = &cuts {
         said.why(e);
     }
-    let pays = |ran: Ran| {
-        let its = ran.all.saturating_mul(ran.first) / 1000;
-        ran.first <= 280
-            && ran.reserves > ran.long / 100
-            && its.saturating_mul(2) >= ran.reserves.saturating_mul(3)
-    };
-    said.check("who-breaks-off-pays-for-it", cuts.is_ok_and(pays));
+    let share = share.is_ok_and(|part| part <= 280);
+    let pays = cuts.is_ok_and(|cuts| pays(&k, cuts));
+    said.check("who-breaks-off-pays-for-it", share && pays);
 
     // A deadline beside this task, which works without a pause at the
     // level of the programs that share, and calls the loader.
@@ -2213,20 +2211,6 @@ fn chosen<G: Gate>(
 /// to that.
 const SLOW_TRIES: u32 = 3;
 
-/// What [`by_app`] saw, in counts but for the first.
-#[derive(Clone, Copy)]
-struct Ran {
-    /// What the first one had of what all had, in 1000.
-    first: u64,
-    /// What all of them had.
-    all: u64,
-    /// What the reserves of the loader and the memory manager had
-    /// meanwhile, which nobody lent.
-    reserves: u64,
-    /// How long it was.
-    long: u64,
-}
-
 /// Three cells of one app and one of another, all of which always have
 /// work, on one core: a half for each app, and not three quarters and
 /// one (scheduler's note §25). What each ran is the kernel's own count.
@@ -2239,7 +2223,7 @@ fn by_app<G: Gate>(
     bench: &Bench,
     (it, milli, calls): (&Scheduler, u64, Option<u64>),
     soon: impl Fn() -> u64,
-) -> Result<Ran, Error> {
+) -> Result<u64, Error> {
     /// The cells: the first is an app, the others are the other.
     const CELLS: [u64; 4] = [31, 32, 33, 34];
     let cheats = calls == Some(CHEATS);
@@ -2443,12 +2427,7 @@ fn by_app<G: Gate>(
     // And a helper that stopped at an error would help nobody.
     let helped = !cheats || still > helped;
     if whole && helped {
-        Ok(Ran {
-            first: of(parts[0]),
-            all,
-            reserves,
-            long,
-        })
+        Ok(of(parts[0]))
     } else {
         Err(Error::BadAnswer(all))
     }
@@ -2459,6 +2438,8 @@ fn by_app<G: Gate>(
 const CHEATS: u64 = 9;
 /// The way of calling of one that breaks its calls off.
 const CUTS_OFF: u64 = 12;
+/// The same, call by call as it is let.
+const CUTS_IN_TURN: u64 = 13;
 /// What that one's call to here says.
 const WAITS: u16 = 9;
 /// The one that calls the loader without a pause, as its asker.
@@ -2612,6 +2593,122 @@ fn paced<G: Gate>(
     } else {
         Err(Error::BadAnswer(4))
     }
+}
+
+/// How many calls [`cut_in_turn`] looks at.
+const CUTS: usize = 24;
+
+/// What one call that was broken off came to, in counts: what the kernel
+/// counts for the time of the one that made it, and what the reserves of
+/// the loader and the memory manager had.
+type Cut = (u64, u64);
+
+/// One that breaks its calls to the loader off, alone on the core, and
+/// this task between any two of them: the first of two is one for which
+/// the loader does nothing, the second is long work.
+fn cut_in_turn<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    bench: &Bench,
+    (it, milli): (&Scheduler, u64),
+    soon: impl Fn() -> u64,
+) -> Result<[Cut; CUTS], Error> {
+    let (k, here) = (root.k, root.own.core);
+    let ask = Rights::WRITE.union(Rights::GRANT);
+    let slice = milli.saturating_mul(4);
+    let take = |root: &mut Root<'_, Noted<G>>| root.slots.take().ok_or(Error::NoSlot);
+    let nobody: Cap<Endpoint> = bench.memory.make(&k, &mut root.slots, 0)?;
+    let (caller, parent, copy) = (take(root)?, take(root)?, take(root)?);
+    let own = root.own.root;
+    own.mint(&k, bench.loader.endpoint.slot(), caller.0, ask, CALLER)?;
+    own.mint(&k, root.endpoint.slot(), parent.0, ask, LOADED)?;
+    let (words, core) = ((LOADED, Class::Shared), Some(here));
+    let given = it
+        .way
+        .time(&k, words, (slice, slice), core, bench.time, soon());
+    given.map_err(no_time)?;
+    own.copy(&k, bench.time, copy.0, Rights::READ)?;
+    let service = (Given::Service, CUTS_IN_TURN, caller.1, Rights::WRITE);
+    let started = bench.start_with(root, LOADED, service, Cap::at(parent.1), &soon);
+    started.map_err(not)?;
+
+    let time = Cap::<Sched>::at(copy.1);
+    let look = |root: &Root<'_, Noted<G>>| {
+        let mut spent = 0u64;
+        for n in [MANAGER, LOADER] {
+            let sched = root.cell(n).ok_or(Error::NoSlot)?.sched;
+            spent = spent.saturating_add(sched.consumed(&k)?.ran);
+        }
+        Ok::<Cut, Error>((time.consumed(&k)?.ran, spent))
+    };
+    let rest = |of: u64| {
+        let until = counter().saturating_add(milli.saturating_mul(of));
+        let _ = ipc::call(&k, nobody, &Message::empty(0), until);
+    };
+    let waits = |heard: &Result<Event, Error>| matches!(heard, Ok(Event::Called(m)) if m.badge == LOADED && m.label == WAITS);
+    let mut cuts = [(0, 0); CUTS];
+    let mut heard = root.next(None, soon());
+    for cut in &mut cuts {
+        if !waits(&heard) {
+            return Err(Error::BadAnswer(1));
+        }
+        // The reserves are whole again, and what was left is done.
+        rest(40);
+        let before = look(root)?;
+        heard = root.next(Some(&Message::empty(STAY)), soon());
+        // Less than a period: no more than one budget is owed for a call.
+        rest(10);
+        let after = look(root)?;
+        *cut = (
+            after.0.saturating_sub(before.0),
+            after.1.saturating_sub(before.1),
+        );
+    }
+    bench.loader.asker.end(&k, LOADED, &soon).map_err(not)?;
+    it.way.end(&k, LOADED, &soon).map_err(no_time)?;
+    // What it left of a cell of its own.
+    Asker(Cap::at(caller.1)).end(&k, 1, &soon).map_err(not)?;
+    for slot in [caller.0, parent.0, copy.0, nobody.slot().index()] {
+        // The copy of the time went with the time.
+        match own.delete(&k, slot) {
+            Ok(()) | Err(Error::Kernel(Status::EmptySlot)) => {}
+            Err(e) => return Err(e),
+        }
+        root.slots.give_back(slot);
+    }
+    Ok(cuts)
+}
+
+/// Whether what the reserves had is charged to who broke the calls off:
+/// the third of the calls for which they had the most against the third
+/// for which they had the least. What the caller runs itself is broken off
+/// as soon in all of them. So what it is charged more is what they had
+/// more, and about nothing where the kernel doesn't charge it (scheduler's
+/// note §27 has what was seen). The two have to be far enough apart, else
+/// there is nothing to judge.
+fn pays<G: Gate>(k: &Kernel<'_, G>, mut cuts: [Cut; CUTS]) -> bool {
+    for two in cuts.chunks(2) {
+        let line = Line::new().text("root cut");
+        let line = two
+            .iter()
+            .fold(line, |line, cut| line.hex(cut.0).hex(cut.1));
+        line.say(k.gate);
+    }
+    cuts.sort_unstable_by_key(|cut| cut.1);
+    let sum = |cuts: &mut dyn Iterator<Item = &Cut>| {
+        cuts.take(CUTS / 3).fold((0u64, 0u64), |sum, cut| {
+            (sum.0.saturating_add(cut.0), sum.1.saturating_add(cut.1))
+        })
+    };
+    let (least, most) = (sum(&mut cuts.iter()), sum(&mut cuts.iter().rev()));
+    let spent = most.1.saturating_sub(least.1);
+    let charged = most.0.saturating_sub(least.0);
+    let part = charged.saturating_mul(100).checked_div(spent).unwrap_or(0);
+    let line = Line::new()
+        .text("root cut pays")
+        .hex(part)
+        .text(" of 64 for");
+    line.hex(spent).text(" beside").hex(least.0).say(k.gate);
+    spent > least.0 / 4 && (85..220).contains(&part)
 }
 
 /// How many parts in 1000 of the next `counts` this core does not run

@@ -96,7 +96,7 @@ mod program {
         if let Some((manager, HOG)) = started.record.given(Given::Service) {
             hog(&k, Cap::at(manager));
         }
-        if let Some((loader, how @ (PESTER | PESTERS_ON | CUTS_OFF))) =
+        if let Some((loader, how @ (PESTER | PESTERS_ON | CUTS_OFF | CUTS_IN_TURN))) =
             started.record.given(Given::Service)
         {
             let mut services = started.record.all(Given::Service);
@@ -411,6 +411,9 @@ mod program {
     /// That too, and it breaks each call off soon after it was made, and
     /// waits for a while: all else that is done for it is not on its time.
     const CUTS_OFF: u64 = 12;
+    /// The same call by call, each when its parent lets it: in turn one
+    /// for which the loader does nothing and one that is long work.
+    const CUTS_IN_TURN: u64 = 13;
     /// How long it waits, in counts.
     const WAITS: u64 = 5_000_000;
     /// After so many calls that were cut short, and one of each kind
@@ -448,7 +451,8 @@ mod program {
         // however fast the processor is. The way there is less than half
         // of a call for which nothing is done.
         let mut quickest = u64::MAX;
-        if how == CUTS_OFF {
+        let cuts = how == CUTS_OFF || how == CUTS_IN_TURN;
+        if cuts {
             for _ in 0..16u32 {
                 let from = counter();
                 let _ = ipc::call(k, loader, &Message::empty(NONE), FOREVER);
@@ -467,9 +471,13 @@ mod program {
         };
         let mut ask = |label: u16, words: &[u64], caps: &[(SlotAddr, Transfer)]| {
             let say = Message { label, words, caps };
-            let until = match how {
-                CUTS_OFF => counter().saturating_add(after),
-                _ => FOREVER,
+            if how == CUTS_IN_TURN {
+                let _ = ipc::call(k, parent, &Message::empty(9), FOREVER);
+            }
+            let until = if cuts {
+                counter().saturating_add(after)
+            } else {
+                FOREVER
             };
             let answer = ipc::call(k, loader, &say, until);
             if how == CUTS_OFF {
@@ -502,6 +510,13 @@ mod program {
             if let Some((time, cell)) = other {
                 let change = Rights::READ.union(Rights::WRITE);
                 ask(RETIME, &[cell], &[(time, Transfer::Copy(change))]);
+                continue;
+            }
+            if how == CUTS_IN_TURN {
+                ask(NONE, &[], &[]);
+                ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0], &[]);
+                ask(NONE, &[], &[]);
+                ask(END, &[1], &[]);
                 continue;
             }
             ask(BEGIN, &[1, PARTS * BYTES, 2, 5, 14, 0], &[]);
