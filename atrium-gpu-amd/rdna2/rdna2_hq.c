@@ -646,8 +646,20 @@ static int
 hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	int err, tries;
+	u_int v;
 
 	if (q->gfx) {
+		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_CTX) != 0) {
+			/* The queue gets its VMID after the map: all in use. */
+			for (v = 1; v < 16; v++)
+				if ((sc->vmids_used & (1u << v)) != 0) {
+					rdna2_vm_again(sc, v);
+					(void)rdna2_hub_flush_vmid(sc, v);
+				}
+			device_printf(sc->dev, "ctx: the hub contexts of VMIDs "
+			    "%#x written again before the map\n",
+			    sc->vmids_used);
+		}
 		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
 			(void)rdna2_rlc_safe_mode(sc, true);
 		err = gq_program(sc, q);
@@ -2351,23 +2363,33 @@ rdna2_gq_ib_probe(struct rdna2_softc *sc, struct rdna2_hq *q)
 	const char *what;
 	uint32_t cfg, bases;
 	u_int s, v = q->vmid;
+	bool ok;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	if ((sc->gfxoff_test & RDNA2_GT_PROBE) == 0 || gq_landed(q, 50000))
+	if ((sc->gfxoff_test & RDNA2_GT_PROBE) == 0)
+		return;
+	/* The attach's first job that lands is the baseline for the stuck one. */
+	ok = gq_landed(q, 50000);
+	if (ok && sc->ibprobe_base)
 		return;
 	gc_w(sc, GRBM_GFX_CNTL, (v & 0xf) << 4);
 	cfg = gc_r(sc, SH_MEM_CONFIG);
 	bases = gc_r(sc, SH_MEM_BASES);
 	grbm_select(sc, 0, 0, 0, 0);
-	device_printf(sc->dev, "ibprobe: fence %u of %u; HQD RPTR %#x of %#x; "
+	device_printf(sc->dev, "ibprobe: %s: fence %u of %u; HQD RPTR %#x of %#x; "
 	    "CP_STAT %#x STALLED1 %#x STALLED3 %#x GRBM %#x; ME header %#x PFP "
-	    "header %#x; VMID %u SH_MEM %#x %#x\n", rdna2_hq_landed(q), q->seq,
+	    "header %#x; VMID %u SH_MEM %#x %#x\n", ok ? "baseline" : "stuck",
+	    rdna2_hq_landed(q), q->seq,
 	    gc_r(sc, CP_GFX_HQD_RPTR), q->wptr, gc_r(sc, CP_STAT),
 	    gc_r(sc, CP_STALLED_STAT1), gc_r(sc, 0x0f3c), gc_r(sc, GRBM_STATUS),
 	    gc_r(sc, CP_ME_HEADER_DUMP), gc_r(sc, CP_PFP_HEADER_DUMP), v, cfg,
 	    bases);
-	rdna2_hub_ctx_say(sc, 0, "stuck");
-	rdna2_hub_ctx_say(sc, v, "stuck");
+	rdna2_hub_ctx_say(sc, 0, ok ? "baseline" : "stuck");
+	rdna2_hub_ctx_say(sc, v, ok ? "baseline" : "stuck");
+	if (ok) {
+		sc->ibprobe_base = true;
+		return;
+	}
 	for (s = 0; s < nitems(name) + RDNA2_GT_STEPS; s++) {
 		what = s < nitems(name) ? name[s] : NULL;
 		switch (s) {

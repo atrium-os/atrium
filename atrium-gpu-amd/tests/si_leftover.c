@@ -5729,13 +5729,18 @@ static void
 wake_first(void)
 {
 	struct cl c;
-	int r;
+	const char *u = getenv("SI_MINT");	/* an account of its own */
+	int d, r;
 
 	K = &kinds[2];
 	nwg = 1;
-	r = cl_open(&c, fd, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ? 1000 +
-	    errno : cl_pass(&c, 1, 0x1ecc0000u, 1);
-	cl_close(&c);
+	d = u != NULL ? mint_uid(UID_T + 2300 + (uint32_t)atoi(u)) : fd;
+	r = d < 0 || cl_open(&c, d, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE) != 0 ?
+	    1000 + errno : cl_pass(&c, 1, 0x1ecc0000u, 1);
+	if (d >= 0)
+		cl_close(&c);
+	if (u != NULL && d >= 0)
+		close(d);
 	printf("wakefirst: error %d\n", r);
 	printf("RESULT: wakefirst: %d\n", r == EIO ? ETIMEDOUT : r);
 	check(r == 0 || r == EIO || r == ETIMEDOUT, "wakefirst ran", NULL);

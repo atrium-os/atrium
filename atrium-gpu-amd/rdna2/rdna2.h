@@ -364,6 +364,7 @@ struct rdna2_softc {
 	bool			kiq_mute;	/* TURN_TEST_KIQ: its doorbell skipped */
 	int			gfxoff_cg;	/* clock gating with it */
 	int			gfxoff_test;	/* RDNA2_GT_*, trial only */
+	bool			ibprobe_base;	/* a landed job's state was said */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
 	 * answered DisallowGfxOff, and from just before AllowGfxOff is sent
@@ -628,6 +629,7 @@ void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 #define RDNA2_GT_PROBE		0x8	/* a graphics ring not read is probed */
 #define RDNA2_GT_SAFE		0x10	/* a graphics queue changes in RLC safe mode */
 #define RDNA2_GT_OFF_UNMAPPED	0x20	/* no gating while none is mapped */
+#define RDNA2_GT_CTX		0x40	/* the VMID's context again before a map */
 #define RDNA2_GT_STEPS		4
 void	rdna2_gating_locked(struct rdna2_softc *sc, bool on);
 void	rdna2_hub_ctx_say(struct rdna2_softc *sc, u_int vmid, const char *when);
