@@ -286,6 +286,9 @@ the other holders of the WM socket are refused too.
   and what hangs from them grey, protected video black), `family` and
   `cover_alone` (a window's own picture), `sealed_memfd`, `Gate` (one at a
   time, at most 4 a second).
+- A scene under its window (limen.md §5.1, `under`) is judged as that window
+  (`judged_as`, 2026-12-30): in the picture where the window is, below it.
+  Grey over its place would cover the window's own menus.
 - **A window's own picture is composed alone** (the review's rule: a
   transparent full-screen window would otherwise be a picture of the
   whole screen). `fresco_compute::compose::alone` composes only the

@@ -1202,6 +1202,27 @@ fn a_scene_comes_with_a_private_channel_and_only_by_its_own_request() {
 }
 
 #[test]
+fn a_scene_goes_under_its_window_only_when_asked_for_so() {
+    let w = World::new();
+    w.shared.set_embed_check(Box::new(|app, role| !(app == "org.example.other" && role == "scene")));
+    assert_eq!(refused(w.parent(OTHER).request_scene_under(W_OTHER, 0)), refusal::NOT_EMBEDDABLE);
+    let mut app = w.parent(APP);
+    for under in [false, true] {
+        let embed = if under { app.request_scene_under(W_APP, 0) } else { app.request_scene(W_APP, 0) }.unwrap();
+        let (its, ch) = w.launched.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(its, embed);
+        assert_eq!(next_p(&mut app), ParentEvent::SceneWire { embed });
+        app.place(embed, RECT).unwrap();
+        let (mut child, _display) = Child::embedded_on(ch).unwrap();
+        child.ready(embed, W_VIEWER).unwrap();
+        assert_eq!(next_p(&mut app), ParentEvent::Attached { embed });
+        assert_eq!(w.fresco.binds().last().unwrap().2, if under { SlotKind::Under } else { SlotKind::Plain });
+        app.detach(embed).unwrap();
+        assert!(matches!(next_p(&mut app), ParentEvent::Detached { embed: its } if its == embed));
+    }
+}
+
+#[test]
 fn island_fetch_channels_are_private_to_the_signed_navigator_request() {
     use std::io::Read;
     let w = World::new();

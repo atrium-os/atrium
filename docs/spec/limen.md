@@ -602,7 +602,7 @@ This gives the guarantees with no new compositor machinery:
 
 - **No pixel readback.** The child's pixels are another window's, and no client can read
   another window.
-- **No drawing over the slot.** The parent draws only in its own window, which is below the
+- **No drawing over the slot**, but for a game's own scene (kind `under`, below). The parent draws only in its own window, which is below the
   child. A parent menu or popover over an embed has to be its own window, above both. Pergola's
   popups are separate windows for this reason.
 - **Input** follows from z-order: the slot is the topmost window under the pointer, so
@@ -626,6 +626,17 @@ The slot op takes a **kind**:
   focus ring's blue with a tag `system: <app id>` above it. One sheet per parent. It moves
   with the parent and can't be dragged on its own.
 
+- `under` (6, 2026-12-30): as `plain`, but right *below* the parent, whose other slots stay above
+  it. The child shows, and takes the pointer, where the parent's own pixels are transparent, so
+  the parent draws over it. limend binds it only for the role `scene` asked for by
+  `REQUEST_SCENE_UNDER` (ludus.md §9.50): the game describes that whole picture itself, so there
+  is nobody it could mislead about it. No role in the catalogue has this kind, limend refuses it
+  for every other role (`Role::slot_for`), and a slot can't have one under it. Nothing a person
+  must be able to trust may ever get this kind, since the parent draws over it. So a press in it
+  counts for no purpose that asks whether the window was seen (`FILL`, `IDENTITY`, `APPROVE`,
+  `PROMPT`), nor for `LINK`, and pictures of the screen or of the window treat it as a part of its
+  parent (screenshot.md): it shows, below the parent, where and only where the parent may be shown.
+
 Only limend may bind slots. The op has its own allowlist (`_limen`) instead of the whole
 window-management socket. `OP_WM_CREDENTIAL_SLOT` stays as the test stand-in until the general
 op lands.
@@ -647,7 +658,7 @@ renderer's, not frescod's, so windows are named by an **embed token** instead of
   `FRESCOD_SLOT_UIDS`, default `_limen`), `UNKNOWN_WINDOW` (2), or `INVALID` (3: the same window
   twice, a parent that is itself a slot, a child that hosts slots, a notification, a child
   already in another parent, a bad kind or rect).
-- `slot::kind::PLAIN` (0), `CREDENTIAL` (1), `ISLAND` (2) and `SHEET` (3). Only `CREDENTIAL` gets the visibility record,
+- `slot::kind::PLAIN` (0), `CREDENTIAL` (1), `ISLAND` (2), `SHEET` (3) and `UNDER` (6). Only `CREDENTIAL` gets the visibility record,
   `FILL` and the frame.
 - `WindowHints.embed_pending` keeps a window off screen (not composed, hit or focused, and not
   listed to the WM) until it is bound. A child of either kind goes off screen again when it is
@@ -777,7 +788,7 @@ focused.
 | channel | what stops it |
 |---|---|
 | pixel readback | each side is a separate window; no client reads another window's pixels |
-| drawing over the slot to mislead | the parent is below the child in z-order; for `credential` slots, frescod's visibility record and frame |
+| drawing over the slot to mislead | the parent is below the child in z-order (but for a game's own scene, `under`); for `credential` slots, frescod's visibility record and frame |
 | frame timing | limend relays role messages only, with no frame events. Role events such as `Time` are rate-limited |
 | GPU caches | per-window renderers in split mode (fresco-f4-split.md) |
 | audio | the child and its parent must both hold `audio`; the sound counts as the parent's ([lyra-v1.md](lyra-v1.md) §4) |

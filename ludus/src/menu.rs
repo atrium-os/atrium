@@ -1,10 +1,9 @@
 //! What a game has around its play: a title page, a pause, how loud it is
 //! and which keys do what (docs/spec/ludus.md §9.49).
 //!
-//! The menu is the game window's own 2D, beside the scene and never over it:
-//! a window cannot draw over the one the worker draws in, so the scene is
-//! made smaller while the menu is open. Nothing here talks to a window:
-//! [`Front`] is told what the player did and says what is to be seen.
+//! The menu is the game window's own 2D, over the scene, which goes on
+//! filling the window. Nothing here talks to a window: [`Front`] is told
+//! what the player did and says what is to be seen.
 
 use std::io;
 
@@ -25,6 +24,9 @@ pub const LOUDEST: u8 = 10;
 const SAVE: &str = "settings";
 /// The first byte of that save.
 const VERSION: u8 = 1;
+/// The save of how far the player came: a version, how many levels they may
+/// open, and which they played last.
+const REACHED: &str = "levels";
 
 const ESCAPE: u16 = 0x29;
 const ENTER: u16 = 0x28;
@@ -280,8 +282,10 @@ pub struct Page {
 enum Item {
     Go,
     Again,
+    Levels,
     Settings,
     Quit,
+    Level(usize),
     Loud,
     Controls,
     Action(usize),
@@ -292,6 +296,7 @@ enum Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sheet {
     Main,
+    Levels,
     Settings,
     Controls,
 }
@@ -303,6 +308,8 @@ pub enum Asked {
     Go,
     /// Everything back at the start, and play.
     Again,
+    /// Play this level, by its place among the game's.
+    Level(usize),
     Quit,
     /// How loud the game is has changed.
     Loud,
@@ -326,6 +333,13 @@ pub struct Front {
     waits: Option<usize>,
     /// Which way a pad's stick was pushed at the last look.
     pushed: Vec2,
+    /// What the game's levels are called, how many of them the player may
+    /// open, and which is open. How far they came is kept, unless they may
+    /// open all.
+    levels: Vec<String>,
+    reached: usize,
+    level: usize,
+    keeps: bool,
 }
 
 fn short(text: &str, most: usize) -> String {
@@ -357,6 +371,48 @@ impl Front {
             begun: false,
             waits: None,
             pushed: Vec2::ZERO,
+            levels: Vec::new(),
+            reached: 0,
+            level: 0,
+            keeps: false,
+        }
+    }
+
+    /// The game has levels called so. The player may open those they came
+    /// to, or `all`, which is for who makes the game. Which one to begin
+    /// with: the last they played, or with `all` the first.
+    pub fn levels(&mut self, titles: Vec<String>, all: bool) -> usize {
+        let count = titles.len();
+        (self.levels, self.keeps, self.reached, self.level) = (titles, !all, if all { count } else { 1 }, 0);
+        if all {
+            return 0;
+        }
+        match self.saves.as_ref().map(|saves| saves.read(REACHED)) {
+            // A game may have fewer levels than it had.
+            Some(Ok(Some(kept))) => match kept[..] {
+                [VERSION, reached, last] if last < reached => {
+                    self.reached = usize::from(reached).min(count);
+                    self.level = usize::from(last).min(self.reached.saturating_sub(1));
+                }
+                _ => eprintln!("ludus: how far the player came is not what was kept; the game begins with its first level"),
+            },
+            Some(Err(e)) => eprintln!("ludus: how far the player came: {e}; the game begins with its first level"),
+            Some(Ok(None)) | None => {}
+        }
+        self.level
+    }
+
+    /// Level `at` is open now.
+    pub fn opened(&mut self, at: usize) {
+        self.level = at;
+        self.reached = self.reached.max(at + 1);
+        let (Ok(reached), Ok(last)) = (u8::try_from(self.reached), u8::try_from(at)) else { return };
+        // A game of one level has nothing to say.
+        if self.keeps && self.levels.len() > 1 {
+            let kept = self.saves.as_ref().map_or(Ok(()), |saves| saves.write(REACHED, &[VERSION, reached, last]));
+            if let Err(e) = kept {
+                eprintln!("ludus: how far the player came is not kept: {e}");
+            }
         }
     }
 
@@ -392,8 +448,10 @@ impl Front {
         match sheet {
             Sheet::Main => {
                 let again = self.begun && self.actions.iter().any(|(button, _)| *button == Button::AGAIN);
-                [Some(Item::Go), again.then_some(Item::Again), Some(Item::Settings), Some(Item::Quit)].into_iter().flatten().collect()
+                let levels = (self.reached > 1).then_some(Item::Levels);
+                [Some(Item::Go), again.then_some(Item::Again), levels, Some(Item::Settings), Some(Item::Quit)].into_iter().flatten().collect()
             }
+            Sheet::Levels => (0..self.reached).map(Item::Level).chain([Item::Back]).collect(),
             Sheet::Settings => {
                 let controls = (!self.actions.is_empty()).then_some(Item::Controls);
                 [Some(Item::Loud), controls, Some(Item::Back)].into_iter().flatten().collect()
@@ -406,6 +464,8 @@ impl Front {
         let (name, value) = match item {
             Item::Go => (if self.begun { "Continue" } else { "Play" }, String::new()),
             Item::Again => ("Start again", String::new()),
+            Item::Levels => ("Levels", self.levels.get(self.level).cloned().unwrap_or_default()),
+            Item::Level(n) => (self.levels.get(n).map_or("", String::as_str), if n == self.level { "you are here".into() } else { String::new() }),
             Item::Settings => ("Settings", String::new()),
             Item::Quit => ("Quit", String::new()),
             Item::Loud => ("Volume", if self.choices.loud == 0 { "off".into() } else { self.choices.loud.to_string() }),
@@ -433,6 +493,7 @@ impl Front {
         let (title, about) = match sheet {
             Sheet::Main if self.begun => ("Paused".to_owned(), short(now, 80)),
             Sheet::Main => (self.title.clone(), self.about.clone()),
+            Sheet::Levels => ("Levels".to_owned(), String::new()),
             Sheet::Settings => ("Settings".to_owned(), String::new()),
             Sheet::Controls => ("Controls".to_owned(), String::new()),
         };
@@ -504,6 +565,11 @@ impl Front {
                 return Some(Asked::Again);
             }
             Item::Quit => return Some(Asked::Quit),
+            Item::Levels => self.open.push((Sheet::Levels, self.level)),
+            Item::Level(n) => {
+                self.go();
+                return Some(Asked::Level(n));
+            }
             Item::Settings => self.open.push((Sheet::Settings, 0)),
             Item::Controls => self.open.push((Sheet::Controls, 0)),
             // Round from the loudest to silence, for a mouse.
@@ -591,27 +657,18 @@ pub(crate) struct Layout {
     /// The first line's top, and how high each is.
     pub first: f32,
     pub high: f32,
-    /// Where the scene is, as x, y, width and height, if there is room.
-    pub scene: Option<[f32; 4]>,
 }
 
-/// How a page of `lines` lines and the scene share a window of `size`
-/// points. The scene keeps the shape it has when it is played, `shape`.
-pub(crate) fn layout(size: (f32, f32), shape: (f32, f32), lines: usize) -> Layout {
+/// How a page of `lines` lines stands in a window of `size` points, over
+/// the left of the scene.
+pub(crate) fn layout(size: (f32, f32), lines: usize) -> Layout {
     const HEAD: f32 = 116.0;
     const LINE: f32 = 40.0;
     const FOOT: f32 = 48.0;
-    const EDGE: f32 = 24.0;
-    // A page has at most MAX_ACTIONS + 2 lines.
+    // A page has at most a line for each of a game's levels, and one.
     let k = (size.1 / (HEAD + LINE * lines as f32 + FOOT)).min(1.0);
-    let page = (size.0 * 0.4).clamp(260.0, 420.0);
-    let room = (size.0 - page - EDGE, size.1 - 2.0 * EDGE);
-    let scene = (room.0 >= 200.0 && room.1 >= 100.0).then(|| {
-        let k = (room.0 / shape.0.max(1.0)).min(room.1 / shape.1.max(1.0));
-        let (w, h) = (shape.0 * k, shape.1 * k);
-        [page + (room.0 - w) / 2.0, (size.1 - h) / 2.0, w, h]
-    });
-    Layout { page: if scene.is_some() { page } else { size.0 }, size: k, first: HEAD * k, high: LINE * k, scene }
+    let page = (size.0 * 0.4).clamp(260.0, 420.0).min(size.0);
+    Layout { page, size: k, first: HEAD * k, high: LINE * k }
 }
 
 impl Layout {
@@ -681,6 +738,51 @@ mod tests {
         // Up from the first line is the last.
         front.press(UP);
         assert_eq!(front.press(Pressed::Pad(PadButton::South)), Some(Asked::Quit));
+    }
+
+    #[test]
+    fn levels_the_player_came_to_can_be_gone_back_to_in_the_next_play_too() {
+        let dir = dir("levels");
+        let titles = |count: usize| (1..=count).map(|n| format!("Isle {n}")).collect::<Vec<_>>();
+        let mut one = front(Some(Saves::at(&dir)));
+        assert_eq!(one.levels(titles(3), false), 0);
+        one.opened(0);
+        assert_eq!(names(&one), ["Play", "Settings", "Quit"], "there is nothing to choose yet");
+        one.go();
+        one.opened(1);
+        one.pause();
+        assert_eq!(names(&one), ["Continue", "Start again", "Levels", "Settings", "Quit"]);
+        assert_eq!(one.page("").unwrap().lines[2].value, "Isle 2");
+        one.press(DOWN);
+        one.press(DOWN);
+        one.press(CHOOSE);
+        let page = one.page("").unwrap();
+        assert_eq!((page.at, page.lines[1].value.as_str()), (1, "you are here"));
+        assert_eq!(names(&one), ["Isle 1", "Isle 2", "Back"]);
+        one.press(UP);
+        assert_eq!((one.press(CHOOSE), one.is_open()), (Some(Asked::Level(0)), false));
+        one.opened(0);
+
+        // The next play begins where they were last, with all they came to.
+        let mut two = front(Some(Saves::at(&dir)));
+        assert_eq!((two.levels(titles(3), false), two.reached), (0, 2));
+        two.opened(2);
+        assert_eq!(front(Some(Saves::at(&dir))).levels(titles(3), false), 2);
+        // Of a game that has fewer by now, the last there is.
+        let mut less = front(Some(Saves::at(&dir)));
+        assert_eq!((less.levels(titles(2), false), less.reached), (1, 2));
+        // Who makes the game may go to all, and leaves no trace.
+        let mut maker = front(Some(Saves::at(&dir)));
+        assert_eq!((maker.levels(titles(3), true), maker.reached), (0, 3));
+        maker.opened(1);
+        assert_eq!(front(Some(Saves::at(&dir))).levels(titles(3), false), 2);
+        // What was never kept so is not believed.
+        for none in [&[1u8, 3][..], &[2, 3, 0], &[1, 2, 2], &[1, 0, 0], &[]] {
+            Saves::at(&dir).write(REACHED, none).unwrap();
+            let mut front = front(Some(Saves::at(&dir)));
+            assert_eq!((front.levels(titles(3), false), front.reached), (0, 1), "{none:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -801,24 +903,18 @@ mod tests {
     }
 
     #[test]
-    fn a_page_fits_any_window_and_the_scene_beside_it_keeps_its_shape() {
+    fn a_page_fits_any_window() {
         for size in [(320.0, 180.0), (512.0, 326.0), (800.0, 600.0), (1312.0, 776.0), (4096.0, 500.0)] {
             for lines in [3, MAX_ACTIONS + 2] {
-                let at = layout(size, (1280.0, 720.0), lines);
+                let at = layout(size, lines);
                 assert!(at.first + at.high * lines as f32 <= size.1, "{size:?} {lines}");
                 assert!(at.page <= size.0);
-                if let Some([x, y, w, h]) = at.scene {
-                    assert!(x >= at.page && y >= 0.0 && x + w <= size.0 && y + h <= size.1, "{size:?}");
-                    assert!((w / h - 16.0 / 9.0).abs() < 1e-3);
-                }
                 let middle = |n: usize| Vec2::new(30.0, at.first + at.high * (n as f32 + 0.5));
                 assert_eq!(at.line_at(middle(lines - 1), lines), Some(lines - 1));
                 assert_eq!((at.line_at(middle(lines), lines), at.line_at(Vec2::new(-1.0, at.first + 1.0), lines)), (None, None));
                 assert_eq!(at.line_at(Vec2::new(30.0, at.first - 1.0), lines), None);
             }
         }
-        assert!(layout((320.0, 180.0), (1280.0, 720.0), 3).scene.is_none());
-        assert!(layout((1312.0, 776.0), (1280.0, 720.0), 3).scene.is_some());
     }
 
     #[test]

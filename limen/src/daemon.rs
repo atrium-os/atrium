@@ -238,13 +238,15 @@ struct Embed {
     /// whether the picker has answered (it answers once).
     contact: Option<crate::contacts::ToChild>,
     contact_done: bool,
+    /// Where it goes ([`catalogue::Role::slot_for`]).
+    slot: SlotKind,
     to_child: Rate,
     to_parent: Rate,
 }
 
 impl Embed {
     fn slot_kind(&self) -> SlotKind {
-        if self.smime_picker.is_some() { SlotKind::SmimePicker } else { self.role.slot }
+        self.slot
     }
 }
 
@@ -598,7 +600,11 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, uid: u32, opc: u16, payload: &[u8]
             }
             op::REQUEST_SCENE => {
                 let (window, z) = de(payload)?;
-                request(shared, conn, uid, proto::Request { role: "scene".into(), window, z }, Via::Scene)
+                request(shared, conn, uid, proto::Request { role: "scene".into(), window, z }, Via::Scene { under: false })
+            }
+            op::REQUEST_SCENE_UNDER => {
+                let (window, z) = de(payload)?;
+                request(shared, conn, uid, proto::Request { role: "scene".into(), window, z }, Via::Scene { under: true })
             }
             op::PLACE => {
                 let p: proto::Place = de(payload)?;
@@ -694,8 +700,8 @@ enum Via {
     Plain,
     /// `REQUEST_ISLAND` or `REQUEST_PAGE_ISLAND`.
     Island(Island),
-    /// `REQUEST_SCENE`.
-    Scene,
+    /// `REQUEST_SCENE` or `REQUEST_SCENE_UNDER`.
+    Scene { under: bool },
     /// `REQUEST_APP_SETTINGS`: the app and persona Curia named.
     Pane { app: String, persona: String },
     /// `REQUEST_PLUGIN`: the plugin the parent named.
@@ -737,7 +743,8 @@ fn plausible_workspace(w: &str) -> bool {
 }
 
 fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, via: Via) -> Result<Reply, Reply> {
-    let with_wire = matches!(via, Via::Scene);
+    let with_wire = matches!(via, Via::Scene { .. });
+    let under = matches!(via, Via::Scene { under: true });
     let island = match via { Via::Island(i) => Some(i), _ => None };
     let (plugin, workspace) = match &via { Via::Plugin { app, workspace } => (Some(app.clone()), workspace.clone()), _ => (None, None) };
     let pane = match via { Via::Pane { app, persona } => Some((app, persona)), _ => None };
@@ -757,6 +764,7 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
         identity
     };
     let Some(role) = catalogue::role(&req.role) else { return refuse(refusal::UNKNOWN_ROLE) };
+    let Some(slot) = role.slot_for(under) else { return refuse(refusal::MALFORMED) };
     let smime_scope = if matches!(role.name, "smime-provision" | "smime-legacy-read") {
         let valid = shared.smime_mail.lock().unwrap().as_ref().and_then(|resolve| resolve(uid));
         if app != "org.atrium.mail" || valid.is_none() {
@@ -960,7 +968,7 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
     let e = Embed {
         role, parent: conn, parent_uid: uid, parent_window: req.window, z: req.z, child, child_uid, spawned, audio_ticket: None,
         child_window: None, rect: None, visible: true, bound: false, binding_generation: 0, island: with_fetch.then(Default::default), media_ready: false, attached: false, pip: false,
-        legacy_selection_sent: false, new_folder: NewFolder::No, smime_scope, smime_picker: None, plugin: plugin.clone(), contact: None, contact_done: false,
+        legacy_selection_sent: false, new_folder: NewFolder::No, smime_scope, smime_picker: None, plugin: plugin.clone(), contact: None, contact_done: false, slot,
         to_child: Rate::default(), to_parent: Rate::default(),
     };
     st.to_child(&e, ChildEvent::Attach { embed, role: role.name.into(), parent_app: app, parent_uid: uid });
@@ -1112,7 +1120,7 @@ fn request_smime_picker(shared: &Arc<Shared>, conn: ConnId, uid: u32, sheet: Emb
         bound: false, binding_generation: 0, island: None, media_ready: false, attached: false, pip: false,
         legacy_selection_sent: false, new_folder: NewFolder::No, smime_scope: None,
         smime_picker: Some(SmimePicker { sheet, opened: false, delivered: false, finished: false }), plugin: None,
-        contact: None, contact_done: false,
+        contact: None, contact_done: false, slot: SlotKind::SmimePicker,
         to_child: Rate::default(), to_parent: Rate::default(),
     };
     st.to_child(&e, ChildEvent::Attach { embed, role: "picker".into(), parent_app: catalogue::ARCA.into(), parent_uid: uid });

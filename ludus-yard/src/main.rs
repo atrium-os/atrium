@@ -177,7 +177,7 @@ fn open_window(text: &str) -> Result<Window, String> {
     let number = |s: &str, most: u16| s.parse::<u16>().ok().filter(|n| *n <= most).ok_or("window: bad number".to_string());
     let scene = (number(w, 4096)?.into(), number(h, 4096)?.into());
     let at = (number(x, 16_384)?.into(), number(y, 16_384)?.into());
-    Window::open(&Opening { title: "Ludus yard", scene, line: true, at: Some(at) })
+    Window::open(&Opening { title: "Ludus yard", scene, over: false, at: Some(at) })
 }
 
 /// The clicks answered in one look; more in a frame are no person's.
@@ -398,6 +398,8 @@ fn run() -> Result<(), String> {
                     window: window.token(),
                     assets: Some(&bundle.join("assets")),
                     extent: window.scene(),
+                    under: false,
+                    z: 0,
                     scene_limit: 64 << 20,
                 },
             )

@@ -5,6 +5,9 @@
 pub enum SlotKind {
     /// Pinned and clipped to the parent.
     Plain,
+    /// As `Plain`, right below the parent: a scene asked for by
+    /// `REQUEST_SCENE_UNDER`.
+    Under,
     /// Pinned, plus the visibility record, `FILL` presses and the frame
     /// (arca-autofill.md §4).
     Credential,
@@ -150,6 +153,20 @@ pub fn role(name: &str) -> Option<&'static Role> {
     ROLES.iter().find(|r| r.name == name)
 }
 
+impl Role {
+    /// The slot it gets, below the parent's window if `under`. The parent
+    /// draws over what is below it, so nothing a person must be able to
+    /// trust may be there: only a game's own scene goes under, and `None`
+    /// is every other role's answer.
+    pub fn slot_for(&self, under: bool) -> Option<SlotKind> {
+        match (under, self.name) {
+            (false, _) => Some(self.slot),
+            (true, "scene") => Some(SlotKind::Under),
+            (true, _) => None,
+        }
+    }
+}
+
 /// Limits (limen.md §7).
 pub const MAX_EMBEDS_PER_PARENT: usize = 16;
 /// Plugins listed to a parent (`LIST_PLUGINS`).
@@ -177,5 +194,14 @@ mod tests {
     fn portcullisd_knows_every_pinned_role() {
         let pinned: Vec<&str> = super::ROLES.iter().filter(|r| matches!(r.provider, super::Provider::Pinned(_))).map(|r| r.name).collect();
         assert_eq!(pinned, portcullis_ipc::PINNED_ROLES);
+    }
+
+    #[test]
+    fn nothing_but_a_games_scene_goes_under_its_parent() {
+        for role in super::ROLES {
+            assert_eq!(role.slot_for(false), Some(role.slot));
+            let scene = matches!(role.provider, super::Provider::Worker(super::LUDUS_WORKER));
+            assert_eq!(role.slot_for(true), scene.then_some(super::SlotKind::Under), "{}", role.name);
+        }
     }
 }

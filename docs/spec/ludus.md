@@ -403,6 +403,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 | M7 | A small complete game (§9.47): Lamplighter, a walking figure on a made level, with sound, a clock and a goal | A test plays it from its first lantern to its gate with the player's own buttons; its level opens in the editor; it runs in its jail on a guest |
 | M8 | Around the play (§9.49): a title page, a pause, volume and keys of the player's choosing, for any game | Tests drive the menu with keys, a pad and a mouse; choices are kept; in a guest Lamplighter is begun, paused and ended from its menu |
+| M9 | More of Lamplighter: text and menus over the scene (§9.50), then levels one after another, changed while the game runs (§9.51) | In a guest the title page and the pause stand over the scene at its full size; a play goes from one level to the next in one window, without a black frame or a click |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -4259,7 +4260,7 @@ lights cast no shadow. The iron of a lit lantern is so near its light that it is
 Shankar's choice, 2026-12-30: "Any game gets a title screen, pause, volume and key choices, tried out in
 Lamplighter."
 
-**Where it is drawn.** A window cannot draw over the scene bound into it (limen.md §5.1). A pop-up window
+**Where it is drawn** (changed by §9.50: the menu now stands over the scene). A window cannot draw over the scene bound into it (limen.md §5.1). A pop-up window
 could stand over it, but one opens only from the window that has the keys, and in a game the scene may
 have them; it also goes when the keys do. So the menu is a page at the left of the game's own window, and
 the scene is made smaller and stands beside it, in the shape it is played in (`menu::layout`). Where there
@@ -4298,6 +4299,96 @@ and 18 of 18, at 02844731c.
 
 **Left out.** Full screen and the window's size are the window manager's. No choice of picture quality, no
 page of the game's own, no second key for one action, and the names of keys are those of a US keyboard.
+
+### 9.50 M9, step 1: text and menus over the scene
+
+Shankar, 2026-12-30, of §9.49's smaller scene beside the menu: "many games draw menus over their 3d
+scenes", and to a layer a game may put over its own scene and nothing else: "yes, do it this way".
+
+**The scene goes below the window.** No second window is needed for that layer. limend binds a scene asked
+for by `REQUEST_SCENE_UNDER` with the slot kind `UNDER` (limen.md §5.1): placed, sized and clipped as any
+slot, and right below the game's window where every other slot is right above. The window is transparent
+where the game draws nothing, so there the scene shows and takes the pointer, as frescod does for any
+window; where a menu or a word is, the window does. A press gives the keys to what it lands on, so after
+one in the open part of the scene they go to the scene, and the game hears them over the scene's channel
+like every other input. That is meant: giving them back to the window would cut the game off from them.
+
+**Who may.** Only the role `scene` has the op, so only a game whose manifest embeds one. What such a game
+covers is a picture it describes in full itself; a sign-in, a payment, a picker or a web page is still
+right above whatever embeds it, and no window can be bound under a slot. Artifex's Level view and the yard
+ask as before and have the scene above.
+
+**What it can not be used for.** A press in the scene counts for nothing that asks whether a person saw
+what they pressed: frescod never takes a window under its parent for seen. The game's own window is not
+covered by the scene below it, so a press on the game's menu is as good as in any app.
+
+**Pictures.** A screenshot of the window or the screen has the scene with the menu over it, wherever the
+game's window itself may be shown. A slot above its parent stays grey in a picture, as before, since it is
+another program's; so does the scene of a view that has it above, the yard's and Artifex's.
+
+**In the engine.** `play` asks so for every game. The scene fills the window; the game's line is bright
+over dark letters at its top; the menu's page is a dark veil over the left of the scene and a lighter one
+over the rest, and the scene keeps its size. Until the first picture is on show the window is black, not a
+hole. `Settings`, `Menu` and `Headline` are what they were, so no game changes.
+
+**Costs.** The compositor blends the window over the scene in every frame the scene draws, and a scene
+under a window is never put on the screen without the compositor. Neither is measured on a real GPU.
+
+### 9.51 M9, step 2: levels one after another
+
+**In a project.** `level.toml` is the first level. Further ones are `levels/NAME.toml`, played in the
+order of their names (`2-marsh`, `3-mountain`): 1 to 32 of a-z, 0-9 and `-`, at most 31 of them. Each is a
+level as before and names its files from the project's folder. `cargo atrium` cooks them together, to
+`assets/level` and `assets/level/more/NAME`; if one is refused, none is replaced. A level's value `title` is
+what the player reads; without it, "Level" and its number.
+
+**In a game.** `play` calls the game's rules for each level it opens, so rules that make a level this game
+need no change. The resource `Levels` says which is open and asks for another: `go(n)`, `after()`,
+`carry(…)` for what the next one is given (a score, what the player holds). A game with a menu has
+"Levels" in it as soon as the player has come to a second one; which they came to and where they were last
+is kept in the saves. Every level's index is read when the game starts, so a bundle with a broken one says
+so then.
+
+**The change.** The game goes on as it is while the next level gets ready beside it: a scene worker of its
+own over a limend connection of its own, its models, its rules, its first 30 frames. Its scene is bound
+right below the last one's place in the order and is uncovered when its first picture has settled; then the
+last level is let go and its worker ends. No frame is black, and the window, the keys and the sound device
+stay. For that moment two workers hold a scene each, so a game's two largest neighbours must fit its memory
+together. Nothing held is taken along: a key counts in the next level once it is pressed anew. If the next
+level does not open, the player reads so for six seconds and goes on in the one they are in; the reason is
+on the game's output, and for five seconds `go` asks for none.
+
+**The editor.** Artifex's Level view shows one level of the project; the arrows beside its name go to the
+one before and after. Its text, its picture, undo and Save are that level's file. A running game tells which
+level it plays (`Tell::Game { level }`), and the picture follows it, and gives it values, only while that is
+the one on show. A game started by an editor has every level in its menu.
+
+**Lamplighter** has three. The marsh is crossed on rotten planks: one that is trodden on holds 0.8 s, sinks,
+and is back after 2.5 s (values `holds`, `gone`); whoever goes under there gets up on firm ground, never on
+a plank. The mountain, by moonlight, has the boulders on a longer slope and planks high over the water.
+Where the boulders come is the value `lane` instead of being worked out from two pieces of the first level.
+Home, the jump goes on to the next island, and from the last back to the first. Each island keeps its own
+best time.
+
+**Checks** (`ludus-m2-check.sh`). The pilot plays all three to the gate, in 40, 35 and 43 seconds of game
+time; a plank gives way under who stands on it and comes back; `Levels`, the menu and what it keeps, cooking
+all or none, and the editor on a further level have tests of their own. In the guest gate
+(`ludus-near-the-gate.py` sets the first level's lamplighter and lanterns before its gate) the up arrow
+comes home and the jump goes on: the next level has another worker and the last one's is gone, the picture
+is another, and the figure walks there while the up arrow is held, though the last scene had been pressed
+and had the keys when it went.
+
+**A press between two steps.** The first run in a guest showed the jump at the gate do nothing: the key went
+down and up between two of its slow frames, and a system that asks `Input::held` never met it. A button that
+is pressed is now held for at least one simulation step, unless the player's keys are let go meanwhile.
+
+Checked 2026-12-30 for §9.50 and §9.51 together: the host gates 43 of 43 (`ludus-m2-check.sh`) and 33 of 33
+(`ludus-m1-check.sh`) at d92376b6b, and a guest in the cloud (an emulated processor, no real GPU) 63 and 19
+of 19 at 960c3107b. There the next level was on the screen, and the last one's worker gone, 15 seconds after
+the jump.
+
+**Left out.** No picture between two levels but the last one's own; a game that wants one draws it as text.
+Artifex starts a game at its first level and not at the one on show, and makes no new level file by itself.
 
 ## 10. Where it will not work
 
