@@ -280,6 +280,10 @@ gfx_pg(struct rdna2_softc *sc, bool on)
 	if (err != 0)
 		device_printf(sc->dev, "gfxoff: RLC power gating %s failed "
 		    "(%d)\n", on ? "on" : "off", err);
+	else if (on)
+		sc->pg_ons++;
+	else
+		sc->pg_offs++;
 	return (err);
 }
 

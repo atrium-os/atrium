@@ -360,6 +360,7 @@ struct rdna2_softc {
 	bool			gfxoff_on;
 	bool			gfx_lost;	/* a ping failed: no GC again */
 	u_int			pings, ping_max_us;	/* wake_ping: landed */
+	u_int			pg_ons, pg_offs;	/* hq_try 256: done */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's

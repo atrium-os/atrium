@@ -1060,6 +1060,14 @@ rdna2_attach(device_t dev)
 	    "the slowest of them");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_ons", CTLFLAG_RD, &sc->pg_ons, 0,
+	    "times RLC power gating was set before AllowGfxOff (hq_try 256)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_offs", CTLFLAG_RD, &sc->pg_offs, 0,
+	    "times it was cleared after a wake (hq_try 256)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
 	{
