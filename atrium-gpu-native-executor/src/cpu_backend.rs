@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use atrium_gpu_native_proto::{
     BlendMode, BufferUse, DrawDesc, GpuParts, GpuTimestampInfo, PassDesc, PipelineCreateDesc,
-    ReadbackMode, ShaderManifest, ShaderTarget, ShareFormat, ShareTarget, CAP_CPU_BACKEND,
-    CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, JOINTS_BLOCK, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE,
-    OWN_BYTES, ROW_BYTES, TEXTURE_GROUP_LEN,
+    ReadbackMode, ShaderManifest, ShaderTarget, ShareFormat, ShareTarget, TargetBudget,
+    CAP_CPU_BACKEND, CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
+    JOINTS_BLOCK, MAX_FRAME_CONSTANTS, MAX_LIGHT_TABLE, OWN_BYTES, ROW_BYTES, TEXTURE_GROUP_LEN,
 };
 use atrium_rdna4_cmd::descriptors::gfx10_htile_bytes;
 use atrium_rdna4_cmd::graphics::{ColorAttachment, ColorFormat, DepthHtile, DepthStencilFormat};
@@ -28,9 +28,9 @@ use crate::pm4::{
     PsUserSgprInputs, SubpassKind, SubpassPm4Spec, VsUserSgprInputs,
 };
 use crate::{
-    clear_shown_word, push_sample, sandbox, shown_byte, summarize_percentiles, Backend,
-    BackendError, BackendResult, Kept, ReadbackStripe, ResolvedPipeline, ShareExport,
-    TimingSnapshot,
+    clear_shown_word, load_env_target_budget, push_sample, sandbox, shown_byte,
+    summarize_percentiles, Backend, BackendError, BackendResult, Kept, ReadbackStripe,
+    ResolvedPipeline, ShareExport, TimingSnapshot,
 };
 
 // Synthetic valid aligned GPU VAs for live RenderPassBuilder PM4 emission in CPU mode.
@@ -274,6 +274,9 @@ pub struct CpuBackend {
     target: ShaderTarget,
     width: u32,
     height: u32,
+    render_width: u32,
+    render_height: u32,
+    target_budget: TargetBudget,
     colour: Vec<[f32; 4]>,
     shown: Vec<[u8; 4]>,
     visibility: Vec<[u32; 2]>,
@@ -302,6 +305,9 @@ impl CpuBackend {
             target,
             width: 0,
             height: 0,
+            render_width: 0,
+            render_height: 0,
+            target_budget: load_env_target_budget(),
             colour: Vec::new(),
             shown: Vec::new(),
             visibility: Vec::new(),
@@ -326,6 +332,16 @@ impl CpuBackend {
             last_scene_us: None,
             last_pm4_dwords: 0,
         }
+    }
+
+    /// Override the active target budget (used by host tests without mutating process env).
+    pub fn set_target_budget(&mut self, budget: TargetBudget) {
+        self.target_budget = budget;
+    }
+
+    /// Active dynamic render extent `(render_width, render_height)`.
+    pub fn render_extent(&self) -> (u32, u32) {
+        (self.render_width, self.render_height)
     }
 
     /// Number of PM4 dwords emitted by the most recent sub-pass (for diagnostic/test checks).
@@ -516,6 +532,7 @@ impl CpuBackend {
             rings_va: SYNTH_RINGS_VA,
             width: side,
             height: side,
+            viewport: None,
             color_attachments: Vec::new(),
             depth_stencil: Some(d32_depth_attachment(SYNTH_DEPTH_VA, side, side)),
             depth_htile: htile.map(|(va, _)| DepthHtile {
@@ -623,6 +640,8 @@ impl CpuBackend {
     fn execute_scene_pass(&mut self, pass: &PassDesc) -> BackendResult<()> {
         let w = self.width;
         let h = self.height;
+        let rw = self.render_width.clamp(1, w);
+        let rh = self.render_height.clamp(1, h);
         let kept = Kept::for_mode(self.readback, pass.show.is_some());
 
         let colour_pitch = ColorFormat::Rgba32F
@@ -678,6 +697,7 @@ impl CpuBackend {
                 rings_va: SYNTH_RINGS_VA,
                 width: w,
                 height: h,
+                viewport: Some((rw, rh)),
                 color_attachments: Vec::new(),
                 depth_stencil: Some(d32_depth_attachment(SYNTH_DEPTH_VA, w, h)),
                 depth_htile: htile.map(|(va, _)| DepthHtile {
@@ -762,6 +782,7 @@ impl CpuBackend {
             rings_va: SYNTH_RINGS_VA,
             width: w,
             height: h,
+            viewport: Some((rw, rh)),
             color_attachments: scene_color_attachments(
                 kept,
                 w,
@@ -825,6 +846,7 @@ impl CpuBackend {
                 rings_va: SYNTH_RINGS_VA,
                 width: w,
                 height: h,
+                viewport: None,
                 color_attachments: vec![show_att],
                 depth_stencil: None,
                 depth_htile: None,
@@ -840,8 +862,22 @@ impl CpuBackend {
                 push_sample(&mut self.cpu_parts[2], copy_us);
                 push_sample(&mut self.gpu_parts[3], copy_us);
             }
-        } else if self.timing_enabled {
-            push_sample(&mut self.cpu_parts[2], 0);
+        } else {
+            if (rw < w || rh < h) && (kept == Kept::All || kept == Kept::Shown) {
+                // Reverse-order in-place upscale from [0..rw, 0..rh] into [0..w, 0..h]
+                // with zero allocation: since rw <= w and rh <= h, src_x <= x and src_y <= y.
+                let stride = w as usize;
+                for y in (0..h as usize).rev() {
+                    let src_y = (y * (rh as usize)) / (h as usize);
+                    for x in (0..w as usize).rev() {
+                        let src_x = (x * (rw as usize)) / (w as usize);
+                        self.shown[y * stride + x] = self.shown[src_y * stride + src_x];
+                    }
+                }
+            }
+            if self.timing_enabled {
+                push_sample(&mut self.cpu_parts[2], 0);
+            }
         }
 
         Ok(())
@@ -880,6 +916,8 @@ impl CpuBackend {
         let tri_count = (draw.index_count / 3) as usize;
         let w = self.width;
         let h = self.height;
+        let rw = self.render_width.clamp(1, w);
+        let rh = self.render_height.clamp(1, h);
 
         // Collect writes into a local copy? Better: take depth vec temporarily so `self` is borrowable for texture sampling!
         let mut depth_buf = std::mem::take(&mut self.depth);
@@ -897,7 +935,7 @@ impl CpuBackend {
                 let v2 = eval_scene_vertex(&desc, &vb.data, i2, row, joints_data, &pc);
 
                 for [cv0, cv1, cv2] in clip_triangle([v0, v1, v2]) {
-                    let Some(setup) = TriSetup::new(cv0, cv1, cv2, w, h) else {
+                    let Some(setup) = TriSetup::new(cv0, cv1, cv2, rw, rh) else {
                         continue;
                     };
                     for py in setup.min_y..setup.max_y {
@@ -972,6 +1010,8 @@ impl CpuBackend {
 
         let w = self.width;
         let h = self.height;
+        let rw = self.render_width.clamp(1, w);
+        let rh = self.render_height.clamp(1, h);
         let tri_count = (draw.index_count / 3) as usize;
         let (first_inst, inst_count) = draw.rows.map_or((0u32, 1u32), |r| (r.first, r.count));
 
@@ -1032,7 +1072,7 @@ impl CpuBackend {
                 };
 
                 for [cv0, cv1, cv2] in clip_triangle([v0, v1, v2]) {
-                    let Some(setup) = TriSetup::new(cv0, cv1, cv2, w, h) else {
+                    let Some(setup) = TriSetup::new(cv0, cv1, cv2, rw, rh) else {
                         continue;
                     };
                     for py in setup.min_y..setup.max_y {
@@ -1659,6 +1699,9 @@ impl CpuBackend {
             .ok_or_else(|| BackendError::invalid("unknown show index buffer"))?;
         let w = self.width;
         let h = self.height;
+        let rw = self.render_width.clamp(1, w);
+        let rh = self.render_height.clamp(1, h);
+        let scaled = rw < w || rh < h;
         let tri_count = (draw.index_count / 3) as usize;
 
         for t in 0..tri_count {
@@ -1678,13 +1721,38 @@ impl CpuBackend {
                         let Some(sample) = setup.eval_pixel(px, py) else {
                             continue;
                         };
-                        let tx = (sample.st[0].clamp(0.0, 1.0) * w as f32)
-                            .floor()
-                            .clamp(0.0, (w - 1) as f32) as usize;
-                        let ty = (sample.st[1].clamp(0.0, 1.0) * h as f32)
-                            .floor()
-                            .clamp(0.0, (h - 1) as f32) as usize;
-                        let c = self.colour[ty * (w as usize) + tx];
+                        let c = if !scaled {
+                            let tx = (sample.st[0].clamp(0.0, 1.0) * w as f32)
+                                .floor()
+                                .clamp(0.0, (w - 1) as f32) as usize;
+                            let ty = (sample.st[1].clamp(0.0, 1.0) * h as f32)
+                                .floor()
+                                .clamp(0.0, (h - 1) as f32) as usize;
+                            self.colour[ty * (w as usize) + tx]
+                        } else {
+                            let u = (sample.st[0].clamp(0.0, 1.0) * (rw as f32) - 0.5)
+                                .clamp(0.0, (rw - 1) as f32);
+                            let v = (sample.st[1].clamp(0.0, 1.0) * (rh as f32) - 0.5)
+                                .clamp(0.0, (rh - 1) as f32);
+                            let x0 = u.floor() as usize;
+                            let y0 = v.floor() as usize;
+                            let x1 = (x0 + 1).min((rw - 1) as usize);
+                            let y1 = (y0 + 1).min((rh - 1) as usize);
+                            let fx = u - (x0 as f32);
+                            let fy = v - (y0 as f32);
+                            let stride = w as usize;
+                            let c00 = self.colour[y0 * stride + x0];
+                            let c10 = self.colour[y0 * stride + x1];
+                            let c01 = self.colour[y1 * stride + x0];
+                            let c11 = self.colour[y1 * stride + x1];
+                            let mut out = [0.0f32; 4];
+                            for ch in 0..4 {
+                                let top = c00[ch] + (c10[ch] - c00[ch]) * fx;
+                                let bot = c01[ch] + (c11[ch] - c01[ch]) * fx;
+                                out[ch] = top + (bot - top) * fy;
+                            }
+                            out
+                        };
                         let idx = (py as usize) * (w as usize) + (px as usize);
                         self.shown[idx] = [shown_byte(c[0]), shown_byte(c[1]), shown_byte(c[2]), 255];
                     }
@@ -1774,13 +1842,18 @@ impl CpuBackend {
                 }
             }
         } else {
+            let rw = self.render_width.clamp(1, self.width) as usize;
+            let rh = self.render_height.clamp(1, self.height) as usize;
+            let h = self.height as usize;
             for y in sr..end_row {
-                let row_base = y
+                let sy = if rh < h { (y * rh) / h } else { y };
+                let row_base = sy
                     .checked_mul(w)
                     .ok_or_else(|| BackendError::invalid("colour row offset overflow"))?;
                 for x in 0..w {
+                    let sx = if rw < w { (x * rw) / w } else { x };
                     let idx = row_base
-                        .checked_add(x)
+                        .checked_add(sx)
                         .ok_or_else(|| BackendError::invalid("colour pixel index overflow"))?;
                     let c = *self
                         .colour
@@ -1808,7 +1881,7 @@ impl Backend for CpuBackend {
     }
 
     fn caps_flags(&self, transport_supports_fdpass: bool) -> u32 {
-        let mut flags = CAP_SHOW | CAP_TIMESTAMPS | CAP_CPU_BACKEND;
+        let mut flags = CAP_SHOW | CAP_TIMESTAMPS | CAP_CPU_BACKEND | CAP_DYNAMIC_RENDER_SCALE;
         if transport_supports_fdpass {
             flags |= CAP_EXPORT_SHARE;
         }
@@ -1829,10 +1902,35 @@ impl Backend for CpuBackend {
             .ok_or_else(|| BackendError::invalid("surface pixel count overflow"))?;
         self.width = width;
         self.height = height;
+        self.render_width = width;
+        self.render_height = height;
         self.colour = vec![[0.0; 4]; n];
         self.shown = vec![[0, 0, 0, 255]; n];
         self.visibility = vec![[0, 0]; n];
         self.depth = vec![0.0; n];
+        Ok(())
+    }
+
+    fn get_target_budget(&self) -> TargetBudget {
+        self.target_budget
+    }
+
+    fn set_render_scale(&mut self, render_width: u32, render_height: u32) -> BackendResult<()> {
+        if self.width == 0 || self.height == 0 {
+            return Err(BackendError::invalid("surface not initialized"));
+        }
+        if render_width == 0
+            || render_width > self.width
+            || render_height == 0
+            || render_height > self.height
+        {
+            return Err(BackendError::invalid(
+                "set_render_scale extent must be in 1..=surface extent",
+            ));
+        }
+        // Zero reallocation: reuse pre-allocated surface buffers with updated viewport.
+        self.render_width = render_width;
+        self.render_height = render_height;
         Ok(())
     }
 

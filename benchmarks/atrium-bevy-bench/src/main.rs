@@ -1,9 +1,10 @@
 //! `atrium-bevy-bench` — cross-platform Bevy 3D heavy benchmark & vertical slice.
 //!
-//! Runs on Linux/macOS/Windows today via `--features desktop` (stock Bevy `wgpu`
-//! renderer, windowed or `--headless` offscreen) and compiles renderer-free
-//! via `--no-default-features --features atrium-core` (`bevy/3d_api` only) for
-//! FreeBSD cross-builds and the upcoming `bevy_atrium` (`fresco-3d`) plugin.
+//! Runs on Linux/macOS/Windows via `--features desktop` (stock Bevy `wgpu`
+//! renderer, windowed or `--headless` offscreen), natively on Atrium via
+//! `--no-default-features --features atrium-native` (`bevy-atrium` → `fresco-3d`
+//! → `ludus-render` → `atrium-gpu-native-executor`), or renderer-free via
+//! `--no-default-features --features atrium-core` (`bevy/3d_api` only).
 
 mod camera;
 mod config;
@@ -32,6 +33,22 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    #[cfg(not(feature = "desktop"))]
+    {
+        if cfg.gltf_path.is_some() {
+            eprintln!(
+                "atrium-bevy-bench: --gltf is only supported with --features desktop (not available in atrium-native/atrium-core builds)"
+            );
+            return ExitCode::from(2);
+        }
+        if cfg.mode == crate::config::CameraMode::Interactive {
+            eprintln!(
+                "atrium-bevy-bench: --mode interactive requires --features desktop (use --mode flythrough for atrium-native/atrium-core builds)"
+            );
+            return ExitCode::from(2);
+        }
+    }
 
     if let Some(ref p) = cfg.gltf_path {
         if !p.is_file() {
@@ -119,10 +136,181 @@ fn run_app(cfg: BenchConfig) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(all(not(feature = "desktop"), feature = "atrium-core"))]
+#[cfg(all(not(feature = "desktop"), feature = "atrium-native"))]
+#[derive(Default)]
+struct AtriumRunSummary {
+    frames_rendered: u64,
+    last_error: Option<String>,
+    ppm_written: bool,
+}
+
+#[cfg(all(not(feature = "desktop"), feature = "atrium-native"))]
+#[derive(Resource, Clone)]
+struct SharedAtriumSummary(std::sync::Arc<std::sync::Mutex<AtriumRunSummary>>);
+
+#[cfg(all(not(feature = "desktop"), feature = "atrium-native"))]
+fn sync_atrium_metrics_system(
+    atrium_stats: Res<bevy_atrium::AtriumFrameStats>,
+    mut metrics: ResMut<BenchMetrics>,
+    summary: Res<SharedAtriumSummary>,
+    mut exit: MessageWriter<bevy::app::AppExit>,
+) {
+    if metrics.adapter_name == "unknown" && !atrium_stats.adapter_name.is_empty() {
+        metrics.adapter_name = atrium_stats.adapter_name.clone();
+    }
+    if let Some(ref err) = atrium_stats.last_error {
+        if let Ok(mut guard) = summary.0.lock() {
+            guard.last_error = Some(err.clone());
+        }
+        eprintln!("atrium-bevy-bench: atrium-native render error: {err}");
+        exit.write(bevy::app::AppExit::from_code(1));
+    }
+}
+
+#[cfg(all(not(feature = "desktop"), feature = "atrium-native"))]
+fn finalize_atrium_frame_system(
+    cfg: Res<BenchConfig>,
+    metrics: Res<BenchMetrics>,
+    atrium_stats: Res<bevy_atrium::AtriumFrameStats>,
+    summary: Res<SharedAtriumSummary>,
+    mut exit: MessageWriter<bevy::app::AppExit>,
+) {
+    let Ok(mut guard) = summary.0.lock() else {
+        return;
+    };
+    guard.frames_rendered = atrium_stats.frames_rendered;
+    if let Some(ref err) = atrium_stats.last_error {
+        guard.last_error = Some(err.clone());
+        exit.write(bevy::app::AppExit::from_code(1));
+        return;
+    }
+    if metrics.reported && !guard.ppm_written {
+        if let (Some(path), Some(rgba)) = (
+            cfg.dump_ppm.as_ref(),
+            atrium_stats.last_shown_rgba.as_ref(),
+        ) {
+            match bevy_atrium::write_rgba8_ppm(path, atrium_stats.width, atrium_stats.height, rgba)
+            {
+                Ok(()) => {
+                    guard.ppm_written = true;
+                    eprintln!(
+                        "atrium-bevy-bench: wrote {}x{} PPM frame to {}",
+                        atrium_stats.width,
+                        atrium_stats.height,
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    guard.last_error = Some(format!("write PPM {}: {e}", path.display()));
+                    eprintln!(
+                        "atrium-bevy-bench: failed writing PPM {}: {e}",
+                        path.display()
+                    );
+                    exit.write(bevy::app::AppExit::from_code(1));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(not(feature = "desktop"), feature = "atrium-native"))]
+fn resolve_shaders_dir(explicit: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Some(v) = std::env::var_os("LUDUS_SHADERS_DIR").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(v);
+    }
+    let repo_candidate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("ludus-render")
+        .join("shaders");
+    if repo_candidate.is_dir() {
+        return repo_candidate;
+    }
+    std::path::PathBuf::from("/share/ludus/shaders")
+}
+
+#[cfg(all(not(feature = "desktop"), feature = "atrium-native"))]
 fn run_app(mut cfg: BenchConfig) -> ExitCode {
-    // Renderer-agnostic ECS/3d_api harness (zero wgpu/winit). Ready to mount
-    // `bevy_atrium::AtriumFrescoPlugin` once Stage 1.3 flips on silicon.
+    use bevy_atrium::{AtriumNativeConfig, AtriumNativePlugin, AtriumRenderSet};
+
+    cfg.headless = true;
+    if cfg.frames == 0 {
+        cfg.frames = 120;
+    }
+    let shaders_dir = resolve_shaders_dir(cfg.shaders_dir.as_deref());
+    let mut native_cfg = AtriumNativeConfig::new(cfg.width, cfg.height, shaders_dir);
+    native_cfg.shadow_side = cfg.shadow_side;
+    native_cfg.quality_auto = cfg.quality_auto;
+    native_cfg.keep_last_frame = cfg.dump_ppm.is_some();
+
+    let want_ppm = cfg.dump_ppm.is_some();
+    let bench_metrics = BenchMetrics::new(&cfg, "atrium-native-agnp");
+    let shared_summary = SharedAtriumSummary(std::sync::Arc::new(std::sync::Mutex::new(
+        AtriumRunSummary::default(),
+    )));
+    let summary_reader = shared_summary.clone();
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::ZERO)),
+        bevy::asset::AssetPlugin::default(),
+        bevy::mesh::MeshPlugin,
+        bevy::image::ImagePlugin::default(),
+        AtriumNativePlugin::new(native_cfg),
+    ))
+    .insert_resource(cfg)
+    .insert_resource(SceneStats::default())
+    .insert_resource(HeadlessTarget::default())
+    .insert_resource(bench_metrics)
+    .insert_resource(shared_summary)
+    .add_systems(Startup, setup_scene)
+    .add_systems(
+        Update,
+        (
+            sync_atrium_metrics_system,
+            animate_scene,
+            camera::update_flythrough_camera,
+            tick_metrics_system,
+        )
+            .chain(),
+    )
+    .add_systems(PostUpdate, finalize_atrium_frame_system.after(AtriumRenderSet));
+
+    let exit_code = app.run();
+    let summary = summary_reader
+        .0
+        .lock()
+        .map(|g| (g.frames_rendered, g.last_error.clone(), g.ppm_written))
+        .unwrap_or((0, Some("summary mutex poisoned".to_string()), false));
+    if let Some(err) = summary.1 {
+        eprintln!("atrium-bevy-bench: fatal atrium-native error: {err}");
+        return ExitCode::FAILURE;
+    }
+    if summary.0 == 0 {
+        eprintln!("atrium-bevy-bench: atrium-native rendered 0 frames");
+        return ExitCode::FAILURE;
+    }
+    if want_ppm && !summary.2 {
+        eprintln!("atrium-bevy-bench: requested --dump-ppm was not written");
+        return ExitCode::FAILURE;
+    }
+    if exit_code.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(all(
+    not(feature = "desktop"),
+    not(feature = "atrium-native"),
+    feature = "atrium-core"
+))]
+fn run_app(mut cfg: BenchConfig) -> ExitCode {
+    // Renderer-agnostic ECS/3d_api harness (zero wgpu/winit).
     cfg.headless = true;
     if cfg.frames == 0 {
         cfg.frames = 120;
@@ -158,6 +346,8 @@ fn run_app(mut cfg: BenchConfig) -> ExitCode {
 
 #[cfg(all(not(feature = "desktop"), not(feature = "atrium-core")))]
 fn run_app(_cfg: BenchConfig) -> ExitCode {
-    eprintln!("atrium-bevy-bench: enable either --features desktop or --features atrium-core");
+    eprintln!(
+        "atrium-bevy-bench: enable --features desktop, --features atrium-native, or --features atrium-core"
+    );
     ExitCode::from(2)
 }

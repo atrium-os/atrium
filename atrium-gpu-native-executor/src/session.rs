@@ -447,6 +447,25 @@ pub fn serve_rw<R: Read, W: Write, B: Backend>(
                     return SessionOutcome::Poisoned(format!("write reply failed: {e}"));
                 }
             }
+            Request::GetTargetBudget => {
+                let budget = backend.get_target_budget();
+                if let Err(e) = send_response(writer, &Response::TargetBudget { budget }) {
+                    return SessionOutcome::Poisoned(format!("write reply failed: {e}"));
+                }
+            }
+            Request::SetRenderScale {
+                render_width,
+                render_height,
+            } => match backend.set_render_scale(render_width, render_height) {
+                Ok(()) => {
+                    if let Err(e) = send_response(writer, &Response::Ok) {
+                        return SessionOutcome::Poisoned(format!("write reply failed: {e}"));
+                    }
+                }
+                Err(e) => {
+                    return fail_and_close(writer, e.code, &e.message);
+                }
+            },
             Request::Shutdown => {
                 let _ = send_response(writer, &Response::Ok);
                 return SessionOutcome::CleanExit;

@@ -4991,6 +4991,59 @@ Under KVM on a Ryzen 9 9900X (4.4 GHz, load below 1), means over the cells' boot
   a step of zeroing it measures in the first block of the root task's memory, before
   anything is made there (`MOST_OWED_MICROS`, `MOST_OWED_STEPS`).
 
+### 10zm. As built (the timer is written last, 2026-12-29)
+
+`Hardware::timer` only notes what the timer is to be set for, or that it is to be off.
+`Machine::leaves` writes it, once for all that was asked on the way, as the last thing the
+image does before it loads the registers of a program or halts: it is part of the question whether
+the core may leave (`Local::leaves`), which every way out asks. It reads the time there and
+sets the timer for the count that was asked for or for `Setup::least` from now, whichever is later
+(kernel spec §8.2, review finding C-B-16).
+
+Where that is a moment ahead and an interrupt of the timer waits already, that one does for both, and
+nothing is set: a second would come just after the kernel has asked for a later count. It would end
+nothing, but it would count as one that came early, by which the kernel knows a timer at a wrong rate.
+The cells' boot test had 12 to 37 of those in a boot before this was so, and has none. A processor
+keeps an interrupt that waits when the timer is written nought. Should a host take it back, at once or
+later, the timer is set again before the core leaves and it is counted (`Machine::taken_back`; a test boot prints
+the most of one core), and the sweeping kernel stops with a line that says so. Whoever comes to mask the timer or to change its vector (live update) has to set it again first.
+
+`Kernel::expire` always says that nothing is set, since a timer may be on still for the later count.
+That a count has passed does not mean that the timer is off: the first build took it so and saved
+the write, and the kernel that checks its state stopped within a minute of the cells' boot test, with
+a timer on that nobody had asked for.
+
+At each entry `Machine::agrees` compares the register with the count that was written, and the count
+that was meant with the kernel's. A count that was noted and never written is refused there, so a way
+out that forgets `leaves` stops the machine at its next entry.
+
+The least time is the larger of 5 µs and eight times the middle one of five timed writes of the
+timer (a hypervisor may take the processor in one of them). An interrupt that waits already from an earlier setting still comes before the program's
+first instruction: the kernel finds nothing due, and the program has the core and its budget.
+
+*Checked:* `a_timer_leaves_the_program_the_least_time`; the interrupt that waits, in
+`a_thread_that_never_yields_loses_the_core_when_its_budget_ends`; and the boot case
+`tiny-budget-runs`, a program with a budget of ten microseconds,
+which counts on in every turn its time was charged for (a third may be lost, to an interrupt
+that waited or a host that took the processor: 0 to 4 of 96 are, and 80 with the timer written
+as it was before).
+
+### 10zn. As built (I/O ports for drivers, 2026-12-30)
+
+Kernel spec §7.4. The range is the kernel proper's (core spec §4za); which ports nobody gets is this layer's.
+
+- **`ports.rs`** has the list. `ALWAYS` is what every PC has, with a word for each on why. `Kept::read` adds what the
+  fixed description table names, from the short form and the long: the port that calls the firmware, the event, control and general event
+  blocks with the lengths the table says, reset, and the two sleep registers. A field the table is too short for names nothing; an address that is nought or is no port's
+  neither. The timer is not kept: a read of it changes nothing and a write is ignored. With no room to say more ranges than 24, every port is kept.
+- **`Machine::port_read` and `port_write`** ask the list about every port an access touches, make the access or refuse, and count the refusals (`kept_asked`). They are the only way from a
+  program's call to an `IN` or `OUT`; the instructions are in `arch-x86_64` (`Io::read_wide`, `write_wide`), one for each width.
+- **The access is made with the lock held**, in the call. Nothing it could be waited for by another core is asked of it afterwards.
+- **A test image keeps its own serial line**, but for the last port (the scratch register, which the kernel never touches), and the port that ends the run. The boot test uses
+  that one port: a driver's range of one, written and read back twice; the port before it, two bytes across its end and a wider range refused; three kept ports refused and counted; and
+  after the owner's revoke, nothing (`port-read-back`, `port-range-holds`, `port-kept`, `port-revoked`).
+- **Not run on a real board, nor yet under KVM.** What an access costs there is to be measured with the others.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

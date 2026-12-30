@@ -23,8 +23,8 @@ pub const TO_SCHEDULER: u32 = 0;
 
 /// The least budget, and what a deadline's period is made shorter by, in
 /// microseconds: the scheduler's ([`columen_scheduler::Bounds::of`]).
-const LEAST: u32 = 300;
-const LATE: u32 = 150;
+const LEAST: u32 = 380;
+const LATE: u32 = 190;
 
 /// The time a cell runs on, in microseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -10,7 +10,7 @@
 #   COLUMEN_CELLS_SOURCE   another copy of columen/cells to build the
 #                          root task from, for a planted fault; it
 #                          stands where its paths to ../abi hold
-#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (240; the
+#   COLUMEN_CELLS_TIMEOUT  how many seconds the boot may take (400; the
 #                          software machine takes about 100)
 #   COLUMEN_CELLS_SWEPT_TIMEOUT  the same with the kernel that checks its
 #                          whole state (600)
@@ -62,11 +62,11 @@ send-to-nobody reply-holds-nobody thread-space thread-root
 thread-listens reserve-needs-time thread-reserve nobody-ran-on-it levels-up-to-the-most a-second-time time-has-a-number thread-registers thread-registers-read
 thread-had-no-fault grant-bind interrupt-time domain-made
 device-issued domain-table device-attached device-detached
-handler-issued handler-bell handler-ack tour-taken-back every-method
+handler-issued handler-bell handler-ack port-range port-read-back port-outside tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=17; else MORE=16; fi
+if [ "$ACCEL" = kvm ]; then MORE=19; else MORE=17; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -242,7 +242,7 @@ LINES
     echo "$whole"
 }
 # One after the other: the first is judged by its times too.
-boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-240}" "$RUN/test.log"
+boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-400}" "$RUN/test.log"
 boot "$RUN/ordinary.efi" 10 "$RUN/ordinary.log"
 code=$(cat "$RUN/test.log.code")
 cp "$RUN/test.log" "$LOG"
@@ -267,22 +267,29 @@ if [ "$ACCEL" = kvm ]; then
     # The boot is content with one whole quarter in three tries, since the
     # software machine can take time away. Here none may be lost.
     check "a cell whose time was changed by cut calls has a whole quarter, three times of three" 3 "$(quarters "$LOG")"
+    # The boot makes these again when the host took time away.
+    check "nobody waits for one that takes nothing, and an app has one share, at the first try" 1,1 \
+        "$(grep -a -c '^COLUMEN-TEST root hog ' "$LOG" || true),$(grep -a -c '^COLUMEN-TEST root by app' "$LOG" || true)"
 fi
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # A miss of a deadline can be a pause of the machine, and the boot tries
 # again. One boot of a run may do so in the software machine, and none
 # on a processor. The last of the lines is of the check after it.
+# So is one that was quick though it was not in front: noise shows in one
+# boot, and a level that somebody has who should not in several.
 BOOTS="${COLUMEN_CELLS_BOOTS:-1}"
 clean=0
+strayed=0
 again=0
 boot_no=1
 while [ "$boot_no" -le "$BOOTS" ]; do
-    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-240}" "$RUN/test.log"
+    [ "$boot_no" -eq 1 ] || boot "$RUN/test.efi" "${COLUMEN_CELLS_TIMEOUT:-400}" "$RUN/test.log"
     cp "$RUN/test.log" "$LOG.$boot_no"
     paced=$(grep -a -c '^COLUMEN-TEST root paced ' "$RUN/test.log" || true)
     if [ "$paced" -ge 2 ] && grep -a -q '^COLUMEN-TEST root failed 0$' "$RUN/test.log" \
         && [ "$(cat "$RUN/test.log.code")" = 33 ]; then clean=$((clean + 1)); fi
     if [ "$paced" -gt 2 ]; then again=$((again + 1)); fi
+    if ! grep -a -q '^COLUMEN-TEST root chosen strays 0$' "$RUN/test.log"; then strayed=$((strayed + 1)); fi
     boot_no=$((boot_no + 1))
 done
 if [ "$ACCEL" = kvm ]; then allowed=0; else allowed=1; fi
@@ -290,6 +297,11 @@ if [ "$clean" -eq "$BOOTS" ] && [ "$again" -le "$allowed" ]; then
     ok "each of $BOOTS boots is clean, and $again tried a deadline again (at most $allowed)"
 else
     bad "$clean of $BOOTS boots are clean, and $again tried a deadline again (at most $allowed)"
+fi
+if [ "$strayed" -le "$allowed" ]; then
+    ok "in $strayed of $BOOTS boots somebody was quick who was not in front (at most $allowed)"
+else
+    bad "in $strayed of $BOOTS boots somebody was quick who was not in front (at most $allowed)"
 fi
 # The root task to run starts its four cells, and waits. It has no way to
 # say so: were it to give up, its fault would stop the machine, and

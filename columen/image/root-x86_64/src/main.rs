@@ -768,6 +768,83 @@ mod test {
         }
     }
 
+    /// The machine's I/O ports (kernel spec §7.4), with the port of
+    /// the first serial line that the kernel leaves alone: a driver's
+    /// range is minted from an owner's copy, reads back what was
+    /// written, reaches nothing beside it, and is gone with the
+    /// owner's revoke; and what the kernel keeps nobody reaches.
+    fn ports(kernel: Kernel, info: &Info<'_>) {
+        use columen_abi::{ports::Ports, Rights};
+        let error = |e: Error| u64::from(e.raw());
+        const SCRATCH: u16 = 0x3ff;
+        let slot = |what| object(info, what).map_or(0, |o| o.slot);
+        let (every, root) = (slot(What::IoPorts), slot(What::Root));
+        let end = info.header().free_end;
+        let (owner, driver) = (end.wrapping_sub(1), end.wrapping_sub(2));
+        let all = u64::from(Rights::ALL.raw());
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let port = u64::from(SCRATCH);
+        let one = Ports::new(SCRATCH, 1).map_or(0, Ports::raw);
+        let copied = kernel.call(
+            root,
+            Method::CNodeCopyOwner,
+            &[at(every), u64::from(owner), all],
+        );
+        let mint = |from: u32, to: u32, range: u64| {
+            kernel.call(
+                root,
+                Method::CNodeMint,
+                &[at(from), u64::from(to), all, range],
+            )
+        };
+        let minted = mint(owner, driver, one);
+        let mut seen = [0; 2];
+        for (seen, byte) in seen.iter_mut().zip([0x5a, 0xa5]) {
+            let wrote = kernel.call(driver, Method::IoPortsWrite, &[port, 1, byte]);
+            *seen = match kernel.asked(driver, Method::IoPortsRead, &[port, 1]) {
+                (0, Some(read)) if wrote == 0 => read,
+                (status, _) => status | wrote << 32,
+            };
+        }
+        result(
+            kernel,
+            "port-read-back",
+            copied == 0 && minted == 0 && seen == [0x5a, 0xa5],
+            [copied | minted << 32, seen[0], seen[1]],
+        );
+        let bad = error(Error::BadArgument);
+        let beside = kernel.call(driver, Method::IoPortsRead, &[port - 1, 1]);
+        let across = kernel.call(driver, Method::IoPortsRead, &[port, 2]);
+        let spare = end.wrapping_sub(3);
+        let wider = mint(driver, spare, Ports::ALL.raw());
+        result(
+            kernel,
+            "port-range-holds",
+            [beside, across, wider] == [bad; 3],
+            [beside, across, wider],
+        );
+        // Three the kernel keeps on every machine, or because it
+        // writes there itself: the first with its last byte.
+        let space = kernel.call(owner, Method::IoPortsRead, &[0xcf5, 4]);
+        let reset = kernel.call(owner, Method::IoPortsWrite, &[0xcf9, 1, 0]);
+        let line = kernel.call(owner, Method::IoPortsRead, &[0x3f8, 1]);
+        result(
+            kernel,
+            "port-kept",
+            [space, reset, line] == [bad; 3],
+            [space, reset, line],
+        );
+        let revoked = kernel.call(root, Method::CNodeRevoke, &[u64::from(owner)]);
+        let gone = kernel.call(driver, Method::IoPortsRead, &[port, 1]);
+        let deleted = kernel.call(root, Method::CNodeDelete, &[u64::from(owner)]);
+        result(
+            kernel,
+            "port-revoked",
+            [revoked, gone, deleted] == [0, error(Error::EmptySlot), 0],
+            [revoked, gone, deleted],
+        );
+    }
+
     /// The processor's count of time, which a deadline is a count
     /// of.
     fn now() -> u64 {
@@ -2369,6 +2446,7 @@ mod test {
             rate_slot != 0 && again == error(Error::WrongKind) && sealed == error(Error::WrongKind),
             [again, sealed, 0],
         );
+        ports(kernel, info);
         // A deadline that has passed is an answer at once, nought
         // only asks, and bits that are there win over both.
         let late = kernel.wait_until(bell, now().wrapping_sub(1)).0;
@@ -2726,6 +2804,44 @@ mod test {
                     && served >> 32 != 0
                     && ended,
                 [second[0], heard.1, served],
+            );
+            // A thread with a budget of ten microseconds, which on a
+            // slow machine is less than the kernel's way out to it,
+            // runs all the same when it has the core (kernel spec §8.2,
+            // review finding C-B-16): what its time was charged is
+            // read into this thread's buffer after each yield, and in
+            // every turn that was charged it counted on. A few may be
+            // lost to interrupts that were on their way already, or to a
+            // host that took the processor. What
+            // it runs beyond its budget is owed, so it has a turn in few
+            // of its periods.
+            time.set((hz / 100_000, hz / 20_000));
+            let words = block_of(0);
+            let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+            let charged = |kernel: Kernel| {
+                let status = kernel.method(sched, Method::SchedContextConsumed);
+                (status, read(word(place, buffer::MESSAGE)))
+            };
+            let (asked, mut ran) = charged(kernel);
+            let (mut last, start) = (spun(&words), now());
+            let (mut turns, mut lost) = (0u64, 0u64);
+            while turns < 96 && now().wrapping_sub(start) < hz.saturating_mul(10) {
+                let _ = yields(kernel);
+                let (now_ran, seen) = (charged(kernel).1, spun(&words));
+                if now_ran != ran {
+                    turns = turns.wrapping_add(1);
+                    lost = lost.wrapping_add(u64::from(seen == last));
+                }
+                (ran, last) = (now_ran, seen);
+            }
+            let took = now().wrapping_sub(start);
+            let ended = end(kernel);
+            time.set((columen_abi::ENDLESS, 0));
+            result(
+                kernel,
+                "tiny-budget-runs",
+                begun && ended && asked == 0 && turns >= 4 && lost <= turns / 3,
+                [turns, lost, took],
             );
             // The frame taken back from everybody who has it from
             // this capability: this thread has no buffer again.

@@ -460,7 +460,7 @@ impl Bench {
         assert!(thread.runs);
         assert_eq!(thread.faults, Some((cell.parent, 77)));
         let (time, reserve) = if cell.reserve {
-            (None, Some(cell.time))
+            (cell.early, Some(cell.time))
         } else {
             (Some(cell.time), None)
         };
@@ -629,6 +629,8 @@ struct Cell_ {
     sent: usize,
     account: bool,
     reserve: bool,
+    /// What it ran on when it got its reserve, until somebody ends that.
+    early: Option<Id>,
     given: Vec<(Given, Option<Id>, u64)>,
     time: Id,
     parent: Id,
@@ -841,6 +843,7 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
                     sent: 0,
                     account: account == 1,
                     reserve: false,
+                    early: None,
                     given: Vec::new(),
                     time: 0,
                     parent: 0,
@@ -958,8 +961,12 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
             }
             (3..=9, How::Running) => {
                 // What it had is there still, is nobody's, or is gone.
-                let old = cell.time;
-                match g.random(3) {
+                let (old, was) = (cell.time, cell.reserve);
+                if let Some(early) = cell.early.take() {
+                    unbound(g, early);
+                }
+                let how = g.random(3);
+                match how {
                     0 => {}
                     1 => unbound(g, old),
                     _ => {
@@ -976,6 +983,8 @@ fn random_run(seed: u64, steps: usize, files: &[Vec<u8>]) -> Came {
                     cell.reserve = g.random(2) == 0;
                     words.push(u64::from(cell.reserve));
                 }
+                // A reserve goes beside what it runs on.
+                cell.early = (how == 0 && cell.reserve && !was).then_some(old);
                 let (label, _) = b.ask(badge, RETIME, &words, &[cell.time]);
                 assert_eq!(label, DONE);
                 b.runs(badge, name, all, &cell);
@@ -1092,6 +1101,7 @@ fn whole_life(b: &mut Bench, file: &[u8]) -> bool {
         sent: 0,
         account: true,
         reserve: false,
+        early: None,
         given: vec![
             (Given::Service, Some(service), 9),
             (Given::Memory, None, 21),
@@ -1331,6 +1341,7 @@ fn what_there_is_no_room_to_name_is_not_taken() {
         sent: 0,
         account: false,
         reserve: false,
+        early: None,
         given: vec![(Given::Service, Some(bell), 3); MOST_ENTRIES - 2],
         time,
         parent,
@@ -1456,6 +1467,7 @@ fn what_it_takes_for_a_program_is_enough() {
                     sent: 0,
                     account: false,
                     reserve: true,
+                    early: None,
                     given: vec![],
                     time,
                     parent,

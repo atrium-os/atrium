@@ -46,10 +46,11 @@ use atrium_gpu_native_proto::fdpass::recv_share_fd;
 use atrium_gpu_native_proto::{
     compute_code_sha256, encode_header, read_response, vertex_attrs_for_pipeline,
     vertex_layout_hash, write_request, AotArchive, AotEntry, BlendMode, BufferUse, CompiledShader,
-    DrawDesc, Opcode, PassDesc, PipelineCreateDesc, ReadbackMode, Request, Response, RowsDesc,
-    ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget,
-    SystemShaderId, VaryingInterp, CAP_CPU_BACKEND, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-    DEFAULT_MRT_REMAP, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    DrawDesc, Opcode, PassDesc, PipelineCreateDesc, QualityBias, ReadbackMode, Request, Response,
+    RowsDesc, ShaderAbi, ShaderManifest, ShaderRef, ShaderStage, ShaderTarget, ShareFormat,
+    ShareTarget, SystemShaderId, TargetBudget, ThermalTier, VaryingInterp, CAP_CPU_BACKEND,
+    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use atrium_rdna4_cmd::graphics::DepthStencilFormat;
 
@@ -580,7 +581,11 @@ fn full_cpu_pipeline_rows_skin_prepass_blend_show_and_export_share() {
             assert_eq!(shader_target, ShaderTarget::Gfx1036);
             assert_eq!(
                 caps_flags,
-                CAP_SHOW | CAP_TIMESTAMPS | CAP_CPU_BACKEND | CAP_EXPORT_SHARE
+                CAP_SHOW
+                    | CAP_TIMESTAMPS
+                    | CAP_CPU_BACKEND
+                    | CAP_EXPORT_SHARE
+                    | CAP_DYNAMIC_RENDER_SCALE
             );
             assert_eq!(adapter_name, "atrium-native-cpu");
         }
@@ -3038,4 +3043,554 @@ fn compiled_shader_stale_hmac_generation_returns_nonfatal_error_without_poisonin
         SessionOutcome::Poisoned(_)
     ));
 }
+
+#[test]
+fn target_budget_and_dynamic_render_scale_e2e() {
+    let target = ShaderTarget::Gfx1036;
+    let expected_budget = TargetBudget {
+        target_frame_us: 16_667,
+        quality_bias: QualityBias::Balanced,
+        thermal_tier: ThermalTier::Warm,
+    };
+
+    // 1. Live session: Handshake advertises CAP_DYNAMIC_RENDER_SCALE,
+    //    GetTargetBudget returns configured budget, and SetRenderScale(32, 24)
+    //    inside 64x48 upscales cleanly to full 64x48 output without cropping.
+    let (mut client, server) = UnixStream::pair().expect("UnixStream::pair");
+    let srv = thread::spawn(move || {
+        let mut backend = CpuBackend::new(target);
+        backend.set_target_budget(expected_budget);
+        let cache = ExecutorShaderCache::new();
+        cache.disable_path_fallback();
+        let ctx = SessionContext {
+            aot: None,
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+        serve_unix_stream(server, &mut backend, &ctx)
+    });
+
+    match rpc(
+        &mut client,
+        &Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: 64,
+            height: 48,
+            flags: 0,
+        },
+    ) {
+        Response::Handshake { caps_flags, .. } => {
+            assert_ne!(
+                caps_flags & CAP_DYNAMIC_RENDER_SCALE,
+                0,
+                "executor must advertise CAP_DYNAMIC_RENDER_SCALE"
+            );
+        }
+        other => panic!("expected Handshake response, got {other:?}"),
+    }
+
+    assert_eq!(
+        rpc(&mut client, &Request::GetTargetBudget),
+        Response::TargetBudget {
+            budget: expected_budget
+        }
+    );
+
+    // Upload fullscreen quad + show quad + shadow target + pipelines.
+    assert_eq!(
+        rpc(&mut client, &Request::CreateShadowTarget { id: 1, side: 8 }),
+        Response::Ok
+    );
+    let vb = pack_quad_vertices_32(-1.0, -1.0, 1.0, 1.0, 0.5);
+    let ib = pack_quad_indices();
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::CreateBuffer {
+                id: 1,
+                usage: BufferUse::Vertex,
+                total_bytes: vb.len() as u64,
+                data: vb,
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::CreateBuffer {
+                id: 2,
+                usage: BufferUse::Index,
+                total_bytes: ib.len() as u64,
+                data: ib,
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 1,
+                desc: Box::new(scene_pipeline_desc(
+                    target, false, false, false, false, false, false, 701
+                )),
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 2,
+                desc: Box::new(shadow_pipeline_desc(target, false, 702)),
+            }
+        ),
+        Response::Ok
+    );
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::LoadCompiledPipeline {
+                id: 3,
+                desc: Box::new(show_pipeline_desc(target, 703)),
+            }
+        ),
+        Response::Ok
+    );
+
+    let shadow_pass = PassDesc {
+        pipeline: 2,
+        shadow: 1,
+        clear: [0.0; 4],
+        frame_constants: vec![],
+        depth_prepass: vec![],
+        draws: vec![],
+        show: None,
+        lights: None,
+        far_shadows: [None, None],
+    };
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(shadow_pass) }),
+        Response::RenderPass { .. }
+    ));
+
+    let mut frame = vec![0u8; 320];
+    frame[0..64].copy_from_slice(&identity_mat4_bytes());
+    // Pure ambient light = (0.5, 0.25, 0.75, 1.0) so lit quad is visibly distinct from black clear.
+    for (i, f) in [0.5f32, 0.25, 0.75, 1.0].iter().enumerate() {
+        frame[64 + i * 4..64 + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+    }
+    let mut draw_c = Vec::with_capacity(128);
+    draw_c.extend_from_slice(&identity_mat4_bytes());
+    for row in [
+        [1.0f32, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -2.0],
+    ] {
+        for f in row {
+            draw_c.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for f in [1.0f32, 1.0, 1.0] {
+        draw_c.extend_from_slice(&f.to_le_bytes());
+    }
+    draw_c.extend_from_slice(&1u32.to_le_bytes());
+
+    let make_scene_pass = || PassDesc {
+        pipeline: 1,
+        shadow: 1,
+        clear: [0.0, 0.0, 0.0, 1.0],
+        frame_constants: frame.clone(),
+        depth_prepass: vec![],
+        draws: vec![DrawDesc {
+            vertices: 1,
+            indices: 2,
+            index_count: 6,
+            constants: draw_c.clone(),
+            texture: None,
+            pipeline: Some(1),
+            rows: None,
+            joints: None,
+            own: None,
+        }],
+        show: Some(Box::new(DrawDesc {
+            vertices: 1,
+            indices: 2,
+            index_count: 6,
+            constants: vec![],
+            texture: None,
+            pipeline: Some(3),
+            rows: None,
+            joints: None,
+            own: None,
+        })),
+        lights: None,
+        far_shadows: [None, None],
+    };
+
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::SetReadback {
+                mode: ReadbackMode::Shown,
+            }
+        ),
+        Response::Ok
+    );
+
+    // Render at 100% (64x48) first.
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(make_scene_pass()) }),
+        Response::RenderPass { .. }
+    ));
+    let full_100 = match rpc(
+        &mut client,
+        &Request::ReadShown {
+            start_row: 0,
+            row_count: 48,
+        },
+    ) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("expected ReadShown, got {other:?}"),
+    };
+    assert_eq!(full_100.len(), 64 * 48 * 4);
+
+    // Scale down to 50% (32x24) inside the pre-allocated 64x48 surface and re-render.
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::SetRenderScale {
+                render_width: 32,
+                render_height: 24,
+            }
+        ),
+        Response::Ok
+    );
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(make_scene_pass()) }),
+        Response::RenderPass { .. }
+    ));
+    let scaled_50 = match rpc(
+        &mut client,
+        &Request::ReadShown {
+            start_row: 0,
+            row_count: 48,
+        },
+    ) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("expected ReadShown at 50% DRS, got {other:?}"),
+    };
+    assert_eq!(scaled_50.len(), 64 * 48 * 4);
+    // Bottom-right quadrant pixel (x=56, y=42) must still be lit (upscaled, not black/cropped!).
+    let br_off = (42 * 64 + 56) * 4;
+    assert!(
+        scaled_50[br_off] > 100 && scaled_50[br_off + 2] > 150,
+        "bottom-right pixel must be upscaled to full frame, got {:?}",
+        &scaled_50[br_off..br_off + 4]
+    );
+
+    // Scale back to 100% (64x48): output must be bit-exact with the initial 100% frame.
+    assert_eq!(
+        rpc(
+            &mut client,
+            &Request::SetRenderScale {
+                render_width: 64,
+                render_height: 48,
+            }
+        ),
+        Response::Ok
+    );
+    assert!(matches!(
+        rpc(&mut client, &Request::RenderPass { pass: Box::new(make_scene_pass()) }),
+        Response::RenderPass { .. }
+    ));
+    let restored_100 = match rpc(
+        &mut client,
+        &Request::ReadShown {
+            start_row: 0,
+            row_count: 48,
+        },
+    ) {
+        Response::ReadShown { data, .. } => data,
+        other => panic!("expected ReadShown restored, got {other:?}"),
+    };
+    assert_eq!(
+        restored_100, full_100,
+        "restoring SetRenderScale to 100% must produce bit-exact output"
+    );
+
+    assert_eq!(rpc(&mut client, &Request::Shutdown), Response::Ok);
+    assert_eq!(srv.join().expect("join"), SessionOutcome::CleanExit);
+
+    // 2. Hostile out-of-bounds SetRenderScale immediately poisons and closes the session.
+    let (mut bad_client, bad_server) = UnixStream::pair().expect("UnixStream::pair");
+    let bad_srv = thread::spawn(move || {
+        let mut backend = CpuBackend::new(target);
+        let cache = ExecutorShaderCache::new();
+        cache.disable_path_fallback();
+        let ctx = SessionContext {
+            aot: None,
+            cache: &cache,
+            log_cache_stats: false,
+            attestation_key: None,
+            attestation_key_gen: 0,
+            require_attestation: false,
+        };
+        serve_unix_stream(bad_server, &mut backend, &ctx)
+    });
+    assert!(matches!(
+        rpc(
+            &mut bad_client,
+            &Request::Handshake {
+                client_version: PROTOCOL_VERSION,
+                width: 64,
+                height: 48,
+                flags: 0,
+            }
+        ),
+        Response::Handshake { .. }
+    ));
+    assert!(matches!(
+        rpc(
+            &mut bad_client,
+            &Request::SetRenderScale {
+                render_width: 65,
+                render_height: 48,
+            }
+        ),
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        bad_srv.join().expect("join bad_srv"),
+        SessionOutcome::Poisoned(_)
+    ));
+}
+
+#[test]
+fn sealed_48b_memfd_delivers_target_budget_enforces_hmac_and_rejects_corrupt_tail() {
+    use atrium_gpu_native_proto::{
+        ATTESTATION_KEY_GEN_BUDGET_BYTES, ERR_HMAC_GENERATION_STALE, MAX_TARGET_FRAME_US,
+    };
+    use std::os::fd::FromRawFd;
+    use std::os::unix::io::OwnedFd;
+
+    let make_sealed_memfd = |payload: &[u8]| -> OwnedFd {
+        // SAFETY: NUL-terminated name with MFD_CLOEXEC | MFD_ALLOW_SEALING.
+        let raw = unsafe {
+            libc::memfd_create(
+                b"atrium-e2e-48b\0".as_ptr().cast(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(raw >= 0, "memfd_create failed");
+        // SAFETY: `raw` is a newly created memfd owned by this scope.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: valid slice pointer and open memfd.
+        let written = unsafe {
+            libc::write(fd.as_raw_fd(), payload.as_ptr().cast(), payload.len())
+        };
+        assert_eq!(written as usize, payload.len());
+        // SAFETY: rewind to byte 0 before sealing.
+        assert_eq!(unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) }, 0);
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        // SAFETY: valid sealable memfd.
+        assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) }, 0);
+        fd
+    };
+
+    let key = [0x42u8; 32];
+    let key_gen: u64 = 99;
+    let expected_budget = TargetBudget {
+        target_frame_us: 8_333,
+        quality_bias: QualityBias::Responsive,
+        thermal_tier: ThermalTier::Warm,
+    };
+    let mut payload48 = [0u8; ATTESTATION_KEY_GEN_BUDGET_BYTES];
+    payload48[..32].copy_from_slice(&key);
+    payload48[32..40].copy_from_slice(&key_gen.to_le_bytes());
+    payload48[40..48].copy_from_slice(&expected_budget.encode_sealed_tail().expect("tail"));
+
+    let memfd = make_sealed_memfd(&payload48);
+    let src_fd = memfd.as_raw_fd();
+    let mut cmd = Command::new(executor_bin());
+    cmd.args(["--backend", "cpu", "--transport", "stdin"])
+        .env("ATRIUM_SHADER_ATTEST_KEY_FD", "5")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: async-signal-safe `dup2`/`fcntl` in `pre_exec` to inherit sealed memfd on fd 5.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(src_fd, 5) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(5, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn executor with 48B sealed memfd");
+    drop(memfd);
+
+    let mut sin = child.stdin.take().unwrap();
+    let mut sout = child.stdout.take().unwrap();
+
+    write_request(
+        &mut sin,
+        &Request::Handshake {
+            client_version: PROTOCOL_VERSION,
+            width: 32,
+            height: 24,
+            flags: 0,
+        },
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    match read_response(&mut sout).unwrap() {
+        Response::Handshake { caps_flags, .. } => {
+            assert_ne!(caps_flags & CAP_DYNAMIC_RENDER_SCALE, 0);
+        }
+        other => panic!("expected Handshake, got {other:?}"),
+    }
+
+    // 1. Sealed TargetBudget delivered cleanly via GetTargetBudget.
+    write_request(&mut sin, &Request::GetTargetBudget).unwrap();
+    sin.flush().unwrap();
+    assert_eq!(
+        read_response(&mut sout).unwrap(),
+        Response::TargetBudget {
+            budget: expected_budget,
+        }
+    );
+
+    // 2. HMAC attestation key + key_gen=99 remain enforced alongside the 48B budget tail:
+    //    valid generation-99 signed shader loads cleanly; generation-100 returns stale error (5) without poisoning.
+    let mut desc_ok = scene_pipeline_desc(
+        ShaderTarget::Gfx1036,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        501,
+    );
+    let sign_ref = |r: &mut ShaderRef, gen: u64| {
+        if let ShaderRef::Compiled(cs) = r {
+            let mut signed = cs.clone();
+            signed.sign_with_gen(&key, gen).expect("sign_with_gen");
+            *r = ShaderRef::CompiledGen {
+                key_gen: gen,
+                shader: signed,
+            };
+        }
+    };
+    sign_ref(&mut desc_ok.vertex, key_gen);
+    if let Some(ref mut f) = desc_ok.fragment {
+        sign_ref(f, key_gen);
+    }
+    write_request(
+        &mut sin,
+        &Request::LoadCompiledPipeline {
+            id: 1,
+            desc: Box::new(desc_ok.clone()),
+        },
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+
+    // Generation-100 shader triggers non-fatal ERR_HMAC_GENERATION_STALE (5).
+    let mut desc_stale = scene_pipeline_desc(
+        ShaderTarget::Gfx1036,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        502,
+    );
+    sign_ref(&mut desc_stale.vertex, key_gen + 1);
+    if let Some(ref mut f) = desc_stale.fragment {
+        sign_ref(f, key_gen + 1);
+    }
+    write_request(
+        &mut sin,
+        &Request::LoadCompiledPipeline {
+            id: 2,
+            desc: Box::new(desc_stale),
+        },
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    match read_response(&mut sout).unwrap() {
+        Response::Error { code, .. } => assert_eq!(code, ERR_HMAC_GENERATION_STALE),
+        other => panic!("expected stale HMAC error, got {other:?}"),
+    }
+
+    // Session stays healthy after stale generation error and shuts down cleanly.
+    write_request(&mut sin, &Request::Shutdown).unwrap();
+    sin.flush().unwrap();
+    assert_eq!(read_response(&mut sout).unwrap(), Response::Ok);
+    drop(sin);
+    drop(sout);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+
+    // 3. Negative controls: malformed 48B tails or invalid sizes fail closed at startup!
+    let mut bad_bias = payload48.to_vec();
+    bad_bias[44] = 9;
+    let mut bad_thermal = payload48.to_vec();
+    bad_thermal[45] = 7;
+    let mut bad_reserved = payload48.to_vec();
+    bad_reserved[46] = 1;
+    let mut bad_us = payload48.to_vec();
+    bad_us[40..44].copy_from_slice(&(MAX_TARGET_FRAME_US + 1).to_le_bytes());
+    let bad_len = payload48[..44].to_vec();
+
+    for (label, bad_bytes) in [
+        ("bad_bias", bad_bias),
+        ("bad_thermal", bad_thermal),
+        ("bad_reserved", bad_reserved),
+        ("bad_target_frame_us", bad_us),
+        ("bad_length_44", bad_len),
+    ] {
+        let bad_fd = make_sealed_memfd(&bad_bytes);
+        let raw_bad = bad_fd.as_raw_fd();
+        let mut c = Command::new(executor_bin());
+        c.args(["--backend", "cpu", "--transport", "stdin"])
+            .env("ATRIUM_SHADER_ATTEST_KEY_FD", "5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: async-signal-safe `dup2`/`fcntl` in `pre_exec`.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::dup2(raw_bad, 5) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(5, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = c.output().expect("run malformed memfd executor");
+        drop(bad_fd);
+        assert!(
+            !status.status.success(),
+            "{label}: malformed sealed memfd must fail closed at startup (stderr={})",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+}
+
 

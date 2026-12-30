@@ -13,6 +13,7 @@ use crate::second::{self, ALONE, ANSWERED, GIFT, HERE, LATE, NUMBER, SUM, WORDS}
 use crate::starting::{Plan, Time};
 use crate::{Event, Root};
 use columen_abi::boot::{Function, Object};
+use columen_abi::ports::{Ports, Width};
 use columen_abi::{
     Access, Error as Status, Fault, Method, ObjectType, Rights, SlotAddr, Transfer, Trap, FOREVER,
     NO_WAIT,
@@ -24,8 +25,8 @@ use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
 use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
 use columen_rt::cap::{
-    CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, Kernel, Notification, PageTable,
-    Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
+    CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, IoPorts, Kernel, Notification,
+    PageTable, Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
 };
 use columen_rt::ipc::{self, Message};
 use columen_rt::log::Line;
@@ -186,6 +187,10 @@ pub fn run<G: Gate>(
     if let Err(e) = tour(root, &mut said, device) {
         said.why(&e);
         said.check("tour", false);
+    }
+    if let Err(e) = ports(root, &mut said) {
+        said.why(&e);
+        said.check("port-range", false);
     }
     // Everything the tour made was made from its own memory.
     let k = root.k;
@@ -713,8 +718,14 @@ fn memory<G: Gate>(
         "a-row-of-calls-waits-for-no-period",
         in_a_row(root, &it, way, soon)?,
     );
-    let hogged = hogged(root, &it, way, soon);
-    said.check("who-takes-nothing-holds-nobody-up", hogged == Ok(true));
+    let mut hogs = hogged(root, &it, way, soon);
+    for _ in 1..SLOW_TRIES {
+        if hogs != Ok(false) {
+            break;
+        }
+        hogs = hogged(root, &it, way, soon);
+    }
+    said.check("who-takes-nothing-holds-nobody-up", hogs == Ok(true));
     said.check(
         "two-cut-callers-wait-a-period",
         (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
@@ -1594,11 +1605,23 @@ fn giving<G: Gate>(
         let once = || away(k, milli.saturating_mul(200), milli / 2);
         once().min(once()).min(once())
     };
-    let some = part(&k);
+    // Where a host took so much that even the least is over the limit, it
+    // is looked at again: a time that is too long is so each time.
+    let under = |k: &Kernel<'_, Noted<G>>, most| {
+        (1..SLOW_TRIES).fold(part(k), |least, tries| {
+            if least < most {
+                return least;
+            }
+            let line = Line::new().text("root away, again");
+            line.hex(u64::from(tries)).hex(least).say(k.gate);
+            least.min(part(k))
+        })
+    };
+    let some = under(&k, 340);
     let changed = it
         .way
         .change(&k, 1, (milli.saturating_mul(13) / 2, period), soon());
-    let more = part(&k);
+    let more = under(&k, 420);
     let ended = it.way.end(&k, 1, &soon);
     let none = part(&k);
     let parts = |a, b, c| {
@@ -1701,14 +1724,18 @@ fn giving<G: Gate>(
         said.why(e);
     }
     said.check("only-who-is-chosen-is-in-front", chosen == Ok(true));
-    let first = by_app(root, bench, (&it, milli, None), &soon);
+    let half = |ran: &Ran| (440..=560).contains(&ran.first);
+    let mut first = by_app(root, bench, (&it, milli, None), &soon);
+    for _ in 1..SLOW_TRIES {
+        if !matches!(&first, Ok(ran) if !half(ran)) {
+            break;
+        }
+        first = by_app(root, bench, (&it, milli, None), &soon);
+    }
     if let Err(e) = &first {
         said.why(e);
     }
-    said.check(
-        "an-app-has-one-share",
-        first.is_ok_and(|ran| (440..=560).contains(&ran.first)),
-    );
+    said.check("an-app-has-one-share", first.is_ok_and(|ran| half(&ran)));
     // One of four that calls servers without a pause has a quarter as
     // well: each slice that ends while a server works on it is a turn
     // (scheduler's note §26), also where one call takes several, as one
@@ -2083,6 +2110,10 @@ fn chosen<G: Gate>(
     let (_, mut ready) = round(root, Some(gone))?;
     let mut fine = true;
     let mut quicks = [0u32; 3];
+    // How often one that was not in front was quick all the same. A host
+    // that takes time away in the middle of a round can do that once, and
+    // a level that somebody has who should not does it in each round.
+    let mut strays = 0u32;
     // Each round alone, some of each: who is not in front is slow every
     // time. Who is in front is quick in one of three to all, and two
     // are waited for, since without the level there is none: with its
@@ -2111,7 +2142,7 @@ fn chosen<G: Gate>(
                 1 => (slow(b), quick(a)),
                 _ => (slow(a), quick(b)),
             };
-            fine = fine && others;
+            strays = strays.saturating_add(u32::from(!others));
             if let Some(quicks) = quicks.get_mut(n) {
                 *quicks = quicks.saturating_add(u32::from(so));
             }
@@ -2152,10 +2183,13 @@ fn chosen<G: Gate>(
         }
         let line = Line::new().text("root chosen, moved").hex(a).hex(b);
         line.say(k.gate);
-        fine = fine && (wrong, odd) == (0, 0) && slow(a);
+        fine = fine && (wrong, odd) == (0, 0);
+        strays = strays.saturating_add(u32::from(!slow(a)));
         moved = moved.saturating_add(u32::from(quick(b)));
     }
-    fine = fine && moved >= 2;
+    let line = Line::new().text("root chosen strays");
+    line.hex(u64::from(strays)).say(k.gate);
+    fine = fine && moved >= 2 && strays <= 1;
     root.own.root.delete(&k, kept)?;
     root.slots.give_back(kept);
 
@@ -2172,6 +2206,12 @@ fn chosen<G: Gate>(
     }
     Ok(fine && quicks.iter().all(|n| *n >= 2))
 }
+
+/// How often a check of a time is made at most, where the host of a
+/// software machine can take time away in the middle of it. A processor
+/// needs one, and `scripts/columen-cells-smoke.sh` holds a boot under KVM
+/// to that.
+const SLOW_TRIES: u32 = 3;
 
 /// What [`by_app`] saw, in counts but for the first.
 #[derive(Clone, Copy)]
@@ -3040,6 +3080,43 @@ fn tour<G: Gate>(
         devices(root, said, (block, &memory, &mut slots), (group, bell))?;
     }
     Ok(())
+}
+
+/// The machine's I/O ports, of which a driver is given a few: the one
+/// port here is the first serial line's for whatever a program likes to
+/// keep in it, which nothing else reads.
+fn ports<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+) -> Result<(), Error> {
+    const SCRATCH: u16 = 0x3ff;
+    let Some(every) = root.own.ports else {
+        return Ok(());
+    };
+    let k = root.k;
+    let (slot, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let one = Ports::new(SCRATCH, 1).ok_or(Error::NoSlot)?;
+    let both = Rights::READ.union(Rights::WRITE);
+    let table = root.own.root;
+    let minted = table.mint(&k, every.slot(), slot, both, one.raw());
+    if said.done("port-range", minted).is_none() {
+        return Ok(());
+    }
+    let range: Cap<IoPorts> = Cap::at(at);
+    let mut kept = true;
+    for byte in [0x5a, 0xa5] {
+        range.write(&k, SCRATCH, Width::One, byte)?;
+        kept &= range.read(&k, SCRATCH, Width::One)? == byte;
+    }
+    said.check("port-read-back", kept);
+    said.check(
+        "port-outside",
+        refused(
+            &range.read(&k, SCRATCH - 1, Width::One),
+            Status::BadArgument,
+        ) && refused(&range.read(&k, SCRATCH, Width::Two), Status::BadArgument),
+    );
+    remove(&k, || table.delete(&k, slot))
 }
 
 /// Domains, devices and interrupts, as far as they go without

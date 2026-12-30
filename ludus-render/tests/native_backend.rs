@@ -104,11 +104,17 @@ fn find_or_build_crate_bin(
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let crate_path = root.join(crate_dir);
-    for profile in ["release", "debug"] {
-        let candidate = crate_path.join("target").join(profile).join(bin_name);
-        if candidate.is_file() {
-            return candidate;
-        }
+    let newest = ["release", "debug"]
+        .into_iter()
+        .map(|profile| crate_path.join("target").join(profile).join(bin_name))
+        .filter(|p| p.is_file())
+        .max_by_key(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        });
+    if let Some(candidate) = newest {
+        return candidate;
     }
     let status = Command::new("cargo")
         .arg("build")
@@ -1625,14 +1631,17 @@ mod hostile_wire {
     use atrium_gpu_native_proto::{
         read_request, spirv_words_sha256, vertex_attrs_for_pipeline, vertex_layout_hash,
         write_response, AotCatalogEntry, GpuParts as WireGpuParts,
-        GpuTimestampInfo as WireGpuTimestampInfo, Request, Response, ShaderStage, ShaderTarget,
-        ShareFormat, ShareTarget, SystemShaderId, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS,
-        DEFAULT_MRT_REMAP, MAX_FRAME_BYTES, MAX_TEXTURE_BYTES, PROTOCOL_VERSION,
+        GpuTimestampInfo as WireGpuTimestampInfo, QualityBias as WireQualityBias, Request,
+        Response, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
+        TargetBudget as WireTargetBudget, ThermalTier as WireThermalTier,
+        CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
+        MAX_FRAME_BYTES, MAX_TEXTURE_BYTES, PROTOCOL_VERSION,
     };
     use ludus_render::device::{
         BufferUse, Device, Draw, Error, Pass, PipelineDesc, Readback,
     };
     use ludus_render::native::NativeDevice;
+    use ludus_render::quality::{QualityBias, TargetBudget, ThermalTier};
 
     const MOCK_W: u32 = 16;
     const MOCK_H: u32 = 16;
@@ -1684,7 +1693,7 @@ mod hostile_wire {
         Response::Handshake {
             server_version: PROTOCOL_VERSION,
             shader_target: ShaderTarget::Gfx1036,
-            caps_flags: CAP_SHOW | CAP_EXPORT_SHARE | CAP_TIMESTAMPS,
+            caps_flags: CAP_SHOW | CAP_EXPORT_SHARE | CAP_TIMESTAMPS | CAP_DYNAMIC_RENDER_SCALE,
             width: MOCK_W,
             height: MOCK_H,
             adapter_name: "mock-hostile-executor".to_string(),
@@ -1728,6 +1737,14 @@ mod hostile_wire {
                 last_scene_us: Some(42),
                 pipelines_made: 1,
             },
+            Request::GetTargetBudget => Response::TargetBudget {
+                budget: WireTargetBudget {
+                    target_frame_us: 16_667,
+                    quality_bias: WireQualityBias::Balanced,
+                    thermal_tier: WireThermalTier::Warm,
+                },
+            },
+            Request::SetRenderScale { .. } => Response::Ok,
             Request::MakeReady { .. } => Response::MakeReady { pipelines_made: 1 },
             Request::ReadColour {
                 start_row,
@@ -2301,4 +2318,181 @@ mod hostile_wire {
             );
         }
     }
+
+    #[test]
+    fn native_device_target_budget_and_set_render_scale_prevalidation() {
+        let scale_reqs = Arc::new(AtomicUsize::new(0));
+        let scale_reqs_srv = Arc::clone(&scale_reqs);
+        let mut sess = MockSession::spawn(move |req| {
+            if let Request::SetRenderScale {
+                render_width,
+                render_height,
+            } = req
+            {
+                assert_eq!(*render_width, 12);
+                assert_eq!(*render_height, 10);
+                scale_reqs_srv.fetch_add(1, Ordering::AcqRel);
+            }
+            Some(Some(default_ok_response(req)))
+        });
+
+        let budget = sess.dev.target_budget().expect("target_budget must return Some");
+        assert_eq!(
+            budget,
+            TargetBudget {
+                target_frame_us: 16_667,
+                quality_bias: QualityBias::Balanced,
+                thermal_tier: ThermalTier::Warm,
+            }
+        );
+
+        // Out-of-bounds scale is caught locally as Error::Invalid without poisoning session!
+        assert!(matches!(sess.dev.set_render_scale(0, 10), Err(Error::Invalid(_))));
+        assert!(matches!(
+            sess.dev.set_render_scale(MOCK_W + 1, 10),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            sess.dev.set_render_scale(10, MOCK_H + 1),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(scale_reqs.load(Ordering::Acquire), 0);
+
+        // Valid scale crosses the wire cleanly and leaves session healthy.
+        sess.dev
+            .set_render_scale(12, 10)
+            .expect("valid SetRenderScale must succeed");
+        assert_eq!(scale_reqs.load(Ordering::Acquire), 1);
+        sess.finish();
+    }
 }
+
+#[test]
+fn stage3b_sealed_budget_to_live_executor_renderer_drs_and_fixed_override() {
+    use atrium_gpu_native_proto::{
+        QualityBias, TargetBudget, ThermalTier, ATTESTATION_KEY_GEN_BUDGET_BYTES,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let spawn_with_budget = |dir: &Path, tag: &str, budget: TargetBudget| -> (PathBuf, ChildGuard) {
+        let tc = toolchain();
+        let sock_path = dir.join(format!("{tag}.sock"));
+        let key_path = dir.join(format!("{tag}.key48"));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mut payload48 = [0u8; ATTESTATION_KEY_GEN_BUDGET_BYTES];
+        payload48[..32].fill(0x5Au8);
+        payload48[32..40].copy_from_slice(&7u64.to_le_bytes());
+        payload48[40..48].copy_from_slice(&budget.encode_sealed_tail().expect("sealed tail"));
+        std::fs::write(&key_path, payload48).expect("write 48B key file");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        let child = Command::new(&tc.executor_bin)
+            .args(["--backend", "cpu", "--listen"])
+            .arg(&sock_path)
+            .args(["--aot"])
+            .arg(&tc.aot_path)
+            .args(["--target", "gfx1036"])
+            .env("ATRIUM_SHADER_ATTEST_KEY_FILE", &key_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn executor with 48B key+budget file");
+        let guard = ChildGuard(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                sock_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (sock_path, guard)
+    };
+
+    let dir = std::env::temp_dir().join(format!("ludus-stage3b-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let shaders = ShaderFiles::read(&common::shaders()).expect("read shaders");
+    let snap = aot_system_scene(0.0, 0.0);
+
+    // Arm A: Responsive 120 FPS budget -> live sync + DRS scale-down + full-resolution upscaled frame.
+    let resp_budget = TargetBudget {
+        target_frame_us: 8_333,
+        quality_bias: QualityBias::Responsive,
+        thermal_tier: ThermalTier::Nominal,
+    };
+    let (sock_resp, _guard_resp) = spawn_with_budget(&dir, "resp", resp_budget);
+    let dev = NativeDevice::connect_socket_with_compiler(&sock_resp, None, 64, 48)
+        .expect("connect responsive executor");
+    let mut renderer = Renderer::new(dev, &shaders.shaders(), 64).expect("Renderer::new");
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    assert_eq!(
+        renderer.set_live_quality_sync(true),
+        Some(ludus_render::TargetBudget {
+            target_frame_us: 8_333,
+            quality_bias: ludus_render::QualityBias::Responsive,
+            thermal_tier: ludus_render::ThermalTier::Nominal,
+        })
+    );
+    assert!(renderer.live_quality_sync());
+
+    let f1 = renderer.render(&snap).expect("render frame 1 at 100%");
+    assert_eq!(f1.shown.len(), 64 * 48 * 4);
+    assert!(f1.shown.iter().any(|&b| b > 0), "frame 1 must not be all black");
+
+    // Simulate a severe frame-time spike (3x 8.33 ms budget) -> DRS scales down below 64x48.
+    let d_drop = renderer.quality_controller_mut().observe_frame(25_000);
+    assert!(
+        d_drop.render_width < 64 && d_drop.render_height < 48,
+        "expected DRS scale-down under 3x spike, got {d_drop:?}"
+    );
+    let f2 = renderer.render(&snap).expect("render frame 2 at scaled DRS");
+    assert_eq!(
+        f2.shown.len(),
+        64 * 48 * 4,
+        "scaled DRS frame must still upscale to full 64x48 output"
+    );
+    assert!(f2.shown.iter().any(|&b| b > 0), "upscaled frame 2 must not be all black");
+    drop(renderer);
+
+    // Arm B: Per-app Fixed override + Critical thermal -> stays strictly locked at 64x48 (100%).
+    let fixed_budget = TargetBudget {
+        target_frame_us: 8_333,
+        quality_bias: QualityBias::Fixed,
+        thermal_tier: ThermalTier::Critical,
+    };
+    let (sock_fixed, _guard_fixed) = spawn_with_budget(&dir, "fixed", fixed_budget);
+    let dev_f = NativeDevice::connect_socket_with_compiler(&sock_fixed, None, 64, 48)
+        .expect("connect fixed executor");
+    let mut renderer_f = Renderer::new(dev_f, &shaders.shaders(), 64).expect("Renderer::new");
+    assert_eq!(
+        renderer_f.set_live_quality_sync(true),
+        Some(ludus_render::TargetBudget {
+            target_frame_us: 8_333,
+            quality_bias: ludus_render::QualityBias::Fixed,
+            thermal_tier: ludus_render::ThermalTier::Critical,
+        })
+    );
+    let d_fixed = renderer_f.quality_controller_mut().observe_frame(50_000);
+    assert_eq!((d_fixed.render_width, d_fixed.render_height), (64, 48));
+    drop(renderer_f);
+
+    // Negative control: ludus-worker rejects invalid --quality argument.
+    let worker_bin = PathBuf::from(env!("CARGO_BIN_EXE_ludus-worker"));
+    let bad_cli = Command::new(&worker_bin)
+        .args(["--quality", "bogus", "--shaders"])
+        .arg(common::shaders())
+        .output()
+        .expect("run ludus-worker --quality bogus");
+    assert!(
+        !bad_cli.status.success(),
+        "ludus-worker must fail closed on invalid --quality value"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

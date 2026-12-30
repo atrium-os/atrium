@@ -102,7 +102,7 @@ later port.
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the caller names an index of its device group's table and a core; the kernel picks a free vector of that core (`NoVector` when the core has none) and nobody else names or sees it. The handler holds a copy of the `Device` capability it was issued through: revoking that capability unbinds the handler. Tying the vector to one device function in the interrupt-remapping table needs the `Device` capability that `Attach` takes (finding C5-3: the object is there, the tying is not built). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Device** | one group of device functions the machine cannot tell apart behind the IOMMU | **Not made by `Retype`**: only `IommuControl.IssueDevice` makes one, by the group's number as the boot information lists the groups, and there is one for a group at a time (`AlreadyMapped` while it exists; the next when its last capability is gone and the IOMMU has taken that in, `Busy` until then). It takes no memory of the caller's: its header has a fixed place the kernel keeps for the group. `DMADomain.Attach` puts a domain in front of the group and `Detach` takes it away; both need the write right on the domain and on the device, and both return when the IOMMU has taken the change in. `Attach` is refused with `PathChanged` if what stands between the group's devices and the others (bridges, bus numbers, access control, which functions are there) no longer reads as it did at boot: nothing is changed then, and the device stays blocked. A device attached to no domain is blocked. The capability `IssueDevice` gives is the root of its own derivation tree: whoever issues a device keeps that capability and hands a driver a copy, so that a revoke takes the copy back and deleting what was kept takes the device from the driver's domain. It lets go of its domain when its last capability goes, and a domain of its devices when its last capability goes (hardware layer design §5e, H5-7) |
-| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers, and with it to take the interrupt vectors of any core: the call that issues one names the core, so whoever holds this can use up every core's vectors; it is for the device manager, and a driver is handed handlers, never the control), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
+| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers, and with it to take the interrupt vectors of any core: the call that issues one names the core, so whoever holds this can use up every core's vectors; it is for the device manager, and a driver is handed handlers, never the control), `SchedControl` (the right to hand out processor time), `IoPorts` (the machine's I/O ports, on x86-64 alone; the badge of a capability to it is a range of them, §7.4) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
 **The kernel has no memory of its own after boot.** Everything it keeps lives in an
 object that `Retype` made from someone's untyped memory, or in static data whose size
@@ -1034,6 +1034,7 @@ Every blocking trap takes a timeout.
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory), `IssueDevice` (the Device of one group of device functions, by the group's number) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3), `SetSecond` (the SchedContext a thread goes on on when its own is used up, §8.4), `SetNumber` (whom threads work for whose own time it is, §4.3c) |
+| IoPorts | `Read` (1, 2 or 4 bytes at a port), `Write` (the same). Every port touched lies in the capability's range (§7.4) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (a level up to the most of a thread that is named beside it, §8.3), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
 | SchedContext | `Consumed` (needs the read right; five words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
@@ -1045,7 +1046,7 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 65 methods: 72 operations in all. The list is the `columen-abi` crate
+7 traps and 67 methods: 72 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -1212,6 +1213,8 @@ grow, and wrap.
 | `SchedControl.SetPriority` | `use` | `slot use` the SchedContext, `value` the level, `value` the most, which is no lower and at most 63 (§8.3) |
 | `SchedControl.SetSecond` | `use` | `slot use` the first SchedContext, `slot use or none` the second, or none to end the link; both must have time, on one core, and be tied to nothing else (§8.4) |
 | `SchedControl.SetNumber` | `use` | `slot use` the SchedContext, `value` the number, 0 for none (§4.3c) |
+| `IoPorts.Read` | `use` | `value` the port, `value` how many bytes: 1, 2 or 4 |
+| `IoPorts.Write` | `use` | `value` the port, `value` how many bytes, `value` what is written |
 
 ### 4.3 Faults are messages
 
@@ -3110,6 +3113,91 @@ model first, beside the device mark, with its refusals in the exhaustive worlds.
 | a core stops making progress | watchdog interrupt (SDEI or NMI); the core is taken offline and its threads moved |
 | thermal, power and firmware events | delivered as interrupts to the platform and power cells |
 
+### 7.4 I/O ports (2026-12-30; reviewed, built)
+
+**What needs them.** On x86-64 a few devices of the board have no registers in memory: the serial
+port, the keyboard controller of most laptops (also of their built-in keyboard), the embedded controller
+(battery, lid). No PCI device Atrium supports needs its I/O BAR. arm64 has no ports. The first two users are the
+serial console driver ([columen-log.md](columen-log.md)) and the device manager.
+
+**The object.** One control object, `IoPorts`, made at boot and given to the root task like the others of §3.2, on
+x86-64 only. A capability to it carries a **range of ports in its badge**: the first port in bits 0 to 15 and how many, one at
+least, in bits 16 to 32 (`columen_abi::ports`). The boot capability has all 65,536. A capability minted from one has a range **inside** the range of the one
+it is made from, at any depth; the kernel compares, and refuses anything else with `BadArgument`. So a driver is handed its eight ports and no memory is spent on
+an object for them. Who may use a port at the same time as another is for whoever hands the ranges out, as with a device
+frame: the kernel keeps no list. Taking a range back is `Revoke` on the capability it was made from: a minted one never has the
+owner's right, so whoever hands ranges out keeps an owner's copy.
+
+This is a second meaning of the badge, for this one type: it is not opaque but read by the kernel. One function
+gives a capability its badge, whichever call makes it (`derivable` in the kernel proper), and there the ranges are compared. The alternative
+is an object for each range, made from untyped memory as an interrupt handler is. It would need a check that ranges
+do not overlap, over a list that grows, and gives nothing the derivation tree does not give already.
+
+**The two methods.** `IoPorts.Read`: a port and a width (1, 2 or 4 bytes), needs the read right, answers the value. `IoPorts.Write`: the same and
+a value, needs the write right. All bytes named must lie in the range, and the value must fit the width. One access a call; no strings of accesses, no direct
+access from user mode. The processor's own way (a permission bitmap of 8 KiB in the task state of the core, changed at every switch) is
+not used: it costs every switch something for devices that move a few bytes a second.
+
+**Where the access is made.** Under the kernel's lock, after the capability is found and before the lock is let go. So
+when a `Revoke` has returned, no access through what it took away is still to come. An access takes about
+a microsecond on a board and an exit to the host under a hypervisor, where it is as long as the host likes; it is
+one access a call, and it is counted in the longest hold. One kind is longer on a board: where the firmware emulates a keyboard controller for a USB keyboard, an access
+to 0x60 or 0x64 runs firmware code (review finding C-IO-1). The chipset sends the interrupt for that to **every** core, and the firmware keeps them until it is done, so the other cores wait as long
+with the lock as without it (to be seen on a board: one such read is timed with the first boot there). What helps is to take the emulation away: the driver of a USB controller takes the controller over from the firmware
+before the driver of the keyboard controller is started. That is the device manager's to order.
+
+**What nobody gets.** The kernel keeps some ports for itself. An access that touches one with any of its bytes is refused whatever the capability says
+(four bytes at 0xCF5 reach 0xCF8), with the error a port outside the range has. The kernel counts those refusals (a test image prints the count): there is one
+only where whoever hands out ranges gave one that is too wide.
+
+| ports | why |
+|---|---|
+| 0x20, 0x21, 0xA0, 0xA1, 0x4D0, 0x4D1 | the old interrupt controllers, which the kernel has masked |
+| 0xCF8 to 0xCFF | the old way into configuration space (hardware layer spec, the bus) and the reset port in its middle |
+| 0x00 to 0x1F, 0x80 to 0x8F, 0xC0 to 0xDF, 0x40B, 0x4D6 | the old DMA controller |
+| 0x40 to 0x43 | the old timer |
+| 0x61, 0x70 to 0x77 | what raises NMIs and what holds them back; the firmware's settings, in the same chip as the clock with the date |
+| 0x92 | resets the processor |
+| 0xB2, 0xB3 | runs the firmware's code |
+| 0x2E, 0x2F, 0x4E, 0x4F, 0xCD6, 0xCD7 | the board's configuration and power management |
+| the event, control, sleep, reset and firmware-call ports the firmware's fixed table (`FACP`) names | sleep and reset belong to `Platform`; the last runs firmware code that no rule of the kernel holds for |
+| in a test image, the first serial line but for its last port, and the port that ends the run | the image writes there |
+
+It is a list of what is known to be dangerous, so it is the weaker kind. The other kind, of what is known to be harmless, would
+have to be read out of the firmware's byte code, which the kernel does not run. So the boot capability is as strong as the
+root task, and is to go to the device manager only, which hands out ranges from a list of its own and no others. Two things stay with it. A driver of the keyboard controller can still reset the machine: that controller has the
+line. And a PCI device's I/O BAR could be set on top of a port of the board by whoever writes configuration space: the device manager leaves
+the decoding of I/O off in every function.
+
+**Not here:** the date. Its ports are kept, for the NMI bit beside it; the firmware's word on the date at boot is to come with the boot information.
+
+### 7.5 Who hears that a device's access was refused: a design note (2026-12-30; reviewed, not built)
+
+§7.3 says it is sent to the device manager. Today it is counted, and nobody is told (hardware layer spec, H5-10).
+
+**What is told.** A notification can be bound to a group's **Device**, as one is to a thread (§6.3a): the Device holds a capability
+of its own to it, made from the one the caller names, and its bits are the badge. (Not to the DMA domain: the memory manager holds domains, the
+device manager holds Devices, and it is the device manager's supervisor who acts; the reviewer's answer.) When the unit refuses an access of a function
+of the group, the notification is signalled once, and the Device is **marked**: nothing is signalled again until its holder has asked.
+A question on the Device answers and clears the mark: how many refused accesses were read since the last question, and of
+the last one the function's number, the address and whether it was a read or a write, and nothing else. Those come from the log, which a device fills
+as it likes: they are said and never followed. An access of a group nobody holds is counted as it is now, and told to nobody.
+
+**Whose event it is.** By the requester's number, looked up in the group's own functions. The log is read later than it is written, and a group can have
+changed hands in between: the kernel empties the log before a Device is issued, and an event read before that is told to nobody.
+
+**When the kernel looks.** At each wait on a unit, as today; and the unit's own interrupt for its log comes to one core. The interrupt costs what an unanswered arrival costs
+(§7.1): it reads at most 32 events.
+
+**A storm.** A device that is refused as fast as it can ask must not take a core, nor hide another device's refusal in a log that is always full.
+AMD's device table entry has two bits for it: bit 97 holds back further I/O page fault events of the device after the first, bit 98 all of them (the names are from
+FreeBSD's driver for the unit; the manual, and what Vaahana's unit does, are to be read before this is built). With the first, a device costs one event for each question of its own
+supervisor: the question has the unit read the entry again. The count is then "at least one", not a number. If the bit does not do this, the kernel holds the interrupt back by itself:
+off after a look that found 32, on again at the next question. Intel's unit has a few registers for refused accesses and drops what does not fit, so there one device can hide
+another's refusal; it is said here for when that unit is built.
+
+**What the driver's supervisor does with it** is its policy: the kernel does not detach the device. Its next access is refused like the first.
+
 ## 8. Scheduling
 
 Fixed priorities plus budgets: a thread runs only while its SchedContext has budget in the
@@ -3314,6 +3402,15 @@ it is built; §8.1's timer is what it runs on.
    any two periods no more is run than a budget for each and one overrun, however often
    the thread is overrun. `Configure` with other words forgives nothing of it; taking the
    time (a budget of nought) does.
+   **A thread that is given its core runs, however small its budget** (review finding C-B-16,
+   2026-12-29). A budget is counted from the kernel's entry, so one shorter than the kernel's way
+   out is over before the thread's first instruction, and the timer's interrupt would take the
+   core back there, in every period anew. The timer is therefore never set for less than a least
+   time ahead of the moment the core leaves: 5 µs, or eight times what this machine takes to
+   write its timer, measured at boot and printed. The kernel judges a budget by the time it is
+   entered at, so what the thread runs beyond its budget is charged and owed like any overrun, and the
+   bound below is longer by the least time: the thread runs in fewer periods, and has no more of
+   the core. A deadline is later by the least time at most.
    **One overrun is owed up to a bound, and the rest by nobody** (review finding C-B-14). A
    thread that calls the kernel as its budget ends runs over by the kernel's longest
    hold at most (0.1 ms measured under KVM). The bound is 150 µs, or sixteen steps of zeroing

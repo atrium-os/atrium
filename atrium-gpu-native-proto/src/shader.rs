@@ -35,6 +35,9 @@ pub const SPIRV_MAGIC_WORD: u32 = 0x0723_0203;
 pub const ATTESTATION_KEY_BYTES: usize = 32;
 /// Byte length of a sealed per-boot key memfd carrying `(key[32] || key_gen_le[8])`.
 pub const ATTESTATION_KEY_GEN_BYTES: usize = ATTESTATION_KEY_BYTES + 8;
+/// Byte length of a sealed per-boot native-executor key memfd carrying
+/// `(key[32] || key_gen_le[8] || target_frame_us_le[4] || quality_bias[1] || thermal_tier[1] || reserved[2])`.
+pub const ATTESTATION_KEY_GEN_BUDGET_BYTES: usize = ATTESTATION_KEY_GEN_BYTES + 8;
 /// Exact byte length of a shader attestation HMAC-SHA256 tag.
 pub const ATTESTATION_MAC_BYTES: usize = 32;
 /// Domain separation prefix for `CompiledShader` HMAC-SHA256 attestation tags.

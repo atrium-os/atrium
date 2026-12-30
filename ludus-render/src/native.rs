@@ -32,20 +32,22 @@ use atrium_gpu_native_proto::{
     vertex_attrs_for_pipeline, vertex_layout_hash, write_request, BlendMode,
     BufferUse as WireBufferUse, CompileRequest, CompileResponse, CompiledShader, DrawDesc,
     GpuParts as WireGpuParts, GpuTimestampInfo as WireGpuTimestampInfo, LightsDesc, PassDesc,
-    PipelineCreateDesc, ReadbackMode, Request, Response, RowsDesc, ShaderRef, ShaderStage,
-    ShaderTarget, ShareFormat, ShareTarget, SystemShaderId, VertexAttrDesc, CAP_EXPORT_SHARE,
-    CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP, JOINTS_BLOCK, JOINT_BYTES, MAX_BUFFERS,
-    MAX_BUFFER_BYTES, MAX_COMPILE_RESPONSE_BYTES, MAX_DRAWS, MAX_DRAW_CONSTANTS, MAX_EXTENT,
-    MAX_FRAME_BYTES, MAX_FRAME_CONSTANTS, MAX_GROUPS, MAX_LIGHT_TABLE, MAX_MIP_LEVELS, MAX_OWNS,
-    MAX_PIPELINES, MAX_POSES, MAX_SHADOW_SIDE, MAX_SHADOW_TARGETS, MAX_SPIRV_WORDS, MAX_TEXTURES,
-    MAX_TEXTURE_BYTES, MAX_TEXTURE_DIM, MAX_TOTAL_BUFFER_BYTES, OWN_BYTES, PROTOCOL_VERSION,
-    ROW_BYTES,
+    PipelineCreateDesc, QualityBias as WireQualityBias, ReadbackMode, Request, Response, RowsDesc,
+    ShaderRef, ShaderStage, ShaderTarget, ShareFormat, ShareTarget, SystemShaderId,
+    TargetBudget as WireTargetBudget, ThermalTier as WireThermalTier, VertexAttrDesc,
+    CAP_DYNAMIC_RENDER_SCALE, CAP_EXPORT_SHARE, CAP_SHOW, CAP_TIMESTAMPS, DEFAULT_MRT_REMAP,
+    JOINTS_BLOCK, JOINT_BYTES, MAX_BUFFERS, MAX_BUFFER_BYTES, MAX_COMPILE_RESPONSE_BYTES,
+    MAX_DRAWS, MAX_DRAW_CONSTANTS, MAX_EXTENT, MAX_FRAME_BYTES, MAX_FRAME_CONSTANTS, MAX_GROUPS,
+    MAX_LIGHT_TABLE, MAX_MIP_LEVELS, MAX_OWNS, MAX_PIPELINES, MAX_POSES, MAX_SHADOW_SIDE,
+    MAX_SHADOW_TARGETS, MAX_SPIRV_WORDS, MAX_TEXTURES, MAX_TEXTURE_BYTES, MAX_TEXTURE_DIM,
+    MAX_TOTAL_BUFFER_BYTES, OWN_BYTES, PROTOCOL_VERSION, ROW_BYTES,
 };
 
 use crate::device::{
     Blend, BufferId, BufferUse, Device, Draw, Error, GpuParts, GpuTimestampInfo, Pass,
     PipelineDesc, PipelineId, Readback, Result, TargetId, TextureId,
 };
+use crate::quality::{QualityBias, TargetBudget, ThermalTier};
 
 /// Environment variable overriding the native GPU executor Unix socket path.
 pub const NATIVE_GPU_SOCK_ENV: &str = "LUDUS_NATIVE_GPU_SOCK";
@@ -2440,6 +2442,78 @@ impl Device for NativeDevice {
 
     fn last_scene(&self) -> Option<u64> {
         self.last_scene
+    }
+
+    fn target_budget(&self) -> Option<TargetBudget> {
+        if (self.caps_flags & CAP_DYNAMIC_RENDER_SCALE) == 0 {
+            return None;
+        }
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.fatal_error.is_some() {
+            return None;
+        }
+        if let Err(e) = write_request(&mut guard.stream, &Request::GetTargetBudget) {
+            guard.fatal_error = Some(format!("native executor write failed on GetTargetBudget: {e}"));
+            return None;
+        }
+        match read_response(&mut guard.stream) {
+            Ok(Response::TargetBudget { budget }) => Some(convert_wire_target_budget(budget)),
+            // Non-critical budget query error on a cleanly framed response must not
+            // tear down live frame rendering.
+            Ok(Response::Error { .. }) => None,
+            Ok(other) => {
+                guard.fatal_error = Some(format!(
+                    "unexpected response to GetTargetBudget: {other:?}"
+                ));
+                None
+            }
+            Err(e) => {
+                guard.fatal_error =
+                    Some(format!("native executor read failed on GetTargetBudget: {e}"));
+                None
+            }
+        }
+    }
+
+    fn set_render_scale(&mut self, width: u32, height: u32) -> Result<()> {
+        if width == 0 || width > self.width || height == 0 || height > self.height {
+            return Err(Error::Invalid(
+                "render scale extent must be within 1..=surface extent",
+            ));
+        }
+        if (self.caps_flags & CAP_DYNAMIC_RENDER_SCALE) == 0 {
+            return Ok(());
+        }
+        let resp = self.send_and_recv(&Request::SetRenderScale {
+            render_width: width,
+            render_height: height,
+        })?;
+        match resp {
+            Response::Ok => Ok(()),
+            other => {
+                let msg = format!("unexpected response to SetRenderScale: {other:?}");
+                self.set_fatal(msg.clone());
+                Err(Error::Device(msg))
+            }
+        }
+    }
+}
+
+fn convert_wire_target_budget(wire: WireTargetBudget) -> TargetBudget {
+    TargetBudget {
+        target_frame_us: wire.target_frame_us,
+        quality_bias: match wire.quality_bias {
+            WireQualityBias::Fidelity => QualityBias::Fidelity,
+            WireQualityBias::Balanced => QualityBias::Balanced,
+            WireQualityBias::Responsive => QualityBias::Responsive,
+            WireQualityBias::Fixed => QualityBias::Fixed,
+        },
+        thermal_tier: match wire.thermal_tier {
+            WireThermalTier::Nominal => ThermalTier::Nominal,
+            WireThermalTier::Warm => ThermalTier::Warm,
+            WireThermalTier::Throttling => ThermalTier::Throttling,
+            WireThermalTier::Critical => ThermalTier::Critical,
+        },
     }
 }
 

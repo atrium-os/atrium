@@ -19,8 +19,11 @@ use portcullis_ipc::{
 
 use crate::cache::{open_persona_cache_dir, AttestationKey};
 use crate::ctl::GpuManager;
-use crate::policy::GpuPreference;
-use crate::proto::ThermalTier;
+use crate::policy::{
+    app_id_from_jail_name, is_valid_app_id, is_valid_username, load_user_target_budget_for_app,
+    GpuPreference,
+};
+use crate::proto::{TargetBudget, ThermalTier};
 
 /// Service name registered in `portcullis-doors` for app GPU doors.
 pub const DOOR_SERVICE: &str = "aqueduct-gpu";
@@ -295,6 +298,33 @@ impl AuthoritySnapshot {
         }
         None
     }
+
+    /// Resolve a `portcullis-doors` [`DoorInfo`] to its authoritative human
+    /// `owner` username and unsanitized `app_id` without needing `/etc/pwd.db`
+    /// inside the `gpu-brokerd` jail (handles both primary app jails and helper
+    /// `worker_jails` such as `ludus-worker`).
+    pub fn resolve_owner_and_app_for_door(&self, door: &DoorInfo) -> Option<(&str, &str)> {
+        for inst in &self.instances {
+            let gen_ok = |g: u64| door.jail_gen == 0 || g == 0 || g == door.jail_gen;
+            let jid_ok = door.jid <= 0 || inst.jid <= 0 || inst.jid == door.jid;
+            let direct_match = inst.jail_name == door.jail_name
+                && gen_ok(inst.jail_gen)
+                && jid_ok
+                && (inst.uid == 0 || inst.uid == door.uid);
+            let worker_match = !direct_match
+                && inst
+                    .worker_jails
+                    .iter()
+                    .any(|w| w.jail_name == door.jail_name && gen_ok(w.jail_gen));
+            if direct_match || worker_match {
+                if is_valid_username(&inst.owner) && is_valid_app_id(&inst.app_id) {
+                    return Some((inst.owner.as_str(), inst.app_id.as_str()));
+                }
+                return None;
+            }
+        }
+        None
+    }
 }
 
 /// Active concurrency counters shared across launch worker threads.
@@ -345,6 +375,7 @@ impl LaunchPool {
     pub fn start(
         portcullis_sock: PathBuf,
         cache_root: PathBuf,
+        db_root: PathBuf,
         gpu_mgr: Arc<GpuManager>,
         attestation: Arc<AttestationKey>,
         stop: Arc<AtomicBool>,
@@ -372,6 +403,7 @@ impl LaunchPool {
             let lw = Arc::clone(&live_workers);
             let sock = portcullis_sock.clone();
             let root = cache_root.clone();
+            let db = db_root.clone();
             let g = Arc::clone(&gpu_mgr);
             let a = Arc::clone(&attestation);
             let s = Arc::clone(&stop);
@@ -393,7 +425,7 @@ impl LaunchPool {
                         guard.pop_front()
                     };
                     if let Some(job) = job {
-                        handle_launch_job(job, &sock, &root, &g, &a, &c, &lw, &s);
+                        handle_launch_job(job, &sock, &root, &db, &g, &a, &c, &lw, &s);
                     }
                 });
         }
@@ -509,6 +541,7 @@ fn handle_launch_job(
     job: LaunchJob,
     portcullis_sock: &Path,
     cache_root: &Path,
+    db_root: &Path,
     gpu_mgr: &GpuManager,
     attestation: &AttestationKey,
     counters: &Mutex<SessionCounters>,
@@ -602,14 +635,31 @@ fn handle_launch_job(
             let res = match (proto, chosen) {
                 (ClientProtocol::Native, Some(gpu_idx)) => {
                     let target = gpu_mgr.isa_name(gpu_idx).unwrap_or("gfx1036");
+                    let snapshot = AuthoritySnapshot::fetch(portcullis_sock).ok();
+                    let fallback_user = if snapshot
+                        .as_ref()
+                        .and_then(|s| s.resolve_owner_and_app_for_door(&job.door))
+                        .is_some()
+                    {
+                        None
+                    } else {
+                        username_for_uid(job.door.owner_uid)
+                    };
+                    let budget = resolve_budget_for_door(
+                        db_root,
+                        snapshot.as_ref(),
+                        fallback_user.as_deref(),
+                        &job.door,
+                        job.thermal,
+                    );
                     match (
                         gpu_mgr.mint_app_client(gpu_idx, job.door.jid, job.door.owner_uid, true),
-                        attestation.dup_for_worker(),
+                        attestation.dup_for_native_worker(budget),
                         open_persona_cache_dir(cache_root, job.door.owner_uid, &job.door.jail_name, target),
                     ) {
                         (Ok(dev_fd), Ok(key_fd), Ok(cache_fd)) => {
                             // Native executor fd layout: 0=client, 1=stderr, 2=stderr,
-                            // 3=device_fd, 4=cache_dir_fd, 5=sealed_hmac_memfd.
+                            // 3=device_fd, 4=cache_dir_fd, 5=sealed_hmac_budget_memfd (48 B).
                             // Broker's copy of `dev_fd` drops immediately when scope exits!
                             let fds: [RawFd; 6] = [
                                 job.stream.as_raw_fd(),
@@ -909,10 +959,222 @@ pub fn peer_eid(stream: &UnixStream) -> io::Result<(u32, u32)> {
     }
 }
 
+/// Resolve a non-root numeric uid to a validated Atrium username via bounded
+/// `getpwuid_r(3)`. Returns `None` for uid 0, unknown uids, or invalid usernames.
+pub fn username_for_uid(uid: u32) -> Option<String> {
+    if uid == 0 {
+        return None;
+    }
+    const MAX_PW_BUF: usize = 16 * 1024;
+    const MAX_EINTR_RETRIES: usize = 8;
+    let mut cap = 4096usize;
+    let mut eintr_retries = 0usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let mut pwd: libc::passwd = {
+            // SAFETY: `libc::passwd` is POD and populated by `getpwuid_r`.
+            unsafe { std::mem::zeroed() }
+        };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `result` are valid writable buffers for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::EINTR && eintr_retries < MAX_EINTR_RETRIES {
+            eintr_retries += 1;
+            continue;
+        }
+        if rc == libc::ERANGE && cap < MAX_PW_BUF {
+            cap = (cap * 2).min(MAX_PW_BUF);
+            continue;
+        }
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: `getpwuid_r` succeeded with non-null `result` and NUL-terminated `pw_name` inside `buf`.
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_str().ok()?;
+        return is_valid_username(name).then(|| name.to_string());
+    }
+}
+
+/// Resolve the initial §5 `TargetBudget` for a native executor door connection
+/// from `<db_root>/<owner>/gpu-policy.toml` (global + per-app override).
+///
+/// Prefers the authoritative `(owner, app_id)` from `portcullisd`'s
+/// [`AuthoritySnapshot`] (which works inside `gpu-brokerd`'s `/etc/pwd.db`-free
+/// jail for synthetic per-app UIDs and helper `worker_jails`). Falls back to
+/// `fallback_username` + `app_id_from_jail_name` for standalone dev/test runs,
+/// and safely defaults to `(Match Display / VRR = 0 us, Balanced = 1, thermal)`.
+pub fn resolve_budget_for_door(
+    db_root: &Path,
+    snapshot: Option<&AuthoritySnapshot>,
+    fallback_username: Option<&str>,
+    door: &DoorInfo,
+    thermal: ThermalTier,
+) -> TargetBudget {
+    if let Some((owner, app_id)) = snapshot.and_then(|s| s.resolve_owner_and_app_for_door(door)) {
+        return load_user_target_budget_for_app(db_root, owner, Some(app_id), thermal);
+    }
+    let Some(user) = fallback_username else {
+        return TargetBudget {
+            target_frame_us: 0,
+            quality_bias: 1,
+            thermal_headroom_tier: thermal as u8,
+        };
+    };
+    let app_id = app_id_from_jail_name(&door.jail_name);
+    load_user_target_budget_for_app(db_root, user, app_id, thermal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portcullis_ipc::WorkerJailRef;
     use std::io::Write;
+
+    fn mk_door(jid: i32, jail_gen: u64, uid: u32, jail_name: &str) -> DoorInfo {
+        DoorInfo {
+            jid,
+            jail_gen,
+            uid,
+            owner_uid: uid,
+            jail_name: jail_name.to_string(),
+            gpu_preference: GpuPreference::Auto,
+        }
+    }
+
+    #[test]
+    fn resolve_budget_for_door_uses_authority_snapshot_for_synthetic_uid_and_worker_jails() {
+        assert_eq!(username_for_uid(0), None, "uid 0 must never resolve to a user policy");
+
+        let base =
+            std::env::temp_dir().join(format!("gpu-brokerd-doors-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let user_dir = base.join("alice");
+        std::fs::create_dir_all(&user_dir).expect("mkdir");
+        std::fs::write(
+            user_dir.join("gpu-policy.toml"),
+            r#"target_smoothness = "60"
+quality_bias = "balanced"
+
+[apps."org.atrium.ludus"]
+target_smoothness = "120"
+quality_bias = "responsive"
+
+[apps."org.atrium.cad"]
+quality_bias = "fixed"
+"#,
+        )
+        .expect("write gpu-policy.toml");
+
+        let snapshot = AuthoritySnapshot {
+            instances: vec![
+                InstanceSnapshotEntry {
+                    uid: 50010,
+                    owner: "alice".to_string(),
+                    app_id: "org.atrium.ludus".to_string(),
+                    persona: Some("work".to_string()),
+                    jail_name: "app-org-atrium-ludus__p-work--run4".to_string(),
+                    jid: 17,
+                    jail_gen: 101,
+                    worker_jails: vec![WorkerJailRef {
+                        jail_name: "app-org-atrium-ludus-worker--w1".to_string(),
+                        jail_gen: 102,
+                    }],
+                    interactive_realtime: true,
+                },
+                InstanceSnapshotEntry {
+                    uid: 50020,
+                    owner: "alice".to_string(),
+                    app_id: "org.atrium.cad".to_string(),
+                    persona: None,
+                    jail_name: "app-org-atrium-cad--0".to_string(),
+                    jid: 18,
+                    jail_gen: 103,
+                    worker_jails: vec![],
+                    interactive_realtime: false,
+                },
+            ],
+            services: vec![],
+        };
+
+        // 1. Primary app jail with synthetic per-app UID (50010) and NO getpwuid_r fallback:
+        //    AuthoritySnapshot resolves ("alice", "org.atrium.ludus") -> 120 FPS + Responsive!
+        let ludus_door = mk_door(17, 101, 50010, "app-org-atrium-ludus__p-work--run4");
+        assert_eq!(
+            resolve_budget_for_door(&base, Some(&snapshot), None, &ludus_door, ThermalTier::Nominal),
+            TargetBudget {
+                target_frame_us: 8_333,
+                quality_bias: 2,
+                thermal_headroom_tier: ThermalTier::Nominal as u8,
+            }
+        );
+
+        // 2. Helper worker jail (`ludus-worker`, own synthetic UID 50011) matched via `worker_jails`:
+        //    resolves parent app's ("alice", "org.atrium.ludus") override without /etc/pwd.db!
+        let worker_door = mk_door(19, 102, 50011, "app-org-atrium-ludus-worker--w1");
+        assert_eq!(
+            resolve_budget_for_door(&base, Some(&snapshot), None, &worker_door, ThermalTier::Warm),
+            TargetBudget {
+                target_frame_us: 8_333,
+                quality_bias: 2,
+                thermal_headroom_tier: ThermalTier::Warm as u8,
+            }
+        );
+
+        // 3. Partial override on CAD app inherits global 60 FPS and locks Fixed.
+        let cad_door = mk_door(18, 103, 50020, "app-org-atrium-cad--0");
+        assert_eq!(
+            resolve_budget_for_door(
+                &base,
+                Some(&snapshot),
+                None,
+                &cad_door,
+                ThermalTier::Throttling
+            ),
+            TargetBudget {
+                target_frame_us: 16_667,
+                quality_bias: 3,
+                thermal_headroom_tier: ThermalTier::Throttling as u8,
+            }
+        );
+
+        // 4. Mismatched generation in snapshot fails closed (does not borrow another instance's policy).
+        let stale_door = mk_door(17, 999, 50010, "app-org-atrium-ludus__p-work--run4");
+        assert_eq!(
+            resolve_budget_for_door(&base, Some(&snapshot), None, &stale_door, ThermalTier::Warm),
+            TargetBudget {
+                target_frame_us: 0,
+                quality_bias: 1,
+                thermal_headroom_tier: ThermalTier::Warm as u8,
+            }
+        );
+
+        // 5. Standalone fallback when snapshot is unavailable still resolves via fallback_username.
+        let notes_door = mk_door(0, 0, 1001, "app-org-atrium-notes--0");
+        assert_eq!(
+            resolve_budget_for_door(
+                &base,
+                None,
+                Some("alice"),
+                &notes_door,
+                ThermalTier::Nominal
+            ),
+            TargetBudget {
+                target_frame_us: 16_667,
+                quality_bias: 1,
+                thermal_headroom_tier: ThermalTier::Nominal as u8,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn peek_identifies_agnp_ascc_aqueduct_and_fails_closed_on_stalled_partial() {

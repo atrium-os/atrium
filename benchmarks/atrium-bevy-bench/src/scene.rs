@@ -6,9 +6,9 @@
 //! and an optional external glTF/GLB asset (`--gltf`).
 //!
 //! All scene entities carry renderer-agnostic `BenchMaterial` descriptors so
-//! `desktop` materializes them into `StandardMaterial` while future Atrium
-//! native plugins (`bevy_atrium`) translate the exact same ECS world straight
-//! into `fresco-3d` records.
+//! `desktop` materializes them into `StandardMaterial` while `atrium-native`
+//! (`bevy-atrium`) translates the exact same ECS world straight into
+//! `fresco-3d` records.
 
 use std::f32::consts::TAU;
 
@@ -111,7 +111,7 @@ fn hsv_to_rgb(h6: f32, s: f32, v: f32) -> (f32, f32, f32) {
 }
 
 /// Procedural RGBA8 checker/masonry texture (avoids needing external image files).
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "desktop", feature = "atrium-native")), allow(dead_code))]
 pub fn make_procedural_albedo_image(seed: usize) -> Image {
     const W: usize = 64;
     const H: usize = 64;
@@ -144,7 +144,7 @@ pub fn make_procedural_albedo_image(seed: usize) -> Image {
 }
 
 /// Procedural RGBA8 alpha-cutout foliage/lattice texture (`AlphaMode::Mask(0.5)`).
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "desktop", feature = "atrium-native")), allow(dead_code))]
 pub fn make_cutout_foliage_image() -> Image {
     const W: usize = 64;
     const H: usize = 64;
@@ -192,11 +192,20 @@ pub struct DesktopMaterialBank {
 
 /// Optional offscreen render target handle used in `--headless` desktop mode.
 #[derive(Resource, Default)]
+#[allow(dead_code)]
 pub struct HeadlessTarget {
     pub image: Option<Handle<Image>>,
 }
 
-#[cfg_attr(not(feature = "desktop"), allow(unused_mut, unused_variables))]
+#[cfg(feature = "atrium-native")]
+struct AtriumMaterialBank {
+    opaque: Vec<bevy_atrium::AtriumMaterial>,
+    cutout: bevy_atrium::AtriumMaterial,
+    translucent: bevy_atrium::AtriumMaterial,
+    emissive: bevy_atrium::AtriumMaterial,
+}
+
+#[cfg_attr(not(any(feature = "desktop", feature = "atrium-native")), allow(unused_mut, unused_variables))]
 pub fn setup_scene(
     mut commands: Commands,
     cfg: Res<BenchConfig>,
@@ -209,14 +218,18 @@ pub fn setup_scene(
 ) {
     let palette = build_material_palette(cfg.preset.material_count());
 
-    #[cfg(feature = "desktop")]
-    let bank = {
+    #[cfg(any(feature = "desktop", feature = "atrium-native"))]
+    let (albedo_textures, cutout_tex) = {
         let mut textures = Vec::with_capacity(6);
         for s in 0..6 {
             textures.push(images.add(make_procedural_albedo_image(s)));
         }
         let cutout_tex = images.add(make_cutout_foliage_image());
+        (textures, cutout_tex)
+    };
 
+    #[cfg(feature = "desktop")]
+    let bank = {
         let opaque: Vec<Handle<StandardMaterial>> = palette
             .iter()
             .enumerate()
@@ -228,7 +241,7 @@ pub fn setup_scene(
                         m.base_color[2],
                         m.base_color[3],
                     ),
-                    base_color_texture: Some(textures[i % textures.len()].clone()),
+                    base_color_texture: Some(albedo_textures[i % albedo_textures.len()].clone()),
                     metallic: m.metallic,
                     perceptual_roughness: m.roughness,
                     ..default()
@@ -237,7 +250,7 @@ pub fn setup_scene(
             .collect();
         let cutout = std_materials.add(StandardMaterial {
             base_color: Color::WHITE,
-            base_color_texture: Some(cutout_tex),
+            base_color_texture: Some(cutout_tex.clone()),
             alpha_mode: AlphaMode::Mask(0.5),
             perceptual_roughness: 0.72,
             cull_mode: None,
@@ -260,6 +273,53 @@ pub fn setup_scene(
             ..default()
         });
         DesktopMaterialBank {
+            opaque,
+            cutout,
+            translucent,
+            emissive,
+        }
+    };
+
+    #[cfg(feature = "atrium-native")]
+    let atrium_bank = {
+        use bevy_atrium::{AtriumAlpha, AtriumMaterial};
+        let opaque: Vec<AtriumMaterial> = palette
+            .iter()
+            .enumerate()
+            .map(|(i, m)| AtriumMaterial {
+                base_color: AtriumMaterial::srgba_to_linear(m.base_color),
+                metallic: m.metallic,
+                roughness: m.roughness,
+                emissive: m.emissive,
+                alpha: AtriumAlpha::Opaque,
+                base_color_texture: Some(albedo_textures[i % albedo_textures.len()].clone()),
+                ..default()
+            })
+            .collect();
+        let cutout = AtriumMaterial {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.72,
+            alpha: AtriumAlpha::Cutout(0.5),
+            base_color_texture: Some(cutout_tex.clone()),
+            ..default()
+        };
+        let translucent = AtriumMaterial {
+            base_color: AtriumMaterial::srgba_to_linear([0.28, 0.68, 0.92, 0.34]),
+            metallic: 0.05,
+            roughness: 0.08,
+            alpha: AtriumAlpha::Blended,
+            ..default()
+        };
+        let emissive = AtriumMaterial {
+            base_color: AtriumMaterial::srgba_to_linear([1.0, 0.92, 0.75, 1.0]),
+            metallic: 0.0,
+            roughness: 0.25,
+            emissive: [4.5, 3.2, 1.8],
+            alpha: AtriumAlpha::Opaque,
+            ..default()
+        };
+        AtriumMaterialBank {
             opaque,
             cutout,
             translucent,
@@ -291,6 +351,8 @@ pub fn setup_scene(
         ));
         #[cfg(feature = "desktop")]
         e.insert(MeshMaterial3d(bank.opaque[0].clone()));
+        #[cfg(feature = "atrium-native")]
+        e.insert(atrium_bank.opaque[0].clone());
         opaque_meshes += 1;
         est_tris += 16 * 16 * 2;
     }
@@ -320,6 +382,8 @@ pub fn setup_scene(
                 ));
                 #[cfg(feature = "desktop")]
                 e.insert(MeshMaterial3d(bank.opaque[mat_idx].clone()));
+                #[cfg(feature = "atrium-native")]
+                e.insert(atrium_bank.opaque[mat_idx].clone());
                 opaque_meshes += 1;
                 est_tris += 24 * 4 * 2 + 48;
             }
@@ -338,6 +402,8 @@ pub fn setup_scene(
                 ));
                 #[cfg(feature = "desktop")]
                 e.insert(MeshMaterial3d(bank.opaque[lintel_mat].clone()));
+                #[cfg(feature = "atrium-native")]
+                e.insert(atrium_bank.opaque[lintel_mat].clone());
                 opaque_meshes += 1;
                 est_tris += 12;
             }
@@ -354,6 +420,8 @@ pub fn setup_scene(
                 ));
                 #[cfg(feature = "desktop")]
                 e.insert(MeshMaterial3d(bank.opaque[wall_mat].clone()));
+                #[cfg(feature = "atrium-native")]
+                e.insert(atrium_bank.opaque[wall_mat].clone());
                 opaque_meshes += 1;
                 est_tris += 12;
             }
@@ -384,6 +452,8 @@ pub fn setup_scene(
         ));
         #[cfg(feature = "desktop")]
         e.insert(MeshMaterial3d(bank.cutout.clone()));
+        #[cfg(feature = "atrium-native")]
+        e.insert(atrium_bank.cutout.clone());
         cutout_meshes += 1;
         est_tris += 12;
     }
@@ -411,6 +481,8 @@ pub fn setup_scene(
         ));
         #[cfg(feature = "desktop")]
         e.insert(MeshMaterial3d(bank.translucent.clone()));
+        #[cfg(feature = "atrium-native")]
+        e.insert(atrium_bank.translucent.clone());
         translucent_meshes += 1;
         est_tris += 12;
     }
@@ -437,6 +509,8 @@ pub fn setup_scene(
         ));
         #[cfg(feature = "desktop")]
         e.insert(MeshMaterial3d(bank.opaque[mat_idx].clone()));
+        #[cfg(feature = "atrium-native")]
+        e.insert(atrium_bank.opaque[mat_idx].clone());
         opaque_meshes += 1;
         est_tris += if i % 2 == 0 { 20 * 32 * 2 } else { 1280 };
     }
@@ -493,6 +567,8 @@ pub fn setup_scene(
         ));
         #[cfg(feature = "desktop")]
         e.insert(MeshMaterial3d(bank.emissive.clone()));
+        #[cfg(feature = "atrium-native")]
+        e.insert(atrium_bank.emissive.clone());
         opaque_meshes += 1;
         est_tris += 12 * 8 * 2;
     }
@@ -536,6 +612,7 @@ pub fn setup_scene(
             mode: cfg.mode,
         },
     ));
+    #[cfg(feature = "desktop")]
     if cfg.headless {
         let target_img = Image::new_target_texture(
             cfg.width,
@@ -547,6 +624,8 @@ pub fn setup_scene(
         headless_target.image = Some(handle.clone());
         cam_entity.insert(bevy::camera::RenderTarget::Image(handle.into()));
     }
+    #[cfg(not(feature = "desktop"))]
+    let _ = (&mut cam_entity, &mut headless_target);
 
     #[cfg(feature = "desktop")]
     commands.insert_resource(bank);

@@ -21,6 +21,7 @@ impl Boot<'_> {
             Some(self.untyped_header),
             self.sched_control,
             self.irq_control,
+            self.io_ports,
             self.published.map(|p| p.header),
             controls.map(|c| c[0]),
             controls.map(|c| c[1]),

@@ -361,6 +361,17 @@ pub trait Device {
         let colour = self.read_colour()?;
         crate::display::encode(&colour, out).map_err(|_| Error::Invalid("a sample that is not a number"))
     }
+    /// Query the §5 per-frame target budget (Curia smoothness + quality bias +
+    /// live GPU thermal headroom tier), if supported by this device.
+    fn target_budget(&self) -> Option<crate::quality::TargetBudget> {
+        None
+    }
+    /// Adjust the active dynamic render extent inside the pre-allocated surface
+    /// without reallocating backing storage (`1 <= width <= extent.0`,
+    /// `1 <= height <= extent.1`).
+    fn set_render_scale(&mut self, _width: u32, _height: u32) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// What a scene pass leaves for the host to read.

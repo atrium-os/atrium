@@ -144,6 +144,10 @@ pub struct BenchConfig {
     pub headless: bool,
     pub gltf_path: Option<PathBuf>,
     pub json_out: Option<PathBuf>,
+    pub dump_ppm: Option<PathBuf>,
+    pub shaders_dir: Option<PathBuf>,
+    pub shadow_side: u32,
+    pub quality_auto: bool,
 }
 
 impl Default for BenchConfig {
@@ -161,6 +165,10 @@ impl Default for BenchConfig {
             headless: false,
             gltf_path: None,
             json_out: None,
+            dump_ppm: None,
+            shaders_dir: None,
+            shadow_side: 512,
+            quality_auto: false,
         }
     }
 }
@@ -176,9 +184,13 @@ pub fn usage() -> &'static str {
        --warmup <N>                    Warmup frames excluded from stats (default: 30)\n\
        --lights <N>                    Override dynamic light count 0..=256\n\
        --occluder-layers <N>           Override concentric occluder rings 1..=16\n\
+       --shadow-side <N>               Shadow map side 64..=8192 for atrium-native (default: 512)\n\
+       --shaders <DIR>                 Ludus SPIR-V shader directory for atrium-native\n\
+       --quality auto|fixed            Enable/disable §5 DRS in atrium-native (default: fixed)\n\
        --gltf <PATH>                   Optional external glTF/GLB stress scene\n\
        --headless                      Run without a display window (offscreen target / ECS)\n\
        --json <PATH>                   Write JSON benchmark summary to PATH\n\
+       --dump-ppm <PATH>               Write final rendered RGB frame as PPM (atrium-native)\n\
        -h, --help                      Show this help text"
 }
 
@@ -270,6 +282,28 @@ where
                     MAX_OCCLUDER_LAYERS,
                 )?);
             }
+            "--shadow-side" => {
+                cfg.shadow_side =
+                    parse_bounded_u32("--shadow-side", &next_val("--shadow-side")?, 64, 8192)?;
+            }
+            "--shaders" => {
+                let p = PathBuf::from(next_val("--shaders")?);
+                if p.as_os_str().is_empty() {
+                    return Err("--shaders path must not be empty".into());
+                }
+                cfg.shaders_dir = Some(p);
+            }
+            "--quality" => {
+                cfg.quality_auto = match next_val("--quality")?.as_str() {
+                    "auto" => true,
+                    "fixed" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid --quality {other:?}; expected auto | fixed"
+                        ))
+                    }
+                };
+            }
             "--gltf" => {
                 let p = PathBuf::from(next_val("--gltf")?);
                 if p.as_os_str().is_empty() {
@@ -283,6 +317,13 @@ where
                     return Err("--json path must not be empty".into());
                 }
                 cfg.json_out = Some(p);
+            }
+            "--dump-ppm" => {
+                let p = PathBuf::from(next_val("--dump-ppm")?);
+                if p.as_os_str().is_empty() {
+                    return Err("--dump-ppm path must not be empty".into());
+                }
+                cfg.dump_ppm = Some(p);
             }
             "--headless" => {
                 cfg.headless = true;
@@ -337,6 +378,12 @@ mod tests {
             "64",
             "--occluder-layers",
             "8",
+            "--shadow-side",
+            "256",
+            "--quality",
+            "auto",
+            "--dump-ppm",
+            "/tmp/out.ppm",
             "--headless",
         ])
         .unwrap() else {
@@ -349,6 +396,9 @@ mod tests {
         assert_eq!(cfg.warmup, 15);
         assert_eq!(cfg.lights, 64);
         assert_eq!(cfg.occluder_layers, 8);
+        assert_eq!(cfg.shadow_side, 256);
+        assert!(cfg.quality_auto);
+        assert_eq!(cfg.dump_ppm, Some(PathBuf::from("/tmp/out.ppm")));
         assert!(cfg.headless);
     }
 
@@ -359,6 +409,8 @@ mod tests {
         assert!(parse_args(["--extent", "1280x720x2"]).is_err());
         assert!(parse_args(["--lights", "999"]).is_err());
         assert!(parse_args(["--occluder-layers", "0"]).is_err());
+        assert!(parse_args(["--shadow-side", "32"]).is_err());
+        assert!(parse_args(["--quality", "bogus"]).is_err());
         assert!(parse_args(["--headless", "--frames", "0"]).is_err());
         assert!(parse_args(["--unknown-flag"]).is_err());
     }
