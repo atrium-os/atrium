@@ -56,6 +56,8 @@ pub mod op {
     pub const NUM_INSTANCES: u32 = 0x2f;
     /// Indexed multi-draw indirect (supports indirect count and `gl_DrawID`).
     pub const DRAW_INDEX_INDIRECT_MULTI: u32 = 0x38;
+    /// Stall the GFX PFP (Prefetch Parser) until ME (Micro-Engine) drains.
+    pub const PFP_SYNC_ME: u32 = 0x42;
     /// A pipeline event without a memory write.
     pub const EVENT_WRITE: u32 = 0x46;
     /// End-of-pipe event with a memory write.
@@ -224,6 +226,13 @@ impl Blob {
             &[event, sel, va as u32, (va >> 32) as u32, 0, 0, 0],
         );
         Ok(self)
+    }
+
+    /// Stall the GFX PFP (Prefetch Parser) until ME (Micro-Engine) finishes all
+    /// prior packets (e.g., `CS_PARTIAL_FLUSH` + `ACQUIRE_MEM`) so PFP-fetched
+    /// indirect arguments observe GPU shader writes.
+    pub fn pfp_sync_me(&mut self) -> &mut Self {
+        self.packet(op::PFP_SYNC_ME, &[0])
     }
 
     /// Wait for every earlier compute dispatch to finish before later
@@ -659,8 +668,8 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'sta
 }
 
 /// Append a GFX12 indirect compute dispatch onto a **graphics-ring** `Blob`,
-/// tagging `COMPUTE_*` `SET_SH_REG` and `DISPATCH_INDIRECT` packets with
-/// `shader_type = 1` (compute) while keeping `SET_BASE` on the graphics stream.
+/// tagging `COMPUTE_*` `SET_SH_REG`, `SET_BASE(1, indirect_va)`, and
+/// `DISPATCH_INDIRECT` packets with `shader_type = 1` (compute).
 pub fn emit_dispatch_indirect_gfx(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'static str> {
     use regs::compute_dispatch_initiator;
     if d.shader_va == 0
@@ -712,7 +721,7 @@ pub fn emit_dispatch_indirect_gfx(b: &mut Blob, d: &IndirectDispatch) -> Result<
         d.scratch,
     );
     b.dw.extend_from_slice(&sh.dw);
-    let mut base = Blob::default();
+    let mut base = Blob::compute();
     base.packet(
         op::SET_BASE,
         &[1, d.indirect_va as u32, (d.indirect_va >> 32) as u32],
@@ -771,7 +780,7 @@ mod w18_tests {
         assert_eq!(bg_direct.dw, bg_explicit.dw);
         let n = bg_direct.dw.len();
         assert_ne!(bg_direct.dw[0] & (1 << 1), 0, "SET_SH_REG must have shader_type=1");
-        assert_eq!(bg_direct.dw[n - 7], Blob::default().header(op::SET_BASE, 3));
+        assert_eq!(bg_direct.dw[n - 7], Blob::compute().header(op::SET_BASE, 3));
         assert_eq!(bg_direct.dw[n - 3], Blob::compute().header(op::DISPATCH_INDIRECT, 2));
     }
 }
