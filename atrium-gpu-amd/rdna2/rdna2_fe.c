@@ -1276,6 +1276,14 @@ rdna2_fe_q_put(struct rdna2_softc *sc, struct rdna2_hq *q, uint64_t va,
 	/* A test: the client's IB goes to the constant engine instead. */
 	if (q->gfx && (sc->turn_test & RDNA2_TURN_TEST_CE_IB) != 0)
 		buf[ACQUIRE_MEM_DW] = PACKET3(PACKET3_INDIRECT_BUFFER_CNST, 2);
+	/* Trial: the context again before this queue's first job, now its VMID is known. */
+	if (q->gfx && q->seq == 0 && sc->gfxoff_on &&
+	    (sc->gfxoff_test & RDNA2_GT_CTX) != 0) {
+		rdna2_vm_again(sc, vmid);
+		(void)rdna2_hub_flush_vmid(sc, vmid);
+		device_printf(sc->dev, "ctx: VMID %u's hub context written "
+		    "again before its queue's first job\n", vmid);
+	}
 	q->ran_gen = sc->gpu_resets + 1;
 	if (q->ring != NULL) {
 		if (!q->live)
