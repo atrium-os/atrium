@@ -750,10 +750,8 @@ flush_fail_sysctl(SYSCTL_HANDLER_ARGS)
 		return (err);
 	if (v != 1 && v != 2)
 		return (EINVAL);
-	mtx_lock(&sc->inv_mtx);
-	sc->inject |= v == 1 ? RDNA2_INJECT_HUB_WEDGE :
-	    RDNA2_INJECT_KIQ_FLUSH_LOST;
-	mtx_unlock(&sc->inv_mtx);
+	atomic_set_int(&sc->inject, v == 1 ? RDNA2_INJECT_HUB_WEDGE :
+	    RDNA2_INJECT_KIQ_FLUSH_LOST);
 	return (0);
 }
 

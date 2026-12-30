@@ -487,7 +487,7 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 
 		if (vmid != 0 && sc->kiq != NULL &&
 		    (sc->inject & RDNA2_INJECT_KIQ_FLUSH_LOST) != 0) {
-			sc->inject &= ~RDNA2_INJECT_KIQ_FLUSH_LOST;
+			atomic_clear_int(&sc->inject, RDNA2_INJECT_KIQ_FLUSH_LOST);
 			ref = 1u << 31;		/* no VMID's */
 			lost = true;
 		}
@@ -522,7 +522,7 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 	if (hub_open(sc, false, &h) && hub_flush(&h, vmid) != 0)
 		err = ETIMEDOUT;
 	if (vmid != 0 && (sc->inject & RDNA2_INJECT_HUB_WEDGE) != 0) {
-		sc->inject &= ~RDNA2_INJECT_HUB_WEDGE;
+		atomic_clear_int(&sc->inject, RDNA2_INJECT_HUB_WEDGE);
 		err = ETIMEDOUT;
 		device_printf(sc->dev, "gmc: inject: this flush times out\n");
 	}

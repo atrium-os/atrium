@@ -5561,6 +5561,8 @@ flush_park(uint32_t how, const char *tok)
 	const uint32_t uid = UID_T + 230;
 	int i, r = 0, back[2] = { 0, 0 }, in[2] = { 0, 0 }, jc = -1, jq = -1, ok;
 	long r0 = dev_sysctl("gpu_resets"), kept[2] = { -1, -1 }, r1;
+	long g0 = dev_sysctl("gpu_resets_ok"), good[2] = { 0, 0 }, f0, p0;
+	long kiq = 0, ping = 0;
 	struct atrium_gpu_vm_create v;
 	struct cl c;
 
@@ -5586,10 +5588,12 @@ flush_park(uint32_t how, const char *tok)
 			/* Its reset, and only then the thing kept. */
 			back[i] = sysctl_becomes("gpu_resets", r0 + i + 1,
 			    15000) && sysctl_becomes(leaf[i], 0, 5000);
+			good[i] = dev_sysctl("gpu_resets_ok") - g0;
 		}
 		if (i == 0)
 			tc_close(&c);
 	}
+	f0 = dev_sysctl("flush_kiq");
 	if (r == 0) {
 		if ((jc = tc_open(&c, uid + 1)) == 0) {
 			jc = copy_once(&c, 0x52u);
@@ -5597,13 +5601,25 @@ flush_park(uint32_t how, const char *tok)
 		}
 		jq = job_of(uid + 2, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
 	}
+	kiq = dev_sysctl("flush_kiq") - f0;
+	/* With GFXOFF: the KIQ answers after the next wake too. */
+	if (r == 0 && jq == 0 && dev_sysctl("gfxoff_allows") > 0) {
+		p0 = dev_sysctl("pings");
+		usleep(1500000);		/* idle: GFX is let go */
+		jq = job_of(uid + 3, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
+		ping = dev_sysctl("pings") - p0;
+		if (jq == 0 && ping < 1)
+			jq = ENOTCONN;
+	}
 	r1 = dev_sysctl("gpu_resets");
 	printf("RESULT: %s: setup %d; window kept %ld (before the reset %d), given "
 	    "back %d; VMIDs kept %#lx (before the reset %d), given back %d; then "
-	    "a copy %d, a job %d; gpu_resets +%ld, gpu_dead %ld\n", tok, r,
+	    "a copy %d, a job %d; gpu_resets +%ld, good +%ld and +%ld, gpu_dead %ld; then "
+	    "%ld flushes by the KIQ, %ld pings\n", tok, r,
 	    kept[0], in[0], back[0], kept[1], in[1], back[1], jc, jq, r1 - r0,
-	    dev_sysctl("gpu_dead"));
-	ok = r == 0 && kept[0] == 1 && kept[1] > 0 &&
+	    good[0], good[1], dev_sysctl("gpu_dead"), kiq, ping);
+	ok = r == 0 && good[0] == 1 && good[1] == 2 && (how == 1 || kiq > 0) &&
+	    kept[0] == 1 && kept[1] > 0 &&
 	    (kept[1] & (kept[1] - 1)) == 0 && in[0] && in[1] && back[0] &&
 	    back[1] && jc == 0 && jq == 0 && r1 == r0 + 2 &&
 	    dev_sysctl("gpu_dead") == 0;
@@ -5614,13 +5630,16 @@ flush_park(uint32_t how, const char *tok)
 
 /*
  * (kenv copy 1, gfxoff 1) A copy queue kept open while GFX goes off and comes
- * back: a fill after each wake lands and is in memory.
+ * back: a fill after each wake lands and is in memory. The control, with
+ * SI_COPY_SKIP=1: the second one is not sent, and that must be seen. (SDMA0 has
+ * no flush of its own on the ring that could be left out instead.)
  */
 static void
 copy_wake(void)
 {
 	const char *e = getenv("SI_WAKES");
 	int n = e != NULL ? atoi(e) : 4, i = 0, k, r, ok;
+	const int skip = getenv("SI_COPY_SKIP") != NULL;
 	long a, w0 = dev_sysctl("gfxoff_wakes"), r0 = dev_sysctl("gpu_resets");
 	uint32_t v = 0;
 	struct cl c;
@@ -5637,7 +5656,9 @@ copy_wake(void)
 			break;
 		}
 		usleep(1000000);
-		if ((r = copy_once(&c, 0x61u + (uint32_t)i)) == 0 &&
+		if (!(skip && i == 1))
+			r = copy_once(&c, 0x61u + (uint32_t)i);
+		if (r == 0 &&
 		    (bo_xfer(c.dev, c.dst, &v, sizeof(v), 0, 0) != 0 ||
 		    v != 0x61u + (uint32_t)i))
 			r = EBADMSG;
