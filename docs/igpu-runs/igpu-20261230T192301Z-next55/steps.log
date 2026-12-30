@@ -1,0 +1,38 @@
+19:24:01.691 guest 0: mod-wake.ko trail 1, quick x 1: start
+19:24:28.646 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:24:28.650 guest 0: up; copying
+19:24:29.858 guest 0: reboot into the atrium kernel
+19:24:56.290 guest 0: trail path ok: @s 13681495 cpu0 load 1 0
+19:24:56.295 guest 0: the run
+ARM pgmap3: lost 0 of 1 jobs, 1 attaches, odd 1, slowest ping 0 us
+REGS    1 hq: register 0x1fd0 is 0x6, its MQD says 0x8
+REGS    1 hq: register 0x1fce is 0, its MQD says 0x2010
+REPORT    1 atrium_gpu_amd_rdna20: hq: KIQ fence 1 missing (rptr 0 of 15)
+REPORT    1 atrium_gpu_amd_rdna20: hq: KIQ fence 2 missing (rptr 0 of 31)
+REPORT    1 atrium_gpu_amd_rdna20: hq: KIQ on ME 2 pipe 1 queue 0, RLC_CP_SCHEDULERS 0x585048c8
+REPORT    1 atrium_gpu_amd_rdna20: hq: SLOT CHECK FAILED: pipe 1 queue 0 (60): no client queues
+19:24:58.108 guest 0: rc 1; REPORT mod-wake.ko quick: 1 runs, bad 1
+19:24:58.127 guest 0: trail lines: smu> 2 psp> 16 doorbell 2 
+19:25:05.301 down; iGPU driver: vfio-pci
+19:25:05.312 guest 0: the queue setup failed, the detach went through: on to the control
+19:25:05.325 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:25:05.338 host healthy after guest 0
+19:25:05.342 guest 1: skipped, the queue setup failed in guest 0
+19:25:05.347 guest 2: mod-wake.ko trail 1, kiqold x 1: start
+19:25:33.919 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:25:33.924 guest 2: up; copying
+19:25:34.772 guest 2: reboot into the atrium kernel
+19:26:01.169 guest 2: trail path ok: @s 13591611 cpu3 load 1 0
+19:26:01.173 guest 2: the run
+ARM kiqold: lost 0 of 1 jobs, 1 attaches, odd 1, slowest ping 0 us
+REPORT    1 atrium_gpu_amd_rdna20: hq: KIQ fence 29 missing (rptr 408 of 422)
+REPORT    1 atrium_gpu_amd_rdna20: hq: KIQ on ME 1 pipe 0 queue 0, RLC_CP_SCHEDULERS 0x585048a0
+REPORT    1 atrium_gpu_amd_rdna20: hq: SLOT CHECK FAILED: pipe 0 queue 1 (5): no client queues
+REPORT    1 atrium_gpu_amd_rdna20: hq: the KIQ took SET_RESOURCES, queue mask 0xf0f0f0e
+19:26:03.253 guest 2: rc 0; REPORT mod-wake.ko kiqold: 1 runs, bad 1
+19:26:03.262 guest 2: trail lines: smu> 2 psp> 16 doorbell 31 
+19:26:10.473 down; iGPU driver: vfio-pci
+19:26:10.498 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+19:26:10.511 host healthy after guest 2
+TOTAL pgmap3: lost 0 of 1 jobs in 1 attaches
+19:26:10.529 finished and the host did not freeze
