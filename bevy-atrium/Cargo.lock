@@ -345,10 +345,12 @@ dependencies = [
 name = "bevy-atrium"
 version = "0.1.0"
 dependencies = [
+ "aqueduct",
  "atrium-gpu-native-proto",
  "bevy",
  "blake3",
  "fresco-3d",
+ "fresco-protocol",
  "ludus-render",
  "sha2",
  "wgpu-types",

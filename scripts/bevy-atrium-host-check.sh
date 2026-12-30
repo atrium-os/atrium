@@ -81,6 +81,10 @@ assert report["backend"] == "atrium-native-agnp", f"unexpected backend: {report}
 assert "atrium-native" in report["adapter"], f"unexpected adapter: {report}"
 assert report["extent"] == [160, 90], f"unexpected extent: {report}"
 assert report["samples"] == 5, f"expected 5 measured samples, got {report['samples']}"
+assert report["depth_prepass"] is True, f"expected depth_prepass=true: {report}"
+assert report["per_frame_readback"] is False, f"expected readback-free timed frames: {report}"
+assert report["cpu_parts_us"]["scene"]["count"] >= 5, f"missing scene timing parts: {report}"
+assert report["cpu_parts_us"]["read"]["count"] == 0, f"unexpected per-frame readback during timed run: {report}"
 assert report["scene"]["opaque_meshes"] > 0
 assert report["scene"]["cutout_meshes"] > 0
 assert report["scene"]["translucent_meshes"] > 0
@@ -94,7 +98,7 @@ colors = {(pixels[i], pixels[i + 1], pixels[i + 2]) for i in range(0, len(pixels
 assert len(colors) > 25, f"rendered PPM lacks shading diversity ({len(colors)} distinct RGB)"
 non_black = sum(1 for i in range(0, len(pixels), 3) if pixels[i] | pixels[i + 1] | pixels[i + 2])
 assert non_black > (160 * 90) // 4, f"too few lit pixels: {non_black}"
-print(f"bevy-atrium-gate: PPM verified 160x90 ({len(colors)} distinct RGB colors, {non_black} lit pixels, median={report['frame_us']['median']}us)")
+print(f"bevy-atrium-gate: PPM verified 160x90 ({len(colors)} distinct RGB colors, {non_black} lit pixels, readback_count=0, median={report['frame_us']['median']}us)")
 PYEOF
 }
 
