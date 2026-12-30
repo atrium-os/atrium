@@ -1709,17 +1709,24 @@ pub fn cell_slice(depth: f32) -> usize {
     if place >= 0.0 { (place as usize).min(CELLS[2] - 1) } else { 0 }
 }
 
-/// Sort a scene's lights into the cells of its view: the one rule for
-/// the reference and for a device. A light is in every cell its reach (a
-/// ball of its range) may touch, found from the ball's outline in the
-/// picture and its span in depth, and perhaps in a few it does not, which
-/// changes no picture since it lights nothing past its range. A cell
-/// with more than [`MAX_CELL_LIGHTS`] keeps the strongest at its centre
-/// (power over distance squared, the three channels summed, nothing for
-/// a light whose range ends short of the centre), equal ones by their
-/// number, and the rest are counted.
-pub fn clusters(snapshot: &Snapshot) -> Clusters {
+/// Bytes per packed cluster texel row (`1` count byte + [`MAX_CELL_LIGHTS`]
+/// light indices + `3` padding bytes = `36` bytes = `9` RGBA8 texels).
+pub const CLUSTER_TEXEL_ROW_BYTES: usize = 36;
+
+/// Flat internal clustering engine avoiding per-cell heap allocations and
+/// hoisting slice depths, frustum slopes, and light power sums out of the
+/// crowded-cell ranking loop.
+fn clusters_flat(snapshot: &Snapshot, mut emit_cell: impl FnMut(usize, &[u8])) -> usize {
+    const TOTAL_CELLS: usize = CELLS[0] * CELLS[1] * CELLS[2];
     let [across, down, slices] = CELLS;
+    let n_lights = snapshot.lights.len().min(MAX_LIGHTS);
+    if n_lights == 0 {
+        for cell in 0..TOTAL_CELLS {
+            emit_cell(cell, &[]);
+        }
+        return 0;
+    }
+
     let camera = &snapshot.camera;
     let (right, up, forward) = facing(camera);
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -1759,8 +1766,12 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
         let (first, last) = (cell(a, 0), cell(b, count - 1));
         if flip { (count - 1 - last, count - 1 - first) } else { (first, last) }
     };
-    let mut cells: Vec<Vec<u8>> = vec![Vec::new(); across * down * slices];
-    for (number, light) in snapshot.lights.iter().enumerate().take(MAX_LIGHTS) {
+
+    // Single contiguous backing table: cell `c` owns `flat[c * n_lights .. c * n_lights + counts[c]]`.
+    let mut flat = vec![0u8; TOTAL_CELLS * n_lights];
+    let mut counts = [0u16; TOTAL_CELLS];
+    let mut any_crowded = false;
+    for (number, light) in snapshot.lights.iter().enumerate().take(n_lights) {
         let c = from_eye(light.position);
         let (x, y, z) = (dot(c, right), dot(c, up), dot(c, forward));
         let r = light.range;
@@ -1770,51 +1781,138 @@ pub fn clusters(snapshot: &Snapshot) -> Clusters {
         let (x0, x1) = span(x, z, r, left, wide, across, false);
         let (y0, y1) = span(y, z, r, bottom, high, down, true);
         let (s0, s1) = (cell_slice(z - r), cell_slice(z + r));
+        let num_u8 = number as u8;
         for slice in s0..=s1 {
+            let slice_base = across * down * slice;
             for row in y0..=y1 {
-                let first = across * (row + down * slice);
-                for list in &mut cells[first + x0..=first + x1] {
-                    // At most a scene's lights: each number once.
-                    list.push(number as u8);
+                let row_base = slice_base + across * row;
+                for col in x0..=x1 {
+                    let cell = row_base + col;
+                    let idx = counts[cell] as usize;
+                    if idx < n_lights {
+                        flat[cell * n_lights + idx] = num_u8;
+                        let next = idx + 1;
+                        counts[cell] = next as u16;
+                        if next > MAX_CELL_LIGHTS {
+                            any_crowded = true;
+                        }
+                    }
                 }
             }
         }
     }
-    // A crowded cell keeps the strongest at its centre.
-    let mut left_out = 0;
+
+    if !any_crowded {
+        for cell in 0..TOTAL_CELLS {
+            let base = cell * n_lights;
+            let count = counts[cell] as usize;
+            emit_cell(cell, &flat[base..base + count]);
+        }
+        return 0;
+    }
+
+    // Hoist per-slice depths, per-axis slopes, and per-light power sums once
+    // before ranking crowded cells.
     let [near, far] = CELL_DEPTHS;
-    let mut ranked: Vec<(f32, u8)> = Vec::with_capacity(MAX_LIGHTS);
-    for (cell, list) in cells.iter_mut().enumerate() {
-        if list.len() <= MAX_CELL_LIGHTS {
+    let ratio = far / near;
+    let slice_depths: [f32; CELLS[2]] =
+        std::array::from_fn(|s| near * ratio.powf((s as f32 + 0.5) / slices as f32));
+    let u_slopes: [f32; CELLS[0]] =
+        std::array::from_fn(|col| left + wide * ((col as f32 + 0.5) / across as f32));
+    let v_slopes: [f32; CELLS[1]] =
+        std::array::from_fn(|row| bottom + high * (1.0 - (row as f32 + 0.5) / down as f32));
+    let light_info: Vec<([f32; 3], f32, f32)> = snapshot
+        .lights
+        .iter()
+        .take(n_lights)
+        .map(|l| (l.position, l.range, l.power[0] + l.power[1] + l.power[2]))
+        .collect();
+
+    let mut left_out = 0usize;
+    let mut ranked: Vec<(f32, u8)> = Vec::with_capacity(n_lights);
+    let mut top = [0u8; MAX_CELL_LIGHTS];
+    for cell in 0..TOTAL_CELLS {
+        let base = cell * n_lights;
+        let count = counts[cell] as usize;
+        let list = &flat[base..base + count];
+        if count <= MAX_CELL_LIGHTS {
+            emit_cell(cell, list);
             continue;
         }
-        let (column, row, slice) = (cell % across, cell / across % down, cell / (across * down));
-        // The middle of the slice's depths, by their logarithm.
-        let depth = near * (far / near).powf((slice as f32 + 0.5) / slices as f32);
-        let (u, v) = ((column as f32 + 0.5) / across as f32, 1.0 - (row as f32 + 0.5) / down as f32);
-        let centre: [f32; 3] = std::array::from_fn(|k| {
-            camera.origin[k] + depth * (forward[k] + right[k] * (left + wide * u) + up[k] * (bottom + high * v))
-        });
-        let strength = |number: usize| -> f32 {
-            let light = &snapshot.lights[number];
-            let squared: f32 = (0..3).map(|k| (light.position[k] - centre[k]).powi(2)).sum();
-            if squared.sqrt() >= light.range {
-                return 0.0;
-            }
-            let strength = light.power.iter().sum::<f32>() / squared;
-            if strength.is_nan() { 0.0 } else { strength }
-        };
+        let col = cell % across;
+        let row = (cell / across) % down;
+        let slice = cell / (across * down);
+        let depth = slice_depths[slice];
+        let us = u_slopes[col];
+        let vs = v_slopes[row];
+        let centre = [
+            camera.origin[0] + depth * (forward[0] + right[0] * us + up[0] * vs),
+            camera.origin[1] + depth * (forward[1] + right[1] * us + up[1] * vs),
+            camera.origin[2] + depth * (forward[2] + right[2] * us + up[2] * vs),
+        ];
         ranked.clear();
-        ranked.extend(list.iter().map(|&number| (strength(usize::from(number)), number)));
+        for &number in list {
+            let (pos, range, total_power) = light_info[usize::from(number)];
+            let dx = pos[0] - centre[0];
+            let dy = pos[1] - centre[1];
+            let dz = pos[2] - centre[2];
+            let squared = dx * dx + dy * dy + dz * dz;
+            let strength = if squared.sqrt() >= range {
+                0.0
+            } else {
+                let s = total_power / squared;
+                if s.is_nan() { 0.0 } else { s }
+            };
+            ranked.push((strength, number));
+        }
         // The order is total (strength, then number), so the strongest
         // thirty-two are the same set however they are found.
-        ranked.select_nth_unstable_by(MAX_CELL_LIGHTS - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        left_out += ranked.len() - MAX_CELL_LIGHTS;
-        list.clear();
-        list.extend(ranked[..MAX_CELL_LIGHTS].iter().map(|&(_, number)| number));
-        list.sort_unstable();
+        ranked.select_nth_unstable_by(MAX_CELL_LIGHTS - 1, |a, b| {
+            b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
+        });
+        left_out += count - MAX_CELL_LIGHTS;
+        for (dst, &(_, number)) in top.iter_mut().zip(&ranked[..MAX_CELL_LIGHTS]) {
+            *dst = number;
+        }
+        top.sort_unstable();
+        emit_cell(cell, &top);
     }
+    left_out
+}
+
+/// Sort a scene's lights into the cells of its view: the one rule for
+/// the reference and for a device. A light is in every cell its reach (a
+/// ball of its range) may touch, found from the ball's outline in the
+/// picture and its span in depth, and perhaps in a few it does not, which
+/// changes no picture since it lights nothing past its range. A cell
+/// with more than [`MAX_CELL_LIGHTS`] keeps the strongest at its centre
+/// (power over distance squared, the three channels summed, nothing for
+/// a light whose range ends short of the centre), equal ones by their
+/// number, and the rest are counted.
+pub fn clusters(snapshot: &Snapshot) -> Clusters {
+    const TOTAL_CELLS: usize = CELLS[0] * CELLS[1] * CELLS[2];
+    let mut cells: Vec<Vec<u8>> = Vec::with_capacity(TOTAL_CELLS);
+    let left_out = clusters_flat(snapshot, |_cell, list| {
+        cells.push(list.to_vec());
+    });
     Clusters { cells, left_out }
+}
+
+/// Sort a scene's lights directly into packed RGBA8 cluster texture rows
+/// (`CELLS[0] * CELLS[1] * CELLS[2] * CLUSTER_TEXEL_ROW_BYTES` bytes),
+/// returning the count of lights left out of crowded cells without allocating
+/// per-cell `Vec<u8>`s.
+pub fn clusters_into_texels(snapshot: &Snapshot, out: &mut Vec<u8>) -> usize {
+    const TOTAL_CELLS: usize = CELLS[0] * CELLS[1] * CELLS[2];
+    let total_bytes = TOTAL_CELLS * CLUSTER_TEXEL_ROW_BYTES;
+    out.resize(total_bytes, 0);
+    out.fill(0);
+    clusters_flat(snapshot, |cell, list| {
+        let kept = list.len().min(MAX_CELL_LIGHTS);
+        let row = &mut out[cell * CLUSTER_TEXEL_ROW_BYTES..(cell + 1) * CLUSTER_TEXEL_ROW_BYTES];
+        row[0] = kept as u8;
+        row[1..1 + kept].copy_from_slice(&list[..kept]);
+    })
 }
 
 /// The cell of the view the point `at` is seen in, for [`Clusters::cells`];
@@ -5450,5 +5548,54 @@ mod geometry_tests {
         let mut other = wire;
         other[0] = 2;
         assert_eq!(Limits::from_wire(&other), None);
+    }
+
+    #[test]
+    fn clusters_into_texels_matches_clusters_on_crowded_96_light_scene() {
+        let camera = PhysicalCameraParams {
+            origin: [0.0, 2.0, 8.0],
+            lower_left: [-1.0, 1.0, 7.0],
+            horizontal: [2.0, 0.0, 0.0],
+            vertical: [0.0, 2.0, 0.0],
+        };
+        let mut lights = Vec::new();
+        for i in 0..96usize {
+            let a = (i as f32) * 0.27;
+            let r = 1.5 + (i % 7) as f32 * 0.6;
+            lights.push(LightParams {
+                position: [a.cos() * r, 1.0 + ((i % 5) as f32) * 0.4, -2.0 + a.sin() * r],
+                power: [20.0 + (i as f32), 15.0, 10.0],
+                range: 18.0,
+                spot: 0,
+                direction: [0.0, -1.0, 0.0],
+                cone: [0.0, 0.0],
+                shadow: 0,
+            });
+        }
+        let snap = Snapshot {
+            surfaces: Vec::new(),
+            geometry: Vec::new(),
+            camera,
+            environment: PhysicalEnvironmentParams { radiance: [0.1; 3] },
+            sun: None,
+            emitters: Vec::new(),
+            lights,
+        };
+
+        let cl = clusters(&snap);
+        assert!(cl.left_out > 0, "96 overlapping lights must crowd cells");
+        assert_eq!(cl.cells.len(), CELLS[0] * CELLS[1] * CELLS[2]);
+
+        let mut texels = vec![0xAA; 17]; // dirty pre-existing buffer must be overwritten cleanly
+        let left_out = clusters_into_texels(&snap, &mut texels);
+        assert_eq!(left_out, cl.left_out);
+        assert_eq!(texels.len(), cl.cells.len() * CLUSTER_TEXEL_ROW_BYTES);
+
+        for (i, cell) in cl.cells.iter().enumerate() {
+            let row = &texels[i * CLUSTER_TEXEL_ROW_BYTES..(i + 1) * CLUSTER_TEXEL_ROW_BYTES];
+            assert_eq!(row[0] as usize, cell.len());
+            assert_eq!(&row[1..1 + cell.len()], cell.as_slice());
+            assert!(row[1 + cell.len()..].iter().all(|&b| b == 0));
+        }
     }
 }

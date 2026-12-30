@@ -1078,7 +1078,14 @@ fn light_table(snapshot: &Snapshot) -> Vec<u8> {
             [light.power[0] * share, light.power[1] * share, light.power[2] * share, inner],
             [light.direction[0], light.direction[1], light.direction[2], outer],
         ];
-        out.extend(rows.iter().flatten().flat_map(|x| x.to_le_bytes()));
+        let mut buf = [0u8; 48];
+        for (ri, r) in rows.iter().enumerate() {
+            for (ci, &v) in r.iter().enumerate() {
+                let off = (ri * 4 + ci) * 4;
+                buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&buf);
     }
     // The spots that cast shadows, in the scene's order: each one's map
     // from eye-relative space, its light's number, and its texel's width
@@ -1139,18 +1146,6 @@ fn spot_clip(light: &fresco_3d::LightParams, eye: [f64; 3]) -> [[f64; 4]; 4] {
     let deep = far / (far - NEAR_A_SPOT);
     let row = |basis: [f64; 3], by: f64, add: f64| [basis[0] * by, basis[1] * by, basis[2] * by, -dot(basis, at) * by + add];
     [row(side, 1.0 / slope, 0.0), row(over, 1.0 / slope, 0.0), row(along, deep, -deep * NEAR_A_SPOT), row(along, 1.0, 0.0)]
-}
-
-/// The cells' lights as a texture's bytes: a row of nine texels a cell,
-/// each byte in turn: the count, then the lights' numbers.
-fn cell_texels(cells: &fresco_3d::Clusters) -> Vec<u8> {
-    let mut out = vec![0u8; cells.cells.len() * CELL_TEXELS as usize * 4];
-    for (row, lights) in out.chunks_exact_mut(CELL_TEXELS as usize * 4).zip(&cells.cells) {
-        let kept = lights.len().min(fresco_3d::MAX_CELL_LIGHTS);
-        row[0] = kept as u8;
-        row[1..1 + kept].copy_from_slice(&lights[..kept]);
-    }
-    out
 }
 
 impl<D: Device> Renderer<D> {
@@ -2748,18 +2743,21 @@ impl<D: Device> Renderer<D> {
             } else if let Some(held) = self.cells.as_ref().filter(|held| held.camera == camera && held.lights == snapshot.lights) {
                 Some(held.texture)
             } else {
-                let sorted = fresco_3d::clusters(snapshot);
-                if sorted.left_out != self.lights_left_out {
-                    self.lights_left_out = sorted.left_out;
-                    if sorted.left_out > 0 {
+                const TOTAL_CELLS: usize =
+                    fresco_3d::CELLS[0] * fresco_3d::CELLS[1] * fresco_3d::CELLS[2];
+                let mut texels =
+                    Vec::with_capacity(TOTAL_CELLS * fresco_3d::CLUSTER_TEXEL_ROW_BYTES);
+                let left_out = fresco_3d::clusters_into_texels(snapshot, &mut texels);
+                if left_out != self.lights_left_out {
+                    self.lights_left_out = left_out;
+                    if left_out > 0 {
                         eprintln!(
                             "ludus-render: {} lights left out of cells of the view that had more than {}",
-                            sorted.left_out,
+                            left_out,
                             fresco_3d::MAX_CELL_LIGHTS
                         );
                     }
                 }
-                let texels = cell_texels(&sorted);
                 let lights = snapshot.lights.clone();
                 match self.cells.take() {
                     Some(held) if held.texels == texels => {
@@ -2771,7 +2769,7 @@ impl<D: Device> Renderer<D> {
                         if let Some(old) = old {
                             self.device.destroy_texture(old.texture);
                         }
-                        let rows = u32::try_from(sorted.cells.len()).map_err(|_| Error::Invalid("cells"))?;
+                        let rows = u32::try_from(TOTAL_CELLS).map_err(|_| Error::Invalid("cells"))?;
                         uploaded += texels.len() as u64;
                         let texture = self.device.create_texture_plain(CELL_TEXELS, rows, &texels)?;
                         self.cells = Some(Cells { texture, texels, camera, lights });
