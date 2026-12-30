@@ -1,6 +1,8 @@
 //! Blobs in packs: where one is, by its hash, and its bytes, which have to
 //! have that hash.
 
+use crate::making::{Made, Making};
+use crate::runs::Run;
 use crate::tree::{BLOBS, PACKS};
 use columen_files::blocks::{Blocks, Disk, BLOCK};
 use columen_files::{damaged, Wrong};
@@ -13,8 +15,11 @@ use tessera_decode::pack::{geom_from_header, Geometry};
 /// A hash.
 pub type Hash = [u8; 32];
 
-/// The largest blob: Tessera cuts files into chunks of this at most.
-pub const MOST_BLOB: usize = 1 << 18;
+/// The largest piece of a file: Tessera cuts those of 64 MiB and more into
+/// pieces of this.
+pub const MOST_BLOB: usize = 1 << 20;
+/// The largest manifest: one that has all of a file of 256 KiB.
+pub const MOST_MANIFEST: usize = (1 << 18) + BLOCK;
 /// The most lists of the pieces of one pack.
 const MOST_LISTS: usize = 8;
 
@@ -58,7 +63,7 @@ impl Roots {
 
 /// A pack.
 #[derive(Clone, Copy, Debug)]
-struct Pack {
+pub struct Pack {
     /// Where it begins, or the list of its pieces.
     start: u64,
     /// How many blocks it has.
@@ -70,12 +75,49 @@ impl Pack {
     /// What its entry says. Nothing if it can't be read here.
     fn new(entry: &[u8; 64]) -> Option<Pack> {
         let flags = u32_at(entry, FLAGS)?;
-        let pack = Pack {
+        Pack::lies(entry).filter(|_| flags & FOR_A_GROUP == 0)
+    }
+
+    /// Where it is, whoever can read it.
+    #[must_use]
+    pub fn lies(entry: &[u8; 64]) -> Option<Pack> {
+        Some(Pack {
             start: u64_at(entry, START)?,
             length: u64_at(entry, LENGTH)?,
-            in_pieces: flags & IN_PIECES != 0,
+            in_pieces: u32_at(entry, FLAGS)? & IN_PIECES != 0,
+        })
+    }
+
+    /// The same of what is in the table of dead blocks.
+    #[must_use]
+    pub fn dead(key: &[u8; 8], value: &[u8; 24]) -> Option<Pack> {
+        let in_pieces = u32_at(value, 8)? & IN_PIECES != 0;
+        let list = u64_at(value, 16)?;
+        let start = u64::from_be_bytes(*key);
+        Some(Pack {
+            start: if in_pieces { list } else { start },
+            length: u64_at(value, 0)?,
+            in_pieces,
+        })
+    }
+
+    /// The entry of one that was made here.
+    #[must_use]
+    pub fn entry(made: &Made) -> Option<[u8; 64]> {
+        let mut entry = [0; 64];
+        let mut put = |at: usize, what: &[u8]| {
+            let to = entry.get_mut(at..at.checked_add(what.len())?)?;
+            to.copy_from_slice(what);
+            Some(())
         };
-        (flags & FOR_A_GROUP == 0).then_some(pack)
+        put(0, &made.name)?;
+        put(START, &made.run.start.to_le_bytes())?;
+        put(LENGTH, &made.blocks.to_le_bytes())?;
+        put(32, &made.blobs.to_le_bytes())?;
+        put(36, &2u32.to_le_bytes())?;
+        put(40, &made.blocks.checked_mul(SIZE)?.to_le_bytes())?;
+        put(FLAGS, &1u32.to_le_bytes())?;
+        Some(entry)
     }
 
     /// Where on the volume this block of it is, and how many follow it
@@ -130,6 +172,60 @@ impl Pack {
             list = word(24)?;
         }
         Err(bad)
+    }
+
+    /// Give `each` all runs of blocks that it has, with its lists.
+    ///
+    /// # Errors
+    /// [`Wrong`], of `each` too.
+    pub fn runs<D: Disk>(
+        self,
+        blocks: &mut Blocks<'_, D>,
+        end: u64,
+        mut each: impl FnMut(Run) -> Result<(), Wrong>,
+    ) -> Result<(), Wrong> {
+        let within = |run: Run, bad| {
+            (run.end() <= end && run.length != 0)
+                .then_some(run)
+                .ok_or(bad)
+        };
+        if !self.in_pieces {
+            let (start, length) = (self.start, self.length);
+            let run = Run { start, length };
+            return each(within(run, damaged("a pack's place", start))?);
+        }
+        let mut list = self.start;
+        for _ in 0..MOST_LISTS {
+            let bad = damaged("a list of a pack's pieces", list);
+            each(within(
+                Run {
+                    start: list,
+                    length: 1,
+                },
+                bad,
+            )?)?;
+            let bytes = blocks.block(list)?;
+            let word = |at: usize| u64_at(bytes, at).ok_or(bad);
+            if word(0)? != PEL_MAGIC || !stored_matches(bytes, off::PEL_CRC32) {
+                return Err(bad);
+            }
+            let count = u32_at(bytes, off::PEL_EXTENT_COUNT).ok_or(bad)?;
+            if count == 0 || count > codec::PEL_MAX_EXTENTS {
+                return Err(bad);
+            }
+            let all = bytes.get(off::PEL_EXTENTS..).unwrap_or(&[]);
+            let count = usize::try_from(count).map_err(|_| bad)?;
+            for piece in all.as_chunks::<16>().0.iter().take(count) {
+                let start = u64_at(piece, 0).ok_or(bad)?;
+                let length = u64_at(piece, 8).ok_or(bad)?;
+                each(within(Run { start, length }, bad)?)?;
+            }
+            list = word(24)?;
+            if list == 0 {
+                return Ok(());
+            }
+        }
+        Err(damaged("a list of a pack's pieces", list))
     }
 
     /// Its bytes from this one on.
@@ -207,17 +303,27 @@ impl Pack {
     }
 }
 
-/// Read the blob of this name into `into`. The answer: how long it is.
+/// Read the blob of this name into `into`, from the pack that is being
+/// written if there is one with it. The answer: how long it is.
 ///
 /// # Errors
 /// [`Wrong`]. No byte of `into` is good then.
 pub fn blob<D: Disk>(
     blocks: &mut Blocks<'_, D>,
     roots: &Roots,
+    making: Option<&Making>,
     name: &Hash,
     into: &mut [u8],
 ) -> Result<usize, Wrong> {
     let number = u64::from_be_bytes(*name.first_chunk().unwrap_or(&[0; 8]));
+    if let Some(making) = making {
+        if let Some(length) = making.reads(blocks, name, into)? {
+            if into.get(..length).map(|bytes| roots.hash(bytes)) != Some(*name) {
+                return Err(damaged("a blob is not what its name says", number));
+            }
+            return Ok(length);
+        }
+    }
     let (pack, at, length) =
         finds(blocks, roots, name)?.ok_or(damaged("a blob is gone", number))?;
     let length = usize::try_from(length).ok();

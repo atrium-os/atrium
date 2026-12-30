@@ -268,8 +268,25 @@ inode(uint32_t ino, uint32_t mode, uint64_t mtime, uint64_t size,
 	r.mode = mode;
 	r.mtime_ns = r.ctime_ns = r.atime_ns = r.btime_ns = mtime;
 	r.size = size;
-	r.nlink = (mode & 0170000) == 0040000 ? 2 : 1;
+	/* That of a file is counted by those who name it. */
+	r.nlink = (mode & 0170000) == 0040000 ? 2 : 0;
 	memcpy(r.manifest_hash, hash, 32);
+	NEED(tessera_btree_put(inodes, key, &r, &inode_root) == 0);
+}
+
+/* This directory has a name for that inode. */
+static void
+named(uint32_t directory, uint32_t ino)
+{
+	tessera_inode_record_t r;
+	uint8_t key[4] = { (uint8_t)(ino >> 24), (uint8_t)(ino >> 16),
+	    (uint8_t)(ino >> 8), (uint8_t)ino };
+	if (tessera_btree_get(inodes, key, &r) != 0)
+		return;
+	if ((r.mode & 0170000) == 0040000)
+		r.parent_dir_inode = directory;
+	else
+		r.nlink++;
 	NEED(tessera_btree_put(inodes, key, &r, &inode_root) == 0);
 }
 
@@ -456,6 +473,8 @@ directory(void)
 	else
 		names_tree(n, count, h);
 	inode(ino, 0040755, mtime, 0, h);
+	for (size_t i = 0; i < count; i++)
+		named(ino, (uint32_t)n[i].ino);
 	free(n);
 }
 

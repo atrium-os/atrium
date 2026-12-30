@@ -184,7 +184,24 @@ impl Disk for &mut Rubble {
         Some(Is {
             sectors: (self.bytes.len() / SECTOR) as u64,
             epoch: self.epoch,
+            writes: true,
         })
+    }
+    fn put(&mut self, at: usize, from: &[u8]) -> bool {
+        let mut memory = self.memory.borrow_mut();
+        let Some(to) = memory.get_mut(at..at + from.len()) else {
+            return false;
+        };
+        to.copy_from_slice(from);
+        true
+    }
+    fn write(&mut self, first: u64, count: u64) -> Option<u64> {
+        let (at, length) = (first as usize * SECTOR, count as usize * SECTOR);
+        self.bytes[at..at + length].copy_from_slice(&self.memory.borrow()[..length]);
+        Some(self.epoch)
+    }
+    fn flush(&mut self) -> Option<u64> {
+        Some(self.epoch)
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()

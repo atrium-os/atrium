@@ -24,6 +24,22 @@ pub enum Wrong {
     Failed,
     /// It took more than it may.
     TooMuch,
+    /// There is no room on the disk for that.
+    NoRoom,
+    /// It can't be changed here, and why.
+    ReadOnly(Damage),
+    /// The disk could not do it, and nobody knows whether the change is on
+    /// it.
+    Unsure(Damage),
+    /// There is something of that name already.
+    There,
+    /// The file is not what it was when the draft of it began.
+    Changed,
+    /// The directory has names in it.
+    NotEmpty,
+    /// What has to be done before the first change is not done yet, but
+    /// goes on with every call.
+    Later,
 }
 
 /// What is damaged, for the log.
@@ -66,6 +82,18 @@ pub struct Facts {
     /// That it is a program. It is for showing: whether something is run is
     /// never decided by this.
     pub runs: bool,
+}
+
+/// What a change does if there is something of the new name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum How {
+    /// It isn't made: the name has to be new.
+    New,
+    /// A file is replaced, and need not be there.
+    Any,
+    /// A file is replaced if it still has the content that the draft began
+    /// with. It has to be there.
+    Same,
 }
 
 /// Some bytes of a file.

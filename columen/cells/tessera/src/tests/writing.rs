@@ -1,0 +1,888 @@
+//! Changes of volumes, against a plain model: what a disk has that lost its
+//! power at any moment, what the C core's reader finds and what Atrium's
+//! checker says (docs/spec/columen-store-writing.md §8).
+
+use super::*;
+use crate::commit::Desk;
+use crate::pens::{Draft, Pen};
+use columen_files::How;
+use std::collections::HashMap;
+use tessera_decode::codec::off;
+
+type Sector = [u8; 512];
+
+/// Some sectors over others.
+struct Layer {
+    has: HashMap<u64, Sector>,
+    below: Option<Rc<Layer>>,
+    deep: u32,
+}
+
+/// All of a disk, as it was once.
+#[derive(Clone)]
+struct Picture {
+    base: Rc<Vec<u8>>,
+    over: Option<Rc<Layer>>,
+}
+
+impl Picture {
+    fn sector(&self, number: u64) -> &[u8] {
+        let mut over = self.over.as_ref();
+        while let Some(layer) = over {
+            if let Some(has) = layer.has.get(&number) {
+                return has;
+            }
+            over = layer.below.as_ref();
+        }
+        &self.base[number as usize * 512..][..512]
+    }
+
+    fn with(&self, has: HashMap<u64, Sector>) -> Picture {
+        let mut layer = Layer {
+            has,
+            below: self.over.clone(),
+            deep: self.over.as_ref().map_or(0, |over| over.deep + 1),
+        };
+        if layer.deep == 24 {
+            let mut below = layer.below.take();
+            while let Some(next) = below {
+                for (number, bytes) in &next.has {
+                    layer.has.entry(*number).or_insert(*bytes);
+                }
+                below = next.below.clone();
+            }
+            layer.deep = 0;
+        }
+        let base = self.base.clone();
+        let over = Some(Rc::new(layer));
+        Picture { base, over }
+    }
+
+    fn block(&self, number: u64) -> [u8; BLOCK] {
+        let mut all = [0; BLOCK];
+        for (to, sector) in all.chunks_mut(512).zip(number * 8..) {
+            to.copy_from_slice(self.sector(sector));
+        }
+        all
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let count = self.base.len() as u64 / 512;
+        (0..count).flat_map(|n| self.sector(n).to_vec()).collect()
+    }
+}
+
+/// What was done with a disk.
+#[derive(Clone)]
+enum Did {
+    Write(u64, Vec<u8>),
+    Flush,
+}
+
+/// Lay these writes over a picture.
+fn laid<'a>(picture: &Picture, writes: impl Iterator<Item = (u64, &'a [u8])>) -> Picture {
+    let mut has = HashMap::new();
+    for (first, bytes) in writes {
+        for (sector, number) in bytes.as_chunks::<512>().0.iter().zip(first..) {
+            has.insert(number, *sector);
+        }
+    }
+    picture.with(has)
+}
+
+/// How a disk fails.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fault {
+    /// The next transfer is refused, and not done.
+    Refused,
+    /// It is refused though it was done.
+    Unheard,
+    /// The driver was started again: what no flush has kept is gone, and
+    /// this isn't done.
+    Reset,
+    /// The same, but all is there.
+    Restart,
+}
+
+/// A disk that has what was written in no order until it is flushed.
+struct Platter {
+    /// What is there for certain.
+    certain: Picture,
+    /// And with what was written since.
+    now: Picture,
+    did: Vec<Did>,
+    memory: Vec<u8>,
+    epoch: u64,
+    count: u64,
+    /// The blocks that a state needs which a superblock may name.
+    needed: BTreeSet<u64>,
+    /// After so many more transfers.
+    fault: Option<(u64, Fault)>,
+    faults: u32,
+}
+
+#[derive(Clone)]
+struct Paper(Rc<RefCell<Platter>>);
+
+impl Paper {
+    fn new(certain: Picture) -> Paper {
+        let needed = needs(&certain);
+        Paper(Rc::new(RefCell::new(Platter {
+            now: certain.clone(),
+            certain,
+            did: Vec::new(),
+            memory: vec![0; 1 << 16],
+            epoch: 1,
+            count: 0,
+            needed,
+            fault: None,
+            faults: 0,
+        })))
+    }
+
+    /// What was done since the last time, and what there was then for
+    /// certain.
+    fn takes(&self) -> Vec<Did> {
+        std::mem::take(&mut self.0.borrow_mut().did)
+    }
+}
+
+impl Platter {
+    /// Whether something goes wrong now.
+    fn fails(&mut self) -> Option<Fault> {
+        self.count += 1;
+        let (left, fault) = self.fault?;
+        if left > 0 {
+            self.fault = Some((left - 1, fault));
+            return None;
+        }
+        self.fault = None;
+        self.faults += 1;
+        match fault {
+            Fault::Reset => {
+                self.now = self.certain.clone();
+                self.epoch += 1;
+            }
+            Fault::Restart => self.epoch += 1,
+            _ => {}
+        }
+        Some(fault)
+    }
+}
+
+impl Disk for Paper {
+    fn asks(&mut self) -> Option<DiskIs> {
+        let all = self.0.borrow();
+        Some(DiskIs {
+            sectors: all.now.base.len() as u64 / 512,
+            epoch: all.epoch,
+            writes: true,
+        })
+    }
+    fn room(&self) -> usize {
+        self.0.borrow().memory.len()
+    }
+    fn read(&mut self, first: u64, count: u64) -> Option<u64> {
+        let all = &mut *self.0.borrow_mut();
+        if all.fails().is_some() {
+            return None;
+        }
+        for (to, sector) in all.memory.chunks_mut(512).zip(first..first + count) {
+            to.copy_from_slice(all.now.sector(sector));
+        }
+        Some(all.epoch)
+    }
+    fn copy(&self, at: usize, into: &mut [u8]) -> bool {
+        into.copy_from_slice(&self.0.borrow().memory[at..at + into.len()]);
+        true
+    }
+    fn put(&mut self, at: usize, from: &[u8]) -> bool {
+        self.0.borrow_mut().memory[at..at + from.len()].copy_from_slice(from);
+        true
+    }
+    fn write(&mut self, first: u64, count: u64) -> Option<u64> {
+        let all = &mut *self.0.borrow_mut();
+        let fault = all.fails();
+        if matches!(fault, Some(fault) if fault != Fault::Unheard) {
+            return None;
+        }
+        assert_eq!((first % 8, count % 8), (0, 0));
+        for block in first / 8..(first + count) / 8 {
+            assert!(!all.needed.contains(&block), "block {block} is needed");
+        }
+        let bytes = all.memory[..count as usize * 512].to_vec();
+        all.now = laid(&all.now, [(first, &bytes[..])].into_iter());
+        if first < 16 {
+            assert_eq!(count, 8, "both superblocks at once");
+            packs_are_good(&all.now, first / 8);
+            // The one before this may be there still, or this.
+            let more = needs(&all.now);
+            all.needed.extend(more);
+        }
+        all.did.push(Did::Write(first, bytes));
+        fault.is_none().then_some(all.epoch)
+    }
+    fn flush(&mut self) -> Option<u64> {
+        let all = &mut *self.0.borrow_mut();
+        let fault = all.fails();
+        if matches!(fault, Some(fault) if fault != Fault::Unheard) {
+            return None;
+        }
+        all.certain = all.now.clone();
+        all.needed = needs(&all.now);
+        all.did.push(Did::Flush);
+        fault.is_none().then_some(all.epoch)
+    }
+    /// The time goes on with each transfer.
+    fn now(&self) -> u64 {
+        self.0.borrow().count
+    }
+}
+
+/// The entries of a node, whatever it is of: a leaf's values are what is
+/// behind its keys.
+fn node_of(block: &[u8]) -> (bool, Vec<(Vec<u8>, Vec<u8>)>) {
+    let half = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(&block[..4], b"TBTR");
+    let leaf = block[off::BH_NODE_KIND] == 0;
+    let (key, value) = (half(off::BH_KEY_SIZE), half(off::BH_VALUE_SIZE));
+    let count = half(off::BH_ENTRY_COUNT);
+    let entries = block[64..].chunks(key + value).take(count);
+    let part = |entry: &[u8]| (entry[..key].to_vec(), entry[key..].to_vec());
+    (leaf, entries.map(part).collect())
+}
+
+fn long(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+/// All values of a tree. Its blocks go to `blocks`.
+fn values(picture: &Picture, root: u64, blocks: &mut BTreeSet<u64>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let (mut all, mut left) = (Vec::new(), vec![root]);
+    while let Some(at) = left.pop().filter(|at| *at != 0) {
+        blocks.insert(at);
+        let (leaf, entries) = node_of(&picture.block(at));
+        if leaf {
+            all.extend(entries);
+        } else {
+            left.extend(entries.iter().rev().map(|(_, child)| long(child, 0)));
+        }
+    }
+    all
+}
+
+/// Which blocks the states have that the superblocks name: found without
+/// anything of what is tested.
+fn needs(picture: &Picture) -> BTreeSet<u64> {
+    let mut all = BTreeSet::new();
+    for at in 0..2 {
+        let block = picture.block(at);
+        let sum = u32::from_le_bytes(block[4060..4064].try_into().unwrap());
+        if sum != crc32(&block[..4060]) {
+            continue;
+        }
+        // Inodes, free, snapshots, quotas, the index: their nodes.
+        for root in [80, 112, 240, 2336] {
+            values(picture, long(&block, root), &mut all);
+        }
+        for (_, value) in values(picture, long(&block, 208), &mut all) {
+            for root in [16, 24, 32] {
+                values(picture, long(&value, root), &mut all);
+            }
+        }
+        for (_, pack) in values(picture, long(&block, 96), &mut all) {
+            let (start, length) = (long(&pack, 16), long(&pack, 24));
+            if pack[60] & 4 == 0 {
+                all.extend(start..start + length);
+                continue;
+            }
+            let mut list = start;
+            while list != 0 {
+                all.insert(list);
+                let has = picture.block(list);
+                let count =
+                    u32::from_le_bytes(has[off::PEL_EXTENT_COUNT..][..4].try_into().unwrap());
+                for piece in has[off::PEL_EXTENTS..].chunks(16).take(count as usize) {
+                    all.extend(long(piece, 0)..long(piece, 0) + long(piece, 8));
+                }
+                list = long(&has, 24);
+            }
+        }
+    }
+    all
+}
+
+/// Each pack that the state of this superblock has can be opened by those
+/// who look at all of it.
+fn packs_are_good(picture: &Picture, superblock: u64) {
+    let root = long(&picture.block(superblock), 96);
+    for (_, pack) in values(picture, root, &mut BTreeSet::new()) {
+        let (start, length) = (long(&pack, 16), long(&pack, 24));
+        if pack[60] & 4 == 0 {
+            let blocks = start..start + length;
+            let bytes: Vec<u8> = blocks.flat_map(|n| picture.block(n)).collect();
+            let opened = tessera_decode::pack::open(&bytes);
+            assert!(opened.is_ok(), "{:?} {start} {length}", opened.err());
+        }
+    }
+}
+
+/// Make something large where it stays.
+fn large<T: Send + 'static>(make: fn() -> T) -> Box<T> {
+    let thread = std::thread::Builder::new().stack_size(1 << 26);
+    thread
+        .spawn(move || Box::new(make()))
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// The memory of a store that writes.
+struct Table {
+    memory: Memory,
+    desk: Box<Desk>,
+    pens: Box<[Pen; 2]>,
+}
+
+impl Table {
+    fn new() -> Table {
+        Table {
+            memory: Memory::new(),
+            desk: large(|| Desk::NONE),
+            pens: large(|| [const { Pen::NONE }; 2]),
+        }
+    }
+
+    fn open(&mut self, disk: &Paper) -> Tessera<'_, Paper> {
+        self.desk.forgets();
+        for pen in self.pens.iter_mut() {
+            pen.clears();
+        }
+        let store = self.memory.open(disk.clone());
+        store.with_desk(&mut self.desk, &mut self.pens[..])
+    }
+}
+
+type Writer<'m> = Tessera<'m, Paper>;
+
+/// Do one call, and again if it wasn't done yet.
+fn asks<T>(
+    store: &mut Writer<'_>,
+    disk: &Paper,
+    mut it: impl FnMut(&mut Writer<'_>) -> Result<T, Wrong>,
+) -> Result<T, Wrong> {
+    for _ in 0..1000 {
+        match call(store, &mut it, disk) {
+            Err(Wrong::Later) => {}
+            other => return other,
+        }
+    }
+    panic!("it is never done");
+}
+
+/// What has this path.
+fn at_path(store: &mut Writer<'_>, disk: &Paper, path: &[u8]) -> Result<Node, Wrong> {
+    let mut node = call(store, |store| store.root(), disk)?;
+    for name in path.split(|b| *b == b'/').filter(|name| !name.is_empty()) {
+        node = call(store, |store| store.child(&node, name), disk)?;
+    }
+    Ok(node)
+}
+
+/// The directory of a path, and the name in it.
+fn parts(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|b| *b == b'/') {
+        Some(at) => (&path[..at], &path[at + 1..]),
+        None => (&[], path),
+    }
+}
+
+/// A change of a file's bytes.
+#[derive(Clone)]
+enum Edit {
+    Write(u64, Vec<u8>),
+    Cut(u64),
+    Rest,
+}
+
+/// One change of a volume.
+#[derive(Clone)]
+enum Act {
+    /// A file of this path, from the one that is there or from nothing.
+    Keep(Vec<u8>, bool, Vec<Edit>, How, bool),
+    Directory(Vec<u8>),
+    Remove(Vec<u8>),
+    Move(Vec<u8>, Vec<u8>, How),
+}
+
+impl std::fmt::Debug for Edit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Edit::Write(at, bytes) => write!(f, "{} bytes at {at}", bytes.len()),
+            Edit::Cut(size) => write!(f, "cut at {size}"),
+            Edit::Rest => write!(f, "rest"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Act {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
+        match self {
+            Act::Keep(path, from_there, all, how, _) => {
+                write!(f, "keep {} {from_there} {all:?} {how:?}", text(path))
+            }
+            Act::Directory(path) => write!(f, "directory {}", text(path)),
+            Act::Remove(path) => write!(f, "remove {}", text(path)),
+            Act::Move(path, to, how) => write!(f, "move {} {} {how:?}", text(path), text(to)),
+        }
+    }
+}
+
+/// Write into a model as into a draft.
+fn edits(bytes: &mut Vec<u8>, edit: &Edit) {
+    match edit {
+        Edit::Write(at, new) => {
+            let (at, end) = (*at as usize, *at as usize + new.len());
+            if at > bytes.len() || end > bytes.len() {
+                bytes.resize(bytes.len().max(end), 0);
+            }
+            bytes[at..end].copy_from_slice(new);
+        }
+        Edit::Cut(size) => bytes.resize(*size as usize, 0),
+        Edit::Rest => {}
+    }
+}
+
+fn below<'a>(tree: &'a Tree, path: &'a [u8]) -> impl Iterator<Item = &'a Vec<u8>> {
+    let is = move |has: &&Vec<u8>| has.starts_with(path) && has.get(path.len()) == Some(&b'/');
+    tree.keys().filter(is)
+}
+
+/// What an act does to a model, or why not.
+fn model(tree: &Tree, act: &Act, time: u64) -> Result<Tree, Wrong> {
+    let mut new = tree.clone();
+    let kind = |path: &[u8]| tree.get(path).map(|is| is.kind);
+    let touch = |new: &mut Tree, path: &[u8]| {
+        new.get_mut(parts(path).0).unwrap().changed = time;
+    };
+    match act {
+        Act::Keep(path, from_there, all, how, runs) => {
+            let there = tree.get(path);
+            let mut bytes = there
+                .filter(|_| *from_there)
+                .map_or(vec![], |is| is.bytes.clone());
+            all.iter().for_each(|edit| edits(&mut bytes, edit));
+            match (there, how) {
+                (Some(_), How::New) => return Err(Wrong::There),
+                (None, How::Same) => return Err(Wrong::Changed),
+                (Some(_), How::Same) if !from_there => return Err(Wrong::Changed),
+                (Some(is), _) if is.kind != Kind::File => return Err(Wrong::NotThat),
+                (Some(_), _) => {}
+                (None, _) => touch(&mut new, path),
+            }
+            let is = Is {
+                kind: Kind::File,
+                runs: *runs,
+                changed: time,
+                bytes,
+            };
+            new.insert(path.clone(), is);
+        }
+        Act::Directory(path) => {
+            if tree.contains_key(path) {
+                return Err(Wrong::There);
+            }
+            touch(&mut new, path);
+            let is = Is {
+                kind: Kind::Directory,
+                runs: false,
+                changed: time,
+                bytes: vec![],
+            };
+            new.insert(path.clone(), is);
+        }
+        Act::Remove(path) => {
+            if !tree.contains_key(path) {
+                return Err(Wrong::Nothing);
+            }
+            if below(tree, path).next().is_some() {
+                return Err(Wrong::NotEmpty);
+            }
+            touch(&mut new, path);
+            new.remove(path);
+        }
+        Act::Move(path, to, how) => {
+            let is = kind(path).ok_or(Wrong::Nothing)?;
+            let inside = to == path || (to.starts_with(path) && to[path.len()] == b'/');
+            match kind(to) {
+                Some(_) if *how == How::New => return Err(Wrong::There),
+                Some(there) if is == Kind::Directory || there == Kind::Directory => {
+                    return Err(Wrong::NotThat)
+                }
+                Some(_) if path == to => return Err(Wrong::There),
+                None if inside => return Err(Wrong::NotThat),
+                _ => {}
+            }
+            touch(&mut new, path);
+            touch(&mut new, to);
+            for old in below(tree, path).chain([path]) {
+                let is = new.remove(old).unwrap();
+                new.insert([to, &old[path.len()..]].concat(), is);
+            }
+        }
+    }
+    Ok(new)
+}
+
+/// Do it with a store.
+fn does(store: &mut Writer<'_>, disk: &Paper, act: &Act, time: u64) -> Result<(), Wrong> {
+    match act {
+        Act::Keep(path, from_there, all, how, runs) => {
+            let (directory, name) = parts(path);
+            let directory = at_path(store, disk, directory)?;
+            let there = if *from_there {
+                match at_path(store, disk, path) {
+                    Err(Wrong::Nothing) => None,
+                    other => Some(other?),
+                }
+            } else {
+                None
+            };
+            let there = there.filter(|node| store.facts(node).kind == Kind::File);
+            let mut draft = asks(store, disk, |store| store.drafts(there.as_ref()))?;
+            let done = writes(store, disk, &mut draft, all).and_then(|()| {
+                let facts = (time, *runs);
+                asks(store, disk, |store| {
+                    store.keeps(0, &mut draft, &directory, name, *how, facts)
+                })
+            });
+            store.drops(0);
+            done.map(drop)
+        }
+        Act::Directory(path) => {
+            let (directory, name) = parts(path);
+            let directory = at_path(store, disk, directory)?;
+            asks(store, disk, |store| {
+                store.makes_directory(&directory, name, time)
+            })
+        }
+        Act::Remove(path) => {
+            let (directory, name) = parts(path);
+            let directory = at_path(store, disk, directory)?;
+            asks(store, disk, |store| store.removes(&directory, name, time))
+        }
+        Act::Move(path, to, how) => {
+            let ((from, name), (to, new)) = (parts(path), parts(to));
+            let from = at_path(store, disk, from)?;
+            let to = at_path(store, disk, to)?;
+            asks(store, disk, |store| {
+                store.moves((&from, name), (&to, new), *how, time)
+            })
+        }
+    }
+}
+
+fn writes(
+    store: &mut Writer<'_>,
+    disk: &Paper,
+    draft: &mut Draft,
+    all: &[Edit],
+) -> Result<(), Wrong> {
+    for edit in all {
+        match edit {
+            Edit::Write(at, bytes) => {
+                let mut done = 0;
+                while done < bytes.len() {
+                    let (at, rest) = (at + done as u64, &bytes[done..]);
+                    let now = asks(store, disk, |store| store.writes(0, draft, at, rest))?;
+                    assert!(now > 0);
+                    done += now;
+                }
+            }
+            Edit::Cut(size) => asks(store, disk, |store| store.cuts(0, draft, *size))?,
+            Edit::Rest => asks(store, disk, |store| store.rests(0, draft))?,
+        }
+    }
+    Ok(())
+}
+
+/// Something to do with this volume.
+fn anything_to_do(random: &mut Random, tree: &Tree) -> Act {
+    let paths: Vec<&Vec<u8>> = tree.keys().filter(|path| !path.is_empty()).collect();
+    let some = |random: &mut Random| paths[random.below(paths.len() as u64) as usize].clone();
+    let kind = |path: &Vec<u8>| tree[path].kind;
+    let directories: Vec<&Vec<u8>> = tree.keys().filter(|p| kind(p) == Kind::Directory).collect();
+    let files: Vec<&Vec<u8>> = tree.keys().filter(|p| kind(p) == Kind::File).collect();
+    let new = |random: &mut Random| {
+        let mut path = directories[random.below(directories.len() as u64) as usize].clone();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        let name = match random.below(4) {
+            0 => format!("{}", random.below(20)),
+            1 => format!("{:0>1$}", random.below(500), random.below(250) as usize + 1),
+            _ => format!("name {}", random.below(10_000)),
+        };
+        path.extend(name.into_bytes());
+        path
+    };
+    let how = [How::New, How::Any, How::Same][random.below(3) as usize];
+    match random.below(10) {
+        0..=1 => Act::Directory(new(random)),
+        2..=3 => Act::Remove(some(random)),
+        4 => {
+            let how = if how == How::Same { How::Any } else { how };
+            let to = if random.below(3) == 0 {
+                some(random)
+            } else {
+                new(random)
+            };
+            Act::Move(some(random), to, how)
+        }
+        5..=6 if !files.is_empty() => {
+            let path = files[random.below(files.len() as u64) as usize].clone();
+            let mut bytes = tree[&path].bytes.clone();
+            let mut all = Vec::new();
+            for _ in 0..1 + random.below(4) {
+                let size = bytes.len() as u64;
+                let edit = match random.below(6) {
+                    0 => Edit::Cut(random.below(size + 1)),
+                    1 => Edit::Cut(size + random.below(200_000)),
+                    2 => Edit::Rest,
+                    _ => {
+                        let behind = random.below(2) * 100_000;
+                        let at = random.below(size + 1 + behind);
+                        let most = [10, 5000, 150_000][random.below(3) as usize];
+                        let count = 1 + random.below(most) as usize;
+                        let mut new = random.bytes(count);
+                        if random.below(5) == 0 {
+                            new.fill(0);
+                        }
+                        Edit::Write(at, new)
+                    }
+                };
+                edits(&mut bytes, &edit);
+                all.push(edit);
+            }
+            let how = if how == How::New { How::Same } else { how };
+            Act::Keep(path, true, all, how, random.below(2) == 0)
+        }
+        _ => {
+            let path = if random.below(5) == 0 {
+                some(random)
+            } else {
+                new(random)
+            };
+            let most = [1, 100, 3000, 60_000, 250_000][random.below(5) as usize];
+            let count = random.below(most) as usize;
+            let all = vec![Edit::Write(0, random.bytes(count))];
+            let empty = tree.get(&path).is_some_and(|is| is.bytes.is_empty());
+            let how = if empty { How::Any } else { how };
+            Act::Keep(path, false, all, how, random.below(2) == 0)
+        }
+    }
+}
+
+/// What this disk has, by a store that only reads.
+fn found(memory: &mut Memory, picture: Picture) -> Tree {
+    let disk = Paper::new(picture);
+    let store = &mut memory.open(disk.clone());
+    let (all, wrong) = look(store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    all
+}
+
+/// Which of the last writes a disk has that lost its power: all of them,
+/// none, or any, and any may be there in part.
+fn power(random: &mut Random, certain: &Picture, open: &[(u64, Vec<u8>)]) -> Vec<Picture> {
+    let all = |open: &[(u64, Vec<u8>)]| {
+        let writes: Vec<_> = open.iter().map(|(at, bytes)| (*at, &bytes[..])).collect();
+        laid(certain, writes.into_iter())
+    };
+    let mut cuts = vec![all(open)];
+    if open.is_empty() {
+        return cuts;
+    }
+    cuts.push(certain.clone());
+    for _ in 0..3 {
+        let mut has = Vec::new();
+        for (at, bytes) in open {
+            match random.below(4) {
+                0 => {}
+                1 => has.push((*at, bytes.clone())),
+                // From one sector to another.
+                2 => {
+                    let count = bytes.len() as u64 / 512;
+                    let first = random.below(count);
+                    let end = first + 1 + random.below(count - first);
+                    let bytes = bytes[first as usize * 512..end as usize * 512].to_vec();
+                    has.push((at + first, bytes));
+                }
+                // Any of them.
+                _ => {
+                    for (n, sector) in (0u64..).zip(bytes.chunks(512)) {
+                        if random.below(2) == 0 {
+                            has.push((at + n, sector.to_vec()));
+                        }
+                    }
+                }
+            }
+        }
+        cuts.push(all(&has));
+    }
+    cuts
+}
+
+/// Atrium's own readers find this too.
+fn others_agree(picture: &Picture, wanted: &Tree) {
+    let plan = Plan::new();
+    std::fs::write(plan.path(), picture.bytes()).unwrap();
+    checks(&plan.path());
+    let mut loaders = plan.dump();
+    for (path, is) in &mut loaders {
+        if is.kind == Kind::Link {
+            is.bytes.clone_from(&wanted[path].bytes);
+        }
+    }
+    same(&loaders, wanted);
+}
+
+/// A volume to begin with, with a directory of each form.
+fn beginning(random: &mut Random, hash: &str) -> (Picture, Tree) {
+    let name = |name: &str| name.as_bytes().to_vec();
+    let file = |how: &str, bytes| Make::File(0o644, how.into(), bytes);
+    let mut many = |n: usize| -> Vec<(Vec<u8>, Make)> {
+        let one = |n| {
+            let bytes = random.bytes(n % 5);
+            (format!("name {n}").into_bytes(), file("inline 0 0", bytes))
+        };
+        (0..n).map(one).collect()
+    };
+    let (flat, two, tree) = (many(9), many(70), many(100));
+    let make = Make::Directory(
+        "flat",
+        vec![
+            (name("flat"), Make::Directory("flat", flat)),
+            (name("two"), Make::Directory("two", two)),
+            (name("tree"), Make::Directory("tree", tree)),
+            (name("none of two"), Make::Directory("two", vec![])),
+            (name("inline"), file("inline 0 0", random.bytes(200_000))),
+            (name("list"), file("list 4096 0", random.bytes(50_000))),
+            (
+                name("holes"),
+                file("list 8192 0", with_holes(random, 9, 8192, 77)),
+            ),
+            (name("link"), Make::Link("flat/name 3".into())),
+        ],
+    );
+    let (mut plan, mut wanted) = (Plan::new(), Tree::new());
+    plan.put(&make, &[], &mut wanted);
+    plan.pack(3);
+    if hash == "blake3" {
+        plan.index("all");
+    }
+    let base = Rc::new(plan.make(hash));
+    (Picture { base, over: None }, wanted)
+}
+
+fn at_random(seed: u64, hash: &str, acts: u32) {
+    let random = &mut Random(seed);
+    let (picture, mut tree) = beginning(random, hash);
+    let disk = Paper::new(picture.clone());
+    let (mut table, mut other) = (Table::new(), Table::new());
+    let mut reader = Memory::new();
+    let store = &mut table.open(&disk);
+    let mut certain = picture;
+    // What was written since then.
+    let mut open: Vec<(u64, Vec<u8>)> = Vec::new();
+    let (mut done, mut cut, mut time) = (0, 0, 5_000);
+    for _ in 0..acts {
+        time += 1;
+        let act = anything_to_do(random, &tree);
+        let wanted = model(&tree, &act, time);
+        let result = does(store, &disk, &act, time);
+        assert_eq!(
+            result,
+            wanted.as_ref().map(drop).map_err(|wrong| *wrong),
+            "{act:?}"
+        );
+        let after = wanted.unwrap_or_else(|_| tree.clone());
+        done += u32::from(result.is_ok());
+
+        // At any moment of that.
+        let did = disk.takes();
+        let count = did.len();
+        for (n, did) in did.into_iter().enumerate() {
+            let is_flush = matches!(did, Did::Flush);
+            if is_flush || n + 4 > count || random.below(4) == 0 {
+                for has in power(random, &certain, &open) {
+                    let found = found(&mut reader, has.clone());
+                    let good = found == tree || found == after;
+                    assert!(good, "neither before nor after: {act:?}");
+                    cut += 1;
+                    if random.below(40) == 0 {
+                        // And it goes on from there.
+                        goes_on(random, &mut other, has, found, time + 1);
+                    }
+                }
+            }
+            match did {
+                Did::Write(at, bytes) => open.push((at, bytes)),
+                Did::Flush => {
+                    let writes = open.iter().map(|(at, bytes)| (*at, &bytes[..]));
+                    certain = laid(&certain, writes);
+                    open.clear();
+                }
+            }
+        }
+        assert!(open.is_empty() || result.is_err());
+        // What was answered is there.
+        if result.is_ok() {
+            let now = found(&mut reader, certain.clone());
+            same(&now, &after);
+        }
+        tree = after;
+    }
+    assert!(done > acts / 3 && cut > acts, "{done} {cut}");
+    let (all, wrong) = look(store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    same(&all, &tree);
+    others_agree(&certain, &tree);
+}
+
+fn goes_on(random: &mut Random, table: &mut Table, has: Picture, mut tree: Tree, time: u64) {
+    let disk = Paper::new(has);
+    let store = &mut table.open(&disk);
+    for time in time..time + 3 {
+        let act = anything_to_do(random, &tree);
+        let wanted = model(&tree, &act, time);
+        let result = does(store, &disk, &act, time);
+        assert_eq!(
+            result,
+            wanted.as_ref().map(drop).map_err(|wrong| *wrong),
+            "{act:?}"
+        );
+        tree = wanted.unwrap_or(tree);
+    }
+    let (all, wrong) = look(store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    same(&all, &tree);
+    let certain = disk.0.borrow().certain.clone();
+    others_agree(&certain, &tree);
+}
+
+#[test]
+fn a_power_cut_leaves_what_was_before_a_change_or_after_it() {
+    at_random(0x51, "blake3", 60);
+}
+
+#[test]
+fn a_power_cut_with_the_other_hash() {
+    at_random(0x52, "sha256", 60);
+}
+
+#[test]
+fn a_power_cut_in_other_changes() {
+    at_random(0x53, "blake3", 60);
+}

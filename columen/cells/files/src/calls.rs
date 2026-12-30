@@ -58,6 +58,20 @@ pub const FAILED: u16 = 7;
 /// client, may have. Later, or in smaller pieces, it may be done.
 pub const TOO_MUCH: u16 = 8;
 
+/// There is no room on the disk.
+pub const NO_ROOM: u16 = 9;
+/// This can't be changed here: by what it is, by what the disk is, or by
+/// what has become of it.
+pub const READ_ONLY: u16 = 10;
+/// It is not done yet, but went on: the same is to be asked again.
+pub const LATER: u16 = 11;
+/// The name is there already.
+pub const THERE: u16 = 12;
+/// The file is not any more what the draft began with.
+pub const CHANGED: u16 = 13;
+/// The directory has names in it.
+pub const NOT_EMPTY: u16 = 14;
+
 /// The right in a badge to read.
 pub const MAY_READ: u32 = 1;
 /// The bits of a badge's rights that say which place of the store's table

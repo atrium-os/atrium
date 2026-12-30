@@ -2,9 +2,9 @@
 //! are its own is decided here, once for all of them.
 
 use crate::calls::{
-    place, BEGINNING, CLOSE, DAMAGED, DIRECTORY, DONE, END, FAILED, FILE, FIND, FULL, IS, LINK,
-    LIST, MAY_READ, MOST_BYTES, MOST_NAMES, MOST_PATH, NOTHING, NOT_THAT, OTHER, OWN, READ,
-    READ_TO, REFUSED, ROOM, RUNS, STALE, TOO_MUCH,
+    place, BEGINNING, CHANGED, CLOSE, DAMAGED, DIRECTORY, DONE, END, FAILED, FILE, FIND, FULL, IS,
+    LATER, LINK, LIST, MAY_READ, MOST_BYTES, MOST_NAMES, MOST_PATH, NOTHING, NOT_EMPTY, NOT_THAT,
+    NO_ROOM, OTHER, OWN, READ, READ_ONLY, READ_TO, REFUSED, ROOM, RUNS, STALE, THERE, TOO_MUCH,
 };
 use crate::names::{is_name, names};
 use crate::{damaged, words, Allowed, Damage, Facts, Kind, Run, Volume, Wrong};
@@ -194,6 +194,19 @@ impl<'m, N: Copy> Service<'m, N> {
             Err(No::Wrong(Wrong::NotThat)) => NOT_THAT,
             Err(No::Wrong(Wrong::Failed)) => FAILED,
             Err(No::Wrong(Wrong::TooMuch)) => TOO_MUCH,
+            Err(No::Wrong(Wrong::NoRoom)) => NO_ROOM,
+            Err(No::Wrong(Wrong::Later)) => LATER,
+            Err(No::Wrong(Wrong::There)) => THERE,
+            Err(No::Wrong(Wrong::Changed)) => CHANGED,
+            Err(No::Wrong(Wrong::NotEmpty)) => NOT_EMPTY,
+            Err(No::Wrong(Wrong::Unsure(why))) => {
+                damage = Some(why);
+                FAILED
+            }
+            Err(No::Wrong(Wrong::ReadOnly(why))) => {
+                damage = Some(why);
+                READ_ONLY
+            }
             Err(No::Wrong(Wrong::Damaged(what))) => {
                 volume.doubts();
                 damage = Some(what);
