@@ -42,7 +42,7 @@ use ludus_scene::{Camera, Placement};
 
 pub use limb::Stance;
 pub use limp::{Bend, Limp, Part, Ragdoll};
-pub use level::{finish_of, Lamps, Level, Textures};
+pub use level::{finish_of, Lamps, Level, Shine, Textures};
 pub use ludus_scene::index::{self, Index};
 pub use ludus_scene::{Lamp, Light, Scene};
 /// The mathematics that [`Transform`](prelude::Transform) and [`View`] are in.
@@ -62,7 +62,7 @@ pub mod prelude {
     pub use crate::anim::{Animator, Clips};
     pub use crate::play::Headline;
     pub use crate::sound::Sounds;
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Simulate, Spray, Stance, Values, View, Walker};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Shine, Simulate, Spray, Stance, Values, View, Walker};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -481,6 +481,7 @@ fn draw(
     mut sprays: Query<(&mut Spray, &Transform), Or<(Changed<Transform>, Changed<Spray>)>>,
     mut looks: Query<&mut Look, Changed<Look>>,
     mut morphs: Query<&mut Morph, Changed<Morph>>,
+    mut shines: Query<&mut Shine, Changed<Shine>>,
     view: Option<Res<View>>,
 ) {
     let link = &mut *link;
@@ -602,6 +603,13 @@ fn draw(
                 link.looks += 1;
                 rows_sent = true;
                 look.sent = look.own;
+            }
+        }
+        for mut shine in &mut shines {
+            if shine.light != shine.sent {
+                link.scene.set_light(shine.lamp, &shine.light)?;
+                rows_sent = true;
+                shine.sent = shine.light.clone();
             }
         }
         let mut staged = sent != 0 || rows_sent || std::mem::take(&mut link.staged);

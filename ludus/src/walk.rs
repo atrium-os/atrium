@@ -41,6 +41,9 @@ pub struct Build {
     pub weight: f32,
     /// What it falls by, in metres a second squared.
     pub gravity: f32,
+    /// For this long after it ran off an edge it may still jump: who
+    /// presses at the very edge presses a little late.
+    pub late: f32,
 }
 
 impl Default for Build {
@@ -55,6 +58,7 @@ impl Default for Build {
             slope: 0.8,
             weight: 60.0,
             gravity: 9.81,
+            late: 0.1,
         }
     }
 }
@@ -69,7 +73,7 @@ pub struct Walker {
     /// second over the ground. The height of it counts for nothing.
     pub wish: Vec3,
     /// The game's to set: jump with this speed upwards as soon as it
-    /// stands. Taken back to `None` by the jump.
+    /// stands, or at once if it stood a moment ago ([`Build::late`]). Taken back to `None` by the jump.
     pub jump: Option<f32>,
     build: Build,
     body: Body,
@@ -80,6 +84,9 @@ pub struct Walker {
     front: Vec3,
     velocity: Vec3,
     grounded: bool,
+    /// How long ago it ran off the ground it stood on; endless after a
+    /// jump.
+    off: f32,
     struck: Option<f32>,
     /// From the entity's space, as its mesh was drawn, to one with the feet
     /// at its origin.
@@ -111,6 +118,7 @@ impl Walker {
         if !all.into_iter().all(sound)
             || !(0.0..build.height - 2.0 * build.radius).contains(&build.step)
             || !(0.0..std::f32::consts::FRAC_PI_2).contains(&build.slope)
+            || !(build.late >= 0.0 && build.late.is_finite())
             || !feet.is_finite()
         {
             return None;
@@ -130,6 +138,7 @@ impl Walker {
             front,
             velocity: Vec3::ZERO,
             grounded: false,
+            off: f32::INFINITY,
             struck: None,
             home,
             scale: at.scale,
@@ -168,6 +177,7 @@ impl Walker {
             return;
         }
         (self.feet, self.velocity, self.grounded, self.struck, self.jump) = (feet, Vec3::ZERO, false, None, None);
+        self.off = f32::INFINITY;
         if let Some(body) = physics.world.bodies.get_mut(self.body.0) {
             body.set_position(centre(&self.build, feet), true);
         }
@@ -205,7 +215,7 @@ impl Walker {
         let along = along + (wish - along) * (1.0 - (-quick * seconds).exp());
         let mut up = if self.grounded { 0.0 } else { self.velocity.y };
         let mut leaps = false;
-        if self.grounded {
+        if self.grounded || self.off < self.build.late {
             if let Some(jump) = self.jump.take().filter(|jump| jump.is_finite() && *jump > 0.0) {
                 up = jump.min(FASTEST);
                 leaps = true;
@@ -260,6 +270,11 @@ impl Walker {
         control.solve_character_collision_impulses(seconds, &mut queries, &*hull, self.build.weight, &met);
 
         self.feet = feet;
+        self.off = match (ground.is_some(), leaps) {
+            (true, _) => 0.0,
+            (false, true) => f32::INFINITY,
+            (false, false) => self.off + seconds,
+        };
         self.grounded = ground.is_some();
         // What stopped it over the ground takes its speed along with it; a
         // head against a ceiling falls from there.
@@ -412,6 +427,38 @@ mod tests {
         walker.jump = Some(5.0);
         run(&mut physics, &mut walker, 10);
         assert!(walker.jump.is_some() && !walker.grounded());
+    }
+
+    #[test]
+    fn it_still_jumps_a_moment_after_the_edge_and_once() {
+        // Off a table two metres high, asked to jump so many steps later.
+        let rise = |steps: usize| {
+            let (mut physics, mut walker) = world();
+            boxed(&mut physics, index::Body::Fixed, Vec3::new(0., 1., 0.), Quat::IDENTITY, [2., 1., 2.]);
+            walker.stand(&mut physics, Vec3::Y * 2.0);
+            walker.wish = Vec3::X * 4.0;
+            physics.world.step();
+            run(&mut physics, &mut walker, 5);
+            assert!(walker.grounded());
+            while walker.grounded() {
+                run(&mut physics, &mut walker, 1);
+                assert!(walker.feet.x < 4.0);
+            }
+            run(&mut physics, &mut walker, steps);
+            let from = walker.feet.y;
+            walker.jump = Some(5.0);
+            let first = run(&mut physics, &mut walker, 3);
+            let mut top = first.iter().map(|at| at.y).fold(from, f32::max) - from;
+            // No second one from the air.
+            walker.jump = Some(5.0);
+            top = run(&mut physics, &mut walker, 40).iter().map(|at| at.y - from).fold(top, f32::max);
+            top
+        };
+        let high = 25.0 / 19.62;
+        for steps in [0, 3] {
+            assert!((rise(steps) - high).abs() < 0.03, "{steps}: {}", rise(steps));
+        }
+        assert_eq!(rise(8), 0.0);
     }
 
     #[test]

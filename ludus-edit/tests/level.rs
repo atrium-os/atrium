@@ -30,10 +30,14 @@ impl Dir {
     /// A folder with the level `text`, whose art is the template's, beside
     /// it and cooked.
     fn cooked_text(tag: &str, text: &str) -> Self {
+        Self::cooked_beside(tag, text, &source())
+    }
+    /// The same with the art that lies beside the level `like`.
+    fn cooked_beside(tag: &str, text: &str, like: &Path) -> Self {
         let beside = std::env::temp_dir().join(format!("ludus-edit-{tag}-text-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&beside);
         std::fs::create_dir(&beside).unwrap();
-        symlink(source().with_file_name("art"), beside.join("art")).unwrap();
+        symlink(like.with_file_name("art"), beside.join("art")).unwrap();
         std::fs::write(beside.join("level.toml"), text).unwrap();
         let dir = Self::cooked_of(tag, &beside.join("level.toml"));
         std::fs::remove_dir_all(&beside).unwrap();
@@ -708,5 +712,40 @@ fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_
     // While a game is followed it alone moves things.
     editor.follow(Some(Vec::new())).unwrap();
     assert!(matches!(editor.ask(Ask::Down).unwrap(), Some(Did::Not(_))));
+    editor.quit().unwrap();
+}
+
+/// The level of a whole game (`lamplighter/`): it opens as it is, and one
+/// of its lanterns moved here stands there once it is cooked again.
+#[test]
+fn a_whole_games_level_opens_and_a_lantern_moved_in_it_is_where_it_cooks() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lamplighter/level.toml").canonicalize().unwrap();
+    let text = std::fs::read_to_string(&source).unwrap();
+    let level = Level::parse(&text).unwrap();
+    let open = |dir: &Dir, level: &Level| {
+        let taken = take(&dir.at("cooked"), &dir.at("own")).unwrap();
+        let (scene, shown) = worker(&taken.assets);
+        (Editor::open(scene, &taken, level, SIZE).unwrap(), shown)
+    };
+    let dir = Dir::cooked_beside("whole", &text, &source);
+    let (mut editor, shown) = open(&dir, &level);
+    for thing in level.pieces.iter().map(|piece| &piece.name).chain(level.lights.iter().map(|light| &light.name)) {
+        assert_eq!(editor.placing(thing), level.placing(thing), "{thing}");
+        assert!(editor.bounds(thing).is_some(), "{thing} is nowhere");
+    }
+    let plain = shown.now();
+    let was = level.placing("lantern-1").unwrap();
+    let moved = Placing { at: [was.at[0] - 1.5, was.at[1], was.at[2] + 1.0], ..was };
+    let new = edited(&text, &place(&text, "lantern-1", &moved).unwrap()).unwrap();
+    let level = Level::parse(&new).unwrap();
+    editor.arrange(&level).unwrap();
+    editor.settle().unwrap();
+    let here = shown.now();
+    assert!(differ(&plain, &here) > 20, "the lantern did not move");
+    let again = Dir::cooked_beside("whole-again", &new, &source);
+    let (other, cooked) = open(&again, &level);
+    let off = apart(&here, &cooked.now());
+    assert!(off <= 12, "{off} pixels are not the cooked level's");
+    other.quit().unwrap();
     editor.quit().unwrap();
 }

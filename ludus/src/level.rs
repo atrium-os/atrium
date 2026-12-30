@@ -19,6 +19,16 @@ fn at_index<T>(entries: &[T], at: u32) -> Option<&T> {
 #[derive(Resource, Clone, Debug, Default)]
 pub struct Lamps(pub Vec<ludus_scene::Lamp>);
 
+/// A light of the level, an entity without a name: a game finds it by where
+/// it is. What the game writes to `light` the next frame sends, once.
+#[derive(Component, Clone, Debug)]
+pub struct Shine {
+    pub light: ludus_scene::Light,
+    pub(crate) lamp: ludus_scene::Lamp,
+    /// What the worker has.
+    pub(crate) sent: ludus_scene::Light,
+}
+
 /// The level's textures in the scene, in the order of its index.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct Textures(pub Vec<ludus_scene::Texture>);
@@ -115,7 +125,10 @@ impl Level {
         if let Some(sun) = &index.sun {
             scene.set_sun(&Sun { direction: sun.direction, irradiance: sun.irradiance })?;
         }
-        let lamps = index.lights.iter().map(|light| scene.light(light)).collect::<Result<_, _>>()?;
+        let lamps = index.lights.iter().map(|light| scene.light(light)).collect::<Result<Vec<_>, _>>()?;
+        for (light, lamp) in index.lights.iter().zip(&lamps) {
+            world.spawn(Shine { light: light.clone(), lamp: *lamp, sent: light.clone() });
+        }
         world.insert_resource(Lamps(lamps));
         world.insert_resource(Textures(textures));
         if let Some(camera) = &index.camera {

@@ -1,0 +1,25 @@
+[package]
+name = "lamplighter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A small complete game made with Ludus"
+
+[lib]
+name = "lamplighter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lamplighter"
+path = "src/main.rs"
+
+[dependencies]
+ludus = { path = "../ludus" }
+# What `#[derive(Resource)]` and `#[derive(Component)]` write their code
+# for. The version is the engine's own; keep the two together.
+bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+fresco-3d = { path = "../fresco-3d" }
+ludus-render = { path = "../ludus-render" }
+ludus-scene = { path = "../ludus-scene" }

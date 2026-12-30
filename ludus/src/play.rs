@@ -31,6 +31,7 @@ use pergola_gamepad::{Button as PadButton, Change, Pads};
 
 use crate::live::Live;
 use crate::sound::{Mixer, Sounds, System};
+use crate::anim::Clips;
 use crate::{system, Button, Clock, Game, Heard, Index, Input, TICK_RATE};
 
 /// Where in a game's bundle its cooked level is: `ludus-cook`'s
@@ -378,7 +379,7 @@ fn index(level: &Path) -> Result<Index, String> {
 
 /// Play the level in this program's bundle ([`LEVEL`]): open its window, have the system
 /// start its scene, build the level, let `rules` add the game's systems,
-/// and run by the wall clock until the player closes the window.
+/// which find its movements in [`Clips`], and run by the wall clock until the player closes the window.
 pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(), String>) -> Result<(), String> {
     let level = bundle().join(LEVEL);
     let index = index(&level)?;
@@ -402,6 +403,7 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
     place(&window, &mut limend)?;
     let mut game = Game::open(granted.scene, &index, Clock::Wall).map_err(|e| e.to_string())?;
     game.listen().map_err(|e| e.to_string())?;
+    game.app.insert_resource(Clips::of_level(&index, &level.join("assets"))?);
     // Only in a dev build that an editor's Run started.
     let mut live = Live::from_env(&mut game);
     rules(&mut game)?;

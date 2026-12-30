@@ -32,6 +32,9 @@ use crate::Rig;
 /// At most this many clips blend on one rig.
 pub const MAX_LAYERS: usize = 8;
 
+/// The most bytes a clip's file may have.
+const MAX_CLIP: u64 = 64 << 20;
+
 /// A level's clips, by name and the skin they move.
 #[derive(Resource, Default, Clone, Debug)]
 pub struct Clips {
@@ -83,6 +86,21 @@ impl Clips {
             }
         }
         Ok(Self { by_name, of_morphs })
+    }
+
+    /// The clips of a cooked level, from its directory of assets.
+    pub fn of_level(index: &Index, assets: &std::path::Path) -> Result<Self, String> {
+        use std::io::Read;
+        Self::load(index, |hash| {
+            let path = assets.join(hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let say = |e: std::io::Error| format!("{}: {e}", path.display());
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path).map_err(say)?.take(MAX_CLIP + 1).read_to_end(&mut bytes).map_err(say)?;
+            if bytes.len() as u64 > MAX_CLIP {
+                return Err(format!("{}: too large", path.display()));
+            }
+            Ok(bytes)
+        })
     }
 
     /// The clip called `name` that weighs the targets of `morph`.
