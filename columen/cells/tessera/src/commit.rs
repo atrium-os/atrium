@@ -90,6 +90,8 @@ pub struct Desk {
     pub(crate) making: Making,
     /// There was no room in it, and it was not empty.
     full: bool,
+    /// Whether a commit is being made, which ends on the disk or goes back.
+    within: bool,
     /// Where manifests are made.
     pub(crate) press: Press,
     pub(crate) sorting: Sorting,
@@ -126,6 +128,7 @@ impl Desk {
         older: Runs::NONE,
         making: Making::NONE,
         full: false,
+        within: false,
         press: Press::NONE,
         sorting: Sorting::NONE,
         halves: [[0; BLOCK]; 2],
@@ -520,8 +523,12 @@ impl<D: Disk> Tessera<'_, D> {
         self.deletes = deletes;
         if let Some(desk) = self.desk.as_mut() {
             desk.full = false;
+            desk.within = true;
         }
         let done = change(self).and_then(|done| self.gathers().map(|()| done));
+        if let Some(desk) = self.desk.as_mut() {
+            desk.within = false;
+        }
         match done {
             Ok(done) => self.lands().map(|()| done),
             Err(wrong) => {
@@ -534,16 +541,21 @@ impl<D: Disk> Tessera<'_, D> {
         }
     }
 
-    /// Change trees of the next state.
+    /// Change trees of the next state. Whoever reads finds that state from
+    /// then on, so this is for [`Self::commits`] alone, which puts it on the
+    /// disk or goes back.
     ///
     /// # Errors
-    /// [`Wrong`] of `change`.
+    /// [`Wrong`] of `change`; [`Wrong::Failed`] when no commit is being made.
     pub(crate) fn trees<T>(
         &mut self,
         change: impl FnOnce(&mut Trees<'_, '_, D>, &mut State) -> Result<T, Wrong>,
     ) -> Result<T, Wrong> {
         let desk = self.desk.as_mut().ok_or(Wrong::Failed)?;
         desk.may()?;
+        if !desk.within {
+            return Err(Wrong::Failed);
+        }
         let mut trees = Trees {
             blocks: &mut self.blocks,
             nodes: &mut desk.nodes,

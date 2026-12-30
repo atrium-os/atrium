@@ -379,6 +379,105 @@ fn a_piece_that_is_lost_in_a_round_is_no_damage() {
     assert!(gave_up != 0);
 }
 
+/// Two files with one content have it in two packs, and the table of blobs
+/// names the later. Whichever goes, the other file is read at every step:
+/// when the later pack can't even be opened any more, and when nobody needs
+/// it.
+#[test]
+fn one_content_in_two_packs() {
+    for hurt in [false, true] {
+        let random = &mut Random(0x98);
+        let disk = Paper::new(beginning(random, "blake3").0);
+        let mut table = Table::new();
+        let bytes = random.bytes(150_000);
+        let names = |disk: &Paper| -> Vec<_> {
+            let picture = &disk.0.borrow().certain;
+            let root = long(&newest(picture), 96);
+            values(picture, root, &mut Blocks::of(picture))
+        };
+        let keep = |path: &[u8]| {
+            let all = vec![Edit::Write(0, bytes.clone())];
+            Act::Keep(path.to_vec(), false, all, How::New, false)
+        };
+        let mut store = table.open(&disk);
+        let first = names(&disk);
+        assert_eq!(does(&mut store, &disk, &keep(b"one"), 1), Ok(()));
+        let before = names(&disk);
+        let earlier = before.iter().find(|is| !first.contains(is)).unwrap();
+        assert_eq!(does(&mut store, &disk, &keep(b"other"), 1), Ok(()));
+        let later = names(&disk);
+        let later: Vec<_> = later.iter().filter(|is| !before.contains(is)).collect();
+        let [(name, entry)] = later[..] else {
+            panic!("{} packs", later.len());
+        };
+        {
+            let picture = &disk.0.borrow().certain;
+            let root = long(&newest(picture), 2336);
+            let all = values(picture, root, &mut Blocks::of(picture));
+            assert!(all.iter().filter(|(_, pack)| pack == name).count() >= 4);
+        }
+        // From here on it is only the later pack that has a name for it.
+        let act = Act::Remove(b"other".to_vec());
+        assert_eq!(does(&mut store, &disk, &act, 1), Ok(()));
+        if hurt {
+            drop(store);
+            let start = long(entry, 16);
+            let noughts = [0; BLOCK];
+            let mut all = disk.0.borrow_mut();
+            for block in start..start + long(entry, 24) {
+                all.certain = laid(&all.certain, [(block * 8, &noughts[..])].into_iter());
+            }
+            all.now = all.certain.clone();
+            all.is_good = false;
+            drop(all);
+            store = table.open(&disk);
+        }
+        let mut steps = 0;
+        loop {
+            let one = at_path(&mut store, &disk, b"one").unwrap();
+            assert!(whole(&mut store, &disk, &one).as_ref() == Ok(&bytes));
+            if !tends(&mut store, &disk, 60, &[]).unwrap() {
+                break;
+            }
+            steps += 1;
+            assert!(steps < 1000);
+        }
+        let one = at_path(&mut store, &disk, b"one").unwrap();
+        assert!(whole(&mut store, &disk, &one).as_ref() == Ok(&bytes));
+        // One of the two is gone.
+        let left = names(&disk);
+        assert_eq!(left.iter().any(|(is, _)| is == name), !hurt);
+        assert_eq!(left.contains(earlier), hurt);
+    }
+}
+
+/// Nobody changes a tree outside a commit, since those who read would find
+/// what never comes to the disk.
+#[test]
+fn trees_are_changed_in_a_commit_alone() {
+    let random = &mut Random(0x99);
+    let (picture, tree) = beginning(random, "blake3");
+    let disk = Paper::new(picture);
+    let mut table = Table::new();
+    let store = &mut table.open(&disk);
+    let act = Act::Directory(b"new".to_vec());
+    assert_eq!(does(store, &disk, &act, 1), Ok(()));
+    let empty = |store: &mut Writer<'_>| {
+        store.trees(|_, next| {
+            next.inodes = 0;
+            Ok(())
+        })
+    };
+    assert_eq!(empty(store), Err(Wrong::Failed));
+    // Nor after one that came to nothing.
+    let refused = store.commits(false, |_| Err::<(), _>(Wrong::NoRoom));
+    assert_eq!(refused, Err(Wrong::NoRoom));
+    assert_eq!(empty(store), Err(Wrong::Failed));
+    let (all, wrong) = look(store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    same(&all, &model(&tree, &act, 1).unwrap());
+}
+
 /// What only a kernel can say of what is needed is left to it.
 #[test]
 fn contents_that_are_kept_by_name_are_left_alone() {
