@@ -92,12 +92,15 @@ DROP = [
     # Programs that run as another account and that Atrium has no use for.
     "./usr/bin/crontab", "./usr/sbin/authpf*", "./usr/libexec/ulog-helper", "./sbin/mksnap_ffs",
     "./usr/bin/btsockstat", "./usr/bin/chpass", "./usr/bin/chfn", "./usr/bin/chsh", "./usr/bin/ypch*",
-    "./usr/bin/lock", "./usr/bin/quota", "./usr/bin/wall", "./usr/bin/write", "./usr/libexec/ssh-keysign",
+    "./usr/bin/lock", "./usr/bin/quota", "./usr/bin/write", "./usr/libexec/ssh-keysign",
     # FreeBSD's logo is its trademark, not ours to start with. And while the kernel
     # shows a boot picture, the first key press puts the text console back on the
     # screen, over a desktop that draws without a graphics driver.
     "./boot/images/freebsd-*",
 ]
+# Shipped, but as an ordinary program. shutdown(8) pipes its message to wall as
+# root, and dies of the broken pipe before it stops the machine if wall is not there.
+PLAIN = ["./usr/bin/wall"]
 # The programs that may run as root or as another group for whoever starts them.
 SETID = [
     # The console login, until Vestibulum is the only way in.
@@ -223,6 +226,8 @@ def list_files(a):
             # File flags (schg) would make the installed system unable to
             # replace its own files; tags are for packages.
             keep = [k for k in keys.split() if k.split("=")[0] in ("type", "uname", "gname", "mode", "link")]
+            if path in PLAIN:
+                keep = [re.sub(r"^mode=0*[2-7]([0-7]{3})$", r"mode=0\1", k) for k in keep]
             entries[path] = " ".join(keep)
     for d, dirs, files in os.walk(a.root):
         for f in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:

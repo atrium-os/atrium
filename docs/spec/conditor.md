@@ -412,6 +412,10 @@ FreeBSD's prebuilt packages were not used: their base utilities need CDDL librar
   File flags are dropped, so `libc`, `ld-elf.so.1` and the kernel are not `schg` as on stock FreeBSD: only
   the read-only `/boot` and module signatures guard them, not a file flag. A file with no recorded owner stops it.
 
+`wall` is there without its group right, because `shutdown` needs it: it writes its message into a pipe to `wall`, and
+without one it sometimes dies of the broken pipe before it tells init (9 of 100 on a busy machine), so that Restart and
+Turn Off did nothing. Images built before 2026-12-30 10:00 UTC have the fault.
+
 ### 5.8 The login screen and the network in the base payload (as built 2026-12-28)
 
 `build-live-installer.sh` (`stage_login_screen`) adds, all of it or none, what an installed system needs to come
