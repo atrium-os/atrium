@@ -16,7 +16,8 @@ pub const SUPERVISOR: u64 = 1;
 /// [`STOPS_IT`]. Answer: which device that is ([`place_of`]).
 pub const EXPECT: u16 = 0x100;
 /// That instance is to be ended: nothing is left to it. Word: its number.
-/// Done too if it had nothing.
+/// Done too if it had nothing. Answer: how many times at least its device
+/// was refused what it wanted to reach, and the last address.
 pub const LEAVE: u16 = 0x101;
 
 /// The number by which the manager knows the log, if it is to say what it
@@ -42,6 +43,8 @@ pub const HAD_IT: u64 = 1;
 /// Its driver begins by stopping whatever the device still does, through
 /// its registers.
 pub const STOPS_IT: u64 = 2;
+/// It may have its device reach memory.
+pub const REACHES: u64 = 4;
 /// From this bit on: how many interrupts the plan lets it have at most, as
 /// eight bits.
 pub const INTERRUPTS: u32 = 8;
@@ -228,7 +231,7 @@ impl Devices {
         let [kind, what, which] = device.raw();
         let words = [number, kind, what, which, had];
         match ask(k, self.0, (EXPECT, &words), deadline)? {
-            (DONE, place) => Ok(Expected::Done(place)),
+            (DONE, [place, _]) => Ok(Expected::Done(place)),
             (ABSENT, _) => Ok(Expected::Absent),
             (LATER, _) => Ok(Expected::Later),
             (other, _) => Err(Error::BadAnswer(other.into())),
@@ -244,21 +247,21 @@ impl Devices {
         k: &Kernel<'_, G>,
         number: u64,
         deadline: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<[u64; 2], Error> {
         match ask(k, self.0, (LEAVE, &[number]), deadline)? {
-            (DONE, _) => Ok(()),
+            (DONE, strays) => Ok(strays),
             (other, _) => Err(Error::BadAnswer(other.into())),
         }
     }
 }
 
-/// A call whose answer is its label and a word.
+/// A call whose answer is its label and two words.
 fn ask<G: Gate>(
     k: &Kernel<'_, G>,
     to: Cap<Endpoint>,
     (label, words): (u16, &[u64]),
     deadline: u64,
-) -> Result<(u16, u64), Error> {
+) -> Result<(u16, [u64; 2]), Error> {
     // No answer brings a capability.
     let buffer = k.buffer.ok_or(Error::NoBuffer)?;
     let nothing = Taking::new(0, false, false, 0).ok_or(Error::TooLong)?;
@@ -266,6 +269,6 @@ fn ask<G: Gate>(
     let caps = &[];
     let message = Message { label, words, caps };
     let answer = ipc::call(k, to, &message, deadline)?;
-    let [word, ..] = answer.first;
-    Ok((answer.label, word))
+    let [one, two, ..] = answer.first;
+    Ok((answer.label, [one, two]))
 }

@@ -59,6 +59,10 @@ const fn at(number: u16) -> Description {
     }
 }
 
+/// Where nothing is for the device, and it writes there at the end: whoever
+/// ends the driver finds that.
+pub const STRAYS_TO: u64 = 0x0f00_0000;
+
 /// What the driver has the device compute: the product of the numbers up
 /// to this one.
 pub const PRODUCT_OF: u32 = 12;

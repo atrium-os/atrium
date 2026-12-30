@@ -53,6 +53,7 @@ const SERVER: Entry = Entry {
     devices: Devices::None,
     stops: false,
     interrupts: 0,
+    transfers: false,
 };
 const APP: Entry = Entry {
     name: "app",
@@ -427,6 +428,17 @@ fn a_device_has_one_driver_and_one_that_manages() {
         let all = vec![manager, NAMES, without];
         assert_eq!(wrong(all), Some(Wrong::Devices(2)));
     }
+    // Whoever's device reaches memory drives one, and has memory.
+    let reaches = |of: Entry, memory| Entry {
+        transfers: true,
+        memory,
+        ..of
+    };
+    assert_eq!(wrong(vec![reaches(driver, true), manager]), None);
+    let all = vec![reaches(driver, false), manager];
+    assert_eq!(wrong(all), Some(Wrong::Transfers(0)));
+    let all = vec![driver, reaches(manager, true)];
+    assert_eq!(wrong(all), Some(Wrong::Transfers(1)));
     // Two that may lead to one device wait for each other in the plan's
     // order: not if the first can't do without the second.
     let served = Entry {

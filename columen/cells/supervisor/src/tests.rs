@@ -483,6 +483,7 @@ fn plan() -> &'static Plan {
         devices: plan::Devices::None,
         stops: false,
         interrupts: 0,
+        transfers: false,
     };
     let server = Entry {
         time: reserve,
@@ -1993,6 +1994,8 @@ fn only_the_last_events_of_each_are_kept() {
         What::ToStop,
         What::ToStart,
         What::Unknown,
+        What::Strayed(1, 0),
+        What::Strayed(u64::MAX, u64::MAX),
     ];
     let raw: BTreeSet<_> = all.iter().map(|what| what.raw()).collect();
     assert_eq!(raw.len(), all.len());

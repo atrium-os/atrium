@@ -16,16 +16,18 @@ pub mod client;
 pub mod contents;
 pub mod cut;
 pub mod pci;
+pub mod reach;
 #[cfg(test)]
 mod tests;
 pub mod writes;
 
-use calls::{CLAIM, CONFIG, DONE, INTERRUPT, MAY_CLAIM, REFUSED, REGISTERS};
+use calls::{CLAIM, CONFIG, DONE, INTERRUPT, MAY_CLAIM, REFUSED, REGISTERS, STRAYS};
 use columen_abi::boot::{Config, Device, Function, Identity};
 use columen_rt::arch::own::message;
 use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_supervisor::devices::{
-    place_of, ABSENT, EXPECT, HAD_IT, INTERRUPTS, LATER, LEAVE, PCI, PCI_AT, STOPS_IT, SUPERVISOR,
+    place_of, ABSENT, EXPECT, HAD_IT, INTERRUPTS, LATER, LEAVE, PCI, PCI_AT, REACHES, STOPS_IT,
+    SUPERVISOR,
 };
 use contents::MOST_FUNCTIONS;
 use cut::{cuts, Cut};
@@ -66,9 +68,27 @@ pub trait Bells {
     /// Nothing of the group arrives any more, and nothing is left of what
     /// was made for it. Nothing if that is not sure.
     fn silence(&mut self, group: u16) -> Option<()>;
+    /// The domain of the group: where it is. From now on its devices reach
+    /// memory through it, and what they are refused is counted. Asked for
+    /// again, the same.
+    fn domain(&mut self, group: u16) -> Option<u32>;
+    /// What the group was refused since this was last asked. Nothing if it
+    /// has no domain.
+    fn strays(&mut self, group: u16) -> Option<Strays>;
     /// Write four bytes of a frame of registers that no driver gets, and
     /// see that they arrive.
     fn store(&mut self, frame: u32, at: u32, word: u32) -> Option<()>;
+}
+
+/// What a group was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Strays {
+    /// How many times at least.
+    pub count: u64,
+    /// The last address, as the device has it.
+    pub address: u64,
+    /// [`calls::WROTE`] and what else there is to say of it.
+    pub how: u64,
 }
 
 /// The most interrupts of a function that are ever used: as many as a plan
@@ -192,6 +212,8 @@ struct Holds {
     function: usize,
     /// How many interrupts it may have.
     most: u16,
+    /// Whether its device may reach memory.
+    reaches: bool,
 }
 
 /// What is said to the manager.
@@ -224,6 +246,15 @@ impl Answer {
             label,
             words: [0; 5],
             count: 0,
+            brings: None,
+        }
+    }
+
+    const fn strayed(strays: Strays) -> Answer {
+        Answer {
+            label: DONE,
+            words: [strays.count, strays.address, strays.how, 0, 0],
+            count: 3,
             brings: None,
         }
     }
@@ -417,7 +448,7 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
                 (EXPECT, [number, kind, one, two, had]) => {
                     self.expect(*number, (*kind, *one, *two), *had, now)
                 }
-                (LEAVE, [number]) => Answer::of(self.leave(*number)),
+                (LEAVE, [number]) => self.leave(*number),
                 _ => Answer::of(REFUSED),
             };
         }
@@ -429,6 +460,11 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
         };
         if let (INTERRUPT, [n]) = (request.label, words) {
             return self.interrupt(held, *n);
+        }
+        match (request.label, words) {
+            (calls::TRANSFERS, []) => return self.transfers(held),
+            (STRAYS, []) => return self.strays(held),
+            _ => {}
         }
         let Some(it) = self.found.get(held.function) else {
             return Answer::of(REFUSED);
@@ -503,6 +539,34 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
             brings: Some(handler),
             ..Answer::of(DONE)
         }
+    }
+
+    /// The domain for whoever holds this.
+    fn transfers(&mut self, held: Holds) -> Answer {
+        let refused = Answer::of(REFUSED);
+        let found = self.found.get(held.function).copied();
+        let Some(found) = found.filter(|f| held.reaches && f.says.is_ok()) else {
+            return refused;
+        };
+        // What stands before memory is there before it may go there.
+        let Some(domain) = self.machine.domain(found.group) else {
+            return refused;
+        };
+        if let Err(bad) = found.at.sends(&mut self.machine) {
+            self.is_bad(held.function, bad);
+            return refused;
+        }
+        Answer {
+            brings: Some(domain),
+            ..Answer::of(DONE)
+        }
+    }
+
+    /// What the device of whoever holds this was refused.
+    fn strays(&mut self, held: Holds) -> Answer {
+        let group = self.found.get(held.function).map(|f| f.group);
+        let strays = group.and_then(|group| self.machine.strays(group));
+        strays.map_or(Answer::of(REFUSED), Answer::strayed)
     }
 
     /// Have a function send its interrupt `n`, of `count` that it may and
@@ -582,7 +646,7 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
     }
 
     /// The instance `number` is to have the device that is described.
-    /// `had`: [`HAD_IT`] and [`STOPS_IT`].
+    /// `had`: [`HAD_IT`] and what else there is with it.
     fn expect(&mut self, number: u64, which: (u64, u64, u64), had: u64, now: u64) -> Answer {
         let Some(badge) = InstanceBadge::new(number, 0).filter(|_| number >> ENTRY_BITS != 0)
         else {
@@ -601,11 +665,13 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
             brings: None,
         };
         let most = u16::try_from(had >> INTERRUPTS & 0xff).unwrap_or(0);
+        let reaches = had & REACHES != 0;
         let had = had & (HAD_IT | STOPS_IT);
         let wanted = Holds {
             number,
             function,
             most,
+            reaches,
         };
         // The answer to the same before this may have been lost.
         if self.holds.contains(&Some(wanted)) {
@@ -767,21 +833,24 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
 
     /// Nothing is left to the instance `number`: refused if that can't be
     /// brought about.
-    fn leave(&mut self, number: u64) -> u16 {
+    fn leave(&mut self, number: u64) -> Answer {
+        let refused = Answer::of(REFUSED);
+        let mut strays = Strays::default();
         for n in 0..ENTRIES {
             let held = self.holds.get(n).copied().flatten();
             let Some(held) = held.filter(|h| h.number == number) else {
                 continue;
             };
             let Some(found) = self.found.get(held.function).copied() else {
-                return REFUSED;
+                return refused;
             };
             // What guards everybody is what follows, not that it is off.
             if let Err(bad) = found.at.off(&mut self.machine) {
                 self.is_bad(held.function, bad);
             }
+            strays = self.machine.strays(found.group).unwrap_or(strays);
             if self.machine.silence(found.group).is_none() {
-                return REFUSED;
+                return refused;
             }
             if let Some(found) = self.found.get_mut(held.function) {
                 found.sends = false;
@@ -789,14 +858,14 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
             let (from, count) = found.pieces.unwrap_or((0, 0));
             for piece in self.pieces.iter().skip(from).take(count) {
                 if self.machine.take_back(piece.frame).is_none() {
-                    return REFUSED;
+                    return refused;
                 }
             }
             if let Some(place) = self.holds.get_mut(n) {
                 *place = None;
             }
         }
-        DONE
+        Answer::strayed(strays)
     }
 }
 

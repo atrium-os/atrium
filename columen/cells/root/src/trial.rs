@@ -25,7 +25,7 @@ use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BREAKS, BROKEN, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES, LOOK, LOOKS,
-    LOUD, NEVER, PRODUCT_OF, ROLES, WRITES,
+    LOUD, NEVER, PRODUCT_OF, ROLES, STRAYS_TO, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -456,6 +456,7 @@ fn devices<G: Gate>(
         }
         .say(k.gate);
     }
+    let (mut strayed, mut odd) = (0u64, false);
     let mut from = 0;
     for _ in 0..600u32 {
         let Ok(event) = by.event(&k, from, until) else {
@@ -468,8 +469,16 @@ fn devices<G: Gate>(
             let line = line.hex(event.instance);
             let what = event.what.raw();
             what.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+            if let What::Strayed(count, address) = event.what {
+                let is = address >> 12 == STRAYS_TO >> 12 && Ok(drives) == u64::try_from(entry);
+                strayed = strayed.saturating_add(1);
+                odd |= !is || count == 0;
+            }
         }
     }
+    // Each of the two that were ended while somebody managed the devices
+    // had its own write where it may not, and nobody had heard of it.
+    said.check("a-device-that-strays-is-told-of", strayed >= 2 && !odd);
     own.delete(&k, index)?;
     root.slots.give_back(index);
     Ok(())

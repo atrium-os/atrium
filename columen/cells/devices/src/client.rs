@@ -1,8 +1,9 @@
 //! A driver's side of the calls.
 
-use crate::calls::{CLAIM, CONFIG, DONE, INTERRUPT, REGISTERS};
+use crate::calls::{CLAIM, CONFIG, DONE, INTERRUPT, REGISTERS, STRAYS, TRANSFERS};
+use crate::Strays;
 use columen_abi::{ObjectType, SlotAddr, Taking};
-use columen_rt::cap::{Cap, Frame, IrqHandler, Kernel};
+use columen_rt::cap::{Cap, DmaDomain, Frame, IrqHandler, Kernel};
 use columen_rt::ipc::{self, Message};
 use columen_rt::start::Service;
 use columen_rt::{Error, Gate};
@@ -141,5 +142,37 @@ impl Devices {
         let kind = (into, ObjectType::IrqHandler);
         let _ = self.ask(k, INTERRUPT, &[n.into()], Some(kind), now)?;
         Ok(Cap::at(into))
+    }
+
+    /// The domain that its device reaches memory through from now on, into
+    /// the empty slot `into`: for [`crate::reach::Reach`]. The device has
+    /// to be at rest, or stopped by the driver.
+    ///
+    /// # Errors
+    /// [`No::Refused`] if it has none, or the plan does not say that its
+    /// device may.
+    pub fn transfers<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        into: SlotAddr,
+        now: u64,
+    ) -> Result<Cap<DmaDomain>, No> {
+        let kind = (into, ObjectType::DmaDomain);
+        let _ = self.ask(k, TRANSFERS, &[], Some(kind), now)?;
+        Ok(Cap::at(into))
+    }
+
+    /// What its device wanted to reach and may not, since the last time
+    /// this was asked.
+    ///
+    /// # Errors
+    /// [`No::Refused`] if it has no [`Self::transfers`].
+    pub fn strays<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<Strays, No> {
+        let [count, address, how, ..] = self.ask(k, STRAYS, &[], None, now)?;
+        Ok(Strays {
+            count,
+            address,
+            how,
+        })
     }
 }

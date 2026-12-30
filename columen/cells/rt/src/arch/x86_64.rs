@@ -63,6 +63,15 @@ impl Gate for TrapPage {
     }
 }
 
+/// What this program wrote before is there for others, devices too, before
+/// what it writes after; and nothing after is read before what was read
+/// before. Between a buffer that a device reads and the word that tells
+/// it to, and between the word by which it says that it is done and what
+/// it wrote.
+pub fn order() {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// The processor's count of time, read in its place among the
 /// instructions around it (`LFENCE` before and after, as the kernel
 /// reads it): a reading set beside a deadline says the moment the

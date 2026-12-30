@@ -3,7 +3,7 @@
 //! say nothing for a while. Every write is held against what may be
 //! written then.
 use super::*;
-use crate::calls::{INTERRUPT, REGISTERS};
+use crate::calls::{INTERRUPT, LOST, REGISTERS, STRAYS, TRANSFERS, WROTE};
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -29,8 +29,9 @@ const MESSAGES: [(u16, u16, Kind); 3] = [
 ];
 /// The entries of the table, and where it is in the first range.
 const TABLE: (u32, u64) = (100, 0x3800);
-/// The first slot of a handler.
+/// The first slot of a handler, and of a domain.
 const HANDLERS: u32 = 1000;
+const DOMAINS: u32 = 5000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -73,6 +74,8 @@ struct Fun {
     /// It does not let go of memory; of its first base address only so
     /// many bits can be written.
     stubborn: bool,
+    /// It can't be made to reach memory.
+    deaf: bool,
     bits: u32,
     /// A reset leaves its messages on.
     keeps: bool,
@@ -116,6 +119,7 @@ impl Fun {
             away: 0,
             dirty: true,
             stubborn: false,
+            deaf: false,
             bits: u32::MAX,
             keeps: false,
             pin: true,
@@ -197,6 +201,12 @@ struct World {
     /// There is nothing to make one from, and they can't be taken back.
     dry: bool,
     loud: bool,
+    /// The groups that are behind a domain, and what each was refused.
+    domains: BTreeSet<u16>,
+    refused: BTreeMap<u16, Strays>,
+    /// What a group's end is made of, as it came: that nothing of it
+    /// reaches memory, the question, and that it is silent.
+    ends: Vec<&'static str>,
 }
 
 impl World {
@@ -218,7 +228,7 @@ impl World {
     /// Whether its group may reach memory: the unit knows it.
     fn is_guarded(&self, number: u16) -> bool {
         let group = self.groups[&number];
-        self.bells.keys().any(|(g, _)| *g == group)
+        self.domains.contains(&group) || self.bells.keys().any(|(g, _)| *g == group)
     }
 }
 
@@ -304,6 +314,7 @@ impl Space for Model {
     fn write_command(&mut self, segment: u16, number: u16, command: u16) -> Option<()> {
         let mut world = self.0.borrow_mut();
         let guarded = world.is_guarded(number);
+        let world = &mut *world;
         let fun = world.all.get_mut(&number).filter(|_| segment == 0)?;
         let command = u32::from(command);
         assert!(command >> 10 == 1, "its pin is not off");
@@ -320,6 +331,10 @@ impl Space for Model {
                 "it is elsewhere"
             );
         }
+        if command == 0 {
+            world.ends.push("off");
+        }
+        let command = if fun.deaf { command & !4 } else { command };
         fun.command = command | if fun.stubborn { fun.command & 4 } else { 0 };
         Some(())
     }
@@ -371,7 +386,26 @@ impl Bells for Model {
             return None;
         }
         world.bells.retain(|(g, _), _| *g != group);
+        world.domains.remove(&group);
+        world.refused.remove(&group);
+        world.ends.push("silent");
         Some(())
+    }
+
+    fn domain(&mut self, group: u16) -> Option<u32> {
+        let mut world = self.0.borrow_mut();
+        if world.dry {
+            return None;
+        }
+        world.domains.insert(group);
+        Some(DOMAINS + u32::from(group))
+    }
+
+    fn strays(&mut self, group: u16) -> Option<Strays> {
+        let mut world = self.0.borrow_mut();
+        world.ends.push("strays");
+        let has = world.domains.contains(&group);
+        has.then(|| world.refused.remove(&group).unwrap_or_default())
     }
 
     fn store(&mut self, frame: u32, at: u32, word: u32) -> Option<()> {
@@ -544,6 +578,8 @@ impl Bench {
         world.made.clear();
         world.frames.clear();
         world.bells.clear();
+        world.domains.clear();
+        world.refused.clear();
         drop(world);
         self.manager = Bench::manager(&self.functions, &self.model, false);
     }
@@ -1044,6 +1080,8 @@ fn a_group_is_one_instances_or_nobodys() {
     // is that one's.
     let mut resets: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
     let mut told = [0u32; 4];
+    // Every other entry's device may reach memory.
+    let reaches = |number: u64| if number & 1 == 1 { REACHES } else { 0 };
     for step in 0..200_000u64 {
         let who = instance(1 + random.below(4), random.below(4));
         b.model.0.borrow_mut().now += random.below(60) * MILLI;
@@ -1054,7 +1092,8 @@ fn a_group_is_one_instances_or_nobodys() {
                 let had = random.below(4);
                 let entry = |number: u64| number & ((1 << ENTRY_BITS) - 1);
                 let busy = model.values().any(|(h, _)| entry(*h) == entry(who));
-                let (label, words) = b.once(who, (PCI, ids, which), had | 3 << INTERRUPTS);
+                let (label, words) =
+                    b.once(who, (PCI, ids, which), had | 3 << INTERRUPTS | reaches(who));
                 told[usize::from(label)] += 1;
                 let expected = match group {
                     None => ABSENT,
@@ -1117,6 +1156,12 @@ fn a_group_is_one_instances_or_nobodys() {
                 } else {
                     assert_eq!(bell.label, REFUSED);
                 }
+                if random.below(2) == 0 {
+                    let domain = b.asked(badge(who, MAY_CLAIM), TRANSFERS, &[]);
+                    let group = mine.and_then(|m| m.1).filter(|_| reaches(who) != 0);
+                    let slot = group.map(|(group, _)| DOMAINS + u32::from(group));
+                    assert_eq!(domain.brings, slot, "step {step}");
+                }
                 let one = b.asked(badge(who, MAY_CLAIM), REGISTERS, &[random.below(9)]);
                 if let Some(frame) = one.brings {
                     let owner = owner(&b.model.0.borrow(), frame);
@@ -1140,6 +1185,10 @@ fn a_group_is_one_instances_or_nobodys() {
         }));
         for (group, _) in world.bells.keys() {
             assert!(model.contains_key(group), "step {step}");
+        }
+        for group in &world.domains {
+            let held = model.get(group).map(|(holder, _)| reaches(*holder));
+            assert_eq!(held, Some(REACHES), "step {step}");
         }
     }
     assert!(told.iter().all(|n| *n > 1000), "{told:?}");
@@ -1308,7 +1357,10 @@ fn registers_without_a_place_are_nobodys_to_turn_on() {
         });
         let is = b.expect_as(one, of, 0);
         let world = b.model.0.borrow();
-        assert!(is == DONE || world.all[&number].command & 2 == 0);
+        let fun = &world.all[&number];
+        assert!(is == DONE || fun.command & 2 == 0);
+        // What was asked with is not left there.
+        assert_eq!(fun.but_ports(fun.bases), fun.but_ports(fun.firmware));
         is
     };
     let (first, disk) = ((PCI, EDU, 1), (PCI, DISK, 0));
@@ -1327,4 +1379,74 @@ fn registers_without_a_place_are_nobodys_to_turn_on() {
         disk.unplaced[3] = 0xffff_fffe;
     });
     assert_eq!(b.expect_as(one, disk, 0), ABSENT);
+}
+
+#[test]
+fn a_device_reaches_memory_only_if_it_may_and_its_driver_asked() {
+    let mut b = Bench::new();
+    let (one, of) = (instance(1, 0), (PCI, EDU, 1));
+    let me = badge(one, MAY_CLAIM);
+    let command = |b: &Bench| b.model.0.borrow().all[&FIRST].command;
+    // The plan does not say so: nothing is made, and nothing told.
+    assert_eq!(b.expect_as(one, of, most(2)), DONE);
+    assert_eq!(b.ask(me, TRANSFERS, &[]), REFUSES);
+    assert_eq!(b.ask(me, STRAYS, &[]), REFUSES);
+    assert_eq!((command(&b), b.model.0.borrow().domains.len()), (2, 0));
+    // Nor does it matter that it has its interrupts.
+    assert_eq!(b.ask(me, INTERRUPT, &[0]).0, DONE);
+    assert_eq!(b.ask(me, TRANSFERS, &[]), REFUSES);
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]), (DONE, vec![0; 3]));
+
+    let one = instance(2, 0);
+    let me = badge(one, MAY_CLAIM);
+    assert_eq!(b.expect_as(one, of, REACHES), DONE);
+    assert_eq!(b.once(one, of, REACHES).0, DONE, "said again");
+    // Not before it asks, and for nobody else.
+    assert_eq!(command(&b), 2);
+    for who in [badge(one, 0), badge(instance(1, 0), MAY_CLAIM), 0] {
+        assert_eq!(b.ask(who, TRANSFERS, &[]), REFUSES);
+        assert_eq!(b.ask(who, STRAYS, &[]), REFUSES);
+    }
+    assert_eq!(b.ask(me, TRANSFERS, &[0]), REFUSES);
+    // Without a domain it is not let out.
+    b.model.0.borrow_mut().dry = true;
+    assert_eq!(b.ask(me, TRANSFERS, &[]), REFUSES);
+    assert_eq!(command(&b), 2);
+    b.model.0.borrow_mut().dry = false;
+    for _ in 0..2 {
+        assert_eq!(b.asked(me, TRANSFERS, &[]).brings, Some(DOMAINS + 9));
+        assert_eq!(command(&b), 6);
+    }
+    // It has none of its interrupts yet, and none was left on.
+    assert_eq!(b.model.0.borrow().rings(FIRST), []);
+    let strays = |count| Strays {
+        count,
+        address: 0x1234_5000,
+        how: WROTE | LOST,
+    };
+    let refuses = |b: &Bench, count| b.model.0.borrow_mut().refused.insert(9, strays(count));
+    let told = |count| (DONE, vec![count, 0x1234_5000, WROTE | LOST]);
+    refuses(&b, 2);
+    assert_eq!(b.ask(me, STRAYS, &[]), told(2));
+    assert_eq!(b.ask(me, STRAYS, &[]), (DONE, vec![0; 3]));
+    // At its end it is asked for once it is off, while there is somebody
+    // to ask.
+    refuses(&b, 1);
+    b.model.0.borrow_mut().ends.clear();
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]), told(1));
+    let world = b.model.0.borrow();
+    assert_eq!(world.ends, ["off", "strays", "silent"]);
+    assert_eq!((world.all[&FIRST].command, world.domains.len()), (0, 0));
+    drop(world);
+    // One that can't be let out is nobody's any more.
+    let one = instance(3, 0);
+    assert_eq!(b.expect_as(one, of, REACHES), DONE);
+    b.change(FIRST, |fun| fun.deaf = true);
+    assert_eq!(b.ask(badge(one, MAY_CLAIM), TRANSFERS, &[]), REFUSES);
+    b.change(FIRST, |fun| fun.deaf = false);
+    assert_eq!(b.ask(badge(one, MAY_CLAIM), TRANSFERS, &[]), REFUSES);
+    assert_eq!(command(&b), 0);
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
+    assert_eq!(b.model.0.borrow().domains.len(), 0);
+    assert_eq!(b.expect_as(instance(4, 0), of, REACHES), ABSENT);
 }

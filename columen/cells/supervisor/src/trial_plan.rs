@@ -77,6 +77,7 @@ const APP: Entry = Entry {
     devices: Devices::None,
     stops: false,
     interrupts: 0,
+    transfers: false,
 };
 
 const fn serves(name: &'static str) -> Option<Serves> {
@@ -162,6 +163,8 @@ const ENTRIES: &[Entry] = &[
         uses: &[TO_DEVICES, witness(cell::DRIVES)],
         devices: Devices::Drives(cell::DEVICE),
         interrupts: cell::INTERRUPTS,
+        transfers: true,
+        slot_bits: 6,
         ..APP
     },
     Entry {

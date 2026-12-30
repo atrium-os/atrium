@@ -135,6 +135,9 @@ pub struct Entry {
     /// How many interrupts of its device a driver may have: a core has
     /// only so many for all of them ([`MOST_INTERRUPTS`]).
     pub interrupts: u8,
+    /// Whether a driver may have its device reach memory: what it maps for
+    /// it of its own.
+    pub transfers: bool,
 }
 
 /// The machine a plan is made for, at least.
@@ -180,6 +183,9 @@ pub enum Wrong {
     /// driver that has no way to whoever does, or whose device is another
     /// entry's too.
     Devices(usize),
+    /// It may have its device reach memory, and has no device or no
+    /// memory.
+    Transfers(usize),
     /// It may have interrupts and drives nothing, or it is too many of
     /// them, its own or all up to it.
     Interrupts(usize),
@@ -279,6 +285,9 @@ impl Plan {
             let drives = matches!(entries[n].devices, Devices::Drives(_));
             if most > MOST_OF_ONE || all > MOST_INTERRUPTS || most != 0 && !drives {
                 return Err(Wrong::Interrupts(n));
+            }
+            if entries[n].transfers && !(drives && entries[n].memory) {
+                return Err(Wrong::Transfers(n));
             }
             n += 1;
         }

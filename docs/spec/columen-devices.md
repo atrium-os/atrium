@@ -38,6 +38,8 @@ Bus mastering is off until the group has its domain, and message interrupts are 
 
 ## 4. Transfers
 
+**Built otherwise: §14.** The driver maps its own frames, and the memory manager is not changed.
+
 A driver never holds a domain. The memory manager owns all data memory, a cell holds no frames, and a page a device can write must not be given to another cell while it can. So:
 
 1. The driver asks the memory manager for pages *for its device*. The memory manager maps them for the driver and into the domain, at the same address, and marks them.
@@ -95,7 +97,7 @@ The log's note (§1) had a serial port as the first driver. The disk goes first 
    - Every page that the MSI-X table or its waiting bits touch is withheld, both sized by the number of interrupts (up to 32 KiB, and 8 bytes for each 64). One that ends outside its range makes the function's interrupts unusable.
    - A capability is only written if all of it lies below 0x100, and what was read of a function at boot is read and checked again before each write.
 3. `Interrupt`.
-4. Transfers, with the memory manager's part.
+4. Transfers (§14: without the memory manager).
 5. virtio block, with a note of its own.
 
 ## 10. The review (2026-12-29)
@@ -209,3 +211,35 @@ The root task's call and the loader's answer about a file's hash are new for bot
 **Not there yet:** what the IOMMU refused (kernel spec §7.5) is of use once a device has transfers that are allowed, so it comes with step 4. More cores for interrupts come when a plan needs more than one core's.
 
 **The review** (2026-12-30, 073e1bf3d and 917c51cb9): nothing High. C-DM-5 (Medium, in §12), C-DM-6 (every entry of a table is masked, not only those that are used) and C-DM-7 (a message's word has two bytes, more is refused) are done.
+
+## 14. Step 4 as built: transfers (2026-12-30)
+
+**Changed from §4: the driver holds its domain, and the memory manager stays as it is.** §4 had the memory manager map pages for devices, since a cell held no frames and a page that a device can write must not be given to another cell. Both have another answer now:
+
+- *A cell has frames.* Whoever has `memory` in the plan gets a chunk of 2 MiB of its account's, as untyped memory, and makes what it likes from it. The kernel zeroes what is made.
+- *A page cannot be given to another cell while a device can write it.* The chunk goes back by a revoke, and the kernel answers that only when the IOMMU has forgotten each mapping (kernel spec §5.5). That holds for every frame, whoever mapped it. And `Leave` comes before the memory manager's `End` (§5).
+
+So what a domain in the hands of the driver allows is to let its own device reach frames that the driver holds itself, with the rights that it has: the kernel takes a mapping for writing only from a capability that may write, and refuses sealed and executable frames and those of device registers. The driver has no `Device`, so it can attach and detach nothing. The memory manager is in the critical set, and one that does not learn of devices is better than one that does.
+
+**The call.** `Transfers()`: the driver's domain, with the rights to read and to write, not the owner's. At the first such call the manager makes it in the group's block (§13), then the handler for refusals (below), attaches the group's `Device`, and turns bus mastering on, in this order. Asked again it gives the same one, and a call that failed half way goes on where it stopped. The plan says who may (`transfers`, only for an entry that drives a device and has memory), so a driver that needs none has none.
+
+**Before it asks, the driver has stopped its device.** After a reset there is nothing to stop. For a device without one (`stops`, §5) this is where its own stop belongs: before `Transfers` and before the first `Interrupt`, which turns bus mastering on too.
+
+**`Reach`** (`columen_devices::reach`) is what the driver does with it:
+
+- It makes a CNode of its own from its chunk, since a mapping is recorded in the capability it was made with, so that a frame that is mapped twice needs two, and copying one takes a CNode capability.
+- `buffer(bits, access)` makes a frame, maps it for the driver and in the domain, and says both places. It maps only frames that it made itself. Letting a device reach a frame that came from another cell would be a call of its own, on purpose; there is none yet.
+- What the device calls it starts at 1 MiB and counts up to 3 GiB, for devices that can say no more. A place is never used twice: at the end the answer is `NoMemory`, not the beginning again.
+- A frame can be mapped for the device to read only, and `hide` takes one out of the domain; it is answered when the IOMMU has forgotten it.
+
+**Order between the two.** Before a driver tells the device that there is something to do, and between looking at what the device wrote last and reading the rest, it calls `arch::own::order()`: on x86 a full fence, on another processor the barrier that devices take part in. What is in a buffer is read once, copied, and checked after that, since a device may write it at any time.
+
+**What the IOMMU refused** (kernel spec §7.5). The kernel notes refused accesses only while the group has a handler of index 64, with a notification. The manager makes both; nobody waits on that notification. `Strays()` answers how many there were since the last question, the last address, and whether it was a write, whether some were lost, and whether the unit is silent. It acknowledges the handler, which says no more after three that nobody did, so the count is *at least* so many. **Nobody is told at once:** the manager runs on its callers' time and cannot wait for a notification. A driver that wants to know soon asks from time to time; else the only record is the one at `Leave`, whose answer has the count and the address, and which the supervisor keeps as an event of the instance (`Strayed`). A refused access has done no harm, and nobody is ended for one.
+
+**`Leave`** is as in §13. The command off first; the question; then the `Device` goes, which detaches the group and is answered when the IOMMU has let go; then the block, and with it the domain and every copy of it. The driver's tables and frames are still there, mapped in nothing, until the memory manager takes the chunk.
+
+**What it costs in trust.** The manager can now give a device the reach of memory, but only through a domain in which only the driver has mapped anything. No new `unsafe`.
+
+**Checks.** *Host:* the model has the domain, what a group was refused, and what is on: a domain is only a holder's whose entry has the plan's word; never bus mastering for a driver that asked for neither; nothing left after `Leave`; the end in the order above. *On a boot* the driver of the test device lets it copy a buffer into its own memory and back to another, and finds there what it wrote and nought beyond; then the device tries a write where it may only read, a write and a read where nothing is, and a write to a buffer that was hidden: nothing changes, and `Strays` names each. Every driver finds its new buffers nought, while the device of the one before was made to write to its memory for as long as that lived. The last access of each driver goes where it may not and is told to nobody, and the supervisor's events have it.
+
+**Not there yet:** memory that two cells share. A disk driver could then map the page of whoever reads into its domain, and nothing is copied. That note has to say what becomes of a page that is mapped in a domain when its owner takes it back, and of the memory manager, which does not know which pages a device holds.

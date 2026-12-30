@@ -52,7 +52,7 @@ use columen_rt::start::service_number;
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
 use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
-use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, STOPS_IT};
+use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, REACHES, STOPS_IT};
 use events::{Events, What, Wrong};
 use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
@@ -886,7 +886,8 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             return Err(No::Room);
         }
         let stops = if entry.stops { STOPS_IT } else { 0 };
-        let most = u64::from(entry.interrupts) << INTERRUPTS;
+        let transfers = if entry.transfers { REACHES } else { 0 };
+        let most = u64::from(entry.interrupts) << INTERRUPTS | transfers;
         let had = |place: &u64| Some(*place) == row.had;
         // Which it is this can't know before it is told, but it had one.
         let before = if row.had.is_some() { HAD_IT } else { 0 };
@@ -944,11 +945,16 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                 };
                 match self.rows.get(m).map(|row| row.stage) {
                     Some(Stage::Ready) => {
-                        let left = devices.leave(&k, number, soon).is_ok();
-                        if !left {
-                            self.silent(m);
+                        let left = devices.leave(&k, number, soon);
+                        match left {
+                            Ok([0, _]) => {}
+                            Ok([count, address]) => {
+                                let n = InstanceBadge::from_raw(number).entry();
+                                self.note(n, What::Strayed(count, address));
+                            }
+                            Err(_) => self.silent(m),
                         }
-                        left
+                        left.is_ok()
                     }
                     // The box is not back yet.
                     Some(Stage::Ending(Left::Device, _)) => false,

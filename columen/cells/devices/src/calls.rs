@@ -24,6 +24,22 @@ pub const REGISTERS: u16 = 3;
 /// many there are is as many as the device can send ([`CLAIM`]) and as the
 /// plan allows, and of a device without a table for them a power of two.
 pub const INTERRUPT: u16 = 4;
+/// The domain its device reaches memory through, for the driver to map its
+/// own memory in; from now on the device may reach that. Only if the plan
+/// says that the driver may. Whatever the device may still do of what an
+/// earlier driver told it, has to be stopped before.
+pub const TRANSFERS: u16 = 5;
+/// What its device was refused since the last time this was asked. Answer:
+/// how many times at least, the last address, and [`WROTE`] and the others
+/// for the last one.
+pub const STRAYS: u16 = 6;
+
+/// Of [`STRAYS`]: it was a write.
+pub const WROTE: u64 = 1;
+/// There may have been more, of this device or of another.
+pub const LOST: u64 = 2;
+/// Nothing is heard of that at present: to be asked again.
+pub const SILENT: u64 = 4;
 
 /// The answer: done.
 pub const DONE: u16 = columen_supervisor::devices::DONE;

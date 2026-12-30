@@ -4,8 +4,8 @@
 use super::*;
 use crate::calls::{BOX_DONE, GIVE_BOX, TAKE_BOX};
 use crate::devices::{
-    ABSENT, DONE as LET, EXPECT, HAD_IT, INTERRUPTS, LATER, LEAVE, PCI, REFUSED as REFUSES,
-    STOPS_IT, SUPERVISOR,
+    ABSENT, DONE as LET, EXPECT, HAD_IT, INTERRUPTS, LATER, LEAVE, PCI, REACHES,
+    REFUSED as REFUSES, STOPS_IT, SUPERVISOR,
 };
 use crate::events::Wrong as Did;
 
@@ -16,7 +16,7 @@ const NETWORK: usize = 2;
 const MANAGER: usize = 3;
 
 /// What the manager is told of the disk's driver each time.
-const MINE: u64 = STOPS_IT | 2 << INTERRUPTS;
+const MINE: u64 = STOPS_IT | REACHES | 2 << INTERRUPTS;
 const THE_DISK: Description = disk(0);
 
 const fn disk(which: u32) -> Description {
@@ -67,6 +67,9 @@ pub struct Others {
     had: RefCell<BTreeMap<u64, u64>>,
     /// How often the box was given.
     given: Cell<u32>,
+    /// What the next device that is given back was refused: how many
+    /// times, and where.
+    strays: Cell<[u64; 2]>,
 }
 
 impl Others {
@@ -86,6 +89,7 @@ impl Others {
             moved: Cell::new(None),
             had: RefCell::default(),
             given: Cell::new(0),
+            strays: Cell::default(),
         }
     }
 
@@ -121,7 +125,7 @@ impl Others {
         let info = MessageInfo::from_raw(r.info).unwrap();
         let words = &r.words[..info.words().into()];
         assert_eq!(info.caps(), 0);
-        let mut word = 0;
+        let (mut word, mut other) = (0, 0);
         let label = if to.object == self.above {
             match (info.label(), words) {
                 (GIVE_BOX, &[cell, account]) => {
@@ -170,6 +174,7 @@ impl Others {
                 }
                 (LEAVE, &[number]) => {
                     known.remove(&number);
+                    [word, other] = self.strays.take();
                     LET
                 }
                 other => panic!("{other:?}"),
@@ -177,7 +182,7 @@ impl Others {
         } else {
             return false;
         };
-        Small::answer(r, None, label, &[word], 0);
+        Small::answer(r, None, label, &[word, other], 0);
         true
     }
 
@@ -232,6 +237,9 @@ fn with_devices() -> &'static Plan {
         Entry {
             stops: true,
             interrupts: 2,
+            transfers: true,
+            memory: true,
+            limit: 3,
             ..driver("disk", THE_DISK)
         },
         driver("lost", NOT_THERE),
@@ -346,6 +354,39 @@ fn a_drivers_device_is_taken_back_before_it_ends() {
     b.all_up();
     assert_eq!(b.known().len(), 1);
     assert!(same(&b, NETWORK) && same(&b, MANAGER));
+    b.down();
+}
+
+#[test]
+fn what_a_device_was_refused_is_kept() {
+    let mut b = bench(79);
+    b.all_up();
+    let before = b.cell(DISK).unwrap().number;
+    let strayed = |b: &Bench| {
+        let mut all = Vec::new();
+        let mut from = 0;
+        while let Some(event) = b.supervisor.events.from(from) {
+            from = event.number + 1;
+            if let What::Strayed(count, address) = event.what {
+                all.push((event.instance, count, address));
+            }
+        }
+        all
+    };
+    b.world.others.strays.set([3, 0xabc_d000]);
+    b.fault(DISK, None);
+    b.all_up();
+    b.drives();
+    assert_eq!(strayed(&b), [(before, 3, 0xabc_d000)]);
+    // One that did nothing wrong is not spoken of.
+    b.fault(DISK, None);
+    b.all_up();
+    assert_eq!(strayed(&b).len(), 1);
+    assert!(b
+        .supervisor
+        .rows
+        .iter()
+        .all(|row| row.epoch < 2 || row.number != before));
     b.down();
 }
 

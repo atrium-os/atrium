@@ -11,7 +11,9 @@ fn main() {}
 mod program {
     use columen_abi::boot::{Config, Function};
     use columen_abi::{Access, Rights, SlotAddr, Transfer, FOREVER};
+    use columen_devices::calls::{LOST, SILENT, WROTE};
     use columen_devices::contents::{Contents, CONTENTS, FRESH, IOMMU, IRQ, PAGES_BITS};
+    use columen_devices::Strays;
     use columen_devices::{
         pieces, Bells, Counts, Found, Manager, Piece, Ranges, Request, Rooms, Space,
     };
@@ -19,8 +21,8 @@ mod program {
     use columen_log::calls::Severity;
     use columen_log::client::Says;
     use columen_rt::arch::own::{counter, stop, TrapPage};
-    use columen_rt::cap::{CNode, Cap, Device, Endpoint, Frame, Handler, IommuControl};
-    use columen_rt::cap::{IrqControl, Kernel, Reply, Untyped};
+    use columen_rt::cap::{CNode, Cap, Device, DmaDomain, Endpoint, Frame, Handler, IommuControl};
+    use columen_rt::cap::{IrqControl, IrqHandler, Kernel, Kind, Notification, Reply, Untyped};
     use columen_rt::ipc::{self, yield_now, Heard, Message};
     use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
@@ -44,7 +46,7 @@ mod program {
     /// The slots for what is handed on, as a power of two: the pieces, what
     /// lies between them, the groups' devices and the handlers.
     const HANDED_BITS: u8 = 10;
-    const _: () = assert!(ALL_PIECES * 2 + GROUPS * 2 + HANDLERS < 1 << HANDED_BITS);
+    const _: () = assert!(ALL_PIECES * 2 + GROUPS * 5 + HANDLERS < 1 << HANDED_BITS);
 
     /// How many groups can have interrupts at a time, and how many
     /// interrupts there can be: the plan allows no more ([`Plan`]).
@@ -52,11 +54,16 @@ mod program {
     /// [`Plan`]: columen_supervisor::plan::Plan
     const GROUPS: usize = 32;
     const HANDLERS: usize = MOST_INTERRUPTS as usize;
-    /// The memory for a group's handlers, as a power of two.
-    const BELLS_BITS: u8 = 14;
+    /// The memory for a group's handlers and its domain, as a power of two.
+    const BELLS_BITS: u8 = 15;
     /// What a handler takes of it, its header with it.
     const HANDLER: usize = 512 + 64;
-    const _: () = assert!(MOST_MESSAGES as usize * HANDLER <= 1 << BELLS_BITS);
+    const _: () = assert!((MOST_MESSAGES as usize + 1) * HANDLER + DOMAIN <= 1 << BELLS_BITS);
+    /// A domain with its header, the gap before it, and a notification.
+    const DOMAIN: usize = 4 * 4096;
+    /// The entry of a group's table that is none: it rings when the group is
+    /// refused something (kernel spec §7.5).
+    const REFUSALS: u64 = 64;
     /// The core that the interrupts come to: the kernel's first.
     const CORE: u32 = 0;
 
@@ -72,6 +79,13 @@ mod program {
         used: bool,
         /// Its device.
         device: Option<u32>,
+        /// Its domain, which its devices are behind once `reaches`; with a
+        /// notification that nobody listens to and the handler that rings
+        /// it, since the kernel counts refusals only while there is one.
+        domain: Option<u32>,
+        bell: Option<u32>,
+        strays: Option<u32>,
+        reaches: bool,
     }
 
     /// A handler: of which group, which one, and where.
@@ -211,12 +225,18 @@ mod program {
                     made.slot().index()
                 }
             };
-            let row = row.insert(Group {
+            // Of a row that is not used all of these are none.
+            let new = Group {
                 group,
                 block,
                 used: true,
-                device: row.and_then(|row| row.device),
-            });
+                device: None,
+                domain: None,
+                bell: None,
+                strays: None,
+                reaches: false,
+            };
+            let row = row.insert(row.filter(|row| row.used).unwrap_or(new));
             let slot = if let Some(slot) = row.device {
                 slot
             } else {
@@ -282,8 +302,68 @@ mod program {
                     own.inside.give_back(bell.slot);
                 }
             }
-            row.used = false;
+            for slot in [&mut row.domain, &mut row.bell, &mut row.strays] {
+                if let Some(slot) = slot.take() {
+                    own.inside.give_back(slot);
+                }
+            }
+            (row.used, row.reaches) = (false, false);
             Some(())
+        }
+
+        fn domain(&mut self, group: u16) -> Option<u32> {
+            let (memory, device) = self.group(group)?;
+            let is = |row: &&mut Group| row.group == group;
+            let row = self.groups.iter_mut().flatten().find(is)?;
+            let own = &mut self.own;
+            let iommu: Cap<IommuControl> = Cap::at(own.in_box(IOMMU)?);
+            let irq: Cap<IrqControl> = Cap::at(own.in_box(IRQ)?);
+            let k = &own.k;
+            // What is there already was made when this failed before.
+            let inside = &mut own.inside;
+            let domain: Cap<DmaDomain> = one(inside, own.frames, &mut row.domain, |at| {
+                let make = || iommu.make_domain(k, memory, at);
+                again(TRIES, make, || yield_now(k)).is_ok()
+            })?;
+            if !row.reaches {
+                let bell: Cap<Notification> = one(inside, own.frames, &mut row.bell, |at| {
+                    let from = Untypeds::of(memory, BELLS_BITS);
+                    from.make_at::<Notification, _>(k, at, 0).is_ok()
+                })?;
+                let what = Handler {
+                    memory,
+                    device,
+                    first: REFUSALS,
+                    count: 1,
+                    core: CORE,
+                };
+                let strays: Cap<IrqHandler> = one(inside, own.frames, &mut row.strays, |at| {
+                    let issue = || irq.issue_handler(k, what, at);
+                    again(TRIES, issue, || yield_now(k)).is_ok()
+                })?;
+                strays.set_notification(k, bell).ok()?;
+                let attach = || domain.attach(k, device);
+                again(TRIES, attach, || yield_now(k)).ok()?;
+                row.reaches = true;
+            }
+            row.domain
+        }
+
+        fn strays(&mut self, group: u16) -> Option<Strays> {
+            let mut rows = self.groups.iter().flatten();
+            let row = rows.find(|row| row.group == group && row.reaches)?;
+            let device: Cap<Device> = Cap::at(self.own.inside(row.device?)?);
+            let said = device.refusals(&self.own.k).ok()?;
+            // After a few that nobody acknowledged it says no more.
+            if let Some(strays) = row.strays.and_then(|slot| self.own.inside(slot)) {
+                let _ = Cap::<IrqHandler>::at(strays).ack(&self.own.k);
+            }
+            let bit = |is: bool, bit: u64| if is { bit } else { 0 };
+            Some(Strays {
+                count: said.count.into(),
+                address: said.address,
+                how: bit(said.write, WROTE) | bit(said.lost, LOST) | bit(said.silent, SILENT),
+            })
         }
 
         fn store(&mut self, frame: u32, at: u32, word: u32) -> Option<()> {
@@ -303,6 +383,28 @@ mod program {
             let _ = page.read32(at)?;
             Some(())
         }
+    }
+
+    /// What is in this slot, or else what `make` puts into one that is
+    /// empty, if it does.
+    fn one<K: Kind>(
+        inside: &mut Slots<WORDS>,
+        cnode: Cap<CNode>,
+        slot: &mut Option<u32>,
+        make: impl FnOnce(SlotAddr) -> bool,
+    ) -> Option<Cap<K>> {
+        let at = if let Some(slot) = *slot {
+            SlotAddr::within(cnode.slot().index(), slot)?
+        } else {
+            let (index, at) = inside.take()?;
+            if !make(at) {
+                inside.give_back(index);
+                return None;
+            }
+            *slot = Some(index);
+            at
+        };
+        Some(Cap::at(at))
     }
 
     fn main(started: Started) -> ! {

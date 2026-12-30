@@ -10,10 +10,12 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::{Access, Error as Status, FOREVER};
+    use columen_devices::calls::WROTE;
     use columen_devices::client::{Devices, No as NoDevice, Piece};
+    use columen_devices::reach::{Buffer, Reach};
     use columen_log::calls::{Severity, MOST_TEXT};
     use columen_log::client::{No, Reads, Says};
-    use columen_rt::arch::own::{counter, stop};
+    use columen_rt::arch::own::{counter, order, stop};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Notification, Reply};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};
@@ -210,10 +212,10 @@ mod program {
                 let first = devices.config(&k, 0, counter());
                 let beyond = devices.config(&k, 0x1000, counter());
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
-                let space = started.own_space()?;
+                let mut space = started.own_space()?;
                 let into = slots.take()?.1;
                 let piece = devices.registers(&k, 0, into, counter()).ok()?;
-                let (value, bad, registers) = computes(space, &memory, &mut slots, piece)?;
+                let (value, bad, registers) = computes(&mut space, &memory, &mut slots, piece)?;
                 // It has one piece of registers and no more.
                 let into = slots.take()?.1;
                 let more = devices.registers(&k, 1, into, counter()).err();
@@ -222,13 +224,31 @@ mod program {
                 let hears = hears(&k, ways, &mut slots, &registers).is_some();
                 // Else the two entries that name it by its place try nothing.
                 let known = PLACES.iter().any(|p| p.raw()[2] == device.place);
-                let odd = u64::from(all != [true; 2] || bad || !known || !hears);
-                tell([device.ids, first.ok()?.into(), odd, value])?;
-                // It has its device until it is ended.
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                let pause = |millis: u64| {
+                    let all = devices.0.patience.saturating_mul(millis);
+                    let ticks = all.checked_div(PATIENCE.into()).unwrap_or(0);
+                    let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(ticks));
+                };
+                let moves = Moves {
+                    devices,
+                    registers,
+                    pause,
+                };
+                let with = (&mut space, &memory, &mut slots);
+                let (went, last) = moves
+                    .all(&k, with)
+                    .map_or_else(|n| (n, None), |b| (0, Some(b)));
+                let odd = u64::from(all != [true; 2] || bad || !known || !hears) | went << 8;
+                tell([device.ids, first.ok()?.into(), odd, value])?;
+                // It has its device until it is ended, which writes to its
+                // memory meanwhile.
                 loop {
-                    let _ = ipc::recv(&k, nobody, reply, FOREVER);
+                    if let Some(last) = last {
+                        let _ = moves.start(LESSONS, last.at, TO_MEMORY);
+                    }
+                    (moves.pause)(150);
                 }
             }
             LOOKS => {
@@ -252,7 +272,7 @@ mod program {
     /// be written, before this wrote there; and whether something was
     /// wrong.
     fn computes(
-        mut space: OwnSpace<'_>,
+        space: &mut OwnSpace<'_>,
         memory: &Untypeds,
         slots: &mut Slots<1>,
         piece: Piece,
@@ -318,6 +338,140 @@ mod program {
         let into = slots.take()?.1;
         let more = devices.interrupt(k, u8::try_from(beyond).ok()?, into, counter());
         (more.err() == Some(NoDevice::Refused)).then_some(())
+    }
+
+    /// Where the device for lessons has room of its own, as its transfers
+    /// name it; and which way one goes.
+    const LESSONS: u64 = 0x4_0000;
+    const TO_MEMORY: u32 = 2;
+    /// How many bytes one is of.
+    const LONG: u32 = 64;
+
+    /// The transfers of the device for lessons.
+    struct Moves<P> {
+        devices: Devices,
+        registers: Mapped,
+        pause: P,
+    }
+
+    impl<P: Fn(u64)> Moves<P> {
+        const COMMAND: usize = 0x98;
+
+        /// Begin one, if none is under way.
+        fn start(&self, from: u64, to: u64, way: u32) -> Option<()> {
+            if self.registers.read32(Self::COMMAND)? & 1 != 0 {
+                return None;
+            }
+            let low = |address| u32::try_from(address).ok();
+            self.registers.write32(0x80, low(from)?)?;
+            self.registers.write32(0x88, low(to)?)?;
+            self.registers.write32(0x90, LONG)?;
+            order();
+            self.registers.write32(Self::COMMAND, 1 | way)
+        }
+
+        /// One, until it is over.
+        fn one(&self, from: u64, to: u64, way: u32) -> Option<()> {
+            self.start(from, to, way)?;
+            for _ in 0..1000u32 {
+                if self.registers.read32(Self::COMMAND)? & 1 == 0 {
+                    order();
+                    return Some(());
+                }
+                (self.pause)(5);
+            }
+            None
+        }
+
+        /// Whether the last thing its device was refused was at this
+        /// address, and a write or not.
+        fn strayed<G: Gate>(&self, k: &Kernel<'_, G>, at: u64, wrote: bool) -> bool {
+            for _ in 0..100u32 {
+                match self.devices.strays(k, counter()) {
+                    Ok(strays) if strays.count != 0 => {
+                        let is = |address: u64| address >> 12;
+                        return is(strays.address) == is(at) && (strays.how & WROTE != 0) == wrote;
+                    }
+                    Ok(_) => (self.pause)(5),
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+
+        /// What the device may reach it does, and nothing else. The buffer
+        /// it may write to; else which of these was not so.
+        fn all<G: Gate>(
+            &self,
+            k: &Kernel<'_, G>,
+            (space, memory, slots): (&mut OwnSpace<'_>, &Untypeds, &mut Slots<1>),
+        ) -> Result<Buffer, u64> {
+            const AWAY: u64 = 0x0e00_0000;
+            let is = |good: bool, n: u64| if good { Ok(()) } else { Err(n) };
+            let into = slots.take().ok_or(1u64)?.1;
+            let domain = self
+                .devices
+                .transfers(k, into, counter())
+                .map_err(|_| 2u64)?;
+            // Asked for again it is the same one, whose memory this is.
+            let into = slots.take().ok_or(1u64)?.1;
+            is(self.devices.transfers(k, into, counter()).is_ok(), 3)?;
+            let reach = Reach::over(k, (memory, &mut *slots), domain);
+            let mut reach = reach.map_err(|_| 4u64)?;
+            let mut buffer = |access| {
+                let with = (&mut *space, memory, &mut *slots);
+                reach.buffer(k, with, 12, access)
+            };
+            let ours = buffer(Access::Write).map_err(|_| 5u64)?;
+            let read = buffer(Access::Read).map_err(|_| 6u64)?;
+            let last = buffer(Access::Write).map_err(|_| 7u64)?;
+            let end = 1usize << 12;
+            // Whatever a device wrote for the driver before this one.
+            let whole = |b: &Buffer, value: &dyn Fn(usize) -> u32| {
+                let mut all = (0..end).step_by(4);
+                all.all(|at| b.mapped.read32(at) == Some(value(at)))
+            };
+            let nought = |_: usize| 0u32;
+            is([ours, read, last].iter().all(|b| whole(b, &nought)), 8)?;
+            let says = |at: usize| u32::try_from(at).unwrap_or(0) ^ 0xa5a5_0000;
+            for at in (0..end).step_by(4) {
+                read.mapped.write32(at, says(at)).ok_or(9u64)?;
+            }
+            // There and back.
+            self.one(read.at, LESSONS, 0).ok_or(10u64)?;
+            self.one(LESSONS, ours.at, TO_MEMORY).ok_or(11u64)?;
+            let long = usize::try_from(LONG).unwrap_or(0);
+            let came = |at: usize| if at < long { says(at) } else { 0 };
+            is(whole(&ours, &came), 12)?;
+            let none = self.devices.strays(k, counter());
+            is(none.is_ok_and(|strays| strays.count == 0), 13)?;
+            // It may read there, and not write: nothing else than what it
+            // holds is written, so what is there is changed first.
+            for at in (0..end).step_by(4) {
+                read.mapped.write32(at, !says(at)).ok_or(9u64)?;
+            }
+            order();
+            self.one(LESSONS, read.at, TO_MEMORY).ok_or(14u64)?;
+            is(self.strayed(k, read.at, true), 15)?;
+            is(whole(&read, &|at| !says(at)), 16)?;
+            // Nothing is there, for a write or a read.
+            self.one(LESSONS, AWAY, TO_MEMORY).ok_or(17u64)?;
+            is(self.strayed(k, AWAY, true), 18)?;
+            self.one(AWAY, LESSONS, 0).ok_or(19u64)?;
+            is(self.strayed(k, AWAY, false), 20)?;
+            // Nor is this one any more, once that was answered.
+            is(reach.hide(k, &ours) == Ok(()), 21)?;
+            ours.mapped.write32(0, 1).ok_or(22u64)?;
+            order();
+            self.one(LESSONS, ours.at, TO_MEMORY).ok_or(23u64)?;
+            is(self.strayed(k, ours.at, true), 24)?;
+            is(ours.mapped.read32(0) == Some(1), 25)?;
+            let twice = Err(Error::Kernel(Status::NotMapped));
+            is(reach.hide(k, &ours) == twice, 26)?;
+            // The last is for whoever ends this one.
+            self.one(LESSONS, STRAYS_TO, TO_MEMORY).ok_or(27u64)?;
+            Ok(last)
+        }
     }
 
     /// Serve, or stop with the caller waiting, as each asks.
