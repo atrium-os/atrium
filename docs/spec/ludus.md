@@ -4071,7 +4071,8 @@ rounding), and undone the first one exactly. Artifex: the keys, rows and buttons
 pressed in a drawn window. In a guest (`cloud-vm.sh test ludus-launch`): the ball
 copied with Ctrl+D and set down with End is seen on the floor and saved as that
 piece's lines once more; removed with Delete and saved, the file is the same
-byte for byte.
+byte for byte. (30 Dec 2026, in the cloud on an emulated processor: jails 50 of 50 and
+the pictures' verdicts; the script outside still expected 48 and is put right.)
 
 **Left out.** Lights inside a piece's glTF file do not follow a copy or a removal
 until the next cook. Placing a new piece from art not yet in the level is typed in
