@@ -20,10 +20,10 @@ const WORDS: usize = 2;
 
 /// Memory that the driver and its device share.
 #[derive(Clone, Copy, Debug)]
-pub struct Buffer {
+pub struct Buffer<T = Mapped> {
     /// Where the driver reaches it. What is in it the device may change at
     /// any time: it is read once, and what was read is looked at.
-    pub mapped: Mapped,
+    pub mapped: T,
     /// Where it begins for the device.
     pub at: u64,
     /// How many bytes, as a power of two.
@@ -54,7 +54,11 @@ impl Reach {
         (memory, slots): (&Untypeds<N>, &mut Slots<S>),
         domain: Cap<DmaDomain>,
     ) -> Result<Reach, Error> {
-        let cnode: Cap<CNode> = memory.make(k, slots, SLOT_BITS)?;
+        Reach::inside(memory.make(k, slots, SLOT_BITS)?, domain)
+    }
+
+    /// With this CNode, which has nothing in it.
+    fn inside(cnode: Cap<CNode>, domain: Cap<DmaDomain>) -> Result<Reach, Error> {
         let inside = Slots::of_cnode(cnode.slot().index(), SLOT_BITS);
         Ok(Reach {
             domain: Space::new(domain),
@@ -78,6 +82,21 @@ impl Reach {
         bits: u8,
         device: Access,
     ) -> Result<Buffer, Error> {
+        self.shared(k, memory, (bits, device), |frame| {
+            space.map(memory, slots, frame, bits, Access::Write)
+        })
+    }
+
+    /// The same, with what it takes for the driver to reach it. That comes
+    /// first and the device last, so that what fails half way is nothing
+    /// that the device reaches. It takes its place and its slots with it.
+    fn shared<G: Gate, const N: usize, T>(
+        &mut self,
+        k: &Kernel<'_, G>,
+        memory: &Untypeds<N>,
+        (bits, device): (u8, Access),
+        for_driver: impl FnOnce(Cap<Frame>) -> Result<T, Error>,
+    ) -> Result<Buffer<T>, Error> {
         let bad = Error::Kernel(Status::BadArgument);
         let rights = match device {
             Access::Read => Rights::READ,
@@ -96,7 +115,7 @@ impl Reach {
         let full = Error::Kernel(Status::NoMemory);
         let (at, end) = place(self.next).ok_or(full)?;
         let ours: Cap<Frame> = memory.make(k, &mut self.inside, bits)?;
-        let mapped = space.map(memory, slots, ours, bits, Access::Write)?;
+        let mapped = for_driver(ours)?;
         let (index, copy) = self.inside.take().ok_or(Error::NoSlot)?;
         self.cnode.copy(k, ours.slot(), index, rights)?;
         let theirs: Cap<Frame> = Cap::at(copy);
@@ -116,7 +135,7 @@ impl Reach {
     ///
     /// # Errors
     /// The kernel's: `NotMapped` the second time.
-    pub fn hide<G: Gate>(&self, k: &Kernel<'_, G>, buffer: &Buffer) -> Result<(), Error> {
+    pub fn hide<G: Gate, T>(&self, k: &Kernel<'_, G>, buffer: &Buffer<T>) -> Result<(), Error> {
         let unmap = || buffer.theirs.unmap(k);
         again(BUSY_TRIES, unmap, || yield_now(k))
     }
@@ -127,3 +146,7 @@ impl Reach {
         self.domain.cap().slot()
     }
 }
+
+#[cfg(test)]
+#[path = "reach_tests.rs"]
+mod tests;

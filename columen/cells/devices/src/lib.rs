@@ -15,6 +15,7 @@ pub mod calls;
 pub mod client;
 pub mod contents;
 pub mod cut;
+pub mod groups;
 pub mod pci;
 pub mod reach;
 #[cfg(test)]

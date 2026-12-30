@@ -13,6 +13,7 @@ dependencies = [
  "columen-abi",
  "columen-log",
  "columen-rt",
+ "columen-small",
  "columen-supervisor",
 ]
 
