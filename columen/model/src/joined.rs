@@ -712,6 +712,17 @@ pub enum JoinStep {
         /// The vector, counted from the first that is open.
         vector: u8,
     },
+    /// A core that is not in the kernel takes the IOMMU's own
+    /// interrupt, and the kernel finds in the log that accesses of
+    /// these groups were refused. Whose they are is asked now: a
+    /// handler for a group's refused accesses that has gone since is
+    /// told nothing (kernel spec §7.5).
+    Refused {
+        /// The core.
+        core: usize,
+        /// A bit for each group.
+        groups: u64,
+    },
     /// A core serves the invalidation requests it has.
     Serve {
         /// The core.
@@ -2273,16 +2284,18 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             },
             // A device's interrupt ends a halt as well, and the core
             // looks at its queue when it has seen to it.
-            JoinStep::Arrive { core, .. } => match idle(self, core)? {
-                Idle::Set => return Err(JoinError::NotEnabled),
-                Idle::Awake => (Some(core), self.step_as_told(step)?),
-                Idle::Halted => {
-                    let arrived = self.step_as_told(step)?;
-                    *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
-                    *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
-                    (Some(core), arrived)
+            JoinStep::Arrive { core, .. } | JoinStep::Refused { core, .. } => {
+                match idle(self, core)? {
+                    Idle::Set => return Err(JoinError::NotEnabled),
+                    Idle::Awake => (Some(core), self.step_as_told(step)?),
+                    Idle::Halted => {
+                        let arrived = self.step_as_told(step)?;
+                        *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
+                        *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
+                        (Some(core), arrived)
+                    }
                 }
-            },
+            }
             JoinStep::Call { core, .. }
             | JoinStep::Touch { core, .. }
             | JoinStep::Resume { core }
@@ -2874,7 +2887,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
             JoinStep::Fire { group, index } => {
-                let Some(handler) = self.caps.handler_for(group, index) else {
+                // A device can name no index beyond its table.
+                let named = Some(index).filter(|i| *i < crate::irq::ENTRIES);
+                let Some(handler) = named.and_then(|i| self.caps.handler_for(group, i)) else {
                     return Err(JoinError::NotEnabled);
                 };
                 let irq = self.caps.irq_of(handler).ok_or(JoinError::Internal)?;
@@ -2938,6 +2953,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let delivers = self.caps.handler_delivers(handler);
                 if bound && delivers {
                     self.caps.arrive(handler).map_err(|_| JoinError::Internal)?;
+                }
+                Ok(JoinOutcome::Stepped)
+            }
+            JoinStep::Refused { core, groups } => {
+                if core >= K || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                for group in 0..64u16 {
+                    if groups & 1u64 << group != 0 {
+                        self.caps.refused(group).map_err(|_| JoinError::Internal)?;
+                    }
                 }
                 Ok(JoinOutcome::Stepped)
             }
@@ -3115,6 +3141,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let Some(irq) = o.irq.filter(|_| o.kind == Some(Kind::IrqHandler)) else {
                 continue;
             };
+            // One for refused accesses has no vector.
+            if irq.of_refusals() {
+                continue;
+            }
             let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
             let Some(row) = self.slots.get_mut(usize::from(irq.core)) else {
                 continue;
@@ -3551,7 +3581,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if records.any(|r| {
                     let group = usize::from(irq.group);
                     (entry && ((r.iommu && r.names_group(group)) || r.unbinds_in(group)))
-                        || (waits && r.keeps_vector(irq.core, irq.vector))
+                        || (waits && !irq.of_refusals() && r.keeps_vector(irq.core, irq.vector))
                 }) {
                     return Ok(JoinOutcome::Busy);
                 }
@@ -3901,6 +3931,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 irq_groups |= 1u64
                     .checked_shl(u32::from(irq.group))
                     .ok_or(JoinError::Internal)?;
+                if irq.of_refusals() {
+                    continue;
+                }
                 if let Some(bits) = vectors.get_mut(usize::from(irq.core)) {
                     *bits |= 1u8
                         .checked_shl(u32::from(irq.vector))
@@ -4294,6 +4327,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let Some(irq) = o.irq.filter(|_| o.kind == Some(Kind::IrqHandler)) else {
                 continue;
             };
+            if irq.of_refusals() {
+                continue;
+            }
             let Some(row) = self.slots.get(usize::from(irq.core)) else {
                 continue;
             };

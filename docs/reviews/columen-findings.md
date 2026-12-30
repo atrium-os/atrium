@@ -7226,6 +7226,35 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   in it and traps from outside its page, with an entry given and with none; in the lockstep
   the call is made as a trap beside the model. A `SetTrapPage` that forgets the entry is
   found by both.
+- **C-D9 (performance), agreed:** the short path of a call and its answer, core spec §4v. The
+  reviewer added: what the objects and the address space must be, a buffer that would be written,
+  that it begins after the trap's own checks, a clock that moves at each read, the hardware's calls in
+  their order, counts of why it was declined, a store in its first part that does not compile, its
+  code counted, and what a proof would owe. Built on the branch, wider than agreed (deadlines, named
+  slots, time lent on, a revoke given up), because as agreed not one call of the real cells was
+  the usual one; 92% are now. The comparison found two mistakes in it while it was written (a turn
+  left set, the caller's named slots not cleared).
+- **C-D9-2 (the reviewer's, High until shown otherwise), answered:** the comparison lets one difference
+  through, a second word to a core whose timer is late. That is never the core that makes the call:
+  the short path sets its own core's timer at every call. A test has a pair that takes no other path stopped at
+  the end of its budget; without that line it fails.
+- **C-D9-3 (the reviewer's), built:** what the short path takes for granted is asked and answers
+  `Odd`, and a walk fails at one. Sorting them so showed that three of the "cannot happen" conditions do happen: a
+  caller that another core stopped, or whose time or address space it changed, and whose own core
+  has not heard yet. The conditions were there; tests are now too.
+- **C-FW-4 (High if the short path were on main; found by the free programs in their first run on it, 2026-12-29), fixed:** a server
+  answers on the short path and listens again with a deadline. If its reserve is on another core, that core keeps the deadline
+  (the server's time was last there), and the short path set its own core's timer only. The other core was never told, so the
+  wait ended when that core next came into the kernel for something else, or never. It is told now (`tell_keeper`), by the
+  same judgment as at the end of the general path. The three walks that set the same calls side by side had servers with a
+  reserve and servers with deadlines and passed for days; no walk had the reserve on another core at a short answer. Test:
+  `a_short_answer_tells_the_core_that_keeps_the_next_deadline`, which fails without the line; all 400 free worlds agree since.
+  The reviewer accepted it (2026-12-30) with three conditions before the short path goes to main, built: the steps that reach another
+  core are functions that both paths call; a walk with the pair, the reserve, a third thread and the deadlines on every choice
+  of three cores compares the two paths in all cores' timers and queues (`the_short_path_goes_alike_with_a_reserve_and_deadlines_on_other_cores`:
+  of 1,303 answers another core had to be told after 367, where the long walks had 14 answers with a reserve elsewhere and never one that told);
+  and each such step is taken out of the short path alone, which a test notices every time (core spec, §4v).
+- **C-D9, decided (2026-12-30):** the measurement under KVM: a switch costs the kernel proper 50,282 counts with it and 89,081 without, 44% less where 25% was asked (core spec §4v). It stays, and is on main.
 - **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that
   a short path for calls (in work, on the branch) cut a program's index as the general path does.
   The general path did not: a slot's
@@ -7612,4 +7641,23 @@ Asked for by the cells thread, for the serial console's driver and the device ma
   first frees nobody. The order of drivers takes the emulation away (the USB controller is taken over from the firmware first). **Open:** the measurement of one such read on the board, with the first boot there.
 - **Found while building:** with this change the image's state shared by the cores outgrew its pages by a few bytes of its lock's, which the build's own check did not count: that kernel would have stopped at every boot. It has a page more, and the check counts the lock.
 
-**§7.5, who hears of a refused access,** is reviewed as a design too: the notification goes with the group's Device, not with the DMA domain; an event from before the Device was issued is told to nobody. Not built.
+### Who hears that a device's access was refused (built 2026-12-30)
+
+Asked for by the cells thread, for the device manager. The first note bound a notification to the group's Device. The second, which is built (kernel spec §7.5, core spec §4zb, hal spec §10zo), makes it an interrupt handler with a place of its own; the reviewer accepted it with conditions:
+
+- **No vector of a core's is spent on it.** It has none.
+- **A device still writing when its group is issued again.** The boot test does that: the new handler hears of nothing from before. What the device does afterwards is told, so the device manager stops the device first: said in the spec, to be built with the manager.
+- **Where the wait for the entry is.** There is none: a refusal judged by the old entry is noted for nobody or not told, and neither is wrong. The reads are bounded.
+- **The stamp is looked at before the signal,** and a planted fault shows that the walk finds it missing.
+- **256 events in one hold** of the lock. Under KVM (828df6a11, three runs of the smoke, 2026-12-30) every check passed, with the unit's own interrupt and the endless storm of refused interrupts. The longest hold in the boots with the IOMMU was 430,672 to 431,420 counts, 98 µs, below the 150 µs asked; the boots without it had 297,308 to 330,264.
+  The latest end of a wait there was 29 and 30 µs late in two runs and 0.67 ms in one. **Open:** whether that one was the host or the storm: more boots.
+- **C-RF-1 (Medium), built:** the unit must be told of every change of the bit that holds events back, and a storm must be bounded even if the bit never takes. The command was posted already, and a test looks for it. The bound is new (C-RF-4).
+- **C-RF-2 (Medium, found by the author after the review), built:** the bit does not hold back refused interrupt requests and malformed ones, so any device could keep the unit interrupting for nobody. The same bound ends it.
+- **C-RF-4 (Medium), built:** the first bound counted interrupts in a row that told nobody anything. A supervisor that answers at once began the count anew each time, and the work is charged to nobody. The bound is now by time:
+  32 at once, one in a millisecond for long, whoever is told. The review asked too that a group's events be held back from the first refusal until its acknowledgement. Not built: the storm rule does it after the third, which the model and the core have already,
+  and the sum over all groups is bounded by the unit's own limit. **Open:** the longest hold and the lateness of deadlines on the boot core with a device that refuses as fast as it can, under KVM.
+- **C-RF-5 (Low), written down:** a storm behind one group can hush the other groups of its unit, which then have to ask. A host test has the innocent group's question answered so. To hold a group's events back from its first refusal would slow such a storm and not end it.
+- **C-RF-3 (Medium, found by the boot test of C-RF-2), built:** a question read 32 events. A full log read in part is not started again, so no more was logged and no interrupt came. A question now reads the whole log.
+- **A log that was full, and a unit that cannot interrupt,** are said in the answer (two marks), and a full log signals every handler once.
+- **What firmware left in the unit's message address** is written over and read back before the unit is on.
+- **Found while building:** the unit's own function was not allowed to write memory, so its interrupt never came. Only the boot showed it: no host test has a unit that sends anything.

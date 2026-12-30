@@ -23,15 +23,24 @@
 
 use crate::cores::Hardware;
 use crate::handle::{CapWord, Header, SlotAt};
-use crate::kernel::{has, Kernel, SlotName, Stop, MAX_DEPTH};
+use crate::kernel::{has, GroupSet, Kernel, SlotName, Stop, MAX_DEPTH};
 use crate::layout::{core_block as cb, handler};
-use crate::mem::{Fault, Mem};
+use crate::mem::{Fault, Mem, Phys};
 use crate::notify::Signalled;
 use crate::object::{Irq, IrqState};
 use columen_abi::{Error, ObjectType, Rights};
 
 /// The entries of a group's interrupt table.
 pub const IRQ_ENTRIES: u8 = 64;
+/// One index more, which is no entry of the table: "the IOMMU refused
+/// an access of this group" (kernel spec §7.5). A handler for it is one
+/// like any other, but that nothing arrives for it at a core: the
+/// hardware layer reads the IOMMU's log and the kernel makes the
+/// signal ([`Kernel::refused`]). So it has no vector, and its core is
+/// given as nought.
+pub const REFUSED: u8 = IRQ_ENTRIES;
+/// The vector of a handler that has none.
+pub const NO_VECTOR: u8 = u8::MAX;
 /// The most entries one handler is bound to.
 pub const MOST_SPAN: u8 = 32;
 /// How many arrivals after the one that signalled, with no `Ack`,
@@ -92,10 +101,39 @@ impl<M: Mem> Kernel<M> {
         Err(Error::NoVector.into())
     }
 
+    /// The name of the handler for what the IOMMU refuses group `n`.
+    pub(crate) fn hears(&self, n: u16) -> Result<Option<(u64, u64)>, Fault> {
+        let Some(at) = self.groups.and_then(|g| g.hears_of(n)) else {
+            return Ok(None);
+        };
+        let h = self.mem.load(at)?;
+        let born = self
+            .mem
+            .load(at.word(1).ok_or(Fault::BadAddress(at.raw()))?)?;
+        Ok((h != 0).then_some((h, born)))
+    }
+
+    fn set_hears(&mut self, n: u16, to: Option<Header>) -> Result<(), Fault> {
+        let at = self
+            .groups
+            .and_then(|g| g.hears_of(n))
+            .ok_or(Fault::BadAddress(0))?;
+        let (h, born) = match to {
+            Some(h) => (h.at().raw(), h.born(&self.mem)?),
+            None => (0, 0),
+        };
+        self.mem.store(at, h)?;
+        let second = at.word(1).ok_or(Fault::BadAddress(at.raw()))?;
+        self.mem.store(second, born)
+    }
+
     /// Whether a handler is bound to an entry of the group's table
     /// that `irq` would have. Every bound handler is the one some
     /// core's block names for a vector, so those are looked at.
     fn entries_taken(&self, irq: &Irq) -> Result<bool, Fault> {
+        if irq.of_refusals() {
+            return Ok(self.hears(irq.group)?.is_some());
+        }
         let Some(config) = self.cores else {
             return Ok(false);
         };
@@ -123,7 +161,8 @@ impl<M: Mem> Kernel<M> {
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `BadArgument` for a span that is no power of two up to
     /// [`MOST_SPAN`], an index that is no multiple of it, a span
-    /// beyond the table, or a core the machine does not have;
+    /// beyond the table, or a core the machine does not have, and for
+    /// [`REFUSED`] any count but one and any core but nought;
     /// `AlreadyBound` if a handler has one of the entries; `NoVector`
     /// if the core has none left; `RevokeInProgress` and `TooDeep` if
     /// the device's capability cannot be copied; `Busy` while the
@@ -145,11 +184,11 @@ impl<M: Mem> Kernel<M> {
             .groups
             .and_then(|g| g.group_of(vcap.object.at()))
             .ok_or(Fault::Corrupt(vcap.object.at()))?;
-        if !count.is_power_of_two()
-            || count > MOST_SPAN
-            || index.checked_rem(count) != Some(0)
-            || u16::from(index).saturating_add(u16::from(count)) > u16::from(IRQ_ENTRIES)
-        {
+        let in_table = count.is_power_of_two()
+            && count <= MOST_SPAN
+            && index.checked_rem(count) == Some(0)
+            && u16::from(index).saturating_add(u16::from(count)) <= u16::from(IRQ_ENTRIES);
+        if !in_table && (index, count, core) != (REFUSED, 1, 0) {
             return Err(Error::BadArgument.into());
         }
         let mut irq = Irq {
@@ -162,7 +201,10 @@ impl<M: Mem> Kernel<M> {
         if self.entries_taken(&irq)? {
             return Err(Error::AlreadyBound.into());
         }
-        irq.vector = self.free_vector(core)?;
+        irq.vector = match irq.of_refusals() {
+            true => NO_VECTOR,
+            false => self.free_vector(core)?,
+        };
         // The handler gets a copy of the device's capability.
         if self.blocked(vcap.object)? {
             return Err(Error::RevokeInProgress.into());
@@ -196,6 +238,10 @@ impl<M: Mem> Kernel<M> {
             Err(fault) => return Err(fault),
         }
         h.set_irq(&mut self.mem, Some(irq))?;
+        if irq.of_refusals() {
+            self.set_hears(group, Some(h))?;
+            return Ok(());
+        }
         self.set_vector(u32::from(core), irq.vector, Some(h))?;
         let block = self.block(u32::from(core))?;
         let vectors = self.cores.map_or(0, |c| u64::from(c.vectors));
@@ -281,6 +327,9 @@ impl<M: Mem> Kernel<M> {
         };
         h.set_irq(&mut self.mem, None)?;
         h.set_irq_state(&mut self.mem, IrqState::default())?;
+        if irq.of_refusals() {
+            self.set_hears(irq.group, None)?;
+        }
         self.note_handler(h, &irq)
     }
 
@@ -297,6 +346,20 @@ impl<M: Mem> Kernel<M> {
             }
         }
         self.handler_lost(h)
+    }
+
+    /// A core that takes a device's interrupt runs and is not in a
+    /// call, and if it had set its idle word that is over. Its block.
+    fn begin_arrival(&mut self, core: u32) -> Result<Phys, Fault> {
+        let own = self.block(core)?;
+        self.started(own)?;
+        if self.has_record(own)? {
+            return Err(Fault::Corrupt(own));
+        }
+        if self.queues() && self.block_word(own, cb::IDLE)? != 0 {
+            self.set_block_word(own, cb::IDLE, 0)?;
+        }
+        Ok(own)
     }
 
     /// An interrupt arrived on `core` at one of its vectors for
@@ -316,14 +379,7 @@ impl<M: Mem> Kernel<M> {
         vector: u8,
         hw: &mut H,
     ) -> Result<Arrived, Fault> {
-        let own = self.block(core)?;
-        self.started(own)?;
-        if self.has_record(own)? {
-            return Err(Fault::Corrupt(own));
-        }
-        if self.queues() && self.block_word(own, cb::IDLE)? != 0 {
-            self.set_block_word(own, cb::IDLE, 0)?;
-        }
+        let own = self.begin_arrival(core)?;
         let arrived = match self.vector_names(core, vector)? {
             None => Arrived::Nobodys,
             Some((at, born)) => {
@@ -343,6 +399,46 @@ impl<M: Mem> Kernel<M> {
         };
         self.settle(Some(core), hw)?;
         Ok(arrived)
+    }
+
+    /// The IOMMU's own interrupt arrived on `core`, which has taken the
+    /// kernel's lock for it, and the hardware layer has read in the log
+    /// that accesses of these groups were refused. Each group's handler
+    /// for that is signalled as by an arrival; `said` is told what
+    /// became of each. Whose the refusal is is asked here and now: a
+    /// handler that has gone since it was logged hears nothing.
+    ///
+    /// # Errors
+    /// As [`Kernel::arrive`].
+    pub fn refused<H: Hardware>(
+        &mut self,
+        core: u32,
+        groups: &GroupSet,
+        hw: &mut H,
+        mut said: impl FnMut(u16, Arrived),
+    ) -> Result<(), Fault> {
+        let own = self.begin_arrival(core)?;
+        let count = self.groups.map_or(0, |g| g.count);
+        for n in 0..count {
+            let word = groups.get(usize::from(n / 64)).copied().unwrap_or(0);
+            if word.checked_shr(u32::from(n % 64)).unwrap_or(0) & 1 == 0 {
+                continue;
+            }
+            let arrived = match self.hears(n)? {
+                None => Arrived::Nobodys,
+                Some((at, born)) => {
+                    let h = Header::lookup(&self.mem, self.keys, at, born)?
+                        .ok_or(Fault::Corrupt(own))?;
+                    let irq = h.irq(&self.mem)?.ok_or(Fault::Corrupt(h.at()))?;
+                    match self.delivers(h)? {
+                        true => self.arrived(h, &irq, hw)?,
+                        false => Arrived::Unbound,
+                    }
+                }
+            };
+            said(n, arrived);
+        }
+        self.settle(Some(core), hw)
     }
 
     /// The kernel spent `counts` on an interrupt on `core`, all of

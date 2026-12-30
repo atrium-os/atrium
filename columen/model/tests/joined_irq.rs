@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use columen_model::KernelCall as Call;
 use columen_model::{
     Error, JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, Kind, ObjId, Rights,
-    SlotRef, State, MOST_UNANSWERED,
+    SlotRef, State, MOST_UNANSWERED, NO_VECTOR, REFUSED,
 };
 
 type S = State<16, 16>;
@@ -170,6 +170,123 @@ fn an_interrupt_goes_by_the_iommus_entry_to_the_cores_vector_and_the_handler() {
     );
     assert_eq!(m.caps().irq_state(h), Some((false, 0, false)));
     m.check().unwrap();
+}
+
+/// The handler for what the IOMMU refuses the first group (kernel
+/// spec §7.5).
+fn listens(m: &J, device: u16, dst: u16) -> Call {
+    let mut call = issue(m, device, dst);
+    if let Call::IssueHandler { span, core, .. } = &mut call {
+        (*span, *core) = ((REFUSED, 1), 0);
+    }
+    call
+}
+fn refused(core: usize, groups: u64) -> JoinStep {
+    JoinStep::Refused { core, groups }
+}
+
+/// A handler for a group's refused accesses is one like any other, but
+/// that it takes no vector and the kernel signals it itself.
+#[test]
+fn a_refused_access_signals_the_handler_for_it_and_takes_no_vector() {
+    // One vector a core: the driver's own handler has it.
+    let mut m = bound(1, JoinRules::SPEC);
+    let make = listens(&m, DRIVER, SECOND);
+    assert_eq!(call(&mut m, 0, make), JoinOutcome::Done);
+    m.check().unwrap();
+    let (h, n) = (id(&m, SECOND), id(&m, NTFN));
+    assert_eq!(m.caps().irq_of(h).unwrap().vector, NO_VECTOR);
+    // One for a group, on no other core, and not with an entry.
+    let again = listens(&m, DRIVER, SPARE);
+    assert_eq!(
+        call(&mut m, 0, again),
+        JoinOutcome::Refused(Error::AlreadyBound)
+    );
+    for (span, core) in [
+        ((REFUSED, 1), 1),
+        ((REFUSED, 2), 0),
+        ((REFUSED - 1, 2), 0),
+        ((REFUSED + 1, 1), 0),
+    ] {
+        let mut wrong = listens(&m, GROUP_1, SPARE);
+        if let Call::IssueHandler {
+            span: s, core: c, ..
+        } = &mut wrong
+        {
+            (*s, *c) = (span, core);
+        }
+        assert_eq!(
+            call(&mut m, 0, wrong),
+            JoinOutcome::Refused(Error::BadArgument),
+            "{span:?} on core {core}"
+        );
+    }
+    // Nobody hears, and the IOMMU is not to say, before it is bound.
+    assert!(!m.caps().listens(0));
+    assert_eq!(m.step(refused(0, 1)), STEPPED);
+    assert_eq!(m.caps().bits_of(n), 0);
+    assert_eq!(call(&mut m, 0, bind(SECOND)), JoinOutcome::Done);
+    assert!(m.caps().listens(0) && !m.caps().listens(1));
+    // Another group's is nobody's; no device can name the index.
+    assert_eq!(m.step(refused(0, 2)), STEPPED);
+    assert_eq!(m.caps().bits_of(n), 0);
+    let named = JoinStep::Fire {
+        group: 0,
+        index: REFUSED,
+    };
+    assert_eq!(m.step(named), NOT);
+    // One signal until it is answered, whichever core reads the log;
+    // then counted, and at the limit the IOMMU is to be quiet.
+    assert_eq!(m.step(refused(1, 3)), STEPPED);
+    assert_eq!(m.caps().bits_of(n), 1);
+    for n in 1..=MOST_UNANSWERED {
+        assert!(m.caps().listens(0));
+        assert_eq!(m.step(refused(0, 1)), STEPPED);
+        let state = Some((true, n, n == MOST_UNANSWERED));
+        assert_eq!(m.caps().irq_state(h), state);
+        m.check().unwrap();
+    }
+    assert!(!m.caps().listens(0));
+    let ack = Call::Ack {
+        handler: root(SECOND),
+    };
+    assert_eq!(call(&mut m, 0, ack), JoinOutcome::Done);
+    assert!(m.caps().listens(0));
+    // The driver's interrupts were not touched by any of it.
+    assert_eq!(m.step(fire(0)), STEPPED);
+    assert_eq!(m.step(arrive(0)), STEPPED);
+    m.check().unwrap();
+}
+
+/// The step that takes the device or the notification takes the handler
+/// for its refused accesses too, and an event read after it, or before
+/// the IOMMU has answered, tells nobody. Another is made only when it
+/// has: what is in the log by then can be told from what comes.
+#[test]
+fn a_refused_access_read_after_the_revoke_is_told_to_nobody() {
+    for gone in [GROUP_0, NTFN] {
+        let mut m = J::new(world(1), JoinRules::SPEC);
+        let make = listens(&m, DRIVER, HANDLER);
+        assert_eq!(call(&mut m, 0, make), JoinOutcome::Done);
+        assert_eq!(call(&mut m, 0, bind(HANDLER)), JoinOutcome::Done);
+        let h = id(&m, HANDLER);
+        assert_eq!(call(&mut m, 0, revoke(gone)), JoinOutcome::Waiting);
+        assert_eq!(m.caps().irq_of(h), None);
+        m.check().unwrap();
+        // The core that revoked waits in the kernel; the other reads.
+        assert_eq!(m.step(refused(0, 1)), NOT);
+        assert_eq!(m.step(refused(1, 1)), STEPPED);
+        assert_eq!(m.caps().irq_state(h), Some((false, 0, false)));
+        assert_eq!(m.caps().bits_of(id(&m, NTFN)), 0);
+        let again = listens(&m, GROUP_0, SPARE);
+        assert_eq!(call(&mut m, 1, again), JoinOutcome::Busy);
+        assert_eq!(m.step(JoinStep::IommuServe), STEPPED);
+        let _ = m.step(JoinStep::Serve { core: 1 });
+        assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+        let again = listens(&m, GROUP_0, SPARE);
+        assert_eq!(call(&mut m, 1, again), JoinOutcome::Done);
+        m.check().unwrap();
+    }
 }
 
 /// Review finding C-H5-32, with the machine: the call that takes the

@@ -183,7 +183,8 @@ fn a_span_is_a_power_of_two_inside_the_table_that_no_other_handler_has() {
         (0, 3),
         (0, 64),
         (2, 4),
-        (ENTRIES, 1),
+        (ENTRIES, 2),
+        (ENTRIES + 1, 1),
         (ENTRIES - 1, 2),
         (48, 32),
     ] {

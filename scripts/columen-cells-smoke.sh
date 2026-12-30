@@ -62,12 +62,12 @@ wait-is-over a-copy-owns-nothing revoke revoked delete deleted
 send-to-nobody reply-holds-nobody thread-space thread-root
 thread-listens reserve-needs-time thread-reserve nobody-ran-on-it levels-up-to-the-most a-second-time time-has-a-number thread-registers thread-registers-read
 thread-had-no-fault grant-bind interrupt-time domain-made
-device-issued domain-table device-attached device-detached
+device-issued domain-table device-attached device-detached device-refused device-refused-address
 handler-issued handler-bell handler-ack port-range port-read-back port-outside tour-taken-back every-method
 every-trap"
 COUNT=$(printf '%s\n' $WANTED | wc -l)
 ACCEL="${COLUMEN_ACCEL:-soft}"
-if [ "$ACCEL" = kvm ]; then MORE=19; else MORE=17; fi
+if [ "$ACCEL" = kvm ]; then MORE=20; else MORE=18; fi
 gate_begin columen-cells-smoke $((COUNT + MORE))
 case "$ACCEL" in
     kvm | soft) ;;
@@ -276,6 +276,8 @@ if [ "$ACCEL" = kvm ]; then
     check "nobody waits for one that takes nothing, and an app has one share, at the first try" 1,1 \
         "$(grep -a -c '^COLUMEN-TEST root hog ' "$LOG" || true),$(grep -a -c '^COLUMEN-TEST root by app' "$LOG" || true)"
 fi
+check "what the short path takes for granted was so at every call" 1 \
+    "$(grep -a -c "^columen: TEST short path: no: the kernel's own 0\$" "$LOG" || true)"
 check "the kernel found nothing wrong" 0 "$(grep -a -c '^columen.*\(STOP\|PANIC\|is stopped by\)' "$LOG" || true)"
 # A miss of a deadline can be a pause of the machine, and the boot tries
 # again. One boot of a run may do so in the software machine, and none

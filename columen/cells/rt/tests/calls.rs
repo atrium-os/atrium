@@ -376,6 +376,11 @@ fn every_wrapper_writes_what_the_table_says() {
     check(&gate, Method::IoPortsRead, &[0x3ff, 1]);
     p.write(&k, 0x3fc, Width::Four, 0xffff_fffe).unwrap();
     check(&gate, Method::IoPortsWrite, &[0x3fc, 4, 0xffff_fffe]);
+    let d: Cap<cap::Device> = Cap::at(on);
+    d.refused(&k).unwrap();
+    check(&gate, Method::DeviceRefused, &[]);
+    d.refused_address(&k).unwrap();
+    check(&gate, Method::DeviceRefusedAddress, &[]);
     let h: Cap<cap::IrqHandler> = Cap::at(on);
     h.set_notification(&k, Cap::at(s(2))).unwrap();
     check(&gate, Method::IrqHandlerSetNotification, &[s(2).raw()]);

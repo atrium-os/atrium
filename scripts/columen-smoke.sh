@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 282; else gate_begin columen-smoke 276; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 286; else gate_begin columen-smoke 280; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -345,7 +345,7 @@ check "no interrupt of a timer came before the count it was set for by more than
 # How late the kernel ended a wait or a budget at most (review finding
 # C-T-6): said in every run, and a number only where a processor ran it.
 check "the kernel says how late the latest end of a wait or a budget came" 1 \
-    "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count$')"
+    "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count, on core [0-9][0-9]*$')"
 ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | sed 's/^columen: TEST //')"
 # What the kernel did in its longest hold of the lock (review finding
 # C-T-11), and the most it zeroed for any one entry: the largest frame
@@ -408,6 +408,9 @@ check "the longest hold of the kernel's lock by one entry was said" 1 \
     "$(has "^columen: TEST the kernel's lock was held for at most [1-9][0-9]* counts of the time counter by one entry from the program\$")"
 check "the program stopped its own thread and the core was left with none" 1 "$(has '^columen: the first program left the core$')"
 check "no line of the test image says FAILED" 0 "$(has 'FAILED')"
+check "calls and answers went by the short path" 1,1 \
+    "$(has '^columen: TEST short path: a call [1-9][0-9]*$'),$(has '^columen: TEST short path: an answer [1-9][0-9]*$')"
+check "what the short path takes for granted was so at every call" 1 "$(has "^columen: TEST short path: no: the kernel's own 0\$")"
 # A processor reports the step of the call made with the trap flag
 # at the first instruction of the kernel's entry, once; this
 # emulator does not report it at all. The kernel goes on either way,
@@ -515,6 +518,12 @@ check "the device was told to interrupt twice, and the program ran on" 1 \
     "$(has '^COLUMEN-TEST device-interrupt none-arrived ok$')"
 check "each kind of message the device sent reached the IOMMU under the device's number" 1,1,1,1,1,1,1 \
     "$(sent 0xfee00000 0xb1 "$EDU"),$(sent 0xfee00000 0x1b1 "$EDU"),$(sent 0xfee00000 0x2b1 "$EDU"),$(sent 0xfee00000 0x4b1 "$EDU"),$(sent 0xfee00000 0x5b1 "$EDU"),$(sent 0xfee00000 0x7b1 "$EDU"),$(sent 0xfee00010 0xb5 "$EDU")"
+# The unit's own interrupt, at the vector for it, tells the program
+# that holds the group's Device; one nobody answers for goes quiet.
+check "what the IOMMU refused the device was told to the program that listens for its group" 1 \
+    "$(has '^COLUMEN-TEST device-refused told ok$')"
+check "the IOMMU's interrupts for refused interrupts that nobody is told of were switched off in the storm" 1 \
+    "$(has '^COLUMEN-TEST device-refused storm-ended ok$')"
 # The pin's message carries the level bit, and the device raises
 # its pin again whenever its status stands with messages switched
 # off, as a real one does: once at least.
@@ -844,7 +853,7 @@ OPEN="$(sh "$ROOT/scripts/columen-image.sh" --smoke-open)" || gate_abort "the im
 EXTRA="$MACHINE" boot "$OPEN" "$LOG.open"
 check "device tables that let interrupts through: the run ended through the exit port, stopped" 35 "$code"
 check "the image said what it did to the tables" 1 \
-    "$(has '^columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass$')"
+    "$(has '^columen: SMOKE: no entry of the device tables has a valid interrupt table: device interrupts pass$')"
 check "the device's interrupt arrived with its vector and the kernel stopped at it, before the test's line" 1,0 \
     "$(has '^columen: STOP an interrupt nothing asked for, while a program ran: vector 177 '),$(has '^COLUMEN-TEST device-interrupt')"
 echo "serial log: $LOG"

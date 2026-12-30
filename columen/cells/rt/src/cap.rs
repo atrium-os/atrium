@@ -11,6 +11,7 @@ use crate::buffer::Buffer;
 use crate::{judged, Error, Gate, Registers};
 use columen_abi::arguments::{self, Word, NO_SLOT};
 use columen_abi::ports::Width;
+use columen_abi::refused;
 use columen_abi::{pair, Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use core::marker::PhantomData;
 
@@ -1042,6 +1043,70 @@ impl Cap<DmaDomain> {
     }
 }
 
+/// What the IOMMU refused a group since its holder last asked
+/// (`Device.Refused`).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Refusals {
+    /// How many accesses, as many as were noted.
+    pub count: u32,
+    /// The function of the group that made the last of them: bus,
+    /// device and function in one number, as its segment has them.
+    pub function: u16,
+    /// Whether the last was a write.
+    pub write: bool,
+    /// The IOMMU lost some of what it had to say: there may have been
+    /// more, of this group or not.
+    pub lost: bool,
+    /// The group's IOMMU cannot interrupt: ask from time to time, a
+    /// handler may never be signalled.
+    pub silent: bool,
+    /// Where the last went, as the device named the address.
+    pub address: u64,
+}
+
+impl Cap<Device> {
+    /// `Device.Refused`: how many accesses of the group were refused
+    /// since the last question, and whose the last was. Begins the
+    /// count anew.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn refused<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Refusals, Error> {
+        let word = k.word(self.slot, Method::DeviceRefused, &[])?;
+        let part = |from: u32, most: u64| word.checked_shr(from).unwrap_or(0) & most;
+        Ok(Refusals {
+            count: u32::try_from(part(0, 0xffff_ffff)).unwrap_or(u32::MAX),
+            function: u16::try_from(part(refused::FUNCTION_SHIFT, 0xffff)).unwrap_or(u16::MAX),
+            write: word & refused::WRITE != 0,
+            lost: word & refused::LOST != 0,
+            silent: word & refused::SILENT != 0,
+            address: 0,
+        })
+    }
+
+    /// `Device.RefusedAddress`: the address that goes with the last
+    /// answer of [`Self::refused`].
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn refused_address<G: Gate>(self, k: &Kernel<'_, G>) -> Result<u64, Error> {
+        k.word(self.slot, Method::DeviceRefusedAddress, &[])
+    }
+
+    /// Both questions, the address in the answer.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn refusals<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Refusals, Error> {
+        let last = self.refused(k)?;
+        let address = match last.count {
+            0 => 0,
+            _ => self.refused_address(k)?,
+        };
+        Ok(Refusals { address, ..last })
+    }
+}
+
 impl Cap<IoPorts> {
     /// `IoPorts.Read`: what `width` bytes at `port` read as.
     ///
@@ -1078,6 +1143,10 @@ impl Cap<IoPorts> {
     }
 }
 
+/// The place of the handler that hears what the IOMMU refuses its
+/// group: after the last entry of the group's interrupt table.
+pub const REFUSED: u64 = 64;
+
 /// What `IrqControl.IssueHandler` is told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handler {
@@ -1085,7 +1154,8 @@ pub struct Handler {
     pub memory: Cap<Untyped>,
     /// The device.
     pub device: Cap<Device>,
-    /// The first entry of the group's table.
+    /// The first entry of the group's table; [`REFUSED`] for what the
+    /// IOMMU refuses the group, with a count of one, on core 0.
     pub first: u64,
     /// How many entries.
     pub count: u64,
@@ -1197,4 +1267,6 @@ pub const OFFERED: &[Method] = &[
     Method::SchedControlSetNumber,
     Method::IoPortsRead,
     Method::IoPortsWrite,
+    Method::DeviceRefused,
+    Method::DeviceRefusedAddress,
 ];

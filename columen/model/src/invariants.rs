@@ -838,7 +838,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             (None, _) => {}
             (Some(irq), Some(cap)) => {
                 if self.group_of(cap.obj) != Some(irq.group)
-                    || irq.vector >= self.vectors
+                    || irq.of_refusals() != (irq.vector == crate::irq::NO_VECTOR)
+                    || (irq.vector >= self.vectors && !irq.of_refusals())
                     || !irq.count.is_power_of_two()
                     || o.caps == 0
                 {
@@ -861,7 +862,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 i != usize::from(id.0)
                     && other.kind == Some(Kind::IrqHandler)
                     && other.irq.is_some_and(|x| {
-                        x.meets(&irq) || (x.core == irq.core && x.vector == irq.vector)
+                        x.meets(&irq)
+                            || (!irq.of_refusals() && x.core == irq.core && x.vector == irq.vector)
                     })
             });
             if clash {
