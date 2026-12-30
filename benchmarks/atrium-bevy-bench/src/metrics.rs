@@ -44,6 +44,10 @@ pub struct BenchMetrics {
     pub depth_prepass: Option<bool>,
     /// Effective Step 1.4 Visibility Buffer setting on `atrium-native`.
     pub visbuf: Option<bool>,
+    /// Effective auto-instancing setting on `atrium-native`.
+    pub auto_batch: Option<bool>,
+    /// Auto-instancing stats from the final extracted frame (`(batches, batched_instances, draw_units)`).
+    pub batch_stats: Option<(usize, usize, usize)>,
     /// True when full-frame readback ran on every measured frame (e.g. `--present`).
     pub per_frame_readback: bool,
     /// Whether `frescod` presentation negotiated shared memory (`Some(true/false)` when presenting).
@@ -77,6 +81,8 @@ impl BenchMetrics {
             reported: false,
             depth_prepass: None,
             visbuf: None,
+            auto_batch: None,
+            batch_stats: None,
             per_frame_readback: false,
             present_shared_memory: None,
             cpu_parts: None,
@@ -190,6 +196,18 @@ pub fn format_json_report(
     }
     if let Some(vb) = metrics.visbuf {
         extra.push_str(&format!(",\n  \"visbuf\": {vb}"));
+    }
+    if let Some(ab) = metrics.auto_batch {
+        extra.push_str(&format!(",\n  \"auto_batch\": {ab}"));
+    }
+    if let Some((batches, batched_instances, draw_units)) = metrics.batch_stats {
+        extra.push_str(&format!(
+            ",\n  \"batching\": {{\n\
+             \x20   \"batches\": {batches},\n\
+             \x20   \"batched_instances\": {batched_instances},\n\
+             \x20   \"draw_units\": {draw_units}\n\
+             \x20 }}"
+        ));
     }
     if let Some(shm) = metrics.present_shared_memory {
         extra.push_str(&format!(",\n  \"present_shared_memory\": {shm}"));
@@ -312,13 +330,20 @@ pub fn emit_report(
         Some(false) => " depth_prepass=false",
         None => "",
     };
+    let ab_str = match (metrics.auto_batch, metrics.batch_stats) {
+        (Some(ab), Some((batches, inst, units))) => {
+            format!(" auto_batch={ab} batches={batches} batched_instances={inst} draw_units={units}")
+        }
+        (Some(ab), None) => format!(" auto_batch={ab}"),
+        _ => String::new(),
+    };
     let shm_str = match metrics.present_shared_memory {
         Some(true) => " present_shm=true",
         Some(false) => " present_shm=false",
         None => "",
     };
     println!(
-        "atrium-bevy-bench: scene preset={} extent={}x{} opaque={} cutout={} translucent={} materials={} lights={}+{} tris~={}{}{} per_frame_readback={}",
+        "atrium-bevy-bench: scene preset={} extent={}x{} opaque={} cutout={} translucent={} materials={} lights={}+{} tris~={}{}{}{} per_frame_readback={}",
         cfg.preset.as_str(),
         cfg.width,
         cfg.height,
@@ -330,6 +355,7 @@ pub fn emit_report(
         stats.spot_lights,
         stats.estimated_triangles,
         dp_str,
+        ab_str,
         shm_str,
         metrics.per_frame_readback,
     );

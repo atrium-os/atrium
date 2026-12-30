@@ -219,7 +219,7 @@ fn finalize_atrium_frame_system(world: &mut World) {
 
     // Pull final CPU/GPU pass timings and compositor SHM stats once at report time.
     bevy_atrium::refresh_timing_stats(world);
-    let (cpu_parts, gpu_parts, present_hand_over, present_shm) = {
+    let (cpu_parts, gpu_parts, present_hand_over, present_shm, batch_stats) = {
         let s = world.resource::<bevy_atrium::AtriumFrameStats>();
         (
             s.cpu_parts,
@@ -231,6 +231,11 @@ fn finalize_atrium_frame_system(world: &mut World) {
             }),
             s.present_hand_over,
             s.present_shared_memory,
+            (
+                s.last_extract.batches,
+                s.last_extract.batched_instances,
+                s.last_extract.draw_units,
+            ),
         )
     };
 
@@ -244,6 +249,7 @@ fn finalize_atrium_frame_system(world: &mut World) {
         metrics.cpu_parts = cpu_parts;
         metrics.gpu_parts = gpu_parts;
         metrics.present_hand_over = present_hand_over;
+        metrics.batch_stats = Some(batch_stats);
         if cfg.present {
             metrics.present_shared_memory = Some(present_shm);
         }
@@ -317,6 +323,7 @@ fn run_app(mut cfg: BenchConfig) -> ExitCode {
     let mut native_cfg = AtriumNativeConfig::new(cfg.width, cfg.height, shaders_dir);
     native_cfg.shadow_side = cfg.shadow_side;
     native_cfg.quality_auto = cfg.quality_auto;
+    native_cfg.auto_batch = cfg.auto_batch;
     native_cfg.depth_prepass = match std::env::var("LUDUS_DEPTH_PREPASS").ok().as_deref() {
         Some("0") | Some("off") | Some("false") => false,
         Some("1") | Some("on") | Some("true") => true,
@@ -375,6 +382,7 @@ fn run_app(mut cfg: BenchConfig) -> ExitCode {
     bench_metrics.defer_report = true;
     bench_metrics.depth_prepass = Some(native_cfg.depth_prepass);
     bench_metrics.visbuf = Some(native_cfg.visbuf);
+    bench_metrics.auto_batch = Some(native_cfg.auto_batch);
     bench_metrics.per_frame_readback = native_cfg.present.is_enabled();
 
     let shared_summary = SharedAtriumSummary(std::sync::Arc::new(std::sync::Mutex::new(

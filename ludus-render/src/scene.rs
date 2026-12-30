@@ -769,6 +769,9 @@ fn hold<D: Device>(
     match held.get_mut(&key).filter(|has| has.bytes.len() == bytes.len()) {
         Some(has) => {
             has.frame = frame;
+            if has.bytes == bytes {
+                return Ok((has.buffer, has.version));
+            }
             let differs = |i: &usize| has.bytes[i * size..(i + 1) * size] != bytes[i * size..(i + 1) * size];
             let count = bytes.len() / size;
             if let Some(first) = (0..count).find(differs) {
@@ -814,8 +817,15 @@ fn posed_bounds(bounds: [[f32; 3]; 2], joints: &[fresco_3d::Joint]) -> [[f32; 3]
 /// One row as the device reads it: where the placement is, then its tint.
 fn row_bytes(placement: &fresco_3d::GeometrySurface, row: &fresco_3d::InBatch, out: &mut Vec<u8>) {
     let rows = placement.world_from_mesh.unwrap_or([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
-    out.extend(rows.iter().flatten().flat_map(|v| v.to_le_bytes()));
-    out.extend_from_slice(&row.tint);
+    let mut buf = [0u8; 52];
+    for (r_idx, r) in rows.iter().enumerate() {
+        for (c_idx, &v) in r.iter().enumerate() {
+            let off = (r_idx * 4 + c_idx) * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    buf[48..52].copy_from_slice(&row.tint);
+    out.extend_from_slice(&buf);
 }
 
 /// The box, in world space, of placements given by their boxes in mesh
@@ -2085,13 +2095,15 @@ impl<D: Device> Renderer<D> {
         let eye = snapshot.camera.origin;
         let env = snapshot.environment.radiance;
         let mut uploaded = 0u64;
+        let total_placements = snapshot.surfaces.len() + snapshot.geometry.len();
         // One entry per placement, in id order: its buffers, where it is,
         // its box in mesh space and its reflectance.
-        let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> = Vec::new();
+        let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> =
+            Vec::with_capacity(total_placements);
         // The draws those make, in the same order: a batch's rows are one.
         let mut units: Vec<Unit> = Vec::new();
         // The texture of each placement, in the same order.
-        let mut textured: Vec<Option<TextureId>> = Vec::new();
+        let mut textured: Vec<Option<TextureId>> = Vec::with_capacity(total_placements);
         // Small meshes are a few hundred bytes and are not retained between
         // frames; they are sent again each time and released after the pass.
         let mut transient = Vec::new();
@@ -2119,36 +2131,40 @@ impl<D: Device> Renderer<D> {
             let mut open: Option<(u32, Vec<u8>)> = None;
             for placement in &snapshot.geometry {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
-                if !self.held.contains_key(&key) {
-                    brings = true;
-                    let g = &placement.geometry;
-                    let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
-                    let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
-                    let index_count = u32::try_from(indices.len() / 4)
-                        .map_err(|_| Error::Invalid("index count"))?;
-                    uploaded += (vertices.len() + indices.len()) as u64;
-                    let vertices = self.device.create_buffer(BufferUse::Vertex, &vertices)?;
-                    let indices = match self.device.create_buffer(BufferUse::Index, &indices) {
-                        Ok(indices) => indices,
-                        Err(e) => {
-                            self.device.destroy_buffer(vertices);
-                            return Err(e);
-                        }
+                let (held_vertices, held_indices, held_index_count, held_bounds) =
+                    if let Some(held) = self.held.get_mut(&key) {
+                        held.frame = self.frame;
+                        (held.vertices, held.indices, held.index_count, held.bounds)
+                    } else {
+                        brings = true;
+                        let g = &placement.geometry;
+                        let vertices = vertices(&g.positions, &g.uvs, &g.normals, &g.skin);
+                        let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
+                        let index_count = u32::try_from(indices.len() / 4)
+                            .map_err(|_| Error::Invalid("index count"))?;
+                        uploaded += (vertices.len() + indices.len()) as u64;
+                        let vertices = self.device.create_buffer(BufferUse::Vertex, &vertices)?;
+                        let indices = match self.device.create_buffer(BufferUse::Index, &indices) {
+                            Ok(indices) => indices,
+                            Err(e) => {
+                                self.device.destroy_buffer(vertices);
+                                return Err(e);
+                            }
+                        };
+                        let bounds = bounds_of(g.positions.iter());
+                        self.held.insert(
+                            key,
+                            Held {
+                                _geometry: placement.geometry.clone(),
+                                vertices,
+                                indices,
+                                index_count,
+                                bounds,
+                                frame: self.frame,
+                            },
+                        );
+                        (vertices, indices, index_count, bounds)
                     };
-                    self.held.insert(
-                        key,
-                        Held {
-                            _geometry: placement.geometry.clone(),
-                            vertices,
-                            indices,
-                            index_count,
-                            bounds: bounds_of(g.positions.iter()),
-                            frame: 0,
-                        },
-                    );
-                }
-                let held = self.held.get_mut(&key).ok_or(Error::Invalid("geometry"))?;
-                held.frame = self.frame;
                 let rows =
                     placement.world_from_mesh.map_or(IDENTITY, |r| r.map(|row| row.map(f64::from)));
                 // A batch's rows follow one another: the first opens a
@@ -2162,7 +2178,7 @@ impl<D: Device> Renderer<D> {
                             self.hold_rows(node, bytes, &mut units, &mut uploaded)?;
                         }
                         units.push(Unit { first: placed.len(), rows: None, joints: None });
-                        let mut bytes = Vec::new();
+                        let mut bytes = Vec::with_capacity((ROW_BYTES as usize) * 8);
                         row_bytes(placement, row, &mut bytes);
                         open = Some((row.node, bytes));
                     }
@@ -2176,19 +2192,18 @@ impl<D: Device> Renderer<D> {
                 if let Some((node, pose)) = &placement.pose {
                     self.hold_pose(*node, pose, &mut units, &mut uploaded)?;
                 }
-                let held = self.held.get(&key).ok_or(Error::Invalid("geometry"))?;
                 let named = usize::try_from(placement.geometry.joints).unwrap_or(usize::MAX);
                 let bounds = match &placement.pose {
-                    Some((_, pose)) => posed_bounds(held.bounds, pose.joints.get(..named).unwrap_or(&pose.joints)),
-                    None => held.bounds,
+                    Some((_, pose)) => posed_bounds(held_bounds, pose.joints.get(..named).unwrap_or(&pose.joints)),
+                    None => held_bounds,
                 };
                 // A batch's draw carries its material's colour; each row's
                 // tint is in its row.
                 let reflectance = placement.batch.map_or(placement.surface.reflectance, |row| row.base);
                 placed.push((
-                    held.vertices,
-                    held.indices,
-                    held.index_count,
+                    held_vertices,
+                    held_indices,
+                    held_index_count,
                     rows,
                     bounds,
                     reflectance,
