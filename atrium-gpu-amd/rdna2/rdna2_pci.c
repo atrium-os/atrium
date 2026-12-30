@@ -105,9 +105,9 @@ rdna2_trail_reg(char op, bus_size_t off, uint32_t v)
 		trail_op = op;
 		trail_off = off;
 		if (op == 'w')
-			snprintf(b, sizeof(b), "\n@w%jx %x", (uintmax_t)off, v);
+			snprintf(b, sizeof(b), "@w%jx %x\n", (uintmax_t)off, v);
 		else
-			snprintf(b, sizeof(b), "\n@r%jx", (uintmax_t)off);
+			snprintf(b, sizeof(b), "@r%jx\n", (uintmax_t)off);
 		trail_out(b);
 	}
 	trail_exit();
@@ -130,7 +130,7 @@ rdna2_trail_step(const char *what, uint32_t a, uint32_t b)
 
 	trail_enter();
 	trail_op = 0;			/* the next access is said */
-	snprintf(l, sizeof(l), "\n@s %ju cpu%d %s %x %x\n",
+	snprintf(l, sizeof(l), "@s %ju cpu%d %s %x %x\n",
 	    (uintmax_t)(sbinuptime() / SBT_1US), curcpu, what, a, b);
 	trail_out(l);
 	trail_exit();
