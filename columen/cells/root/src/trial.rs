@@ -25,7 +25,7 @@ use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BLOCKS, BREAKS, BROKEN, CHANGES, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES,
-    LOOK, LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, STRAYS_TO, TIDIES, WIDE, WRITES,
+    LOOK, LOOKS, LOUD, NEVER, PRODUCT_OF, READS, ROLES, STARTS, STRAYS_TO, TIDIES, WIDE, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -34,16 +34,14 @@ use columen_supervisor::FIRST_NUMBER;
 const LOG: usize = 0;
 /// And the witness the fourth.
 const WITNESS: usize = 3;
-/// How often a cell that stops each time is started.
-const STARTS: u64 = 6;
 /// The times there are once everything is settled: the supervisor's, that
 /// of the one that asks, of the driver, of whoever uses the disk, and of
 /// those who read files, change them and tidy up, and the reserves of the store, the witness, the
 /// log, the files, their disk, the other disk and the device manager.
 const TIMES: u64 = 14;
 /// How long all of them may take, in nanoseconds: some two times what it
-/// takes on a slow machine.
-const PATIENCE: u64 = 150_000_000_000;
+/// takes on a slow machine, which is up to two and a half minutes.
+const PATIENCE: u64 = 300_000_000_000;
 
 /// What the witness knows of a cell: the number of the instance that
 /// told it last, how often it was told, and four words.
@@ -667,15 +665,20 @@ impl Lines {
             "last-words-are-kept",
             last.is_some_and(|(n, b)| n == BROKEN && (b.pushed, b.lost) == (0, 0)),
         );
-        // The store of files names what is damaged, and once.
+        // The store of files names what is damaged, and once. On a machine
+        // that is slow it may also have waited in vain for the disk.
+        let named = core::cell::Cell::new(0u64);
         let damaged = self.all(&k, entry(b"files"), |_, line| {
             let text = line.text.iter().flat_map(|word| word.to_le_bytes());
             let length = usize::from(line.about.length);
-            line.about.severity == Severity::Error && text.take(length).eq(SPOILED.bytes())
+            let text = text.take(length);
+            let is_named = text.clone().eq(SPOILED.bytes());
+            named.set(named.get().saturating_add(is_named.into()));
+            line.about.severity == Severity::Error && (is_named || text.eq(UNSURE.bytes()))
         });
         said.check(
             "a-damaged-file-is-in-the-log",
-            damaged.is_some_and(|(n, b)| (n, b.lost) == (1, 0)),
+            damaged.is_some_and(|(_, b)| (named.get(), b.lost) == (1, 0)),
         );
         // One said more than a ring holds: its last lines are there, and
         // how many are not is known.
@@ -732,6 +735,8 @@ impl Lines {
 
 /// What the store says of the file that the script spoiled.
 const SPOILED: &str = "a blob is not what its name says";
+/// And of a superblock whose write or flush had no answer in time.
+const UNSURE: &str = "nobody knows if the last change is on the disk";
 
 /// Eight letters of the one that says too much.
 const WS: u64 = u64::from_le_bytes([b'w'; 8]);

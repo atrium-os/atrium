@@ -263,6 +263,10 @@ pub const ASK: u16 = 1;
 /// To a service: that it stop. There is no answer.
 pub const STOP: u16 = 2;
 
+/// How often a cell that stops each time is started, if that is all within
+/// a minute.
+pub const STARTS: u64 = 6;
+
 /// To the witness: who tells it, and four words. They are in place of
 /// what that one told it before.
 pub const TELL: u16 = 1;

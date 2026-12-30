@@ -316,6 +316,7 @@ mod program {
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                quiet(&k, witness, (nobody, reply));
                 let shared = Shared::of_record(record, With::Service(TO_FILES))?;
                 let mut space = started.own_space()?;
                 let (frame, bits) = (shared.frame, shared.bits);
@@ -343,6 +344,7 @@ mod program {
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                quiet(&k, witness, (nobody, reply));
                 let shared = Shared::of_record(record, With::Service(TO_FILES))?;
                 let mut space = started.own_space()?;
                 let (frame, bits) = (shared.frame, shared.bits);
@@ -369,6 +371,7 @@ mod program {
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                quiet(&k, witness, (nobody, reply));
                 let (mut rounds, mut lost, mut wrong) = (0u64, 0u64, 0);
                 loop {
                     let mut more = false;
@@ -881,6 +884,26 @@ mod program {
                 }
                 _ => served = ipc::recv(k, at, reply, FOREVER),
             }
+        }
+    }
+
+    /// Wait until those that stop each time are given up, or for as long as
+    /// that may take. Whoever works for ever begins then: a slow machine
+    /// would not come to six starts within a minute beside it, and more of
+    /// them would be right.
+    fn quiet<G: Gate>(
+        k: &Kernel<'_, G>,
+        witness: Service,
+        (nobody, reply): (Cap<Endpoint>, Cap<Reply>),
+    ) {
+        for _ in 0..10_000u32 {
+            let told = |role: u32| call(k, witness, LOOK, &[role.into()]).unwrap_or([0; 6]);
+            let ([.., end, _], [_, _, starts, ..]) = (told(HOPES), told(LOUD));
+            if end != 0 && starts >= STARTS {
+                break;
+            }
+            let pause = witness.patience / 200;
+            let _ = ipc::recv(k, nobody, reply, counter().saturating_add(pause));
         }
     }
 
