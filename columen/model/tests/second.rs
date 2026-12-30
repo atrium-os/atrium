@@ -60,6 +60,15 @@ impl W {
         let t = THREADS.map(|i| s.cap(root(i)).unwrap().unwrap().obj);
         W { s, t }
     }
+    /// Another thread in the place of one that is gone.
+    fn begins(&mut self, who: usize) {
+        let at = root(THREADS[who]);
+        self.s.retype(U, Kind::Thread, 0, &[at]).unwrap();
+        self.s.set_space(at, root(SPACE)).unwrap();
+        self.s.set_root(at, S::ROOT_CNODE_SLOT, 64).unwrap();
+        self.s.resume(at).unwrap();
+        self.t[who] = self.s.cap(at).unwrap().unwrap().obj;
+    }
     fn time(&self, i: usize) -> ObjId {
         self.s.cap(root(TIMES[i])).unwrap().unwrap().obj
     }
@@ -227,6 +236,45 @@ fn a_pair_is_lent_and_comes_back_as_one() {
     assert_eq!(w.s.second_of(w.time(0)), None);
 }
 
+/// A thread that is deleted while it waits, on the second with the
+/// first filled since: the end of its wait gives the pair back its
+/// first, and neither of the two names the thread any more. The same
+/// for a server the pair is lent to, whose caller gets it back (review
+/// finding C-SC-21).
+#[test]
+fn a_thread_that_goes_while_it_waits_lets_go_of_the_pair() {
+    let mut w = W::paired();
+    w.runs(0, 10);
+    assert_eq!(w.on(0), Some(w.time(1)));
+    w.waits(0).unwrap();
+    w.until(120);
+    w.s.delete(root(THREADS[0]), BIG).unwrap();
+    w.s.check().unwrap();
+    // Free for another, and the link has ended with who had it.
+    assert_eq!(w.s.second_of(w.time(0)), None);
+    w.bind(1, 0).unwrap();
+    w.bind(2, 1).unwrap();
+    w.s.check().unwrap();
+
+    let mut w = W::paired();
+    w.give(2, 5, 1000).unwrap();
+    w.bind(1, 2).unwrap();
+    assert_eq!(w.receives(1), Ok(Progress::Done));
+    w.s.unbind_sched(root(TIMES[2])).unwrap();
+    w.calls(0, 1).unwrap();
+    w.runs(1, 10);
+    assert_eq!(w.on(1), Some(w.time(1)));
+    w.waits(1).unwrap();
+    w.until(120);
+    w.s.delete(root(THREADS[1]), BIG).unwrap();
+    w.s.check().unwrap();
+    // The caller still waits: its card is there.
+    assert_eq!(w.on(0), None);
+    w.s.delete(root(CARDS[1]), BIG).unwrap();
+    w.s.check().unwrap();
+    assert_eq!(w.on(0), Some(w.time(0)));
+}
+
 /// What a link asks of the two, and what is refused of a linked one.
 #[test]
 fn a_link_is_refused_where_it_cannot_be() {
@@ -370,6 +418,7 @@ fn random_calls_keep_the_pairs_whole() {
         (seed >> 20) % n
     };
     let (mut lent, mut deep, mut held, mut back, mut stays) = (0, 0, 0, 0, 0);
+    let mut gone = 0;
     for _ in 0..600 {
         let mut w = W::new();
         for i in 0..4 {
@@ -401,7 +450,8 @@ fn random_calls_keep_the_pairs_whole() {
                 }
                 10..=12 if ready && who != 0 => w.receives(who).map(|_| ()),
                 10..=14 if able && who < 2 => w.calls(who, who + 1).map(|_| ()),
-                10..=17 if who != 0 => w.answers(who),
+                10..=15 if who != 0 => w.answers(who),
+                17 if who != 0 => w.answers(who),
                 18 => w.link(i, (roll(4) != 0).then_some(j)),
                 19 => w.bind(who, i),
                 20 if roll(3) == 0 => w.s.unbind_sched(root(TIMES[i])),
@@ -415,6 +465,14 @@ fn random_calls_keep_the_pairs_whole() {
                     w.s.check().unwrap();
                     w.s.retype(U, Kind::SchedContext, 0, &[root(TIMES[i])])
                         .map(|_| ())
+                }
+                // Rarely: a thread that goes, whatever it does.
+                16 if roll(6) == 0 => {
+                    gone += 1;
+                    w.s.delete(root(THREADS[who]), BIG).unwrap();
+                    w.s.check().unwrap();
+                    w.begins(who);
+                    Ok(())
                 }
                 _ => Ok(()),
             };
@@ -438,6 +496,7 @@ fn random_calls_keep_the_pairs_whole() {
             }
         }
     }
+    assert!(gone > 200, "{gone}");
     println!("lent {lent}, deep {deep}, held {held}, back {back}, stays {stays}");
     assert!(lent > 500 && deep > 50 && held > 500 && back > 300 && stays > 100);
     // The wait kinds the walk is about are there to be named.

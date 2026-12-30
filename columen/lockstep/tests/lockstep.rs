@@ -24415,6 +24415,67 @@ fn a_pair_lent_over_two_calls_changes_over_at_that_depth() {
     w.settle();
 }
 
+/// A server that a pair is lent to is deleted while it waits, on the
+/// second with the first filled since: the end of its wait gives the
+/// pair its first back, neither of the two names the server any more,
+/// and the caller has the pair again when it is answered (review finding C-SC-21, met by cells that do as they like).
+#[test]
+fn a_server_that_goes_while_it_waits_lets_go_of_the_pair() {
+    let (mut w, a, b, _, d) = run_world();
+    let (first, second) = (slot(a, 2), slot(d, 4));
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::SchedContext,
+        bits: 0,
+        dsts: vec![second],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    w.keep_queues();
+    let [client, server] = [slot(a, 0), slot(a, 1)].map(|s| object(&w, s));
+    let (one, two) = (object(&w, first), object(&w, second));
+    let on = |w: &mut World, t: ObjId| {
+        for _ in 0..6 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    let control = S::sched_control_slot();
+    on(&mut w, server);
+    let wait = Op::RecvUntil(here(0), here(1), u64::MAX);
+    assert_eq!(by(&mut w, 0, wait), JoinOutcome::Done);
+    for op in [
+        Op::UnbindSched(slot(a, 3)),
+        Op::ConfigureBudget(control, first, 5, 100, 0),
+        Op::ConfigureBudget(control, second, 9, 1000, 0),
+        Op::SetSecond(control, first, Some(second)),
+        Op::CallUntil(here(0), u64::MAX),
+    ] {
+        on(&mut w, client);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    on(&mut w, server);
+    w.advance(5);
+    assert!(w.expire(0));
+    assert_eq!(w.model.sched_of(server), Some(two));
+    // It waits for an answer that nobody will give, and the first has
+    // a period again.
+    on(&mut w, server);
+    let call = Op::CallUntil(here(0), u64::MAX);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    w.advance(200);
+    w.settle();
+    assert_eq!(w.apply(&Op::Delete(slot(a, 1), 1000)), Ok(true));
+    let lent = |w: &World, s| w.model.lent_of(s).map(|(depth, _)| depth);
+    assert_eq!((lent(&w, one), lent(&w, two)), (Some(1), None));
+    assert_eq!(w.apply(&Op::Reply(slot(b, 1), vec![])), Ok(true));
+    assert_eq!(w.model.sched_of(client), Some(one));
+    w.settle();
+}
+
 /// What a thread's own call kept its core waiting for the others is
 /// owed in full where its budget ends in that wait, and what a pause
 /// of the machine took is not (review finding C-SC-14): with the
