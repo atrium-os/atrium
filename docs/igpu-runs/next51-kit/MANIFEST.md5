@@ -7,7 +7,7 @@ cb5626961aa77db6878f2e732ef8331e  capture.sh
 93f50c37550d5ae78ed8f899d9eee2ed  healthtest.sh
 ad214e6dd0e0f279a38c5c14727bd4f8  hostrec
 95e5437e80d3ec670b75ac428de8054b  hostrec.c
-bbfe90d3a9af6a17b1daa5174785dea2  mod-wake.ko
+5b9abc07f9e8ceb2f850620a6f4ec07b  mod-wake.ko
 17ed556f45e1332218d1a22646158123  next.sh
 e7ad7f50814b60c9a68698f520532a6a  README
 510d65e618b239549ae93008d2ca8838  run.sh
