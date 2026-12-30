@@ -494,6 +494,8 @@ rdna2_ga_act(struct rdna2_softc *sc, u_int own)
 		return;
 	if ((act & RDNA2_GA_DELAY) != 0)
 		DELAY(sc->ga_delay[pt]);
+	if ((act & RDNA2_GA_OTHERS) != 0)	/* the kernel's too */
+		(void)rdna2_hub_flush_vmid(sc, 0);
 	for (v = 1; v < NUM_CTX; v++) {
 		if ((sc->vmids_used & (1u << v)) == 0 || (own != 0 &&
 		    (v == own) == ((act & RDNA2_GA_OTHERS) != 0)))
