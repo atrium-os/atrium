@@ -1,0 +1,6 @@
+17:34:35.882 guest 1: mod-slow.ko trail 1, all x 7: start
+17:35:02.433 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+17:35:02.437 guest 1: up; copying
+17:35:03.190 guest 1: reboot into the atrium kernel
+17:35:31.611 guest 1: trail path ok: @s 16004614 cpu0 load 1 0
+17:35:31.616 guest 1: the run

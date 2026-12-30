@@ -1,0 +1,527 @@
+@s 16004614 cpu0 load 1 0
+@s 16179365 cpu3 load 1 0
+@s 16187235 cpu3 attach 0 0
+@s 16228056 cpu3 psp ring destroy 0 0
+@s 16274330 cpu3 psp> 20 1
+@s 16276354 cpu3 psp< 20 0
+@s 16279101 cpu3 psp> 5 2
+@s 16280649 cpu3 psp< 5 0
+@s 16285807 cpu3 psp> 6 3
+@s 16288232 cpu3 psp< 6 0
+@s 16296223 cpu3 psp> 6 4
+@s 16300255 cpu3 psp< 6 0
+@s 16308201 cpu3 psp> 6 5
+@s 16312195 cpu3 psp< 6 0
+@s 16320318 cpu3 psp> 6 6
+@s 16324206 cpu3 psp< 6 0
+@s 16332340 cpu3 psp> 6 7
+@s 16336348 cpu3 psp< 6 0
+@s 16344484 cpu3 psp> 6 8
+@s 16348530 cpu3 psp< 6 0
+@s 16353907 cpu3 psp> 6 9
+@s 16356619 cpu3 psp< 6 0
+@s 16361625 cpu3 psp> 6 a
+@s 16363814 cpu3 psp< 6 0
+@s 16368936 cpu3 psp> 6 b
+@s 16371184 cpu3 psp< 6 0
+@s 16376908 cpu3 psp> 6 c
+@s 16379299 cpu3 psp< 6 0
+@s 16385107 cpu3 psp> 6 d
+@s 16387544 cpu3 psp< 6 0
+@s 16392721 cpu3 psp> 6 e
+@s 16394880 cpu3 psp< 6 0
+@s 16398243 cpu3 psp> 21 f
+@s 16399186 cpu3 psp< 21 0
+@s 16556496 cpu3 program pipe.queue 0 0
+@s 16557460 cpu3 doorbell 6 f
+@s 16558082 cpu3 doorbell 116 3bd
+@s 16558651 cpu3 doorbell 116 3ca
+@s 16566527 cpu3 doorbell 6 1d
+@s 16575399 cpu3 program pipe.queue 1 0
+@s 16577834 cpu3 program pipe.queue 2 0
+@s 16580232 cpu3 program pipe.queue 3 0
+@s 16582643 cpu3 program pipe.queue 0 1
+@s 16585057 cpu3 program pipe.queue 1 1
+@s 16587464 cpu3 program pipe.queue 2 1
+@s 16589878 cpu3 program pipe.queue 3 1
+@s 16592316 cpu3 program pipe.queue 0 2
+@s 16594711 cpu3 program pipe.queue 1 2
+@s 16597098 cpu3 program pipe.queue 2 2
+@s 16599525 cpu3 program pipe.queue 3 2
+@s 16602008 cpu3 program pipe.queue 0 3
+@s 16604408 cpu3 program pipe.queue 1 3
+@s 16606829 cpu3 program pipe.queue 2 3
+@s 16609240 cpu3 program pipe.queue 3 3
+@s 16613352 cpu3 program pipe.queue 1 0
+@s 16614321 cpu3 doorbell e 24
+@s 16620793 cpu3 smu> 10 0
+@s 16628171 cpu3 smu< 10 1
+@s 16628733 cpu3 smu> 10 1
+@s 16638194 cpu3 smu< 10 1
+@s 16743895 cpu2 smu> 16 0
+@s 16748197 cpu2 smu< 16 1
+@s 18657711 cpu3 smu> 17 0
+@s 18668627 cpu3 smu< 17 1
+@s 18669205 cpu3 program pipe.queue 1 0
+@s 18670233 cpu3 doorbell e f
+@s 18673032 cpu3 program pipe.queue 1 0
+@s 18674012 cpu3 doorbell e f
+@s 18682088 cpu1 detach 0 0
+@s 18686476 cpu2 psp> 7 10
+@s 18692079 cpu2 psp< 7 0
+@s 18693812 cpu2 psp ring destroy 0 0
+@s 18715676 cpu2 smu> a 2
+@s 18728651 cpu2 smu< a 1
+@s 19755122 cpu2 load 3 0
+@s 19762508 cpu2 attach 0 0
+@s 19803275 cpu2 psp ring destroy 0 0
+@s 19849256 cpu2 psp> 20 1
+@s 19851466 cpu2 psp< 20 0
+@s 19854268 cpu2 psp> 5 2
+@s 19855804 cpu2 psp< 5 0
+@s 19860672 cpu2 psp> 6 3
+@s 19863062 cpu2 psp< 6 0
+@s 19870542 cpu2 psp> 6 4
+@s 19874511 cpu2 psp< 6 0
+@s 19882096 cpu2 psp> 6 5
+@s 19886102 cpu2 psp< 6 0
+@s 19893815 cpu2 psp> 6 6
+@s 19897803 cpu2 psp< 6 0
+@s 19905309 cpu2 psp> 6 7
+@s 19909290 cpu2 psp< 6 0
+@s 19916649 cpu2 psp> 6 8
+@s 19920617 cpu2 psp< 6 0
+@s 19925704 cpu2 psp> 6 9
+@s 19927916 cpu2 psp< 6 0
+@s 19932723 cpu2 psp> 6 a
+@s 19934904 cpu2 psp< 6 0
+@s 19940583 cpu2 psp> 6 b
+@s 19942778 cpu2 psp< 6 0
+@s 19948477 cpu2 psp> 6 c
+@s 19950838 cpu2 psp< 6 0
+@s 19956481 cpu2 psp> 6 d
+@s 19958873 cpu2 psp< 6 0
+@s 19964166 cpu2 psp> 6 e
+@s 19966335 cpu2 psp< 6 0
+@s 19969921 cpu2 psp> 21 f
+@s 19970872 cpu2 psp< 21 0
+@s 20131187 cpu2 program pipe.queue 0 0
+@s 20132243 cpu2 doorbell 6 f
+@s 20132846 cpu2 doorbell 116 3bd
+@s 20133450 cpu2 doorbell 116 3ca
+@s 20140738 cpu2 doorbell 6 1d
+@s 20149638 cpu2 program pipe.queue 1 0
+@s 20152073 cpu2 program pipe.queue 2 0
+@s 20154509 cpu2 program pipe.queue 3 0
+@s 20156902 cpu2 program pipe.queue 0 1
+@s 20159258 cpu2 program pipe.queue 1 1
+@s 20161598 cpu2 program pipe.queue 2 1
+@s 20163924 cpu2 program pipe.queue 3 1
+@s 20166242 cpu2 program pipe.queue 0 2
+@s 20168580 cpu2 program pipe.queue 1 2
+@s 20170915 cpu2 program pipe.queue 2 2
+@s 20173224 cpu2 program pipe.queue 3 2
+@s 20175559 cpu2 program pipe.queue 0 3
+@s 20177869 cpu2 program pipe.queue 1 3
+@s 20180227 cpu2 program pipe.queue 2 3
+@s 20182823 cpu2 program pipe.queue 3 3
+@s 20187315 cpu2 program pipe.queue 1 0
+@s 20188291 cpu2 doorbell e 24
+@s 20194428 cpu2 smu> 10 0
+@s 20198970 cpu2 smu< 10 1
+@s 20199494 cpu2 smu> 10 1
+@s 20208972 cpu2 smu< 10 1
+@s 20315155 cpu3 smu> 16 0
+@s 20319002 cpu3 smu< 16 1
+@r38
+.@r3c
+.@s 22226083 cpu3 smu> 17 0
+@r38
+.@r3c
+.@r38
+.@r3c
+.@r38
+.@r3c
+.@r38
+.@r3c
+.@s 22233093 cpu3 smu< 17 1
+@r378c
+.@r6aa20
+.@r6aa28
+.@ra288
+.@s 22237067 cpu3 program pipe.queue 1 0
+@rc82c
+.@rc8c0
+.@rc8c4
+.@rc8c8
+.@rc8ac
+.@rc868
+.@rc834
+.@rc82c
+.@rc8c4
+.@rc218
+.@s 22245833 cpu3 doorbell e f
+@s 24373577 cpu3 program pipe.queue 1 0
+@s 24374581 cpu3 doorbell e f
+@s 24382743 cpu2 detach 0 0
+@s 24386985 cpu3 psp> 7 10
+@s 24392643 cpu3 psp< 7 0
+@s 24394202 cpu3 psp ring destroy 0 0
+@s 24416068 cpu3 smu> a 2
+@s 24429961 cpu1 smu< a 1
+@s 25458243 cpu3 load 1 0
+@s 25465639 cpu3 attach 0 0
+@s 25508040 cpu3 psp ring destroy 0 0
+@s 25553979 cpu3 psp> 20 1
+@s 25556157 cpu3 psp< 20 0
+@s 25558888 cpu3 psp> 5 2
+@s 25560452 cpu3 psp< 5 0
+@s 25565284 cpu3 psp> 6 3
+@s 25567429 cpu3 psp< 6 0
+@s 25574847 cpu3 psp> 6 4
+@s 25578841 cpu3 psp< 6 0
+@s 25586385 cpu3 psp> 6 5
+@s 25590161 cpu3 psp< 6 0
+@s 25597642 cpu3 psp> 6 6
+@s 25601619 cpu3 psp< 6 0
+@s 25609191 cpu3 psp> 6 7
+@s 25613185 cpu3 psp< 6 0
+@s 25620810 cpu3 psp> 6 8
+@s 25624777 cpu3 psp< 6 0
+@s 25629486 cpu3 psp> 6 9
+@s 25631655 cpu3 psp< 6 0
+@s 25636420 cpu3 psp> 6 a
+@s 25638570 cpu3 psp< 6 0
+@s 25643752 cpu3 psp> 6 b
+@s 25645895 cpu3 psp< 6 0
+@s 25651566 cpu3 psp> 6 c
+@s 25653927 cpu3 psp< 6 0
+@s 25659601 cpu3 psp> 6 d
+@s 25661962 cpu3 psp< 6 0
+@s 25667203 cpu3 psp> 6 e
+@s 25669367 cpu3 psp< 6 0
+@s 25672712 cpu3 psp> 21 f
+@s 25673652 cpu3 psp< 21 0
+@s 25827851 cpu3 program pipe.queue 0 0
+@s 25828843 cpu3 doorbell 6 f
+@s 25829433 cpu3 doorbell 116 3bd
+@s 25830006 cpu3 doorbell 116 3ca
+@s 25837025 cpu3 doorbell 6 1d
+@s 25846214 cpu3 program pipe.queue 1 0
+@s 25848623 cpu3 program pipe.queue 2 0
+@s 25851060 cpu3 program pipe.queue 3 0
+@s 25853556 cpu3 program pipe.queue 0 1
+@s 25855987 cpu3 program pipe.queue 1 1
+@s 25858415 cpu3 program pipe.queue 2 1
+@s 25860839 cpu3 program pipe.queue 3 1
+@s 25863247 cpu3 program pipe.queue 0 2
+@s 25865670 cpu3 program pipe.queue 1 2
+@s 25868094 cpu3 program pipe.queue 2 2
+@s 25870531 cpu3 program pipe.queue 3 2
+@s 25872957 cpu3 program pipe.queue 0 3
+@s 25875357 cpu3 program pipe.queue 1 3
+@s 25877775 cpu3 program pipe.queue 2 3
+@s 25880205 cpu3 program pipe.queue 3 3
+@s 25884376 cpu3 program pipe.queue 1 0
+@s 25885333 cpu3 doorbell e 24
+@s 25891730 cpu3 smu> 10 0
+@s 25900258 cpu3 smu< 10 1
+@s 25900821 cpu3 smu> 10 1
+@s 25910287 cpu3 smu< 10 1
+@s 26016011 cpu3 smu> 16 0
+@s 26020288 cpu3 smu< 16 1
+@s 27936778 cpu1 smu> 17 0
+@s 27940730 cpu1 smu< 17 1
+@s 27941495 cpu1 program pipe.queue 1 0
+@s 27962493 cpu1 doorbell e f
+@s 30094506 cpu3 program pipe.queue 1 0
+@s 30115584 cpu3 doorbell e f
+@s 32250567 cpu1 detach 0 0
+@s 32255088 cpu0 psp> 7 10
+@s 32260694 cpu0 psp< 7 0
+@s 32262284 cpu0 psp ring destroy 0 0
+@s 32284135 cpu0 smu> a 2
+@s 32291734 cpu3 smu< a 1
+@s 33320777 cpu3 load 1 0
+@s 33328369 cpu3 attach 0 0
+@s 33373170 cpu3 psp ring destroy 0 0
+@s 33419037 cpu3 psp> 20 1
+@s 33421254 cpu3 psp< 20 0
+@s 33424099 cpu3 psp> 5 2
+@s 33425847 cpu3 psp< 5 0
+@s 33430810 cpu3 psp> 6 3
+@s 33433211 cpu3 psp< 6 0
+@s 33440829 cpu3 psp> 6 4
+@s 33444822 cpu3 psp< 6 0
+@s 33452479 cpu3 psp> 6 5
+@s 33456452 cpu3 psp< 6 0
+@s 33464016 cpu3 psp> 6 6
+@s 33468050 cpu3 psp< 6 0
+@s 33475682 cpu3 psp> 6 7
+@s 33479688 cpu3 psp< 6 0
+@s 33487431 cpu3 psp> 6 8
+@s 33491453 cpu3 psp< 6 0
+@s 33496398 cpu3 psp> 6 9
+@s 33498567 cpu3 psp< 6 0
+@s 33503539 cpu3 psp> 6 a
+@s 33505528 cpu3 psp< 6 0
+@s 33510749 cpu3 psp> 6 b
+@s 33512896 cpu3 psp< 6 0
+@s 33518493 cpu3 psp> 6 c
+@s 33520864 cpu3 psp< 6 0
+@s 33526645 cpu3 psp> 6 d
+@s 33529013 cpu3 psp< 6 0
+@s 33534241 cpu3 psp> 6 e
+@s 33536482 cpu3 psp< 6 0
+@s 33539948 cpu3 psp> 21 f
+@s 33540942 cpu3 psp< 21 0
+@s 33701790 cpu3 program pipe.queue 0 0
+@s 33702823 cpu3 doorbell 6 f
+@s 33703467 cpu3 doorbell 116 3bd
+@s 33704080 cpu3 doorbell 116 3ca
+@s 33711437 cpu3 doorbell 6 1d
+@s 33715972 cpu3 program pipe.queue 1 0
+@s 33721643 cpu3 program pipe.queue 2 0
+@s 33724225 cpu3 program pipe.queue 3 0
+@s 33726692 cpu3 program pipe.queue 0 1
+@s 33729159 cpu3 program pipe.queue 1 1
+@s 33731621 cpu3 program pipe.queue 2 1
+@s 33734131 cpu3 program pipe.queue 3 1
+@s 33736612 cpu3 program pipe.queue 0 2
+@s 33739066 cpu3 program pipe.queue 1 2
+@s 33741549 cpu3 program pipe.queue 2 2
+@s 33744012 cpu3 program pipe.queue 3 2
+@s 33746481 cpu3 program pipe.queue 0 3
+@s 33748875 cpu3 program pipe.queue 1 3
+@s 33751265 cpu3 program pipe.queue 2 3
+@s 33753659 cpu3 program pipe.queue 3 3
+@s 33757750 cpu3 program pipe.queue 1 0
+@s 33758740 cpu3 doorbell e 24
+@s 33765185 cpu3 smu> 10 0
+@s 33772030 cpu3 smu< 10 1
+@s 33772571 cpu3 smu> 10 1
+@s 33782055 cpu3 smu< 10 1
+@s 33887758 cpu3 smu> 16 0
+@s 33892075 cpu3 smu< 16 1
+@s 35797788 cpu3 smu> 17 0
+@s 35802492 cpu3 smu< 17 1
+@s 35803108 cpu3 program pipe.queue 1 0
+@s 35809146 cpu3 doorbell e f
+@s 35811940 cpu2 program pipe.queue 1 0
+@s 35817903 cpu2 doorbell e f
+@s 35825798 cpu2 detach 0 0
+@s 35830302 cpu1 psp> 7 10
+@s 35835935 cpu1 psp< 7 0
+@s 35837558 cpu1 psp ring destroy 0 0
+@s 35859671 cpu1 smu> a 2
+@s 35872530 cpu1 smu< a 1
+@s 36898327 cpu3 load 1 0
+@s 36905523 cpu3 attach 0 0
+@s 36947526 cpu3 psp ring destroy 0 0
+@s 36993402 cpu3 psp> 20 1
+@s 36995622 cpu3 psp< 20 0
+@s 36998402 cpu3 psp> 5 2
+@s 37000195 cpu3 psp< 5 0
+@s 37005007 cpu3 psp> 6 3
+@s 37007356 cpu3 psp< 6 0
+@s 37014713 cpu3 psp> 6 4
+@s 37018728 cpu3 psp< 6 0
+@s 37026300 cpu3 psp> 6 5
+@s 37030276 cpu3 psp< 6 0
+@s 37037918 cpu3 psp> 6 6
+@s 37041889 cpu3 psp< 6 0
+@s 37049661 cpu3 psp> 6 7
+@s 37053652 cpu3 psp< 6 0
+@s 37061330 cpu3 psp> 6 8
+@s 37065306 cpu3 psp< 6 0
+@s 37070257 cpu3 psp> 6 9
+@s 37072392 cpu3 psp< 6 0
+@s 37077415 cpu3 psp> 6 a
+@s 37079586 cpu3 psp< 6 0
+@s 37084780 cpu3 psp> 6 b
+@s 37086956 cpu3 psp< 6 0
+@s 37092639 cpu3 psp> 6 c
+@s 37095013 cpu3 psp< 6 0
+@s 37100515 cpu3 psp> 6 d
+@s 37102890 cpu3 psp< 6 0
+@s 37107931 cpu3 psp> 6 e
+@s 37110111 cpu3 psp< 6 0
+@s 37113529 cpu3 psp> 21 f
+@s 37114482 cpu3 psp< 21 0
+@s 37270528 cpu3 program pipe.queue 0 0
+@s 37271487 cpu3 doorbell 6 f
+@s 37272075 cpu3 doorbell 116 3bd
+@s 37272673 cpu3 doorbell 116 3ca
+@s 37281089 cpu3 doorbell 6 1d
+@s 37287800 cpu3 program pipe.queue 1 0
+@s 37290233 cpu3 program pipe.queue 2 0
+@s 37292656 cpu3 program pipe.queue 3 0
+@s 37295055 cpu3 program pipe.queue 0 1
+@s 37297476 cpu3 program pipe.queue 1 1
+@s 37299871 cpu3 program pipe.queue 2 1
+@s 37302277 cpu3 program pipe.queue 3 1
+@s 37304689 cpu3 program pipe.queue 0 2
+@s 37307171 cpu3 program pipe.queue 1 2
+@s 37309579 cpu3 program pipe.queue 2 2
+@s 37311994 cpu3 program pipe.queue 3 2
+@s 37314415 cpu3 program pipe.queue 0 3
+@s 37316806 cpu3 program pipe.queue 1 3
+@s 37319218 cpu3 program pipe.queue 2 3
+@s 37321653 cpu3 program pipe.queue 3 3
+@s 37325848 cpu3 program pipe.queue 1 0
+@s 37326809 cpu3 doorbell e 24
+@s 37333597 cpu3 smu> 10 0
+@s 37342831 cpu3 smu< 10 1
+@s 37343416 cpu3 smu> 10 1
+@s 37352848 cpu3 smu< 10 1
+@s 37458564 cpu2 smu> 16 0
+@s 37463373 cpu2 smu< 16 1
+@s 39379793 cpu1 smu> 17 0
+@s 39383294 cpu1 smu< 17 1
+@s 39383888 cpu1 program pipe.queue 1 0
+@s 39389938 cpu1 doorbell e f
+@s 41537229 cpu1 program pipe.queue 1 0
+@s 41543187 cpu1 doorbell e f
+@s 43682983 cpu1 detach 0 0
+@s 43688130 cpu2 psp> 7 10
+@s 43693871 cpu2 psp< 7 0
+@s 43695468 cpu2 psp ring destroy 0 0
+@s 43717412 cpu2 smu> a 2
+@s 43734291 cpu2 smu< a 1
+@s 44761225 cpu3 load 1 0
+@s 44768502 cpu3 attach 0 0
+@s 44810558 cpu3 psp ring destroy 0 0
+@s 44856517 cpu3 psp> 20 1
+@s 44858736 cpu3 psp< 20 0
+@s 44861493 cpu3 psp> 5 2
+@s 44863274 cpu3 psp< 5 0
+@s 44868122 cpu3 psp> 6 3
+@s 44870487 cpu3 psp< 6 0
+@s 44877954 cpu3 psp> 6 4
+@s 44881938 cpu3 psp< 6 0
+@s 44889502 cpu3 psp> 6 5
+@s 44893539 cpu3 psp< 6 0
+@s 44901071 cpu3 psp> 6 6
+@s 44905056 cpu3 psp< 6 0
+@s 44912613 cpu3 psp> 6 7
+@s 44916590 cpu3 psp< 6 0
+@s 44924252 cpu3 psp> 6 8
+@s 44928258 cpu3 psp< 6 0
+@s 44933212 cpu3 psp> 6 9
+@s 44935400 cpu3 psp< 6 0
+@s 44940325 cpu3 psp> 6 a
+@s 44942496 cpu3 psp< 6 0
+@s 44947684 cpu3 psp> 6 b
+@s 44949869 cpu3 psp< 6 0
+@s 44955431 cpu3 psp> 6 c
+@s 44957816 cpu3 psp< 6 0
+@s 44963517 cpu3 psp> 6 d
+@s 44965917 cpu3 psp< 6 0
+@s 44971205 cpu3 psp> 6 e
+@s 44973393 cpu3 psp< 6 0
+@s 44976791 cpu3 psp> 21 f
+@s 44977767 cpu3 psp< 21 0
+@s 45129427 cpu1 program pipe.queue 0 0
+@s 45130809 cpu1 doorbell 6 f
+@s 45131445 cpu1 doorbell 116 3bd
+@s 45132064 cpu1 doorbell 116 3ca
+@s 45139629 cpu1 doorbell 6 1d
+@s 45144246 cpu1 program pipe.queue 1 0
+@s 45149923 cpu1 program pipe.queue 2 0
+@s 45152399 cpu1 program pipe.queue 3 0
+@s 45154902 cpu1 program pipe.queue 0 1
+@s 45157404 cpu1 program pipe.queue 1 1
+@s 45159888 cpu1 program pipe.queue 2 1
+@s 45162374 cpu1 program pipe.queue 3 1
+@s 45164877 cpu1 program pipe.queue 0 2
+@s 45167359 cpu1 program pipe.queue 1 2
+@s 45169880 cpu1 program pipe.queue 2 2
+@s 45172390 cpu1 program pipe.queue 3 2
+@s 45174934 cpu1 program pipe.queue 0 3
+@s 45177445 cpu1 program pipe.queue 1 3
+@s 45179940 cpu1 program pipe.queue 2 3
+@s 45182472 cpu1 program pipe.queue 3 3
+@s 45186752 cpu1 program pipe.queue 1 0
+@s 45187800 cpu1 doorbell e 24
+@s 45195102 cpu1 smu> 10 0
+@s 45204612 cpu1 smu< 10 1
+@s 45205161 cpu1 smu> 10 1
+@s 45214635 cpu1 smu< 10 1
+@s 45320348 cpu2 smu> 16 0
+@s 45324642 cpu2 smu< 16 1
+@s 47232361 cpu2 smu> 17 0
+@s 47235068 cpu2 smu< 17 1
+@s 47235694 cpu2 program pipe.queue 1 0
+@s 47241924 cpu2 doorbell e f
+@s 47244554 cpu2 program pipe.queue 1 0
+@s 47250586 cpu2 doorbell e f
+@s 47257860 cpu3 detach 0 0
+@s 47262198 cpu3 psp> 7 10
+@s 47267790 cpu3 psp< 7 0
+@s 47269379 cpu3 psp ring destroy 0 0
+@s 47291429 cpu3 smu> a 2
+@s 47305080 cpu3 smu< a 1
+@s 48331955 cpu2 load 1 0
+@s 48339384 cpu3 attach 0 0
+@s 48381177 cpu3 psp ring destroy 0 0
+@s 48427072 cpu3 psp> 20 1
+@s 48429299 cpu3 psp< 20 0
+@s 48432102 cpu3 psp> 5 2
+@s 48433635 cpu3 psp< 5 0
+@s 48438173 cpu3 psp> 6 3
+@s 48440552 cpu3 psp< 6 0
+@s 48447775 cpu3 psp> 6 4
+@s 48451751 cpu3 psp< 6 0
+@s 48459295 cpu3 psp> 6 5
+@s 48463525 cpu3 psp< 6 0
+@s 48471171 cpu3 psp> 6 6
+@s 48475218 cpu3 psp< 6 0
+@s 48482994 cpu3 psp> 6 7
+@s 48486964 cpu3 psp< 6 0
+@s 48494523 cpu3 psp> 6 8
+@s 48498590 cpu3 psp< 6 0
+@s 48503632 cpu3 psp> 6 9
+@s 48505812 cpu3 psp< 6 0
+@s 48510863 cpu3 psp> 6 a
+@s 48513075 cpu3 psp< 6 0
+@s 48518233 cpu3 psp> 6 b
+@s 48520464 cpu3 psp< 6 0
+@s 48526101 cpu3 psp> 6 c
+@s 48528494 cpu3 psp< 6 0
+@s 48533995 cpu3 psp> 6 d
+@s 48536431 cpu3 psp< 6 0
+@s 48541716 cpu3 psp> 6 e
+@s 48543907 cpu3 psp< 6 0
+@s 48547271 cpu3 psp> 21 f
+@s 48548269 cpu3 psp< 21 0
+@s 48704257 cpu3 program pipe.queue 0 0
+@s 48705275 cpu3 doorbell 6 f
+@s 48705881 cpu3 doorbell 116 3bd
+@s 48706455 cpu3 doorbell 116 3ca
+@s 48713855 cpu3 doorbell 6 1d
+@s 48719743 cpu3 program pipe.queue 1 0
+@s 48724144 cpu3 program pipe.queue 2 0
+@s 48726593 cpu3 program pipe.queue 3 0
+@s 48729012 cpu3 program pipe.queue 0 1
+@s 48731419 cpu3 program pipe.queue 1 1
+@s 48733814 cpu3 program pipe.queue 2 1
+@s 48736224 cpu3 program pipe.queue 3 1
+@s 48738615 cpu3 program pipe.queue 0 2
+@s 48741027 cpu3 program pipe.queue 1 2
+@s 48743453 cpu3 program pipe.queue 2 2
+@s 48745883 cpu3 program pipe.queue 3 2
+@s 48748306 cpu3 program pipe.queue 0 3
+@s 48750717 cpu3 program pipe.queue 1 3
+@s 48753105 cpu3 program pipe.queue 2 3
+@s 48755507 cpu3 program pipe.queue 3 3
+@s 48759714 cpu3 program pipe.queue 1 0
+@s 48760755 cpu3 doorbell e 24
+@s 48768246 cpu3 smu> 10 0
+@s 48775439 cpu3 smu< 10 1
+@s 48776135 cpu3 smu> 10 1
+@s 48785425 cpu3 smu< 10 1
+@s 48891103 cpu3 smu> 16 0
+@s 48895457 cpu3 smu< 16 1
+@s 50802651 cpu3 smu> 17 0
+@s 50805861 cpu3 smu< 17 1
+@s 50811608 cpu3 program pipe.queue 1 0
