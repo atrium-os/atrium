@@ -29,9 +29,11 @@ They are in `files` and are the same for every file system. All need the right `
 | `Tend` | | epoch, whether there is more to do |
 
 - **A draft is a file that has no name.** It begins empty or as an open file is, and costs nothing until something is written. Its number is in the client's table beside its open files, and it can be read like one. `Close` throws it away. It is gone when the store ends: then all numbers are `Stale`, as for open files.
-- **`Keep` gives the name that content**, in one step. *How* is one of three: the name must be new (`There` if it isn't); it may be there; or it must be there and still have the content that the draft began with (`Changed` if not), which is what an editor wants to know before it writes over somebody else's work. A file that was there stays the same file: the same inode with its owner, mode and other links. The draft goes on, now as a draft of what was kept, so a program that saves again and again needs one.
+- **`Keep` gives the name that content**, in one step. *How* is one of three: the name must be new (`There` if it isn't); it may be there; or it must be there and still have the content that the draft began with (`Changed` if not), which is what an editor wants to know before it writes over somebody else's work. A file that was there stays the same file: the same inode with its owner and mode. The draft goes on, now as a draft of what was kept, so a program that saves again and again needs one.
 - **`Move`** replaces a file if *how* says so, and never a directory. A directory can't be moved into itself. **`Remove`** takes away a file, a link, or a directory with nothing in it (`NotEmpty`).
-- **A name is changed only in the client's own place**, since its directory 0 and the directories it opened are all in there. What a place is itself can't be removed or moved by its client. Whether a directory that is to be moved holds somebody else's place is looked at too, against the table of places; so is one that is to be removed.
+- **A name is changed only in the client's own place**, since its directory 0 and the directories it opened are all in there. What a place is itself can't be removed or moved by its client. **No name on the way to any place of the table is made, removed, moved or replaced, by any client:** for each place its path is walked, and a change of a name that is on it, there or missing, is `Refused`. So nobody can take another's directory away, nor put one with their own content where the disk has none yet. Whoever makes the volume makes the places.
+- **A file with more than one link isn't changed** (`ReadOnly`): a kernel may have made the other in somebody else's place. One of its names can be removed.
+- An open directory that somebody with a place around it moves elsewhere stays open for the client that has it, who can go on making names in it. Whoever moved it sees them.
 - **An open directory** is known by its inode, so a name is looked for in what the directory is now. `List` from the beginning takes the directory as it is then, and goes on in the same content for the rest of that listing. If it was removed, it has no names.
 - **Time and "a program"** come from the client and are for showing only, as before. There is no clock cell yet; when there is one the store asks that, and the word goes.
 - More answers: `There`, `Changed`, `NotEmpty`, `NoRoom`, `ReadOnly` (§6).
@@ -73,10 +75,10 @@ A small one stays flat, up to 4 KiB, and becomes the tree of [tessera-fs.md](tes
 
 - The trees are written copy on write, as in the C core: same split, same collapse, no merging. A node that was made for this commit and isn't committed is changed where it is. Changed nodes are held in the table of blocks and written when they are pushed out, or in step 2.
 - Every tree that the superblock names stays: quotas, snapshots and the list of dead extents are carried over untouched. No snapshot is added here; a kernel does that at each of its commits.
-- The index of blobs is kept up to date if there is one.
+- The index of blobs is kept up to date if there is one. It has one entry for a hash. A blob whose hash is there already, since somebody else has the same content, is written all the same and its pack takes the entry over; that costs what a new entry costs. So nobody learns of it.
 - **Free space for packs** is a tree of runs that isn't in the order of the disk (its keys are little-endian and compared as bytes, which can't be changed), so nothing can be looked for in it. The store reads it once, before the first change, and holds the 4,096 longest runs; the others stay in the tree and are not used until a later start.
 - **Free blocks for nodes** are nowhere on the disk: a block is free if no tree reaches it. So before the first change all trees that the superblock and its snapshots name are walked, and each block reached is marked in a map of bits. The map is for 2^18 blocks, 1 GiB of nodes, some millions of files; what is behind that is never used here.
-- **When a block may be used again:** one that a commit gives up is still in the state that the older superblock names, and so is free only after the next commit. That is one more map and one more list of runs, in memory alone. At the start they aren't known: so the first thing written to a volume is its own state once more, with the next generation, over the older superblock. Then both name the same, and whatever isn't reached is free.
+- **When a block may be used again:** one that a commit gives up is still in the state that the older superblock names, and so is free only after the next commit. That is one more map and one more list of runs, in memory alone. At the start they aren't known: so the first thing written to a volume is its own state once more, with the next generation, over the older superblock. Then both name the same, and whatever isn't reached is free. While the collector keeps a state (§4), all that this state reaches counts as used, and is free only when it is let go.
 - **There has to be room to delete.** 256 blocks of the zone for packs and 256 of that for nodes are kept back: only `Remove` and the collector may use them.
 
 ## 4. What is thrown away, and when
@@ -85,7 +87,7 @@ A deleted file's blocks aren't free with the commit that deletes its name. Its p
 
 1. **Begin.** Remember the state of this commit: its trees are kept whole until the collector has ended, whatever is committed meanwhile. Write down the contents of all files that are open and of all drafts.
 2. **Mark.** From these contents, and from all inodes of that state and of every snapshot, with the content, the attributes and the pinned contents of inode 1: which packs hold a blob that is reached.
-3. **Free.** Each pack in *that state's* table of packs that isn't marked leaves the table and its blobs the index, in commits of a few packs. Its blocks can be used one commit later, as in §3.
+3. **Free.** Each pack in *that state's* table of packs that isn't marked leaves the table, and the entries of the index *that name this pack* leave the index (another pack may have the same blob, §3), in commits of a few packs. Its blocks can be used one commit later, as in §3.
 
 *Why nothing that is needed is freed.* Every content that somebody has at the end was there at the beginning, or was made after it. If it was made after it, its new blobs are in packs that aren't in the table that is swept. The blobs that it took over are from a content that somebody had, and so back to the beginning by the same step: a draft begins from an open file or from another draft, an open file from a name, and a store never finds a blob by its hash for somebody who doesn't have it already (§3, no look-up). That is why this rule comes with that one.
 
@@ -99,7 +101,7 @@ A deleted file's blocks aren't free with the commit that deletes its name. Its p
 Between two flushes nobody knows what has arrived. So:
 
 - **If any write or flush of steps 1 to 3 fails, or was answered by another start of the driver** than the one that answered the first since the last commit, that commit isn't made. Nothing on the disk names what was written. The store goes back to the last state and begins with an empty pack; drafts that had something in the lost pack are `Failed` from then on, and can only be closed. Open files and drafts that didn't are as before.
-- **If step 4 or 5 fails** it isn't known which state is there. The store asks the driver what the disk is, flushes, and only then reads both superblocks. If the new one is there, the change is done, and `Done` is the answer. If not, `Failed`, and the old state goes on.
+- **If step 4 or 5 fails** it isn't known which state is there. The store asks the driver what the disk is, flushes, and only when that start of the driver has done so reads both superblocks. If it can't, the log says that the state is unknown, the client gets `Failed`, and the store only reads. If the new one is there, the change is done, and `Done` is the answer. If not, `Failed`, and the old state goes on.
 - **A flush that failed is not simply tried again.** Disks and what is below them are known to forget what they couldn't write and to say yes to the next flush. After a flush that the *same* start of the driver refused, the store only reads from then on, until it is started again by the supervisor, and says so in the log. (The kernel does the same.)
 - `NoRoom`, `TooMuch` and damage found on the way end a commit before step 3, and it is undone in memory: the trees' roots, the maps of blocks and the lists of runs are what they were. A commit never ends after step 3 for want of time.
 - The driver isn't believed for more than that it wrote what it says. What it gives back is checked as before; what it silently lost is seen when it is read.
@@ -108,7 +110,9 @@ Between two flushes nobody knows what has arrived. So:
 
 Only when a client first wants a change, and only if all of this holds; otherwise `ReadOnly`, with the reason in the log, and reading goes on:
 
-the journal is empty · the disk can be written and can flush · the volume is no backup disk · all trees could be walked, and every root is of its own kind · no run of free space overlaps another or lies outside its zone.
+the journal is empty · the disk can be written and can flush · the volume is no backup disk · all trees could be walked, and every root is of its own kind, and no block of them is reached twice · no run of free space that is held overlaps another, lies outside its zone, or overlaps a pack of the table or an extent of the list of dead ones.
+
+The last is there because free space is only what a tree with a checksum says: a wrong one would have us write over files. It is held against the present table alone. A snapshot has its own old one, and a pack that was given up since then may rightly be free; what a snapshot still needs is in the present table.
 
 The preparation (§3: walking the trees, the free runs) can take more than one call may: it goes on where it was in the next one, and a call that finds it unfinished answers `Later`, a new answer for which the client's library asks again.
 
@@ -134,11 +138,11 @@ A small change writes about ten blocks and waits for two flushes. Each client wa
 
 *The collector* at every step against changes, open files and drafts at random: at the end each content that somebody has is read whole, and with nobody holding anything, one more round leaves no dead pack but those with the same bit.
 
-*Hostile volumes* as for reading, now with changes: no panic, no transfer outside the volume, never one to a superblock whose state can't be walked.
+*Hostile volumes* as for reading, now with changes, among them free space that has a pack's blocks: no panic, no transfer outside the volume, never one to a superblock whose state can't be walked.
 
-*Boot.* A writer that makes, changes, moves and deletes for ever while the reader of the last step goes on; the driver and the store are ended in between; Vaahana itself is ended without warning in the middle, several times, and started again on the same disk. Then the script reads the volume with the C reader and `tessera-fsck`, and every change that the writer had said to be done is there.
+*Boot.* A writer that makes, changes, moves and deletes for ever while the reader of the last step goes on; the driver and the store are ended in between; the same volume is written here, by Atrium's kernel, and here again, with `tessera-fsck` after each; Vaahana itself is ended without warning in the middle, several times, and started again on the same disk. Then the script reads the volume with the C reader and `tessera-fsck`, and every change that the writer had said to be done is there.
 
-*Planted faults:* each of the five steps left out or in another order, the wrong superblock written over, a block used one commit too early, each root of the collector left out, its step 3 with the present table instead of that state's, each way back of §5.
+*Planted faults:* each of the five steps left out or in another order, the wrong superblock written over, a block used one commit too early, the state that the collector keeps not counted as used, an entry of the index removed by its hash alone, each root of the collector left out, its step 3 with the present table instead of that state's, each way back of §5.
 
 ## 9. Growing
 
