@@ -74,7 +74,7 @@ All that follows is only as good as the table of inodes, which on an unsealed vo
 
 ## 6. Memory and time
 
-All memory is in the program: a table of 64 sectors of 4 KiB for trees and packs' indexes, two blobs for manifests on the way down, and one of 256 KiB for content. Whoever reads a file from its beginning to its end has each chunk read and hashed once. What is no longer used goes first. There is one table for all clients: by asking how long something takes, one can learn what another read. That is accepted for clients that the plan fixes; before apps use a store, it is to be looked at with the rest of [tessera-fs.md](tessera-fs.md) §20.
+All memory is in the program: a table of 64 sectors of 4 KiB for trees and packs' indexes, three blobs of 256 KiB for manifests on the way down, and one for content (two would be read over and over in a file whose tree has three levels). Whoever reads a file from its beginning to its end has each chunk read and hashed once. What is no longer used goes first. There is one table for all clients: by asking how long something takes, one can learn what another read. That is accepted for clients that the plan fixes; before apps use a store, it is to be looked at with the rest of [tessera-fs.md](tessera-fs.md) §20.
 
 One thread, one call at a time, on its caller's time, as for the disk. So a caller can wait for the longest call of another. That is bounded: **a call reads at most 1,024 times from the disk** and takes at most 16,384 steps from block to block, since what is in the table costs no read, and one that would need more ends with `TooMuch`. A bound on number is none on time, since a disk may take its driver's whole patience for each: so **a call also ends with `TooMuch` once half a second has gone by**, looked at before each read, and its clients' patience is longer than that and one read. And since the disk's time is on nobody's account, a client whose calls cost many reads would hold the store call after call: **each has 4,096 reads in a second**, counted from its first in that second, and gets `TooMuch` for the rest of it, while others are served. What needs so many is a volume whose index of blobs is missing: then the registry's packs are looked through one by one. `ReadTo` gives as much as the region has room for and no more than what is in one chunk, so its answer may be shorter than what was asked; the client goes on from there.
 
@@ -115,6 +115,8 @@ Besides these, many trees made at random from a seed. *Hostile disks:* all of th
 3. The program, the plan, the boot.
 4. What a read costs under KVM.
 
+Steps 1 to 3 are done; what was built is §12.
+
 ## 11. Not in this step
 
 - **Writing.** The next note. What it may throw away is decided by two things here, the files that are open and the one table of blocks, so it begins with that. The order of what is written, the journal, free space and what may be thrown away are where a file system loses data, and are 25,000 lines around FreeBSD's vnodes today. It has to be decided first how much of the format's writers is taken from the C core.
@@ -122,3 +124,20 @@ Besides these, many trees made at random from a seed. *Hostile disks:* all of th
 - Programs of the plan from the store instead of from the supervisor's file. That needs somebody to say which hash a program has to have.
 - Clients that come and go, memory that they share, files handed from one to another.
 - Extended attributes, snapshots, quotas.
+
+## 12. As built
+
+*The calls and the service* are `columen/cells/files`, *the volume* and *the program* `columen/cells/tessera`, the hash `columen/cells/blake3`. No `unsafe`, nothing from outside the repository, nothing added to `TRUSTED.md`.
+
+- **Which directory is whose** is one table, `columen_supervisor::places`: the plan puts a row's number into a client's rights, and the store has what the number stands for. A row that is there stays.
+- **How long a second is** the store hears from the supervisor, as a second word of its answer to `READY`. Without it, half a second would have been a number of counts that is right on one machine.
+- **The disk is asked what it is before the first read, and again after any that failed**: until its driver has answered something, that may still be writing for the call before. A read is tried twice, so a driver that was started again is not seen by whoever reads.
+- **The volume** is opened when somebody asks for something, and its roots are kept: what is read is the state at that time, until the store is started again. The step for writing changes this.
+- **What was found by the tests:** the list of a directory that is too deep ended as if there was nothing more, where a look-up said that it is damaged; and a list and a look-up did not agree on which kinds of manifest may be below which. Both are damaged now, for both.
+- **What is refused beside the design's list:** a pack that is sealed for a group of people is as if it wasn't there, and a file within its manifest may only be the whole file, no part of one.
+
+**The volumes** are made by `volume/volume.c`, a program over Atrium's C core that takes a plan of files, directories and packs; `volume/build.sh` builds it with a C compiler and nothing else, and both the host tests and the boot use it. It can also write manifests that no writer makes. The host tests hold 6 volumes with one of each kind, 32 made at random, and one with 5,000 names and 150 packs against the plan and against what the boot loader's reader says, and `tessera-fsck` finds all of them good where `TESSERA_FSCK` names it. 6,000 changes to blocks, their checksums right again, gave no content that isn't the file's unless the superblock or the table of inodes was what was changed. 77 faults were planted and each is caught; five checks that no test could make fail turned out to be done elsewhere, and are gone.
+
+**The boot** (`columen_supervisor::trial::volume`, `scripts/columen-cells-volume.py`): a second disk with a second driver, the store, and a reader that goes round for ever: five files of all three kinds, one with a hole, read into shared memory at places that are no multiple of anything; an empty one; a link, which is told and not followed; a directory of 100 names; six paths that lead out and are refused, four that are nobody's here; and one file of which the script spoiled a byte, whose beginning is good and whose rest is damaged. The log has a line for that, and one. The driver and then the store are ended while it reads. Afterwards no byte of the volume is another.
+
+**Owed:** what a read costs under KVM (§10.4). A caller that has a file open when the store is started again gets `Stale` and has to find it again; a client library that does so by itself comes with the first program that is no test.
