@@ -2604,15 +2604,20 @@ owed. The reset runs by itself from the service task, so `EBUSY` lasts
 for one recovery. The cleaner runs when the first queue is created after
 no client shader queue was live.
 
-**Turns between owners** (`rdna2_turn.c`, branch `rdna2-turns`, not built
-yet; `kenv hw.atrium_rdna2.turns=1` at attach, off by default; design note
-§9). Every owner may hold queues, and one owner's work is on the hardware at
+**Turns between owners** (`rdna2_turn.c`, `rdna2_switch.c`; `kenv
+hw.atrium_rdna2.turns=1` at attach, off by default; design note §9; the full set
+passed on the iGPU, kit next62, 2026-12-31). Every owner may hold queues, and one owner's work is on the hardware at
 a time, with the cleaner between owners.
 - While one owner has queues, submissions go straight to the ring, as before.
   While two or more have, one job runs at a time; the rest wait on their
   queue (`q->wait`) and the service task writes the next when a fence lands.
-  The graphics queue still has one owner at a time (`EUSERS` for another),
-  and its jobs take turns with compute.
+  Graphics clients get virtual queues on one kernel ring, which take turns the
+  same way and with compute (design note §9.8). With `turns` off the graphics
+  queue has one owner at a time (`EUSERS` for another).
+- Its cost when two accounts alternate, so with a clean at every job: 92.9 us a
+  job against 90.4 on main with turns for compute only, 2.8 % more (next62,
+  middle of 3 runs of 500 rounds). With `turns` off an owner's open, job and close
+  takes 1351 us against main's 1366.
 - `q->seq` is the last number *written*, so kill marks, dead ranges and stops
   never touch a job that waits. The hang clock starts when a job is written.
 - Round robin is by account (the uid); work through the client node, which
@@ -2630,9 +2635,9 @@ a time, with the cleaner between owners.
 - GDS, GWS and OA are closed to every client VMID (`rdna2_gds_close`, at
   attach and after every GPU reset). The cleaner does not wipe them, so if GDS
   is ever opened to clients, the cleaner must wipe it at each handover.
-- Two of the 15 compute slots are set aside: the cleaner keeps a queue of its
+- Two of the 12 compute slots are set aside: the cleaner keeps a queue of its
   own on pipe 3 queue 3, and only the client node (the compositor) may take
-  pipe 2 queue 3. So apps have 13 between them, and can't keep it out.
+  pipe 2 queue 3. So apps have 10 between them, and can't keep it out.
 - `turns` is refused, with a line in the log, with `excl=0`, `gfx_share=1` or
   copy queues on.
 - Sysctls: `turns`, and for root `turn_handovers`, `turn_us_last`,
