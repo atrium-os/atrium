@@ -119,9 +119,6 @@ impl<const K: usize, const V: usize> Kind<K, V> {
         let mut right = [0u64; DEEPEST];
         let mut held = 0usize;
         let mut at = root;
-        // The one by whose key the way down goes. Whatever is to the right
-        // of it is all behind the key.
-        let mut key = key;
         for _ in 0..columen_files::blocks::MOST_STEPS {
             let bad = self.wrong(at);
             let node = self.node(blocks, at)?;
@@ -131,9 +128,9 @@ impl<const K: usize, const V: usize> Kind<K, V> {
                 let next = index.map_or(0, |index| index.saturating_add(1));
                 let next = u32::try_from(next).map_err(|_| bad)?;
                 if next < node.count {
-                    let entry = node.entry(next).ok_or(bad)?;
-                    let goes_on = key.is_none_or(|key| entry.0 > *key);
-                    return goes_on.then_some(Some(entry)).ok_or(bad);
+                    // The search has seen that its key is greater, in
+                    // whatever order they are: so this goes on each time.
+                    return node.entry(next).map(Some).ok_or(bad);
                 }
             } else if node.count != 0 {
                 let index = index.map_or(0, |index| u32::try_from(index).unwrap_or(0));
@@ -151,7 +148,6 @@ impl<const K: usize, const V: usize> Kind<K, V> {
             };
             at = right.get(last).copied().ok_or(bad)?;
             held = last;
-            key = None;
         }
         Err(self.wrong(at))
     }

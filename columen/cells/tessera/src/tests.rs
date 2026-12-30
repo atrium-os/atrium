@@ -299,8 +299,8 @@ impl Rubble {
 }
 
 impl Disk for Rubble {
-    fn sectors(&self) -> u64 {
-        self.bytes.borrow().len() as u64 / 512
+    fn sectors(&mut self) -> Option<u64> {
+        Some(self.bytes.borrow().len() as u64 / 512)
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()
@@ -1326,6 +1326,44 @@ fn trees_that_go_in_circles_end() {
 }
 
 #[test]
+fn tables_in_no_order_end_too() {
+    let mut plan = Plan::new();
+    let mut inodes = Vec::new();
+    for n in 0..150u8 {
+        inodes.push(plan.file(0o644, "inline 0 0", &[n, 3]));
+        plan.pack(1);
+    }
+    // One that would lie before the first there is.
+    inodes.push(1);
+    let mut made = Made::new(&mut plan, &inodes, 1);
+    {
+        let (mut store, disk) = made.open();
+        let (all, wrong) = look(&mut store, &disk, 9);
+        assert_eq!((all.len(), wrong.len()), (151, 1));
+        let gone = Some("a name of an inode that is gone");
+        assert_eq!(what(Err::<(), _>(wrong[&b"1"[..]])), gone);
+    }
+    // Every table of packs backwards, in its nodes and in its leaves. What
+    // is then not found is said to be gone, without going round.
+    let bytes = made.disk.bytes.borrow().clone();
+    let is_packs = |block: &[u8]| block.starts_with(b"TBTR") && block[7] == 1;
+    let tables = bytes.chunks(BLOCK).enumerate();
+    for (number, _) in tables.filter(|(_, block)| is_packs(block)) {
+        made.change(number, |block| {
+            let size = if block[6] == 0 { 80 } else { 24 };
+            let count = usize::from(block[8]);
+            let entries: Vec<_> = block[64..].chunks(size).take(count).rev().collect();
+            let entries = entries.concat();
+            block[64..64 + entries.len()].copy_from_slice(&entries);
+        });
+    }
+    let (mut store, disk) = made.open();
+    let root = call(&mut store, Volume::root, &disk).unwrap();
+    let gone = call(&mut store, |store| store.child(&root, b"9"), &disk);
+    assert_eq!(what(gone), Some("a blob is gone"));
+}
+
+#[test]
 fn a_pack_lies_where_it_may() {
     let mut plan = Plan::new();
     let bytes = Random(9).bytes(3_000_000);
@@ -1380,6 +1418,34 @@ fn a_pack_lies_where_it_may() {
     assert_eq!(try_it(head, 8, version(0)), list);
     assert_eq!(try_it(head, 8, version(254)), list);
     assert_eq!(try_it(end, 8, version(1)), list);
+    // What nobody looks at but the checksum.
+    made.disk.bytes.borrow_mut()[head * BLOCK + 4090] ^= 1;
+    let (mut store, disk) = made.open();
+    assert_eq!(what(call(&mut store, Volume::root, &disk)), None);
+    let (_, wrong) = look(&mut store, &disk, 9);
+    assert_eq!(what(Err::<(), _>(wrong[&b""[..]])), list);
+}
+
+#[test]
+fn a_pack_for_a_group_is_nobodys_here() {
+    let mut plan = Plan::new();
+    let inode = plan.file(0o644, "inline 0 0", b"it");
+    let mut made = Made::new(&mut plan, &[inode], 1);
+    let is_packs = |block: &[u8]| block.starts_with(b"TBTR") && block[7] == 1;
+    let bytes = made.disk.bytes.borrow().clone();
+    let tables = bytes.chunks(BLOCK).enumerate();
+    for (number, _) in tables.filter(|(_, block)| is_packs(block)) {
+        made.change(number, |block| {
+            let count = usize::from(block[8]);
+            for entry in block[64..].chunks_mut(80).take(count) {
+                entry[16 + 60] |= 1 << 3;
+            }
+        });
+    }
+    let (mut store, disk) = made.open();
+    let (all, wrong) = look(&mut store, &disk, 9);
+    assert_eq!(all.len(), 1);
+    assert_eq!(what(Err::<(), _>(wrong[&b""[..]])), Some("a blob is gone"));
 }
 
 #[test]

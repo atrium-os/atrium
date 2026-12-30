@@ -18,8 +18,8 @@ const _: () = assert!(BLOCK == 8 * SECTOR);
 
 /// A disk, and memory that is shared with its driver.
 pub trait Disk {
-    /// How many sectors it has.
-    fn sectors(&self) -> u64;
+    /// How many sectors it has. Nothing if there is no disk now.
+    fn sectors(&mut self) -> Option<u64>;
     /// How many bytes the memory has: some blocks.
     fn room(&self) -> usize;
     /// Read so many sectors from this one on to the beginning of the
@@ -75,9 +75,13 @@ impl<'m, D: Disk> Blocks<'m, D> {
         }
     }
 
-    /// The disk.
-    pub const fn disk(&self) -> &D {
-        &self.disk
+    /// How many blocks the disk has.
+    ///
+    /// # Errors
+    /// [`Wrong::Failed`].
+    pub fn count(&mut self) -> Result<u64, Wrong> {
+        let sectors = self.disk.sectors().ok_or(Wrong::Failed)?;
+        Ok(sectors / SECTORS)
     }
 
     /// A call begins, which may cost no more than this.
@@ -110,7 +114,8 @@ impl<'m, D: Disk> Blocks<'m, D> {
     /// Have the disk read into the memory, if this call may.
     fn fetch(&mut self, first: u64, count: u64) -> Result<(), Wrong> {
         let end = first.checked_add(count);
-        if end.is_none_or(|end| end > self.disk.sectors()) {
+        let sectors = self.disk.sectors().ok_or(Wrong::Failed)?;
+        if end.is_none_or(|end| end > sectors) {
             return Err(damaged("a place beyond the disk", first));
         }
         if self.reads >= self.allowed.reads {

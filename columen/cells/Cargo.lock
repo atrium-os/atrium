@@ -170,9 +170,14 @@ dependencies = [
 name = "columen-tessera"
 version = "0.0.1"
 dependencies = [
+ "columen-abi",
  "columen-blake3",
+ "columen-disk",
  "columen-files",
+ "columen-log",
+ "columen-rt",
  "columen-sha256",
+ "columen-supervisor",
  "tessera-decode",
 ]
 

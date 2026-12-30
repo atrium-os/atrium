@@ -3,7 +3,7 @@
 
 use crate::packs::{blob, Hash, Roots};
 use crate::tree::INODES;
-use columen_files::blocks::{Blocks, Disk, BLOCK, SECTOR};
+use columen_files::blocks::{Blocks, Disk};
 use columen_files::calls::END;
 use columen_files::{damaged, Allowed, Facts, Kind, Run, Volume, Wrong};
 use core::ops::Range;
@@ -161,8 +161,7 @@ impl<'m, D: Disk> Tessera<'m, D> {
             }
         }
         let (_, at) = newest.ok_or(damaged("no Tessera volume", 0))?;
-        let sectors = self.blocks.disk().sectors();
-        let sectors = sectors.checked_div(u64::try_from(BLOCK / SECTOR).unwrap_or(8));
+        let sectors = self.blocks.count()?;
         let bytes = self.blocks.block(at)?;
         let bad = damaged("a superblock", at);
         let word = |at| u64_at(bytes, at).ok_or(bad);
@@ -182,7 +181,7 @@ impl<'m, D: Disk> Tessera<'m, D> {
             _ => return Err(bad),
         };
         // Nought would mean that nobody knows how long the disk is.
-        let sectors = sectors.filter(|sectors| *sectors != 0).ok_or(bad)?;
+        let sectors = Some(sectors).filter(|n| *n != 0).ok_or(bad)?;
         superblock_layout(bytes, sectors).map_err(|_| bad)?;
         let roots = Roots {
             packs: word(superblock_at::PACKS)?,

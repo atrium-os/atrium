@@ -143,7 +143,7 @@ struct Rubble {
     memory: RefCell<Vec<u8>>,
     /// Which reads there were.
     log: Vec<(u64, u64)>,
-    now: Cell<u64>,
+    now: std::rc::Rc<Cell<u64>>,
     /// Reads that fail.
     fails: u32,
 }
@@ -155,15 +155,15 @@ impl Rubble {
             bytes: (0..blocks * BLOCK).map(|_| random.next() as u8).collect(),
             memory: RefCell::new(vec![0; room]),
             log: Vec::new(),
-            now: Cell::new(0),
+            now: std::rc::Rc::default(),
             fails: 0,
         }
     }
 }
 
 impl Disk for &mut Rubble {
-    fn sectors(&self) -> u64 {
-        (self.bytes.len() / SECTOR) as u64
+    fn sectors(&mut self) -> Option<u64> {
+        Some((self.bytes.len() / SECTOR) as u64)
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()
@@ -283,6 +283,7 @@ fn bytes_of_a_disk_are_those_at_any_place() {
 #[test]
 fn a_call_costs_no_more_than_it_may() {
     let mut disk = Rubble::new(40, 4 * BLOCK);
+    let now = disk.now.clone();
     let mut held = [Held::NONE; 5];
     let mut blocks = Blocks::new(&mut disk, &mut held);
     assert_eq!(
@@ -308,9 +309,9 @@ fn a_call_costs_no_more_than_it_may() {
     assert_eq!(steps, MOST_STEPS);
     blocks.begins(three);
     assert!(blocks.block(0).is_ok());
-    blocks.disk().now.set(9);
+    now.set(9);
     assert!(blocks.block(0).is_ok());
-    blocks.disk().now.set(10);
+    now.set(10);
     assert_eq!(blocks.block(0), Err(Wrong::TooMuch));
     assert_eq!(blocks.bytes(0, &mut vec![0; 9000]), Err(Wrong::TooMuch));
 }

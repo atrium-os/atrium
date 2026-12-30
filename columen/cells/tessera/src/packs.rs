@@ -101,7 +101,7 @@ impl Pack {
         let mut list = self.start;
         for _ in 0..MOST_LISTS {
             let bad = damaged("a list of a pack's pieces", list);
-            if list == 0 || list >= roots.end {
+            if list >= roots.end {
                 return Err(bad);
             }
             let bytes = blocks.block(list)?;
@@ -166,11 +166,7 @@ impl Pack {
         let bad = damaged("a pack's head", self.start);
         let bytes = self.length.checked_mul(SIZE).ok_or(bad)?;
         let (head, _) = self.place(blocks, roots, 0)?;
-        let head = blocks.block(head)?;
-        if u64_at(head, off::PH_TOTAL_PACK_BYTES) != Some(bytes) {
-            return Err(bad);
-        }
-        geom_from_header(head, bytes).map_err(|_| bad)
+        geom_from_header(blocks.block(head)?, bytes).map_err(|_| bad)
     }
 
     /// Where in it the blob of this name is, and how long it is. Only what
@@ -200,12 +196,10 @@ impl Pack {
                     let from = u64_at(&entry, off::IE_DATA_OFFSET).ok_or(bad)?;
                     let length = u32_at(&entry, off::IE_DATA_SIZE).ok_or(bad)?;
                     let head = u64::try_from(BLOB_DESCRIPTOR_SIZE).map_err(|_| bad)?;
-                    let begin = from.checked_add(head).ok_or(bad)?;
-                    let end = begin.checked_add(u64::from(length)).ok_or(bad)?;
-                    let at = begin.checked_add(all.data_off).ok_or(bad)?;
-                    return (end <= all.data_len)
-                        .then_some(Some((at, length)))
-                        .ok_or(bad);
+                    let begin = from.checked_add(head);
+                    let at = begin.and_then(|begin| begin.checked_add(all.data_off));
+                    // Whatever is there has to have that hash.
+                    return Ok(Some((at.ok_or(bad)?, length)));
                 }
             }
         }
