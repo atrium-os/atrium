@@ -1033,6 +1033,9 @@ mod test {
     const EDU_STORM: u64 = 0xa0;
     /// How many interrupts the storm that is left to run out has.
     const STORM: u32 = 200_000;
+    /// What the device sends in the storm that has no end: like
+    /// [`EDU_VECTOR`] beyond the end of the group's table.
+    const STORM_VECTOR: u16 = 0xb6;
     /// How many calls are made for the storm to begin, at most.
     const STORM_LOOKS: u32 = 1 << 20;
     /// How many refused writes nobody answers for: more than the
@@ -1055,9 +1058,20 @@ mod test {
         /// The next slot with nothing in it, and the end of them.
         next: u32,
         end: u32,
-        /// Three pages of the program's addresses with nothing at
-        /// them: for configuration space, the registers, the buffer.
+        /// Five pages of the program's addresses with nothing at
+        /// them: for a device's configuration space, its registers
+        /// and the buffer, and the first two of another device.
         pages: u64,
+    }
+
+    /// A second device of the kind, in a group of its own, and what
+    /// hears of what the IOMMU refuses it.
+    struct Other {
+        device: u32,
+        bell: u32,
+        handler: u32,
+        number: u16,
+        registers: u64,
     }
 
     impl Driver {
@@ -1256,6 +1270,35 @@ mod test {
             }
         }
 
+        /// Nothing left that was noted for these, once whatever they
+        /// caused has stopped: each asks until its answer is nought
+        /// (the unit may interrupt again), and then answers for its
+        /// notification.
+        fn quiet(&self, who: &[(u32, u32, u32)]) -> Result<(), (u64, u64)> {
+            use columen_abi::refused::{LOST, SILENT};
+            for (device, ..) in who {
+                let mut looks = 0u32;
+                loop {
+                    match self.asks(*device)? {
+                        0 => break,
+                        word if word & !(LOST | SILENT) == 0 && looks < STORM_LOOKS => looks += 1,
+                        word => return Err((100, word)),
+                    }
+                }
+            }
+            for (_, bell, handler) in who {
+                let _ = self.kernel.wait_until(*bell, 0);
+                self.did(101, *handler, Method::IrqHandlerAck, &[])?;
+            }
+            Ok(())
+        }
+
+        /// What the unit refused the group since the last question.
+        fn asks(&self, device: u32) -> Result<u64, (u64, u64)> {
+            let (status, word) = self.kernel.asked(device, Method::DeviceRefused, &[]);
+            word.ok_or((99, status))
+        }
+
         /// Interrupts as fast as the device can send them, all of which
         /// the IOMMU refuses. Its log says each, and that is told to
         /// nobody; but the unit interrupts for it, and the kernel lets
@@ -1263,47 +1306,175 @@ mod test {
         /// then whoever hears a group is told that something may be
         /// missing. The question says that the unit cannot interrupt
         /// until some time has passed, and then there is nothing left.
+        ///
+        /// That holds for every group behind the unit (review finding
+        /// C-RF-5). The holder of the `other`, whose device behaves,
+        /// is told once as well, and while the storm lasts it finds by
+        /// asking what its own device was refused. When the storm is
+        /// over it is signalled again.
         fn stormed(
             &self,
             device: u32,
             (bell, handler): (u32, u32),
-            registers: u64,
+            (config_at, registers): (u64, u64),
+            other: Option<&Other>,
         ) -> Result<(), (u64, u64)> {
-            use columen_abi::refused::{LOST, SILENT};
+            use columen_abi::refused::{LOST, SILENT, WRITE};
             let storm = registers.wrapping_add(EDU_STORM);
             // No storm on a device that cannot make one.
             if read32(storm) == u32::MAX {
                 return Ok(());
             }
+            // The storms before this one had the unit refuse
+            // interrupts too: what is heard below is of this one.
+            let own = (device, bell, handler);
+            let all = [own, other.map_or(own, |o| (o.device, o.bell, o.handler))];
+            let who = all.get(..if other.is_some() { 2 } else { 1 });
+            let who = who.unwrap_or(&all);
+            self.quiet(who)?;
+            let (entry, off) = self.message_on(config_at, (0, STORM_VECTOR))?;
             write32(storm, u32::MAX);
-            let heard = self.kernel.wait(bell);
-            write32(storm, 0);
-            if heard != (0, 1) {
-                return Err((98, heard.0 << 8 | heard.1));
-            }
-            let asked = || self.kernel.asked(device, Method::DeviceRefused, &[]).1;
-            match asked() {
-                Some(LOST) => {}
-                Some(also) if also == LOST | SILENT => {}
-                other => return Err((99, other.unwrap_or(u64::MAX))),
-            }
-            let mut looks = 0u32;
-            loop {
-                match asked() {
-                    Some(0) => break,
-                    Some(word) if word & !(LOST | SILENT) == 0 && looks < STORM_LOOKS => {
-                        looks += 1;
-                    }
-                    other => return Err((100, other.unwrap_or(u64::MAX))),
+            for (device, bell, _) in who {
+                match self.kernel.wait(*bell) {
+                    (0, 1) => {}
+                    (status, bits) => return Err((98, status << 8 | bits)),
+                }
+                match self.asks(*device)? {
+                    word if word & !SILENT == LOST => {}
+                    word => return Err((102, word)),
                 }
             }
-            // It may have rung twice.
-            let _ = self.kernel.wait_until(bell, 0);
-            self.did(101, handler, Method::IrqHandlerAck, &[])?;
+            if let Some(other) = other {
+                self.refused_write(other)?;
+                let mut looks = 0u32;
+                let word = loop {
+                    let word = self.asks(other.device)?;
+                    if word & 0xffff_ffff != 0 {
+                        break word;
+                    }
+                    looks += 1;
+                    if looks == STORM_LOOKS {
+                        return Err((104, word));
+                    }
+                };
+                let from = WRITE | u64::from(other.number) << 32;
+                if word & 0xffff_ffff > 4 || word & !(0xffff_ffff | LOST | SILENT) != from {
+                    return Err((105, word));
+                }
+                let asked = Method::DeviceRefusedAddress;
+                match self.kernel.asked(other.device, asked, &[]) {
+                    (0, Some(address)) if address & !0xfff == REACHED_AT => {}
+                    (status, address) => return Err((106, address.unwrap_or(status))),
+                }
+                // Neither is told of a refused interrupt as of a
+                // refused access.
+                let word = self.asks(device)?;
+                if word & !(LOST | SILENT) != 0 {
+                    return Err((107, word));
+                }
+            }
+            // All of that was while the device still sent.
+            if read32(storm) == 0 {
+                return Err((108, 0));
+            }
+            write32(storm, 0);
+            write16(entry.wrapping_add(2), u16::from_le_bytes(off));
+            self.quiet(who)?;
             Line::new()
                 .text("device-refused storm-ended ok")
                 .say(self.kernel);
+            if let Some(other) = other {
+                // The unit may interrupt again: the next one is told.
+                self.refused_write(other)?;
+                self.told(other.device, (other.bell, other.handler), other.number)?;
+                Line::new()
+                    .text("device-refused heard-in-anothers-storm ok")
+                    .say(self.kernel);
+            }
             Ok(())
+        }
+
+        /// The other device writes to a page no domain gives it.
+        fn refused_write(&self, other: &Other) -> Result<(), (u64, u64)> {
+            if self.transfer(other.registers, EDU_BUFFER, REACHED_AT, true) {
+                Ok(())
+            } else {
+                Err((103, 0))
+            }
+        }
+
+        /// The other device's group issued, behind no domain, and
+        /// whoever hears of what it is refused.
+        fn other(
+            &mut self,
+            info: &Info<'_>,
+            (function, group): (Function, u16),
+            config_at: u64,
+            registers: u64,
+        ) -> Result<Option<Other>, (u64, u64)> {
+            self.open(info, function, config_at, registers)?;
+            let device = self.slot()?;
+            self.did(
+                109,
+                self.control,
+                Method::IommuControlIssueDevice,
+                &[u64::from(group), SlotAddr::root(device).raw()],
+            )?;
+            Ok(self.hears(device)?.map(|(bell, handler)| Other {
+                device,
+                bell,
+                handler,
+                number: function.number,
+                registers,
+            }))
+        }
+
+        /// The registers of a function mapped at `registers`, and the
+        /// function let to answer there and to start transfers. Its
+        /// configuration space is mapped at `config_at`. The command
+        /// register's low half before the transfers.
+        fn open(
+            &mut self,
+            info: &Info<'_>,
+            function: Function,
+            config_at: u64,
+            registers: u64,
+        ) -> Result<[u8; 4], (u64, u64)> {
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let write_access = u64::from(Access::Write.raw());
+            let [bus, low] = function.number.to_be_bytes();
+            let first = Identity::Pci {
+                segment: function.segment,
+                bus,
+                device: low >> 3,
+                function: low & 7,
+                bar: 0,
+            };
+            let Some(range) = info.entries::<Device>().find(|d| d.of == first) else {
+                return Err((5, 0));
+            };
+            let page = self.make(6, range.slot, ObjectType::Frame, 12)?;
+            self.did(
+                7,
+                page,
+                Method::FrameMap,
+                &[at(self.space), registers | write_access, NO_SLOT],
+            )?;
+            // The device answers at its registers: firmware need not
+            // have left that on for a device it drives nothing of.
+            let command = config_at.wrapping_add(4);
+            let was = read32(command).to_le_bytes();
+            write16(command, u16::from_le_bytes([was[0] | 0b010, was[1]]));
+            // The registers are the device's: it says what it is.
+            let says = read32(registers);
+            if says >> 24 != 1 || says & 0xff != 0xed {
+                return Err((34, u64::from(says)));
+            }
+            // And it may start transfers: the loader took that from
+            // it.
+            let was = read32(command).to_le_bytes();
+            write16(command, u16::from_le_bytes([was[0] | 0b110, was[1]]));
+            Ok(was)
         }
 
         /// The group stands behind nothing and its device goes on
@@ -1586,11 +1757,13 @@ mod test {
                 self.pages.wrapping_add(0x1000),
                 self.pages.wrapping_add(0x2000),
             );
+            let other_at = self.pages.wrapping_add(0x3000);
             // The functions come in the order of their numbers, and
             // so do the pieces of configuration space: pages are
             // taken from a piece's front until the function's own.
             let mut piece: Option<(Config, u64)> = None;
-            let mut found = None;
+            let mut found = [None; 2];
+            let mut place = config_at;
             for function in info.entries::<Function>() {
                 let Some(group) = function.group else {
                     continue;
@@ -1626,49 +1799,25 @@ mod test {
                     3,
                     page,
                     Method::FrameMap,
-                    &[at(self.space), config_at | write_access, NO_SLOT],
+                    &[at(self.space), place | write_access, NO_SLOT],
                 )?;
-                if read32(config_at) == EDU {
-                    found = Some((function, group));
+                if read32(place) == EDU {
+                    let [first, second] = &mut found;
+                    if first.is_none() {
+                        *first = Some((function, group));
+                        place = other_at;
+                        continue;
+                    }
+                    *second = Some((function, group));
                     break;
                 }
                 self.did(4, page, Method::FrameUnmap, &[])?;
             }
-            let Some((function, group)) = found else {
+            let [Some((function, group)), other] = found else {
                 return Ok(false);
             };
-            let [bus, low] = function.number.to_be_bytes();
-            let first = Identity::Pci {
-                segment: function.segment,
-                bus,
-                device: low >> 3,
-                function: low & 7,
-                bar: 0,
-            };
-            let Some(range) = info.entries::<Device>().find(|d| d.of == first) else {
-                return Err((5, 0));
-            };
-            let page = self.make(6, range.slot, ObjectType::Frame, 12)?;
-            self.did(
-                7,
-                page,
-                Method::FrameMap,
-                &[at(self.space), registers | write_access, NO_SLOT],
-            )?;
-            // The device answers at its registers: firmware need not
-            // have left that on for a device it drives nothing of.
+            let was = self.open(info, function, config_at, registers)?;
             let command = config_at.wrapping_add(4);
-            let was = read32(command).to_le_bytes();
-            write16(command, u16::from_le_bytes([was[0] | 0b010, was[1]]));
-            // The registers are the device's: it says what it is.
-            let says = read32(registers);
-            if says >> 24 != 1 || says & 0xff != 0xed {
-                return Err((34, u64::from(says)));
-            }
-            // And it may start transfers: the loader took that from
-            // it.
-            let was = read32(command).to_le_bytes();
-            write16(command, u16::from_le_bytes([was[0] | 0b110, was[1]]));
 
             let device = self.slot()?;
             let domain = self.slot()?;
@@ -1838,7 +1987,18 @@ mod test {
                 Err(failed) => return Err(failed),
             }
             if let Some(who) = hears {
-                self.stormed(device, who, registers)?;
+                let other = match other {
+                    Some(other) => {
+                        self.other(info, other, other_at, self.pages.wrapping_add(0x4000))?
+                    }
+                    None => None,
+                };
+                self.stormed(device, who, (config_at, registers), other.as_ref())?;
+                if let Some(other) = other {
+                    for slot in [other.handler, other.bell, other.device] {
+                        self.did(110, self.root, Method::CNodeDelete, &[u64::from(slot)])?;
+                    }
+                }
             }
             // The group away from the domain: nothing arrives.
             self.did(29, domain, Method::DmaDomainDetach, &[at(device)])?;
