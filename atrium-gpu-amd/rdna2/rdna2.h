@@ -365,6 +365,8 @@ struct rdna2_softc {
 	int			gfxoff_cg;	/* clock gating with it */
 	int			gfxoff_test;	/* RDNA2_GT_*, trial only */
 	bool			ibprobe_base;	/* a landed job's state was said */
+	int			ga_act, ga_at, ga_delay[2];	/* trial */
+	u_int			ga_n, ga_us[2];
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
 	 * answered DisallowGfxOff, and from just before AllowGfxOff is sent
@@ -643,7 +645,19 @@ void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 #define RDNA2_GT_PROBE		0x8	/* a graphics ring not read is probed */
 #define RDNA2_GT_SAFE		0x10	/* a graphics queue changes in RLC safe mode */
 #define RDNA2_GT_OFF_UNMAPPED	0x20	/* no gating while none is mapped */
-#define RDNA2_GT_CTX		0x40	/* the VMID's context again before a map */
+/* gfxoff_act: what is done before a graphics map (gfxoff_at 1) and before a
+ * graphics queue's first job (gfxoff_at 2), to split the cure of kit next62. */
+#define RDNA2_GA_WRITE		0x1	/* the hub contexts written again */
+#define RDNA2_GA_FLUSH		0x2	/* the TLBs flushed, as rdna2_vm_flush does */
+#define RDNA2_GA_L2		0x4	/* the GFX hub's L2 only */
+#define RDNA2_GA_DELAY		0x8	/* only gfxoff_act_d1 or d2 us of waiting */
+#define RDNA2_GA_READ		0x10	/* the contexts read, nothing written */
+#define RDNA2_GA_OTHERS		0x20	/* before the job: every VMID but its own */
+#define RDNA2_GA_RING		0x40	/* base and flush from the ring, every job */
+void	rdna2_ga_act(struct rdna2_softc *sc, u_int own);
+u_int	rdna2_ga_ring(struct rdna2_softc *sc, u_int vmid, uint32_t *p);
+#define RDNA2_GA_RING_DW	19
+uint64_t rdna2_vm_pd(struct rdna2_softc *sc, u_int v);
 #define RDNA2_GT_STEPS		4
 void	rdna2_gating_locked(struct rdna2_softc *sc, bool on);
 void	rdna2_hub_ctx_say(struct rdna2_softc *sc, u_int vmid, const char *when);

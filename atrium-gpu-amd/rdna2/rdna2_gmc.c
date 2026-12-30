@@ -26,6 +26,7 @@
  * one, rdna2_ih_drain is called to poll it. Either way it prints each entry.
  */
 #include "rdna2.h"
+#include "rdna2_gc.h"
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -472,6 +473,97 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 	}
 	mtx_unlock(&sc->inv_mtx);
 	return (err);
+}
+
+/*
+ * Trial (gfxoff_act): `own` 0 is before a graphics map, every VMID in use;
+ * else before the first job of a queue of VMID `own`. No log line: its time
+ * would be part of what is tried. hq_mtx held.
+ */
+void
+rdna2_ga_act(struct rdna2_softc *sc, u_int own)
+{
+	const int act = sc->ga_act, pt = own == 0 ? 0 : 1;
+	sbintime_t t0 = sbinuptime();
+	struct hub h;
+	u_int us, v;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (!sc->gfxoff_on || (sc->ga_at & (1 << pt)) == 0 ||
+	    (act & ~RDNA2_GA_RING) == 0)
+		return;
+	if ((act & RDNA2_GA_DELAY) != 0)
+		DELAY(sc->ga_delay[pt]);
+	for (v = 1; v < NUM_CTX; v++) {
+		if ((sc->vmids_used & (1u << v)) == 0 || (own != 0 &&
+		    (v == own) == ((act & RDNA2_GA_OTHERS) != 0)))
+			continue;
+		if ((act & RDNA2_GA_READ) != 0 && hub_open(sc, true, &h)) {
+			(void)hr(&h, h.g->ctx0_cntl + v);
+			(void)hr(&h, h.g->ctx0_base_lo + v *
+			    h.g->ctx_addr_distance);
+		}
+		if ((act & RDNA2_GA_WRITE) != 0)
+			rdna2_vm_again(sc, v);
+		if ((act & RDNA2_GA_FLUSH) != 0)
+			(void)rdna2_hub_flush_vmid(sc, v);
+		if ((act & RDNA2_GA_L2) != 0 && hub_open(sc, true, &h)) {
+			mtx_lock(&sc->inv_mtx);
+			hw(&h, h.g->inv_req + INV_ENG_GART * h.g->eng_distance,
+			    (1u << v) | INV_L2_PTES | INV_L2_PDE0 |
+			    INV_L2_PDE1 | INV_L2_PDE2);
+			for (us = 0; us < 100000 && (hr(&h, h.g->inv_ack +
+			    INV_ENG_GART * h.g->eng_distance) & (1u << v)) == 0;
+			    us++)
+				DELAY(1);
+			mtx_unlock(&sc->inv_mtx);
+			if (us == 100000)
+				device_printf(sc->dev, "ga: no ack\n");
+		}
+	}
+	sc->ga_n++;
+	us = (u_int)((sbinuptime() - t0) / SBT_1US);
+	sc->ga_us[pt] = MAX(sc->ga_us[pt], us);
+}
+
+/*
+ * Trial: gmc_v10_0_emit_flush_gpu_tlb and gfx_v10_0_ring_emit_vm_flush: the
+ * VMID's page table base and its flush, by the PFP, then the PFP waits for the
+ * ME. On an invalidation engine of the ring's own (17 is the CPU's).
+ */
+u_int
+rdna2_ga_ring(struct rdna2_softc *sc, u_int vmid, uint32_t *p)
+{
+	const uint64_t pd = rdna2_vm_pd(sc, vmid);
+	const u_int eng = 4;
+	struct hub h;
+	uint32_t r;
+	u_int n = 0, i;
+
+	if (!sc->gfxoff_on || (sc->ga_act & RDNA2_GA_RING) == 0 || pd == 0 ||
+	    !hub_open(sc, true, &h))
+		return (0);
+	r = (uint32_t)(h.base / 4);
+	for (i = 0; i < 2; i++) {
+		p[n++] = PACKET3(PACKET3_WRITE_DATA, 3);
+		p[n++] = 1u << 30 | WR_CONFIRM;		/* PFP, a register */
+		p[n++] = r + h.g->ctx0_base_lo + vmid * h.g->ctx_addr_distance +
+		    i;
+		p[n++] = 0;
+		p[n++] = (uint32_t)(pd >> (32 * i));
+	}
+	p[n++] = PACKET3(PACKET3_WAIT_REG_MEM, 5);
+	p[n++] = 3u | 1u << 6 | 1u << 8;	/* ==, write then wait, PFP */
+	p[n++] = r + h.g->inv_req + eng * h.g->eng_distance;
+	p[n++] = r + h.g->inv_ack + eng * h.g->eng_distance;
+	p[n++] = (1u << vmid) | INV_L2_PTES | INV_L2_PDE0 | INV_L2_PDE1 |
+	    INV_L2_PDE2 | INV_L1_PTES;
+	p[n++] = 1u << vmid;
+	p[n++] = 0x20;
+	p[n++] = PACKET3(0x42, 0);		/* PFP_SYNC_ME */
+	p[n++] = 0;
+	sc->ga_n++;
+	return (n);
 }
 
 /* Trial: what the GFX hub holds for a VMID, and any latched fault. */

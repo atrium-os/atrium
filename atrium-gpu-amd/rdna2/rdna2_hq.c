@@ -646,20 +646,9 @@ static int
 hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	int err, tries;
-	u_int v;
 
 	if (q->gfx) {
-		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_CTX) != 0) {
-			/* The queue gets its VMID after the map: all in use. */
-			for (v = 1; v < 16; v++)
-				if ((sc->vmids_used & (1u << v)) != 0) {
-					rdna2_vm_again(sc, v);
-					(void)rdna2_hub_flush_vmid(sc, v);
-				}
-			device_printf(sc->dev, "ctx: the hub contexts of VMIDs "
-			    "%#x written again before the map\n",
-			    sc->vmids_used);
-		}
+		rdna2_ga_act(sc, 0);
 		if (sc->gfxoff_on && (sc->gfxoff_test & RDNA2_GT_SAFE) != 0)
 			(void)rdna2_rlc_safe_mode(sc, true);
 		err = gq_program(sc, q);
@@ -2384,6 +2373,13 @@ rdna2_gq_ib_probe(struct rdna2_softc *sc, struct rdna2_hq *q)
 	    gc_r(sc, CP_STALLED_STAT1), gc_r(sc, 0x0f3c), gc_r(sc, GRBM_STATUS),
 	    gc_r(sc, CP_ME_HEADER_DUMP), gc_r(sc, CP_PFP_HEADER_DUMP), v, cfg,
 	    bases);
+	/* CP_CPF_STATUS, _BUSY_STAT, _STALLED_STAT1 (bit 9: the GFX UTCL1 waits for a
+	 * translation), _BUSY_STAT2, CP_STALLED_STAT2, CP_BUSY_STAT. */
+	device_printf(sc->dev, "ibprobe: %s: CPF status %#x busy %#x stalled "
+	    "%#x busy2 %#x; STALLED2 %#x CP_BUSY %#x\n",
+	    ok ? "baseline" : "stuck", gc_r(sc, 0x0e27), gc_r(sc, 0x0e28),
+	    gc_r(sc, 0x0e29), gc_r(sc, 0x0e33), gc_r(sc, 0x0f3e),
+	    gc_r(sc, 0x0f3f));
 	rdna2_hub_ctx_say(sc, 0, ok ? "baseline" : "stuck");
 	rdna2_hub_ctx_say(sc, v, ok ? "baseline" : "stuck");
 	if (ok) {

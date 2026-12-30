@@ -250,6 +250,14 @@ rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm)
 	return (rdna2_hub_flush_vmid(sc, vm->vmid));
 }
 
+/* Trial: what a VMID's page table base register holds; 0: not in use. */
+uint64_t
+rdna2_vm_pd(struct rdna2_softc *sc, u_int v)
+{
+	return (v != 0 && v < 16 && (sc->vmids_used & (1u << v)) != 0 ?
+	    page_pde(sc, sc->vmid_root[v]) : 0);
+}
+
 /* Trial: a VMID's hub context again, as rdna2_vm_restore writes it. */
 void
 rdna2_vm_again(struct rdna2_softc *sc, u_int v)
