@@ -4176,6 +4176,10 @@ with no weight do not move; twelve lists refused; a limp rig taken down in
 any order (its entity, a body, the physics or the world first) leaves no body and does not panic. In the yard the ball rolled over the ramp fells the walker,
 and the action button stands it up where it was.
 
+**The whole of M5.2, 2026-12-30.** `ludus-m1-check.sh` 33 of 33, `ludus-m2-check.sh` 36 of 36, and
+`ludus-launch` on a FreeBSD guest in the cloud (an emulated processor, software Vulkan): 15 of 15, the
+walker's fall played there too. Morphs have been drawn on the host only, and none of it on a real GPU.
+
 **Left out.** Getting up is a jump to the next pose: no fade from the pose on the floor. No muscles: a
 limp rig does not try to hold a pose. The entity's `Transform` stays where the figure fell; a game that
 wants it to walk on from there reads `Limp::body`. Parts are listed in the game's code, not in the level.

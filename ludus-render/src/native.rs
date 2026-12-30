@@ -247,7 +247,7 @@ pub struct NativeDevice {
     max_frame_bytes: usize,
     timestamp_info: Option<GpuTimestampInfo>,
     aot_index: HashMap<ShaderKey, SystemShaderId>,
-    compiled_cache: HashMap<ShaderKey, CompiledShader>,
+    compiled_cache: HashMap<ShaderKey, (u64, CompiledShader)>,
     aot_hits: u64,
     runtime_compiles: u64,
     buffers: HashMap<u32, LocalBuffer>,
@@ -975,7 +975,7 @@ impl NativeDevice {
     /// Compile via the broker door (`ASCC` magic -> `org.atrium.shader-compile`)
     /// so jailed `org.atrium.ludus.worker` needs neither `fork`/`exec` nor a local
     /// compiler binary and receives a broker-HMAC-attested `CompiledShader`.
-    fn compile_via_broker_door(sock_path: &Path, req_bytes: &[u8]) -> Result<CompiledShader> {
+    fn compile_via_broker_door(sock_path: &Path, req_bytes: &[u8]) -> Result<(u64, CompiledShader)> {
         let mut stream = UnixStream::connect(sock_path).map_err(|e| {
             Error::Device(format!(
                 "failed to connect broker door {} for shader compile: {e}",
@@ -1030,7 +1030,8 @@ impl NativeDevice {
         match decode_compile_response(&resp_bytes)
             .map_err(|e| Error::Device(format!("malformed broker shader-compile response: {e}")))?
         {
-            CompileResponse::Ok(cs) => Ok(*cs),
+            CompileResponse::Ok(cs) => Ok((0, *cs)),
+            CompileResponse::OkGen { key_gen, shader } => Ok((key_gen, *shader)),
             CompileResponse::Err(msg) => Err(Error::Device(format!("shader compile rejected: {msg}"))),
         }
     }
@@ -1042,7 +1043,7 @@ impl NativeDevice {
         mrt_remap: [u8; 4],
         spirv_words: &[u32],
         expected_spirv_sha256: [u8; 32],
-    ) -> Result<CompiledShader> {
+    ) -> Result<(u64, CompiledShader)> {
         let req = CompileRequest {
             target: self.shader_target,
             stage,
@@ -1062,7 +1063,7 @@ impl NativeDevice {
         let explicit_bin = self.compiler_bin.is_some()
             || env_path_or_alias(SHADER_COMPILE_BIN_ENV, SHADER_COMPILE_BIN_ALIAS_ENV).is_some();
 
-        let compiled = if let Some(sock) = self.socket_path.as_deref().filter(|_| {
+        let (key_gen, compiled) = if let Some(sock) = self.socket_path.as_deref().filter(|_| {
             !explicit_bin
                 && (cfg!(target_os = "freebsd")
                     || !discover_binary("atrium-shader-compile", "atrium-shader-compile")
@@ -1186,7 +1187,8 @@ impl NativeDevice {
             }
 
             match decoded {
-                Some(CompileResponse::Ok(cs)) => *cs,
+                Some(CompileResponse::Ok(cs)) => (0u64, *cs),
+                Some(CompileResponse::OkGen { key_gen, shader }) => (key_gen, *shader),
                 Some(CompileResponse::Err(msg)) => {
                     return Err(Error::Device(format!("shader compile rejected: {msg}")));
                 }
@@ -1224,7 +1226,7 @@ impl NativeDevice {
         }
 
         self.runtime_compiles = self.runtime_compiles.saturating_add(1);
-        Ok(compiled)
+        Ok((key_gen, compiled))
     }
 
     fn resolve_stage(
@@ -1241,23 +1243,33 @@ impl NativeDevice {
             self.aot_hits = self.aot_hits.saturating_add(1);
             return Ok(ShaderRef::SystemAot(sid));
         }
-        if let Some(cached) = self.compiled_cache.get(&key) {
-            return Ok(ShaderRef::Compiled(Box::new(cached.clone())));
+        let wrap = |key_gen: u64, shader: CompiledShader| -> ShaderRef {
+            if key_gen != 0 {
+                ShaderRef::CompiledGen {
+                    key_gen,
+                    shader: Box::new(shader),
+                }
+            } else {
+                ShaderRef::Compiled(Box::new(shader))
+            }
+        };
+        if let Some((key_gen, cached)) = self.compiled_cache.get(&key) {
+            return Ok(wrap(*key_gen, cached.clone()));
         }
         if spirv_words.is_empty() {
             return Err(Error::Device(
                 "missing SPIR-V bytes for non-AOT shader".into(),
             ));
         }
-        let compiled = self.compile_stage_oneshot(
+        let (key_gen, compiled) = self.compile_stage_oneshot(
             stage,
             vertex_attrs,
             mrt_remap,
             spirv_words,
             spirv_sha256,
         )?;
-        self.compiled_cache.insert(key, compiled.clone());
-        Ok(ShaderRef::Compiled(Box::new(compiled)))
+        self.compiled_cache.insert(key, (key_gen, compiled.clone()));
+        Ok(wrap(key_gen, compiled))
     }
 
     fn ensure_wire_pipeline(&mut self, local_id: u32, kept: Kept) -> Result<u32> {

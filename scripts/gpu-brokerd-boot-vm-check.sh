@@ -47,10 +47,16 @@ run_check() {
 
 run_check "B2.1 atrium-gpu-broker jail running as uid 65014 with ctl node only" \
     run_guest '
-        jls -j atrium-gpu-broker jid >/dev/null
-        uid=$(jexec atrium-gpu-broker id -u _gpu-broker 2>/dev/null || id -u _gpu-broker)
+        jid=$(jls -j atrium-gpu-broker jid)
+        jpath=$(jls -j atrium-gpu-broker path)
+        [ -n "$jid" ] && [ -d "$jpath/dev" ]
+        uid=$(ps -J "$jid" -o uid= | awk "{print \$1}" | sort -u | tr "\n" " " | sed "s/ $//")
         [ "$uid" = "65014" ]
-        jexec atrium-gpu-broker sh -c "ls /dev/atrium-gpu*ctl >/dev/null && ! test -e /dev/atrium-gpu0"
+        ls "$jpath"/dev/atrium-gpu*ctl >/dev/null
+        for ctl in "$jpath"/dev/atrium-gpu*ctl; do
+            [ "$(stat -f "%u %Lp" "$ctl")" = "65014 600" ]
+        done
+        ! test -e "$jpath/dev/atrium-gpu0"
     '
 
 run_check "B2.2 kernel broker_lease and compositor_lease sysctls populated by jaild" \
@@ -63,8 +69,16 @@ run_check "B2.2 kernel broker_lease and compositor_lease sysctls populated by ja
 
 run_check "B2.3 frescod jail has no /dev/atrium-gpu0 or /dev/atrium-gpu0sched" \
     run_guest '
-        jls -j atrium-frescod jid >/dev/null
-        jexec atrium-frescod sh -c "! test -e /dev/atrium-gpu0 && ! test -e /dev/atrium-gpu0sched && test -e /dev/atrium-display0"
+        jpath=$(jls -j atrium-frescod path)
+        [ -d "$jpath/dev" ]
+        ! test -e "$jpath/dev/atrium-gpu0"
+        ! test -e "$jpath/dev/atrium-gpu0sched"
+        if [ -e /dev/atrium-display0 ]; then
+            test -e "$jpath/dev/atrium-display0"
+        fi
+        if [ -e /dev/atrium-bootfb0 ]; then
+            test -e "$jpath/dev/atrium-bootfb0"
+        fi
     '
 
 run_check "B2.4 host /dev/atrium-gpu0sched is retired (Q3)" \

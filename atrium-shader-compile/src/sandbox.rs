@@ -59,6 +59,26 @@ pub fn enter_all() -> Result<Level, SandboxError> {
     platform_enter()
 }
 
+/// Returns `true` if `path` names a GPU device node (`/dev/atrium-gpu*`,
+/// jail-rooted `.../dev/atrium-gpu*`, `/dev/dri*`, `/dev/kfd*`, or a path
+/// containing `atrium-gpu<digit>` such as positive-control test fixtures).
+///
+/// Regular log files whose filename merely contains `"atrium-gpu-broker"`
+/// (such as `/var/log/atrium/atrium-gpu-broker.log` inherited as stderr from
+/// `atrium-gpu-brokerd`) are NOT GPU devices; every unexpected `S_IFCHR`
+/// descriptor is separately rejected by the `fstat` check regardless of path.
+fn is_forbidden_gpu_device_path(path: &str) -> bool {
+    if path.starts_with("/dev/atrium-gpu")
+        || path.contains("/dev/atrium-gpu")
+        || path.starts_with("/dev/dri")
+        || path.starts_with("/dev/kfd")
+    {
+        return true;
+    }
+    path.match_indices("atrium-gpu")
+        .any(|(idx, _)| path[idx + "atrium-gpu".len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// Verify that no `/dev/atrium-gpu*` or unexpected character-device descriptor is open.
 #[cfg(target_os = "linux")]
 pub fn assert_no_gpu_fds() -> Result<(), SandboxError> {
@@ -92,10 +112,7 @@ pub fn assert_no_gpu_fds() -> Result<(), SandboxError> {
         if target_str.ends_with("/fd") && target_str.starts_with("/proc/") {
             continue;
         }
-        if target_str.contains("atrium-gpu")
-            || target_str.starts_with("/dev/dri")
-            || target_str.starts_with("/dev/kfd")
-        {
+        if is_forbidden_gpu_device_path(&target_str) {
             return Err(SandboxError::GpuFdInherited {
                 fd,
                 detail: target_str,
@@ -164,10 +181,7 @@ pub fn assert_no_gpu_fds() -> Result<(), SandboxError> {
             };
             let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
             let path_str = String::from_utf8_lossy(&raw[..nul]);
-            if path_str.contains("atrium-gpu")
-                || path_str.starts_with("/dev/dri")
-                || path_str.starts_with("/dev/kfd")
-            {
+            if is_forbidden_gpu_device_path(&path_str) {
                 return Err(SandboxError::GpuFdInherited {
                     fd,
                     detail: path_str.into_owned(),
@@ -543,4 +557,23 @@ fn seccomp_deny_escape() -> Result<Level, SandboxError> {
 #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
 fn platform_enter() -> Result<Level, SandboxError> {
     Ok(Level::LimitsOnly)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_forbidden_gpu_device_path;
+
+    #[test]
+    fn broker_stderr_log_is_not_mistaken_for_gpu_device() {
+        assert!(!is_forbidden_gpu_device_path(
+            "/var/log/atrium/atrium-gpu-broker.log"
+        ));
+        assert!(is_forbidden_gpu_device_path("/dev/atrium-gpu0"));
+        assert!(is_forbidden_gpu_device_path("/dev/atrium-gpu0ctl"));
+        assert!(is_forbidden_gpu_device_path(
+            "/var/lib/atrium/jails/atrium-gpu-broker/dev/atrium-gpu0"
+        ));
+        assert!(is_forbidden_gpu_device_path("/dev/dri/renderD128"));
+        assert!(is_forbidden_gpu_device_path("/dev/kfd"));
+    }
 }
