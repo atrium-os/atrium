@@ -1100,6 +1100,11 @@ rdna2_attach(device_t dev)
 	    "jobs that should have zeroed GDS (attach, recovery) and failed");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "safe_timeouts", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    &sc->safe_timeouts, 0, priv_uint_sysctl, "IU",
+	    "RLC safe mode requests the RLC did not answer");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gds_word", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    gds_word_sysctl, "IU", "GDS's first word (root; for the tests)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),

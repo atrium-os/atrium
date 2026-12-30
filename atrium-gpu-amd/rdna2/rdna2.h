@@ -171,6 +171,7 @@ struct rdna2_softc {
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	u_int			safe_depth;	/* rdna2_rlc_safe_mode; hq_mtx */
+	u_int			safe_timeouts;	/* RLC safe mode: no answer */
 	u_int			safe_gen;	/* times a GPU reset zeroed it */
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
 	struct rdna2_hq		*hq_live[RDNA2_HQ_ALL];

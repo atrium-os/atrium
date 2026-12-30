@@ -535,8 +535,9 @@ gds_job_run(struct rdna2_softc *sc, struct clean_ib *ib, const char *what)
 	}
 	if (rdna2_trail != 0 && rdna2_slow_live)
 		device_printf(sc->dev, "gds: %s: %d; EOP_RPTR %#x EOP_WPTR %#x "
-		    "found, EOP_RPTR %#x once active\n", what, err,
-		    q->eop_was[0], q->eop_was[1], q->eop_made);
+		    "found, EOP_RPTR %#x once active; RLC_PG_CNTL %#x\n", what,
+		    err, q->eop_was[0], q->eop_was[1], q->eop_made,
+		    gc1_r(sc, RLC_PG_CNTL));
 	rdna2_hq_stop(sc, q);		/* no-op when it was not made */
 	rdna2_hq_free(q);
 	free(q, M_DEVBUF);

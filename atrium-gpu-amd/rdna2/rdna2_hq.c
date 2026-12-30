@@ -96,6 +96,9 @@ rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on)
 			return (0);
 		DELAY(1);
 	}
+	sc->safe_timeouts++;
+	device_printf(sc->dev, "rlc: safe mode %s: no answer in 100 ms\n",
+	    on ? "on" : "off");
 	return (ETIMEDOUT);
 }
 

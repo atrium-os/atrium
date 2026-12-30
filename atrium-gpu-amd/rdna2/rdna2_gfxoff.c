@@ -35,7 +35,6 @@
 #define PPSMC_RESULT_OK			1
 #define FEATURE_GFXOFF_BIT		49	/* smu_v13_0_5_pmfw.h */
 /* gc_10_3_0_offset.h / _sh_mask.h, segment 1. */
-#define RLC_PG_CNTL			0x4c43
 #define RLC_PG_CNTL_GFX_PG_ENABLE	0x00000001u
 #define RLC_PG_CNTL_SMU_HANDSHAKE_OFF	0x00800000u
 #define RLC_PG_DELAY_3			0x4c78

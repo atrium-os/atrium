@@ -42,6 +42,7 @@
 #define RELEASE_MEM_INT_CONFIRM	(2u << 24)	/* after the write lands */
 
 #define GRBM_CNTL		0x0da0
+#define RLC_PG_CNTL		0x4c43	/* segment 1 */
 #define GRBM_GFX_CNTL		0x0dc2
 #define GRBM_STATUS2		0x0da2
 #define GRBM_STATUS		0x0da4
