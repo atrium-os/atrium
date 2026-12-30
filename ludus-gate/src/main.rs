@@ -139,8 +139,9 @@ impl Screen {
         let usage = match key {
             "enter" => 0x28,
             "escape" => 0x29,
+            "space" => 0x2c,
             "up" => KEY_UP,
-            _ => return Err("the key enter, escape or up".into()),
+            _ => return Err("the key enter, escape, space or up".into()),
         };
         self.input(&[format!("KEY {usage} 1"), format!("KEY {usage} 0")])
     }

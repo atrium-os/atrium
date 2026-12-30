@@ -299,7 +299,7 @@ pub struct MorphClip {
     pub hash: [u8; 32],
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Index {
     pub environment: [f32; 3],
     pub camera: Option<Camera>,

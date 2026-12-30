@@ -322,7 +322,7 @@ def pieces(out):
 
     # Ground: the top is at the origin's height, the middle over it.
     for name, size, top, side in (
-        ("isle", (10, 2.4, 10), "grass", "earth"), ("isle-wide", (14, 2.4, 12), "grass", "earth"), ("isle-small", (8, 2.4, 8), "grass", "earth"),
+        ("isle", (10, 2.4, 10), "grass", "earth"), ("isle-wide", (14, 2.4, 12), "grass", "earth"), ("isle-small", (8, 2.4, 8), "grass", "earth"), ("bare", (8, 2.4, 8), "pale", "stone"),
         ("stone", (2, 2.4, 2), "pale", "stone"), ("ramp", (5, 0.6, 10.6), "pale", "stone"), ("plank", (4, 0.24, 1.3), "wood", "wood"),
         ("step", (3, 2.0, 0.7), "pale", "stone"),
     ):
@@ -355,6 +355,22 @@ def pieces(out):
         x, z, h = r * math.cos(a), r * math.sin(a), 0.16 + 0.05 * (i % 3)
         m.tube([((x, -0.02, z), 0.03, ((0, 1.0),)), ((x * 1.5, h, z * 1.5), 0, ((0, 1.0),))], "leaf", 5)
     piece("tuft", m)
+    # Reeds, thinner and higher than a tuft, some with a head.
+    m = Mesh()
+    for i in range(11):
+        a, r = i * 2.4, 0.08 + 0.05 * i
+        x, z, h = r * math.cos(a), r * math.sin(a), 0.8 + 0.13 * (i % 5)
+        m.tube([((x, -0.3, z), 0.022, ((0, 1.0),)), ((x * 1.2, h, z * 1.2), 0, ((0, 1.0),))], "leaf", 5)
+        if i % 3 == 0:
+            m.tube([((x * 1.2, h - 0.12, z * 1.2), 0.035, ((0, 1.0),)), ((x * 1.2, h + 0.1, z * 1.2), 0.035, ((0, 1.0),))], "wood", 6)
+    piece("reeds", m)
+    # A rotten plank, as large as a sound one and in five boards.
+    m = Mesh()
+    for i in range(5):
+        m.slab((0.72, 0.2, 1.3 - 0.12 * (i % 2)), "boots" if i % 2 else "belt", "boots", (-1.62 + 0.81 * i, -0.12 + 0.02 * (i % 3 - 1), 0.03 * (i % 3 - 1)), 0.03)
+    m.slab((4, 0.1, 0.16), "boots", "boots", (0, -0.19, 0.35), 0.01)
+    m.slab((4, 0.1, 0.16), "boots", "boots", (0, -0.19, -0.35), 0.01)
+    piece("rotten", m)
     # A lantern on its post: iron, with a cage the flame sits in 1.62 up.
     m = Mesh()
     held = ((0, 1.0),)

@@ -23,6 +23,8 @@ const MAX_NAME: usize = 64;
 pub struct Live {
     /// Its project's folder in `work`.
     pub project: String,
+    /// The one of its levels it plays, by name, as [`crate::level`] has it.
+    pub level: String,
     /// The version of the open `level.toml` it was last given values from.
     pub read: Option<u64>,
     /// Is the picture showing it?
@@ -46,9 +48,9 @@ fn value(level: &ludus_level::Value) -> Value {
 impl Live {
     /// A game of `project` that told of itself; `None` for one that says
     /// more than a game can.
-    pub fn new(project: &str, values: Vec<(String, Value)>, things: Vec<String>) -> Option<Self> {
+    pub fn new(project: &str, level: String, values: Vec<(String, Value)>, things: Vec<String>) -> Option<Self> {
         let long = |name: &String| name.len() > MAX_NAME;
-        if values.len() > MAX_VALUES || things.len() > MAX_THINGS || things.iter().any(long) || values.iter().any(|(name, _)| long(name)) {
+        if long(&level) || values.len() > MAX_VALUES || things.len() > MAX_THINGS || things.iter().any(long) || values.iter().any(|(name, _)| long(name)) {
             return None;
         }
         let mut before: BTreeMap<String, u32> = BTreeMap::new();
@@ -62,7 +64,7 @@ impl Live {
             .collect();
         // A Run of the workspace's own folder calls it a dot.
         let project = if project == "." { "" } else { project.trim_matches('/') };
-        Some(Self { project: project.into(), read: None, follows: false, given: values.into_iter().collect(), things })
+        Some(Self { project: project.into(), level, read: None, follows: false, given: values.into_iter().collect(), things })
     }
 
     /// The values `level` has otherwise than the game, which counts them as
@@ -106,7 +108,7 @@ mod tests {
 
     #[test]
     fn a_game_is_given_what_changed_and_each_change_once() {
-        let mut live = Live::new("game", vec![("push".into(), Value::Number(2.0)), ("title".into(), Value::Text("a".into()))], vec![]).unwrap();
+        let mut live = Live::new("game", String::new(), vec![("push".into(), Value::Number(2.0)), ("title".into(), Value::Text("a".into()))], vec![]).unwrap();
         assert_eq!(live.give(&level("push = 2\ntitle = \"a\"")), []);
         assert_eq!(live.give(&level("push = 3\ntitle = \"a\"")), [("push".to_string(), Value::Number(3.0))]);
         assert_eq!(live.give(&level("push = 3\ntitle = \"a\"")), []);
@@ -117,7 +119,7 @@ mod tests {
 
     #[test]
     fn a_value_the_game_kept_its_own_for_is_not_given_again_and_any_other_is() {
-        let mut live = Live::new("game", vec![("push".into(), Value::Number(2.0))], vec![]).unwrap();
+        let mut live = Live::new("game", String::new(), vec![("push".into(), Value::Number(2.0))], vec![]).unwrap();
         let text = [("push".to_string(), Value::Text("a".into()))];
         let number = |x| [("push".to_string(), Value::Number(x))];
         assert_eq!(live.give(&level("push = \"a\"")), text, "which it answers that it keeps 2");
@@ -129,7 +131,7 @@ mod tests {
 
     #[test]
     fn what_a_game_tells_is_checked() {
-        let live = Live::new("game", vec![], vec!["ball".into(), "crate".into(), "crate".into()]).unwrap();
+        let live = Live::new("game", String::new(), vec![], vec!["ball".into(), "crate".into(), "crate".into()]).unwrap();
         let place = |thing, at, turn| Place { thing, at, turn, size: [1.0; 3] };
         let good = [0.0, 0.0, 0.0, 1.0];
         let told = [
@@ -142,8 +144,8 @@ mod tests {
         ];
         let places = live.places(&told);
         assert_eq!(places.iter().map(|(which, at)| (which.clone(), at.translation.x)).collect::<Vec<_>>(), [(("crate".into(), 1), 1.0), (("crate".into(), 0), 4.0)]);
-        assert_eq!((live.project.as_str(), Live::new(".", vec![], vec![]).unwrap().project.as_str()), ("game", ""));
-        assert!(Live::new("game", vec![], vec!["x".repeat(MAX_NAME + 1)]).is_none());
-        assert!(Live::new("game", vec![(String::new(), Value::Flag(true)); MAX_VALUES + 1], vec![]).is_none());
+        assert_eq!((live.project.as_str(), Live::new(".", String::new(), vec![], vec![]).unwrap().project.as_str()), ("game", ""));
+        assert!(Live::new("game", String::new(), vec![], vec!["x".repeat(MAX_NAME + 1)]).is_none());
+        assert!(Live::new("game", String::new(), vec![(String::new(), Value::Flag(true)); MAX_VALUES + 1], vec![]).is_none());
     }
 }

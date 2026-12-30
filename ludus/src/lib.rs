@@ -18,6 +18,7 @@
 
 pub mod anim;
 pub mod host;
+pub mod levels;
 pub mod live;
 pub mod menu;
 pub mod play;
@@ -41,6 +42,7 @@ use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy, Virtual};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
+pub use levels::Levels;
 pub use limb::Stance;
 pub use limp::{Bend, Limp, Part, Ragdoll};
 pub use level::{finish_of, Lamps, Level, Shine, Textures};
@@ -64,7 +66,7 @@ pub mod prelude {
     pub use crate::menu::Controls;
     pub use crate::play::Headline;
     pub use crate::sound::Sounds;
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Shine, Simulate, Spray, Stance, Values, View, Walker};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Levels, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Shine, Simulate, Spray, Stance, Values, View, Walker};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -671,6 +673,7 @@ impl Game {
         }
         app.init_resource::<Input>();
         app.init_resource::<play::Headline>();
+        app.init_resource::<Levels>();
         app.init_resource::<menu::Controls>();
         app.init_resource::<sound::Sounds>();
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());

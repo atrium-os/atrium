@@ -403,7 +403,7 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
 | M7 | A small complete game (§9.47): Lamplighter, a walking figure on a made level, with sound, a clock and a goal | A test plays it from its first lantern to its gate with the player's own buttons; its level opens in the editor; it runs in its jail on a guest |
 | M8 | Around the play (§9.49): a title page, a pause, volume and keys of the player's choosing, for any game | Tests drive the menu with keys, a pad and a mouse; choices are kept; in a guest Lamplighter is begun, paused and ended from its menu |
-| M9 | More of Lamplighter: text and menus over the scene (§9.50), then levels one after another, changed while the game runs | In a guest the title page and the pause stand over the scene at its full size; a play goes from the first level to the last in one window |
+| M9 | More of Lamplighter: text and menus over the scene (§9.50), then levels one after another, changed while the game runs (§9.51) | In a guest the title page and the pause stand over the scene at its full size; a play goes from one level to the next in one window, without a black frame or a click |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -4333,6 +4333,52 @@ hole. `Settings`, `Menu` and `Headline` are what they were, so no game changes.
 
 **Costs.** The compositor blends the window over the scene in every frame the scene draws, and a scene
 under a window is never put on the screen without the compositor. Neither is measured on a real GPU.
+
+### 9.51 M9, step 2: levels one after another
+
+**In a project.** `level.toml` is the first level. Further ones are `levels/NAME.toml`, played in the
+order of their names (`2-marsh`, `3-mountain`): 1 to 32 of a-z, 0-9 and `-`, at most 31 of them. Each is a
+level as before and names its files from the project's folder. `cargo atrium` cooks them together, to
+`assets/level` and `assets/level/more/NAME`; if one is refused, none is replaced. A level's value `title` is
+what the player reads; without it, "Level" and its number.
+
+**In a game.** `play` calls the game's rules for each level it opens, so rules that make a level this game
+need no change. The resource `Levels` says which is open and asks for another: `go(n)`, `after()`,
+`carry(…)` for what the next one is given (a score, what the player holds). A game with a menu has
+"Levels" in it as soon as the player has come to a second one; which they came to and where they were last
+is kept in the saves. Every level's index is read when the game starts, so a bundle with a broken one says
+so then.
+
+**The change.** The game goes on as it is while the next level gets ready beside it: a scene worker of its
+own over a limend connection of its own, its models, its rules, its first 30 frames. Its scene is bound
+right below the last one's place in the order and is uncovered when its first picture has settled; then the
+last level is let go and its worker ends. No frame is black, and the window, the keys and the sound device
+stay. For that moment two workers hold a scene each, so a game's two largest neighbours must fit its memory
+together. Nothing held is taken along: a key counts in the next level once it is pressed anew. If the next
+level does not open, the game ends with the reason, as it does when its first one does not.
+
+**The editor.** Artifex's Level view shows one level of the project; the arrows beside its name go to the
+one before and after. Its text, its picture, undo and Save are that level's file. A running game tells which
+level it plays (`Tell::Game { level }`), and the picture follows it, and gives it values, only while that is
+the one on show. A game started by an editor has every level in its menu.
+
+**Lamplighter** has three. The marsh is crossed on rotten planks: one that is trodden on holds 0.8 s, sinks,
+and is back after 2.5 s (values `holds`, `gone`); whoever goes under there gets up on firm ground, never on
+a plank. The mountain, by moonlight, has the boulders on a longer slope and planks high over the water.
+Where the boulders come is the value `lane` instead of being worked out from two pieces of the first level.
+Home, the jump goes on to the next island, and from the last back to the first. Each island keeps its own
+best time.
+
+**Checks** (`ludus-m2-check.sh`). The pilot plays all three to the gate, in 40, 35 and 43 seconds of game
+time; a plank gives way under who stands on it and comes back; `Levels`, the menu and what it keeps, cooking
+all or none, and the editor on a further level have tests of their own. In the guest gate
+(`ludus-near-the-gate.py` sets the first level's lamplighter and lanterns before its gate) the up arrow
+comes home and the jump goes on: the next level has another worker and the last one's is gone, the picture
+is another, and the figure walks there while the up arrow is held, though the last scene had been pressed
+and had the keys when it went.
+
+**Left out.** No picture between two levels but the last one's own; a game that wants one draws it as text.
+Artifex starts a game at its first level and not at the one on show, and makes no new level file by itself.
 
 ## 10. Where it will not work
 

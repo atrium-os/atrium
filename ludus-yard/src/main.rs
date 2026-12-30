@@ -399,6 +399,7 @@ fn run() -> Result<(), String> {
                     assets: Some(&bundle.join("assets")),
                     extent: window.scene(),
                     under: false,
+                    z: 0,
                     scene_limit: 64 << 20,
                 },
             )

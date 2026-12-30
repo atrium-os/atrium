@@ -532,7 +532,7 @@ mod through_limend {
         let geometry = store.put(&cube);
         let granted = ludus::system::scene(
             &mut parent,
-            &ludus::system::Ask { window: GAME_WINDOW, assets: Some(&store.0), extent: EXTENT, scene_limit: usize::MAX, under: true },
+            &ludus::system::Ask { window: GAME_WINDOW, assets: Some(&store.0), extent: EXTENT, scene_limit: usize::MAX, under: true, z: 0 },
         )
         .unwrap();
         assert!(!granted.adapter.is_empty());

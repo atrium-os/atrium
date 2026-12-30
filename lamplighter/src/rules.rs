@@ -1,7 +1,8 @@
 //! The rules. A lantern is lit by going near it; the gate opens when all
 //! are; behind it the lamplighter is home. The water and a boulder fell
 //! them, and they stand up where they were when they lit the last lantern.
-//! The clock runs from the first step they take.
+//! The clock runs from the first step they take. A rotten plank gives way
+//! under them and comes up again. Home, they may go on to the next island.
 
 use ludus::prelude::*;
 use ludus::save::Saves;
@@ -21,6 +22,13 @@ const DEPTH: f32 = 2.7;
 /// The longest time that is kept as the best, in steps: a day.
 const LONGEST: u32 = 24 * 3600 * 60;
 const BEST: &str = "best";
+/// A rotten plank: half of what it covers to its sides, in metres, how fast
+/// it sinks, in metres a second squared, how deep, and how long it takes to
+/// come up again.
+const PLANK: [f32; 2] = [2.1, 0.75];
+const SINKS: f32 = 5.0;
+const SUNK: f32 = 4.0;
+const RISES: f32 = 0.8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
@@ -42,6 +50,37 @@ struct Lantern {
     lit: bool,
 }
 
+/// A plank that does not bear long.
+struct Plank {
+    entity: Entity,
+    body: Body,
+    home: Transform,
+    /// Steps since somebody trod on it; none if nobody did since it was up.
+    trodden: Option<u32>,
+}
+
+impl Plank {
+    fn under(&self, feet: Vec3) -> bool {
+        let off = self.home.rotation.inverse() * (feet - self.home.translation);
+        off.x.abs() < PLANK[0] && off.z.abs() < PLANK[1] && off.y.abs() < 0.3
+    }
+
+    /// How far below its place it is, and whether it is through with that.
+    fn below(&self, holds: f32, gone: f32) -> (f32, bool) {
+        let Some(steps) = self.trodden else { return (0.0, false) };
+        let t = steps as f32 / ludus::TICK_RATE as f32 - holds;
+        let up = t - gone;
+        if t <= 0.0 {
+            // It trembles before it goes.
+            (0.02 * (t * 70.0).sin().abs(), false)
+        } else if up <= 0.0 {
+            ((SINKS / 2.0 * t * t).min(SUNK), false)
+        } else {
+            (SUNK * (1.0 - up / RISES).max(0.0), up >= RISES)
+        }
+    }
+}
+
 /// How the game stands.
 #[derive(Resource)]
 pub struct Course {
@@ -61,6 +100,7 @@ pub struct Course {
     lit: usize,
     crates: Vec<(Body, Transform)>,
     boulders: Vec<(Body, Transform)>,
+    planks: Vec<Plank>,
     /// Which boulder comes next, and in how many steps.
     next: usize,
     due: u32,
@@ -74,6 +114,8 @@ pub struct Course {
     /// For how many steps still a jump asked for waits for the ground.
     leap: u32,
     saves: Option<Saves>,
+    /// The name this level's best time is kept under.
+    kept: String,
 }
 
 impl Course {
@@ -85,8 +127,8 @@ impl Course {
     }
 }
 
-/// Make the open level this game. The best time is read from `saves` and
-/// kept there; without it, it lasts as long as the game.
+/// Make the open level this game. Its best time is read from `saves` and
+/// kept there; without it, it lasts as long as the level.
 pub fn rules(game: &mut Game, saves: Option<Saves>) -> Result<(), String> {
     // A level without what the rules read is refused here.
     for value in ["walk", "jump", "deep", "hurts", "lies", "boulders", "reach"] {
@@ -137,10 +179,18 @@ pub fn rules(game: &mut Game, saves: Option<Saves>) -> Result<(), String> {
         Ok::<_, String>(found)
     };
     let (crates, boulders) = (loose("crate")?, loose("boulder")?);
-    let slope = match (game.named("isle-middle"), boulders.first()) {
-        (Some(isle), Some((_, top))) => [game.transform(isle).ok_or("the isle is nowhere")?.translation.z + 4.5, top.translation.z + 2.5],
-        _ => [f32::NEG_INFINITY; 2],
-    };
+    let slope = if boulders.is_empty() { [0.0; 2] } else { game.values().numbers::<2>("lane")?.map(|z| z as f32) };
+    let mut planks = Vec::new();
+    while let Some(entity) = game.named(&format!("rotten-{}", planks.len() + 1)) {
+        let body = *game.app.world().get::<Body>(entity).ok_or("a rotten plank is no body")?;
+        let home = game.transform(entity).ok_or("a rotten plank is nowhere")?;
+        planks.push(Plank { entity, body, home, trodden: None });
+    }
+    if !planks.is_empty() {
+        for value in ["holds", "gone"] {
+            game.values().number(value)?;
+        }
+    }
     let bars = game.named("bars").ok_or("the level has no gate")?;
     let bars_at = game.transform(bars).ok_or("the gate is nowhere")?.translation;
     let bars_body = *game.app.world().get::<Body>(bars).ok_or("the gate's bars are no body")?;
@@ -148,18 +198,22 @@ pub fn rules(game: &mut Game, saves: Option<Saves>) -> Result<(), String> {
         return Err("the level has no view".into());
     }
     let made = Made::new(lanterns.len()).ok_or("a sound of the game is none")?;
+    let kept = match game.app.world().resource::<Levels>().name() {
+        "" => BEST.to_owned(),
+        name => format!("{BEST}-{name}"),
+    };
     let best = saves.as_ref().and_then(|saves| {
-        let kept = saves.read(BEST).map_err(|e| eprintln!("lamplighter: the best time: {e}")).ok()??;
+        let kept = saves.read(&kept).map_err(|e| eprintln!("lamplighter: the best time: {e}")).ok()??;
         let ticks = u32::from_le_bytes(kept.try_into().ok()?);
         (1..=LONGEST).contains(&ticks).then_some(ticks)
     });
 
     game.app.insert_resource(made);
     game.app.insert_resource(Course {
-        state: State::Waits, ticks: 0, best, falls: 0, figure, start, back: start, mark: false, lanterns, lit: 0, crates, boulders,
-        next: 0, due: 0, slope, bars: (bars, bars_body, bars_at), open: 0.0, again: false, jumped: false, leap: 0, saves,
+        state: State::Waits, ticks: 0, best, falls: 0, figure, start, back: start, mark: false, lanterns, lit: 0, crates, boulders, planks,
+        next: 0, due: 0, slope, bars: (bars, bars_body, bars_at), open: 0.0, again: false, jumped: false, leap: 0, saves, kept,
     });
-    game.app.add_systems(FixedUpdate, (again, steer, boulders_come, lanterns_light, fall_and_stand, gate).chain().in_set(Simulate::Control));
+    game.app.add_systems(FixedUpdate, (again, steer, boulders_come, planks_give_way, lanterns_light, fall_and_stand, gate).chain().in_set(Simulate::Control));
     game.app.add_systems(FixedUpdate, (look, flames, say).chain().after(Simulate::Settle));
     Ok(())
 }
@@ -190,6 +244,9 @@ fn again(
     for (body, at) in course.crates.iter().chain(&course.boulders) {
         physics.put(*body, at);
     }
+    for plank in &mut course.planks {
+        plank.trodden = None;
+    }
     commands.entity(course.figure).remove::<Limp>();
     if let Ok(mut walker) = walkers.get_mut(course.figure) {
         walker.stand(&mut physics, course.start);
@@ -203,12 +260,18 @@ fn steer(
     made: Res<Made>,
     mut sounds: ResMut<Sounds>,
     mut course: ResMut<Course>,
+    mut levels: ResMut<Levels>,
     mut walkers: Query<(&mut Walker, &mut Animator)>,
 ) -> Result {
     let Ok((mut walker, mut moves)) = walkers.get_mut(course.figure) else { return Ok(()) };
     let leaps = input.held(Button::ACTION);
     let was = std::mem::replace(&mut course.jumped, leaps);
     let pressed = leaps && !was;
+    // From the last island on to the first again.
+    if pressed && matches!(course.state, State::Home(_)) && levels.count() > 1 {
+        let next = levels.after().unwrap_or(0);
+        levels.go(next);
+    }
     let may = matches!(course.state, State::Waits | State::Plays);
     let way = if may { input.way() } else { Vec2::ZERO };
     if course.state == State::Waits && (way != Vec2::ZERO || pressed) {
@@ -253,6 +316,46 @@ fn boulders_come(values: Res<Values>, mut course: ResMut<Course>, mut physics: R
     Ok(())
 }
 
+/// A rotten plank that is trodden on holds a moment, sinks, and is back
+/// after a while.
+fn planks_give_way(
+    values: Res<Values>,
+    made: Res<Made>,
+    mut sounds: ResMut<Sounds>,
+    mut course: ResMut<Course>,
+    mut physics: ResMut<Physics>,
+    walkers: Query<&Walker>,
+    mut places: Query<&mut Transform>,
+) -> Result {
+    let course = &mut *course;
+    if course.planks.is_empty() {
+        return Ok(());
+    }
+    let (holds, gone) = (values.number("holds")?.clamp(0.0, 60.0) as f32, values.number("gone")?.clamp(0.0, 60.0) as f32);
+    let feet = walkers.get(course.figure).ok().filter(|walker| walker.grounded()).map(Walker::feet);
+    for plank in &mut course.planks {
+        plank.trodden = match plank.trodden {
+            Some(steps) => Some(steps + 1),
+            None if feet.is_some_and(|feet| plank.under(feet)) => {
+                sounds.play(&made.creak, 0.6);
+                Some(0)
+            }
+            None => None,
+        };
+        let (below, through) = plank.below(holds, gone);
+        if through {
+            plank.trodden = None;
+        }
+        let Ok(mut at) = places.get_mut(plank.entity) else { continue };
+        let now = plank.home.translation - Vec3::Y * below;
+        if at.translation != now {
+            at.translation = now;
+            physics.place(plank.body, now);
+        }
+    }
+    Ok(())
+}
+
 fn lanterns_light(
     values: Res<Values>,
     made: Res<Made>,
@@ -277,7 +380,8 @@ fn lanterns_light(
             course.mark = true;
         }
     }
-    if course.mark && walker.grounded() {
+    // Not on what will not be there when they stand up.
+    if course.mark && walker.grounded() && !course.planks.iter().any(|plank| plank.under(feet)) {
         (course.back, course.mark) = (feet, false);
     }
     if course.open == 0.0 && course.lit == course.lanterns.len() {
@@ -358,7 +462,7 @@ fn gate(
         sounds.play(&made.home, 0.9);
         if best {
             course.best = Some(course.ticks);
-            if let Some(Err(e)) = course.saves.as_ref().map(|saves| saves.write(BEST, &course.ticks.to_le_bytes())) {
+            if let Some(Err(e)) = course.saves.as_ref().map(|saves| saves.write(&course.kept, &course.ticks.to_le_bytes())) {
                 eprintln!("lamplighter: the best time is not kept: {e}");
             }
         }
@@ -412,15 +516,22 @@ fn clock(ticks: u32) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
-fn say(course: Res<Course>, controls: Res<Controls>, mut line: ResMut<Headline>) {
+fn say(course: Res<Course>, controls: Res<Controls>, levels: Res<Levels>, mut line: ResMut<Headline>) {
     let (jump, again) = (controls.key(Button::ACTION), controls.key(Button::AGAIN));
     let best = course.best.map_or(String::new(), |best| format!("   best {}", clock(best)));
     let now = match course.state {
         State::Waits => format!("Light the {} lanterns and go home through the gate. {jump} jumps.{best}", course.lanterns.len()),
         State::Plays | State::Lies(_) if course.lit == course.lanterns.len() => format!("The gate is open   {}{best}", clock(course.ticks)),
         State::Plays | State::Lies(_) => format!("Lanterns {} of {}   {}{best}", course.lit, course.lanterns.len(), clock(course.ticks)),
-        State::Home(true) => format!("Home in {}, the best yet. {again} starts again.", clock(course.ticks)),
-        State::Home(false) => format!("Home in {}. {again} starts again.{best}", clock(course.ticks)),
+        State::Home(new) => {
+            let on = match levels.after() {
+                Some(next) => format!(" {jump} goes on: {}.", levels.title_of(next)),
+                None if levels.count() > 1 => format!(" That was the last island. {jump} goes back to the first."),
+                None => String::new(),
+            };
+            let (yet, best) = if new { (", the best yet", "") } else { ("", best.as_str()) };
+            format!("Home in {}{yet}.{on} {again} starts again.{best}", clock(course.ticks))
+        }
     };
     if line.0 != now {
         line.0 = now;

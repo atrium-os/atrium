@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 41
+gate_begin ludus-m2 43
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -47,6 +47,13 @@ done
 # How the scene lies in the game's window is the compositor's and limend's.
 for crate in fresco-scene-server limen; do
     (cd "$root/$crate" && cargo test --locked under 2>&1) >>"$log" || {
+        grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
+        gate_abort "$crate tests failed"
+    }
+done
+# Several levels in a project are cargo-atrium's to cook and Artifex's to show.
+for crate in sdk/cargo-atrium artifex/app; do
+    (cd "$root/$crate" && cargo test --locked level 2>&1) >>"$log" || {
         grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
         gate_abort "$crate tests failed"
     }
@@ -197,6 +204,18 @@ ran "Lamplighter opens in the editor, is played from its first lantern to its ga
     the_water_costs_time_and_leads_back_to_the_last_lantern
     their_steps_are_heard
     a_best_time_that_is_none_is_not_believed"
+ran "its marsh and its mountain are played from the first lantern to the gate, and a rotten plank gives way and is back" "
+    the_marsh_is_crossed_on_planks_that_give_way
+    the_mountain_is_climbed_under_the_boulders
+    a_rotten_plank_holds_a_moment_sinks_and_is_back"
+ran "a game's levels cook all or none, come in the order of their names, are chosen in its menu, and each opens in the editor" "
+    a_level_in_a_folder_of_its_own_names_its_files_from_another
+    further_levels_are_cooked_with_the_first_all_or_none
+    levels_are_in_the_order_of_their_names_and_a_broken_one_is_said_at_once
+    levels_the_player_came_to_can_be_gone_back_to_in_the_next_play_too
+    a_level_the_player_chose_is_waited_for_and_begins_with_nothing_held
+    further_levels_are_found_by_their_names_and_gone_through_in_order
+    a_further_level_is_opened_changed_in_its_own_file_and_followed_while_it_is_played"
 ran "a spray run by the game is its emitter set by hand, and the yard's fountain costs one emitter a step" "
     a_spray_run_by_the_game_is_the_emitter_of_that_age_and_costs_only_its_numbers
     the_fountain_sprays_from_its_basin_and_costs_one_emitter_a_step"

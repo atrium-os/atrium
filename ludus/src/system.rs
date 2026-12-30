@@ -48,6 +48,8 @@ pub struct Ask<'a> {
     /// The scene goes right below the window and shows where that is
     /// transparent, so that the game can draw over it; else right above.
     pub under: bool,
+    /// Which of several scenes in one window is over which: the higher.
+    pub z: u8,
 }
 
 fn limen_err(e: limen::client::Error) -> io::Error {
@@ -74,7 +76,7 @@ fn line(mut wire: &UnixStream) -> io::Result<String> {
 
 /// Ask limend, over `parent`, for a scene in the game's window.
 pub fn scene(parent: &mut Parent, ask: &Ask<'_>) -> io::Result<Granted> {
-    let embed = if ask.under { parent.request_scene_under(ask.window, 0) } else { parent.request_scene(ask.window, 0) };
+    let embed = if ask.under { parent.request_scene_under(ask.window, ask.z) } else { parent.request_scene(ask.window, ask.z) };
     let embed = embed.map_err(limen_err)?;
     let until = Instant::now() + START;
     let wire = loop {

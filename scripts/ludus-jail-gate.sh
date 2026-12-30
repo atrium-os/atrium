@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 12 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 16 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1360,6 +1360,65 @@ POLICY
             waited=$((waited + 1))
         done
         check "with Lamplighter gone, its worker went too" 0 "$(pgrep -x 'ludus-worker|lamplighter' 2>/dev/null | wc -l | tr -d ' ')"
+
+        # Its first level with everything before the gate (§9.51): the up
+        # arrow alone comes home, and the jump goes on to the next level.
+        if [ -d "$games/lamplighter/assets/level" ] && [ -d lamplighter-near/level ]; then
+            rm -rf "$games/lamplighter/assets/level"
+            cp -R lamplighter-near/level "$games/lamplighter/assets/level"
+            chown -R "$(stat -f %u:%g "$games")" "$games/lamplighter/assets/level"
+        fi
+        person workspace run games lamplighter >>"$output/lamplighter-run.txt" 2>&1 || true
+        waited=0
+        while ! { pgrep -x lamplighter && pgrep -x ludus-worker; } >/dev/null 2>&1 && [ "$waited" -lt 90 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        sleep 30
+        at_screen --press enter
+        sleep 10
+        at_screen --push lamplighterhome
+        at_screen --keep lamplighterhome
+        # A press in the scene first: the scene that then has the keys is
+        # the one that goes, and the game must still have them after.
+        middle=$(awk -F '\t' '
+            $1 == "surface" { x[$2] = $5 + $7 / 2; y[$2] = $6 + $8 / 2 }
+            $1 == "embed" { parent = $3; embeds++ }
+            END { if (embeds == 1 && parent in x) printf "%d %d", x[parent], y[parent] }' "$output/run/geometry-lamplighterhome.tsv" 2>/dev/null || true)
+        check "the scene at home is pressed where it is" 1 "$(echo "$middle" | grep -c '^[0-9]* [0-9]*$')"
+        printf 'MOVE %s\nBTN 1 1\nBTN 1 0\n' "$middle" | nc -N -U "$display/inject.sock" || true
+        sleep 2
+        before=$(pgrep -x ludus-worker | sort | tr '\n' ' ')
+        at_screen --press space
+        # The next level has a worker of its own, and once it is on the
+        # screen the last one's ends.
+        waited=0
+        now=$before
+        while { [ "$now" = "$before" ] || [ "$(echo "$now" | wc -w | tr -d ' ')" != 1 ]; } && [ "$waited" -lt 90 ]; do
+            sleep 1
+            waited=$((waited + 1))
+            now=$(pgrep -x ludus-worker | sort | tr '\n' ' ')
+        done
+        echo "workers: $before then $now after $waited s" >>"$output/keep-lamplighter.txt"
+        check "the next level has a worker of its own, and the last level's went" "1 1 another" \
+            "$(echo "$before" | wc -w | tr -d ' ') $(echo "$now" | wc -w | tr -d ' ') $([ "$now" = "$before" ] && echo the same || echo another)"
+        sleep 10
+        at_screen --keep lamplighternext
+        at_screen --push lamplighternext
+        check "the screen was kept in both levels" "2 10" \
+            "$(ls "$output/run/screen-lamplighterhome.png" "$output/run/screen-lamplighternext.png" 2>/dev/null | wc -l | tr -d ' ') $(ls "$output"/run/pushed-lamplighternext-*.png 2>/dev/null | wc -l | tr -d ' ')"
+        at_screen --press escape
+        sleep 5
+        at_screen --keep lamplighterlevels
+        at_screen --press up
+        at_screen --press enter
+        waited=0
+        while pgrep -x 'ludus-worker|lamplighter' >/dev/null 2>&1 && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "Quit in the next level ends the game and its worker" 0 "$(pgrep -x 'ludus-worker|lamplighter' 2>/dev/null | wc -l | tr -d ' ')"
+        pkill -x 'ludus-worker|lamplighter' || true
         [ "$GATE_FAILS" = 0 ] || {
             tail -25 "$output/portcullisd-tests.txt" "$output/frescod-tests.txt"
             cat "$output/newgame-workspace.txt" "$output/newgame-run.txt" "$output/newgame-diff.txt" "$output/keep-newgame.txt" "$output/lamplighter-run.txt" "$output/keep-lamplighter.txt"

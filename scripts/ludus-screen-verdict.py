@@ -321,6 +321,33 @@ def menu():
     return None
 
 
+def levels():
+    run = Path(sys.argv[1])
+    window = window_of_the_scene(run / "geometry-lamplighternext.tsv")
+    x0, y0, w, h = window
+    home, after = (png(run / f"screen-lamplighter{name}.png") for name in ("home", "next"))
+    inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(after))) for x in range(max(x0, 0), min(x0 + w, len(after[0])))]
+    def other(now, then):
+        return sum(max(abs(a - b) for a, b in zip(now[y][x], then[y][x])) > 12 for x, y in inside) / max(len(inside), 1)
+    colours = len({after[y][x] for x, y in inside})
+    coats = [ball(screen, window)[0] for screen in (home, after)]
+    print(f"window {window}: {colours} colours, coats {coats} pixels, {other(after, home):.0%} of the picture is another than at home")
+    if colours < 200 or coats[1] < 60:
+        return "the next level is not on the screen with its figure"
+    if other(after, home) < 0.4:
+        return "the picture is still the last level's"
+    most = 0.0
+    for path in sorted(run.glob("pushed-lamplighternext-*.png")):
+        try:
+            most = max(most, other(png(path), after))
+        except (ValueError, zlib.error, struct.error) as e:
+            print(f"{path.name}: {e}")
+    print(f"at most {most:.0%} of the picture changed while the up arrow was held")
+    if most < 0.15:
+        return "the figure did not walk in the next level: the keys are not the game's any more"
+    return None
+
+
 def level():
     run = Path(sys.argv[1])
     if window_of_the_scene(run / "geometry-level.tsv") != (0, 0, 1280, 720):
@@ -409,7 +436,7 @@ def live():
 
 
 if __name__ == "__main__":
-    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "lamplighter": ("lamplighter", lamplighter), "menu": ("menu", menu), "level": ("level", level), "live": ("live", live)}.get(
+    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "lamplighter": ("lamplighter", lamplighter), "menu": ("menu", menu), "levels": ("levels", levels), "level": ("level", level), "live": ("live", live)}.get(
         "".join(sys.argv[2:3]), ("screen", main))
     try:
         why = judge()

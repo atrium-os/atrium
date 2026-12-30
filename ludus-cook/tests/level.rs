@@ -247,6 +247,19 @@ fn two_pieces_of_one_face_share_its_targets_and_clips() {
 }
 
 #[test]
+fn a_level_in_a_folder_of_its_own_names_its_files_from_another() {
+    let dir = Dir::new("beside");
+    fixture("make-yard.py", &dir.0.join("src"), &["--fountain", "--toon", "--lit"]);
+    let made = level(&dir, "level", include_str!("../fixtures/yard.toml")).unwrap().index;
+    let source = dir.0.join("levels/2-yard.toml");
+    std::fs::create_dir(dir.0.join("levels")).unwrap();
+    std::fs::write(&source, include_str!("../fixtures/yard.toml")).unwrap();
+    assert!(cook_level(&source, &dir.0.join("none"), &Options::default()).is_err());
+    let beside = Options { beside: Some(dir.0.join("src")), ..Options::default() };
+    assert_eq!(cook_level(&source, &dir.0.join("two"), &beside).unwrap().index, made);
+}
+
+#[test]
 fn a_level_that_asks_for_what_is_not_there_is_refused_by_name() {
     let dir = Dir::new("refused");
     fixture("make-yard.py", &dir.0.join("src"), &["--figure", "--toon"]);
