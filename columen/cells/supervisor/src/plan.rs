@@ -55,6 +55,9 @@ pub struct Serves {
     /// How long its clients wait for an answer at most, in
     /// milliseconds: they stand in its queue while it is started again.
     pub patience: u32,
+    /// Only one entry may call it: it does one thing at a time, and that
+    /// may take so long that another one is not to wait for it.
+    pub alone: bool,
 }
 
 /// A name a cell may call.
@@ -175,6 +178,8 @@ pub enum Wrong {
     Circle(usize),
     /// It is to receive, and has no memory for what that takes.
     Memory(usize),
+    /// It would call whoever serves one entry alone, which another does.
+    Alone(usize),
     /// Its clients would not wait for an answer.
     Patience(usize),
     /// No core has room for its time.
@@ -372,6 +377,14 @@ impl Plan {
             let Some(to) = server(self.entries, name) else {
                 return Err(Wrong::Nobody(n));
             };
+            let alone = matches!(&self.entries[to].serves, Some(serves) if serves.alone);
+            let mut other = 0;
+            while alone && other < n {
+                if self.leads[other] >> to & 1 == 1 {
+                    return Err(Wrong::Alone(n));
+                }
+                other += 1;
+            }
             self.servers[n][i] = to as u8;
             self.leads[n] |= 1 << to;
             i += 1;

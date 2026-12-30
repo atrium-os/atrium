@@ -277,6 +277,33 @@ pub(crate) unsafe fn read_register(address: usize) -> u32 {
     unsafe { core::ptr::with_exposed_provenance::<u32>(address).read_volatile() }
 }
 
+/// The two bytes at `address`, read once and as they are now.
+///
+/// # Safety
+/// As [`read_register`], with two bytes.
+pub(crate) unsafe fn read_short_register(address: usize) -> u16 {
+    // SAFETY: by the contract, as in `read_register`.
+    unsafe { core::ptr::with_exposed_provenance::<u16>(address).read_volatile() }
+}
+
+/// The byte at `address`, read once and as it is now.
+///
+/// # Safety
+/// As [`read_register`], with one byte.
+pub(crate) unsafe fn read_byte_register(address: usize) -> u8 {
+    // SAFETY: by the contract, as in `read_register`.
+    unsafe { core::ptr::with_exposed_provenance::<u8>(address).read_volatile() }
+}
+
+/// Write the byte at `address`, once and now.
+///
+/// # Safety
+/// As [`write_register`], with one byte.
+pub(crate) unsafe fn write_byte_register(address: usize, byte: u8) {
+    // SAFETY: by the contract.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(byte) }
+}
+
 /// Write the four bytes at `address`, once and now.
 ///
 /// # Safety

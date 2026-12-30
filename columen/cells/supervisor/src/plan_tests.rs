@@ -26,6 +26,7 @@ const fn serves(name: &'static str) -> Option<Serves> {
         name,
         takes: TAKES,
         patience: 500,
+        alone: false,
     })
 }
 
@@ -194,6 +195,32 @@ fn a_plan_with_a_fault_is_none() {
         ..SERVER
     };
     assert_eq!(wrong(vec![silent]), Some(Wrong::Patience(0)));
+}
+
+#[test]
+fn who_serves_one_alone_has_one_client() {
+    let alone = |alone| Entry {
+        serves: SERVER.serves.map(|s| Serves { alone, ..s }),
+        ..SERVER
+    };
+    // By two names of one entry it is still one.
+    let first = APP.uses[0];
+    let twice = Uses {
+        number: 77,
+        ..first
+    };
+    let uses = Box::leak(Box::new([first, twice]));
+    let app = Entry { uses, ..APP };
+    assert_eq!(wrong(vec![alone(true), app]), None);
+    assert_eq!(wrong(vec![app, alone(true)]), None);
+    let other = Entry {
+        name: "other",
+        ..APP
+    };
+    assert_eq!(wrong(vec![alone(false), app, other]), None);
+    let is = Some(Wrong::Alone(2));
+    assert_eq!(wrong(vec![alone(true), app, other]), is);
+    assert_eq!(wrong(vec![other, app, alone(true)]), Some(Wrong::Alone(1)));
 }
 
 #[test]

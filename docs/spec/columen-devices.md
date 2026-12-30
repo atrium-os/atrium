@@ -1,4 +1,4 @@
-# Columen's device manager, and the first drivers (design, 2026-12-29; steps 1 and 2 built, 2026-12-30)
+# Columen's device manager, and the first drivers (design, 2026-12-29; built, 2026-12-30)
 
 The cell that finds the machine's devices and hands each to one driver. It follows the system spec (§2 the table of cells, §8.6 configuration space) and the hardware layer's spec (§5e). Shankar chose it on 2026-12-30. What is built is in §11, where it is also said what came out differently from the design above it.
 
@@ -98,7 +98,7 @@ The log's note (§1) had a serial port as the first driver. The disk goes first 
    - A capability is only written if all of it lies below 0x100, and what was read of a function at boot is read and checked again before each write.
 3. `Interrupt`.
 4. Transfers (§14: without the memory manager).
-5. virtio block, with a note of its own.
+5. virtio block, with a note of its own: [columen-disk.md](columen-disk.md).
 
 ## 10. The review (2026-12-29)
 

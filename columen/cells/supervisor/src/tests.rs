@@ -451,6 +451,7 @@ fn plan() -> &'static Plan {
             name,
             takes: Taking::new(1, false, false, 1 << ObjectType::Frame.raw()).unwrap(),
             patience: 700,
+            alone: false,
         })
     };
     let shared = Time {

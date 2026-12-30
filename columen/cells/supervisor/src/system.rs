@@ -40,6 +40,7 @@ const ENTRIES: &[Entry] = &[
             name: "log",
             takes: NOTHING,
             patience: 20,
+            alone: false,
         }),
         uses: &[],
         again: true,

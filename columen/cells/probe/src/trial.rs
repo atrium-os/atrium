@@ -13,6 +13,8 @@ mod program {
     use columen_devices::calls::WROTE;
     use columen_devices::client::{Devices, No as NoDevice, Piece};
     use columen_devices::reach::{Buffer, Reach};
+    use columen_disk::client::{No as NoDisk, Sectors, Size};
+    use columen_disk::SECTOR_WORDS;
     use columen_log::calls::{Severity, MOST_TEXT};
     use columen_log::client::{No, Reads, Says};
     use columen_rt::arch::own::{counter, order, stop};
@@ -251,6 +253,38 @@ mod program {
                     (moves.pause)(150);
                 }
             }
+            BLOCKS => {
+                let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
+                let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
+                let blocks = Blocks {
+                    k,
+                    disk: Sectors(to(TO_DISK)?),
+                };
+                let to_read = Sectors(to(TO_DISK_TO_READ)?);
+                let for_nothing = Sectors(to(TO_DISK_FOR_NOTHING)?);
+                let (new, mut wrong) = match blocks.first(to_read, for_nothing) {
+                    Ok(new) => (new, 0),
+                    Err(wrong) => (false, wrong),
+                };
+                // Nothing is written to a disk that is not the one.
+                let (mut at, mut lost) = (0, 0u64);
+                loop {
+                    if wrong == 0 {
+                        match blocks.round() {
+                            Ok(epoch) => at = epoch,
+                            // The driver ended under way, or began again.
+                            Err(0) => lost = lost.saturating_add(1),
+                            Err(is) => wrong = is,
+                        }
+                    }
+                    if at != 0 || wrong != 0 {
+                        tell([at, lost, wrong, new.into()])?;
+                    }
+                    let pause = witness.patience.checked_div(100)?;
+                    let _ = ipc::recv(&k, nobody, reply, counter().saturating_add(pause));
+                }
+            }
             LOOKS => {
                 let devices = Devices(to(TO_DEVICES)?);
                 let device = devices.claim(&k, counter()).err();
@@ -265,6 +299,123 @@ mod program {
             _ => {}
         }
         None
+    }
+
+    /// Whoever uses the disk.
+    struct Blocks<'a, G: Gate> {
+        k: Kernel<'a, G>,
+        disk: Sectors,
+    }
+
+    /// Which of the two these sectors are, all of them: as the script made
+    /// them, or written.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Are {
+        Made,
+        Written,
+    }
+
+    /// The words of the sectors from `first` on.
+    fn sectors<const N: usize>(first: u64, are: Are) -> [u64; N] {
+        let each = u64::try_from(SECTOR_WORDS).unwrap_or(1);
+        let mut n = 0u64;
+        [(); N].map(|()| {
+            let sector = n.checked_div(each).unwrap_or(0).saturating_add(first);
+            let word = sector_word(sector, n.checked_rem(each).unwrap_or(0));
+            n = n.saturating_add(1);
+            if are == Are::Made {
+                word
+            } else {
+                !word
+            }
+        })
+    }
+
+    impl<G: Gate> Blocks<'_, G> {
+        /// Read `N` words from this sector on: the epoch, and which they
+        /// are.
+        fn read<const N: usize>(&self, first: u64) -> Result<(u64, Option<Are>), NoDisk> {
+            let mut into = [0; N];
+            let epoch = self.disk.read(&self.k, first, &mut into, counter())?;
+            let is = |are: &Are| into == sectors::<N>(first, *are);
+            Ok((epoch, [Are::Made, Are::Written].into_iter().find(is)))
+        }
+
+        /// What is only done once: whether the disk is the one, what it
+        /// refuses, and what is written once. Whether nobody had written
+        /// that before; or which of these was not so.
+        fn first(&self, to_read: Sectors, for_nothing: Sectors) -> Result<bool, u64> {
+            const LAST: u64 = SECTORS - 1;
+            const THREE: usize = 3 * SECTOR_WORDS;
+            let k = &self.k;
+            let is = |good: bool, n: u64| if good { Ok(()) } else { Err(n) };
+            // Before anything is written.
+            let size = self.disk.size(k, counter()).map_err(|_| 1u64)?;
+            is((size.sectors, size.read_only) == (SECTORS, false), 2)?;
+            for first in [0, 1, 1000, LAST - 3] {
+                let (_, are) = self.read::<THREE>(first).map_err(|_| 3u64)?;
+                is(are == Some(Are::Made), 4)?;
+            }
+            let (_, are) = self.read::<THREE>(WRITTEN).map_err(|_| 5u64)?;
+            let (_, last) = self.read::<SECTOR_WORDS>(LAST).map_err(|_| 6u64)?;
+            is(are.is_some() && last == are, 7)?;
+            // Beyond its end, and without the right.
+            let refused = Err(NoDisk::Refused);
+            let mut two = [0; 2 * SECTOR_WORDS];
+            for first in [LAST, SECTORS, u64::MAX] {
+                let read = self.disk.read(k, first, &mut two, counter());
+                let write = self.disk.write(k, first, &two, counter());
+                is((read, write) == (refused, refused), 8)?;
+            }
+            let write = to_read.write(k, 1, &two, counter());
+            let flush = to_read.flush(k, counter());
+            is((write, flush) == (refused, refused), 9)?;
+            is(to_read.read(k, 1, &mut two, counter()).is_ok(), 10)?;
+            is(two == sectors(1, Are::Made), 11)?;
+            let read = for_nothing.read(k, 1, &mut two, counter());
+            let write = for_nothing.write(k, 1, &two, counter());
+            is((read, write) == (refused, refused), 12)?;
+            let size: Result<Size, NoDisk> = for_nothing.size(k, counter());
+            is(size == Err(NoDisk::Refused), 13)?;
+
+            let three: [u64; THREE] = sectors(WRITTEN, Are::Written);
+            let wrote = self.disk.write(k, WRITTEN, &three, counter());
+            let one: [u64; SECTOR_WORDS] = sectors(LAST, Are::Written);
+            let last = self.disk.write(k, LAST, &one, counter());
+            is(wrote.is_ok() && last == wrote, 14)?;
+            is(self.disk.flush(k, counter()) == wrote, 15)?;
+            Ok(are == Some(Are::Made))
+        }
+
+        /// Write the sector of this epoch, and read that and what was
+        /// written before. The epoch; or nought if the driver was another
+        /// one in between, or else what was not so.
+        fn round(&self) -> Result<u64, u64> {
+            const THREE: usize = 3 * SECTOR_WORDS;
+            let k = &self.k;
+            let gone = |no: NoDisk| -> u64 {
+                if let NoDisk::Call(_) = no {
+                    0
+                } else {
+                    16
+                }
+            };
+            let epoch = self.disk.size(k, counter()).map_err(gone)?.epoch;
+            let mine = EPOCHS.saturating_add(epoch);
+            if epoch == 0 || epoch > 100 {
+                return Err(17);
+            }
+            let one: [u64; SECTOR_WORDS] = sectors(mine, Are::Written);
+            let wrote = self.disk.write(k, mine, &one, counter()).map_err(gone)?;
+            let flushed = self.disk.flush(k, counter()).map_err(gone)?;
+            let (at, is) = self.read::<SECTOR_WORDS>(mine).map_err(gone)?;
+            let (then, all) = self.read::<THREE>(WRITTEN).map_err(gone)?;
+            if [wrote, flushed, at, then] != [epoch; 4] {
+                return Err(0);
+            }
+            let good = (is, all) == (Some(Are::Written), Some(Are::Written));
+            good.then_some(epoch).ok_or(18)
+        }
     }
 
     /// Have the device for lessons compute something. The answer: what it

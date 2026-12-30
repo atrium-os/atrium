@@ -378,6 +378,22 @@ impl Mapped {
         Some(unsafe { arch::read_register(at) })
     }
 
+    /// As [`Mapped::read32`], with two bytes.
+    #[must_use]
+    pub fn read16(&self, offset: usize) -> Option<u16> {
+        let at = self.inside(offset, 2)?;
+        // SAFETY: as in `read32`.
+        Some(unsafe { arch::read_short_register(at) })
+    }
+
+    /// As [`Mapped::read32`], with one byte.
+    #[must_use]
+    pub fn read8(&self, offset: usize) -> Option<u8> {
+        let at = self.inside(offset, 1)?;
+        // SAFETY: as in `read32`.
+        Some(unsafe { arch::read_byte_register(at) })
+    }
+
     /// Write four bytes at `offset`. Nothing beyond the end, or if it is
     /// no multiple of four. The frame has to have been mapped to be
     /// written.
@@ -394,6 +410,14 @@ impl Mapped {
         let at = self.inside(offset, 2)?;
         // SAFETY: as in `write32`.
         unsafe { arch::write_short_register(at, word) };
+        Some(())
+    }
+
+    /// As [`Mapped::write32`], with one byte.
+    pub fn write8(&self, offset: usize, byte: u8) -> Option<()> {
+        let at = self.inside(offset, 1)?;
+        // SAFETY: as in `write32`.
+        unsafe { arch::write_byte_register(at, byte) };
         Some(())
     }
 
