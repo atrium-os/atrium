@@ -50,8 +50,10 @@ use serde::{Deserialize, Serialize};
 
 mod set;
 mod surface;
+mod whole;
 pub use set::{set, Of};
 pub use surface::{Surface, Surfaces, SURFACES};
+pub use whole::{add, copy, free_name, remove, New};
 
 /// The format this crate reads.
 pub const FORMAT: u32 = 1;

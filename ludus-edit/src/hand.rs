@@ -70,6 +70,11 @@ impl Ray {
         Self { from: view.origin, way: (view.rotation * Vec3::new(x * up * view.aspect, y * up, -1.0)).normalize() }
     }
 
+    /// The point `far` metres along it.
+    pub fn at(&self, far: f32) -> Vec3 {
+        self.from + self.way * far
+    }
+
     /// How far along `axis`, of length one, from `origin` the line comes
     /// nearest to this one; nothing where they run side by side.
     fn along(&self, origin: Vec3, axis: Vec3) -> Option<f32> {
@@ -125,6 +130,8 @@ pub enum Grip {
     Round(usize),
     /// The one that sizes every way.
     Every,
+    /// None: the thing itself, by the point it was pressed at.
+    Itself,
 }
 
 /// A thing's handles as they stand for an eye.
@@ -191,7 +198,7 @@ impl Hand {
         for (grip, way, from) in &self.arrows {
             let paint = match grip {
                 Grip::Along(i) | Grip::Round(i) => PAINTS.get(*i).copied().unwrap_or(Paint::All),
-                Grip::Every => Paint::All,
+                Grip::Every | Grip::Itself => Paint::All,
             };
             let (u, v) = sides(*way);
             let (shaft, tip) = (self.long * (1.0 - TIP), self.long * TIP);
@@ -240,7 +247,7 @@ impl Hand {
 }
 
 /// `x` to the nearest step, and to no more places than are worth writing.
-fn stepped(x: f32, step: f32) -> f32 {
+pub(crate) fn stepped(x: f32, step: f32) -> f32 {
     // Divided by whole numbers, a decimal comes out as it is written.
     let whole = (1.0 / f64::from(step)).round().max(1.0);
     let steps = if step > 1.0 { (f64::from(x / step)).round() * f64::from(step) } else { (f64::from(x) * whole).round() / whole };
@@ -283,6 +290,12 @@ impl Pull {
         Some(Self { grip, tool: hand.tool, way, was, from })
     }
 
+    /// Take the thing itself at the point `at` of it: it slides level with
+    /// the ground, and that point stays under the pointer.
+    pub fn over(was: Placing, at: Vec3) -> Self {
+        Self { grip: Grip::Itself, tool: Tool::Move, way: Vec3::Y, was, from: at }
+    }
+
     /// Where a drag to `ray` puts the thing, snapped or, if `free`, as the
     /// pointer has it. Nothing where the pointer says nothing.
     pub fn to(&self, ray: &Ray, free: bool) -> Option<Placing> {
@@ -310,6 +323,17 @@ impl Pull {
                 let by = ray.along(centre, self.way)? - self.from.x;
                 let at = to.at.get_mut(i)?;
                 *at = stepped(*at + by, if free { 0.001 } else { SNAP_METRES });
+            }
+            (Tool::Move, Grip::Itself) => {
+                let by = ray.across(self.from, self.way)?;
+                let step = if free { 0.001 } else { SNAP_METRES };
+                let [x, _, z] = &mut to.at;
+                for (at, by) in [(x, by.x), (z, by.z)] {
+                    // Off the steps it stays so, the way it is not dragged.
+                    if by.abs() >= step / 2.0 {
+                        *at = stepped(*at + by, step);
+                    }
+                }
             }
             (Tool::Size, grip) => {
                 let far = self.from.x;
@@ -379,6 +403,24 @@ mod tests {
         let off = Placing { at: [3.1, 0.5, -1.0], ..REST };
         let from = Vec3::from(off.at) + Vec3::X;
         assert_eq!(drag(Tool::Move, off, from, from + Vec3::X * 0.2, false).1.at, [3.25, 0.5, -1.0]);
+    }
+
+    #[test]
+    fn a_thing_dragged_itself_slides_level_and_the_point_it_was_taken_by_stays_under_the_pointer() {
+        let off = Placing { at: [3.1, 0.6, -1.1], ..REST };
+        let (view, taken) = (view(), Vec3::new(3.4, 1.1, -0.9));
+        let to = |by: Vec3, free| {
+            let pixel = shown(&view, SIZE, taken + by).unwrap();
+            Pull::over(off, taken).to(&Ray::through(&view, SIZE, pixel), free).unwrap().at
+        };
+        let free = to(Vec3::new(1.37, 0.0, -0.61), true);
+        assert!((free[0] - 4.47).abs() < 0.002 && free[1] == 0.6 && (free[2] + 1.71).abs() < 0.002, "{free:?}");
+        assert_eq!(to(Vec3::new(1.37, 0.0, -0.61), false), [4.5, 0.6, -1.75]);
+        // Dragged along x alone, it keeps its z though that is off the steps.
+        assert_eq!(to(Vec3::new(-0.9, 0.0, 0.05), false), [2.25, 0.6, -1.1]);
+        // Over the horizon the pointer says nothing.
+        let up = Ray::through(&view, SIZE, Vec2::new(480.0, -900.0));
+        assert_eq!(Pull::over(off, taken).to(&up, true), None);
     }
 
     #[test]
