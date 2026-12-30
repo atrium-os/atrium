@@ -4444,6 +4444,10 @@ things more: the line that says a level isn't saved stood above the lists and mo
 placed, so the next press met another row (it is at the foot now); and a new level's file and folder were
 not the workspace's group's to write, so another tool of the same person could not change them.
 
+Checked 2026-12-30: the host gate 46 of 46 (`ludus-m2-check.sh`) at cbdbc2f0a, and a guest in the cloud (an
+emulated processor, no real GPU) 68 and 19 of 19 at f5bcbf8c5. The renderer is unchanged, so
+`ludus-m1-check.sh` was not run again.
+
 **Left out.** The panel changes the leading thing alone. A piece is not dragged out of the list into the
 picture. Levels are not renamed, moved in their order or removed in Artifex: that is done to their files.
 
