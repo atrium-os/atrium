@@ -1057,7 +1057,9 @@ queue its window (`cq_parked`), and BO pages wait with those parked for a GL2 fl
 (`gl2_parked_pages`). The first two are bounded by the VMIDs and the window slots;
 past `RDNA2_GL2_PARKED_MAX` pages no new BO is given out. Before, the tables and the
 window went back at once and the BO pages once their VM was idle, while the hub could
-still hold translations of them. Only root's inject 0x1 is known to make a flush fail.
+still hold translations of them. Only root is known to make a flush fail: inject 0x1, or
+sysctl `flush_fail`, which `si_leftover flushpark` uses to check all this. At detach
+kept tables go back once bus mastering is off (`rdna2_cp_free`).
 
 ### GFXOFF (2026-12-25)
 

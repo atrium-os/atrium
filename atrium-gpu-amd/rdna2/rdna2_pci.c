@@ -701,6 +701,27 @@ priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/* flush_fail (root): 1, the next flush of a client's VMID times out. */
+static int
+flush_fail_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (v != 1)
+		return (EINVAL);
+	mtx_lock(&sc->inv_mtx);
+	sc->inject |= RDNA2_INJECT_HUB_WEDGE;
+	mtx_unlock(&sc->inv_mtx);
+	return (0);
+}
+
 static int
 priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -1236,6 +1257,11 @@ rdna2_attach(device_t dev)
 	    "priv_canary", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
 	    priv_canary_sysctl, "IU", "a dummy register no client IB may "
 	    "write (root may)");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_fail", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    flush_fail_sysctl, "IU", "test: 1, the next client TLB flush times "
+	    "out, and a GPU reset follows");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,

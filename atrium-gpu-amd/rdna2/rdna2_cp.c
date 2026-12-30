@@ -367,7 +367,8 @@ vmt_teardown(struct rdna2_softc *sc, bool free_pages)
 			vmt[k].page[p] = NULL;
 		}
 	}
-	if (!free_pages)
+	/* rdna2_cp_free: the hubs and bus mastering are off (rdna2_gmc_stop). */
+	if (free_pages)
 		rdna2_vm_fini(sc);
 }
 
