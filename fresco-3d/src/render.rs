@@ -794,8 +794,8 @@ fn ranks(snapshot: &Snapshot) -> Vec<Option<usize>> {
     ranks
 }
 
-/// Every triangle of the scene in world space.
-fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
+/// The triangles of the scene's small meshes, in world space.
+fn small_triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
     let mut tris = Vec::new();
     for (placement, (m, s)) in (0u32..).zip(&snapshot.surfaces) {
         for idx in &m.triangles {
@@ -818,56 +818,153 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
             });
         }
     }
+    Ok(tris)
+}
+
+/// Every triangle of the scene in world space.
+fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
+    let mut tris = small_triangles(snapshot)?;
     let first = u32::try_from(snapshot.surfaces.len()).map_err(|_| "capacity")?;
     for (placement, placed) in (first..).zip(&snapshot.geometry) {
-        let g = &placed.geometry;
-        let at = |i: u32| -> Option<V> {
-            // A pose moves the vertex first, by the published rule.
-            let [x, y, z] = match &placed.pose {
-                Some((_, pose)) => g.posed(i as usize, &pose.joints)?,
-                None => *g.positions.get(i as usize)?,
-            };
-            Some(match &placed.world_from_mesh {
-                Some(rows) => rows.map(|[a, b, c, d]| a * x + b * y + c * z + d),
-                None => [x, y, z],
-            })
-        };
-        // The mesh's normal at a vertex, where the placement puts it: a
-        // pose first, then the placement's rows, each as a normal moves.
-        let normal = |i: u32| -> Option<V> {
-            let n = match &placed.pose {
-                Some((_, pose)) => g.posed_normal(i as usize, &pose.joints)?,
-                None => *g.normals.get(i as usize)?,
-            };
-            let n = match &placed.world_from_mesh {
-                Some(rows) => moved_normal(rows, n),
-                None => n,
-            };
-            // No normal where the rows flatten it to nothing or carry
-            // it out of range.
-            let long = dot(n, n).sqrt();
-            (long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1).then(|| scale(n, 1. / long))
-        };
-        for idx in &g.triangles {
-            let (Some(a), Some(b), Some(c)) = (at(idx[0]), at(idx[1]), at(idx[2])) else {
-                return Err("invalid");
-            };
-            let (e1, e2) = (sub(b, a), sub(c, a));
-            let uv = idx.map(|i| g.uvs.get(i as usize).copied().unwrap_or([0.; 2]));
-            let normals = idx.map(|i| normal(i).unwrap_or([0.; 3]));
-            tris.push(Triangle {
-                a,
-                e1,
-                e2,
-                n: unit(cross(e1, e2)),
-                r: placed.surface.reflectance,
-                placement,
-                uv,
-                normals,
-            });
-        }
+        placed_triangles(placed, placement, &mut tris)?;
     }
     Ok(tris)
+}
+
+/// The triangles of one geometry placement in world space, added to `tris`.
+fn placed_triangles(placed: &crate::GeometrySurface, placement: u32, tris: &mut Vec<Triangle>) -> Result<(), &'static str> {
+    let g = &placed.geometry;
+    let at = |i: u32| -> Option<V> {
+        // A pose moves the vertex first, by the published rule.
+        let [x, y, z] = match &placed.pose {
+            Some((_, pose)) => g.posed(i as usize, &pose.joints)?,
+            None => *g.positions.get(i as usize)?,
+        };
+        Some(match &placed.world_from_mesh {
+            Some(rows) => rows.map(|[a, b, c, d]| a * x + b * y + c * z + d),
+            None => [x, y, z],
+        })
+    };
+    // The mesh's normal at a vertex, where the placement puts it: a
+    // pose first, then the placement's rows, each as a normal moves.
+    let normal = |i: u32| -> Option<V> {
+        let n = match &placed.pose {
+            Some((_, pose)) => g.posed_normal(i as usize, &pose.joints)?,
+            None => *g.normals.get(i as usize)?,
+        };
+        let n = match &placed.world_from_mesh {
+            Some(rows) => moved_normal(rows, n),
+            None => n,
+        };
+        // No normal where the rows flatten it to nothing or carry
+        // it out of range.
+        let long = dot(n, n).sqrt();
+        (long > MOVED_NORMAL.0 && long < MOVED_NORMAL.1).then(|| scale(n, 1. / long))
+    };
+    for idx in &g.triangles {
+        let (Some(a), Some(b), Some(c)) = (at(idx[0]), at(idx[1]), at(idx[2])) else {
+            return Err("invalid");
+        };
+        let (e1, e2) = (sub(b, a), sub(c, a));
+        let uv = idx.map(|i| g.uvs.get(i as usize).copied().unwrap_or([0.; 2]));
+        let normals = idx.map(|i| normal(i).unwrap_or([0.; 3]));
+        tris.push(Triangle {
+            a,
+            e1,
+            e2,
+            n: unit(cross(e1, e2)),
+            r: placed.surface.reflectance,
+            placement,
+            uv,
+            normals,
+        });
+    }
+    Ok(())
+}
+
+/// Whether the ray may meet the box, nearer than `within`.
+fn meets(lo: V, hi: V, o: V, d: V, within: f32) -> bool {
+    let (mut near, mut far) = (0.0f32, within);
+    for i in 0..3 {
+        let inv = 1.0 / d[i];
+        // 0 * inf, on a face the ray runs along, leaves the interval as
+        // it is: min and max keep the operand that is a number.
+        let (a, b) = ((lo[i] - o[i]) * inv, (hi[i] - o[i]) * inv);
+        near = near.max(a.min(b));
+        far = far.min(a.max(b));
+    }
+    near <= far
+}
+
+/// The placement (numbered as by [`primary_at`]) nearest the eye at a point
+/// of a picture of `extent` pixels, and its distance. One ray, so no
+/// hierarchy is built: a placement whose box the ray misses is passed over.
+pub(super) fn pick(snapshot: &Snapshot, extent: [u32; 2], point: [f32; 2]) -> Result<Option<(u32, f32)>, &'static str> {
+    // Extents are at most MAX_EXTENT, exact in an f32.
+    if extent.iter().any(|&side| side == 0 || side as usize > MAX_EXTENT) {
+        return Err("invalid");
+    }
+    let [w, h] = extent.map(|side| side as f32);
+    let [x, y] = point;
+    if !(0.0..=w).contains(&x) || !(0.0..=h).contains(&y) {
+        return Err("invalid");
+    }
+    let c = &snapshot.camera;
+    let (o, d) = (
+        c.origin,
+        unit(add(add(sub(c.lower_left, c.origin), scale(c.horizontal, x / w)), scale(c.vertical, 1. - y / h))),
+    );
+    let there = |tri: &Triangle, t: f32| match alpha_of(snapshot, tri) {
+        crate::Alpha::Opaque => true,
+        crate::Alpha::Cut(cutoff) => opacity(snapshot, tri, add(o, scale(d, t))) >= cutoff,
+        crate::Alpha::Blended => opacity(snapshot, tri, add(o, scale(d, t))) > 0.,
+    };
+    let mut best: Option<(u32, f32)> = None;
+    let look = |tris: &[Triangle], best: &mut Option<(u32, f32)>| {
+        for tri in tris {
+            // At equal distances the earlier triangle stands, as it does
+            // for `closer`.
+            if let Some(t) = hit_distance(tri, o, d).filter(|t| best.is_none_or(|b| *t < b.1)) {
+                if there(tri, t) {
+                    *best = Some((tri.placement, t));
+                }
+            }
+        }
+    };
+    look(&small_triangles(snapshot)?, &mut best);
+    // Each mesh's box as it is stored, by the mesh's address: `snapshot`
+    // keeps every one of them alive.
+    let mut boxes = std::collections::HashMap::new();
+    let mut tris = Vec::new();
+    let first = u32::try_from(snapshot.surfaces.len()).map_err(|_| "capacity")?;
+    for (placement, placed) in (first..).zip(&snapshot.geometry) {
+        // A posed mesh is where its joints put it, not in its box.
+        if placed.pose.is_none() {
+            let (lo, hi) = *boxes.entry(std::sync::Arc::as_ptr(&placed.geometry)).or_insert_with(|| {
+                placed.geometry.positions.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), p| {
+                    (std::array::from_fn(|i| lo[i].min(p[i])), std::array::from_fn(|i| hi[i].max(p[i])))
+                })
+            });
+            let (middle, half) = (scale(add(lo, hi), 0.5), scale(sub(hi, lo), 0.5));
+            let (middle, half) = match &placed.world_from_mesh {
+                Some(rows) => (
+                    rows.map(|[a, b, c, d]| dot([a, b, c], middle) + d),
+                    rows.map(|[a, b, c, _]| dot([a, b, c].map(f32::abs), half)),
+                ),
+                None => (middle, half),
+            };
+            // Widened, so that rounding here cannot pass over a triangle
+            // the ray meets.
+            let half: V = std::array::from_fn(|i| half[i] + 1e-4 + 1e-5 * (middle[i].abs() + half[i]));
+            if !meets(sub(middle, half), add(middle, half), o, d, best.map_or(f32::INFINITY, |b| b.1)) {
+                continue;
+            }
+        }
+        tris.clear();
+        placed_triangles(placed, placement, &mut tris)?;
+        look(&tris, &mut best);
+    }
+    Ok(best)
 }
 
 /// What the ray through the centre of each pixel sees first: the placement
@@ -1401,6 +1498,31 @@ mod tests {
         let objects = crate::blended_objects(&many);
         assert_eq!((objects.order.len(), objects.left_out), (crate::MAX_BLENDED, 3));
         assert!(!objects.order.contains(&(2, 1)), "the farthest was kept");
+    }
+
+    #[test]
+    fn a_pick_passes_through_what_is_cut_away_or_wholly_clear_and_stops_at_a_pane() {
+        let chalk = |alpha: crate::Alpha, opacity: f32| crate::Finish { opacity, alpha, ..crate::Finish::of(0.0, 1.0) };
+        // The left half there, the right half not; the quad of the scene
+        // lies behind the left half only.
+        let halves = std::sync::Arc::new(crate::Texture {
+            width: 4,
+            height: 1,
+            rgba: vec![255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0],
+            asset: [0; 32],
+        });
+        let (left, right) = ([16.5, 32.5], [47.5, 32.5]);
+        let at = |alpha: crate::Alpha, opacity: f32, point: [f32; 2]| {
+            let mut scene = quad_scene();
+            scene.geometry.push(pane(1.0, [0.5; 3], Some(halves.clone()), chalk(alpha, opacity)));
+            pick(&scene, [64, 64], point).unwrap().map(|(placement, _)| placement)
+        };
+        use crate::Alpha::{Blended, Cut, Opaque};
+        assert_eq!((at(Opaque, 1.0, left), at(Opaque, 1.0, right)), (Some(1), Some(1)));
+        assert_eq!((at(Cut(0.5), 1.0, left), at(Cut(0.5), 1.0, right)), (Some(1), None));
+        assert_eq!(at(Cut(1.0), 0.9, left), Some(0));
+        assert_eq!((at(Blended, 0.1, left), at(Blended, 0.1, right)), (Some(1), None));
+        assert_eq!(at(Blended, 0.0, left), Some(0));
     }
 
     fn quad_scene_with_sun() -> Snapshot {

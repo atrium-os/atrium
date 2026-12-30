@@ -814,6 +814,16 @@ impl columen_hal::x86_64::Cpu for Core {
         }
     }
 
+    fn read_root(&self) -> u64 {
+        let root: u64;
+        // SAFETY: a read of the root register changes nothing, and
+        // the code that has a `Core` runs at the kernel's privilege.
+        unsafe {
+            asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags));
+        }
+        root
+    }
+
     fn forget_page(&mut self, vaddr: u64) {
         // SAFETY: INVLPG reads no memory and changes no state but
         // what the processor remembers of one page's translation,
@@ -906,6 +916,14 @@ impl columen_hal::x86_64::Cpu for Core {
         if let Some(at) = crate::Devices::unit_register(unit, offset) {
             crate::Devices::of_the_boot().write64(at, word);
         }
+    }
+
+    fn port_in(&mut self, port: u16, width: columen_abi::ports::Width) -> u32 {
+        self.io().read_wide(port, width)
+    }
+
+    fn port_out(&mut self, port: u16, width: columen_abi::ports::Width, value: u32) {
+        self.io().write_wide(port, width, value);
     }
 }
 

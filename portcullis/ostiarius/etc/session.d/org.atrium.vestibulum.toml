@@ -51,6 +51,7 @@ kind   = "ro_nullfs"
 [exec]
 path = "/usr/local/share/atrium/apps/org.atrium.vestibulum/bin/vestibulum"
 argv = ["vestibulum"]
+person_option = "--lock"   # over a locked session: the lock screen, for the person named
 uid  = 50000   # placeholder — overridden by the per-session owner uid
 gid  = 50000
 [[exec.env]]

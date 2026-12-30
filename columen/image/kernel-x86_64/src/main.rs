@@ -16,7 +16,7 @@ use columen_arch_x86_64::entry::Entered;
 use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
-use columen_core::Header;
+use columen_core::{Fault, Header};
 use columen_hal::alike::Likeness;
 use columen_hal::apic;
 use columen_hal::descriptors::{flag, vector, Early, Frame};
@@ -27,7 +27,7 @@ use columen_hal::stopping::{Step, Stopping};
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Log, Serial, COM1};
-use columen_hal::x86_64::{Cpu, Setup};
+use columen_hal::x86_64::{Cpu, Depart, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
 #[cfg(feature = "test")]
@@ -191,14 +191,38 @@ mod emulator {
     pub const STOPPED: u8 = 0x11;
 }
 
+/// The I/O ports this image keeps: the machine's and, in a test image,
+/// which goes on writing after the boot, the port that ends the run
+/// and the serial line's, but for that one's last, which the kernel
+/// never touches and a program under test does.
+fn kept(facts: &columen_kernel::Facts) -> columen_hal::ports::Kept {
+    #[cfg_attr(not(feature = "test"), allow(unused_mut))]
+    let mut ports = facts.ports;
+    #[cfg(feature = "test")]
+    for (first, count) in [(emulator::EXIT, 4), (COM1, 7)] {
+        if let Some(range) = columen_abi::ports::Ports::new(first, count) {
+            ports.keep(range);
+        }
+    }
+    ports
+}
+
 // A thread runs on the core its time is on, from that core's queue
 // of ready threads, and in no other way: the calls that put a thread
 // of a caller's choosing on a core are not in this image.
 const _: () = assert!(!columen_core::FREE_DISPATCH);
 
+// Only the image that is for it checks its own state.
+const _: () = assert!(columen_core::CHECKING == cfg!(feature = "sweep"));
+
 /// The pages the boot is asked for: for what all cores share, and
 /// for each core's own state.
-const SHARED_PAGES: u64 = 4;
+const SHARED_PAGES: u64 = if cfg!(feature = "sweep") { 6 } else { 5 };
+// One that outgrows its pages is refused as the kernel boots; here it
+// does not build.
+const _: () =
+    assert!(size_of::<Locked<Shared>>() as u64 <= SHARED_PAGES * columen_hal::paging::PAGE);
+const _: () = assert!(size_of::<Local>() as u64 <= OWN_PAGES * columen_hal::paging::PAGE);
 const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
 /// Of a core's pages, the first are for what it is started with,
 /// the rest for its own state.
@@ -219,6 +243,32 @@ struct Shared {
     /// last asked.
     #[cfg(feature = "test")]
     measured: test::Measured,
+    /// By the kind of entry ([`KINDS`]): how many, and the sums of
+    /// the wait for the lock, the way in, the kernel proper and the
+    /// way out.
+    #[cfg(feature = "test")]
+    kinds: [[u64; 5]; 8],
+    /// The most interrupts of one core's timer that a host took back.
+    #[cfg(feature = "test")]
+    taken_back: u64,
+    /// The most accesses to ports the kernel keeps that programs asked
+    /// for on one core.
+    #[cfg(feature = "test")]
+    kept_asked: u64,
+    /// By the trap's number: how many went on to another thread, the
+    /// sum of the kernel proper for them, and the least of one.
+    #[cfg(feature = "test")]
+    traps: [[u64; 3]; 7],
+    /// How the calls and the answers of messages were made
+    /// ([`WAYS`]).
+    #[cfg(feature = "test")]
+    ways: [u64; columen_hal::x86_64::WAYS],
+    /// How often the state was swept, and how long it took.
+    #[cfg(feature = "sweep")]
+    sweeps: sweep::Sweeps,
+    /// What the cores asked for last.
+    #[cfg(feature = "sweep")]
+    trail: sweep::Trail,
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -256,6 +306,26 @@ struct Local {
     /// the first touch, or runs something else).
     #[cfg(feature = "test")]
     held_split: (u64, u64),
+    /// The shortest hold among the entries for which the kernel
+    /// zeroed a whole step or more: its own longest work, with
+    /// nothing of the machine's in it (review finding C-B-14).
+    #[cfg(feature = "test")]
+    step_least: u64,
+    /// How many holds were longer than what a run past a budget
+    /// costs at most.
+    #[cfg(feature = "test")]
+    held_over: u32,
+    /// The first of those: which entries, for how long, and how
+    /// often the kernel read or wrote its memory in each. One with
+    /// the work of a short hold was not long by the kernel's doing
+    /// (review finding C-B-15). And the count at its end, to look
+    /// for what the host did then.
+    #[cfg(feature = "test")]
+    over: [(By, u64, u64, u64); 6],
+    /// The same of the hold with the most such work, how long it was
+    /// aside.
+    #[cfg(feature = "test")]
+    busiest: (By, u64, u64, u64),
     /// The trap and the message header of the entry that zeroed
     /// nothing and held the lock longest.
     #[cfg(feature = "test")]
@@ -265,6 +335,13 @@ struct Local {
     /// step a call (kernel spec §3.4a).
     #[cfg(feature = "test")]
     most_zeroed: u64,
+    /// The longest a call from the program waited for other cores to
+    /// forget what it took away, from when it first let the lock go.
+    #[cfg(feature = "test")]
+    most_waited: u64,
+    /// All such waits together.
+    #[cfg(feature = "test")]
+    all_waited: u64,
     /// The entries from the program that it made with its flag for
     /// reaching program memory set: calls, faults, interrupts.
     #[cfg(feature = "test")]
@@ -314,6 +391,28 @@ fn take_lock(
 }
 
 impl Local {
+    /// A hold of the lock for `held` counts in which the kernel
+    /// zeroed `zeroed` words and touched its memory `touched` times,
+    /// against the `most` counts a run past a
+    /// budget costs.
+    #[cfg(feature = "test")]
+    fn weigh(&mut self, by: By, (zeroed, touched): (u64, u64), held: u64, most: u64) {
+        let ended = self.hw.cpu().time();
+        if zeroed >= columen_abi::ZERO_STEP / 8 {
+            self.step_least = self.step_least.min(held);
+        }
+        if touched > self.busiest.2 {
+            self.busiest = (by, held, touched, ended);
+        }
+        if held > most {
+            let n = usize::try_from(self.held_over).unwrap_or(usize::MAX);
+            if let Some(place) = self.over.get_mut(n) {
+                *place = (by, held, touched, ended);
+            }
+            self.held_over = self.held_over.saturating_add(1);
+        }
+    }
+
     /// The kernel's lock, for this core.
     fn lock(&self) -> Result<Guard<'static, Shared, Halt>, Lost> {
         take_lock(self.shared, self.number, &self.patience, self.hw.cpu())
@@ -322,9 +421,15 @@ impl Local {
     /// Whether this core may leave the kernel: only without the
     /// lock. Asked on every way out, to a program and to idling
     /// (review of 2509f98): a guard kept somewhere would have every
-    /// other core wait out its bound.
-    fn may_leave(&self) -> bool {
-        !self.shared.held_by(self.number)
+    /// other core wait out its bound. And the last thing it does
+    /// there is to set its timer, right before it goes
+    /// ([`columen_hal::x86_64::Machine::leaves`]).
+    fn leaves(&mut self) -> bool {
+        if self.shared.held_by(self.number) {
+            return false;
+        }
+        self.hw.leaves();
+        true
     }
 
     /// The serial line, written a line at a time with the line's
@@ -848,6 +953,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
         watches,
         interrupts,
         once: facts.once,
+        least: facts.least,
+        ports: kept(&facts),
     };
     let memory = core.memory();
     Hw::new(core, &setup).and_then(|mut hw| {
@@ -873,9 +980,21 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     #[cfg(feature = "test")]
                     held_split: (0, 0),
                     #[cfg(feature = "test")]
+                    step_least: u64::MAX,
+                    #[cfg(feature = "test")]
+                    held_over: 0,
+                    #[cfg(feature = "test")]
+                    over: [(By::Trap(0, 0), 0, 0, 0); 6],
+                    #[cfg(feature = "test")]
+                    busiest: (By::Trap(0, 0), 0, 0, 0),
+                    #[cfg(feature = "test")]
                     held_idle_by: By::Trap(0, 0),
                     #[cfg(feature = "test")]
                     most_zeroed: 0,
+                    #[cfg(feature = "test")]
+                    most_waited: 0,
+                    #[cfg(feature = "test")]
+                    all_waited: 0,
                     #[cfg(feature = "test")]
                     open: [0; 3],
                     #[cfg(feature = "test")]
@@ -1299,8 +1418,8 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 drop(shared);
                 match frame {
                     Some(Ok(_)) if behind || moved => {}
-                    Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
-                        #[cfg(feature = "test")]
+                    Some(Ok(frame)) if local.leaves() && local.hw.broken().is_none() => {
+                        #[cfg(feature = "turns")]
                         {
                             serial.text("columen: TEST core ");
                             serial.decimal(u64::from(local.number));
@@ -1330,7 +1449,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
         };
         let why = match why {
             _ if stray => Some("an interrupt the kernel did not ask for, where a core waits"),
-            None if local.may_leave() => None,
+            None if local.leaves() => None,
             None => Some(HELD),
             why => why,
         };
@@ -1372,13 +1491,13 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
 #[inline(never)]
 fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::Fault>, bool) {
     let mut since = local.hw.cpu().time();
-    for _ in 0..columen_hal::x86_64::HANDLER_VECTORS {
+    for _ in 0..=columen_hal::x86_64::HANDLER_VECTORS {
         let Some(vector) = local.hw.in_service() else {
             break;
         };
         // On a machine where no device's interrupt is delivered, one
         // that arrives was asked for by nothing.
-        if vector >= shared.booted.kernel.handler_vectors() {
+        if !call::asked_for(&shared.booted.kernel, vector) {
             return (Ok(()), true);
         }
         // (What a call spent on entries before is not this hold's.)
@@ -1387,10 +1506,8 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
             let _ = local.hw.told();
             local.hw.cpu().time()
         };
-        let arrived = shared
-            .booted
-            .kernel
-            .arrive(local.number, vector, &mut local.hw);
+        let k = &mut shared.booted.kernel;
+        let arrived = call::outside(k, &mut local.hw, local.number, vector);
         #[cfg(feature = "test")]
         let answered = local.hw.cpu().time();
         local.hw.handled();
@@ -1407,7 +1524,7 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
         // What it cost is counted for the core and for the handler.
         let counted = shared.booted.kernel.interrupt_cost(
             local.number,
-            Some(vector),
+            arrived.as_ref().ok().copied().flatten(),
             now.saturating_sub(since),
         );
         since = now;
@@ -1435,6 +1552,39 @@ impl Stop for Halt {
         }
     }
 }
+
+/// The ways [`Shared::ways`] counts: a call and an answer by the
+/// short path, and why the general path was asked instead, in the
+/// order of `columen_core::NotShort`. Most of those that are not its
+/// message, or name no endpoint, are calls of the kernel's own.
+#[cfg(feature = "test")]
+const WAYS: [&str; columen_hal::x86_64::WAYS] = [
+    "a call",
+    "an answer",
+    "no: the core",
+    "no: the message",
+    "no: the name",
+    "no: the other thread",
+    "no: the time",
+    "no: one before it",
+    "no: memory taken back",
+    "no: the kernel's own",
+];
+
+/// The kinds of entry [`Shared::kinds`] counts apart: a trap, the
+/// core's timer, another core's asking and the rest, each by whether
+/// the core goes back to the thread it came from.
+#[cfg(feature = "test")]
+const KINDS: [&str; 8] = [
+    "trap, same thread",
+    "trap, another",
+    "timer, same thread",
+    "timer, another",
+    "asked, same thread",
+    "asked, another",
+    "other, same thread",
+    "other, another",
+];
 
 /// The line when a core would leave the kernel with its lock.
 const HELD: &str = "the core would leave the kernel with the kernel's lock held";
@@ -1567,10 +1717,13 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         watches,
         interrupts,
         once: facts.once,
+        least: facts.least,
+        ports: kept(&facts),
     };
     // The smoke image that shows a device's interrupt arriving where
-    // nothing holds it back: the third word of every entry, which
-    // says the interrupt table is valid and holds none, is nought.
+    // nothing holds it back: every entry's interrupt table is said
+    // not to be valid (bit 0 of the third word). Its address stays, for
+    // the kernel finds a device's group by it.
     // An emulated unit reads an entry each time; a real one would
     // have to be told.
     #[cfg(feature = "smoke-open")]
@@ -1579,12 +1732,13 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         let mut memory = machine.core.memory();
         for unit in units {
             for entry in 0..0x1_0000u64 {
-                memory.store(unit.table + entry * 32 + 16, 0);
+                let at = unit.table + entry * 32 + 16;
+                memory.store(at, memory.load(at) & !1);
             }
         }
         let _ = writeln!(
             serial,
-            "columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass"
+            "columen: SMOKE: no entry of the device tables has a valid interrupt table: device interrupts pass"
         );
     }
     let Some(hw) = Hw::new(machine.core, &setup) else {
@@ -1643,6 +1797,20 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 answered: [0; 64],
                 #[cfg(feature = "test")]
                 measured: test::Measured::NONE,
+                #[cfg(feature = "test")]
+                kinds: [[0; 5]; 8],
+                #[cfg(feature = "test")]
+                taken_back: 0,
+                #[cfg(feature = "test")]
+                kept_asked: 0,
+                #[cfg(feature = "test")]
+                traps: [[0, 0, u64::MAX]; 7],
+                #[cfg(feature = "test")]
+                ways: [0; columen_hal::x86_64::WAYS],
+                #[cfg(feature = "sweep")]
+                sweeps: sweep::Sweeps::NONE,
+                #[cfg(feature = "sweep")]
+                trail: sweep::Trail::NONE,
             }),
         )
     };
@@ -1676,9 +1844,21 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_split: (0, 0),
                 #[cfg(feature = "test")]
+                step_least: u64::MAX,
+                #[cfg(feature = "test")]
+                held_over: 0,
+                #[cfg(feature = "test")]
+                over: [(By::Trap(0, 0), 0, 0, 0); 6],
+                #[cfg(feature = "test")]
+                busiest: (By::Trap(0, 0), 0, 0, 0),
+                #[cfg(feature = "test")]
                 held_idle_by: By::Trap(0, 0),
                 #[cfg(feature = "test")]
                 most_zeroed: 0,
+                #[cfg(feature = "test")]
+                most_waited: 0,
+                #[cfg(feature = "test")]
+                all_waited: 0,
                 #[cfg(feature = "test")]
                 open: [0; 3],
                 #[cfg(feature = "test")]
@@ -1744,7 +1924,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
             let _ = writeln!(serial, "columen: the loader carried no first program");
         }
     }
-    if !local.may_leave() {
+    if !local.leaves() {
         claim_stop(&mut serial, Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
@@ -1864,7 +2044,7 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
 
 /// Nothing left to do on this core.
 fn idle(local: &mut Local, serial: &mut Serial<Io>) -> ! {
-    if !local.may_leave() {
+    if !local.leaves() {
         claim_stop(serial, Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
@@ -1919,7 +2099,7 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     core::mem::forget(shared);
     #[cfg(not(feature = "smoke-held"))]
     drop(shared);
-    if !local.may_leave() {
+    if !local.leaves() {
         claim_stop(serial, Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
@@ -1981,7 +2161,11 @@ fn leave(local: &mut Local, serial: &mut Serial<Io>, frame: &Frame) -> ! {
 fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, thread: Header) -> Result<Frame, &'static str> {
     let frame = hw
         .depart(booted.kernel.mem(), thread)
-        .map_err(|_| "its registers are none to leave with")?;
+        .map_err(|why| match why {
+            Depart::State(_) => "the processor refused its extended registers",
+            Depart::Registers(_) => "its registers are none to leave with",
+            Depart::BadObject => "the thread to leave for is none",
+        })?;
     let (fs, gs) = hw
         .registers_mut()
         .map_or((0, 0), |r| (r.fs_base, r.gs_base));
@@ -1989,6 +2173,30 @@ fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, thread: Header) -> Result<Fra
         return Err("its bases are no addresses");
     }
     Ok(frame)
+}
+
+/// The kernel found its own memory wrong: say what it found and
+/// where, before the machine stops. A build that sweeps says too what
+/// the cores asked for last and the first rule that is broken.
+#[cold]
+#[inline(never)]
+fn wrong(what: Fault, shared: &mut Shared, serial: &mut Serial<Io>) -> &'static str {
+    let (name, at) = match what {
+        Fault::NoMemory(at) => ("no memory of the kernel's", at.raw()),
+        Fault::BadAddress(at) => ("no address", at),
+        Fault::NotAnObject(at) => ("no object", at.raw()),
+        Fault::Corrupt(at) => ("a value nobody writes", at.raw()),
+    };
+    serial.text("columen: the kernel found ");
+    serial.text(name);
+    serial.text(" at ");
+    serial.hex(at);
+    serial.text("\n");
+    #[cfg(feature = "sweep")]
+    sweep::tell(shared, at, serial);
+    #[cfg(not(feature = "sweep"))]
+    let _ = shared;
+    "the kernel found its own memory wrong"
 }
 
 /// An entry from the program. `Err` with the reason if the machine
@@ -2035,6 +2243,18 @@ fn user(
     let Some(cell) = shared.cell else {
         return Err("entry from user mode before there is any");
     };
+    // The state is whole whenever the lock is free, so this finds what
+    // the entry before left.
+    #[cfg(feature = "sweep")]
+    let hz = local.facts.time.map_or(u64::MAX, |(hz, _)| hz);
+    #[cfg(feature = "sweep")]
+    if !sweep::entry(&mut shared, cell, serial, hz, || local.hw.cpu().time()) {
+        return Err(sweep::BROKEN);
+    }
+    // And what the core has beside it: at every entry, since it is
+    // two registers.
+    #[cfg(feature = "sweep")]
+    local.hw.agrees(&shared.booted.kernel)?;
     let mut since = local.hw.cpu().time();
     // A test image measures the wait for the lock, and the time the
     // lock is held for a device's interrupt.
@@ -2043,7 +2263,7 @@ fn user(
     #[cfg(feature = "test")]
     let of_device = matches!(
         entry,
-        Entry::Interrupt(vector) if columen_hal::x86_64::handler_vector(u64::from(vector)).is_some()
+        Entry::Interrupt(vector) if columen_hal::x86_64::outside_vector(u64::from(vector)).is_some()
     );
     let taken = registers::taken(frame, fs, gs);
     let asked_for = |which: columen_abi::x86_64::Register| {
@@ -2063,7 +2283,37 @@ fn user(
         Entry::Fault { vector, .. } => By::Fault(vector),
         Entry::Interrupt(vector) => By::Interrupt(u64::from(vector)),
     };
+    #[cfg(feature = "sweep")]
+    {
+        use columen_abi::x86_64::{CAPABILITY, INFO, TRAP};
+        let kind = match entry {
+            Entry::Call => 0x100,
+            Entry::Fault { vector, .. } => vector,
+            Entry::Interrupt(vector) => u64::from(vector),
+        };
+        let (cores, asks) = (local.number.into(), [TRAP, CAPABILITY, INFO]);
+        let words = taken.general.get(8..10).unwrap_or(&[]);
+        let word = |n: usize| words.get(n).copied().unwrap_or(0);
+        let thread = shared.booted.kernel.running(local.number);
+        let thread = thread.ok().and_then(|r| r.thread).unwrap_or(0);
+        let [trap, cap, info] = asks.map(asked_for);
+        shared
+            .trail
+            .add([cores, kind, thread, trap, cap, info, word(0), word(1)]);
+    }
     local.hw.arrive(taken);
+    #[cfg(feature = "test")]
+    {
+        shared.taken_back = shared.taken_back.max(local.hw.taken_back());
+        shared.kept_asked = shared.kept_asked.max(local.hw.kept_asked());
+    }
+    #[cfg(feature = "test")]
+    let ran_before = shared
+        .booted
+        .kernel
+        .running(local.number)
+        .ok()
+        .and_then(|r| r.thread);
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     // An interrupt that asks this core may only have been to wake
     // it, sent while its idle word was still set and taken after
@@ -2072,6 +2322,10 @@ fn user(
     let asked = matches!(shared.booted.kernel.is_asked(local.number), Ok(true));
     #[cfg(feature = "test")]
     let zeroed_at = shared.booted.kernel.mem().zeroed();
+    #[cfg(feature = "test")]
+    let mut touched_at = shared.booted.kernel.mem().touched();
+    #[cfg(feature = "test")]
+    let most = shared.booted.kernel.most_owed();
     #[cfg(feature = "test")]
     let mut looks = 0u32;
     #[cfg(feature = "test")]
@@ -2105,6 +2359,10 @@ fn user(
         )
     };
     #[cfg(feature = "test")]
+    let done_at = local.hw.cpu().time();
+    #[cfg(feature = "test")]
+    let straight = !matches!(went, Ok(Went::Waiting(_)));
+    #[cfg(feature = "test")]
     if of_device {
         let answered = local.hw.cpu().time();
         shared.measured.before.add(asked_at.wrapping_sub(since));
@@ -2117,12 +2375,21 @@ fn user(
     // between its looks, for as long as a core waits for the lock.
     let mut went = went;
     let mut wait = None;
+    #[cfg(feature = "test")]
+    let mut let_go_at = None;
     if matches!(went, Ok(Went::Waiting(_))) {
         local.waited = local.waited.saturating_add(1);
     }
     while let Ok(Went::Waiting(pending)) = went {
         #[cfg(feature = "test")]
         let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
+        #[cfg(feature = "test")]
+        let touched = shared
+            .booted
+            .kernel
+            .mem()
+            .touched()
+            .wrapping_sub(touched_at);
         drop(shared);
         // The hold ends where the lock is let go: what a test image
         // then writes to the serial line is not in it.
@@ -2134,6 +2401,7 @@ fn user(
             local.most_zeroed = local.most_zeroed.max(zeroed);
             let before = local.held_split.1;
             local.held_split = split(local.held_split, zeroed, now.wrapping_sub(since));
+            local.weigh(entered_by, (zeroed, touched), now.wrapping_sub(since), most);
             if local.held_split.1 > before {
                 local.held_idle_by = entered_by;
             }
@@ -2149,6 +2417,7 @@ fn user(
         #[cfg(feature = "test")]
         {
             looks = looks.saturating_add(1);
+            let_go_at = let_go_at.or(Some(now));
         }
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
         if !wait.goes_on(now) {
@@ -2159,6 +2428,11 @@ fn user(
             .lock()
             .map_err(|why| lost(serial, why, local.number))?;
         since = local.hw.cpu().time();
+        // Other cores had the memory since.
+        #[cfg(feature = "test")]
+        {
+            touched_at = shared.booted.kernel.mem().touched();
+        }
         // A core that has a call under way takes no interrupt: the
         // kernel is told of a device's only by a core with nothing
         // of its own to finish (review finding C-H5-34).
@@ -2172,6 +2446,12 @@ fn user(
             cores,
             pending,
         );
+    }
+    #[cfg(feature = "test")]
+    if let Some(at) = let_go_at {
+        let waited = local.hw.cpu().time().wrapping_sub(at);
+        local.most_waited = local.most_waited.max(waited);
+        local.all_waited = local.all_waited.saturating_add(waited);
     }
     if local.hw.broken() == Some(columen_hal::x86_64::Broken::CounterMoved) {
         return Err(MOVED);
@@ -2193,7 +2473,7 @@ fn user(
         }
     }
     match went {
-        Err(_) => return Err("the kernel found its own memory wrong"),
+        Err(what) => return Err(wrong(what, &mut shared, serial)),
         Ok(Went::Moved) => return Err(MOVED),
         Ok(Went::Unbuilt(what)) => return Err(what),
         Ok(Went::Waiting(_)) => return Err("a call that waits and was not waited for"),
@@ -2214,7 +2494,7 @@ fn user(
                 let reported = call::faulted(k, &mut local.hw, local.number, why);
                 let first = shared.cell.map(|cell| cell.thread);
                 match reported {
-                    Err(_) => return Err("the kernel found its own memory wrong"),
+                    Err(what) => return Err(wrong(what, &mut shared, serial)),
                     Ok(told) if told.unheard.is_some() && told.unheard == first => {
                         return Err("the first program's fault, and nobody to hear of it");
                     }
@@ -2246,7 +2526,11 @@ fn user(
     #[cfg(feature = "test")]
     if core::mem::take(&mut local.looks) {
         let mut last = None;
-        let count = local.hw.events(|_, event| last = Some(event));
+        let count = local
+            .hw
+            .events(columen_hal::iommu::MOST_EVENTS, |_, event| {
+                last = Some(event)
+            });
         if local.hw.broken().is_some() {
             return Err("an iommu's log says a fault of the iommu's own");
         }
@@ -2258,11 +2542,11 @@ fn user(
     // came: answering another core on the way may have stopped the
     // thread. A core that runs nothing never goes back to a program
     // (review finding C-H4-1).
-    let runs = shared
-        .booted
-        .kernel
-        .thread_on(local.number)
-        .map_err(|_| "the kernel found its own memory wrong")?;
+    let runs = shared.booted.kernel.thread_on(local.number);
+    let runs = match runs {
+        Ok(runs) => runs,
+        Err(what) => return Err(wrong(what, &mut shared, serial)),
+    };
     let Some(thread) = runs else {
         gone(local, shared, serial)
     };
@@ -2293,7 +2577,55 @@ fn user(
         }
     }
     #[cfg(feature = "test")]
+    for (sum, n) in shared.ways.iter_mut().zip(local.hw.ways()) {
+        *sum = sum.wrapping_add(n);
+    }
+    #[cfg(feature = "test")]
     let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
+    #[cfg(feature = "test")]
+    let touched = shared
+        .booted
+        .kernel
+        .mem()
+        .touched()
+        .wrapping_sub(touched_at);
+    #[cfg(feature = "test")]
+    if straight && zeroed == 0 {
+        let runs = shared
+            .booted
+            .kernel
+            .running(local.number)
+            .ok()
+            .and_then(|r| r.thread);
+        let base = match entry {
+            Entry::Call => 0,
+            Entry::Interrupt(columen_hal::x86_64::TIMER_VECTOR) => 2,
+            Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) => 4,
+            _ => 6,
+        };
+        let kernel = done_at.wrapping_sub(asked_at);
+        if base == 0 && runs != ran_before {
+            let number = usize::try_from(asked_for(columen_abi::x86_64::TRAP)).unwrap_or(0);
+            if let Some([count, sum, least]) = shared.traps.get_mut(number) {
+                *count = count.wrapping_add(1);
+                *sum = sum.wrapping_add(kernel);
+                *least = kernel.min(*least);
+            }
+        }
+        let out = local.hw.cpu().time();
+        let parts = [
+            1,
+            since.wrapping_sub(came),
+            asked_at.wrapping_sub(since),
+            kernel,
+            out.wrapping_sub(done_at),
+        ];
+        if let Some(sums) = shared.kinds.get_mut(base + usize::from(runs != ran_before)) {
+            for (sum, part) in sums.iter_mut().zip(parts) {
+                *sum = sum.wrapping_add(part);
+            }
+        }
+    }
     drop(shared);
     // The hold ends here, before a test image writes what it
     // measured: those lines took the serial line's time, not the
@@ -2311,6 +2643,7 @@ fn user(
         local.most_zeroed = local.most_zeroed.max(zeroed);
         let before = local.held_split.1;
         local.held_split = split(local.held_split, zeroed, held);
+        local.weigh(entered_by, (zeroed, touched), held, most);
         if local.held_split.1 > before {
             local.held_idle_by = entered_by;
         }
@@ -2325,7 +2658,7 @@ fn user(
     }
     #[cfg(feature = "test")]
     test::say(&mut local.said, serial);
-    if !local.may_leave() {
+    if !local.leaves() {
         return Err(HELD);
     }
     Ok(())
@@ -2349,7 +2682,7 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
     if local.number == local.facts.core && ended {
         finish(local)
     }
-    #[cfg(feature = "test")]
+    #[cfg(feature = "turns")]
     {
         serial.text("columen: TEST core ");
         serial.decimal(u64::from(local.number));
@@ -2361,6 +2694,17 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
 /// The first program has left the core for good.
 fn finish(local: &mut Local) -> ! {
     let mut serial = local.serial();
+    #[cfg(feature = "sweep")]
+    if let Ok(mut shared) = local.lock() {
+        let whole = sweep::last(&mut shared, &mut serial, || local.hw.cpu().time());
+        drop(shared);
+        if !whole {
+            serial.text("columen: STOP ");
+            serial.text(sweep::BROKEN);
+            serial.text("\n");
+            stopped(local.hw.cpu_mut(), &mut serial)
+        }
+    }
     // What the other cores did for this one's calls, read before the
     // line's turn is taken: no lock is waited for with the turn. No
     // call of the program is under way, so nothing is asked of them
@@ -2390,6 +2734,34 @@ fn finish(local: &mut Local) -> ! {
         .lock()
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
+    #[cfg(feature = "test")]
+    let kinds = local
+        .lock()
+        .ok()
+        .map(|shared| (shared.kinds, shared.traps, shared.ways));
+    // What was run past budgets and is owed by nobody, on all cores,
+    // and the most of one such run that is owed.
+    #[cfg(feature = "test")]
+    let forgiven = local.lock().ok().map(|shared| {
+        let k = &shared.booted.kernel;
+        let cores = u32::try_from(local.facts.processors).unwrap_or(0);
+        let sum = (0..cores).fold(0u64, |sum, core| {
+            sum.saturating_add(k.forgiven(core).unwrap_or(u64::MAX))
+        });
+        (sum, k.most_owed())
+    });
+    // How many calls met a server of a lower level than their own.
+    #[cfg(feature = "test")]
+    let below = local
+        .lock()
+        .ok()
+        .map(|shared| shared.booted.kernel.met_below());
+    // How many interrupts of a timer a host took back.
+    #[cfg(feature = "test")]
+    let taken_back = local.lock().ok().map(|shared| shared.taken_back);
+    // And how often a program asked for a port the kernel keeps.
+    #[cfg(feature = "test")]
+    let kept_asked = local.lock().ok().map(|shared| shared.kept_asked);
     // How many interrupts of a timer came before the count it was
     // set for: none, unless a timer runs at another rate than the
     // kernel measured.
@@ -2398,7 +2770,7 @@ fn finish(local: &mut Local) -> ! {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
             (0..cores).fold(
-                (0u64, 0u64, 0u64, (0u64, 0u64)),
+                (0u64, 0u64, 0u64, ((0u64, 0u32), 0u64)),
                 |(sum, most, far, late), core| {
                     let k = &shared.booted.kernel;
                     (
@@ -2406,7 +2778,7 @@ fn finish(local: &mut Local) -> ! {
                         most.max(k.early_by(core).unwrap_or(u64::MAX)),
                         far.max(k.early_far(core).unwrap_or(u64::MAX)),
                         (
-                            late.0.max(k.late_by(core).unwrap_or(u64::MAX)),
+                            late.0.max((k.late_by(core).unwrap_or(u64::MAX), core)),
                             late.1.max(k.overrun(core).unwrap_or(u64::MAX)),
                         ),
                     )
@@ -2434,6 +2806,42 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
+        let (kinds, traps, ways) =
+            kinds.unwrap_or(([[0; 5]; 8], [[0; 3]; 7], [0; columen_hal::x86_64::WAYS]));
+        for (way, n) in WAYS.iter().zip(ways) {
+            serial.text("columen: TEST short path: ");
+            serial.text(way);
+            serial.text(" ");
+            serial.decimal(n);
+            serial.text("\n");
+        }
+        for (name, k) in KINDS.iter().zip(kinds) {
+            let each = |sum: u64| sum.checked_div(k[0]).unwrap_or(0);
+            serial.text("columen: TEST entries: ");
+            serial.text(name);
+            for (what, n) in [
+                (": count ", k[0]),
+                (", each on average waited ", each(k[1])),
+                (", way in ", each(k[2])),
+                (", kernel ", each(k[3])),
+                (", way out ", each(k[4])),
+            ] {
+                serial.text(what);
+                serial.decimal(n);
+            }
+            serial.text("\n");
+        }
+        for (number, [count, sum, least]) in (0u64..).zip(traps).filter(|(_, t)| t[0] != 0) {
+            serial.text("columen: TEST traps to another thread: number ");
+            serial.decimal(number);
+            serial.text(", count ");
+            serial.decimal(count);
+            serial.text(", kernel ");
+            serial.decimal(sum.checked_div(count).unwrap_or(0));
+            serial.text(" on average, the least ");
+            serial.decimal(least);
+            serial.text("\n");
+        }
         serial.text("columen: TEST the kernel's lock was held for at most ");
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
@@ -2450,6 +2858,42 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" counts by an entry that zeroed a whole step, and ");
         serial.decimal(local.held_split.1);
         serial.text(" by one that zeroed nothing\n");
+        // The bound on what a run past a budget costs is to be no
+        // less than the kernel's own longest work, or a thread could
+        // have the difference for nothing. The least of those holds
+        // is without what a hypervisor added to the others.
+        let most = forgiven.map_or(0, |(_, most)| most);
+        serial.text(if local.step_least <= most {
+            "columen: TEST a whole step is held for "
+        } else {
+            "columen: TEST FAILED a whole step is held for "
+        });
+        serial.decimal(local.step_least);
+        serial.text(" counts at least, and ");
+        serial.decimal(u64::from(local.held_over));
+        serial.text(" holds were longer than the ");
+        serial.decimal(most);
+        serial.text(" a run past a budget costs\n");
+        let told = local
+            .over
+            .iter()
+            .take(usize::try_from(local.held_over).unwrap_or(0))
+            .map(|of| ("a hold longer than that", of));
+        for (what, (by, held, touched, ended)) in
+            core::iter::once(("the most work in one hold", &local.busiest)).chain(told)
+        {
+            serial.text("columen: TEST ");
+            serial.text(what);
+            serial.text(": ");
+            by.say(&mut serial);
+            serial.text(", ");
+            serial.decimal(*touched);
+            serial.text(" accesses in ");
+            serial.decimal(*held);
+            serial.text(" counts, up to the count ");
+            serial.decimal(*ended);
+            serial.text("\n");
+        }
         serial.text("columen: TEST the one that zeroed nothing was ");
         local.held_idle_by.say(&mut serial);
         serial.text("\n");
@@ -2468,7 +2912,10 @@ fn finish(local: &mut Local) -> ! {
         if let Some(answered) = answered {
             serial.text("columen: TEST ");
             serial.decimal(u64::from(local.waited));
-            serial.text(" calls waited for other cores to forget what they took away");
+            serial
+                .text(" calls waited for other cores to forget what they took away, for at most ");
+            serial.decimal(local.most_waited);
+            serial.text(" counts");
             for (core, count) in (0u64..).zip(answered).filter(|(_, n)| *n != 0) {
                 serial.text("; core ");
                 serial.decimal(core);
@@ -2477,6 +2924,9 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(" times");
             }
             serial.text("\n");
+            serial.text("columen: TEST all those waits together were ");
+            serial.decimal(local.all_waited);
+            serial.text(" counts\n");
         }
         if let Some(endless) = endless {
             serial.text("columen: TEST time without an end is in");
@@ -2488,6 +2938,13 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(";");
             }
             serial.text(" no more\n");
+        }
+        if let Some(below) = below {
+            // Such a call waits behind every thread of a level
+            // between the two (kernel spec §8.3).
+            serial.text("columen: TEST calls that met a server of a lower level: ");
+            serial.decimal(below);
+            serial.text("\n");
         }
         if let Some(back) = back {
             let most = local
@@ -2508,16 +2965,36 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(" counts\n");
             }
         }
+        if let Some(taken_back) = taken_back {
+            serial.text("columen: TEST ");
+            serial.decimal(taken_back);
+            serial.text(" interrupts of a timer waited and were taken back by a host, on one core at most\n");
+        }
+        if let Some(kept_asked) = kept_asked {
+            serial.text("columen: TEST ");
+            serial.decimal(kept_asked);
+            serial
+                .text(" accesses to ports the kernel keeps were asked for, on one core at most\n");
+        }
         if let Some((early, by, far, late)) = early {
             // How late the kernel ended a wait or a budget at most:
             // what a core in the kernel, a core with its interrupts
             // off or a hypervisor adds to a deadline.
             serial.text("columen: TEST the latest end of a wait or a budget came ");
-            serial.decimal(late.0);
-            serial.text(" counts after its count\n");
+            serial.decimal(late.0 .0);
+            serial.text(" counts after its count, on core ");
+            serial.decimal(late.0 .1.into());
+            serial.text("\n");
             serial.text("columen: TEST a budget was run past its end by ");
             serial.decimal(late.1);
             serial.text(" counts at most\n");
+            if let Some((gone, most)) = forgiven {
+                serial.text("columen: TEST of what budgets were run past their ends, ");
+                serial.decimal(gone);
+                serial.text(" counts are owed by nobody, and ");
+                serial.decimal(most);
+                serial.text(" at most of one run\n");
+            }
             serial.text("columen: TEST ");
             serial.decimal(early);
             serial.text(" interrupts of a timer came before the count it was set for, by ");
@@ -2554,6 +3031,298 @@ fn finish(local: &mut Local) -> ! {
 /// first state loads; what was saved loads again; a saved area the
 /// processor must refuse is refused, the kernel goes on, and the
 /// first state loads after it.
+/// The sweeps of the kernel's whole state (core design §4w).
+#[cfg(feature = "sweep")]
+mod sweep {
+    use super::{Cell, Io, Serial, Shared};
+    use columen_core::{Broken, Count, Fault, Header, Phys, Swept};
+    use columen_hal::uart::Log as _;
+
+    /// A sweep at each so manyth entry from a program.
+    const EACH: u32 = 64;
+    /// Seconds after which a run is one that should have ended.
+    const LONG: u64 = 90;
+    pub const BROKEN: &str = "the kernel's state is not whole";
+
+    pub struct Sweeps {
+        entries: u32,
+        made: u32,
+        /// The object the next one counts for.
+        next: u32,
+        /// Counts of the time counter the longest took.
+        longest: u64,
+        /// When the first was, until the run was said to go on.
+        began: Option<u64>,
+    }
+
+    impl Sweeps {
+        pub const NONE: Sweeps = Sweeps {
+            entries: 0,
+            made: 0,
+            next: 0,
+            longest: 0,
+            began: Some(0),
+        };
+    }
+
+    /// The last entries from programs, of all cores: the core, the
+    /// vector (0x100 for a call), the thread, and the registers with
+    /// the trap's number, the capability, the message's header and its
+    /// first two words.
+    pub struct Trail {
+        entries: [[u64; 8]; 48],
+        next: usize,
+    }
+
+    impl Trail {
+        pub const NONE: Trail = Trail {
+            entries: [[0; 8]; 48],
+            next: 0,
+        };
+
+        pub fn add(&mut self, entry: [u64; 8]) {
+            if let Some(at) = self.entries.get_mut(self.next) {
+                *at = entry;
+            }
+            self.next = self.next.wrapping_add(1) % self.entries.len();
+        }
+    }
+
+    /// A thread: where it is, what it waits in (1 a call, 2 a receive,
+    /// 3 an answer, 4 a notification), whether it can run and whether
+    /// its time has some left, its level, its deadline, whether it is
+    /// queued, its time and what is left of it.
+    fn thread<M: columen_core::Mem>(
+        k: &columen_core::Kernel<M>,
+        t: Header,
+        serial: &mut Serial<Io>,
+    ) {
+        use columen_core::Waiting;
+        let or = |n: Option<u64>| n.unwrap_or(u64::MAX);
+        let time = k.sched_of(t).ok().flatten();
+        let wait = match k.wait_of(t).ok().flatten() {
+            None => 0,
+            Some(Waiting::Calling(_)) => 1,
+            Some(Waiting::Receiving(..)) => 2,
+            Some(Waiting::Answering(_)) => 3,
+            Some(Waiting::Notified(_)) => 4,
+        };
+        for word in [
+            t.at().raw(),
+            wait,
+            or(k.can_run(t).ok().map(u64::from)),
+            or(k.runs_in_time(t).ok().map(u64::from)),
+            or(k.priority_of(t).ok().map(|(level, _)| level.into())),
+            or(k.deadline_of(t).ok().flatten()),
+            or(k.timer_core(t).ok().map(u64::from)),
+            time.map_or(0, |s| s.at().raw()),
+            or(time.and_then(|s| k.left_of(s).ok().flatten())),
+        ] {
+            serial.text(" ");
+            serial.hex(word);
+        }
+        serial.text("\n");
+    }
+
+    /// What the cores and the first program do now.
+    fn status(shared: &Shared, cell: Cell, now: u64, serial: &mut Serial<Io>) {
+        let k = &shared.booted.kernel;
+        let or = |n: Option<u64>| n.unwrap_or(u64::MAX);
+        serial.text("columen: now ");
+        serial.hex(now);
+        serial.text(" the first program's thread");
+        thread(k, cell.thread, serial);
+        for core in 0..64 {
+            if !matches!(k.has_started(core), Ok(true)) {
+                continue;
+            }
+            serial.text("columen: core");
+            for word in [
+                core.into(),
+                or(k.is_idle(core).ok().map(u64::from)),
+                or(k.is_asked(core).ok().map(u64::from)),
+                or(k.timer_of(core).ok().flatten()),
+                or(k.armed(core).ok().flatten()),
+                or(k.wants(core).ok().flatten()),
+            ] {
+                serial.text(" ");
+                serial.hex(word);
+            }
+            serial.text("\n");
+            if let Ok(Some(t)) = k.thread_on(core) {
+                serial.text("columen: runs");
+                thread(k, t, serial);
+            }
+            let mut at = k.ready_head(core).ok().flatten();
+            for _ in 0..8 {
+                let Some(t) = at else { break };
+                serial.text("columen: ready");
+                thread(k, t, serial);
+                at = k.ready_after(t).ok().flatten();
+            }
+        }
+    }
+
+    /// Say what the cores asked for last, oldest first, what is at the
+    /// place where the kernel found a fault, and the first rule that is
+    /// broken.
+    pub fn tell(shared: &mut Shared, at: u64, serial: &mut Serial<Io>) {
+        use columen_core::Mem as _;
+        let (older, newer) = (shared.trail.next.., ..shared.trail.next);
+        let entries = &shared.trail.entries;
+        for part in [entries.get(older), entries.get(newer)] {
+            for entry in part.unwrap_or(&[]).iter().filter(|e| e[2] != 0) {
+                serial.text("columen: entry");
+                for word in entry {
+                    serial.text(" ");
+                    serial.hex(*word);
+                }
+                serial.text("\n");
+            }
+        }
+        let from = at & !0x3f;
+        for line in 0..6u64 {
+            let start = from.wrapping_add(line * 64);
+            serial.text("columen: at ");
+            serial.hex(start);
+            serial.text(":");
+            for n in 0..8u64 {
+                let place = Phys::new(start.wrapping_add(n * 8));
+                let word = place.and_then(|p| shared.booted.kernel.mem().load(p).ok());
+                serial.text(" ");
+                serial.hex(word.unwrap_or(u64::MAX));
+            }
+            serial.text("\n");
+        }
+        let _ = sweep(shared, Count::All, serial, || 0);
+    }
+
+    /// Before the work of an entry. Whether the state is whole.
+    pub fn entry(
+        shared: &mut Shared,
+        cell: Cell,
+        serial: &mut Serial<Io>,
+        hz: u64,
+        time: impl Fn() -> u64,
+    ) -> bool {
+        if let Err(broken) = shared.booted.kernel.sweep_runs() {
+            say(broken, serial);
+            return false;
+        }
+        shared.sweeps.entries = shared.sweeps.entries.wrapping_add(1);
+        if !shared.sweeps.entries.is_multiple_of(EACH) {
+            return true;
+        }
+        damage(shared, cell);
+        // A run that does not come to its end says once what it does.
+        match shared.sweeps.began {
+            Some(0) => shared.sweeps.began = Some(time()),
+            Some(at) if time().wrapping_sub(at).checked_div(hz) >= Some(LONG) => {
+                shared.sweeps.began = None;
+                serial.text("columen: TEST the run goes on; what was asked for last:\n");
+                status(shared, cell, time(), serial);
+                tell(shared, 0, serial);
+            }
+            _ => {}
+        }
+        let next = shared.sweeps.next;
+        match sweep(shared, Count::One(next), serial, time) {
+            Some(swept) => {
+                let after = next.checked_add(1).filter(|n| *n < swept.objects);
+                shared.sweeps.next = after.unwrap_or(0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The last one, with the counts of every object.
+    pub fn last(shared: &mut Shared, serial: &mut Serial<Io>, time: impl Fn() -> u64) -> bool {
+        let Some(swept) = sweep(shared, Count::All, serial, time) else {
+            return false;
+        };
+        for (text, n) in [
+            (
+                "columen: TEST the state was swept ",
+                shared.sweeps.made.into(),
+            ),
+            (" times and is whole: ", swept.objects.into()),
+            (" objects, ", swept.caps.into()),
+            (" capabilities; the longest took ", shared.sweeps.longest),
+        ] {
+            serial.text(text);
+            serial.decimal(n);
+        }
+        serial.text(" counts\n");
+        true
+    }
+
+    fn sweep(
+        shared: &mut Shared,
+        count: Count,
+        serial: &mut Serial<Io>,
+        time: impl Fn() -> u64,
+    ) -> Option<Swept> {
+        let began = time();
+        let from = shared.booted.sweeps_from.iter();
+        let from = from.filter(|at| **at != 0).filter_map(|at| Phys::new(*at));
+        let found = shared.booted.kernel.sweep(from, count);
+        let took = time().wrapping_sub(began);
+        shared.sweeps.made = shared.sweeps.made.saturating_add(1);
+        shared.sweeps.longest = shared.sweeps.longest.max(took);
+        match found {
+            Ok(swept) => Some(swept),
+            Err(broken) => {
+                say(broken, serial);
+                None
+            }
+        }
+    }
+
+    /// Which rule, by its row in the design's table, and where.
+    fn say(broken: Broken, serial: &mut Serial<Io>) {
+        let row = columen_core::Rule::ALL
+            .iter()
+            .position(|r| *r == broken.rule);
+        serial.text("columen: the sweep found rule ");
+        serial.decimal(row.and_then(|n| u64::try_from(n).ok()).unwrap_or(u64::MAX));
+        serial.text(" broken at ");
+        serial.decimal(broken.at);
+        let (what, at) = match broken.fault {
+            None => ("", 0),
+            Some(Fault::NoMemory(at)) => (", no memory at ", at.raw()),
+            Some(Fault::BadAddress(at)) => (", a bad address, ", at),
+            Some(Fault::NotAnObject(at)) => (", nothing that verifies at ", at.raw()),
+            Some(Fault::Corrupt(at)) => (", a word nothing writes at ", at.raw()),
+        };
+        if !what.is_empty() {
+            serial.text(what);
+            serial.decimal(at);
+        }
+        serial.text("\n");
+    }
+
+    /// The first program's thread gets a highest level its time does
+    /// not have.
+    #[cfg(feature = "smoke-sweep-damaged")]
+    fn damage(shared: &mut Shared, cell: Cell) {
+        use columen_core::Mem;
+        const RANK: u64 = 135;
+        const MOST: u64 = 1 << 8;
+        if shared.sweeps.made != 3 {
+            return;
+        }
+        let k = &mut shared.booted.kernel;
+        let at = cell.thread.body(k.mem()).ok().and_then(|b| b.word(RANK));
+        if let Some((at, was)) = at.and_then(|at| Some((at, k.mem().load(at).ok()?))) {
+            let _ = k.mem_mut().store(at, was ^ MOST);
+        }
+    }
+
+    #[cfg(not(feature = "smoke-sweep-damaged"))]
+    fn damage(_: &mut Shared, _: Cell) {}
+}
+
 #[cfg(feature = "test")]
 fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
     use columen_hal::ram::Words;

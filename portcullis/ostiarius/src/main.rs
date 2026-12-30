@@ -6,12 +6,12 @@
 //!   ostiarius                    the daemon (drives the real JaildLauncher) —
 //!                                the boot→login loop lands incrementally.
 
-use ostiarius::{seat, Frontend, JaildLauncher, Launcher, LaunchSpec, Ostiarius};
+use ostiarius::{seat, Frontend, Jail, JaildLauncher, Launcher, LaunchSpec, Ostiarius};
 
 /// A launcher that logs instead of contacting jaild — for the demo.
 struct LogLauncher;
 impl Launcher for LogLauncher {
-    fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+    fn launch(&mut self, s: &LaunchSpec) -> Result<Jail, String> {
         // `owner` is the human identity the app belongs to — NOT its run uid. The
         // real JaildLauncher allocates a dedicated per-app uid (≥50000) and execs
         // under it; no app runs as root. We log a placeholder uid to make that
@@ -22,7 +22,7 @@ impl Launcher for LogLauncher {
             if s.argv.is_empty() { String::new() } else { format!(" {}", s.argv.join(" ")) },
             s.caps
         );
-        Ok(50_000)
+        Ok(Jail { name: s.app_id.clone(), pid: 0 })
     }
     fn teardown(&mut self, app: &str) -> Result<(), String> {
         eprintln!("  → request jaild: teardown {app}");
@@ -37,7 +37,7 @@ impl Launcher for LogLauncher {
 /// app gets its own non-root uid, owned by the human — without needing the TCB.
 struct AllocLauncher;
 impl Launcher for AllocLauncher {
-    fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+    fn launch(&mut self, s: &LaunchSpec) -> Result<Jail, String> {
         let reg = portcullis_peer::DEFAULT_REGISTRY;
         let _guard = portcullis_peer::lock_registry(reg).map_err(|e| e.to_string())?;
         let uid = portcullis_peer::allocate(reg).map_err(|e| format!("allocate uid: {e}"))?;
@@ -47,7 +47,7 @@ impl Launcher for AllocLauncher {
             "  → jaild: jail {} owner={} exec-uid={} ({}) caps={:?}",
             s.app_id, s.owner, uid, s.bin, s.caps,
         );
-        Ok(uid as i32)
+        Ok(Jail { name: s.app_id.clone(), pid: 0 })
     }
     fn teardown(&mut self, app: &str) -> Result<(), String> {
         eprintln!("  → jaild: teardown {app}");
@@ -61,35 +61,82 @@ impl Launcher for AllocLauncher {
 /// restart us every 16 s for as long as frescod was missing (a headless host,
 /// a slow GPU init), a crash loop that fixed nothing (fast-boot.md §2.0).
 /// Once the supervisor binds frescod's socket ahead of time (§5) the first
-/// connect succeeds at once. Says so every minute while it waits.
+/// connect succeeds at once.
 /// $FRESCO_SOCK overrides the path; default is the canonical in-jail socket.
 fn wait_for_frescod() {
-    let path = std::env::var("FRESCO_SOCK")
-        .unwrap_or_else(|_| "/atrium/sockets/fresco/fresco.sock".into());
-    let start = std::time::Instant::now();
-    // Waits on the socket's directory (fast-boot.md §7), a note a minute.
+    wait_for_service("frescod", &std::env::var("FRESCO_SOCK")
+        .unwrap_or_else(|_| "/atrium/sockets/fresco/fresco.sock".into()));
+}
+
+/// Block until `what` answers at `path`, however long: without it there is no
+/// login screen to show. Says so every ten seconds.
+fn wait_for_service(what: &str, path: &str) {
+    use std::time::{Duration, Instant};
+    const NOTE: Duration = Duration::from_secs(10);
+    let start = Instant::now();
+    let mut noted = start;
+    // Waits on the socket's directory (fast-boot.md §7).
     loop {
-        match atrium_listen::connect(&path, Some(std::time::Duration::from_secs(60))) {
+        match atrium_listen::connect(path, Some(NOTE)) {
             Ok(_) => {
-                eprintln!("ostiarius: frescod ready at {path} after {} ms", start.elapsed().as_millis());
+                eprintln!("ostiarius: {what} ready at {path} after {} ms", start.elapsed().as_millis());
                 return;
             }
-            Err(e) => eprintln!("ostiarius: waiting for frescod at {path} ({} s so far): {e}",
-                start.elapsed().as_secs()),
+            Err(e) if noted.elapsed() >= NOTE => {
+                noted = Instant::now();
+                let s = start.elapsed().as_secs();
+                let long = if s >= 120 { ", so there is no login screen" } else { "" };
+                eprintln!("ostiarius: still waiting for {what} at {path} after {s} s{long}: {e}");
+            }
+            Err(_) => {}
         }
+        // An error other than "not there yet" comes back at once: a service
+        // that has bound its socket but not opened it to others yet.
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// While an installation's marker is there, nobody has a passcode and there is
+/// nothing to sign in to: show the screen where the first person chooses theirs
+/// (`atrium-oobe --first-boot`), and Vestibulum only after it. It runs here, in
+/// this jail and under this uid, the one arcad lets make a store. It removes the
+/// marker when it is done; if it ends any other way, it is opened again.
+fn first_boot(arca: &str) {
+    const MARKER: &str = "/var/db/atrium/oobe/oobe-pending.toml";
+    const SCREEN: &str = "/usr/local/bin/atrium-oobe";
+    loop {
+        match std::fs::symlink_metadata(MARKER) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!("ostiarius: can't look for {MARKER} ({e}): no first-boot screen");
+                return;
+            }
+        }
+        wait_for_service("arcad", arca);
+        eprintln!("ostiarius: nobody has a passcode yet: opening the first-boot screen");
+        match std::process::Command::new(SCREEN).args(["--first-boot", "--oobe-file", MARKER]).status() {
+            Ok(s) if s.success() => eprintln!("ostiarius: the first-boot screen is done"),
+            Ok(s) => eprintln!("ostiarius: the first-boot screen ended ({s})"),
+            Err(e) => eprintln!("ostiarius: can't start {SCREEN}: {e}"),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 
 /// Serve Sigillum's passcode checks (ostiarius::verify) on their own thread,
-/// through the same broker `VerifyCredential` as logins.
+/// decided as a login is.
 /// $OSTIARIUS_VERIFY_SOCK and $OSTIARIUS_SIGILLUM_UID override.
-fn spawn_verify(broker_sock: String) {
+fn spawn_verify(broker_sock: String, arca: String) {
     let sock = std::env::var("OSTIARIUS_VERIFY_SOCK").unwrap_or_else(|_| ostiarius::verify::SOCKET.into());
     let uid = std::env::var("OSTIARIUS_SIGILLUM_UID").ok().and_then(|v| v.parse().ok()).unwrap_or(ostiarius::verify::SIGILLUM_UID);
     std::thread::spawn(move || {
         let l = JaildLauncher { broker_sock };
+        let vault = arcad::client::VestibulumLink::new(arca);
         eprintln!("ostiarius: passcode checks for uid {uid} on {sock}");
-        if let Err(e) = ostiarius::verify::serve(&sock, uid, |u, p| l.verify_credential(u, p)) {
+        if let Err(e) = ostiarius::verify::serve(&sock, uid, |u, p| {
+            ostiarius::check_passcode(Some(&vault), u, p, |u, p| l.verify_credential(u, p))
+        }) {
             eprintln!("ostiarius: verify socket {sock}: {e}");
         }
     });
@@ -160,23 +207,29 @@ fn main() {
         let mut launcher = JaildLauncher::default();
         // De-rooted: ostiarius launches via the portcullisd broker, not jaild.
         if let Ok(b) = std::env::var("BROKER_SOCK") { launcher.broker_sock = b; }
-        spawn_verify(launcher.broker_sock.clone());
-        spawn_lock(&sock);
+        let broker = launcher.broker_sock.clone();
         let arca = std::env::var("ARCA_SOCKET")
             .unwrap_or_else(|_| "/atrium/sockets/arca/arcad.sock".into());
-        let mut o = with_sigillum(Ostiarius::new(launcher).with_seat_path(seat).with_arca(arca)); // stub auth (no with_pam)
+        spawn_verify(broker.clone(), arca.clone());
+        spawn_lock(&sock);
+        let mut o = with_sigillum(Ostiarius::new(launcher).with_seat_path(seat).with_arca(arca.clone()))
+            .with_watch(watch(&sock, &broker));
         // Gate on the display server being READY before booting the login UI:
         // as the supervisor, ostiarius sequences startup rather than launching
         // a doomed vestibulum into a not-yet-up frescod. It waits, however
         // long; the verify and lock sockets above already answer meanwhile.
         wait_for_frescod();
+        // portcullisd, which launches it, starts after the network and so
+        // often after this.
+        wait_for_service("portcullisd", &broker);
+        first_boot(&arca);
         // Boot the login UI (vestibulum) first, like the real daemon — so this is
         // a complete boot-to-vestibulum path (jailed), minus PAM. OSTIARIUS_NO_BOOT
         // skips it (e.g. driving login by hand against an already-running UI).
         if std::env::var_os("OSTIARIUS_NO_BOOT").is_none() {
             match o.boot() {
-                Ok(pid) => {
-                    eprintln!("ostiarius(prod-test): booted vestibulum (pid {pid})");
+                Ok(jail) => {
+                    eprintln!("ostiarius(prod-test): booted vestibulum (pid {})", jail.pid);
                     // The login screen is up: idle-class services may start
                     // (fast-boot.md §6.3).
                     let _ = atrium_listen::ready();
@@ -204,9 +257,11 @@ fn main() {
     // root; this jailed ostiarius never reads shadow). $BROKER_SOCK overrides.
     let mut launcher = JaildLauncher::default();
     if let Ok(b) = std::env::var("BROKER_SOCK") { launcher.broker_sock = b; }
-    spawn_verify(launcher.broker_sock.clone());
+    let arca = std::env::var("ARCA_SOCKET").unwrap_or_else(|_| "/atrium/sockets/arca/arcad.sock".into());
+    let watch = watch(SOCK, &launcher.broker_sock);
+    spawn_verify(launcher.broker_sock.clone(), arca);
     spawn_lock(SOCK);
-    let mut o = with_sigillum(with_arca(Ostiarius::new(launcher)));
+    let mut o = with_sigillum(with_arca(Ostiarius::new(launcher))).with_watch(watch);
     match o.boot() {
         Err(e) => eprintln!("ostiarius: boot (launch vestibulum): {e}"),
         // The login screen is up: idle-class services may start (fast-boot.md §6.3).
@@ -217,6 +272,13 @@ fn main() {
         eprintln!("ostiarius: serve {SOCK}: {e}");
         std::process::exit(1);
     }
+}
+
+/// Launches the login or lock screen, and the parts of a desktop, again when
+/// they end while they are needed.
+fn watch(control_sock: &str, broker_sock: &str) -> ostiarius::Watch {
+    let l = JaildLauncher { broker_sock: broker_sock.into() };
+    ostiarius::control::watch(control_sock.into(), move |jail| l.await_end(jail))
 }
 
 /// Arca control socket (`$ARCA_SOCKET`, default `/atrium/sockets/arca/arcad.sock`);

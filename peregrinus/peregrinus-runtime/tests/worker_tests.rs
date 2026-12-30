@@ -2,21 +2,25 @@ use std::ffi::{CString, OsString};
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream as StdUnixStream;
+use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use aqueduct::{classes::CLASS_DISPLAY, flag, Connection as AqConn};
-use fresco_protocol::{control, encode, WindowCreateReply};
+use fresco_protocol::{
+    control, encode, AppearancePayload, WindowCreateReply, APPEARANCE_DARK, APPEARANCE_LIGHT,
+};
 use libc::c_char;
 use peregrinus::worker::{
-    encode_worker_init, read_worker_init, run_worker_bridge_parent_gui_with_fresco,
-    run_worker_entry, write_worker_init, WorkerEngineMode, WorkerInit, MAX_WORKER_INIT_ARGS,
-    MAX_WORKER_INIT_ARG_BYTES, MAX_WORKER_INIT_BYTES, WORKER_INIT_MAGIC, WORKER_INIT_VERSION,
+    encode_worker_init, read_worker_init, run_worker_bridge_parent_gui_with_clients,
+    run_worker_bridge_parent_gui_with_fresco, run_worker_entry, write_worker_init,
+    WorkerEngineMode, WorkerInit, MAX_WORKER_INIT_ARGS, MAX_WORKER_INIT_ARG_BYTES,
+    MAX_WORKER_INIT_BYTES, WORKER_INIT_MAGIC, WORKER_INIT_VERSION,
 };
 use peregrinus::{peregrinus_run_worker, run_bundle_path};
+use peregrinus_bridge::ForumMenuClient;
 use peregrinus_manifest::PeregrinusManifest;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -63,6 +67,15 @@ fn spawn_mock_frescod(stream: StdUnixStream) -> thread::JoinHandle<Vec<u16>> {
                         let reply = encode(&WindowCreateReply {
                             window_id: id,
                             scale_milli: 1000,
+                        })
+                        .unwrap();
+                        let _ = conn.send_message(CLASS_DISPLAY, msg.op, flag::IS_RESPONSE, &reply);
+                    } else if msg.op == control::OP_APPEARANCE {
+                        let reply = encode(&AppearancePayload {
+                            scheme: APPEARANCE_LIGHT,
+                            high_contrast: false,
+                            accent: 0,
+                            text_size_milli: 1000,
                         })
                         .unwrap();
                         let _ = conn.send_message(CLASS_DISPLAY, msg.op, flag::IS_RESPONSE, &reply);
@@ -528,4 +541,274 @@ isolation = "jail"
     .unwrap();
     assert_ne!(code, 0);
     let _ = frescod.join().unwrap();
+}
+
+fn spawn_mock_frescod_with_appearance(
+    stream: StdUnixStream,
+    scheme: Option<u32>,
+) -> thread::JoinHandle<Vec<u16>> {
+    thread::spawn(move || {
+        let mut conn = AqConn::wrap(stream).expect("mock frescod wrap");
+        conn.set_cache_cap(16 * 1024 * 1024);
+        let mut ops = Vec::new();
+        loop {
+            match conn.recv_message() {
+                Ok(msg) => {
+                    ops.push(msg.op);
+                    if msg.op == control::OP_APPEARANCE {
+                        let Some(s) = scheme else { break };
+                        let reply = encode(&AppearancePayload {
+                            scheme: s,
+                            high_contrast: false,
+                            accent: 0,
+                            text_size_milli: 1000,
+                        })
+                        .unwrap();
+                        let _ = conn.send_message(CLASS_DISPLAY, msg.op, flag::IS_RESPONSE, &reply);
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        ops
+    })
+}
+
+/// Set up a temp bundle whose `bin/vaahana-worker` is a portable `/bin/sh` script that reads
+/// the exact `PGW1` frame (12-byte header + LE payload length) from stdin (fd 0), dumps it
+/// verbatim to `pgw1.bin`, and exits 0 cleanly without needing `peregrinus-launch` built.
+fn make_pgw1_capture_bundle(appearance_line: &str) -> (tempfile::TempDir, PeregrinusManifest, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("bin")).unwrap();
+    fs::write(
+        dir.path().join("atrium.toml"),
+        r#"
+[app]
+id = "org.example.pgw1-theme"
+name = "PGW1 Theme"
+version = "0.1.0"
+entry = "bin/launch"
+
+[[workers]]
+name = "vaahana-worker"
+entry = "bin/vaahana-worker"
+input = "message"
+lifetime = "session"
+memory = "512M"
+isolation = "jail"
+"#,
+    )
+    .unwrap();
+
+    let pgw1_out = dir.path().join("pgw1.bin");
+    let worker_script = dir.path().join("bin/vaahana-worker");
+    fs::write(
+        &worker_script,
+        format!(
+            "#!/bin/sh\nset -e\nout='{}'\ndd bs=1 count=12 of=\"$out\" 2>/dev/null\nlen=$(od -An -j8 -N4 -tu1 \"$out\" | awk '{{print $1 + $2*256 + $3*65536 + $4*16777216}}')\ndd bs=1 count=\"$len\" >> \"$out\" 2>/dev/null\nexit 0\n",
+            pgw1_out.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&worker_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let toml_text = format!(
+        "schema = 1\ntarget = \"windows-x86_64\"\nmode = \"gui\"\nisolation = \"worker\"\n{appearance_line}\nentrypoint = \"guest/app.exe\"\n"
+    );
+    let manifest = PeregrinusManifest::parse(&toml_text).unwrap();
+    (dir, manifest, pgw1_out)
+}
+
+#[test]
+fn worker_gui_pgw1_propagates_live_appearance_and_forum_menu() {
+    // Case A: follow-system + None init.theme + Dark frescod -> worker gets "atrium-dark".
+    {
+        let (dir, manifest, pgw1_out) = make_pgw1_capture_bundle(r#"appearance = "follow-system""#);
+        let workers = atrium_worker::Workers::from_root(dir.path(), true).unwrap();
+        let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+        fc_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        fc_server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let frescod = spawn_mock_frescod_with_appearance(fc_server, Some(APPEARANCE_DARK));
+        let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+        let code = run_worker_bridge_parent_gui_with_fresco(
+            &manifest,
+            &workers,
+            &WorkerInit {
+                engine: WorkerEngineMode::Mock,
+                theme: None,
+                args: vec!["--dark".into()],
+            },
+            fresco,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let captured = read_worker_init(&mut Cursor::new(fs::read(&pgw1_out).unwrap())).unwrap();
+        assert_eq!(captured.theme.as_deref(), Some("atrium-dark"));
+        assert_eq!(captured.args, vec!["--dark"]);
+        assert!(frescod.join().unwrap().contains(&control::OP_APPEARANCE));
+    }
+
+    // Case B: follow-system + None init.theme + Light frescod -> worker gets "atrium-light".
+    {
+        let (dir, manifest, pgw1_out) = make_pgw1_capture_bundle(r#"appearance = "follow-system""#);
+        let workers = atrium_worker::Workers::from_root(dir.path(), true).unwrap();
+        let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+        fc_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        fc_server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let frescod = spawn_mock_frescod_with_appearance(fc_server, Some(APPEARANCE_LIGHT));
+        let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+        let code = run_worker_bridge_parent_gui_with_fresco(
+            &manifest,
+            &workers,
+            &WorkerInit {
+                engine: WorkerEngineMode::Mock,
+                theme: None,
+                args: Vec::new(),
+            },
+            fresco,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let captured = read_worker_init(&mut Cursor::new(fs::read(&pgw1_out).unwrap())).unwrap();
+        assert_eq!(captured.theme.as_deref(), Some("atrium-light"));
+        assert!(frescod.join().unwrap().contains(&control::OP_APPEARANCE));
+    }
+
+    // Case C: light-only overrides BOTH init.theme ("atrium-dark") AND Dark frescod.
+    {
+        let (dir, manifest, pgw1_out) = make_pgw1_capture_bundle(r#"appearance = "light-only""#);
+        let workers = atrium_worker::Workers::from_root(dir.path(), true).unwrap();
+        let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+        fc_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        fc_server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let frescod = spawn_mock_frescod_with_appearance(fc_server, Some(APPEARANCE_DARK));
+        let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+        let code = run_worker_bridge_parent_gui_with_fresco(
+            &manifest,
+            &workers,
+            &WorkerInit {
+                engine: WorkerEngineMode::Mock,
+                theme: Some("atrium-dark".into()),
+                args: Vec::new(),
+            },
+            fresco,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let captured = read_worker_init(&mut Cursor::new(fs::read(&pgw1_out).unwrap())).unwrap();
+        assert_eq!(captured.theme.as_deref(), Some("atrium-light"));
+        assert!(frescod.join().unwrap().is_empty());
+    }
+
+    // Case D: follow-system + frescod EOF -> graceful fallback "atrium-light".
+    {
+        let (dir, manifest, pgw1_out) = make_pgw1_capture_bundle("");
+        let workers = atrium_worker::Workers::from_root(dir.path(), true).unwrap();
+        let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+        fc_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        fc_server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let frescod = spawn_mock_frescod_with_appearance(fc_server, None);
+        let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+        let code = run_worker_bridge_parent_gui_with_fresco(
+            &manifest,
+            &workers,
+            &WorkerInit {
+                engine: WorkerEngineMode::Mock,
+                theme: None,
+                args: Vec::new(),
+            },
+            fresco,
+            None,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let captured = read_worker_init(&mut Cursor::new(fs::read(&pgw1_out).unwrap())).unwrap();
+        assert_eq!(captured.theme.as_deref(), Some("atrium-light"));
+        let _ = frescod.join().unwrap();
+    }
+
+    // Case E: invalid init.theme fails closed BEFORE spawning worker.
+    {
+        let (dir, manifest, pgw1_out) = make_pgw1_capture_bundle("");
+        let workers = atrium_worker::Workers::from_root(dir.path(), true).unwrap();
+        let (fc_client, _fc_server) = StdUnixStream::pair().unwrap();
+        let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+        let err = run_worker_bridge_parent_gui_with_fresco(
+            &manifest,
+            &workers,
+            &WorkerInit {
+                engine: WorkerEngineMode::Mock,
+                theme: Some("invalid-theme".into()),
+                args: Vec::new(),
+            },
+            fresco,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid PGW1 theme"), "got {err}");
+        assert!(!pgw1_out.exists(), "worker must not be spawned on invalid init");
+    }
+
+    // Case F: run_worker_bridge_parent_gui_with_clients attaches connected mock ForumMenuClient.
+    {
+        let (dir, manifest, pgw1_out) = make_pgw1_capture_bundle(r#"appearance = "follow-system""#);
+        let workers = atrium_worker::Workers::from_root(dir.path(), true).unwrap();
+
+        let forum_sock = dir.path().join("fm.sock");
+        let listener = UnixListener::bind(&forum_sock).unwrap();
+        let (tx_accepted, rx_accepted) = mpsc::channel::<()>();
+        let forum_srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            tx_accepted.send(()).unwrap();
+            let mut buf = [0u8; 16];
+            use std::io::Read as _;
+            s.read(&mut buf).unwrap()
+        });
+
+        let fm = ForumMenuClient::try_connect_path(&forum_sock).expect("connect mock forum");
+        assert!(fm.is_available());
+        rx_accepted
+            .recv_timeout(Duration::from_secs(2))
+            .expect("forum accepted");
+
+        let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+        fc_client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        fc_server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let frescod = spawn_mock_frescod_with_appearance(fc_server, Some(APPEARANCE_DARK));
+        let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+        let code = run_worker_bridge_parent_gui_with_clients(
+            &manifest,
+            &workers,
+            &WorkerInit {
+                engine: WorkerEngineMode::Mock,
+                theme: None,
+                args: Vec::new(),
+            },
+            fresco,
+            None,
+            Some(fm),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let captured = read_worker_init(&mut Cursor::new(fs::read(&pgw1_out).unwrap())).unwrap();
+        assert_eq!(captured.theme.as_deref(), Some("atrium-dark"));
+        assert_eq!(forum_srv.join().unwrap(), 0);
+        let _ = frescod.join().unwrap();
+    }
 }

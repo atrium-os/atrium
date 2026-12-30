@@ -2,7 +2,7 @@
 
 [set]
 name = "live-installer"
-description = "Atrium live installer ISO/USB userspace set matching scripts/build-live-installer.sh (13 staged binaries across 9 recipes)"
+description = "Atrium live installer ISO/USB userspace set matching scripts/build-live-installer.sh (13 live binaries and 10 for the installed system's app platform, across 15 recipes)"
 recipes = [
   "recipes/org.atrium.system.conditor/recipe.toml",
   "recipes/org.atrium.system.oobe/recipe.toml",
@@ -13,4 +13,10 @@ recipes = [
   "recipes/org.atrium.system.klp/recipe.toml",
   "recipes/org.atrium.system.atrium-tpm/recipe.toml",
   "recipes/org.atrium.system.arcad/recipe.toml",
+  "recipes/org.atrium.system.portcullisd/recipe.toml",
+  "recipes/org.atrium.system.portcullis-cli/recipe.toml",
+  "recipes/org.atrium.system.opifex/recipe.toml",
+  "recipes/org.atrium.system.jaild/recipe.toml",
+  "recipes/org.atrium.system.atrium-volumes/recipe.toml",
+  "recipes/org.atrium.system.dispensator/recipe.toml",
 ]

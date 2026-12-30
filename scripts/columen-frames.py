@@ -47,7 +47,7 @@ import sys
 # whose size is read from the loader's source: the other half is for
 # everything they call.
 BOOT_ONLY = {
-    r"^_start$": 40960,
+    r"^_start$": 45056,
     # With what the root task is told of the devices (three lists).
     r"^columen_kernel::boot::<": 98304,
     r"^<columen_hal::memory::Free>::(from_regions|between|mapped|reserved)::<": 8192,

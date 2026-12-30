@@ -39,6 +39,10 @@ use crate::state::{Error, Kind, ObjId, SlotRef, State};
 /// The most passive servers one SchedContext is lent through at once.
 pub const MAX_LEND_DEPTH: u8 = 8;
 
+/// The same as a number of places.
+const LENDERS: usize = 8;
+const _: () = assert!(MAX_LEND_DEPTH == 8 && LENDERS == 8);
+
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Whether the call of `caller` may meet `receiver`: `TooDeep` if
     /// the meeting would lend the caller's SchedContext deeper than
@@ -101,10 +105,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let c = self.obj_mut(caller)?;
         c.sched = None;
         c.timed = s.core;
+        // What the time owes is owed at the caller's level.
+        c.turns_owed = s.turns_owed;
         self.obj_mut(receiver)?.sched = Some((sched, born));
         let o = self.obj_mut(sched)?;
         o.sched = Some((receiver, to.born));
         o.lent = Some(reply);
+        o.turns_owed = 0;
         o.depth = depth;
         let r = self.obj_mut(reply.0)?;
         r.lent = Some((sched, born));
@@ -116,7 +123,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// lent through it is taken from whoever has it and bound to
     /// `caller`, if that thread can have it. Reply objects further
     /// along the chain forget it.
-    pub(crate) fn unlend(&mut self, reply: ObjId, caller: Option<ObjId>) -> Result<(), Error> {
+    ///
+    /// Where the call was `cut`, by nobody's answer, each server that
+    /// loses the time goes on for it on its reserve (kernel spec
+    /// §6.2e).
+    pub(crate) fn unlend(
+        &mut self,
+        reply: ObjId,
+        caller: Option<ObjId>,
+        cut: bool,
+    ) -> Result<(), Error> {
         let r = *self.obj(reply)?;
         let Some((sched, born)) = r.lent else {
             return Ok(());
@@ -126,6 +142,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         let (mut at, mut depth, mut found) = (s.lent, s.depth, false);
+        // What this caller's level is owed goes with the time from here
+        // on; the servers cut off had theirs for the same budgets.
+        let mut owed = s.turns_owed;
+        if let Some(caller) = caller {
+            let lent = core::mem::take(&mut self.obj_mut(caller)?.turns_owed);
+            owed = owed.max(lent);
+        }
         for _ in 0..MAX_LEND_DEPTH {
             let Some((top, stamp)) = at else {
                 break;
@@ -133,6 +156,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let t = *self.obj(top)?;
             if t.kind != Some(Kind::Reply) || t.born != stamp || t.lent != Some((sched, born)) {
                 return Err(Error::Internal);
+            }
+            if let Some((held, _)) = t.holds {
+                self.obj_mut(held)?.turns_owed = 0;
+                if cut && top != reply {
+                    self.cut_off(held, sched)?;
+                }
             }
             let x = self.obj_mut(top)?;
             x.lent = None;
@@ -150,6 +179,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some((holder, _)) = s.sched {
             // As for a thread whose SchedContext is unbound.
             self.give_up(holder)?;
+            if cut {
+                self.cut_off(holder, sched)?;
+            }
             let h = self.obj_mut(holder)?;
             h.sched = None;
             h.timed = s.core;
@@ -158,20 +190,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         o.sched = None;
         o.lent = at;
         o.depth = depth;
+        o.turns_owed = owed;
         // A holder left with work and no time goes on on its
         // reserve, if it has one.
         if let Some((holder, _)) = s.sched {
             self.reserve_fits(holder)?;
         }
         let Some(caller) = caller else {
-            return Ok(());
+            return self.cut_if_free(sched);
         };
         let c = *self.obj(caller)?;
         if c.kind == Some(Kind::Thread) && c.caps != 0 && !c.dying && c.sched.is_none() {
             self.obj_mut(caller)?.sched = Some((sched, born));
             self.obj_mut(sched)?.sched = Some((caller, c.born));
         }
-        Ok(())
+        self.cut_if_free(sched)
     }
 
     /// Whether the thread runs on its reserve.
@@ -232,8 +265,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `AlreadyMapped` if the thread has a reserve, or the
-    /// SchedContext is bound, lent or a reserve; `NotMapped` when
-    /// there is none to clear.
+    /// SchedContext is bound, lent or a reserve; `NotConfigured` for
+    /// one that has no time; `NotMapped` when there is none to clear.
     pub fn set_reserve(&mut self, thread: SlotRef, sched: Option<SlotRef>) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
         let t = *self.obj(tcap.obj)?;
@@ -242,11 +275,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         let scap = self.written(sched, Kind::SchedContext)?;
         let s = *self.obj(scap.obj)?;
-        if t.reserve.is_some() || s.sched.is_some() || s.lent.is_some() || s.reserve.is_some() {
+        if t.reserve.is_some()
+            || s.sched.is_some()
+            || s.lent.is_some()
+            || s.reserve.is_some()
+            || s.second.is_some()
+        {
             return Err(Error::AlreadyMapped);
+        }
+        // A reserve without time would leave its thread where it is
+        // for good, with the caller it holds (review finding C-L-16).
+        if !s.budget {
+            return Err(Error::NotConfigured);
         }
         self.obj_mut(tcap.obj)?.reserve = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.reserve = Some((tcap.obj, t.born));
+        if self.ranked_by(scap.obj)? == Some(tcap.obj) {
+            self.ranks(tcap.obj)?;
+        }
         self.reserve_fits(tcap.obj)
     }
 
@@ -254,12 +300,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// no time (and gives up its revoke, as at an unbinding).
     pub(crate) fn clear_reserve(&mut self, thread: ObjId) -> Result<(), Error> {
         let (reserve, _) = self.obj(thread)?.reserve.ok_or(Error::NotMapped)?;
+        let ranked = self.ranked_by(reserve)?.is_some();
         if self.on_reserve(thread)? {
             self.give_up(thread)?;
             self.reserve_rests(thread)?;
         }
         self.obj_mut(reserve)?.reserve = None;
-        self.obj_mut(thread)?.reserve = None;
+        let t = self.obj_mut(thread)?;
+        t.reserve = None;
+        t.cut_for = None;
+        if ranked {
+            self.ranks(thread)?;
+        }
         Ok(())
     }
 
@@ -275,6 +327,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// A lent SchedContext is called back: the call of the thread it
     /// was first lent by ends with `Cancelled`, which returns it.
     pub(crate) fn recall(&mut self, sched: ObjId) -> Result<(), Error> {
+        let Some(owner) = self.first_lender(sched)? else {
+            return Ok(());
+        };
+        self.cancel_wait(owner, Error::Cancelled)?;
+        if self.obj(sched)?.lent.is_some() {
+            return Err(Error::Internal);
+        }
+        Ok(())
+    }
+
+    /// The caller whose time the SchedContext is while it is lent. For
+    /// checkers.
+    #[must_use]
+    pub fn first_lender_of(&self, sched: ObjId) -> Option<ObjId> {
+        self.first_lender(sched).ok().flatten()
+    }
+
+    /// The thread the SchedContext was first lent by, if it is lent.
+    pub(crate) fn first_lender(&self, sched: ObjId) -> Result<Option<ObjId>, Error> {
         let mut at = self.obj(sched)?.lent;
         let mut first = None;
         for _ in 0..MAX_LEND_DEPTH {
@@ -285,14 +356,26 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             at = self.obj(reply)?.outer;
         }
         let Some(first) = first else {
-            return Ok(());
+            return Ok(None);
         };
         let (owner, _) = self.obj(first)?.holds.ok_or(Error::Internal)?;
-        self.cancel_wait(owner, Error::Cancelled)?;
-        if self.obj(sched)?.lent.is_some() {
-            return Err(Error::Internal);
+        Ok(Some(owner))
+    }
+
+    /// The threads that wait for an answer with this time, the one that
+    /// lent it last first.
+    pub(crate) fn lenders(&self, sched: ObjId) -> Result<[Option<ObjId>; LENDERS], Error> {
+        let mut found = [None; LENDERS];
+        let mut at = self.obj(sched)?.lent;
+        for place in &mut found {
+            let Some((reply, _)) = at else {
+                break;
+            };
+            let r = *self.obj(reply)?;
+            *place = Some(r.holds.ok_or(Error::Internal)?.0);
+            at = r.outer;
         }
-        Ok(())
+        Ok(found)
     }
 
     /// The time of a lent SchedContext is on `core` from now on: the

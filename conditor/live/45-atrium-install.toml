@@ -1,0 +1,40 @@
+# The installer's window on the stick (conditor.md §2.5): the one client frescod
+# has there. Only build-live-installer.sh puts this file in an image, with the
+# policy lines it needs; an installed system has neither.
+enabled       = true
+name          = "atrium-install"
+class         = "login"
+path          = "/var/lib/atrium/jails/atrium-install"
+children_max  = 0
+devfs_ruleset = 22                               # null, random, fd: no device, no disk
+
+[[mounts]]
+source = "/libexec"
+dest   = "libexec"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/lib"
+dest   = "lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/lib"
+dest   = "usr/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/bin"
+dest   = "usr/local/bin"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/fresco"
+dest   = "atrium/sockets/fresco"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/installer"             # conditord, which writes the disks and checks who asks
+dest   = "atrium/sockets/installer"
+kind   = "ro_nullfs"
+
+[exec]
+path = "/usr/local/bin/atrium-install"
+argv = ["atrium-install", "--installer-only"]
+uid  = 65067   # _installer
+gid  = 65067

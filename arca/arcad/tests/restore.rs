@@ -32,6 +32,8 @@ fn machine(dir: &std::path::Path) -> (State, Arc<Mutex<MemKeyring>>) {
 }
 
 fn create(s: &mut State, user: &str, rec: [u8; 32]) -> u8 {
+    // As every client does: how to turn the passcode into a key comes first.
+    assert_eq!(s.handle(&Label::Vestibulum, op::V_KDF, &body(|w| w.str(user))).status, status::OK);
     s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str(user); w.raw(&[1; 32]); w.raw(&rec); })).status
 }
 

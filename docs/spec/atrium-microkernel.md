@@ -102,7 +102,7 @@ later port.
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the caller names an index of its device group's table and a core; the kernel picks a free vector of that core (`NoVector` when the core has none) and nobody else names or sees it. The handler holds a copy of the `Device` capability it was issued through: revoking that capability unbinds the handler. Tying the vector to one device function in the interrupt-remapping table needs the `Device` capability that `Attach` takes (finding C5-3: the object is there, the tying is not built). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Device** | one group of device functions the machine cannot tell apart behind the IOMMU | **Not made by `Retype`**: only `IommuControl.IssueDevice` makes one, by the group's number as the boot information lists the groups, and there is one for a group at a time (`AlreadyMapped` while it exists; the next when its last capability is gone and the IOMMU has taken that in, `Busy` until then). It takes no memory of the caller's: its header has a fixed place the kernel keeps for the group. `DMADomain.Attach` puts a domain in front of the group and `Detach` takes it away; both need the write right on the domain and on the device, and both return when the IOMMU has taken the change in. `Attach` is refused with `PathChanged` if what stands between the group's devices and the others (bridges, bus numbers, access control, which functions are there) no longer reads as it did at boot: nothing is changed then, and the device stays blocked. A device attached to no domain is blocked. The capability `IssueDevice` gives is the root of its own derivation tree: whoever issues a device keeps that capability and hands a driver a copy, so that a revoke takes the copy back and deleting what was kept takes the device from the driver's domain. It lets go of its domain when its last capability goes, and a domain of its devices when its last capability goes (hardware layer design §5e, H5-7) |
-| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers, and with it to take the interrupt vectors of any core: the call that issues one names the core, so whoever holds this can use up every core's vectors; it is for the device manager, and a driver is handed handlers, never the control), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
+| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers, and with it to take the interrupt vectors of any core: the call that issues one names the core, so whoever holds this can use up every core's vectors; it is for the device manager, and a driver is handed handlers, never the control), `SchedControl` (the right to hand out processor time), `IoPorts` (the machine's I/O ports, on x86-64 alone; the badge of a capability to it is a range of them, §7.4) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
 **The kernel has no memory of its own after boot.** Everything it keeps lives in an
 object that `Retype` made from someone's untyped memory, or in static data whose size
@@ -273,8 +273,8 @@ normative statement of them; the kernel is checked against it
     whoever else lets go (review finding C29-1). A thread without the capability
     has nowhere to return to: it gives up its revoke in the step that takes the
     capability away, and is suspended when it is next about to run, with a fault
-    to its fault endpoint if it has one. **This and the root slot below are the only capability slots outside
-    a CNode.** In the kernel it is a field of the thread and a real entry of the
+    to its fault endpoint if it has one. **This, the root slot below, the message buffer's (§6.1.3) and the
+    fault endpoint's (§4.3a) are a thread's capability slots outside a CNode.** In the kernel it is a field of the thread and a real entry of the
     derivation tree, with its links, so that a revoke's walk reaches it; `Retype`
     zeroes it with the rest of the thread, so a thread made in reused memory never
     starts with a stale entry. Deleting the thread's last capability removes that
@@ -632,11 +632,13 @@ never repeats, so an object made later in the same place is not the one named.
 | A caller in the range that an outside Reply object holds, or that waits at an outside endpoint | It is taken off; the Reply object is free |
 | A SchedContext bound to a thread, or its reserve | Both sides are cleared: the thread has none |
 | A SchedContext lent over calls | Called back first: the first lender's call ends (`Cancelled`), and neither it nor the server has the time |
-| A thread's fault endpoint and bound notification | Not links to an object: slot addresses, looked up at each use. Whatever is in the slot then is meant, so whoever refills the slot decides who hears |
+| A thread's fault endpoint | The thread holds a child capability in a slot of its own, which the revoke empties: its next fault stops it. A report that waits in the queue ends and the thread runs its instruction again; one a handler holds stays with the handler |
+| A thread's bound notification | Not a link to an object: a slot address, looked up at each use. Whatever is in the slot then is meant, so whoever refills the slot decides who hears |
 | An interrupt handler's notification, and its device | Child capabilities in the handler's own slots. **Without either the handler is bound to nothing, for good**; its entry and vector are free. A notification that a long-lived handler signals does not come from memory that is lent |
 | A mapping of a frame, by a processor or a device | Goes with the capability it was made through |
 | A page table installed in an outside space | Comes out of it; what was mapped through it is mapped no more |
 | Whoever took the caller a Reply object holds | Stamp, compared before the hint is written (§6.2d) |
+| The time a server's reserve goes on for (§6.2e), in its thread and in a core's block | Stamp, compared at each charge: nobody owes |
 | A DMA domain with a device behind it | The device is attached to nothing and blocked |
 | A thread of other memory whose root CNode is of the range | Its zombie is set aside in its own memory (§3.3) and holds nothing of the range |
 
@@ -1031,19 +1033,21 @@ Every blocking trap takes a timeout.
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory), `IssueDevice` (the Device of one group of device functions, by the group's number) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
-| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core) |
+| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core), `SetPriority` (the level and the most that go with a SchedContext, §8.3), `SetSecond` (the SchedContext a thread goes on on when its own is used up, §8.4), `SetNumber` (whom threads work for whose own time it is, §4.3c) |
+| IoPorts | `Read` (1, 2 or 4 bytes at a port), `Write` (the same). Every port touched lies in the capability's range (§7.4) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
-| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
-| SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
+| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint` (needs the write right on both; `Preempted` while the last capability to the earlier endpoint, if the thread held it, sends its waiters away; §4.3a), `SetTimeoutEndpoint`, `SetPriority` (a level up to the most of a thread that is named beside it, §8.3), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root), `ReadFaults` (needs the read right; two words into the caller's message buffer, §4.3a), `SetReserve` (needs the write right on both; `AlreadyMapped` if the thread has a reserve or the SchedContext is bound, lent or a reserve, §6.2b) |
+| SchedContext | `Consumed` (needs the read right; five words into the caller's message buffer, §8.3), `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | Reply | `Meeting` (the number of the meeting its caller came by, or 0 if it holds none), `Lost` (how many callers it let go without an answer); both need the read right (§6.2c) |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
 | PageTable | `Unmap` (only when empty) |
+| Device | `Refused` (what the IOMMU refused the group since the last question), `RefusedAddress` (the last one's address); both need the write right (§7.5) |
 | Core | `SetOnline`, `SetIdleLimit`, `SetPerf`, `ReadCounters` |
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 62 methods: 69 operations in all. The list is the `columen-abi` crate
+7 traps and 69 methods: 74 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -1157,19 +1161,19 @@ grow, and wrap.
 | `Thread.Configure` | | not laid out yet |
 | `Thread.SetSpace` | `use` | `slot use` the address space |
 | `Thread.SetIPCBuffer` | `use` | `slot use` the frame (§6.1.3) |
-| `Thread.SetFaultEndpoint` | `use` | `value` the address, from the thread's own root CNode, of the endpoint capability its faults are reported through, or all ones for none (§4.3a) |
+| `Thread.SetFaultEndpoint` | `use` | `slot use or none` the endpoint capability its faults are reported through a copy of (§4.3a) |
 | `Thread.SetTimeoutEndpoint` | | not laid out yet |
-| `Thread.SetPriority` | | not laid out yet |
+| `Thread.SetPriority` | `use` | `value` the level, `slot use` a thread whose most bounds it (§8.3) |
 | `Thread.BindSchedContext` | `use` | `slot use` the SchedContext |
-| `Thread.BindNotification` | `use` | `value` the address, from the thread's own root CNode, of the notification capability it listens to while it receives, or all ones for none; it takes effect at the thread's next receive (§6.3a) |
+| `Thread.BindNotification` | `use` | `slot use or none` the notification it listens to while it receives, which needs the read right: the thread gets a copy of its own; it takes effect at the thread's next receive (§6.3a) |
 | `Thread.Resume` | `use` | none |
 | `Thread.Suspend` | `use` | none |
 | `Thread.ReadRegisters` | `use` | none |
 | `Thread.WriteRegisters` | `use` | none |
 | `Thread.SetRoot` | `use` | `slot use` the CNode |
 | `Thread.ReadFaults` | `use` | none |
-| `Thread.SetReserve` | `use` | `slot use` the SchedContext (§6.2b) |
-| `SchedContext.Consumed` | | not laid out yet |
+| `Thread.SetReserve` | `use` | `slot use` the SchedContext, which must have time in it (§6.2b) |
+| `SchedContext.Consumed` | `use` | none |
 | `SchedContext.YieldTo` | | not laid out yet |
 | `SchedContext.Unbind` | `use` | none |
 | `Reply.Meeting` | `use` | none |
@@ -1190,6 +1194,8 @@ grow, and wrap.
 | `DMADomain.Detach` | `use` | `slot use` the device |
 | `DMADomain.MapTable` | `use` | `slot use` the table, `value` the address, `value` the level |
 | `PageTable.Unmap` | `use` | none |
+| `Device.Refused` | `use` | none |
+| `Device.RefusedAddress` | `use` | none |
 | `Core.SetOnline` | | not laid out yet |
 | `Core.SetIdleLimit` | | not laid out yet |
 | `Core.SetPerf` | | not laid out yet |
@@ -1205,8 +1211,13 @@ grow, and wrap.
 | `IommuControl.MakeDomain` | `use` | `slot use` the untyped memory, `slot place` where the capability to the domain goes |
 | `IommuControl.IssueDevice` | `use` | `value` the number of the group, `slot place` where the capability to its device goes |
 | `IrqControl.IssueHandler` | `use` | `slot use` the untyped memory, `slot use` the device, `value` the first entry of the group's table, `value` how many entries (a power of two up to 32), `value` the core, `slot place` where the capability to the handler goes |
-| `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` the budget and `value` the period in counts of the time counter (a budget of nought takes the time away; a budget above its period, or a period above 2^62, is a bad argument; a budget of all ones, which the ABI names ENDLESS, with a period of nought is time without an end: the thread is never preempted and keeps its core until it waits, yields or is stopped, and the kernel counts such contexts for each core), `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
+| `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` the budget and `value` the period in counts of the time counter (other words than before are no new budget while a period runs, §8.2; a budget of nought takes the time away, and is refused as already bound for a SchedContext that is a thread's reserve, §6.2b; a budget above its period, or a period above 2^62, is a bad argument; a budget of all ones, which the ABI names ENDLESS, with a period of nought is time without an end: the thread is never preempted and keeps its core until it waits, yields or is stopped, and the kernel counts such contexts for each core), `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
 | `SchedControl.InterruptTime` | `use` | `value` the core |
+| `SchedControl.SetPriority` | `use` | `slot use` the SchedContext, `value` the level, `value` the most, which is no lower and at most 63 (§8.3) |
+| `SchedControl.SetSecond` | `use` | `slot use` the first SchedContext, `slot use or none` the second, or none to end the link; both must have time, on one core, and be tied to nothing else (§8.4) |
+| `SchedControl.SetNumber` | `use` | `slot use` the SchedContext, `value` the number, 0 for none (§4.3c) |
+| `IoPorts.Read` | `use` | `value` the port, `value` how many bytes: 1, 2 or 4 |
+| `IoPorts.Write` | `use` | `value` the port, `value` how many bytes, `value` what is written |
 
 ### 4.3 Faults are messages
 
@@ -1240,9 +1251,9 @@ The kernel never kills anything by policy.
 
 **Decided (Shankar, 2026-12-27): the report carries no registers.** It stays the five
 words below. Whoever handles the fault reads the thread's registers with
-`Thread.ReadRegisters`, which asks for the owner's right on the thread's capability: a
-thread names its own fault endpoint, so the report goes to whoever the thread points at,
-and registers go only to a holder of the thread. A page fault's handler needs the address
+`Thread.ReadRegisters`, which asks for the owner's right on the thread's capability: the
+report goes to whoever the thread's fault endpoint was set to, which takes only the write
+right on the thread, and registers go only to its owner. A page fault's handler needs the address
 and the error code and nothing more. Trap dispatch for personalities (§5.2) is designed
 apart and may carry registers on its own terms.
 
@@ -1250,35 +1261,36 @@ Built for the processor's faults and the two faults of a trap; the timeout
 endpoint is not part of it. Reviewed as a design before it was built (the
 review's answers are at the end).
 
-**The fault endpoint is a name.** `Thread.SetFaultEndpoint(address)` needs the write
-right on the thread capability. It stores a slot address (all ones for none), and
-nothing is looked up then. At each fault the kernel follows the address from the
-thread's own root CNode, exactly as it would for a `Call` the thread made: the
-slot has to hold an endpoint capability with the write (send) right, and the
-badge of that capability is the badge the handler sees. The thread holds no
-capability of its own for this (an earlier draft gave it a fifth slot; a slot that
-could hold the last capability to an endpoint with waiters would have needed a
-second way to destroy a thread, and a name needs none). Setting the address ends
-no wait. `Thread.SetRoot` forgets the address: a number chosen in one root CNode
-names nothing its owner chose in the next (review finding C-F-2), so whoever
-gives a thread a new root sets the address again.
+**The fault endpoint is a capability the thread holds** (review finding C-F-5,
+2026-12-27; until then it was a slot address looked up in the thread's root CNode at
+each fault). `Thread.SetFaultEndpoint` names a slot of its *caller's*, as
+`Thread.SetSpace` does, and needs the write right on the thread and on the endpoint.
+The thread gets a copy in a slot of its own that no slot address reaches: a child of
+the capability named, with the same badge and the write (send) right only. That badge
+is what the handler sees.
 
-Two things follow from "a name", and a system above the kernel has to know both:
+- *The faulting cell needs no capability to its handler*, and cannot redirect or
+  silence its reports by what it does to its own CNode. Whoever holds the thread with
+  the write right can; a supervisor keeps that right.
+- *It is withdrawn like any other capability.* Revoking the capability it came from,
+  the endpoint or the memory beneath empties the slot. A report that is still in the
+  endpoint's queue then ends and the thread runs its instruction again; a report a
+  handler already holds stays with that handler until it answers. The thread's next
+  fault has nowhere to go and stops it.
+- *Setting it ends no wait the thread made itself*, only a fault report of its own
+  that is still in the queue. All ones for the slot takes the endpoint away.
+- *The endpoint lives while a thread holds it.* If the thread's copy is the last
+  capability, taking it away destroys the endpoint and sends away whoever waits
+  there, a bounded number of threads in one call: `SetFaultEndpoint` and the deletion
+  of the thread answer `Preempted` until that is done. A deleted thread whose endpoint
+  came from other memory sets it aside there (§3.3).
+- *`Thread.SetRoot` leaves it alone* (until 2026-12-27 it forgot the address, review
+  finding C-F-2): a capability means the same in every CNode.
 
-- *The kernel's mark says "a fault", never "whose".* Whoever may write a thread can
-  aim its faults at any endpoint the thread's root CNode has a send capability
-  for, also at an endpoint of some other service. That service then receives a
-  real fault message with the badge it gave that client. So a handler tells who
-  faulted by the badge and by nothing else, as for a call.
-- *Where the name must not be changed by the cell itself*, a supervisor keeps the
-  cell from writing that slot: it holds the cell's thread capabilities with the
-  write right itself, and gives the cell a root CNode whose slot with the fault
-  capability the cell cannot reach to replace (a CNode capability without the
-  write right for that level). A cell that can rewrite the slot can only send its
-  own faults elsewhere or nowhere, which stops its own thread. The passive
-  server's timeout endpoint (§6.2) is different: there the kernel acts for one
-  thread on another's budget, and when it is built it takes a slot of the thread,
-  not a name.
+*The kernel's mark says "a fault", never "whose".* Whoever can write a thread and
+send to an endpoint can aim the thread's faults there, also at a service's own
+endpoint, with the badge of the capability it used. So a handler tells who faulted by
+the badge and by nothing else, as for a call.
 
 **What is a fault.** Every entry from a program that is not a trap the ABI knows,
 made from the trap page: a processor exception, a trap from outside the trap page,
@@ -1350,22 +1362,21 @@ the trap again).
   found no room (C-K4-1). A handler that wants the thread to go on elsewhere
   writes its registers before it answers (§4.3b).
 - *The wait is cancelled* (`SetSpace`, `SetRoot`, `SetIPCBuffer` on the thread; the
-  endpoint or the Reply object goes away; the capability the address names is gone
-  when a receiver meets the thread). The thread is ready again, untold. Whether
+  endpoint or the Reply object goes away; the thread's own capability is revoked or
+  set anew while the report is still in the queue). The thread is ready again, untold. Whether
   it faults again is decided afresh.
 - *The thread is suspended or destroyed.* As for any waiting thread.
 
 So a handler that does not want the thread to run does not answer, or suspends it.
 
-**Nowhere to report it.** A thread that faults with no address set, or whose
-address leads to nothing it could call (no root CNode, an empty slot, another
-kind, no send right, an endpoint whose memory is under a revoke), is stopped as
+**Nowhere to report it.** A thread that faults with no fault endpoint (none was
+set, or the capability was revoked), or with one whose memory is under a revoke, is stopped as
 `Thread.Suspend` stops it, and gives up a revoke of its own. The fault is counted;
 its message is not kept. Resumed, it runs the instruction again.
 
 **The handler of last resort.** If the thread the kernel made at boot is stopped
 this way, the machine stops with a line on the serial port: nothing is left to
-decide. (A root task may give its own first thread an address it serves from
+decide. (A root task may give its own first thread an endpoint it serves from
 another thread; then the rule never fires.) Any other thread is just stopped.
 
 **Bounds.** A thread has one fault outstanding, because it does not run while it
@@ -1383,7 +1394,7 @@ with faults, receives, answers, resumes and a revoke under way, where the
 counters for "met from the queue", "met at once", "gone on untold", "stopped"
 and "a revoker's fault" must all be above nought; 17 planted faults there, all
 found. Host test by the entries (`a_fault_is_a_message_at_the_threads_fault_endpoint`):
-each exception to its kind, the two trap faults, the badge following the address,
+each exception to its kind, the two trap faults, the badge of the capability it was set from,
 the registers after an answer equal to those of the fault, C-F-1 with four
 addresses of the kernel's half and the last address a program has; 9 planted
 faults, all found. Boot test on the same core and on another: a thread writes
@@ -1405,15 +1416,15 @@ of last resort beyond the serial line.
 - The kernel's bit; run again on every end, with a count of faults; the answer's
   label and words ignored, said in the ABI; one flag for the boot thread.
 - The endpoint as a name in the thread's root CNode instead of a slot of the
-  thread: accepted for this version with the two conditions written above (the
-  mark says nothing about who faulted; where the name must be tamper-proof and
-  how).
+  thread: accepted for that version. Replaced on 2026-12-27 by the capability
+  described above (review finding C-F-5).
 
 **The count by a call.** `Thread.ReadFaults` takes no message words and needs
-the read right on the thread capability, not the owner's. It writes two words at
+the read right on the thread capability, not the owner's. It writes five words at
 the start of the message area of the caller's message buffer (`NotConfigured`
-without one): how many faults the thread has had, and the address its faults
-are reported through (all ones for none). A fault that was reported nowhere
+without one): how many faults the thread has had, one if it has a
+fault endpoint and nought if not, who called it, for whom it works and one if it has answered (§4.3c). It does not say which: the thread's capability has
+no address to give. A fault that was reported nowhere
 left no message; the count is what tells whoever started the thread why it
 stands still. The count stops at the largest value its field holds (2^32 - 1)
 and stays there: a reader must not take that value standing still for "no new
@@ -1494,6 +1505,32 @@ refused; the flags cut to those a program may set, with the two that are always
 set), and the write is made by the kernel's own function for a caller's write.
 `Thread.ReadFaults` is in the same walk.
 
+#### 4.3c For whom a thread worked when it faulted (as built 2026-12-29)
+
+Asked for by the supervisor (review finding C-SV-1). A client can stop a server again and again with one bad request. Whoever starts the
+server anew has to know whom to cut off, and the server is no witness: it has just failed.
+
+1. **What the kernel keeps**, in words of each thread, written at the meeting by which it took its last message (a `Call`, a `Send` or a fault report):
+   - **who called**: the badge of that message.
+   - **for whom**: what the maker of the message worked for, or if that was nobody, the number of the maker's own time. So A calls X and X calls Y: Y was called by X and works for A.
+   - **whether it has answered**: set when the caller of that message is answered, by whatever thread, and by no answer to an earlier one. What the thread does from there on is its own doing, though it still says for whom it was called. A `Send` has no answer.
+2. **The number** is a word of a SchedContext that `SchedControl.SetNumber` sets, with the write right on both, at any time and whatever the context is bound to. It is not the badge: badges are minted by whoever
+   owns an endpoint, so an app could mint another's on an endpoint of its own, call itself through it and work "for" whom it likes. No app can make time or number it. *Own* time is the
+   context a thread is bound to, or else its reserve; time that was lent to it is not its own, so a server is never taken for a caller that has no number. A pair (§8.4) has one number:
+   the second takes the first's as they are linked, and setting either's sets both. It may be set while the time is bound or lent, unlike what ties contexts together: a reserve is numbered anew when its cell starts again, and
+   nobody is blamed for another by it, since a message says the number its maker's time had when it was taken.
+   Who called can be the badge, since it is one given out for an endpoint the receiver was told to serve.
+3. **Why not by the time a thread runs on.** A client would escape that: it sends the bad request with a short deadline, its time goes back before the fault, and the server fails on its
+   reserve, for nobody (§6.2e). A one-way message, and a server with time of its own, would name nobody either.
+4. **When they are cleared.** When the thread comes to wait in a receive, and when it is told of bits. They stay when the caller goes, when a time is numbered anew and when the thread answers: a server that fails after its answer, before it receives
+   again, failed for that caller. A server that holds several callers at once is named the last one it took. That it has answered says that it may have failed
+   for itself: the supervisor counts that against the service and nobody else (the reviewer's condition).
+5. **Who may read them.** Only `Thread.ReadFaults` says them, with the read right on the thread, also while the thread waits for its fault's handler and for one that nobody heard. They are not in the fault message and no call tells a thread its own: a
+   server would learn through any service in between which app asked. Whoever holds a thread's capability with that right can: a server is not given its own.
+6. **What it does not prove.** X can take a call of A and then send Y a bad request of its own: Y was called by X and works for A. So the supervisor counts
+   against who called, and cuts off "for whom" only when it came through two different callers. And a server that asks something for itself after an answer and before its next receive asks for its last caller.
+
+
 ## 5. Entering and leaving the kernel
 
 ### 5.1 Privilege levels
@@ -1539,6 +1576,24 @@ not used in v1 (§15.3).
   FreeBSD programs do not need it (their calls go through `libsys` and the trap page),
   so the default FreeBSD personality keeps the full defence. Only cells declared to run
   Linux or static binaries turn it on.
+  *As built (2026-12-29).* The kernel writes nothing but the instruction pointer. Every other register is the
+  program's own, on x86-64 the address after the trap in `rcx` and the flags in `r11`, where the
+  processor put them for a kernel. The one instruction this is about is `SYSCALL`: an interrupt instruction with a number that is no exception's, the older system-enter instruction and
+  the 32-bit form are faults in every address space (hardware layer spec §5a), so an entry can always rely on those two registers. Three things follow for whoever writes the entry: it runs on the
+  program's stack, which may be anything, so it must find memory of its own before it pushes; the flags are the
+  program's too, the direction flag among them; and a stub's own call overwrites `rcx` and `r11`, so both are
+  put away first. The number is not looked at: one that is also a trap of this kernel is the other system's when it
+  is made outside the page. The time is the thread's own, as for any entry. A thread that was stopped before its trap makes the trap
+  again; the judgment and the write are in one hold of the kernel's lock, so nothing comes between them. A signal handler or a second thread needs nothing special, since the kernel keeps no state about it.
+  *What is left of the pinning (C-TD-1).* A trap from outside the page is never a call of this kernel, with an entry or without, whatever its number.
+  It can't be sorted by kind instead: the instruction and the register of the number are the same for Linux, FreeBSD and
+  this kernel, and the numbers overlap (0, 1 and 2 are `read`, `write` and `open` on Linux). So the duty is the
+  library's: **what arrives at its entry is a call of the other system, always, and it never takes a number, a capability
+  address or a label of this kernel from it.** Injected code in such a cell can then make the other system's calls, as it could on that system, with what the
+  library makes of them, and no native call; for that it has to jump into the page, as in any cell.
+  The page is a sealed frame, which `AddressSpace.SetTrapPage` asks for, so the code that keeps this rule can't be rewritten from inside the cell. The library
+  holds the calls that reach the entry to the same list of calls its manifest allows (what the sysfil class is to a FreeBSD jail) as those made through `libsys`.
+  That is hardening within the cell; what the cell can do to others is bounded by its capabilities alone.
 - **Fast path:** `Call` and `ReplyRecv` on the same core with a register-sized message.
   Target: within 1.5 times seL4's published figure on the same class of CPU. Measured at
   M1 on the target hardware (§16).
@@ -2536,6 +2591,10 @@ both, and it needs no message.
   runs behind the threads already waiting there, its timed-out caller among
   them on a single core, and a reserve never keeps a core that only lent
   time put its thread on.
+- **Used up, it still lets the thread wait.** The answer that gives a caller's time
+  back can leave the server on a reserve with nothing left in it for this period. The
+  receive that follows waits all the same, as for a thread with no SchedContext
+  at all, and the next caller's time serves it (review finding C-L-15).
 - **Never lent.** A reserve is not lent and is not counted as time a receiver
   has when lending is decided. A `Call` by a thread that runs on its reserve,
   meeting a receiver with no time at all, is refused at the meeting with the
@@ -2547,6 +2606,13 @@ both, and it needs no message.
   thread has a reserve, or the SchedContext is bound, lent (also when nobody
   holds it) or a reserve already. `Thread.BindSchedContext` refuses a
   SchedContext that is a reserve (`AlreadyMapped`).
+- **A reserve has time in it** (review finding C-L-16). `Thread.SetReserve`
+  answers `NotConfigured` for a SchedContext with none, and
+  `SchedControl.Configure` answers `AlreadyBound` to a budget of nought for one that
+  is a reserve: whoever would take that time takes the reserve, with
+  `SchedContext.Unbind`. A used-up reserve is filled again in its next period; an
+  empty one would leave a server where it stands for good, with the caller it
+  holds.
 - **Taking it away.** `SchedContext.Unbind` on the reserve ends the link; if
   the thread runs on it, the thread has no time from then and gives up a
   revoke it had begun, as at any unbinding. Deleting the thread or the
@@ -2569,7 +2635,7 @@ both, and it needs no message.
   is the bounded inversion of §6.2 (one request), now at a slower rate chosen
   by the supervisor: per dead request, at most its remaining work at the
   reserve's rate. A client that cuts every call short can so hold all clients
-  to about the reserve's rate (review finding C-L-4, Medium, open). A server
+  to about the reserve's rate (review finding C-L-4; who pays for that is §6.2e). A server
   that must drop a dead request at once needs to be told; the timeout message
   of §6.2, or a signal it can poll, would do that and is left for a later
   step, since nothing stays dead without it. Until then a passive server is
@@ -2747,6 +2813,31 @@ new.
   the findings register (C-IPC-7). Not built: a root image case; the word is
   kernel logic with no processor behaviour of its own.
 
+#### 6.2e What a cut call costs a reserve is owed by the time it was cut from (as built 2026-12-29)
+
+Findings C-L-4 and C-SC-18. A caller that breaks its call off (its deadline, a `Suspend`, the end of its thread, its time called back) has its time back at
+once, and the server finishes the request on its reserve (§6.2b). Nobody paid for that: a program that broke off
+every call had up to six tenths of its own time on top, from the reserves of servers that others need. Now it owes that time.
+
+1. **Who is marked.** When a Reply object lets its caller go **with no answer**, the context lent through it comes back. Every server that loses
+   it there, the one that had it and those in between that wait for a server further on, is marked with that context, by address
+   and birth stamp. No link is kept: the context may go at any time, and then nobody owes. Only a server with a reserve is marked, and only where both the
+   reserve and the context have a budget. An answer marks nobody, and neither does the end of the Reply object itself: a server that gives it away with a caller in it does that of its own accord.
+2. **What is owed.** What a marked server's reserve is charged, the context owes as well: a debt, which its next budgets repay (§8.2 point 3a). Nothing is taken from what is left of the
+   budget that runs, so whoever runs on it, on whatever core, is not stopped, and no timer is set again. The reserve pays as before: a server never has more time by this. What is owed so counts as run
+   on the context: `SchedContext.Consumed` says it.
+3. **How much at most.** For each server marked, one budget, the smaller of the reserve's and the context's own. Then the mark is dropped, and the rest of what that server does is
+   nobody's. So a server that never comes back to receive costs the caller that budget once and not in every period, and no server can bill a caller for more than it broke off (the reviewer's condition).
+   The context keeps the sum of what may yet be charged, never more than one budget of its own at a time, in parts of its budget (sixteen bits; a part is less than a sixty-thousandth, or one count).
+4. **Until when.** The mark goes when the server comes to wait in a receive, meets a caller there, or is told of bits. If it is on its reserve and
+   meets a caller that is on its own, it takes that caller's mark over: the work goes on for the same context, within the same bound. A mark of its own, for another context,
+   is dropped there: that request is behind it, and that context owes what was spent until then and no more. It goes with the reserve, too.
+5. **Repaying.** A budget that was used up is filled less what is owed, as before. One that was not used up, whose period went by, is now begun less what is owed as
+   well, but never less than half of it: the thread is on its way to a core. Other words by `SchedControl` forgive no debt, but nothing more is charged for calls cut before them.
+6. **Not paid.** Time without an end owes nothing, as it has no budget to repay from. An active server pays for itself, as always. A reserve without a budget is counted by no core and charges nobody.
+7. **Where it is kept.** Two words of the server's thread for the mark, and two of the core's block: the mark as it was when the core last counted, since a core counts at the end of a
+   step in which the mark may have gone or changed. That step is the old one's.
+
 ### 6.3 Notifications
 
 A word of event bits. `Signal` never blocks. Interrupts, ring doorbells, timers and
@@ -2781,20 +2872,24 @@ As modelled (`columen/model/src/notify.rs`, 2026-12-23; the kernel code follows 
 #### 6.3a A notification a receiver also listens to, as built (2026-12-25)
 
 A server that waits at its endpoint must still hear of an interrupt or a timer.
-`Thread.BindNotification(address)` gives a thread the address, from its own root
-CNode, of a notification capability; all ones for none. It needs the write right
-on the thread capability. Nothing is looked up at the call. `SetRoot` forgets
-the address, as it forgets where faults go.
+`Thread.BindNotification` binds a thread to a notification its caller names, or to
+none (all ones). It needs the write right on the thread and the read right on the
+notification.
 
-- **A receive looks at the notification first.** When the thread makes `Recv`
-  (or the receiving half of `ReplyRecv`), the address is followed: the
-  capability must be a notification's with the read right, or the receive is
-  refused with that lookup's error and nothing has changed. If the notification
-  has bits, they are the answer, before any caller that waits: the status is
-  success, the bits are where a badge would be, the header is the kernel's mark
-  alone (bit 33, `columen_abi::NOTIFIED`, which no program can send), there are
-  no words, and the Reply object the receive brought holds nobody. The callers
-  stay in the queue for the next receive.
+- **The thread holds the capability itself** (review finding C-F-5, asked for here
+  too): a child copy with the read right alone, in a slot of the thread's own that no
+  address reaches, as its fault endpoint is kept (§4.3a). What runs in the thread needs
+  no capability to its notification, and nothing it does to its CNode stops it
+  hearing; a new root changes nothing. The copy counts: a notification lives as long as
+  a thread is bound to it. Revoking the capability the copy was made from takes
+  the copy. A receive that listens there then ends with `PeerGone`; a thread that is
+  not in such a receive is not told, and its next receives listen to nothing.
+- **A receive looks at the notification first.** If the notification has bits when the
+  thread makes `Recv` (or the receiving half of `ReplyRecv`), they are the answer,
+  before any caller that waits: the status is success, the bits are where a badge would
+  be, the header is the kernel's mark alone (bit 33, `columen_abi::NOTIFIED`, which no
+  program can send), there are no words, and the Reply object the receive brought holds
+  nobody. The callers stay in the queue for the next receive.
 - **Bits do not answer twice running while a caller waits** (review finding
   C-N-3). Bits gather in one word, so whoever may signal needs no flood to be
   first every time: one bit set between each two receives would do, and a
@@ -2817,17 +2912,15 @@ the address, as it forgets where faults go.
   that came to wait there would send it.
 - **A signal ends the receive** in the signal's one step: the thread leaves the
   endpoint's queue, its Reply object is free, and it is answered as above. It
-  is judged first as any waiter is: if the address no longer leads to that
-  notification with the read right, it is sent away with the error and the
-  bits stay. What arrives is a notification's answer and never a message: no
+  has the right to the bits for as long as it listens, since losing its copy ends the
+  receive. What arrives is a notification's answer and never a message: no
   caller was met.
 - **Every other end of the receive frees the place** in the same step: a caller
   or a send that meets it, its deadline, a suspension, a new root or address
-  space, its Reply object or the endpoint going. If the notification's last
-  capability goes, the receive ends with `PeerGone`.
+  space, its Reply object or the endpoint going.
 - **Binding again or unbinding while it waits** is one step: the place is free
   at once, the thread goes on receiving at the endpoint alone, and the new
-  address counts from its next receive: a rebind takes effect at the next
+  notification counts from its next receive: a rebind takes effect at the next
   receive, never in the one that waits.
 - A thread may still wait at the same notification with `Wait`; it is then a
   waiter like any other.
@@ -3023,6 +3116,119 @@ model first, beside the device mark, with its refusals in the exhaustive worlds.
 | a core stops making progress | watchdog interrupt (SDEI or NMI); the core is taken offline and its threads moved |
 | thermal, power and firmware events | delivered as interrupts to the platform and power cells |
 
+### 7.4 I/O ports (2026-12-30; reviewed, built)
+
+**What needs them.** On x86-64 a few devices of the board have no registers in memory: the serial
+port, the keyboard controller of most laptops (also of their built-in keyboard), the embedded controller
+(battery, lid). No PCI device Atrium supports needs its I/O BAR. arm64 has no ports. The first two users are the
+serial console driver ([columen-log.md](columen-log.md)) and the device manager.
+
+**The object.** One control object, `IoPorts`, made at boot and given to the root task like the others of §3.2, on
+x86-64 only. A capability to it carries a **range of ports in its badge**: the first port in bits 0 to 15 and how many, one at
+least, in bits 16 to 32 (`columen_abi::ports`). The boot capability has all 65,536. A capability minted from one has a range **inside** the range of the one
+it is made from, at any depth; the kernel compares, and refuses anything else with `BadArgument`. So a driver is handed its eight ports and no memory is spent on
+an object for them. Who may use a port at the same time as another is for whoever hands the ranges out, as with a device
+frame: the kernel keeps no list. Taking a range back is `Revoke` on the capability it was made from: a minted one never has the
+owner's right, so whoever hands ranges out keeps an owner's copy.
+
+This is a second meaning of the badge, for this one type: it is not opaque but read by the kernel. One function
+gives a capability its badge, whichever call makes it (`derivable` in the kernel proper), and there the ranges are compared. The alternative
+is an object for each range, made from untyped memory as an interrupt handler is. It would need a check that ranges
+do not overlap, over a list that grows, and gives nothing the derivation tree does not give already.
+
+**The two methods.** `IoPorts.Read`: a port and a width (1, 2 or 4 bytes), needs the read right, answers the value. `IoPorts.Write`: the same and
+a value, needs the write right. All bytes named must lie in the range, and the value must fit the width. One access a call; no strings of accesses, no direct
+access from user mode. The processor's own way (a permission bitmap of 8 KiB in the task state of the core, changed at every switch) is
+not used: it costs every switch something for devices that move a few bytes a second.
+
+**Where the access is made.** Under the kernel's lock, after the capability is found and before the lock is let go. So
+when a `Revoke` has returned, no access through what it took away is still to come. An access takes about
+a microsecond on a board and an exit to the host under a hypervisor, where it is as long as the host likes; it is
+one access a call, and it is counted in the longest hold. One kind is longer on a board: where the firmware emulates a keyboard controller for a USB keyboard, an access
+to 0x60 or 0x64 runs firmware code (review finding C-IO-1). The chipset sends the interrupt for that to **every** core, and the firmware keeps them until it is done, so the other cores wait as long
+with the lock as without it (to be seen on a board: one such read is timed with the first boot there). What helps is to take the emulation away: the driver of a USB controller takes the controller over from the firmware
+before the driver of the keyboard controller is started. That is the device manager's to order.
+
+**What nobody gets.** The kernel keeps some ports for itself. An access that touches one with any of its bytes is refused whatever the capability says
+(four bytes at 0xCF5 reach 0xCF8), with the error a port outside the range has. The kernel counts those refusals (a test image prints the count): there is one
+only where whoever hands out ranges gave one that is too wide.
+
+| ports | why |
+|---|---|
+| 0x20, 0x21, 0xA0, 0xA1, 0x4D0, 0x4D1 | the old interrupt controllers, which the kernel has masked |
+| 0xCF8 to 0xCFF | the old way into configuration space (hardware layer spec, the bus) and the reset port in its middle |
+| 0x00 to 0x1F, 0x80 to 0x8F, 0xC0 to 0xDF, 0x40B, 0x4D6 | the old DMA controller |
+| 0x40 to 0x43 | the old timer |
+| 0x61, 0x70 to 0x77 | what raises NMIs and what holds them back; the firmware's settings, in the same chip as the clock with the date |
+| 0x92 | resets the processor |
+| 0xB2, 0xB3 | runs the firmware's code |
+| 0x2E, 0x2F, 0x4E, 0x4F, 0xCD6, 0xCD7 | the board's configuration and power management |
+| the event, control, sleep, reset and firmware-call ports the firmware's fixed table (`FACP`) names | sleep and reset belong to `Platform`; the last runs firmware code that no rule of the kernel holds for |
+| in a test image, the first serial line but for its last port, and the port that ends the run | the image writes there |
+
+It is a list of what is known to be dangerous, so it is the weaker kind. The other kind, of what is known to be harmless, would
+have to be read out of the firmware's byte code, which the kernel does not run. So the boot capability is as strong as the
+root task, and is to go to the device manager only, which hands out ranges from a list of its own and no others. Two things stay with it. A driver of the keyboard controller can still reset the machine: that controller has the
+line. And a PCI device's I/O BAR could be set on top of a port of the board by whoever writes configuration space: the device manager leaves
+the decoding of I/O off in every function.
+
+**Not here:** the date. Its ports are kept, for the NMI bit beside it; the firmware's word on the date at boot is to come with the boot information.
+
+### 7.5 Who hears that a device's access was refused (built 2026-12-30)
+
+§7.3 says it is sent to the device manager. This is how (core spec §4zb, hardware layer spec §10zo; the design was agreed with the reviewer).
+
+**An interrupt handler for it.** The interrupt table of a group has 64 entries. Index 64, with a count of one, is not an entry of
+the table: it is "the unit refused an access of this group". A handler is issued for it like any other, with the IrqControl capability and the
+group's Device, and it has what every handler has: copies of its own of the Device's capability and the notification's, and nothing left when either is revoked;
+one signal until it is acknowledged; what comes meanwhile is counted, and after three the source is switched off until then. (The first design bound
+a notification to the Device. This one needs no new slot, and the rules, the model and the sweep are there already.) It takes none of a
+core's vectors, for nothing arrives at one: the kernel makes the signal itself. Its core is given as nought.
+
+**The question.** Whoever holds the Device with the write right asks how many refused accesses were read since the last question, and of the
+last one the function's number, the address, and whether it was a read or a write. The answer clears the count. These come from the log, which a device
+fills as it likes: they are said and never followed. The order for a supervisor is: wait, acknowledge, ask. Nothing is lost by it: the count is kept
+over the acknowledgement, and a refusal between the last two is at most one signal more, which finds a count of nought. The answer has two marks beside:
+**something may be missing** (an IOMMU's log was full, or the kernel had stopped its interrupt, below; then the count is "at least"), and **this
+IOMMU cannot interrupt**, never or not at present: whoever wants to know asks from time to time until that is not said.
+
+**The source is off unless somebody listens.** AMD's device table entry has a bit that holds back the events of its device (bit 98). The kernel sets it in
+every entry, and clears it for a group while a handler of index 64 is bound, has its notification and is not switched off. So a device nobody watches cannot
+fill the log, a storm costs a few events and one interrupt for each acknowledgement of its own supervisor, and one device does not hide another's refusal.
+The unit is told to read the entry again. Nothing waits for that: what it logs before it has done so is read and counted.
+When the bit is set, what is still logged is for nobody; when it is cleared, a refusal the unit judges by the old entry is one not told.
+
+**The unit's interrupt is bounded by time.** That bit holds back refused accesses only. A device can also make the unit log interrupt requests it may not make, or malformed ones, as many as it
+likes, and a supervisor that acknowledges at once hears its device's refusals as fast as they come. Reading the log is charged to nobody. So a unit may interrupt 32 times at once and
+once in a millisecond for long, whoever is told and whatever they answer. Beyond that its interrupt is switched off, and every group with a handler is signalled once with the mark that
+something may be missing. The first question or acknowledgement after time has given all of it back (at most 32 ms) switches it on; until then the answer says that the unit cannot interrupt.
+The kernel sets no timer for it: a supervisor that wants to hear again asks again. The bound holds whatever the unit makes of the bit in its table.
+**A storm behind one group can so hush the others of its unit** (C-RF-5): a device that is refused as fast as it can, with a supervisor that acknowledges at once, uses up what the unit may.
+Supervisors of devices that behave are told so by the marks and ask from time to time while it lasts; it costs them prompt notice and nothing else. The remedy is the device manager's: stop the device that storms.
+
+**Whose event it is.** The group of the function whose number is in the event. When the kernel issues a group's Device it reads the log to its
+end and forgets what it had noted of that group, so nothing logged for an earlier holder is told to the next. What is logged while a handler is switched off is nobody's.
+
+**What the kernel cannot tell apart** is a device that still works off its earlier holder's orders: its access is refused now, and now is when it is told. So
+the device manager gives a group to somebody else only when the device has been stopped: bus mastering off in every function, then its reset.
+The boot test issues a group whose device is still writing and looks that the new handler hears of nothing from before.
+
+**When the kernel looks.** At each wait on a unit, as today; at the question; and at the unit's own interrupt, which comes to the boot core (by the message
+address in the unit's PCI function, not through its own table; what the firmware had written there is written over and read back before the unit is on). A look reads the log to the end it had when the look began: at most its 256
+events, from ordinary memory, in one hold of the lock.
+
+**A unit that cannot interrupt** (its own function is in no configuration space the firmware names, or does not take the message) is said at boot.
+Its refusals are noted when something else has the logs looked at, and the question finds them; its groups' handlers are signalled only when another unit interrupts. The device
+manager asks from time to time on such a machine.
+
+**An interrupt request that was refused** is in the log too. It is counted as today and told to nobody: the kernel refuses them itself for a handler that is switched
+off. A storm of them ends as said above.
+
+**Intel's unit** has a few registers for refused accesses and drops what does not fit, so there one device can hide
+another's refusal; it is said here for when that unit is built.
+
+**What the driver's supervisor does with it** is its policy: the kernel does not detach the device. Its next access is refused like the first.
+
 ## 8. Scheduling
 
 Fixed priorities plus budgets: a thread runs only while its SchedContext has budget in the
@@ -3216,13 +3422,84 @@ it is built; §8.1's timer is what it runs on.
    and is in no queue, until the count the period ends at; that count is a deadline on
    the core's timer like a wait's, and the look that finds it fills the budget and
    starts the next period there.
-4. **A period starts when the thread first runs after the last one ended**, not on a
-   fixed grid: a thread that slept through periods gets one budget when it wakes, never
+3a. **What is run past a budget is owed** (review finding C-B-11). The timer's interrupt
+   comes a moment late, and a core that is kept from looking comes later: what the thread
+   ran meanwhile comes off the budget of the next period. Where it is more than half of
+   that budget the period goes by without the thread instead, and each such period pays a
+   budget off. So a thread that runs in a period has at least half its budget: with a
+   sliver of it the timer could take the core back before the thread's first instruction,
+   in every period anew (found on a boot, where a server with 250 µs of every 8 ms took two
+   seconds to come to its first receive). And between the starts of
+   any two periods no more is run than a budget for each and one overrun, however often
+   the thread is overrun. `Configure` with other words forgives nothing of it; taking the
+   time (a budget of nought) does.
+   **A thread that is given its core runs, however small its budget** (review finding C-B-16,
+   2026-12-29). A budget is counted from the kernel's entry, so one shorter than the kernel's way
+   out is over before the thread's first instruction, and the timer's interrupt would take the
+   core back there, in every period anew. The timer is therefore never set for less than a least
+   time ahead of the moment the core leaves: 5 µs, or eight times what this machine takes to
+   write its timer, measured at boot and printed. The kernel judges a budget by the time it is
+   entered at, so what the thread runs beyond its budget is charged and owed like any overrun, and the
+   bound below is longer by the least time: the thread runs in fewer periods, and has no more of
+   the core. A deadline is later by the least time at most.
+   **One overrun is owed up to a bound, and the rest by nobody** (review finding C-B-14). A
+   thread that calls the kernel as its budget ends runs over by the kernel's longest
+   hold at most (0.1 ms measured under KVM). The bound is 150 µs, or sixteen steps of zeroing
+   (§3.4a) where those take longer: the boot measures a step, the least of four, and prints
+   both. The invariant is that no entry's work takes longer than the bound. The most work in
+   one entry is a receive that sends away callers it cannot serve until it is out of steps
+   (32): 17,000 words read and written, where sixteen steps of zeroing are 131,000; a host
+   test holds the first under a quarter of the second. A test image
+   compares the shortest hold in which a whole step was zeroed with the bound and says FAILED
+   if it is longer, and names the entries that held longer with the work done in each
+   (review finding C-B-15). What
+   is longer was no work of the thread's: a hypervisor or the firmware had the processor.
+   Until 2026-12-28 that was paid back too, and a pause of 3 ms in the turn of a thread with
+   1 ms of every 4 kept it off its core for three periods more. Now a pause costs at most the
+   rest of the period it falls in, and the one after is shorter by the bound. The kernel
+   counts for each core and for each context what nobody owed, and `Consumed` says the
+   context's: whoever admits threads by their budgets adds it to what it takes to be used.
+   All of it is also in the counts run.
+   **What the thread's own call waited is owed in full, whatever the bound** (review finding
+   C-SC-14). A call that takes something away returns when every other core has forgotten it,
+   and its core does nothing else meanwhile, not even set its timer. That wait is as long as the
+   others take to come to it, each with its own hold of the lock before: no bound of one core's
+   work holds it. A thread that makes such a call as its budget ends keeps its core from the
+   others on it by its own doing, so the bound on one overrun is made longer by the counts its
+   calls waited since the core last counted. What a hypervisor does to another
+   core in that time is owed too: it cannot be told apart. A thread that is stopped in the middle of
+   the wait owes what it had waited by then.
+   Where a
+   machine's kernel holds a core for longer than the bound, a thread can have the difference
+   for nothing, once a period. What an interrupt costs, from its entry on, is in nobody's budget
+   (§8.3) and so in nobody's debt.
+   **What this guarantees** (review finding C-B-12): with H the longest time a budget is
+   overrun by on a machine, a budget of at least 2 H never loses a whole period, and its
+   thread has at least the budget less H in each. H is never more than the bound of 3a and the longest wait of a call the thread makes. Below 2 H one overrun can cost a whole
+   period, also more than was run too long: the thread then runs in every other period
+   only. The kernel does not refuse such a budget, as H is measured and not known; the
+   scheduler that gives budgets out does.
+4. **A period starts when the thread became ready after the last one ended**, not on a
+   fixed grid (until 2026-12-27: when it first ran, so that a thread that had to wait
+   once for its core was that much later in every period after it, review finding
+   C-SC-1). A thread that was ready before the last one ended starts the next where that
+   ended, and one that waited so long that the period would be over by now starts it as
+   it runs. So no two periods of a context start less than a period apart. A thread that is
+   released every period, never earlier after the last time than a period, and is done
+   within it finds its budget whole; if it is released earlier by some jitter it has what
+   is left of the old budget for that long. A thread that slept through periods gets one budget when it wakes, never
    the sum of those it did not use. Known cost, stated and accepted at the review for
    this version: a thread can run the end of one budget and the start of the next back
    to back, so twice the budget within one period's length at the seam, and never
    more. The sporadic rule (several refills, each a period after the time it was used)
    comes with audio, and fits these words without a change of the call.
+   **A budget as long as its period has none of this: it is a slice**, and only its end
+   gives the next one, with a turn for the others (review finding C-SC-19). The period goes
+   by with all that happens, and the budget only with what is the thread's: what the kernel
+   takes for a switch is in nobody's (point 2). So a thread that calls without a pause came to the
+   end of the period with some of its slice left, and had a whole new one in the middle of
+   its turn, time and again. A thread that wakes has what is left of its slice, so once in
+   each slice's worth of what it runs it waits for a turn of the others, however long it slept.
 5. **Bounds.** A look at the timer ends at most `MOST_EXPIRED` waits and fills at most
    that many budgets. Contexts out of time are in the same per-core structure as the
    waits, linked through their own words, so the bound of C-T-1 covers them.
@@ -3301,9 +3578,22 @@ way).
    core. It is what every test before budgets uses. Whether the ABI keeps it (all
    ones as the budget, say) or every context must have a budget is open; only
    `SchedControl` could give it either way.
-3. *`Configure` with other words makes the budget whole and starts no period.*
-   Whoever holds `SchedControl` for the core can so give a thread budget after
-   budget; that is the authority it is.
+3. *`Configure` with other words is no new budget* (as built first it was: whole at
+   every change, so a scheduler that changed a guaranteed budget by one count now and
+   then gave its thread nearly the whole core; review finding C-B-10). A period that
+   runs goes on to the count it was to end at, also with another period's length and on
+   another core, and what was used of the earlier budget is used of the new one. A
+   lower budget holds at once: no more than was used gives none until that end. A
+   higher one holds from the next period, so what the period began with still bounds
+   this one, and a budget that is raised, lowered and raised gives no more than either
+   (the context keeps the budget its period began with). A period's new length, too,
+   holds from the next one: a scheduler that wants both at a known count makes the call
+   when the period is over, and one that shortens a period gives, until then, the
+   smaller share. Where no period
+   runs, or it has ended, the budget is whole and the next period starts as the
+   thread next runs. Taking the time (a budget of nought) and time without an end both
+   forget the period: whoever holds `SchedControl` and means to begin anew says so with
+   two calls.
 4. *A thread told of other words loses its place*: it joins the tail of its queue.
    Simpler than changing the words under a running thread, and bounded.
 5. *Being out of time is the context's*, whoever is bound to it and whether anyone
@@ -3373,10 +3663,251 @@ closed and C-B-2 accepted.
   budget once for each core that counts on it, and since a thread record
   reaches the first core within one entry, twice the budget in all. Test
   `two_cores_that_count_on_one_context_run_two_budgets_at_most` stands at that
-  bound: both cores run four counts of a budget of four, and the next period
-  begins where it would have.
+  bound: both cores run four counts of a budget of four. What the second ran is
+  owed (point 3a), so the next period goes by for it.
 - The stack of 8 MiB for the comparison's debug build is the test's, not the
   kernel's; the image's check of frame sizes is the guard for the kernel.
+
+### 8.3 Priorities (as built, 2026-12-27)
+
+What makes a budget a guarantee. Without them a thread that becomes ready waits for all
+in front of it, whatever they are. Asked for by the scheduler cell
+([its note](columen-scheduler.md) §2, §7) and by MK-D3 (a server's ceiling). No object
+type is added.
+
+**As built.**
+
+1. **A thread has a level, 0 to 63, and a most**, the highest level its authority gives.
+   Both go with its SchedContext: `SchedControl.SetPriority` sets them there, and the
+   thread has them from the moment it is given that context (`BindSchedContext`,
+   `SetReserve`) or, if it has it already, at once. A thread has those of the context it
+   was bound to, also while that is lent; without one those of its reserve; without
+   either, nought and nought. So a level never outlives the time it was given with
+   (review finding C-P-2: a thread whose guaranteed time was taken and which was given a
+   small context would have kept the high level). The scheduler needs no capability to the
+   thread at all.
+2. **`Thread.SetPriority`** sets the level alone, with the write right on the thread and
+   on a second thread, the authority, whose most the level may not exceed. A cell orders
+   its own threads with it, for instance for a lock that raises its owner. The authority
+   is named and not the caller's own, so that a server that sets levels for others is not
+   talked into using its own (C-P-1). The most does not change, and the level is set anew
+   whenever the thread is given its time or its context is given another level.
+3. `Retype` makes both nought, and the first cell's own context has level nought and a
+   most of 63. So nothing changes until somebody sets a level.
+4. **The queue of a core** is 64 queues and one word with a bit for each that is not
+   empty. The highest is found by one instruction, whatever is ready. Within a level
+   threads take turns: whoever wakes, yields or comes to the end of its budget joins the
+   tail.
+5. **A thread whose registers are still on another core is passed over and keeps its
+   place** (C-P-3): the next in the order runs, and a lower one is put off again as soon
+   as the other core has let go, by the interrupt that tells of it. Sent to the tail
+   instead, a guaranteed thread that was moved would have waited a round of its level.
+6. **A higher thread takes the core at once**, at the end of the step of the kernel that
+   made it ready or raised it, or lowered the one that runs. If it is on another core,
+   that core is sent the interrupt that wakes an idle one, and nobody waits for it:
+   nothing is taken away. A core that waits in a call of its own looks as it leaves. An
+   equal level never does this. The delay is the longest hold of the kernel's lock and an
+   interrupt; a long call ends its step and answers `Preempted`, as before.
+7. **The turn goes with the time.** The thread that at the end of a core's step has the
+   SchedContext the core ran on, and is ready there, joins the front of its level and not
+   the tail: a thread that is put off by a higher one, a server that was lent the time by
+   a call, the caller that has it back with the answer. It is one budget, so nobody else
+   gets less, and a call costs no round of the level each way. A yield and the end of a
+   budget end the turn. Two threads that call each other therefore keep a level's turn for
+   as long as that budget lasts and no longer. **A budget that ends while it is lent ends
+   the turn of everybody who waits for an answer with it** (review finding C-SC-19), once for
+   each level: the server that has the time joins the tail of its own level and goes on with
+   the next budget, and a caller of another level, the first or any server between, joins the
+   tail of its level when its answer comes. Until this was so a thread that called a server
+   without a pause was hardly ever the one that ran at the end of its budget, and kept its
+   level's turn: beside three others that only computed it had about 800 of 1000 counts where
+   250 is its share. What the server still takes after the end is on the caller's next
+   budget, which is not filled before it is used up (§8.2 point 4), so it never adds up.
+   **A call that takes several slices costs as many turns.** Each budget that ends while others
+   of the caller's level wait for the core is one more turn the caller owes that level: it joins the tail with the
+   answer, and when it has come to the front that turn is given up. If it owes more it goes behind the others
+   again instead of running. Before this a call of two slices through two
+   servers had 506 of 1000 beside two that computed and one of four slices 673, where 333 is the share; now they have 342 and 351. A budget that
+   ends while nobody of the level waits took nothing from anybody and is not counted (but the
+   caller still joins the tail once), and one that is alone at its level when it comes to the
+   front owes nothing any more: a caller that was served for long on an idle core does not wait for that later.
+   - **The time owes them, not the thread** (C-SC-20). They go with the SchedContext through
+     unbinding, binding, stopping and starting its thread, as what is owed of a budget does (§8.2 point 3a), and a turn counts
+     as given up only once the thread that has the time has come to the front: a program could shed one
+     with each stop of its own thread otherwise. Time without an end, or none, given
+     by `SchedControl.Configure` ends them, and another budget does not.
+   - **What is owed goes up to 255 and stays there**, so a call of more than 255 slices costs
+     its caller 255 turns.
+   - **Somebody always runs.** If all that are ready at a level owe turns, all give up as many
+     as the one that owes the least, and that one runs: it is what going round would come to. One look does that for up to
+     8 threads; of a longer queue in which the first 8 all owe more, the core passes over those, lets the lock go and looks on at once.
+     That ends: such a look takes one turn from each of the 8, nothing owes more than 255, and so there are at most 255 rounds of the queue.
+   - **One turn is given up once, whoever counts it.** With servers in between, two callers of one level can wait
+     for the same time, one further back than the other. A budget that ends then is counted for both, since neither
+     knows who will have the time when that level is next served. It is one slice, and the others of the level lost one turn by
+     it. So when the nearer one has the time back and gives a turn up at the front of the level, the caller further back owes one less as well:
+     it has waited all that while too, since it is that caller's time that stood back. What was counted before the
+     nearer one was called is the further one's alone, and stays. A chain whose first server is of
+     the caller's level gets 349 of 1000 at most, whenever it is stopped and started, where 333 is the share.
+8. **A lend changes no level (C-SC-2).** So a server's level must be at least that of its
+   highest client, and whoever starts the server and the scheduler see to it: the kernel
+   does not check, because it cannot know who will call, but it counts the calls and
+   fault reports that met a receiver below their maker (`Kernel::met_below`; the test
+   image prints it).
+9. **At an endpoint the highest level is served first** (step 2), callers and receivers
+   alike, and of one level whoever has waited longest. The level is the one the thread
+   has when it is met: one that is raised or lowered as it waits is served by its new
+   level, and among those of it by when it came. The queue is a tree like the timer's
+   (§8.1, C-T-4), so joining it, leaving it and moving in it cost its height, however
+   many wait; who is first is one word. A caller of a low level can wait for as long as
+   higher ones keep calling: that is what a level means, and a deadline bounds it for
+   the caller. A service that must be fair among its clients gives them endpoints of
+   their own, or takes the calls and answers in its own order.
+10. **What a thread waited for its core puts no later period off** (step 3, review finding
+   C-SC-1): a period starts when the thread became ready, §8.2 point 4.
+11. **`SchedContext.Consumed`** (step 4), with the read right, writes five words at the
+   start of the message area of the caller's message buffer (`NotConfigured` without one):
+   how many counts of the time counter threads have run on the context since it was made;
+   how many are left of its budget now; how many times nothing was left of a budget,
+   because it was run, was owed, or was taken by other words for it; how many were run
+   past its budgets that nobody owes (§8.2, point 3a); and its place in a pair (§8.4): 0 in
+   none, 1 the first, 2 the second. In the first two is
+   also what a thread that a core runs on it at this moment has used since that core last
+   counted; an interrupt that core is in at that moment comes off again when it is over.
+   So a later answer can be less than an earlier one, by what interrupts took on the
+   cores in between and never by more: a reader takes no difference below nought. Time without an end, which only the first
+   cell's context has, is not counted. What an interrupt took is in none of them
+   (`SchedControl.InterruptTime`). A thread's use of time says something about what it
+   does, so a read copy of a SchedContext is for its owner and the scheduler only.
+
+**What the kernel then promises**, and no more: on one core, a thread that is ready and has
+budget runs unless a thread of a higher level that has budget does, or one of its own level
+whose turn it is. How long that can be is what admission computes, from the budgets and:
+
+- the longest hold of the lock, the timer's lateness, and the time of interrupts, which is
+  in nobody's budget. Among these are the interrupts by which threads on *other* cores wake
+  higher threads here: each costs this core one entry, and only the rate at which those
+  others may signal bounds them;
+- for each core, the longest single request of any server at that level or above,
+  whoever's request it is, and for a passive server that may be left on its reserve, that
+  reserve's period;
+- one budget more for each higher thread at the seam of two periods.
+
+A SchedContext with time without an end at a high level owns its core; the test image
+counts those.
+
+**In the model** (`threads.rs`, `joined.rs`) every state of the cores is asked: no
+core is outside the kernel with a thread below one that waits in its queue and could run,
+unless it has been told and has yet to hear; no thread has a level or a most its context
+did not give it or its authority allow. The comparison with the kernel compares levels, the
+order of every queue and who was told.
+
+**Not planned here:** moving a thread by load, a picker for the shared class (the
+scheduler's §8 measures first), the time-out endpoint.
+
+### 8.4 A second SchedContext (2026-12-28; built)
+
+Asked for by the scheduler cell ([its note](columen-scheduler.md) §20). A thread that
+answers a key or a pointer has a small budget above the shared level. When that is used
+it is held until the next period, even beside an idle core. It should go on as an ordinary
+shared thread instead. No object type is added.
+
+1. **A SchedContext, the first, can name another, the second.** The link is made and ended
+   with `SchedControl.SetSecond`, which names the first, and the second or none. Not with
+   the write right on both: a program has that on all its own times, and could link one to
+   another before it gives the first back, so that whoever is given the first next would run on
+   the program's time (the scheduler cell's finding, its note §22). The link is a word in each, like the
+   reserve's (§6.2b), with the birth stamp; no slot holds a capability for it. It ends too
+   when either context goes, and when the first's time is taken (point 9). `SchedContext.Unbind` on a second answers `NotMapped`: it is
+   bound to nobody.
+2. **The two are one pair** (review finding C-SC-11). A thread is bound to the pair by its
+   first; what is bound, lent, given back and taken is always the pair, whichever of the two
+   is current. What a thread is bound to and what the lending stack (§6.2a) names is the current
+   one, which has the pair's place; the other is nobody's and on no timer. A change between them
+   moves the place, in work the depth of a lend bounds, so lending, the reserve and the timer get
+   no new case. Whoever has the pair runs on the current one.
+3. **Which is current** is settled at three moments and at no other:
+   - **Whoever has the pair becomes ready after a wait** (an answer counts, and so does a call
+     that lends the pair to a server, and the answer to a call that server made in its turn): the first, if anything is left of its budget or a new period of
+     it can start; else the second, by the same test; else neither, and it is held.
+   - **The current one is used up.** The first: the second becomes current, or neither. The second:
+     the first if there is time in it by now, or neither. A context whose period
+     ends with its budget (a plain slice) is not used up, it is filled, and stays current.
+   - **It is held and one of the two is filled**: that one.
+
+   **The first being filled changes nothing by itself** while the thread is ready on the second.
+   Otherwise a thread that always has work would be taken out of its place in the shared queue in
+   every period and might never reach the front of it: in the scheduler cell's simulation
+   19.7 parts of 100 beside two busy threads instead of 33.
+4. **Each keeps its own books.** Budget, period, what is owed, what nobody owes, and
+   `Consumed` are each context's own, by the rules of §8.2. A core counts against the one it
+   took the thread with, and an overrun is owed by that one.
+5. **A change between them is a change of time** (§6.2b, C-B-9): the core counts the old one up to
+   that moment, and the thread joins the tail of the new one's level. So a server that has the pair in
+   the middle of a request goes on on the second when the first is used up, and is not stopped for
+   a period. That is shared time spent at a server's level, as with any shared caller today.
+6. **Levels.** A thread bound to the first has the level and the most of the current one; when it is
+   held, of the one that is filled first, which has the place. A level set with `Thread.SetPriority`
+   lasts until the next change between them. A server that was lent the pair keeps its own level (§8.3 point
+   8). `SchedControl.SetPriority` on the context that is not current is kept for when it is,
+   and moves nobody.
+7. **One core.** The second is on the first's core. Another is refused when the link is made,
+   and `SchedControl.Configure` refuses to move either while they are linked: whoever moves a
+   thread suspends it, ends the link, moves both, links them again and resumes the thread.
+   A change between them is so never told to another core. The kernel does not refuse a
+   resume before the link is there again: it sees two contexts and a thread with no second, which
+   is allowed and gives less time, never more.
+8. **Changing the second alone.** `Configure` with other words reaches a core that runs a thread
+   on it as §8.2 point 6a says. A budget of nought for it ends the link. When the link
+   ends while the second is current, the thread is held, or goes to the first if there is time in it.
+9. **Taking the first** stops the thread, whatever is left of the second: `Unbind` on the first,
+   or a budget of nought for it, is no time at all, and never a budget that is used up. The
+   two are told apart by the budget's word, not by what is left. Only the reserve of a server
+   steps in, as today. **Both also end the link** (review finding C-SC-12), so a first that goes to
+   another thread or another asker never brings the old one's second along. A `Configure` of
+   either with a budget that is not nought keeps it while somebody has the pair: that is how a
+   share is changed while it is in use. Of a first that nobody has it ends the link: that one is
+   being handed on, and the link is made after it. The link ends as well when the last thread that
+   had the pair is deleted, or cannot take it back.
+10. **What is refused.** A second that is bound, lent, a reserve, or named already; one
+    that names a second itself; a first that is a reserve or is some context's second. There
+    are no chains, and a second belongs to one first.
+11. **What it costs others.** At most one switch down for each period of the first, and one up when the
+    thread wakes, as any thread of that level does. A pair has one place on its core's timer at most,
+    the earlier end of period of the two, and only while it is held. So the bound on
+    one look (§8.2 point 5) counts threads, as it does now. The threads that are admitted by
+    their budgets see nothing new: above the shared level the pair takes what the first alone
+    takes.
+
+**The errors.** `NotConfigured` if either has no time; `BadArgument` for one context twice, for
+two cores, and for a second named as the first of a link to end; `AlreadyMapped` for everything
+else in point 10, for a `Configure` that would move one of a pair to another core, and where a
+second is to be bound or made a reserve. To end a link that is not there is no error.
+
+**Whether two are still a pair** can be asked, since the kernel ends a link by itself (points 8
+and 9): `SchedContext.Consumed` on either says its place. The answer holds for the moment of
+the call.
+
+**Words and level by two calls.** There is no call that sets a budget and a level in one step,
+because admission does not need it. **A level that goes down goes first; one that goes up goes
+last.** Between the two calls stand the old words at a level below the old one, or the new
+words at a level below the new one: no more to anybody than the old, or than the new, whatever the
+words do. Three things go with it. Whoever keeps books counts the old and the new until
+the *second* call is through, and not the first. If the second fails, the thread has less than the books
+say, which harms nobody else: the call is made again or the first taken back. And no thread is
+given the time between them.
+
+**True in every state of the model:** a core counts a thread's time to the current one of its
+pair and to nothing else; no thread is held while something is left of either, unless the first has
+no budget at all; no context is on two sides of a link, or a second and bound, lent or a
+reserve; no core's timer has more places for budgets than it has held threads; the
+counts charged to both add up to what the thread ran.
+
+**Plants, each found by a test:** a chain of servers that stays on a used-up first; an answer that
+gives back one of the two; a budget of nought for the first that falls back to the second, and
+a used-up one that does not; a timer place for each of the two; a first that is filled and takes
+the thread out of the shared queue; a chain of three; a second that two firsts share; a first that
+is unbound, or given no budget, and keeps its link.
 
 ## 9. Power
 
@@ -3436,7 +3967,9 @@ fault injection (§7); AI audit and the adversarial reviewer on every change.
   operations, faults, interrupts above a rate, scheduling changes of state, update
   steps). It records who talks to whom, so it is readable only with the Debug capability.
 - **Checking builds** verify the model's invariants on the objects each call touched,
-  plus a periodic full sweep. (Checking everything on every call, as revision 1 said,
+  plus a periodic full sweep. The sweep goes through every endpoint's line as well
+  (order, heights, links both ways, every waiter's level): a call finds a damaged link
+  only where it passes. (Checking everything on every call, as revision 1 said,
   does not scale.)
 - **Self-describing state:** object layouts are typed and versioned (§13), so a snapshot
   of kernel memory can be walked offline. A debugger cell with the Debug capability can

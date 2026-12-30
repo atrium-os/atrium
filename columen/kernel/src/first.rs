@@ -32,7 +32,7 @@ use crate::{Booted, Told};
 use columen_abi::boot::{Contents, Header as InfoHeader, Object, What};
 use columen_abi::{Access, ObjectType};
 use columen_core::{
-    First, Hardware, Header, Kernel, Mem, Progress, SlotName, Stop, ROOT_CNODE_INDEX,
+    First, Hardware, Header, Kernel, Mem, Progress, SlotName, Stop, MOST_LEVEL, ROOT_CNODE_INDEX,
 };
 use columen_hal::acpi::Bytes;
 use columen_hal::elf::{self, File, Image, Segment};
@@ -105,6 +105,8 @@ pub enum Step {
     WriteRegisters,
     /// `Configure` of the SchedControl.
     Configure,
+    /// `SetPriority` of the SchedControl.
+    SetPriority,
     /// `BindSchedContext`.
     Bind,
     /// `Resume`.
@@ -476,6 +478,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     b.note(What::IommuControl, name(iommu_control), 0)?;
     b.note(What::ExecGrant, name(exec_grant), 0)?;
     b.note(What::IrqControl, name(irq_control), 0)?;
+    b.note(What::IoPorts, name(told.io_ports), 0)?;
     b.space = b.make(ObjectType::AddressSpace, 0)?;
     b.note(What::Space, b.space, 0)?;
 
@@ -553,6 +556,11 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     call(
         Step::Configure,
         b.k.configure_sched_on(name(sched_control), sched, true, core),
+    )?;
+    // The lowest level, and every level is its to give.
+    call(
+        Step::SetPriority,
+        b.k.set_sched_priority(name(sched_control), sched, 0, MOST_LEVEL),
     )?;
     call(Step::Bind, b.k.bind_sched(thread, sched))?;
 

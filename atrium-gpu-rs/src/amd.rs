@@ -68,6 +68,8 @@ pub const CLIENT_ALLOW_USER_QUEUES: u32 = 0x1;
 pub const CLIENT_ALLOW_PERF: u32 = 0x2;
 /// `client_open_owned`'s `owner_uid` is set (atrium_gpu_amd_abi.h).
 pub const CLIENT_OWNER_UID: u32 = 0x4;
+/// Compositor-only CRITICAL priority capability (kernel enforces `compositor_lease`).
+pub const CLIENT_COMPOSITOR: u32 = 0x8;
 /// CAP_FEATURES_V1 bits a broker checks before minting for apps.
 pub const FEAT_RESET_CHARGED: u32 = 1 << 5;
 pub const FEAT_ACCOUNT_PER_JAIL: u32 = 1 << 6;
@@ -110,11 +112,281 @@ struct VmBind { va: u64, vm_fd: u32, bo_fd: u32 }
 #[repr(C)]
 #[derive(Default)]
 struct VmBind2 { va: u64, vm_fd: u32, bo_fd: u32, flags: u32, pad: u32 }
-/// `VM_BIND2` flag: map without GPU write access (driver ABI rev 3).
-pub const BIND_READONLY: u32 = 0x1;
+/// `VM_BIND2` flag: map without GPU write access (canonical v3 spelling + live alias).
+pub const BIND_READ_ONLY: u32 = 0x1;
+pub const BIND_READONLY: u32 = BIND_READ_ONLY;
 /// `VM_BIND2` flag (ABI 2.3, GPU W^X §5.4): executable PTEs; only with
-/// [`BIND_READONLY`].
+/// [`BIND_READ_ONLY`].
 pub const BIND_EXEC: u32 = 0x4;
+
+/// Mandatory per-GPU isolation floor (`ATRIUM_GPU_CAP_SECURITY_FLOOR`, cap_id = 19).
+pub const SEC_VM_ISOLATION: u64 = 1 << 0;
+pub const SEC_GPU_WX: u64 = 1 << 1;
+pub const SEC_PRIVREG_FILTER: u64 = 1 << 2;
+pub const SEC_ACCOUNT_PER_JAIL: u64 = 1 << 3;
+pub const SEC_RESET_CHARGED: u64 = 1 << 4;
+pub const SEC_CACHE_ISOLATED: u64 = 1 << 5;
+pub const SEC_LEFTOVER_CLEAN: u64 = 1 << 6;
+pub const SEC_DUMMY_PAGE_FAULT: u64 = 1 << 7;
+pub const SEC_BROKER_LEASE: u64 = 1 << 8;
+pub const SEC_FLOOR_REQUIRED: u64 = SEC_VM_ISOLATION
+    | SEC_GPU_WX
+    | SEC_PRIVREG_FILTER
+    | SEC_ACCOUNT_PER_JAIL
+    | SEC_RESET_CHARGED
+    | SEC_CACHE_ISOLATED
+    | SEC_LEFTOVER_CLEAN
+    | SEC_DUMMY_PAGE_FAULT
+    | SEC_BROKER_LEASE;
+
+/// ABI v3 bind/submit/telemetry/compute capability flags.
+pub const BIND_FEAT_EXEC: u64 = 0x4;
+pub const BIND_FEAT_UNBIND: u64 = 0x8;
+pub const BIND_FEAT_DCC: u64 = 0x10;
+pub const BIND_FEAT_BO_SEAL: u64 = 0x20;
+pub const BIND_FEAT_EXPORT_MAP: u64 = 0x40;
+
+pub const SUBMIT_FEAT_USER_QUEUE: u64 = 0x1;
+pub const SUBMIT_FEAT_GPU_WAIT: u64 = 0x2;
+pub const SUBMIT_FEAT_LONG_RUNNING: u64 = 0x4;
+pub const SUBMIT_FEAT_TIMELINE_ERROR: u64 = 0x8;
+
+pub const TELEM_FEAT_SMU_THERMAL: u64 = 0x1;
+pub const TELEM_FEAT_SMU_CLOCKS: u64 = 0x2;
+pub const TELEM_FEAT_SMU_POWER: u64 = 0x4;
+pub const TELEM_FEAT_GPU_BUSY: u64 = 0x8;
+
+pub const COMPUTE_FP16: u64 = 1 << 0;
+pub const COMPUTE_BF16: u64 = 1 << 1;
+pub const COMPUTE_FP8: u64 = 1 << 2;
+pub const COMPUTE_FP64: u64 = 1 << 3;
+pub const COMPUTE_WMMA: u64 = 1 << 4;
+pub const COMPUTE_RT_BVH8: u64 = 1 << 5;
+pub const COMPUTE_WAVE32: u64 = 1 << 6;
+pub const COMPUTE_WAVE64: u64 = 1 << 7;
+pub const COMPUTE_SUBGROUP: u64 = 1 << 8;
+
+pub const PREEMPT_NONE: u32 = 0;
+pub const PREEMPT_DRAW: u32 = 1;
+pub const PREEMPT_WAVE: u32 = 2;
+pub const PREEMPT_INSTRUCTION: u32 = 3;
+
+pub const THERMAL_NOMINAL: u32 = 0;
+pub const THERMAL_WARM: u32 = 1;
+pub const THERMAL_THROTTLING: u32 = 2;
+pub const THERMAL_CRITICAL: u32 = 3;
+
+pub const THROTTLE_THERMAL: u32 = 0x1;
+pub const THROTTLE_POWER: u32 = 0x2;
+pub const THROTTLE_CURRENT: u32 = 0x4;
+pub const THROTTLE_OTHER: u32 = 0x8;
+
+pub const VCN_CODEC_H264: u32 = 1;
+pub const VCN_CODEC_HEVC: u32 = 2;
+pub const VCN_CODEC_VP9: u32 = 3;
+pub const VCN_CODEC_AV1: u32 = 4;
+pub const VCN_FLAG_10BIT: u32 = 0x1;
+pub const VCN_FLAG_ENCODE: u32 = 0x2;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockInfo {
+    pub timestamp_hz: u64,
+    pub timestamp_valid_bits: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreemptionInfo {
+    pub family_id: u32,
+    pub granularity: u32,
+    pub worst_case_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwComputeCaps {
+    pub feature_flags: u64,
+    pub cu_count: u32,
+    pub lds_bytes_per_cu: u32,
+    pub max_workgroup_size: u32,
+    pub max_vgprs_per_thread: u32,
+    pub preferred_wave_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VcnCodecInfo {
+    pub codec: u32,
+    pub flags: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct CapsQueryV3 {
+    struct_size: u32,
+    flags: u32,
+    out_caps_ptr: u64,
+    out_caps_size: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TelemetryV3 {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub out_sample_ns: u64,
+    pub out_busy_ns: u64,
+    pub out_thermal_tier: u32,
+    pub out_throttle_mask: u32,
+    pub out_gfx_mhz: u32,
+    pub out_mem_mhz: u32,
+    pub out_power_mw: u32,
+    pub out_temp_edge_mc: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockCalibrate {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub out_gpu_timestamp: u64,
+    pub out_cpu_ns: u64,
+    pub out_max_deviation_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VcnEncFeedback {
+    pub status: u32,
+    pub encoded_bytes: u32,
+    pub reserved: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VcnSubmit {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub codec: u32,
+    pub profile: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bitstream_bo_fd: i32,
+    pub bitstream_offset: u32,
+    pub bitstream_size: u32,
+    pub surface_bo_fd: i32,
+    pub surface_luma_offset: u32,
+    pub surface_chroma_offset: u32,
+    pub surface_pitch: u32,
+    pub ref_count: u32,
+    pub ref_bo_fds_ptr: u64,
+    pub params_ptr: u64,
+    pub params_size: u32,
+    pub feedback_bo_fd: i32,
+    pub feedback_offset: u32,
+    pub in_fence_fd: i32,
+    pub out_fence_fd: i32,
+    pub _pad: u32,
+    pub in_fence_value: u64,
+    pub out_fence_value: u64,
+    pub out_seqno: u64,
+}
+
+// Display ABI 3.2 ('D', 73..74) structs & constants (include/atrium/display_abi_v3.h)
+pub const DISPLAY_FORMAT_RGBA16F: u32 = 2;
+pub const DISPLAY_FORMAT_NV12: u32 = 3;
+pub const DISPLAY_FORMAT_P010: u32 = 4;
+
+pub const DISPLAY_MODIFIER_AMD_GFX10_64K_R_X: u64 = 1;
+pub const DISPLAY_MODIFIER_AMD_GFX12_64K_R_X: u64 = 2;
+pub const DISPLAY_MODIFIER_AMD_GFX12_DCC: u64 = 3;
+
+pub const FAULT_BAD_MODIFIER: u32 = 12;
+pub const FAULT_BAD_PLANE: u32 = 13;
+pub const FAULT_BAD_CROP: u32 = 14;
+pub const FAULT_UNSEALED_SHARE: u32 = 15;
+
+pub const DISPLAY_PLANE_PRIMARY: u32 = 0;
+pub const DISPLAY_PLANE_OVERLAY: u32 = 1;
+pub const DISPLAY_PLANE_CURSOR: u32 = 2;
+
+pub const DISPLAY_PLANE_DISABLE: u32 = 0x1;
+pub const DISPLAY_PLANE_SHARE_FD: u32 = 0x2;
+pub const DISPLAY_PLANE_PREMULTIPLIED: u32 = 0x4;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayPlaneInfo {
+    pub plane_id: u32,
+    pub output: u32,
+    pub kind: u32,
+    pub format_mask: u32,
+    pub modifier_mask: u64,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayPlanes {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub output: u32,
+    pub capacity: u32,
+    pub out_count: u32,
+    pub _pad: u32,
+    pub out_planes_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayPlaneCommit {
+    pub plane_id: u32,
+    pub flags: u32,
+    pub format: u32,
+    pub color_space: u32,
+    pub fd: i32,
+    pub pitch: u32,
+    pub chroma_pitch: u32,
+    pub alpha_u16: u32,
+    pub luma_offset: u64,
+    pub chroma_offset: u64,
+    pub modifier: u64,
+    pub src_x_fp16: u32,
+    pub src_y_fp16: u32,
+    pub src_w_fp16: u32,
+    pub src_h_fp16: u32,
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub in_fence_fd: i32,
+    pub _pad: u32,
+    pub in_fence_value: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayCommitPlanes {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub output: u32,
+    pub plane_count: u32,
+    pub planes_ptr: u64,
+    pub out_fence_fd: i32,
+    pub out_failed_plane: u32,
+    pub out_fence_value: u64,
+    pub out_fault: u32,
+    pub _pad: u32,
+}
+
 /// `VM_UNBIND` ('A',28, driver ABI rev 5): take a BO's mapping out of one VM.
 #[repr(C)]
 #[derive(Default)]
@@ -200,13 +472,74 @@ struct VramEvict {
     out_suspended_queues: u32,
 }
 
-/// Result of a proactive `ATRIUM_GPU_IOC_VRAM_EVICT` request (Gap 5).
+/// Result of a proactive `ATRIUM_GPU_IOC_VRAM_EVICT` / `VRAM_EVICT_JAIL` request (Gap 5).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VramEvictStats {
     pub freed_bytes: u64,
     pub evicted_bos: u32,
     pub suspended_queues: u32,
 }
+
+/// `SCHED_JAIL` flags (`ATRIUM_GPU_SCHED_JAIL_*`, `'A'`, 97).
+pub const SCHED_JAIL_RELEASE: u32 = 0x1;
+pub const SCHED_JAIL_SUSPEND_OCCLUDED: u32 = 0x2;
+/// Maximum entries returned by `ATRIUM_GPU_IOC_ENUM_USAGE` (`'A'`, 98).
+pub const ENUM_USAGE_MAX: usize = 256;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct SchedJail {
+    struct_size: u32,
+    flags: u32,
+    jail_id: i32,
+    priority: u32,
+    weight: u32,
+    ttl_ms: u32,
+}
+
+/// Per-jail GPU accounting and reset-ban record returned by `GpuCtl::enum_usage` (`'A'`, 98).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageEntry {
+    pub jail_id: i32,
+    pub owner_uid: u32,
+    pub vram_bytes: u64,
+    pub system_bytes: u64,
+    pub pinned_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub active_queues: u32,
+    pub _pad: u32,
+    pub ban_until_monotonic_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct EnumUsage {
+    struct_size: u32,
+    flags: u32,
+    entries_ptr: u64,
+    capacity: u32,
+    out_count: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct VramEvictJail {
+    struct_size: u32,
+    max_priority: u32,
+    target_bytes: u64,
+    out_freed_bytes: u64,
+    out_evicted_bos: u32,
+    out_suspended_queues: u32,
+    target_jail: i32,
+    pad2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SchedJail>() == 24);
+const _: () = assert!(std::mem::size_of::<UsageEntry>() == 56);
+const _: () = assert!(std::mem::size_of::<EnumUsage>() == 24);
+const _: () = assert!(std::mem::size_of::<VramEvict>() == 32);
+const _: () = assert!(std::mem::size_of::<VramEvictJail>() == 40);
 #[repr(C)]
 #[derive(Default)]
 struct SyncobjCreate { out_fd: u32, pad: u32 }
@@ -685,6 +1018,22 @@ pub struct Caps {
     pub isa_revision: u32,
     pub isa_name: String,
     pub queue_families: Vec<QueueFamilyInfo>,
+    /// ABI v3 `CAP_SUBMIT_FEATURES` (`SUBMIT_FEAT_*`).
+    pub submit_features: u64,
+    /// ABI v3 `CAP_TELEMETRY` (`TELEM_FEAT_*`).
+    pub telemetry_features: u64,
+    /// ABI v3 `CAP_LOST_GENERATION`.
+    pub lost_generation: u64,
+    /// ABI v3 `CAP_CLOCK` constant-rate always-on GPU refclk descriptor.
+    pub clock_info: Option<ClockInfo>,
+    /// ABI v3 `CAP_PREEMPTION` per-family preemption capabilities.
+    pub preemption: Vec<PreemptionInfo>,
+    /// ABI v3 `CAP_SECURITY_FLOOR` (`SEC_*`, `None` on pre-v3 drivers).
+    pub security_floor: Option<u64>,
+    /// ABI v3 `CAP_HW_COMPUTE` native compute/AI capabilities.
+    pub hw_compute: Option<HwComputeCaps>,
+    /// ABI v3 `CAP_VCN_CODECS` hardware video codecs.
+    pub vcn_codecs: Vec<VcnCodecInfo>,
 }
 
 /// CAP_ISA families.
@@ -705,6 +1054,13 @@ impl Gpu {
         Self { fd: fd.into_raw_fd() }
     }
 
+    pub fn into_owned_fd(self) -> OwnedFd {
+        let fd = self.fd;
+        std::mem::forget(self);
+        // SAFETY: `self.fd` was owned by `Gpu`, and `mem::forget` suppresses `Drop`.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
     /// Whether the device is the gpusim model, whose PM4 differs from the
     /// silicon's in one place we use: its RELEASE_MEM takes 6 body dwords,
     /// GFX12's takes 7 (the last INT_CTXID). A short packet on silicon wedges
@@ -713,9 +1069,26 @@ impl Gpu {
         self.caps().is_ok_and(|c| c.vendor.contains("gpusim"))
     }
 
-    /// What the driver reports of itself (QUERY_CAPS).
+    /// What the driver reports of itself (`QUERY_CAPS` `'A', 15`, decoding both v2 & v3 TLVs).
     pub fn caps(&self) -> io::Result<Caps> {
         query_caps(self.fd)
+    }
+
+    /// Query capabilities via ABI v3 `'A', 100` (`QUERY_CAPS_V3`), falling back to `'A', 15`
+    /// on pre-v3 kernels (`ENOTTY`).
+    pub fn caps_v3(&self) -> io::Result<Caps> {
+        query_caps_v3(self.fd)
+    }
+
+    /// Query GPU telemetry (`'A', 88`). Standard app fds receive >= 1 s quantized coarse tier
+    /// and own-jail busy_ns with clocks/power/temperature zeroed.
+    pub fn query_telemetry(&self) -> io::Result<TelemetryV3> {
+        ioctl_query_telemetry(self.fd)
+    }
+
+    /// Read a synchronized `(gpu_timestamp, cpu_ns, max_deviation_ns)` bracket (`'A', 89`).
+    pub fn clock_calibrate(&self) -> io::Result<ClockCalibrate> {
+        ioctl_clock_calibrate(self.fd)
     }
 
     /// Create a per-process address space (VMID + page tables).
@@ -789,83 +1162,281 @@ impl Drop for Gpu {
 // ioctls with EPERM (GPU isolation, review 2026-11-03 §A2.4).
 // ---------------------------------------------------------------------------
 
-/// Walk the QUERY_CAPS TLV of an open client or control descriptor.
-fn query_caps(fd: RawFd) -> io::Result<Caps> {
-    // A size-probe (caps_size=0) is unusable here: the driver reports the
-    // needed size only via ENOMEM, and FreeBSD skips the IOC_OUT copyout when
-    // the handler errors — so the probe can never learn the size. Pass a
-    // generous fixed buffer up front (driver TLV is <128 bytes), like the C test.
-    let mut buf = vec![0u8; 512];
-    let mut q = CapsQuery { caps_ptr: buf.as_mut_ptr() as u64, caps_size: buf.len() as u64 };
-    // SAFETY: `fd` is an open GPU fd, `q` matches `CapsQuery`, and `buf` stays alive for the ioctl.
-    unsafe { call(fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
-    buf.truncate(q.caps_size as usize);
+fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = slice.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le(slice: &[u8], off: usize) -> Option<u64> {
+    let bytes: [u8; 8] = slice.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Decode a `QUERY_CAPS` / `QUERY_CAPS_V3` TLV stream safely without panicking
+/// on truncated or hostile buffers. Automatically handles both 4-byte-padded
+/// v2 records and 8-byte-padded ABI v3 records.
+pub fn parse_caps_tlv(buf: &[u8]) -> Caps {
     let mut caps = Caps::default();
     let mut i = 0usize;
     while i + 8 <= buf.len() {
-        let cap_id = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
-        let cap_size = u32::from_le_bytes(buf[i + 4..i + 8].try_into().unwrap()) as usize;
-        let data = &buf[i + 8..(i + 8 + cap_size).min(buf.len())];
+        let Some(cap_id) = read_u32_le(buf, i) else { break };
+        let Some(cap_size_u32) = read_u32_le(buf, i + 4) else { break };
+        let cap_size = cap_size_u32 as usize;
+        let payload_start = i + 8;
+        let payload_end = payload_start.saturating_add(cap_size).min(buf.len());
+        let data = &buf[payload_start..payload_end];
         match cap_id {
             1 if data.len() >= 8 => {
-                caps.abi_major = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                caps.abi_minor = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                if let (Some(maj), Some(min)) = (read_u32_le(data, 0), read_u32_le(data, 4)) {
+                    caps.abi_major = maj;
+                    caps.abi_minor = min;
+                }
             }
             2 => {
                 let n = data.iter().position(|&b| b == 0).unwrap_or(data.len());
                 caps.vendor = String::from_utf8_lossy(&data[..n]).into_owned();
             }
-            // Ids as include/atrium/gpu_abi_v2.h numbers them (ABI rev 4).
             0x100 if data.len() >= 4 => {
-                caps.features = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                if let Some(f) = read_u32_le(data, 0) {
+                    caps.features = f;
+                }
             }
             5 if data.len() >= 24 => {
-                caps.va_base = u64::from_le_bytes(data[0..8].try_into().unwrap());
-                caps.va_size = u64::from_le_bytes(data[8..16].try_into().unwrap());
-                caps.va_align = u64::from_le_bytes(data[16..24].try_into().unwrap());
+                if let (Some(b), Some(s), Some(a)) = (
+                    read_u64_le(data, 0),
+                    read_u64_le(data, 8),
+                    read_u64_le(data, 16),
+                ) {
+                    caps.va_base = b;
+                    caps.va_size = s;
+                    caps.va_align = a;
+                }
             }
             3 => {
-                // array of heap_info { u32 kind, u32 flags, u64 size }; take
-                // the DEVICE (VRAM) heap's size.
                 for h in data.chunks_exact(16) {
-                    let kind = u32::from_le_bytes(h[0..4].try_into().unwrap());
-                    if kind == 0 {
-                        caps.vram_bytes = u64::from_le_bytes(h[8..16].try_into().unwrap());
+                    if let (Some(kind), Some(size)) = (read_u32_le(h, 0), read_u64_le(h, 8)) {
+                        if kind == 0 {
+                            caps.vram_bytes = size;
+                        }
+                    }
+                }
+            }
+            4 => {
+                for f in data.chunks_exact(16) {
+                    if let (Some(fid), Some(eng), Some(fl), Some(pl)) = (
+                        read_u32_le(f, 0),
+                        read_u32_le(f, 4),
+                        read_u32_le(f, 8),
+                        read_u32_le(f, 12),
+                    ) {
+                        caps.queue_families.push(QueueFamilyInfo {
+                            family_id: fid,
+                            engine: eng,
+                            flags: fl,
+                            priority_levels: pl,
+                        });
                     }
                 }
             }
             9 if data.len() >= 8 => {
-                caps.bind_features = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                if let Some(v) = read_u64_le(data, 0) {
+                    caps.bind_features = v;
+                }
+            }
+            10 if data.len() >= 8 => {
+                if let Some(v) = read_u64_le(data, 0) {
+                    caps.submit_features = v;
+                }
+            }
+            12 if data.len() >= 8 => {
+                if let Some(v) = read_u64_le(data, 0) {
+                    caps.telemetry_features = v;
+                }
+            }
+            13 if data.len() >= 8 => {
+                if let Some(v) = read_u64_le(data, 0) {
+                    caps.lost_generation = v;
+                }
+            }
+            15 if data.len() >= 16 => {
+                if let (Some(hz), Some(bits)) = (read_u64_le(data, 0), read_u32_le(data, 8)) {
+                    caps.clock_info = Some(ClockInfo {
+                        timestamp_hz: hz,
+                        timestamp_valid_bits: bits,
+                        _pad: 0,
+                    });
+                }
+            }
+            16 => {
+                for p in data.chunks_exact(16) {
+                    if let (Some(fid), Some(gran), Some(wc)) =
+                        (read_u32_le(p, 0), read_u32_le(p, 4), read_u64_le(p, 8))
+                    {
+                        caps.preemption.push(PreemptionInfo {
+                            family_id: fid,
+                            granularity: gran,
+                            worst_case_ns: wc,
+                        });
+                    }
+                }
             }
             18 if data.len() >= 32 => {
-                caps.isa_family = u32::from_le_bytes(data[0..4].try_into().unwrap());
-                caps.isa_revision = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                let name = &data[8..32];
-                let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-                caps.isa_name = String::from_utf8_lossy(&name[..n]).into_owned();
+                if let (Some(fam), Some(rev)) = (read_u32_le(data, 0), read_u32_le(data, 4)) {
+                    caps.isa_family = fam;
+                    caps.isa_revision = rev;
+                    let name = &data[8..32];
+                    let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                    caps.isa_name = String::from_utf8_lossy(&name[..n]).into_owned();
+                }
             }
-            4 => {
-                for f in data.chunks_exact(16) {
-                    caps.queue_families.push(QueueFamilyInfo {
-                        family_id: u32::from_le_bytes(f[0..4].try_into().unwrap()),
-                        engine: u32::from_le_bytes(f[4..8].try_into().unwrap()),
-                        flags: u32::from_le_bytes(f[8..12].try_into().unwrap()),
-                        priority_levels: u32::from_le_bytes(f[12..16].try_into().unwrap()),
+            19 if data.len() >= 8 => {
+                caps.security_floor = read_u64_le(data, 0);
+            }
+            20 if data.len() >= 32 => {
+                if let (
+                    Some(flags),
+                    Some(cu),
+                    Some(lds),
+                    Some(wg),
+                    Some(vgpr),
+                    Some(wave),
+                ) = (
+                    read_u64_le(data, 0),
+                    read_u32_le(data, 8),
+                    read_u32_le(data, 12),
+                    read_u32_le(data, 16),
+                    read_u32_le(data, 20),
+                    read_u32_le(data, 24),
+                ) {
+                    caps.hw_compute = Some(HwComputeCaps {
+                        feature_flags: flags,
+                        cu_count: cu,
+                        lds_bytes_per_cu: lds,
+                        max_workgroup_size: wg,
+                        max_vgprs_per_thread: vgpr,
+                        preferred_wave_size: wave,
+                        _pad: 0,
                     });
+                }
+            }
+            21 => {
+                for c in data.chunks_exact(16) {
+                    if let (Some(codec), Some(flags), Some(mw), Some(mh)) = (
+                        read_u32_le(c, 0),
+                        read_u32_le(c, 4),
+                        read_u32_le(c, 8),
+                        read_u32_le(c, 12),
+                    ) {
+                        caps.vcn_codecs.push(VcnCodecInfo {
+                            codec,
+                            flags,
+                            max_width: mw,
+                            max_height: mh,
+                        });
+                    }
                 }
             }
             _ => {}
         }
-        i += 8 + ((cap_size + 3) & !3); // pad to 4 bytes
+        let align = if caps.abi_major >= 3 { 8usize } else { 4usize };
+        let Some(padded) = cap_size.checked_add(align - 1).map(|v| v & !(align - 1)) else {
+            break;
+        };
+        let Some(next) = payload_start.checked_add(padded) else { break };
+        if next <= i {
+            break;
+        }
+        i = next;
     }
-    Ok(caps)
+    caps
+}
+
+const CAPS_MAX_BYTES: usize = 64 * 1024;
+
+/// Walk the QUERY_CAPS TLV of an open client or control descriptor.
+fn query_caps(fd: RawFd) -> io::Result<Caps> {
+    let mut buf = vec![0u8; 4096];
+    let mut q = CapsQuery { caps_ptr: buf.as_mut_ptr() as u64, caps_size: buf.len() as u64 };
+    // SAFETY: `fd` is an open GPU fd, `q` matches `CapsQuery`, and `buf` stays alive for the ioctl.
+    unsafe { call(fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
+    let needed = (q.caps_size as usize).min(CAPS_MAX_BYTES);
+    if needed > buf.len() {
+        buf.resize(needed, 0);
+        q.caps_ptr = buf.as_mut_ptr() as u64;
+        q.caps_size = buf.len() as u64;
+        // SAFETY: `buf` is resized to `needed` bytes and stays alive for the retry ioctl.
+        unsafe { call(fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
+    }
+    let used = (q.caps_size as usize).min(buf.len());
+    buf.truncate(used);
+    Ok(parse_caps_tlv(&buf))
+}
+
+fn query_caps_v3(fd: RawFd) -> io::Result<Caps> {
+    let mut buf = vec![0u8; 4096];
+    let mut q = CapsQueryV3 {
+        struct_size: std::mem::size_of::<CapsQueryV3>() as u32,
+        flags: 0,
+        out_caps_ptr: buf.as_mut_ptr() as u64,
+        out_caps_size: buf.len() as u64,
+    };
+    // SAFETY: `fd` is an open GPU fd, `q` matches `CapsQueryV3`, and `buf` stays alive for the ioctl.
+    match unsafe { call(fd, iowr(G, 100, std::mem::size_of::<CapsQueryV3>()), &mut q) } {
+        Ok(()) => {
+            let needed = (q.out_caps_size as usize).min(CAPS_MAX_BYTES);
+            if needed > buf.len() {
+                buf.resize(needed, 0);
+                q.out_caps_ptr = buf.as_mut_ptr() as u64;
+                q.out_caps_size = buf.len() as u64;
+                // SAFETY: `buf` is resized to `needed` bytes and stays alive for the retry ioctl.
+                unsafe { call(fd, iowr(G, 100, std::mem::size_of::<CapsQueryV3>()), &mut q)? };
+            }
+            let used = (q.out_caps_size as usize).min(buf.len());
+            buf.truncate(used);
+            Ok(parse_caps_tlv(&buf))
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => query_caps(fd),
+        Err(e) => Err(e),
+    }
+}
+
+fn ioctl_query_telemetry(fd: RawFd) -> io::Result<TelemetryV3> {
+    let mut t = TelemetryV3 {
+        struct_size: std::mem::size_of::<TelemetryV3>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `fd` is an open GPU fd and `t` matches `struct atrium_gpu_telemetry_v3`.
+    unsafe { call(fd, iowr(G, 88, std::mem::size_of::<TelemetryV3>()), &mut t)? };
+    Ok(t)
+}
+
+fn ioctl_clock_calibrate(fd: RawFd) -> io::Result<ClockCalibrate> {
+    let mut c = ClockCalibrate {
+        struct_size: std::mem::size_of::<ClockCalibrate>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `fd` is an open GPU fd and `c` matches `struct atrium_gpu_clock_calibrate`.
+    unsafe { call(fd, iowr(G, 89, std::mem::size_of::<ClockCalibrate>()), &mut c)? };
+    Ok(c)
+}
+
+/// Submit a typed kernel-validated VCN decode/encode command (`'A', 101`) on a VCN `queue_fd`.
+pub fn vcn_submit(queue_fd: RawFd, req: &mut VcnSubmit) -> io::Result<u64> {
+    req.struct_size = std::mem::size_of::<VcnSubmit>() as u32;
+    // SAFETY: `queue_fd` is a VCN queue fd and `req` matches `struct atrium_gpu_vcn_submit`.
+    unsafe { call(queue_fd, iowr(G, 101, std::mem::size_of::<VcnSubmit>()), req)? };
+    Ok(req.out_seqno)
 }
 
 pub struct GpuCtl { fd: RawFd }
 
 impl GpuCtl {
     pub fn open() -> io::Result<Self> {
-        Ok(Self { fd: open_rdwr("/dev/atrium-gpu0ctl")? })
+        Self::open_path("/dev/atrium-gpu0ctl")
+    }
+
+    pub fn open_path(path: &str) -> io::Result<Self> {
+        Ok(Self { fd: open_rdwr(path)? })
     }
 
     /// What the driver reports of itself, asked on the control node, so
@@ -873,6 +1444,21 @@ impl GpuCtl {
     /// node does not answer returns the error.
     pub fn caps(&self) -> io::Result<Caps> {
         query_caps(self.fd)
+    }
+
+    /// Query capabilities via ABI v3 `'A', 100` with automatic fallback to `'A', 15`.
+    pub fn caps_v3(&self) -> io::Result<Caps> {
+        query_caps_v3(self.fd)
+    }
+
+    /// Query broker-privileged SMU telemetry (`'A', 88`, cached >= 100 ms in kernel).
+    pub fn query_telemetry(&self) -> io::Result<TelemetryV3> {
+        ioctl_query_telemetry(self.fd)
+    }
+
+    /// Read a synchronized GPU/CPU clock calibration bracket (`'A', 89`).
+    pub fn clock_calibrate(&self) -> io::Result<ClockCalibrate> {
+        ioctl_clock_calibrate(self.fd)
     }
 
     // --- firmware scheduler (regSCHED via the 'A' SCHED ioctl) ---
@@ -997,6 +1583,84 @@ impl GpuCtl {
 
     pub fn vram_evict(&self, max_priority: u32, target_bytes: u64) -> io::Result<VramEvictStats> {
         ioctl_vram_evict(self.fd, max_priority, target_bytes)
+    }
+
+    /// Apply or renew a cdevpriv-scoped scheduling override for `jail_id` (`'A'`, 97).
+    pub fn sched_jail(
+        &self,
+        jail_id: i32,
+        priority: u32,
+        weight: u32,
+        ttl_ms: u32,
+        suspend_occluded: bool,
+    ) -> io::Result<()> {
+        let mut req = SchedJail {
+            struct_size: std::mem::size_of::<SchedJail>() as u32,
+            flags: if suspend_occluded { SCHED_JAIL_SUSPEND_OCCLUDED } else { 0 },
+            jail_id,
+            priority,
+            weight,
+            ttl_ms,
+        };
+        // SAFETY: `self.fd` is an open control fd and `req` matches `struct atrium_gpu_sched_jail`.
+        unsafe { call(self.fd, iow(G, 97, std::mem::size_of::<SchedJail>()), &mut req) }
+    }
+
+    /// Release a previously applied `SCHED_JAIL` override for `jail_id` (`'A'`, 97).
+    pub fn release_sched_jail(&self, jail_id: i32) -> io::Result<()> {
+        let mut req = SchedJail {
+            struct_size: std::mem::size_of::<SchedJail>() as u32,
+            flags: SCHED_JAIL_RELEASE,
+            jail_id,
+            priority: 0,
+            weight: 0,
+            ttl_ms: 0,
+        };
+        // SAFETY: `self.fd` is an open control fd and `req` matches `struct atrium_gpu_sched_jail`.
+        unsafe { call(self.fd, iow(G, 97, std::mem::size_of::<SchedJail>()), &mut req) }
+    }
+
+    /// Enumerate live per-jail GPU usage and active reset-ban timestamps (`'A'`, 98).
+    pub fn enum_usage(&self) -> io::Result<Vec<UsageEntry>> {
+        let mut buf = vec![UsageEntry::default(); ENUM_USAGE_MAX];
+        let mut req = EnumUsage {
+            struct_size: std::mem::size_of::<EnumUsage>() as u32,
+            flags: 0,
+            entries_ptr: buf.as_mut_ptr() as u64,
+            capacity: buf.len() as u32,
+            out_count: 0,
+        };
+        // SAFETY: `self.fd` is an open control fd and `buf` holds `capacity` `UsageEntry` slots.
+        unsafe { call(self.fd, iowr(G, 98, std::mem::size_of::<EnumUsage>()), &mut req)? };
+        let count = (req.out_count as usize).min(buf.len());
+        buf.truncate(count);
+        Ok(buf)
+    }
+
+    /// Evict VRAM BOs for a specific `target_jail` (`-1` = all eligible, `'A'`, 99).
+    pub fn vram_evict_jail(
+        &self,
+        max_priority: u32,
+        target_bytes: u64,
+        target_jail: i32,
+    ) -> io::Result<VramEvictStats> {
+        let mut req = VramEvictJail {
+            struct_size: std::mem::size_of::<VramEvictJail>() as u32,
+            max_priority,
+            target_bytes,
+            out_freed_bytes: 0,
+            out_evicted_bos: 0,
+            out_suspended_queues: 0,
+            target_jail,
+            pad2: 0,
+        };
+        // SAFETY: `self.fd` is an open control fd and `req` matches `struct atrium_gpu_vram_evict_jail`.
+        unsafe { call(self.fd, iowr(G, 99, std::mem::size_of::<VramEvictJail>()), &mut req)? };
+        Ok(VramEvictStats {
+            freed_bytes: req.out_freed_bytes,
+            evicted_bos: req.out_evicted_bos,
+            suspended_queues: req.out_suspended_queues,
+        })
     }
 }
 
@@ -2617,7 +3281,7 @@ struct ExportMap {
 /// leaves on it. With [`CLIENT_OBJECT_IOCTLS`], and without the two of
 /// [`CLIENT_IOCTLS_NOT_FILTERED_IN`], it is the `gpu-client` system call
 /// class in etc/jaild.policy.toml (a test holds them together).
-pub const CLIENT_DEVICE_IOCTLS: [u64; 15] = [
+pub const CLIENT_DEVICE_IOCTLS: [u64; 18] = [
     iowr(G, 0, std::mem::size_of::<BoAlloc>()),
     iow(G, 1, std::mem::size_of::<BoXfer>()),
     iow(G, 2, std::mem::size_of::<BoXfer>()),
@@ -2633,6 +3297,9 @@ pub const CLIENT_DEVICE_IOCTLS: [u64; 15] = [
     iow(G, 28, std::mem::size_of::<VmUnbind>()),
     iowr(G, 67, std::mem::size_of::<QueryUsage>()),
     iowr(G, 77, std::mem::size_of::<BoImportShare>()),
+    iowr(G, 88, std::mem::size_of::<TelemetryV3>()),
+    iowr(G, 89, std::mem::size_of::<ClockCalibrate>()),
+    iowr(G, 100, std::mem::size_of::<CapsQueryV3>()),
 ];
 
 /// Client ioctls the `gpu-client` class leaves out: interrupt counts
@@ -2742,5 +3409,74 @@ mod tests {
         let bad_rel = ioctl_resp_lease(-1, RESP_LEASE_RELEASE, 5_000).unwrap_err();
         assert_eq!(bad_rel.raw_os_error(), Some(libc::EINVAL));
         assert_eq!(SCHED_RESET_BUDGET, 5);
+    }
+
+    #[test]
+    fn abi_v3_and_display_32_sizes_and_tlv_parse() {
+        assert_eq!(std::mem::size_of::<CapsQueryV3>(), 24);
+        assert_eq!(std::mem::size_of::<ClockInfo>(), 16);
+        assert_eq!(std::mem::size_of::<PreemptionInfo>(), 16);
+        assert_eq!(std::mem::size_of::<HwComputeCaps>(), 32);
+        assert_eq!(std::mem::size_of::<VcnCodecInfo>(), 16);
+        assert_eq!(std::mem::size_of::<TelemetryV3>(), 48);
+        assert_eq!(std::mem::size_of::<ClockCalibrate>(), 32);
+        assert_eq!(std::mem::size_of::<VcnEncFeedback>(), 16);
+        assert_eq!(std::mem::size_of::<VcnSubmit>(), 120);
+        assert_eq!(std::mem::size_of::<DisplayPlaneInfo>(), 40);
+        assert_eq!(std::mem::size_of::<DisplayPlanes>(), 32);
+        assert_eq!(std::mem::size_of::<DisplayPlaneCommit>(), 104);
+        assert_eq!(std::mem::size_of::<DisplayCommitPlanes>(), 48);
+
+        assert_eq!(iowr(G, 88, 48) & 0xff, 88);
+        assert_eq!(iowr(G, 89, 32) & 0xff, 89);
+        assert_eq!(iowr(G, 100, 24) & 0xff, 100);
+        assert_eq!(iowr(G, 101, 120) & 0xff, 101);
+        assert_eq!(iowr(D, 73, 32) & 0xff, 73);
+        assert_eq!(iowr(D, 74, 48) & 0xff, 74);
+
+        // Construct an 8-byte-aligned ABI v3 TLV stream and verify parse_caps_tlv().
+        let mut buf = Vec::new();
+        let push = |buf: &mut Vec<u8>, id: u32, payload: &[u8]| {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(payload);
+            let pad = ((payload.len() + 7) & !7) - payload.len();
+            buf.resize(buf.len() + pad, 0);
+        };
+        let mut ver = [0u8; 8];
+        ver[0..4].copy_from_slice(&3u32.to_le_bytes());
+        ver[4..8].copy_from_slice(&0u32.to_le_bytes());
+        push(&mut buf, 1, &ver);
+        push(&mut buf, 2, b"AMD\0");
+        let mut clk = [0u8; 16];
+        clk[0..8].copy_from_slice(&100_000_000u64.to_le_bytes());
+        clk[8..12].copy_from_slice(&64u32.to_le_bytes());
+        push(&mut buf, 15, &clk);
+        push(&mut buf, 19, &SEC_FLOOR_REQUIRED.to_le_bytes());
+        let mut hwc = [0u8; 32];
+        hwc[0..8].copy_from_slice(&(COMPUTE_FP16 | COMPUTE_WMMA).to_le_bytes());
+        hwc[8..12].copy_from_slice(&64u32.to_le_bytes());
+        hwc[24..28].copy_from_slice(&32u32.to_le_bytes());
+        push(&mut buf, 20, &hwc);
+        let mut codec = [0u8; 16];
+        codec[0..4].copy_from_slice(&VCN_CODEC_AV1.to_le_bytes());
+        codec[4..8].copy_from_slice(&(VCN_FLAG_10BIT | VCN_FLAG_ENCODE).to_le_bytes());
+        codec[8..12].copy_from_slice(&8192u32.to_le_bytes());
+        codec[12..16].copy_from_slice(&4320u32.to_le_bytes());
+        push(&mut buf, 21, &codec);
+
+        let caps = parse_caps_tlv(&buf);
+        assert_eq!((caps.abi_major, caps.abi_minor), (3, 0));
+        assert_eq!(caps.vendor, "AMD");
+        assert_eq!(caps.security_floor, Some(SEC_FLOOR_REQUIRED));
+        assert_eq!(caps.clock_info.unwrap().timestamp_hz, 100_000_000);
+        assert_eq!(caps.hw_compute.unwrap().cu_count, 64);
+        assert_eq!(caps.hw_compute.unwrap().preferred_wave_size, 32);
+        assert_eq!(caps.vcn_codecs.len(), 1);
+        assert_eq!(caps.vcn_codecs[0].codec, VCN_CODEC_AV1);
+
+        // Truncated hostile TLV buffer must never panic.
+        let truncated = parse_caps_tlv(&buf[..19]);
+        assert_eq!(truncated.abi_major, 3);
     }
 }

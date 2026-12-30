@@ -3,13 +3,14 @@
 //! A game is entities and systems. The runtime gives them time, physics and
 //! input, and draws the world by describing it: once a frame, a system turns
 //! every placement that changed into a scene edit and commits them together
-//! (`ludus-scene`). Nothing here parses glTF or an image, opens a window or
-//! holds a GPU handle; a level arrives cooked, as a scene index naming
-//! assets by hash.
+//! (`ludus-scene`). Nothing here parses glTF or an image or holds a GPU
+//! handle; a level arrives cooked, as a scene index naming assets by hash.
+//! [`play::play`] is the whole of a game started the ordinary way but its
+//! rules.
 //!
 //! ```text
 //! FixedUpdate   Simulate::Control   the game's own systems: read Input, push bodies
-//!               Simulate::Animate   clips move on, and pose their rigs
+//!               Simulate::Animate   clips move on, and pose their rigs and morphs
 //!               Simulate::Physics   one physics step
 //!               Simulate::Settle    bodies' poses written to their Transforms
 //! PostUpdate    Draw                changed Transforms, Rigs and View to scene edits, one commit
@@ -17,34 +18,59 @@
 
 pub mod anim;
 pub mod host;
+pub mod levels;
+pub mod live;
+pub mod menu;
+pub mod play;
 pub mod save;
 pub mod sound;
 pub mod system;
 mod level;
+pub mod limb;
+mod limp;
+mod morph;
 mod physics;
+mod values;
+pub mod walk;
 
 use std::collections::{BTreeSet, HashMap};
 
-use bevy_app::{App, FixedUpdate, PostUpdate};
+use bevy_app::{App, FixedLast, FixedUpdate, PostUpdate};
 use bevy_ecs::prelude::*;
-use bevy_math::{Mat3, Mat4, Quat, Vec3};
-use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
+use bevy_math::{Mat3, Mat4, Quat, Vec2, Vec3};
+use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy, Virtual};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
 
-pub use level::Level;
+pub use levels::Levels;
+pub use limb::Stance;
+pub use limp::{Bend, Limp, Part, Ragdoll};
+pub use level::{finish_of, Lamps, Level, Shine, Textures};
 pub use ludus_scene::index::{self, Index};
-pub use ludus_scene::Scene;
+pub use ludus_scene::{Lamp, Light, Scene};
+/// The mathematics that [`Transform`](prelude::Transform) and [`View`] are in.
+pub use bevy_math;
+/// The most [`Game::pick`]s a game may make between two frames: each waits
+/// for the worker, which draws nothing meanwhile.
+pub const MAX_PICKS: u32 = 16;
+/// One thing the player did over the scene.
+pub use ludus_scene::Input as Heard;
+pub use morph::{Morph, MorphAnimator};
 pub use physics::{Body, Physics};
+pub use values::Values;
+pub use walk::Walker;
 
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Look, Physics, Rig, Row, Simulate, Spray, View};
+    pub use crate::menu::Controls;
+    pub use crate::play::Headline;
+    pub use crate::sound::Sounds;
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Levels, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Shine, Simulate, Spray, Stance, Values, View, Walker};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
-    pub use bevy_math::{Quat, Vec3};
+    pub use bevy_math::{Quat, Vec2, Vec3};
     pub use bevy_time::{Fixed, Time};
     pub use bevy_transform::components::Transform;
 }
@@ -220,6 +246,13 @@ impl Rig {
     }
 }
 
+/// What an entity out of the picture is drawn as once it is back.
+#[derive(Component)]
+enum Away {
+    Drawn(ludus_scene::Model),
+    Rig(Box<Rig>),
+}
+
 /// Each joint's rows for the pose `joints` gives a skin: the joint's place
 /// in the mesh's space, through its parents, times its inverse bind. A
 /// joint the pose leaves out rests.
@@ -260,23 +293,93 @@ impl Button {
     pub const UP: Self = Self(3);
     pub const DOWN: Self = Self(4);
     pub const ACTION: Self = Self(5);
+    /// Start again.
+    pub const AGAIN: Self = Self(6);
 }
 
-/// What is held down now. Whoever owns the game's input sets it between
-/// frames; systems read it.
+/// What is held down now, and what the player did over the scene. Whoever
+/// owns the game's input sets it between frames; systems read it.
 #[derive(Resource, Default, Debug)]
 pub struct Input {
     held: BTreeSet<Button>,
+    /// Pressed since the last simulation step, let go since or not.
+    fresh: BTreeSet<Button>,
+    stick: Vec2,
+    pointer: Option<Vec2>,
+    /// The pointer's buttons, as Fresco numbers them.
+    pressed: BTreeSet<u8>,
+    happened: Vec<ludus_scene::Input>,
 }
 impl Input {
+    /// Where the pointer was last seen over the scene, in the picture's
+    /// pixels from its top left corner. It may be outside while a button
+    /// that went down inside is held.
+    pub fn pointer(&self) -> Option<Vec2> {
+        self.pointer
+    }
+    /// Whether a button of the pointer that went down over the scene is
+    /// still held.
+    pub fn pointer_held(&self, button: u8) -> bool {
+        self.pressed.contains(&button)
+    }
+    /// All the player did over the scene between the last two calls of
+    /// [`Game::hear`], in order: the clicks, turns of the wheel and keys.
+    /// A frame may run several simulation steps, or none, so a system in
+    /// `FixedUpdate` may meet the same events twice or never; one that
+    /// answers them belongs in `Update`.
+    pub fn happened(&self) -> &[ludus_scene::Input] {
+        &self.happened
+    }
+    fn hear(&mut self, events: Vec<ludus_scene::Input>) {
+        use ludus_scene::Input::{Focus, Key, Lost, Pointer, Scroll};
+        for event in &events {
+            match *event {
+                Pointer { x, y } => self.pointer = Some(Vec2::new(x, y)),
+                ludus_scene::Input::Button { x, y, button, pressed, .. } => {
+                    self.pointer = Some(Vec2::new(x, y));
+                    if pressed {
+                        self.pressed.insert(button);
+                    } else {
+                        self.pressed.remove(&button);
+                    }
+                }
+                Lost => self.pressed.clear(),
+                Scroll { .. } | Key { .. } | Focus { .. } => (),
+            }
+        }
+        self.happened = events;
+    }
+
     pub fn press(&mut self, button: Button) {
         self.held.insert(button);
+        self.fresh.insert(button);
     }
     pub fn release(&mut self, button: Button) {
         self.held.remove(&button);
     }
+    /// Whether `button` is down. One that was pressed and let go between two
+    /// simulation steps is down for the next, so that no press is too quick
+    /// for a slow frame.
     pub fn held(&self, button: Button) -> bool {
-        self.held.contains(&button)
+        self.held.contains(&button) || self.fresh.contains(&button)
+    }
+    /// A step has met all that was pressed.
+    fn met(&mut self) {
+        self.fresh.clear();
+    }
+    /// Nothing that was let go is still to be met by a step.
+    fn forget(&mut self) {
+        self.fresh.retain(|button| self.held.contains(button));
+    }
+    /// Where a pad's stick is: x to the right, y down, no longer than one.
+    pub fn set_stick(&mut self, stick: Vec2) {
+        self.stick = if stick.is_finite() { stick.clamp_length_max(1.0) } else { Vec2::ZERO };
+    }
+    /// The way the player wants to go, by the four directions or a pad's
+    /// stick: x to the right, y down, no longer than one.
+    pub fn way(&self) -> Vec2 {
+        let keys = Vec2::new(self.axis(Button::LEFT, Button::RIGHT), self.axis(Button::UP, Button::DOWN));
+        (keys + self.stick).clamp_length_max(1.0)
     }
     /// -1, 0 or 1: `positive` held against `negative`.
     pub fn axis(&self, negative: Button, positive: Button) -> f32 {
@@ -343,12 +446,16 @@ pub struct Link {
     fault: Option<String>,
     /// Each batch's rows as the worker has them.
     batches: HashMap<ludus_scene::Batch, Vec<ludus_scene::Row>>,
+    /// Picks made since the last frame.
+    picks: u32,
     /// Something is staged that no frame has committed yet.
     staged: bool,
     /// Rows sent, in all.
     pub rows: u64,
     /// Joints sent, in all.
     pub joints: u64,
+    /// Weights of morph targets sent, in all.
+    pub weights: u64,
     /// Emitters sent again, in all.
     pub sprays: u64,
     /// Looks whose numbers were sent again, in all.
@@ -364,6 +471,12 @@ pub struct Link {
 }
 impl Link {
     pub fn scene(&mut self) -> &mut Scene {
+        &mut self.scene
+    }
+    /// The scene, for edits of a game's or an editor's own that the next
+    /// frame commits with the rest.
+    pub fn stage(&mut self) -> &mut Scene {
+        self.staged = true;
         &mut self.scene
     }
     pub fn sent_bytes(&self) -> u64 {
@@ -385,6 +498,8 @@ fn draw(
     mut rigs: Query<(&mut Rig, &Transform), Or<(Changed<Transform>, Changed<Rig>)>>,
     mut sprays: Query<(&mut Spray, &Transform), Or<(Changed<Transform>, Changed<Spray>)>>,
     mut looks: Query<&mut Look, Changed<Look>>,
+    mut morphs: Query<&mut Morph, Changed<Morph>>,
+    mut shines: Query<&mut Shine, Changed<Shine>>,
     view: Option<Res<View>>,
 ) {
     let link = &mut *link;
@@ -480,6 +595,23 @@ fn draw(
                 spray.sent = now;
             }
         }
+        // The weights that are not the worker's; each run of neighbours
+        // goes as one edit.
+        for mut morph in &mut morphs {
+            let now = morph.now();
+            if now == morph.sent {
+                continue;
+            }
+            let differ: Vec<u32> =
+                (0u32..).zip(now.iter().zip(&morph.sent)).filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+            for run in differ.chunk_by(|a, b| a + 1 == *b) {
+                let (first, last) = (run[0] as usize, run[run.len() - 1] as usize);
+                link.scene.set_weights(morph.morph, run[0], &now[first..=last])?;
+                link.weights += run.len() as u64;
+                rows_sent = true;
+            }
+            morph.sent = now;
+        }
         // A look whose numbers are not the worker's: the numbers alone.
         // Compared by their bits, so that numbers that are none go, and
         // are refused by the worker, once.
@@ -489,6 +621,13 @@ fn draw(
                 link.looks += 1;
                 rows_sent = true;
                 look.sent = look.own;
+            }
+        }
+        for mut shine in &mut shines {
+            if shine.light != shine.sent {
+                link.scene.set_light(shine.lamp, &shine.light)?;
+                rows_sent = true;
+                shine.sent = shine.light.clone();
             }
         }
         let mut staged = sent != 0 || rows_sent || std::mem::take(&mut link.staged);
@@ -514,10 +653,19 @@ fn draw(
     }
 }
 
+fn link_fault(link: &Link) -> Result<(), String> {
+    match &link.fault {
+        Some(fault) => Err(fault.clone()),
+        None => Ok(()),
+    }
+}
+
 /// A running game: a level's entities, their physics, and the scene they
 /// are drawn through.
 pub struct Game {
     pub app: App,
+    /// The level as it was opened and added to has been drawn.
+    settled: bool,
 }
 
 impl Game {
@@ -538,11 +686,16 @@ impl Game {
             app.update();
         }
         app.init_resource::<Input>();
+        app.init_resource::<play::Headline>();
+        app.init_resource::<Levels>();
+        app.init_resource::<menu::Controls>();
+        app.init_resource::<sound::Sounds>();
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
-        app.add_systems(FixedUpdate, anim::animate.in_set(Simulate::Animate));
+        app.add_systems(FixedUpdate, (anim::animate, morph::animate).in_set(Simulate::Animate));
+        app.add_systems(FixedLast, |mut input: ResMut<Input>| input.met());
         app.add_systems(FixedUpdate, spray.in_set(Simulate::Animate));
-        app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
-        app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
+        app.add_systems(FixedUpdate, (walk::walk, physics::step).chain().in_set(Simulate::Physics));
+        app.add_systems(FixedUpdate, (physics::settle, limp::settle, limb::stand).chain().in_set(Simulate::Settle));
         app.add_systems(PostUpdate, draw.in_set(Draw));
 
         let mut link = Link {
@@ -550,9 +703,11 @@ impl Game {
             view: None,
             fault: None,
             batches: HashMap::new(),
+            picks: 0,
             staged: false,
             rows: 0,
             joints: 0,
+            weights: 0,
             sprays: 0,
             looks: 0,
             stages: HashMap::new(),
@@ -561,6 +716,7 @@ impl Game {
             commits: 0,
             last_bytes: 0,
         };
+        app.insert_resource(Values::new(&index.settings));
         let mut physics = Physics::default();
         Level::build(index, &mut link.scene, &mut physics, app.world_mut())?;
         link.view = app.world().get_resource::<View>().copied();
@@ -568,19 +724,57 @@ impl Game {
         link.commits = 1;
         app.insert_resource(link);
         app.insert_resource(physics);
-        Ok(Self { app })
+        Ok(Self { app, settled: false })
+    }
+
+    /// Send what is staged and wait until the worker shows it: what a
+    /// scene needs made before it can be drawn is made in here and not in a
+    /// play's first frames. The first [`Game::frame`] does this by itself;
+    /// a game that puts a new level up later calls it before it goes on.
+    /// No simulation step runs.
+    pub fn settle(&mut self) -> Result<(), String> {
+        self.app.world_mut().run_system_cached(draw).map_err(|e| e.to_string())?;
+        let link = &mut *self.link_mut();
+        if link.fault.is_none() {
+            link.fault = link.scene.settle().err().map(|e| e.to_string());
+        }
+        self.settled = true;
+        link_fault(self.link())
     }
 
     /// Run one frame: input as it stands, the simulation steps that are
     /// due, then the frame's edits. `Err` once the scene is lost.
     pub fn frame(&mut self) -> Result<(), String> {
+        if !self.settled {
+            self.settle()?;
+        }
         self.app.update();
-        match &self.link().fault {
-            Some(fault) => Err(fault.clone()),
-            None => Ok(()),
+        self.link_mut().picks = 0;
+        link_fault(self.link())
+    }
+
+    /// Have the game's time stand still, or go on: frames are drawn, and no
+    /// step of the simulation runs. The time it stood is not made up for.
+    pub fn stand_still(&mut self, still: bool) {
+        let mut time = self.app.world_mut().resource_mut::<Time<Virtual>>();
+        if still != time.is_paused() {
+            if still { time.pause() } else { time.unpause() }
         }
     }
 
+    /// Send what changed as one version, and run nothing else: no system of
+    /// the game's and no step of the simulation. For an editor, where a
+    /// level is looked at and does not play.
+    pub fn show(&mut self) -> Result<(), String> {
+        self.app.world_mut().run_system_cached(draw).map_err(|e| e.to_string())?;
+        self.link_mut().picks = 0;
+        link_fault(self.link())
+    }
+
+    /// The level's values. A system takes them as `Res<Values>`.
+    pub fn values(&self) -> &Values {
+        self.app.world().resource::<Values>()
+    }
     pub fn link(&self) -> &Link {
         self.app.world().resource::<Link>()
     }
@@ -589,6 +783,46 @@ impl Game {
     }
     pub fn input(&mut self) -> Mut<'_, Input> {
         self.app.world_mut().resource_mut::<Input>()
+    }
+
+    /// Ask to be told what the player does over the scene; [`Game::hear`]
+    /// then takes it. The answer is the picture's size in pixels, or `None`
+    /// where the scene's worker shows no window. Once the player has
+    /// clicked the scene, the keys come this way too and no longer to the
+    /// game's own window.
+    pub fn listen(&mut self) -> Result<Option<(u32, u32)>, ludus_scene::Error> {
+        self.link_mut().scene.listen()
+    }
+
+    /// Take what the player did over the scene since the last call into
+    /// the game's [`Input`], without waiting. Call it once before each
+    /// frame.
+    pub fn hear(&mut self) -> Result<(), ludus_scene::Error> {
+        let events = self.link_mut().scene.input()?;
+        self.input().hear(events);
+        Ok(())
+    }
+
+    /// The entity seen at a point of the picture, in pixels, as of the last
+    /// frame, and its distance from the eye in metres. A blended surface is
+    /// seen where it is not wholly clear; particles are not. The worker is
+    /// asked, and answers before it draws on, so past [`MAX_PICKS`] between
+    /// two frames it is an error, and the scene goes on.
+    pub fn pick(&mut self, at: Vec2) -> Result<Option<(Entity, f32)>, ludus_scene::Error> {
+        let link = &mut *self.link_mut();
+        if link.picks >= MAX_PICKS {
+            return Err(ludus_scene::Error::Refused("too many picks in one frame".into()));
+        }
+        link.picks += 1;
+        let Some(hit) = link.scene.pick(at.x, at.y)? else { return Ok(None) };
+        let world = self.app.world_mut();
+        let mut drawn = world.query::<(Entity, Option<&Drawn>, Option<&Row>, Option<&Rig>)>();
+        let found = drawn.iter(world).find(|(_, drawn, row, rig)| {
+            drawn.is_some_and(|drawn| drawn.model.hit_by(&hit))
+                || row.is_some_and(|row| row.batch.hit_by(&hit) == Some(row.row))
+                || rig.is_some_and(|rig| rig.model.hit_by(&hit))
+        });
+        Ok(found.map(|(entity, ..)| (entity, hit.distance)))
     }
 
     /// The entity a level named `name`, if exactly one has that name.
@@ -682,6 +916,121 @@ impl Game {
         link.staged = true;
         world.entity_mut(entity).insert((Drawn { model, sent: placement(&at) }, Look::new(staged, own)));
         Ok(())
+    }
+
+    /// Have a drawn entity, or one a rig poses, drawn with another material
+    /// of the scene. The next frame commits it. A row of a batch has its
+    /// batch's.
+    pub fn dress(&mut self, entity: Entity, material: ludus_scene::Material) -> Result<(), ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let Some(at) = world.get::<Transform>(entity).map(placement) else {
+            return Err(ludus_scene::Error::Protocol("dress: it stands nowhere"));
+        };
+        let (drawn, rigged) = (world.get::<Drawn>(entity).map(|d| d.model), world.get::<Rig>(entity).map(|rig| rig.model));
+        let mut link = world.resource_mut::<Link>();
+        link.staged = true;
+        match (drawn, rigged) {
+            (Some(model), _) => {
+                let model = link.scene.dress(model, material, at)?;
+                world.entity_mut(entity).insert(Drawn { model, sent: at });
+            }
+            (_, Some(model)) => {
+                let model = link.scene.dress_skinned(model, material, at)?;
+                if let Some(mut rig) = world.get_mut::<Rig>(entity) {
+                    (rig.model, rig.placed) = (model, at);
+                }
+            }
+            _ => return Err(ludus_scene::Error::Protocol("dress: nothing drawn")),
+        }
+        Ok(())
+    }
+
+    /// Take a drawn entity, or one a rig poses, out of the picture, or put
+    /// it back where its `Transform` says. It keeps everything else, its
+    /// body too, and cannot be dressed while it is out. The next frame
+    /// commits it. A row of a batch stays with its batch.
+    pub fn show_entity(&mut self, entity: Entity, shown: bool) -> Result<(), ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let Some(at) = world.get::<Transform>(entity).map(placement) else {
+            return Err(ludus_scene::Error::Protocol("show: it stands nowhere"));
+        };
+        if shown {
+            match world.entity_mut(entity).take::<Away>() {
+                Some(Away::Drawn(model)) => {
+                    let mut link = world.resource_mut::<Link>();
+                    link.staged = true;
+                    link.scene.place(model, at)?;
+                    world.entity_mut(entity).insert(Drawn { model, sent: at });
+                }
+                Some(Away::Rig(mut rig)) => {
+                    let mut link = world.resource_mut::<Link>();
+                    link.staged = true;
+                    link.scene.place_skinned(rig.model, at)?;
+                    rig.placed = at;
+                    world.entity_mut(entity).insert(*rig);
+                }
+                None => (),
+            }
+        } else if let Some(drawn) = world.entity_mut(entity).take::<Drawn>() {
+            let mut link = world.resource_mut::<Link>();
+            link.staged = true;
+            link.scene.remove(drawn.model)?;
+            world.entity_mut(entity).insert(Away::Drawn(drawn.model));
+        } else if let Some(rig) = world.entity_mut(entity).take::<Rig>() {
+            let mut link = world.resource_mut::<Link>();
+            link.staged = true;
+            link.scene.remove_skinned(rig.model)?;
+            world.entity_mut(entity).insert(Away::Rig(Box::new(rig)));
+        }
+        Ok(())
+    }
+
+    /// A second of a drawn entity, or of one a rig poses, at `at`: a new
+    /// entity in the picture with the same mesh, material and pose, whether
+    /// or not the first is in it, and without a name or a body. A rig's
+    /// second has a pose of its own, and a morph's has its weights. The
+    /// next frame commits it.
+    pub fn twin(&mut self, like: Entity, at: Transform) -> Result<Entity, ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let away = world.get::<Away>(like);
+        let model = world.get::<Drawn>(like).map(|drawn| drawn.model).or(match away {
+            Some(Away::Drawn(model)) => Some(*model),
+            _ => None,
+        });
+        let rig = world.get::<Rig>(like).or(match away {
+            Some(Away::Rig(rig)) => Some(rig),
+            _ => None,
+        });
+        let (rig, look, sent) = (rig.cloned(), world.get::<Look>(like).copied(), placement(&at));
+        let mut morph = world.get::<Morph>(like).cloned();
+        let mut link = world.resource_mut::<Link>();
+        if let Some(morph) = &mut morph {
+            morph.morph = link.scene.morph(morph.morph.base(), morph.morph.targets(), &morph.sent)?;
+        }
+        // What it draws: the mesh the first draws, or its own morph's.
+        let drawn = |held| morph.as_ref().map_or(held, |morph: &Morph| morph.morph.geometry());
+        let entity = match (model, rig) {
+            (Some(model), _) => {
+                let model = link.scene.model(drawn(model.geometry()), model.material(), sent)?;
+                link.staged = true;
+                world.spawn((at, Drawn { model, sent })).id()
+            }
+            (_, Some(mut rig)) => {
+                rig.pose = link.scene.pose(&rig.sent)?;
+                rig.model = link.scene.skinned(drawn(rig.model.geometry()), rig.model.material(), rig.pose, sent)?;
+                rig.placed = sent;
+                link.staged = true;
+                world.spawn((at, rig)).id()
+            }
+            _ => return Err(ludus_scene::Error::Protocol("twin: nothing drawn")),
+        };
+        if let Some(look) = look {
+            world.entity_mut(entity).insert(look);
+        }
+        if let Some(morph) = morph {
+            world.entity_mut(entity).insert(morph);
+        }
+        Ok(entity)
     }
 
     /// A source of particles at `at`, running from now: a new entity with

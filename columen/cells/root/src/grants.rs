@@ -15,10 +15,10 @@ use columen_rt::slots::Slots;
 use columen_rt::{again, ipc, Error, Gate};
 
 /// The most grants there are at once.
-pub const MOST_GRANTS: usize = 96;
+pub const MOST_GRANTS: usize = 160;
 /// The slots of the CNode they are in, as a power of two: one is the
 /// kernel's own.
-pub const GRANT_SLOT_BITS: u8 = 7;
+pub const GRANT_SLOT_BITS: u8 = 8;
 const _: () = assert!(MOST_GRANTS < 1 << GRANT_SLOT_BITS);
 
 /// What was given.

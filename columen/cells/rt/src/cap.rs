@@ -10,7 +10,9 @@
 use crate::buffer::Buffer;
 use crate::{judged, Error, Gate, Registers};
 use columen_abi::arguments::{self, Word, NO_SLOT};
-use columen_abi::{Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
+use columen_abi::ports::Width;
+use columen_abi::refused;
+use columen_abi::{pair, Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use core::marker::PhantomData;
 
 /// One message word of a method, by what it is.
@@ -162,6 +164,8 @@ kinds! {
     IommuControl = IommuControl;
     /// The right to issue interrupt handlers.
     IrqControl = IrqControl;
+    /// The I/O ports: a range of them.
+    IoPorts = IoPorts;
     /// The right to hand out processor time.
     SchedControl = SchedControl;
 }
@@ -324,6 +328,21 @@ impl Cap<Frame> {
         )
     }
 
+    /// `Frame.Map` at `address` in `domain`: a device behind it reaches the
+    /// frame there.
+    ///
+    /// # Errors
+    /// As [`Self::map`]; the kernel refuses an executable one.
+    pub fn map_for_device<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        domain: Cap<DmaDomain>,
+        address: u64,
+        access: Access,
+    ) -> Result<(), Error> {
+        self.map(k, Cap::at(domain.slot), address, access, None)
+    }
+
     /// `Frame.Unmap`: remove the mapping made through this capability.
     ///
     /// # Errors
@@ -428,22 +447,23 @@ impl Cap<Thread> {
         )
     }
 
-    /// `Thread.SetFaultEndpoint`: the address, **in the thread's own
-    /// root CNode**, of the endpoint capability its faults are
-    /// reported through, or none. The kernel keeps the number and
-    /// looks it up at each fault.
+    /// `Thread.SetFaultEndpoint`: where the thread's faults are
+    /// reported from now on, with this capability's badge, or nowhere.
+    /// The thread gets a copy of its own, which no program can name: a
+    /// cell needs no capability to its handler, and a revoke of the
+    /// handler's takes the copy too.
     ///
     /// # Errors
     /// The kernel's.
     pub fn set_fault_endpoint<G: Gate>(
         self,
         k: &Kernel<'_, G>,
-        theirs: Option<SlotAddr>,
+        endpoint: Option<Cap<Endpoint>>,
     ) -> Result<(), Error> {
         k.done(
             self.slot,
             Method::ThreadSetFaultEndpoint,
-            &[Arg::Value(theirs.map_or(NO_SLOT, SlotAddr::raw))],
+            &[Arg::SlotOrNone(endpoint.map(|e| e.slot))],
         )
     }
 
@@ -472,21 +492,40 @@ impl Cap<Thread> {
         )
     }
 
-    /// `Thread.BindNotification`: the address, in the thread's own
-    /// root CNode, of the notification it also listens to in a
-    /// receive, or none.
+    /// `Thread.SetPriority`: the thread's level, 0 to 63, until it is
+    /// given its time anew. No higher than the most of `authority`,
+    /// the thread on whose behalf this is asked.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_priority<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        level: u8,
+        authority: Cap<Thread>,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::ThreadSetPriority,
+            &[Arg::Value(u64::from(level)), Arg::Slot(authority.slot)],
+        )
+    }
+
+    /// `Thread.BindNotification`: the notification the thread also
+    /// listens to in a receive, or none. The thread gets a copy of its
+    /// own, to take bits with.
     ///
     /// # Errors
     /// The kernel's.
     pub fn bind_notification<G: Gate>(
         self,
         k: &Kernel<'_, G>,
-        theirs: Option<SlotAddr>,
+        notification: Option<Cap<Notification>>,
     ) -> Result<(), Error> {
         k.done(
             self.slot,
             Method::ThreadBindNotification,
-            &[Arg::Value(theirs.map_or(NO_SLOT, SlotAddr::raw))],
+            &[Arg::SlotOrNone(notification.map(|n| n.slot))],
         )
     }
 
@@ -537,24 +576,108 @@ impl Cap<Thread> {
     }
 
     /// `Thread.ReadFaults`, through the caller's message buffer: how
-    /// many faults the thread has had, and the address, in its own
-    /// root CNode, they are reported through, if it has one.
+    /// many faults the thread has had, whether they are reported
+    /// anywhere, who called it, for whom it works and whether it has
+    /// answered.
     ///
     /// # Errors
     /// [`Error::NoBuffer`] without a buffer, before any trap; the
-    /// kernel's.
-    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<(u64, Option<SlotAddr>), Error> {
+    /// kernel's; [`Error::BadAnswer`] for a second word that is
+    /// neither yes nor no.
+    pub fn read_faults<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Faults, Error> {
         let buffer = k.buffer.ok_or(Error::NoBuffer)?;
         k.done(self.slot, Method::ThreadReadFaults, &[])?;
-        let at = buffer.word(1);
-        Ok((
-            buffer.word(0),
-            (at != NO_SLOT).then(|| SlotAddr::from_raw(at)),
-        ))
+        let flag = |n| match buffer.word(n) {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(Error::BadAnswer(other)),
+        };
+        Ok(Faults {
+            count: buffer.word(0),
+            heard: flag(1)?,
+            called_by: buffer.word(2),
+            works_for: buffer.word(3),
+            answered: flag(4)?,
+        })
+    }
+}
+
+/// What [`Cap::read_faults`] says of a thread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Faults {
+    /// How many it has had.
+    pub count: u64,
+    /// Whether they are reported anywhere.
+    pub heard: bool,
+    /// Who called it: the badge of the message it took last, nought
+    /// when it waits for the next.
+    pub called_by: u64,
+    /// For whom: a number the holder of the SchedControl gave out
+    /// ([`Cap::set_number`]), nought for nobody.
+    pub works_for: u64,
+    /// Whether that call was answered: what the thread does since is
+    /// its own doing.
+    pub answered: bool,
+}
+
+/// What [`Cap::consumed`] says of a SchedContext.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Consumed {
+    /// How many counts of the time counter threads have run on it since
+    /// it was made. A later answer can be less by what interrupts took
+    /// meanwhile: take the difference with [`Consumed::since`].
+    pub ran: u64,
+    /// How many are left of its budget now.
+    pub left: u64,
+    /// How many times none were left of a budget.
+    pub emptied: u64,
+    /// How many were run past its budgets that no later budget pays
+    /// for.
+    pub forgiven: u64,
+    /// Its place in a pair ([`Cap::set_second`]); `None` in none.
+    pub pair: Option<Place>,
+}
+
+/// The place of a SchedContext in a pair.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// It is the one that is bound and lent.
+    First,
+    /// It is what the first's thread goes on on.
+    Second,
+}
+
+impl Consumed {
+    /// How many counts were run since an earlier answer.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> u64 {
+        self.ran.saturating_sub(earlier.ran)
     }
 }
 
 impl Cap<Sched> {
+    /// `SchedContext.Consumed`, through the caller's message buffer.
+    ///
+    /// # Errors
+    /// [`Error::NoBuffer`] without a buffer, before any trap;
+    /// [`Error::BadAnswer`] for a place there is not; the kernel's.
+    pub fn consumed<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Consumed, Error> {
+        let buffer = k.buffer.ok_or(Error::NoBuffer)?;
+        k.done(self.slot, Method::SchedContextConsumed, &[])?;
+        Ok(Consumed {
+            ran: buffer.word(0),
+            left: buffer.word(1),
+            emptied: buffer.word(2),
+            forgiven: buffer.word(3),
+            pair: match buffer.word(4) {
+                pair::NONE => None,
+                pair::FIRST => Some(Place::First),
+                pair::SECOND => Some(Place::Second),
+                other => return Err(Error::BadAnswer(other)),
+            },
+        })
+    }
+
     /// `SchedContext.Unbind`: take the context from the thread it is
     /// bound or lent to.
     ///
@@ -589,6 +712,71 @@ impl Cap<SchedControl> {
                 Arg::Value(period),
                 Arg::Value(u64::from(core)),
             ],
+        )
+    }
+
+    /// `SchedControl.SetPriority`: the level and the most that go to
+    /// a thread with `sched`, 0 to 63 both: which of the ready threads
+    /// of its core runs first, and the highest level that may be set
+    /// on its authority ([`Cap::set_priority`]).
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_priority<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        level: u8,
+        most: u8,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::SchedControlSetPriority,
+            &[
+                Arg::Slot(sched.slot),
+                Arg::Value(u64::from(level)),
+                Arg::Value(u64::from(most)),
+            ],
+        )
+    }
+
+    /// `SchedControl.SetSecond`: a thread that has `first` goes on on
+    /// `second` when `first` is used up, or on nothing (kernel spec
+    /// §8.4).
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_second<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        first: Cap<Sched>,
+        second: Option<Cap<Sched>>,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::SchedControlSetSecond,
+            &[
+                Arg::Slot(first.slot),
+                Arg::SlotOrNone(second.map(|s| s.slot)),
+            ],
+        )
+    }
+
+    /// `SchedControl.SetNumber`: whom threads work for whose own time
+    /// `sched` is; nought for nobody (kernel spec §4.3c).
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn set_number<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        sched: Cap<Sched>,
+        number: u64,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::SchedControlSetNumber,
+            &[Arg::Slot(sched.slot), Arg::Value(number)],
         )
     }
 
@@ -870,6 +1058,110 @@ impl Cap<DmaDomain> {
     }
 }
 
+/// What the IOMMU refused a group since its holder last asked
+/// (`Device.Refused`).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Refusals {
+    /// How many accesses, as many as were noted.
+    pub count: u32,
+    /// The function of the group that made the last of them: bus,
+    /// device and function in one number, as its segment has them.
+    pub function: u16,
+    /// Whether the last was a write.
+    pub write: bool,
+    /// The IOMMU lost some of what it had to say: there may have been
+    /// more, of this group or not.
+    pub lost: bool,
+    /// The group's IOMMU cannot interrupt: ask from time to time, a
+    /// handler may never be signalled.
+    pub silent: bool,
+    /// Where the last went, as the device named the address.
+    pub address: u64,
+}
+
+impl Cap<Device> {
+    /// `Device.Refused`: how many accesses of the group were refused
+    /// since the last question, and whose the last was. Begins the
+    /// count anew.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn refused<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Refusals, Error> {
+        let word = k.word(self.slot, Method::DeviceRefused, &[])?;
+        let part = |from: u32, most: u64| word.checked_shr(from).unwrap_or(0) & most;
+        Ok(Refusals {
+            count: u32::try_from(part(0, 0xffff_ffff)).unwrap_or(u32::MAX),
+            function: u16::try_from(part(refused::FUNCTION_SHIFT, 0xffff)).unwrap_or(u16::MAX),
+            write: word & refused::WRITE != 0,
+            lost: word & refused::LOST != 0,
+            silent: word & refused::SILENT != 0,
+            address: 0,
+        })
+    }
+
+    /// `Device.RefusedAddress`: the address that goes with the last
+    /// answer of [`Self::refused`].
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn refused_address<G: Gate>(self, k: &Kernel<'_, G>) -> Result<u64, Error> {
+        k.word(self.slot, Method::DeviceRefusedAddress, &[])
+    }
+
+    /// Both questions, the address in the answer.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn refusals<G: Gate>(self, k: &Kernel<'_, G>) -> Result<Refusals, Error> {
+        let last = self.refused(k)?;
+        let address = match last.count {
+            0 => 0,
+            _ => self.refused_address(k)?,
+        };
+        Ok(Refusals { address, ..last })
+    }
+}
+
+impl Cap<IoPorts> {
+    /// `IoPorts.Read`: what `width` bytes at `port` read as.
+    ///
+    /// # Errors
+    /// The kernel's: `BadArgument` for a port outside the range, and
+    /// for one the kernel keeps.
+    pub fn read<G: Gate>(self, k: &Kernel<'_, G>, port: u16, width: Width) -> Result<u32, Error> {
+        let words = [Arg::Value(port.into()), Arg::Value(width.raw().into())];
+        let word = k.word(self.slot, Method::IoPortsRead, &words)?;
+        Ok(u32::try_from(word).unwrap_or(u32::MAX))
+    }
+
+    /// `IoPorts.Write`: `width` bytes of `value` at `port`.
+    ///
+    /// # Errors
+    /// As [`Self::read`], and `BadArgument` for a value that has more
+    /// bytes.
+    pub fn write<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        port: u16,
+        width: Width,
+        value: u32,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::IoPortsWrite,
+            &[
+                Arg::Value(port.into()),
+                Arg::Value(width.raw().into()),
+                Arg::Value(value.into()),
+            ],
+        )
+    }
+}
+
+/// The place of the handler that hears what the IOMMU refuses its
+/// group: after the last entry of the group's interrupt table.
+pub const REFUSED: u64 = 64;
+
 /// What `IrqControl.IssueHandler` is told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handler {
@@ -877,7 +1169,8 @@ pub struct Handler {
     pub memory: Cap<Untyped>,
     /// The device.
     pub device: Cap<Device>,
-    /// The first entry of the group's table.
+    /// The first entry of the group's table; [`REFUSED`] for what the
+    /// IOMMU refuses the group, with a count of one, on core 0.
     pub first: u64,
     /// How many entries.
     pub count: u64,
@@ -959,7 +1252,9 @@ pub const OFFERED: &[Method] = &[
     Method::ThreadWriteRegisters,
     Method::ThreadSetRoot,
     Method::ThreadReadFaults,
+    Method::SchedContextConsumed,
     Method::ThreadSetReserve,
+    Method::ThreadSetPriority,
     Method::SchedContextUnbind,
     Method::ReplyMeeting,
     Method::ReplyLost,
@@ -982,4 +1277,11 @@ pub const OFFERED: &[Method] = &[
     Method::IrqControlIssueHandler,
     Method::SchedControlConfigure,
     Method::SchedControlInterruptTime,
+    Method::SchedControlSetPriority,
+    Method::SchedControlSetSecond,
+    Method::SchedControlSetNumber,
+    Method::IoPortsRead,
+    Method::IoPortsWrite,
+    Method::DeviceRefused,
+    Method::DeviceRefusedAddress,
 ];

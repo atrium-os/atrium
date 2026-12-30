@@ -883,6 +883,183 @@ pub fn render_rc_conf(
     Ok(out)
 }
 
+/// The app platform's rc.d scripts (`/usr/local/etc/rc.d/<script>`) and the
+/// rc.conf name each is enabled by. `build-live-installer.sh` puts all of them
+/// in the base payload or none.
+pub const APP_PLATFORM_SERVICES: &[(&str, &str)] = &[
+    // The services' accounts and folders, at every boot (platform/README.md).
+    ("atrium-platform", "atrium_platform"),
+    ("atrium-jaild", "atrium_jaild"),
+    ("atrium-dispensatord", "atrium_dispensatord"),
+    ("atrium-volumes", "atrium_volumes"),
+    ("atrium-portcullisd-daemon", "atrium_portcullisd_daemon"),
+    ("portcullisd", "portcullisd"),
+    ("atrium-opifexd", "atrium_opifexd"),
+];
+
+/// What the login screen and the network need besides, listed the same way:
+/// the starter of the jailed services in `/etc/atrium/services.d` (display,
+/// input, secrets, login), the network, and the console's keyboard.
+pub const LOGIN_SCREEN_SERVICES: &[(&str, &str)] = &[
+    ("atrium-portcullisd-bootstrap", "atrium_portcullisd_bootstrap"),
+    ("atrium-net", "atrium_net"),
+    ("atrium-netconf", "atrium_netconf"),
+    ("atrium_tactus_console", "atrium_tactus_console"),
+];
+
+/// What the unpacked base carries that `/etc/rc.conf` has to turn on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BaseParts {
+    pub devfs_rules: bool,
+    /// jaild and the services that install and start apps.
+    pub app_platform: bool,
+    /// Display, input, secrets, login and network.
+    pub login_screen: bool,
+    pub pf_rules: bool,
+    /// `hospes_trap.ko`: Windows apps and Hospes start only while it is loaded.
+    pub hospes_trap: bool,
+    /// `atrium_bootfb.ko`: the screen the firmware set up, where no graphics driver runs.
+    pub bootfb: bool,
+}
+
+/// Look at the unpacked base. A base with only some of the app platform's
+/// services is refused: it would boot and then fail every app launch.
+fn base_parts(ops: &dyn SystemOps, root: &Path) -> Result<BaseParts, String> {
+    let rc_d = root.join("usr/local/etc/rc.d");
+    let all_or_none = |what: &str, services: &[(&str, &str)]| -> Result<bool, String> {
+        let missing: Vec<&str> =
+            services.iter().map(|(script, _)| *script).filter(|script| !ops.path_exists(&rc_d.join(script))).collect();
+        if !missing.is_empty() && missing.len() != services.len() {
+            return Err(format!("the base payload has an incomplete {what}, without: {}", missing.join(", ")));
+        }
+        Ok(missing.is_empty())
+    };
+    let app_platform = all_or_none("app platform", APP_PLATFORM_SERVICES)?;
+    let login_screen = all_or_none("login screen", LOGIN_SCREEN_SERVICES)?;
+    if login_screen && !app_platform {
+        return Err("the base payload has a login screen but no app platform to start it".into());
+    }
+    Ok(BaseParts {
+        devfs_rules: ops.path_exists(&root.join("usr/local/etc/atrium/devfs.rules")),
+        app_platform,
+        login_screen,
+        pf_rules: ops.path_exists(&root.join("usr/local/etc/atrium/pf.conf")),
+        hospes_trap: ops.path_exists(&root.join("boot/kernel/hospes_trap.ko")),
+        bootfb: ops.path_exists(&root.join("boot/kernel/atrium_bootfb.ko")),
+    })
+}
+
+/// Modules that starting an app loads (`nullfs`, `unionfs`), and that the
+/// base's rc.conf loads for it.
+fn app_platform_modules(parts: BaseParts) -> Vec<&'static str> {
+    let mut m = vec!["nullfs", "unionfs"];
+    if parts.pf_rules {
+        m.push("pf");
+    }
+    if parts.hospes_trap {
+        m.push("hospes_trap");
+    }
+    if parts.login_screen {
+        m.push("hidraw");
+    }
+    if parts.bootfb {
+        m.push("atrium_bootfb");
+    }
+    m
+}
+
+/// Under `kern.kld.require_sig=1` the kernel refuses a module without a
+/// `.ko.sig` beside it, and then no app starts. Refuse such a base here. A
+/// module that is not a file may be built into the kernel.
+fn check_module_signatures(
+    ops: &dyn SystemOps,
+    root: &Path,
+    parts: BaseParts,
+    loader_conf: &str,
+) -> Result<(), String> {
+    let mut required = false;
+    for line in loader_conf.lines() {
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "kern.kld.require_sig" {
+                required = val.trim().trim_matches('"') != "0";
+            }
+        }
+    }
+    if !parts.app_platform || !required {
+        return Ok(());
+    }
+    let dir = root.join("boot/kernel");
+    let unsigned: Vec<&str> = app_platform_modules(parts)
+        .into_iter()
+        .filter(|m| {
+            ops.path_exists(&dir.join(format!("{m}.ko"))) && !ops.path_exists(&dir.join(format!("{m}.ko.sig")))
+        })
+        .collect();
+    if unsigned.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the base payload loads only signed kernel modules, but these that apps need have no signature: {}",
+        unsigned.join(", ")
+    ))
+}
+
+/// An account with an empty password lets anyone at the console in.
+fn check_no_empty_password(ops: &dyn SystemOps, root: &Path) -> Result<(), String> {
+    let Some(passwd) = ops.read_file_optional(&root.join("etc/master.passwd"))? else { return Ok(()) };
+    for line in passwd.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let mut f = line.split(':');
+        let (Some(name), Some(password)) = (f.next(), f.next()) else { continue };
+        // master.passwd(5): the shell is the tenth field, and /bin/sh when empty.
+        let shell = f.nth(7).unwrap_or("");
+        if password.is_empty() && !shell.ends_with("/nologin") && shell != "/nonexistent" {
+            return Err(format!("the base payload's account {name} has an empty password"));
+        }
+    }
+    Ok(())
+}
+
+/// The `/etc/rc.conf` lines for what the base carries.
+pub fn render_base_parts_rc(parts: BaseParts) -> String {
+    let mut out = String::new();
+    if parts.devfs_rules {
+        // jaild loads the rulesets itself, before the services start; loading
+        // them again from rc.d/devfs would empty them under running jails.
+        let load = if parts.app_platform { "NO" } else { "YES" };
+        out.push_str(&format!("devfs_load_rulesets=\"{load}\"\n"));
+        out.push_str(
+            "devfs_rulesets=\"/etc/defaults/devfs.rules /etc/devfs.rules /usr/local/etc/atrium/devfs.rules\"\n",
+        );
+    }
+    if parts.pf_rules {
+        out.push_str("pf_enable=\"YES\"\npf_rules=\"/usr/local/etc/atrium/pf.conf\"\ngateway_enable=\"YES\"\n");
+    }
+    if parts.hospes_trap {
+        // From rc, not the boot loader: the kernel then checks the module's
+        // signature under kern.kld.require_sig=1.
+        // Added to the list, so that a module another part asks for stays.
+        out.push_str("kld_list=\"${kld_list} hospes_trap\"\n");
+    }
+    if parts.app_platform {
+        for (_, name) in APP_PLATFORM_SERVICES {
+            out.push_str(&format!("{name}_enable=\"YES\"\n"));
+        }
+    }
+    if parts.login_screen {
+        for (_, name) in LOGIN_SCREEN_SERVICES {
+            out.push_str(&format!("{name}_enable=\"YES\"\n"));
+        }
+        // The resolver atrium-net sets, and the keyboards and mice Tactus reads.
+        out.push_str("local_unbound_enable=\"YES\"\nkld_list=\"${kld_list} hidraw\"\n");
+        // Tactus reads the mice; the console's own daemon would draw a second pointer.
+        out.push_str("moused_nondefault_enable=\"NO\"\n");
+    }
+    if parts.bootfb {
+        out.push_str("kld_list=\"${kld_list} atrium_bootfb\"\n");
+    }
+    out
+}
+
 pub fn render_loader_conf(validation: &PlanValidation, dev: &str) -> String {
     let mut out = String::new();
     out.push_str("tessera_fs_load=\"YES\"\n");
@@ -1615,18 +1792,26 @@ where
 
         // Write /etc/rc.conf (dumpdev="NO", atrium_zram_enable="YES", no conditord!)
         let mut rc_conf = render_rc_conf(plan, validation, resolved.zram_backing_dev.as_deref())?;
-        if ops.path_exists(&stage_dir.join("usr/local/etc/atrium/devfs.rules")) {
-            rc_conf.push_str("devfs_load_rulesets=\"YES\"\n");
-            rc_conf.push_str(
-                "devfs_rulesets=\"/etc/defaults/devfs.rules /etc/devfs.rules /usr/local/etc/atrium/devfs.rules\"\n",
-            );
-        }
+        check_no_empty_password(ops, &stage_dir)?;
+        let parts = base_parts(ops, &stage_dir)?;
+        rc_conf.push_str(&render_base_parts_rc(parts));
         ops.write_file_atomic(&stage_dir.join("etc/rc.conf"), rc_conf.as_bytes(), 0o644)?;
 
         // Write /boot/loader.conf (preserve allowlisted base boot-trust/console tunables + Tessera root)
         let loader_conf_path = stage_dir.join("boot/loader.conf");
         let existing_loader_conf = ops.read_file_optional(&loader_conf_path)?;
-        let loader_conf = merge_loader_conf(existing_loader_conf.as_deref(), validation, dev);
+        let mut loader_conf = merge_loader_conf(existing_loader_conf.as_deref(), validation, dev);
+        check_module_signatures(ops, &stage_dir, parts, &loader_conf)?;
+        if parts.app_platform {
+            // Memory limits of jails need the kernel's accounting, which only
+            // the boot loader can turn on.
+            loader_conf.push_str("kern.racct.enable=\"1\"\n");
+        }
+        if parts.bootfb {
+            // FreeBSD's virtio-gpu driver takes the firmware's screen away and
+            // gives Atrium none in its place.
+            loader_conf.push_str("hint.vtgpu.0.disabled=\"1\"\n");
+        }
         ops.write_file_atomic(
             &loader_conf_path,
             loader_conf.as_bytes(),
@@ -3249,6 +3434,175 @@ mod tests {
         assert!(rc.contains(
             "devfs_rulesets=\"/etc/defaults/devfs.rules /etc/devfs.rules /usr/local/etc/atrium/devfs.rules\"\n"
         ));
+    }
+
+    /// An install onto the mock whose unpacked base holds `paths` and, when
+    /// given, this `/etc/master.passwd`.
+    fn install_with_base(paths: &[&str], passwd: Option<&str>) -> (Result<(), ProtoError>, MockSystemOps) {
+        install_with_base_files(paths, passwd, None)
+    }
+
+    fn install_with_base_files(
+        paths: &[&str],
+        passwd: Option<&str>,
+        loader_conf: Option<&str>,
+    ) -> (Result<(), ProtoError>, MockSystemOps) {
+        let hw = MockHardwareProbe::default_uefi().report;
+        let probe = MockDiskProbe::default_dual_disk();
+        let disks = probe.list_disks(1).unwrap();
+        let target = disks.disks.iter().find(|d| d.identity.dev_node == "nda0").unwrap();
+        let plan = make_plan(
+            &target.identity,
+            PartitionStrategy::GuidedErase { boot_layout: BootLayout::UefiGpt },
+        );
+        let validation = validate_plan_invariants(&plan, target, &hw.firmware);
+        let ops = paths.iter().fold(MockSystemOps::new(), |o, p| o.with_existing_path(*p));
+        for (path, text) in [("etc/master.passwd", passwd), ("boot/loader.conf", loader_conf)] {
+            if let Some(text) = text {
+                ops.files.lock().unwrap().insert(Path::new("/mock/stage/root-0").join(path), text.as_bytes().to_vec());
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(Mutex::new(None));
+        let r = execute_install_pipeline(&plan, &validation, &hw, &probe, &ops, &cancel, &tracker, |_| {});
+        (r.map(|_| ()), ops)
+    }
+
+    const PLATFORM_SCRIPTS: &[&str] = &[
+        "usr/local/etc/rc.d/atrium-platform",
+        "usr/local/etc/rc.d/atrium-jaild",
+        "usr/local/etc/rc.d/atrium-dispensatord",
+        "usr/local/etc/rc.d/atrium-volumes",
+        "usr/local/etc/rc.d/atrium-portcullisd-daemon",
+        "usr/local/etc/rc.d/portcullisd",
+        "usr/local/etc/rc.d/atrium-opifexd",
+    ];
+
+    #[test]
+    fn a_base_with_the_app_platform_starts_it_at_boot() {
+        let mut paths = PLATFORM_SCRIPTS.to_vec();
+        paths.extend([
+            "usr/local/etc/atrium/devfs.rules",
+            "usr/local/etc/atrium/pf.conf",
+            "boot/kernel/hospes_trap.ko",
+        ]);
+        let (r, ops) = install_with_base(&paths, Some("root:*:0:0::0:0:Charlie &:/root:/bin/sh\n"));
+        r.unwrap();
+        let rc = ops.written_file("etc/rc.conf").unwrap();
+        for line in [
+            "atrium_jaild_enable=\"YES\"",
+            "atrium_dispensatord_enable=\"YES\"",
+            "atrium_volumes_enable=\"YES\"",
+            "atrium_portcullisd_daemon_enable=\"YES\"",
+            "portcullisd_enable=\"YES\"",
+            "atrium_opifexd_enable=\"YES\"",
+            "kld_list=\"${kld_list} hospes_trap\"",
+            "devfs_load_rulesets=\"NO\"",
+            "pf_enable=\"YES\"",
+            "pf_rules=\"/usr/local/etc/atrium/pf.conf\"",
+        ] {
+            assert_eq!(rc.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+        let loader = ops.written_file("boot/loader.conf").unwrap();
+        assert!(loader.contains("kern.racct.enable=\"1\"\n"));
+        assert!(!loader.contains("hospes_trap"), "the module is loaded where its signature is checked");
+    }
+
+    #[test]
+    fn a_base_with_the_login_screen_starts_it_at_boot() {
+        let login: Vec<String> = LOGIN_SCREEN_SERVICES.iter().map(|(f, _)| format!("usr/local/etc/rc.d/{f}")).collect();
+        let mut paths = PLATFORM_SCRIPTS.to_vec();
+        paths.push("boot/kernel/atrium_bootfb.ko");
+        paths.extend(login.iter().map(String::as_str));
+        let (r, ops) = install_with_base(&paths, None);
+        r.unwrap();
+        let rc = ops.written_file("etc/rc.conf").unwrap();
+        for line in [
+            "atrium_platform_enable=\"YES\"",
+            "atrium_portcullisd_bootstrap_enable=\"YES\"",
+            "atrium_net_enable=\"YES\"",
+            "atrium_netconf_enable=\"YES\"",
+            "atrium_tactus_console_enable=\"YES\"",
+            "local_unbound_enable=\"YES\"",
+            "kld_list=\"${kld_list} hidraw\"",
+            "kld_list=\"${kld_list} atrium_bootfb\"",
+            "moused_nondefault_enable=\"NO\"",
+        ] {
+            assert_eq!(rc.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+        let loader = ops.written_file("boot/loader.conf").unwrap();
+        assert!(loader.contains("hint.vtgpu.0.disabled=\"1\"\n") && !loader.contains("atrium_bootfb"));
+        // Half of it, or without what starts it: refused before the disk boots.
+        for bad in [&paths[..paths.len() - 1], &paths[PLATFORM_SCRIPTS.len() + 1..]] {
+            let (r, ops) = install_with_base(bad, None);
+            assert!(r.unwrap_err().message.contains("login screen"));
+            assert!(!ops.touched_esp_or_nvram());
+        }
+    }
+
+    #[test]
+    fn the_trap_module_joins_modules_listed_before_and_after() {
+        let ours = render_base_parts_rc(BaseParts { hospes_trap: true, ..Default::default() });
+        let rc = format!("kld_list=\"first\"\n{ours}kld_list=\"${{kld_list}} last\"\necho $kld_list\n");
+        let out = std::process::Command::new("sh").args(["-eu", "-c", &rc]).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "first hospes_trap last\n");
+    }
+
+    #[test]
+    fn a_base_without_the_app_platform_turns_nothing_of_it_on() {
+        let (r, ops) = install_with_base(&[], None);
+        r.unwrap();
+        let rc = ops.written_file("etc/rc.conf").unwrap();
+        assert!(!rc.contains("jaild") && !rc.contains("opifexd") && !rc.contains("kld_list"));
+        assert!(!ops.written_file("boot/loader.conf").unwrap().contains("racct"));
+    }
+
+    #[test]
+    fn a_base_that_wants_signed_modules_must_carry_the_signatures_apps_need() {
+        let root = Path::new("/mock/stage/root-0");
+        let parts = BaseParts { devfs_rules: true, app_platform: true, pf_rules: true, hospes_trap: true, login_screen: false, bootfb: true };
+        let want = "kern.kld.require_sig=\"1\"\n";
+        let kos = ["nullfs", "pf", "hospes_trap", "atrium_bootfb"]; // unionfs built into the kernel
+        let bare = kos.iter().fold(MockSystemOps::new(), |o, m| o.with_existing_path(format!("boot/kernel/{m}.ko")));
+        let e = check_module_signatures(&bare, root, parts, want).unwrap_err();
+        assert!(e.ends_with(": nullfs, pf, hospes_trap, atrium_bootfb"), "{e}");
+        for off in ["", "kern.kld.require_sig=\"0\"\n"] {
+            check_module_signatures(&bare, root, parts, off).unwrap();
+        }
+        check_module_signatures(&bare, root, BaseParts::default(), want).unwrap();
+        let signed = kos.iter().fold(bare, |o, m| o.with_existing_path(format!("boot/kernel/{m}.ko.sig")));
+        check_module_signatures(&signed, root, parts, want).unwrap();
+    }
+
+    #[test]
+    fn an_account_anyone_can_log_in_to_stops_the_install_before_the_esp() {
+        for bad in ["root::0:0::0:0:Charlie &:/root:/bin/sh\n", "# x\nroot:*:0:0::0:0::/root:/bin/sh\ntoor::0:0::0:0::/root:\n"] {
+            let (r, ops) = install_with_base(&[], Some(bad));
+            assert!(r.unwrap_err().message.contains("empty password"), "{bad}");
+            assert!(!ops.touched_esp_or_nvram());
+        }
+        let ok = "#root::0\nroot:*:0:0::0:0::/root:/bin/sh\nnobody::65534:65534::0:0::/:/usr/sbin/nologin\n";
+        install_with_base(&[], Some(ok)).0.unwrap();
+    }
+
+    #[test]
+    fn an_install_from_an_unsigned_base_stops_before_the_esp() {
+        let mut paths = PLATFORM_SCRIPTS.to_vec();
+        paths.push("boot/kernel/nullfs.ko");
+        let passwd = Some("root:*:0:0::0:0::/root:/bin/sh\n");
+        let (r, ops) = install_with_base_files(&paths, passwd, Some("kern.kld.require_sig=\"1\"\n"));
+        assert!(r.unwrap_err().message.contains("nullfs"));
+        assert!(!ops.touched_esp_or_nvram());
+        let (r, _) = install_with_base_files(&paths, passwd, None);
+        r.unwrap();
+    }
+
+    #[test]
+    fn half_an_app_platform_stops_the_install_before_the_esp() {
+        let (r, ops) = install_with_base(&PLATFORM_SCRIPTS[..6], Some("root:*:0:0::0:0::/root:/bin/sh\n"));
+        let e = r.unwrap_err();
+        assert!(e.message.contains("atrium-opifexd"), "{}", e.message);
+        assert!(!ops.touched_esp_or_nvram());
     }
 
     #[test]

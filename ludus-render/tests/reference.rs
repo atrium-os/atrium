@@ -633,6 +633,110 @@ fn a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else() {
     assert!(again.shown.is_empty());
 }
 
+/// A frame only shown keeps one of a scene pass's targets, the shown
+/// colour or, for the show pass, the colour: whatever kinds of surface
+/// are in it and whichever was drawn before it, it is the frame a check
+/// draws, encoded.
+#[test]
+fn every_kind_of_surface_is_shown_as_a_check_draws_it() {
+    let _alone = common::alone();
+    use ludus_render::device::Readback;
+    let (arm, wall) = (arm(), grid(8, |_, _| 0.0));
+    let fore = turn(0.9, 0., false);
+    let steel = |mut scene: Snapshot| {
+        for placed in scene.geometry.iter_mut().skip(1) {
+            placed.finish = Some(finish(1.0, 0.4));
+        }
+        scene
+    };
+    let arms = || arms(&arm, &wall, [REST, fore, after(&fore, &turn(-0.6, 0.8, true))]);
+    let cases = [
+        ("finishes", finished_scene()),
+        ("finishes, cut out and blended", sheer_scene().0),
+        ("a batch", crowd(6)),
+        ("a batch with a finish", steel(crowd(6))),
+        ("bent arms", arms()),
+        ("bent arms with a finish", steel(arms())),
+        ("a stage of a game's own", toon_ball(TOON)),
+        ("a stage of a game's own behind glass", glazed(toon_ball(TOON))),
+        // The same without the stage: were the stage passed over, the
+        // two pictures would be one.
+        ("the ball behind glass without its stage", glazed(plain_ball())),
+    ];
+    let mut renderer = renderer();
+    let mut before: Vec<u8> = Vec::new();
+    // Twice over: the second time each follows a frame of the other sort.
+    for (name, scene) in cases.iter().chain(&cases) {
+        renderer.set_readback(Readback::Shown);
+        let shown = renderer.render(scene).unwrap().shown;
+        renderer.set_readback(Readback::Check);
+        let mut expected = Vec::new();
+        ludus_render::display::encode(&renderer.render(scene).unwrap().colour, &mut expected).unwrap();
+        assert_eq!(shown.len(), expected.len());
+        let worst = shown.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(1), "{name}: shown bytes differ from the encoded colour by {worst:?}");
+        assert_ne!(shown, before, "{name}: the frame before it");
+        before = shown;
+    }
+}
+
+/// A measurement names its longest frames and says which made pipelines.
+#[test]
+fn a_measurement_names_the_frame_its_pipelines_were_made_in() {
+    let _alone = common::alone();
+    let mut renderer = renderer();
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    assert!(renderer.longest().is_none());
+    renderer.time_parts();
+    let (_, snapshot) = scenes().remove(1);
+    for _ in 0..5 {
+        renderer.render(&snapshot).unwrap();
+    }
+    let (frames, longest) = renderer.longest().unwrap();
+    assert_eq!((frames, longest.len()), (5, 3));
+    assert!(longest.windows(2).all(|two| two[0].micros >= two[1].micros), "{longest:?}");
+    // A device that masks targets apart makes more for a shown frame, and
+    // one that does not makes none; either way only in the first.
+    assert!(longest.iter().all(|one| one.made == 0 || one.frame == 1), "{longest:?}");
+    common::say(&format!("longest: {longest:?}"));
+}
+
+/// The first frame of a scene makes every pipeline its later frames draw
+/// with, and nothing makes one that no frame draws with: not opening the
+/// renderer, not a way of keeping a pass's targets that is never asked for.
+#[test]
+fn a_first_frame_makes_what_later_frames_draw_with_and_nothing_else() {
+    let _alone = common::alone();
+    use ludus_render::device::{Device, Readback};
+    let mut renderer = renderer();
+    assert_eq!(renderer.device().pipelines_made(), 0, "a renderer that drew nothing made pipelines");
+    renderer.set_readback(Readback::Shown);
+    // Two grey meshes under a sun: the scene's, the depth pre-pass's, and the shadow's.
+    let texture = painted(64, [1.0; 3]);
+    let mut snapshot = Snapshot { emitters: Vec::new(), ..fountain(0.0, &texture) };
+    let plain = renderer.render(&snapshot).unwrap().shown;
+    assert_eq!(renderer.device().pipelines_made(), 3);
+    // Two sources before their first particle: the pass keeps the colour
+    // and not the shown bytes, and each blending and the show are made.
+    snapshot = fountain(0.0, &texture);
+    for emitter in &mut snapshot.emitters {
+        emitter.params.age = 0.0;
+        emitter.params.rate = 0.0;
+    }
+    let live = |s: &Snapshot| fresco_3d::sprayed(s.emitters.iter().map(|e| &e.params), &s.camera).iter().map(Vec::len).sum::<usize>();
+    assert_eq!(live(&snapshot), 0);
+    let before = renderer.render(&snapshot).unwrap().shown;
+    let made = renderer.device().pipelines_made();
+    assert!((6..=7).contains(&made), "{made} pipelines");
+    let worst = plain.iter().zip(&before).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(plain.len() == before.len() && worst <= Some(1), "sources with no particle changed the frame by {worst:?}");
+    // The first particles make none.
+    let spraying = fountain(1.0, &texture);
+    assert!(live(&spraying) > 100);
+    assert_ne!(renderer.render(&spraying).unwrap().shown, before);
+    assert_eq!(renderer.device().pipelines_made(), made, "the first particles made pipelines in their frame");
+}
+
 /// A measurement submits the copies apart from their pass; the frame read
 /// is the same frame, and every part of every frame is counted.
 #[test]
@@ -647,6 +751,10 @@ fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
     renderer.time_parts();
     let timed = [renderer.render(&snapshot).unwrap(), renderer.render(&snapshot).unwrap()];
     assert!(timed.iter().all(|frame| frame.shown == plain.shown));
+    // The first frame shown made its pipelines; these two made none.
+    let (frames, longest) = renderer.longest().unwrap();
+    assert_eq!((frames, longest.len()), (2, 2));
+    assert!(longest[0].micros >= longest[1].micros && longest.iter().all(|frame| frame.made == 0));
     let [shadow, scene, copy, read] = renderer.parts().unwrap();
     // The sun did not move, so the shadow map is not drawn again.
     assert!(shadow.0 <= 2, "{shadow:?}");
@@ -655,6 +763,7 @@ fn a_timed_frame_is_the_same_frame_and_each_part_is_counted() {
     renderer.set_readback(Readback::Check);
     let check = renderer.render(&snapshot).unwrap();
     assert!(!check.colour.is_empty() && check.shown.is_empty());
+    assert_eq!(renderer.longest().unwrap().0, 3);
     assert_eq!(check.visibility.len(), check.colour.len());
 }
 
@@ -864,6 +973,32 @@ fn a_wide_level_is_shadowed_as_finely_as_a_small_one_near_the_eye() {
     let brightest = before.iter().map(|c| c[0]).fold(0.0, f32::max);
     assert!(before.iter().any(|c| c[0] < 0.9 * brightest), "nothing on the wall was in shadow to begin with");
     assert!(far.iter().all(|c| (c[0] - brightest).abs() <= 1e-3 * brightest), "a shadow past its reach");
+}
+
+/// A level wide only by what lies behind the eye: the first map holds what
+/// is near and fades out, the further ones are made empty and nothing is
+/// drawn into them, and nothing the eye sees is lit as if it lay past the
+/// first.
+#[test]
+fn what_lies_far_behind_the_eye_draws_no_further_map_and_changes_nothing_seen() {
+    let _alone = common::alone();
+    let (_, mut snapshot) = scenes().remove(1);
+    snapshot.sun = Some(sun([0.5, 0.7, 0.6]));
+    let behind = snapshot.camera.origin[2] + 100.0;
+    snapshot.geometry.push(placed(&grid(2, |_, _| 0.0), 0.5, Some([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., behind]])));
+    let mut renderer = renderer();
+    let frame = renderer.render(&snapshot).unwrap();
+    // The first map drawn, and the two further ones made, each empty.
+    assert_eq!(renderer.shadow_passes(), (3, 0));
+    // Something moves out there: a map drawn for it would be drawn again.
+    snapshot.geometry.last_mut().unwrap().world_from_mesh.as_mut().unwrap()[1][3] += 1.0;
+    let again = renderer.render(&snapshot).unwrap();
+    assert_eq!(renderer.shadow_passes(), (3, 1));
+    assert!(again.colour == frame.colour);
+    let (compared, wrong, unlit) = lighting(&frame, &snapshot);
+    println!("a thing 100 m behind the eye: {compared} px compared, {unlit} not reached by the sun, {wrong} differ");
+    assert!(compared > WIDTH * HEIGHT / 10 && unlit > 1000);
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
 }
 
 /// A floor four hundred metres long with boards standing on it near, at
@@ -1689,6 +1824,25 @@ fn toon(given: &fresco_3d::SurfaceInputs, own: &[f32; 16]) -> [f32; 3] {
     let steps = own[0].max(1.0);
     let level = (brightness / own[1] * steps).floor().min(steps) / steps;
     std::array::from_fn(|k| given.base[k] * (own[4 + k] * (1.0 - level) + own[1] * level))
+}
+
+/// Numbers for the toon ramp: three steps up to a light of 1.2, from a
+/// dark violet.
+const TOON: [f32; 16] = [3.0, 1.2, 0., 0., 0.15, 0.1, 0.3, 0., 0., 0., 0., 0., 0., 0., 0., 0.];
+
+/// The toon ball with the engine's own stage.
+fn plain_ball() -> Snapshot {
+    let mut scene = toon_ball(TOON);
+    scene.geometry[1].stage = None;
+    scene
+}
+
+/// A thin pane over the middle of the scene, which a show pass follows.
+fn glazed(mut scene: Snapshot) -> Snapshot {
+    let mut pane = placed(&card(), 0.9, Some([[0.6, 0., 0., 0.], [0., 0.6, 0., 0.], [0., 0., 0.6, 1.4]]));
+    pane.finish = Some(fresco_3d::Finish { opacity: 0.3, alpha: fresco_3d::Alpha::Blended, ..finish(0.0, 0.3) });
+    scene.geometry.push(pane);
+    scene
 }
 
 fn toon_ball(own: [f32; 16]) -> Snapshot {
@@ -2622,6 +2776,8 @@ fn a_cut_outs_shadow_pipeline_is_a_shadow_pipeline_with_a_fragment_stage_and_coo
         finish: false,
         cut: true,
         show: false,
+        depth_only: false,
+        depth_equal: false,
     };
     let refused = |device: &mut dyn Device, desc: &PipelineDesc<'_>| match device.create_pipeline(desc) {
         Err(ludus_render::device::Error::Invalid(why)) => why,
@@ -2645,6 +2801,74 @@ fn lamp(position: [f32; 3], power: [f32; 3], range: f32) -> fresco_3d::LightPara
 fn spot(position: [f32; 3], towards: [f32; 3], power: [f32; 3], range: f32, cone: [f32; 2]) -> fresco_3d::LightParams {
     let long = towards.iter().map(|x| x * x).sum::<f32>().sqrt();
     fresco_3d::LightParams { spot: 1, direction: towards.map(|x| x / long), cone, ..lamp(position, power, range) }
+}
+
+/// The probe of a measurement: a renderer told to probe draws as usual
+/// until it begins, then one still view whatever it is given, in runs of
+/// frames each with the next part left out, and keeps every time. With
+/// nothing left out its frame is that of a renderer never told, and each
+/// part left out changes the picture of a scene that has that part.
+#[test]
+fn a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does() {
+    let _alone = common::alone();
+    use ludus_render::{probe_arm, PROBES};
+    const LENGTH: usize = 3;
+    // Two rounds hold every arm twice, once on the way there and once back.
+    let order: Vec<usize> = (0..2 * PROBES.len()).map(probe_arm).collect();
+    assert_eq!(order, [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0]);
+    // No blended surface: a frame with one is shown by the show pass,
+    // which encodes it itself.
+    let mut scene = finished_scene();
+    scene.lights = vec![
+        fresco_3d::LightParams { shadow: 1, ..spot([-1.6, 1.4, 1.8], [1.1, -1.1, -1.4], [260., 220., 160.], 9.0, [0.5, 0.8]) },
+        lamp([0.0, -0.2, 1.2], [20., 15., 10.], 3.0),
+    ];
+    let mut elsewhere = scene.clone();
+    elsewhere.camera.origin[0] += 0.3;
+    let differ = |a: &[u8], b: &[u8]| {
+        assert_eq!(a.len(), b.len());
+        a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()
+    };
+    let mut plain = renderer();
+    plain.set_readback(ludus_render::device::Readback::Shown);
+    let usual = plain.render(&scene).unwrap().shown;
+    let moved = plain.render(&elsewhere).unwrap().shown;
+    assert!(plain.probed().is_none());
+    assert!(differ(&usual, &moved) > 500, "the moved view is no control");
+    drop(plain);
+    let mut renderer = renderer();
+    renderer.set_readback(ludus_render::device::Readback::Shown);
+    let shaders = common::shaders();
+    // Stages with a part left out come from a measurement's build alone.
+    assert!(renderer.probe(&shaders, &shaders.join("no-such"), 1, LENGTH).is_err());
+    assert!(renderer.probed().is_none());
+    renderer.probe(&shaders, &shaders.join("probe"), 1, LENGTH).expect("the stages of `PROBE=1 shaders/build.sh`");
+    assert_eq!(differ(&renderer.render(&elsewhere).unwrap().shown, &moved), 0, "it began too soon");
+    let mut changed = Vec::new();
+    for run in 0..order.len() {
+        for frame in 0..LENGTH {
+            let given = if run == 0 && frame == 0 { &scene } else { &elsewhere };
+            let shown = renderer.render(given).unwrap().shown;
+            if frame == 0 {
+                changed.push(differ(&shown, &usual));
+            } else if frame == LENGTH - 1 {
+                assert_eq!(changed.last(), Some(&differ(&shown, &usual)), "a run's frames are not alike");
+            }
+        }
+    }
+    let probed = renderer.probed().unwrap().to_vec();
+    drop(renderer);
+    common::say(&format!("probe: pixels changed {changed:?}"));
+    for (run, changed) in changed.iter().enumerate() {
+        match order[run] {
+            0 => assert_eq!(*changed, 0, "a probing renderer's whole frame is not the usual one"),
+            arm => assert!(*changed > 500, "leaving out {} changed {changed} pixels", PROBES[arm]),
+        }
+    }
+    assert_eq!(probed.len(), order.len());
+    for (run, (arm, times)) in probed.iter().enumerate() {
+        assert_eq!((*arm, times.len()), (order[run], LENGTH));
+    }
 }
 
 #[test]
@@ -2713,6 +2937,10 @@ fn spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_t
             last = next;
         }
         common::say(&format!("spot shadows, {name}: {}", changes.join("; ")));
+        // Spots that cast none any more light what they were kept from.
+        let open = renderer.render(&through).unwrap();
+        let (compared, wrong) = sheer_lighting(&open, &through, &through);
+        assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} pixels still in a shadow no spot casts");
         drop(renderer);
         let (compared, wrong) = sheer_lighting(&frame, &scene, &scene);
         // The shadows are there: the frame is not the scene lit through
@@ -2894,5 +3122,68 @@ fn a_scene_full_of_lights_is_lit_cell_by_cell_as_the_reference_lights_it() {
         assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{name}: {wrong} of {compared} pixels differ");
         assert!(unlike > 100_000 && fewer > 50_000, "{name}: {unlike} unlike unlit, {fewer} unlike eight lamps");
         assert!(cells.left_out >= least && (least == 0 || fullest == fresco_3d::MAX_CELL_LIGHTS), "{name}: fullest {fullest}, {} left out", cells.left_out);
+    }
+}
+
+/// One renderer shows a mesh at one set of weights after another, on a
+/// floor in the sun: each picture, its shadow with it, is the one a
+/// renderer that never saw another shape makes.
+#[test]
+fn a_morphed_mesh_and_its_shadow_are_drawn_anew_as_its_weights_change() {
+    use fresco_3d::{cook_geometry, cook_targets, Target, Targets, HAS_NORMALS};
+    let flat = grid(64, |_, _| 0.0);
+    let bump = |p: &[f32; 3]| 0.6 * (1.0 - p[0] * p[0]) * (1.0 - p[1] * p[1]);
+    let leans = |p: &[f32; 3]| [1.2 * p[0] * (1.0 - p[1] * p[1]), 1.2 * p[1] * (1.0 - p[0] * p[0]), 0.0];
+    let count = u32::try_from(flat.positions.len()).unwrap();
+    let every: Vec<u32> = (0..count).collect();
+    let targets = [
+        Target {
+            vertices: every.clone(),
+            positions: flat.positions.iter().map(|p| [0.0, 0.0, bump(p)]).collect(),
+            normals: flat.positions.iter().map(leans).collect(),
+        },
+        Target {
+            vertices: every,
+            positions: flat.positions.iter().map(|p| [p[0] * 0.5, 0.0, 0.0]).collect(),
+            normals: vec![[0.0; 3]; flat.positions.len()],
+        },
+    ];
+    let normals = vec![[0.0, 0.0, 1.0]; flat.positions.len()];
+    let mesh = cook_geometry(&flat.positions, &flat.triangles, Some(&normals), None).unwrap();
+    let mesh = Arc::new(Geometry::from_cooked(&mesh, [1; 32]).unwrap());
+    assert_ne!(mesh.declared.streams & HAS_NORMALS, 0);
+    let targets = Targets::from_cooked(&cook_targets(count, &targets, true).unwrap(), [2; 32]).unwrap();
+
+    let floor = grid(4, |_, _| 0.0);
+    let scene = |weights: [f32; 2]| Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            placed(&floor, 0.7, Some([[3.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], [0.0, 0.0, 1.0, -1.0]])),
+            placed(&Arc::new(targets.applied(&mesh, &weights).unwrap()), 0.4, Some([[0.5, 0.0, 0.0, -0.4], [0.0, 0.5, 0.0, 0.3], [0.0, 0.0, 1.0, 0.0]])),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3; 3] },
+        sun: Some(sun([-0.5, 0.6, 1.0])),
+        emitters: Vec::new(),
+        lights: Vec::new(),
+    };
+    let mut kept = renderer();
+    let mut before: Option<Vec<[f32; 4]>> = None;
+    for weights in [[1.0, 0.0], [-0.5, 1.0], [0.0, 0.0]] {
+        let snapshot = scene(weights);
+        let frame = kept.render(&snapshot).unwrap();
+        let alone = renderer().render(&snapshot).unwrap();
+        let differ = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+            a.iter().zip(b).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| (a - b).abs() > 1e-3)).count()
+        };
+        assert_eq!(differ(&frame.colour, &alone.colour), 0, "{weights:?}");
+        let (compared, wrong, dark) = lighting(&frame, &snapshot);
+        println!("a mesh morphed by {weights:?}: {compared} px lit, {wrong} wrong, {dark} in shadow");
+        assert!(wrong * 200 <= compared, "{weights:?}: {wrong} of {compared} pixels lit otherwise than the reference");
+        assert!(dark > 500, "{weights:?}: {dark} pixels in shadow");
+        if let Some(before) = &before {
+            assert!(differ(&frame.colour, before) > 2_000, "{weights:?} looks like the weights before");
+        }
+        before = Some(frame.colour);
     }
 }

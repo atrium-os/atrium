@@ -1,0 +1,51 @@
+[package]
+name = "atrium-bevy-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Cross-platform Bevy 3D heavy benchmark / vertical slice for validating Atrium's native retained graphics stack against Linux/macOS wgpu and Atrium Vulkan compat"
+
+[features]
+default = ["desktop"]
+
+# Standard Linux/macOS/Windows desktop backend using Bevy's wgpu renderer + winit.
+# Uses pure-Rust x11rb on Linux (works on both X11 and XWayland with zero
+# libwayland-dev C header requirement). Enable `desktop-wayland` for native Wayland.
+desktop = [
+    "bevy/std",
+    "bevy/default_app",
+    "bevy/3d_bevy_render",
+    "bevy/bevy_winit",
+    "bevy/x11",
+    "bevy/multi_threaded",
+    "bevy/keyboard",
+    "bevy/mouse",
+    "bevy/png",
+    "bevy/jpeg",
+    "bevy/bevy_animation",
+]
+desktop-wayland = ["desktop", "bevy/wayland"]
+
+# Renderer-agnostic Bevy 3d_api core (zero wgpu, zero winit, zero libudev).
+# Cross-compiles cleanly to FreeBSD x86_64/aarch64 and serves as the shared
+# ECS + scene core used by the `bevy-atrium` (`fresco-3d`) native plugin.
+atrium-core = [
+    "bevy/std",
+    "bevy/default_app",
+    "bevy/3d_api",
+    "bevy/multi_threaded",
+    "bevy/png",
+    "bevy/jpeg",
+    "bevy/bevy_animation",
+]
+
+# Full Atrium clean-room native retained 3D renderer (`bevy-atrium` -> `fresco-3d`
+# -> `ludus-render::Renderer<NativeDevice>` -> `atrium-gpu-native-executor`).
+# Zero wgpu, zero winit, zero Vulkan; cross-compiles to FreeBSD x86_64/aarch64.
+atrium-native = ["atrium-core", "dep:bevy-atrium"]
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false }
+bevy-atrium = { path = "../../bevy-atrium", optional = true }
+wgpu-types = "30"

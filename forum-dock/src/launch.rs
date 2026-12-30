@@ -137,6 +137,17 @@ pub fn dock_size_pct() -> Option<u32> {
     }
 }
 
+/// Why forum-wm can't be reached, if it can't: nobody listens, or it went
+/// away before it answered. Any answer, a refusal too, means it is there.
+pub fn wm_absent() -> Option<io::Error> {
+    intent(&forum_ctl::Intent::GetDockSize).err().filter(is_absence)
+}
+
+fn is_absence(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(e.kind(), NotFound | ConnectionRefused | ConnectionReset | BrokenPipe | UnexpectedEof)
+}
+
 /// The session's surfaces, from forum-wm.
 pub fn surfaces() -> io::Result<Vec<forum_ctl::WmSurfaceInfo>> {
     match intent(&forum_ctl::Intent::ListSurfaces)? {
@@ -216,5 +227,22 @@ fn workspace_request(req: &Request) -> Result<Vec<portcullis_ipc::WorkspaceInfo>
         Ok(Response::WorkspaceList { workspaces, .. }) => Ok(workspaces),
         Ok(Response::Error { message }) => Err(message),
         other => Err(format!("unexpected reply: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_forum_wm_that_isnt_there_is_waited_for() {
+        let p = std::env::temp_dir().join(format!("forum-dock-absent-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert!(is_absence(&UnixStream::connect(&p).unwrap_err()), "no socket");
+        drop(std::os::unix::net::UnixListener::bind(&p).unwrap());
+        assert!(is_absence(&UnixStream::connect(&p).unwrap_err()), "nobody listens on it");
+        let _ = std::fs::remove_file(&p);
+        assert!(!is_absence(&io::Error::other("decode: an answer that makes no sense")));
+        assert!(!is_absence(&io::ErrorKind::PermissionDenied.into()));
     }
 }

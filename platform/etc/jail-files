@@ -1,0 +1,9 @@
+# jail file: empty files in a service's jail root that the service's manifest
+# mounts a single file over. jaild makes a jail's folders, but never a file.
+arcad var/run/atrium/app-registry
+arcad var/run/atrium/courier-registry
+choragusd var/run/atrium/app-registry
+frescod var/run/atrium/app-registry
+ostiarius var/run/atrium/app-registry
+praecod var/run/atrium/app-registry
+tabulad var/run/atrium/app-registry

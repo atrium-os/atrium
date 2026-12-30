@@ -34,7 +34,7 @@ use columen_abi::{
 use columen_rt::cap::{
     CNode, Cap, Endpoint, Frame, Kernel, PageTable, Reply, Space as SpaceKind, Untyped,
 };
-use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Nobody};
+use columen_rt::ipc::{self, HandedOver, Heard, Incoming, Message, Served};
 use columen_rt::memory::{frame_bits, Untypeds, MOST_BLOCKS};
 use columen_rt::record::MOST_GIVEN;
 use columen_rt::slots::Slots;
@@ -65,7 +65,7 @@ const CALLS: u32 = 1;
 /// In `held`: from here on the address spaces.
 const SPACES: u32 = 257;
 /// In `held`: a chunk on its way to a cell.
-const HANDOUT: u32 = 513;
+pub const HANDOUT: u32 = 513;
 /// In `held`: what a chunk that comes back is tried with.
 const TRIAL: u32 = 514;
 const _: () = assert!(MOST_ACCOUNTS == 256 && TRIAL < 1 << HELD_BITS);
@@ -103,6 +103,11 @@ const TRIES: u32 = 64;
 /// that is held is a matter of other cores, and waiting for it is the
 /// caller's to do.
 const SOON: u32 = 4;
+
+/// The most calls to the kernel [`Manager::settle`] makes: as many
+/// tries as `SOON` to empty the slot, with the yields between, and
+/// the end of an account with nothing in it.
+pub const SETTLE_CALLS: u32 = 2 * SOON - 1 + 4;
 
 /// No chunk.
 const NONE: u16 = u16::MAX;
@@ -204,8 +209,6 @@ pub struct Account {
     /// Its cell's capability is there.
     calls: bool,
     closing: bool,
-    /// Whoever opened it never heard of it.
-    unheard: bool,
 }
 
 impl Account {
@@ -223,7 +226,6 @@ impl Account {
         space: false,
         calls: false,
         closing: false,
-        unheard: false,
     };
 }
 
@@ -291,6 +293,14 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// Whether it hands a capability over, which is in slot
+    /// [`HANDOUT`] of the CNode `held` then: for whoever carries
+    /// messages without [`Manager::serve`].
+    #[must_use]
+    pub const fn gives(&self) -> bool {
+        self.gift.is_some()
+    }
+
     fn of(label: u16) -> Answer {
         Answer {
             label,
@@ -376,6 +386,8 @@ pub struct Manager<'a, G: Gate> {
     next_number: u64,
     /// A capability that came with a request is in the landing slot.
     landed: bool,
+    /// What an answer did not hand over and is not taken back yet.
+    unsettled: Option<Gift>,
 }
 
 /// Whether the kernel puts the call off.
@@ -435,9 +447,6 @@ impl<'a, G: Gate> Manager<'a, G> {
     /// works with made here: from `memory`, which is of the size
     /// [`Needs::of`] the blocks says, into `slots`.
     ///
-    /// The second is what an answer that hands something over is
-    /// given with.
-    ///
     /// # Errors
     /// [`Error::NoSlot`]; the kernel's.
     #[allow(
@@ -453,7 +462,7 @@ impl<'a, G: Gate> Manager<'a, G> {
         blocks: &Untypeds<MOST_BLOCKS>,
         chunks: &'a mut [Chunk],
         accounts: &'a mut [Account],
-    ) -> Result<(Manager<'a, G>, Nobody, u64), Error> {
+    ) -> Result<(Manager<'a, G>, u64), Error> {
         let needs = Needs::of(blocks.blocks().map(|(_, bits)| bits));
         let (chunk_slots, held) = if needs.chunk_slots > HELD_BITS {
             let first = memory.make(&k, &mut slots, needs.chunk_slots)?;
@@ -462,7 +471,6 @@ impl<'a, G: Gate> Manager<'a, G> {
             let first = memory.make(&k, &mut slots, HELD_BITS)?;
             (memory.make(&k, &mut slots, needs.chunk_slots)?, first)
         };
-        let nobody = Nobody::make(&k, memory, &mut slots)?;
         let own = Own {
             root,
             chunks: chunk_slots,
@@ -471,8 +479,7 @@ impl<'a, G: Gate> Manager<'a, G> {
             reply: memory.make(&k, &mut slots, 0)?,
             landing: slots.take().ok_or(Error::NoSlot)?.0,
         };
-        let (manager, beyond) = Manager::over(k, own, slots, blocks, chunks, accounts);
-        Ok((manager, nobody, beyond))
+        Ok(Manager::over(k, own, slots, blocks, chunks, accounts))
     }
 
     /// Over the blocks of `memory`, which nobody else makes anything
@@ -524,6 +531,7 @@ impl<'a, G: Gate> Manager<'a, G> {
             promised: 0,
             next_number: 1,
             landed: false,
+            unsettled: None,
         };
         (manager, beyond)
     }
@@ -1113,9 +1121,9 @@ impl<'a, G: Gate> Manager<'a, G> {
         let Some(limit) = u32::try_from(limit).ok().filter(|l| *l != 0) else {
             return Answer::of(REFUSED);
         };
-        // If one is there still it holds its row and its promise, and
-        // the next to open tries again.
-        let _ = self.end_unheard();
+        if self.unsettled.is_some() {
+            return Answer::of(LATER);
+        }
         if !self.calls_ended() {
             return Answer::of(LATER);
         }
@@ -1347,6 +1355,11 @@ impl<'a, G: Gate> Manager<'a, G> {
         if account.opener != request.badge && request.badge != MASTER {
             return refused;
         }
+        // The slot it is in is the one to hand over with, and its
+        // account is not to end or grow around it.
+        if self.unsettled.is_some() {
+            return Answer::of(LATER);
+        }
         match request.label {
             CLOSE => self.close(a),
             _ if account.closing => refused,
@@ -1376,54 +1389,55 @@ impl<'a, G: Gate> Manager<'a, G> {
     }
 
     /// What `answer` was to hand over was taken, or was not: then it
-    /// was never given.
+    /// was never given. At most [`SETTLE_CALLS`] calls to the kernel:
+    /// this is on the time of whoever asks next.
     ///
     /// # Errors
-    /// The kernel's. What it was stays the account's, and comes back
-    /// when that is closed.
+    /// The kernel's. What it was stays the account's, and the next
+    /// request goes on with this where it stopped.
     pub fn settle(&mut self, answer: &Answer, taken: bool) -> Result<(), Error> {
-        match answer.gift {
-            None => Ok(()),
-            Some(_) if taken => Ok(()),
-            Some(Gift::Chunk(a, n)) => {
-                self.empty_handout()?;
+        if !taken && answer.gift.is_some() {
+            self.unsettled = answer.gift;
+        }
+        self.go_on_settling()
+    }
+
+    /// Settle what is left of the last answer nobody took. There is
+    /// one at most: nothing else is handed over while there is.
+    fn go_on_settling(&mut self) -> Result<(), Error> {
+        let Some(gift) = self.unsettled else {
+            return Ok(());
+        };
+        let (k, held) = (self.k, self.own.held);
+        again(SOON, || held.delete(&k, HANDOUT), || ipc::yield_now(&k))?;
+        match gift {
+            Gift::Chunk(a, n) => {
                 // That was the only one: nothing was made from it.
                 let n = u16::try_from(n).map_err(|_| Error::NoSlot)?;
                 self.leave(a, n);
-                Ok(())
             }
-            Some(Gift::Account(a)) => {
-                if let Some(account) = self.accounts.get_mut(a) {
-                    account.unheard = true;
+            Gift::Account(a) => {
+                // Nothing is ever in such an account: two steps.
+                for _ in 0..2 {
+                    if self.accounts.get(a).is_some_and(|a| a.number != 0) {
+                        self.close(a);
+                    }
                 }
-                self.empty_handout()?;
-                self.end_unheard()
+                if self.accounts.get(a).is_some_and(|a| a.number != 0) {
+                    return Err(Error::Spent(Status::Busy));
+                }
             }
         }
-    }
-
-    /// End the accounts nobody heard of: there is at most the one of
-    /// the last `OPEN`, unless ending it was put off.
-    fn end_unheard(&mut self) -> Result<(), Error> {
-        // Nothing is ever in such an account: two steps.
-        for _ in 0..TRIES {
-            let Some(a) = self.accounts.iter().position(|a| a.unheard) else {
-                return Ok(());
-            };
-            if self.close(a).label != DONE {
-                break;
-            }
-            ipc::yield_now(&self.k);
-        }
-        Err(Error::Spent(Status::Busy))
+        self.unsettled = None;
+        Ok(())
     }
 
     /// Serve for ever. Back only with an error that stays.
-    pub fn serve(&mut self, nobody: &Nobody) -> Error {
+    pub fn serve(&mut self) -> Error {
         let mut answer: Option<Answer> = None;
         let mut failed = 0u32;
         loop {
-            match self.next(answer.take(), nobody) {
+            match self.next(answer.take()) {
                 Ok(request) => {
                     failed = 0;
                     answer = request.map(|request| self.handle(&request));
@@ -1446,7 +1460,7 @@ impl<'a, G: Gate> Manager<'a, G> {
 
     /// Give the last answer and wait for the next request; nothing
     /// for what is none.
-    fn next(&mut self, answer: Option<Answer>, nobody: &Nobody) -> Result<Option<Request>, Error> {
+    fn next(&mut self, answer: Option<Answer>) -> Result<Option<Request>, Error> {
         let k = self.k;
         let Own {
             endpoint, reply, ..
@@ -1457,7 +1471,7 @@ impl<'a, G: Gate> Manager<'a, G> {
             Some(taking) => buffer.take_into(&[SlotAddr::root(self.own.landing)], taking)?,
             None => buffer.take_into(&[], Taking::new(0, false, false, 0).ok_or(Error::NoSlot)?)?,
         }
-        let served = match answer {
+        let served = match &answer {
             None => ipc::recv(&k, endpoint, reply, columen_abi::FOREVER),
             Some(answer) => {
                 let gift = match answer.gift {
@@ -1469,15 +1483,26 @@ impl<'a, G: Gate> Manager<'a, G> {
                     words: answer.words(),
                     caps: gift.as_ref().map_or(&[], |g| g.as_slice()),
                 };
-                if gift.is_some() {
-                    let handed = ipc::hand_over(&k, reply, nobody, &message);
-                    self.settle(&answer, handed == Ok(HandedOver::Whole))?;
-                    handed?;
-                    ipc::recv(&k, endpoint, reply, columen_abi::FOREVER)
-                } else {
-                    ipc::reply_recv(&k, reply, endpoint, &message, columen_abi::FOREVER)?
-                }
+                ipc::reply_recv(&k, reply, endpoint, &message, columen_abi::FOREVER)?
             }
+        };
+        self.heard(answer.as_ref(), &served)
+    }
+
+    /// The request in `served`, once what became of the answer `before`
+    /// it is written down: on the time of whoever asks now, and before
+    /// anything reads the books. The marks that say it come once, beside
+    /// an error as well.
+    fn heard(
+        &mut self,
+        before: Option<&Answer>,
+        served: &Served,
+    ) -> Result<Option<Request>, Error> {
+        // Where this fails the next request goes on with it, and
+        // whoever asks now is to have an answer all the same.
+        let _ = match before {
+            Some(before) => self.settle(before, served.handed_over() == Some(HandedOver::Whole)),
+            None => self.go_on_settling(),
         };
         match served.heard? {
             Heard::Message(message) => Ok(Some(request(&message))),

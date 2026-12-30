@@ -225,6 +225,9 @@ pub struct Extras {
     pub start_programs_mb: Option<u32>,
     /// The `network` capability the manifest asks for (the person is asked as for any app).
     pub network: Network,
+    /// The program's menu goes in Forum's bar (`status-item`, peregrinus.md §12.5); without
+    /// it the menu stays in its window.
+    pub bar_menu: bool,
 }
 
 /// A bundle's `network` capability (portcullis.md): none, the jail's own loopback, or out.
@@ -238,7 +241,7 @@ pub enum Network {
 
 impl Default for Extras {
     fn default() -> Self {
-        Extras { link: RuntimeLink::Shared, system_fonts: false, start_programs_mb: None, network: Network::None }
+        Extras { link: RuntimeLink::Shared, system_fonts: false, start_programs_mb: None, network: Network::None, bar_menu: false }
     }
 }
 
@@ -317,6 +320,7 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
     } else {
         String::new()
     };
+    let bar_line = if extras.bar_menu { "status-item = true\n" } else { "" };
     let network_line = match extras.network {
         Network::None => "",
         Network::Loopback => "network = \"loopback\"\n",
@@ -337,6 +341,7 @@ pub fn render_app_atrium_toml_with(spec: &AppPackSpec, extras: &Extras) -> Resul
          syscalls = \"{class}\"\n\
          {network_line}\
          {graphics_line}\
+         {bar_line}\
          {fonts_section}\
          {resources_section}\
          {runtime_section}\
@@ -387,6 +392,7 @@ pub fn render_peregrinus_toml_with_args(spec: &AppPackSpec, args: &[String]) -> 
         target: spec.target,
         mode: spec.mode,
         isolation: spec.isolation,
+        appearance: Default::default(),
         entrypoint: spec.entrypoint.clone(),
         guest_image: spec.guest_image.clone(),
         args: args.to_vec(),

@@ -284,6 +284,23 @@ mod island_stop_tests {
     use fresco_scene_server::window::ShownLayer;
     use std::io::Read;
 
+    /// The keys and windows of the person at the machine reach their app and
+    /// their WM, not the WM of somebody who is away.
+    #[test]
+    fn an_away_persons_wm_hears_and_manages_nothing() {
+        let sub = |client_id, wm| Sub { client_id, wm, tx: SubTx::Wire(std::sync::mpsc::channel().0) };
+        let (app, wm, away_wm, away_app) = (sub(1, false), sub(2, true), sub(3, true), sub(4, false));
+        let away = |c: u8| c == 3 || c == 4;
+        let hears = |r: Route| [&app, &wm, &away_wm, &away_app].map(|s| r.reaches(s, &away));
+        assert_eq!(hears(Route::OwnerAndWm(Some(1))), [true, true, false, false]);
+        assert_eq!(hears(Route::WmOnly), [false, true, false, false]);
+        assert_eq!(hears(Route::OwnerAndWm(Some(4))), [false, true, false, true], "an away app still learns of its own window");
+        assert_eq!(hears(Route::All), [true; 4]);
+        use fresco_protocol::control as c;
+        assert!([c::OP_WM_DECLARE_LAYOUT, c::OP_WM_SET_RENDERING, c::OP_WM_CAPTURE, c::OP_WM_PADS, c::OP_WM_SET_APPEARANCE].map(wm_op_needs_seat) == [true; 5]);
+        assert!([c::OP_WM_ENUMERATE, c::OP_WM_OUTPUTS, c::OP_WM_DISPLAY_MODES, c::OP_WINDOW_CREATE].map(wm_op_needs_seat) == [false; 4]);
+    }
+
     #[test]
     fn only_input_to_the_watched_window_renews_its_idle_deadline() {
         use std::time::{Duration, Instant};
@@ -358,6 +375,8 @@ fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, ba
         None => (out_clone(&out), out_clone(&out)),
     };
     let owner = to.owner();
+    let seat = comp.lock().unwrap().seat();
+    let away = |c: u8| seat.as_ref().zip(client_uid(c.into())).is_some_and(|(s, uid)| s.away(uid));
     let mut s = subs.lock().unwrap();
     if let DisplayEvent::AppearanceChanged(a) = &ev {
         /* Under the subscriber lock: a split renderer that subscribes
@@ -365,7 +384,7 @@ fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, ba
         *APPEARANCE.lock().unwrap() = *a;
     }
     s.retain(|sub| {
-        if !to.reaches(sub) {
+        if !to.reaches(sub, &away) {
             return true;
         }
         let mine = owner == Some(sub.client_id);
@@ -508,11 +527,14 @@ impl Route {
         }
     }
 
-    fn reaches(&self, sub: &Sub) -> bool {
+    /// `away`: whether a client's person isn't at the machine. Their WM
+    /// hears nothing of the windows and keys of the one who is.
+    fn reaches(&self, sub: &Sub, away: &dyn Fn(u8) -> bool) -> bool {
+        let wm = || sub.wm && !away(sub.client_id);
         match self {
-            Route::WmOnly => sub.wm,
+            Route::WmOnly => wm(),
             Route::All => true,
-            Route::OwnerAndWm(owner) => sub.wm || *owner == Some(sub.client_id),
+            Route::OwnerAndWm(owner) => *owner == Some(sub.client_id) || wm(),
             Route::Owner(owner) => *owner == Some(sub.client_id),
         }
     }
@@ -612,6 +634,14 @@ pub fn window_owner_uid(window_id: u32, comp: &Mutex<Compositor>) -> Option<u32>
 
 fn out_clone(o: &Outbound) -> Outbound {
     Outbound { op: o.op, flags: o.flags, payload: o.payload.clone(), fds: o.fds.clone() }
+}
+
+/// Whether window-management op `op` is only for the WM of the person at the
+/// machine: all but the three that only ask. (What `OP_WM_ENUMERATE` lists
+/// depends on who asks.)
+fn wm_op_needs_seat(op: u16) -> bool {
+    use fresco_protocol::control as c;
+    (c::OP_WM_ENUMERATE..=c::OP_WM_CAPTURE).contains(&op) && !matches!(op, c::OP_WM_ENUMERATE | c::OP_WM_DISPLAY_MODES | c::OP_WM_OUTPUTS)
 }
 
 /// Build the `IS_ERROR` response for a dispatch failure on op `op`.
@@ -894,6 +924,7 @@ pub fn reader_loop(
     }
 
     let mut conn = AqConn::wrap(stream)?;
+    let mut refused_away = false;
     loop {
         let msg = match conn.recv_message() {
             Ok(m) => m,
@@ -1004,6 +1035,20 @@ pub fn reader_loop(
         if msg.op == fresco_protocol::control::OP_PAD_CLAIM {
             if let (Ok(c), Some(f)) = (fresco_protocol::decode::<fresco_protocol::PadClaim>(&msg.payload), PAD_CLAIM.get()) {
                 f(client_id, &c);
+            }
+            continue;
+        }
+
+        /* The WM of somebody who isn't at the machine manages nothing: not
+         * the other person's windows, monitors or pads, and no pictures. */
+        if wm_grant && wm_op_needs_seat(msg.op) && peer_uid.is_some_and(|u| frontend.lock().unwrap().away(u)) {
+            if !refused_away {
+                eprintln!("frescod: client {client_id} (uid {peer_uid:?}) manages windows, but its person isn't at the machine: refused until they are");
+                refused_away = true;
+            }
+            /* These two have no reply. */
+            if !matches!(msg.op, fresco_protocol::control::OP_WM_DECLARE_LAYOUT | fresco_protocol::control::OP_WM_SET_RENDERING) {
+                let _ = out.send(error_reply(msg.op, &DispatchError::Forbidden));
             }
             continue;
         }
@@ -1429,6 +1474,39 @@ fn read_sealed_shm_fd(fd: std::os::fd::OwnedFd, expected_len: usize) -> Result<V
     Ok(bytes)
 }
 
+/// Bind the slot to `bytes`, as `OP_SLOT_SET` of a blob sent before it.
+fn set_slot_to(
+    frontend: &Arc<Mutex<EnvelopeFrontend>>,
+    out: &Sender<Outbound>,
+    msg: &aqueduct::Message,
+    client_id: u8,
+    p: &fresco_protocol::SlotSetShmPayload,
+    bytes: &[u8],
+) -> Result<(), DispatchError> {
+    let hash = aqueduct::cas::hash(bytes);
+    let slot_set = fresco_protocol::SlotSetPayload {
+        slot_id: p.slot_id,
+        hash,
+        kind: p.kind.clone(),
+    };
+    let slot_payload = fresco_protocol::encode(&slot_set).map_err(|_| DispatchError::BadPayload)?;
+    let mut syn = msg.clone();
+    syn.op = fresco_protocol::control::OP_SLOT_SET;
+    syn.payload = slot_payload;
+
+    let outs = {
+        let mut fe = frontend.lock().unwrap();
+        crate::fenrec::blob(bytes);
+        fe.ingest_blob(bytes);
+        crate::fenrec::msg(client_id, &syn);
+        fe.dispatch(&syn, client_id)?
+    };
+    for o in outs {
+        let _ = out.send(o);
+    }
+    Ok(())
+}
+
 fn handle_slot_set_shm(
     conn: &mut AqConn,
     frontend: &Arc<Mutex<EnvelopeFrontend>>,
@@ -1446,28 +1524,18 @@ fn handle_slot_set_shm(
         fresco_protocol::decode(&msg.payload).map_err(|_| DispatchError::BadPayload)?;
     let expected_len = validate_shm_slot_payload(&p)?;
     let bytes = read_sealed_shm_fd(fd, expected_len)?;
-    let hash = aqueduct::cas::hash(&bytes);
-    let slot_set = fresco_protocol::SlotSetPayload {
-        slot_id: p.slot_id,
-        hash,
-        kind: p.kind,
-    };
-    let slot_payload = fresco_protocol::encode(&slot_set).map_err(|_| DispatchError::BadPayload)?;
-    let mut syn = msg.clone();
-    syn.op = fresco_protocol::control::OP_SLOT_SET;
-    syn.payload = slot_payload;
-
-    let outs = {
-        let mut fe = frontend.lock().unwrap();
-        crate::fenrec::blob(&bytes);
-        fe.ingest_blob(&bytes);
-        crate::fenrec::msg(client_id, &syn);
-        fe.dispatch(&syn, client_id)?
-    };
-    for o in outs {
-        let _ = out.send(o);
-    }
     let win_id = u32::from(msg.flags);
+    let fresco_protocol::SlotKind::Texture(desc) = p.kind;
+    // The next frame of a texture this client already has bound: its
+    // texels are replaced, with no hash and nothing kept.
+    let left = if crate::fenrec::RECORDS {
+        Err(bytes)
+    } else {
+        frontend.lock().unwrap().update_whole_slot(win_id, p.slot_id, client_id, desc, bytes)
+    };
+    if let Err(bytes) = left {
+        set_slot_to(frontend, out, msg, client_id, &p, &bytes)?;
+    }
     if let Some(f) = NOTE_FRAME_COMMIT.get() {
         if let Some(uid) = peer_uid.or_else(|| {
             let fe = frontend.lock().unwrap();
@@ -1491,4 +1559,129 @@ fn handle_slot_set_shm(
         });
     }
     Ok(())
+}
+
+#[cfg(all(test, any(target_os = "freebsd", target_os = "linux")))]
+mod shared_slot_tests {
+    use super::*;
+    use fresco_protocol::{control, SlotKind, SlotReleasedEvent, SlotSetShmPayload, TextureDesc, TextureFormat};
+    use fresco_vulkan::UploadRequest;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::FileExt;
+
+    const SEALS: libc::c_int = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+
+    fn memory(len: u64, seals: libc::c_int) -> std::fs::File {
+        // SAFETY: a valid C string and memfd_create's own flags; the new
+        // descriptor is owned by the file from here on.
+        let file = unsafe {
+            let raw = libc::memfd_create(c"slot".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+            assert!(raw >= 0);
+            std::fs::File::from(OwnedFd::from_raw_fd(raw))
+        };
+        file.set_len(len).unwrap();
+        // SAFETY: a descriptor this test owns; no memory.
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) }, 0);
+        file
+    }
+
+    struct Rig {
+        app: AqConn,
+        server: AqConn,
+        frontend: Arc<Mutex<EnvelopeFrontend>>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let (a, b) = UnixStream::pair().unwrap();
+            let cas = Arc::new(Mutex::new(fresco_scene_server::cas::store::CasStore::new()));
+            let frontend = EnvelopeFrontend::new(cas, Arc::new(Mutex::new(Compositor::new())));
+            Self {
+                app: AqConn::wrap(a).unwrap(),
+                server: AqConn::wrap(b).unwrap(),
+                frontend: Arc::new(Mutex::new(frontend)),
+            }
+        }
+
+        /// One frame of 4 x 2 texels in slot 5 from `client`; the number
+        /// given back with it.
+        fn frame(&mut self, client: u8, seq: u32, height: u32, memory: &std::fs::File) -> Result<u32, DispatchError> {
+            let p = SlotSetShmPayload {
+                slot_id: 5,
+                buffer_index: seq % 2,
+                seq,
+                kind: SlotKind::Texture(TextureDesc { width: 4, height, format: TextureFormat::Rgba8UnormSrgb }),
+                byte_len: u64::from(height) * 16,
+                damage: None,
+            };
+            let payload = fresco_protocol::encode(&p).unwrap();
+            self.app
+                .send_message_with_fds(aqueduct::CLASS_DISPLAY, control::OP_SLOT_SET_SHM, 0, &payload, &[memory.as_raw_fd()])
+                .unwrap();
+            let msg = self.server.recv_message().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            handle_slot_set_shm(&mut self.server, &self.frontend, &tx, &msg, client, Some(0))?;
+            let out = rx.try_recv().unwrap();
+            assert_eq!(out.op, control::EV_SLOT_RELEASED);
+            let back: SlotReleasedEvent = fresco_protocol::decode(&out.payload).unwrap();
+            assert_eq!((back.slot_id, back.buffer_index), (5, seq % 2));
+            Ok(back.seq)
+        }
+
+        /// What waits to be drawn: whether it sets the texture, its height
+        /// and its first byte.
+        fn waiting(&self) -> Vec<(bool, u32, u8)> {
+            let (uploads, _) = self.frontend.lock().unwrap().take_pending_uploads();
+            uploads
+                .into_iter()
+                .map(|u| match u {
+                    UploadRequest::Texture { height, bytes, .. } => (true, height, bytes[0]),
+                    UploadRequest::TextureRegion { height, bytes, dst_x, dst_y, width, .. } => {
+                        assert_eq!((dst_x, dst_y, width, bytes.len()), (0, 0, 4, height as usize * 16));
+                        (false, height, bytes[0])
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// The first shared frame sets the texture and the next ones replace
+    /// its texels, the newest alone; a frame is the compositor's own copy;
+    /// and another size sets the texture again.
+    #[test]
+    fn a_shared_frame_for_a_texture_already_bound_replaces_its_texels() {
+        let mut rig = Rig::new();
+        let small = memory(32, SEALS);
+        small.write_all_at(&[1; 32], 0).unwrap();
+        assert_eq!(rig.frame(1, 1, 2, &small).unwrap(), 1);
+        assert_eq!(rig.waiting(), [(true, 2, 1)]);
+        for seq in 2..=4u8 {
+            small.write_all_at(&[seq; 32], 0).unwrap();
+            assert_eq!(rig.frame(1, seq.into(), 2, &small).unwrap(), u32::from(seq));
+        }
+        small.write_all_at(&[99; 32], 0).unwrap();
+        assert_eq!(rig.waiting(), [(false, 2, 4)]);
+        let tall = memory(64, SEALS);
+        tall.write_all_at(&[7; 64], 0).unwrap();
+        rig.frame(1, 5, 4, &tall).unwrap();
+        assert_eq!(rig.waiting(), [(true, 4, 7)]);
+    }
+
+    /// Memory of another size, or whose size could still change, is
+    /// refused for a bound texture as for the first, and draws nothing.
+    #[test]
+    fn a_shared_frame_of_the_wrong_size_or_without_its_seals_is_refused() {
+        let mut rig = Rig::new();
+        let good = memory(32, SEALS);
+        for bound in [false, true] {
+            if bound {
+                rig.frame(1, 1, 2, &good).unwrap();
+                rig.waiting();
+            }
+            for bad in [memory(31, SEALS), memory(64, SEALS), memory(32, libc::F_SEAL_SHRINK), memory(32, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW)] {
+                assert!(rig.frame(1, 2, 2, &bad).is_err());
+            }
+            assert_eq!(rig.waiting(), []);
+        }
+    }
 }

@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use portcullis_toml::assets;
+
 /// The largest source read: an exported SVG carries editor data the import
 /// drops, so this is well past the dock's 32 KB.
 pub const MAX_SOURCE: u64 = 4 << 20;
@@ -98,13 +100,17 @@ pub fn apply(proj: &Path, p: &Plan) -> Result<PathBuf, String> {
 }
 
 /// `d` is a directory and not a link; with `make`, one is made if none is there.
-fn real_dir(d: &Path, make: bool) -> Result<(), String> {
+pub(crate) fn real_dir(d: &Path, make: bool) -> Result<(), String> {
     match std::fs::symlink_metadata(d) {
         Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a link: assets stay in the project", d.display())),
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => Err(format!("{} isn't a directory", d.display())),
         Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(d).map_err(|e| format!("{}: {e}", d.display()))
+            match std::fs::create_dir(d) {
+                // Somebody else made it since: it is judged like any other.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => real_dir(d, false),
+                made => made.map_err(|e| format!("{}: {e}", d.display())),
+            }
         }
         Err(e) => Err(format!("{}: {e}", d.display())),
     }
@@ -124,7 +130,7 @@ pub fn report_json(r: &atrium_icon::Report) -> serde_json::Value {
 
 /// The files under `assets/` a bundle carries: regular files (no links)
 /// whose every path part is a name atrium-assets can open, at most
-/// `MAX_ASSETS` of them, sorted. A project without `assets/` has none.
+/// `assets::MAX_FILES` of them, sorted. A project without `assets/` has none.
 pub fn asset_files(proj: &Path) -> Result<Vec<String>, String> {
     let root = proj.join("assets");
     let mut out = Vec::new();
@@ -138,8 +144,8 @@ pub fn asset_files(proj: &Path) -> Result<Vec<String>, String> {
     let mut stack = vec![(root, String::from("assets"))];
     while let Some((dir, rel)) = stack.pop() {
         dirs += 1;
-        if dirs > MAX_ASSET_DIRS {
-            return Err(format!("more than {MAX_ASSET_DIRS} folders in assets/"));
+        if dirs > assets::MAX_DIRS {
+            return Err(format!("more than {} folders in assets/", assets::MAX_DIRS));
         }
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for ent in rd {
@@ -150,7 +156,7 @@ pub fn asset_files(proj: &Path) -> Result<Vec<String>, String> {
             if name.starts_with('.') { continue }
             let t = ent.file_type().map_err(|e| format!("{name}: {e}"))?;
             let r = format!("{rel}/{name}");
-            if !atrium_part(&name) {
+            if !assets::valid_part(&name) {
                 return Err(format!("{r}: only A-Z a-z 0-9 . _ - in asset names"));
             }
             if t.is_dir() {
@@ -158,32 +164,20 @@ pub fn asset_files(proj: &Path) -> Result<Vec<String>, String> {
             } else if t.is_file() {
                 // DirEntry::metadata does not follow links (it is one of these).
                 total += ent.metadata().map_err(|e| format!("{r}: {e}"))?.len();
-                if total > MAX_ASSET_BYTES {
-                    return Err(format!("assets/ holds more than {} MB", MAX_ASSET_BYTES >> 20));
+                if total > assets::MAX_BYTES {
+                    return Err(format!("assets/ holds more than {} MB", assets::MAX_BYTES >> 20));
                 }
                 out.push(r);
             } else {
                 return Err(format!("{r}: not a file (links aren't bundled)"));
             }
-            if out.len() > MAX_ASSETS {
-                return Err(format!("more than {MAX_ASSETS} files in assets/"));
+            if out.len() > assets::MAX_FILES {
+                return Err(format!("more than {} files in assets/", assets::MAX_FILES));
             }
         }
     }
     out.sort();
     Ok(out)
-}
-
-/// The most files a bundle's `assets/` may hold.
-pub const MAX_ASSETS: usize = 4096;
-/// The most folders under it.
-pub const MAX_ASSET_DIRS: usize = 512;
-/// The most bytes its files may hold together.
-pub const MAX_ASSET_BYTES: u64 = 256 << 20;
-
-fn atrium_part(n: &str) -> bool {
-    !n.is_empty() && n != "." && n != ".." && n.len() <= 255
-        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 #[cfg(test)]

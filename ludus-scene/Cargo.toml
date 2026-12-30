@@ -10,4 +10,5 @@ description = "Ludus scene API: what a game links to describe its scene to its w
 aqueduct        = { path = "../aqueduct" }
 fresco-3d       = { path = "../fresco-3d" }
 fresco-protocol = { path = "../fresco-protocol" }
+libc            = "0.2"
 serde           = "1"

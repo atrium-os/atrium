@@ -125,6 +125,9 @@ V 'sysrc -q devfs_load_rulesets=NO >/dev/null' && ok "rc.d/devfs leaves the rule
 # ostiarius's manifest from the tree: it reports ready ([ready] notify, B3).
 put "$ROOT/portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml" /etc/atrium/services.d/45-atrium-ostiarius.toml \
     && ok "ostiarius manifest (readiness)" || bad "ostiarius manifest copy"
+# What that manifest mounts besides folders jaild makes itself.
+V 'install -d -m 0755 /var/db/atrium /var/lib/atrium/jails/ostiarius/var/run/atrium; install -d -o _ostiarius -g _ostiarius -m 0700 /var/db/atrium/oobe
+   touch /var/lib/atrium/jails/ostiarius/var/run/atrium/app-registry' || bad "ostiarius's mount points"
 V 'ls /etc/atrium/services.d/' > "$OUT/services.d.txt"
 # QUIET_WITNESS=1: the dev VM's GENERIC kernel (WITNESS) prints ~1000 lines
 # of vtnet lock backtraces when netif brings vtnet0 up, and the serial console
@@ -165,7 +168,8 @@ V 'cat /var/run/atrium/boot-status' > "$OUT/boot-status.txt" 2>&1
 # Only this boot's lines: from the last "loaded N enabled service manifest(s)".
 awk '/enabled service manifest/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$OUT/bootstrap.log" > "$OUT/bootstrap-lastboot.log"
 grep -q "atrium-lyrad: bound 1 socket" "$OUT/bootstrap-lastboot.log" && ok "lyrad's socket bound ahead of launch" || bad "lyrad socket not bound by the bootstrap"
-grep -q "atrium-choragusd: bound 7 socket" "$OUT/bootstrap-lastboot.log" && ok "choragusd's 7 sockets bound ahead of launch" || bad "choragusd sockets not bound by the bootstrap"
+NSOCK=$(grep -c '^\[\[sockets\]\]' "$ROOT/choragus/etc/services.d/36-atrium-choragusd.toml")
+grep -q "atrium-choragusd: bound $NSOCK socket" "$OUT/bootstrap-lastboot.log" && ok "choragusd's $NSOCK sockets bound ahead of launch" || bad "choragusd sockets not bound by the bootstrap"
 grep -q "atrium-limend: bound 1 socket" "$OUT/bootstrap-lastboot.log" && ok "limend's socket bound ahead of launch" || bad "limend socket not bound by the bootstrap"
 grep -q "launched [1-9]" "$OUT/bootstrap-lastboot.log" && ok "the bootstrap launched services" || bad "the bootstrap launched nothing: $(grep -m1 "launched" "$OUT/bootstrap-lastboot.log")"
 grep -q "not_loaded" "$OUT/bootstrap-lastboot.log" && bad "jaild refused a jail: devfs ruleset not loaded"

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atrium_install::{
     HostAction, InstallerBackend, IpcBackend, MockBackend, WizardState, WizardStep, WizardView,
@@ -28,6 +28,7 @@ struct CliArgs {
     bios_demo: bool,
     initial_step: Option<WizardStep>,
     try_live_mode: bool,
+    installer_only: bool,
     show_help: bool,
 }
 
@@ -39,6 +40,7 @@ impl Default for CliArgs {
             bios_demo: false,
             initial_step: None,
             try_live_mode: false,
+            installer_only: false,
             show_help: false,
         }
     }
@@ -61,6 +63,9 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             }
             "--try-live-mode" => {
                 cfg.try_live_mode = true;
+            }
+            "--installer-only" => {
+                cfg.installer_only = true;
             }
             "--socket" => {
                 i += 1;
@@ -104,6 +109,7 @@ fn print_usage() {
            --bios            Use Legacy BIOS mock fixture (with --demo)\n\
            --step <1..7>     Start directly on wizard step 1..7 (demo/visual verification)\n\
            --try-live-mode   Floating 1024x700 window for Forum live session (hides Theme toggle)\n\
+           --installer-only  Nothing runs behind the installer: offer no way out of it but a restart\n\
            -h, --help        Show this help message"
     );
 }
@@ -144,6 +150,7 @@ fn main() -> ExitCode {
 
     let dirty = Arc::new(AtomicBool::new(true));
     let state = WizardState::new(backend, dirty.clone(), args.try_live_mode);
+    state.installer_only.set(args.installer_only);
     if let Some(step) = args.initial_step {
         state.jump_to_demo_step(step);
     }
@@ -154,7 +161,16 @@ fn main() -> ExitCode {
         SizeSpec::FullScreen
     };
     let desc = WindowDesc::new("Install Atrium", size_spec);
-    let mut win = match Window::open(&desc) {
+    // On the stick everything starts at once: frescod answers before what starts
+    // its renderers does, and drops who asks until then.
+    let give_up = Instant::now() + Duration::from_secs(90);
+    let opened = loop {
+        match Window::open(&desc) {
+            Err(_) if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(500)),
+            r => break r,
+        }
+    };
+    let mut win = match opened {
         Ok(w) => w,
         Err(e) => {
             eprintln!("atrium-install: failed to open Fresco window: {e}");
@@ -260,12 +276,14 @@ mod tests {
             "--step".into(),
             "5".into(),
             "--try-live-mode".into(),
+            "--installer-only".into(),
         ])
         .unwrap();
         assert_eq!(parsed.socket, PathBuf::from("/tmp/custom.sock"));
         assert!(parsed.demo);
         assert_eq!(parsed.initial_step, Some(WizardStep::Review));
         assert!(parsed.try_live_mode);
+        assert!(parsed.installer_only);
 
         assert!(parse_args(&["--step".into(), "0".into()]).is_err());
         assert!(parse_args(&["--step".into(), "8".into()]).is_err());

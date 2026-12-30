@@ -151,6 +151,12 @@ impl Parent {
         self.island(op::REQUEST_SCENE, window, z)
     }
 
+    /// [`Parent::request_scene`], with the scene right below the window:
+    /// it shows where the window is transparent.
+    pub fn request_scene_under(&mut self, window: WindowToken, z: u8) -> Result<EmbedId, Error> {
+        self.island(op::REQUEST_SCENE_UNDER, window, z)
+    }
+
     fn island(&mut self, opc: u16, window: WindowToken, z: u8) -> Result<EmbedId, Error> {
         match self.0.call(opc, &(window, z))? {
             Reply::Embed { embed } => Ok(embed),

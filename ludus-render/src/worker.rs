@@ -9,10 +9,11 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use aqueduct::{envelope, flag, Header};
-use fresco_3d::{Assets, Session, ACCEPT, DATA, FRAME, HELLO, LIMITS, MAX_RECORD, QUIT, ROWS};
+use fresco_3d::{Assets, Hit, Session, ACCEPT, DATA, FRAME, HELLO, INPUT, LIMITS, MAX_RECORD, PICK, QUIT, ROWS};
 use fresco_protocol::{control, SceneNodeClearPayload, CLASS_DISPLAY};
 
 use crate::device::{Device, Error};
+use crate::input::Queue;
 use crate::{Frame, Renderer};
 
 /// Ask for this worker's counts: frames presented, the version of the last
@@ -26,6 +27,12 @@ pub const STATS: u16 = 8;
 /// as five `u64`s. Three such groups follow each other: the whole frame,
 /// the drawing alone, and the handing over to whoever shows it.
 pub const TIMES: u16 = 9;
+
+/// Draw the newest accepted version now, if it was not drawn, and only
+/// then answer: the version last shown, a `u64`. Until the answer an owner
+/// need not start what is to be seen from its first frame on. A version the
+/// renderer refuses leaves the one before it on show, and the answer says so.
+pub const SETTLE: u16 = 11;
 
 /// How many of the latest frames the worker keeps times for.
 pub const TIMED_FRAMES: usize = 4096;
@@ -77,8 +84,7 @@ fn err(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-/// Wait until a read of `fd` would return, for at most `timeout_ms`, or for
-/// ever if that is negative. An error or hangup counts as readable, so that
+/// Wait until a read of `fd` would return, for at most `timeout_ms`. An error or hangup counts as readable, so that
 /// the read reports it.
 fn readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -93,6 +99,71 @@ fn readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
                     return Err(e);
                 }
             }
+        }
+    }
+}
+
+/// Who shows the worker's frames, and through whose window input comes. A
+/// closure shows frames and has no window.
+pub trait Show {
+    /// See a frame as it is presented, with the scene version it shows. An
+    /// error ends the worker, as a failed device does.
+    fn frame(&mut self, version: u64, frame: &Frame) -> io::Result<()>;
+    /// Where input for the owner waits, if there is a window it comes to.
+    fn input(&mut self) -> Option<&mut Queue> {
+        None
+    }
+    /// What to wait on for word from whoever shows the window, and whether
+    /// some of it has come already.
+    fn speaks(&self) -> Option<(RawFd, bool)> {
+        None
+    }
+    /// Whether the window has gone, which the next frame will fail with.
+    fn lost(&self) -> bool {
+        false
+    }
+    /// Take what there is of that word, without waiting for more.
+    fn listen(&mut self) {}
+}
+
+/// The [`Show`] of a closure.
+struct Seen<F>(F);
+
+impl<F: FnMut(u64, &Frame) -> io::Result<()>> Show for Seen<F> {
+    fn frame(&mut self, version: u64, frame: &Frame) -> io::Result<()> {
+        (self.0)(version, frame)
+    }
+}
+
+/// Wait until the owner has sent something. Until then, and once if it has
+/// already, what the window's compositor says is heard, and input goes to
+/// the owner if it has let a batch come.
+fn attend(stream: &mut UnixStream, show: &mut impl Show, may_tell: &mut bool) -> io::Result<()> {
+    loop {
+        if *may_tell {
+            if let Some(batch) = show.input().and_then(Queue::batch) {
+                *may_tell = false;
+                send(stream, INPUT, 0, &batch)?;
+            }
+        }
+        let speaks = show.speaks();
+        let (window, waiting) = speaks.unwrap_or((-1, false));
+        // `poll` passes over a negative descriptor.
+        let mut polls = [stream.as_raw_fd(), window].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        // SAFETY: `polls` is two valid pollfds and the count is two.
+        if unsafe { libc::poll(polls.as_mut_ptr(), 2, if waiting { 0 } else { -1 }) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        let [owner, window] = polls;
+        if waiting || window.revents != 0 {
+            show.listen();
+        }
+        if owner.revents != 0 {
+            return Ok(());
         }
     }
 }
@@ -128,7 +199,7 @@ fn present<D: Device>(
     renderer: &mut Renderer<D>,
     counts: &mut Counts,
     stream: &mut UnixStream,
-    on_frame: &mut impl FnMut(u64, &Frame) -> io::Result<()>,
+    show: &mut impl Show,
 ) -> io::Result<()> {
     let (version, snapshot) = match scene.take_frame_due() {
         Ok(Some(due)) => due,
@@ -163,7 +234,7 @@ fn present<D: Device>(
     counts.uploaded = counts.uploaded.saturating_add(frame.uploaded_bytes);
     counts.lights_left_out = frame.lights_left_out;
     counts.blended_left_out = frame.blended_left_out;
-    on_frame(version, &frame)?;
+    show.frame(version, &frame)?;
     let whole = began.elapsed();
     counts.times.note(whole);
     counts.drawing.note(drawn);
@@ -177,10 +248,26 @@ fn present<D: Device>(
 /// as it is presented, with the scene version it shows; its error ends the
 /// worker, as a failed device does.
 pub fn serve<D: Device>(
+    stream: UnixStream,
+    config: Config,
+    renderer: &mut Renderer<D>,
+    on_frame: impl FnMut(u64, &Frame) -> io::Result<()>,
+) -> io::Result<()> {
+    serve_shown(stream, config, renderer, &mut Seen(on_frame))
+}
+
+/// Is the other end gone? One that ends with bytes unread resets the stream.
+fn left(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+}
+
+/// [`serve`] for a worker with a window: its frames go to `show`, and what
+/// the player does there comes from it.
+pub fn serve_shown<D: Device>(
     mut stream: UnixStream,
     config: Config,
     renderer: &mut Renderer<D>,
-    mut on_frame: impl FnMut(u64, &Frame) -> io::Result<()>,
+    show: &mut impl Show,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(STALL))?;
     stream.set_write_timeout(Some(STALL))?;
@@ -193,21 +280,25 @@ pub fn serve<D: Device>(
     let generation = config.generation.to_le_bytes();
     let mut counts = Counts::default();
     let mut greeted = false;
+    // The owner has let a batch of input come and it was not sent yet.
+    let mut may_tell = false;
     let mut buf = [0u8; MAX_RECORD];
     loop {
         // An owner that keeps sending is at most one accepted version ahead
         // of the frame on show.
         if scene.frame_due() && (scene.frames_behind() > 1 || !readable(fd, 0)?) {
-            present(&mut scene, renderer, &mut counts, &mut stream, &mut on_frame)?;
+            present(&mut scene, renderer, &mut counts, &mut stream, show)?;
         }
         // Idle owners cost nothing; the stall clock starts with a record.
-        readable(fd, -1)?;
+        attend(&mut stream, show, &mut may_tell)?;
         let (h, p) = match envelope::read_message(&mut stream, &mut buf) {
             Ok(message) => message,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if left(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
         let oneway = matches!(h.op, control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | DATA | ROWS);
+        // The first `INPUT` is answered; those after it let a batch come.
+        let oneway = oneway || (h.op == INPUT && h.flags == 0);
         let expected = if oneway { 0 } else { flag::RESPONSE_EXPECTED };
         let reply: Result<Vec<u8>, &str> = if h.opcode_class != CLASS_DISPLAY || h.flags != expected {
             scene.invalidate();
@@ -246,6 +337,37 @@ pub fn serve<D: Device>(
                 ROWS => {
                     let _ = scene.rows(p);
                     continue;
+                }
+                INPUT if h.flags == 0 => {
+                    if p.is_empty() && show.input().is_some_and(|queue| queue.wanted()) {
+                        may_tell = true;
+                    } else {
+                        scene.invalidate();
+                    }
+                    continue;
+                }
+                // Asked by an owner to know whether there is a window: the
+                // refusal of a worker without one leaves the scene as it is.
+                INPUT if p.is_empty() => match show.input() {
+                    Some(queue) => {
+                        queue.want();
+                        may_tell = true;
+                        let (width, height) = renderer.device().extent();
+                        Ok([width.to_le_bytes(), height.to_le_bytes()].concat())
+                    }
+                    None => Err("unsupported"),
+                },
+                // A question about the scene, so one that cannot be answered
+                // leaves the scene as it is too.
+                PICK if show.lost() => Err("unavailable"),
+                PICK => {
+                    let (width, height) = renderer.device().extent();
+                    match p.as_chunks::<4>() {
+                        ([x, y], []) => scene
+                            .pick(width, height, f32::from_le_bytes(*x), f32::from_le_bytes(*y))
+                            .map(|(version, hit)| Hit::to_wire(version, hit).to_vec()),
+                        _ => Err("invalid"),
+                    }
                 }
                 LIMITS if p.is_empty() => Ok(scene.limits().to_wire().to_vec()),
                 STATS if p.is_empty() => {
@@ -290,9 +412,13 @@ pub fn serve<D: Device>(
                         }
                     }
                 }
+                SETTLE if p.is_empty() => {
+                    present(&mut scene, renderer, &mut counts, &mut stream, show)?;
+                    Ok(counts.version.to_le_bytes().to_vec())
+                }
                 QUIT if p.is_empty() => {
                     // The last accepted version is drawn before the worker goes.
-                    present(&mut scene, renderer, &mut counts, &mut stream, &mut on_frame)?;
+                    present(&mut scene, renderer, &mut counts, &mut stream, show)?;
                     Ok(Vec::new())
                 }
                 _ => {
@@ -302,11 +428,14 @@ pub fn serve<D: Device>(
             }
         };
         let done = h.op == QUIT && reply.is_ok();
-        match reply {
-            Ok(payload) => send(&mut stream, h.op, flag::IS_RESPONSE, &payload)?,
-            Err(reason) => {
-                send(&mut stream, h.op, flag::IS_RESPONSE | flag::IS_ERROR, reason.as_bytes())?
-            }
+        let sent = match reply {
+            Ok(payload) => send(&mut stream, h.op, flag::IS_RESPONSE, &payload),
+            Err(reason) => send(&mut stream, h.op, flag::IS_RESPONSE | flag::IS_ERROR, reason.as_bytes()),
+        };
+        match sent {
+            // An owner that left without its answer has left.
+            Err(e) if left(&e) => return Ok(()),
+            sent => sent?,
         }
         if done {
             return Ok(());

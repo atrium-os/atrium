@@ -56,6 +56,10 @@ pub mod op {
     pub const NUM_INSTANCES: u32 = 0x2f;
     /// Indexed multi-draw indirect (supports indirect count and `gl_DrawID`).
     pub const DRAW_INDEX_INDIRECT_MULTI: u32 = 0x38;
+    /// Stall CP ME/PFP until a register or memory word satisfies a comparison.
+    pub const WAIT_REG_MEM: u32 = 0x3c;
+    /// Stall the GFX PFP (Prefetch Parser) until ME (Micro-Engine) drains.
+    pub const PFP_SYNC_ME: u32 = 0x42;
     /// A pipeline event without a memory write.
     pub const EVENT_WRITE: u32 = 0x46;
     /// End-of-pipe event with a memory write.
@@ -224,6 +228,55 @@ impl Blob {
             &[event, sel, va as u32, (va >> 32) as u32, 0, 0, 0],
         );
         Ok(self)
+    }
+
+    /// Number of dwords appended by [`Blob::eop_flush_and_wait`] (8 + 7 + 8).
+    pub const EOP_FLUSH_AND_WAIT_DWORDS: usize = 23;
+
+    /// Emit a full end-of-pipe CB/DB/GL2 writeback barrier that stalls CP ME
+    /// before subsequent draws or texture fetches read prior render targets:
+    /// 1. `RELEASE_MEM` (`CACHE_FLUSH_AND_INV_TS_EVENT`, `EVENT_INDEX = 5`,
+    ///    `GL2_INV | GL2_WB | GCR_SEQ | CACHE_POLICY = 3`, `DATA_SEL = 1`)
+    ///    writes the 32-bit `seq` value to `scratch_va` only after all prior
+    ///    CB/DB/GL2 flushes drain to memory.
+    /// 2. `WAIT_REG_MEM` (`FUNCTION = 3` EQUAL, `MEM_SPACE = 1`, `ENGINE_SEL = 0` ME)
+    ///    polls `scratch_va` until `*(u32*)scratch_va == seq`.
+    /// 3. `ACQUIRE_MEM` (`acquire_all`) invalidates GLI/GLM/GLK/GLV/GL1/GL2
+    ///    once EOP writeback is confirmed complete.
+    pub fn eop_flush_and_wait(
+        &mut self,
+        scratch_va: u64,
+        seq: u32,
+    ) -> Result<&mut Self, &'static str> {
+        if scratch_va == 0
+            || (scratch_va & 7) != 0
+            || scratch_va.checked_add(8).is_none_or(|end| end > VA_LIMIT)
+        {
+            return Err(
+                "EOP barrier scratch VA must be non-zero, 8-byte aligned, within 48-bit VA space",
+            );
+        }
+        const CACHE_FLUSH_AND_INV_TS_EVENT: u32 = 0x14;
+        // GL2_INV (1<<20) | GL2_WB (1<<21) | GCR_SEQ (1<<22) | CACHE_POLICY(3) (3<<25) | EVENT_INDEX(5)
+        let event =
+            (1 << 20) | (1 << 21) | (1 << 22) | (3 << 25) | (5 << 8) | CACHE_FLUSH_AND_INV_TS_EVENT;
+        // DATA_SEL = 1 (32-bit immediate), INT_SEL = 0 (no interrupt), DST_SEL = 0 (MC).
+        let sel = 1 << 29;
+        let lo = scratch_va as u32;
+        let hi = (scratch_va >> 32) as u32;
+        self.packet(op::RELEASE_MEM, &[event, sel, lo, hi, seq, 0, 0]);
+        // FUNCTION = 3 (EQUAL), MEM_SPACE = 1 (memory), ENGINE_SEL = 0 (ME).
+        let wait_info = 3u32 | (1u32 << 4);
+        self.packet(op::WAIT_REG_MEM, &[wait_info, lo, hi, seq, 0xffff_ffff, 4]);
+        self.acquire_all();
+        Ok(self)
+    }
+
+    /// Stall the GFX PFP (Prefetch Parser) until ME (Micro-Engine) finishes all
+    /// prior packets (e.g., `CS_PARTIAL_FLUSH` + `ACQUIRE_MEM`) so PFP-fetched
+    /// indirect arguments observe GPU shader writes.
+    pub fn pfp_sync_me(&mut self) -> &mut Self {
+        self.packet(op::PFP_SYNC_ME, &[0])
     }
 
     /// Wait for every earlier compute dispatch to finish before later
@@ -633,6 +686,9 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'sta
         }
     }
 
+    if !b.is_compute() {
+        return emit_dispatch_indirect_gfx(b, d);
+    }
     emit_compute_state(
         b,
         d.shader_va,
@@ -648,18 +704,79 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'sta
     let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
         | (1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT)
         | if d.wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
-    if b.is_compute() {
-        b.packet(
-            op::DISPATCH_INDIRECT,
-            &[d.indirect_va as u32, (d.indirect_va >> 32) as u32, initiator],
-        );
-    } else {
-        b.packet(
-            op::SET_BASE,
-            &[1, d.indirect_va as u32, (d.indirect_va >> 32) as u32],
-        );
-        b.packet(op::DISPATCH_INDIRECT, &[0, initiator]);
+    b.packet(
+        op::DISPATCH_INDIRECT,
+        &[d.indirect_va as u32, (d.indirect_va >> 32) as u32, initiator],
+    );
+    Ok(())
+}
+
+/// Append a GFX12 indirect compute dispatch onto a **graphics-ring** `Blob`,
+/// tagging `COMPUTE_*` `SET_SH_REG`, `SET_BASE(1, indirect_va)`, and
+/// `DISPATCH_INDIRECT` packets with `shader_type = 1` (compute).
+pub fn emit_dispatch_indirect_gfx(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'static str> {
+    use regs::compute_dispatch_initiator;
+    if d.shader_va == 0
+        || d.shader_va & 0xff != 0
+        || d.shader_va.checked_add(256).is_none_or(|e| e > VA_LIMIT)
+    {
+        return Err("invalid compute shader VA");
     }
+    if d.indirect_va == 0
+        || d.indirect_va & 3 != 0
+        || d.indirect_va.checked_add(12).is_none_or(|e| e > VA_LIMIT)
+    {
+        return Err("invalid indirect dispatch buffer VA");
+    }
+    if !(1..=256).contains(&d.vgprs) {
+        return Err("invalid compute VGPR count");
+    }
+    if d.user_sgprs.len() > 16 {
+        return Err("compute user_sgprs exceed 16");
+    }
+    if d.threads.contains(&0) {
+        return Err("compute thread count must be non-zero");
+    }
+    if d.lds_bytes > 64 * 1024 {
+        return Err("LDS exceeds 64 KiB per workgroup");
+    }
+    if let Some(s) = d.scratch {
+        if s.va == 0
+            || s.va & 0xff != 0
+            || s.wave_bytes == 0
+            || s.wave_bytes % SCRATCH_WAVE_UNIT != 0
+            || !(1..=MAX_SCRATCH_WAVES_PER_SE).contains(&s.waves)
+            || s.va.checked_add(s.bytes() * 4).is_none_or(|e| e > VA_LIMIT)
+        {
+            return Err("invalid scratch ring parameters");
+        }
+    }
+    let mut sh = Blob::compute();
+    emit_compute_state(
+        &mut sh,
+        d.shader_va,
+        d.vgprs,
+        &d.user_sgprs,
+        d.threads,
+        [0; 3],
+        d.wave32,
+        d.wgp_mode,
+        d.lds_bytes,
+        d.scratch,
+    );
+    b.dw.extend_from_slice(&sh.dw);
+    let mut base = Blob::compute();
+    base.packet(
+        op::SET_BASE,
+        &[1, d.indirect_va as u32, (d.indirect_va >> 32) as u32],
+    );
+    b.dw.extend_from_slice(&base.dw);
+    let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
+        | (1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT)
+        | if d.wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
+    let mut launch = Blob::compute();
+    launch.packet(op::DISPATCH_INDIRECT, &[0, initiator]);
+    b.dw.extend_from_slice(&launch.dw);
     Ok(())
 }
 
@@ -685,6 +802,67 @@ mod w18_tests {
         dma.dma_copy(u64::MAX - 4, u64::MAX - 4, 16);
         assert!(!dma.dw.is_empty());
         assert_eq!(checked_dma_advance(u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn gfx12_dispatch_indirect_gfx_ring_sets_shader_type_compute() {
+        let ind = IndirectDispatch {
+            shader_va: 0x0001_0000_0000,
+            vgprs: 16,
+            user_sgprs: vec![0x1111_2222, 0x3333_4444],
+            threads: [8, 8, 1],
+            indirect_va: 0x0002_0000_1000,
+            wave32: true,
+            wgp_mode: false,
+            lds_bytes: 0,
+            scratch: None,
+        };
+        let mut bg_direct = Blob::default();
+        dispatch_indirect(&mut bg_direct, &ind).unwrap();
+        let mut bg_explicit = Blob::default();
+        emit_dispatch_indirect_gfx(&mut bg_explicit, &ind).unwrap();
+        assert_eq!(bg_direct.dw, bg_explicit.dw);
+        let n = bg_direct.dw.len();
+        assert_ne!(bg_direct.dw[0] & (1 << 1), 0, "SET_SH_REG must have shader_type=1");
+        assert_eq!(bg_direct.dw[n - 7], Blob::compute().header(op::SET_BASE, 3));
+        assert_eq!(bg_direct.dw[n - 3], Blob::compute().header(op::DISPATCH_INDIRECT, 2));
+    }
+
+    #[test]
+    fn eop_flush_and_wait_emits_release_wait_acquire_and_validates_va() {
+        let mut b = Blob::default();
+        assert!(b.eop_flush_and_wait(0, 1).is_err());
+        assert!(b.eop_flush_and_wait(0x1004, 1).is_err());
+        assert!(b.eop_flush_and_wait(VA_LIMIT, 1).is_err());
+        assert!(b.dw.is_empty());
+
+        let va = 0x0000_1234_5678_9000u64;
+        let seq = 42u32;
+        b.eop_flush_and_wait(va, seq).unwrap();
+        assert_eq!(b.dw.len(), Blob::EOP_FLUSH_AND_WAIT_DWORDS);
+        // 1. RELEASE_MEM (8 dwords): CACHE_FLUSH_AND_INV_TS_EVENT + EOP + GCR + DATA_SEL=1
+        assert_eq!(b.dw[0], b.header(op::RELEASE_MEM, 7));
+        assert_eq!(
+            b.dw[1],
+            (1 << 20) | (1 << 21) | (1 << 22) | (3 << 25) | (5 << 8) | 0x14
+        );
+        assert_eq!(b.dw[2], 1 << 29);
+        assert_eq!(b.dw[3], va as u32);
+        assert_eq!(b.dw[4], (va >> 32) as u32);
+        assert_eq!(b.dw[5], seq);
+        assert_eq!(b.dw[6], 0);
+        assert_eq!(b.dw[7], 0);
+        // 2. WAIT_REG_MEM (7 dwords): EQUAL (3) | MEM (1<<4) | ME (0)
+        assert_eq!(b.dw[8], b.header(op::WAIT_REG_MEM, 6));
+        assert_eq!(b.dw[9], 3 | (1 << 4));
+        assert_eq!(b.dw[10], va as u32);
+        assert_eq!(b.dw[11], (va >> 32) as u32);
+        assert_eq!(b.dw[12], seq);
+        assert_eq!(b.dw[13], 0xffff_ffff);
+        assert_eq!(b.dw[14], 4);
+        // 3. ACQUIRE_MEM (8 dwords): acquire_all
+        assert_eq!(b.dw[15], b.header(op::ACQUIRE_MEM, 7));
+        assert_eq!(b.dw[22], 0x0000_c3b1);
     }
 }
 

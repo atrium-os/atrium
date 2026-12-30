@@ -174,7 +174,12 @@ fn main() -> ExitCode {
      * still holds SOCKET_PATH (the CLI, scripts, anything outside a jail).
      * A symlink, not a second listener — one accept loop, one socket. */
     if socket_path == Path::new(SERVICE_SOCKET_PATH) {
-        let _ = std::fs::remove_file(SOCKET_PATH);
+        // Only an old socket or link gives way: a file of another kind there
+        // is somebody else's, and the link then fails below.
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(SOCKET_PATH).is_ok_and(|m| m.file_type().is_socket() || m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(SOCKET_PATH);
+        }
         if let Err(e) = std::os::unix::fs::symlink(SERVICE_SOCKET_PATH, SOCKET_PATH) {
             eprintln!("portcullisd: WARNING could not link {SOCKET_PATH} -> \
                 {SERVICE_SOCKET_PATH}: {e} (clients using the old path will fail)");
@@ -322,7 +327,8 @@ struct Tenants {
     /// keyed by jail name. Holding the fd here (the long-lived root TCB daemon)
     /// keeps each persist=0 session jail alive; dropping it on teardown kills the
     /// jail. See docs/spec/ostiarius-privsep.md §2.1.
-    session_procdescs: HashMap<String, std::os::fd::OwnedFd>,
+    /// With the pid, which says which launch has the name.
+    session_procdescs: HashMap<String, (i32, std::os::fd::OwnedFd)>,
 }
 
 impl Tenants {
@@ -1427,6 +1433,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             Request::LaunchSessionComponent { .. }
             | Request::VerifyCredential { .. }
             | Request::TeardownSessionComponent { .. }
+            | Request::AwaitSessionComponent { .. }
             | Request::SessionEnded { .. })
         {
             let resp = handle_session(uid, req, &shared);
@@ -4004,6 +4011,11 @@ fn handle_run(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 1
     }
 }
 
+/// One Run is read and installed at a time, whoever asks: each holds a
+/// project's programs, libraries and assets in memory, and descriptors for
+/// its folders, until it is done.
+static RUNS: Mutex<()> = Mutex::new(());
+
 fn run_dev(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 16], mode: RunMode, shared: &Mutex<Tenants>) -> Result<(Response, Option<OwnedFd>), String> {
     let debug = mode == RunMode::Debug;
     let what = match mode { RunMode::Plain => "Run", RunMode::Debug => "Debug", RunMode::Inspect => "Inspect" };
@@ -4012,6 +4024,7 @@ fn run_dev(uid: u32, owner: &str, ws: &str, project: &str, activation: [u8; 16],
         Ok(a) => a,
         Err(why) => return refuse(why),
     };
+    let _one = RUNS.lock().unwrap_or_else(|e| e.into_inner());
     let p = match dev::prepare(owner, ws, project) {
         Ok(p) => p,
         Err(why) => return refuse(why),
@@ -5072,6 +5085,23 @@ fn session_launcher(uid: u32) -> Result<(), Response> {
     Ok(())
 }
 
+/// arcad's stores, one folder per person.
+const ARCA_USERS: &str = "/var/db/arca/users";
+
+/// Whether `user` has no Arca store. A person who has one signs in with its
+/// passcode alone, which arcad checks and limits (arca.md §4.2.1). Read from
+/// disk as root: nothing arcad or the asker says is part of it.
+fn no_arca_store(users: &Path, user: &str) -> Result<(), String> {
+    if user.is_empty() || user.starts_with('.') || user.contains(['/', '\0']) {
+        return Err("not a user name".into());
+    }
+    match std::fs::symlink_metadata(users.join(user).join("header")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("they have an Arca store".into()),
+        Err(e) => Err(format!("can't tell if they have an Arca store: {e}")),
+    }
+}
+
 fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
     if let Err(r) = session_launcher(uid) {
         return r;
@@ -5087,6 +5117,12 @@ fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
             if user.is_empty() || password.is_empty() {
                 return Response::Error { message: "authentication failed".into() };
             }
+            // Asked while arcad is down, too: then this is what keeps the
+            // system password from opening an account that has a passcode.
+            if let Err(why) = no_arca_store(Path::new(ARCA_USERS), &user) {
+                eprintln!("portcullisd: the system password of {user:?} is not asked for: {why}");
+                return Response::Error { message: "authentication failed".into() };
+            }
             #[cfg(feature = "pam")]
             {
                 match pam::authenticate("atrium-login", &user, &password) {
@@ -5100,8 +5136,9 @@ fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
                 Response::CredentialVerified { user }
             }
         }
-        Request::LaunchSessionComponent { component_id, owner_name } =>
-            launch_session_component(&component_id, &owner_name, shared),
+        Request::LaunchSessionComponent { component_id, owner_name, for_person } =>
+            launch_session_component(&component_id, &owner_name, for_person.as_deref(), shared),
+        Request::AwaitSessionComponent { jail_name, pid } => await_session_component(&jail_name, pid, shared),
         Request::TeardownSessionComponent { jail_name } =>
             teardown_session_component(&jail_name, shared),
         Request::SessionEnded { user, persona } => match persona {
@@ -5221,9 +5258,9 @@ fn persona_ended(user: &str, persona: &str) -> Response {
 /// registry (unknown → refused, so `_ostiarius` is confined to the declared set),
 /// fill the per-session owner uid, forward `CreateJail` to jaild, and HOLD the
 /// returned procdesc in daemon state so the persist=0 jail stays alive.
-fn launch_session_component(component_id: &str, owner_name: &str,
+fn launch_session_component(component_id: &str, owner_name: &str, for_person: Option<&str>,
                             shared: &Mutex<Tenants>) -> Response {
-    use portcullisd::{jaild_client::Client, system_services};
+    use portcullisd::{jaild_client::Client, session_jail, system_services};
     use std::os::fd::FromRawFd;
 
     let manifests = match system_services::load_dir(std::path::Path::new(SESSION_DIR)) {
@@ -5239,6 +5276,13 @@ fn launch_session_component(component_id: &str, owner_name: &str,
         Ok(req) => req,
         Err(e) => return Response::Error { message: format!("{component_id}: {e}") },
     };
+    if let Some(who) = for_person {
+        let option = manifest.exec.as_ref().and_then(|e| e.person_option.clone());
+        match (create.exec.as_mut(), option) {
+            (Some(exec), Some(option)) if plain_segment(who) => exec.argv.extend([option, who.to_string()]),
+            _ => return Response::Error { message: format!("{component_id} is not shown to a named person, or {who:?} is no name") },
+        }
+    }
     // Allocate + register the per-session uid HERE (in the TCB): the registry
     // write to root-owned /var/run/atrium/app-registry stays out of jailed
     // _ostiarius, which only supplied owner_name. Reuse the existing binding for
@@ -5271,6 +5315,12 @@ fn launch_session_component(component_id: &str, owner_name: &str,
         exec.uid = owner_uid;
         exec.gid = owner_uid;
     }
+    if let Err(e) = session_jail::place(&mut create, owner_name, owner_uid) {
+        return Response::Error { message: format!("{component_id}: {e}") };
+    }
+    if let Err(e) = session_jail::make_file_mount_points(&create.path, &create.mounts) {
+        return Response::Error { message: format!("{component_id}: its jail's folder: {e}") };
+    }
     // A passwd entry, as an app's uid has: portcullisd refuses peers it can't
     // name, so without one the dock (a session component) could never ask for
     // the catalog or a launch.
@@ -5296,18 +5346,28 @@ fn launch_session_component(component_id: &str, owner_name: &str,
     }
     let jail_name = create.name.clone();
 
+    // Its sockets are bound here, as a system service's are, and handed over:
+    // no component can write to /atrium/sockets, and the ones launched after
+    // it can connect before it is up. Our copies close on return, so clients
+    // of a component that ended are refused instead of waiting.
+    let listeners = match portcullisd::listeners::bind_all(&manifest.sockets) {
+        Ok(l) => l,
+        Err(e) => return Response::Error { message: format!("{component_id}: its sockets: {e}") },
+    };
+
     let mut client = match Client::connect(JAILD_SOCK) {
         Ok(c) => c,
         Err(e) => return Response::Error { message: format!("jaild connect: {e}") },
     };
-    match client.send(&jaild::protocol::Request::CreateJail(create)) {
+    let request = jaild::protocol::Request::CreateJail(create);
+    match portcullisd::supervisor::send_create(&mut client, &request, &listeners, None) {
         Ok((jaild::protocol::Response::JailCreated(r), fd)) => {
             if let Some(raw) = fd {
                 // SAFETY: jaild_client just received this procdesc fd via SCM_RIGHTS
                 // and handed us ownership. Holding the OwnedFd in daemon state keeps
                 // the persist=0 jail alive until teardown drops it.
                 let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-                shared.lock().unwrap().session_procdescs.insert(jail_name.clone(), owned);
+                shared.lock().unwrap().session_procdescs.insert(jail_name.clone(), (r.pid, owned));
             }
             Response::SessionComponentLaunched { pid: r.pid, jid: r.jid, jail_name }
         }
@@ -5318,11 +5378,41 @@ fn launch_session_component(component_id: &str, owner_name: &str,
     }
 }
 
+/// `AwaitSessionComponent`: see there. The held procdesc is looked at again
+/// every few seconds, since a teardown closes it without waking the watch.
+fn await_session_component(jail_name: &str, pid: i32, shared: &Mutex<Tenants>) -> Response {
+    use portcullisd::jaild_jail::ExitWatch;
+    loop {
+        let watch = {
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let held = s.session_procdescs.get(jail_name).filter(|(p, _)| *p == pid);
+            match held.map(|(_, fd)| ExitWatch::new(fd)) {
+                None => return Response::Ok,
+                Some(Err(e)) => return Response::Error { message: format!("watch {jail_name}: {e}") },
+                Some(Ok(w)) => w,
+            }
+        };
+        match watch.ended(std::time::Duration::from_secs(5)) {
+            Ok(true) => return Response::Ok,
+            Ok(false) => {}
+            Err(e) => return Response::Error { message: format!("watch {jail_name}: {e}") },
+        }
+    }
+}
+
 /// Tear down a session component: drop the held procdesc (the kernel kills the
 /// jailed process + reaps the persist=0 jail), RemoveJail to clear jaild state,
 /// then unmount the create-time host-namespace mounts.
 fn teardown_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Response {
-    use portcullisd::{jaild_client::Client, system_services, host_mount};
+    use portcullisd::{jaild_client::Client, session_jail, system_services, host_mount};
+
+    let manifests = match system_services::load_dir(std::path::Path::new(SESSION_DIR)) {
+        Ok(o) => o.manifests,
+        Err(e) => return Response::Error { message: format!("session.d load: {e}") },
+    };
+    let Some((component, root)) = session_jail::of(&manifests, jail_name) else {
+        return Response::Error { message: format!("{jail_name:?} is no session component's jail") };
+    };
 
     // 1. Drop the held procdesc → the kernel SIGKILLs the jailed process.
     shared.lock().unwrap().session_procdescs.remove(jail_name);
@@ -5339,19 +5429,15 @@ fn teardown_session_component(jail_name: &str, shared: &Mutex<Tenants>) -> Respo
     // supervisor's handle_exit). Re-derive from the session.d registry and unmount
     // via the shared host_mount::unmount_jail_dest. After RemoveJail so the jail's
     // procs are gone (no EBUSY).
-    if let Ok(o) = system_services::load_dir(std::path::Path::new(SESSION_DIR)) {
-        if let Some(m) = o.manifests.into_iter().find(|m| m.name == jail_name) {
-            // The state folder was mounted last, so it goes first.
-            if let Err(e) = host_mount::unmount_jail_dest(&m.path, STATE_DEST) {
-                if e.raw_os_error() != Some(libc::EINVAL) && e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("portcullisd: teardown unmount {} {STATE_DEST}: {e}", m.path);
-                }
-            }
-            for mt in &m.mounts {
-                if let Err(e) = host_mount::unmount_jail_dest(&m.path, &mt.dest) {
-                    eprintln!("portcullisd: teardown unmount {} {}: {e}", m.path, mt.dest);
-                }
-            }
+    // The state folder was mounted last, so it goes first.
+    if let Err(e) = host_mount::unmount_jail_dest(&root, STATE_DEST) {
+        if e.raw_os_error() != Some(libc::EINVAL) && e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("portcullisd: teardown unmount {root} {STATE_DEST}: {e}");
+        }
+    }
+    for mt in &component.mounts {
+        if let Err(e) = host_mount::unmount_jail_dest(&root, &mt.dest) {
+            eprintln!("portcullisd: teardown unmount {root} {}: {e}", mt.dest);
         }
     }
     match rm {
@@ -5493,6 +5579,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         Request::LaunchSessionComponent { .. }
         | Request::VerifyCredential { .. }
         | Request::TeardownSessionComponent { .. }
+        | Request::AwaitSessionComponent { .. }
         | Request::SessionEnded { .. }
         | Request::StartBackground { .. }
         | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. }
@@ -5643,6 +5730,26 @@ mod owner_tests {
     use super::launch_owner;
 
     /// A human at the CLI owns their own launches — nothing to inherit.
+    #[test]
+    fn the_system_password_is_for_people_without_a_store() {
+        use super::no_arca_store;
+        let d = std::env::temp_dir().join(format!("portcullisd-stores-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("alice")).unwrap();
+        // A folder alone is no store.
+        assert!(no_arca_store(&d, "alice").is_ok());
+        assert!(no_arca_store(&d, "bob").is_ok());
+        assert!(no_arca_store(&d.join("none"), "bob").is_ok());
+        std::fs::write(d.join("alice/header"), b"").unwrap();
+        assert!(no_arca_store(&d, "alice").is_err());
+        // Can't tell: refused.
+        std::fs::write(d.join("carol"), b"").unwrap();
+        assert!(no_arca_store(&d, "carol").is_err());
+        for name in ["", "..", "../alice", "alice/", "a\0b"] {
+            assert!(no_arca_store(&d, name).is_err(), "{name:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_human_owns_their_own_launches() {
         assert_eq!(launch_owner("alice", None), "alice");

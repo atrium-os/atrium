@@ -19,9 +19,15 @@
 //! connection that can only open windows waiting to be embedded, binds each
 //! worker's window into its game's window, and keeps the screen as it was
 //! with both games showing and after one was killed. In that run no script
-//! moves the ball: the supervisor clicks the second game's window and holds
+//! moves the ball: the supervisor clicks a crate in the second game's scene,
+//! which is the worker's window, and presses a key there, and the game must
+//! say what was clicked; then it clicks the game's own window and holds
 //! the right arrow key through the compositor's input socket, so the
 //! game's result is right only if the key reached the game.
+//!
+//! `--keep DIRECTORY NAME` only keeps the screen, for a game the gate runs
+//! some other way; `--push DIRECTORY NAME` holds the up arrow on the topmost
+//! window for a few seconds and keeps what the screen showed meanwhile.
 //!
 //! It mirrors `fresco-3d-gate-host`, which does this for the diagnostic
 //! worker.
@@ -50,15 +56,22 @@ const SCENE_BYTES: u64 = 64 << 20;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const O_DIRECTORY: i32 = 0x0002_0000;
 /// The scene's frame, and where the game's window keeps a place for it, in
-/// the window's points (ludus-yard's `window::SCENE_AT`).
+/// the window's points (`ludus::play`'s margins).
 const SCENE: (u32, u32) = (320, 180);
 const SCENE_AT: [f32; 2] = [16.0, 40.0];
 /// How long the compositor is given to put a held frame on its screen.
 const SETTLE: Duration = Duration::from_millis(2500);
+/// How often and how many times the screen is looked at while a key is held.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+const LOOKS: usize = 10;
 /// Where the second game's window is on the screen (its bundle's `window`
 /// file), and the right arrow key's HID usage.
 const GAME_B_AT: (u32, u32) = (440, 60);
 const KEY_RIGHT: u16 = 0x4f;
+const KEY_UP: u16 = 0x52;
+/// Where the yard's fixed camera sees the middle of `crate-a`, at rest at
+/// (3, 0.5, 0), in the scene's frame.
+const CRATE_AT: (u32, u32) = (224, 92);
 
 /// The headless compositor of a display run: its private sockets and its
 /// picture of the screen.
@@ -101,6 +114,50 @@ impl Screen {
         }
         fs::write(out.join(format!("geometry-{name}.tsv")), rows)?;
         Ok(())
+    }
+    /// Give the keyboard to the widest window or to the narrowest, as the
+    /// window manager does when one is pressed; this display has none.
+    fn focus(&self, which: &str) -> Result<()> {
+        let mut wm = fresco_client::Connection::connect(self.dir.join("wm.sock"))?;
+        wm.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let all = wm.wm_enumerate_all()?.surfaces;
+        let found = match which {
+            "widest" => all.iter().max_by_key(|s| s.rect.w),
+            "narrowest" => all.iter().min_by_key(|s| s.rect.w),
+            _ => return Err("the widest window or the narrowest".into()),
+        };
+        let focus = found.ok_or("no window is shown")?.surface_id;
+        // Naming no window leaves each where it is.
+        wm.wm_declare_layout(&fresco_protocol::WmDeclareLayoutPayload { slots: Vec::new(), focus, focus_cause: fresco_protocol::focus_cause::POINTER })?;
+        // Answered after the layout is taken.
+        wm.wm_enumerate_all()?;
+        println!("LUDUS_GATE the {which} window has the keys: {focus}");
+        Ok(())
+    }
+    /// Press a key and let it go.
+    fn press(&self, key: &str) -> Result<()> {
+        let usage = match key {
+            "enter" => 0x28,
+            "escape" => 0x29,
+            "space" => 0x2c,
+            "up" => KEY_UP,
+            _ => return Err("the key enter, escape, space or up".into()),
+        };
+        self.input(&[format!("KEY {usage} 1"), format!("KEY {usage} 0")])
+    }
+    /// Hold the up arrow, and keep the screen again and again meanwhile. The
+    /// key is let go whether or not a picture could be kept.
+    fn push(&self, out: &Path, name: &str) -> Result<()> {
+        self.input(&[format!("KEY {KEY_UP} 1")])?;
+        // A guest without a processor of its own is slow; some checks hold
+        // the key so many times as long.
+        let times = std::env::var("LUDUS_GATE_HOLD").ok().and_then(|n| n.parse().ok()).unwrap_or(1).clamp(1, 10);
+        let kept = (0..LOOKS).try_for_each(|look| {
+            std::thread::sleep(LOOK_EVERY * times);
+            fs::copy(self.dir.join("screen.png"), out.join(format!("pushed-{name}-{look}.png"))).map(|_| ())
+        });
+        self.input(&[format!("KEY {KEY_UP} 0")])?;
+        Ok(kept?)
     }
 }
 
@@ -373,16 +430,20 @@ fn value(report: &[String], name: &str) -> Result<Vec<f64>> {
 }
 
 fn main() -> Result<()> {
-    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep DIRECTORY NAME")?;
-    if out == "--keep" {
-        // Keep the screen and the window geometry as they are now, for a
-        // gate that runs its games some other way.
+    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep|--push|--focus|--press DIRECTORY NAME")?;
+    if out == "--keep" || out == "--push" || out == "--focus" || out == "--press" {
         let mut rest = std::env::args_os().skip(2);
         let (Some(dir), Some(name)) = (rest.next(), rest.next()) else {
-            return Err("usage: ludus-gate-host --keep DIRECTORY NAME".into());
+            return Err("usage: ludus-gate-host --keep|--push|--focus|--press DIRECTORY NAME".into());
         };
         let name = name.to_str().filter(|n| n.bytes().all(|b| b.is_ascii_alphanumeric())).ok_or("bad name")?;
-        return Screen::from_env().ok_or("LUDUS_GATE_DISPLAY is not set")?.keep(Path::new(&dir), name);
+        let screen = Screen::from_env().ok_or("LUDUS_GATE_DISPLAY is not set")?;
+        return match out.to_str() {
+            Some("--keep") => screen.keep(Path::new(&dir), name),
+            Some("--focus") => screen.focus(name),
+            Some("--press") => screen.press(name),
+            _ => screen.push(Path::new(&dir), name),
+        };
     }
     let out = Path::new(&out);
     fs::DirBuilder::new().mode(0o700).create(out)?;
@@ -455,7 +516,31 @@ fn main() -> Result<()> {
         }
         screen.keep(out, "both")?;
         println!("LUDUS_GATE both scenes bound into their games' windows and the screen kept");
-        // The player clicks the second game's window, in its frame above
+        // The player clicks the crate in the second game's scene. The press
+        // goes to the worker's window, and so does the key after it; the
+        // game hears of both from its worker.
+        let (left, top) = (GAME_B_AT.0 + SCENE_AT[0] as u32, GAME_B_AT.1 + SCENE_AT[1] as u32);
+        game_b.control.write_all(b"K?\n")?;
+        screen.input(&[
+            format!("MOVE {} {}", left + CRATE_AT.0, top + CRATE_AT.1),
+            "BTN 1 1".into(),
+            "BTN 1 0".into(),
+        ])?;
+        let said = control_line(&mut game_b.control, CALL_TIMEOUT)
+            .map_err(|e| fail(format!("the click in the scene did not reach the second game: {e}")))?;
+        if !(said.starts_with("clicked ") && said.ends_with(" crate-a")) {
+            return Err(fail(format!("{}: expected `clicked X Y crate-a`, got {said:?}", game_b.name)).into());
+        }
+        // A press and its release while the game holds still, so that this
+        // key moves nothing.
+        screen.input(&[format!("KEY {KEY_UP} 1"), format!("KEY {KEY_UP} 0")])?;
+        let key = control_line(&mut game_b.control, CALL_TIMEOUT)
+            .map_err(|e| fail(format!("the key over the scene did not reach the second game: {e}")))?;
+        if key != "seen key" {
+            return Err(fail(format!("{}: expected `seen key`, got {key:?}", game_b.name)).into());
+        }
+        println!("LUDUS_GATE the second game was told of a click in its scene ({said}) and of the key after it");
+        // Then the second game's own window, in its frame above
         // the scene (the press goes there; which window has the keys is the
         // window manager's to say, and here it is the topmost), and holds
         // the right arrow. Nothing else moves the ball

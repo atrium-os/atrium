@@ -55,13 +55,15 @@
 use crate::handle::{CapWord, Header, MapRecord};
 use crate::kernel::{Budget, GroupSet, Halt, Kernel, Progress, Stop};
 use crate::layout::{core_block as cb, slot, ADDRESS, MAX_CORES};
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use crate::object::Irq;
 use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
 mod stand;
+#[cfg(any(test, feature = "checking"))]
+mod sweep;
 
 /// The most entries one step of a call, or a call that is not made in
 /// steps, adds to its record: a message gives away three mapped
@@ -192,9 +194,9 @@ pub trait Hardware {
     /// thread is gone).
     fn unload_registers<M: Mem>(&mut self, mem: &M, core: u32, into: Option<Header>);
     /// Interrupt each core whose bit is set, so that it looks at its
-    /// queue of ready threads: it has set its idle word and its queue
-    /// has gained a thread, or the registers of the thread at its
-    /// queue's head have left another core.
+    /// queues of ready threads: one has gained a thread, or the
+    /// registers of a thread in one have left another core, and the
+    /// core has set its idle word or runs a thread of a lower level.
     fn wake(&mut self, cores: u64);
     /// The thread is put on the core with the answer to the call it
     /// waited in: a badge or a word of bits, or the error the wait
@@ -209,9 +211,11 @@ pub trait Hardware {
         answer: Result<u64, columen_abi::Error>,
     );
     /// Set the core's timer to interrupt it when the time counter
-    /// reaches this count (at once if it already has), or with none
-    /// so that it does not fire. Called on the core itself, before
-    /// it leaves the kernel. The interrupt comes back as
+    /// reaches this count, or with none so that it does not fire.
+    /// Called on the core itself, before it leaves the kernel. For a
+    /// count that has passed, or will have as the core leaves, it is
+    /// set a little later: whatever thread the core leaves for is to
+    /// run before the interrupt (review finding C-B-16). The interrupt comes back as
     /// [`Kernel::expire`].
     fn timer(&mut self, core: u32, at: Option<u64>);
     /// Interrupt each core whose bit is set, so that it sets its
@@ -240,7 +244,7 @@ pub trait Hardware {
 
 /// The hardware of a core that has not started: there is nothing to
 /// tell it.
-struct Never;
+pub(crate) struct Never;
 
 impl Hardware for Never {
     fn interrupt(&mut self, _: u64) {}
@@ -397,12 +401,10 @@ impl<M: Mem> Kernel<M> {
     pub(crate) fn block(&self, core: u32) -> Result<Phys, Fault> {
         let bad = Fault::BadAddress(u64::from(core));
         let config = self.cores.ok_or(bad)?;
-        if core >= u32::from(config.cores) {
-            return Err(bad);
-        }
+        let core = within(u64::from(core), u64::from(config.cores)).ok_or(bad)?;
         config
             .block_words()
-            .checked_mul(u64::from(core))
+            .checked_mul(core)
             .and_then(|words| config.base.word(words))
             .ok_or(bad)
     }
@@ -640,10 +642,8 @@ impl<M: Mem> Kernel<M> {
         let block = self.block(core)?;
         let bad = Fault::BadAddress(u64::from(vector));
         let config = self.cores.ok_or(bad)?;
-        if vector >= config.vectors {
-            return Err(bad);
-        }
-        u64::from(vector)
+        within(u64::from(vector), u64::from(config.vectors))
+            .ok_or(bad)?
             .checked_mul(cb::VECTOR_WORDS)
             .and_then(|n| n.checked_add(config.first_vector()))
             .and_then(|n| block.word(n))
@@ -715,7 +715,8 @@ impl<M: Mem> Kernel<M> {
                     .ok()
                     .flatten()
                     .ok_or(Fault::Corrupt(block))?;
-                if was.group == irq.group || (was.core == irq.core && was.vector == irq.vector) {
+                let vector = was.core == irq.core && was.vector == irq.vector;
+                if was.group == irq.group || (vector && !irq.of_refusals()) {
                     return Ok(true);
                 }
             }
@@ -1046,18 +1047,28 @@ impl<M: Mem> Kernel<M> {
 
     // ---- what a core runs ----
 
-    fn pair(&self, block: Phys, n: u64) -> Result<Option<(u64, u64)>, Fault> {
+    pub(crate) fn pair(&self, block: Phys, n: u64) -> Result<Option<(u64, u64)>, Fault> {
         let bad = Fault::BadAddress(block.raw());
         let at = self.block_word(block, n)?;
         let born = self.block_word(block, n.checked_add(1).ok_or(bad)?)?;
         Ok((at != 0).then_some((at, born)))
     }
 
-    fn set_pair(&mut self, block: Phys, n: u64, to: Option<(u64, u64)>) -> Result<(), Fault> {
+    pub(crate) fn set_pair(
+        &mut self,
+        block: Phys,
+        n: u64,
+        to: Option<(u64, u64)>,
+    ) -> Result<(), Fault> {
         let bad = Fault::BadAddress(block.raw());
         let (at, born) = to.unwrap_or((0, 0));
         self.set_block_word(block, n, at)?;
         self.set_block_word(block, n.checked_add(1).ok_or(bad)?, born)
+    }
+
+    /// The thread of what [`Kernel::run_of`] says, by itself.
+    pub(crate) fn run_thread(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
+        self.pair(block, cb::RUN_THREAD)
     }
 
     pub(crate) fn run_of(&self, block: Phys) -> Result<Option<Run>, Fault> {
@@ -1346,6 +1357,33 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// The core's wait for the others in a call of its thread begins.
+    /// It waits in one call at a time.
+    fn wait_begins(&mut self, block: Phys) -> Result<(), Fault> {
+        if self.block_word(block, cb::WAITS_FROM)? != 0 {
+            return Err(Fault::Corrupt(block));
+        }
+        let from = self.time.saturating_add(1);
+        self.set_block_word(block, cb::WAITS_FROM, from)
+    }
+
+    /// The wait that runs is counted as far as it has come, and goes on
+    /// from here if it does.
+    pub(crate) fn count_wait(&mut self, block: Phys, goes_on: bool) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(block);
+        let from = self.block_word(block, cb::WAITS_FROM)?;
+        let from = from.checked_sub(1).ok_or(corrupt)?;
+        let more = self.time.checked_sub(from).ok_or(corrupt)?;
+        let waited = self.block_word(block, cb::WAITED)?.saturating_add(more);
+        self.set_block_word(block, cb::WAITED, waited)?;
+        let next = if goes_on {
+            self.time.saturating_add(1)
+        } else {
+            0
+        };
+        self.set_block_word(block, cb::WAITS_FROM, next)
+    }
+
     pub(crate) fn has_record(&self, block: Phys) -> Result<bool, Fault> {
         Ok(self.block_word(block, cb::STATE)? != 0 || self.block_word(block, cb::WAITING)? != 0)
     }
@@ -1428,8 +1466,9 @@ impl<M: Mem> Kernel<M> {
         let Some(r) = self.run_of(block)? else {
             return Ok(false);
         };
-        // To the tail of its queue; the head runs, which may be the
-        // same thread.
+        // It gives its turn up: to the tail of its level's queue. The
+        // head runs, which may be the same thread.
+        self.turn = None;
         self.stand_down(core, hw, r)?;
         self.settle(Some(core), hw)?;
         Ok(true)
@@ -1553,6 +1592,23 @@ impl<M: Mem> Kernel<M> {
         })
     }
 
+    /// Where the top table is that a core loaded for what it runs,
+    /// to read from outside; none where it runs nothing.
+    ///
+    /// # Errors
+    /// `BadAddress` if there is no such core, `Corrupt` if the table is
+    /// no longer the one it was.
+    pub fn loaded_root(&self, core: u32) -> Result<Option<Phys>, Fault> {
+        let block = self.block(core)?;
+        let Some(run) = self.run_of(block)? else {
+            return Ok(None);
+        };
+        Header::lookup(&self.mem, self.keys, run.root.0, run.root.1)?
+            .ok_or(Fault::Corrupt(block))?
+            .body_of(&self.mem, ObjectType::PageTable)
+            .map(Some)
+    }
+
     /// The header of thread `i` of those a core's record names, to
     /// read from outside.
     ///
@@ -1588,6 +1644,11 @@ impl<M: Mem> Kernel<M> {
         let run = self.run_of(block)?.ok_or(corrupt)?;
         let space =
             Header::lookup(&self.mem, self.keys, run.space.0, run.space.1)?.ok_or(corrupt)?;
+        self.trapped(space, at, length)
+    }
+
+    /// The same for a program that runs in `space`.
+    pub(crate) fn trapped(&self, space: Header, at: u64, length: u64) -> Result<Trapped, Fault> {
         let Some(page) = space.trap_page(&self.mem)? else {
             return Ok(Trapped::Fault);
         };
@@ -1670,6 +1731,7 @@ impl<M: Mem> Kernel<M> {
         if self.has_record(block)? || self.block_word(block, cb::IDLE)? != 0 {
             return Err(Fault::Corrupt(block).into());
         }
+        self.turn_begins(core, block)?;
         // At entry: a thread that a call already made has stopped
         // makes no call of its own. The core stops running it, which
         // is what it was asked to do (review finding C41-1).
@@ -1774,6 +1836,7 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, cb::STATE, cb::THEN.set(state, then).ok_or(corrupt)?)?;
         self.posted = self.posted.checked_add(1).ok_or(corrupt)?;
         self.set_block_word(block, cb::SERIAL, self.posted)?;
+        self.wait_begins(block)?;
         // What each group whose attachment the call changed is
         // attached to now, before anything of a domain is forgotten:
         // a device that is blocked first brings nothing back.
@@ -1887,6 +1950,7 @@ impl<M: Mem> Kernel<M> {
                 // longer takes what arrives at the vector for the
                 // handler's.
                 if u32::from(irq.core) == core
+                    && !irq.of_refusals()
                     && self.vector_names(core, irq.vector)? == Some((e.object, e.born))
                 {
                     self.set_vector(core, irq.vector, None)?;
@@ -1950,8 +2014,8 @@ impl<M: Mem> Kernel<M> {
 
     /// [`Kernel::serve`], saying the two things apart: whether there
     /// was a record to answer or registers were asked for, and whether
-    /// the core had set its idle word and looked at its queue of ready
-    /// threads again.
+    /// the core looked at its queues of ready threads: it had set its
+    /// idle word, or one of a higher level waited than the one it ran.
     ///
     /// # Errors
     /// As [`Kernel::serve`].
@@ -1969,6 +2033,7 @@ impl<M: Mem> Kernel<M> {
         if idle {
             self.set_block_word(own, cb::IDLE, 0)?;
         }
+        self.turn_begins(core, own)?;
         let any = self.answer(core, hw)?;
         // Another core's call asked for the registers this one has
         // loaded: if it runs no thread they are no thread's in use,
@@ -1988,10 +2053,13 @@ impl<M: Mem> Kernel<M> {
                 }
             }
         }
-        if any || idle || asked {
+        // Or it came because a thread of a higher level than the one
+        // the core runs has joined the core's queue.
+        let higher = self.queues() && !self.has_record(own)? && self.outranked(core, own)?;
+        if any || idle || asked || higher {
             self.settle(Some(core), hw)?;
         }
-        Ok((any || asked, idle))
+        Ok((any || asked, idle || higher))
     }
 
     /// Hand the kernel what its cores run from now on
@@ -2166,9 +2234,11 @@ impl<M: Mem> Kernel<M> {
             _ => return Err(corrupt),
         };
         self.serve(core, hw)?;
+        self.turn_begins(core, block)?;
         if self.block_word(block, cb::WAITING)? != 0 {
             return Ok(Ran::Waiting);
         }
+        self.count_wait(block, false)?;
         // No scan reads this record any more: no party is waited for
         // and no call is writing it.
         for i in 0..self.entries(block)? {
@@ -2200,24 +2270,27 @@ impl<M: Mem> Kernel<M> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 mod tests {
-    use super::CoreMemory;
+    use super::{cb, CoreMemory};
     use crate::check::Keys;
     use crate::kernel::{Boot, DeviceMemory, Kernel};
     use crate::mem::{ArrayMem, Phys};
 
-    /// The cores' blocks lie in no memory that an object is, or can be
-    /// made of: boot refuses a region that overlaps the untyped
-    /// memory, device memory, the root CNode or a header handed over.
-    #[test]
-    fn boot_refuses_blocks_that_overlap_anything() {
-        const BASE: u64 = 0x10_0000;
-        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
-        let devices = [DeviceMemory {
+    const BASE: u64 = 0x10_0000;
+
+    fn at(offset: u64) -> Phys {
+        Phys::new(BASE + offset).unwrap()
+    }
+
+    fn devices() -> [DeviceMemory; 1] {
+        [DeviceMemory {
             header: at(0x88c0),
             base: at(0x10000),
             bits: 14,
-        }];
-        let boot = |cores: u64| Boot {
+        }]
+    }
+
+    fn boot(devices: &[DeviceMemory], cores: u64) -> Boot<'_> {
+        Boot {
             root_header: at(0x8800),
             root_body: at(0x8000),
             root_slot_bits: 4,
@@ -2226,7 +2299,7 @@ mod tests {
             untyped_bits: 15,
             controls: None,
             sched_control: Some(at(0x8880)),
-            devices: &devices,
+            devices,
             cores: Some(CoreMemory {
                 base: at(cores),
                 cores: 2,
@@ -2235,22 +2308,58 @@ mod tests {
             }),
             kernel_half: None,
             irq_control: None,
+            io_ports: None,
             published: None,
             groups: None,
             owned: &[],
             more: &[],
-        };
+        }
+    }
+
+    /// The cores' blocks lie in no memory that an object is, or can be
+    /// made of: boot refuses a region that overlaps the untyped
+    /// memory, device memory, the root CNode or a header handed over.
+    #[test]
+    fn boot_refuses_blocks_that_overlap_anything() {
+        let devices = devices();
         let keys = Keys::new(1, 2);
-        let try_at =
-            |cores: u64| Kernel::boot(ArrayMem::<5000>::new(at(0), 0), keys, boot(cores)).is_ok();
+        let try_at = |cores: u64| {
+            Kernel::boot(ArrayMem::<5000>::new(at(0), 0), keys, boot(&devices, cores)).is_ok()
+        };
         assert!(try_at(0x8900));
         // In the untyped memory, at its end, in the root CNode, on each
         // header, on the last word before the device memory and in it.
         for inside in [0, 0x7ff8, 0x8000, 0x87f8, 0x8800, 0x8840, 0x8880, 0x88c0] {
             assert!(!try_at(inside), "{inside:#x}");
         }
-        let words = boot(0).cores.unwrap().words();
+        let words = boot(&devices, 0).cores.unwrap().words();
         assert!(!try_at(0x10000 - 8 * words + 8));
         assert!(!try_at(0x10000));
+    }
+
+    /// What a core waited in a call is counted once, however often the
+    /// wait is looked at; a wait begins once and ends once, also at the
+    /// count nought; and one that would be longer than what is counted
+    /// with it is no debt but a fault (review finding C-SC-15).
+    #[test]
+    fn a_wait_is_counted_once_however_often_it_is_looked_at() {
+        let devices = devices();
+        let boot = boot(&devices, 0x8900);
+        let mem = ArrayMem::<5000>::new(at(0), 0);
+        let (mut k, _) = Kernel::boot(mem, Keys::new(1, 2), boot).unwrap();
+        let block = k.block(0).unwrap();
+        let waited = |k: &Kernel<_>| k.block_word(block, cb::WAITED).unwrap();
+        assert!(k.count_wait(block, false).is_err());
+        k.wait_begins(block).unwrap();
+        assert!(k.wait_begins(block).is_err());
+        for (now, sum) in [(0, 0), (30, 30), (30, 30), (70, 70)] {
+            k.advance(now);
+            k.count_wait(block, true).unwrap();
+            assert_eq!(waited(&k), sum);
+        }
+        k.advance(75);
+        k.count_wait(block, false).unwrap();
+        assert_eq!(waited(&k), 75);
+        assert!(k.count_wait(block, false).is_err());
     }
 }

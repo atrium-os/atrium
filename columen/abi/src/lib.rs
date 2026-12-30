@@ -100,6 +100,23 @@ pub const FAULT_REPORT: u64 = 1 << 32;
 /// brought holds nobody.
 pub const NOTIFIED: u64 = 1 << 33;
 
+/// The answer of `Device.Refused` (kernel spec §7.5). How many
+/// accesses were refused is its low half.
+pub mod refused {
+    /// Where the number of the function that made the last of them
+    /// begins: 16 bits.
+    pub const FUNCTION_SHIFT: u32 = 32;
+    /// The last of them was a write.
+    pub const WRITE: u64 = 1 << 48;
+    /// An IOMMU lost some of what it had to say: there may have been
+    /// more than are counted, of this group or not.
+    pub const LOST: u64 = 1 << 49;
+    /// The group's IOMMU cannot interrupt, never or not at present
+    /// (it did too often): the handler may not be signalled, and whoever
+    /// wants to know asks from time to time until this is not said.
+    pub const SILENT: u64 = 1 << 50;
+}
+
 /// The message that reports a fault (spec §4.3a): the label is the
 /// [`Fault`], the words are these, and no capability goes with it.
 /// The thread waits as a caller does. Whatever ends the wait, it runs
@@ -216,7 +233,7 @@ impl Trap {
 
 numbered! {
     /// The kinds of object (spec §3.2): twelve made from untyped memory,
-    /// and six control objects that the kernel makes at boot and `Retype`
+    /// and eight control objects that the kernel makes at boot and `Retype`
     /// never does.
     pub enum ObjectType: u8 {
         /// A power-of-two range of physical memory.
@@ -262,6 +279,9 @@ numbered! {
         IrqControl = 37, "IrqControl";
         /// Control object: the right to hand out processor time.
         SchedControl = 38, "SchedControl";
+        /// Control object: the machine's I/O ports, on x86-64 alone. The
+        /// badge of a capability to it is a range of them ([`ports`]).
+        IoPorts = 39, "IoPorts";
     }
 }
 
@@ -348,7 +368,13 @@ numbered! {
         ThreadSetFaultEndpoint = 0x0403, "SetFaultEndpoint";
         /// Set where the thread's budget overruns are sent.
         ThreadSetTimeoutEndpoint = 0x0404, "SetTimeoutEndpoint";
-        /// Set the priority, up to the caller's ceiling.
+        /// Set the thread's level, 0 to 63: on its core a ready thread
+        /// runs before every one of a lower level, and takes the core
+        /// from one at once. No higher than the most of the thread
+        /// named beside it, on whose behalf this is asked
+        /// ([`Error::NoRights`] above that). It holds until the thread
+        /// is given its time anew: the level it begins with comes with
+        /// its SchedContext ([`Method::SchedControlSetPriority`]).
         ThreadSetPriority = 0x0405, "SetPriority";
         /// Give the thread a scheduling context.
         ThreadBindSchedContext = 0x0406, "BindSchedContext";
@@ -369,9 +395,18 @@ numbered! {
         ThreadWriteRegisters = 0x040b, "WriteRegisters";
         /// Set the root CNode the thread's slot addresses start from.
         ThreadSetRoot = 0x040c, "SetRoot";
-        /// Read how many faults the thread has had, and where they
-        /// are reported. The count stops at its largest value and
-        /// stays there. It is a side signal about what the thread
+        /// Read how many faults the thread has had, whether they are
+        /// reported anywhere, who called it, for whom it works and
+        /// whether it has answered: five words. Who called is the badge of the message it took
+        /// last (a call, a `Send` or a fault's report); for whom is
+        /// whom the maker of that message worked for, or the number of
+        /// the maker's own time
+        /// ([`Method::SchedControlSetNumber`]). They are nought from
+        /// when it comes to wait for the next message or is told of
+        /// bits, and stay when it answers and when the caller goes.
+        /// They are no proof against whoever called last: it can ask
+        /// in the name of those it serves. The count stops at its
+        /// largest value and stays there. It is a side signal about what the thread
         /// touched: only the thread's owner and its supervisors
         /// should hold a capability that can read it.
         ThreadReadFaults = 0x040d, "ReadFaults";
@@ -382,11 +417,27 @@ numbered! {
         /// reserve takes it away again.
         ThreadSetReserve = 0x040e, "SetReserve";
 
-        /// Read the time consumed.
+        /// Read the time consumed: how many counts threads have run on
+        /// it, how many are left of its budget, how often none were,
+        /// and how many were run past its budgets that no later
+        /// budget pays for: time that something below the kernel took
+        /// from the processor. Whoever admits threads by their
+        /// budgets adds that to what it takes to be used. The fifth
+        /// word is its place in a pair ([`pair`]): so whoever may read a
+        /// first sees that it has a second, and nothing of which one
+        /// or how much. Read while a thread runs on it on another core, the
+        /// first can be more than a later answer, by up to the
+        /// interrupt that core is in: take no difference below nought.
+        /// Needs the read right.
         SchedContextConsumed = 0x0500, "Consumed";
         /// Run the bound thread on the caller's time.
         SchedContextYieldTo = 0x0501, "YieldTo";
         /// Take the context from the thread it is bound or lent to.
+        /// This, `SchedControl.Configure` and deleting the last
+        /// capability take time back. Revoking a copy of a capability
+        /// to a SchedContext never does: the thread it was bound to by
+        /// that copy keeps it. The second of a pair is bound to no
+        /// thread; what takes a pair is this call on its first.
         SchedContextUnbind = 0x0502, "Unbind";
 
         /// Whether the Reply object holds a caller, as one word: the
@@ -444,6 +495,16 @@ numbered! {
         /// Take an empty page table out of where it is installed.
         PageTableUnmap = 0x0c00, "Unmap";
 
+        /// What the IOMMU refused the device's group since this was
+        /// last asked, and while a handler for it was there to hear
+        /// (kernel spec §7.5): how many accesses in the low half, the
+        /// last one's function above it, and the marks of [`refused`].
+        /// The count begins anew.
+        DeviceRefused = 0x0d00, "Refused";
+        /// The address of the last access that the last answer of
+        /// `Refused` counted.
+        DeviceRefusedAddress = 0x0d01, "RefusedAddress";
+
         /// Bring a core online or take it offline.
         CoreSetOnline = 0x2000, "SetOnline";
         /// Limit how deeply the core may idle.
@@ -487,7 +548,10 @@ numbered! {
         /// the budget in every period and is taken off its core when
         /// the budget ends. A budget of nought takes the time away. A
         /// budget of [`ENDLESS`], with a period of nought, is time
-        /// without an end: the thread is never preempted.
+        /// without an end: the thread is never preempted. In a period
+        /// that runs, what was used stays used: a lower budget holds at
+        /// once, and gives nothing more if that much was used, and a
+        /// higher budget and a new period hold from the next one.
         SchedControlConfigure = 0x2600, "Configure";
         /// The counts of the time counter the kernel has spent on
         /// interrupts on a core since it started, while it held its
@@ -497,6 +561,46 @@ numbered! {
         /// the threads there did not get. Needs the read right and no
         /// more.
         SchedControlInterruptTime = 0x2601, "InterruptTime";
+        /// Set the level and the most that go with a SchedContext: the
+        /// level the thread it is given to has from then on, and the
+        /// highest level that may be set on that thread's authority.
+        /// A thread that has it already has both at once; of a
+        /// SchedContext that is lent that is the caller that lent it
+        /// first, and no server's level changes. A thread without a
+        /// SchedContext of its own has those of its reserve, and
+        /// nought and nought without that.
+        SchedControlSetPriority = 0x2602, "SetPriority";
+        /// Link a SchedContext, the first, to another, the second, or
+        /// end the link. A thread that has the first goes on on the
+        /// second, at that one's level, when the first is used up, and
+        /// is on the first again when it is next ready after a wait
+        /// and there is time in it. The two are lent, given back and
+        /// taken as one, by the first. Both must have time on one
+        /// core, and stay there while they are linked. The link ends
+        /// too when either is deleted or given no time, when the first
+        /// is taken from its thread, and when a first that no thread
+        /// has is configured: whoever is given it next has no second
+        /// until this call is made again.
+        SchedControlSetSecond = 0x2603, "SetSecond";
+        /// Give a SchedContext a number, or nought for none: whoever
+        /// has it as its own time (bound to it and not lent, or its
+        /// reserve) works for that number where it works for nobody
+        /// else, and what it asks of others is asked for that number
+        /// however many servers it goes through. `Thread.ReadFaults`
+        /// says for whom a thread worked. The number is the
+        /// holder's own: the kernel reads nothing in it. It stays
+        /// until it is set again, whatever becomes of the binding.
+        /// The two of a pair have one number: setting either's sets
+        /// both, and the second takes the first's as they are linked.
+        SchedControlSetNumber = 0x2604, "SetNumber";
+
+        /// Read 1, 2 or 4 bytes from I/O ports, all of them in the
+        /// capability's range; the answer is the value. Refused with
+        /// `BadArgument` for a port outside the range and for one of
+        /// those the kernel keeps for itself (kernel spec §7.4).
+        IoPortsRead = 0x2700, "Read";
+        /// Write 1, 2 or 4 bytes to I/O ports, likewise.
+        IoPortsWrite = 0x2701, "Write";
     }
 }
 
@@ -563,9 +667,13 @@ impl Method {
                 ObjectType::IommuControl
             }
             Method::IrqControlIssueHandler => ObjectType::IrqControl,
-            Method::SchedControlConfigure | Method::SchedControlInterruptTime => {
-                ObjectType::SchedControl
-            }
+            Method::SchedControlConfigure
+            | Method::SchedControlInterruptTime
+            | Method::SchedControlSetPriority
+            | Method::SchedControlSetSecond
+            | Method::SchedControlSetNumber => ObjectType::SchedControl,
+            Method::IoPortsRead | Method::IoPortsWrite => ObjectType::IoPorts,
+            Method::DeviceRefused | Method::DeviceRefusedAddress => ObjectType::Device,
         }
     }
 }
@@ -1303,8 +1411,21 @@ impl BatchEntry {
 /// CNode, the rest are entries.
 pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;
 
+/// The place of a SchedContext in a pair
+/// ([`Method::SchedControlSetSecond`]), as
+/// [`Method::SchedContextConsumed`] says it.
+pub mod pair {
+    /// It is in none.
+    pub const NONE: u64 = 0;
+    /// It is the first: the one that is bound and lent.
+    pub const FIRST: u64 = 1;
+    /// It is the second: what the first's thread goes on on.
+    pub const SECOND: u64 = 2;
+}
+
 pub mod arguments;
 pub mod boot;
+pub mod ports;
 pub mod rate;
 
 /// What a test image's kernel and its first program share, and no

@@ -30,3 +30,6 @@ as_conversions = "deny"
 [dependencies]
 columen-abi = { path = "../../abi" }
 columen-rt = { path = "../rt" }
+
+[dev-dependencies]
+columen-small = { path = "../small" }

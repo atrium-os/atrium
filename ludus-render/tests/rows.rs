@@ -121,6 +121,8 @@ impl Rig {
                     finish: false,
                     cut: false,
                     show: false,
+                    depth_only: false,
+                    depth_equal: false,
                 })
                 .unwrap()
         };
@@ -145,7 +147,7 @@ impl Rig {
     /// Shadow pass then scene pass of `draws` (shadow, scene), and what the scene pass left.
     fn frame(&mut self, shadow: &[Draw], scene: &[Draw]) -> (Vec<[f32; 4]>, Vec<u32>) {
         self.device
-            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None, lights: None, far_shadows: [None; 2] })
+            .render(&Pass { pipeline: self.shadow, shadow: self.target, clear: [0.; 4], frame_constants: &[], draws: shadow, show: None, lights: None, far_shadows: [None; 2], depth_prepass: &[] })
             .unwrap();
         self.device
             .render(&Pass {
@@ -157,6 +159,7 @@ impl Rig {
                 show: None,
                 lights: None,
                 far_shadows: [None; 2],
+                depth_prepass: &[],
             })
             .unwrap();
         let ids = self.device.read_visibility().unwrap().iter().map(|v| v[0]).collect();
@@ -280,6 +283,7 @@ fn rows_are_refused_where_they_do_not_fit() {
             show: None,
             lights: None,
             far_shadows: [None; 2],
+            depth_prepass: &[],
         })
     };
     let draw = |pipeline, rows| Draw {

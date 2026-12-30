@@ -7,18 +7,71 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
-name = "columen-core"
+name = "columen-blake3"
+version = "0.0.1"
+
+[[package]]
+name = "columen-devices"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-log",
+ "columen-rt",
+ "columen-small",
+ "columen-supervisor",
 ]
 
 [[package]]
-name = "columen-hal"
+name = "columen-disk"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
- "columen-core",
+ "columen-devices",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
+name = "columen-elf"
+version = "0.0.1"
+
+[[package]]
+name = "columen-files"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
+
+[[package]]
+name = "columen-loader"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-elf",
+ "columen-memory",
+ "columen-place",
+ "columen-rt",
+ "columen-sha256",
+ "columen-small",
+]
+
+[[package]]
+name = "columen-loads"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
+
+[[package]]
+name = "columen-log"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -27,6 +80,7 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-rt",
+ "columen-small",
 ]
 
 [[package]]
@@ -42,8 +96,14 @@ name = "columen-probe"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-devices",
+ "columen-disk",
+ "columen-files",
+ "columen-log",
  "columen-memory",
  "columen-rt",
+ "columen-scheduler",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -51,10 +111,18 @@ name = "columen-root-task"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
- "columen-hal",
+ "columen-devices",
+ "columen-elf",
+ "columen-loader",
+ "columen-loads",
+ "columen-log",
  "columen-memory",
  "columen-place",
  "columen-rt",
+ "columen-scheduler",
+ "columen-sha256",
+ "columen-small",
+ "columen-supervisor",
 ]
 
 [[package]]
@@ -63,3 +131,57 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
 ]
+
+[[package]]
+name = "columen-scheduler"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+ "columen-small",
+]
+
+[[package]]
+name = "columen-sha256"
+version = "0.0.1"
+
+[[package]]
+name = "columen-small"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-rt",
+]
+
+[[package]]
+name = "columen-supervisor"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-loader",
+ "columen-memory",
+ "columen-place",
+ "columen-rt",
+ "columen-scheduler",
+ "columen-sha256",
+ "columen-small",
+]
+
+[[package]]
+name = "columen-tessera"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-blake3",
+ "columen-disk",
+ "columen-files",
+ "columen-log",
+ "columen-rt",
+ "columen-sha256",
+ "columen-supervisor",
+ "tessera-decode",
+]
+
+[[package]]
+name = "tessera-decode"
+version = "0.1.0"

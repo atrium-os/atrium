@@ -342,7 +342,7 @@ fn post_notices(notices: Vec<(String, String)>) {
     if notices.is_empty() {
         return;
     }
-    let sock = std::env::var_os("PRAECO_SOCKET").map_or_else(|| "/var/run/atrium/praecod.sock".into(), std::path::PathBuf::from);
+    let sock = praeco::client::socket();
     std::thread::spawn(move || {
         for (title, body) in notices {
             match praeco::client::post(&sock, praeco::proto::urgency::NORMAL, &title, &body) {
@@ -1101,17 +1101,30 @@ extern "C" fn on_terminate(sig: libc::c_int) {
     unsafe { libc::_exit(128 + sig) };
 }
 
+/// The listening socket for `path`: the one portcullisd bound for this session
+/// (session.d `[[sockets]]`), else one of our own (run by hand). 0666, so that
+/// the bar, the dock and the apps, each with its own uid, can connect:
+/// reaching the socket is the authority, since Portcullis mounts its folder
+/// only into jails that hold the capability.
+fn serve_at(path: &std::path::Path) -> io::Result<(std::os::unix::net::UnixListener, atrium_listen::Origin)> {
+    let (l, origin) = atrium_listen::listener(path)?;
+    if origin == atrium_listen::Origin::Bound {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    }
+    Ok((l, origin))
+}
+
 fn serve_forum_ctl(
     path: &str,
     core: &Core,
     cfg_watcher: &Mutex<config::ForumConfigWatcher>,
     wake_pipe: Option<&WakePipe>,
 ) -> io::Result<()> {
-    use std::os::unix::net::UnixListener;
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
+    let (listener, origin) = serve_at(std::path::Path::new(path))?;
     // Remember what we just bound, then arrange to remove it on the way out.
-    if let Ok(c) = std::ffi::CString::new(path) {
+    // A socket handed over is its binder's to remove.
+    if let (atrium_listen::Origin::Bound, Ok(c)) = (origin, std::ffi::CString::new(path)) {
         if let Ok(md) = std::fs::metadata(path) {
             use std::os::unix::fs::MetadataExt;
             let _ = CTL_SOCKET.set((c, md.dev() as u64, md.ino() as u64));
@@ -1124,19 +1137,13 @@ fn serve_forum_ctl(
             libc::signal(sig, on_terminate as libc::sighandler_t);
         }
     }
-    // 0666 so the chrome apps (each its own per-app uid) can connect to this
-    // socket served by forum-wm (yet another uid). Reachability is the gate: the
-    // TCB only mounts /atrium/sockets/forum-ctl/ into a jail holding the
-    // `forum-control` cap, so an app without it can't see this socket at all —
-    // same pattern as frescod's / portcullisd's sockets. Without it a uid-50001
-    // chrome app gets EACCES on forum-wm's uid-50000 socket.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
-    }
     eprintln!("forum-wm: serving forum-ctl on {path}");
+    let mut registry = forum_wm::peers::RegistryCache::new(portcullis_peer::DEFAULT_REGISTRY);
     for stream in listener.incoming() {
         let mut s = match stream { Ok(s) => s, Err(_) => continue };
+        if anothers(&mut registry, &s) {
+            continue;
+        }
         if let Some(uid) = peer_uid(&s) {
             eprintln!("forum-wm: forum-ctl: chrome connected (uid {uid})");
         }
@@ -1194,21 +1201,19 @@ fn serve_forum_ctl(
 /// jail holding `display-settings`). Each request has 5 s to arrive, so a stuck
 /// client cannot hold the core.
 fn spawn_settings_server(core: Core, wake_pipe: Option<Arc<WakePipe>>) {
-    use std::os::unix::net::UnixListener;
     let path = forum_ctl::display_settings_socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
+    let listener = match serve_at(&path) {
+        Ok((l, _)) => l,
         Err(e) => return eprintln!("forum-wm: settings: cannot bind {}: {e}", path.display()),
     };
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
-    }
     eprintln!("forum-wm: serving settings on {}", path.display());
     std::thread::spawn(move || {
+        let mut registry = forum_wm::peers::RegistryCache::new(portcullis_peer::DEFAULT_REGISTRY);
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            if anothers(&mut registry, &s) {
+                continue;
+            }
             let limit = Some(std::time::Duration::from_secs(5));
             let _ = s.set_read_timeout(limit);
             let _ = s.set_write_timeout(limit);
@@ -1244,17 +1249,11 @@ fn spawn_settings_server(core: Core, wake_pipe: Option<Arc<WakePipe>>) {
 /// named by the launch registry, so the picture can only go to the app that
 /// asked. One request per connection; the connection waits for the answer.
 fn spawn_capture_server() {
-    use std::os::unix::net::UnixListener;
     let path = forum_ctl::capture_socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
+    let listener = match serve_at(&path) {
+        Ok((l, _)) => l,
         Err(e) => return eprintln!("forum-wm: capture: cannot bind {}: {e}", path.display()),
     };
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
-    }
     eprintln!("forum-wm: serving capture requests on {}", path.display());
     let registry_path = std::env::var("FORUM_CAPTURE_APP_REGISTRY")
         .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
@@ -1264,6 +1263,9 @@ fn spawn_capture_server() {
         let mut registry = forum_wm::peers::RegistryCache::new(registry_path.clone());
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            if anothers(&mut registry, &s) {
+                continue;
+            }
             // Admission here, before any thread: the caller must be a
             // launched app instance with no ask open, and only so many
             // asks are served at once.
@@ -1393,17 +1395,11 @@ fn serve_capture(mut s: std::os::unix::net::UnixStream, caller: &forum_wm::captu
 }
 
 fn spawn_status_server() {
-    use std::os::unix::net::UnixListener;
     let path = forum_ctl::status_socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
+    let listener = match serve_at(&path) {
+        Ok((l, _)) => l,
         Err(e) => return eprintln!("forum-wm: status items: cannot bind {}: {e}", path.display()),
     };
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
-    }
     eprintln!("forum-wm: serving status items on {}", path.display());
     let any = std::env::var("FORUM_STATUS_ANY").as_deref() == Ok("1");
     std::thread::spawn(move || {
@@ -1414,6 +1410,9 @@ fn spawn_status_server() {
         let slots = forum_wm::peers::Slots::default();
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
+            if anothers(&mut registry, &s) {
+                continue;
+            }
             // Named here, before any thread: an app the registry doesn't
             // know is refused at once, and only so many items are served.
             let uid = peer_uid(&s);
@@ -1473,6 +1472,20 @@ fn serve_status(mut s: std::os::unix::net::UnixStream, conn: u64, app_id: String
         }
     }
     forum_wm::status::closed(conn);
+}
+
+/// Whether `s` comes from a program of somebody else than this forum-wm's
+/// person ([`forum_wm::peers::anothers`]). Logged once for each uid: a
+/// hand-over starts a new forum-wm, so that is once for each too.
+fn anothers(registry: &mut forum_wm::peers::RegistryCache, s: &std::os::unix::net::UnixStream) -> bool {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let Some(uid) = peer_uid(s).filter(|&uid| forum_wm::peers::anothers(registry.get(), me, uid)) else { return false };
+    static TOLD: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+    if TOLD.lock().unwrap_or_else(|p| p.into_inner()).insert(uid) {
+        eprintln!("forum-wm: uid {uid} runs for somebody who isn't at the machine: its connections are closed");
+    }
+    true
 }
 
 /// The connecting peer's uid (getpeereid over the UDS) — for the log line only;

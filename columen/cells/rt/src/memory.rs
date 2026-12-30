@@ -6,7 +6,7 @@
 //! call; what is remembered here is only which capabilities there are
 //! to ask with.
 
-use crate::cap::{Cap, Frame, Kernel, Kind, PageTable, Ticket, Untyped};
+use crate::cap::{Cap, DmaDomain, Frame, Kernel, Kind, PageTable, Ticket, Untyped};
 use crate::record::{Given, Record};
 use crate::slots::Slots;
 use crate::{again, ipc, retype_tries, Error, Gate};
@@ -37,6 +37,30 @@ impl Untypeds {
 }
 
 impl<const N: usize> Untypeds<N> {
+    /// None yet.
+    #[must_use]
+    pub const fn none() -> Untypeds<N> {
+        Untypeds {
+            blocks: [(SlotAddr::root(0), 0); N],
+            count: 0,
+        }
+    }
+
+    /// One more, of `2^bits` bytes. `false`, and nothing changes, if
+    /// there are `N` already.
+    pub fn add(&mut self, block: Cap<Untyped>, bits: u8) -> bool {
+        let Some(place) = self.blocks.get_mut(self.count) else {
+            return false;
+        };
+        *place = (block.slot(), bits);
+        self.count = self.count.saturating_add(1);
+        // Smallest first, as they are looked through.
+        if let Some(blocks) = self.blocks.get_mut(..self.count) {
+            blocks.sort_unstable_by_key(|(_, bits)| *bits);
+        }
+        true
+    }
+
     /// Every block the kernel handed the root task. Nothing if there
     /// is none, or more than `N`: none is left out
     /// unsaid.
@@ -55,10 +79,7 @@ impl<const N: usize> Untypeds<N> {
     }
 
     fn sorted(blocks: impl Iterator<Item = Option<(SlotAddr, u8)>>) -> Option<Untypeds<N>> {
-        let mut all = Untypeds {
-            blocks: [(SlotAddr::root(0), 0); N],
-            count: 0,
-        };
+        let mut all = Untypeds::none();
         for block in blocks {
             *all.blocks.get_mut(all.count)? = block?;
             all.count = all.count.saturating_add(1);
@@ -83,10 +104,7 @@ impl<const N: usize> Untypeds<N> {
             .iter()
             .position(|(_, size)| *size >= bits)?
             .saturating_add(1);
-        let mut rest = Untypeds {
-            blocks: [(SlotAddr::root(0), 0); N],
-            count: 0,
-        };
+        let mut rest = Untypeds::none();
         for (to, from) in rest.blocks.iter_mut().zip(blocks.get(kept..)?) {
             *to = *from;
             rest.count = rest.count.saturating_add(1);
@@ -184,23 +202,101 @@ pub fn frame_bits(at: u64, left: u64, most: u8) -> u8 {
 const STANDS_FOR: [(u8, u32); 4] = [(1, 64), (2, 39), (3, 30), (4, 21)];
 const _: () = assert!(columen_abi::MAX_TABLE_LEVELS == 4 && columen_abi::MAX_FRAME_BITS == 21);
 
-/// An address space that is mapped into.
-pub struct Space {
-    space: Cap<crate::cap::Space>,
+/// What frames are mapped in through tables: an address space, or a domain
+/// of a device's.
+pub trait Tables: Copy {
+    /// Map a frame there.
+    ///
+    /// # Errors
+    /// The kernel's.
+    fn frame<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        frame: Cap<Frame>,
+        address: u64,
+        access: Access,
+        run: Option<Ticket>,
+    ) -> Result<(), Error>;
+
+    /// Install a table there.
+    ///
+    /// # Errors
+    /// The kernel's.
+    fn table<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        table: Cap<PageTable>,
+        address: u64,
+        level: u8,
+    ) -> Result<(), Error>;
+}
+
+impl Tables for Cap<crate::cap::Space> {
+    fn frame<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        frame: Cap<Frame>,
+        address: u64,
+        access: Access,
+        run: Option<Ticket>,
+    ) -> Result<(), Error> {
+        frame.map(k, self, address, access, run)
+    }
+
+    fn table<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        table: Cap<PageTable>,
+        address: u64,
+        level: u8,
+    ) -> Result<(), Error> {
+        self.map_table(k, table, address, level)
+    }
+}
+
+impl Tables for Cap<DmaDomain> {
+    fn frame<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        frame: Cap<Frame>,
+        address: u64,
+        access: Access,
+        run: Option<Ticket>,
+    ) -> Result<(), Error> {
+        if run.is_some() {
+            return Err(Error::Kernel(columen_abi::Error::BadArgument));
+        }
+        frame.map_for_device(k, self, address, access)
+    }
+
+    fn table<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        table: Cap<PageTable>,
+        address: u64,
+        level: u8,
+    ) -> Result<(), Error> {
+        self.map_table(k, table, address, level)
+    }
+}
+
+/// An address space, or a device's domain, that is mapped into.
+pub struct Space<T = Cap<crate::cap::Space>> {
+    space: T,
     /// A table made and not needed: for the next that is.
     spare: Option<Cap<PageTable>>,
 }
 
-impl Space {
+impl<T: Tables> Space<T> {
     /// The address space, with whatever is mapped in it.
     #[must_use]
-    pub const fn new(space: Cap<crate::cap::Space>) -> Space {
+    pub const fn new(space: T) -> Space<T> {
         Space { space, spare: None }
     }
 
     /// The capability to it.
     #[must_use]
-    pub const fn cap(&self) -> Cap<crate::cap::Space> {
+    pub const fn cap(&self) -> T {
         self.space
     }
 
@@ -228,7 +324,7 @@ impl Space {
         let mapped = || {
             again(
                 BUSY_TRIES,
-                || frame.map(k, space, address, access, run),
+                || space.frame(k, frame, address, access, run),
                 || ipc::yield_now(k),
             )
         };
@@ -244,7 +340,7 @@ impl Space {
             let from = u64::MAX.checked_shl(bits).unwrap_or(0) & address;
             let installed = again(
                 BUSY_TRIES,
-                || space.map_table(k, table, from, level),
+                || space.table(k, table, from, level),
                 || ipc::yield_now(k),
             );
             match installed {

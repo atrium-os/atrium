@@ -456,7 +456,7 @@ fn dispatch(
             (r, Vec::new())
         }
 
-        Request::JailSnapshot => (handle_jail_snapshot(state), Vec::new()),
+        Request::JailSnapshot => (handle_jail_snapshot(state, dry_run), Vec::new()),
 
         Request::SetGameModeRctl(req) => (
             handle_set_gamemode_rctl(req, conn_fd, policy, dry_run, state, leases),
@@ -2173,6 +2173,28 @@ fn handle_create_with_exec(
         })?),
         _ => None,
     };
+    /* ★ Same FreeBSD kernel rule (`chroot_refuse_vdir_fds`: EPERM) for any
+     * directory descriptor passed in `stdio.extra` (e.g. a persistent shader
+     * cache dirfd on fd 4): hold a socketpair per directory slot, close the
+     * child's inherited copy before `jail_create_and_attach`, and hand the
+     * directory over once the child is inside the jail. */
+    let mut extra_dir_passes: Vec<(usize, std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)> =
+        Vec::new();
+    if let Some(CallerFds { extra, .. }) = &stdio {
+        for (idx, f) in extra.iter().enumerate() {
+            if ffi::is_dir(f) {
+                let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(|e| {
+                    if let Some(f) = &req.fuse { ffi::unmount_force_quiet(&f.mountpoint); }
+                    JaildError::Syscall {
+                        name: "socketpair",
+                        errno: e.raw_os_error().unwrap_or(-1),
+                        msg: format!("{e}"),
+                    }
+                })?;
+                extra_dir_passes.push((idx, ours, theirs));
+            }
+        }
+    }
 
     let pdf = match ffi::pdfork() {
         Ok(p) => p,
@@ -2208,8 +2230,25 @@ fn handle_create_with_exec(
                 ffi::child_exit(105);
             }
             // The caller's extras at 3, 4, ... (copied high first, so none
-            // is clobbered on the way).
-            let raw: Vec<i32> = extra.iter().map(|f| f.as_raw_fd()).collect();
+            // is clobbered on the way). Directory descriptors are replaced
+            // with their post-attach socketpair ends and closed before
+            // jail_create_and_attach so FreeBSD's chroot_refuse_vdir_fds does
+            // not reject the attach with EPERM.
+            let mut raw: Vec<i32> = Vec::with_capacity(extra.len());
+            for (idx, f) in extra.iter().enumerate() {
+                if let Some((_, ours, theirs)) = extra_dir_passes.iter().find(|(i, _, _)| *i == idx) {
+                    raw.push(theirs.as_raw_fd());
+                    // SAFETY: child's inherited copies of the directory and the
+                    // parent's socket end; the parent keeps its own.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        libc::close(f.as_raw_fd());
+                        libc::close(ours.as_raw_fd());
+                    }
+                } else {
+                    raw.push(f.as_raw_fd());
+                }
+            }
             if let Err(e) = ffi::install_child_fds(&raw) {
                 eprintln!("jaild-child[{}]: install caller descriptors: {e}", req.name);
                 ffi::child_exit(105);
@@ -2310,6 +2349,25 @@ fn handle_create_with_exec(
                 ffi::child_exit(105);
             }
         }
+        for (idx, _, _) in &extra_dir_passes {
+            let slot = 3 + *idx as i32;
+            let got = ffi::recv_one_fd(slot).and_then(|d| {
+                // SAFETY: dup2 onto `slot` (the socketpair end, no longer
+                // needed); dup2 atomically replaces it and clears FD_CLOEXEC.
+                #[allow(unsafe_code)]
+                let r = unsafe { libc::dup2(d, slot) };
+                if d != slot {
+                    // SAFETY: `d` is a freshly received fd no longer needed after `dup2`.
+                    #[allow(unsafe_code)]
+                    unsafe { libc::close(d) };
+                }
+                if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+            });
+            if let Err(e) = got {
+                eprintln!("jaild-child: extra directory fd {slot}: {e}");
+                ffi::child_exit(105);
+            }
+        }
         if let Err(e) = ffi::drop_privileges_groups(exec.uid, exec.gid, &exec.groups) {
             eprintln!("jaild-child: drop_privileges({}, {}): {e}",
                 exec.uid, exec.gid);
@@ -2349,6 +2407,17 @@ fn handle_create_with_exec(
     }
 
     /* ====== parent ====== */
+    /* Deliver any directory descriptors in `stdio.extra` over their post-attach
+     * socketpairs before dropping `stdio` (matches `dir_pass` below). */
+    if let Some(CallerFds { extra, .. }) = &stdio {
+        use std::os::unix::io::AsRawFd;
+        for (idx, ours, _) in &extra_dir_passes {
+            if let Err(e) = ffi::send_one_fd(ours.as_raw_fd(), extra[*idx].as_raw_fd()) {
+                warn!("jaild: {}: handing over extra directory fd {}: {e}", req.name, 3 + *idx);
+            }
+        }
+    }
+    drop(extra_dir_passes);
     /* The child holds the caller's stdio now; jaild's copies must go, or the
      * broker's end would never see EOF when the worker exits. */
     drop(stdio);
@@ -3113,16 +3182,28 @@ fn reload_baseline_anchor(jail_name: &str, state: &PersistentState, dry_run: boo
     }
 }
 
-fn handle_jail_snapshot(state: &PersistentState) -> Response {
+fn handle_jail_snapshot(state: &PersistentState, dry_run: bool) -> Response {
     let jails = state
         .jails
         .iter()
-        .map(|j| JailSnapshotEntry {
-            jail_name: j.name.clone(),
-            jail_gen: j.jail_gen,
-            uid: j.uid,
-            class: j.class.clone(),
-            is_build: j.is_build,
+        .map(|j| {
+            // Exec'd (persist=0) jails are recorded with sentinel jid 0 because
+            // jail_set(2) runs in the pdfork child; resolve the live kernel jid
+            // by name so ServiceSnapshot / InstanceSnapshot consumers see live
+            // jids (> 0) and fail closed (0) for exited jails.
+            let live_jid = if !dry_run && j.jid <= 0 {
+                ffi::jail_id_by_name(&j.name).unwrap_or(0)
+            } else {
+                j.jid
+            };
+            JailSnapshotEntry {
+                jail_name: j.name.clone(),
+                jid: live_jid,
+                jail_gen: j.jail_gen,
+                uid: j.uid,
+                class: j.class.clone(),
+                is_build: j.is_build,
+            }
         })
         .collect();
     Response::JailSnapshot { jails }

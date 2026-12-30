@@ -12,7 +12,7 @@ mod program {
     use columen_abi::FOREVER;
     use columen_memory::calls::READY;
     use columen_memory::{Account, Chunk, Manager, MOST_ACCOUNTS, MOST_CHUNKS};
-    use columen_rt::arch::x86_64::stop;
+    use columen_rt::arch::own::stop;
     use columen_rt::cap::{Cap, Kernel};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message};
@@ -57,7 +57,7 @@ mod program {
             CHUNKS.take(Chunk::EMPTY)?,
             ACCOUNTS.take(Account::EMPTY)?,
         );
-        let (mut manager, nobody, beyond) = begun.ok()?;
+        let (mut manager, beyond) = begun.ok()?;
         let ready = Message {
             label: READY,
             words: &[u64::from(manager.state().all), beyond],
@@ -68,7 +68,7 @@ mod program {
         // on. The way stays, because its faults go there; the manager
         // itself is not told of it.
         ipc::call(&k, Cap::at(parent), &ready, FOREVER).ok()?;
-        manager.serve(&nobody);
+        manager.serve();
         None
     }
 }

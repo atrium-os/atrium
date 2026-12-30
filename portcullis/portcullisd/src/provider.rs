@@ -129,18 +129,18 @@ mod tests {
     #[test]
     fn a_services_doors_go_only_to_its_account_in_its_own_jail() {
         let gpu = "aqueduct-gpu";
-        let is_12 = |name: &str| (name == "atrium-aqueduct-gpu").then_some(12);
-        assert_eq!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(12), is_12), Ok(()));
+        let is_12 = |name: &str| (name == "atrium-gpu-broker").then_some(12);
+        assert_eq!(doors_subscriber(gpu, "_gpu-broker", None, Some(12), is_12), Ok(()));
         // The account outside the service's jail: on the host, or elsewhere.
-        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(0), is_12).is_err(), "the host was served");
-        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(13), is_12).is_err(), "another jail was served");
-        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, None, is_12).is_err(), "an unread jail was served");
+        assert!(doors_subscriber(gpu, "_gpu-broker", None, Some(0), is_12).is_err(), "the host was served");
+        assert!(doors_subscriber(gpu, "_gpu-broker", None, Some(13), is_12).is_err(), "another jail was served");
+        assert!(doors_subscriber(gpu, "_gpu-broker", None, None, is_12).is_err(), "an unread jail was served");
         // Root, in the jail or out of it, and an app.
         assert!(doors_subscriber(gpu, "root", None, Some(12), is_12).is_err());
         assert!(doors_subscriber(gpu, "_aqueduct-gpu-app", None, Some(12), is_12).is_err());
-        assert!(doors_subscriber(gpu, "_aqueduct-gpu", Some("org.example.app"), Some(12), is_12).is_err());
+        assert!(doors_subscriber(gpu, "_gpu-broker", Some("org.example.app"), Some(12), is_12).is_err());
         // No such jail of jaild's, and a service without doors.
-        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(12), |_| None).is_err());
+        assert!(doors_subscriber(gpu, "_gpu-broker", None, Some(12), |_| None).is_err());
         assert!(doors_subscriber("fresco", "_frescod", None, Some(12), is_12).is_err());
     }
 

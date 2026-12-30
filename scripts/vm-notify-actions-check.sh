@@ -52,8 +52,11 @@ if [ "${BUILD:-1}" = 1 ]; then
   done
 fi
 
-echo "== deploy the portcullis stack"
-sh "$ROOT/scripts/deploy-portcullis.sh" 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -2
+# DEPLOY=0: the guest has this tree's stack from an earlier run (the binaries' hashes are compared below).
+if [ "${DEPLOY:-1}" = 1 ]; then
+  echo "== deploy the portcullis stack"
+  sh "$ROOT/scripts/deploy-portcullis.sh" 2>&1 | grep -v -e '^warning' -e '^ *|' -e '^ \+= ' | tail -2
+fi
 PT="$ROOT/portcullis/target/$T/release"
 for b in portcullisd portcullis opifex; do
   h=$(sha256sum "$PT/$b" | cut -d' ' -f1); gh=$(g "sha256 -q /usr/local/bin/$b 2>/dev/null" | tr -d '\r')
@@ -126,6 +129,10 @@ g "cd $S && env RUST_LOG=${RUST_LOG:-warn} FRESCOD_SPLIT=1 FRESCOD_RENDERER=comp
     FRESCOD_INPUT_SOCK=$S/inject.sock daemon -f -o $S/frescod.log $W/frescod </dev/null"
 i=0; while [ $i -lt 60 ] && ! g "test -S $FSOCK && test -S $ACT"; do sleep 2; i=$((i+1)); done
 sleep 20
+# The shelf draws only for the person at the machine, and here nobody signs in: root is put on the seat.
+SEAT=/atrium/sockets/ostiarius/active-session
+g "mkdir -p \$(dirname $SEAT); test -s $SEAT || { echo root > $SEAT; touch $S/seat-is-ours; }"
+trap 'g "test -e $S/seat-is-ours && rm -f $SEAT $S/seat-is-ours"' EXIT
 g "pgrep -x frescod >/dev/null" || die "frescod is not running: $(g "tail -3 $S/frescod.log")"
 g "chmod 666 $FSOCK $ACT; cd $S && env FRESCO_WM_SOCKET=/atrium/sockets/fresco-wm/fresco-wm.sock FORUM_CTL_SOCKET=/atrium/sockets/forum-ctl/forum-ctl.sock daemon -f -o $S/wm.log $W/forum-wm </dev/null"
 g "mkdir -p /var/run/atrium; chown ${PU} /atrium/sockets/notify; cd $S && env PRAECO_SOCKET=$NSOCK PRAECO_SUBSCRIBERS=$SU PRAECO_FRESCOD_ACTIVATION=$ACT \

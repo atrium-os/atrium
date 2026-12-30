@@ -226,6 +226,12 @@ fn parse_args() -> Result<Args> {
                            (AQUEDUCT_GPU_WORKER_DEVICE=minted)");
         }
         std::env::set_var("ATRIUM_GPU_DEVICE_FD", "3");
+        // Jailed workers must never fall back to /tmp or any path-based cache,
+        // and accept their cache dirfd exclusively at fd 4 from portcullisd.
+        aqueduct_gpu_host::broker::disable_rdna4_isa_cache_path_fallback();
+        #[cfg(unix)]
+        adopt_worker_cache_dirfd();
+        std::env::remove_var("ATRIUM_RDNA4_ISA_CACHE_FD");
         transport = Transport::Stdin;
         backend = BackendKind::Rdna4Direct;
     } else if worker_named("aqueduct-gpu-worker") {
@@ -249,9 +255,12 @@ fn parse_args() -> Result<Args> {
                     iter.next().ok_or_else(|| anyhow!("--socket needs an argument"))?
                 ));
             }
-            // The broker's own setting, read by `worker_device`.
+            // The broker's own settings, read by `worker_device` / `shader_cache_dir`.
             "--worker-device" => {
                 iter.next().ok_or_else(|| anyhow!("--worker-device needs an argument"))?;
+            }
+            "--shader-cache-dir" => {
+                iter.next().ok_or_else(|| anyhow!("--shader-cache-dir needs an argument"))?;
             }
             "--transport" => {
                 let v = iter.next().ok_or_else(|| anyhow!("--transport needs an argument"))?;
@@ -434,6 +443,51 @@ fn is_device(fd: std::os::fd::RawFd) -> bool {
         .is_some_and(|m| m.file_type().is_char_device())
 }
 
+/// Adopt the broker-supplied persistent shader cache `dirfd` at fd 4
+/// before Capsicum entry, failing closed to memory-only on missing or invalid fds.
+#[cfg(unix)]
+fn adopt_worker_cache_dirfd() {
+    use std::os::fd::FromRawFd;
+    const WORKER_CACHE_FD: std::os::fd::RawFd = 4;
+    static CALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` safely probes whether fd 4 is open without modifying it.
+    if unsafe { libc::fstat(WORKER_CACHE_FD, st.as_mut_ptr()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EBADF) {
+            log::info!(
+                "{DIRECT_WORKER}: no shader cache dirfd at fd {WORKER_CACHE_FD}; running memory-only"
+            );
+        } else {
+            log::warn!(
+                "{DIRECT_WORKER}: shader cache fd {WORKER_CACHE_FD} probe failed ({err}); running memory-only"
+            );
+        }
+        return;
+    }
+
+    // SAFETY: One-shot single-threaded `DIRECT_WORKER` startup call in `parse_args()`
+    // before `share::settle()` or any Rust object owns any fd >= 3 (`env_logger::init()`
+    // opens 0 fds and `is_device(3)` drops its cloned fd before returning). `fstat`
+    // confirmed fd 4 is open and distinct from stdio (0..=2) and the GPU device (3),
+    // so this `OwnedFd` is the unique owner of inherited fd 4.
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(WORKER_CACHE_FD) };
+    match aqueduct_gpu_host::broker::adopt_rdna4_isa_cache_owned_dirfd(owned) {
+        Ok(()) => log::info!(
+            "{DIRECT_WORKER}: adopted persistent shader cache dirfd at fd {WORKER_CACHE_FD}"
+        ),
+        Err(e) => {
+            log::warn!(
+                "{DIRECT_WORKER}: ignoring invalid shader cache fd {WORKER_CACHE_FD} ({e}); running memory-only"
+            );
+        }
+    }
+}
+
 fn worker_named(name: &str) -> bool {
     std::env::args().next().map(|a| {
         std::path::Path::new(&a).file_name().map(|f| f == name).unwrap_or(false)
@@ -449,6 +503,7 @@ fn worker_args() -> Vec<String> {
         if a == "--transport" { it.next(); continue; }
         if a == "--socket" { it.next(); continue; }
         if a == "--worker-device" { it.next(); continue; }
+        if a == "--shader-cache-dir" { it.next(); continue; }
         out.push(a);
     }
     out.push("--transport".into());
@@ -467,6 +522,24 @@ fn worker_device() -> Option<String> {
         }
     }
     None
+}
+
+/// `--shader-cache-dir PATH`: broker-side persistent shader cache root directory.
+/// Defaults to [`aqueduct_gpu_host::broker::DEFAULT_SHADER_CACHE_DIR`]; an empty
+/// string disables persistent disk caching.
+fn shader_cache_dir() -> Option<PathBuf> {
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--shader-cache-dir" {
+            return it
+                .next()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        }
+    }
+    Some(PathBuf::from(
+        aqueduct_gpu_host::broker::DEFAULT_SHADER_CACHE_DIR,
+    ))
 }
 
 /// Build the [`Tier2Registry`] from a base [`LoaderConfig::production`]
@@ -703,10 +776,12 @@ fn main() -> Result<()> {
     }
 
     let args = parse_args()?;
-    // The broker builds no backend and parses no client data.
     if args.transport == Transport::Broker {
-        let launch = aqueduct_gpu_host::broker::WorkerLaunch::from_settings(worker_args(), worker_device())?;
-        return aqueduct_gpu_host::broker::run(&args.socket, launch);
+        anyhow::bail!(
+            "aqueduct-gpu-host --transport broker has been retired in Stage 2a; \
+             run the standalone atrium-gpu-brokerd daemon instead (docs/spec/gpu-brokerd.md). \
+             Use --transport stdin for per-app Road 2 workers."
+        );
     }
     log::info!(
         "aqueduct-gpu-host starting (backend: {:?}, tier2: {})",
@@ -757,7 +832,7 @@ fn main() -> Result<()> {
     }
 
     if args.transport == Transport::Stdin {
-        return serve_stdin(backend, registry, args.spirv_opt_binary);
+        return serve_stdin(args.backend, backend, registry, args.spirv_opt_binary);
     }
 
     // Every session gets a backend of its own: clients number their ids
@@ -799,6 +874,7 @@ fn main() -> Result<()> {
 
 /// Worker mode: one session on fd 0, which must be the client's socket.
 fn serve_stdin(
+    backend_kind: BackendKind,
     backend: Arc<dyn Backend>,
     registry: Option<Arc<Tier2Registry>>,
     spirv_opt: Option<PathBuf>,
@@ -817,6 +893,9 @@ fn serve_stdin(
     match sess.run() {
         Ok(()) => log::info!("worker: session ended cleanly"),
         Err(e) => log::warn!("worker: session ended with error: {e}"),
+    }
+    if backend_kind == BackendKind::Rdna4Direct {
+        aqueduct_gpu_host::broker::log_rdna4_isa_cache_delta(true);
     }
     Ok(())
 }

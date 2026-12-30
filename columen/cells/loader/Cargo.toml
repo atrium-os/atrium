@@ -1,0 +1,42 @@
+[package]
+name = "columen-loader"
+description = "The loader: reads a program file, looks it up in a list, and starts it as a new cell."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+
+[dependencies]
+columen-abi = { path = "../../abi" }
+columen-elf = { path = "../../elf" }
+columen-memory = { path = "../memory" }
+columen-place = { path = "../place" }
+columen-rt = { path = "../rt" }
+columen-sha256 = { path = "../sha256" }
+
+[build-dependencies]
+columen-sha256 = { path = "../sha256" }
+
+[dev-dependencies]
+columen-small = { path = "../small" }

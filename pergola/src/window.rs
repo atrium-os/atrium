@@ -826,6 +826,8 @@ impl Window {
                     l.bounds = on;
                     app.set_marks(marks_of(l));
                 }
+                // For a game, which this app never said it is.
+                Ask::Value { .. } | Ask::Follow(_) => {}
             }
         }
     }

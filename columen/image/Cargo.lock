@@ -16,6 +16,7 @@ version = "0.0.1"
 name = "columen-arch-x86_64"
 version = "0.0.1"
 dependencies = [
+ "columen-abi",
  "columen-hal",
 ]
 
@@ -27,11 +28,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-elf"
+version = "0.0.1"
+
+[[package]]
 name = "columen-hal"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-core",
+ "columen-elf",
 ]
 
 [[package]]

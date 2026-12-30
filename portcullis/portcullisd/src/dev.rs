@@ -27,14 +27,17 @@
 //! `/workspaces/<A>` A's `work`. In a folder the workspace can write, every
 //! open is `O_RESOLVE_BENEATH` that folder, so a link out of it is refused.
 //! Base libraries keep their paths in the bundle; the rest go to
-//! `/usr/lib`, where the app's loader looks. Anything else a build needs
-//! (data files, plugins it `dlopen`s) it ships in its entry for now.
+//! `/usr/lib`, where the app's loader looks. The project's `assets/` goes
+//! in as `cargo atrium bundle` takes it: plain files, no links, the same
+//! names and limits (`portcullis_toml::assets`).
 
 use std::fs;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+use portcullis_toml::assets;
 
 use crate::workspace;
 
@@ -80,14 +83,15 @@ pub fn dev_id(owner: &str, ws: &str, id: &str) -> String {
 }
 
 /// Open `rel` beneath the directory `dir` (no `..`, no absolute path, no
-/// link that leaves it).
+/// link that leaves it). Never waits: a named pipe the workspace put there
+/// opens at once, and is then no file.
 fn open_beneath(dir: &OwnedFd, rel: &str, flags: i32) -> Result<OwnedFd, String> {
     if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|c| c == "..") || rel.contains('\0') {
         return Err(format!("{rel:?}: not a path inside the project"));
     }
     let c = std::ffi::CString::new(rel).map_err(|_| "a NUL".to_string())?;
     // SAFETY: a valid directory descriptor and a NUL-terminated path.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags | libc::O_RESOLVE_BENEATH | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags | libc::O_NONBLOCK | libc::O_RESOLVE_BENEATH | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(format!("{rel}: {}", std::io::Error::last_os_error()));
     }
@@ -144,6 +148,93 @@ pub struct Prepared {
     entries:      Vec<(String, Vec<u8>)>,
     /// Their libraries and the loader: (path in the bundle, bytes).
     libs:         Vec<(PathBuf, Vec<u8>)>,
+    /// The files under `assets/`: (path in the bundle, bytes).
+    assets:       Vec<(String, Vec<u8>)>,
+}
+
+/// The most names read from one folder.
+const NAMES_MAX: usize = 65536;
+
+/// The names in the folder `fd`, sorted; `None` if it is no folder.
+fn names_in(fd: &OwnedFd, what: &str) -> Result<Option<Vec<String>>, String> {
+    let failed = || format!("{what}: {}", std::io::Error::last_os_error());
+    // SAFETY: `d` is a dup of ours alone, and `dp` owns it once fdopendir
+    // has taken it; if it doesn't, we close it. The loop has no early
+    // return, so closedir is reached on every path and frees `dp` once.
+    // An entry readdir returns is valid until the next readdir on `dp`,
+    // and its name, a NUL-terminated string, is copied before that. errno
+    // is this thread's.
+    unsafe {
+        let d = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
+        if d < 0 {
+            return Err(failed());
+        }
+        let dp = libc::fdopendir(d);
+        if dp.is_null() {
+            libc::close(d);
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        let read = loop {
+            *libc::__error() = 0;
+            let e = libc::readdir(dp);
+            if e.is_null() {
+                break if *libc::__error() == 0 { Ok(()) } else { Err(failed()) };
+            }
+            if out.len() == NAMES_MAX {
+                break Err(format!("{what}: more than {NAMES_MAX} names"));
+            }
+            out.push(std::ffi::CStr::from_ptr((*e).d_name.as_ptr()).to_string_lossy().into_owned());
+        };
+        libc::closedir(dp);
+        read?;
+        out.sort();
+        Ok(Some(out))
+    }
+}
+
+/// The files under the project's `assets/`, as `cargo atrium bundle` takes
+/// them: (path in the bundle, bytes). None without the folder. The
+/// workspace may change it meanwhile, so each thing is opened once and
+/// judged by its descriptor.
+fn asset_files(proj: &OwnedFd) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let (mut dirs, mut total) = (0usize, 0u64);
+    let mut stack = Vec::new();
+    if names_in(proj, "the project")?.is_some_and(|names| names.iter().any(|n| n == "assets")) {
+        stack.push(("assets".to_string(), open_beneath(proj, "assets", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)?));
+    }
+    while let Some((rel, dir)) = stack.pop() {
+        dirs += 1;
+        for name in names_in(&dir, &rel)?.ok_or_else(|| format!("{rel} is not a folder"))? {
+            if name.starts_with('.') { continue }
+            let at = format!("{rel}/{name}");
+            if !assets::valid_part(&name) {
+                return Err(format!("{at}: only A-Z a-z 0-9 . _ - in asset names"));
+            }
+            let fd = open_beneath(&dir, &name, libc::O_RDONLY | libc::O_NOFOLLOW).map_err(|e| format!("{rel}/{e} (links aren't bundled)"))?;
+            let f = fs::File::from(fd);
+            let m = f.metadata().map_err(|e| format!("{at}: {e}"))?;
+            if m.is_dir() {
+                if dirs + stack.len() == assets::MAX_DIRS {
+                    return Err(format!("more than {} folders in assets/", assets::MAX_DIRS));
+                }
+                stack.push((at, OwnedFd::from(f)));
+                continue;
+            }
+            if out.len() == assets::MAX_FILES {
+                return Err(format!("more than {} files in assets/", assets::MAX_FILES));
+            }
+            if m.is_file() && m.len() > assets::MAX_BYTES - total {
+                return Err(format!("assets/ holds more than {} MB", assets::MAX_BYTES >> 20));
+            }
+            let bytes = read_file(OwnedFd::from(f), &at, assets::MAX_BYTES - total)?;
+            total += bytes.len() as u64;
+            out.push((at, bytes));
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 pub fn prepare(owner: &str, ws: &str, project: &str) -> Result<Prepared, String> {
@@ -209,6 +300,7 @@ pub fn prepare(owner: &str, ws: &str, project: &str) -> Result<Prepared, String>
         }
         entries.push((entry, bytes));
     }
+    let assets = asset_files(&proj)?;
     let dev = dev_id(owner, ws, &id);
     // The installed manifest: the same, under the dev id.
     let mut v: toml::Value = text.parse().map_err(|e| format!("atrium.toml: {e}"))?;
@@ -216,7 +308,7 @@ pub fn prepare(owner: &str, ws: &str, project: &str) -> Result<Prepared, String>
         .insert("id".into(), toml::Value::String(dev.clone()));
     let manifest = toml::to_string(&v).map_err(|e| e.to_string())?;
     portcullis_toml::Manifest::from_str(&manifest).map_err(|e| format!("the dev manifest: {e}"))?;
-    Ok(Prepared { id: dev, manifest, entries, libs })
+    Ok(Prepared { id: dev, manifest, entries, libs, assets })
 }
 
 /// Install a prepared bundle (replacing the last Run's), signed by the dev
@@ -225,12 +317,23 @@ pub fn install(p: &Prepared) -> Result<PathBuf, String> {
     let key = dev_key()?;
     let tree = Path::new(APPS_DIR).join(&p.id);
     let tmp = Path::new(APPS_DIR).join(format!(".{}.new", p.id));
+    // Root writes here by path, which is safe because nobody else can put
+    // anything, a link least of all, on it: APPS_DIR is root's alone to
+    // write, and everything under `tmp` is made below.
     let _ = fs::remove_dir_all(&tmp);
     let e = |e: std::io::Error| e.to_string();
     fs::create_dir_all(&tmp).map_err(e)?;
     fs::write(tmp.join("atrium.toml"), &p.manifest).map_err(e)?;
     let sig = portcullis_sig::sign(p.manifest.as_bytes(), &key).map_err(|e| format!("sign: {e:?}"))?;
     fs::write(tmp.join("atrium.toml.sig"), sig).map_err(e)?;
+    for (at, bytes) in &p.assets {
+        let to = tmp.join(at);
+        if let Some(d) = to.parent() {
+            fs::create_dir_all(d).map_err(e)?;
+        }
+        fs::write(&to, bytes).map_err(e)?;
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o444)).map_err(e)?;
+    }
     for (entry, bytes) in &p.entries {
         let ep = tmp.join(entry);
         if let Some(d) = ep.parent() {
@@ -388,7 +491,7 @@ fn open_in_view(view: &[workspace::ViewMount], path: &str) -> Result<Option<(Own
     }
     let r = std::ffi::CString::new(rel).map_err(|_| "a NUL".to_string())?;
     // SAFETY: a valid directory descriptor and a NUL-terminated path.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), r.as_ptr(), libc::O_RDONLY | libc::O_RESOLVE_BENEATH | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), r.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_RESOLVE_BENEATH | libc::O_CLOEXEC) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
         return match err.raw_os_error() {
@@ -411,40 +514,17 @@ fn dir_of(p: &str) -> &str {
     }
 }
 
-/// The loader and the entry's `DT_NEEDED` closure, found as the workspace's
-/// loader would, read now: (path in the bundle, bytes). `entry_in_jail` is
-/// where the entry is in the workspace, for `$ORIGIN`. Parsed, never run.
 /// The file names in folder `dir` of the view matching `pat`.
 fn matching_in_view(view: &[workspace::ViewMount], dir: &str, pat: &str) -> Result<Vec<String>, String> {
     let Some((fd, _)) = open_in_view(view, dir)? else { return Ok(Vec::new()) };
-    // SAFETY: fdopendir takes a descriptor of ours (a dup), closedir frees it.
-    unsafe {
-        let d = libc::dup(fd.as_raw_fd());
-        if d < 0 {
-            return Err(format!("{dir}: {}", std::io::Error::last_os_error()));
-        }
-        let dp = libc::fdopendir(d);
-        if dp.is_null() {
-            libc::close(d);
-            return Ok(Vec::new()); // not a folder
-        }
-        let mut out = Vec::new();
-        loop {
-            let e = libc::readdir(dp);
-            if e.is_null() {
-                break;
-            }
-            let name = std::ffi::CStr::from_ptr((*e).d_name.as_ptr()).to_string_lossy().into_owned();
-            if portcullis_toml::schema::glob_match(pat, &name) {
-                out.push(name);
-            }
-        }
-        libc::closedir(dp);
-        out.sort();
-        Ok(out)
-    }
+    let mut names = names_in(&fd, dir)?.unwrap_or_default();
+    names.retain(|name| portcullis_toml::schema::glob_match(pat, name));
+    Ok(names)
 }
 
+/// The loader and the entry's `DT_NEEDED` closure, found as the workspace's
+/// loader would, read now: (path in the bundle, bytes). `entry_in_jail` is
+/// where the entry is in the workspace, for `$ORIGIN`. Parsed, never run.
 fn closure(entry: &[u8], entry_in_jail: &str, view: &[workspace::ViewMount], extra: &[String]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let first = elf_dynamic(entry, Path::new("the entry"))?;
     if first.needed.is_empty() && extra.is_empty() {
@@ -623,4 +703,82 @@ fn elf_dynamic(b: &[u8], what: &Path) -> Result<Dynamic, String> {
         rpath:   rpath_off.map(string).transpose()?,
         runpath: runpath_off.map(string).transpose()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("portcullisd-dev-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(d.join("assets/level/assets")).unwrap();
+            fs::write(d.join("assets/level/scene.ludus"), b"scene").unwrap();
+            fs::write(d.join("assets/level/assets/00ff"), b"blob").unwrap();
+            Self(d)
+        }
+
+        fn files(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+            asset_files(&OwnedFd::from(fs::File::open(&self.0).unwrap()))
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_run_takes_the_projects_assets_and_not_its_dot_files() {
+        let p = Project::new("take");
+        fs::create_dir(p.0.join("assets/.level.new")).unwrap();
+        fs::write(p.0.join("assets/.level.new/scene.ludus"), b"half").unwrap();
+        assert_eq!(p.files().unwrap(), [("assets/level/assets/00ff".to_string(), b"blob".to_vec()), ("assets/level/scene.ludus".to_string(), b"scene".to_vec())]);
+        fs::remove_dir_all(p.0.join("assets")).unwrap();
+        assert_eq!(p.files().unwrap(), []);
+    }
+
+    #[test]
+    fn a_link_a_pipe_or_an_odd_name_refuses_the_run() {
+        let p = Project::new("refuse");
+        let odd = p.0.join("assets/level/odd");
+        // Inside the project or out of it, a link is no asset.
+        for to in ["/etc/passwd", "scene.ludus"] {
+            symlink(to, &odd).unwrap();
+            assert!(p.files().unwrap_err().contains("links aren't bundled"));
+            fs::remove_file(&odd).unwrap();
+        }
+        let c = std::ffi::CString::new(odd.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(p.files().unwrap_err().contains("is not a file"));
+        fs::remove_file(&odd).unwrap();
+        fs::write(p.0.join("assets/a b"), b"").unwrap();
+        assert!(p.files().unwrap_err().contains("asset names"));
+        fs::rename(p.0.join("assets"), p.0.join("elsewhere")).unwrap();
+        symlink("elsewhere", p.0.join("assets")).unwrap();
+        assert!(p.files().is_err());
+    }
+
+    #[test]
+    fn assets_past_the_limits_refuse_the_run() {
+        let p = Project::new("limits");
+        let big = fs::File::create(p.0.join("assets/big")).unwrap();
+        big.set_len(assets::MAX_BYTES).unwrap();
+        assert!(p.files().unwrap_err().contains("more than 256 MB"));
+        drop(big);
+        fs::remove_file(p.0.join("assets/big")).unwrap();
+        // assets, level and level/assets are three.
+        for i in 3..assets::MAX_DIRS {
+            fs::create_dir(p.0.join(format!("assets/d{i}"))).unwrap();
+        }
+        assert_eq!(p.files().unwrap().len(), 2);
+        fs::create_dir(p.0.join("assets/one-more")).unwrap();
+        assert!(p.files().unwrap_err().contains("folders"));
+    }
 }

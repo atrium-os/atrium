@@ -50,6 +50,11 @@ pub mod op {
     /// `scene` is refused on a plain [`REQUEST`]: it is nothing without
     /// its channel.
     pub const REQUEST_SCENE: u16 = 0x1f;
+    /// [`REQUEST_SCENE`], with the scene right below the window instead of
+    /// above it: the game draws its menus and text over its own scene, and
+    /// leaves the rest of its window transparent (limen.md §5.1). No other
+    /// role can be asked for so.
+    pub const REQUEST_SCENE_UNDER: u16 = 0x1e;
     // child or system provider
     pub const PROVIDE: u16 = 0x10;
     pub const READY: u16 = 0x11;

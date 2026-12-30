@@ -237,6 +237,7 @@ impl Session {
             if let Err(e) = self.dispatch(m) {
                 log::warn!("dispatch error: {e}");
             }
+            crate::broker::log_rdna4_isa_cache_delta(false);
         }
     }
 

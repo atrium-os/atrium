@@ -1,0 +1,24 @@
+[package]
+name = "columen-loads-laminar"
+description = "The loads Columen's scheduling is compared by, as processes of a FreeBSD guest whose scheduler is Laminar (docs/spec/columen-scheduler.md §17). For a test guest alone."
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# On its own: the cells' workspace is not to have it, nor a crate from
+# outside.
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+columen-loads = { path = "../../columen/cells/loads" }
+columen-rt = { path = "../../columen/cells/rt" }
+libc = "0.2"

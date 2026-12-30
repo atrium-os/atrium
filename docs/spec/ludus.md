@@ -305,9 +305,14 @@ on a fence, hand a completed image to the compositor.
 
 - **Vulkan backend first.** It runs today on the R9700 through the Atrium ICD, and on any
   Linux or macOS development host, on the remote viewer, and on other GPUs later.
-- **Direct backend later, on evidence.** The worker could speak Aqueduct GPU operations to
-  the broker without the ICD between. Build it only when a measurement on the same
-  workload shows the Vulkan layer costing frame time or memory that matters.
+- **Direct backend next, as the primary one on Atrium.** The worker sends typed GPU
+  operations to a separate executor jail that holds the GPU, with no Vulkan between. The
+  reason is the architecture, not speed: it must match the reference and be no measurably
+  slower. The plan and its bars are in
+  [native-graphics-compute-stack.md](../design/native-graphics-compute-stack.md) (§6 Step
+  1.3, §8 D1 and D8). The Vulkan backend then stays for development hosts and the software
+  test gates. (This replaces the earlier rule, "only when Vulkan costs frame time or
+  memory that matters".)
 
 What layer 2 needs from the GPU stack, in the order it needs it: indexed draws with depth,
 sampled textures, storage buffers in vertex and fragment stages, indirect draws, compute,
@@ -394,8 +399,11 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 | M4 | A first small playable game on the R9700 through our driver | Frame-time percentiles from at least three runs; Game Mode on; no GPU handle in the game jail |
 | M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
 | M5.1 | Renderer breadth (§9.14): the glTF metallic-roughness material model, point and spot lights, shadows beyond the fitted map's distance | Each against the reference within the published tolerance; frame time on the iGPU beside M4's |
-| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls | One fixture each; the yard's figure places its feet on the ramp |
-| M6 | An editor hosted in Artifex | Separate proposal |
+| M5.2 | Characters, second pass (§9.14): morph targets, inverse kinematics, ragdolls (design §9.43) | One fixture each; the yard's figure places its feet on the ramp |
+| M6 | A level editor hosted in Artifex (§9.34, D15 to D18), in seven steps | A level made in it from pieces modelled in Blender is played, changed while it plays, saved, and cooks to the same bytes; each step has its own check (§9.34) |
+| M7 | A small complete game (§9.47): Lamplighter, a walking figure on a made level, with sound, a clock and a goal | A test plays it from its first lantern to its gate with the player's own buttons; its level opens in the editor; it runs in its jail on a guest |
+| M8 | Around the play (§9.49): a title page, a pause, volume and keys of the player's choosing, for any game | Tests drive the menu with keys, a pad and a mouse; choices are kept; in a guest Lamplighter is begun, paused and ended from its menu |
+| M9 | More of Lamplighter: text and menus over the scene (§9.50), then levels one after another, changed while the game runs (§9.51) | In a guest the title page and the pause stand over the scene at its full size; a play goes from one level to the next in one window, without a black frame or a click |
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
@@ -1596,9 +1604,9 @@ starts them. Nothing here is ruled out except where it says so.
 | Full material model: metallic, roughness, normal maps, occlusion, emission, alpha modes (§4.2) | **M5.1** | Next after M5: real game art needs it before anything else here |
 | Point and spot lights, with range and cone (§4.2) | **M5.1** | With the material model: clustered lights, per §5.2 |
 | Shadows past the shadow distance (cascades, or a second coarser map) | **M5.1** | A level that needs shadows beyond the fitted map's 20 m |
-| Morph targets | **M5.2** | A game with faces; a cooked blob of position deltas and a weights record beside the pose |
-| Inverse kinematics | **M5.2** | Runtime only, on M5's poses; foot placement first |
-| Ragdolls | **M5.2** | rapier's joints driving M5's pose records |
+| Morph targets | **M5.2** | Built: §9.44 |
+| Inverse kinematics | **M5.2** | Built: §9.45 |
+| Ragdolls | **M5.2** | Built: §9.46 |
 | Per-instance culling and level of detail on the GPU | The scene kernel, §5.5 stage 1 (D8) | A scene where drawing every row of a batch costs measured frame time |
 | Skinning in one compute pass for both passes | A follow-up to M5's skins | A timing in which skinning twice (scene and shadow) shows |
 | Animation sampled in the worker (clip, time, weights on the wire) | A follow-up to M5's animation (D9) | A game near a hundred animated characters, where pose bytes a frame matter |
@@ -1860,7 +1868,7 @@ is the pose of §9.17, the joints that moved.
   under a node scaled unevenly is refused because keys cannot hold that.
   Cubic-spline channels are sampled 60 times a second into straight
   runs, and the report says so. A channel that moves a node that is no
-  joint of a cooked skin, or morph weights, is left out and named.
+  joint of a cooked skin is left out and named (weights: §9.44).
 - **Playing** (`ludus::anim`). `Clips::load` reads a level's clips
   through a function the game gives it, and takes a clip only if its
   bytes hash to its name and it was cooked for a skin of that size. An
@@ -2943,15 +2951,15 @@ backend or the iGPU.
 
 - **Three maps of the sun** (D14). The first is the map of §9.12,
   fitted to what the eye sees within the shadow distance (20 m). While
-  a map fades out short of everything placed, the renderer fits one
+  a map fades out short of something the eye sees, the renderer fits one
   more the same way to what the eye sees three times, then ten times
   that far (`FAR_MAPS`): to 60 m and to 200 m. A level small enough for
   one map has one, as before, and `set_shadow_distance(None)` still
   puts everything in one.
 - **Departure from D14's "one 4096 atlas of 2048 squares":** each map is
   a depth target of its own, of the renderer's shadow side, for the
-  reason §9.27 gives; the two further ones are made when first needed
-  and sampled at set 0 bindings 8 and 9 (`Pass::far_shadows`). Each is
+  reason §9.27 gives; the two further ones are made ahead of their
+  first use (§9.33) and sampled at set 0 bindings 8 and 9 (`Pass::far_shadows`). Each is
   drawn again only when its draws change, and its window moves by whole
   texels, as the first's.
 - **The hand-over.** Over the last tenth of a map's reach (its fade,
@@ -3063,8 +3071,8 @@ Not yet run: it needs the iGPU.
   the driver side's own boot showed fail without that fix and pass with
   it, three times each way), blend, rows and skin 2 of 2 each. The lit
   big play at 1920x1080 with 500 crates: lights 2, shadowed 1, 473
-  frames, frame median 42.5 ms (draw 29.9, show 13.1; p10 40.0, p90
-  45.2); by the worker's own parts, the scene pass 23.5 ms and a shadow
+  frames, frame median 40.0 ms (95th percentile 42.5, with draw 29.9
+  and show 13.1; 99th 45.2); by the worker's own parts, the scene pass 23.5 ms and a shadow
   pass 0.97 ms (p90 1.6), 1,027 passes in 473 frames, so a little over
   two a frame and about 2 ms a frame for all shadows; copy 2.2 ms, read
   0.9 ms. One run, so not yet a measurement: step 7's closing boots
@@ -3090,18 +3098,27 @@ the big play at 1920x1080 with 500 crates, the waver, the fountain and
 the toon ball, frames read back as shown and the worker timing its
 parts (`LUDUS_READBACK_COMPARE=2`). Every boot passed every check (13
 on the host; 61, 57 or 56 in the guest by what was on). Times in
-milliseconds, medians of about 470 frames a play; evidence
+milliseconds, of about 470 frames a play; evidence
 `~/atrium-vm/evidence/ludus-2026-12-27/igpu-43` to `igpu-48`, each with
 its command and, from igpu-46 on, the host's load every ten seconds.
 
-| Boot | Yard | Frame (p10, p90) | Draw | Show | Scene pass | Shadow pass, passes | Counts |
+| Boot | Yard | Frame, median (95th, 99th) | Draw, 95th | Show, 95th | Scene pass | Shadow pass, passes | Counts |
 |---|---|---|---|---|---|---|---|
-| igpu-43 | lit | 42.5 (40.0, 45.2) | 29.9 | 13.1 | 23.5 | 0.97, 1,027 | yes |
-| igpu-44 | lit | 42.5 (40.1, 52.2) | 29.8 | 13.3 | 23.5 | 0.97, 1,023 | yes |
-| igpu-45 | lit | 44.0 (42.0, 53.2) | 31.5 | 12.8 | 24.8 | 1.10, 1,023 | no |
-| igpu-46 | unlit | 34.2 (32.3, 37.2) | 21.9 | 12.7 | 15.9 | 1.61, 547 | yes |
-| igpu-47 | unlit | 34.1 (32.2, 35.4) | 22.1 | 12.5 | 16.0 | 1.63, 558 | yes |
-| igpu-48 | unlit | 34.0 (32.3, 35.8) | 21.7 | 12.8 | 16.0 | 1.61, 557 | yes |
+| igpu-43 | lit | 40.0 (42.5, 45.2) | 29.9 | 13.1 | 23.5 | 0.97, 1,027 | yes |
+| igpu-44 | lit | 40.1 (42.5, 52.2) | 29.8 | 13.3 | 23.5 | 0.97, 1,023 | yes |
+| igpu-45 | lit | 42.0 (44.0, 53.2) | 31.5 | 12.8 | 24.8 | 1.10, 1,023 | no |
+| igpu-46 | unlit | 32.3 (34.2, 37.2) | 21.9 | 12.7 | 15.9 | 1.61, 547 | yes |
+| igpu-47 | unlit | 32.2 (34.1, 35.4) | 22.1 | 12.5 | 16.0 | 1.63, 558 | yes |
+| igpu-48 | unlit | 32.3 (34.0, 35.8) | 21.7 | 12.8 | 16.0 | 1.61, 557 | yes |
+
+**Corrected on 28 December 2026.** Until then this section and §9.31
+gave the 95th percentile of a frame, of its drawing and of its showing as
+their medians, and the median and 99th as the 10th and 90th: the play's
+`frame-us`, `draw-us` and `show-us` lines are count, median, 95th, 99th,
+longest, and were read as the worker's own lines are, 10th, median, 90th.
+Both sides of each comparison here were read alike, so the differences
+stand within about a millisecond; the comparison with M5's 24.9 ms, a true
+median, was 2 ms too unkind. The scene and shadow passes were read right.
 
 - **igpu-45 is not counted, by a rule set after it ran.** Its result
   is in the table in full, for a reader who would rule otherwise.
@@ -3118,7 +3135,7 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   1.1 to 1.8 during the big plays, where only the guest itself was
   above 20% of a processor).
 - **What the lights cost.** The lamp and the spot that casts shadows
-  add about 8 to 8.5 ms a frame at 1080p: the difference between the
+  add about 7.8 ms a frame at 1080p: the difference between the
   medians of two lit runs and of three unlit ones. Roughly 7.5 ms of
   it is in the scene pass, which reads the clusters and the spot's map
   for every pixel, and the rest in the spot's shadow pass, about one
@@ -3132,13 +3149,14 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   it is estimated at about 5 ms or less from one pass's time here, and
   the measurement is owed (§9.28); it needs a level with all three
   maps active.
-- **Beside M5.** M5 closed at 24.9 ms for this play unlit. It is 34.1
+- **Beside M5.** M5 closed at 24.9 ms for this play unlit. It is 32.3
   now: the finish every material became in step 2 is most of it (32 ms
   measured then), and the wider light block and the sun's further maps
   the rest. A cheaper finish shader is the first thing owed after
   M5.1; the scene pass, 16 ms unlit and 23.5 lit, is where the time
   is.
-- **Showing a frame** costs 12.5 to 13.3 ms in every run, lit or not:
+- **Showing a frame** costs about 11.4 ms in every run (13 at the 95th
+  percentile), lit or not:
   2.2 ms to copy, 0.9 to read, 5.2 to write to the compositor and 4.9
   waiting for its answer. That is M5's shared-surface work, not M5.1's.
 - **Still owed from §9.22's list:** M4's play at 1080p three times;
@@ -3149,6 +3167,1228 @@ its command and, from igpu-46 on, the host's load every ten seconds.
   address-range limit: they say nothing about isolation, and since
   those add work when the GPU changes hands, the times may be slightly
   higher on today's driver. They were not rerun on it.
+
+### 9.31 After M5.1: a cheaper scene pass
+
+M5.1 left the scene pass at 16 ms unlit and 23.5 ms lit at 1080p on the
+iGPU (§9.30). What is cut, in the order done; each cut leaves the
+picture as it was, which the reference tests hold it to.
+
+- **A finish reads only the textures it names.** The stage for a
+  finish with any texture read all of base colour, measures, occlusion
+  and glow at the level each asked for, and a texture the finish does
+  not name is the one white texel: three reads, three sizes and three
+  logarithms a pixel for the yard's ground, which names a base colour
+  alone and covers most of the screen. The finish's numbers now say
+  which it names (the block's fourth row), and the stage reads no
+  other; white times anything is the same number, so not a pixel
+  changes. Finishes alike in everything but which textures they name
+  no longer share their sixty-four bytes. llvmpipe: M1 27 of 27, M2 22
+  of 22. Not yet timed on the iGPU.
+- **A probe, to find where the time goes.** The iGPU has no profiler:
+  a boot can time a pass and nothing finer (the driver side's word).
+  So a renderer told to probe (`Renderer::probe`, `PROBES`) draws runs
+  of twenty frames, each run with one of eight sets of fragment
+  stages, and keeps every scene pass's time: the whole stage; without
+  the sun's shadow maps; without the lights; without the spots' shadow
+  maps; with plain diffuse in place of a finish's formula; without a
+  finish's textures; without the encoding of the shown colour; and
+  with nothing but one colour written. The differences from the whole
+  are what each part costs. The formula is worked for the sun, the sky
+  and every light, so its figure is read beside the lights'.
+  - *The game pays nothing for it.* A part is left out when the stage
+    is compiled (`LEFT_OUT` in `scene.frag`), not by a branch: the
+    whole arm is the shipping stages themselves, all 27 of them byte
+    for byte what they were before there was a probe, so there is no
+    overhead to measure. The others are made by `PROBE=1
+    shaders/build.sh` alone, into `shaders/probe/1` to `7`; any other
+    build removes them, and a worker told to probe without them ends.
+  - *One still view.* The first scene drawn once the probe begins (the
+    151st in a worker) is the one drawn from then on, whatever the game
+    sends, so every arm shades the same pixels.
+  - *Settling is measured.* The worker prints all twenty times of every
+    run (`probe-run N ARM us ...`), and `scripts/ludus-probe-report.py`
+    finds from which frame on a run is typically within 3% of its
+    settled time, and leaves out what comes before.
+  - *No arm is favoured by when it runs.* Every other round of the
+    eight goes backwards (`probe_arm`), so a machine that warms through
+    the play adds alike to all; the report reads whole pairs of rounds
+    only, refuses fewer than four rounds, and prints the whole stage's
+    time round by round.
+  - *What it does not time.* A still scene uploads nothing after its
+    first frame; the figures are the scene pass's alone.
+  - *Only a gate's switch starts it.* `LUDUS_SCENE_PROBE=1` (with the
+    big play and `LUDUS_READBACK_COMPARE=2`) puts the stages and the
+    big play's extent, as `scene-probe`, in the worker's bundle, and
+    the play lasts 1,800 steps in place of 600. Only a worker of that
+    extent probes, so the gate's other plays are as ever. The M1 check
+    holds that no other script writes that file. A probing play's
+    pictures are wrong on purpose.
+  - The test
+    `a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does`
+    holds the whole arm's frames to the usual frame bit for bit, before
+    and after every other arm (two rounds, there and back), each other arm to changing at least 500
+    pixels of a scene that has that part, and the view to standing
+    still while the scene it is given moves.
+- **What the probe found** (igpu-49, 2026-12-27, `ff54b00a`, 13 host and
+  57 guest checks; the lit yard at 1080p, eight runs of each part, the
+  runs of a part within 0.15 ms of each other, no settling; module
+  58d04f00, which is not main's driver). The scene pass, 22.8 ms:
+
+  | Left out | Costs |
+  |---|---|
+  | the lights (a lamp and a spot) | 8.5 ms |
+  | of that, the spot's shadow map | 3.0 ms |
+  | everything but one colour written | 17.1 ms, so 5.7 ms remain |
+  | the finish's formula, for every light, the sun and the sky | 3.7 ms |
+  | the sun's shadow maps | 1.5 ms |
+  | the encoding of the shown colour | 1.5 ms |
+  | a finish's textures | 0.9 ms |
+
+- **A light that sends nothing is passed over first.** A pixel outside
+  a spot's cone, or turned from a light, still looked the spot's shadow
+  map up and worked the whole formula, to add zero. It is now asked
+  first whether anything arrives, then whether the surface faces it, and
+  last whether something hides it. The cells' table is read as packed
+  bytes, its first texel the count and three numbers, so a cell of up to
+  three lights is one read where it was two. Each light is added
+  straight into the pixel's sum.
+- **A frame that is only shown keeps one target of three.** The pass
+  cleared and wrote the colour (16 bytes a pixel), the visibility (8)
+  and the shown colour (4), and a shown frame reads one of them: the
+  shown colour, or the colour where a show pass follows for something
+  blended. The other two are now neither cleared, written nor stored
+  (`Kept` in `vulkan.rs`: two more render passes that differ in what
+  they load and store alone, and pipelines with the other targets
+  masked, each made when first drawn with). And where a show pass
+  follows, the scene's stages leave the encoding to it (the fourth
+  number of the frame's `forward`). A check still keeps all three.
+  `every_kind_of_surface_is_shown_as_a_check_draws_it` holds each kind
+  of surface to the frame a check draws, within a rounding step.
+  Masking targets unlike each other is Vulkan's `independentBlend`,
+  which the renderer now asks for; the validation layer found that its
+  blended pipelines had needed it all along. A device without it keeps
+  all three targets (our CPU backend does not name it, so its shown
+  frames are drawn as before). The show pass is refused if its set names
+  a target such a pass does not keep. A game's own stage has no part in
+  leaving the encoding out: its block does not hold the number.
+- Registers a pixel on the iGPU after both: a finish with textures 112
+  (126 before), without 100 (124), a plain surface 84 (108); fewer
+  registers let it shade more pixels at once.
+- **Timed on the iGPU** (27 December 2026, `bcabfc8e`, all three cuts;
+  the play, module, host and command of §9.30; evidence `igpu-50` to
+  `igpu-54`). Every boot passed every check, and in igpu-50 all 36
+  reference tests ran on the iGPU, the first time cuts two and three
+  drew there. Milliseconds, of about 475 frames a play:
+
+  | Boot | Yard | Frame, median (95th, 99th) | Draw, 95th | Show, 95th | Scene pass | Shadow pass, passes |
+  |---|---|---|---|---|---|---|
+  | igpu-50 | lit | 33.9 (36.2, 45.3) | 23.5 | 12.9 | 17.0 | 1.03, 1,036 |
+  | igpu-51 | lit | 33.0 (34.7, 36.3) | 22.4 | 12.7 | 16.2 | 0.97, 1,030 |
+  | igpu-52 | lit | 33.0 (34.7, 37.3) | 22.5 | 12.8 | 16.2 | 0.96, 1,045 |
+  | igpu-53 | unlit | 28.4 (30.2, 32.4) | 18.0 | 12.6 | 12.1 | 1.63, 552 |
+  | igpu-54 | unlit | 28.4 (30.6, 34.6) | 18.0 | 12.7 | 12.1 | 1.63, 553 |
+
+  Lit, a median frame went from 40.0 to 33.0 ms and the scene pass from
+  23.5 to 16.2; unlit, from 32.3 to 28.4 and from 16.0 to 12.1. The lights
+  now add about 4.6 ms a frame where they added 7.8. What each cut gave is
+  not told apart: they were timed together, as what a player gets.
+- **What the timing lacks.** The unlit arm has two runs, not three:
+  igpu-55 was not booted, since the host's load stayed above 1.0. That
+  was another job, a compile test of at most about one core, which ran
+  beside igpu-51 to igpu-54 as well (the load was at most 1.0 before
+  each boot, so by §9.30's rule they count). Such company makes a frame
+  slower, not faster; runs of one kind agree to 0.3 ms. The big play
+  saves no picture: that a lit frame is right rests on the reference
+  tests, not on this play. The module is not main's driver.
+- **One frame got worse.** The longest frame of a play is 718 to 739 ms
+  where it was 543 to 563 (igpu-44, igpu-46 to 48), all of it in the
+  draw. igpu-56 to 59 (§9.32) name it with the worker's `longest-draws`
+  line: a play's first frame takes 694 to 704 ms and makes 12 pipelines,
+  and its second 120 to 126 ms and makes the 9 that keep one target; no
+  later frame makes any (§9.33).
+- **Where the time is now.** Of 28.4 ms unlit: the scene pass 12.1, the
+  shadow passes about 1.9, and showing the frame 11.3, which no shader
+  touches (§9.32).
+- `LUDUS_SHADERS_SIZES=1` with `examples/igpu_shaders.rs` prints each
+  fragment shader's machine code size and registers a pixel for the
+  iGPU: `scene.frag` 2,710 words and 108 registers, a finish with no
+  texture 3,574 and 124, with textures 5,499 and 126. Size is not time,
+  but 124 registers a pixel is worth the driver side's eye. With a part
+  left out, the finish with textures comes to: no lights 3,535 words and
+  86 registers; no spots' shadow maps 4,669 and 94; no formula 4,487 and
+  116; no encoding 5,235 and 116; no sun maps 4,981 and 124; no textures
+  4,384 and 124. All 111 stages, the probe's 84 among them, are taken by
+  the iGPU's compiler.
+
+### 9.32 Showing a frame through shared memory
+
+Of 28.4 ms a frame unlit at 1080p on the iGPU, 11.3 went to handing it to
+the compositor: 1.1 copying the 8.3 MB twice in the worker, 5.2 writing
+them down the socket, 4.9 waiting for the compositor to have taken them.
+The end of this road is the shared GPU surface
+([igpu-frame-readback.md](../design/igpu-frame-readback.md), Option A),
+where no pixel crosses the processor. It needs work in the executor, the
+driver's client library and `frescod`, and `frescod` drawing on the same
+GPU. This step needs none of that, helps on every device, and is the
+path a game falls back to where a surface cannot be shared.
+
+- **The worker** (`ludus-render::shared`, `display`) makes two memory
+  objects of a frame's size, sealed against shrinking, growing and any
+  further seal (not against writing: they are written again), and maps
+  each once. A frame is written into the one the compositor does not
+  have, and its number, not its bytes, goes down the socket
+  (`OP_SLOT_SET_SHM`). The worker then draws the next frame at once. It
+  waits only when both objects are out, at most `WAIT` (10 s), and then
+  gives the window up. Never more than two frames are on their way, so a
+  slow compositor still slows the worker.
+- **One copy is left in the worker**, from the device's read into the
+  object. Writing the read straight there would save about half a
+  millisecond and needs `Device::read_shown` to take a slice.
+- **The compositor's answer to the first frame decides the way.** It gives
+  the object back before it answers what was sent after it. If it did not,
+  or no such memory can be made here, frames go down the socket as they
+  did before. The worker's log says once which way it took.
+- **`frescod`** checks size and seals as before, copies the frame into its
+  own memory, and then gives the object back. If this client already has
+  this slot bound in this window with the same size and format, the copy
+  replaces the texture's texels (`EnvelopeFrontend::update_whole_slot`):
+  no hash and nothing kept. Anything else sets the texture the old way.
+  Peregrinus's shared frames
+  will gain the same once a runtime turns them on
+  (`FrescoBridge::set_shm_slots`; only its tests do today).
+- **Nothing is shared by hash after that.** Renderers keep textures by slot
+  number and use a hash only to find a blob's bytes at upload, so
+  replacing a slot's texels cannot change another slot that was set from
+  the same blob. A build that records (`fenestra-record`) sends every
+  shared frame the old way, so a recording holds all of them.
+- **Slot numbers are one client's.** Below the frontend a texture is known
+  by its slot number alone, without a window. The shipped `frescod` gives
+  each client connection a renderer, and so a frontend, of its own
+  ([fresco-f4-split.md](fresco-f4-split.md)), so one client's numbers never
+  meet another's. They do meet between clients drawn in `frescod` itself:
+  every client in the development modes a shipped `frescod` refuses, and
+  those on the window manager's own socket. Two windows of one client share
+  its numbers.
+- **Only the newest waits.** A whole texture drops the updates of its slot
+  not yet drawn, and `FRESCOD_FRAME_STATS` counts them (`passed-over`).
+  Setting a texture now drops them too: before, an update sent before a
+  new texture was drawn over it.
+- **What a jailed worker may do** does not change: `shm_open2` is in the
+  base system-call class and descriptors already cross this connection.
+- **Held to:** a frame is never written into an object the compositor has
+  not given back; giving back a frame never sent, twice, or for another
+  slot ends the window; so does a compositor that gives none back; memory
+  of the wrong size or without its seals is refused, for the first frame
+  and for later ones. The jailed gate has a check that both launched plays
+  used shared memory (one more than before: 57 in the guest unlit, 58 lit,
+  without the reference tests).
+- **Timed on the iGPU** (28 December 2026, `82eddd25`; the play, module,
+  host and command of §9.31; evidence
+  `~/atrium-vm/evidence/ludus-2026-12-28/igpu-56` to `igpu-59`). Every boot
+  passed every check, 13 on the host and 58 lit or 57 unlit in the guest,
+  and every worker used shared memory. The host's load before a boot was
+  0.30 to 0.66. Milliseconds, of about 475 frames a play:
+
+  | Boot | Yard | Frame, median (95th, 99th) | Draw, median | Show, median (95th) | Scene pass |
+  |---|---|---|---|---|---|
+  | igpu-51, before | lit | 33.0 (34.7, 36.3) | 21.5 | 11.4 (12.7) | 16.2 |
+  | igpu-56 | lit | 22.2 (23.5, 24.3) | 21.7 | 0.35 (1.8) | 16.4 |
+  | igpu-57 | lit | 22.4 (23.7, 24.3) | 21.9 | 0.35 (1.8) | 16.4 |
+  | igpu-53, before | unlit | 28.4 (30.2, 32.4) | 17.0 | 11.3 (12.6) | 12.1 |
+  | igpu-58 | unlit | 18.0 (19.6, 20.8) | 17.5 | 0.35 (1.8) | 12.3 |
+  | igpu-59 | unlit | 18.5 (19.7, 20.4) | 18.1 | 0.35 (1.9) | 12.8 |
+
+  The worker's frame time is 10 to 11 ms less, lit or not, and under M5's
+  24.9 ms in both yards. That is not like for like with M5: its time held
+  the wait for `frescod` to take the frame, and these no longer hold any of
+  `frescod`'s work. What is on screen depends on `frescod` keeping up, and
+  how long a frame takes from the worker to the screen was not measured.
+  That it keeps up is likely: the worker's own `hand-over-us` line, which
+  gives the 10th percentile, median and 90th (the play's lines give the
+  median, 95th and 99th), has a wait of 0 for a free object at all three.
+  The same line gives a copy of 0.31 ms and messages of 0.015, both
+  medians; the messages take 1.4 at the 90th percentile. Two runs an arm,
+  not three. The commit also holds main's newer shader compiler, and
+  drawing is 0.2 to 1 ms slower than before, not told apart: the next
+  timing boot should run one arm with the old compiler.
+
+### 9.33 A level is on show before its first step
+
+The first frame of a play on the iGPU took 0.7 s and its second 0.12 s,
+because the device's pipelines were made in them (§9.31). Making one
+compiles its shaders for the GPU, 20 to 55 ms for a scene's fragment stage
+on the build host. The yard waited for its level's first frame before it
+began, so the 0.7 s was a longer start and not a stutter; the 0.12 s was
+in the play. A game that did not wait had both in its play.
+
+- **A pipeline is made when it is first drawn with.** `create_pipeline`
+  checks the description and makes the shader modules, and a device that
+  will not take a stage's SPIR-V refuses there. `Vulkan` makes the
+  pipeline itself
+  when a pass first uses it, for the targets that pass keeps. Before, each
+  was made at once for a check's targets, and again for a shown frame's; a
+  shown play drew with none of the first. A renderer that has drawn
+  nothing has made nothing. So a device that cannot compile a stage now
+  says so when the stage is first drawn with, and never for one no level
+  uses. That ends the worker, and its log says what was to be drawn with
+  it and, for a game's own stage, the stage's hash. `igpu_shaders` compiles
+  every one of the renderer's before a boot.
+- **A scene's first frame makes what its later frames need.**
+  `Device::make_ready` names what the frame itself may not draw with: each
+  emitter's blending before its first particle, and the shadow pipeline of
+  each thing that casts, though it stands outside the map today.
+- **A scene with an emitter always ends in the show pass**, with a live
+  particle or without. Before, the first particle changed which targets
+  the pass keeps, and so every pipeline in the scene. A frame with no
+  particle now pays for one full-screen triangle; its bytes differ from
+  the scene's without the emitter by at most one step of 255. The
+  reference tests compare the colour the show pass reads, which does not
+  change, and hold the shown bytes to that one step.
+- **`SETTLE`** (op 11) asks the worker to draw the newest accepted version
+  if it has not, and answers the version on show.
+  `ludus::Game::settle` sends what is staged and waits for that answer; no
+  step runs. The channel is its one owner's, as for every request. The
+  game waits at most 75 s: less than the 90 s after which a worker counts
+  as gone, and more than the 60 s the driver holds a client back after a
+  reset; the two change together. Then it ends, saying that the scene was
+  never shown. A frame the
+  renderer refuses is not waited for: the last one stays, the worker's log
+  says why, and the jailed gate fails on that line. The first
+  `Game::frame` does it unasked, so what a game adds
+  to its level between `open` and its first frame is on show before the
+  first step. That costs 10 bytes, and one version if anything was added.
+  A game that builds a second level calls it again.
+- **Still made in a frame**: what a play adds that its level had none of,
+  such as a first finish, a new stage, or the first emitter, which also
+  changes the targets kept. A game puts one in its level, or calls
+  `settle` where a pause does no harm.
+- **Held to**: a renderer test counts pipelines (none before a frame, two
+  for a plain scene, none for the first particles); a game test sees, in
+  the first step, the level and what was added to it on show.
+- **Timed on the iGPU** (28 December 2026, `14e0b34e1`; the play, module,
+  host and command of §9.32; evidence
+  `~/atrium-vm/evidence/ludus-2026-12-28/igpu-60` and `igpu-61`). Both
+  boots passed every check, 13 on the host and 58 lit or 57 unlit in the
+  guest. The host's load before a boot was 0.89 and 0.74. The guest ran
+  FreeBSD's ULE scheduler, not Laminar. One run an arm. Milliseconds, with
+  the pipelines made in the frame:
+
+  | Play | Runs | First frame | Second frame |
+  |---|---|---|---|
+  | big, before | igpu-56 to 59 | 694 to 704, 12 | 120 to 126, 9 |
+  | big, lit | igpu-60 | 382, 6 | 150, 8 |
+  | big, unlit | igpu-61 | 374, 6 | 145, 8 |
+  | small, launched, before | igpu-56 to 59 | 637 to 666, 9 | about 2, 0 |
+  | small, launched | igpu-60, 61 | 278 to 312, 3 | about 2, 0 |
+
+  The big play settles twice before its first step: once as opened, and
+  once with the crates and the fountain the yard adds. So both of its slow
+  frames are now part of the start, 0.52 to 0.53 s in all where they took
+  0.82, and the second is no longer in the play. A yard that did not ask
+  for its device bytes before adding them would settle once. No pipeline
+  shows in any later frame listed. The median frame did not change: 21.8 ms
+  lit (22.2 and 22.4 before) and 17.6 unlit (18.0 and 18.5).
+- **One slow frame was left in the play.** Around frame 400 of the big
+  play one frame took 36 to 101 ms, in all six boots (igpu-56 to 61), and
+  made no pipeline. By then a thing had fallen so far off the yard that
+  one map no longer held everything placed, so the renderer took up the
+  sun's second map (§9.28) and made it there and then: in igpu-60 and 61
+  the executor makes a second 4096 shadow map at about that time.
+- **A further map is made before it is drawn with.** It is made in the
+  first frame in which something seen lies past where the map before
+  fades out, though that map may still hold all of it; and in a frame
+  that brings a mesh to the device, when anything placed does, seen or
+  not. It is drawn empty once. A level all within 18 m of the eye still
+  has one map, and one that reaches to 54 m has two: 64 MiB each at a
+  side of 4096. They count against the worker's device memory: three maps
+  and the targets of a 1080p frame are about 260 MiB of the 1 GiB the
+  broker mints with. A map is now drawn only where the eye sees something past
+  the map before; until now a thing fallen out of sight was enough. Still
+  made in the play: a map for what comes into sight at a distance the
+  level did not hold when its last mesh came; the worker's log names that
+  frame.
+  `a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away`
+  holds it, and fails on the renderer before.
+- **Timed on the iGPU** (28 December 2026, `c9228b2ad`; igpu-60's play,
+  module, host and command; evidence `igpu-62`; one run, lit). Every
+  check passed, 13 on the host and 58 in the guest. The executor makes
+  both 4096 maps as the play opens, the worker's log names none made
+  later, and the longest frame after the two settled ones takes 24.7 ms
+  to draw, against a median of 23.1; it took 63.4 in igpu-60. The start
+  costs a little more: the big play's settled frames 0.56 s (0.53 in
+  igpu-60), and a small play's first frame 0.35 to 0.47 s (0.28 to 0.31),
+  since the small yard reaches past 18 m too.
+- **That run was slower throughout, and the second map is not why.** The
+  big play's median frame in igpu-62 took 23.6 ms, its scene pass 17.5,
+  and the small plays on the iGPU were 4 to 13% slower than in igpu-60.
+  Two boots on a quiet host the same day compared the same two builds
+  again, 15 minutes apart (igpu-63 with the map made at the start,
+  igpu-64 without; both passed every check, 13 and 58). Medians in
+  milliseconds, one run each:
+
+  | Run | Build | Frame | Scene pass | Small play, launched | Longest later draw |
+  |---|---|---|---|---|---|
+  | igpu-60 | before, `14e0b34e1` | 21.8 | 16.2 | 1.75 | 63.4 |
+  | igpu-62 | map at the start, `c9228b2ad` | 23.6 | 17.5 | 1.98 | 24.7 |
+  | igpu-63 | map at the start, `c9228b2ad` | 22.3 | 16.3 | 1.74 | 23.8 |
+  | igpu-64 | before, `14e0b34e1` | 22.2 | 16.3 | 1.74 | 39.7 |
+
+  The build that was slow in igpu-62 ran at the old build's speed in
+  igpu-63, so the slowdown belonged to that boot. What slowed it is not
+  known: no log records the GPU's clock. The slow frame in the play came
+  back with the old build and stayed away with the new one.
+- **What the map costs is at the start.** The big play's two settled
+  frames take 0.56 s with it (igpu-62 and 63) and 0.53 without (igpu-60
+  and 64). The play on the CPU renderer pays more: its first frame took
+  0.45 and 0.46 s with it, 0.29 and 0.27 without.
+
+### 9.34 M6: a level editor in Artifex, the design
+
+Accepted by Shankar as recommended on 2026-12-28 (D15 to D18, §11). Today a
+level is a whole glTF scene out of Blender, with bodies and looks written
+into its extras by hand, and to see a change one exports, cooks and starts
+the game again. M6 gives placing, lighting and tuning a home beside the
+game's code. It does not replace Blender.
+
+- **A level is a text file** (D15), `level.toml`: pieces of glTF files by
+  name, where each stands, its body, its material's changes, lights, the
+  view, and values the game's code reads by name. It can be compared and
+  merged like code. The cooker turns it into the index of §7, so a game
+  runs what it runs today.
+- **The Level view is part of Artifex** (D16). It gets its scene from
+  limend as a game does, and the scene worker draws it with the game's own
+  renderer: what is seen while editing is what the game shows. The view
+  cannot draw over the scene's slot, so the handles of a chosen piece are
+  drawn by the worker, as part of the scene.
+- **Meshes, UVs, skeletons and animation stay in Blender** (D17).
+- **Play starts the real game** (D18) as Artifex's Run starts any app, in
+  its own jails and window. The editor follows it over the project's
+  inspect socket: it shows where things are and sends a changed value.
+
+| Step | What | Its check |
+|---|---|---|
+| 1 | The mouse and the keys in the 3D view, and what lies under a point (§9.35) | A click in a guest names the right thing; the reference renderer agrees at every point of a grid |
+| 2 | The level file (crate `ludus-level`) and named values | A level written by hand cooks to the index the glTF scene of the same level cooks to |
+| 3 | `cargo atrium new game`, cooking in the build, Run | A new project runs in a guest from Artifex's Run |
+| 4 | The Level view: open a level, look around, choose a piece | The view's picture is the game's |
+| 5 | Placing: handles, snapping, undo | Each edit undone gives back the same file, byte for byte |
+| 6 | Properties: bodies, materials, lights, values | An edit in the panel is the edit in the text |
+| 7 | Live play: values changed in a running game | A changed value is seen in the game in the next frame |
+
+Each step goes to main on Shankar's word.
+
+### 9.35 M6, step 1 as built: the mouse in the 3D view
+
+The scene in a game's window is a window of the scene worker's (§9.7), so
+the compositor sends the pointer over it to the worker, and after a click
+there the keys too. The worker threw both away: a game had no mouse in its
+3D view, and a player who clicked the scene took the keys from the game.
+Now the worker passes them on, and answers what lies at a point.
+
+**Telling of input.** Two forms of one record, `INPUT` (op 12):
+
+- An owner asks once, with a reply. The reply is the picture's size in
+  pixels. A worker without a window answers `unsupported` and the scene is
+  as it was.
+- The reply lets the worker send **one** batch: an `INPUT` message without
+  flags, 1 to 64 events of 16 bytes. An owner that has taken a batch sends
+  an empty one-way `INPUT`, which lets the next one come. So an owner that
+  never asked is sent nothing, neither side can fill the other's channel,
+  and a batch nobody let come ends the client as a protocol error.
+- An event is the pointer's place, a button, the wheel, a key by its HID
+  usage, the keys coming to the scene or leaving it, or *lost*. Places are
+  in the picture's pixels, whatever the window's size and scale. Dragged out
+  of the window with a button held, the pointer has a place outside the
+  picture.
+- The worker keeps at most 256 events for a slow owner. Moves that follow
+  each other are one, the last. When it is full it is emptied and *lost* is
+  told first, so that the owner lets go of what it thinks is held.
+- **The activation tokens** that come with a press or a key are not passed
+  on. They are the worker's window's, and the worker has no use for them:
+  a game opens a link or takes a paste from a press in its own window.
+
+What the owner learns is what the player did in a window embedded in its
+own, with its keys. It learns nothing of other windows. That holds because a
+worker serves one owner for its whole life and opens one window, for that
+owner: **a worker must never show a window for another owner.** The
+compositor sends a window nothing while the seat is locked; the worker does
+not rely on it, and drops what is typed or clicked while its window is
+hidden, telling the owner *lost*.
+
+The worker now waits on the compositor's connection as well as the owner's,
+so it also follows a new window size while nothing moves. If its window goes
+while no frame is due it serves on, and the next frame ends it, as before:
+a game closing its window may still leave in order.
+
+**What lies at a point.** `PICK` (op 13) takes a point of the picture and
+answers with the scene version, the node there, the row if it is a batch,
+and the distance from the eye. It is answered on the CPU from the scene last
+accepted, by the ray and the triangle test of the reference renderer
+(`Session::pick`), with each mesh's box tested first so that one ray needs
+no hierarchy. A cut-out surface is passed through where it is cut away, and
+a blended one where it is wholly clear; elsewhere a pane is what is picked,
+where `primary_at` looks through it: `primary_at` is what the renderer's
+opaque pass is checked against, and a person who clicks a window pane means
+the pane. Particles are nothing. On a 4-core cloud host, busy with a
+build (not a product number), a pick took 0.7 ms among 10,000 rows of a
+batch and 8 ms, 17 at most, with the ray through 917,504 triangles; the
+worker draws nothing meanwhile, so `Game::pick` refuses a seventeenth pick
+between two frames. A worker whose window has gone answers `unavailable`. A question that cannot be answered
+leaves the scene as it was.
+
+**In the runtime.** `Game::listen` asks, `Game::hear` takes what has come
+into `Input` (the pointer, its buttons, and the events of the frame), and
+`Game::pick` gives the entity: a model, a batch's row or a rig. The yard
+listens when it has a window. Its keys work on after a click in the scene,
+and it says what was clicked (`clicked X Y NAME`). When the keys leave both
+of its windows it lets go of what the player held.
+
+**Limits.** The worker and `ludus-scene` must be of the same build or
+later than this step: an older worker takes the question for a damaged
+record. The worker reads input between frames, so an event waits for the
+frame being drawn. There is no pointer lock (a view turned by the mouse
+without end) and no pointer shape; both need the compositor.
+
+**Checked** on 2026-12-28 at `5e2165af6`, on the CPU backend of Atrium's
+own driver: M1 33 of 33, M2 23 of 23. The jailed game in a guest
+(`cloud-vm.sh test ludus-show`) passed whole at `ac27a621f`, which has step
+2 in it too: 16 checks in the guest, 10 in all. The second game was told
+`crate-a` for a click in its scene, then the key after it. That guest was on
+software Vaahana in a cloud container, drawn by llvmpipe. No guest on a
+machine with KVM or a GPU has run this step.
+
+**A guest in the cloud** needs four things a ready one has had since
+earlier: the platform (`cloud-vm.sh setup`), `allow_rctl = true` under
+`[resource_control]` in its `/etc/atrium/jaild.policy.toml`, the interface
+fonts (`scripts/vm-fonts.sh`), and `VAAHANA_EXTRA="--cpu max,-avx2"` until
+Vaahana's software processor has the gather instructions llvmpipe uses. The
+jail gate names the second and the third when they are missing. A run takes
+about six minutes on four cores, the platform's build before it ten.
+
+### 9.36 M6, step 2 as built: the level file
+
+A level is `level.toml`, read by the crate `ludus-level` and cooked by
+`ludus-cook LEVEL.toml OUT` into the bundle of §4.4. The crate's own page
+shows every key. The yard is written as one in
+`ludus-cook/fixtures/yard.toml`.
+
+- **A piece** has a name, a glTF file beside the level, and a node of it.
+  The node keeps the turn and the size it has in its file, so it looks as it
+  does in Blender; the level's `scale`, then its `turn`, are done to that,
+  and its origin is put at `at`. Where it stood in its file counts for
+  nothing, so a file can hold a shelf of parts. Without a node the piece is
+  the file's whole scene. The game finds the piece by its name; what stands
+  under the node is `piece/its own name`.
+- **Bodies** come from the file's extras unless the level says one, or
+  `body = "none"`. **Materials** are changed by their names in the file,
+  for one piece; pieces with the same change share the material.
+- **A skeleton** is placed with its piece: each piece of a rig has a skin
+  of its own, and its clips are cooked for where it stands. The skeleton and
+  its mesh must be under the node named, as Blender's armature has them.
+- **The view, the sky and the sun are the level's.** A camera or a sun in a
+  piece's file is left out, and the report says so. A lamp in a piece comes
+  with it.
+- **Angles are degrees, light is watts,** lengths are metres. A turn is
+  about z first, then x, then y: tilt, then heading.
+- **`[values]`** are numbers, true or false, text, or two to four numbers.
+  They go into the index after the lights (flag 64), and the game reads them
+  by name and kind: `game.values().number("push")`. One that is missing or of
+  another kind is an error that says which, never a number made up.
+- **What is refused:** a key that is not known (a slip in a name would
+  otherwise do nothing), a path that climbs out of the level's directory, two
+  things of one name, a change to a material the piece does not have, more lights than
+  a scene holds. A mistake in the text is told with its line, one of sense
+  with the name of the piece.
+
+**Whose level.** The cooker trusts the level's author with the files it
+runs beside: a symbolic link in the level's directory is followed wherever it
+leads. Before it cooks a level from anyone but the game's author (a mod), it
+must open each file without following links.
+
+**Checked.** The yard written by hand has the same models, meshes,
+materials and stages as its glTF scene, and the same placements, view, sun
+and lights to rounding; played, the ball ends in the same place and no pixel
+of the last frame differs (llvmpipe). A glTF scene cooks to the same bytes
+as before this step (four fixtures). No game links the level's reader (M2
+gate, 24 items).
+
+**Not in it.** A piece cannot stand in another piece, and there are no
+values for one piece alone; both can be added to the format when the editor
+(steps 4 to 6) or a game needs them. `cargo atrium` does not cook a level
+yet: step 3.
+
+### 9.37 M6, step 3: a new game from a template (as built)
+
+`cargo atrium new my-game --template game` makes a project that Artifex's
+Run starts as it is: a floor, a ball, three crates, the arrow keys.
+
+**The game's shell is the engine's** (`ludus::play`). `play(&Settings,
+rules)` reads the level at `assets/level` in the bundle, opens the window,
+asks limend for the scene, gives `rules` the opened `Game` to add its
+systems to, and runs by the wall clock until the player closes the window.
+The scene fills the window and follows its size. `Window` and `Player` are
+public beside it: the yard, whose gates need scripts of input, holds and
+dumps, runs its own loop on them and keeps only those. `Player` holds one
+rule worth stating: a button held at the window stays held when a click
+moves the keys to the scene, and is let go when the keys are at neither.
+
+**The template** (`sdk/templates/game/`): `level.toml`, `art/pieces.gltf`
+(text, written by `sdk/templates/make-game-pieces.py`), `src/main.rs`,
+`src/rules.rs`, and an `atrium.toml` with a window, the `scene` embed and
+nothing else. A game that derives `Resource` or `Component` names
+`bevy_ecs` in its own `Cargo.toml`, because the derive writes its code for
+the crate the game depends on; the version must be the engine's.
+
+**Cooking** (`cargo-atrium`, `level.rs`). A project with a `level.toml`
+beside its `atrium.toml` has it cooked by `run` and by `bundle` into
+`assets/level/`, which a bundle carries like any asset. The cooker is its
+own program, `ludus-cook`, taken from `$LUDUS_COOK`, else from beside
+`cargo-atrium`, else from `PATH`; the Rust layer ships it there. It cooks
+into `assets/.level.new`, which takes the old level's place when it is
+whole. A level that does not cook fails the build in the cooker's own words
+and leaves the last good one.
+
+**Run** (`portcullisd`, `dev.rs`). Run used to take a project's manifest,
+its programs and their libraries, and no other file, so a game would have
+started without its level. It now takes the project's `assets/` by the rule
+`bundle` has (`portcullis_toml::assets`: plain files, no links, plain names,
+4,096 files, 512 folders, 256 MB; names that start with a dot stay behind).
+This is for every app, not games alone. Each thing is opened once, beneath
+the folder before it, and judged by its descriptor, since the workspace can
+change it meanwhile. No open waits any more: a named pipe where a file
+belongs used to hold the Run until someone wrote to it. One Run is read and
+installed at a time, because each holds its project's files in memory.
+
+The SDK registry offers `ludus`; what it reaches comes along.
+
+**Checks.** On the host, in the M2 gate (26 items): the template's level
+cooks without a remark and its rules, played by script, roll the ball off
+the edge and put it back; and a project is made, built, cooked and handed to
+a stand-in for `atrium-run` by `cargo-atrium` alone. `cargo-atrium`'s own
+tests cover a refused level and a link in place of `assets/`. In a guest,
+`cloud-vm.sh test ludus-launch` puts such a project in a workspace, Runs it
+from the person's command line, and judges the screen: passed 2026-12-28 in
+a cloud guest at `67c20b78d`, 32 checks in the guest and 12 around it. The
+game and its worker each had a jail and a user of their own, limend gave the
+`dev.` app its scene without more being asked, and the ball rolled off the
+far edge and came back while the up arrow was held.
+
+**Left out**: the press that Artifex's Run asks for is not in that check.
+`recipes/org.atrium.system.sdk-tools` builds `ludus-cook` beside
+`cargo-atrium`; the recipe is checked, and no package has been built by it.
+
+### 9.38 M6, step 4: the Level view in Artifex (as built)
+
+A project with a `level.toml` has a **Level** entry in Artifex's strip: its
+pieces and lights in a list, its picture beside it, and what the file says
+of the chosen one with a button to its line. It showed and did not change until steps 5 and 6 (§9.39, §9.40).
+
+**The picture is the game's.** The crate `ludus-edit` opens the cooked level
+with `ludus::Game` as a game does and then never runs a step: `Game::show`
+sends what changed and calls no system of the game's or the simulation's,
+so a ball that hangs over the floor stays there. `Editor` holds an eye that
+turns about a point (right drag turns, middle or Shift with right slides,
+the wheel comes nearer, F looks at the whole of what is chosen, Home goes
+back to the level's own view) and what is chosen, by a click (the worker's
+PICK) or by name; Escape chooses nothing. A piece is chosen whole: a model
+belongs to the longest piece name that is its name or stands before a slash
+in it. The chosen one has the twelve edges of its box in glowing bars, which
+are blended so that they cast no shadow, and which a click passes over. When
+nothing is chosen the marks leave no pixel behind.
+
+**What crosses from the workspace.** The workspace is not trusted, and its
+programs may change the cooked level while it is read. `ludus_edit::take`
+copies it into a folder of Artifex's own: every file opened beneath the
+folder that is open already, one name at a time, so that no link leads
+anywhere, no pipe waited for, sizes bounded by the index's and the scene's own limits, every file held
+to the hash that names it. The scene worker is given that folder and never
+the workspace's. Artifex parses `level.toml` and the scene index; no model
+or picture format, which are the cooker's, in the workspace, and the
+worker's, in its jail.
+
+**In Artifex** (`artifex/app/src/level.rs`). Opening the view, or *Cook
+again*, runs `cargo atrium level --json` in the workspace: the cook that
+`run` and `bundle` do, by itself. Cooks take turns by a lock on `assets/`,
+since a Run may cook at the same moment, and one that waits a minute for its
+turn says so and gives up. A level that does not cook is told
+in the cooker's words and the last picture stays. A thread of its own holds
+a second limend connection and the `Editor`, because the scene's channel is
+spoken to with waits that a window's loop cannot have; the window hands it
+the slot's place and the person's choices. Every answer bears the number of
+the request it is for, and the window drops those of a picture it has left.
+The picture is made for the
+place's size (at most 1920 by 1200) and keeps its pixels when the window
+changes; the view follows the new shape, so nothing looks squeezed. The
+picture ends when the view is left; the eye comes back with it. Anything of
+Artifex's own that covers the view, like the palette, takes the picture away
+while it is up, since a slot lies over its window. The manifest gained the
+`scene` embed.
+
+**Checks.** M2 gate, 28 items: the editor's picture equals the game's in
+every pixel, and stays so while a game would have let the ball fall; clicks
+choose the ball, two crates and the floor; the marks go without a trace; the
+eye moves as said and comes home to the same pixels; a link, a pipe, a
+folder, changed bytes and too much are refused by `take`. Artifex's own
+tests cover the list, the engine's side and the slot.
+In a guest (`cloud-vm.sh test ludus-launch`, jails 39 of 39 with seven new
+checks, and a new judge of the pictures): Artifex, installed and jailed like
+any app, offers the level of a new game's project, cooks it in the project's
+workspace and shows it by a worker in a jail and as a user of its own; a
+click on the ball in the picture chooses it and the bars round it are all
+that changes in the picture; a level gone wrong is told in the cooker's words
+over the picture that was there; with Artifex gone the worker goes too. That
+run was in the cloud, on an emulated processor without a GPU, so it says
+nothing of times; the first mark took it 7 s, for the shader that blended
+things need is built then. Pressing Allow, by which a person gives Artifex a
+workspace, is not part of it.
+
+**Left out**: a change made to `level.toml` by another program is seen when
+the view is opened or *Cook again* pressed. While the picture has the keys,
+Artifex's own shortcuts do not hear them, as with a plugin's panel. A level
+of thousands of pieces is listed without a search.
+
+### 9.39 M6, step 5: placing (as built)
+
+What is chosen in the Level view has handles, and dragging one changes the
+piece's or light's `at`, `turn` or `scale` in `level.toml`.
+
+**The text is the truth.** `ludus_level::place(text, name, placing)` answers
+the edits, as ranges of bytes, that make the text say that placing. Only the
+numbers that differ are written again, or a missing line added under the
+name; comments, order and spacing stay. What the edits give is read again and
+must differ from the level before in that one placing and in nothing else, or
+the edit is refused. Artifex makes them as one change of its own open buffer
+of the file, which it opens for this if need be, behind the view. So the
+Level view and the code share one history, one drag is one step to undo, and
+the file is written by a save and never by a drag. A file that another
+program changed is read again while nothing here is unsaved; if something is,
+a save is refused once with that said, and the person either saves again,
+over the other's, or takes the file's text (*Read the file again* in the
+palette), which Undo gives back. That holds for every file open in Artifex;
+closing or running with such a file stops there too.
+
+**The handles** (`ludus-edit/src/hand.rs`) are drawn by the worker like the
+marks: glowing, blended, without a shadow, and the same size in the picture at any
+distance. *Move* (W) has an arrow along each of the level's axes, *Turn* (E)
+a ring about each, *Size* (R) a cube along each of the thing's own axes and
+one for all three. The nearest handle under the pointer is taken before
+what lies behind it. A drag goes in steps of 0.25 m, 15 degrees and 0.05 of
+size; Ctrl held goes without them. Escape gives a drag back. An axis that
+points at the eye can't be dragged along, since a pixel there is any
+distance. A light can only be moved; a piece whose body is a ball keeps its
+three sizes equal, as the cooker demands.
+
+**What is shown.** While a thing is dragged its models are placed anew in
+the scene, and nothing is cooked. After it the picture is arranged as the
+text says, by the same way for a drag, an undo, a redo and a text the view
+finds ahead of the cooked level. A placing that no turn and three sizes can
+say (one piece sheared by another's) is refused. Ctrl+S, Ctrl+Z, Ctrl+Y and
+Ctrl+Shift+Z work in the picture; the bar over it has the three tools and
+undo, redo and save.
+
+**Checks.** `ludus-level`: every placing of the test levels edited and undone
+gives the same bytes. `ludus-edit`: a ball, a lamp and a tipped crate
+dragged by the pointer are drawn as the same level cooked again from the
+edited text draws them (up to 12 pixels of rounding), and undone the
+picture is the first one exactly. Artifex: a drag, undo, redo, save and
+refused placing through the engine, and a file changed meanwhile by another
+program.
+In a guest (`cloud-vm.sh test ludus-launch`): the ball dragged up by its
+arrow with the seat's pointer stands three steps higher in the picture; saved,
+one line of the file differs; undone and saved, the file is the same byte for
+byte (jails 42 of 42, guest 13 of 13; in the cloud, on an emulated processor).
+
+**Left out**: a thing dragged by itself instead of its handle, dropping it
+onto what lies below, copying and removing (all four since: §9.42). Lights inside
+a piece's own glTF file follow it only at the next cook. A handle inside a large thing is
+hidden by it from some sides. Another program's change to an open
+file is noticed when the file is opened, saved, listed or placed in, not at once.
+
+### 9.40 M6, step 6: properties (as built)
+
+Below the list, the Level view has a panel of what is said of the chosen
+piece or light: place, turn, size, body and shape, and each of its materials;
+a light's power, reach and cone. With nothing chosen it is the level's: sky,
+sun, first view, and the values the game reads.
+
+**An edit in the panel is the edit in the text.** `ludus_level::set(text, of,
+changes)` answers the edit that gives keys other values, or takes them away.
+Numbers that stay are not written again, and comments, order and spacing
+stay. A missing key is added after the last one of its table, in the way the
+table is written (an inline table, a table of its own, or dotted keys). The
+text that comes of it is read again and must differ in those keys alone, or
+it is refused, in the reader's words if it is no level. Keys that only make
+sense together, a body and its shape, are one change. In Artifex it goes the
+way of a drag (§9.39): the open buffer, one step to undo, the file written by
+a save.
+
+**The rows** (`artifex/app/src/properties.rs`). A press on a value makes it a
+field. Enter takes what stands there, Escape leaves it, and whatever else is
+pressed, in the window or in the picture, takes it first. A value that can't
+be taken is told, and stays in the field to be put right; a save does not go
+ahead without it. An emptied field takes the key out of the level, so
+that the file's own holds again. Vectors and colours are typed as numbers; colours are
+linear, as glTF's, with a patch of the colour beside them. Body, shape and
+yes-or-no are switches. What the level doesn't say itself is fainter.
+Ctrl+S, Ctrl+Z and Ctrl+Y work in the whole view, and in a field undo is the
+field's.
+
+**What the pieces' files say.** Artifex reads no glTF. The cook tells it:
+`ludus-cook` writes `.surfaces.toml` beside a level's index, with the name of
+each piece's materials, their place in the index and the file's own numbers.
+A bundle leaves dot files out. `ludus_edit::take` reads it like the rest, as
+something the workspace may have written: every name and number is checked, and
+at most 4096 materials with names of up to 256 bytes are told of.
+
+**The picture.** `Editor::arrange` shows more than placings now: lights,
+sky, sun, first view and finishes, each made of the text as the cook makes them
+(`ludus-edit/src/said.rs`). Pieces of one file share a cooked material, so a
+piece whose finish differs from its cook gets one of its own the first time
+(`Scene::finish`), and after that only its numbers are sent
+(`Scene::set_finish`).
+
+**Found on the way.** When the last spot that casts shadows stopped casting,
+the renderer kept using its old shadow map: a light table without the part for
+shadows left the last frame's part in the buffer. It is now cleared, and
+`spots_that_cast_shadows_…` in `ludus-render` holds it. A worker whose game
+leaves while an answer to it is under way ends quietly, as when it leaves between two.
+
+**Checks.** `ludus-level`: 22 keys changed in a level written in every
+way TOML has, each compared byte for byte with the change made by hand.
+`ludus-edit`: a level whose text says other lights, sky, sun and finishes is
+drawn as the same text cooked (up to 12 pixels of rounding), and undone is
+the first picture exactly. Artifex: the rows, what they take and refuse, and
+the field and switches pressed in a drawn window. In a guest
+(`cloud-vm.sh test ludus-launch`): the ball's colour typed in the panel with the
+seat's pointer and keys is blue in the picture; saved, those three numbers are all that
+changed in the file; undone and saved, the file is the same byte for byte
+(jails 44 of 44, guest 13 of 13; in the cloud, on an emulated processor).
+
+**Left out.** Adding or removing a value, a sun, a first view, a spot's cone
+or a piece (since: §9.42; a piece of new art is still typed in the text). A body, a shape, and the numbers of a surface
+the title draws with its own stage are in the text at once and in the picture
+after the next cook. Numbers are typed, not dragged, and there is no colour picker.
+
+### 9.41 M6, step 7: live play (as built)
+
+A game that Artifex's Run started is followed by Artifex while it plays: a
+value changed in `level.toml` is felt in the game's next frame, and the picture
+can show the game's things where they are now.
+
+**The link** is the inspector's (dev-tools.md §3.6): a socket portcullisd puts
+at the game's `ATRIUM_INSPECT_FD` for a Run and for nothing else, and frames of
+`atrium-inspect`. Three are new for a game. It tells `Game`, its level's values
+and the names of its things, when the level is open. It is asked `Value`, a name and
+what that is now, and answers `Kept` with a reason only when it doesn't take
+it. It is asked `Follow`, and then tells `Places`: all of its things once, and
+after that those that moved, at most thirty times a second and never while the
+editor has not taken the last telling.
+
+**The game's side** is `ludus::live`, which `ludus::play` runs by itself. Only a
+dev build looks for the socket, so a bundled game has no such door. It is read
+before each frame. A value must be of the kind the level started with, so that code
+that read it once can read it again: a number for a number, as many
+numbers, text of a length a level may hold. Another kind, and a name the game
+did not start with, wait for the next Run. A frame that can't be read ends the
+link and not the game.
+
+**A game reads its values when it needs them**, as `Res<Values>`, and doesn't keep
+them; one that keeps a value has the old one until it is started again. The
+template's `rules.rs` does so for `push`.
+
+**Artifex's side.** Whatever changes the open `level.toml`, the panel, typing or an
+undo, the values that differ from what the game has are sent on the next tick,
+saved or not. A text that is no level at that moment sends nothing. What the game
+keeps is told in the line of status. *Follow the game*, over the picture while the
+game runs, puts each piece where the game has it (`Editor::follow`); nothing
+can be dragged then, and what the text says meanwhile shows once the game is
+left or ends. Ctrl+R runs the game from the Level view too, in the picture or
+beside it, and the view stays: Run's question and output come up under it. While
+the question stands the picture is away, because the compositor takes the press
+that answers it only from a window that nothing covers, and the picture is a
+window of its own. The game is the person's own code and still a peer: names, counts
+and places are checked before they are used (`artifex/app/src/live.rs`).
+
+**Checks.** `ludus/tests/template.rs`: the new project's own rules against a real
+worker; a frame's push of the ball, the value sent, and the very next frame's push
+is that much harder. `ludus-edit`: the followed picture is the game's own,
+and left, the level's to the last bit. Artifex: each way to change a value
+sends it once. In a guest (`cloud-vm.sh test ludus-launch`) Run is pressed in
+Artifex, the ball is seen where the game has let it fall, and with `push` made
+negative in the panel the up arrow brings the ball nearer. The display of
+that check gives every client a renderer of its own, as an installed system does:
+without that, the game's picture was drawn in Artifex's window (§9.32, *Slot
+numbers are one client's*). The first run so found that such a system showed no
+scene at all: a renderer was not told when its hidden window was bound into a slot
+(fixed in the compositor, [fresco-f4-split.md](fresco-f4-split.md)). With
+that fixed, 48 jail checks and the pictures' verdicts pass (29 Dec 2026, in the
+cloud on an emulated processor, not on a real GPU), and `vm-lock-check.sh` passes
+22 of 22: a window shown under the lock waits for its end.
+
+**Left out.** Only values are sent: a changed place, body, light or material is in
+the game after the next Run. Things the game makes itself, and those it takes
+away, are not told of. A joint of a rig is not either; the rigged thing's place is.
+
+### 9.42 The level editor: whole things (as built)
+
+What §9.39 and §9.40 left to be typed can be done in the Level view.
+
+| What | How |
+|---|---|
+| Copy the chosen thing | Ctrl+D, or the button at the foot of the panel. The copy stands beside it, one width along x, where nothing stands yet, and is chosen |
+| Remove it | Delete, or the button |
+| Set it down on what is below | End, or the button |
+| Slide it | *Move* (W), and drag the thing itself instead of an arrow: it keeps its height, and the point that was pressed stays under the pointer |
+| Rename it | its *Name* in the panel |
+| Add a light, a sun, a first view, a value | rows of the level's panel, with nothing chosen. A light starts over what the picture looks at; the first view is the picture's own, with *Make it what is seen* to move it there; a value is typed as `name = value` |
+| Take those away | their switch, or an emptied value |
+
+**In the text** (`ludus-level/src/whole.rs`). `copy` writes the piece's own
+lines once more after it, with the new name and place, so what the person wrote in
+them stays theirs. `remove` takes a table with the comment right above it and
+one of the blank lines about it. `add` writes a light after the last one, a sun or a first view before
+the first thing, a cone into its light, a value after the others. `free_name` finds `ball-2` for `ball`. Like `set`, each reads the text it
+made and refuses if the level differs in anything but the one thing asked for. In
+Artifex each is one step to undo.
+
+**In the picture.** Nothing is cooked. A copy is drawn with the meshes and finishes the
+scene has already (`Game::twin`), and a removed thing is hidden
+(`Game::show_entity`) and comes back with an undo. The arrangement is
+declarative: whatever text the view finds is matched, name by name and then by likeness, to
+what is drawn, so an undo needs no way of its own.
+
+**Setting down.** The thing's underside and the upward surfaces below its middle are
+compared as heights on a grid of 129 by 129 over its footprint, from the cooked
+meshes, not the bodies. So a ball rests on a ramp where they touch, and what
+overhangs is not taken for a floor. With nothing below, it says so and stays.
+
+**Found on the way.** A level without a `[view]` did not open, in the editor or
+in a game: the renderer refuses a scene without a camera. It now opens with a
+default one, and the game may still set its own.
+
+**Checks.** `ludus-level`: copies, removals and additions in every way TOML
+writes them, compared byte for byte. `ludus-edit`: after each copy, removal, rename,
+new light, sun and view the picture is the cooked level's (up to 12 pixels of
+rounding), and undone the first one exactly. Artifex: the keys, rows and buttons
+pressed in a drawn window. In a guest (`cloud-vm.sh test ludus-launch`): the ball
+copied with Ctrl+D and set down with End is seen on the floor and saved as that
+piece's lines once more; removed with Delete and saved, the file is the same
+byte for byte. (30 Dec 2026, in the cloud on an emulated processor: jails 50 of 50 and
+the pictures' verdicts; the script outside still expected 48 and is put right.)
+
+**Left out.** Lights inside a piece's glTF file do not follow a copy or a removal
+until the next cook. Placing a new piece from art not yet in the level is typed in
+the text, and drawn after a cook. One thing is chosen at a time. Setting down
+can miss a gap narrower than a grid cell.
+
+### 9.43 M5.2: characters, second pass (design)
+
+Shankar's pick, 2026-12-30. Three steps, in this order, each with a fixture worked by
+hand. None of them needs a new shader, a new device call or a change to a backend: a
+morph is worked out on the worker's CPU before the mesh is uploaded, and the other two
+are the game's own work on the joints it already sends (§9.17).
+
+1. **Morph targets** (§9.44): a face that smiles, a chest that breathes.
+2. **Inverse kinematics** (§9.45): a limb of two bones put where it should end, and feet
+   placed on the ground they stand on.
+3. **Ragdolls** (§9.46): a rig handed to the physics, and taken back.
+
+The alternative for morphs, adding targets up in a vertex shader, was not taken: it needs
+a storage buffer of deltas read by vertex number on every backend, and the iGPU's
+compiler is the one part of the road that keeps refusing things. The CPU's cost is one pass
+over the vertices a target moves, only in frames where a weight changed.
+
+### 9.44 M5.2, step 1: morph targets (as built)
+
+**The rule.** Each position is the mesh's plus, over the targets in their order, the
+weight times the target's change; each normal likewise. A position's part stays within a
+million metres and a normal's within 1,000. A pose moves the result, as it would the mesh.
+
+**In the scene.** Two records. `TARGETS_ASSET` (0x101c) names a blob of the title's store
+(`LUDUSMOR`): for each target the vertices it moves, rising, their changes and, if the
+mesh has normals, the normals' changes. `MORPH` (0x101d) names a geometry, its targets and how
+many weights follow; the weights come and are replaced as a pose's joints are (`DATA`,
+`ROWS`). A model, a skinned model or a batch names the morph where it would name the
+geometry. 128 targets a mesh, weights up to 16 either way, and 4,194,304 changed vertices
+over all morphs of a scene, counted before the first is added up. The mesh a morph makes is
+charged to the scene's grant beside the mesh it is made from.
+
+The worker adds the targets up once for each new set of weights and hands the renderer an
+ordinary mesh; with every weight at zero that is the mesh itself. So drawing, shadows, picking and
+bounds needed no change. The renderer sends a changed mesh to the device whole, triangles too.
+
+**Cooked.** glTF's targets with their position and normal; tangents are left out and named.
+Names are the mesh's `extras.targetNames` (Blender writes them). A model starts at its
+node's weights, or else its mesh's. An animation of weights is a clip (track path 3, one number
+a key) for each part of the mesh. Two nodes of one mesh share its targets, so if one animation
+weighs them in two ways the first is kept and the other named. A body's shape is that of the mesh with
+no target added.
+
+**In a game.** A model whose mesh has targets has a `Morph`: `weights`, and `weigh("smile",
+0.7)`. A `MorphAnimator` plays the level's clips on it, with the layers and fades of an
+`Animator`. A frame sends the weights that changed, four bytes each. A weight that is no number
+is drawn as none, one out of range as the nearest in range.
+
+**Checks.** By hand at three weights of one target and two of another, with normals, the mesh replaced
+under the morph, a pose above it (`fresco-3d`). The renderer's picture and shadow after each change against the
+reference and against a renderer that never saw another shape: no pixel differs from
+the second. A morphed and bent arm against the same arm changed by hand: 0 of 57,600 pixels
+differ; with one target left out, 648 and 117. The fixture is `make-face.py`.
+
+### 9.45 M5.2, step 2: limbs that reach, feet on the ground (as built)
+
+`ludus::limb`. **A reach** bends a limb of two bones. For bones u and l and an end d
+away (held between |u − l| and u + l), the middle joint goes (u² + d² − l²) / 2d along
+the way there and √(u² − that²) to the side a pole points to. The end keeps its turn or
+takes one given. Joints between the three stay on their bones. `Rig::reach` does it for
+a game's own ends: a hand on a rail.
+
+**A stance** is a component that names the hips and each leg's hip, knee and ankle, the sole's
+height under the ankle, and the way the knees point. Every step, after the clips and the bodies,
+a ray goes down past each ankle, half a metre either way of the level ground the pose
+was made for (`Physics::ray`, which a game may use too). The foot goes as high over what is
+found as the pose has it over level ground, leaning with it, so a foot lifted by a walk stays
+lifted. The hips sink or rise until the leg with the farthest to go is as long as the pose
+has it; the others bend. New ground is taken to over about a fifteenth of a second. A pose
+nobody renews is stood once, not again on top of itself, so standing sends nothing. A foot
+that finds no ground is left as posed.
+
+**Checks.** The 3-4-5 triangle, too far, too near; a limb of half-metre bones under turned
+hips, by hand in three reaches; a figure turned a quarter on a slope of 3 in 4; the yard's
+`walker` (`make-yard.py --walker`) across the ramp, where its ankles are within a millimetre of
+where the ramp's own equation puts them, and three hundred steps send its thirteen joints once.
+
+### 9.46 M5.2, step 3: ragdolls (as built)
+
+`ludus::Ragdoll` lists parts: a joint, where its capsule ends, how thick it is and how it bends
+(a ball to an angle, a hinge between two, or held to the world). `fall` makes a body for each,
+hung from the nearest listed joint above it, in the pose the rig is in and at a speed given, and
+returns `Limp` for the entity. Limits count from the way the skin rests. While a rig is limp its
+animator and stance leave it alone, the entity's own body is out of the world, and each
+step writes the parts' joints from the bodies. Bones keep their lengths: only a part that hangs from
+nothing is moved, the rest are turned. Taking `Limp` off, or the entity away, takes the bodies with it.
+
+Parts that are inside one another at the start (two thighs) never meet; all others do. A part
+slower than 2 cm a second for two seconds is at rest, and then nothing is sent. The rig's joints must
+be scaled evenly; a list that makes no sense is refused with nothing changed.
+
+**Checks.** A chain of three let go sideways hangs straight down from its hook, to 3 cm in 3 m; a
+hinge stops at an eighth of a turn; a fall ends on the floor, still, and leaves nothing in the world; crossed parts
+with no weight do not move; twelve lists refused; a limp rig taken down in
+any order (its entity, a body, the physics or the world first) leaves no body and does not panic. In the yard the ball rolled over the ramp fells the walker,
+and the action button stands it up where it was.
+
+**The whole of M5.2, 2026-12-30.** `ludus-m1-check.sh` 33 of 33, `ludus-m2-check.sh` 36 of 36, and
+`ludus-launch` on a FreeBSD guest in the cloud (an emulated processor, software Vulkan): 15 of 15, the
+walker's fall played there too. Morphs have been drawn on the host only, and none of it on a real GPU.
+
+**Left out.** Getting up is a jump to the next pose: no fade from the pose on the floor. No muscles: a
+limp rig does not try to hold a pose. The entity's `Transform` stays where the figure fell; a game that
+wants it to walk on from there reads `Limp::body`. Parts are listed in the game's code, not in the level.
+
+### 9.47 M7: Lamplighter, a small complete game (design)
+
+Shankar's choice, 2026-12-30: "a walking character on a level made in the editor, with sound and a goal.
+It uses everything built so far and shows what is missing."
+
+**The game.** A small figure crosses an island at dusk, lights five lanterns and goes home through the
+gate, against the clock. It walks, jumps and shoves crates out of a gap; there are stepping stones, a
+slope boulders roll down, a bridge with a ledge beside it. Who falls in the water or is hit by a boulder
+goes limp and stands up again where they lit the last lantern; the clock goes on. The best time is kept.
+
+**What is the engine's and what the game's.** What any game with a figure needs goes in `ludus`: walking,
+the line of text, sounds, pads, a level's movements read for it, a level's lights changed while it
+plays. The game has its rules, its figure's movements and its numbers. Numbers one may want to try are
+the level's values.
+
+**Where it lives.** `lamplighter/`, laid out as `cargo atrium new --template game` lays a project out:
+`level.toml`, `art/`, `src/`, `atrium.toml`. Its art is made by `art/make-art.py`, so nothing in it is
+anybody else's.
+
+### 9.48 M7: Lamplighter (as built)
+
+**In the engine.**
+
+- `ludus::Walker` (`walk.rs`): an entity that walks. The game writes the way it is to go and a jump; each
+  step the walker is moved by rapier's shape casts, carried by the ground under its feet and not by its
+  hull, so that a step up to 0.3 m is no wall and a slope down is no hop. It shoves loose bodies by its
+  weight, says how fast the fastest loose body came at it (`struck`), jumps up to a tenth of a second
+  after it ran off an edge, and is out of the world while its rig is limp. `Stance` leaves a walker in
+  the air alone and looks past its body.
+- `play`: `Settings { line, sound }`; the resources `Headline` and `Sounds` that systems write; a pad's
+  stick and buttons beside the keys (`Input::way`), and `Button::AGAIN` (R, a pad's Start). `play` reads
+  the level's movements into `Clips` (`Clips::of_level`), which a game had to do by itself before.
+- `Shine`: a level's light is an entity, and a change of its numbers is sent once. `Physics::put` puts a
+  body back as it stood, turned as it was.
+
+**The game.** `rules.rs` finds what it needs by name (`lantern-N`, `flame-N`, `crate-N`, `boulder-N`,
+`bars`) and refuses a level that lacks it. A lantern's flame and light are put where the lantern is, so
+one moved in the editor takes them along. A jump pressed up to 8 steps before the landing is kept for it.
+Boulders come only while somebody is on the way up. The view follows at a fixed heading, so that up is
+always the way on. Sounds are computed when the game opens; there is no recording. The best time is 4
+bytes in the game's saves; one that is no time from a step to a day is not believed.
+
+**What it showed was missing.** The Level view could not open a level with morph targets: it did not
+take their files along. Fixed (`ludus-edit/src/take.rs`).
+The first film of a play showed the figure running backwards. The level turns the figure half round, that
+turn is in its skin, and the game had given `Walker::new` the way it faces from its entity, which knows
+nothing of it. `Walker::new` and `Stance::new` now take the facing and the way the knees point as the
+figure's first joint has them and turn them as the figure is drawn, so a level's `turn` changes neither.
+The play test follows the drawn head and knees on every straight run.
+An app that asks for `audio` does not start at all on a system where no audio service ever made
+`/atrium/sockets/audio`: its jail has nothing to mount there. An installed system runs the service, so
+this is left as it is; the guest check makes the directory where it runs without the service.
+
+**Checks** (`ludus-m2-check.sh`). A pilot with a stick and two buttons plays the cooked level to the gate
+in 40 seconds of game time; every lantern lights exactly its own light, the gate stays shut before the
+fifth, the time is kept and R brings back the start. The water, twice, a held jump button, a restart from
+under water, three damaged best times. The level opens in the editor, and a lantern moved there is drawn
+where the level cooked again has it.
+
+In a guest (`cloud-vm.sh test ludus-sound`, 2026-12-30, in the cloud, an emulated processor and no GPU):
+57 checks of the jails and 17 of the run, all passed. Lamplighter is Run from its workspace, it and its
+worker are in jails of their own, the figure is on the screen and walks on while the up key is held, and
+its steps reach the sound device. It has not run on a real GPU.
+
+**Left out.** No menu, no pause (§9.8's window has none). The level was written as text and not
+placed by hand in the Level view. The figure does not hold the pole with its hand when limp. Lanterns'
+lights cast no shadow. The iron of a lit lantern is so near its light that it is drawn white.
+
+### 9.49 M8: menus, pause and settings
+
+Shankar's choice, 2026-12-30: "Any game gets a title screen, pause, volume and key choices, tried out in
+Lamplighter."
+
+**Where it is drawn** (changed by §9.50: the menu now stands over the scene). A window cannot draw over the scene bound into it (limen.md §5.1). A pop-up window
+could stand over it, but one opens only from the window that has the keys, and in a game the scene may
+have them; it also goes when the keys do. So the menu is a page at the left of the game's own window, and
+the scene is made smaller and stands beside it, in the shape it is played in (`menu::layout`). Where there
+is no room for both, the scene is hidden while the page is open. Neither the compositor nor limend is asked
+for anything new, and the worker draws on at its own size.
+
+**What a game writes.** `Settings { menu: Some(Menu { about, actions }) }`: a line under the title, and
+what its player may choose keys for, in the game's words. Without a menu a game starts at once, as before.
+A system that tells the player what to press asks `Res<Controls>` for the key's name.
+
+**What the player has.** Play, Settings and Quit on the title page; Continue, Start again (where the game
+names `Button::AGAIN`), Settings and Quit in the pause, with the game's own line of text under the title.
+Settings has the volume in ten steps and off, and the controls: one is chosen, then a key or a pad's button
+is pressed for it. What that key did before is done by the one it replaced, so nothing is left without a
+key. Arrows, Enter, space and Escape, a pad's cross, stick, A, B and Start, or the mouse. Those are always
+the menu's own, whatever the game's keys are; Escape and Start cannot be chosen. A key held
+while the menu closes does nothing in the game until it is pressed again. In a game with a menu a
+pad's Start is the menu's and View starts again.
+
+**What stands still.** The game's time (`Game::stand_still`): frames are drawn and no step runs, and the
+time is not made up for afterwards. The game's sounds are held where they are; the menu's own tick, for the
+volume, is heard. Behind the title page the level first runs for 30 frames, unheard and without the
+player's keys, so that things have come to rest and the view is the game's. Whoever goes to another window
+finds the game paused: 0.4 seconds and three frames after the keys left, since between the window and its
+scene they pass by two ways. A game an editor follows (§9.41) begins at once and is not paused so.
+
+**What is kept.** The volume and the keys, in the game's saves as `settings`: a version, then numbers, all
+checked against what a player can choose; anything else is said once and the game's own are used.
+
+**Checks.** `ludus/src/menu.rs` and `play.rs` test it without a window. In the guest gate Lamplighter's
+title page and pause must be on the screen beside a scene with the figure in it, two pictures of the pause
+five seconds apart must be the same, and Quit in the menu must end the game.
+
+Checked 2026-12-30: the host gate 40 of 40, and a guest in the cloud (software-emulated, no real GPU) 58
+and 18 of 18, at 02844731c.
+
+**Left out.** Full screen and the window's size are the window manager's. No choice of picture quality, no
+page of the game's own, no second key for one action, and the names of keys are those of a US keyboard.
+
+### 9.50 M9, step 1: text and menus over the scene
+
+Shankar, 2026-12-30, of §9.49's smaller scene beside the menu: "many games draw menus over their 3d
+scenes", and to a layer a game may put over its own scene and nothing else: "yes, do it this way".
+
+**The scene goes below the window.** No second window is needed for that layer. limend binds a scene asked
+for by `REQUEST_SCENE_UNDER` with the slot kind `UNDER` (limen.md §5.1): placed, sized and clipped as any
+slot, and right below the game's window where every other slot is right above. The window is transparent
+where the game draws nothing, so there the scene shows and takes the pointer, as frescod does for any
+window; where a menu or a word is, the window does. A press gives the keys to what it lands on, so after
+one in the open part of the scene they go to the scene, and the game hears them over the scene's channel
+like every other input. That is meant: giving them back to the window would cut the game off from them.
+
+**Who may.** Only the role `scene` has the op, so only a game whose manifest embeds one. What such a game
+covers is a picture it describes in full itself; a sign-in, a payment, a picker or a web page is still
+right above whatever embeds it, and no window can be bound under a slot. Artifex's Level view and the yard
+ask as before and have the scene above.
+
+**What it can not be used for.** A press in the scene counts for nothing that asks whether a person saw
+what they pressed: frescod never takes a window under its parent for seen. The game's own window is not
+covered by the scene below it, so a press on the game's menu is as good as in any app.
+
+**Pictures.** A screenshot of the window or the screen has the scene with the menu over it, wherever the
+game's window itself may be shown. A slot above its parent stays grey in a picture, as before, since it is
+another program's; so does the scene of a view that has it above, the yard's and Artifex's.
+
+**In the engine.** `play` asks so for every game. The scene fills the window; the game's line is bright
+over dark letters at its top; the menu's page is a dark veil over the left of the scene and a lighter one
+over the rest, and the scene keeps its size. Until the first picture is on show the window is black, not a
+hole. `Settings`, `Menu` and `Headline` are what they were, so no game changes.
+
+**Costs.** The compositor blends the window over the scene in every frame the scene draws, and a scene
+under a window is never put on the screen without the compositor. Neither is measured on a real GPU.
+
+### 9.51 M9, step 2: levels one after another
+
+**In a project.** `level.toml` is the first level. Further ones are `levels/NAME.toml`, played in the
+order of their names (`2-marsh`, `3-mountain`): 1 to 32 of a-z, 0-9 and `-`, at most 31 of them. Each is a
+level as before and names its files from the project's folder. `cargo atrium` cooks them together, to
+`assets/level` and `assets/level/more/NAME`; if one is refused, none is replaced. A level's value `title` is
+what the player reads; without it, "Level" and its number.
+
+**In a game.** `play` calls the game's rules for each level it opens, so rules that make a level this game
+need no change. The resource `Levels` says which is open and asks for another: `go(n)`, `after()`,
+`carry(…)` for what the next one is given (a score, what the player holds). A game with a menu has
+"Levels" in it as soon as the player has come to a second one; which they came to and where they were last
+is kept in the saves. Every level's index is read when the game starts, so a bundle with a broken one says
+so then.
+
+**The change.** The game goes on as it is while the next level gets ready beside it: a scene worker of its
+own over a limend connection of its own, its models, its rules, its first 30 frames. Its scene is bound
+right below the last one's place in the order and is uncovered when its first picture has settled; then the
+last level is let go and its worker ends. No frame is black, and the window, the keys and the sound device
+stay. For that moment two workers hold a scene each, so a game's two largest neighbours must fit its memory
+together. Nothing held is taken along: a key counts in the next level once it is pressed anew. If the next
+level does not open, the player reads so for six seconds and goes on in the one they are in; the reason is
+on the game's output, and for five seconds `go` asks for none.
+
+**The editor.** Artifex's Level view shows one level of the project; the arrows beside its name go to the
+one before and after. Its text, its picture, undo and Save are that level's file. A running game tells which
+level it plays (`Tell::Game { level }`), and the picture follows it, and gives it values, only while that is
+the one on show. A game started by an editor has every level in its menu.
+
+**Lamplighter** has three. The marsh is crossed on rotten planks: one that is trodden on holds 0.8 s, sinks,
+and is back after 2.5 s (values `holds`, `gone`); whoever goes under there gets up on firm ground, never on
+a plank. The mountain, by moonlight, has the boulders on a longer slope and planks high over the water.
+Where the boulders come is the value `lane` instead of being worked out from two pieces of the first level.
+Home, the jump goes on to the next island, and from the last back to the first. Each island keeps its own
+best time.
+
+**Checks** (`ludus-m2-check.sh`). The pilot plays all three to the gate, in 40, 35 and 43 seconds of game
+time; a plank gives way under who stands on it and comes back; `Levels`, the menu and what it keeps, cooking
+all or none, and the editor on a further level have tests of their own. In the guest gate
+(`ludus-near-the-gate.py` sets the first level's lamplighter and lanterns before its gate) the up arrow
+comes home and the jump goes on: the next level has another worker and the last one's is gone, the picture
+is another, and the figure walks there while the up arrow is held, though the last scene had been pressed
+and had the keys when it went.
+
+**A press between two steps.** The first run in a guest showed the jump at the gate do nothing: the key went
+down and up between two of its slow frames, and a system that asks `Input::held` never met it. A button that
+is pressed is now held for at least one simulation step, unless the player's keys are let go meanwhile.
+
+Checked 2026-12-30 for §9.50 and §9.51 together: the host gates 43 of 43 (`ludus-m2-check.sh`) and 33 of 33
+(`ludus-m1-check.sh`) at d92376b6b, and a guest in the cloud (an emulated processor, no real GPU) 63 and 19
+of 19 at 960c3107b. There the next level was on the screen, and the last one's worker gone, 15 seconds after
+the jump.
+
+**Left out.** No picture between two levels but the last one's own; a game that wants one draws it as text.
+Artifex starts a game at its first level and not at the one on show, and makes no new level file by itself.
 
 ## 10. Where it will not work
 
@@ -3167,6 +4407,7 @@ its command and, from igpu-46 on, the host's load every ten seconds.
 
 D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages the same day.
 D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
+D15 to D18 (M6, §9.34) accepted as recommended, 2026-12-28.
 
 | | Question | Recommendation |
 |---|---|---|
@@ -3184,3 +4425,7 @@ D9 to D11 (M5, §9.13) accepted as recommended, 2026-12-26.
 | D12 | M5.1: the environment's part in a shiny surface | **The uniform environment** with the analytic specular term; an environment image is a follow-up (§9.22) |
 | D13 | M5.1: how many lights reach a pixel | **Clustered lights**, built by the worker on the CPU each frame (§9.22) |
 | D14 | M5.1: long sun shadows | **Three cascades** to 200 m in one atlas (§9.22) |
+| D15 | M6: what a level is | **A text file, `level.toml`**, that places pieces of glTF files; the glTF files stay as their author exported them (§9.34) |
+| D16 | M6: where the editor is | **A view inside Artifex** beside the code, not a plugin's panel: a panel is itself a slot, and a slot cannot hold the scene's slot (§9.34) |
+| D17 | M6: what is made in it | **Placing, lighting, bodies and values.** Meshes, UVs, skeletons and animation stay in Blender (§9.34) |
+| D18 | M6: what Play does | **Runs the real game** in its own window and jails, and follows it live (§9.34) |

@@ -1,9 +1,10 @@
 //! A place in a cell's own address space through which it writes a
 //! frame that is for another.
 
-use crate::arch::x86_64::fill_at;
+use crate::arch::own::{fill_at, read_at};
 use crate::cap::{Cap, Frame, Kernel};
 use crate::memory::{Space, Untypeds, BUSY_TRIES};
+use crate::sheets::{Paper, Sheets, SHEET, SHEET_BITS};
 use crate::slots::Slots;
 use crate::{again, ipc, Error, Gate};
 use columen_abi::Access;
@@ -132,5 +133,72 @@ impl<G: Gate, const N: usize, const S: usize> Fill for Window<'_, G, N, S> {
             again(BUSY_TRIES, || frame.unmap(k), || ipc::yield_now(k))?;
         }
         Ok(frame)
+    }
+}
+
+const _: () = assert!(SHEET_BITS <= WINDOW_BITS);
+
+impl<G: Gate, const N: usize, const S: usize> Window<'_, G, N, S> {
+    /// Go through `length` bytes of `sheets` from `at` on, a sheet at
+    /// a time: each is mapped in the window for `access` while `with`
+    /// is told the address of the piece and which of the bytes it is.
+    fn pieces(
+        &mut self,
+        sheets: &Sheets,
+        at: u64,
+        length: usize,
+        access: Access,
+        mut with: impl FnMut(usize, core::ops::Range<usize>),
+    ) -> Result<(), Error> {
+        let bad = Error::Kernel(columen_abi::Error::BadArgument);
+        let mut at = usize::try_from(at).map_err(|_| bad)?;
+        if at.checked_add(length).ok_or(bad)? > sheets.bytes() {
+            return Err(bad);
+        }
+        let mut done = 0usize;
+        while done < length {
+            let within = at.checked_rem(SHEET).ok_or(bad)?;
+            let here = SHEET
+                .saturating_sub(within)
+                .min(length.saturating_sub(done));
+            let sheet = at.checked_div(SHEET).and_then(|n| sheets.frame(n));
+            let sheet = sheet.ok_or(bad)?;
+            let next = done.checked_add(here).ok_or(bad)?;
+            let k = &self.k;
+            let (memory, address) = (self.memory, self.address);
+            self.space
+                .map(k, memory, self.slots, sheet, address, access, None)?;
+            with(self.at.checked_add(within).ok_or(bad)?, done..next);
+            again(BUSY_TRIES, || sheet.unmap(k), || ipc::yield_now(k))?;
+            at = at.checked_add(here).ok_or(bad)?;
+            done = next;
+        }
+        Ok(())
+    }
+}
+
+impl<G: Gate, const N: usize, const S: usize> Paper for Window<'_, G, N, S> {
+    fn write(&mut self, sheets: &Sheets, at: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.pieces(sheets, at, bytes.len(), Access::Write, |there, piece| {
+            if let Some(bytes) = bytes.get(piece) {
+                // SAFETY: by the contract of `over` the sheet was just
+                // mapped in the window, to be read and written, and
+                // nothing else uses the place. The piece ends where
+                // the sheet does at the latest (`pieces`). A sheet is
+                // made by `Sheets` and named to the kernel alone, so
+                // no reference to it is alive.
+                unsafe { fill_at(there, bytes) };
+            }
+        })
+    }
+
+    fn read(&mut self, sheets: &Sheets, at: u64, into: &mut [u8]) -> Result<(), Error> {
+        self.pieces(sheets, at, into.len(), Access::Read, |there, piece| {
+            if let Some(into) = into.get_mut(piece) {
+                // SAFETY: as in `write`; whoever has the window has
+                // it alone, so nobody writes meanwhile.
+                unsafe { read_at(there, into) };
+            }
+        })
     }
 }

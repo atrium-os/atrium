@@ -436,10 +436,10 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
         if class.is_empty() || !class.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
             r.errors.push(format!(
                 "{ctx}.syscalls = {class:?}: a profile name is lowercase letters, digits, '-' and '_'"));
-        } else if !["renderer", "app", "networked", "terminal", "windows", "windows-spawn"].contains(&class.as_str()) {
+        } else if !["renderer", "shader-compiler", "app", "networked", "terminal", "windows", "windows-spawn"].contains(&class.as_str()) {
             r.warnings.push(format!(
                 "{ctx}.syscalls = {class:?}: not one of the shipped classes \
-                 (renderer, app, networked, terminal, windows, windows-spawn); the launch \
+                 (renderer, shader-compiler, app, networked, terminal, windows, windows-spawn); the launch \
                  fails unless jaild's policy defines it"));
         }
         if class == "windows-spawn" {
@@ -1035,4 +1035,125 @@ mod extra_libs_tests {
             assert!(!rep.is_ok(), "timeout {bad_dur:?} must be rejected without panicking");
         }
     }
+
+    #[test]
+    fn shader_compiler_syscall_profile_validates_without_errors_or_warnings() {
+        let base = "[app]\nid = \"org.atrium.shader-compile\"\nname = \"Shader Compiler\"\nversion = \"1.0.0\"\nentry = \"bin/atrium-shader-compile\"\n";
+
+        let m = crate::Manifest::from_str(&format!(
+            "{base}\n[capabilities]\nsyscalls = \"shader-compiler\"\n"
+        )).unwrap();
+        let report = crate::validate(&m);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert!(m.capabilities.restricted().is_empty());
+
+        let setup_m = crate::Manifest::from_str(&format!(
+            "{base}\n[setup]\ncommand = \"bin/atrium-shader-compile\"\n[setup.capabilities]\nsyscalls = \"shader-compiler\"\n"
+        )).unwrap();
+        let setup_report = crate::validate(&setup_m);
+        assert!(setup_report.errors.is_empty(), "{:?}", setup_report.errors);
+        assert!(setup_report.warnings.is_empty(), "{:?}", setup_report.warnings);
+
+        // Negative controls: unknown class warns, develop errors, gpu-device-executor is restricted, bad syntax errors.
+        let unknown = crate::Manifest::from_str(&format!(
+            "{base}\n[capabilities]\nsyscalls = \"unknown-profile\"\n"
+        )).unwrap();
+        let unknown_rep = crate::validate(&unknown);
+        assert!(unknown_rep.errors.is_empty(), "{:?}", unknown_rep.errors);
+        assert!(
+            unknown_rep.warnings.iter().any(|w| w.contains("not one of the shipped classes")),
+            "expected shipped-class warning, got {:?}",
+            unknown_rep.warnings
+        );
+
+        let develop = crate::Manifest::from_str(&format!(
+            "{base}\n[capabilities]\nsyscalls = \"develop\"\n"
+        )).unwrap();
+        let develop_rep = crate::validate(&develop);
+        assert!(
+            develop_rep.errors.iter().any(|e| e.contains("develop")),
+            "expected develop error, got {:?}",
+            develop_rep.errors
+        );
+
+        let gpu_exec = crate::Manifest::from_str(&format!(
+            "{base}\n[capabilities]\nsyscalls = \"gpu-device-executor\"\n"
+        )).unwrap();
+        let gpu_exec_rep = crate::validate(&gpu_exec);
+        assert!(
+            gpu_exec_rep.warnings.iter().any(|w| w.contains("restricted")),
+            "expected restricted warning, got {:?}",
+            gpu_exec_rep.warnings
+        );
+        assert_eq!(gpu_exec.capabilities.restricted(), vec!["syscalls = gpu-device-executor"]);
+
+        let bad_syntax = crate::Manifest::from_str(&format!(
+            "{base}\n[capabilities]\nsyscalls = \"Bad;Name\"\n"
+        )).unwrap();
+        let bad_syntax_rep = crate::validate(&bad_syntax);
+        assert!(!bad_syntax_rep.is_ok(), "invalid profile syntax must fail validation");
+    }
+
+    #[test]
+    fn shipped_jaild_policy_defines_locked_down_shader_compiler_profile() {
+        let policy_path = format!("{}/../../etc/jaild.policy.toml", env!("CARGO_MANIFEST_DIR"));
+        let raw = std::fs::read_to_string(&policy_path)
+            .unwrap_or_else(|e| panic!("failed to read {policy_path}: {e}"));
+        let policy: toml::Value = toml::from_str(&raw)
+            .unwrap_or_else(|e| panic!("failed to parse {policy_path}: {e}"));
+
+        let profiles = policy["sysfil"]["profiles"]
+            .as_table()
+            .expect("sysfil.profiles table");
+        let sc = profiles
+            .get("shader-compiler")
+            .and_then(|v| v.as_table())
+            .expect("[sysfil.profiles.shader-compiler] table must exist");
+        let include: Vec<&str> = sc
+            .get("include")
+            .and_then(|v| v.as_array())
+            .expect("shader-compiler.include array")
+            .iter()
+            .map(|v| v.as_str().expect("string include"))
+            .collect();
+        assert_eq!(include, vec!["base"]);
+        for forbidden_key in ["syscalls", "ioctls", "families", "sockopts"] {
+            assert!(
+                !sc.contains_key(forbidden_key),
+                "shader-compiler must not widen beyond base with {forbidden_key}"
+            );
+        }
+
+        assert_eq!(
+            policy["sysfil_class_modes"]["shader-compiler"].as_integer(),
+            Some(2),
+            "shader-compiler must enforce deny mode (2) in [sysfil_class_modes]"
+        );
+
+        let base = profiles
+            .get("base")
+            .and_then(|v| v.as_table())
+            .expect("[sysfil.profiles.base] table");
+        let base_syscalls: Vec<&str> = base["syscalls"]
+            .as_array()
+            .expect("base.syscalls")
+            .iter()
+            .map(|v| v.as_str().expect("syscall string"))
+            .collect();
+        for forbidden_sc in ["fork", "vfork", "pdfork", "rfork", "wait4", "wait6"] {
+            assert!(
+                !base_syscalls.contains(&forbidden_sc),
+                "base must not include process-spawning syscall {forbidden_sc}"
+            );
+        }
+        let base_families: Vec<&str> = base["families"]
+            .as_array()
+            .expect("base.families")
+            .iter()
+            .map(|v| v.as_str().expect("family string"))
+            .collect();
+        assert_eq!(base_families, vec!["unix"]);
+    }
 }
+

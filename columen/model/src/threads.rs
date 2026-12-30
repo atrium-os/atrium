@@ -45,7 +45,10 @@ use crate::wait::Answered;
 
 /// The slots inside a thread: its address space, its root CNode and
 /// the frame that is its message buffer.
-pub(crate) const THREAD_SLOTS: u16 = 3;
+pub(crate) const THREAD_SLOTS: u16 = 5;
+
+/// The highest level a thread can have (kernel spec §8.3).
+pub const MOST_LEVEL: u8 = 63;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The capability in `slot`, which must be of `kind` and carry WRITE.
@@ -60,6 +63,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(cap)
     }
 
+    /// `SchedControl.InterruptTime`, as far as the model has it: who
+    /// may ask. What it answers is the clock's, which the model has
+    /// not. Needs READ and no more.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn may_ask_interrupts(&self, control: SlotRef) -> Result<(), Error> {
+        let cap = self.cap(control)?.ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::SchedControl {
+            return Err(Error::WrongKind);
+        }
+        if !cap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        Ok(())
+    }
+
     /// Give up the thread's revoke in progress, if it has one.
     pub(crate) fn give_up(&mut self, thread: ObjId) -> Result<(), Error> {
         match self.obj(thread)?.revoking {
@@ -71,14 +91,28 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The last capability to a thread or a SchedContext is gone: the two
     /// let go of each other, and the thread's revoke is given up.
     pub(crate) fn detach_thread(&mut self, id: ObjId) -> Result<(), Error> {
+        // One of a pair goes: the other is as any. This comes first: a
+        // link that still stood could change over in what follows, and
+        // who is ranked by this one is read for what it is now.
+        if self.obj(id)?.kind == Some(Kind::SchedContext) {
+            self.cut(id)?;
+        }
+        // Who has a level from this SchedContext has it no longer.
+        let ranked = match self.obj(id)?.kind {
+            Some(Kind::SchedContext) => self.ranked_by(id)?,
+            _ => None,
+        };
         // A SchedContext that is lent comes back first.
         if self.obj(id)?.kind == Some(Kind::SchedContext) {
             self.recall(id)?;
         }
         // A thread and its reserve let go of each other.
         if let Some((other, _)) = self.obj(id)?.reserve {
-            self.obj_mut(other)?.reserve = None;
-            self.obj_mut(id)?.reserve = None;
+            for one in [other, id] {
+                let o = self.obj_mut(one)?;
+                o.reserve = None;
+                o.cut_for = None;
+            }
         }
         let o = *self.obj(id)?;
         let thread = match o.kind {
@@ -95,18 +129,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if o.kind == Some(Kind::Thread) && self.slot(Self::space_slot(id))?.cap.is_some() {
             self.clear_leaf(Self::space_slot(id))?;
         }
-        if o.kind == Some(Kind::Thread) && self.slot(Self::buffer_slot(id))?.cap.is_some() {
-            self.clear_leaf(Self::buffer_slot(id))?;
+        for own in [Self::buffer_slot(id), Self::bound_slot(id)] {
+            if o.kind == Some(Kind::Thread) && self.slot(own)?.cap.is_some() {
+                self.clear_leaf(own)?;
+            }
         }
-        // Its root CNode capability goes too, unless that takes steps:
-        // then the thread stays as a zombie until they are done.
-        if o.kind == Some(Kind::Thread)
-            && self.slot(Self::root_slot(id))?.cap.is_some()
-            && !self.root_stays(id)?
-        {
-            self.clear_leaf(Self::root_slot(id))?;
+        // Its capabilities to its root CNode and its fault endpoint go
+        // too, unless that takes steps: then the thread stays as a
+        // zombie until they are done.
+        if o.kind == Some(Kind::Thread) {
+            for own in [Self::root_slot(id), Self::fault_slot(id)] {
+                if self.slot(own)?.cap.is_some() && !self.slot_stays(own)? {
+                    self.clear_leaf(own)?;
+                }
+            }
         }
-        if let Some((other, _)) = o.sched {
+        // Read now: the end of a wait may have changed which of a pair
+        // the thread has (review finding C-SC-21).
+        if let Some((other, _)) = self.obj(id)?.sched {
             // A thread that waits with a deadline keeps it on the
             // timer of the core its time was on.
             let (t, s) = if o.kind == Some(Kind::Thread) {
@@ -121,9 +161,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // A thread whose time is taken goes on on its reserve.
             if o.kind == Some(Kind::SchedContext) {
                 self.reserve_fits(t)?;
+            } else {
+                self.cut_if_free(s)?;
             }
         }
-        Ok(())
+        match ranked {
+            Some(t) => self.ranks(t),
+            None => Ok(()),
+        }
     }
 
     /// The slot inside a thread that holds its address-space capability.
@@ -152,16 +197,46 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
     }
 
-    /// Whether emptying the thread's root slot takes more than one
-    /// step: it holds the last capability to its CNode, or the zombie of
-    /// one. A thread that loses its last capability in that state is
-    /// destroyed in steps, like a CNode.
-    pub(crate) fn root_stays(&self, thread: ObjId) -> Result<bool, Error> {
-        let s = *self.slot(Self::root_slot(thread))?;
+    /// The slot inside a thread that holds the capability to its fault
+    /// endpoint.
+    pub(crate) fn fault_slot(thread: ObjId) -> SlotRef {
+        SlotRef {
+            cnode: thread,
+            index: 3,
+        }
+    }
+
+    /// The slot inside a thread that holds the capability to its bound
+    /// notification.
+    pub(crate) fn bound_slot(thread: ObjId) -> SlotRef {
+        SlotRef {
+            cnode: thread,
+            index: 4,
+        }
+    }
+
+    /// Whether emptying a thread's own slot takes more than one step: it
+    /// holds the last capability to a CNode or to an endpoint threads
+    /// wait at, or the zombie of either.
+    fn slot_stays(&self, own: SlotRef) -> Result<bool, Error> {
+        let s = *self.slot(own)?;
         let Some(cap) = s.cap else {
             return Ok(false);
         };
-        Ok(s.zombie || self.obj(cap.obj)?.caps == 1)
+        let steps = match cap.kind {
+            Kind::CNode => true,
+            Kind::Endpoint => self.any_waiter(cap.obj)?.is_some(),
+            _ => false,
+        };
+        Ok(s.zombie || (steps && self.obj(cap.obj)?.caps == 1))
+    }
+
+    /// Whether the thread cannot go in one step, because one of its own
+    /// slots cannot. A thread that loses its last capability in that
+    /// state is destroyed in steps, like a CNode.
+    pub(crate) fn thread_stays(&self, thread: ObjId) -> Result<bool, Error> {
+        Ok(self.slot_stays(Self::root_slot(thread))?
+            || self.slot_stays(Self::fault_slot(thread))?)
     }
 
     /// `Thread.SetRoot`: from now on the slot addresses the thread
@@ -204,7 +279,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let own = Self::root_slot(tcap.obj);
-        if self.root_stays(tcap.obj)? {
+        if self.slot_stays(own)? {
             self.cancel_wait(tcap.obj, Error::Cancelled)?;
             let mut b = Budget::new(budget);
             return match self.remove_slot(own, &mut b) {
@@ -220,10 +295,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let mask = Rights::READ.union(Rights::WRITE);
         next.derive_into(cnode, own, mask, None, None, None)?;
-        // An address chosen in the earlier root names nothing the
-        // owner chose in this one (review finding C-F-2).
-        next.obj_mut(tcap.obj)?.fault_at = None;
-        next.obj_mut(tcap.obj)?.bound_at = None;
         *self = next;
         Ok(Progress::Done)
     }
@@ -318,22 +389,65 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): from now on the
-    /// thread's faults are reported through the capability at this
-    /// address from its root CNode, followed when a fault comes and
-    /// again where a handler meets it; `None` for nowhere. Needs
-    /// WRITE on the thread. Nothing is looked up now, and no wait
-    /// ends.
+    /// thread's faults are reported at this endpoint; `None` for
+    /// nowhere. Needs WRITE on the thread and WRITE on the endpoint.
+    /// The thread gets a child copy of the capability, to send with and
+    /// with its badge, in a slot of its own, in place of any earlier
+    /// one: what runs in the thread needs no capability to its handler,
+    /// and a revoke of the one the copy came from leaves its faults
+    /// unheard (review finding C-F-5). A fault that waits to be heard
+    /// through the earlier one is reported afresh; no other wait of the
+    /// thread's ends.
+    ///
+    /// The earlier copy may have been the last capability to its
+    /// endpoint. While threads wait there this call only wakes them, a
+    /// unit of `budget` each, and answers `Preempted`, as
+    /// [`State::set_root`] does over the last capability to a CNode.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `RevokeInProgress` and `TooDeep` as for a copy. A refused call
+    /// changes nothing.
     pub fn set_fault_endpoint(
         &mut self,
         thread: SlotRef,
-        at: Option<crate::SlotAddr>,
-    ) -> Result<(), Error> {
+        endpoint: Option<SlotRef>,
+        budget: u32,
+    ) -> Result<Progress, Error> {
         let tcap = self.written(thread, Kind::Thread)?;
-        self.obj_mut(tcap.obj)?.fault_at = at;
-        Ok(())
+        if let Some(endpoint) = endpoint {
+            self.written(endpoint, Kind::Endpoint)?;
+        }
+        let own = Self::fault_slot(tcap.obj);
+        if self.slot_stays(own)? {
+            let mut b = Budget::new(budget);
+            return match self.remove_slot(own, &mut b) {
+                Ok(()) | Err(Halt::Preempted) => Ok(Progress::Preempted),
+                Err(Halt::Fault(e)) => Err(e),
+            };
+        }
+        // Tried on a copy, so that a refusal leaves the earlier choice.
+        let mut next = self.clone();
+        if next.slot(own)?.cap.is_some() {
+            next.clear_leaf(own)?;
+        }
+        if let Some(endpoint) = endpoint {
+            next.derive_into(endpoint, own, Rights::WRITE, None, None, None)?;
+        }
+        *self = next;
+        Ok(Progress::Done)
+    }
+
+    /// The endpoint the thread's faults are reported at, if there is one
+    /// that is not being destroyed.
+    #[must_use]
+    pub fn fault_endpoint(&self, thread: ObjId) -> Option<ObjId> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        if t.kind != Some(Kind::Thread) {
+            return None;
+        }
+        let s = self.slot(Self::fault_slot(thread)).ok()?;
+        s.cap.filter(|_| !s.zombie).map(|c| c.obj)
     }
 
     /// The thread named by the capability in `thread`, held with the
@@ -394,13 +508,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(id)
     }
 
-    /// `Thread.ReadFaults` (kernel spec §4.3a): where the thread
-    /// named by the capability reports its faults, and how many it
-    /// has had. Needs READ.
+    /// `Thread.ReadFaults` (kernel spec §4.3a): whether the thread
+    /// named by the capability has an endpoint its faults are reported
+    /// at, and how many it has had. Needs READ.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
-    pub fn read_faults(&self, thread: SlotRef) -> Result<(Option<crate::SlotAddr>, u32), Error> {
+    pub fn read_faults(&self, thread: SlotRef) -> Result<(bool, u32), Error> {
         let cap = self.cap(thread)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Thread {
             return Err(Error::WrongKind);
@@ -413,35 +527,59 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
     /// while the thread waits to receive at an endpoint it also has
-    /// the waiter's place at the notification this address from its
-    /// root CNode leads to, and a signal there ends the receive;
-    /// `None` for none. Needs WRITE on the thread. Nothing is looked
-    /// up now. A receive the thread waits in listens to no
-    /// notification from this call on, whatever is named: the place
-    /// it had there is free, in this one step, and the next receive
-    /// follows the new address.
+    /// the waiter's place at this notification, and a signal there ends
+    /// the receive; `None` for none. Needs WRITE on the thread and READ
+    /// on the notification. The thread gets a child copy of the
+    /// capability, to take bits with, in a slot of its own, in place of
+    /// any earlier one: what runs in the thread needs no capability to
+    /// it. A receive the thread waits in listens to no notification from
+    /// this call on, whatever is named: the place it had there is free,
+    /// in this one step, the receive goes on, and the next follows the
+    /// new choice.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `RevokeInProgress` and `TooDeep` as for a copy. A refused call
+    /// changes nothing.
     pub fn bind_notification(
         &mut self,
         thread: SlotRef,
-        at: Option<crate::SlotAddr>,
+        notification: Option<SlotRef>,
     ) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
-        self.stop_listening(tcap.obj)?;
-        self.obj_mut(tcap.obj)?.bound_at = at;
+        if let Some(at) = notification {
+            let cap = self.cap(at)?.ok_or(Error::EmptySlot)?;
+            if cap.kind != Kind::Notification {
+                return Err(Error::WrongKind);
+            }
+            if !cap.rights.contains(Rights::READ) {
+                return Err(Error::NoRights);
+            }
+        }
+        let own = Self::bound_slot(tcap.obj);
+        // Tried on a copy, so that a refusal leaves the earlier choice.
+        let mut next = self.clone();
+        next.stop_listening(tcap.obj)?;
+        if next.slot(own)?.cap.is_some() {
+            next.clear_leaf(own)?;
+        }
+        if let Some(at) = notification {
+            next.derive_into(at, own, Rights::READ, None, None, None)?;
+        }
+        *self = next;
         Ok(())
     }
 
-    /// The address of the notification the thread listens to while
-    /// it receives. For checkers.
+    /// The notification the thread is bound to, which it listens to
+    /// while it receives.
     #[must_use]
-    pub fn bound_of(&self, thread: ObjId) -> Option<crate::SlotAddr> {
+    pub fn bound_of(&self, thread: ObjId) -> Option<ObjId> {
         let t = self.objs.get(usize::from(thread.0))?;
-        (t.kind == Some(Kind::Thread))
-            .then_some(t.bound_at)
-            .flatten()
+        if t.kind != Some(Kind::Thread) {
+            return None;
+        }
+        let s = self.slot(Self::bound_slot(thread)).ok()?;
+        s.cap.map(|c| c.obj)
     }
 
     /// Whether the thread's last receive was answered at once by the
@@ -478,12 +616,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// Where the thread's faults are reported, and how many it has
-    /// had. For checkers.
+    /// Whether the thread's faults are reported anywhere, and how many
+    /// it has had. For checkers.
     #[must_use]
-    pub fn faults_of(&self, thread: ObjId) -> Option<(Option<crate::SlotAddr>, u32)> {
+    pub fn faults_of(&self, thread: ObjId) -> Option<(bool, u32)> {
         let t = self.objs.get(usize::from(thread.0))?;
-        (t.kind == Some(Kind::Thread)).then_some((t.fault_at, t.faults))
+        (t.kind == Some(Kind::Thread)).then(|| (self.fault_endpoint(thread).is_some(), t.faults))
     }
 
     /// The frame that is the thread's message buffer. For checkers.
@@ -527,12 +665,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             || s.sched.is_some()
             || s.lent.is_some()
             || s.reserve.is_some()
+            || s.rests
             || self.has_lent(tcap.obj)?
         {
             return Err(Error::AlreadyMapped);
         }
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.sched = Some((tcap.obj, t.born));
+        self.ranks(tcap.obj)?;
+        self.first_again(tcap.obj)?;
         self.woke(tcap.obj)?;
         Ok(())
     }
@@ -551,7 +692,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some((thread, _)) = s.reserve {
             return self.clear_reserve(thread);
         }
-        if s.sched.is_none() && s.lent.is_none() {
+        // A second is nobody's; a first is taken whichever of the two
+        // is current.
+        let at = match s.second {
+            Some(_) if !s.is_first => return Err(Error::NotMapped),
+            Some((other, _)) if s.rests => self.obj(other)?,
+            _ => s,
+        };
+        if at.sched.is_none() && at.lent.is_none() {
             return Err(Error::NotMapped);
         }
         self.detach_thread(scap.obj)
@@ -572,7 +720,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<(), Error> {
         self.written(control, Kind::SchedControl)?;
         let scap = self.written(sched, Kind::SchedContext)?;
-        let bound = self.obj(scap.obj)?.sched;
+        let s = self.obj(scap.obj)?;
+        // A reserve keeps time in it (review finding C-L-16).
+        if !time && s.reserve.is_some() {
+            return Err(Error::AlreadyBound);
+        }
+        // No time is no pair (kernel spec §8.4, points 8 and 9), and
+        // a first that nobody has is being handed on.
+        let free = s.is_first && !s.rests && s.sched.is_none() && s.lent.is_none();
+        if !time || free {
+            self.cut(scap.obj)?;
+        }
+        let s = self.obj(scap.obj)?;
+        let (bound, paired) = (s.sched, s.second);
         if let (false, Some((t, _))) = (time, bound) {
             self.give_up(t)?;
         }
@@ -581,12 +741,157 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // Time without an end: nothing is counted or filled again.
         s.slice = None;
         s.left = 0;
+        s.whole = 0;
+        s.owes = 0;
+        s.cut_left = 0;
+        s.turns_owed = 0;
         s.period = None;
+        s.ended = 0;
         s.until = None;
         if let (true, Some((t, _))) = (time, bound) {
             self.woke(t)?;
         }
+        // Whoever was held goes on on this one.
+        if let Some((other, _)) = paired {
+            if self.obj(scap.obj)?.rests {
+                self.go_on(other)?;
+            }
+        }
         Ok(())
+    }
+
+    /// `Thread.SetPriority`: the thread's level, until the time it has
+    /// its level from is another or is given another. Needs WRITE on
+    /// the thread and on `authority`, a thread whose most bounds the
+    /// level: whoever sets levels for others says on whose behalf, and
+    /// is not talked into using its own (review finding C-P-1). The
+    /// thread's own most stays what its time gave it.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`, also for a
+    /// level above the authority's most; `BadArgument` for one there
+    /// is not.
+    pub fn set_priority(
+        &mut self,
+        thread: SlotRef,
+        level: u8,
+        authority: SlotRef,
+    ) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        let acap = self.written(authority, Kind::Thread)?;
+        if level > MOST_LEVEL {
+            return Err(Error::BadArgument);
+        }
+        if level > self.obj(acap.obj)?.most {
+            return Err(Error::NoRights);
+        }
+        self.has_level(tcap.obj, level)
+    }
+
+    /// `SchedControl.SetPriority`: the level and the most that go with
+    /// the SchedContext. Whoever is given that time is given them with
+    /// it: [`State::bind_sched`] and [`State::set_reserve`] hand them
+    /// to the thread, and a thread that has the time already has them
+    /// at once. Of time that is lent that is the caller it was first
+    /// lent by: a lend changes no level. Needs WRITE on both.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`,
+    /// `BadArgument`.
+    pub fn set_sched_priority(
+        &mut self,
+        control: SlotRef,
+        sched: SlotRef,
+        level: u8,
+        most: u8,
+    ) -> Result<(), Error> {
+        self.written(control, Kind::SchedControl)?;
+        let scap = self.written(sched, Kind::SchedContext)?;
+        if level > most || most > MOST_LEVEL {
+            return Err(Error::BadArgument);
+        }
+        let s = self.obj_mut(scap.obj)?;
+        s.level = level;
+        s.most = most;
+        match self.ranked_by(scap.obj)? {
+            Some(t) => self.ranks(t),
+            None => Ok(()),
+        }
+    }
+
+    /// The SchedContext a thread has its level and its most from: the
+    /// one it was bound to, also while that is lent; without one its
+    /// reserve; `None` for neither.
+    pub(crate) fn ranks_by(&self, thread: ObjId) -> Result<Option<ObjId>, Error> {
+        let t = self.obj(thread)?;
+        let reserve = t.reserve.map(|(r, _)| r);
+        // Time it holds of its own, not lent to it.
+        if let Some((s, _)) = t.sched.filter(|(s, _)| Some(*s) != reserve) {
+            if self.obj(s)?.lent.is_none() {
+                return Ok(Some(s));
+            }
+        }
+        // Time of its own that it has lent.
+        if let Some(crate::wait::Wait::Answering { reply, .. }) = t.wait {
+            if let Some((s, _)) = self.obj(reply.0)?.lent {
+                if self.first_lender(s)? == Some(thread) {
+                    return Ok(Some(s));
+                }
+            }
+        }
+        Ok(reserve)
+    }
+
+    /// The thread that has its level and its most from the
+    /// SchedContext, if one has.
+    pub(crate) fn ranked_by(&self, sched: ObjId) -> Result<Option<ObjId>, Error> {
+        let s = self.obj(sched)?;
+        let had = match self.first_lender(sched)? {
+            Some(caller) => Some(caller),
+            None => s.reserve.or(s.sched).map(|(t, _)| t),
+        };
+        match had {
+            Some(t) if self.ranks_by(t)? == Some(sched) => Ok(Some(t)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The thread has the level and the most of the SchedContext it
+    /// has them from, which is another now or has others: nought and
+    /// nought without one, so that none is left over (review finding
+    /// C-P-2).
+    pub(crate) fn ranks(&mut self, thread: ObjId) -> Result<(), Error> {
+        let (level, most) = match self.ranks_by(thread)? {
+            Some(s) => {
+                let s = self.obj(s)?;
+                (s.level, s.most)
+            }
+            None => (0, 0),
+        };
+        self.obj_mut(thread)?.most = most;
+        self.has_level(thread, level)
+    }
+
+    /// The thread has the level from now on. In a queue it joins the
+    /// tail of the new level's.
+    fn has_level(&mut self, thread: ObjId, level: u8) -> Result<(), Error> {
+        let t = self.obj_mut(thread)?;
+        if t.level == level {
+            return Ok(());
+        }
+        t.level = level;
+        t.queued = None;
+        self.stamp_woken(thread)
+    }
+
+    /// The level and the most of a thread, or those a SchedContext
+    /// gives. For checkers.
+    #[must_use]
+    pub fn priority_of(&self, id: ObjId) -> Option<(u8, u8)> {
+        self.objs
+            .get(usize::from(id.0))
+            .filter(|t| matches!(t.kind, Some(Kind::Thread | Kind::SchedContext)))
+            .map(|t| (t.level, t.most))
     }
 
     /// `Thread.Resume`. Needs WRITE.

@@ -16,7 +16,7 @@ use crate::check::Keys;
 use crate::cores::CoreMemory;
 use crate::handle::{CapWord, DevicePlace, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use crate::pte::KERNEL_HALF;
 use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 
@@ -24,7 +24,7 @@ use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 pub const MAX_DEPTH: u16 = 64;
 
 /// How many more times `clear_leaf` may be reached from itself. Once:
-/// the last capability to a thread empties the thread's own two slots,
+/// the last capability to a thread empties the thread's own slots,
 /// and those hold an address space and a CNode, never a thread. The
 /// functions of that circle (`clear_leaf`, `detach`, `detach_thread`)
 /// pass the count on and stop as `Corrupt` when it is spent, so the
@@ -57,7 +57,7 @@ pub const PAGE_BITS: u8 = 12;
 /// page beside it (design decision C-D4).
 pub const PAGE_TABLE_BITS: u8 = 13;
 
-/// A thread object, as a power of two: its three slots, its links,
+/// A thread object, as a power of two: its slots, its links,
 /// and beyond them the two places below. Two pages: the extended
 /// state of a processor alone can be most of one.
 pub const THREAD_BITS: u8 = 13;
@@ -65,7 +65,7 @@ pub const THREAD_BITS: u8 = 13;
 /// general registers while it does not run: bytes from the start of
 /// the object's body. The kernel zeroes them with the object and
 /// never reads or writes them otherwise.
-pub const THREAD_REGISTERS: u64 = 1024;
+pub const THREAD_REGISTERS: u64 = 2048;
 /// Where in a thread object the hardware layer keeps the thread's
 /// floating-point and vector registers: bytes from the start of the
 /// body, a page, at a multiple of 64 bytes as processors ask.
@@ -228,6 +228,11 @@ pub struct Boot<'a> {
     /// [`Boot::irq_control_index`]. `None` for a system in which no
     /// device's interrupt reaches anyone.
     pub irq_control: Option<Phys>,
+    /// 64 bytes for the IoPorts object: the machine's I/O ports. Its
+    /// capability, whose badge is the range of all of them, goes into
+    /// the slot [`Boot::io_ports_index`]. `None` on a machine that has
+    /// none.
+    pub io_ports: Option<Phys>,
     /// The page the kernel publishes (the rate page, kernel spec
     /// §8.1): a frame of one page of the kernel's own memory, of no
     /// untyped object, that programs map to be read and in no other
@@ -323,12 +328,16 @@ impl Groups {
             .and_then(Phys::new)
     }
 
+    /// Where the name is of the handler for what the IOMMU refuses
+    /// group `n`: a header's address and, in the word after it, that
+    /// object's birth stamp. Nought for none.
+    pub(crate) fn hears_of(&self, n: u16) -> Option<Phys> {
+        self.told_of(n)?.word(1)
+    }
+
     /// Where the header of group `n` is.
     pub(crate) fn header_of(&self, n: u16) -> Option<Phys> {
-        if n >= self.count {
-            return None;
-        }
-        u64::from(n)
+        within(u64::from(n), u64::from(self.count))?
             .checked_mul(GROUP_BYTES)
             .and_then(|offset| self.base.raw().checked_add(offset))
             .and_then(Phys::new)
@@ -444,6 +453,15 @@ impl Boot<'_> {
         self.irq_control_index()
             .saturating_sub(u32::from(self.irq_control.is_some()))
     }
+
+    /// The index, in the root CNode, of the capability to the I/O
+    /// ports: the slot before the published page's, or that slot
+    /// where no page is published.
+    #[must_use]
+    pub fn io_ports_index(&self) -> u32 {
+        self.published_index()
+            .saturating_sub(u32::from(self.published.is_some()))
+    }
 }
 
 /// The memory of the page the kernel publishes.
@@ -490,10 +508,6 @@ pub(crate) fn has(rights: Rights, wanted: Rights) -> bool {
 
 fn without(rights: Rights, taken: Rights) -> Rights {
     Rights::from_raw(rights.raw() & !taken.raw()).unwrap_or(Rights::NONE)
-}
-
-fn badgeable(kind: ObjectType) -> bool {
-    matches!(kind, ObjectType::Endpoint | ObjectType::Notification)
 }
 
 /// What `Kernel::derivable` found: the source, and what the new
@@ -552,20 +566,39 @@ pub struct Kernel<M: Mem> {
     /// has given something to look at, a bit each. Not state: empty
     /// between steps.
     pub(crate) gained: u64,
+    /// The cores whose running thread the step in progress gave a
+    /// lower level, a bit each. Not state: empty between steps.
+    pub(crate) lowered: u64,
     /// For each core, how many threads joined its queue in the step
     /// in progress and are still in it; and the number of that step,
     /// which the threads that join are marked with. The first is
     /// not state: nought between steps.
     pub(crate) joined: [u8; 64],
     pub(crate) entry: u64,
+    /// The core whose step is in progress and the SchedContext it
+    /// ran on as the step began: the thread that has that time goes
+    /// on with the core's turn ([`Kernel::requeue`]). None for a
+    /// core that ran nothing, gave its turn up or whose budget has
+    /// ended, and in the step of a device's interrupt, which hands
+    /// nobody any time. Not state: nothing between steps.
+    pub(crate) turn: Option<(u32, (u64, u64))>,
+    /// The core whose step it is, and the levels at which it had ready
+    /// threads when the step began.
+    pub(crate) waited: Option<(u32, u64)>,
     /// The count of the time counter the kernel was last told.
     pub(crate) time: u64,
     /// By how much at most a count the kernel was told lay below
     /// one it was told before ([`Kernel::went_back`]). Not state
     /// the model has: what the machine's counters did.
     pub(crate) back: u64,
+    /// How many callers met a receiver of a lower level than their
+    /// own ([`Kernel::met_below`]). Not state the model has.
+    pub(crate) below: u64,
     /// How many waits ever had a deadline.
     pub(crate) timed_waits: u64,
+    /// The most counts one run past a budget is owed
+    /// ([`Kernel::owe_at_most`]).
+    pub(crate) most_owed: u64,
     /// Whether the kernel is handed what its cores run.
     /// For tests of memory too small for a real step: the most bytes
     /// one `retype` zeroes, in place of the ABI's.
@@ -573,6 +606,9 @@ pub struct Kernel<M: Mem> {
     zero_step: u64,
     #[cfg(any(test, feature = "free-dispatch"))]
     pub(crate) free: bool,
+    /// How many threads one look passes over ([`Kernel::pass_over`]).
+    #[cfg(any(test, feature = "free-dispatch"))]
+    pub(crate) passes: usize,
 }
 
 impl<M: Mem> Kernel<M> {
@@ -629,6 +665,7 @@ impl<M: Mem> Kernel<M> {
         let mut made = [
             Some((ROOT_CNODE_INDEX, root, ObjectType::CNode)),
             Some((BOOT_UNTYPED_INDEX, untyped, ObjectType::Untyped)),
+            None,
             None,
             None,
             None,
@@ -756,6 +793,7 @@ impl<M: Mem> Kernel<M> {
                 )),
                 made[4],
                 made[5],
+                made[6],
             ];
         }
         if let Some(at) = b.irq_control {
@@ -767,6 +805,17 @@ impl<M: Mem> Kernel<M> {
                 index,
                 control(at, ObjectType::IrqControl)?,
                 ObjectType::IrqControl,
+            ));
+        }
+        if let Some(at) = b.io_ports {
+            let index = b.io_ports_index();
+            if index <= BOOT_UNTYPED_INDEX {
+                return Err(bad);
+            }
+            made[6] = Some((
+                index,
+                control(at, ObjectType::IoPorts)?,
+                ObjectType::IoPorts,
             ));
         }
         // Everything named is apart from everything else named: what
@@ -784,6 +833,7 @@ impl<M: Mem> Kernel<M> {
             Some((b.untyped_base, size(b.untyped_bits))),
             b.sched_control.map(|at| (at, Some(HEADER_BYTES))),
             b.irq_control.map(|at| (at, Some(HEADER_BYTES))),
+            b.io_ports.map(|at| (at, Some(HEADER_BYTES))),
             b.published.map(|p| (p.header, Some(HEADER_BYTES))),
             b.published.map(|p| (p.page, size(PUBLISHED_BITS))),
             b.controls.map(|c| (c[0], Some(HEADER_BYTES))),
@@ -891,15 +941,22 @@ impl<M: Mem> Kernel<M> {
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
                 gained: 0,
+                lowered: 0,
                 joined: [0; 64],
                 entry: 1,
+                turn: None,
+                waited: None,
                 time: 0,
                 back: 0,
+                below: 0,
                 timed_waits: 0,
+                most_owed: u64::MAX,
                 #[cfg(any(test, feature = "test-memory"))]
                 zero_step: columen_abi::ZERO_STEP,
                 #[cfg(any(test, feature = "free-dispatch"))]
                 free: false,
+                #[cfg(any(test, feature = "free-dispatch"))]
+                passes: crate::ready::MOST_PASSED,
             },
             root,
         ))
@@ -943,7 +1000,7 @@ impl<M: Mem> Kernel<M> {
                 revoking: false,
                 device: None,
             },
-            0,
+            crate::ports::boot_badge(kind),
             0,
         )
     }
@@ -959,6 +1016,22 @@ impl<M: Mem> Kernel<M> {
     #[cfg(feature = "test-memory")]
     pub fn mem_mut(&mut self) -> &mut M {
         &mut self.mem
+    }
+
+    /// Make the check of the header at `at`, or of the slot, go with
+    /// the words as they are now, so that a word changed there is not
+    /// found by its check but by what the rest of the state says. For
+    /// the test of the sweep.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    #[cfg(feature = "test-memory")]
+    pub fn recheck(&mut self, at: Phys, is_slot: bool) -> Result<(), Fault> {
+        if is_slot {
+            SlotAt::recheck(&mut self.mem, self.keys, at)
+        } else {
+            Header::recheck(&mut self.mem, self.keys, at)
+        }
     }
 
     /// The stamp the next capability or object gets.
@@ -999,7 +1072,7 @@ impl<M: Mem> Kernel<M> {
 
     // ---- words and links of a slot ----
 
-    fn word(&self, s: SlotAt, n: u64) -> Result<u64, Fault> {
+    pub(crate) fn word(&self, s: SlotAt, n: u64) -> Result<u64, Fault> {
         self.mem
             .load(s.at().word(n).ok_or(Fault::BadAddress(s.at().raw()))?)
     }
@@ -1011,7 +1084,7 @@ impl<M: Mem> Kernel<M> {
         )
     }
 
-    fn link(&self, s: SlotAt, n: u64) -> Result<Link, Fault> {
+    pub(crate) fn link(&self, s: SlotAt, n: u64) -> Result<Link, Fault> {
         let w = self.word(s, n)?;
         let raw = ADDRESS.get(w);
         if raw == 0 {
@@ -1040,11 +1113,11 @@ impl<M: Mem> Kernel<M> {
         self.set_word(s, n, w)
     }
 
-    fn first(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+    pub(crate) fn first(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
         Ok(self.link(s, slot::FIRST_CHILD)?.map(|(to, _)| to))
     }
 
-    fn last(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+    pub(crate) fn last(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
         Ok(self.link(s, slot::LAST_CHILD)?.map(|(to, _)| to))
     }
 
@@ -1276,7 +1349,7 @@ impl<M: Mem> Kernel<M> {
     ///
     /// `rounds` is how many more times this may be reached from
     /// itself: emptying a thread's last slot empties the thread's own
-    /// two slots the same way. Whoever is not part of that circle
+    /// slots the same way. Whoever is not part of that circle
     /// passes [`LEAF_ROUNDS`]; the circle passes on what it was given.
     pub(crate) fn clear_leaf(&mut self, node: SlotAt, rounds: u8) -> Result<(), Fault> {
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
@@ -1284,20 +1357,20 @@ impl<M: Mem> Kernel<M> {
             return Err(Fault::Corrupt(node.at()));
         }
         let o = cap.object;
-        let rooted = cap.kind == ObjectType::Thread && self.root_stays(o)?;
+        let stays = cap.kind == ObjectType::Thread && self.thread_stays(o)?;
         let waited_at =
             cap.kind == ObjectType::Endpoint && o.queue(&self.mem, self.keys)?.is_some();
-        if o.caps(&self.mem)? == 1 && (cap.kind == ObjectType::CNode || rooted || waited_at) {
+        if o.caps(&self.mem)? == 1 && (cap.kind == ObjectType::CNode || stays || waited_at) {
             // Stay in the slot and in the tree until the CNode is
-            // empty, the thread's root CNode has been dealt with, or
+            // empty, the thread's own slots have been dealt with, or
             // every thread waiting at the endpoint has been woken.
             self.end_revoke(node)?;
             node.set_zombie(&mut self.mem, true)?;
             o.set_dying(&mut self.mem, true)?;
             o.set_zombie_slot(&mut self.mem, Some(node))?;
-            // A thread stops being one at once: only its root slot is
-            // left to empty.
-            if rooted {
+            // A thread stops being one at once: only the slots that
+            // take steps are left to empty.
+            if stays {
                 self.detach_thread(o, rounds)?;
             }
             // And if this was a thread's root CNode, the thread has
@@ -1389,7 +1462,7 @@ impl<M: Mem> Kernel<M> {
 
     /// Whether the untyped object `h` is the memory `memory` or was
     /// made from it. With no memory named, everything is.
-    fn within(&self, h: Header, memory: Option<Header>) -> Result<bool, Fault> {
+    pub(crate) fn within(&self, h: Header, memory: Option<Header>) -> Result<bool, Fault> {
         let Some(memory) = memory else {
             return Ok(true);
         };
@@ -1498,7 +1571,7 @@ impl<M: Mem> Kernel<M> {
         let mut scan = cur.scan(&self.mem)?;
         // The slots a user could name: all but the first.
         let limit = cur.slots(&self.mem)?.checked_sub(1).ok_or(corrupt)?;
-        // A thread's two slots are passed in the step that finds them
+        // A thread's slots are passed in the step that finds them
         // empty: a thread with nothing left in it goes in one step,
         // as one that was never a zombie does.
         if cur.kind(&self.mem)? == ObjectType::Thread {
@@ -1813,10 +1886,10 @@ impl<M: Mem> Kernel<M> {
         let badge = match badge {
             None => old_badge,
             Some(0) => return Err(Error::BadArgument.into()),
-            Some(_) if !badgeable(cap.kind) || old_badge != 0 => {
-                return Err(Error::NotBadgeable.into())
+            Some(b) => {
+                crate::ports::may_badge(cap.kind, old_badge, b)?;
+                b
             }
-            Some(b) => b,
         };
         // The count of capabilities to one object is 32 bits. A machine
         // with room for more slots than that is refused the next one.

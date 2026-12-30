@@ -47,6 +47,7 @@ pub struct Limits {
 /// One uid or jail's charges, in bytes (whole pages) / queue counts.
 struct Account {
     key: AccountKey,
+    owner_uid: u32,
     vram: u64,
     sys: u64,
     queues: u64,
@@ -135,10 +136,26 @@ impl Quotas {
         self.charge_kind(dev, key, Kind::Queue, 1)
     }
 
+    pub fn set_jail_owner_uid(&self, jail_id: i32, owner_uid: u32) {
+        let key = AccountKey::Jail(jail_id);
+        let mut fresh = Some(Box::new(
+            Account { key, owner_uid, vram: 0, sys: 0, queues: 0, limits: Limits::default(), next: None },
+            M_WAITOK,
+        ));
+        let mut head = sx_xlock(&self.0);
+        if find(&mut head, key).is_none() {
+            let mut a = fresh.take().unwrap();
+            a.next = head.take();
+            *head = Some(a);
+        }
+        let acct = find(&mut head, key).unwrap();
+        acct.owner_uid = owner_uid;
+    }
+
     pub fn set_jail_quota(&self, jail_id: i32, q: &sys::atrium_gpu_quota) {
         let key = AccountKey::Jail(jail_id);
         let mut fresh = Some(Box::new(
-            Account { key, vram: 0, sys: 0, queues: 0, limits: Limits::default(), next: None },
+            Account { key, owner_uid: u32::MAX, vram: 0, sys: 0, queues: 0, limits: Limits::default(), next: None },
             M_WAITOK,
         ));
         let mut head = sx_xlock(&self.0);
@@ -155,6 +172,46 @@ impl Quotas {
             max_inflight: if q.max_inflight > 0 { Some(q.max_inflight) } else { None },
         };
         prune(&mut head);
+    }
+
+    /// Enumerate a bounded slice of live jail accounts starting at `skip` for
+    /// batched `ATRIUM_GPU_IOC_ENUM_USAGE` copyout (stays <= 896 B on stack).
+    pub fn enum_usage_chunk(
+        &self,
+        dev: Dev,
+        skip: usize,
+        out: &mut [sys::atrium_gpu_usage_entry],
+    ) -> usize {
+        let head = sx_xlock(&self.0);
+        let mut seen = 0usize;
+        let mut n = 0usize;
+        let mut cur = head.as_deref();
+        while let Some(a) = cur {
+            if n >= out.len() {
+                break;
+            }
+            if let AccountKey::Jail(jail_id) = a.key {
+                if seen >= skip {
+                    let owner_uid = if a.owner_uid == u32::MAX { 0 } else { a.owner_uid };
+                    let ban_until = if a.owner_uid == u32::MAX { 0 } else { dev.ban_until_ns(a.owner_uid) };
+                    out[n] = sys::atrium_gpu_usage_entry {
+                        jail_id,
+                        owner_uid,
+                        vram_bytes: a.vram,
+                        system_bytes: a.sys,
+                        pinned_bytes: 0,
+                        reclaimable_bytes: a.vram,
+                        active_queues: a.queues.min(u32::MAX as u64) as u32,
+                        _pad: 0,
+                        ban_until_monotonic_ns: ban_until,
+                    };
+                    n += 1;
+                }
+                seen += 1;
+            }
+            cur = a.next.as_deref();
+        }
+        n
     }
 
     /// Effective per-queue in-flight submission cap for `key` (Gap 8).
@@ -217,7 +274,7 @@ impl Quotas {
     fn charge_kind(&self, dev: Dev, key: AccountKey, kind: Kind, bytes: u64) -> Result<Charge> {
         // Allocated before the lock (M_WAITOK); dropped unused if the account exists.
         let mut fresh = Some(Box::new(
-            Account { key, vram: 0, sys: 0, queues: 0, limits: Limits::default(), next: None },
+            Account { key, owner_uid: u32::MAX, vram: 0, sys: 0, queues: 0, limits: Limits::default(), next: None },
             M_WAITOK,
         ));
         let mut head = sx_xlock(&self.0);

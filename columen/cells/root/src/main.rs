@@ -10,9 +10,9 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_root_task::Root;
-    use columen_rt::arch::x86_64::stop;
+    use columen_rt::arch::own::stop;
     #[cfg(not(feature = "test-kernel"))]
-    use columen_rt::arch::x86_64::stop_saying;
+    use columen_rt::arch::own::stop_saying;
     use columen_rt::root_entry;
     use columen_rt::start::Boot;
 
@@ -35,10 +35,39 @@ mod program {
             Ok(root) => root,
             Err(e) => stop_saying(1, e.word()),
         };
-        if let Err(e) = root.start_memory_manager() {
-            stop_saying(2, e.word())
+        let memory = match root.start_memory_manager() {
+            Ok(memory) => memory,
+            Err(e) => stop_saying(2, e.word()),
+        };
+        let loader = match root.start_loader(&memory) {
+            Ok(loader) => loader,
+            Err(e) => stop_saying(4, e.word()),
+        };
+        let scheduler = match root.start_scheduler() {
+            Ok(scheduler) => scheduler,
+            Err(e) => stop_saying(5, e.word()),
+        };
+        let mut supervisor = match root.start_supervisor(&loader, &scheduler) {
+            Ok(supervisor) => supervisor,
+            Err(e) => stop_saying(6, e.word()),
+        };
+        stop_saying(3, root.serve(&mut supervisor).word())
+    }
+
+    /// What a root task that is built for something else than the
+    /// checks does in their place.
+    #[cfg(feature = "test-kernel")]
+    fn instead<G: columen_rt::Gate>(
+        root: &mut Root<'_, columen_root_task::tour::Noted<G>>,
+    ) -> Option<Result<(), columen_rt::Error>> {
+        if cfg!(feature = "free") {
+            return Some(columen_root_task::free::run(root));
         }
-        stop_saying(3, root.serve().word())
+        #[cfg(feature = "loads")]
+        let does = columen_root_task::loads::run;
+        #[cfg(not(feature = "loads"))]
+        let does = columen_root_task::measure::run;
+        (cfg!(feature = "loads") || cfg!(feature = "measure")).then(|| does(root))
     }
 
     #[cfg(feature = "test-kernel")]
@@ -68,6 +97,13 @@ mod program {
             })
             .say(&gate);
         if let Ok(mut root) = root {
+            if let Some(went) = instead(&mut root) {
+                if let Err(e) = went {
+                    Line::new().text("not run").hex(e.word()).say(&gate);
+                }
+                root.leave();
+                stop()
+            }
             let failed = run(&mut root, &objects, device);
             Line::new().text("root failed").hex(failed).say(&gate);
             // The run ends when the first program's thread has left

@@ -1,16 +1,18 @@
 //! How a program begins, and how a thread of its own is begun.
 
-use crate::arch::x86_64::{self as arch, TrapPage};
-use crate::buffer::{Buffer, IMAGE};
-use crate::cap::{self, Cap, Kernel};
+use crate::arch::own::{self as arch, TrapPage};
+use crate::buffer::{Buffer, IMAGE, MOST_CAPS};
+use crate::cap::{self, Cap, Endpoint, Frame, Kernel};
 use crate::clock::Clock;
 use crate::memory::{Space, Untypeds};
-use crate::record::Record;
+use crate::record::{Given, Record};
 use crate::slots::Slots;
+use crate::window::Window;
 use crate::Error;
 use columen_abi::boot::{Info, Object, What};
 use columen_abi::x86_64::Register;
-use columen_abi::{Access, SlotAddr};
+use columen_abi::{Access, SlotAddr, Taking, PAGE_SIZE};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// What the kernel gave the root task.
 pub struct Boot {
@@ -215,8 +217,8 @@ impl Started {
     /// # Safety
     /// `at` is the address whoever built the cell handed this
     /// program's entry, with a sealed page mapped there, and what a
-    /// record in it says of the trap page and the buffer is so; this
-    /// is called once, there.
+    /// record in it says of the trap page, the buffer and the address
+    /// space ([`Given::Space`]) is so; this is called once, there.
     #[must_use]
     pub unsafe fn take(at: u64) -> Option<Started> {
         // SAFETY: by the contract.
@@ -228,6 +230,324 @@ impl Started {
             gate,
             buffer,
         })
+    }
+
+    /// The program's own address space, for whoever asks first.
+    /// Nothing for the next, or if the cell was not given it.
+    #[must_use]
+    pub fn own_space(&self) -> Option<OwnSpace<'_>> {
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        let (space, _) = self.record.given(Given::Space)?;
+        if TAKEN.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(OwnSpace {
+            started: self,
+            space: Space::new(Cap::at(space)),
+            next: MAPPED_AT,
+        })
+    }
+}
+
+/// Where a cell receives, and what it takes with a message there: the
+/// supervisor's plan says so, and not the cell
+/// (docs/spec/columen-supervisor.md §3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Serving {
+    /// To receive at, and nothing else.
+    pub endpoint: Cap<Endpoint>,
+    landing: [SlotAddr; MOST_CAPS],
+    taking: Taking,
+}
+
+impl Serving {
+    /// Where the record says that the cell receives, with empty slots
+    /// for what it takes. Nothing if it says nothing of the kind or no
+    /// slots are left.
+    #[must_use]
+    pub fn of_record<const S: usize>(record: &Record<'_>, slots: &mut Slots<S>) -> Option<Serving> {
+        let (endpoint, taking) = record.given(Given::Serves)?;
+        let taking = Taking::from_raw(taking)?;
+        let mut landing = [endpoint; MOST_CAPS];
+        for slot in landing.get_mut(..usize::from(taking.slots()))? {
+            *slot = slots.take()?.1;
+        }
+        Some(Serving {
+            endpoint: Cap::at(endpoint),
+            landing,
+            taking,
+        })
+    }
+
+    /// Say so to the kernel: before the first receive, and again before
+    /// the next after a call whose answer could hand something over,
+    /// which uses the same words.
+    ///
+    /// # Errors
+    /// None: there are as many slots as it takes.
+    pub fn say(&self, buffer: Buffer<'_>) -> Result<(), Error> {
+        let slots = self.landing.get(..usize::from(self.taking.slots()));
+        buffer.take_into(slots.ok_or(Error::TooLong)?, self.taking)
+    }
+
+    /// Where the `n`th capability of a message is put.
+    #[must_use]
+    pub fn landing(&self, n: usize) -> Option<SlotAddr> {
+        let slots = self.landing.get(..usize::from(self.taking.slots()))?;
+        slots.get(n).copied()
+    }
+}
+
+/// A name that a cell may call.
+///
+/// A call that ends with `PeerGone` had an instance that stopped before it
+/// answered: whether it did what was asked is not known, and the next one
+/// comes to the same name, so the call can be made again. `EmptySlot` says
+/// that the name is taken away: nobody serves it any more, or not for this
+/// cell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Service {
+    /// The way there.
+    pub way: Cap<Endpoint>,
+    /// How many counts of the time counter to wait for an answer at
+    /// most: so long the cell stands in the queue while the service is
+    /// started again.
+    pub patience: u64,
+}
+
+/// The number that a [`Given::Service`] has for a service by this number
+/// and so many counts of patience: they are above bit 32 in units of
+/// `2^16`, and rounded up.
+#[must_use]
+pub fn service_number(number: u32, patience: u64) -> u64 {
+    let units = patience.div_ceil(1 << 16).min(u64::from(u32::MAX));
+    units << 32 | u64::from(number)
+}
+
+impl Service {
+    /// The one the record knows by this number.
+    #[must_use]
+    pub fn of_record(record: &Record<'_>, number: u32) -> Option<Service> {
+        let mut all = record.all(Given::Service);
+        let (way, named) = all.find(|(_, named)| named & 0xffff_ffff == u64::from(number))?;
+        Some(Service {
+            way: Cap::at(way),
+            patience: (named >> 32) << 16,
+        })
+    }
+}
+
+/// With whom a cell shares a piece of memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum With {
+    /// The service that it knows by this number.
+    Service(u32),
+    /// Whoever calls by the badge of an instance of this entry
+    /// ([`crate::badge::InstanceBadge::entry`]).
+    Client(u32),
+}
+
+/// A piece of memory that a cell shares with one other, for as long as
+/// both run: neither of them can take it back or seal it.
+///
+/// The other one may write there at any time. What lies there is so never
+/// more than what somebody says: it is copied out first, and the copy is
+/// looked at. What an instance before this one left is there still.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shared {
+    /// The frame.
+    pub frame: Cap<Frame>,
+    /// How many bytes it has, as a power of two.
+    pub bits: u8,
+}
+
+/// Where the number says how large it is, and which of the two is meant.
+const SHARED_BITS_AT: u32 = 32;
+const OF_CLIENT: u64 = 1 << 40;
+
+/// The number that a [`Given::Shared`] of `2^bits` bytes has.
+#[must_use]
+pub fn shared_number(with: With, bits: u8) -> u64 {
+    let (who, of) = match with {
+        With::Service(number) => (number, 0),
+        With::Client(entry) => (entry, OF_CLIENT),
+    };
+    of | u64::from(bits) << SHARED_BITS_AT | u64::from(who)
+}
+
+impl Shared {
+    /// Every one that the record says is shared with a client, and with
+    /// which entry's.
+    pub fn with_clients<'r>(record: &Record<'r>) -> impl Iterator<Item = (u32, Shared)> + 'r {
+        record.all(Given::Shared).filter_map(|(slot, number)| {
+            let [a, b, c, d, bits, ..] = number.to_le_bytes();
+            let entry = u32::from_le_bytes([a, b, c, d]);
+            let is = number == shared_number(With::Client(entry), bits);
+            is.then_some((
+                entry,
+                Shared {
+                    frame: Cap::at(slot),
+                    bits,
+                },
+            ))
+        })
+    }
+
+    /// The one that the record says is shared with that one.
+    #[must_use]
+    pub fn of_record(record: &Record<'_>, with: With) -> Option<Shared> {
+        record.all(Given::Shared).find_map(|(slot, number)| {
+            let bits = number.to_le_bytes()[4];
+            (number == shared_number(with, bits)).then_some(Shared {
+                frame: Cap::at(slot),
+                bits,
+            })
+        })
+    }
+}
+
+/// Where a cell that writes frames for others has its window: beside
+/// what whoever built it put there, and with nothing mapped.
+pub const WINDOW_AT: u64 = 0x6006_0000;
+
+/// Where a cell with its own address space maps frames that it keeps, and
+/// where that ends: beyond the window, likewise.
+pub const MAPPED_AT: u64 = 0x7000_0000;
+/// See [`MAPPED_AT`].
+const MAPPED_END: u64 = 0x8000_0000;
+const _: () = assert!(WINDOW_AT + (1 << crate::window::WINDOW_BITS) <= MAPPED_AT);
+
+/// The address space the program runs in. There is one of these in a
+/// program at most, so there is one window at [`WINDOW_AT`].
+pub struct OwnSpace<'a> {
+    started: &'a Started,
+    space: Space,
+    /// Nothing is mapped from here up to [`MAPPED_END`].
+    next: u64,
+}
+
+/// A frame that is mapped for the rest of the program: of memory, or of
+/// a device's registers, whose words may be others each time.
+#[derive(Clone, Copy, Debug)]
+pub struct Mapped {
+    at: usize,
+    bytes: usize,
+}
+
+impl Mapped {
+    /// The four bytes at `offset`. Nothing beyond the end, or if it is no
+    /// multiple of four.
+    #[must_use]
+    pub fn read32(&self, offset: usize) -> Option<u32> {
+        let at = self.inside(offset, 4)?;
+        // SAFETY: `OwnSpace::map` alone makes one of these, for a frame it
+        // mapped at `at`, a multiple of its size, at a place where nothing
+        // else ever is. A frame that is shorter than was said ends the
+        // cell by a fault, as does one that was taken back.
+        Some(unsafe { arch::read_register(at) })
+    }
+
+    /// As [`Mapped::read32`], with two bytes.
+    #[must_use]
+    pub fn read16(&self, offset: usize) -> Option<u16> {
+        let at = self.inside(offset, 2)?;
+        // SAFETY: as in `read32`.
+        Some(unsafe { arch::read_short_register(at) })
+    }
+
+    /// As [`Mapped::read32`], with one byte.
+    #[must_use]
+    pub fn read8(&self, offset: usize) -> Option<u8> {
+        let at = self.inside(offset, 1)?;
+        // SAFETY: as in `read32`.
+        Some(unsafe { arch::read_byte_register(at) })
+    }
+
+    /// Write four bytes at `offset`. Nothing beyond the end, or if it is
+    /// no multiple of four. The frame has to have been mapped to be
+    /// written.
+    pub fn write32(&self, offset: usize, word: u32) -> Option<()> {
+        let at = self.inside(offset, 4)?;
+        // SAFETY: as in `read32`; and to write where it was mapped to be
+        // read ends the cell by a fault.
+        unsafe { arch::write_register(at, word) };
+        Some(())
+    }
+
+    /// As [`Mapped::write32`], with two bytes.
+    pub fn write16(&self, offset: usize, word: u16) -> Option<()> {
+        let at = self.inside(offset, 2)?;
+        // SAFETY: as in `write32`.
+        unsafe { arch::write_short_register(at, word) };
+        Some(())
+    }
+
+    /// As [`Mapped::write32`], with one byte.
+    pub fn write8(&self, offset: usize, byte: u8) -> Option<()> {
+        let at = self.inside(offset, 1)?;
+        // SAFETY: as in `write32`.
+        unsafe { arch::write_byte_register(at, byte) };
+        Some(())
+    }
+
+    /// The address of `offset`, if it is a multiple of `bytes` and all of
+    /// them lie in the frame.
+    fn inside(&self, offset: usize, bytes: usize) -> Option<usize> {
+        let end = offset.checked_add(bytes)?;
+        let whole = offset.checked_rem(bytes) == Some(0) && end <= self.bytes;
+        whole.then(|| self.at.checked_add(offset))?
+    }
+}
+
+impl OwnSpace<'_> {
+    /// Map a frame of `2^bits` bytes, less than 2 MiB, for the rest of the
+    /// program. Tables that are missing are made from `memory` into
+    /// `slots`.
+    ///
+    /// # Errors
+    /// `NoMemory` if there is no room left for it, `BadArgument` for a
+    /// size no frame has; as [`Space::map`].
+    pub fn map<const N: usize, const S: usize>(
+        &mut self,
+        memory: &Untypeds<N>,
+        slots: &mut Slots<S>,
+        frame: Cap<Frame>,
+        bits: u8,
+        access: Access,
+    ) -> Result<Mapped, Error> {
+        let bad = Error::Kernel(columen_abi::Error::BadArgument);
+        let full = Error::Kernel(columen_abi::Error::NoMemory);
+        if !(PAGE_SIZE.trailing_zeros()..21).contains(&u32::from(bits)) {
+            return Err(bad);
+        }
+        let size = 1u64.checked_shl(bits.into()).ok_or(bad)?;
+        let at = self.next.checked_next_multiple_of(size).ok_or(full)?;
+        let end = at.checked_add(size).filter(|end| *end <= MAPPED_END);
+        // Whatever comes of it, nothing else is mapped there.
+        self.next = end.ok_or(full)?;
+        let k = Kernel::new(&self.started.gate).with(self.started.buffer);
+        self.space.map(&k, memory, slots, frame, at, access, None)?;
+        Ok(Mapped {
+            at: usize::try_from(at).map_err(|_| bad)?,
+            bytes: usize::try_from(size).map_err(|_| bad)?,
+        })
+    }
+
+    /// The window. The tables on the way to it, if any are missing,
+    /// are made from `memory` into `slots`.
+    #[must_use]
+    pub fn window<'w, const N: usize, const S: usize>(
+        &'w mut self,
+        memory: &'w Untypeds<N>,
+        slots: &'w mut Slots<S>,
+    ) -> Option<Window<'w, TrapPage, N, S>> {
+        let k = Kernel::new(&self.started.gate).with(self.started.buffer);
+        // SAFETY: the gate and the address space are this cell's own,
+        // by the contract of `Started::take`. Nothing is mapped at
+        // `WINDOW_AT` when the cell begins (`Given::Space`), a cell
+        // with this has no other use for it, and the borrow of the
+        // only `OwnSpace` lets one window be there at a time.
+        unsafe { Window::over(k, WINDOW_AT, &mut self.space, memory, slots) }
     }
 }
 
@@ -247,7 +567,7 @@ macro_rules! cell_entry {
             let started = unsafe { $crate::start::Started::take(at) };
             match started {
                 Some(started) => $main(started),
-                None => $crate::arch::x86_64::stop(),
+                None => $crate::arch::own::stop(),
             }
         }
     };
@@ -269,7 +589,7 @@ macro_rules! root_entry {
             let boot = unsafe { $crate::start::Boot::take(at) };
             match boot {
                 Some(boot) => $main(boot),
-                None => $crate::arch::x86_64::stop(),
+                None => $crate::arch::own::stop(),
             }
         }
     };

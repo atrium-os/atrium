@@ -1,14 +1,16 @@
 //! ludus-cook SCENE.gltf|SCENE.glb OUT [--environment R,G,B]
+//! ludus-cook LEVEL.toml OUT [--beside FOLDER]
 //!
-//! Cooks a glTF scene into `OUT/assets/` and `OUT/scene.ludus`.
+//! Cooks a glTF scene, or a level (`ludus_level`), into `OUT/assets/` and `OUT/scene.ludus`.
+//! The files a level is made of are beside it, or in FOLDER.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use ludus_cook::{cook, Options};
+use ludus_cook::{cook, cook_level, Options};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: ludus-cook SCENE.gltf|SCENE.glb OUT [--environment R,G,B]");
+    eprintln!("usage: ludus-cook SCENE.gltf|SCENE.glb OUT [--environment R,G,B]\n       ludus-cook LEVEL.toml OUT [--beside FOLDER]");
     ExitCode::from(2)
 }
 
@@ -25,9 +27,19 @@ fn main() -> ExitCode {
             }
             (source, out)
         }
+        [source, out, flag, folder] if flag == "--beside" => {
+            options.beside = Some(folder.into());
+            (source, out)
+        }
         _ => return usage(),
     };
-    match cook(Path::new(source), Path::new(out), &options) {
+    let (source, out) = (Path::new(source), Path::new(out));
+    let level = source.extension().is_some_and(|kind| kind == "toml");
+    // A level says its own sky, and a glTF file where its own files are.
+    if args.len() != 2 && level != options.beside.is_some() {
+        return usage();
+    }
+    match if level { cook_level(source, out, &options) } else { cook(source, out, &options) } {
         Ok(report) => {
             println!(
                 "cooked {} models, {} geometries ({} bytes), {} textures ({} bytes), {} materials",
@@ -50,6 +62,9 @@ fn main() -> ExitCode {
             }
             if report.stages != 0 {
                 println!("cooked {} surface stages ({} bytes)", report.stages, report.stage_bytes);
+            }
+            if !report.index.settings.is_empty() {
+                println!("cooked {} values", report.index.settings.len());
             }
             for note in &report.notes {
                 println!("left out: {note}");

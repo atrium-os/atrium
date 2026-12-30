@@ -26,4 +26,4 @@ RUST_BINDGEN_ALLOW= atrium_gpu_.*|ATRIUM_GPU_.*|rdna2_rs_ioc|RDNA2_RS_IOC_.*|rdn
 .include <bsd.kmod.mk>
 
 # fe/sys.h's own includes: bindgen runs again when they change.
-modsys.rs: ${.CURDIR}/rdna2_fe.h ${.CURDIR}/../atrium_gpu_amd_abi.h
+modsys.rs: ${.CURDIR}/rdna2_fe.h ${.CURDIR}/../atrium_gpu_amd_abi.h ${.CURDIR}/../../include/atrium/gpu_abi_v3.h

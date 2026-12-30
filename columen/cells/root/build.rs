@@ -1,14 +1,13 @@
 //! Hand the linker the program's layout, and take in the programs of
 //! the cells the root task starts, each cut into its segments.
-use columen_hal::elf::Image;
-use columen_hal::paging::Use;
+use columen_elf::{Image, Use};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::{env, fs};
 
 /// Where a cell's program may lie: from where it is linked up to the
-/// pages the root task puts beside it (`starting::STACK`).
+/// pages the root task puts beside it (`columen_place::making::STACK`).
 const LOW: u64 = 0x20_0000;
 const HIGH: u64 = 0x4000_0000;
 
@@ -21,9 +20,51 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("cargo:rerun-if-changed=../program.ld");
     take_in("MEMORY", "COLUMEN_CELL_MEMORY", machine)?;
+    take_in("LOADER_IMAGE", "COLUMEN_CELL_LOADER", machine)?;
+    take_in("SCHEDULER_IMAGE", "COLUMEN_CELL_SCHEDULER", machine)?;
+    take_in("SUPERVISOR_IMAGE", "COLUMEN_CELL_SUPERVISOR", machine)?;
+    hash("DEVICES_HASH", "COLUMEN_CELL_DEVICES")?;
     if env::var_os("CARGO_FEATURE_TEST_KERNEL").is_some() {
         take_in("PROBE", "COLUMEN_CELL_PROBE", machine)?;
+        whole("PROBE_FILE", "COLUMEN_CELL_PROBE")?;
     }
+    Ok(())
+}
+
+/// Write `$OUT_DIR/<name>.rs`, the hash of the file the variable names, or
+/// that there is none.
+fn hash(name: &str, variable: &str) -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-env-changed={variable}");
+    let hash = match env::var(variable) {
+        Ok(path) => {
+            println!("cargo:rerun-if-changed={path}");
+            Some(columen_sha256::Sha256::of(&fs::read(path)?))
+        }
+        Err(_) => None,
+    };
+    let text = format!(
+        "/// The hash of the file of {variable}, as it was when this was built.\n\
+         pub const {name}: Option<[u8; 32]> = {hash:?};\n"
+    );
+    let to = Path::new(&env::var("OUT_DIR")?).join(format!("{name}.rs"));
+    Ok(fs::write(to, text)?)
+}
+
+/// Write `$OUT_DIR/<name>.rs`, the bytes of the file the variable
+/// names, or none.
+fn whole(name: &str, variable: &str) -> Result<(), Box<dyn Error>> {
+    let bytes = match env::var(variable) {
+        Ok(path) => format!("include_bytes!({:?})", fs::canonicalize(path)?),
+        Err(_) => "&[]".to_owned(),
+    };
+    let text = format!(
+        "/// The file of {variable}, as it was when this was built.\n\
+         pub static {name}: &[u8] = {bytes};\n"
+    );
+    fs::write(
+        Path::new(&env::var("OUT_DIR")?).join(format!("{name}.rs")),
+        text,
+    )?;
     Ok(())
 }
 

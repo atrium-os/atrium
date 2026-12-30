@@ -12,6 +12,7 @@
 )]
 
 use columen_abi::arguments::{self, NO_SLOT};
+use columen_abi::ports::Width;
 use columen_abi::{
     Access, Error as Refusal, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer,
     Trap, ANSWER_LOST, CAPS_KEPT, FAULT_REPORT, FOREVER, NOTIFIED, REPLIED,
@@ -213,12 +214,8 @@ fn every_wrapper_writes_what_the_table_says() {
     check(&gate, Method::ThreadSetRoot, &[s(2).raw()]);
     t.set_buffer(&k, Cap::at(s(2))).unwrap();
     check(&gate, Method::ThreadSetIpcBuffer, &[s(2).raw()]);
-    t.set_fault_endpoint(&k, Some(SlotAddr::root(5))).unwrap();
-    check(
-        &gate,
-        Method::ThreadSetFaultEndpoint,
-        &[SlotAddr::root(5).raw()],
-    );
+    t.set_fault_endpoint(&k, Some(Cap::at(s(2)))).unwrap();
+    check(&gate, Method::ThreadSetFaultEndpoint, &[s(2).raw()]);
     t.set_fault_endpoint(&k, None).unwrap();
     check(&gate, Method::ThreadSetFaultEndpoint, &[NO_SLOT]);
     seen.borrow_mut().pop();
@@ -226,12 +223,13 @@ fn every_wrapper_writes_what_the_table_says() {
     check(&gate, Method::ThreadBindSchedContext, &[s(2).raw()]);
     t.set_reserve(&k, Cap::at(s(2))).unwrap();
     check(&gate, Method::ThreadSetReserve, &[s(2).raw()]);
-    t.bind_notification(&k, Some(SlotAddr::root(6))).unwrap();
-    check(
-        &gate,
-        Method::ThreadBindNotification,
-        &[SlotAddr::root(6).raw()],
-    );
+    t.set_priority(&k, 9, Cap::at(s(2))).unwrap();
+    check(&gate, Method::ThreadSetPriority, &[9, s(2).raw()]);
+    t.bind_notification(&k, Some(Cap::at(s(2)))).unwrap();
+    check(&gate, Method::ThreadBindNotification, &[s(2).raw()]);
+    t.bind_notification(&k, None).unwrap();
+    check(&gate, Method::ThreadBindNotification, &[NO_SLOT]);
+    seen.borrow_mut().pop();
     t.resume(&k).unwrap();
     check(&gate, Method::ThreadResume, &[]);
     t.suspend(&k).unwrap();
@@ -245,13 +243,50 @@ fn every_wrapper_writes_what_the_table_says() {
         assert_eq!(words[n].load(Ordering::Relaxed), *word);
     }
     words[0].store(3, Ordering::Relaxed);
-    words[1].store(s(4).raw(), Ordering::Relaxed);
-    assert_eq!(t.read_faults(&k), Ok((3, Some(s(4)))));
-    words[1].store(NO_SLOT, Ordering::Relaxed);
-    assert_eq!(t.read_faults(&k), Ok((3, None)));
+    words[1].store(1, Ordering::Relaxed);
+    words[2].store(7, Ordering::Relaxed);
+    words[3].store(8, Ordering::Relaxed);
+    let faults = |heard| cap::Faults {
+        count: 3,
+        heard,
+        called_by: 7,
+        works_for: 8,
+        answered: true,
+    };
+    words[4].store(1, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Ok(faults(true)));
+    words[1].store(0, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Ok(faults(false)));
+    words[1].store(2, Ordering::Relaxed);
+    assert_eq!(t.read_faults(&k), Err(Error::BadAnswer(2)));
     check(&gate, Method::ThreadReadFaults, &[]);
 
     let sc: Cap<cap::Sched> = Cap::at(on);
+    words[2].store(9, Ordering::Relaxed);
+    words[3].store(4, Ordering::Relaxed);
+    words[4].store(columen_abi::pair::SECOND, Ordering::Relaxed);
+    let consumed = cap::Consumed {
+        ran: 3,
+        left: 2,
+        emptied: 9,
+        forgiven: 4,
+        pair: Some(cap::Place::Second),
+    };
+    assert_eq!(sc.consumed(&k), Ok(consumed));
+    let less = cap::Consumed {
+        ran: consumed.ran - 1,
+        ..consumed
+    };
+    assert_eq!((consumed.since(less), less.since(consumed)), (1, 0));
+    for (word, pair) in [
+        (columen_abi::pair::NONE, Ok(None)),
+        (columen_abi::pair::FIRST, Ok(Some(cap::Place::First))),
+        (3, Err(Error::BadAnswer(3))),
+    ] {
+        words[4].store(word, Ordering::Relaxed);
+        assert_eq!(sc.consumed(&k).map(|c| c.pair), pair);
+    }
+    check(&gate, Method::SchedContextConsumed, &[]);
     sc.unbind(&k).unwrap();
     check(&gate, Method::SchedContextUnbind, &[]);
     let ctl: Cap<cap::SchedControl> = Cap::at(on);
@@ -261,6 +296,17 @@ fn every_wrapper_writes_what_the_table_says() {
         Method::SchedControlConfigure,
         &[s(2).raw(), 1000, 5000, 2],
     );
+    ctl.set_priority(&k, Cap::at(s(2)), 7, 40).unwrap();
+    check(&gate, Method::SchedControlSetPriority, &[s(2).raw(), 7, 40]);
+    ctl.set_second(&k, Cap::at(s(2)), Some(Cap::at(s(3))))
+        .unwrap();
+    check(
+        &gate,
+        Method::SchedControlSetSecond,
+        &[s(2).raw(), s(3).raw()],
+    );
+    ctl.set_number(&k, Cap::at(s(2)), 0x77).unwrap();
+    check(&gate, Method::SchedControlSetNumber, &[s(2).raw(), 0x77]);
     ctl.interrupt_time(&k, 2).unwrap();
     check(&gate, Method::SchedControlInterruptTime, &[2]);
 
@@ -325,6 +371,16 @@ fn every_wrapper_writes_what_the_table_says() {
         Method::IrqControlIssueHandler,
         &[s(2).raw(), s(3).raw(), 4, 5, 1, s(8).raw()],
     );
+    let p: Cap<cap::IoPorts> = Cap::at(on);
+    p.read(&k, 0x3ff, Width::One).unwrap();
+    check(&gate, Method::IoPortsRead, &[0x3ff, 1]);
+    p.write(&k, 0x3fc, Width::Four, 0xffff_fffe).unwrap();
+    check(&gate, Method::IoPortsWrite, &[0x3fc, 4, 0xffff_fffe]);
+    let d: Cap<cap::Device> = Cap::at(on);
+    d.refused(&k).unwrap();
+    check(&gate, Method::DeviceRefused, &[]);
+    d.refused_address(&k).unwrap();
+    check(&gate, Method::DeviceRefusedAddress, &[]);
     let h: Cap<cap::IrqHandler> = Cap::at(on);
     h.set_notification(&k, Cap::at(s(2))).unwrap();
     check(&gate, Method::IrqHandlerSetNotification, &[s(2).raw()]);
@@ -399,6 +455,8 @@ fn words_beyond_the_registers_need_the_buffer() {
     assert_eq!(t.read_registers(&k), Err(Error::NoBuffer));
     assert_eq!(t.write_registers(&k, &[0; 20]), Err(Error::NoBuffer));
     assert_eq!(t.read_faults(&k), Err(Error::NoBuffer));
+    let sc: Cap<cap::Sched> = Cap::at(s(1));
+    assert_eq!(sc.consumed(&k), Err(Error::NoBuffer));
     assert_eq!(gate.count(), 1);
 }
 
@@ -893,5 +951,31 @@ fn a_thread_begins_as_a_called_function() {
             .registers(),
             None
         );
+    }
+}
+
+/// What a `ReplyRecv` says of its answer, with an error of the receive
+/// and with something heard.
+#[test]
+fn what_became_of_the_answer_before_comes_with_the_next_request() {
+    let header = MessageInfo::new(1, 0, 0).unwrap().raw();
+    let timeless = u64::from(Refusal::NotConfigured.raw());
+    for (status, became) in [
+        (0, Some(HandedOver::Whole)),
+        (CAPS_KEPT, Some(HandedOver::Kept)),
+        (ANSWER_LOST, Some(HandedOver::Nobody)),
+        (timeless | REPLIED, Some(HandedOver::Whole)),
+        (timeless | REPLIED | CAPS_KEPT, Some(HandedOver::Kept)),
+        (timeless | ANSWER_LOST, Some(HandedOver::Nobody)),
+        // It was not given.
+        (timeless, None),
+        (REPLIED | 1 << 63, None),
+        (CAPS_KEPT | 1 << 63, Some(HandedOver::Kept)),
+    ] {
+        let gate = Recorder::answering(vec![answer(status, 7, header, [0; 6])]);
+        let k = Kernel::new(&gate);
+        let say = Message::empty(1);
+        let served = ipc::reply_recv(&k, Cap::at(s(2)), Cap::at(s(3)), &say, FOREVER).unwrap();
+        assert_eq!(served.handed_over(), became, "{status:#x}");
     }
 }

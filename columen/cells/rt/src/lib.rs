@@ -17,6 +17,7 @@
 #![no_std]
 
 pub mod arch;
+pub mod badge;
 pub mod buffer;
 pub mod cap;
 pub mod clock;
@@ -26,6 +27,7 @@ pub mod log;
 pub mod memory;
 pub mod record;
 pub mod rows;
+pub mod sheets;
 pub mod slots;
 pub mod start;
 pub mod window;

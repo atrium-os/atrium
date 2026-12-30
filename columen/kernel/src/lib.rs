@@ -27,6 +27,7 @@ use columen_hal::ioapic;
 use columen_hal::legacy;
 use columen_hal::memory::{self, Block, Free, PAGE};
 use columen_hal::paging;
+use columen_hal::ports::Kept;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
 use columen_hal::syscall;
 use columen_hal::time;
@@ -563,7 +564,14 @@ pub struct Booted<W: Words> {
     pub facts: Facts,
     /// What the root task will be told.
     pub told: Told,
+    /// Where a sweep of the kernel's state begins.
+    #[cfg(feature = "checking")]
+    pub sweeps_from: SweepsFrom,
 }
+
+/// Where the headers of the objects made at boot are, 0 for none.
+#[cfg(feature = "checking")]
+pub type SweepsFrom = [u64; 256];
 
 /// The time counter began again below what the kernel had counted
 /// (the machine slept and its counter was not kept): the core that
@@ -651,6 +659,8 @@ pub struct Told {
     pub controls: [u32; 4],
     /// The slot of the rate page's capability, where there is one.
     pub rate: Option<u32>,
+    /// The slot of the capability to the I/O ports.
+    pub io_ports: u32,
     /// The ranges of registers of devices, each with the slot of its
     /// untyped object.
     pub devices: [told::Device; handed::MOST_RANGES],
@@ -719,6 +729,13 @@ pub struct Facts {
     /// counter ([`apic::once_rate`]), where the processor's timer
     /// cannot be set by a count of that counter. `None` where it can.
     pub once: Option<core::num::NonZeroU64>,
+    /// The least time ahead for which a core's timer is set, in
+    /// counts of the time counter
+    /// ([`columen_hal::x86_64::Setup::least`]).
+    pub least: u64,
+    /// The I/O ports the kernel keeps for itself: those of every
+    /// machine and those the firmware's tables name.
+    pub ports: Kept,
     /// The page with the state those registers start in.
     pub first_state: u64,
     /// The pages set aside for a test image, if it asked:
@@ -811,6 +828,71 @@ const fn stir(x: u64) -> u64 {
 
 fn bytes_of(bits: u8) -> u64 {
     1u64.checked_shl(u32::from(bits)).unwrap_or(0)
+}
+
+/// The most of one run past a budget that comes off the thread's
+/// next budgets, in microseconds (kernel spec §8.2, point 3a). It is
+/// to be no less than the longest the kernel keeps a core from
+/// ending a budget: a thread that makes its longest calls as its
+/// budgets end would have the difference for nothing. A machine on
+/// which that takes longer has a bound of [`MOST_OWED_STEPS`].
+pub const MOST_OWED_MICROS: u64 = 150;
+
+/// The same bound in steps of zeroing (kernel spec §3.4a), as long as
+/// this machine takes for one. The larger of the two holds. The
+/// longest work one entry does is a receive that sends away as many
+/// callers as it has steps, which reads and writes an eighth as many
+/// words, though not in a row (review finding C-B-15).
+pub const MOST_OWED_STEPS: u64 = 16;
+
+/// The least time ahead for which a core's timer is set, in
+/// microseconds, on a machine that is no slower than processors are:
+/// more than the way from that write to a program's first
+/// instruction and some instructions of the program.
+pub const LEAST_AHEAD_MICROS: u64 = 5;
+
+/// The same in times as long as this machine takes to read the time
+/// and write the timer, which is most of what that way is on a
+/// machine where it is slow. The larger of the two holds.
+pub const LEAST_AHEAD_WRITES: u64 = 8;
+
+/// The least time ahead for which a core's timer is set here, in
+/// counts of the time counter: from the middle one of a few writes
+/// that leave the timer off, since a hypervisor may take the processor
+/// in one, and the first is met cold.
+fn least_ahead<P: Platform>(p: &mut P, once: bool, hz: u64) -> u64 {
+    let register = if once {
+        apic::msr::INITIAL
+    } else {
+        apic::msr::DEADLINE
+    };
+    let mut took = [0u64; 5];
+    for one in &mut took {
+        let from = p.time();
+        p.set_msr(register, 0);
+        *one = p.time().wrapping_sub(from);
+    }
+    took.sort_unstable();
+    let [_, _, middle, ..] = took;
+    (LEAST_AHEAD_MICROS.saturating_mul(hz) / 1_000_000)
+        .max(LEAST_AHEAD_WRITES.saturating_mul(middle))
+}
+
+/// The counts one step of zeroing takes at `base`, which nobody uses
+/// yet: the least of a few, since a hypervisor may give the memory at
+/// its first use, or take the processor meanwhile.
+fn step_takes<P: Platform>(
+    p: &P,
+    mem: &mut impl columen_core::Mem,
+    base: Phys,
+) -> Result<u64, Fault> {
+    let mut least = u64::MAX;
+    for _ in 0..4 {
+        let from = p.time();
+        mem.zero(base, columen_abi::ZERO_STEP / 8)?;
+        least = least.min(p.time().wrapping_sub(from));
+    }
+    Ok(least)
 }
 
 /// Boot: from the loader's hand-over at physical address `at` to a
@@ -1023,13 +1105,16 @@ pub fn boot<P: Platform>(
             None => None,
         };
         // The fixed description table last: it names a timer by
-        // its port, and is read through the same reader, with the
+        // its port and the ports the kernel keeps, and is read through the same reader, with the
         // registers named above closed to it.
-        let power = match root.table(firmware, b"FACP")? {
-            Some(t) => acpi::PowerTimer::read(firmware, &t)?,
-            None => None,
+        let (power, ports) = match root.table(firmware, b"FACP")? {
+            Some(t) => (
+                acpi::PowerTimer::read(firmware, &t)?,
+                Kept::read(firmware, &t)?,
+            ),
+            None => (None, Kept::ALWAYS),
         };
-        Ok((processors, config, iommus, power))
+        Ok((processors, config, iommus, (power, ports)))
     })();
     let mut window = window.into_inner();
     // Read or refused, nothing stays mapped there.
@@ -1044,7 +1129,7 @@ pub fn boot<P: Platform>(
             window.pages()
         );
     }
-    let (processors, config, iommus, power) = found.map_err(|e| {
+    let (processors, config, iommus, (power, ports)) = found.map_err(|e| {
         say!("columen: STOP firmware tables refused: {e:?}");
         stop_firmware(e)
     })?;
@@ -1493,7 +1578,8 @@ pub fn boot<P: Platform>(
                 .saturating_mul(iommu::UNIT_MEMORY)
                 .saturating_add(iommu::FUNCTION_MEMORY)
                 .saturating_add(iommu::WATCH_MEMORY)
-                .saturating_add(iommu::INTERRUPT_MEMORY);
+                .saturating_add(iommu::INTERRUPT_MEMORY)
+                .saturating_add(iommu::NOTED_MEMORY);
             let Some(memory) = free.take(bytes, PAGE) else {
                 say!("columen: STOP not enough free memory for the IOMMUs' tables");
                 return Err(Stopped::NoMemory);
@@ -1501,7 +1587,17 @@ pub fn boot<P: Platform>(
             note(memory, bytes / PAGE, Why::Iommu);
             let mut reach = devices::Reach::new(p.devices(), driven);
             let mut through = words.clone();
-            match iommu::start(&mut through, &mut reach, config.as_ref(), found, memory) {
+            match iommu::start(
+                &mut through,
+                &mut reach,
+                config.as_ref(),
+                found,
+                memory,
+                own_id,
+                // One in a millisecond; of a counter whose rate is not
+                // known, one in as long as that takes the fastest.
+                time_hz.map_or(1 << 23, |hz| hz / 1000),
+            ) {
                 Ok(started) => {
                     say!(
                         "columen: {units} iommus on, every device blocked; {} were on and went off first; answered at look {}",
@@ -1513,6 +1609,12 @@ pub fn boot<P: Platform>(
                         started.functions,
                         started.groups
                     );
+                    if started.silent != 0 {
+                        say!(
+                            "columen: {} iommus cannot say by an interrupt that they refused something",
+                            started.silent
+                        );
+                    }
                     // Loud: on a machine whose firmware asks memory
                     // mapped as it is for every device, or whose
                     // groups' paths cannot be read again at `Attach`
@@ -1870,7 +1972,7 @@ pub fn boot<P: Platform>(
         // After the headers of the blocks, before those of the
         // device ranges.
         irq_control: Some(header(MOST_BLOCKS.saturating_add(5))?),
-        // The header after it: the two before those of the device
+        // The header after it: the three before those of the device
         // ranges are nobody else's.
         published: match rate_page {
             None => None,
@@ -1879,6 +1981,8 @@ pub fn boot<P: Platform>(
                 page,
             }),
         },
+        // And the last of those.
+        io_ports: Some(header(MOST_BLOCKS.saturating_add(7))?),
         groups: group_base.map(|base| Groups {
             base,
             count: places,
@@ -1905,13 +2009,14 @@ pub fn boot<P: Platform>(
         task,
         // The ranges of device memory after the first take the slots
         // downwards from the one before the SchedControl's, and the
-        // IrqControl the one below them.
+        // IrqControl the one below them, then the published page and
+        // the I/O ports.
         free_slots: (
             boot.memory_index_of(u32::try_from(more.len()).map_err(|_| Stopped::NoMemory)?),
-            boot.published
-                .map_or(boot.irq_control_index(), |_| boot.published_index()),
+            boot.io_ports_index(),
         ),
         rate: boot.published.map(|_| boot.published_index()),
+        io_ports: boot.io_ports_index(),
         controls: [
             boot.sched_control_index(),
             boot.iommu_control_index(),
@@ -2007,10 +2112,40 @@ pub fn boot<P: Platform>(
         };
     }
     const _: () = assert!(BOOT_UNTYPED_INDEX == 2);
+    // What a run past a budget costs its thread at most: no less than
+    // what the kernel's own longest step can add to one here.
+    // A timer that is set for later than a budget's end adds as much.
+    let least = least_ahead(p, once.is_some(), time_hz.unwrap_or(0));
+    say!("columen: a core's timer is set for {least} counts ahead at the least");
+    let most_owed = match (time_hz, Phys::new(first.base)) {
+        (Some(hz), Some(base)) if bytes_of(first.bits) >= columen_abi::ZERO_STEP => {
+            let step = step_takes(p, &mut mem, base).map_err(Stopped::Kernel)?;
+            let most = (MOST_OWED_MICROS.saturating_mul(hz) / 1_000_000)
+                .max(MOST_OWED_STEPS.saturating_mul(step))
+                .saturating_add(least);
+            say!("columen: a step of zeroing takes {step} counts; a run past a budget costs {most} at most");
+            Some(most)
+        }
+        _ => None,
+    };
+    #[cfg(feature = "checking")]
+    let sweeps_from = {
+        let mut from: SweepsFrom = [0; 256];
+        let mut to = from.iter_mut();
+        for at in boot.headers() {
+            // More than there is room for is a machine the checking
+            // build does not know.
+            *to.next().ok_or(Stopped::NoMemory)? = at.raw();
+        }
+        from
+    };
     let (mut kernel, root) = Kernel::boot(mem, keys, boot).map_err(|f| {
         say!("columen: STOP the kernel refused its boot: {f:?}");
         Stopped::Kernel(f)
     })?;
+    if let Some(most) = most_owed {
+        kernel.owe_at_most(most);
+    }
     // The rate page says its rate from here on: written once now,
     // and again only when the counter itself has jumped.
     if let Some(rate) = rate {
@@ -2051,6 +2186,8 @@ pub fn boot<P: Platform>(
         extended: state,
         barrier,
         once,
+        least,
+        ports,
         first_state: room.first_state,
         spare: room.spare,
         time: time_hz.map(|hz| (hz, said.is_none())),
@@ -2077,5 +2214,7 @@ pub fn boot<P: Platform>(
         seed,
         facts,
         told,
+        #[cfg(feature = "checking")]
+        sweeps_from,
     })
 }

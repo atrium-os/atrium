@@ -1241,154 +1241,45 @@ pub trait GpuSchedBackend: Send + Sync {
     fn evict_vram(&mut self, max_priority: u32, target_bytes: u64) -> io::Result<(u64, u32, u32)>;
 }
 
-/// Real `/dev/atrium-gpu0sched` `cdevpriv` client (`atrium_display=23`).
+/// Retired `/dev/atrium-gpu0sched` stub (`docs/spec/gpu-brokerd.md` §3.2, §10 Q3).
+///
+/// GPU priority, responsiveness leases, and background VRAM eviction now route
+/// directly from `moderamend` to `atrium-gpu-brokerd` (`moderamen.sock` ->
+/// `ATRIUM_GPU_IOC_SCHED_JAIL` / `ATRIUM_GPU_IOC_VRAM_EVICT_JAIL`), and
+/// `/dev/atrium-gpu0sched` is removed from `[atrium_display=23]`. `frescod`
+/// retains display-only Game Mode (`KEEP_SCREEN_ON`, `QueryActivity`,
+/// `SetDisplayBlank`, `QueryIdleMs`).
 pub struct DevGpuSched {
-    path: PathBuf,
-    fd: Option<i32>,
+    _retired_path: PathBuf,
 }
-
-#[cfg(target_os = "freebsd")]
-const O_RDWR_CLOEXEC: i32 = 0x0002 | 0x0010_0000;
-#[cfg(target_os = "macos")]
-const O_RDWR_CLOEXEC: i32 = 0x0002 | 0x0100_0000;
-#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
-const O_RDWR_CLOEXEC: i32 = 0x0002 | 0x0008_0000;
 
 impl DevGpuSched {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: path.into(),
-            fd: None,
+            _retired_path: path.into(),
         }
-    }
-
-    fn ensure_open(&mut self) -> io::Result<i32> {
-        if let Some(fd) = self.fd {
-            return Ok(fd);
-        }
-        let Ok(cstr) = std::ffi::CString::new(self.path.to_string_lossy().as_bytes()) else {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "nul in gpu sched path"));
-        };
-        // SAFETY: `cstr` is a valid NUL-terminated path; opens read-write with `O_CLOEXEC`.
-        let fd = unsafe { open(cstr.as_ptr(), O_RDWR_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        self.fd = Some(fd);
-        Ok(fd)
-    }
-
-    fn close_fd(&mut self) {
-        if let Some(fd) = self.fd.take() {
-            // SAFETY: `fd` was opened by `ensure_open` and has not been closed yet.
-            unsafe {
-                close(fd);
-            }
-        }
-    }
-}
-
-impl Drop for DevGpuSched {
-    fn drop(&mut self) {
-        self.close_fd();
     }
 }
 
 impl GpuSchedBackend for DevGpuSched {
-    fn set_priority(&mut self, queue_fd: i32, prio: u32) -> io::Result<()> {
-        let fd = self.ensure_open()?;
-        let mut ctl = AtriumGpuSchedCtl {
-            struct_size: std::mem::size_of::<AtriumGpuSchedCtl>() as u32,
-            op: GPU_SCHED_OP_SET_PRIORITY,
-            target_fd: queue_fd,
-            _pad: 0,
-            value: u64::from(prio),
-        };
-        // SAFETY: `fd` is an open `/dev/atrium-gpu0sched` descriptor and `ctl` matches `ATRIUM_GPU_IOC_SCHED_V2`.
-        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_SCHED_V2, &mut ctl) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+    fn set_priority(&mut self, _queue_fd: i32, _prio: u32) -> io::Result<()> {
+        Ok(())
     }
 
-    fn set_weight(&mut self, target_fd: i32, weight: u64) -> io::Result<()> {
-        let fd = self.ensure_open()?;
-        let mut ctl = AtriumGpuSchedCtl {
-            struct_size: std::mem::size_of::<AtriumGpuSchedCtl>() as u32,
-            op: GPU_SCHED_OP_SET_WEIGHT,
-            target_fd,
-            _pad: 0,
-            value: weight,
-        };
-        // SAFETY: `fd` is open and `ctl` matches `ATRIUM_GPU_IOC_SCHED_V2`.
-        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_SCHED_V2, &mut ctl) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+    fn set_weight(&mut self, _target_fd: i32, _weight: u64) -> io::Result<()> {
+        Ok(())
     }
 
-    fn acquire_resp_lease(&mut self, ttl_ms: u32) -> io::Result<()> {
-        let fd = self.ensure_open()?;
-        let mut req = AtriumGpuRespLease {
-            struct_size: std::mem::size_of::<AtriumGpuRespLease>() as u32,
-            flags: 0,
-            ttl_ms,
-            _pad: 0,
-        };
-        // SAFETY: `fd` is open and `req` matches `ATRIUM_GPU_IOC_RESP_LEASE`.
-        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_RESP_LEASE, &mut req) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+    fn acquire_resp_lease(&mut self, _ttl_ms: u32) -> io::Result<()> {
+        Ok(())
     }
 
     fn release_resp_lease(&mut self) -> io::Result<()> {
-        let Some(fd) = self.fd else {
-            return Ok(());
-        };
-        let mut req = AtriumGpuRespLease {
-            struct_size: std::mem::size_of::<AtriumGpuRespLease>() as u32,
-            flags: 1,
-            ttl_ms: 0,
-            _pad: 0,
-        };
-        // SAFETY: `fd` is open and `req` matches `ATRIUM_GPU_IOC_RESP_LEASE`.
-        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_RESP_LEASE, &mut req) };
-        self.close_fd();
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
-    fn evict_vram(&mut self, max_priority: u32, target_bytes: u64) -> io::Result<(u64, u32, u32)> {
-        let fd = self.ensure_open()?;
-        let mut req = AtriumGpuVramEvict {
-            struct_size: std::mem::size_of::<AtriumGpuVramEvict>() as u32,
-            max_priority,
-            target_bytes,
-            out_freed_bytes: 0,
-            out_evicted_bos: 0,
-            out_suspended_queues: 0,
-        };
-        // SAFETY: `fd` is open and `req` matches `ATRIUM_GPU_IOC_VRAM_EVICT`.
-        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_VRAM_EVICT, &mut req) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok((
-                req.out_freed_bytes,
-                req.out_evicted_bos,
-                req.out_suspended_queues,
-            ))
-        }
+    fn evict_vram(&mut self, _max_priority: u32, _target_bytes: u64) -> io::Result<(u64, u32, u32)> {
+        Ok((0, 0, 0))
     }
 }
 

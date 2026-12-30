@@ -16,7 +16,7 @@ fn usage() {
     eprintln!(
         "Usage:\n  \
          peregrinus-pack runtime --lib <libperegrinus.so.1> --out <dir> [--arch aarch64|amd64] [--version 0.1.0] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]\n  \
-         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--native-lane] [--system-fonts] [--arg <entry argument>]... [--network none|loopback|full] [--start-programs <memory limit, MiB>] [--archive <out.insula>] [--sign <key.pem>]"
+         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--native-lane] [--system-fonts] [--bar-menu] [--arg <entry argument>]... [--network none|loopback|full] [--start-programs <memory limit, MiB>] [--archive <out.insula>] [--sign <key.pem>]"
     );
 }
 
@@ -135,6 +135,7 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
             "--abi" => runtime_abi = it.next().ok_or("--abi requires value")?.clone(),
             "--native-lane" => extras.link = RuntimeLink::SharedNative,
             "--system-fonts" => extras.system_fonts = true,
+            "--bar-menu" => extras.bar_menu = true,
             "--arg" => entry_args.push(it.next().ok_or("--arg requires a value")?.clone()),
             "--start-programs" => {
                 let v = it.next().ok_or("--start-programs requires a memory limit in MiB")?;

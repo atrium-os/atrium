@@ -3,18 +3,22 @@
 
 // An op is five vec4s (80 bytes):
 //   p0  RECT/TEXTURE/GLYPH: x, y, w, h.  PATH: cx, cy, length, width.
-//       FILL: clip x0, y0, x1, y1.  TEXTURE_XF: e, f, w, h
+//       FILL: clip x0, y0, x1, y1.  TEXTURE_XF: e, f, w, h.
+//       TEXTURE_PERSP: m00, m01, m02, m20 (center-normalized inverse homography)
 //   p1  colour, linear RGB, straight alpha (RECT, PATH, GLYPH); PUSH: opacity in x
 //       GLYPH_XF: where the glyph box's top-left lands, its size in texels
 //       TEXTURE_XF: uv_rect u0, v0, u1, v1
+//       TEXTURE_PERSP: m10, m11, m12, m21
 //   p2  RECT: radius.  PATH: cos, sin.  GLYPH: atlas u0, v0, u1, v1
 //       GLYPH_XF / TEXTURE_XF: the inverse of its 2x2 linear transform:
 //       lx = p2.x dx + p2.y dy, ly = p2.z dx + p2.w dy
+//       TEXTURE_PERSP: uv_rect u0, v0, u1, v1
 //   p3  bounding box x0, y0, x1, y1 in whole pixels (x1/y1 exclusive); also
 //       the op's clip: raster draws nothing outside it
 //   p4  as uint bits: kind, texture index (FILL: its block's first texel word),
 //       0, 0 (GLYPH_XF: the glyph's top-left texel u, v in the atlas;
-//       TEXTURE_XF: floatBitsToUint(opacity), 0)
+//       TEXTURE_XF: floatBitsToUint(opacity), 0;
+//       TEXTURE_PERSP: floatBitsToUint(opacity), floatBitsToUint(m22))
 // The buffers are flat arrays indexed by hand: the Tier-2 frontend takes a
 // dynamic index only as the last step into a runtime array.
 //
@@ -55,8 +59,10 @@ float clamp_(float v, float lo, float hi) { return v >= lo ? (v <= hi ? v : hi) 
 #define ISOLATE_DEPTH 4u
 // A glyph drawn under a 2x2 turn (rotated text): see glyph_xf in raster.comp.
 #define KIND_GLYPH_XF 7u
-// A textured quad under a 2x3 affine, UV sub-rect and opacity: see texture_xf in raster.comp.
+// A textured quad under a 2x3 affine, UV sub-rect and opacity: see texture_quad in raster.comp.
 #define KIND_TEXTURE_XF 9u
+// A textured quad under a 3x3 planar homography, UV sub-rect and opacity: see texture_quad in raster.comp.
+#define KIND_TEXTURE_PERSP 10u
 
 #define TILE 16u
 

@@ -10,6 +10,7 @@
 //! `/dev/atrium-display0` is absent and `/dev/atrium-bootfb0` exists (unless
 //! `FRESCOD_HEADLESS_PNG` is set, which takes precedence as before).
 
+pub mod pointer;
 pub mod policy;
 pub use policy::{
     bootfb_hz, bootfb_output, compute_blit_rect, parse_scale_milli, select_scanout, ScanoutMode,
@@ -55,6 +56,16 @@ pub fn select_scanout_from_env() -> Result<(ScanoutMode, String), String> {
         );
     }
     Ok((mode, bootfb_dev))
+}
+
+impl pointer::Screen for BootFb {
+    fn frame(&mut self, frame: &[u32], r: pointer::Rect) {
+        let (w, h) = (self.width(), self.height());
+        self.blit_damage(frame, w, h, r);
+    }
+    fn image(&mut self, px: &[u32], w: u32, at: (u32, u32)) {
+        self.blit_at(px, w, at);
+    }
 }
 
 fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -108,8 +119,9 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
     {
         let mut fe = lock_or_recover(&frontend);
-        fe.set_notification_uids(Some(notify::uids().to_vec()));
+        fe.set_notification_may(Some(Box::new(notify::may)));
         fe.set_chrome_may(Some(Box::new(notify::chrome_may)));
+        fe.set_hud_may(Box::new(notify::hud_may));
         fe.set_display_mode(dw, dh, refresh_mhz);
         fe.set_display_modes(
             vec![WmDisplayMode {
@@ -136,7 +148,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
 
     let redraw = redraw::RedrawSignal::new();
     activation::set_redraw(redraw.clone());
-    lock::watch(comp.clone(), redraw.clone());
+    lock::watch(comp.clone(), redraw.clone(), notify::shown);
     viewed::set_redraw(redraw.clone());
     let _ = socket_server::CHROME_PRESS.set(viewed::press_live);
     route::watch(redraw.clone());
@@ -173,6 +185,11 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
             b.serve_fenestra(&p, fenestra_uids()?, ev_tx.clone())?;
         }
     }
+    let gm_sock = crate::game_mode::default_socket_path();
+    let wake = redraw.clone();
+    if let Err(e) = crate::game_mode::serve(&gm_sock, Some(Box::new(move || wake.wake()))) {
+        eprintln!("frescod: game-mode socket {} unavailable ({e}); continuing without KEEP_SCREEN_ON socket", gm_sock.display());
+    }
     socket_server::install_embed_client(
         socket_server::Shared {
             frontend: frontend.clone(),
@@ -201,6 +218,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
     let mut handled_resume_gen = crate::game_mode::resume_generation();
     let mut viewed_buf: Vec<u8> = Vec::new();
     let mut viewed_u32: Vec<u32> = Vec::new();
+    let mut arrow = pointer::Pointer::new();
     let mut last_render = Instant::now();
     let mut last_present = Instant::now()
         .checked_sub(frame_period)
@@ -363,10 +381,16 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
                 }
             }
         } else if let Some((target, tw, th)) = renderer.compute_target() {
-            let damage = renderer.damage();
-            if let Some(rect) = compute_blit_rect(presented_first, damage, dw, dh) {
-                fb.blit_damage(target, tw, th, rect);
-                presented_first = true;
+            let rect = compute_blit_rect(presented_first, renderer.damage(), dw, dh);
+            // The renderer's frame is as large as the screen, or it isn't shown.
+            if (tw, th) == (dw, dh) {
+                let (at, scale) = {
+                    let g = lock_or_recover(&comp);
+                    (g.cursor, g.new_scale_milli)
+                };
+                let at = (tactus_client::pointer_seen() && !blanked_now).then_some(at);
+                arrow.present(&mut fb, target, (dw, dh), rect, at, scale);
+                presented_first |= rect.is_some();
             }
         }
 

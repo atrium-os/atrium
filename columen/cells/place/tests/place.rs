@@ -112,7 +112,7 @@ fn run(gate: &Small, image: &Image<'_>) -> Result<(), Error> {
         slots: &mut slots,
         space: &mut space,
     };
-    place(&k, image, &mut into, &mut Beside(gate), |frame| {
+    place(&k, image, &mut into, &mut Beside(gate), |_, frame| {
         ticket += 1;
         grant.endorse(&k, frame, SlotAddr::root(ticket))
     })

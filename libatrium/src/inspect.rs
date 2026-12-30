@@ -185,6 +185,8 @@ pub fn serve() {
             Ask::Pick(on) => st.link.picking = on,
             Ask::Highlight(id) => st.link.highlight = id,
             Ask::Bounds(on) => st.link.bounds = on,
+            // For a game, which this app never said it is.
+            Ask::Value { .. } | Ask::Follow(_) => {}
         }
     }
 }

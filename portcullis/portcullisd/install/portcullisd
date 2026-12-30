@@ -28,14 +28,18 @@ rcvar=portcullisd_enable
 load_rc_config $name
 
 : ${portcullisd_enable:=NO}
-: ${portcullisd_socket:=/atrium/sockets/portcullis.sock}
+# In a folder of its own: a service's jail (monstratord's) is given the folder,
+# never the bare socket. portcullisd links the old path to it.
+: ${portcullisd_socket:=/atrium/sockets/portcullis/portcullis.sock}
 : ${portcullisd_logfile:=/var/log/portcullisd.log}
 
 command=/usr/sbin/daemon
 pidfile=/var/run/${name}.pid
 procname=/usr/local/bin/portcullisd
 
-command_args="-cf -P ${pidfile} -o ${portcullisd_logfile} \
+# -p, not -P: rc.subr looks for procname under the pid in the file, and -P
+# writes the pid of daemon(8), so status and stop would never find it.
+command_args="-cf -p ${pidfile} -o ${portcullisd_logfile} \
     ${procname} \
     --socket ${portcullisd_socket}"
 

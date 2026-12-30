@@ -116,14 +116,25 @@ impl Tier2 {
     /// the compiler. Kernels already in the cache are left alone.
     #[cfg(feature = "cranelift")]
     pub fn seed_cache(cache_root: &std::path::Path) -> io::Result<()> {
-        use atrium_spv_backend_cranelift::{compile_blob, Target};
+        Self::seed_cache_for(cache_root, atrium_spv_backend_cranelift::Target::host())
+    }
+
+    /// [`Tier2::seed_cache`] for a machine of another kind: an image builder
+    /// compiles the kernels on its own host (`examples/seed_kernels.rs`).
+    #[cfg(feature = "cranelift")]
+    pub fn seed_cache_for(
+        cache_root: &std::path::Path,
+        target: atrium_spv_backend_cranelift::Target,
+    ) -> io::Result<()> {
+        use atrium_spv_backend_cranelift::compile_blob;
         // Where the loader looks: `<root>/v{N}/<arch>/` (ShaderCache::version_dir).
         let dir = ShaderCache::new(LoaderConfig {
             cache_root: cache_root.to_path_buf(),
             abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
             compile_binary: PathBuf::new(),
         })
-        .version_dir();
+        .version_dir()
+        .with_file_name(if target.is_x86_64() { "x86_64" } else { "aarch64" });
         std::fs::create_dir_all(&dir)?;
         for (name, spv) in [("bin", BIN_SPV), ("raster", RASTER_SPV), ("compose", crate::compose::COMPOSE_SPV)] {
             let hash = ShaderCache::hash(spv);
@@ -132,7 +143,7 @@ impl Tier2 {
                 continue;
             }
             let m = atrium_spv_frontend::translate(spv).map_err(|e| err(format!("{name}: frontend: {e:?}")))?;
-            let o = compile_blob(&m, Target::host()).map_err(|e| err(format!("{name}: cranelift: {e:?}")))?;
+            let o = compile_blob(&m, target).map_err(|e| err(format!("{name}: cranelift: {e:?}")))?;
             std::fs::write(dir.join(format!("{hash}.pcmap")), &o.pcmap)?;
             std::fs::write(&blob, &o.blob)?;
         }

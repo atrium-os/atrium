@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 mod popup;
 mod lock;
+pub use lock::{Seat, Whose};
 pub use popup::place as place_popup;
 pub use popup::HOSTED_LABEL_GAP;
 
@@ -741,7 +742,14 @@ pub struct Compositor {
     /// The lock screen (docs/spec/lock-screen.md §3): while `Some`, only
     /// windows of these owner uids are on screen. See `lock.rs`.
     lock: Option<Vec<u32>>,
-    /// Windows the lock took off screen, bottom to top.
+    /// Whose notification windows are on screen: `None` anyone's (no
+    /// session layer), else only these owner uids'. See `lock.rs`.
+    notifiers: Option<Vec<u32>>,
+    /// Who is at the machine: `None` without a session layer. Windows of
+    /// anybody else are off screen. See `lock.rs`.
+    seat: Option<Seat>,
+    /// Windows the lock, the seat or `notifiers` took off screen, bottom
+    /// to top.
     lock_hidden: Vec<WindowId>,
 }
 
@@ -881,6 +889,8 @@ impl Compositor {
             output_scales: Vec::new(),
             popup_grants: Vec::new(),
             lock: None,
+            notifiers: None,
+            seat: None,
             lock_hidden: Vec::new(),
         }
     }
@@ -1119,6 +1129,13 @@ impl Compositor {
     }
 
     pub fn create(&mut self, owner: ClientId, size: (u32, u32)) -> WindowId {
+        self.create_for(owner, 0, size)
+    }
+
+    /// [`Compositor::create`] for a client whose uid is known (0: not yet).
+    /// A lock decides by the uid whether the window is shown, so it has to
+    /// be there from the start.
+    pub fn create_for(&mut self, owner: ClientId, uid: u32, size: (u32, u32)) -> WindowId {
         /* Take the next free id, wrapping past u16::MAX and skipping the
          * screen (0). A saturating counter handed id 65535 to every window
          * after the 65535th, replacing a live window (another client's)
@@ -1129,6 +1146,7 @@ impl Compositor {
         }
         self.next_id = id.checked_add(1).unwrap_or(1);
         let mut w = Window::new(id, owner, (size.0 as f32, size.1 as f32));
+        w.owner_uid = uid;
         w.pos = (0.0, self.popup_top);
         w.z = self.z_order.len() as u32;
         w.scale_milli = self.new_scale_milli;
@@ -1232,6 +1250,31 @@ impl Compositor {
             });
         }
         true
+    }
+
+    /// Set whether `id` is off screen, and say so where that changes whether
+    /// it is seen: a renderer draws no window it was told is hidden, so one
+    /// shown without this word stays blank. A window that the lock or the
+    /// seat keeps out is not shown: it waits for them, and comes back with
+    /// the others unless it is hidden meanwhile.
+    fn set_hidden(&mut self, id: WindowId, hidden: bool) {
+        self.lock_hidden.retain(|&w| w != id);
+        if !hidden && self.kept_out(id) {
+            self.lock_hidden.push(id);
+            return self.set_hidden_now(id, true);
+        }
+        self.set_hidden_now(id, hidden);
+    }
+
+    /// [`Self::set_hidden`], whatever the lock and the seat say.
+    fn set_hidden_now(&mut self, id: WindowId, hidden: bool) {
+        let Some(w) = self.windows.get_mut(&id) else { return };
+        let before = w.effectively_visible();
+        w.hidden = hidden;
+        let visible = w.effectively_visible();
+        if before != visible {
+            self.emit(DisplayEvent::WindowVisibilityChanged { window_id: id as u32, visible });
+        }
     }
 
     /// Destroy returns the focus shift caused by removing `id`, if
@@ -1805,7 +1848,7 @@ impl Compositor {
             && c.kept_by.is_none_or(|p| p == parent)
             && (!self.windows.values().any(|w| w.slot.is_some_and(|s| s.parent == child))
                 || (kind == k::SHEET && c.slot.is_some_and(|s| s.kind == k::SHEET && s.parent == parent)))
-            && matches!(kind, k::PLAIN | k::CREDENTIAL | k::ISLAND | k::SHEET)
+            && matches!(kind, k::PLAIN | k::CREDENTIAL | k::ISLAND | k::SHEET | k::UNDER)
             // One sheet per parent.
             && (kind != k::SHEET || !self.windows.iter().any(|(&id, w)| id != child && w.slot.is_some_and(|s| s.parent == parent && s.kind == k::SHEET)))
             && rect.is_none_or(|r| r.iter().all(|v| v.is_finite()) && r[2] >= 1.0 && r[3] >= 1.0);
@@ -1817,7 +1860,7 @@ impl Compositor {
                 let w = self.windows.get_mut(&child).unwrap();
                 w.slot = Some(Slot { parent, rect, kind, z });
                 w.kept_by = None;
-                w.hidden = false;
+                self.set_hidden(child, false);
                 self.place_slots();
             }
             None if keep_shown => {
@@ -1867,8 +1910,7 @@ impl Compositor {
         if !self.windows.contains_key(&id) { return; }
         // Its pop-ups go with it.
         self.dismiss_popups(|_, at| at == id && at != 0, fresco_protocol::popup_dismiss::PARENT);
-        let Some(w) = self.windows.get_mut(&id) else { return };
-        w.hidden = true;
+        self.set_hidden(id, true);
         self.z_order.retain(|&z| z != id);
         if self.focus == Some(id) {
             self.set_focus_no_raise(None);
@@ -1880,8 +1922,8 @@ impl Compositor {
 
     /// Put each slot where its parent says, at its size clipped to the
     /// parent, right above its parent (so the parent cannot draw over
-    /// it). A parent's slots stack plain below credential, then by `z`,
-    /// then by window id. A slot whose parent is off screen, or that the
+    /// it), or for `UNDER` right below. A parent's slots stack plain below
+    /// credential, then by `z`, then by window id. A slot whose parent is off screen, or that the
     /// parent's edge clips away entirely, is off screen too.
     pub fn place_slots(&mut self) {
         let mut slots: Vec<(WindowId, Slot)> =
@@ -1894,6 +1936,8 @@ impl Compositor {
             (outer_sheet, c.kind == kind::SHEET, c.kind == kind::CREDENTIAL, c.z, id)
         };
         slots.sort_by(|a, b| rank(b.0, &b.1).cmp(&rank(a.0, &a.1)));
+        // By parent, the lowest window placed under it so far.
+        let mut lowest: std::collections::HashMap<WindowId, WindowId> = Default::default();
         for (id, c) in slots {
             let Some((ppos, psize, pscale)) = self.windows.get(&c.parent).map(|p| (p.pos, p.size, p.scale_milli)) else {
                 self.windows.get_mut(&id).unwrap().slot = None;
@@ -1927,7 +1971,13 @@ impl Compositor {
             }
             let (x, y) = if c.kind == fresco_protocol::slot::kind::SHEET { (x, y) } else { (x.max(0.0), y.max(0.0)) };
             self.windows.get_mut(&id).unwrap().pos = (ppos.0 + x, ppos.1 + y);
-            self.z_order.insert(at + 1, id);
+            if c.kind == fresco_protocol::slot::kind::UNDER {
+                let over = lowest.insert(c.parent, id).unwrap_or(c.parent);
+                let at = self.z_order.iter().position(|&w| w == over).unwrap_or(at);
+                self.z_order.insert(at, id);
+            } else {
+                self.z_order.insert(at + 1, id);
+            }
         }
         for (i, &id) in self.z_order.iter().enumerate() {
             if let Some(w) = self.windows.get_mut(&id) {
@@ -2961,6 +3011,49 @@ mod notification_tests {
     }
 
     #[test]
+    fn a_window_is_told_each_time_it_goes_off_screen_and_comes_back() {
+        use fresco_protocol::slot::kind;
+        let mut c = Compositor::new();
+        let parent = c.create(1, (800, 600));
+        let child = c.create(2, (10, 10));
+        let menu = c.create(1, (10, 10));
+        let (tx, rx) = mpsc::channel();
+        c.set_event_sink(tx);
+        let told = || -> Vec<(u32, bool)> {
+            rx.try_iter()
+                .filter_map(|ev| match ev {
+                    DisplayEvent::WindowVisibilityChanged { window_id, visible } => Some((window_id, visible)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // As frescod opens a window that waits to be bound or placed.
+        c.hide(child);
+        c.hide(menu);
+        let (kid, pop) = (child as u32, menu as u32);
+        assert_eq!(told(), [(kid, false), (pop, false)]);
+        // Bound, moved, and its slot gone again.
+        c.bind_slot(child, parent, kind::PLAIN, Some([10.0, 10.0, 100.0, 80.0]), 0).unwrap();
+        assert_eq!(told(), [(kid, true)]);
+        c.bind_slot(child, parent, kind::PLAIN, Some([20.0, 10.0, 100.0, 80.0]), 0).unwrap();
+        assert_eq!(told(), []);
+        c.bind_slot(child, parent, kind::PLAIN, None, 0).unwrap();
+        assert_eq!(told(), [(kid, false)]);
+        // A pop-up shown, dismissed, and shown again.
+        c.set_focus_no_raise(Some(parent));
+        let ask = |c: &mut Compositor| c.attach_popup(1, menu, parent, [10.0, 10.0, 80.0, 20.0], fresco_protocol::popup_side::BELOW, 0, (150, 200), true);
+        ask(&mut c).unwrap();
+        assert_eq!(told(), [(pop, true)]);
+        assert!(c.press_dismisses_popups(parent));
+        assert_eq!(told(), [(pop, false)]);
+        ask(&mut c).unwrap();
+        assert_eq!(told(), [(pop, true)]);
+        // Its parent's end is its own.
+        c.destroy(parent, 1);
+        assert_eq!(told(), [(pop, false)]);
+    }
+
+    #[test]
     fn a_covered_island_takes_no_pointer_input() {
         use fresco_protocol::slot::kind;
         let mut c = Compositor::new();
@@ -3044,6 +3137,55 @@ mod notification_tests {
         // Clear again: it has them back.
         c.shown = Some(vec![layer(p, [0, 0, 800, 600]), layer(island, [100, 100, 300, 200])]);
         assert_eq!(c.keyboard_window(), island as u32);
+    }
+
+    #[test]
+    fn a_slot_under_its_parent_shows_and_is_pressed_only_through_it() {
+        use fresco_protocol::slot::{kind, refusal};
+        let mut c = Compositor::new();
+        let below = c.create(9, (800, 600));
+        let p = c.create(1, (800, 600));
+        let [scene, next, cred, plain] = [2, 3, 4, 5].map(|o| {
+            let w = c.create(o, (10, 10));
+            c.hide(w);
+            w
+        });
+        let r = Some([0.0, 0.0, 800.0, 600.0]);
+        assert_eq!(c.bind_slot(scene, p, kind::UNDER, r, 1), Ok(()));
+        assert_eq!(c.bind_slot(cred, p, kind::CREDENTIAL, Some([10.0, 10.0, 200.0, 40.0]), 0), Ok(()));
+        assert_eq!(c.bind_slot(plain, p, kind::PLAIN, Some([400.0, 0.0, 100.0, 100.0]), 0), Ok(()));
+        assert_eq!(c.bind_slot(next, p, kind::UNDER, r, 0), Ok(()));
+        let own = |c: &Compositor| c.z_order[c.z_order.iter().position(|&w| w == below).unwrap() + 1..].to_vec();
+        assert_eq!(own(&c), vec![next, scene, p, plain, cred]);
+        assert_eq!(c.windows[&scene].size, (800.0, 600.0));
+        // Placed again and raised, they stay where they are.
+        assert_eq!(c.bind_slot(scene, p, kind::UNDER, r, 1), Ok(()));
+        c.raise(below);
+        c.raise(p);
+        assert_eq!(own(&c), vec![next, scene, p, plain, cred]);
+
+        // The parent has a menu in its left half, and is clear elsewhere.
+        let layer = |id, alpha: Option<AlphaProbe>| ShownLayer { id, rect: [0, 0, 800, 600], alpha };
+        let menu: AlphaProbe = std::sync::Arc::new(|x, _| if x < 400 { 160 } else { 0 });
+        c.shown = Some(vec![layer(below, None), layer(scene, None), layer(p, Some(menu))]);
+        assert_eq!(c.pointer_target(100.0, 300.0).0, p);
+        assert_eq!(c.pointer_target(600.0, 300.0), (scene, (600.0, 300.0)));
+        c.raise(p);
+        assert_eq!(c.keyboard_window(), u32::from(p));
+        c.press_focus(scene);
+        assert_eq!(c.keyboard_window(), u32::from(scene));
+        c.press_focus(p);
+        assert_eq!(c.keyboard_window(), u32::from(p));
+
+        // No window goes under a slot, and it goes with its parent.
+        let other = c.create(6, (10, 10));
+        c.hide(other);
+        assert_eq!(c.bind_slot(other, cred, kind::UNDER, r, 0), Err(refusal::INVALID));
+        c.hide(p);
+        c.place_slots();
+        assert!(!c.z_order.contains(&scene) && !c.z_order.contains(&next));
+        assert!(c.destroy(p, 1));
+        assert!(c.windows[&scene].hidden && c.windows[&scene].slot.is_none());
     }
 
     #[test]

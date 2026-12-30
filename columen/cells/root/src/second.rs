@@ -8,11 +8,12 @@
 //! stack, a message buffer and nothing it could write that anyone
 //! else reads.
 
-use crate::starting::{Time, BUFFER, PARENT, STACK, TRAP_PAGE};
+use crate::starting::Time;
 use crate::Root;
 use columen_abi::boot::{Object, What};
 use columen_abi::{Access, SlotAddr, FOREVER};
-use columen_rt::arch::x86_64::{address_of, counter, stop, touch};
+use columen_place::making::{BUFFER, PARENT, STACK, TRAP_PAGE};
+use columen_rt::arch::own::{address_of, counter, stop, touch};
 use columen_rt::cap::{Cap, Endpoint, Kernel};
 use columen_rt::ipc::{self, Message};
 use columen_rt::start::{given, Begin};
@@ -97,6 +98,7 @@ extern "sysv64" fn second(page: u64, buffer: u64) -> ! {
 /// As [`Root::make_cell`].
 pub fn start<G: Gate>(root: &mut Root<'_, G>, objects: &[Option<Object>]) -> Result<(), Error> {
     root.make_cell(NUMBER, MEMORY_BITS, SLOT_BITS, |root, new| {
+        let k = root.k;
         // The code and the constants: the root task's frames, each
         // through this cell's own grant.
         for object in objects.iter().flatten() {
@@ -112,17 +114,19 @@ pub fn start<G: Gate>(root: &mut Root<'_, G>, objects: &[Option<Object>]) -> Res
             } else {
                 continue;
             };
-            new.share(root, Cap::at(SlotAddr::root(object.slot)), address, access)?;
+            let frame = Cap::at(SlotAddr::root(object.slot));
+            new.share(&k, &mut root.ledger(NUMBER), frame, address, access)?;
         }
-        new.trap_page(root, TRAP_PAGE)?;
-        new.frame(&root.k, STACK_BITS, STACK)?;
-        let buffer = new.frame(&root.k, 12, BUFFER)?;
+        let page = root.own.trap_page;
+        new.trap_page(&k, &mut root.ledger(NUMBER), page, TRAP_PAGE)?;
+        new.frame(&k, STACK_BITS, STACK)?;
+        let buffer = new.frame(&k, 12, BUFFER)?;
         let begin = Begin {
             entry: address_of(second),
             stack_end: STACK.saturating_add(1 << STACK_BITS),
             with: [TRAP_PAGE, BUFFER],
         };
         // Half of every period, whatever the counter's rate is.
-        Ok((buffer, begin, Time::Own(1 << 20, 1 << 21)))
+        Ok(((buffer, begin), Time::Own(1 << 20, 1 << 21)))
     })
 }

@@ -1,0 +1,408 @@
+//! Per-boot CSPRNG HMAC-SHA256 attestation key (`memfd` sealed read-only,
+//! 40 bytes: `key[32] || key_gen_le[8]`) and per-persona leaf shader cache
+//! directory handoff (`0700` root, `02770` leaf, `O_NOFOLLOW | O_DIRECTORY`,
+//! spec §2.4 & §5.2.3).
+
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use crate::proto::{TargetBudget, MAX_TARGET_FRAME_US};
+
+/// Exact sealed attestation memfd payload for `org.atrium.shader-compile`:
+/// `key[32] || key_gen_le[8]`.
+pub const ATTESTATION_KEY_GEN_BYTES: usize = 40;
+/// Exact sealed attestation + budget memfd payload for `org.atrium.aqueduct.gpu-native`:
+/// `key[32] || key_gen_le[8] || target_frame_us_le[4] || quality_bias[1] || thermal_tier[1] || reserved[2]`.
+pub const ATTESTATION_KEY_GEN_BUDGET_BYTES: usize = 48;
+
+/// Per-boot in-memory HMAC attestation key (`key[32] || key_gen_le[8]`).
+/// Never persisted to disk (Q2 approved); each worker receives its own fresh
+/// sealed read-only `memfd` so concurrent workers never race on a shared
+/// kernel `f_offset` (H2).
+pub struct AttestationKey {
+    payload: [u8; ATTESTATION_KEY_GEN_BYTES],
+    key_gen: u64,
+}
+
+impl Drop for AttestationKey {
+    fn drop(&mut self) {
+        for b in &mut self.payload {
+            // SAFETY: volatile zeroization of owned byte array prevents dead-store elision.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+    }
+}
+
+impl AttestationKey {
+    /// Generate a fresh CSPRNG 32-byte key and monotonic `key_gen` (`>= 1`),
+    /// verifying that sealed `memfd` creation succeeds before returning.
+    pub fn generate(key_gen: u64) -> io::Result<Self> {
+        let key_gen = key_gen.max(1);
+        let mut payload = [0u8; ATTESTATION_KEY_GEN_BYTES];
+        fill_csprng(&mut payload[..32])?;
+        payload[32..40].copy_from_slice(&key_gen.to_le_bytes());
+
+        // Fail closed at startup if the kernel refuses sealed memfds.
+        let _probe = create_sealed_memfd(b"atrium-gpu-hmac\0", &payload)?;
+        Ok(Self { payload, key_gen })
+    }
+
+    pub fn key_gen(&self) -> u64 {
+        self.key_gen
+    }
+
+    /// Mint a fresh sealed read-only 40-byte `memfd` positioned at offset 0
+    /// exclusively for one worker launch (independent open file description).
+    pub fn dup_for_worker(&self) -> io::Result<OwnedFd> {
+        create_sealed_memfd(b"atrium-gpu-hmac\0", &self.payload)
+    }
+
+    /// Mint a fresh sealed read-only 48-byte `memfd` positioned at offset 0
+    /// for `org.atrium.aqueduct.gpu-native`, carrying `(key[32] || key_gen_le[8] || TargetBudget[8])`.
+    /// Fails closed on out-of-range `TargetBudget` fields.
+    pub fn dup_for_native_worker(&self, budget: TargetBudget) -> io::Result<OwnedFd> {
+        if budget.target_frame_us > MAX_TARGET_FRAME_US
+            || budget.quality_bias > 3
+            || budget.thermal_headroom_tier > 3
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid TargetBudget fields for sealed native worker memfd",
+            ));
+        }
+        let mut buf = [0u8; ATTESTATION_KEY_GEN_BUDGET_BYTES];
+        buf[..ATTESTATION_KEY_GEN_BYTES].copy_from_slice(&self.payload);
+        buf[40..44].copy_from_slice(&budget.target_frame_us.to_le_bytes());
+        buf[44] = budget.quality_bias;
+        buf[45] = budget.thermal_headroom_tier;
+        buf[46] = 0;
+        buf[47] = 0;
+        let res = create_sealed_memfd(b"atrium-gpu-hmac\0", &buf);
+        for b in &mut buf {
+            // SAFETY: volatile zeroization of stack-local key copy prevents dead-store elision.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        res
+    }
+}
+
+fn fill_csprng(out: &mut [u8]) -> io::Result<()> {
+    let mut f = File::open("/dev/urandom")?;
+    f.read_exact(out)
+}
+
+fn create_sealed_memfd(name_nul: &[u8], data: &[u8]) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "freebsd")]
+    let raw_fd = {
+        // SAFETY: `name_nul` is NUL-terminated; `MFD_CLOEXEC | MFD_ALLOW_SEALING`
+        // creates an anonymous in-memory file ready for sealing.
+        unsafe {
+            libc::memfd_create(
+                name_nul.as_ptr().cast(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let raw_fd = {
+        // SAFETY: `name_nul` is NUL-terminated; `MFD_CLOEXEC | MFD_ALLOW_SEALING`
+        // creates an anonymous in-memory file ready for sealing.
+        unsafe {
+            libc::memfd_create(
+                name_nul.as_ptr().cast(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        }
+    };
+    #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+    let raw_fd: i32 = {
+        let _ = (name_nul, data);
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "sealed memfd unsupported on this OS",
+        ));
+    };
+
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned by `memfd_create`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut written = 0usize;
+    while written < data.len() {
+        // SAFETY: valid slice pointer within `data` and open `fd`.
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                data[written..].as_ptr().cast(),
+                data.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        written += n as usize;
+    }
+
+    // SAFETY: rewind to byte 0 before sealing.
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: `fd` is a valid sealable memfd; fail closed if kernel rejects sealing.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(fd)
+}
+
+/// Strip per-launch `--<tag>` instance suffixes while preserving app identity
+/// and `__p-<persona>` isolation (H3; matches `aqueduct-gpu-host` Stage 1.2).
+pub fn canonical_app_scope(jail_name: &str) -> &str {
+    jail_name.split("--").next().unwrap_or(jail_name)
+}
+
+/// Deterministic, non-reversible per-persona leaf cache directory name:
+/// `hex(SHA-256(owner_uid_le || 0x00 || canonical_app_scope || 0x00 || target))` (spec §2.4).
+pub fn persona_leaf_name(owner_uid: u32, app_scope: &str, target: &str) -> String {
+    let scope = canonical_app_scope(app_scope);
+    let mut h = Sha256::new();
+    h.update(owner_uid.to_le_bytes());
+    h.update([0u8]);
+    h.update(scope.as_bytes());
+    h.update([0u8]);
+    h.update(target.as_bytes());
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Open (creating if absent) the per-persona leaf shader cache directory under
+/// `cache_root` (`0700` root, `02770` setgid leaf so executor uid `65015` with
+/// supplementary gid `65014` can read/write only its own leaf dirfd; spec §2.4).
+///
+/// Fails closed on any symlink, non-directory, or permission-setting error.
+pub fn open_persona_cache_dir(
+    cache_root: &Path,
+    owner_uid: u32,
+    app_scope: &str,
+    target: &str,
+) -> io::Result<OwnedFd> {
+    if app_scope.is_empty() || target.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "app_scope and target must be non-empty",
+        ));
+    }
+
+    // Ensure root exists with mode 0700 and is not a symlink.
+    if !cache_root.exists() {
+        fs::create_dir_all(cache_root)?;
+    }
+    let root_meta = fs::symlink_metadata(cache_root)?;
+    if !root_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "shader cache root is not a real directory",
+        ));
+    }
+    fs::set_permissions(cache_root, fs::Permissions::from_mode(0o700))?;
+
+    let root_c = CString::new(cache_root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in cache_root"))?;
+    // SAFETY: NUL-terminated path; `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `root_fd` is newly opened and owned by this scope.
+    let root_owned = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    let leaf = persona_leaf_name(owner_uid, app_scope, target);
+    let leaf_c = CString::new(leaf.as_str())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in leaf"))?;
+
+    // Create leaf via mkdirat (ignore EEXIST; fail on any other error).
+    // SAFETY: `root_owned` is an open directory fd and `leaf_c` is a single hex component.
+    if unsafe { libc::mkdirat(root_owned.as_raw_fd(), leaf_c.as_ptr(), 0o2770) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+
+    // Open leaf strictly with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC.
+    // SAFETY: `root_owned` is an open directory fd and `leaf_c` is NUL-terminated.
+    let leaf_fd = unsafe {
+        libc::openat(
+            root_owned.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if leaf_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `leaf_fd` is newly opened and owned here.
+    let leaf_owned = unsafe { OwnedFd::from_raw_fd(leaf_fd) };
+
+    // Explicitly enforce mode 02770 (independent of process umask) via fchmod; fail closed.
+    // SAFETY: `leaf_owned` is an open directory fd.
+    if unsafe { libc::fchmod(leaf_owned.as_raw_fd(), 0o2770) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(leaf_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn sealed_attestation_memfd_has_exact_40_bytes_and_refuses_writes() {
+        let ak = AttestationKey::generate(7).expect("generate attestation key");
+        assert_eq!(ak.key_gen(), 7);
+        let dup1 = ak.dup_for_worker().expect("dup_for_worker 1");
+        let dup2 = ak.dup_for_worker().expect("dup_for_worker 2");
+
+        let mut f1 = File::from(dup1);
+        let mut f2 = File::from(dup2);
+        let mut buf1 = Vec::new();
+        let mut buf2 = Vec::new();
+        f1.read_to_end(&mut buf1).expect("read memfd 1");
+        f2.read_to_end(&mut buf2).expect("read memfd 2");
+
+        assert_eq!(buf1.len(), ATTESTATION_KEY_GEN_BYTES);
+        assert_eq!(buf1, buf2, "independent memfds must deliver identical 40-byte key");
+        assert_eq!(u64::from_le_bytes(buf1[32..40].try_into().unwrap()), 7);
+        assert_ne!(&buf1[..32], &[0u8; 32]);
+
+        let write_res = f1.write(&[1, 2, 3]);
+        assert!(write_res.is_err(), "sealed memfd must reject writes");
+    }
+
+    #[test]
+    fn sealed_native_worker_memfd_has_exact_48_bytes_validates_budget_and_refuses_writes() {
+        let ak = AttestationKey::generate(42).expect("generate attestation key");
+        let budget = TargetBudget {
+            target_frame_us: 8_333,
+            quality_bias: 2,
+            thermal_headroom_tier: 1,
+        };
+        let fd40 = ak.dup_for_worker().expect("40B worker fd");
+        let fd48 = ak
+            .dup_for_native_worker(budget)
+            .expect("48B native worker fd");
+
+        let mut b40 = Vec::new();
+        File::from(fd40).read_to_end(&mut b40).expect("read 40B");
+        let mut f48 = File::from(fd48);
+        let mut b48 = Vec::new();
+        f48.read_to_end(&mut b48).expect("read 48B");
+
+        assert_eq!(b48.len(), ATTESTATION_KEY_GEN_BUDGET_BYTES);
+        assert_eq!(&b48[..40], &b40[..]);
+        assert_eq!(u32::from_le_bytes(b48[40..44].try_into().unwrap()), 8_333);
+        assert_eq!(b48[44], 2);
+        assert_eq!(b48[45], 1);
+        assert_eq!(&b48[46..48], &[0, 0]);
+        assert!(
+            f48.write(&[0]).is_err(),
+            "48-byte sealed memfd must reject writes"
+        );
+
+        // Out-of-range fields fail closed.
+        for bad in [
+            TargetBudget {
+                target_frame_us: MAX_TARGET_FRAME_US + 1,
+                quality_bias: 1,
+                thermal_headroom_tier: 0,
+            },
+            TargetBudget {
+                target_frame_us: 0,
+                quality_bias: 4,
+                thermal_headroom_tier: 0,
+            },
+            TargetBudget {
+                target_frame_us: 0,
+                quality_bias: 1,
+                thermal_headroom_tier: 4,
+            },
+        ] {
+            assert!(
+                ak.dup_for_native_worker(bad).is_err(),
+                "invalid budget {bad:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_scope_strips_instance_tag_but_preserves_persona() {
+        assert_eq!(
+            persona_leaf_name(1001, "app-org-atrium-ludus--run1", "gfx1036"),
+            persona_leaf_name(1001, "app-org-atrium-ludus--run2", "gfx1036"),
+        );
+        assert_ne!(
+            persona_leaf_name(1001, "app-org-atrium-ludus__p-work--run1", "gfx1036"),
+            persona_leaf_name(1001, "app-org-atrium-ludus__p-home--run1", "gfx1036"),
+        );
+    }
+
+    #[test]
+    fn persona_cache_dir_isolates_personas_and_refuses_symlinks() {
+        let base = std::env::temp_dir().join(format!("gpu-brokerd-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("shaders");
+
+        let leaf_a = persona_leaf_name(1001, "org.example.game", "gfx1201");
+        let leaf_b = persona_leaf_name(1002, "org.example.game", "gfx1201");
+        assert_ne!(leaf_a, leaf_b);
+        assert_eq!(leaf_a.len(), 64);
+
+        let dir_fd = open_persona_cache_dir(&root, 1001, "org.example.game", "gfx1201")
+            .expect("open persona leaf");
+        assert!(dir_fd.as_raw_fd() >= 0);
+
+        let root_mode = fs::metadata(&root).expect("root meta").permissions().mode() & 0o777;
+        assert_eq!(root_mode, 0o700);
+        let leaf_mode = fs::metadata(root.join(&leaf_a))
+            .expect("leaf meta")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(leaf_mode & 0o770, 0o770);
+
+        // Symlink planted at leaf_b must fail closed with ELOOP/ENOTDIR.
+        let target_dir = base.join("evil");
+        fs::create_dir_all(&target_dir).expect("mkdir evil");
+        std::os::unix::fs::symlink(&target_dir, root.join(&leaf_b)).expect("symlink");
+        assert!(open_persona_cache_dir(&root, 1002, "org.example.game", "gfx1201").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

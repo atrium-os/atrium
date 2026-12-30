@@ -345,6 +345,15 @@ through a temporary and a rename, and refuses a linked `assets/` or
 `vm-artifex-check.sh` draws one of each shape, reorders, saves, and checks
 the saved icon is decoded and passes the dock's check.
 
+A project with a `level.toml` (a Ludus game) also has a **Level** view: its
+pieces and lights listed, and its picture drawn by the system's scene worker
+([ludus.md](ludus.md) §9.38). Handles in the picture move, turn and size what
+is chosen; a drag is one edit of the open `level.toml` (§9.39). A panel under the
+list changes the rest: body, materials, lights, sky and the game's values (§9.40). Things are copied, removed, renamed
+and set down there, and lights and values added (§9.42).
+While the project's game runs, started by Artifex's Run, a changed value is
+sent to it at once, and Follow the game shows its things where they are (§9.41).
+
 ### 3.6 Debugging in Artifex after the redesign, and inspecting an app's UI (Shankar, 2026-11-25)
 
 Breakpoints (gutter, F9), F5 Debug and Continue, F10/F11/Shift+F11 and a
@@ -456,7 +465,8 @@ A, then B.
   window's scale).
 - The wire (`Ask`, `Tell`, the framing and the app's end of the socket)
   is its own crate, `atrium-inspect`, which Pergola, libatrium and
-  Artifex share.
+  Artifex share. A Ludus game answers on it too, with its level's values and
+  where its things are instead of a tree (ludus.md §9.41).
 - `vm-artifex-check.sh` covers both: stepping as above, then Run on the
   app template's Pergola app: portcullisd puts the socket at fd 3, the app
   answers with its tree, the strip's Inspect shows it, Pick and a press on
@@ -998,7 +1008,8 @@ else, and for building Atrium apps in a workspace, we publish an SDK:
   cloud threads use.
 - **Templates**: `cargo atrium new --app` (a Pergola window, an `atrium.toml` with
   no capabilities) and `atrium-new --c` (a C window on `libatrium`, a Makefile using
-  `atrium.app.mk`).
+  `atrium.app.mk`). `cargo atrium new --list` names them all; `game` is a 3D
+  game on Ludus ([ludus.md](ludus.md) §9.37), and `ludus` is in the registry.
 
 ### 5.5 `cargo atrium`
 
@@ -1008,7 +1019,7 @@ A cargo subcommand (and an `atrium-bundle` CLI for C):
 |---|---|
 | `cargo atrium new [--app\|--service]` | a project from the SDK templates |
 | `cargo atrium check` | lints `atrium.toml`: unknown capabilities, restricted ones, what the consent prompt will say |
-| `cargo atrium run` | builds, then asks portcullisd for Run (W5); from a console the person's own CLI path needs no press, as `portcullis workspace run` today |
+| `cargo atrium run` | builds, then asks portcullisd for Run (W5); from a console the person's own CLI path needs no press, as `portcullis workspace run` today. Run takes the manifest, the programs, their libraries and the project's `assets/`; a game's `level.toml` is cooked into `assets/level/` first (as `bundle` does) |
 | `cargo atrium bundle [--sign <key>]` | builds release, resolves the closure (§4.5), writes the bundle; signing with a publisher key held in Arca |
 | `cargo atrium cross <target>` | builds for the other arch with the layer's std and the SDK sysroot |
 

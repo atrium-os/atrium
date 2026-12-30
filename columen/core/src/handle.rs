@@ -32,13 +32,15 @@ use crate::kernel::PAGE_BITS;
 use crate::layout::{
     handler, header, slot, thread, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS,
 };
-use crate::mem::{Fault, Mem, Phys};
+use crate::mem::{within, Fault, Mem, Phys};
 use columen_abi::{Access, ObjectType, Rights, MAX_FRAME_BITS};
 
+#[inline]
 fn word<M: Mem>(m: &M, base: Phys, n: u64) -> Result<u64, Fault> {
     m.load(base.word(n).ok_or(Fault::BadAddress(base.raw()))?)
 }
 
+#[inline]
 fn set_word<M: Mem>(m: &mut M, base: Phys, n: u64, value: u64) -> Result<(), Fault> {
     m.store(base.word(n).ok_or(Fault::BadAddress(base.raw()))?, value)
 }
@@ -174,6 +176,16 @@ impl Header {
         let w1 = word(m, at, header::PARENT)?;
         let published = Self::marked(m, at, w0)?;
         Ok(word(m, at, header::CHECK)? == Self::check(keys, at, born, w0, w1, published))
+    }
+
+    /// Write the check that goes with the words as they are now.
+    #[cfg(feature = "test-memory")]
+    pub(crate) fn recheck<M: Mem>(m: &mut M, keys: Keys, at: Phys) -> Result<(), Fault> {
+        let w0 = word(m, at, header::BODY)?;
+        let (w1, born) = (word(m, at, header::PARENT)?, word(m, at, header::BORN)?);
+        let published = Self::marked(m, at, w0)?;
+        let check = Self::check(keys, at, born, w0, w1, published);
+        set_word(m, at, header::CHECK, check)
     }
 
     fn aligned(raw: u64) -> Result<Phys, Fault> {
@@ -462,9 +474,10 @@ impl SlotAt {
                 .checked_sub(SLOT_BITS)
                 .and_then(|bits| 1u64.checked_shl(u32::from(bits)))
                 .ok_or(corrupt)?,
-            // A thread's body begins like a CNode of four slots: the
+            // A thread's body begins like a CNode of six slots: the
             // kernel's own, its address space, its root CNode, its
-            // message buffer.
+            // message buffer, its fault endpoint, its bound
+            // notification.
             ObjectType::Thread => u64::from(thread::SLOTS),
             // An endpoint's body begins with the kernel's own slot and
             // has no other.
@@ -474,22 +487,23 @@ impl SlotAt {
             ObjectType::IrqHandler => u64::from(handler::SLOTS),
             _ => return Err(corrupt),
         };
-        if u64::from(index) >= slots {
+        let Some(index) = within(u64::from(index), slots) else {
             return Ok(None);
-        }
+        };
         let body = cnode.body(m)?;
         if !body.aligned(u32::from(SLOT_BITS)) {
             return Err(corrupt);
         }
-        u64::from(index)
+        index
             .checked_mul(SLOT_WORDS)
             .and_then(|words| body.word(words))
             .map(|at| Some(SlotAt(at)))
             .ok_or(corrupt)
     }
 
-    /// One of a thread's own slots: `thread::SPACE`, `thread::ROOT`
-    /// or `thread::BUFFER`. The index is the kernel's, never a user's.
+    /// One of a thread's own slots: `thread::SPACE`, `thread::ROOT`,
+    /// `thread::BUFFER`, `thread::FAULT` or `thread::BOUND`. The index is
+    /// the kernel's, never a user's.
     ///
     /// # Errors
     /// `Corrupt` if `thread` is not a thread's header or has no such
@@ -582,6 +596,15 @@ impl SlotAt {
     fn is_grant<M: Mem>(m: &M, at: Phys) -> Result<bool, Fault> {
         let cap = word(m, at, slot::CAP)?;
         Ok(slot::KIND.get(cap) == u64::from(ObjectType::ExecGrant.raw()))
+    }
+
+    /// Write the check that goes with the words as they are now.
+    #[cfg(feature = "test-memory")]
+    pub(crate) fn recheck<M: Mem>(m: &mut M, keys: Keys, at: Phys) -> Result<(), Fault> {
+        let (cap, badge) = (word(m, at, slot::CAP)?, word(m, at, slot::BADGE)?);
+        let fixed = Self::fixed_words(m, at, cap)?;
+        let check = Self::check(keys, at, word(m, at, slot::BORN)?, cap, badge, fixed);
+        set_word(m, at, slot::CHECK, check)
     }
 
     fn occupied<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<bool, Fault> {
@@ -983,7 +1006,7 @@ impl SlotAt {
 
 impl SlotAt {
     /// The thread or the interrupt handler this slot is one of the
-    /// two own slots of; `None` for a slot of a CNode. Both ends are
+    /// own slots of; `None` for a slot of a CNode. Both ends are
     /// checked: the word names a thread or a handler, the capability
     /// is of a kind such a slot holds, and this slot lies where that
     /// object's slots are.
@@ -1009,7 +1032,11 @@ impl SlotAt {
         } else {
             raw
         };
-        let of_thread = is(ObjectType::AddressSpace) || is(ObjectType::CNode) || buffer;
+        let of_thread = is(ObjectType::AddressSpace)
+            || is(ObjectType::CNode)
+            || is(ObjectType::Endpoint)
+            || buffer;
+        // (Of a thread's kinds the last is a handler's as well.)
         let of_handler = is(ObjectType::Device) || is(ObjectType::Notification);
         if cap == 0 || !(of_thread || of_handler) {
             return Ok(None);
@@ -1022,6 +1049,8 @@ impl SlotAt {
             ObjectType::Thread if buffer => thread::BUFFER,
             ObjectType::Thread if is(ObjectType::AddressSpace) => thread::SPACE,
             ObjectType::Thread if is(ObjectType::CNode) => thread::ROOT,
+            ObjectType::Thread if is(ObjectType::Endpoint) => thread::FAULT,
+            ObjectType::Thread if is(ObjectType::Notification) => thread::BOUND,
             ObjectType::IrqHandler if is(ObjectType::Device) => handler::DEVICE,
             ObjectType::IrqHandler if is(ObjectType::Notification) => handler::NOTIFICATION,
             _ => return Err(corrupt),
@@ -1212,6 +1241,11 @@ mod tests {
         let (mut m, cnode) = world();
         assert_eq!(cnode.kind(&m), Ok(ObjectType::CNode));
         assert_eq!(cnode.body(&m), Ok(at(0)));
+        assert_eq!(cnode.body_of(&m, ObjectType::CNode), Ok(at(0)));
+        assert_eq!(
+            cnode.body_of(&m, ObjectType::Thread),
+            Err(Fault::Corrupt(cnode.at()))
+        );
         assert_eq!(cnode.bits(&m), Ok(10));
         assert_eq!(cnode.born(&m), Ok(7));
         assert_eq!(cnode.parent(&m, KEYS), Ok(None));

@@ -9,12 +9,19 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 27
+gate_begin ludus-m1 33
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
-sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile (is glslang installed?)"
+# The probe's test needs the stages a measurement is made with; no other
+# build has them, and nothing but the jailed gate's switch may give a
+# worker's bundle the file that starts a probe.
+PROBE=1 sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile (is glslang installed?)"
 ok "shaders compiled"
+check "only the jailed gate, asked to, makes a worker probe" \
+    "scripts/ludus-jail-gate.sh:1 build:off" \
+    "$(cd "$root" && grep -c '>"[^"]*scene-probe"' scripts/ludus*.sh scripts/cloud-vm.sh | grep -v ':0$' | tr '\n' ' ')build:$(
+        sed -n 's/^\[ "${PROBE:-\([01]\)}" = 1 \] || exit 0$/\1/p' "$root/ludus-render/shaders/build.sh" | sed 's/0/off/; s/1/on/')"
 
 (cd "$root/fresco-3d" && cargo test --locked --release 2>&1) >"$log" || {
     grep -E 'FAILED|panicked|^error' "$log" | head -20
@@ -60,8 +67,15 @@ ran "what the scene holds reaches the device once" "
     held_geometry_is_not_sent_again_when_only_placements_change"
 ran "a frame read back only to be shown is the drawn colour, encoded" "
     a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else"
-ran "a frame timed in its parts is the same frame" "
-    a_timed_frame_is_the_same_frame_and_each_part_is_counted"
+ran "a frame goes through memory the compositor has given back, or down the socket, and a wrong or no answer ends the window" "
+    an_object_is_written_again_only_once_it_was_given_back
+    frames_go_through_shared_memory_and_none_is_written_over_before_it_is_given_back
+    a_compositor_that_gives_no_frame_back_or_the_wrong_one_ends_the_display
+    frames_go_to_an_embedded_window_as_one_texture_updated_in_place"
+ran "a frame timed in its parts is the same frame, the longest are named, and a scene's first makes all it draws with" "
+    a_first_frame_makes_what_later_frames_draw_with_and_nothing_else
+    a_timed_frame_is_the_same_frame_and_each_part_is_counted
+    a_measurement_names_the_frame_its_pipelines_were_made_in"
 ran "the shadow map is kept only while its pass would read the same" "
     the_shadow_map_is_kept_only_while_its_pass_would_read_the_same"
 ran "a wide level is shadowed finely near the eye, and shadows end at their reach" "
@@ -145,13 +159,29 @@ ran "a spot that casts shadows is kept from what is hidden from it, four to a sc
     a_scene_takes_four_spots_that_cast_shadows_and_no_fifth
     a_spot_that_casts_shadows_is_kept_from_what_a_panel_hides_and_one_that_casts_none_is_not
     spots_that_cast_shadows_are_kept_from_what_is_hidden_as_the_reference_keeps_them"
-ran "the sun's further maps shadow what is past the first, to ten times the shadow distance" "
-    boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps"
-ran "an unsupported feature is refused by name" "
+ran "a frame only shown, which keeps one target of three, is the frame a check draws" "
+    every_kind_of_surface_is_shown_as_a_check_draws_it"
+ran "a renderer told to probe leaves each part of its stages out in turn, and no other does" "
+    a_probing_renderer_leaves_each_part_out_in_turn_and_no_other_renderer_does"
+ran "the sun's further maps shadow what is past the first, to ten times the shadow distance, and are made with the level" "
+    boards_far_down_a_long_floor_cast_the_references_shadows_by_the_suns_further_maps
+    a_further_map_of_the_sun_is_made_with_the_level_and_not_when_something_falls_away
+    what_lies_far_behind_the_eye_draws_no_further_map_and_changes_nothing_seen"
+ran "an unsupported feature, and a stage no pipeline can be made of, is refused by name" "
+    a_games_stage_no_device_pipeline_is_made_of_is_named_by_its_hash
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "
     three_hundred_frames_of_moving_models_over_one_connection
     the_worker_binary_serves_its_standard_input_and_dumps_its_last_frame"
+ran "a pick names the node and the row the reference sees at every pixel, past what is cut away and not past a pane" "
+    a_pick_names_what_the_reference_sees_at_every_pixel
+    a_pick_passes_through_what_is_cut_away_or_wholly_clear_and_stops_at_a_pane
+    an_owner_asks_what_lies_at_a_point_and_a_question_refused_leaves_the_scene_as_it_is"
+ran "what the player does in the worker's window reaches an owner that asked, one batch at a time, and no other" "
+    input_and_hits_cross_the_wire_whole_and_nothing_else_is_taken
+    input_is_kept_once_wanted_with_moves_merged_and_never_past_the_most
+    an_owner_that_asks_is_told_what_the_player_does_in_the_frames_pixels_a_batch_at_a_time
+    a_window_that_goes_ends_the_worker_at_its_next_frame_and_not_before"
 
 # Three timed frames for each of the eight scene runs, and the adapter they
 # came from: a timing without its adapter means nothing.

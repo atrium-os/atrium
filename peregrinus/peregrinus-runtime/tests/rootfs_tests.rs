@@ -2,9 +2,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use peregrinus::rootfs::{
-    create_private_dir, extract_rootfs_tar, extract_rootfs_to_private_dir,
-    resolve_entrypoint_in_rootfs, resolve_overlay_base, RootfsError, MAX_TAR_ENTRIES,
-    MAX_TAR_FILE_BYTES,
+    create_private_dir, create_private_short_dir, extract_rootfs_tar,
+    extract_rootfs_to_private_dir, resolve_entrypoint_in_rootfs, resolve_overlay_base,
+    RootfsError, MAX_TAR_ENTRIES, MAX_TAR_FILE_BYTES,
 };
 
 fn build_ustar_header(
@@ -234,7 +234,7 @@ fn rejects_hardlink_escapes_and_symlink_targets() {
 
 #[test]
 fn rejects_device_nodes_fifos_and_special_mode_bits() {
-    for tf in [b'3', b'4', b'6', b'x', b'L'] {
+    for tf in *b"346xL" {
         let dir = tempfile::tempdir().unwrap();
         let guard = create_private_dir(dir.path(), "dev").unwrap();
         let mut tar = Vec::new();
@@ -392,5 +392,50 @@ fn rejects_duplicate_files_and_non_dir_parents_and_checks_overlay_resolution() {
         if let Some(h) = prev {
             std::env::set_var("HOME", h);
         }
+    }
+}
+
+#[test]
+fn create_private_dirs_produce_distinct_non_zero_0700_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let g1 = create_private_dir(dir.path(), "rng").unwrap();
+    let g2 = create_private_dir(dir.path(), "rng").unwrap();
+    assert_ne!(g1.path(), g2.path());
+
+    for g in [&g1, &g2] {
+        let mode = fs::symlink_metadata(g.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        let name = g.path().file_name().unwrap().to_str().unwrap();
+        let hex_suffix = name.rsplit('-').next().unwrap();
+        assert_eq!(hex_suffix.len(), 32);
+        assert!(hex_suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            hex_suffix.chars().any(|c| c != '0'),
+            "random suffix must not be all zeros: {hex_suffix}"
+        );
+    }
+
+    let s1 = create_private_short_dir(dir.path(), "pg").unwrap();
+    let s2 = create_private_short_dir(dir.path(), "pg").unwrap();
+    assert_ne!(s1.path(), s2.path());
+    for s in [&s1, &s2] {
+        let mode = fs::symlink_metadata(s.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        let name = s.path().file_name().unwrap().to_str().unwrap();
+        let hex_suffix = name.rsplit('-').next().unwrap();
+        assert_eq!(hex_suffix.len(), 16);
+        assert!(hex_suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            hex_suffix.chars().any(|c| c != '0'),
+            "short random suffix must not be all zeros: {hex_suffix}"
+        );
     }
 }

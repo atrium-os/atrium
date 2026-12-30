@@ -1,0 +1,151 @@
+#mtree 2.0
+# Folders of the image's system services (applied by atrium-platform).
+/set type=dir uid=0 gid=0 mode=0755
+.
+    atrium
+        sockets
+            arca            uid=65020 gid=65020
+            ..
+            # choragusd's, one per audio capability; an app's jail sees only its own.
+            audio           uid=65017 gid=65017
+            ..
+            audio-attribution uid=65017 gid=65017
+            ..
+            audio-capture   uid=65017 gid=65017
+            ..
+            audio-control   uid=65017 gid=65017
+            ..
+            audio-device    uid=65017 gid=65017
+            ..
+            audio-gamemode  uid=65017 gid=65017
+            ..
+            audio-monitor   uid=65017 gid=65017
+            ..
+            clipboard       uid=65039 gid=65039
+            ..
+            # forum-wm's four, bound for it by portcullisd: root's folders.
+            display-settings
+            ..
+            forum-capture
+            ..
+            forum-ctl
+            ..
+            forum-status
+            ..
+            fresco          uid=65010 gid=65010
+            ..
+            fresco-activation uid=65010 gid=65010
+            ..
+            fresco-wm       uid=65010 gid=65010
+            ..
+            # lyrad binds here; only choragusd may reach it.
+            lyrad           uid=65016 gid=65017 mode=0750
+            ..
+            media-control   uid=65017 gid=65017
+            ..
+            monstrator      uid=65038 gid=65038
+            ..
+            notify          uid=65019 gid=65019
+            ..
+            # The install sheet's, which the image does not carry: monstratord
+            # mounts the folder and finds nobody there.
+            opifex-sheet
+            ..
+            ostiarius       uid=50093 gid=50093
+            ..
+            ostiarius-lock  uid=50093 gid=50093
+            ..
+            portcullis
+            ..
+            praeco-alarm    uid=65019 gid=65019
+            ..
+            sigillum
+            ..
+            # tactusd binds here; only frescod may reach it.
+            tactus          uid=65018 gid=65010 mode=0750
+            ..
+        ..
+    ..
+    etc
+        atrium
+            publishers
+            ..
+            services.d
+            ..
+            session.d
+            ..
+        ..
+    ..
+    usr
+        local
+            bin
+            ..
+            # In every service jail's view of the system: jaild mounts it.
+            lib
+            ..
+            libexec
+            ..
+            sbin
+            ..
+            share
+                atrium
+                ..
+            ..
+        ..
+    ..
+    var
+        db
+            arca            uid=65020 gid=65020 mode=0700
+            ..
+            atrium
+                # The marker of a system nobody has signed in to yet.
+                oobe        uid=50093 gid=50093 mode=0700
+                ..
+            ..
+            # People's volumes.
+            choragus        uid=65017 gid=65017 mode=0700
+            ..
+        ..
+        lib
+            atrium
+                apps
+                ..
+                jails
+                ..
+                overlays
+                ..
+            ..
+        ..
+        log
+            atrium
+            ..
+        ..
+        run
+            # First-boot restore: arcad's alone (arcad's manifest).
+            arca-setup      uid=65020 gid=65020 mode=0700
+            ..
+            atrium
+                fresco-gamemode uid=65010 gid=65010
+                ..
+                fresco-stats uid=65010 gid=65010
+                ..
+                # The graphics broker isn't in the image; frescod's jail mounts its
+                # folder either way.
+                gpu-broker-compositor uid=65014 gid=65014
+                ..
+                moderamen-power uid=65059 gid=65059
+                ..
+                moderamen-status uid=65059 gid=65059
+                ..
+                moderamen-wm uid=65059 gid=65059
+                ..
+            ..
+        ..
+        # unbound (59) keeps its root key here, and reads the internet's
+        # answers: sticky, so it can't move away what root put beside it.
+        unbound         gid=59 mode=1775
+            conf.d
+            ..
+        ..
+    ..
+..

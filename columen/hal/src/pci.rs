@@ -582,7 +582,7 @@ impl Groups {
 }
 
 /// Where a capability of this number is in a function's list.
-fn capability<C: Config>(config: &C, at: u64, id: u16) -> Option<u64> {
+pub(crate) fn capability<C: Config>(config: &C, at: u64, id: u16) -> Option<u64> {
     let word = |o: u64| at.checked_add(o).and_then(|a| config.read16(a));
     if word(apart::STATUS)? & apart::HAS_LIST == 0 {
         return None;

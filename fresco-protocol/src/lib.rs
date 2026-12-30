@@ -2257,6 +2257,9 @@ pub mod scene_ops {
     /// A textured quad under a 2×3 affine transform, UV sub-rect, opacity, and
     /// optional clip ([`super::TextureXfParams`]).
     pub const ATRIUM_CORE_TEXTURE_XF: u32 = 0x100E;
+    /// A textured quad under a 3×3 planar homography, UV sub-rect, opacity, and
+    /// optional clip ([`super::TexturePerspParams`]).
+    pub const ATRIUM_CORE_TEXTURE_PERSP: u32 = 0x100F;
 
     // atrium-text (0x2000..=0x2FFF). M6.1 ships atlas-based glyph runs;
     // 0x2002..=0x2FFF reserved for future text ops (color-emoji glyph
@@ -2397,6 +2400,127 @@ impl TextureXfParams {
         if let Some(c) = self.clip {
             if c.iter().any(|v| v.abs() > Self::MAX_COORD) {
                 return Err("texture_xf clip past coordinate bound");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Params for `scene_ops::ATRIUM_CORE_TEXTURE_PERSP`: a textured quad under a
+/// 3×3 planar homography, normalised UV sub-rectangle, straight-alpha opacity,
+/// and optional clip rectangle.
+///
+/// Coordinate convention:
+/// `homography = [h00, h01, h02, h10, h11, h12, h20, h21, h22]` (row-major)
+/// maps normalised quad coordinates `(qx, qy, 1)^T ∈ [0, 1]^2 × {1}` into
+/// homogeneous target/group pixel coordinates `(X, Y, W)^T` (y down), with
+/// screen position `(X / W, Y / W)`.
+///
+/// Normalised quad coordinates `(qx, qy) ∈ [0, 1]^2` sample
+/// `uv_rect = [u0, v0, u1, v1]` bilinearly, clamped to the sub-rect's texels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TexturePerspParams {
+    pub slot_id: u32,
+    /// Row-major forward 3×3 homography `H`: `[0, 1]^2 × {1} -> (X, Y, W)`.
+    pub homography: [f32; 9],
+    /// Normalised UV sub-rectangle `[u0, v0, u1, v1]` in `[0.0, 1.0]`,
+    /// `u0 <= u1`, `v0 <= v1`.
+    pub uv_rect: [f32; 4],
+    /// Straight-alpha opacity multiplier in `[0.0, 1.0]`.
+    pub opacity: f32,
+    /// Optional clip rectangle `[x0, y0, x1, y1)` in target/group pixels.
+    pub clip: Option<[f32; 4]>,
+}
+
+impl TexturePerspParams {
+    pub const IDENTITY: [f32; 9] = [
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+    ];
+    pub const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    /// Bound on projected corner coordinates and clip coordinates (`32_768.0`).
+    pub const MAX_COORD: f32 = FILL_MAX_COORD;
+    /// Bound on projective row entries `h[6..9]` (`64.0`).
+    pub const MAX_PROJ: f32 = GlyphTurnParams::MAX;
+    /// Bound on homogeneous XY rows `h[0..6]` (`MAX_COORD * MAX_PROJ = 2_097_152.0`).
+    pub const MAX_HOMOG_XY: f32 = Self::MAX_COORD * Self::MAX_PROJ;
+    /// Smallest `|det_f64(H)|` accepted (the 3×3 homography must be invertible).
+    pub const MIN_DET: f64 = 1.0 / 4096.0;
+    /// Smallest homogeneous `W` at any of the 4 quad corners (strictly in front of vanishing plane).
+    pub const W_MIN: f64 = 1e-3;
+
+    /// Axis-aligned full-texture quad at `(x, y)` of size `w × h`, fully opaque.
+    pub fn rect(slot_id: u32, x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            slot_id,
+            homography: [
+                w, 0.0, x,
+                0.0, h, y,
+                0.0, 0.0, 1.0,
+            ],
+            uv_rect: Self::FULL_UV,
+            opacity: 1.0,
+            clip: None,
+        }
+    }
+
+    /// Strict wire validation before admitting a `TEXTURE_PERSP` node.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let h = &self.homography;
+        if !finite(h)
+            || !finite(&self.uv_rect)
+            || !self.opacity.is_finite()
+            || self.clip.is_some_and(|c| !finite(&c))
+        {
+            return Err("texture_persp parameter not finite");
+        }
+        if h[6..9].iter().any(|v| v.abs() > Self::MAX_PROJ) {
+            return Err("texture_persp projective row past bound");
+        }
+        if h[0..6].iter().any(|v| v.abs() > Self::MAX_HOMOG_XY) {
+            return Err("texture_persp homography entry past bound");
+        }
+        let m = h.map(f64::from);
+        let det = m[0] * (m[4] * m[8] - m[5] * m[7])
+            - m[1] * (m[3] * m[8] - m[5] * m[6])
+            + m[2] * (m[3] * m[7] - m[4] * m[6]);
+        if !det.is_finite() || det.abs() < Self::MIN_DET {
+            return Err("texture_persp homography not invertible");
+        }
+        let max_coord = f64::from(Self::MAX_COORD);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        // W(qx, qy) is affine on convex [0, 1]^2, so W >= W_MIN at all 4 corners
+        // guarantees W >= W_MIN > 0 on the entire quad (including center (0.5, 0.5)).
+        for (qx, qy) in [(0.0f64, 0.0f64), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let w = m[6] * qx + m[7] * qy + m[8];
+            if !w.is_finite() || w < Self::W_MIN {
+                return Err("texture_persp corner crosses vanishing plane");
+            }
+            let px = (m[0] * qx + m[1] * qy + m[2]) / w;
+            let py = (m[3] * qx + m[4] * qy + m[5]) / w;
+            if !px.is_finite() || !py.is_finite() || px.abs() > max_coord || py.abs() > max_coord {
+                return Err("texture_persp projected corner past coordinate bound");
+            }
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+        if !(max_x > min_x && max_y > min_y) {
+            return Err("texture_persp projected bounds empty");
+        }
+        let [u0, v0, u1, v1] = self.uv_rect;
+        if u0 < 0.0 || v0 < 0.0 || u1 > 1.0 || v1 > 1.0 || u0 > u1 || v0 > v1 {
+            return Err("texture_persp uv_rect invalid");
+        }
+        if !(0.0..=1.0).contains(&self.opacity) {
+            return Err("texture_persp opacity outside 0..=1");
+        }
+        if let Some(c) = self.clip {
+            if c.iter().any(|v| v.abs() > Self::MAX_COORD) || c[0] > c[2] || c[1] > c[3] {
+                return Err("texture_persp clip invalid");
             }
         }
         Ok(())
@@ -2838,6 +2962,17 @@ pub mod slot {
         pub const SIGN_IN_PAGE: u8 = 4;
         /// The brokered Scrinium picker inside Arca’s S/MIME provisioning sheet.
         pub const SMIME_PICKER: u8 = 5;
+        /// Pinned and clipped as `PLAIN`, and right below its parent, not
+        /// above it: a game's 3D scene, which the game's own menus and text
+        /// stand over (limen.md §5.1). The child shows, and takes the
+        /// pointer, where the parent left its pixels transparent. The
+        /// parent's other slots stay above the parent.
+        ///
+        /// Never for anything a person must be able to trust (a credential,
+        /// a sheet, a picker): the parent draws over it as it likes. So a
+        /// press in it is never one on something seen whole, and pictures
+        /// take it for a part of its parent.
+        pub const UNDER: u8 = 6;
     }
 
     pub mod refusal {
@@ -2862,6 +2997,7 @@ pub mod slot {
         /// Stacking among the parent's slots: a higher `z` sits above a
         /// lower one where they overlap, ties go by window (stable), and a
         /// credential slot sits above every plain one whatever its `z`.
+        /// Of two `UNDER` the higher is the nearer to the parent.
         pub z: u8,
         /// With `rect: None`: the child stays on screen, a window of its
         /// own the WM places (picture-in-picture, atrium-player-pip-keys.md
@@ -3358,6 +3494,8 @@ mod tests {
         assert!(scene_ops::ATRIUM_CORE_GLYPH <= 0x1FFF);
         assert!(scene_ops::ATRIUM_CORE_TEXTURE_XF >= 0x1000);
         assert!(scene_ops::ATRIUM_CORE_TEXTURE_XF <= 0x1FFF);
+        assert!(scene_ops::ATRIUM_CORE_TEXTURE_PERSP >= 0x1000);
+        assert!(scene_ops::ATRIUM_CORE_TEXTURE_PERSP <= 0x1FFF);
         let core_ops = [
             scene_ops::ATRIUM_CORE_RECT,
             scene_ops::ATRIUM_CORE_TEXTURE,
@@ -3370,6 +3508,7 @@ mod tests {
             scene_ops::ATRIUM_CORE_MESH,
             scene_ops::ATRIUM_CORE_MESH_VIEW,
             scene_ops::ATRIUM_CORE_TEXTURE_XF,
+            scene_ops::ATRIUM_CORE_TEXTURE_PERSP,
         ];
         let mut sorted = core_ops.to_vec();
         sorted.sort();
@@ -3459,6 +3598,121 @@ mod tests {
         // Out-of-bounds clip rejected.
         let bad_clip = TextureXfParams { clip: Some([0.0, 0.0, TextureXfParams::MAX_COORD + 1.0, 10.0]), ..base };
         assert!(bad_clip.validate().is_err());
+    }
+
+    #[test]
+    fn roundtrip_and_validate_texture_persp_params() {
+        let base = TexturePerspParams {
+            slot_id: 77,
+            homography: [
+                64.0, 4.0, 20.0,
+                2.0, 32.0, 10.0,
+                0.15, 0.05, 1.0,
+            ],
+            uv_rect: [0.25, 0.25, 0.75, 0.75],
+            opacity: 0.5,
+            clip: Some([10.0, 20.0, 200.0, 180.0]),
+        };
+        assert!(base.validate().is_ok());
+        let bytes = encode(&base).expect("encode texture_persp");
+        let back: TexturePerspParams = decode(&bytes).expect("decode texture_persp");
+        assert_eq!(back, base);
+
+        // Full HD quad (1920x1080) must pass MAX_HOMOG_XY bound.
+        let hd = TexturePerspParams::rect(1, 0.0, 0.0, 1920.0, 1080.0);
+        assert!(hd.validate().is_ok());
+
+        // Horizontal flip (negative det) and degenerate equal UV edge are valid.
+        let mut flipped = TexturePerspParams::rect(5, 10.0, 20.0, 40.0, 30.0);
+        flipped.homography = [
+            -40.0, 0.0, 50.0,
+            0.0, 30.0, 20.0,
+            0.0, 0.0, 1.0,
+        ];
+        flipped.uv_rect = [0.5, 0.0, 0.5, 1.0];
+        assert!(flipped.validate().is_ok());
+
+        // Non-finite values rejected.
+        for bad in [
+            TexturePerspParams { homography: [f32::NAN, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0], ..base },
+            TexturePerspParams { homography: [10.0, 0.0, f32::INFINITY, 0.0, 10.0, 0.0, 0.0, 0.0, 1.0], ..base },
+            TexturePerspParams { homography: [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, f32::NEG_INFINITY, 1.0], ..base },
+            TexturePerspParams { uv_rect: [0.0, f32::NAN, 1.0, 1.0], ..base },
+            TexturePerspParams { opacity: f32::NAN, ..base },
+            TexturePerspParams { clip: Some([0.0, 0.0, f32::INFINITY, 10.0]), ..base },
+        ] {
+            assert!(bad.validate().is_err(), "expected non-finite rejection for {bad:?}");
+        }
+
+        // Entry bounds rejected.
+        for h in [
+            [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, TexturePerspParams::MAX_PROJ + 0.5, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, TexturePerspParams::MAX_PROJ + 0.5],
+            [TexturePerspParams::MAX_HOMOG_XY + 1.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 64.0],
+            [10.0, 0.0, -(TexturePerspParams::MAX_HOMOG_XY + 1.0), 0.0, 10.0, 0.0, 0.0, 0.0, 64.0],
+        ] {
+            let bad = TexturePerspParams { homography: h, ..base };
+            assert!(bad.validate().is_err(), "expected entry-bound rejection for {h:?}");
+        }
+
+        // Singular and near-singular matrices rejected.
+        for h in [
+            [0.0; 9],
+            [10.0, 20.0, 0.0, 5.0, 10.0, 0.0, 0.0, 0.0, 1.0], // rank 2
+            [1.0 / 128.0, 0.0, 0.0, 0.0, 1.0 / 128.0, 0.0, 0.0, 0.0, 1.0], // det = 1/16384 < 1/4096
+        ] {
+            let bad = TexturePerspParams { homography: h, ..base };
+            assert!(bad.validate().is_err(), "expected singular rejection for {h:?}");
+        }
+
+        // Vanishing-plane corners rejected (W <= 0 or W < W_MIN at any corner).
+        for h in [
+            [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0],       // W = 0 everywhere
+            [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, -0.1],      // W < 0 everywhere
+            [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 5e-4],      // W < W_MIN
+            [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, -0.6, -0.6, 1.0],     // W(0,0)=1, W(1,1)=-0.2
+            [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, -1.0, 0.0, 1.0],      // W(1,0)=0
+        ] {
+            let bad = TexturePerspParams { homography: h, ..base };
+            assert!(bad.validate().is_err(), "expected vanishing-plane rejection for {h:?}");
+        }
+
+        // Projected corner past MAX_COORD rejected even when h[0..6] <= MAX_HOMOG_XY.
+        let far = TexturePerspParams {
+            homography: [10.0, 0.0, 400.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.01], // X/W = 40000 > 32768
+            ..base
+        };
+        assert!(far.validate().is_err());
+
+        // Invalid uv_rect rejected.
+        for uv in [
+            [-0.01, 0.0, 1.0, 1.0],
+            [0.0, -0.01, 1.0, 1.0],
+            [0.0, 0.0, 1.01, 1.0],
+            [0.0, 0.0, 1.0, 1.01],
+            [0.6, 0.0, 0.4, 1.0],
+            [0.0, 0.8, 1.0, 0.2],
+        ] {
+            let bad = TexturePerspParams { uv_rect: uv, ..base };
+            assert!(bad.validate().is_err(), "expected uv_rect rejection for {uv:?}");
+        }
+
+        // Invalid opacity rejected.
+        for op in [-0.001, 1.001, -1.0, 2.0] {
+            let bad = TexturePerspParams { opacity: op, ..base };
+            assert!(bad.validate().is_err(), "expected opacity rejection for {op}");
+        }
+
+        // Out-of-bounds or inverted clip rejected.
+        for c in [
+            [0.0, 0.0, TexturePerspParams::MAX_COORD + 1.0, 10.0],
+            [-(TexturePerspParams::MAX_COORD + 1.0), 0.0, 10.0, 10.0],
+            [20.0, 0.0, 10.0, 10.0],
+            [0.0, 20.0, 10.0, 10.0],
+        ] {
+            let bad = TexturePerspParams { clip: Some(c), ..base };
+            assert!(bad.validate().is_err(), "expected clip rejection for {c:?}");
+        }
     }
 
     /// Control ops don't collide with each other.
@@ -3682,6 +3936,20 @@ mod kani_proofs {
             assert!(xf.uv_rect[0] >= 0.0 && xf.uv_rect[1] >= 0.0);
             assert!(xf.uv_rect[2] <= 1.0 && xf.uv_rect[3] <= 1.0);
             assert!(xf.uv_rect[0] <= xf.uv_rect[2] && xf.uv_rect[1] <= xf.uv_rect[3]);
+        }
+
+        let persp = TexturePerspParams {
+            slot_id: kani::any(),
+            homography: kani::any(),
+            uv_rect: kani::any(),
+            opacity: kani::any(),
+            clip: kani::any(),
+        };
+        if persp.validate().is_ok() {
+            assert!((0.0..=1.0).contains(&persp.opacity));
+            assert!(persp.uv_rect[0] >= 0.0 && persp.uv_rect[1] >= 0.0);
+            assert!(persp.uv_rect[2] <= 1.0 && persp.uv_rect[3] <= 1.0);
+            assert!(persp.uv_rect[0] <= persp.uv_rect[2] && persp.uv_rect[1] <= persp.uv_rect[3]);
         }
 
         let grp = GroupParams {

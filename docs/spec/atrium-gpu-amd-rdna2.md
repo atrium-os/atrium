@@ -255,7 +255,8 @@ Log: [mode2-reset.txt](../igpu-runs/igpu-20261220T184616Z/mode2-reset.txt).
   does not use CP_RB0. Until `GRBM_CNTL.READ_TIMEOUT` was set (as
   `gfx_v10_0_constants_init` does) the PFP also sat on a register read.
 - **MEC compute queue** (`gfx_v10_0_kiq_setting`, `_compute_mqd_init`,
-  `_kiq_init_register`, `_cp_compute_enable`): MEC1 pipe 0 queue 0, ring,
+  `_kiq_init_register`, `_cp_compute_enable`): MEC1 pipe 3 queue 0 (first run on
+  pipe 0, which is the KIQ's since, and the test left it hung), ring,
   EOP and MQD in GART pages, no doorbell, the MEC polling the write
   pointer from memory (`CP_PQ_WPTR_POLL_CNTL.EN`). Control run
   (`cp_fault=0`): three `WRITE_DATA` to a mapped GART page all land, rptr
@@ -1052,6 +1053,16 @@ fails alike), and resubmitting innocent work.
 
 ### GFXOFF (2026-12-25)
 
+**Unsafe: leave `gfxoff=1` off. It loses graphics work in normal use** (kit next59,
+2026-12-31, `docs/igpu-runs/hang-20261230T214513Z-next59` on branch
+`rdna2-hang-trail`): once an app's graphics queue has closed, the next one made does
+not run its jobs. The CP reads the ring, then PFP and ME stay on the job's
+INDIRECT_BUFFER packet, and only a GPU reset helps. No kill is needed. It takes clock
+gating and RLC power gating together: 0 of 3 runs passed with both on, also when
+`AllowGfxOff` was never sent, and 3 of 3 with either one left out (`gfxoff_cg=0`, or
+no `GFX_PG_ENABLE`). A queue that stays open keeps working, idle gaps included. The
+cause is not known yet.
+
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the
 tick, so GFXOFF refuses to start without doorbells). Code:
@@ -1074,13 +1085,19 @@ below about 0.4 %):
   GFXOFF is not allowed while a reset is owed, or its wake would ask that KIQ: the
   skip is logged and counted (`gfxoff_allow_skips`) and tried again each second.
 
-Which of the two keeps the freeze away was not separated. **Leave GFXOFF off until
-this code itself has had its full run** (kit next58): here it is compiled, not run.
+Which of the two keeps the freeze away was not separated. This code itself then passed
+1367 wakes with no freeze and no lost first job (kit next58, 2026-12-31; the rate is
+below 0.22 %, 95 %); the slowest ping took 80 us, the slowest map 10.1 ms.
+
+After a GPU reset the gating goes back on only once a graphics queue has read its
+preamble (`recover_gating`): put on before that, the CP never read the preamble, and
+nothing revived it. With this order draws after a reset passed 3 of 3 (next59). With
+no graphics queue at all the gating stays off, and that is logged.
 
 The driver has no suspend method. One added later must first hold GFX on
 (`rdna2_gfx_get`), as shutdown does, or a retried allow could come during it.
 
-Before `gfxoff=1` can be the default (review, 2026-12-30):
+Before `gfxoff=1` can be the default (review, 2026-12-30), besides the fault above:
 - several thousand wakes under real use (drawing by turns, Ludus, idle and resume)
   over several cold boots, with crash recording on;
 - the idle power it saves, measured: without that there is no reason to switch;
@@ -1096,7 +1113,7 @@ fails and a recovery gives the device up. Root reads it with sysctl `pg_cntl`. T
 on Linux to lose GPU writes after some 0.2 ms of idle, which the reporters put
 down to this gating rather than to GFXOFF (ROCm/rocm-systems issue 13469, not
 checked by us). `si_leftover idlejob` looks for that with `gfxoff=0`: kernel jobs
-after idle gaps of 0.1 ms to 1 s. (Compiled, not run yet.)
+after idle gaps of 0.1 ms to 1 s. Every one landed, 3 of 3 runs (next58).
 
 What it turns on, following amdgpu for GC 10.3.6 / SMU 13.0.5 (MIT):
 - **SMU side** (`smu_v13_0_gfx_off_control`): `AllowGfxOff` (22) and

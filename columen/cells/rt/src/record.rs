@@ -29,8 +29,10 @@ const _: () = assert!(8 * MOST_WORDS == MOST_BYTES);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 pub enum Given {
-    /// An endpoint of whoever started the cell, to call. Its faults
-    /// are reported there.
+    /// An endpoint of whoever started the cell, for the cell to call:
+    /// to say that it is ready, or how it ended. Its faults are told
+    /// there too, but not through this: the thread has a copy of its
+    /// own, and the cell may delete this one.
     Parent = 1,
     /// Its own root CNode, to be read and written.
     Root = 2,
@@ -49,10 +51,68 @@ pub enum Given {
     /// Its account with the memory manager
     /// (docs/spec/columen-memory-manager.md §4).
     Account = 7,
+    /// An endpoint to call or a notification to signal, of a service.
+    /// The number says of which: whoever starts the cell and the cell
+    /// agree on it.
+    Service = 8,
+    /// Its own address space, to map into. Nothing is mapped in the
+    /// `2^`[`crate::window::WINDOW_BITS`] bytes from
+    /// [`crate::start::WINDOW_AT`] on.
+    Space = 9,
+    /// The right to vouch for code: to endorse, and no more.
+    Exec = 10,
+    /// The trap page, to be read, for the cells it starts.
+    TrapPage = 11,
+    /// No capability of its own: how many counts of the time counter
+    /// it is to wait at most for an answer from what is in this slot.
+    Patience = 12,
+    /// What puts time into contexts, with the right to use it. The
+    /// number: how many counts of the time counter a second has.
+    Control = 13,
+    /// No capability: how many cores there are.
+    Cores = 14,
+    /// No capability: some of a core's time is out already. The
+    /// number: the parts in 100, and above bit 32 the core. A core
+    /// that is not named has none out.
+    Spoken = 15,
+    /// The device box, to use what is in it
+    /// (docs/spec/columen-devices.md §2): a CNode.
+    DeviceBox = 16,
+    /// A frame that the cell shares with one other, to read and to write
+    /// (docs/spec/columen-shared-memory.md). The number says with whom:
+    /// [`crate::start::Shared`].
+    Shared = 17,
 }
 
 impl Given {
-    const fn raw(self) -> u32 {
+    /// What this number stands for, if anything.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Given> {
+        Some(match raw {
+            1 => Given::Parent,
+            2 => Given::Root,
+            3 => Given::Memory,
+            4 => Given::Block,
+            5 => Given::Serves,
+            6 => Given::Free,
+            7 => Given::Account,
+            8 => Given::Service,
+            9 => Given::Space,
+            10 => Given::Exec,
+            11 => Given::TrapPage,
+            12 => Given::Patience,
+            13 => Given::Control,
+            14 => Given::Cores,
+            15 => Given::Spoken,
+            16 => Given::DeviceBox,
+            17 => Given::Shared,
+            _ => return None,
+        })
+    }
+
+    /// The number that stands for it.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
         match self {
             Given::Parent => 1,
             Given::Root => 2,
@@ -61,6 +121,16 @@ impl Given {
             Given::Serves => 5,
             Given::Free => 6,
             Given::Account => 7,
+            Given::Service => 8,
+            Given::Space => 9,
+            Given::Exec => 10,
+            Given::TrapPage => 11,
+            Given::Patience => 12,
+            Given::Control => 13,
+            Given::Cores => 14,
+            Given::Spoken => 15,
+            Given::DeviceBox => 16,
+            Given::Shared => 17,
         }
     }
 }

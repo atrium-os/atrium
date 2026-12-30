@@ -52,11 +52,12 @@ fn main() {
     let eval_field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
     let rename_field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
     let palette_field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
+    let level_field = Mutable::with_dirty(TextEdit::new(""), dirty.clone());
     let palette_selected = Mutable::with_dirty(0usize, dirty.clone());
     let view = ArtifexView { state: state.clone(), new_name: new_name.clone(), doc: doc.clone(), size: size.clone(), queue: queue.clone(),
         eval_field: eval_field.clone(), cond_field: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
         bp_chosen: Mutable::with_dirty(None, dirty.clone()), rename_field: rename_field.clone(),
-        palette_field: palette_field.clone(), palette_selected: palette_selected.clone() };
+        palette_field: palette_field.clone(), level_field: level_field.clone(), palette_selected: palette_selected.clone() };
     let mut app = App::new_with_flag(view, dirty.clone());
     let mut engine = Engine::new(exec);
     engine.set_dirty_flag(dirty);
@@ -101,6 +102,11 @@ fn main() {
         let acts: Vec<Act> = std::mem::take(&mut *queue.lock().unwrap_or_else(|p| p.into_inner()));
         let mut swap = false;
         let was_renaming = s.renaming.is_some();
+        let was_editing = s.level.as_ref().and_then(|v| v.editing.clone());
+        // Whatever ends the typing in a row takes what stands there.
+        if let Some(v) = s.level.as_mut().filter(|v| v.editing.is_some()) {
+            v.typed = level_field.get_cloned().text().to_string();
+        }
         for a in acts {
             // The form's name goes with Create.
             let a = match a {
@@ -139,18 +145,36 @@ fn main() {
                 rename_field.set(TextEdit::new(old));
             }
         }
+        if let Some(v) = s.level.as_ref().filter(|v| v.editing.is_some() && v.editing != was_editing) {
+            let mut field = TextEdit::new(&v.typed);
+            field.select_all();
+            level_field.set(field);
+        }
         // Plugins reach limend once frescod has named the window (its
         // embed token).
         if !limen_tried {
             if let Some(token) = win.embed_token() {
                 limen_tried = true;
+                let mut slots = artifex::level::Slots { plugins: None, level: None };
                 match artifex::plugins::LimenLink::connect(token) {
                     Ok((link, binder)) => {
-                        win.set_slot_binder(binder);
+                        slots.plugins = Some(binder);
                         engine.set_plugin_link(Box::new(link));
                     }
                     Err(e) => eprintln!("artifex: plugins: limend: {e}"),
                 }
+                // Levels taken out of workspaces are kept in Artifex's own
+                // home; without one there is no Level picture.
+                let own = std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache/artifex/level"));
+                match own.map(|own| artifex::level::Link::start(token, own)) {
+                    Some(Ok(link)) => {
+                        slots.level = Some(link.tell.clone());
+                        engine.set_level_link(link);
+                    }
+                    Some(Err(e)) => eprintln!("artifex: level: {e}"),
+                    None => eprintln!("artifex: level: no HOME"),
+                }
+                win.set_slot_binder(Box::new(slots));
             }
         }
         engine.tick(&mut s);
@@ -163,7 +187,7 @@ fn main() {
         }
         if trace {
             let strip: Vec<&str> = artifex::ui::strip(&s).into_iter().map(|v| v.0).collect();
-            let line = format!("choose={} [{}] ws={:?} rows=[{}] tabs=[{}] active={:?} caret={:?} running={:?} problems={} git={:?} lsp={:?} diags={} note={:?} ask={:?} comp={:?} templates={} dbg={:?} bps={:?} fuzz={:?} moving={} panel={:?} view={:?} assets={:?} icon={:?} inspect={:?} menu={:?} tip={:?} refs={} rename={:?} palette={:?} strip=[{}] plugins=[{}] ptops=[{}] ppanels=[{}] pkg={:?} dmsgs=[{}]",
+            let line = format!("choose={} [{}] ws={:?} rows=[{}] tabs=[{}] active={:?} caret={:?} running={:?} problems={} git={:?} lsp={:?} diags={} note={:?} ask={:?} comp={:?} templates={} dbg={:?} bps={:?} fuzz={:?} moving={} panel={:?} view={:?} assets={:?} icon={:?} inspect={:?} menu={:?} tip={:?} refs={} rename={:?} palette={:?} strip=[{}] plugins=[{}] ptops=[{}] ppanels=[{}] pkg={:?} dmsgs=[{}] lgame={:?} lpanel=[{}] level={:?}",
                 s.choosing || (s.ws.is_none() && s.listed), s.workspaces.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(","),
                 s.ws, s.rows.iter().map(|r| r.rel.as_str()).collect::<Vec<_>>().join(","), s.tabs.iter().map(|t| format!("{}{}", t.rel, if t.dirty { "*" } else { "" })).collect::<Vec<_>>().join(","),
                 s.active, s.caret, s.running, s.problems.len(), s.git.as_ref().and_then(|g| g.branch.clone()), s.lsp, s.diags.len(),
@@ -220,7 +244,31 @@ fn main() {
                         artifex::package::Build::Failed(e) => format!("failed {e}") },
                     format!("{:?}", p.tried))),
                 // The active file's marks: line and message.
-                s.diags.iter().map(|d| format!("{}:{}", d.0 + 1, d.2.chars().take(80).collect::<String>())).collect::<Vec<_>>().join("|"));
+                s.diags.iter().map(|d| format!("{}:{}", d.0 + 1, d.2.chars().take(80).collect::<String>())).collect::<Vec<_>>().join("|"),
+                // The Level view's running game: is the picture showing it?
+                s.level.as_ref().and_then(|v| v.game),
+                // The Level view's panel, for a check's presses: each row in
+                // view, what stands there, and how far down its middle is.
+                s.level.as_ref().map(|v| {
+                    let area = artifex::ui::view_area(win.width, win.height, artifex::ui::panel_of(&s));
+                    let (_, rows) = artifex::views::level_panel(v, area);
+                    rows.iter().filter_map(|(i, at)| v.panel.get(*i).and_then(|e| e.row()).map(|r| (r, at))).map(|(r, at)| {
+                        let said = match &r.show {
+                            _ if v.editing.as_ref() == Some(&r.key) => "typing".to_string(),
+                            artifex::properties::Show::Typed { value, .. } => value.clone(),
+                            artifex::properties::Show::Switch { options, on } => options.get(*on).unwrap_or(&"").to_string(),
+                            artifex::properties::Show::Press { label, .. } => label.to_string(),
+                        };
+                        format!("{}:{said}:{:.0}", r.key.path.join("."), at.y() + at.h() / 2.0)
+                    }).collect::<Vec<_>>().join("|")
+                }).unwrap_or_default(),
+                // The Level view: (things, cooking, picture, chosen, error),
+                // and where the chosen one stands.
+                s.level.as_ref().map(|v| (v.things.len(), v.cooking, &v.picture, &v.chosen, &v.error,
+                    v.panel.iter().filter_map(|e| e.row()).find(|r| r.key.path == ["at"] && v.chosen.is_some()).and_then(|r| match &r.show {
+                        artifex::properties::Show::Typed { value, .. } => Some(format!("At {value}")),
+                        _ => None,
+                    }))));
             if line != traced {
                 eprintln!("artifex: {line}");
                 traced = line;

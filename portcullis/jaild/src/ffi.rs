@@ -1274,6 +1274,19 @@ pub fn is_socket(fd: &impl std::os::fd::AsRawFd) -> bool {
     }
 }
 
+/// Is `fd` a directory (`S_IFDIR`)? FreeBSD's `jail_set(JAIL_ATTACH)` refuses
+/// (`chroot_refuse_vdir_fds`: `EPERM`) if the attaching process holds any open
+/// directory descriptor, so directory extras must cross over a socketpair
+/// after attach.
+pub fn is_dir(fd: &impl std::os::fd::AsRawFd) -> bool {
+    // SAFETY: fstat fills a zeroed stat for a descriptor we hold.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(fd.as_raw_fd(), &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFDIR
+    }
+}
+
 /// If `fd` is a listening AF_UNIX stream socket bound to a path, that path;
 /// `None` for any other descriptor (ExecSpec::listen's check).
 pub fn listening_unix_path(fd: &impl std::os::fd::AsRawFd) -> io::Result<Option<String>> {

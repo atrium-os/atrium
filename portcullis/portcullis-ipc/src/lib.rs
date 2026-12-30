@@ -437,7 +437,18 @@ pub enum Request {
     LaunchSessionComponent {
         component_id: String,
         owner_name:   String,
+        /// Whom it is shown to, for a component whose manifest says how it is
+        /// told (`[exec] person_option`): the lock screen's locked person.
+        /// Any other component is refused with one.
+        #[serde(default)]
+        for_person: Option<String>,
     },
+    /// `_ostiarius` waits for a component it launched to end, so that it can
+    /// launch it again. Answered `Ok` once `jail_name`'s process has ended or
+    /// was torn down, at once if there is none or the name has gone to a later
+    /// process than `pid`. Same `session_launch` gate; the connection serves
+    /// nothing else meanwhile.
+    AwaitSessionComponent { jail_name: String, pid: i32 },
     /// ★ After sign-in: start `owner`'s background apps that they allowed
     /// to open at sign-in (background-apps.md §3.3). Only from a
     /// `session_launch` service, as `LaunchSessionComponent`; portcullisd
@@ -515,8 +526,8 @@ pub enum Request {
 
     /// `_ostiarius` asks portcullisd to tear down a session component it launched
     /// (logout, or the component exited). portcullisd closes the procdesc it holds
-    /// for `jail_name` — killing the persist=0 jail — and RemoveJails it. Same
-    /// `session_launch` gate.
+    /// for `jail_name` — killing the persist=0 jail — and RemoveJails it. A name
+    /// that is no session component's is refused. Same `session_launch` gate.
     TeardownSessionComponent {
         jail_name: String,
     },
@@ -1072,6 +1083,8 @@ pub struct InstanceSnapshotEntry {
     #[serde(default)]
     pub persona: Option<String>,
     pub jail_name: String,
+    #[serde(default)]
+    pub jid: i32,
     pub jail_gen: u64,
     #[serde(default)]
     pub worker_jails: Vec<WorkerJailRef>,
@@ -1079,6 +1092,16 @@ pub struct InstanceSnapshotEntry {
     /// (`category = "game"` or `[performance].profile = "interactive-realtime"`).
     #[serde(default)]
     pub interactive_realtime: bool,
+}
+
+/// Read-only live system-service jail entry returned by
+/// [`Response::InstanceSnapshot`] (`docs/spec/gpu-brokerd.md` §4.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceSnapshotEntry {
+    pub jail_name: String,
+    pub jid: i32,
+    pub jail_gen: u64,
+    pub uid: u32,
 }
 
 /// A persona in the launch question.
@@ -1425,7 +1448,17 @@ pub enum Response {
     /// One jail's door: the listening socket follows as one descriptor.
     /// Whoever connects through it is in jail `jid` (named `jail`) and runs
     /// as `uid`.
-    Door { jid: i32, uid: u32, jail: String },
+    Door {
+        jid: i32,
+        uid: u32,
+        jail: String,
+        #[serde(default)]
+        jail_gen: u64,
+        #[serde(default)]
+        owner_uid: u32,
+        #[serde(default)]
+        gpu_preference: Option<String>,
+    },
     /// The jail is going: close its door and end what was served through it.
     DoorRevoked { jid: i32 },
     /// [`Request::InstanceUsage`]: the jail's resident memory and its
@@ -1622,6 +1655,8 @@ pub enum Response {
         instances: Vec<InstanceSnapshotEntry>,
         #[serde(default)]
         build_jails: Vec<WorkerJailRef>,
+        #[serde(default)]
+        services: Vec<ServiceSnapshotEntry>,
     },
 }
 
@@ -2044,6 +2079,7 @@ mod tests {
                 app_id: "org.example.game".into(),
                 persona: Some("work".into()),
                 jail_name: "app-org-example-game--0".into(),
+                jid: 42,
                 jail_gen: 12,
                 worker_jails: vec![WorkerJailRef {
                     jail_name: "w-helper-41001-1".into(),
@@ -2054,6 +2090,12 @@ mod tests {
             build_jails: vec![WorkerJailRef {
                 jail_name: "build-fabrica-1".into(),
                 jail_gen: 7,
+            }],
+            services: vec![ServiceSnapshotEntry {
+                jail_name: "atrium-frescod".into(),
+                jid: 5,
+                jail_gen: 2,
+                uid: 65010,
             }],
         };
         let encoded = serde_json::to_string(&resp).unwrap();

@@ -12,7 +12,8 @@
 //! and scale are the mean weighted by *w/W*; rotation is the same mean of
 //! the quaternions, each taken on the side of the sphere the first
 //! layer's is on, brought back to length one. With no weight at all the
-//! joint rests.
+//! joint rests. The weights of a mesh's morph targets blend likewise
+//! ([`Animator::weights`]): the mean of the layers' weights by *w/W*.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,26 +32,51 @@ use crate::Rig;
 /// At most this many clips blend on one rig.
 pub const MAX_LAYERS: usize = 8;
 
+/// The most bytes all the clips of a level may have.
+const MAX_CLIPS: u64 = 256 << 20;
+
+/// The bytes of a file, if there are no more than `left`, which they are
+/// taken from.
+fn read_within(path: &std::path::Path, left: &mut u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let say = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).map_err(say)?.take(left.saturating_add(1)).read_to_end(&mut bytes).map_err(say)?;
+    let had = u64::try_from(bytes.len()).ok().and_then(|length| left.checked_sub(length));
+    *left = had.ok_or_else(|| format!("{}: the level's movements are too large", path.display()))?;
+    Ok(bytes)
+}
+
 /// A level's clips, by name and the skin they move.
 #[derive(Resource, Default, Clone, Debug)]
 pub struct Clips {
     by_name: BTreeMap<(String, u32), Arc<Clip>>,
+    /// By name and the morph they weigh.
+    of_morphs: BTreeMap<(String, u32), Arc<Clip>>,
 }
 
 impl Clips {
     /// Read every clip `index` names with `read`, which is given a clip's
     /// hash and returns the blob of that name. A blob that is not the
-    /// bytes its name says, is no clip, or was cooked for a skin of
-    /// another size is refused, and so is a name used twice for one skin.
+    /// bytes its name says, is no clip, or was cooked for a skin or a
+    /// morph of another size is refused, and so is a name used twice for
+    /// one skin or one morph.
     pub fn load(index: &Index, mut read: impl FnMut(&[u8; 32]) -> Result<Vec<u8>, String>) -> Result<Self, String> {
-        let mut by_name = BTreeMap::new();
-        for named in &index.clips {
-            let which = format!("clip {}", named.name);
-            let bytes = read(&named.hash).map_err(|e| format!("{which}: {e}"))?;
-            if aqueduct::cas::hash(&bytes) != named.hash {
+        let mut clip_of = |which: &str, hash: &[u8; 32], weighs: bool| {
+            let bytes = read(hash).map_err(|e| format!("{which}: {e}"))?;
+            if aqueduct::cas::hash(&bytes) != *hash {
                 return Err(format!("{which}: its bytes are not the ones its name says"));
             }
             let clip = Clip::decode(&bytes).map_err(|e| format!("{which}: {e}"))?;
+            if clip.tracks.iter().any(|track| (track.path == Path::Weight) != weighs) {
+                return Err(format!("{which}: it moves {}", if weighs { "joints" } else { "a morph's weights" }));
+            }
+            Ok(clip)
+        };
+        let mut by_name = BTreeMap::new();
+        for named in &index.clips {
+            let which = format!("clip {}", named.name);
+            let clip = clip_of(&which, &named.hash, false)?;
             let skin = index.skins.get(named.skin as usize).ok_or(format!("{which}: the index lacks its skin"))?;
             if clip.joints as usize != skin.joints.len() {
                 return Err(format!("{which}: it moves {} joints and its skin has {}", clip.joints, skin.joints.len()));
@@ -59,7 +85,33 @@ impl Clips {
                 return Err(format!("{which}: two clips of one skin have this name"));
             }
         }
-        Ok(Self { by_name })
+        let mut of_morphs = BTreeMap::new();
+        for named in &index.morphs.clips {
+            let which = format!("clip {}", named.name);
+            let clip = clip_of(&which, &named.hash, true)?;
+            let morph = index.morphs.morphs.get(named.morph as usize).ok_or(format!("{which}: the index lacks its morph"))?;
+            if clip.joints as usize != morph.names.len() {
+                return Err(format!("{which}: it weighs {} targets and its morph has {}", clip.joints, morph.names.len()));
+            }
+            if of_morphs.insert((named.name.clone(), named.morph), Arc::new(clip)).is_some() {
+                return Err(format!("{which}: two clips of one morph have this name"));
+            }
+        }
+        Ok(Self { by_name, of_morphs })
+    }
+
+    /// The clips of a cooked level, from its directory of assets.
+    pub fn of_level(index: &Index, assets: &std::path::Path) -> Result<Self, String> {
+        let mut left = MAX_CLIPS;
+        Self::load(index, |hash| {
+            let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            read_within(&assets.join(name), &mut left)
+        })
+    }
+
+    /// The clip called `name` that weighs the targets of `morph`.
+    pub fn of_morph(&self, morph: &crate::Morph, name: &str) -> Option<Arc<Clip>> {
+        self.of_morphs.get(&(name.to_owned(), morph.morph_index())).cloned()
     }
 
     /// The clip called `name` that moves the skin `rig` is drawn under.
@@ -191,6 +243,7 @@ impl Animator {
                     Path::Translation => joint.translation = Vec3::new(x, y, z),
                     Path::Rotation => joint.rotation = Quat::from_xyzw(x, y, z, w),
                     Path::Scale => joint.scale = Vec3::new(x, y, z),
+                    Path::Weight => (),
                 }
             }
             for (at, joint) in local.iter().enumerate() {
@@ -216,13 +269,41 @@ impl Animator {
     }
 }
 
+impl Animator {
+    /// The weights the layers, as they stand, give the targets of a morph
+    /// that has `rest` where nothing plays: for each target the mean of
+    /// what each layer says, its track's value or, where the clip has no
+    /// track, the rest.
+    pub fn weights(&self, rest: &[f32]) -> Vec<f32> {
+        let playing: Vec<&Layer> =
+            self.layers.iter().filter(|l| l.weight > 0.0 && l.clip.joints as usize == rest.len()).collect();
+        let total: f32 = playing.iter().map(|l| l.weight).sum();
+        if !(total > 0.0 && total.is_finite()) {
+            return rest.to_vec();
+        }
+        let mut out = vec![0.0; rest.len()];
+        for layer in playing {
+            let mut says = rest.to_vec();
+            for track in layer.clip.tracks.iter().filter(|track| track.path == Path::Weight) {
+                if let Some(weight) = says.get_mut(usize::from(track.joint)) {
+                    *weight = sample(track, layer.time)[0];
+                }
+            }
+            for (sum, weight) in out.iter_mut().zip(says) {
+                *sum += weight * (layer.weight / total);
+            }
+        }
+        out
+    }
+}
+
 fn sample(track: &Track, time: f32) -> [f32; 4] {
     track.at(time)
 }
 
 /// Move every animator on by one simulation step and pose its rig. A rig
 /// whose animator plays nothing is left as it is, for the game to pose.
-pub(crate) fn animate(time: Res<Time<Fixed>>, mut rigs: Query<(&mut Animator, &mut Rig)>) {
+pub(crate) fn animate(time: Res<Time<Fixed>>, mut rigs: Query<(&mut Animator, &mut Rig), Without<crate::Limp>>) {
     let step = time.delta_secs();
     for (mut animator, mut rig) in &mut rigs {
         if animator.layers.is_empty() {
@@ -241,6 +322,20 @@ mod tests {
     use super::*;
     use ludus_scene::clip::Mode;
     use ludus_scene::index::Joint;
+
+    #[test]
+    fn a_levels_clips_are_bounded_together() {
+        let path = std::env::temp_dir().join(format!("ludus-clips-{}", std::process::id()));
+        std::fs::write(&path, [7; 40]).unwrap();
+        let mut left = 100;
+        assert_eq!(read_within(&path, &mut left).map(|bytes| bytes.len()), Ok(40));
+        assert!(read_within(&path, &mut left).is_ok() && left == 20);
+        assert!(read_within(&path, &mut left).is_err());
+        left = 40;
+        assert!(read_within(&path, &mut left).is_ok() && left == 0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_within(&path, &mut left).is_err());
+    }
 
     const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -354,6 +449,34 @@ mod tests {
         let mut other = Animator::default();
         other.add(layer(Arc::new(Clip { joints: 3, ..(*rise()).clone() }), 0.5, 1.0));
         assert!(close(other.pose(&skin)[1].translation, [1.2, 0., 0.]));
+    }
+
+    #[test]
+    fn clips_of_weights_blend_by_their_shares_and_rest_where_they_say_nothing() {
+        let clip = |joint, values: [f32; 2]| {
+            let track = Track { joint, path: Path::Weight, mode: Mode::Linear, times: vec![0.0, 1.0], values: values.to_vec() };
+            Arc::new(Clip { joints: 3, duration: 1.0, tracks: vec![track] })
+        };
+        let rest = [0.0, 0.5, -1.0];
+        let mut animator = Animator::default();
+        assert_eq!(animator.weights(&rest), rest);
+        // Half way to one on the first target; the others rest.
+        animator.add(layer(clip(0, [0.0, 1.0]), 0.5, 1.0));
+        assert_eq!(animator.weights(&rest), [0.5, 0.5, -1.0]);
+        // Three to one with a clip that has the second at one: the first
+        // is 3/4 of a half and 1/4 of its rest, the second 3/4 of its rest
+        // and 1/4 of one.
+        animator.layers_mut()[0].weight = 0.75;
+        animator.add(layer(clip(1, [1.0, 1.0]), 0.0, 0.25));
+        assert_eq!(animator.weights(&rest), [0.375, 0.625, -1.0]);
+        // Of no weight, or for another number of targets: as it rests.
+        animator.layers_mut().iter_mut().for_each(|layer| layer.weight = 0.0);
+        assert_eq!(animator.weights(&rest), rest);
+        animator.layers_mut()[0].weight = 1.0;
+        assert_eq!(animator.weights(&rest[..2]), rest[..2]);
+        // A clip of weights moves no joint.
+        animator.play(Arc::new(Clip { joints: 2, ..(*clip(1, [1.0, 1.0])).clone() }), false);
+        assert!(close(animator.pose(&skin())[1].translation, [1.2, 0., 0.]));
     }
 
     #[test]

@@ -5070,6 +5070,13 @@ work also runs in Linux cloud sessions and on a remote R9700 box. This section
 is how to do that. What each workstream has reached is in
 [docs/STATUS.md](docs/STATUS.md).
 
+**Boots whose times count run one at a time.** A cloud machine has four
+processors. Three emulators at once with three cores each keep each other
+waiting for up to 12 ms, over 120 times a boot, and a check with 2 ms to
+spare then fails now and then with nothing wrong in the guest. For checks
+without times up to three at once are fine
+([docs/spec/columen-scheduler.md](docs/spec/columen-scheduler.md) §22).
+
 ### 13.1 FreeBSD VM under Vaahana (`scripts/cloud-vm.sh` & `scripts/vaahana-mac-gate.sh`)
 
 `scripts/cloud-vm.sh` uses **Vaahana** exclusively (QEMU removed): `vaahana run`
@@ -6075,6 +6082,21 @@ Arca must deny the replay, Prelum must mark it Failed with zero completed
 sheets, and the simulator
 must receive no new job or PDF. A subsequent job using a fresh handle
 must redeem it once and upload both original pages in one PDF.
+
+### 13.8c The installer's USB stick for a PC (`scripts/build-live-installer.sh`)
+
+amd64, on the build host ([conditor.md §2.5](docs/spec/conditor.md)). The programs and modules it needs are listed at
+the head of `scripts/installer-apps-vm-check.sh`, which also shows how the keys and the trust folder are made.
+```sh
+T=$(TARGET=amd64 sh scripts/freebsd-base.sh tools | sed -n 's/^freebsd-base: //p' | tail -1)   # ~90 s, once
+export PATH=$PATH:$T PWD_MKDB=$T/pwd_mkdb                              # makefs, mkimg, pwd_mkdb
+TARGET=amd64 KLP=.. sh scripts/freebsd-base.sh pack --key BOOT_KEY --out freebsd.tar --ko tessera_fs.ko --ko atrium_ksig.ko
+HOSPES_TRAP_KO=.. BOOTFB_KO=.. sh scripts/build-live-installer.sh --arch amd64 --no-gpu-shaders -o stick.raw \
+    --loader loader_lua.efi --trust-dir TRUST --freebsd-base freebsd.tar --bundle org.atrium.fresco.renderer
+VAAHANA_BIN=.. VAAHANA_UEFI_X86=.. sh scripts/usb-installer-vm-check.sh stick.raw   # ~5 min on an emulated CPU
+```
+To try it on a PC: write `stick.raw` to the whole stick (`dd`, or any image writer), turn Secure Boot off, start from
+the stick. **The disk chosen in the installer is erased.** Take the stick out when it restarts.
 
 ### 13.9 Shared-checkout hygiene
 

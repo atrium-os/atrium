@@ -17,6 +17,13 @@ bench = false
 # its own that faults on purpose, makes every call the runtime offers,
 # says how each went and leaves the core. Never in a system to run.
 test-kernel = ["columen-rt/test-kernel"]
+# In place of the checks it measures the servers' longest steps.
+measure = ["test-kernel"]
+# In place of the checks it runs the loads the scheduling is compared
+# with Laminar's by.
+loads = ["test-kernel", "dep:columen-loads"]
+# In place of the checks it runs cells that do as they like.
+free = ["test-kernel"]
 
 # As the runtime's.
 [lints.rust]
@@ -39,12 +46,22 @@ as_conversions = "deny"
 
 [dependencies]
 columen-abi = { path = "../../abi" }
+columen-devices = { path = "../devices" }
+columen-loader = { path = "../loader" }
+columen-log = { path = "../log" }
+columen-loads = { path = "../loads", optional = true }
 columen-memory = { path = "../memory" }
 columen-place = { path = "../place" }
 columen-rt = { path = "../rt" }
+columen-scheduler = { path = "../scheduler" }
+columen-supervisor = { path = "../supervisor" }
+
+[dev-dependencies]
+columen-small = { path = "../small" }
 
 # The build cuts the programs of the cells the root task starts into
 # their segments, with the reader the loader reads the kernel's own
 # image with. The root task reads no file format.
 [build-dependencies]
-columen-hal = { path = "../../hal" }
+columen-elf = { path = "../../elf" }
+columen-sha256 = { path = "../sha256" }

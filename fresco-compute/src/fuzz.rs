@@ -208,7 +208,7 @@ pub fn corrupt(r: &mut Rng, f: &mut Frame) {
     // Extra ops past the scene's, then rewrite some fields of any op.
     for _ in 0..r.below(4) {
         let mut o = f.ops[r.below(f.ops.len() as u32) as usize];
-        o.meta[0] = r.below(10);
+        o.meta[0] = r.below(11);
         f.ops.push(o);
     }
     // Layers (KIND_PUSH / KIND_POP): runs of PUSHes, deeper than the
@@ -229,7 +229,7 @@ pub fn corrupt(r: &mut Rng, f: &mut Frame) {
             continue;
         }
         match r.below(6) {
-            0 => o.meta[0] = if r.chance(70) { r.below(10) } else { r.word(10) },
+            0 => o.meta[0] = if r.chance(70) { r.below(11) } else { r.word(11) },
             1 => o.meta[1] = r.word(n_tex + 2),
             2 => {
                 let k = r.below(4) as usize;
@@ -239,6 +239,7 @@ pub fn corrupt(r: &mut Rng, f: &mut Frame) {
             4 => o.p2[r.below(4) as usize] = r.wild(-2.0, 2.0),
             5 if o.meta[0] == KIND_GLYPH_XF => o.meta[2 + r.below(2) as usize] = r.word(70000),
             5 if o.meta[0] == KIND_TEXTURE_XF => o.meta[2] = r.wild(-0.5, 1.5).to_bits(),
+            5 if o.meta[0] == KIND_TEXTURE_PERSP => o.meta[2 + r.below(2) as usize] = r.wild(-2.0, 2.0).to_bits(),
             _ => o.p1[r.below(4) as usize] = r.wild(-0.5, 1.5),
         }
     }
@@ -284,12 +285,57 @@ pub fn corrupt(r: &mut Rng, f: &mut Frame) {
     }
 }
 
+fn texture_persps(r: &mut Rng, s: &Scene, w: u32, h: u32) -> Vec<TexturePersp> {
+    if s.textures.is_empty() {
+        return Vec::new();
+    }
+    let (fw, fh) = (w as f32, h as f32);
+    let n = r.below(3) as usize;
+    (0..n)
+        .map(|_| {
+            let qw = r.f(4.0, (fw * 0.7).max(5.0));
+            let qh = r.f(4.0, (fh * 0.7).max(5.0));
+            let ox = r.f(-4.0, fw * 0.5);
+            let oy = r.f(-4.0, fh * 0.5);
+            let (h6, h7) = if r.chance(30) {
+                (0.0, 0.0)
+            } else {
+                (r.f(-0.25, 0.3), r.f(-0.25, 0.3))
+            };
+            let u0 = if r.chance(50) { 0.0 } else { r.f(0.0, 0.5) };
+            let v0 = if r.chance(50) { 0.0 } else { r.f(0.0, 0.5) };
+            let u1 = if r.chance(50) { 1.0 } else { r.f(u0, 1.0) };
+            let v1 = if r.chance(50) { 1.0 } else { r.f(v0, 1.0) };
+            let clip = if r.chance(30) {
+                let x0 = r.f(-2.0, fw * 0.5);
+                let y0 = r.f(-2.0, fh * 0.5);
+                Some([x0, y0, x0 + r.f(2.0, fw), y0 + r.f(2.0, fh)])
+            } else {
+                None
+            };
+            TexturePersp {
+                texture: r.below(s.textures.len() as u32) as usize,
+                homography: [
+                    qw, r.f(-3.0, 3.0), ox,
+                    r.f(-3.0, 3.0), qh, oy,
+                    h6, h7, 1.0,
+                ],
+                uv_rect: [u0, v0, u1, v1],
+                opacity: if r.chance(50) { 1.0 } else { r.f(0.1, 1.0) },
+                clip,
+            }
+        })
+        .collect()
+}
+
 /// One fuzz frame: a random scene, packed, then usually corrupted.
 pub fn frame(r: &mut Rng) -> Frame {
     let w = 1 + r.below(56);
     let h = 1 + r.below(40);
     let pitch = w + if r.chance(50) { 0 } else { r.below(9) };
-    let mut f = Frame::pack(&scene(r, w, h), w, h, pitch);
+    let s = scene(r, w, h);
+    let persps = texture_persps(r, &s, w, h);
+    let mut f = Frame::pack_cached_with_textures(&s, &[], &persps, w, h, pitch, None).0;
     if r.chance(85) {
         corrupt(r, &mut f);
     }

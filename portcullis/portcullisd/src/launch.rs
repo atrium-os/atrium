@@ -654,6 +654,11 @@ fn launch_inner(
                 .is_ok_and(|p| p.background_allowed(app_id, persona, &manifest_hash))
         }),
         grant_groups: Vec::new(),
+        gpu_preference: manifest
+            .capabilities
+            .gpu
+            .and_then(|g| g.preference)
+            .map(|p| p.as_str().to_string()),
     };
     let debug_tree = match &debug {
         Some(_) => Some(debug_tree().map_err(|e| LaunchError::Failed("debug", e))?),
@@ -837,12 +842,13 @@ fn launch_inner(
             let mut setup_manifest = clone_manifest_with(
                 &manifest, setup_caps, setup.command.clone());
             setup_manifest.app.id = format!("{}_setup", manifest.app.id);
-            let setup_jc = build(&setup_manifest, &opts)
+            let mut setup_jc = build(&setup_manifest, &opts)
                 .map_err(|e| {
                     full_teardown(&jail_path, None);
                     LaunchError::Failed("build",
                         format!("setup-jail build: {e}"))
                 })?;
+            portcullis_mounts::trust_store::add_trust_store(&mut setup_jc, &tree);
             ensure_mountpoints(&setup_jc)
                 .map_err(|e| { full_teardown(&jail_path, None); e })?;
             let setup_run = AppRun {
@@ -1099,6 +1105,7 @@ fn launch_inner(
         src: PathBuf::from("tmpfs"), dst: jail_path.join("atrium"),
         fstype: "tmpfs".into(), opts: vec!["size=1".into()],
     });
+    portcullis_mounts::trust_store::add_trust_store(&mut jc, &tree);
     if let Err(e) = ensure_mountpoints(&jc) {
         full_teardown(&jail_path, None);
         return Err(e);
@@ -1451,6 +1458,8 @@ pub struct AppRun {
     /// persona's files group), passed to jaild for this run only and never
     /// written to group(5), so they end with the grant (photos.md P1-M2).
     pub grant_groups: Vec<u32>,
+    /// Optional `[capabilities.gpu] preference` hint forwarded to `gpu-brokerd` via `DoorMeta`.
+    pub gpu_preference: Option<String>,
 }
 
 /// The jail's resource limits from the manifest's `[resources]`, for the two
@@ -1616,7 +1625,13 @@ fn run_one_jail(
     /* jaild mounts this jail's devfs; one left from a run that died would
      * be stacked under it. */
     let _ = umount_silent(&jail_path.join("dev"));
-    let running = portcullisd::jaild_jail::create_with(req, stdio, extra).map_err(fail("jail"))?
+    let running = portcullisd::jaild_jail::create_with_gpu_pref(
+        req,
+        stdio,
+        extra,
+        run.gpu_preference.clone(),
+    )
+    .map_err(fail("jail"))?
         .ok_or_else(|| LaunchError::Failed("jail", "jaild started no entry".into()))?;
     if let Some((lo, applied)) = listen {
         crate::listen_run::track(&jc.name, lo, applied);
@@ -2197,12 +2212,11 @@ fn _silence(s: &str) -> String { jail_name_from_app_id(s) }
 /// only offer the human a button that cannot work.
 pub fn catalog(user: Option<&str>) -> Vec<portcullis_ipc::CatalogEntry> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(APPS_DIR) else { return out };
     /* Each app's uid for this person, so the launcher can match windows
      * (their owner uid) to apps (forum.md §6.1). Loaded once per catalog. */
     let registry = user.and_then(|_| portcullis_peer::AppRegistry::load(portcullis_peer::DEFAULT_REGISTRY).ok());
     let colours = user.map(portcullisd::persona_colours::read).unwrap_or_default();
-    for e in entries.flatten() {
+    for e in app_trees() {
         let Ok(text) = fs::read_to_string(e.path().join("atrium.toml")) else { continue };
         let Ok(m) = Manifest::from_str(&text) else { continue };
         // Dev builds are Run from their workspace, never from the grid.
@@ -2227,13 +2241,33 @@ pub fn catalog(user: Option<&str>) -> Vec<portcullis_ipc::CatalogEntry> {
     out
 }
 
-/// `app_id`'s installed manifest, if it reads and parses.
+/// Where `app_id`'s manifest is: a platform component's in the platform's own
+/// folder, never in what an installer writes; any other app's as installed.
+fn manifest_of(apps: &Path, components: &Path, app_id: &str, component: impl Fn(&str) -> bool) -> PathBuf {
+    let dir = if component(app_id) { components } else { apps };
+    dir.join(app_id).join("atrium.toml")
+}
+
+fn manifest_path(app_id: &str) -> PathBuf {
+    use portcullisd::manifest_trust::{is_component, COMPONENTS_DIR};
+    manifest_of(Path::new(APPS_DIR), Path::new(COMPONENTS_DIR), app_id, is_component)
+}
+
+/// The app trees in `APPS_DIR`, but for one under a component's id, which
+/// can't be launched.
+fn app_trees() -> Vec<fs::DirEntry> {
+    let Ok(entries) = fs::read_dir(APPS_DIR) else { return Vec::new() };
+    entries.flatten()
+        .filter(|e| !e.file_name().to_str().is_some_and(portcullisd::manifest_trust::is_component))
+        .collect()
+}
+
+/// `app_id`'s manifest, if it reads and parses.
 fn installed(app_id: &str) -> Option<Manifest> {
     if app_id.is_empty() || app_id.contains(['/', '\0']) || app_id.starts_with('.') {
         return None;
     }
-    let text = fs::read_to_string(PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml")).ok()?;
-    Manifest::from_str(&text).ok()
+    Manifest::from_str(&fs::read_to_string(manifest_path(app_id)).ok()?).ok()
 }
 
 /// True when `app_id`'s installed manifest declares an interactive-realtime
@@ -2296,8 +2330,7 @@ pub fn app_manages_grants(app_id: &str) -> bool {
 /// launched by it.
 pub fn installed_texts() -> Vec<(PathBuf, String, Manifest)> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(APPS_DIR) else { return out };
-    for e in entries.flatten() {
+    for e in app_trees() {
         let Ok(text) = fs::read_to_string(e.path().join("atrium.toml")) else { continue };
         let Ok(m) = Manifest::from_str(&text) else { continue };
         if e.file_name().to_str() == Some(m.app.id.as_str()) {
@@ -2338,8 +2371,7 @@ pub fn app_name(app_id: &str) -> Option<String> {
 /// Every installed app that takes links of `scheme`: (id, name), by name.
 pub fn apps_taking_link(scheme: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(APPS_DIR) else { return out };
-    for e in entries.flatten() {
+    for e in app_trees() {
         let Ok(text) = fs::read_to_string(e.path().join("atrium.toml")) else { continue };
         let Ok(m) = Manifest::from_str(&text) else { continue };
         if e.file_name().to_str() != Some(m.app.id.as_str()) || !m.takes_link(scheme) {
@@ -2375,8 +2407,7 @@ pub fn share_targets_for(person: &str) -> Vec<(String, String)> {
 /// Every link scheme an installed app takes (not `atrium-app`), sorted.
 pub fn link_schemes() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let Ok(entries) = fs::read_dir(APPS_DIR) else { return out };
-    for e in entries.flatten() {
+    for e in app_trees() {
         let Ok(text) = fs::read_to_string(e.path().join("atrium.toml")) else { continue };
         let Ok(m) = Manifest::from_str(&text) else { continue };
         if e.file_name().to_str() != Some(m.app.id.as_str()) {
@@ -2396,8 +2427,7 @@ pub fn link_schemes() -> Vec<String> {
 /// Every installed app that opens `mime`: (id, name, mode), by name.
 pub fn apps_opening(mime: &str) -> Vec<(String, String, portcullis_toml::OpenMode)> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(APPS_DIR) else { return out };
-    for e in entries.flatten() {
+    for e in app_trees() {
         let Ok(text) = fs::read_to_string(e.path().join("atrium.toml")) else { continue };
         let Ok(m) = Manifest::from_str(&text) else { continue };
         // The tree's name is the id the app is launched by.
@@ -2429,27 +2459,21 @@ pub fn app_manages_workspaces(app_id: &str) -> bool {
 }
 
 pub fn app_may_launch_apps(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = installed(app_id) else { return false };
     m.capabilities.app_launch == Some(true)
 }
 
 /// Does this app's INSTALLED manifest hold `navigator-broker`? Read from
 /// the app tree, never from anything the caller sends.
 pub fn app_is_navigator_broker(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = installed(app_id) else { return false };
     m.capabilities.navigator_broker == Some(true)
 }
 
 /// Does this app's INSTALLED manifest hold `net-fetch` (docs/spec/nuntius.md
 /// §2)? Read from the app tree, never from anything the caller sends.
 pub fn app_may_fetch(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = installed(app_id) else { return false };
     m.capabilities.net_fetch == Some(true)
 }
 
@@ -2466,18 +2490,14 @@ pub fn portal_app() -> Option<String> {
 }
 
 pub fn app_may_open_portal(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = installed(app_id) else { return false };
     m.capabilities.network_portal == Some(true)
 }
 
 /// Does this app's INSTALLED manifest hold `protected-media`
 /// (docs/spec/hospes.md §3)? Read from the app tree, never from the caller.
 pub fn app_may_play_protected(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return false };
-    let Ok(m) = Manifest::from_str(&text) else { return false };
+    let Some(m) = installed(app_id) else { return false };
     m.capabilities.protected_media == Some(true)
 }
 
@@ -2486,7 +2506,7 @@ pub fn app_may_play_protected(app_id: &str) -> bool {
 /// `Ok(None)` is unrestricted. A list that does not parse is an error, so
 /// the fetcher is refused rather than started unlimited.
 pub fn app_fetch_sites(app_id: &str) -> Result<Option<String>, String> {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
+    let path = manifest_path(app_id);
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let m = Manifest::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     fetch_sites_of(m.capabilities.net_fetch_sites.as_deref())
@@ -2596,9 +2616,7 @@ fn not_instanced_manifest(m: &Manifest) -> Option<String> {
 /// current manifest declares, and quietly allowing a second instance of an app
 /// that did not ask for it is the worse default.
 pub fn is_single_instance(app_id: &str) -> bool {
-    let path = PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml");
-    let Ok(text) = fs::read_to_string(path) else { return true };
-    let Ok(m) = Manifest::from_str(&text) else { return true };
+    let Some(m) = installed(app_id) else { return true };
     !matches!(
         m.supervision.as_ref().and_then(|s| s.instances),
         Some(portcullis_toml::InstancesPolicy::Multi)
@@ -2611,6 +2629,33 @@ pub fn is_single_instance(app_id: &str) -> bool {
 /// gets one even when it opens no file types.
 pub fn receives_pictures(app_id: &str, screen_capture: bool) -> bool {
     app_id == portcullis_policy::pictures::SCREENSHOT || screen_capture
+}
+
+#[cfg(test)]
+mod manifest_of_tests {
+    use super::*;
+
+    #[test]
+    fn a_component_keeps_its_own_manifest_whatever_is_planted_as_an_app() {
+        let d = tempfile::tempdir().unwrap();
+        let (apps, components) = (d.path().join("apps"), d.path().join("components"));
+        let put = |dir: &Path, id: &str, caps: &str| {
+            fs::create_dir_all(dir.join(id)).unwrap();
+            fs::write(dir.join(id).join("atrium.toml"),
+                      format!("[app]\nid = \"{id}\"\nname = \"x\"\nversion = \"1.0.0\"\nentry = \"bin/x\"\n[capabilities]\n{caps}\n")).unwrap();
+        };
+        put(&components, "org.example.dock", "app-launch = true");
+        put(&apps, "org.example.dock", "app-grants = true");
+        put(&apps, "org.example.app", "app-launch = false");
+        let of = |id: &str| {
+            let held = |i: &str| components.join(i).join("atrium.toml").exists();
+            Manifest::from_str(&fs::read_to_string(manifest_of(&apps, &components, id, held)).ok()?).ok()
+        };
+        let dock = of("org.example.dock").unwrap();
+        assert_eq!((dock.capabilities.app_launch, dock.capabilities.app_grants), (Some(true), None));
+        assert_eq!(of("org.example.app").unwrap().capabilities.app_launch, Some(false));
+        assert!(of("org.example.none").is_none());
+    }
 }
 
 #[cfg(test)]

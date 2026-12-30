@@ -112,6 +112,10 @@ pub struct Queue {
     dev: Dev,
     /// A copy queue (also in `state`, for its methods); fixed when made.
     copy: bool,
+    /// True iff created at PRIORITY_CRITICAL.
+    is_critical: bool,
+    /// True iff created on a compositor-leased account.
+    is_compositor: bool,
     vm: FileRef<Vm>,
     state: SxLock<QState>,
     /// On the VM's account: a minted client holds at most its queue quota.
@@ -518,18 +522,43 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     let copy = a.family_id == sys::ATRIUM_GPU_QUEUE_FAMILY_COPY as u32;
     // The graphics queue runs IBs and fences as a compute queue does; only its HQD differs.
     let gfx = a.family_id == sys::ATRIUM_GPU_QUEUE_FAMILY_GFX as u32;
-    if (a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 && !copy && !gfx) || a.priority != 0 {
+    if a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 && !copy && !gfx {
         return Err(EINVAL);
     }
     if a.flags & sys::ATRIUM_GPU_QUEUE_FLAG_USER_MODE as u32 != 0 {
         return Err(EOPNOTSUPP); // no MES: kernel-mode queues only
     }
-    if a.flags != 0 {
+    let explicit_prio = (a.flags & sys::ATRIUM_GPU_QUEUE_FLAG_EXPLICIT_PRIO as u32) != 0;
+    let allowed_flags = (sys::ATRIUM_GPU_QUEUE_FLAG_EXPLICIT_PRIO
+        | sys::ATRIUM_GPU_QUEUE_FLAG_LONG_RUNNING) as u32;
+    if (a.flags & !allowed_flags) != 0 {
         return Err(EINVAL);
     }
     // SAFETY: the kernel holds the VM file for the call.
     let vm = unsafe { FileRef::<Vm>::from_file(vm_fp) }?;
     let dev = vm.dev();
+    let is_compositor = vm.account().is_some_and(|ac| ac.is_compositor.load(Ordering::Acquire));
+    let is_critical = if explicit_prio {
+        if a.priority == sys::ATRIUM_GPU_PRIORITY_CRITICAL as u32 {
+            // SAFETY: plain cred checks on curthread.
+            let privileged = unsafe { sys::rdna2_fe_priv_driver() } == 0;
+            let comp_ok = is_compositor
+                && unsafe { sys::rdna2_fe_compositor_lease_check_cur(dev.raw()) } == 0;
+            if !privileged && !comp_ok {
+                return Err(EPERM);
+            }
+            true
+        } else if a.priority < sys::ATRIUM_GPU_PRIORITY_CRITICAL as u32 {
+            false
+        } else {
+            return Err(EINVAL);
+        }
+    } else {
+        if a.priority != 0 {
+            return Err(EINVAL);
+        }
+        false
+    };
     // SAFETY: plain read of a device flag.
     if copy && !unsafe { sys::rdna2_fe_copy_on(dev.raw()) } {
         return Err(EINVAL); // not offered on this device (QUERY_CAPS does not list it)
@@ -553,6 +582,8 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         Queue {
             dev,
             copy,
+            is_critical,
+            is_compositor,
             vm,
             state: SxLock::new(QState {
                 hw,
@@ -628,7 +659,18 @@ unsafe extern "C" fn queue_ioctl(
     // SAFETY: the kernel's argument buffer for this command.
     let mut d = unsafe { IoctlData::from_raw(com, data.cast()) };
     match com {
-        sys::RDNA2_RS_IOC_QUEUE_SUBMIT => super::ioctl::with_arg(&mut d, |a| errno(q.submit(a))),
+        sys::RDNA2_RS_IOC_QUEUE_SUBMIT => {
+            if q.is_critical {
+                // SAFETY: plain cred checks on curthread.
+                let privileged = unsafe { sys::rdna2_fe_priv_driver() } == 0;
+                let comp_ok = q.is_compositor
+                    && unsafe { sys::rdna2_fe_compositor_lease_check_cur(q.dev.raw()) } == 0;
+                if !privileged && !comp_ok {
+                    return EPERM.as_c_type();
+                }
+            }
+            super::ioctl::with_arg(&mut d, |a| errno(q.submit(a)))
+        }
         sys::RDNA2_RS_IOC_QUEUE_MAP2 => EOPNOTSUPP.as_c_type(), // kernel-mode queues only
         _ => ENOTTY.as_c_type(),
     }
