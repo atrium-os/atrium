@@ -56,6 +56,8 @@ pub mod op {
     pub const NUM_INSTANCES: u32 = 0x2f;
     /// Indexed multi-draw indirect (supports indirect count and `gl_DrawID`).
     pub const DRAW_INDEX_INDIRECT_MULTI: u32 = 0x38;
+    /// Stall CP ME/PFP until a register or memory word satisfies a comparison.
+    pub const WAIT_REG_MEM: u32 = 0x3c;
     /// Stall the GFX PFP (Prefetch Parser) until ME (Micro-Engine) drains.
     pub const PFP_SYNC_ME: u32 = 0x42;
     /// A pipeline event without a memory write.
@@ -225,6 +227,48 @@ impl Blob {
             op::RELEASE_MEM,
             &[event, sel, va as u32, (va >> 32) as u32, 0, 0, 0],
         );
+        Ok(self)
+    }
+
+    /// Number of dwords appended by [`Blob::eop_flush_and_wait`] (8 + 7 + 8).
+    pub const EOP_FLUSH_AND_WAIT_DWORDS: usize = 23;
+
+    /// Emit a full end-of-pipe CB/DB/GL2 writeback barrier that stalls CP ME
+    /// before subsequent draws or texture fetches read prior render targets:
+    /// 1. `RELEASE_MEM` (`CACHE_FLUSH_AND_INV_TS_EVENT`, `EVENT_INDEX = 5`,
+    ///    `GL2_INV | GL2_WB | GCR_SEQ | CACHE_POLICY = 3`, `DATA_SEL = 1`)
+    ///    writes the 32-bit `seq` value to `scratch_va` only after all prior
+    ///    CB/DB/GL2 flushes drain to memory.
+    /// 2. `WAIT_REG_MEM` (`FUNCTION = 3` EQUAL, `MEM_SPACE = 1`, `ENGINE_SEL = 0` ME)
+    ///    polls `scratch_va` until `*(u32*)scratch_va == seq`.
+    /// 3. `ACQUIRE_MEM` (`acquire_all`) invalidates GLI/GLM/GLK/GLV/GL1/GL2
+    ///    once EOP writeback is confirmed complete.
+    pub fn eop_flush_and_wait(
+        &mut self,
+        scratch_va: u64,
+        seq: u32,
+    ) -> Result<&mut Self, &'static str> {
+        if scratch_va == 0
+            || (scratch_va & 7) != 0
+            || scratch_va.checked_add(8).is_none_or(|end| end > VA_LIMIT)
+        {
+            return Err(
+                "EOP barrier scratch VA must be non-zero, 8-byte aligned, within 48-bit VA space",
+            );
+        }
+        const CACHE_FLUSH_AND_INV_TS_EVENT: u32 = 0x14;
+        // GL2_INV (1<<20) | GL2_WB (1<<21) | GCR_SEQ (1<<22) | CACHE_POLICY(3) (3<<25) | EVENT_INDEX(5)
+        let event =
+            (1 << 20) | (1 << 21) | (1 << 22) | (3 << 25) | (5 << 8) | CACHE_FLUSH_AND_INV_TS_EVENT;
+        // DATA_SEL = 1 (32-bit immediate), INT_SEL = 0 (no interrupt), DST_SEL = 0 (MC).
+        let sel = 1 << 29;
+        let lo = scratch_va as u32;
+        let hi = (scratch_va >> 32) as u32;
+        self.packet(op::RELEASE_MEM, &[event, sel, lo, hi, seq, 0, 0]);
+        // FUNCTION = 3 (EQUAL), MEM_SPACE = 1 (memory), ENGINE_SEL = 0 (ME).
+        let wait_info = 3u32 | (1u32 << 4);
+        self.packet(op::WAIT_REG_MEM, &[wait_info, lo, hi, seq, 0xffff_ffff, 4]);
+        self.acquire_all();
         Ok(self)
     }
 
@@ -782,6 +826,43 @@ mod w18_tests {
         assert_ne!(bg_direct.dw[0] & (1 << 1), 0, "SET_SH_REG must have shader_type=1");
         assert_eq!(bg_direct.dw[n - 7], Blob::compute().header(op::SET_BASE, 3));
         assert_eq!(bg_direct.dw[n - 3], Blob::compute().header(op::DISPATCH_INDIRECT, 2));
+    }
+
+    #[test]
+    fn eop_flush_and_wait_emits_release_wait_acquire_and_validates_va() {
+        let mut b = Blob::default();
+        assert!(b.eop_flush_and_wait(0, 1).is_err());
+        assert!(b.eop_flush_and_wait(0x1004, 1).is_err());
+        assert!(b.eop_flush_and_wait(VA_LIMIT, 1).is_err());
+        assert!(b.dw.is_empty());
+
+        let va = 0x0000_1234_5678_9000u64;
+        let seq = 42u32;
+        b.eop_flush_and_wait(va, seq).unwrap();
+        assert_eq!(b.dw.len(), Blob::EOP_FLUSH_AND_WAIT_DWORDS);
+        // 1. RELEASE_MEM (8 dwords): CACHE_FLUSH_AND_INV_TS_EVENT + EOP + GCR + DATA_SEL=1
+        assert_eq!(b.dw[0], b.header(op::RELEASE_MEM, 7));
+        assert_eq!(
+            b.dw[1],
+            (1 << 20) | (1 << 21) | (1 << 22) | (3 << 25) | (5 << 8) | 0x14
+        );
+        assert_eq!(b.dw[2], 1 << 29);
+        assert_eq!(b.dw[3], va as u32);
+        assert_eq!(b.dw[4], (va >> 32) as u32);
+        assert_eq!(b.dw[5], seq);
+        assert_eq!(b.dw[6], 0);
+        assert_eq!(b.dw[7], 0);
+        // 2. WAIT_REG_MEM (7 dwords): EQUAL (3) | MEM (1<<4) | ME (0)
+        assert_eq!(b.dw[8], b.header(op::WAIT_REG_MEM, 6));
+        assert_eq!(b.dw[9], 3 | (1 << 4));
+        assert_eq!(b.dw[10], va as u32);
+        assert_eq!(b.dw[11], (va >> 32) as u32);
+        assert_eq!(b.dw[12], seq);
+        assert_eq!(b.dw[13], 0xffff_ffff);
+        assert_eq!(b.dw[14], 4);
+        // 3. ACQUIRE_MEM (8 dwords): acquire_all
+        assert_eq!(b.dw[15], b.header(op::ACQUIRE_MEM, 7));
+        assert_eq!(b.dw[22], 0x0000_c3b1);
     }
 }
 

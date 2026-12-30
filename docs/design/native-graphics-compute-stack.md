@@ -344,7 +344,37 @@ The clean readback-free RDNA2 silicon re-measure (§6.3) revealed a `~6.0–37.7
 
 - **Host verification & parity:** `atrium-rdna4-cmd` **108/108**, `atrium-gpu-native-executor` **5/5 + 15/15**, `ludus-render --lib` **32/32**, `bevy-atrium` **9/9** (including `auto_batching_reduces_draws_uploads_zero_on_steady_frames_and_matches_unbatched` and 2,200-frame `animated_material_batch_nodes_do_not_leak_or_exhaust`), `atrium-bevy-bench` **9/9**; all host gates green (`bevy-atrium-host-check.sh`, `ludus-visbuf-host-check.sh`, `native-quality-host-check.sh`), dual-arch FreeBSD (`x86_64` + `aarch64`) cross-checks clean (`0` errors/warnings), `licence-audit.py` `0` failing across all 5 crates.
 - **Controlled `atrium-bevy-bench --preset extreme` (`128×72`, `3` runs/arm, `compiles=0`):** `--auto-batch off` (`1,739` draw units/pass, `0` batches) vs `--auto-batch on` (**`290` draw units/pass**, `161` batches folding `1,610` instances — **6.0× draw-unit reduction**), PPM parity **`max_diff = 1`**, `2/9,216` (`0.022%`) at 1 LSB, **`0/9,216` (`0.000%`) `> 1 LSB`**.
-- **Adversarial diff review:** **`APPROVE` (0 open findings)**. Optional RDNA2 silicon re-measure steps documented in [`native-graphics-linux-box-runbook.md` §4.6](native-graphics-linux-box-runbook.md#46-optional-rdna2-re-measure-for-cpuipcpm4-optimization-pass-65).
+- **Adversarial diff review:** **`APPROVE` (0 open findings)**.
+- **RDNA2 Silicon Re-Measure (§4.6, 2026-12-30, `girivs-ubuntu`, `atrium_gpu_amd_rdna2.ko` md5 `9d0b5dd02b45c2634734a1460a6fb3a6`, `atrium-gpu-native-executor` md5 `501f4b39e89903b8a9c1c145a62a82d0`, `atrium-bevy-bench` md5 `64a180c89730409e7b9e56c6f87c9189`, 58-entry AOT `compiles = 0`, `1920×1080`, `3×300`, `Readback::None` `read = 0`, quiet `loadavg 0.34`, `0` VM faults / `0` resets, `cleans 0 -> 13 (longest-ms 0)`):**
+
+  **Part A — Full 1080p Sweep (`--auto-batch on` default) vs. §4.5 Baseline:**
+
+  | Preset | §4.5 Frame (Ovh) | §6.5 Frame (p95 / p99, FPS) | Frame Delta | §6.5 GPU Sum (`sh/dp/sc/sw`) | §6.5 CPU/IPC Ovh (Delta) | Batches / Inst / Units |
+  |---|---:|---:|---:|---:|---:|---|
+  | `low` | 37.01 ms (6.03 ms) | **37.03 ms** (44.67 / 60.66, 28.3 fps) | +0.1% | 32.58 ms (`0.04/0.52/30.59/1.46`) | **4.45 ms (-26.2%)** | 33 / 90 / 44 |
+  | `med` | 63.48 ms (13.49 ms) | **62.59 ms** (89.88 / 100.98, 15.5 fps) | **-1.4%** | 52.51 ms (`0.40/0.95/49.73/1.44`) | **10.08 ms (-25.3%)** | 69 / 324 / 90 |
+  | `high` | 78.11 ms (21.38 ms) | **72.53 ms** (92.94 / 97.59, 13.6 fps) | **-7.1%** | 59.44 ms (`0.58/1.37/56.05/1.44`) | **13.09 ms (-38.8%)** | 101 / 666 / 170 |
+  | `extreme` | 93.66 ms (37.72 ms) | **74.16 ms** (88.61 / 93.53, 13.9 fps) | **-20.8%** | 58.31 ms (`0.90/2.17/53.79/1.44`) | **15.85 ms (-58.0%)** | 161 / 1,610 / 290 |
+
+  **Part B — Alternating Auto-Batch A/B (`off` vs. `on`) & 1080p Silicon Pixel Parity:**
+
+  | Preset | Arm (`3×300` alternating) | Frame Median (p95 / p99, FPS) | GPU Sum | CPU/IPC Ovh | Draw Units | 1080p PPM Parity (`off` vs. `on`) |
+  |---|---|---:|---:|---:|---:|---|
+  | `high` | `--auto-batch off` | **73.29 ms** (92.91 / 98.40, 13.6 fps) | 56.99 ms | 16.30 ms | 735 | reference |
+  | `high` | `--auto-batch on` | **72.36 ms** (92.49 / 96.73, 13.7 fps) | 59.28 ms | **13.09 ms** | **170 (4.3×)** | **`mean_max_ch=0.0004`**, `10/2,073,600` (`0.0005%`) `> 1 LSB` |
+  | `extreme` | `--auto-batch off` | **82.60 ms** (95.71 / 100.35, 12.5 fps) | 55.97 ms | 26.64 ms | 1,739 | reference |
+  | `extreme` | `--auto-batch on` | **74.35 ms** (88.25 / 92.69, 13.8 fps) | 58.28 ms | **16.07 ms** | **290 (6.0×)** | **`mean_max_ch=0.0004`**, `7/2,073,600` (`0.0003%`) `> 1 LSB` |
+
+  - **Takeaway:** GPU `DmaRepeatSeed` clear + PM4 dedup + `SubpassEncodeCache` alone cut `high` by `-4.82 ms` (`78.11 -> 73.29 ms`) and `extreme` by `-11.06 ms` (`93.66 -> 82.60 ms`); adding `bevy-atrium` 6.0× auto-instancing saved another `-8.25 ms` on `extreme` (`82.60 -> 74.35 ms`, `-20.8%` total frame time / **`-58.0%`** non-GPU overhead, `depth_prepass` `-26%`, visually indistinguishable `0.0003%–0.0005%` edge-pixel parity). Remaining frame time on RDNA2 `gfx1036` is now overwhelmingly GPU-bound (`58.31 / 74.16 ms = 78.6%` pure GPU on the 2-CU iGPU).
+
+### 6.6 Follow-Up Overhead Pass: Flat Light Clustering, Texture BO Recycle Pool & Combined Subpass IB (As-Built, 2026-12-30)
+
+Targeting the remaining `4.45–15.85 ms/frame` non-GPU overhead left after §6.5 without touching `atrium-gpu-amd/rdna2/`, wire opcodes, or AOT archives:
+
+1. **Zero-per-cell-allocation light clustering (`fresco-3d/src/lib.rs`, `ludus-render/src/scene.rs`, `ludus-render/src/native.rs`):** Replaced `3,456` per-cell heap `Vec<u8>` allocations and inner-loop `powf` calls in `fresco_3d::clusters` with a flat contiguous `clusters_flat()` buffer + hoisted frustum slopes/depths and `clusters_into_texels()` writing packed `36`-byte (`CLUSTER_TEXEL_ROW_BYTES`) RGBA8 cluster rows directly into `ludus-render`'s upload buffer (bit-exact parity verified by `clusters_into_texels_matches_clusters_on_crowded_96_light_scene`). Packed 48-byte light entries on the stack in `light_table()` and avoided double-copying single-mip `CreateTexture` payloads in `ludus-render/src/native.rs`.
+2. **Bounded transient texture BO recycle pool & zero-staging scatter (`atrium-gpu-native-executor/src/gpu_backend.rs`):** Added a bounded single-mip BO recycle pool (`recycled_tex_bos`, capped at `4` BOs, `<= 2 MiB` each, `<= 4 MiB` total; gated on `!self.device_lost` and cleared strictly before `sync`/`vm`/`gpu` in `Drop` and `reset_session`) eliminating per-frame `885 KiB` `BO_CREATE`/`VM_MAP`/`mmap`/`munmap`/`VM_UNMAP`/`BO_DESTROY` + GPU TLB flushes on the per-frame cluster cells texture. Single-chunk `create_texture` calls now scatter directly into mapped VRAM without a `packed_staging` heap buffer (with `Release` fences and pre-allocation `data.len()` / checked alignment validation).
+3. **Combined forward subpass IB with hardware EOP barriers (`atrium-rdna4-cmd/src/lib.rs`, `atrium-gpu-native-executor/src/gpu_backend.rs`):** Added `op::WAIT_REG_MEM` (`0x3c`) and `Blob::eop_flush_and_wait(scratch_va, seq)` (`RELEASE_MEM` `CACHE_FLUSH_AND_INV_TS_EVENT` + `EVENT_INDEX=5` + `GL2_INV|GL2_WB|GCR_SEQ|CACHE_POLICY=3` + `DATA_SEL=1`, `WAIT_REG_MEM` `EQUAL|MEM|ME`, `ACQUIRE_MEM` `acquire_all`, padded to `24` dwords for 8-dword IB alignment) using monotonic non-zero `eop_barrier_seq` on `ts_bo` slot `9`. Forward mode now submits `depth_prepass + scene_colour + show` in a single `submit_ib` + `sync.wait` round-trip (falling back cleanly to separate submits above `MAX_COMBINED_IB_DWORDS = 262_144` dwords), with vectorized 4-byte chunk copies in `submit_ib` and shared `encode_show_subpass`.
+- **Verification:** `atrium-rdna4-cmd` **109/109**, `atrium-gpu-native-executor` **20/20**, `fresco-3d` (including crowded 96-light clustering parity), `ludus-render --lib`, `bevy-atrium` **9/9**, `atrium-bevy-bench` **9/9**; all 3 host gates (`bevy-atrium-host-check.sh`, `ludus-visbuf-host-check.sh` 8/8, `native-quality-host-check.sh` 7/7); dual-arch FreeBSD cross-checks (`x86_64-unknown-freebsd`, `aarch64-unknown-freebsd`, `0` warnings); `licence-audit.py` **6 lockfiles, 623 crate versions, 0 failing**; adversarial diff review **`APPROVE` (0 open findings)**. Ready for RDNA2 silicon re-measure once the active `rdna2-vgq` thread completes.
 
 ---
 
