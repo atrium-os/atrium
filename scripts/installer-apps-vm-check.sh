@@ -20,7 +20,7 @@
 #   tabula, praeco, monstrator (with --example link-probe), tactus, arca/arcad, atrium-net, atrium-tessera/rs tools, peregrinus launch and libperegrinus.so; for the host: atrium-klp,
 #   HOST_OPIFEX and HOST_PACK (opifex, peregrinus-pack), HOST_SEED
 #   (fresco-compute's seed_kernels example); tessera_fs.ko
-#   (tessera-kmod-rust.sh), hospes_trap.ko (hospes-kmod.sh), KSIG_KO (its Rust
+#   (tessera-kmod-rust.sh), hospes_trap.ko (hospes-kmod.sh), atrium_bootfb.ko (bootfb-kmod.sh), KSIG_KO (its Rust
 #   part built with atrium-ksig/.cargo/config.toml's flags: an RUSTFLAGS in the
 #   environment, even an empty one, replaces them and the module does not link),
 #   LOADER_EFI (LOADER_TESSERA_SUPPORT=yes); FreeBSD's userland and kernel
@@ -32,12 +32,14 @@
 #
 # Nothing of the installed system comes from the guest that installs it. What
 # the check adds to the image, as its own payload file: a serial console and
-# ssh to look inside, a catalog with throwaway keys, and one line that makes
-# frescod draw to a picture: a software machine has no display.
+# ssh to look inside, and a catalog with throwaway keys. The installed system
+# draws on the machine's plain screen (`--framebuffer`), set up by the firmware
+# as on a PC; the pictures are taken from that screen, outside the guest. Needs
+# a vaahana with it, and firmware built by its scripts/build-uefi-x86.sh.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin installer-apps 67
+gate_begin installer-apps 72
 [ "${ARCH:-}" = amd64 ] || gate_abort "ARCH=amd64 only"
 : "${WINRAWSYS:?winrawsys.exe}" "${WINGUI:?the window program}"
 export VSSH_CONNECT_TIMEOUT="${VSSH_CONNECT_TIMEOUT:-30}"
@@ -51,13 +53,14 @@ RENDERER="$ROOT/frescod/target/$T/release/fresco-renderer"
 HOST_PACK="${HOST_PACK:-$ROOT/peregrinus/peregrinus-pack/target/release/peregrinus-pack}"
 KLP="${KLP:-$ROOT/atrium-klp/target/release/atrium-klp}"
 TRAP_KO="${HOSPES_TRAP_KO:-$ROOT/hospes/kmod/out/amd64-ATRIUM-NODEBUG/hospes_trap.ko}"
+SCREEN_KO="${BOOTFB_KO:-$ROOT/atrium-kmod/bootfb/out/amd64-ATRIUM-NODEBUG/atrium_bootfb.ko}"
 TESSERA_KO="${TESSERA_KO:-$ROOT/atrium-tessera/kmod/out/amd64-ATRIUM-NODEBUG/tessera_fs.ko}"
 : "${KSIG_KO:?atrium_ksig.ko}" "${LOADER_EFI:?loader_lua.efi with Tessera support}"
 PLIB="${PEREGRINUS_LIB_DIR:-$ROOT/peregrinus/peregrinus-runtime/target/$T/release}/libperegrinus.so"
 LAUNCH="$ROOT/peregrinus/peregrinus-launch/target/$T/release/launch"
 CB="$ROOT/conditor/target/$T/release"
 TB="$ROOT/atrium-tessera/rs/target/$T/release"
-for f in "$HOST_OPIFEX" "$HOST_PACK" "$HOST_SEED" "$RENDERER" "$KLP" "$TRAP_KO" "$TESSERA_KO" "$KSIG_KO" "$LOADER_EFI" "$PLIB" "$LAUNCH" \
+for f in "$HOST_OPIFEX" "$HOST_PACK" "$HOST_SEED" "$RENDERER" "$KLP" "$TRAP_KO" "$SCREEN_KO" "$TESSERA_KO" "$KSIG_KO" "$LOADER_EFI" "$PLIB" "$LAUNCH" \
          "$ROOT/forum-ctl/target/$T/release/forum-ctl" "$ROOT/lyra/target/$T/release/lyra-play" \
          "$ROOT/forum-shelf/target/$T/release/praeco-demo" "$ROOT/monstrator/target/$T/release/examples/link-probe" "$CB/conditord" "$CB/atrium-install-tui" "$TB/mkfs-tessera" "$TB/tessera-fsck" "$WINRAWSYS" "$WINGUI"; do
     [ -f "$f" ] || gate_abort "missing $f"
@@ -76,7 +79,7 @@ for n in one two three platform catalog boot; do
 done
 openssl pkey -in "$W/k/boot" -pubout -out "$W/k/boot.pub"
 mkdir -p "$W/ko"
-cp "$TRAP_KO" "$W/ko/hospes_trap.ko"
+cp "$TRAP_KO" "$W/ko/hospes_trap.ko"; cp "$SCREEN_KO" "$W/ko/atrium_bootfb.ko"
 sign() { KLP="$KLP" sh "$ROOT/scripts/sign-kmods.sh" --key "$W/k/boot" "$@" >> "$W/sign.log" 2>&1 || gate_abort "signing: $(tail -1 "$W/sign.log")"; }
 sign "$W/ko"
 TARGET=amd64 KLP="$KLP" sh "$ROOT/scripts/freebsd-base.sh" pack --key "$W/k/boot" --out "$W/freebsd.tar" \
@@ -108,7 +111,7 @@ openssl ec -in "$W/k/platform" -pubout -out "$W/trust/publishers/installer-gate.
 
 HOST_OPIFEX="$HOST_OPIFEX" HOST_SEED="$HOST_SEED" sh "$ROOT/scripts/fresco-renderer-image-bundle.sh" \
     amd64 "$RENDERER" "$W/k/platform" "$W/fr" > "$W/renderer.log" 2>&1 || gate_abort "the renderer's bundle: $(tail -1 "$W/renderer.log")"
-HOSPES_TRAP_KO="$W/ko/hospes_trap.ko" sh "$ROOT/scripts/build-live-installer.sh" --arch amd64 --stage-only \
+HOSPES_TRAP_KO="$W/ko/hospes_trap.ko" BOOTFB_KO="$W/ko/atrium_bootfb.ko" sh "$ROOT/scripts/build-live-installer.sh" --arch amd64 --stage-only \
     --stage-dir "$W/live" --loader "$LOADER_EFI" --trust-dir "$W/trust" --freebsd-base "$W/freebsd.tar" \
     --bundle "$W/fr/org.atrium.fresco.renderer" > "$W/image.log" 2>&1 \
     || gate_abort "the image builder: $(tail -2 "$W/image.log" | tr '\n' ' ')"
@@ -134,13 +137,12 @@ mv "$G/$(basename "$LOADER_EFI")" "$G/loader.efi"
 # The gate's own additions, in a payload file of their own.
 mkdir -p "$G/zz/etc/atrium/services.d"
 { cat "$ROOT/frescod/etc/services.d/40-atrium-frescod.toml"
-  printf '\n[[exec.env]]\nkey = "FRESCOD_HEADLESS_PNG"\nvalue = "/var/run/atrium/fresco-stats/screen"\n'
   # A software machine takes longer than a second from a key press to the app's answer to it.
   printf '\n[[exec.env]]\nkey = "FRESCOD_TOKEN_LIFE_MS"\nvalue = "15000"\n'; } > "$G/zz/etc/atrium/services.d/40-atrium-frescod.toml"
 tar -xOf "$PAY/base-os.tar" ./etc/atrium/jaild.policy.toml > "$W/image-policy.toml"
-# The picture and the longer life of a press are the gate's: an installed system's policy allows neither key.
-sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_HEADLESS_PNG",\n    "FRESCOD_TOKEN_LIFE_MS",/' "$W/image-policy.toml" > "$G/zz/etc/atrium/jaild.policy.toml"
-grep -q FRESCOD_HEADLESS_PNG "$G/zz/etc/atrium/jaild.policy.toml" || { echo "jaild.policy.toml: no place for the gate's key"; exit 1; }
+# The longer life of a press is the gate's: an installed system's policy does not allow the key.
+sed 's/^    "FRESCOD_FENESTRA_SOCK",$/&\n    "FRESCOD_TOKEN_LIFE_MS",/' "$W/image-policy.toml" > "$G/zz/etc/atrium/jaild.policy.toml"
+grep -q FRESCOD_TOKEN_LIFE_MS "$G/zz/etc/atrium/jaild.policy.toml" || { echo "jaild.policy.toml: no place for the gate's key"; exit 1; }
 cp -R "$S" "$G/zz/var/gate/site"
 mkdir -p "$G/zz/var/gate/web/gate.invalid"
 cp "$W/rt.insula" "$W/wg.insula" "$W/wr.insula" "$W/wm.insula" "$G/zz/var/gate/web/gate.invalid/"
@@ -166,7 +168,7 @@ sshd_enable="YES"
 atrium_opifexd_env="OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none OPIFEX_FETCH='/var/gate/opifex-fetch --dir /var/gate/web'"
 RC
 # Added to FreeBSD's own files, which are read back from the image.
-{ tar -xOf "$PAY/00-freebsd.tar" ./boot/loader.conf; printf 'boot_serial="YES"\nconsole="comconsole"\nautoboot_delay="1"\n'; } > "$G/zz/boot/loader.conf"
+{ tar -xOf "$PAY/00-freebsd.tar" ./boot/loader.conf; printf 'boot_serial="YES"\nboot_multicons="YES"\nconsole="comconsole"\nautoboot_delay="1"\n'; } > "$G/zz/boot/loader.conf"
 { tar -xOf "$PAY/00-freebsd.tar" ./etc/ssh/sshd_config; printf 'PermitRootLogin prohibit-password\n'; } > "$G/zz/etc/ssh/sshd_config"
 cp "$HOME/.ssh/fresco_bsd_ed25519.pub" "$G/zz/root/.ssh/authorized_keys"
 chmod 700 "$G/zz/root" "$G/zz/root/.ssh"
@@ -209,7 +211,7 @@ grep -q '^INSTALL_RC=0' "$W/install.log" || { got 'cat /mnt/ia/install.log /mnt/
 VAAHANA_EXTRA="--disk $DISK" vm down
 
 # ── 3. Start from that disk alone; nothing is loaded or started by hand ─────
-VAAHANA_EXTRA="--xhci --usb hid:kbd --usb hid:tablet --hda wav:$W/sound.wav" VAAHANA_DISK="$DISK" vm up
+VAAHANA_EXTRA="--xhci --usb hid:kbd --usb hid:tablet --hda wav:$W/sound.wav --framebuffer 1280x720 --framebuffer-dump $W/screen.ppm" VAAHANA_DISK="$DISK" vm up
 check "the installed system starts from its own disk" "tessera /boot/kernel/kernel 1" \
     "$(got 'echo $(mount -p | awk "\$2 == \"/\" {print \$3}") $(sysctl -n kern.bootfile) $(sysctl -n kern.kld.require_sig)')"
 got 'cat /etc/rc.conf /boot/loader.conf; kldstat; service -e; dmesg | tail -50; cat /var/log/atrium/*.log' > "$W/system.log"
@@ -237,23 +239,27 @@ for a in sys.argv[2:]:
         key({"-": "minus"}.get(c, "shift-" + c.lower() if len(c) == 1 and c.isupper() else c))
 PY
 }
-# shown FILE: the picture has text and fields in its middle.
+# shown FILE: the picture has text and fields in its middle, and a background:
+# the boot logo is on black.
 shown() { python3 -I - "$1" <<'PY'
 import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert("L"); w, h = im.size
 lo, hi = im.crop((w // 4, h // 5, 3 * w // 4, 4 * h // 5)).getextrema()
-print("yes" if hi - lo > 100 else "no")
+print("yes" if hi - lo > 100 and im.getpixel((w // 20, 9 * h // 10)) > 30 else "no")
 PY
 }
-picture() { "$V" 'cat /var/run/atrium/fresco-stats/screen.png' > "$1" 2>/dev/null; }
+# picture FILE: what the screen shows. The machine writes it once a second.
+picture() { sleep 2; python3 -I -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2], "PNG")' "$W/screen.ppm" "$1"; }
 # await SECONDS CONDITION: in the guest.
 await() { got "i=0; while [ \$i -lt $1 ] && ! { $2; }; do sleep 1; i=\$((i+1)); done; sleep 5"; }
 
 # The first start: the person's passcode. A software machine needs a while.
 FIRST='ps -ax -o uid= -o jid= -o command= | awk "\$1 == 50093 && \$2 > 0 && /atrium-oobe --first-boot/" | wc -l | tr -d " "'
-await 90 "[ \$($FIRST) = 1 ] && [ -s /var/run/atrium/fresco-stats/screen.png ]"
-picture "$W/passcode.png"
+await 90 "[ \$($FIRST) = 1 ]"
+for _ in 1 2 3 4 5 6 7 8; do picture "$W/passcode.png"; [ "$(shown "$W/passcode.png")" = yes ] && break; sleep 4; done
+check "the screen the firmware set up is drawn on through the signed driver, in the screen's own size" "1 1" \
+    "$(got 'kldstat -n atrium_bootfb.ko | grep -c atrium_bootfb') $(got 'cat /var/log/atrium/*frescod*.log' | grep -c '^frescod-bootfb: /dev/atrium-bootfb0 .* 1280x720 ')"
 check "the first start opens the passcode screen by itself, and no login screen before it" "1 0 yes" \
     "$(got "$FIRST") $(got 'pgrep -x vestibulum | wc -l' | tr -d ' ') $(shown "$W/passcode.png")"
 PASS=Marble-Lantern-42
@@ -412,6 +418,13 @@ settled() {
 }
 DESK="for p in forum-wm forum-bar forum-dock forum-shelf; do pgrep -x \$p; done"
 settled "$W/desk-before.png"
+# The text console is a program's screen too: it paints on the same memory.
+got 'echo; echo "GATE: a line for the console" > /dev/console; sysctl -n kern.msgbuf | tail -5 | grep GATE' > "$W/console.log"
+keys alt-f1; settled "$W/desk-console.png"
+check "a console message and the console's own Alt-F1 leave the desktop's picture alone" yes "$(same "$W/desk-before.png" "$W/desk-console.png")"
+check "what was typed so far reached no text login: each still waits for a name, and the screen in front has none" "8 0 1" \
+    "$(got 'ps -axo command' | grep -c '^/usr/libexec/getty Pc ttyv') $(got 'ps -axo command' | grep -Ec '^login( |$)') $(got 'cat /etc/ttys' | grep -Ec '^ttyv8[[:space:]].*[[:space:]]off([[:space:]]|$)')"
+check "a wrong or right passcode is in no log" 0 "$(got "cat /var/log/*log /var/log/atrium/* 2>/dev/null | grep -aEc 'Lantern'")"
 menu_app m3; painted "$W/crash-before.png"; settled "$W/crash-before.png"
 got "($DESK) > /var/gate/d1; jls jid name | grep winmenu > /var/gate/a1; for i in \$(cat /var/gate/d1); do kill -9 \$i; done; sleep 1"
 await 60 "[ \$($DESK | grep -vxF -f /var/gate/d1 | wc -l) = 4 ] && $FC app-menu 2>/dev/null | grep -q $M"
@@ -602,6 +615,10 @@ await 40 'pgrep -qx vestibulum'
 picture "$W/again.png"
 check "a login screen that crashes is opened again" "1 new" \
     "$(got 'pgrep -x vestibulum | wc -l; [ $(pgrep -x vestibulum) != $(cat /var/gate/v1) ] && echo new' | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+# Last, because it leaves the text console on the screen: the same count does see a login that is typed on.
+got 'vidcontrol -s 1 < /dev/ttyv0'; keys text:name ret; sleep 3
+check "with the console's own screen in front, the same keys do reach its login" "7 1" \
+    "$(got 'ps -axo command' | grep -c '^/usr/libexec/getty Pc ttyv') $(got 'ps -axo command' | grep -Ec '^login( |$)')"
 got 'cat /var/log/atrium/atrium-ostiarius.log /var/log/portcullisd.log' > "$W/end.log"
 VAAHANA_DISK=$DISK vm down
 gate_end

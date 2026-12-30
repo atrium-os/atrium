@@ -918,6 +918,8 @@ pub struct BaseParts {
     pub pf_rules: bool,
     /// `hospes_trap.ko`: Windows apps and Hospes start only while it is loaded.
     pub hospes_trap: bool,
+    /// `atrium_bootfb.ko`: the screen the firmware set up, where no graphics driver runs.
+    pub bootfb: bool,
 }
 
 /// Look at the unpacked base. A base with only some of the app platform's
@@ -943,6 +945,7 @@ fn base_parts(ops: &dyn SystemOps, root: &Path) -> Result<BaseParts, String> {
         login_screen,
         pf_rules: ops.path_exists(&root.join("usr/local/etc/atrium/pf.conf")),
         hospes_trap: ops.path_exists(&root.join("boot/kernel/hospes_trap.ko")),
+        bootfb: ops.path_exists(&root.join("boot/kernel/atrium_bootfb.ko")),
     })
 }
 
@@ -958,6 +961,9 @@ fn app_platform_modules(parts: BaseParts) -> Vec<&'static str> {
     }
     if parts.login_screen {
         m.push("hidraw");
+    }
+    if parts.bootfb {
+        m.push("atrium_bootfb");
     }
     m
 }
@@ -1045,6 +1051,11 @@ pub fn render_base_parts_rc(parts: BaseParts) -> String {
         }
         // The resolver atrium-net sets, and the keyboards and mice Tactus reads.
         out.push_str("local_unbound_enable=\"YES\"\nkld_list=\"${kld_list} hidraw\"\n");
+        // Tactus reads the mice; the console's own daemon would draw a second pointer.
+        out.push_str("moused_nondefault_enable=\"NO\"\n");
+    }
+    if parts.bootfb {
+        out.push_str("kld_list=\"${kld_list} atrium_bootfb\"\n");
     }
     out
 }
@@ -1795,6 +1806,11 @@ where
             // Memory limits of jails need the kernel's accounting, which only
             // the boot loader can turn on.
             loader_conf.push_str("kern.racct.enable=\"1\"\n");
+        }
+        if parts.bootfb {
+            // FreeBSD's virtio-gpu driver takes the firmware's screen away and
+            // gives Atrium none in its place.
+            loader_conf.push_str("hint.vtgpu.0.disabled=\"1\"\n");
         }
         ops.write_file_atomic(
             &loader_conf_path,
@@ -3496,6 +3512,7 @@ mod tests {
     fn a_base_with_the_login_screen_starts_it_at_boot() {
         let login: Vec<String> = LOGIN_SCREEN_SERVICES.iter().map(|(f, _)| format!("usr/local/etc/rc.d/{f}")).collect();
         let mut paths = PLATFORM_SCRIPTS.to_vec();
+        paths.push("boot/kernel/atrium_bootfb.ko");
         paths.extend(login.iter().map(String::as_str));
         let (r, ops) = install_with_base(&paths, None);
         r.unwrap();
@@ -3508,11 +3525,15 @@ mod tests {
             "atrium_tactus_console_enable=\"YES\"",
             "local_unbound_enable=\"YES\"",
             "kld_list=\"${kld_list} hidraw\"",
+            "kld_list=\"${kld_list} atrium_bootfb\"",
+            "moused_nondefault_enable=\"NO\"",
         ] {
             assert_eq!(rc.lines().filter(|l| *l == line).count(), 1, "{line}");
         }
+        let loader = ops.written_file("boot/loader.conf").unwrap();
+        assert!(loader.contains("hint.vtgpu.0.disabled=\"1\"\n") && !loader.contains("atrium_bootfb"));
         // Half of it, or without what starts it: refused before the disk boots.
-        for bad in [&paths[..paths.len() - 1], &paths[PLATFORM_SCRIPTS.len()..]] {
+        for bad in [&paths[..paths.len() - 1], &paths[PLATFORM_SCRIPTS.len() + 1..]] {
             let (r, ops) = install_with_base(bad, None);
             assert!(r.unwrap_err().message.contains("login screen"));
             assert!(!ops.touched_esp_or_nvram());
@@ -3539,12 +3560,12 @@ mod tests {
     #[test]
     fn a_base_that_wants_signed_modules_must_carry_the_signatures_apps_need() {
         let root = Path::new("/mock/stage/root-0");
-        let parts = BaseParts { devfs_rules: true, app_platform: true, pf_rules: true, hospes_trap: true, login_screen: false };
+        let parts = BaseParts { devfs_rules: true, app_platform: true, pf_rules: true, hospes_trap: true, login_screen: false, bootfb: true };
         let want = "kern.kld.require_sig=\"1\"\n";
-        let kos = ["nullfs", "pf", "hospes_trap"]; // unionfs built into the kernel
+        let kos = ["nullfs", "pf", "hospes_trap", "atrium_bootfb"]; // unionfs built into the kernel
         let bare = kos.iter().fold(MockSystemOps::new(), |o, m| o.with_existing_path(format!("boot/kernel/{m}.ko")));
         let e = check_module_signatures(&bare, root, parts, want).unwrap_err();
-        assert!(e.ends_with(": nullfs, pf, hospes_trap"), "{e}");
+        assert!(e.ends_with(": nullfs, pf, hospes_trap, atrium_bootfb"), "{e}");
         for off in ["", "kern.kld.require_sig=\"0\"\n"] {
             check_module_signatures(&bare, root, parts, off).unwrap();
         }
