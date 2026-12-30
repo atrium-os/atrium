@@ -261,12 +261,13 @@ impl<'m, D: Disk> Tessera<'m, D> {
             return Err(ends);
         }
         let mut name = file.content;
-        for _ in 0..DEEPEST_FILE {
+        for level in 0..DEEPEST_FILE {
             let index = self.manifest(&name)?;
             let slot = self.slot(index)?;
             let manifest = slot.manifest()?;
             match manifest.kind {
-                INLINE | SYMLINK => {
+                // Not one that is part of a file.
+                INLINE | SYMLINK if level == 0 => {
                     let all = slot.length;
                     let before = all.checked_sub(manifest.body.len()).ok_or(ends)?;
                     let from = usize::try_from(from).ok();
@@ -514,9 +515,20 @@ impl<D: Disk> Volume for Tessera<'_, D> {
         if at == [0; 32] {
             return Err(Wrong::Nothing);
         }
+        // Which kinds may be here: any one at the top.
+        let mut below = None;
         for _ in 0..DEEPEST {
             let index = self.manifest(&at)?;
-            match way(self.slot(index)?, name, hash)? {
+            let slot = self.slot(index)?;
+            let kind = slot.manifest()?.kind;
+            if below.is_some_and(|below| kind != below) {
+                return Err(slot.odd());
+            }
+            // Below one of two levels are flat ones, and in a tree is
+            // nothing but nodes of it.
+            let is_tree = kind == DIRECTORY_BTREE;
+            below = Some(if is_tree { DIRECTORY_BTREE } else { DIRECTORY });
+            match way(slot, name, hash)? {
                 Way::Down(next) => at = next,
                 Way::Is(inode) => return self.inode(inode),
                 Way::Nothing => return Err(Wrong::Nothing),
@@ -605,7 +617,10 @@ impl<D: Disk> Tessera<'_, D> {
         let mut at = directory.content;
         // The last hash that this way can have.
         let mut last = u64::MAX;
-        for _ in 0..DEEPEST {
+        for level in 0..=DEEPEST {
+            if level == DEEPEST {
+                return Err(damaged("a directory is too deep", directory.number));
+            }
             let index = self.manifest(&at)?;
             let slot = self.slot(index)?;
             let odd = slot.odd();

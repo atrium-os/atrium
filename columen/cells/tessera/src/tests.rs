@@ -72,7 +72,7 @@ fn tool() -> &'static Path {
     TOOL.get_or_init(|| {
         // Beside this test's own program, where cargo builds.
         let here = std::env::current_exe().unwrap();
-        let out = here.with_extension(format!("volume-{}", std::process::id()));
+        let out = here.with_extension("volume");
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/volume/build.sh");
         let done = Command::new("sh").arg(script).arg(&out).status();
         assert!(done.unwrap().success());
@@ -183,15 +183,6 @@ impl Plan {
         stdin.write_all(self.text.as_bytes()).unwrap();
         drop(stdin);
         assert!(child.wait().unwrap().success());
-        // Atrium's checker, where somebody has built it.
-        if let Some(checker) = std::env::var_os("TESSERA_FSCK") {
-            let out = Command::new(checker).arg(self.path()).output().unwrap();
-            let said = String::from_utf8(out.stdout).unwrap();
-            // How many links an inode has is not said by the plan.
-            let bad = |line: &&str| line.starts_with("    - ") && !line.contains("nlink");
-            assert_eq!(said.lines().find(bad), None);
-            assert!(said.contains("result:"), "{said}");
-        }
         std::fs::read(self.path()).unwrap()
     }
 
@@ -490,6 +481,15 @@ fn same(all: &Tree, wanted: &Tree) {
 /// Hold a plan against both readers.
 fn agrees(plan: &Plan, wanted: &Tree, hash: &str, random: &mut Random) -> Vec<u8> {
     let volume = plan.make(hash);
+    // Atrium's checker, where somebody has built it.
+    if let Some(checker) = std::env::var_os("TESSERA_FSCK") {
+        let out = Command::new(checker).arg(plan.path()).output().unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        // How many links an inode has is not said by the plan.
+        let bad = |line: &&str| line.starts_with("    - ") && !line.contains("nlink");
+        assert_eq!(said.lines().find(bad), None);
+        assert!(said.contains("result:"), "{said}");
+    }
     let mut loaders = plan.dump();
     // The loader follows no links and gives noughts for one.
     for (path, is) in &mut loaders {
@@ -858,4 +858,666 @@ fn a_changed_disk_gives_what_is_right_or_an_error() {
             });
         }
     });
+}
+
+fn manifest(kind: u8, count: u32, body: &[u8]) -> Vec<u8> {
+    let mut all = vec![0; 32];
+    all[..4].copy_from_slice(b"TMFT");
+    all[4] = 1;
+    all[6] = kind;
+    all[24..28].copy_from_slice(&count.to_le_bytes());
+    all.extend(body);
+    all
+}
+
+fn chunk(name: [u8; 32], begin: u64, size: u32, flags: u32) -> Vec<u8> {
+    let mut all = name.to_vec();
+    all.extend(begin.to_le_bytes());
+    all.extend(size.to_le_bytes());
+    all.extend(flags.to_le_bytes());
+    all
+}
+
+fn entry(inode: u64, name: &[u8]) -> Vec<u8> {
+    let mut all = inode.to_le_bytes().to_vec();
+    all.extend((name.len() as u16).to_le_bytes());
+    all.extend(name);
+    all
+}
+
+fn hashed(hash: u64, inode: u64, name: &[u8]) -> Vec<u8> {
+    [&hash.to_le_bytes()[..], &entry(inode, name)].concat()
+}
+
+/// A node of a directory that is a tree.
+fn node(leaf: bool, count: u32, entries: &[Vec<u8>]) -> Vec<u8> {
+    let head = [u8::from(leaf), 0, 0, 0, 0, 0, 0, 0];
+    manifest(9, count, &[&head[..], &entries.concat()].concat())
+}
+
+fn under(last: u64, name: [u8; 32]) -> Vec<u8> {
+    [&last.to_le_bytes()[..], &name].concat()
+}
+
+/// A volume whose root has these inodes by their number, and it opened.
+struct Made {
+    disk: Rubble,
+    memory: Memory,
+}
+
+impl Made {
+    fn new(plan: &mut Plan, inodes: &[u32], pieces: u32) -> Made {
+        let names = inodes.iter().map(|n| (n.to_string().into_bytes(), *n));
+        plan.directory(2, "flat", &names.collect::<Vec<_>>());
+        plan.pack(pieces);
+        let disk = Rubble::new(plan.make("blake3"));
+        let memory = Memory::new();
+        Made { disk, memory }
+    }
+
+    fn open(&mut self) -> (Store<'_>, Rubble) {
+        (self.memory.open(self.disk.clone()), self.disk.clone())
+    }
+
+    /// The first block for which this holds.
+    fn block(&self, is: impl Fn(&[u8]) -> bool) -> usize {
+        self.disk.bytes.borrow().chunks(BLOCK).position(is).unwrap()
+    }
+
+    /// Change a block and have its checksum right.
+    fn change(&self, number: usize, how: impl FnOnce(&mut [u8])) {
+        let mut bytes = self.disk.bytes.borrow_mut();
+        let block = &mut bytes[number * BLOCK..][..BLOCK];
+        how(block);
+        mend(block);
+    }
+
+    /// What is wrong with the volume as a whole.
+    fn wrong(&mut self) -> Option<&'static str> {
+        let (mut store, disk) = self.open();
+        what(call(&mut store, Volume::root, &disk))
+    }
+}
+
+/// What is damaged, or nothing if all is well.
+fn what<T>(result: Result<T, Wrong>) -> Option<&'static str> {
+    match result {
+        Ok(_) => None,
+        Err(Wrong::Damaged(damage)) => Some(damage.what),
+        Err(wrong) => panic!("{wrong:?}"),
+    }
+}
+
+fn find(store: &mut Store<'_>, disk: &Rubble, inode: u32) -> Node {
+    let root = call(store, Volume::root, disk).unwrap();
+    let name = inode.to_string().into_bytes();
+    call(store, |store| store.child(&root, &name), disk).unwrap()
+}
+
+#[test]
+fn files_that_no_writer_makes() {
+    const FILE: u32 = 0o100_644;
+    let mut plan = Plan::new();
+    let ten = plan.blob(b"0123456789");
+    let hole = |begin, size| chunk([0; 32], begin, size, 4);
+    let list = |count, chunks: &[Vec<u8>]| manifest(2, count, &chunks.concat());
+    let odd = Some("a manifest");
+    let ends = Some("a file is shorter than its inode says");
+    let mut cases = vec![
+        // The inode decides how long a file is.
+        (3, manifest(1, 0, b"abcdef"), Ok(b"abc".to_vec())),
+        (7, manifest(1, 0, b"abcdef"), Err(ends)),
+        (1, manifest(1, 0, b""), Err(ends)),
+        (4, list(1, &[chunk(ten, 0, 10, 0)]), Ok(b"0123".to_vec())),
+        // A chunk's record may say less than its blob, but not more.
+        (4, list(1, &[chunk(ten, 0, 4, 0)]), Ok(b"0123".to_vec())),
+        (
+            10,
+            list(1, &[chunk(ten, 0, 11, 0)]),
+            Err(Some("a chunk is too short")),
+        ),
+        (11, list(1, &[chunk(ten, 0, 10, 0)]), Err(ends)),
+        (1, list(1, &[chunk(ten, 0, 0, 0)]), Err(ends)),
+        (1, list(0, &[]), Err(ends)),
+        // A beginning that nobody has, and a gap.
+        (12, list(1, &[chunk(ten, 2, 10, 0)]), Err(ends)),
+        (13, list(2, &[chunk(ten, 0, 10, 0), hole(12, 3)]), Err(ends)),
+        (
+            12,
+            list(2, &[chunk(ten, 0, 10, 0), hole(10, 2)]),
+            Ok(b"0123456789\0\0".to_vec()),
+        ),
+        // More than there is.
+        (1, list(2, &[chunk(ten, 0, 10, 0)]), Err(odd)),
+        (1, list(u32::MAX, &[chunk(ten, 0, 10, 0)]), Err(odd)),
+        (1, list(1, &[]), Err(odd)),
+        (
+            1,
+            list(1, &[chunk([7; 32], 0, 10, 0)]),
+            Err(Some("a blob is gone")),
+        ),
+        // Nothing that a file could be made of.
+        (1, manifest(4, 0, b""), Err(odd)),
+        (1, manifest(6, 0, b"something"), Err(odd)),
+        (1, manifest(200, 1, b"something"), Err(odd)),
+        (1, b"0123456789".to_vec(), Err(odd)),
+        (1, vec![], Err(odd)),
+        (1, node(true, 0, &[]), Err(odd)),
+    ];
+    // So many levels, and one more.
+    let mut name = plan.blob(&list(1, &[chunk(ten, 0, 10, 0)]));
+    for levels in 2..8 {
+        let made = manifest(3, 1, &chunk(name, 0, 0, 0)[..40]);
+        name = plan.blob(&made);
+        let deep = Err(Some("a file is too deep"));
+        let is = if levels > 6 {
+            deep
+        } else {
+            Ok(b"0123456789".to_vec())
+        };
+        cases.push((10, made, is));
+    }
+    // A file in its manifest that is a part of one.
+    let part = plan.blob(&manifest(1, 0, b"0123456789"));
+    cases.push((10, manifest(3, 1, &chunk(part, 0, 0, 0)[..40]), Err(odd)));
+    let mut inodes = Vec::new();
+    for (size, bytes, _) in &cases {
+        inodes.push(plan.next());
+        plan.raw(*inodes.last().unwrap(), FILE, *size, bytes);
+    }
+    let mut made = Made::new(&mut plan, &inodes, 1);
+    let (mut store, disk) = made.open();
+    for ((_, bytes, is), inode) in cases.iter().zip(&inodes) {
+        let node = find(&mut store, &disk, *inode);
+        // Twice: what was refused isn't kept.
+        for _ in 0..2 {
+            let has = whole(&mut store, &disk, &node);
+            let has = has.map_err(|wrong| what(Err::<(), _>(wrong)));
+            assert_eq!(has, *is, "{bytes:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hole_as_long_as_a_number_can_be() {
+    let mut plan = Plan::new();
+    let holes = chunk([0; 32], 0, u32::MAX, 4);
+    let far = chunk([0; 32], u64::MAX - 5, 9, 4);
+    let inode = plan.next();
+    let body = [holes, far].concat();
+    plan.raw(inode, 0o100_644, u64::MAX, &manifest(2, 2, &body));
+    let mut made = Made::new(&mut plan, &[inode], 1);
+    let (mut store, disk) = made.open();
+    let node = find(&mut store, &disk, inode);
+    let mut at = |from| {
+        call(
+            &mut store,
+            |store| match store.read(&node, from)? {
+                Run::Noughts(count) => Ok(count),
+                Run::Bytes(bytes) => panic!("{bytes:?}"),
+            },
+            &disk,
+        )
+    };
+    assert_eq!(at(0), Ok(u64::from(u32::MAX)));
+    assert_eq!(at(u64::from(u32::MAX) - 1), Ok(1));
+    assert!(what(at(u64::from(u32::MAX))).is_some());
+    assert_eq!(at(u64::MAX - 1), Ok(5));
+}
+
+#[test]
+fn directories_that_no_writer_makes() {
+    const DIRECTORY: u32 = 0o040_755;
+    let mut plan = Plan::new();
+    let it = plan.file(0o644, "inline 0 0", b"it");
+    let other = plan.file(0o644, "inline 0 0", b"other");
+    let (one, two) = (u64::from(it), u64::from(other));
+    let hash = |name: &[u8]| {
+        let hash = columen_sha256::Sha256::of(name);
+        u64::from_be_bytes(*hash.first_chunk().unwrap())
+    };
+    let flat = |entries: &[Vec<u8>]| manifest(4, entries.len() as u32, &entries.concat());
+    let odd = Some("a manifest");
+    let order = Some("a directory out of order");
+    let gone = Some("a name of an inode that is gone");
+    // By their hashes: which of two names comes first.
+    let mut two_names = [&b"x"[..], b"y"];
+    two_names.sort_by_key(|name| hash(name));
+    let [low, high] = two_names;
+    let leaf = |names: &[&[u8]]| {
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| hashed(hash(name), one, name))
+            .collect();
+        node(true, names.len() as u32, &entries)
+    };
+    let low_leaf = plan.blob(&leaf(&[low]));
+    let high_leaf = plan.blob(&leaf(&[high]));
+    let inner = |kids: &[(u64, [u8; 32])]| {
+        let kids: Vec<_> = kids
+            .iter()
+            .map(|(last, name)| under(*last, *name))
+            .collect();
+        node(false, kids.len() as u32, &kids)
+    };
+    let n = |names: &[&[u8]]| -> Vec<Vec<u8>> { names.iter().map(|n| n.to_vec()).collect() };
+    let same = |name: &[u8], inode| hashed(hash(name), inode, name);
+    let a_leaf = Some(u64::from(it));
+    // What it is; what a list has, and what is wrong at its end; which
+    // inode each name of `low` and `high` is, or what is wrong with it.
+    type Is = Result<Option<u64>, Option<&'static str>>;
+    type Case = (Vec<u8>, Vec<Vec<u8>>, Option<&'static str>, [Is; 2]);
+    let cases: Vec<Case> = vec![
+        // A name twice: the first is it.
+        (
+            flat(&[entry(one, low), entry(two, low)]),
+            n(&[low, low]),
+            None,
+            [Ok(Some(one)), Ok(None)],
+        ),
+        // The last one is cut off.
+        (
+            manifest(
+                4,
+                2,
+                &[entry(one, low), entry(one, high)[..10].to_vec()].concat(),
+            ),
+            n(&[low]),
+            odd,
+            [Ok(Some(one)), Err(odd)],
+        ),
+        (
+            manifest(4, 1, &[1, 2, 3]),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+        // Inodes that are not there, and that can't be.
+        (
+            flat(&[entry(999, low), entry(1 << 32 | one, high)]),
+            n(&[low, high]),
+            None,
+            [Err(gone), Err(Some("an inode"))],
+        ),
+        // Not a directory at all.
+        (
+            manifest(1, 0, b"some bytes"),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+        // One of two levels in which one of the lower isn't flat.
+        (
+            manifest(
+                8,
+                2,
+                &[
+                    under(0, plan.blob(&flat(&[entry(one, low)]))),
+                    under(hash(high), low_leaf),
+                ]
+                .concat(),
+            ),
+            n(&[low]),
+            odd,
+            [Ok(Some(one)), Err(odd)],
+        ),
+        (
+            manifest(8, u32::MAX, &under(0, low_leaf)),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+        // Trees of names. Backwards in a leaf:
+        (
+            leaf(&[high, low]),
+            n(&[high]),
+            order,
+            [Ok(a_leaf), Ok(a_leaf)],
+        ),
+        // twice, of which a list can stop after the first:
+        (
+            node(true, 2, &[same(low, one), same(low, two)]),
+            n(&[low, low]),
+            None,
+            [Ok(Some(one)), Ok(None)],
+        ),
+        // children backwards, the second of which nobody can get to:
+        (
+            inner(&[(u64::MAX, high_leaf), (hash(low), low_leaf)]),
+            n(&[high]),
+            None,
+            [Ok(None), Ok(a_leaf)],
+        ),
+        // the last child ends early:
+        (
+            inner(&[(hash(low), low_leaf)]),
+            n(&[low]),
+            None,
+            [Ok(a_leaf), Ok(None)],
+        ),
+        // fewer than it says, none, and no end of them:
+        (
+            node(true, 3, &[same(low, one)]),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+        (node(false, 0, &[]), n(&[]), odd, [Err(odd), Err(odd)]),
+        (
+            node(false, u32::MAX, &[]),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+        // and one that has a file below it.
+        (
+            inner(&[(u64::MAX, plan.blob(&manifest(1, 0, b"x")))]),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+    ];
+    let mut inodes = vec![it, other];
+    for (bytes, ..) in &cases {
+        inodes.push(plan.next());
+        plan.raw(*inodes.last().unwrap(), DIRECTORY, 0, bytes);
+    }
+    // One that is too deep for a name, and for a list.
+    let mut deep = low_leaf;
+    for _ in 0..8 {
+        deep = plan.blob(&inner(&[(u64::MAX, deep)]));
+    }
+    let last = plan.next();
+    inodes.push(last);
+    plan.raw(last, DIRECTORY, 0, &inner(&[(u64::MAX, deep)]));
+
+    let mut made = Made::new(&mut plan, &inodes, 1);
+    let (mut store, disk) = made.open();
+    let numbers = [one, two].map(|inode| find(&mut store, &disk, inode as u32));
+    for (number, ((bytes, listed, wrong, is), inode)) in cases.iter().zip(&inodes[2..]).enumerate()
+    {
+        let node = find(&mut store, &disk, *inode);
+        for most in [1, 2, 50] {
+            let mut all = Vec::new();
+            let mut at = BEGINNING;
+            let mut ends = None;
+            for call_number in 0.. {
+                assert!(call_number < 20, "case {number} has no end");
+                if at == END {
+                    break;
+                }
+                let mut left = most;
+                let each = |name: &[u8]| {
+                    let more = left > 0;
+                    if more {
+                        left -= 1;
+                        all.push(name.to_vec());
+                    }
+                    more
+                };
+                let result = call(&mut store, |store| store.list(&node, &mut at, each), &disk);
+                if result.is_err() {
+                    ends = what(result);
+                    break;
+                }
+            }
+            assert_eq!((&all, ends), (listed, *wrong), "case {number} {most}");
+        }
+        for (name, is) in [low, high].into_iter().zip(is) {
+            let has = call(&mut store, |store| store.child(&node, name), &disk);
+            let has = match has {
+                Ok(child) => {
+                    let which = numbers
+                        .iter()
+                        .position(|n| store.facts(n) == store.facts(&child));
+                    Ok(Some([one, two][which.unwrap()]))
+                }
+                Err(Wrong::Nothing) => Ok(None),
+                Err(wrong) => Err(what(Err::<(), _>(wrong))),
+            };
+            assert_eq!(has, *is, "case {number} {bytes:?}");
+        }
+    }
+    let node = find(&mut store, &disk, last);
+    let deep = Some("a directory is too deep");
+    assert_eq!(
+        what(call(&mut store, |store| store.child(&node, low), &disk)),
+        deep
+    );
+    assert_eq!(what(names(&mut store, &disk, &node, 9)), deep);
+}
+
+#[test]
+fn trees_that_go_in_circles_end() {
+    let is_inner = |kind: u8| {
+        move |block: &[u8]| block.starts_with(b"TBTR") && block[6] == 1 && block[7] == kind
+    };
+    let mut plan = Plan::new();
+    let inodes: Vec<_> = (0..150)
+        .map(|n| {
+            let inode = plan.file(0o644, "inline 0 0", &[n as u8, 3]);
+            plan.pack(1);
+            inode
+        })
+        .collect();
+    let mut made = Made::new(&mut plan, &inodes, 1);
+    assert_eq!(made.wrong(), None);
+    let good = made.disk.bytes.borrow().clone();
+    for (kind, key, name) in [(0, 4, "a table of inodes"), (1, 16, "a table of packs")] {
+        // The newest of them is the root, and is the last on the disk.
+        let blocks = good.chunks(BLOCK).enumerate();
+        let roots: Vec<_> = blocks.filter(|(_, block)| is_inner(kind)(block)).collect();
+        assert!(!roots.is_empty());
+        for (number, block) in roots {
+            let count = u32::from_le_bytes(block[8..12].try_into().unwrap()) as usize;
+            made.change(number, |block| {
+                for child in 0..count {
+                    let at = 64 + child * (key + 8) + key;
+                    block[at..at + 8].copy_from_slice(&(number as u64).to_le_bytes());
+                }
+            });
+        }
+        let (mut store, disk) = made.open();
+        let root = call(&mut store, Volume::root, &disk);
+        let result = root.and_then(|root| names(&mut store, &disk, &root, 5));
+        assert_eq!(what(result), Some(name));
+        made.disk.bytes.borrow_mut().copy_from_slice(&good);
+    }
+}
+
+#[test]
+fn a_pack_lies_where_it_may() {
+    let mut plan = Plan::new();
+    let bytes = Random(9).bytes(3_000_000);
+    let inode = plan.file(0o644, "list 4096 0", &bytes);
+    let mut made = Made::new(&mut plan, &[inode], 600);
+    let good = made.disk.bytes.borrow().clone();
+    let last = good.len() / BLOCK;
+    let head = |block: &[u8]| block.starts_with(b"TPELEVP1") && block[16..24] != [0; 8];
+    let head = made.block(head);
+    let end = |block: &[u8]| block.starts_with(b"TPELEVP1") && block[24..32] == [0; 8];
+    let end = made.block(end);
+    let word = |block: &mut [u8], at: usize, is: u64| {
+        block[at..at + 8].copy_from_slice(&is.to_le_bytes());
+    };
+    let mut try_it = |number: usize, at: usize, is: u64| {
+        made.change(number, |block| word(block, at, is));
+        let (mut store, disk) = made.open();
+        let (all, wrong) = look(&mut store, &disk, 9);
+        // Whatever is wrong, no other bytes.
+        for is in all.values().filter(|is| is.kind == Kind::File) {
+            assert!(is.bytes == bytes);
+        }
+        made.disk.bytes.borrow_mut().copy_from_slice(&good);
+        let mut wrong = wrong.into_values();
+        what(wrong.next().map_or(Ok(()), Err))
+    };
+    let list = Some("a list of a pack's pieces");
+    assert_eq!(
+        try_it(
+            head,
+            24,
+            u64::from_le_bytes(good[head * BLOCK + 24..][..8].try_into().unwrap())
+        ),
+        None
+    );
+    // The next list: none, beyond the end, and itself, which has other
+    // pieces than those that belong there.
+    assert_eq!(try_it(head, 24, 0), list);
+    let other = Some("a blob is not what its name says");
+    assert_eq!(try_it(head, 24, head as u64), other);
+    assert_eq!(try_it(head, 24, last as u64), list);
+    assert_eq!(try_it(head, 24, u64::MAX), list);
+    // The first piece: beyond the end, no length, more than numbers have.
+    assert_eq!(try_it(head, 32, last as u64), list);
+    assert_eq!(try_it(head, 32, u64::MAX), list);
+    assert_eq!(try_it(head, 40, 0), list);
+    assert_eq!(try_it(head, 32 + 16 + 8, u64::MAX), list);
+    // Not what a pack begins with.
+    assert_eq!(try_it(head, 32, 0), Some("a pack's head"));
+    // How many pieces a list has.
+    let version = |count: u64| count << 32 | 1;
+    assert_eq!(try_it(head, 8, version(0)), list);
+    assert_eq!(try_it(head, 8, version(254)), list);
+    assert_eq!(try_it(end, 8, version(1)), list);
+}
+
+#[test]
+fn a_damaged_pack_does_not_hide_another() {
+    for index in ["", "good", "stale"] {
+        let mut plan = Plan::new();
+        let one = plan.file(0o644, "inline 0 0", b"one");
+        plan.pack(1);
+        let two = plan.file(0o644, "inline 0 0", b"two");
+        plan.pack(1);
+        plan.directory(2, "flat", &[(b"1".to_vec(), one), (b"2".to_vec(), two)]);
+        plan.pack(1);
+        if !index.is_empty() {
+            plan.index(index);
+        }
+        let made = Made {
+            disk: Rubble::new(plan.make("sha256")),
+            memory: Memory::new(),
+        };
+        let good = made.disk.bytes.borrow().clone();
+        let is_pack = |(_, block): &(usize, &[u8])| block.starts_with(b"TPACK\0");
+        let packs = good.chunks(BLOCK).enumerate().filter(is_pack);
+        let packs: Vec<_> = packs.map(|(number, _)| number).collect();
+        // The first is from when the volume was made.
+        assert_eq!(packs.len(), 4);
+        let mut memory = made.memory;
+        for (pack, hurt) in packs[1..].iter().zip([Some(&b"1"[..]), Some(b"2"), None]) {
+            // That it has a great many blobs.
+            let at = pack * BLOCK;
+            let mut bytes = good.clone();
+            bytes[at + 48..at + 52].fill(0xff);
+            mend(&mut bytes[at..at + BLOCK]);
+            let disk = Rubble::new(bytes);
+            let mut store = memory.open(disk.clone());
+            let (all, wrong) = look(&mut store, &disk, 9);
+            let Some(hurt) = hurt else {
+                assert_eq!(wrong.len(), 1);
+                assert_eq!(what(Err::<(), _>(wrong[&b""[..]])), Some("a pack's head"));
+                continue;
+            };
+            assert_eq!(wrong.keys().collect::<Vec<_>>(), [hurt]);
+            assert_eq!(what(Err::<(), _>(wrong[hurt])), Some("a pack's head"));
+            assert_eq!(all.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn the_newer_superblock_that_is_whole_counts() {
+    let mut plan = Plan::new();
+    let inode = plan.file(0o644, "inline 0 0", b"it");
+    let mut made = Made::new(&mut plan, &[inode], 1);
+    let good = made.disk.bytes.borrow().clone();
+    let generation = |n: usize| u64::from_le_bytes(good[n * BLOCK + 24..][..8].try_into().unwrap());
+    let newer = usize::from(generation(1) > generation(0));
+    let older = 1 - newer;
+    let count = |made: &mut Made| {
+        let (mut store, disk) = made.open();
+        look(&mut store, &disk, 9).0.len()
+    };
+    assert_eq!(count(&mut made), 2);
+    // The one before has an empty root; and what has a wrong checksum
+    // doesn't count, however new it says that it is.
+    made.disk.bytes.borrow_mut()[newer * BLOCK + 300] ^= 1;
+    assert_eq!(count(&mut made), 1);
+    made.disk.bytes.borrow_mut()[older * BLOCK + 300] ^= 1;
+    assert_eq!(made.wrong(), Some("no Tessera volume"));
+    made.disk.bytes.borrow_mut().copy_from_slice(&good);
+
+    let last = (good.len() / BLOCK) as u64;
+    let other = Some("a volume that is sealed or of another make");
+    let bad = Some("a superblock");
+    for (at, is, wrong) in [
+        // Which make of it, and what one has to know to read it.
+        (8, 2, other),
+        (20, 1 | 2, other),
+        (20, 1 << 31 | 1, other),
+        (56, 512, other),
+        // Names by one hash with the mark of another.
+        (20, 0, bad),
+        (2332, 0, bad),
+        (2332, 2, bad),
+        // As long as the disk, and longer.
+        (48, last as u32, None),
+        (48, last as u32 + 1, bad),
+        (52, 1, bad),
+        // A table that is beyond the disk.
+        (84, 1, Some("a place beyond the disk")),
+        (80, 0, Some("a table of inodes")),
+    ] {
+        made.change(newer, |block| {
+            block[at..at + 4].copy_from_slice(&u32::to_le_bytes(is));
+        });
+        assert_eq!(made.wrong(), wrong, "{at} {is}");
+        made.disk.bytes.borrow_mut().copy_from_slice(&good);
+    }
+}
+
+#[test]
+fn a_call_costs_what_it_may_and_no_more() {
+    let mut plan = Plan::new();
+    let bytes = Random(4).bytes(700_000);
+    let file = plan.file(0o644, "list 262144 0", &bytes);
+    let mut made = Made::new(&mut plan, &[file], 1);
+    let (mut store, disk) = made.open();
+    let node = find(&mut store, &disk, file);
+    for reads in 0..200 {
+        for (reads, time) in [(reads, u64::MAX), (1000, u64::from(reads))] {
+            let mut store = made.memory.open(disk.clone());
+            let before = disk.reads.get();
+            let until = before.saturating_add(time);
+            store.begins(Allowed { reads, until });
+            let result = store.read(&node, 300_000).map(|run| match run {
+                Run::Bytes(is) => bytes[300_000..].starts_with(is),
+                Run::Noughts(_) => false,
+            });
+            let used = disk.reads.get() - before;
+            assert_eq!(used, u64::from(store.reads()));
+            assert!(used <= u64::from(reads).min(time));
+            match result {
+                Err(wrong) => assert_eq!(wrong, Wrong::TooMuch),
+                Ok(right) => {
+                    assert!(right && used > 5);
+                    if time == u64::MAX {
+                        continue;
+                    }
+                    // What it had is good for the next: no read more.
+                    let before = disk.reads.get();
+                    let from = 300_001;
+                    assert_eq!(
+                        some(&mut store, &disk, &node, from).unwrap()[..9],
+                        bytes[from as usize..][..9]
+                    );
+                    assert_eq!(disk.reads.get(), before);
+                    return;
+                }
+            }
+        }
+    }
+    panic!("it was never enough");
 }

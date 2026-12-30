@@ -55,8 +55,9 @@
 	} while (0)
 
 static int fd;
-/* The metadata reserve: what is next, its end, and what was given back. */
-static uint64_t next_node, end_node;
+/* The metadata reserve: what is next, its end, and what was given back of
+ * what isn't from before, which the older superblock still has. */
+static uint64_t first_node, next_node, end_node;
 static uint64_t *given_back;
 static size_t n_given_back, room_given_back;
 
@@ -91,6 +92,8 @@ node_free(void *c, uint64_t s, uint64_t n)
 {
 	(void)c;
 	for (; n > 0; n--, s++) {
+		if (s < first_node)
+			continue;
 		if (n_given_back == room_given_back) {
 			room_given_back = room_given_back * 2 + 64;
 			given_back = realloc(given_back,
@@ -530,7 +533,7 @@ make(const char *mib, const char *name)
 
 	tessera_volume_t *v = NULL;
 	NEED(tessera_volume_open(&io, &v) == 0);
-	next_node = tessera_volume_meta_reserve_bump(v);
+	first_node = next_node = tessera_volume_meta_reserve_bump(v);
 	end_node = tessera_volume_meta_reserve_start(v) +
 	    tessera_volume_meta_reserve_length(v);
 	inode_root = tessera_volume_inode_root(v);
@@ -589,7 +592,12 @@ make(const char *mib, const char *name)
 	r.meta_reserve_bump = next_node;
 	r.next_inode_no = 1000000;
 	r.blob_index_root = index_root;
+	/* This writes both superblocks, for repairs. The kernel module writes
+	 * one, and so the other stays as it was. */
+	uint8_t older[SEC];
+	NEED(get(NULL, 1, older) == 0);
 	NEED(tessera_volume_commit_roots(v, &r) == 0);
+	NEED(put(NULL, 1, older) == 0);
 	NEED(fsync(fd) == 0);
 	return 0;
 }
