@@ -1256,36 +1256,50 @@ mod test {
             }
         }
 
-        /// The storm that nobody answered ran out at the IOMMU, whose
-        /// log says each interrupt it refused, and that is told to
-        /// nobody: the kernel has had enough of it soon (kernel spec
-        /// §7.5), lets the unit interrupt no more and says to whoever
-        /// hears a group that something may be missing. The question
-        /// turns it on, and there is nothing left.
+        /// Interrupts as fast as the device can send them, all of which
+        /// the IOMMU refuses. Its log says each, and that is told to
+        /// nobody; but the unit interrupts for it, and the kernel lets
+        /// only so many of those come in a time (kernel spec §7.5):
+        /// then whoever hears a group is told that something may be
+        /// missing. The question says that the unit cannot interrupt
+        /// until some time has passed, and then there is nothing left.
         fn stormed(
             &self,
             device: u32,
             (bell, handler): (u32, u32),
             registers: u64,
         ) -> Result<(), (u64, u64)> {
+            use columen_abi::refused::{LOST, SILENT};
+            let storm = registers.wrapping_add(EDU_STORM);
             // No storm on a device that cannot make one.
-            if read32(registers.wrapping_add(EDU_STORM)) == u32::MAX {
+            if read32(storm) == u32::MAX {
                 return Ok(());
             }
-            match self.kernel.wait(bell) {
-                (0, 1) => {}
-                (status, bits) => return Err((98, status << 8 | bits)),
+            write32(storm, u32::MAX);
+            let heard = self.kernel.wait(bell);
+            write32(storm, 0);
+            if heard != (0, 1) {
+                return Err((98, heard.0 << 8 | heard.1));
             }
-            self.did(99, handler, Method::IrqHandlerAck, &[])?;
             let asked = || self.kernel.asked(device, Method::DeviceRefused, &[]).1;
             match asked() {
-                Some(columen_abi::refused::LOST) => {}
-                other => return Err((100, other.unwrap_or(u64::MAX))),
+                Some(LOST) => {}
+                Some(also) if also == LOST | SILENT => {}
+                other => return Err((99, other.unwrap_or(u64::MAX))),
             }
-            match asked() {
-                Some(0) => {}
-                other => return Err((101, other.unwrap_or(u64::MAX))),
+            let mut looks = 0u32;
+            loop {
+                match asked() {
+                    Some(0) => break,
+                    Some(word) if word & !(LOST | SILENT) == 0 && looks < STORM_LOOKS => {
+                        looks += 1;
+                    }
+                    other => return Err((100, other.unwrap_or(u64::MAX))),
+                }
             }
+            // It may have rung twice.
+            let _ = self.kernel.wait_until(bell, 0);
+            self.did(101, handler, Method::IrqHandlerAck, &[])?;
             Line::new()
                 .text("device-refused storm-ended ok")
                 .say(self.kernel);

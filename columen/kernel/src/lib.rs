@@ -1594,6 +1594,9 @@ pub fn boot<P: Platform>(
                 found,
                 memory,
                 own_id,
+                // One in a millisecond; of a counter whose rate is not
+                // known, one in as long as that takes the fastest.
+                time_hz.map_or(1 << 23, |hz| hz / 1000),
             ) {
                 Ok(started) => {
                     say!(

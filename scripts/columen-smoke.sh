@@ -850,7 +850,7 @@ OPEN="$(sh "$ROOT/scripts/columen-image.sh" --smoke-open)" || gate_abort "the im
 EXTRA="$MACHINE" boot "$OPEN" "$LOG.open"
 check "device tables that let interrupts through: the run ended through the exit port, stopped" 35 "$code"
 check "the image said what it did to the tables" 1 \
-    "$(has '^columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass$')"
+    "$(has '^columen: SMOKE: no entry of the device tables has a valid interrupt table: device interrupts pass$')"
 check "the device's interrupt arrived with its vector and the kernel stopped at it, before the test's line" 1,0 \
     "$(has '^columen: STOP an interrupt nothing asked for, while a program ran: vector 177 '),$(has '^COLUMEN-TEST device-interrupt')"
 echo "serial log: $LOG"
