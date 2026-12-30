@@ -864,6 +864,13 @@ fn beginning(random: &mut Random, hash: &str) -> (Picture, Tree) {
     let (mut plan, mut wanted) = (Plan::new(), Tree::new());
     plan.put(&make, &[], &mut wanted);
     plan.pack(3);
+    let (hash, snapshot) = match hash.strip_suffix(" and a snapshot") {
+        Some(hash) => (hash, true),
+        None => (hash, false),
+    };
+    if snapshot {
+        plan.snapshot();
+    }
     if hash == "blake3" {
         plan.index("all");
     }

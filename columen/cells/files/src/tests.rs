@@ -490,6 +490,8 @@ struct Tree {
     drafts: u64,
     /// What the next change is answered with.
     wrong: Option<Wrong>,
+    /// What somebody had at the last step of tidying up: files and drafts.
+    held: (Vec<usize>, Vec<u64>),
 }
 
 /// Of something in the tree, or of nothing.
@@ -521,6 +523,7 @@ impl Tree {
             pens: vec![None; 2],
             drafts: 0,
             wrong: None,
+            held: (vec![], vec![]),
         };
         // /own is what the first place names, and /secret is beside it.
         let own = tree.add(0, "own", thing(Kind::Directory));
@@ -753,6 +756,21 @@ impl Volume for Tree {
         self.things[*name.0].names.remove(at);
         self.puts_name(new, is);
         Ok(())
+    }
+
+    fn tends<'a>(
+        &mut self,
+        held: impl Iterator<Item = crate::Held<'a, usize, Draft>>,
+    ) -> Result<bool, Wrong> {
+        self.held = (vec![], vec![]);
+        for one in held {
+            match one {
+                crate::Held::Node(node) => self.held.0.push(*node),
+                crate::Held::Draft(draft) => self.held.1.push(draft.number),
+            }
+        }
+        self.fails()?;
+        Ok(self.held.0.len() > 1)
     }
 
     fn begins(&mut self, allowed: Allowed) {
@@ -1274,8 +1292,8 @@ fn whatever_is_asked_is_answered() {
             writing::writer(entry, 1, place)
         };
         let numbers = &mut all[entry as usize - 3];
-        let label = random.below(16) as u16;
-        let right = [3, 4, 2, 4, 5, 4, 2, 2, 5, 5, 3, 8, 5, 5, 9, 1][label as usize];
+        let label = random.below(17) as u16;
+        let right = [3, 4, 2, 4, 5, 4, 2, 2, 5, 5, 3, 8, 5, 5, 9, 0, 1][label as usize];
         let count = if random.below(9) == 0 {
             random.below(11)
         } else {

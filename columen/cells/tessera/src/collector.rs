@@ -126,6 +126,11 @@ impl Collector {
         self.single = false;
     }
 
+    #[cfg(test)]
+    pub(crate) const fn has_least(&mut self, least: u64) {
+        self.least = least;
+    }
+
     /// Whether the state that it began with is needed.
     const fn is_at_it(&self) -> bool {
         !matches!(self.stage, Stage::Rests | Stage::Names(..))

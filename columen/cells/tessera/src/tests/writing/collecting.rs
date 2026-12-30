@@ -67,11 +67,19 @@ pub(super) fn packs_of(picture: &Picture) -> (usize, usize) {
             }
         }
         let known = [INLINE, SYMLINK, CHUNK_LIST, CHUNK_TREE];
-        let directories = [DIRECTORY, DIRECTORY_2L, DIRECTORY_BTREE];
+        let directories = [DIRECTORY, DIRECTORY_2L, DIRECTORY_BTREE, 7];
         assert!(known.contains(&it.kind) || directories.contains(&it.kind));
     }
     let dead = needed.iter().filter(|needed| !**needed).count();
     (packs.len(), dead)
+}
+
+/// How many packs the last state of a disk has.
+fn packs(disk: &Paper) -> usize {
+    let picture = &disk.0.borrow().certain;
+    let blocks = (0..2).map(|at| picture.block(at));
+    let superblock = blocks.max_by_key(|block| long(block, 24)).unwrap();
+    values(picture, long(&superblock, 96), &mut Blocks::of(picture)).len()
 }
 
 /// Rounds until one is over that began when nothing was changed any more.
@@ -97,14 +105,16 @@ fn nobody_loses_what_they_have(seed: u64, hash: &str, acts: u32) {
     let mut open: Vec<(Node, Vec<u8>)> = Vec::new();
     let mut draft = asks(store, &disk, |store| store.drafts(None)).unwrap();
     let mut written = Vec::new();
-    let (mut most, mut freed) = (0, 0);
+    let mut freed = 0;
     for time in 5000..5000 + u64::from(acts) {
         let act = anything_to_do(random, &tree);
         if let Act::Tend(_) = act {
             for _ in 0..random.below(12) {
                 let nodes = open.iter().map(|(node, _)| Held::Node(node));
                 let held: Vec<_> = nodes.chain([Held::Draft(&draft)]).collect();
+                let before = packs(&disk);
                 tends(store, &disk, 256, &held).unwrap();
+                freed += u32::from(packs(&disk) < before);
             }
         } else {
             let wanted = model(&tree, &act, time);
@@ -140,16 +150,14 @@ fn nobody_loses_what_they_have(seed: u64, hash: &str, acts: u32) {
             write_with(store, &disk, &mut draft, &edit);
         }
         if random.below(8) == 0 {
-            let now = packs_of(&disk.0.borrow().certain).0;
-            freed += usize::from(now < most);
-            most = now;
+            packs_of(&disk.0.borrow().certain);
             for (node, bytes) in &open {
                 assert!(whole(store, &disk, node).as_ref() == Ok(bytes), "{act:?}");
             }
         }
         disk.takes();
     }
-    assert!(freed > 2, "{freed}");
+    assert!(freed > 5, "{freed}");
     let nodes = open.iter().map(|(node, _)| Held::Node(node));
     let held: Vec<_> = nodes.chain([Held::Draft(&draft)]).collect();
     quiet(store, &disk, &held);
@@ -174,7 +182,23 @@ fn nobody_loses_what_they_have(seed: u64, hash: &str, acts: u32) {
     assert_eq!(wrong, BTreeMap::new());
     same(&all, &tree);
     let certain = disk.0.borrow().certain.clone();
-    assert_eq!(packs_of(&certain).1, 0);
+    let (before, dead) = packs_of(&certain);
+    assert_eq!(dead, 0);
+    others_agree(&certain, &tree);
+    // Until nothing is left, but what a snapshot has.
+    let paths: Vec<Vec<u8>> = tree.keys().filter(|p| !p.is_empty()).cloned().collect();
+    for path in paths.into_iter().rev() {
+        let act = Act::Remove(path);
+        assert_eq!(does(store, &disk, &act, 9001), Ok(()), "{act:?}");
+        tree = model(&tree, &act, 9001).unwrap();
+    }
+    quiet(store, &disk, &[]);
+    let certain = disk.0.borrow().certain.clone();
+    let (after, dead) = packs_of(&certain);
+    assert_eq!(dead, 0);
+    assert!(after < before && after <= 3, "{before} {after}");
+    let has = (0..2).all(|at| long(&certain.block(at), 208) != 0);
+    assert_eq!(has, hash.contains("snapshot"));
     others_agree(&certain, &tree);
 }
 
@@ -201,4 +225,176 @@ fn nobody_loses_what_they_have_open() {
 #[test]
 fn nobody_loses_what_they_have_open_without_an_index() {
     nobody_loses_what_they_have(0x92, "sha256", 300);
+}
+
+#[test]
+fn nobody_loses_what_a_snapshot_has() {
+    nobody_loses_what_they_have(0x93, "blake3 and a snapshot", 200);
+}
+
+#[test]
+fn nobody_loses_what_a_snapshot_has_without_an_index() {
+    nobody_loses_what_they_have(0x94, "sha256 and a snapshot", 200);
+}
+
+/// The disk fails while somebody writes and others tidy up. What is lost of
+/// a draft is no damage of the volume, and the next one goes on.
+#[test]
+fn a_draft_that_is_lost_is_no_damage() {
+    let random = &mut Random(0x95);
+    let (picture, tree) = beginning(random, "blake3");
+    let disk = Paper::new(picture);
+    let mut table = Table::new();
+    let mut store = table.open(&disk);
+    let node = at_path(&mut store, &disk, b"inline").unwrap();
+    let held = Held::Node(&node);
+    let mut draft = asks(&mut store, &disk, |store| store.drafts(None)).unwrap();
+    let (mut lost, mut kept) = (0, 0);
+    for n in 0..600 {
+        let fault = [Fault::Refused, Fault::Unheard, Fault::Reset, Fault::Lost];
+        if random.below(3) == 0 {
+            let fault = fault[random.below(4) as usize];
+            disk.0.borrow_mut().fault = Some((random.below(60), fault));
+        }
+        let bytes = random.bytes(100_000);
+        let at = random.below(1_000_000);
+        let done = asks(&mut store, &disk, |store| {
+            store.writes(1, &mut draft, at, &bytes)
+        });
+        for _ in 0..random.below(5) {
+            match tends(&mut store, &disk, 256, &[held, Held::Draft(&draft)]) {
+                Ok(_) | Err(Wrong::Failed | Wrong::Unsure(_)) => {}
+                Err(Wrong::ReadOnly(_)) => {
+                    drop(store);
+                    store = table.open(&disk);
+                    // What a pen has is gone then.
+                    draft = asks(&mut store, &disk, |store| store.drafts(None)).unwrap();
+                }
+                Err(wrong) => panic!("{n}: {wrong:?}"),
+            }
+        }
+        disk.0.borrow_mut().fault = None;
+        disk.takes();
+        if let Err(wrong) = done {
+            assert!(!matches!(wrong, Wrong::Damaged(_)), "{n}: {wrong:?}");
+            store.drops(1);
+            draft = asks(&mut store, &disk, |store| store.drafts(None)).unwrap();
+            lost += 1;
+        } else {
+            kept += 1;
+        }
+        let is = whole(&mut store, &disk, &node);
+        assert!(is.as_ref() == Ok(&tree[&b"inline"[..]].bytes), "{n}");
+    }
+    assert!(lost > 20 && kept > 100, "{lost} {kept}");
+    drop(store);
+    let store = &mut table.open(&disk);
+    quiet(store, &disk, &[]);
+    let certain = disk.0.borrow().certain.clone();
+    assert_eq!(packs_of(&certain).1, 0);
+    others_agree(&certain, &tree);
+}
+
+/// What only a kernel can say of what is needed is left to it.
+#[test]
+fn contents_that_are_kept_by_name_are_left_alone() {
+    for (body, count) in [(vec![], 0), (vec![0x40; 64], 1)] {
+        let (mut plan, mut wanted) = (Plan::new(), Tree::new());
+        let make = Make::Directory("flat", vec![]);
+        plan.put(&make, &[], &mut wanted);
+        plan.raw(1, 0o100_600, 0, &manifest(7, count, &body));
+        plan.blob(b"nobody needs this");
+        plan.pack(1);
+        plan.blob(b"nor this");
+        let base = Rc::new(plan.make("blake3"));
+        let disk = Paper::new(Picture { base, over: None });
+        let mut table = Table::new();
+        let store = &mut table.open(&disk);
+        let act = Act::Directory(b"new".to_vec());
+        assert_eq!(does(store, &disk, &act, 1), Ok(()));
+        let before = packs_of(&disk.0.borrow().certain).0;
+        if count == 0 {
+            quiet(store, &disk, &[]);
+            assert!(packs_of(&disk.0.borrow().certain).0 < before);
+        } else {
+            for _ in 0..3 {
+                let wrong = (0..100).find_map(|_| tends(store, &disk, 256, &[]).err());
+                assert_eq!(wrong, Some(Wrong::Fixed));
+            }
+            assert_eq!(packs_of(&disk.0.borrow().certain).0, before);
+        }
+    }
+}
+
+/// If the room for nodes becomes little during a round, the round is given
+/// up, and its nodes with it.
+#[test]
+fn a_round_gives_way() {
+    let random = &mut Random(0x96);
+    let (picture, _) = beginning(random, "blake3");
+    let disk = Paper::new(picture);
+    let mut table = Table::new();
+    let store = &mut table.open(&disk);
+    let act = |n: u32| Act::Directory(format!("new {n}").into_bytes());
+    assert_eq!(does(store, &disk, &act(0), 1), Ok(()));
+    let free = |store: &Writer<'_>| store.desk.as_ref().unwrap().nodes.free();
+    let before = free(store);
+    // As far as it comes with little.
+    assert_eq!(tends(store, &disk, 30, &[]), Ok(true));
+    for n in 1..20 {
+        assert_eq!(does(store, &disk, &act(n), 1), Ok(()));
+    }
+    let with = free(store);
+    assert!(with + 3 < before);
+    store.desk.as_mut().unwrap().collector.has_least(with + 100);
+    assert_eq!(does(store, &disk, &act(20), 1), Ok(()));
+    assert!(free(store) + 3 > before, "{before} {with} {}", free(store));
+    quiet(store, &disk, &[]);
+    assert_eq!(packs_of(&disk.0.borrow().certain).1, 0);
+}
+
+/// Where a blob has to be looked for in too many packs, all of them are
+/// put into their table first.
+#[test]
+fn many_packs_without_an_index() {
+    let random = &mut Random(0x97);
+    let (mut plan, mut tree) = (Plan::new(), Tree::new());
+    for n in 0..900 {
+        plan.blob(format!("nobody needs {n}").as_bytes());
+        plan.pack(1);
+    }
+    let file = |bytes| Make::File(0o644, "list 4096 0".into(), bytes);
+    let files = (0..20).map(|n| (vec![b'a' + n], file(random.bytes(9000))));
+    let make = Make::Directory("flat", files.collect());
+    plan.put(&make, &[], &mut tree);
+    let base = Rc::new(plan.make("sha256"));
+    let disk = Paper::new(Picture { base, over: None });
+    let mut table = Table::new();
+    let store = &mut table.open(&disk);
+    let index = |disk: &Paper| {
+        let picture = &disk.0.borrow().certain;
+        let superblock = (0..2)
+            .map(|at| picture.block(at))
+            .max_by_key(|block| long(block, 24));
+        let root = long(&superblock.unwrap(), 2336);
+        values(picture, root, &mut Blocks::of(picture)).len()
+    };
+    let mut most = 0;
+    for _ in 0..1000 {
+        if !tends(store, &disk, 256, &[]).unwrap() {
+            break;
+        }
+        most = most.max(index(&disk));
+    }
+    assert!(most > 900, "{most}");
+    let certain = disk.0.borrow().certain.clone();
+    let (packs, dead) = packs_of(&certain);
+    assert_eq!(dead, 0);
+    assert!(packs <= 2, "{packs}");
+    // And their names are gone with them.
+    assert!(index(&disk) < 100);
+    let (all, wrong) = look(store, &disk, 100);
+    assert_eq!(wrong, BTreeMap::new());
+    same(&all, &tree);
+    others_agree(&certain, &tree);
 }

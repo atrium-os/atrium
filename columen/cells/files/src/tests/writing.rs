@@ -2,6 +2,7 @@
 //! pens know whose they are.
 
 use super::*;
+use crate::service::READS_A_STEP;
 
 /// As [`who`], of one that may write.
 pub(super) fn writer(entry: u64, start: u64, place: usize) -> u64 {
@@ -264,6 +265,57 @@ fn who_may_only_read_changes_nothing() {
     assert_eq!(store.cut(badge, file, 0), Err(NOT_THAT));
     assert_eq!(store.keep(badge, file, OWN, "new", ANY), Err(NOT_THAT));
     assert_eq!(store.write(badge, OWN, 0, b"a"), Err(REFUSED));
+    assert!(everything(&store.tree) == before);
+}
+
+/// Who tidies up may do that and nothing else, nobody else may, and all that
+/// anybody has open is told.
+#[test]
+fn who_tidies_up_does_nothing_else() {
+    let mut store = Store::new();
+    let tender = InstanceBadge::new(1 << 5 | 9, MAY_TEND).unwrap().raw();
+    let before = everything(&store.tree);
+    for badge in [who(3, 1, 0), writer(4, 1, 0)] {
+        assert_eq!(store.asks(badge, TEND, &[], 2), Err(REFUSED));
+    }
+    assert_eq!(store.asks(tender, TEND, &[EPOCH], 2), Err(REFUSED));
+    assert_eq!(store.find(tender, OWN, "small"), Err(REFUSED));
+    assert_eq!(store.change(tender, REMOVE, OWN, "empty"), Err(REFUSED));
+    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![0]));
+    assert_eq!(store.tree.held, (vec![], vec![]));
+
+    let (one, other) = (who(3, 1, 0), writer(4, 1, 0));
+    store.open(one, "small");
+    let large = store.open(other, "large");
+    let draft = store.draft(other, OWN).unwrap();
+    store.write(other, draft, 0, b"new").unwrap();
+    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![1]));
+    let files = vec![store.tree.at("own/small"), store.tree.at("own/large")];
+    let number = store.tree.drafts;
+    assert_eq!(store.tree.held, (files, vec![number]));
+    // What was closed is nobody's any more, and nor is what one had that
+    // was started again.
+    store.shut(other, large).unwrap();
+    store.shut(other, draft).unwrap();
+    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![0]));
+    assert_eq!(store.tree.held, (vec![store.tree.at("own/small")], vec![]));
+    store.open(who(3, 2, 0), "empty");
+    assert_eq!(store.asks(tender, TEND, &[], 2), Ok(vec![0]));
+    assert_eq!(store.tree.held, (vec![store.tree.at("own/empty")], vec![]));
+
+    // It costs no more than so much, nor in one second.
+    store.tree.cost = READS_A_STEP;
+    store.now += SECOND;
+    for _ in 0..READS_A_SECOND / READS_A_STEP {
+        assert_eq!(store.call(tender, TEND, &[]).0.label, DONE);
+    }
+    assert_eq!(store.call(tender, TEND, &[]).0.label, TOO_MUCH);
+    assert_eq!(store.call(one, FIND, &[]).0.label, REFUSED);
+    store.tree.cost = READS_A_STEP + 1;
+    assert_eq!(store.asks(tender, TEND, &[], 2), Err(TOO_MUCH));
+    store.tree.cost = 1;
+    store.tree.wrong = Some(DAMAGE);
+    assert_eq!(store.asks(tender, TEND, &[], 2), Err(DAMAGED));
     assert!(everything(&store.tree) == before);
 }
 

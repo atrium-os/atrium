@@ -565,8 +565,9 @@ make(const char *mib, const char *name)
 	NEED(inodes && packs && space);
 
 	uint64_t index_root = 0;
-	char word[8];
-	while (scanf("%7s", word) == 1) {
+	int snapshot = 0;
+	char word[16];
+	while (scanf("%15s", word) == 1) {
 		if (strcmp(word, "file") == 0)
 			file();
 		else if (strcmp(word, "link") == 0)
@@ -577,6 +578,8 @@ make(const char *mib, const char *name)
 			raw(0);
 		else if (strcmp(word, "dir") == 0)
 			directory();
+		else if (strcmp(word, "snapshot") == 0)
+			snapshot = 1;
 		else if (strcmp(word, "pack") == 0) {
 			unsigned pieces;
 			NEED(scanf("%u", &pieces) == 1 && pieces > 0);
@@ -608,6 +611,20 @@ make(const char *mib, const char *name)
 	NEED(tessera_extent_flush_via(space, &io, &r.free_extent_root) == 0);
 	r.quota_tree_root = tessera_volume_quota_tree_root(v);
 	r.snapshots_root = tessera_volume_snapshots_root(v);
+	if (snapshot) {
+		tessera_snapshot_record_t s;
+		uint8_t key[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+		memset(&s, 0, sizeof s);
+		s.generation = 1;
+		s.inode_root = inode_root;
+		s.pack_registry_root = pack_root;
+		s.free_extent_root = r.free_extent_root;
+		tessera_btree_t *t = tessera_btree_create(&io,
+		    TESSERA_BTREE_KIND_SNAPSHOT, sizeof key, sizeof s,
+		    &r.snapshots_root);
+		NEED(t);
+		NEED(tessera_btree_put(t, key, &s, &r.snapshots_root) == 0);
+	}
 	r.meta_reserve_bump = next_node;
 	r.next_inode_no = 1000000;
 	r.blob_index_root = index_root;

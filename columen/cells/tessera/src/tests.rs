@@ -169,6 +169,11 @@ impl Plan {
         writeln!(self.text, "pack {pieces}").unwrap();
     }
 
+    /// All that is there at the end is in a snapshot too.
+    fn snapshot(&mut self) {
+        writeln!(self.text, "snapshot").unwrap();
+    }
+
     fn index(&mut self, how: &str) {
         writeln!(self.text, "index {how}").unwrap();
     }

@@ -356,6 +356,10 @@ pub fn blob<D: Disk>(
     if let Some(making) = making {
         if let Some(length) = making.reads(blocks, name, into)? {
             if into.get(..length).map(|bytes| roots.hash(bytes)) != Some(*name) {
+                if blocks.lost() {
+                    // The driver was started again since it was written.
+                    return Err(Wrong::Failed);
+                }
                 return Err(damaged("a blob is not what its name says", number));
             }
             return Ok(length);
