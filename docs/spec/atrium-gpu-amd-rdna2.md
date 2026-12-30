@@ -1161,7 +1161,7 @@ SMU's firmware allows GFXOFF again after a mode-2 reset. While GFX may be down (
 the SMU does not answer. A refusal in a log is a bug to find (a path without a
 hold), not the guard working: a path that looks just before GFXOFF is allowed
 still reaches the bus after GFX went down. Only holds close that. (2026-12-28,
-not run yet.)
+no refusal in any run of next58 and next59.)
 
 What was measured (logs:
 [gfxoff.txt](../igpu-runs/igpu-20261221T080244Z/gfxoff.txt)):
