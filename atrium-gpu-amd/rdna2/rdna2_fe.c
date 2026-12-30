@@ -1161,7 +1161,8 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, u_int vmid, int32_t blame,
 	mtx_lock(&sc->hq_mtx);
 	/* A slot whose HQD would not stop (hq_bad) waits for the reset. */
 	for (slot = 1; slot < RDNA2_HQ_PIPES * rdna2_hq_queues(sc); slot++)
-		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0 &&
+		if (rdna2_hq_slot_ok(sc, slot) &&
+		    ((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0 &&
 		    !(sc->turns && slot == RDNA2_NODE_SLOT &&
 		    kind != RDNA2_FE_EXCL_NODE))
 			break;

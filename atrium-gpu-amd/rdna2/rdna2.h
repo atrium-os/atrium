@@ -703,7 +703,6 @@ struct rdna2_hq_range {
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
 #define RDNA2_HQD_CONF		18
 struct rdna2_hq {
-	u_int		me;		/* 1 MEC1, 2 MEC2 (the KIQ, hq_try 512) */
 	u_int		pipe, queue, slot;
 	u_int		db;		/* doorbell, dwords into BAR2 */
 	void		*page[4];	/* ring, EOP, MQD, writeback */
@@ -883,6 +882,7 @@ int	rdna2_fe_handover(struct rdna2_softc *sc);
 bool	rdna2_fe_clean_limited(struct rdna2_softc *sc);		/* hq_mtx */
 bool	rdna2_hq_busy(const struct rdna2_hq *q);		/* hq_mtx */
 bool	rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n);
+bool	rdna2_hq_slot_ok(const struct rdna2_softc *, u_int);
 u_int	rdna2_hq_queues(const struct rdna2_softc *sc);
 int	rdna2_hq_slots_check(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,

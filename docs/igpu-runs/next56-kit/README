@@ -1,0 +1,7 @@
+next56 (2026-12-31): a short run, GFXOFF never allowed (hq_try 32), about 8 minutes.
+next55: the KIQ (MEC1 pipe 0 queue 0) unmaps queues on pipes 1 to 3 but hangs on one of its own pipe; a KIQ on MEC2 never fetches.
+So with hq_try 512 no compute queue goes on pipe 0: 12 slots instead of 15.
+Guest 0: all 12 slots mapped and unmapped, one job on a new queue, up to 60 on an existing one.
+Guest 1: 14 rounds of pgon3 (old setup: lost 21 of 21 in next51) and pgmap3 (new setup), the first job of a new queue after idle.
+Guest 2: 4 rounds of oldpg and oldmap, jobs on an existing queue after 1, 5, 20 and 300 ms.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 45m -- env LIMIT=2700 bash run.sh. capture.sh on first, off after.

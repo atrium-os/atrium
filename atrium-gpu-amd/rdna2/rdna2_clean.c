@@ -433,7 +433,8 @@ clean_slot(struct rdna2_softc *sc)
 
 	mtx_lock(&sc->hq_mtx);
 	for (slot = 1; slot < n; slot++)
-		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0) {
+		if (rdna2_hq_slot_ok(sc, slot) &&
+		    ((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0) {
 			sc->hq_slots |= 1u << slot;
 			break;
 		}
