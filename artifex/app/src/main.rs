@@ -102,7 +102,8 @@ fn main() {
         let acts: Vec<Act> = std::mem::take(&mut *queue.lock().unwrap_or_else(|p| p.into_inner()));
         let mut swap = false;
         let was_renaming = s.renaming.is_some();
-        let was_editing = s.level.as_ref().and_then(|v| v.editing.clone());
+        let typing = |v: &artifex::level::LevelView| (v.editing.clone(), v.naming.is_some());
+        let was_typing = s.level.as_ref().map(typing).unwrap_or_default();
         // Whatever ends the typing in a row takes what stands there.
         if let Some(v) = s.level.as_mut().filter(|v| v.editing.is_some()) {
             v.typed = level_field.get_cloned().text().to_string();
@@ -145,7 +146,7 @@ fn main() {
                 rename_field.set(TextEdit::new(old));
             }
         }
-        if let Some(v) = s.level.as_ref().filter(|v| v.editing.is_some() && v.editing != was_editing) {
+        if let Some(v) = s.level.as_ref().filter(|v| typing(v) != Default::default() && typing(v) != was_typing) {
             let mut field = TextEdit::new(&v.typed);
             field.select_all();
             level_field.set(field);
@@ -187,7 +188,7 @@ fn main() {
         }
         if trace {
             let strip: Vec<&str> = artifex::ui::strip(&s).into_iter().map(|v| v.0).collect();
-            let line = format!("choose={} [{}] ws={:?} rows=[{}] tabs=[{}] active={:?} caret={:?} running={:?} problems={} git={:?} lsp={:?} diags={} note={:?} ask={:?} comp={:?} templates={} dbg={:?} bps={:?} fuzz={:?} moving={} panel={:?} view={:?} assets={:?} icon={:?} inspect={:?} menu={:?} tip={:?} refs={} rename={:?} palette={:?} strip=[{}] plugins=[{}] ptops=[{}] ppanels=[{}] pkg={:?} dmsgs=[{}] lgame={:?} lpanel=[{}] level={:?}",
+            let line = format!("choose={} [{}] ws={:?} rows=[{}] tabs=[{}] active={:?} caret={:?} running={:?} problems={} git={:?} lsp={:?} diags={} note={:?} ask={:?} comp={:?} templates={} dbg={:?} bps={:?} fuzz={:?} moving={} panel={:?} view={:?} assets={:?} icon={:?} inspect={:?} menu={:?} tip={:?} refs={} rename={:?} palette={:?} strip=[{}] plugins=[{}] ptops=[{}] ppanels=[{}] pkg={:?} dmsgs=[{}] ladd={:?} lgame={:?} lpanel=[{}] level={:?}",
                 s.choosing || (s.ws.is_none() && s.listed), s.workspaces.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(","),
                 s.ws, s.rows.iter().map(|r| r.rel.as_str()).collect::<Vec<_>>().join(","), s.tabs.iter().map(|t| format!("{}{}", t.rel, if t.dirty { "*" } else { "" })).collect::<Vec<_>>().join(","),
                 s.active, s.caret, s.running, s.problems.len(), s.git.as_ref().and_then(|g| g.branch.clone()), s.lsp, s.diags.len(),
@@ -245,6 +246,9 @@ fn main() {
                     format!("{:?}", p.tried))),
                 // The active file's marks: line and message.
                 s.diags.iter().map(|d| format!("{}:{}", d.0 + 1, d.2.chars().take(80).collect::<String>())).collect::<Vec<_>>().join("|"),
+                // The Level view: (level, how many are chosen, new level's
+                // form, what art there is to place).
+                s.level.as_ref().map(|v| (&v.at, v.chosen.len(), v.naming, v.art.as_ref().map(|art| art.rows.len()))),
                 // The Level view's running game: is the picture showing it?
                 s.level.as_ref().and_then(|v| v.game),
                 // The Level view's panel, for a check's presses: each row in
@@ -264,8 +268,8 @@ fn main() {
                 }).unwrap_or_default(),
                 // The Level view: (things, cooking, picture, chosen, error),
                 // and where the chosen one stands.
-                s.level.as_ref().map(|v| (v.things.len(), v.cooking, &v.picture, &v.chosen, &v.error,
-                    v.panel.iter().filter_map(|e| e.row()).find(|r| r.key.path == ["at"] && v.chosen.is_some()).and_then(|r| match &r.show {
+                s.level.as_ref().map(|v| (v.things.len(), v.cooking, &v.picture, v.leads(), &v.error,
+                    v.panel.iter().filter_map(|e| e.row()).find(|r| r.key.path == ["at"] && v.leads().is_some()).and_then(|r| match &r.show {
                         artifex::properties::Show::Typed { value, .. } => Some(format!("At {value}")),
                         _ => None,
                     }))));

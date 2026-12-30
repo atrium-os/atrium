@@ -159,6 +159,15 @@ fn a_new_projects_level_cooks_and_plays_by_its_rules() {
     frame(&mut game);
     assert_eq!(editor.told(), []);
 
+    // The level it plays can be asked for again; one it has not is said.
+    editor.ask(&Ask::Level(String::new()));
+    frame(&mut game);
+    assert_eq!(editor.told(), []);
+    editor.ask(&Ask::Level("2-marsh".into()));
+    frame(&mut game);
+    let told = editor.told();
+    assert!(matches!(&told[..], [Tell::Kept { name, .. }] if name == "level"), "{told:?}");
+
     // A frame that is none ends the link; the game goes on.
     editor.stream.write_all(&[1, 0, 0, 0, 0xff]).unwrap();
     assert!(live.hear(&mut game).is_err());

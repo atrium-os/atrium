@@ -569,7 +569,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     elif [ "${LUDUS_FIXTURES:-0}" = 1 ]; then
         crates=$((crates + 4))
     fi
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 34 * newgame + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 5 * show + 10 * launch + 39 * newgame + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + crates)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=10
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"

@@ -827,7 +827,7 @@ impl Window {
                     app.set_marks(marks_of(l));
                 }
                 // For a game, which this app never said it is.
-                Ask::Value { .. } | Ask::Follow(_) => {}
+                Ask::Value { .. } | Ask::Follow(_) | Ask::Level(_) => {}
             }
         }
     }

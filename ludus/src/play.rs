@@ -699,6 +699,7 @@ pub fn play(settings: &Settings<'_>, mut rules: impl FnMut(&mut Game) -> Result<
     // way, looking at the editor is no reason to pause, and every level can
     // be gone to.
     let edited = link.is_some();
+    let shown = link.as_mut().and_then(Live::first).and_then(|name| levels.named(&name));
     let mut first = 0;
     let mut around = settings.menu.as_ref().map(|menu| {
         let mut front = Front::new(settings.title, menu, Saves::of_this_game());
@@ -708,6 +709,8 @@ pub fn play(settings: &Settings<'_>, mut rules: impl FnMut(&mut Game) -> Result<
         }
         Around::new(front, !edited)
     });
+    // And begins with the level that is on show there.
+    first = shown.unwrap_or(first);
     let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, over: true, at: None })?;
     let dir = levels.dir(first).ok_or("there is no first level")?;
     let ready = fetch(dir, window.token(), window.scene(), window.scene_rect(), u8::MAX)?;

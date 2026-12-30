@@ -137,6 +137,10 @@ impl Levels {
     pub(crate) fn titles(&self) -> Vec<String> {
         self.all.iter().map(|one| one.title.clone()).collect()
     }
+    /// Which of them has that name.
+    pub(crate) fn named(&self, name: &str) -> Option<usize> {
+        self.all.iter().position(|one| one.name == name)
+    }
     /// The one after the open one, if that is not the last.
     pub fn after(&self) -> Option<usize> {
         Some(self.open + 1).filter(|next| *next < self.all.len())
@@ -215,6 +219,7 @@ mod tests {
         let mut levels = Levels::read(&dir).unwrap();
         assert_eq!(levels.titles(), ["Level 1", "The marsh", "Level 3"]);
         assert_eq!((levels.open(), levels.name(), levels.after()), (0, "", Some(1)));
+        assert_eq!(["", "3-top", "2-marsh", "The marsh"].map(|name| levels.named(name)), [Some(0), Some(2), Some(1), None]);
 
         // One is asked for at a time, and only one there is.
         assert!(!levels.go(3) && levels.asked().is_none());

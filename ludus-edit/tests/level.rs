@@ -896,6 +896,10 @@ fn a_new_piece_goes_where_one_looks_and_stands_on_what_is_there() {
     let at = stood(&mut editor);
     assert!(at.iter().all(|x| x.abs() < 100.0), "{at:?}");
     editor.quit().unwrap();
+    // A new level, in which nothing stands, is a level to be shown too.
+    let (_dir, mut editor, _shown) = open_text("fresh", &ludus_level::fresh(&level).unwrap());
+    assert_eq!(stood(&mut editor)[1], 0.25);
+    editor.quit().unwrap();
 }
 
 /// The level of a whole game (`lamplighter/`): it opens as it is, and one
