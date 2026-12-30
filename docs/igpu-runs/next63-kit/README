@@ -1,0 +1,3 @@
+next63: one guest, about 11 minutes. Which part of next62's cure makes a second graphics queue run with gfxoff=1, and does amdgpu's way (split.sh says what decides).
+mod-vgq.ko is the trial module of branch rdna2-gate-probe, not the merged driver.
+Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 35m -- env LIMIT=2100 bash run.sh   (crash recording on; it can freeze the host)
