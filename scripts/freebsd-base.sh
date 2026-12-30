@@ -3,6 +3,7 @@
 # without CDDL code, the Atrium kernel and its modules, all of them signed.
 #
 #   sh scripts/freebsd-base.sh build             buildworld (cloud: ~1 h on 4 cores)
+#   sh scripts/freebsd-base.sh tools             makefs and mkimg for this host, into $TOBJ
 #   sh scripts/freebsd-base.sh pack --key KEY --out base-freebsd.tar [--ko FILE]...
 #
 # KEY is the boot key's private half (PEM, P-256). It signs every module, and
@@ -16,6 +17,7 @@
 #   FBSD_SRC      the fork (~/atrium-os/freebsd-src)
 #   OBJ           build directory of the userland (~/obj-world)
 #   KOBJ          build directory where KERNCONF was built (RUNBOOK §4)
+#   TOBJ          build directory of the image tools (~/obj-tools)
 #   KERNCONF      ATRIUM-NODEBUG
 #   LLVMBIN       the host's LLVM 19 (/usr/lib/llvm-19/bin)
 set -eu
@@ -36,8 +38,9 @@ KLP="${KLP:-$ROOT/atrium-klp/target/release/atrium-klp}"
 mk() {
     _obj="$1"; shift
     mkdir -p "$_obj"
-    # SYSROOT is one of FreeBSD's own names: with it set, headers are installed there.
-    env -u RUSTFLAGS -u SYSROOT CC="$L/clang" CXX="$L/clang++" CPP="$L/clang-cpp" MAKEOBJDIRPREFIX="$_obj" \
+    # SYSROOT and MEM (cloud-vm.sh's guest size) are FreeBSD's own names too: with them
+    # set, headers are installed elsewhere and libc++ does not install.
+    env -u RUSTFLAGS -u SYSROOT -u MEM CC="$L/clang" CXX="$L/clang++" CPP="$L/clang-cpp" MAKEOBJDIRPREFIX="$_obj" \
         XAR="$L/llvm-ar" XNM="$L/llvm-nm" XRANLIB="$L/llvm-ranlib" XSTRIPBIN="$L/llvm-strip" \
         XSIZE="$L/llvm-size" XSTRINGS="$L/llvm-strings" XOBJCOPY="$L/llvm-objcopy" \
         "$FBSD_SRC/tools/build/make.py" --cross-bindir="$L" TARGET="$TARGET" TARGET_ARCH="$TARGET_ARCH" \
@@ -48,6 +51,17 @@ cmd="${1:-}"; [ $# -eq 0 ] || shift
 case "$cmd" in
 build)
     mk "$OBJ" -j"$JOBS" buildworld
+    ;;
+tools)
+    # FreeBSD's image tools as host programs, for build-live-installer.sh. In turn: with
+    # -j these targets, given together, would run at the same time.
+    TOBJ="${TOBJ:-$HOME/obj-tools}"
+    for t in _worldtmp _legacy _bootstrap-tools; do
+        mk "$TOBJ" -j"$JOBS" WITH_DISK_IMAGE_TOOLS_BOOTSTRAP=yes "$t"
+    done
+    T="$TOBJ$FBSD_SRC/$TARGET.$TARGET_ARCH/tmp/legacy/bin"
+    [ -x "$T/makefs" ] && [ -x "$T/mkimg" ] || die "no makefs and mkimg in $T"
+    echo "freebsd-base: $T"
     ;;
 pack)
     KEY=""; OUT=""; KOS=""
@@ -104,6 +118,6 @@ $2" ;;
     ls -l "$OUT" | awk '{ printf "freebsd-base: %s, %d MB\n", $NF, $5 / 1000000 }'
     ;;
 *)
-    die "usage: freebsd-base.sh build | pack --key KEY --out FILE [--ko FILE]..."
+    die "usage: freebsd-base.sh build | tools | pack --key KEY --out FILE [--ko FILE]..."
     ;;
 esac
