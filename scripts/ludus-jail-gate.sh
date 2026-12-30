@@ -1297,6 +1297,7 @@ POLICY
         # It asks for sound. Where no audio service was started its jail
         # still has the place for one, and the game plays on in silence.
         [ -d /atrium/sockets/audio ] || install -d -o root -g wheel -m 0755 /atrium/sockets/audio
+        [ "$sound" = 0 ] || quiet=$(stat -f %z "$mix")
         person workspace run games lamplighter >"$output/lamplighter-run.txt" 2>&1 || true
         check "Lamplighter is Run from its workspace" 1 "$(grep -c '^dev.atriumdev.games.org.atrium.lamplighter' "$output/lamplighter-run.txt" || true)"
         waited=0
@@ -1307,10 +1308,9 @@ POLICY
         sleep 30
         ps -axo jid,uid,ucomm >"$output/processes-lamplighter.txt"
         LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" lamplighter >"$output/keep-lamplighter.txt" 2>&1 || true
-        [ "$sound" = 0 ] || quiet=$(stat -f %z "$mix")
         LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --push "$output/run" lamplighter >>"$output/keep-lamplighter.txt" 2>&1 || true
         if [ "$sound" = 1 ]; then
-            # What the device was handed since the key went down that is not
+            # What the device was handed since the game was started that is not
             # silence.
             sleep 2
             heard=$(tail -c "+$((quiet + 1))" "$mix" | tr -d '\000' | wc -c | tr -d ' ')
@@ -1812,7 +1812,8 @@ POLICY
         sleep 1
         pkill -x choragusd || true
         pkill -x lyrad || true
-        cp "$mix" "$output/lyra-mix.raw" 2>/dev/null || true
+        # The yard's part of it: what Lamplighter played after is judged above.
+        head -c "${quiet:-268435456}" "$mix" >"$output/lyra-mix.raw" 2>/dev/null || true
         cp "$display/lyrad.log" "$display/choragusd.log" "$output/" 2>/dev/null || true
         check "the launched game opened its stream at the audio service and knocked" ok "$(awk '
             $0 == "sound system" { played = 1 }
