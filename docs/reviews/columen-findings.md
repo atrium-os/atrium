@@ -7651,4 +7651,10 @@ Asked for by the cells thread, for the device manager. The first note bound a no
 - **Where the wait for the entry is.** There is none: a refusal judged by the old entry is noted for nobody or not told, and neither is wrong. The reads are bounded.
 - **The stamp is looked at before the signal,** and a planted fault shows that the walk finds it missing.
 - **256 events in one hold** of the lock go into the table of longest holds with the first timing under KVM. **Open.**
+- **C-RF-1 (Medium), built:** the unit must be told of every change of the bit that holds events back, and a storm must be bounded even if the bit never takes. The command was posted already, and a test looks for it. The bound is new:
+  after 32 of the unit's interrupts in a row that told nobody anything, its interrupt is off until somebody asks.
+- **C-RF-2 (Medium, found by the author after the review), built:** the bit does not hold back refused interrupt requests and malformed ones, so any device could keep the unit interrupting for nobody. The same bound ends it.
+- **C-RF-3 (Medium, found by the boot test of C-RF-2), built:** a question read 32 events. A full log read in part is not started again, so no more was logged and no interrupt came. A question now reads the whole log.
+- **A log that was full, and a unit that cannot interrupt,** are said in the answer (two marks), and a full log signals every handler once.
+- **What firmware left in the unit's message address** is written over and read back before the unit is on.
 - **Found while building:** the unit's own function was not allowed to write memory, so its interrupt never came. Only the boot showed it: no host test has a unit that sends anything.

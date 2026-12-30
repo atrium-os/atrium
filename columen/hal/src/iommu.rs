@@ -37,6 +37,9 @@ pub struct Unit {
     pub events: u64,
     /// Four words where what its log said is counted ([`Seen`]).
     pub seen: u64,
+    /// It cannot interrupt for its log: what it refuses is found by
+    /// whoever asks ([`Noted::answer`] says so).
+    pub silent: bool,
 }
 
 /// Why a unit cannot be used. Each stops the machine: with a unit
@@ -177,6 +180,7 @@ pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
     for n in 0..Seen::WORDS {
         io.store(unit.seen.wrapping_add(n.wrapping_mul(8)), 0);
     }
+    io.store(vain_at(unit), 0);
     let registers = unit.registers;
     write(io, registers, amdvi::register::EVENT_LOG, events)?;
     write(io, registers, amdvi::register::EVENT_HEAD, 0)?;
@@ -368,6 +372,9 @@ pub fn events(
         seen.overflows = seen.overflows.saturating_add(1);
         seen.keep(io, unit);
         restart(io, unit)?;
+        if let Some(places) = tables.and_then(|base| base.checked_add(NOTED)) {
+            lost(io, places);
+        }
     } else if seen != before {
         seen.keep(io, unit);
     }
@@ -394,14 +401,108 @@ fn note(io: &mut impl Io, unit: &Unit, base: u64, event: &amdvi::Event) {
     }
 }
 
+/// A log was full and events are lost, nobody knows whose: every
+/// group that somebody hears may have had one, and is told so.
+fn lost(io: &mut impl Io, places: u64) {
+    for group in 0..=u16::MAX {
+        if u64::from(group) >= Noted::MOST {
+            break;
+        }
+        let was = Noted::read(io, places, group);
+        if was.told {
+            let now = Noted {
+                news: true,
+                lost: true,
+                ..was
+            };
+            now.keep(io, places, group);
+        }
+    }
+}
+
 /// Take away a unit's mark that it owes an interrupt for its log: the
-/// next event sends another.
+/// next event sends another. Whether the mark was there.
 ///
 /// # Errors
 /// [`Refused::Register`].
-pub fn spoken(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
+pub fn spoken(io: &mut impl Io, unit: &Unit) -> Result<bool, Refused> {
     let mark = amdvi::status::EVENT_INTERRUPT;
-    write(io, unit.registers, amdvi::register::STATUS, mark)
+    let was = read(io, unit.registers, amdvi::register::STATUS)?;
+    write(io, unit.registers, amdvi::register::STATUS, mark)?;
+    Ok(was & mark != 0)
+}
+
+/// How many interrupts of a unit in a row may tell nobody anything
+/// before it is not let interrupt any more ([`vain`]).
+pub const MOST_VAIN: u64 = 32;
+
+/// Where the interrupts of a unit's that told nobody anything are
+/// counted: after what is counted of its log.
+fn vain_at(unit: &Unit) -> u64 {
+    unit.seen.wrapping_add(Seen::WORDS.wrapping_mul(8))
+}
+
+/// The control register of a unit that runs: with its own interrupt,
+/// or without for one that has interrupted for nobody too often.
+fn control(io: &impl Io, unit: &Unit) -> u64 {
+    match io.load(vain_at(unit)) >= MOST_VAIN {
+        true => amdvi::control::VALUE & !amdvi::control::EVENT_INTERRUPT,
+        false => amdvi::control::VALUE,
+    }
+}
+
+/// The unit interrupted and nobody was told anything. A device can
+/// cause that at will and nothing else would end it: what holds back a
+/// device's refused accesses holds back neither its requests that no
+/// device may make nor what it does while its own holder is slow. So
+/// after [`MOST_VAIN`] in a row the unit's interrupt is off until
+/// [`speak`], and every group that is heard is told that it may have
+/// missed something: its holder asks, and that turns it on. `tables` as
+/// for [`events`].
+///
+/// # Errors
+/// [`Refused::Register`].
+pub fn vain(io: &mut impl Io, unit: &Unit, tables: Option<u64>) -> Result<(), Refused> {
+    let count = io.load(vain_at(unit)).saturating_add(1);
+    io.store(vain_at(unit), count);
+    if count != MOST_VAIN {
+        return Ok(());
+    }
+    let word = control(io, unit);
+    write(io, unit.registers, amdvi::register::CONTROL, word)?;
+    if let Some(places) = tables.and_then(|base| base.checked_add(NOTED)) {
+        lost(io, places);
+    }
+    Ok(())
+}
+
+/// The unit interrupted and somebody was told: the count of those
+/// for nobody begins anew.
+pub fn worth(io: &mut impl Io, unit: &Unit) {
+    if io.load(vain_at(unit)) < MOST_VAIN {
+        io.store(vain_at(unit), 0);
+    }
+}
+
+/// Somebody asks, or begins to hear: the count of interrupts for
+/// nobody begins anew, and a unit that was not let interrupt is.
+///
+/// # Errors
+/// [`Refused::Register`].
+pub fn speak(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
+    let was = io.load(vain_at(unit));
+    if was == 0 {
+        return Ok(());
+    }
+    io.store(vain_at(unit), 0);
+    if was < MOST_VAIN {
+        return Ok(());
+    }
+    // What was logged meanwhile left its mark, and a unit interrupts
+    // when the mark appears.
+    spoken(io, unit)?;
+    let word = control(io, unit);
+    write(io, unit.registers, amdvi::register::CONTROL, word)
 }
 
 /// Start a log again that was full: the unit stopped writing it
@@ -409,7 +510,8 @@ pub fn spoken(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
 /// taken away, switched on, and the control register read back.
 fn restart(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
     let registers = unit.registers;
-    let without = amdvi::control::VALUE & !amdvi::control::EVENTS;
+    let with = control(io, unit);
+    let without = with & !amdvi::control::EVENTS;
     write(io, registers, amdvi::register::CONTROL, without)?;
     let mut looks = 0u32;
     loop {
@@ -428,14 +530,9 @@ fn restart(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
         amdvi::register::STATUS,
         amdvi::status::OVERFLOW | amdvi::status::EVENT_INTERRUPT,
     )?;
-    write(
-        io,
-        registers,
-        amdvi::register::CONTROL,
-        amdvi::control::VALUE,
-    )?;
+    write(io, registers, amdvi::register::CONTROL, with)?;
     match read(io, registers, amdvi::register::CONTROL)? {
-        amdvi::control::VALUE => Ok(()),
+        same if same == with => Ok(()),
         other => Err(Refused::Control(other)),
     }
 }
@@ -565,6 +662,9 @@ pub struct Noted {
     pub told: bool,
     /// Something was noted since the kernel last looked.
     pub news: bool,
+    /// A log was full since the last question: there may have been
+    /// more than were noted.
+    pub lost: bool,
     /// How many refused accesses were noted since the last question.
     pub count: u32,
     /// The last one's: the number the unit knows the function by.
@@ -587,6 +687,7 @@ impl Noted {
     pub const BYTES: u64 = Self::MOST * Self::WORDS * 8;
     const TOLD: u64 = 1 << 63;
     const NEWS: u64 = 1 << 62;
+    const LOST: u64 = 1 << 61;
     const WRITE: u64 = 1 << 16;
 
     fn place(base: u64, group: u16) -> Option<u64> {
@@ -605,6 +706,7 @@ impl Noted {
         Noted {
             told: first & Self::TOLD != 0,
             news: first & Self::NEWS != 0,
+            lost: first & Self::LOST != 0,
             count: u32::try_from(first & 0xffff_ffff).unwrap_or(0),
             function: u16::try_from(second & 0xffff).unwrap_or(0),
             write: second & Self::WRITE != 0,
@@ -619,8 +721,10 @@ impl Noted {
             return;
         };
         let flag = |on: bool, bit: u64| if on { bit } else { 0 };
-        let first =
-            flag(self.told, Self::TOLD) | flag(self.news, Self::NEWS) | u64::from(self.count);
+        let first = flag(self.told, Self::TOLD)
+            | flag(self.news, Self::NEWS)
+            | flag(self.lost, Self::LOST)
+            | u64::from(self.count);
         io.store(at, first);
         let second = u64::from(self.function) | flag(self.write, Self::WRITE);
         io.store(at.wrapping_add(8), second);
@@ -628,13 +732,18 @@ impl Noted {
         io.store(at.wrapping_add(24), self.answered);
     }
 
-    /// The answer to the holder's question: how many in the low half,
-    /// the function's number above it, and in bit 48 whether it was a
-    /// write.
+    /// The answer to the holder's question
+    /// ([`columen_abi::refused`]). `silent`: a unit of the group's
+    /// cannot interrupt.
     #[must_use]
-    pub fn answer(self) -> u64 {
-        let write = if self.write { 1 << 48 } else { 0 };
-        u64::from(self.count) | u64::from(self.function) << 32 | write
+    pub fn answer(self, silent: bool) -> u64 {
+        use columen_abi::refused::{FUNCTION_SHIFT, LOST, SILENT, WRITE};
+        let flag = |on: bool, bit: u64| if on { bit } else { 0 };
+        u64::from(self.count)
+            | u64::from(self.function) << FUNCTION_SHIFT
+            | flag(self.write, WRITE)
+            | flag(self.lost, LOST)
+            | flag(silent, SILENT)
     }
 
     /// One more, if somebody hears it.
@@ -646,6 +755,7 @@ impl Noted {
         Noted {
             told: true,
             news: true,
+            lost: self.lost,
             count: self.count.saturating_add(1),
             function: event.device,
             write: event.write,
@@ -784,6 +894,7 @@ mod tests {
         answer: 0x7020_1000,
         events: 0x7020_2000,
         seen: 0x7020_1100,
+        silent: false,
     };
 
     /// A unit that does what its registers are told, as far as these
@@ -1006,7 +1117,7 @@ mod tests {
         assert_eq!(start(&mut io, &UNIT), Ok(()));
         let first = io.wrote.iter().position(|w| w.0 == 'r').unwrap();
         // The table, the answer word, the log's page and the counts.
-        assert_eq!(first, 65536 * 4 + 1 + 512 + 5);
+        assert_eq!(first, 65536 * 4 + 1 + 512 + 6);
         for (i, w) in io.wrote[..65536 * 4].iter().enumerate() {
             assert_eq!(
                 *w,
@@ -1334,7 +1445,7 @@ mod tests {
                 (UNIT.table..UNIT.table + amdvi::TABLE_BYTES).contains(at)
                     || *at == UNIT.answer
                     || (UNIT.events..UNIT.events + 4096).contains(at)
-                    || (UNIT.seen..UNIT.seen + 40).contains(at),
+                    || (UNIT.seen..UNIT.seen + 48).contains(at),
                 "{at:#x}"
             );
         }

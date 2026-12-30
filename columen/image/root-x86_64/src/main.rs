@@ -1243,7 +1243,7 @@ mod test {
                 return Err((37, what.0));
             };
             // An emulated unit may say one transfer more than once.
-            let write = 1 << 48 | u64::from(number) << 32;
+            let write = columen_abi::refused::WRITE | u64::from(number) << 32;
             if !(1..=4).contains(&(what & 0xffff_ffff)) || what & !0xffff_ffff != write {
                 return Err((37, what));
             }
@@ -1254,6 +1254,42 @@ mod test {
                 (0, Some(address)) if address == 0 || address & !0xfff == REACHED_AT => Ok(()),
                 (status, address) => Err((38, address.unwrap_or(status))),
             }
+        }
+
+        /// The storm that nobody answered ran out at the IOMMU, whose
+        /// log says each interrupt it refused, and that is told to
+        /// nobody: the kernel has had enough of it soon (kernel spec
+        /// §7.5), lets the unit interrupt no more and says to whoever
+        /// hears a group that something may be missing. The question
+        /// turns it on, and there is nothing left.
+        fn stormed(
+            &self,
+            device: u32,
+            (bell, handler): (u32, u32),
+            registers: u64,
+        ) -> Result<(), (u64, u64)> {
+            // No storm on a device that cannot make one.
+            if read32(registers.wrapping_add(EDU_STORM)) == u32::MAX {
+                return Ok(());
+            }
+            match self.kernel.wait(bell) {
+                (0, 1) => {}
+                (status, bits) => return Err((98, status << 8 | bits)),
+            }
+            self.did(99, handler, Method::IrqHandlerAck, &[])?;
+            let asked = || self.kernel.asked(device, Method::DeviceRefused, &[]).1;
+            match asked() {
+                Some(columen_abi::refused::LOST) => {}
+                other => return Err((100, other.unwrap_or(u64::MAX))),
+            }
+            match asked() {
+                Some(0) => {}
+                other => return Err((101, other.unwrap_or(u64::MAX))),
+            }
+            Line::new()
+                .text("device-refused storm-ended ok")
+                .say(self.kernel);
+            Ok(())
         }
 
         /// The group stands behind nothing and its device goes on
@@ -1786,6 +1822,9 @@ mod test {
                     .text("device-interrupt none-delivered")
                     .say(self.kernel),
                 Err(failed) => return Err(failed),
+            }
+            if let Some(who) = hears {
+                self.stormed(device, who, registers)?;
             }
             // The group away from the domain: nothing arrives.
             self.did(29, domain, Method::DmaDomainDetach, &[at(device)])?;

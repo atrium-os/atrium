@@ -4902,6 +4902,7 @@ impl Hardware for Heard {
 }
 
 impl columen_kernel::call::Enters for Heard {
+    fn device_begins(&mut self, _group: u16) {}
     fn time(&self) -> u64 {
         let now = self.now.get();
         self.now.set(now + 1);
@@ -5153,6 +5154,7 @@ impl columen_kernel::call::Enters for Hw {
     fn units_spoke(&mut self) -> columen_core::GroupSet {
         columen_core::GroupSet::default()
     }
+    fn device_begins(&mut self, _: u16) {}
     fn refusals(&mut self, _: u16) -> u64 {
         0
     }

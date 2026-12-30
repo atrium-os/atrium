@@ -3187,8 +3187,10 @@ core's vectors, for nothing arrives at one: the kernel makes the signal itself. 
 
 **The question.** Whoever holds the Device with the write right asks how many refused accesses were read since the last question, and of the
 last one the function's number, the address, and whether it was a read or a write. The answer clears the count. These come from the log, which a device
-fills as it likes: they are said and never followed. The order for a supervisor is: wait, acknowledge, ask. A refusal between the last two
-is one signal more, which finds a count of nought.
+fills as it likes: they are said and never followed. The order for a supervisor is: wait, acknowledge, ask. Nothing is lost by it: the count is kept
+over the acknowledgement, and a refusal between the last two is at most one signal more, which finds a count of nought. The answer has two marks beside:
+**something may be missing** (an IOMMU's log was full, or the kernel had stopped its interrupt, below; then the count is "at least"), and **this
+IOMMU cannot interrupt**, so whoever wants to know asks from time to time.
 
 **The source is off unless somebody listens.** AMD's device table entry has a bit that holds back the events of its device (bit 98). The kernel sets it in
 every entry, and clears it for a group while a handler of index 64 is bound, has its notification and is not switched off. So a device nobody watches cannot
@@ -3196,15 +3198,20 @@ fill the log, a storm costs a few events and one interrupt for each acknowledgem
 The unit is told to read the entry again. Nothing waits for that: what it logs before it has done so is read and counted.
 When the bit is set, what is still logged is for nobody; when it is cleared, a refusal the unit judges by the old entry is one not told.
 
-**Whose event it is.** The group of the function whose number is in the event. Before the kernel clears the bit for a new handler it reads the log to its
-end and forgets what it had noted of that group, so nothing logged for an earlier holder is told to the next.
+**The rest of a storm.** That bit holds back refused accesses only. A device can also make the unit log interrupt requests it may not make, or malformed ones, as many as it
+likes, and those are told to nobody. So the kernel counts the unit's interrupts that told nobody anything. After 32 in a row the unit's interrupt is
+switched off, and every group with a handler is signalled once with the mark that something may be missing. The next question about a group of that
+unit, or the next acknowledgement, turns it on again. The bound holds whatever the unit makes of the bit in its table.
+
+**Whose event it is.** The group of the function whose number is in the event. When the kernel issues a group's Device it reads the log to its
+end and forgets what it had noted of that group, so nothing logged for an earlier holder is told to the next. What is logged while a handler is switched off is nobody's.
 
 **What the kernel cannot tell apart** is a device that still works off its earlier holder's orders: its access is refused now, and now is when it is told. So
 the device manager gives a group to somebody else only when the device has been stopped: bus mastering off in every function, then its reset.
 The boot test issues a group whose device is still writing and looks that the new handler hears of nothing from before.
 
 **When the kernel looks.** At each wait on a unit, as today; at the question; and at the unit's own interrupt, which comes to the boot core (by the message
-address in the unit's PCI function, not through its own table). A look reads the log to the end it had when the look began: at most its 256
+address in the unit's PCI function, not through its own table; what the firmware had written there is written over and read back before the unit is on). A look reads the log to the end it had when the look began: at most its 256
 events, from ordinary memory, in one hold of the lock.
 
 **A unit that cannot interrupt** (its own function is in no configuration space the firmware names, or does not take the message) is said at boot.
@@ -3212,7 +3219,7 @@ Its refusals are noted when something else has the logs looked at, and the quest
 manager asks from time to time on such a machine.
 
 **An interrupt request that was refused** is in the log too. It is counted as today and told to nobody: the kernel refuses them itself for a handler that is switched
-off.
+off. A storm of them ends as said above.
 
 **Intel's unit** has a few registers for refused accesses and drops what does not fit, so there one device can hide
 another's refusal; it is said here for when that unit is built.

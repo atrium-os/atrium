@@ -64,6 +64,8 @@ pub trait Enters: Hardware {
     /// The IOMMUs' own interrupt: the groups that were refused an
     /// access somebody hears of ([`Machine::units_spoke`]).
     fn units_spoke(&mut self) -> GroupSet;
+    /// The Device of a group was issued ([`Machine::device_begins`]).
+    fn device_begins(&mut self, group: u16);
     /// What was noted of a group since this was last asked
     /// ([`Machine::refusals`]).
     fn refusals(&mut self, group: u16) -> u64;
@@ -125,6 +127,9 @@ impl<C: Cpu> Enters for Machine<C> {
     }
     fn units_spoke(&mut self) -> GroupSet {
         Machine::units_spoke(self)
+    }
+    fn device_begins(&mut self, group: u16) {
+        Machine::device_begins(self, group);
     }
     fn refusals(&mut self, group: u16) -> u64 {
         Machine::refusals(self, group)
@@ -763,7 +768,9 @@ fn invoke_other<M: Mem, H: Enters>(
             .map(done),
         Method::IommuControlIssueDevice => {
             let group = u16::try_from(m.value(0)?).map_err(|_| Error::BadArgument)?;
-            k.issue_device(on, group, m.slot(k, root, 1)?).map(done)
+            k.issue_device(on, group, m.slot(k, root, 1)?)?;
+            hw.device_begins(group);
+            Ok(done(()))
         }
         // Whether the group's path is as it was at boot is read from
         // the devices inside the call, when nothing else refuses it
