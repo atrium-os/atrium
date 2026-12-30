@@ -677,6 +677,14 @@ impl<M: Mem> Kernel<M> {
         self.requeue(t)
     }
 
+    /// What the thread waits in. For checkers.
+    ///
+    /// # Errors
+    /// As [`Header::wait`].
+    pub fn wait_of(&self, t: Header) -> Result<Option<Waiting>, Fault> {
+        t.wait(&self.mem, self.keys)
+    }
+
     /// Whether the wait the thread is in is a fault's (kernel spec
     /// §4.3a).
     ///

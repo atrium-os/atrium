@@ -3035,7 +3035,7 @@ fn finish(local: &mut Local) -> ! {
 #[cfg(feature = "sweep")]
 mod sweep {
     use super::{Cell, Io, Serial, Shared};
-    use columen_core::{Broken, Count, Fault, Phys, Swept};
+    use columen_core::{Broken, Count, Fault, Header, Phys, Swept};
     use columen_hal::uart::Log as _;
 
     /// A sweep at each so manyth entry from a program.
@@ -3085,6 +3085,81 @@ mod sweep {
                 *at = entry;
             }
             self.next = self.next.wrapping_add(1) % self.entries.len();
+        }
+    }
+
+    /// A thread: where it is, what it waits in (1 a call, 2 a receive,
+    /// 3 an answer, 4 a notification), whether it can run and whether
+    /// its time has some left, its level, its deadline, whether it is
+    /// queued, its time and what is left of it.
+    fn thread<M: columen_core::Mem>(
+        k: &columen_core::Kernel<M>,
+        t: Header,
+        serial: &mut Serial<Io>,
+    ) {
+        use columen_core::Waiting;
+        let or = |n: Option<u64>| n.unwrap_or(u64::MAX);
+        let time = k.sched_of(t).ok().flatten();
+        let wait = match k.wait_of(t).ok().flatten() {
+            None => 0,
+            Some(Waiting::Calling(_)) => 1,
+            Some(Waiting::Receiving(..)) => 2,
+            Some(Waiting::Answering(_)) => 3,
+            Some(Waiting::Notified(_)) => 4,
+        };
+        for word in [
+            t.at().raw(),
+            wait,
+            or(k.can_run(t).ok().map(u64::from)),
+            or(k.runs_in_time(t).ok().map(u64::from)),
+            or(k.priority_of(t).ok().map(|(level, _)| level.into())),
+            or(k.deadline_of(t).ok().flatten()),
+            or(k.timer_core(t).ok().map(u64::from)),
+            time.map_or(0, |s| s.at().raw()),
+            or(time.and_then(|s| k.left_of(s).ok().flatten())),
+        ] {
+            serial.text(" ");
+            serial.hex(word);
+        }
+        serial.text("\n");
+    }
+
+    /// What the cores and the first program do now.
+    fn status(shared: &Shared, cell: Cell, now: u64, serial: &mut Serial<Io>) {
+        let k = &shared.booted.kernel;
+        let or = |n: Option<u64>| n.unwrap_or(u64::MAX);
+        serial.text("columen: now ");
+        serial.hex(now);
+        serial.text(" the first program's thread");
+        thread(k, cell.thread, serial);
+        for core in 0..64 {
+            if !matches!(k.has_started(core), Ok(true)) {
+                continue;
+            }
+            serial.text("columen: core");
+            for word in [
+                core.into(),
+                or(k.is_idle(core).ok().map(u64::from)),
+                or(k.is_asked(core).ok().map(u64::from)),
+                or(k.timer_of(core).ok().flatten()),
+                or(k.armed(core).ok().flatten()),
+                or(k.wants(core).ok().flatten()),
+            ] {
+                serial.text(" ");
+                serial.hex(word);
+            }
+            serial.text("\n");
+            if let Ok(Some(t)) = k.thread_on(core) {
+                serial.text("columen: runs");
+                thread(k, t, serial);
+            }
+            let mut at = k.ready_head(core).ok().flatten();
+            for _ in 0..8 {
+                let Some(t) = at else { break };
+                serial.text("columen: ready");
+                thread(k, t, serial);
+                at = k.ready_after(t).ok().flatten();
+            }
         }
     }
 
@@ -3145,6 +3220,7 @@ mod sweep {
             Some(at) if time().wrapping_sub(at).checked_div(hz) >= Some(LONG) => {
                 shared.sweeps.began = None;
                 serial.text("columen: TEST the run goes on; what was asked for last:\n");
+                status(shared, cell, time(), serial);
                 tell(shared, 0, serial);
             }
             _ => {}
