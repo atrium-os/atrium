@@ -212,6 +212,7 @@ ran "its marsh and its mountain are played from the first lantern to the gate, a
 ran "a game's levels cook all or none, come in the order of their names, are chosen in its menu, and each opens in the editor" "
     a_level_in_a_folder_of_its_own_names_its_files_from_another
     further_levels_are_cooked_with_the_first_all_or_none
+    a_folder_two_make_at_once_is_there_for_both
     levels_are_in_the_order_of_their_names_and_a_broken_one_is_said_at_once
     levels_the_player_came_to_can_be_gone_back_to_in_the_next_play_too
     a_level_the_player_chose_is_waited_for_and_begins_with_nothing_held

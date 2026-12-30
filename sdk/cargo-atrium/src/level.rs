@@ -255,6 +255,21 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_two_make_at_once_is_there_for_both() {
+        let d = dir("both");
+        for n in 0..300 {
+            let made = d.join(format!("assets-{n}"));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for one in [(); 4].map(|()| s.spawn(|| { start.wait(); crate::icon::real_dir(&made, true) })) {
+                    assert_eq!(one.join().unwrap(), Ok(()));
+                }
+            });
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn cooks_at_the_same_time_take_turns() {
         let d = dir("turns");
         let cooker = stand_in(&d);
