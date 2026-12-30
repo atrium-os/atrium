@@ -9,7 +9,7 @@
     clippy::as_conversions
 )]
 
-use crate::blocks::{Blocks, Disk, Held, Is, BLOCK, MOST_STEPS, SECTOR};
+use crate::blocks::{Blocks, Disk, Flushed, Held, Is, BLOCK, MOST_STEPS, SECTOR};
 use crate::calls::*;
 use crate::names::{is_name, names};
 use crate::service::{
@@ -20,6 +20,7 @@ use columen_rt::badge::InstanceBadge;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+mod asking;
 mod writing;
 
 struct Random(u64);
@@ -202,8 +203,8 @@ impl Disk for &mut Rubble {
         self.bytes[at..at + length].copy_from_slice(&self.memory.borrow()[..length]);
         Some(self.epoch)
     }
-    fn flush(&mut self) -> Option<u64> {
-        Some(self.epoch)
+    fn flush(&mut self) -> Flushed {
+        Flushed::By(self.epoch)
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()

@@ -88,6 +88,11 @@ pub trait Drive {
     /// room for, which are read into it or written from it, and which the
     /// disk has. No words for a flush.
     ///
+    /// A flush that failed is remembered: each after it fails too, until
+    /// the disk was reset. What the device could not keep it may forget and
+    /// say yes the next time, and whoever asked may not have heard of it,
+    /// or somebody else may have asked.
+    ///
     /// # Errors
     /// See [`Wrong`]; of what was to be read nothing is good then.
     fn does(&mut self, what: Do, sector: u64, data: Data<'_>) -> Result<(), Wrong>;

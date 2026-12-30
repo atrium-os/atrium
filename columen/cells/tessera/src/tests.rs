@@ -12,7 +12,7 @@
 
 use crate::packs::{MOST_BLOB, MOST_MANIFEST};
 use crate::volume::{Node, Slot, Tessera};
-use columen_files::blocks::{Blocks, Disk, Held, Is as DiskIs, BLOCK};
+use columen_files::blocks::{Blocks, Disk, Flushed, Held, Is as DiskIs, BLOCK};
 use columen_files::calls::{BEGINNING, END};
 use columen_files::names::is_name;
 use columen_files::{Allowed, Kind, Run, Volume, Wrong};
@@ -328,8 +328,8 @@ impl Disk for Rubble {
     fn write(&mut self, _: u64, _: u64) -> Option<u64> {
         None
     }
-    fn flush(&mut self) -> Option<u64> {
-        None
+    fn flush(&mut self) -> Flushed {
+        Flushed::Refused
     }
     fn room(&self) -> usize {
         self.memory.borrow().len()

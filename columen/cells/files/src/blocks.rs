@@ -54,11 +54,23 @@ pub trait Disk {
     /// if not, some may be written and some not, and it may be at work
     /// still.
     fn write(&mut self, first: u64, count: u64) -> Option<u64>;
-    /// Have on the disk for certain what was written before this. Which
-    /// start of the driver has done it, if it was done.
-    fn flush(&mut self) -> Option<u64>;
+    /// Have on the disk for certain what was written before this, once.
+    fn flush(&mut self) -> Flushed;
     /// The time counter.
     fn now(&self) -> u64;
+}
+
+/// What came of a flush.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flushed {
+    /// This start of the driver has done it.
+    By(u64),
+    /// The driver says that the disk could not, and says so from then on to
+    /// everybody, until it is started again.
+    Refused,
+    /// Nobody knows: there was no answer in time. The driver may be at work
+    /// still, and says at the next flush if this one was refused.
+    Unheard,
 }
 
 /// A row of the table.
@@ -456,15 +468,16 @@ impl<'m, D: Disk> Blocks<'m, D> {
             return Err(Wrong::Failed);
         }
         self.reads = self.reads.saturating_add(1);
-        if self.disk.flush() == Some(is.epoch) {
+        let flushed = self.disk.flush();
+        if flushed == Flushed::By(is.epoch) {
             self.open = false;
             return Ok(());
         }
+        // Only the driver's own word is a refusal. One that was busy for
+        // too long has perhaps done it, and is asked again later.
+        self.refused |= flushed == Flushed::Refused;
         self.lost = true;
         self.is = None;
-        // Another start of it has reset the device. The same one can't be
-        // believed any more when it says yes the next time.
-        self.refused |= self.is().is_ok_and(|now| now.epoch == is.epoch);
         Err(Wrong::Failed)
     }
 

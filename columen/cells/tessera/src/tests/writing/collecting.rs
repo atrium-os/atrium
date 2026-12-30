@@ -286,6 +286,7 @@ fn a_draft_that_is_lost_is_no_damage() {
                 Err(Wrong::Unsure(_)) => unsure += 1,
                 Err(Wrong::ReadOnly(_)) => {
                     drop(store);
+                    disk.starts_again();
                     store = table.open(&disk);
                     // What a pen has is gone then.
                     draft = asks(&mut store, &disk, |store| store.drafts(None)).unwrap();
@@ -304,6 +305,7 @@ fn a_draft_that_is_lost_is_no_damage() {
             let next = asks(&mut store, &disk, |store| store.drafts(None));
             draft = if let Err(Wrong::ReadOnly(_)) = next {
                 drop(store);
+                disk.starts_again();
                 store = table.open(&disk);
                 asks(&mut store, &disk, |store| store.drafts(None)).unwrap()
             } else {
@@ -319,6 +321,7 @@ fn a_draft_that_is_lost_is_no_damage() {
     assert!(lost > 20 && kept > 100, "{lost} {kept}");
     assert!(unsure > 3, "{unsure}");
     drop(store);
+    disk.starts_again();
     let store = &mut table.open(&disk);
     quiet(store, &disk, &[]);
     let certain = disk.0.borrow().certain.clone();

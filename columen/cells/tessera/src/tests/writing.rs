@@ -97,7 +97,7 @@ fn laid<'a>(picture: &Picture, writes: impl Iterator<Item = (u64, &'a [u8])>) ->
 enum Fault {
     /// The next transfer is refused, and not done.
     Refused,
-    /// It is refused though it was done.
+    /// It is done, but there is no answer in time.
     Unheard,
     /// The driver was started again: what no flush has kept is gone, and
     /// this isn't done.
@@ -107,6 +107,8 @@ enum Fault {
     /// It is refused, and what no flush has kept is gone if this was a
     /// flush, but the driver goes on.
     Lost,
+    /// The same, and there is no answer in time.
+    LostUnheard,
 }
 
 /// A disk that has what was written in no order until it is flushed.
@@ -132,6 +134,9 @@ struct Platter {
     /// The same, counted from the first of them.
     second: Option<(u64, Fault)>,
     faults: u32,
+    /// The start of the driver that has refused a flush last, since the
+    /// store was opened.
+    refused: u64,
 }
 
 #[derive(Clone)]
@@ -146,6 +151,14 @@ impl Paper {
     /// certain.
     fn takes(&self) -> Vec<Did> {
         std::mem::take(&mut self.0.borrow_mut().did)
+    }
+
+    /// The driver is started again, and nothing is lost. Whether it had
+    /// refused a flush.
+    fn starts_again(&self) -> bool {
+        let all = &mut *self.0.borrow_mut();
+        all.epoch += 1;
+        std::mem::take(&mut all.refused) != 0
     }
 }
 
@@ -172,6 +185,7 @@ impl Platter {
             later: None,
             second: None,
             faults: 0,
+            refused: 0,
         }
     }
 
@@ -254,21 +268,36 @@ impl Disk for Paper {
         all.did.push(Did::Write(first, bytes));
         fault.is_none().then_some(all.epoch)
     }
-    fn flush(&mut self) -> Option<u64> {
+    fn flush(&mut self) -> Flushed {
         let all = &mut *self.0.borrow_mut();
-        let fault = all.fails();
-        if fault == Some(Fault::Lost) {
-            all.now = all.certain.clone();
+        if all.refused == all.epoch {
+            return Flushed::Refused;
         }
-        if matches!(fault, Some(fault) if fault != Fault::Unheard) {
-            return None;
+        let fault = all.fails();
+        match fault {
+            Some(Fault::Reset | Fault::Restart) => return Flushed::Unheard,
+            Some(Fault::Refused | Fault::Lost | Fault::LostUnheard) => {
+                all.refused = all.epoch;
+                if fault == Some(Fault::Refused) {
+                    return Flushed::Refused;
+                }
+                all.now = all.certain.clone();
+                return match fault {
+                    Some(Fault::Lost) => Flushed::Refused,
+                    _ => Flushed::Unheard,
+                };
+            }
+            Some(Fault::Unheard) | None => {}
         }
         all.certain = all.now.clone();
         if all.is_good {
             all.needed = needs(&all.now);
         }
         all.did.push(Did::Flush);
-        fault.is_none().then_some(all.epoch)
+        match fault {
+            None => Flushed::By(all.epoch),
+            Some(_) => Flushed::Unheard,
+        }
     }
     /// The time goes on with each transfer.
     fn now(&self) -> u64 {
@@ -1178,7 +1207,8 @@ fn with_a_failing_disk(seed: u64, hash: &str, acts: u32) {
             Fault::Reset,
             Fault::Restart,
             Fault::Lost,
-        ][random.below(5) as usize];
+            Fault::LostUnheard,
+        ][random.below(6) as usize];
         if random.below(3) == 0 {
             disk.0.borrow_mut().later = Some((after % 4, fault));
         } else {
@@ -1227,7 +1257,9 @@ fn with_a_failing_disk(seed: u64, hash: &str, acts: u32) {
             }
             Err(Wrong::ReadOnly(_)) => {
                 assert!(now == tree && certain == tree, "{what}");
-                // It is written again when the store was started again.
+                // Only what the driver has refused is a reason for that. It
+                // is written again when both were started again.
+                assert!(disk.starts_again(), "{what}");
                 drop(store);
                 store = table.open(&disk);
                 "read only"
@@ -1245,6 +1277,7 @@ fn with_a_failing_disk(seed: u64, hash: &str, acts: u32) {
     let last = Act::Directory(b"last".to_vec());
     tree = model(&tree, &last, 1).unwrap();
     drop(store);
+    disk.starts_again();
     let mut store = table.open(&disk);
     assert_eq!(does(&mut store, &disk, &last, 1), Ok(()));
     let (all, wrong) = look(&mut store, &disk, 100);

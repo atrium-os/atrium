@@ -462,7 +462,11 @@ impl Files {
     /// # Errors
     /// [`No`].
     pub fn tend<G: Gate>(self, k: &Kernel<'_, G>, now: u64) -> Result<bool, No> {
-        let answer = self.ask(k, (TEND, &[]), now)?;
+        let answer = match self.ask(k, (TEND, &[]), now) {
+            // The store is still finding out what is on the volume.
+            Err(No::Later) => return Ok(true),
+            answer => answer?,
+        };
         let more = answer.word(k, 1).ok_or(No::Answer(answer.label))?;
         Ok(more != 0)
     }

@@ -10,8 +10,8 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::{Access, FOREVER};
-    use columen_disk::client::{Sectors, Wide};
-    use columen_files::blocks::{Blocks, Disk, Held, Is};
+    use columen_disk::client::{No, Sectors, Wide};
+    use columen_files::blocks::{Blocks, Disk, Flushed, Held, Is};
     use columen_files::calls::ROOM;
     use columen_files::service::{Client, Request, Service as Files, Shares};
     use columen_files::{Damage, Run};
@@ -120,8 +120,12 @@ mod program {
             wide.write(&self.k, (first, count), 0, counter()).ok()
         }
 
-        fn flush(&mut self) -> Option<u64> {
-            self.disk.flush(&self.k, counter()).ok()
+        fn flush(&mut self) -> Flushed {
+            match self.disk.flush(&self.k, counter()) {
+                Ok(epoch) => Flushed::By(epoch),
+                Err(No::Failed(_) | No::Refused) => Flushed::Refused,
+                Err(No::Call(_) | No::Answer(_)) => Flushed::Unheard,
+            }
         }
 
         fn now(&self) -> u64 {

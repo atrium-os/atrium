@@ -107,7 +107,7 @@ Between two flushes nobody knows what has arrived. So:
 - **If any write or flush of steps 1 to 3 fails, or was answered by another start of the driver** than the one that answered the first since the last commit, that commit isn't made. Nothing on the disk names what was written. The store goes back to the last state and begins with an empty pack; drafts that had something in the lost pack are `Failed` from then on, and can only be closed. Open files and drafts that didn't are as before.
 - **If step 4 or 5 fails** it isn't known which state is there. The store asks the driver what the disk is, flushes, and only when that start of the driver has done so reads the superblock. If the new one is there, the change is done, and `Done` is the answer. If not, `Failed`, and the old state goes on. If it can't find out, the client gets `Failed`, the log says that nobody knows whether the last change is there, and the store forgets all it knew: the next change begins as after a start, with whatever the disk has then.
 - What was written for a state that no superblock names yet is gone when the driver is another one. Whoever then reads it finds something else there. That is `Failed` and no damage, and the log says nothing.
-- **A flush that failed is not simply tried again.** Disks and what is below them are known to forget what they couldn't write and to say yes to the next flush. After a flush that the *same* start of the driver refused, the store only reads from then on, until it is started again by the supervisor, and says so in the log. (The kernel does the same.)
+- **A flush that failed is not simply tried again.** Disks and what is below them are known to forget what they couldn't write and to say yes to the next flush. After a flush that the disk *refused*, the driver refuses every other until it is started again ([columen-disk.md](columen-disk.md) §2), the store only reads from then on, until it is started again too, and says so in the log. (The kernel does the same.) A flush that had *no answer in time* is no refusal: perhaps it is done, perhaps not. The change is `Failed` or looked for as above, and the next one flushes again; if the disk refused the one before, the driver says so then.
 - `NoRoom`, `TooMuch` and damage found on the way end a commit before step 3, and it is undone in memory: the trees' roots, the maps of blocks and the lists of runs are what they were. A commit never ends after step 3 for want of time.
 - The driver isn't believed for more than that it wrote what it says. What it gives back is checked as before; what it silently lost is seen when it is read.
 
@@ -171,7 +171,7 @@ Links made here, attributes, snapshots made here, packs put together, sharing of
 - The layout of files (§3): 256 pieces a list and one tree, not 128 and four levels. The first would have been a valid volume, but the kernel's writer looks for its own form.
 - Pens of 1 MiB. The reader took pieces of 256 KiB at most, and Atrium's kernel writes files of 64 MiB and more in pieces of 1 MiB: such files were said to be damaged.
 - An index of blobs is made where there was none, and the collector completes one that lacks entries.
-- After an unknown state the store goes on by looking again, instead of only reading: it finds out what is there in the same way as after a start. Only a flush that the same start of the driver refused ends the writing.
+- After an unknown state the store goes on by looking again, instead of only reading: it finds out what is there in the same way as after a start. Only a flush that the driver refused ends the writing; one that had no answer in time doesn't.
 - A round is given up by what it costs (half of the free nodes), not at an eighth of the zone, which on a small volume it could never reach and on a large one would be late.
 
 ## 13. As checked
@@ -183,5 +183,7 @@ Links made here, attributes, snapshots made here, packs put together, sharing of
 - **Atrium's own kernel:** `scripts/columen-cells-atrium.py` boots a FreeBSD guest with `tessera_fs.ko` on a volume as a boot left it. It reads every file, makes, changes, moves and removes some, mounts it once more; then the cells boot on that volume again, and the look afterwards holds both sides' files against what they said.
 
 What it found: the changer of the boot took a round that had been cut off for damage and stopped, and only the count of rounds after each cut shows that.
+
+In the eighth of nine boots all three clients got a wrong answer once, just after the store was started again: a flush that had no answer in time was taken for a refusal, so the store wrote nothing any more, and whoever tidies up took `Later` for an error. The volume was good. A boot that ended the store again and again showed both.
 
 Owed: what a change costs on a processor; packs that are partly needed are not put together yet (§4).
