@@ -41,9 +41,9 @@ const STARTS: u64 = 6;
 /// whoever reads the files, and the reserves of the store, the witness, the
 /// log, the files, their disk, the other disk and the device manager.
 const TIMES: u64 = 12;
-/// How long all of them may take, in nanoseconds: some three times what it
+/// How long all of them may take, in nanoseconds: some two times what it
 /// takes on a slow machine.
-const PATIENCE: u64 = 240_000_000_000;
+const PATIENCE: u64 = 150_000_000_000;
 
 /// What the witness knows of a cell: the number of the instance that
 /// told it last, how often it was told, and four words.
