@@ -410,6 +410,10 @@ Evaluate against **Decision D8** (`docs/design/native-graphics-compute-stack.md`
 
 **Shutdown & cleanup:** Stop the disposable VM cleanly with `scripts/vshutdown` and remove its temporary `.raw` disk with `scripts/disposable-vm-cleanup.py` once evidence is copied off.
 
+### 4.6 Optional RDNA2 Re-Measure for CPU/IPC/PM4 Optimization Pass (§6.5)
+
+No kernel module or AOT archive rebuild is required (reuse `atrium_gpu_amd_rdna2.ko` md5 `9d0b5dd02b45c2634734a1460a6fb3a6` and the existing 58-entry `ludus-gfx1036.aota`). Cross-rebuild only `atrium-gpu-native-executor` and `atrium-bevy-bench` (`--no-default-features --features atrium-native`) for `x86_64-unknown-freebsd`, stage onto the guest, and run alternating `3×300` at `1920×1080` across `low`, `med`, `high`, and `extreme` (plus `--auto-batch off` vs `--auto-batch on` on `extreme` with `--dump-ppm` parity) to measure the real-silicon drop in total frame median vs. GPU timestamp sum (`~6.0–37.7 ms` baseline CPU/IPC overhead).
+
 ---
 
 ## 5. Track 4 — Stage 2b Step 2b.3 (`atrium_gpu_amd_rdna2.ko` → `atrium-gpu-fe`, Gate V2)

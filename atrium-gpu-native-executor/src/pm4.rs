@@ -981,8 +981,143 @@ fn build_varyings(
 pub enum PreClearOp {
     /// CP `DMA_DATA` constant fill on a target BO.
     DmaFill { va: u64, bytes: u64, value: u32 },
+    /// Expand a CPU-seeded prefix (`seed_bytes`) across `total_bytes` via
+    /// non-overlapping CP `DMA_DATA` doubling copies (used for non-zero RGBA32F clears).
+    DmaRepeatSeed {
+        va: u64,
+        seed_bytes: u64,
+        total_bytes: u64,
+    },
     /// GFX10.3 HTILE fast-clear fill (`htile_fill`).
     HtileFill { va: u64, bytes: u64, word: u32 },
+}
+
+/// Returns `true` when two [`GraphicsPipelineState`] values emit identical static
+/// pipeline registers (everything except `vs_user_sgprs` and `ps_user_sgprs` values,
+/// while still requiring identical SGPR slice lengths because `RSRC2` encodes
+/// `USER_SGPR_COUNT`).
+fn pipeline_static_eq(a: &GraphicsPipelineState, b: &GraphicsPipelineState) -> bool {
+    // Exhaustive destructure guarantees any newly added field on GraphicsPipelineState
+    // must be explicitly checked here.
+    let GraphicsPipelineState {
+        vs_va: a_vs_va,
+        ps_va: a_ps_va,
+        vs_vgprs: a_vs_vgprs,
+        ps_vgprs: a_ps_vgprs,
+        vs_lds_bytes: a_vs_lds_bytes,
+        ps_lds_bytes: a_ps_lds_bytes,
+        vs_scratch: a_vs_scratch,
+        ps_scratch: a_ps_scratch,
+        scratch: a_scratch,
+        vs_user_sgprs: a_vs_sgprs,
+        ps_user_sgprs: a_ps_sgprs,
+        vs_export_count: a_vs_export_count,
+        varyings: a_varyings,
+        ps_input_ena: a_ps_input_ena,
+        ps_writes_depth: a_ps_writes_depth,
+        ps_writes_sample_mask: a_ps_writes_sample_mask,
+        ps_early_fragment_tests: a_ps_early_fragment_tests,
+        ps_writes_memory: a_ps_writes_memory,
+        ps_uses_kill: a_ps_uses_kill,
+        ps_primitive_id: a_ps_primitive_id,
+        vs_base_vertex_sgpr_offset: a_vs_bv,
+        vs_draw_index_sgpr_offset: a_vs_di,
+        vs_view_index_sgpr_offset: a_vs_vi,
+        ps_view_index_sgpr_offset: a_ps_vi,
+        topology: a_topology,
+        primitive_restart_enable: a_pr_en,
+        primitive_restart_index: a_pr_idx,
+        rasterizer: a_rast,
+        depth_stencil: a_ds,
+        blend_attachments: a_blend,
+        logic_op_enable: a_logic_en,
+        logic_op: a_logic_op,
+        blend_constants: a_blend_c,
+        sample_count: a_samples,
+        ps_fp16_export_mask: a_fp16,
+        ps_col_export_comps: a_col_comps,
+        ps_wave32: a_wave32,
+        ps_sched_tune: a_sched,
+    } = a;
+    let GraphicsPipelineState {
+        vs_va: b_vs_va,
+        ps_va: b_ps_va,
+        vs_vgprs: b_vs_vgprs,
+        ps_vgprs: b_ps_vgprs,
+        vs_lds_bytes: b_vs_lds_bytes,
+        ps_lds_bytes: b_ps_lds_bytes,
+        vs_scratch: b_vs_scratch,
+        ps_scratch: b_ps_scratch,
+        scratch: b_scratch,
+        vs_user_sgprs: b_vs_sgprs,
+        ps_user_sgprs: b_ps_sgprs,
+        vs_export_count: b_vs_export_count,
+        varyings: b_varyings,
+        ps_input_ena: b_ps_input_ena,
+        ps_writes_depth: b_ps_writes_depth,
+        ps_writes_sample_mask: b_ps_writes_sample_mask,
+        ps_early_fragment_tests: b_ps_early_fragment_tests,
+        ps_writes_memory: b_ps_writes_memory,
+        ps_uses_kill: b_ps_uses_kill,
+        ps_primitive_id: b_ps_primitive_id,
+        vs_base_vertex_sgpr_offset: b_vs_bv,
+        vs_draw_index_sgpr_offset: b_vs_di,
+        vs_view_index_sgpr_offset: b_vs_vi,
+        ps_view_index_sgpr_offset: b_ps_vi,
+        topology: b_topology,
+        primitive_restart_enable: b_pr_en,
+        primitive_restart_index: b_pr_idx,
+        rasterizer: b_rast,
+        depth_stencil: b_ds,
+        blend_attachments: b_blend,
+        logic_op_enable: b_logic_en,
+        logic_op: b_logic_op,
+        blend_constants: b_blend_c,
+        sample_count: b_samples,
+        ps_fp16_export_mask: b_fp16,
+        ps_col_export_comps: b_col_comps,
+        ps_wave32: b_wave32,
+        ps_sched_tune: b_sched,
+    } = b;
+
+    a_vs_va == b_vs_va
+        && a_ps_va == b_ps_va
+        && a_vs_vgprs == b_vs_vgprs
+        && a_ps_vgprs == b_ps_vgprs
+        && a_vs_lds_bytes == b_vs_lds_bytes
+        && a_ps_lds_bytes == b_ps_lds_bytes
+        && a_vs_scratch == b_vs_scratch
+        && a_ps_scratch == b_ps_scratch
+        && a_scratch == b_scratch
+        && a_vs_sgprs.len() == b_vs_sgprs.len()
+        && a_ps_sgprs.len() == b_ps_sgprs.len()
+        && a_vs_export_count == b_vs_export_count
+        && a_varyings == b_varyings
+        && a_ps_input_ena == b_ps_input_ena
+        && a_ps_writes_depth == b_ps_writes_depth
+        && a_ps_writes_sample_mask == b_ps_writes_sample_mask
+        && a_ps_early_fragment_tests == b_ps_early_fragment_tests
+        && a_ps_writes_memory == b_ps_writes_memory
+        && a_ps_uses_kill == b_ps_uses_kill
+        && a_ps_primitive_id == b_ps_primitive_id
+        && a_vs_bv == b_vs_bv
+        && a_vs_di == b_vs_di
+        && a_vs_vi == b_vs_vi
+        && a_ps_vi == b_ps_vi
+        && a_topology == b_topology
+        && a_pr_en == b_pr_en
+        && a_pr_idx == b_pr_idx
+        && a_rast == b_rast
+        && a_ds == b_ds
+        && a_blend == b_blend
+        && a_logic_en == b_logic_en
+        && a_logic_op == b_logic_op
+        && a_blend_c.map(f32::to_bits) == b_blend_c.map(f32::to_bits)
+        && a_samples == b_samples
+        && a_fp16 == b_fp16
+        && a_col_comps == b_col_comps
+        && a_wave32 == b_wave32
+        && a_sched == b_sched
 }
 
 /// Single indexed or non-indexed draw command encoded into a sub-pass IB.
@@ -1026,6 +1161,7 @@ pub fn emit_subpass_pm4(spec: &SubpassPm4Spec) -> Result<Vec<u32>, &'static str>
     }
     let mut rp = RenderPassBuilder::new();
     rp.set_gfx10(spec.target.is_gfx10());
+    rp.set_draw_state_dedup(true);
     if spec.target.is_gfx10() {
         rp.set_gfx10_kill_export(true);
     }
@@ -1039,6 +1175,13 @@ pub fn emit_subpass_pm4(spec: &SubpassPm4Spec) -> Result<Vec<u32>, &'static str>
         match *clear {
             PreClearOp::DmaFill { va, bytes, value } => {
                 rp.dma_fill(va, bytes, value)?;
+            }
+            PreClearOp::DmaRepeatSeed {
+                va,
+                seed_bytes,
+                total_bytes,
+            } => {
+                rp.dma_repeat_seed(va, seed_bytes, total_bytes)?;
             }
             PreClearOp::HtileFill { va, bytes, word } => {
                 if spec.target.is_gfx10() {
@@ -1065,8 +1208,27 @@ pub fn emit_subpass_pm4(spec: &SubpassPm4Spec) -> Result<Vec<u32>, &'static str>
     rp.begin_render_pass(&desc)?;
     rp.set_viewport_scissor(Viewport::full(vp_w, vp_h), Scissor::full(vp_w, vp_h))?;
 
+    let mut prev_pipeline: Option<&GraphicsPipelineState> = None;
+    let mut prev_non_indexed = false;
     for draw in &spec.draws {
-        rp.set_pipeline(&draw.pipeline)?;
+        if let Some(prev) = prev_pipeline.filter(|p| pipeline_static_eq(p, &draw.pipeline)) {
+            let force_vs = prev_non_indexed && !draw.non_indexed;
+            let vs_slice = if force_vs || prev.vs_user_sgprs != draw.pipeline.vs_user_sgprs {
+                draw.pipeline.vs_user_sgprs.as_slice()
+            } else {
+                &[]
+            };
+            let ps_slice = if prev.ps_user_sgprs != draw.pipeline.ps_user_sgprs {
+                draw.pipeline.ps_user_sgprs.as_slice()
+            } else {
+                &[]
+            };
+            rp.update_user_sgprs(vs_slice, ps_slice)?;
+        } else {
+            rp.set_pipeline(&draw.pipeline)?;
+        }
+        prev_pipeline = Some(&draw.pipeline);
+        prev_non_indexed = draw.non_indexed;
         if draw.non_indexed {
             rp.draw(
                 draw.index_count,
@@ -1973,6 +2135,113 @@ mod tests {
             .unwrap();
             assert!(!comp_dw.is_empty());
             assert_eq!(comp_dw.len() % 8, 0);
+        }
+    }
+
+    #[test]
+    fn subpass_pm4_dedups_static_pipeline_state_and_emits_dma_repeat_seed() {
+        for target in [ShaderTarget::Gfx1036, ShaderTarget::Gfx12] {
+            let mut pipe_a = GraphicsPipelineState::default();
+            pipe_a.vs_va = 0x1000_0000;
+            pipe_a.ps_va = 0x1000_1000;
+            pipe_a.vs_vgprs = 24;
+            pipe_a.ps_vgprs = 32;
+            pipe_a.vs_export_count = 2;
+            pipe_a.vs_base_vertex_sgpr_offset = Some(2);
+            pipe_a.vs_user_sgprs = vec![0x0010_0000, 0, 0, 0, 0x0020_0000, 0, 0x0030_0000, 0];
+            pipe_a.ps_user_sgprs = vec![0x0040_0000, 0, 0x0050_0000, 0];
+
+            // 64 draws with identical static pipeline state and distinct push/desc SGPRs.
+            let mut same_draws = Vec::with_capacity(64);
+            for i in 0..64u32 {
+                let mut p = pipe_a.clone();
+                p.vs_user_sgprs[4] = 0x0020_0000 + i * 0x100;
+                p.ps_user_sgprs[0] = 0x0040_0000 + i * 0x40;
+                same_draws.push(EncodedDraw {
+                    pipeline: p,
+                    index_va: 0x2000_0000 + u64::from(i) * 0x100,
+                    index_count: 36,
+                    max_index_count: 36,
+                    instance_count: 1,
+                    first_instance: 0,
+                    non_indexed: false,
+                });
+            }
+
+            // Control: 64 draws where vs_va alternates every draw (prevents static dedup).
+            let mut alt_draws = same_draws.clone();
+            for (i, d) in alt_draws.iter_mut().enumerate() {
+                if i % 2 == 1 {
+                    d.pipeline.vs_va = 0x1000_2000;
+                }
+            }
+
+            let make_spec = |draws, pre_clears| SubpassPm4Spec {
+                target,
+                rings_va: 0x0800_0000,
+                width: 1920,
+                height: 1080,
+                viewport: None,
+                color_attachments: scene_color_attachments(
+                    Kept::Colour,
+                    1920,
+                    1080,
+                    0x3000_0000,
+                    1920 * 16,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                ),
+                depth_stencil: Some(d32_depth_attachment(0x3400_0000, 1920, 1080)),
+                depth_htile: None,
+                pre_clears,
+                timestamps: None,
+                draws,
+            };
+
+            let dedup_dw = emit_subpass_pm4(&make_spec(
+                same_draws,
+                vec![PreClearOp::DmaRepeatSeed {
+                    va: 0x3000_0000,
+                    seed_bytes: 4096,
+                    total_bytes: 1920 * 1080 * 16,
+                }],
+            ))
+            .unwrap();
+            let full_dw = emit_subpass_pm4(&make_spec(alt_draws, Vec::new())).unwrap();
+
+            assert_eq!(dedup_dw.len() % 8, 0);
+            assert_eq!(full_dw.len() % 8, 0);
+            // Deduped IB must be > 3x smaller than re-emitting full pipeline per draw.
+            assert!(
+                dedup_dw.len() * 3 < full_dw.len(),
+                "{target:?}: expected >=3x smaller IB with dedup, got {} vs {} dwords",
+                dedup_dw.len(),
+                full_dw.len()
+            );
+
+            // Verify DMA_DATA packets (opcode 0x50) were emitted for the 4 KiB -> 33.18 MiB doubling.
+            let mut dma_count = 0usize;
+            let mut idx = 0usize;
+            while idx < dedup_dw.len() {
+                let hdr = dedup_dw[idx];
+                if (hdr >> 30) == 3 {
+                    let op = (hdr >> 8) & 0xff;
+                    let cnt = ((hdr >> 16) & 0x3fff) as usize;
+                    if op == 0x50 {
+                        dma_count += 1;
+                    }
+                    idx += cnt + 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            assert_eq!(
+                dma_count, 13,
+                "{target:?}: 4 KiB -> 33.18 MB doubling should emit 13 DMA_DATA packets, got {dma_count}"
+            );
         }
     }
 }
