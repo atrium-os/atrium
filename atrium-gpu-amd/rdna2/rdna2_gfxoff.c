@@ -23,6 +23,15 @@
  * reset and detach. Work already queued needs no hold: the SMU leaves
  * GFX up while the CP is busy, and a doorbell wakes it.
  *
+ * The SMU's answer does not prove that the CP runs, so after each wake the
+ * KIQ is asked for a fence before GC is touched (gfx_ping). The host froze
+ * twice while a compute queue was programmed by registers just after a wake
+ * (2026-12-30; the cause is not proven). With the ping and queues mapped by
+ * the KIQ (rdna2_hq.c) 750 wakes passed.
+ *
+ * RLC power gating needs no SMU message and outlives a guest, so with
+ * GFXOFF off it is cleared and read back (rdna2_pg_off).
+ *
  * Off unless kenv hw.atrium_rdna2.gfxoff=1, and only with doorbells (the
  * write-pointer polling fallback writes GC registers from the tick).
  */
@@ -65,21 +74,81 @@ rdna2_smuio_gfx_misc(struct rdna2_softc *sc)
 	return (v);
 }
 
+/* EIO: the SMU answered, but not OK. Any other error: no answer. */
 static int
-gfx_msg(struct rdna2_softc *sc, uint32_t msg)
+gfx_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t *resp)
+{
+	int err;
+
+	sx_xlock(&sc->smu_sx);
+	err = rdna2_smu_msg(sc, msg, 0, resp);
+	sx_xunlock(&sc->smu_sx);
+	if (err == 0 && *resp != PPSMC_RESULT_OK)
+		err = EIO;
+	if (err != 0)
+		device_printf(sc->dev, "gfxoff: SMU message %u: %s (%d, "
+		    "response %#x)\n", msg, err == EIO ? "answered, not OK" :
+		    "no answer", err, *resp);
+	return (err);
+}
+
+/* As recover_dead: no DMA, then the flag. Any context. */
+static void
+gfx_give_up(struct rdna2_softc *sc)
+{
+	if (sc->gpu_dead)
+		return;
+	pci_disable_busmaster(sc->dev);
+	atomic_thread_fence_rel();
+	sc->gpu_dead = true;
+	device_printf(sc->dev, "gfxoff: the device is given up: client work "
+	    "fails until detach\n");
+}
+
+/*
+ * GFX up and kept up, whatever an earlier driver or guest left: the SMU is the
+ * SoC's and outlives both. An MP1 message, no GC access. Until it is answered
+ * GC registers are refused. Attach calls it before its first GC access, and
+ * detach before and after its last.
+ */
+int
+rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when)
 {
 	uint32_t resp;
 	int err;
 
-	sx_xlock(&sc->smu_sx);
-	err = rdna2_smu_msg(sc, msg, 0, &resp);
-	sx_xunlock(&sc->smu_sx);
-	if (err == 0 && resp != PPSMC_RESULT_OK)
-		err = EIO;
-	if (err != 0)
-		device_printf(sc->dev, "gfxoff: SMU message %u: %d (response "
-		    "%#x)\n", msg, err, resp);
+	if (sc->gfx_lost) {
+		device_printf(sc->dev, "gfxoff: %s: GFX was lost at a wake; GC "
+		    "registers stay refused\n", when);
+		return (EIO);
+	}
+	err = gfx_msg(sc, PPSMC_MSG_DisallowGfxOff, &resp);
+	if (!sc->gfxoff_on)		/* not at every hold */
+		device_printf(sc->dev, "gfxoff: %s: DisallowGfxOff: response "
+		    "%#x (%d)\n", when, resp, err);
+	if (err == 0)
+		sc->gfx_off = false;
+	else
+		device_printf(sc->dev, "gfxoff: %s: DisallowGfxOff failed (%d); "
+		    "GC registers %s\n", when, err, sc->gfx_off ?
+		    "stay refused" : "were up before it");
 	return (err);
+}
+
+/*
+ * A GC register access with GFX possibly down: a missing hold, so a bug to
+ * find. Its caller would act on all ones, so the device is given up. This does
+ * not make a missing hold safe: one that looked just before GFXOFF was allowed
+ * still reaches the bus. Any context: the first few are said, all counted.
+ */
+void
+rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr)
+{
+	if (atomic_fetchadd_int(&sc->gfx_refused, 1) < 8)
+		device_printf(sc->dev, "gfxoff: a GC register %s at %#jx was "
+		    "REFUSED: GFX may be powered down\n", wr ? "write" : "read",
+		    (uintmax_t)off);
+	gfx_give_up(sc);
 }
 
 /* GFX clock gating (gfx_v10_0_update_gfx_clock_gating), GC 10.3.6. */
@@ -193,33 +262,117 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 	mtx_unlock(&sc->hq_mtx);
 }
 
+uint32_t
+rdna2_pg_cntl(struct rdna2_softc *sc)
+{
+	return (gc1_r(sc, RLC_PG_CNTL));
+}
+
+/*
+ * RLC power gating off, whatever an earlier driver or the firmware left, and
+ * read back. The RLC runs and GFX is held on. EIO: it does not read as off.
+ * ETIMEDOUT: it does, but the RLC did not answer safe mode, so it is not well.
+ */
+int
+rdna2_pg_off(struct rdna2_softc *sc, const char *when)
+{
+	uint32_t was, now;
+	int safe;
+
+	mtx_lock(&sc->hq_mtx);
+	safe = rdna2_rlc_safe_mode(sc, true);
+	was = gc1_r(sc, RLC_PG_CNTL);
+	if (was != 0xffffffff)
+		gc1_w(sc, RLC_PG_CNTL, was & ~RLC_PG_CNTL_GFX_PG_ENABLE);
+	now = gc1_r(sc, RLC_PG_CNTL);
+	(void)rdna2_rlc_safe_mode(sc, false);
+	mtx_unlock(&sc->hq_mtx);
+	device_printf(sc->dev, "power gating: %s: RLC_PG_CNTL %#x -> %#x, "
+	    "RLC_CGCG_CGLS_CTRL %#x%s%s\n", when, was, now,
+	    gc1_r(sc, RLC_CGCG_CGLS_CTRL),
+	    safe != 0 ? "; RLC SAFE MODE DID NOT ANSWER" : "",
+	    (now & RLC_PG_CNTL_GFX_PG_ENABLE) != 0 ? "; NOT OFF" : "");
+	if ((now & RLC_PG_CNTL_GFX_PG_ENABLE) != 0)
+		return (EIO);
+	return (safe != 0 ? ETIMEDOUT : 0);
+}
+
 /* 100 ms after the last hold went: let the SMU power GFX down. */
 static void
 gfx_allow(void *arg, int pending __unused)
 {
 	struct rdna2_softc *sc = arg;
+	uint32_t resp;
 
 	sx_xlock(&sc->gfx_sx);
-	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_allowed &&
-	    gfx_msg(sc, PPSMC_MSG_AllowGfxOff) == 0) {
-		sc->gfx_allowed = true;
-		sc->gfxoff_allows++;
+	/*
+	 * Not with a reset owed: the wake for it would ask a KIQ that may be what
+	 * hangs. Asked again until the reset is done, for it may be put off, and
+	 * then no put would come.
+	 */
+	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
+	    !sc->gpu_dead && rdna2_reset_owed(sc)) {
+		if (sc->gfxoff_allow_skips++ % 60 == 0)
+			device_printf(sc->dev, "gfxoff: not allowed, a GPU reset "
+			    "is owed (skip %u)\n", sc->gfxoff_allow_skips);
+		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task, hz);
+	} else if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
+	    !sc->gpu_dead) {
+		/* Before it is sent; a failed one may still have been taken. */
+		sc->gfx_off = true;
+		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)
+			sc->gfxoff_allows++;
 	}
 	sx_xunlock(&sc->gfx_sx);
 }
 
-/* Hold GFX on: after this, GC registers are safe to touch. Sleeps. */
+#define GFX_PING_MS	100	/* the slowest of 750 took 1.0 ms */
+
+/*
+ * The SMU's OK can come before GFX is up. So the CP is asked, through memory and
+ * a doorbell, with GC registers still refused. No answer: GFX is taken as lost,
+ * and no GC register is touched again, detach included (rdna2_gfxoff_forbid).
+ * A KIQ that goes silent later, under a hold, is a GPU hang with GFX up: that
+ * is a GPU reset (hq_mark_bad). gfx_sx held.
+ */
+static void
+gfx_ping(struct rdna2_softc *sc)
+{
+	u_int us = 0;
+	int err;
+
+	sc->gfx_off = true;
+	err = rdna2_kiq_ping(sc, GFX_PING_MS, &us);
+	if (err == 0) {
+		sc->gfx_off = false;
+		sc->pings++;
+		sc->ping_max_us = MAX(sc->ping_max_us, us);
+		return;
+	}
+	sc->gfx_lost = true;
+	device_printf(sc->dev, "gfxoff: PING LOST: no answer from the KIQ after "
+	    "a wake (%d, %u us)\n", err, us);
+	gfx_give_up(sc);
+}
+
+/*
+ * Hold GFX on: after this, GC registers are safe to touch. Sleeps. If the SMU
+ * or the KIQ does not answer, GFX may be down for good: the device is dead, and GC
+ * registers stay refused.
+ */
 void
 rdna2_gfx_get(struct rdna2_softc *sc)
 {
 	if (!sc->gfxoff_on)
 		return;
 	sx_xlock(&sc->gfx_sx);
-	if (sc->gfx_holds++ == 0 && sc->gfx_allowed) {
+	if (sc->gfx_holds++ == 0 && sc->gfx_off) {
 		/* The SMU answers once GFX is up (smu_v13_0_gfx_off_control). */
-		if (gfx_msg(sc, PPSMC_MSG_DisallowGfxOff) == 0)
+		if (rdna2_gfxoff_forbid(sc, "a hold") == 0) {
 			sc->gfxoff_wakes++;
-		sc->gfx_allowed = false;
+			gfx_ping(sc);
+		} else
+			gfx_give_up(sc);
 	}
 	sx_xunlock(&sc->gfx_sx);
 }
@@ -241,11 +394,11 @@ rdna2_gfx_put(struct rdna2_softc *sc)
 	sx_xunlock(&sc->gfx_sx);
 }
 
-/* Is GFX held on (or GFXOFF not in use)? For reads that must not wake it. */
+/* May GC registers be touched now? For reads that must not wake GFX. */
 bool
 rdna2_gfx_is_held(struct rdna2_softc *sc)
 {
-	return (!sc->gfxoff_on || sc->gfx_holds != 0 || !sc->gfx_allowed);
+	return (!sc->gfx_off);
 }
 
 /*
@@ -283,6 +436,15 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_cg", &sc->gfxoff_cg);
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
+	/* Made now, with GFX up: gfx_ping asks it after every wake. */
+	sx_slock(&sc->reset_sx);
+	err = rdna2_hq_kiq_ensure(sc);
+	sx_sunlock(&sc->reset_sx);
+	if (err != 0) {
+		device_printf(sc->dev, "gfxoff: no KIQ to ask after a wake "
+		    "(%d); left off\n", err);
+		return (err);
+	}
 	rdna2_gfxoff_rlc(sc, true);
 	device_printf(sc->dev, "gfxoff: RLC power gating on (RLC_PG_CNTL %#x "
 	    "RLC_SRM_CNTL %#x RLC_PG_DELAY_3 %#x); clock gating %s "
@@ -291,7 +453,6 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	    gc1_r(sc, RLC_PG_DELAY_3), sc->gfxoff_cg ? "on" : "off",
 	    gc1_r(sc, RLC_CGTT_MGCG_OVERRIDE), gc1_r(sc, RLC_CGCG_CGLS_CTRL));
 	sc->gfx_holds = 0;
-	sc->gfx_allowed = false;
 	sc->gfxoff_on = true;
 	sx_xlock(&sc->gfx_sx);
 	taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task,
@@ -315,35 +476,4 @@ rdna2_gfxoff_stop(struct rdna2_softc *sc)
 	    "GFX woken %u times\n", sc->gfxoff_allows, sc->gfxoff_wakes);
 	sc->gfxoff_on = false;
 	sx_destroy(&sc->gfx_sx);
-}
-
-/*
- * sysctl gfxoff_probe=1: one GC register read (RLC_GPM_STAT) with GFXOFF
- * allowed and nothing holding GFX on, to see whether GFX powered down.
- * A probe for bring-up only: on an APU such a read may hang the machine.
- */
-#define RLC_GPM_STAT			0x4e6e	/* segment 1 */
-int
-rdna2_gfxoff_probe(struct rdna2_softc *sc)
-{
-	uint32_t before, after;
-
-	if (!sc->gfxoff_on)
-		return (ENXIO);
-	sx_xlock(&sc->gfx_sx);
-	if (sc->gfx_holds != 0 || !sc->gfx_allowed) {
-		sx_xunlock(&sc->gfx_sx);
-		return (EBUSY);
-	}
-	device_printf(sc->dev, "gfxoff: probe: reading RLC_GPM_STAT with "
-	    "GFXOFF allowed\n");
-	DELAY(1000);
-	before = gc1_r(sc, RLC_GPM_STAT);
-	sx_xunlock(&sc->gfx_sx);
-	rdna2_gfx_get(sc);
-	after = gc1_r(sc, RLC_GPM_STAT);
-	rdna2_gfx_put(sc);
-	device_printf(sc->dev, "gfxoff: probe: RLC_GPM_STAT %#x allowed, %#x "
-	    "held on (bit 1 GFX power, bit 2 GFX clock)\n", before, after);
-	return (0);
 }
