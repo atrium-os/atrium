@@ -6,7 +6,9 @@
 tui() {
 	i=0
 	while [ ! -S /atrium/sockets/installer/conditord.sock ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
-	/usr/local/bin/atrium-install-tui
+	/usr/local/bin/atrium-install-tui || return
+	echo 'Take the installer stick out, then press Enter to restart.'
+	read -r _ && exec /sbin/shutdown -r now
 }
 if [ "$(kenv -q conditor.mode)" = tui ] || [ ! -c /dev/atrium-bootfb0 ]; then
 	tui

@@ -74,13 +74,13 @@ flowchart LR
 
 Live media boots via `loader_lua.efi` (UEFI arm64/amd64, built with `LOADER_TESSERA_SUPPORT=yes`) or `gptboot` (Legacy BIOS amd64) with a 5-second countdown menu offering three entries:
 
-1. **Install Atrium (Safe Graphics — Default):**
+1. **Install Atrium** (the default, safe graphics):
    - Uses the firmware linear framebuffer via `atrium_bootfb.ko` (`MODINFOMD_EFI_FB` UEFI GOP → `MODINFOMD_VBE_FB` BIOS VESA `vt_vbefb` on amd64, or `vt_simplefb` FDT on arm64) and `frescod` `BootFb` scanout with Tier-2 AOT CPU compute rendering.
    - Native GPU kmods (`atrium_gpu_amd*`, `atrium_virtio_gpu`) are **excluded** so broken option ROMs, unsupported GPUs, or early-silicon quirks never block graphical installation.
    - Honors `efi_max_resolution` / `vbe_max_resolution` (optional safe cap `1280x720` or `1024x768` for misbehaving high-res GOP modes).
-2. **Install Atrium (Text / Serial Fallback):**
-   - Sets `console="comconsole,efi"` (and `conditor.mode=tui`), skips `frescod`, and launches `atrium-install-tui` against `conditord`.
-3. **Install Atrium (Verbose / Safe ACPI):**
+2. **Install in text mode:**
+   - Sets `conditor.mode=tui`: nothing that draws is started, and the text consoles, on the screen and on a serial line, are `atrium-install-tui`.
+3. **Install, verbose start:**
    - Enables `boot_verbose="YES"` and conservative ACPI diagnostics for troubleshooting quirky laptops.
 
 ### 2.2 `atrium_bootfb` & `frescod` `BootFb` Tier-2 CPU Scanout
@@ -118,6 +118,38 @@ On FreeBSD 16.0-CURRENT, neither `vt_efifb` nor `vt_vbefb` calls `fbd_register()
 - **Default mode:** Fullscreen `atrium-install` directly on `frescod`, querying dynamic viewport dimensions from `frescod` (never hardcoding `1280×720`).
 - **Optional "Try Atrium Live" RAM Forum mode:** Triggered from Step 1's footer action, launches an ephemeral in-RAM Forum desktop (`forum-wm`, `forum-bar`, `forum-dock`, `curia`, `atrium-term`) and transitions `atrium-install` to a floating `1024×700` window with a pinned "Install Atrium" dock tile so users can test hardware or inspect logs before installing.
 - **Resilience:** `frescod` client-replay ([fresco-recovery.md](fresco-recovery.md) §3) restores the wizard after a compositor restart; `conditord` holds install state and logs independently so a UI crash never interrupts or corrupts in-flight disk operations.
+
+### 2.5 The stick's own system (as built 2026-12-30)
+
+`scripts/build-live-installer.sh --freebsd-base` makes a stick that a PC starts by itself. Its root is the system it
+installs: the signed FreeBSD of §5.7 with Atrium's parts of §5.6 and §5.8 unpacked over it, and `conditor/live/`
+on top. So the stick has no second copy of FreeBSD to keep up to date, and a kernel that starts the stick is the one
+that is installed.
+
+- **Read-only.** The root is UFS, mounted read-only (`/dev/gpt/atrium-live`), with memory file systems for `/tmp`,
+  `/var` and `/atrium/sockets`; the stick may be write-protected. What the installed system does at its first start
+  is done at build time instead: the accounts, `_installer` (65067) among them, are compiled into the password
+  database, and `scripts/makefs-root-spec.py` gives every file to root whoever builds it.
+- **What runs.** Tactus, frescod with a jailed renderer per client, and `atrium-install` in a jail of its own
+  (`conditor/live/45-atrium-install.toml`), which has the two sockets and nothing else; `conditord` as root outside.
+  jaild, the volumes, portcullisd and dispensatord are there because frescod and Tactus need them, as on an installed
+  system. No login, no network service, no sshd. `conditor/live/rc.conf` is the whole list.
+- **`atrium-install --installer-only`** leaves out "Try Atrium Live" and the other ways out of the installer, which
+  this stick has nothing behind. The power button restarts the machine.
+- **Text consoles** (`conditor/live/atrium-live-console`) run the text installer in place of a login: at once in text
+  mode or on a machine without a screen to draw on, otherwise after Enter.
+- **The mouse pointer.** On the firmware's screen nobody else draws one, so frescod does
+  (`frescod/src/bootfb_scanout/pointer.rs`), once a pointing device has moved. The installed system has it too.
+- **No boot picture.** FreeBSD's logo files are left out of the image. They are the FreeBSD Foundation's mark, and
+  while the kernel shows one the first key press paints the empty text console over what frescod drew.
+
+It is built on Linux or a Mac with `scripts/freebsd-base.sh tools` (makefs, mkimg, pwd_mkdb from our FreeBSD source).
+The image is signed for our own loader only: a PC needs Secure Boot off (§6, tpm-boot.md).
+
+`scripts/usb-installer-vm-check.sh STICK` uses it as a person would, from a write-protected USB stick larger than the
+image, seeing only the screen and the disk: by mouse onto an NVMe disk, and in text mode by keyboard onto another;
+each disk then starts alone, takes a passcode and signs in to the desktop. Its 23 checks pass on the emulated
+CPU (2026-12-30; not run under KVM, nor on a PC). The window was also looked at on 1920x1080 and, at twice the size, 1920x2160.
 
 ---
 
