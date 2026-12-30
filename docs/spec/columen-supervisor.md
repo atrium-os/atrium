@@ -204,7 +204,7 @@ one that holds a second time of its own gets no third and leaves none; then the 
 
 On the host 41 tests of the supervisor, with the loader's, the runtime's and the plan's for what is new. 22 planted faults for this step, all found, two of them only after a check was added (a shared time that is never ended after the start; a service's number of which only the low bits were compared). One more, without the delete of the shared time's slot, changed nothing, since `LEAVE` has emptied it: that delete is gone.
 
-**What it takes on a slow machine:** in software the supervisor makes about one step in each of its periods, so a restart takes some seconds there. The clients of the test wait 15 s. To be measured under KVM, with whether 2 ms in 20 is enough.
+**What it takes on a slow machine:** in software the supervisor makes about one step in each of its periods, so a restart takes some seconds there. The clients of the test wait 15 s, and those of the service that is made to stop three times a minute, since one call can stand behind all three (on 2026-12-30 a slow host made 15 s too few, on main too). To be measured under KVM, with whether 2 ms in 20 is enough.
 
 ## 15. Whose fault it was, as built (2026-12-29)
 

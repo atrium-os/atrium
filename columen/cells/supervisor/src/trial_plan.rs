@@ -279,7 +279,14 @@ const ENTRIES: &[Entry] = &[
         asks: NO_TIMES,
         memory: true,
         limit: 3,
-        serves: serves("store"),
+        // It is made to stop three times, and each time a call may stand
+        // behind the next that does it: longer than all of these together.
+        serves: Some(Serves {
+            name: "store",
+            takes: NOTHING,
+            patience: 4 * cell::PATIENCE,
+            alone: false,
+        }),
         uses: &[TO_LOG, witness(cell::STORE)],
         ..APP
     },
