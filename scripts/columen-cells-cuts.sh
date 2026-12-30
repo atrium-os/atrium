@@ -31,6 +31,7 @@ trap 'rm -rf "$RUN"' EXIT INT TERM
 python3 "$ROOT/scripts/columen-cells-volume.py" make "$2" "$RUN/volume" || gate_abort "no volume"
 cp --sparse=always "$RUN/volume" "$RUN/disk"
 before=0
+time=0
 cut=1
 while [ "$cut" -le "$CUTS" ]; do
     python3 "$ROOT/scripts/columen-cells-disk.py" make "$RUN/other"
@@ -62,8 +63,14 @@ while [ "$cut" -le "$CUTS" ]; do
         cp "$RUN/log" "${TMPDIR:-/tmp}/columen-cells-cuts.log"
         cp --sparse=always "$RUN/disk" "${TMPDIR:-/tmp}/columen-cells-cuts.volume"
     fi
+    time=$((time + after))
     cut=$((cut + 1))
 done
-# Each boot went on where the last one ended.
-if [ "$before" -gt "$CUTS" ]; then ok "$before rounds were made in all"; else bad "only $before rounds were made in all"; fi
+# Each boot went on where the last one ended: a changer that finds something
+# wrong stops, and one that goes on makes about two rounds in a second.
+if [ "$before" -gt "$CUTS" ] && [ $((before * 3000)) -gt "$time" ]; then
+    ok "$before rounds were made in all, in $time ms"
+else
+    bad "only $before rounds were made in all, in $time ms"
+fi
 gate_end

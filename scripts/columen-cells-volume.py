@@ -15,6 +15,7 @@ it was made, but for one directory, and there is what
 `columen_supervisor::trial::changes` says after so many rounds. The spoiled
 byte is made good first, for FSCK is to find nothing.
 """
+import hashlib
 import os
 import struct
 import subprocess
@@ -111,6 +112,14 @@ def look(tool, image, fsck):
     top = "trial/changes/"
     there = {path[len(top) :]: is_ for path, is_ in after.items() if path.startswith(top)}
     rest = {path: is_ for path, is_ in after.items() if not path.startswith(top)}
+    # What Atrium's kernel made there (columen-cells-atrium.py) is as it said.
+    theirs = {path: rest.pop(path) for path in list(rest) if path.split("/")[0] == "kernel"}
+    if theirs:
+        rest[""] = (rest[""][0], before[""][1], b"")
+        sums = theirs.pop("kernel/sums")[2].decode().splitlines()
+        files = [f"{hashlib.sha256(is_[2]).hexdigest()} {path}" for path, is_ in theirs.items() if is_[0] >> 12 == 8]
+        if sorted(sums) != sorted(files) or len(sums) < 6:
+            sys.exit("what Atrium's kernel wrote is not there")
     if there:
         # That directory was changed too.
         rest["trial/changes"] = (rest["trial/changes"][0], CHANGED, b"")
@@ -133,7 +142,7 @@ def look(tool, image, fsck):
         fits = [n for n in range(max(1, rounds - 4), later + 1) if n % 5 == number]
         if path[0] != "f" or data not in [content(n, n * 37_813 % 180_000, range(0)) for n in fits]:
             sys.exit(f"{path} is wrong after {rounds} rounds")
-    print(f"good after {rounds} rounds")
+    print(f"good after {rounds} rounds" + (" and with what Atrium's kernel wrote" if theirs else ""))
 
 
 def main():

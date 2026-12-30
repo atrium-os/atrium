@@ -110,8 +110,9 @@ impl<'a, G: Gate> Changes<'a, G> {
             10,
         )?;
         self.told = rounds;
-        // What was done last is as it was made, and the oldest.
-        for back in [0, FILES.saturating_sub(1)] {
+        // What was done last is as it was made, and the oldest but one: in
+        // place of the oldest there may be the next, if that was begun.
+        for back in [0, FILES.saturating_sub(2)] {
             if let Some(round) = rounds.checked_sub(back).filter(|round| *round != 0) {
                 self.looks(round)?;
             }
