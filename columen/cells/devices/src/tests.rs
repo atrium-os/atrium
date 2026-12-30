@@ -1,6 +1,5 @@
-//! Configuration spaces as devices could write them, and the manager
-//! against a plain model: whatever is asked in whatever order, a group is
-//! one instance's or nobody's.
+//! Configuration spaces as devices could write them. The manager's own
+//! tests are in `quiet_tests.rs`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,11 +10,13 @@
 )]
 extern crate std;
 
+#[path = "quiet_tests.rs"]
+mod quiet_tests;
+
 use super::*;
 use crate::contents::{Contents, MOST_RANGES, RANGES, WORDS};
-use crate::pci::{Interrupts, Place, MOST, MOST_EXTENDED};
-use std::boxed::Box;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::pci::{Interrupts, Place, Reset, MOST, MOST_EXTENDED};
+use std::collections::BTreeSet;
 use std::vec::Vec;
 use std::{assert, assert_eq, vec};
 
@@ -82,6 +83,7 @@ fn none(ids: u32) -> pci::Function {
         class: CLASS,
         bridge: false,
         interrupts: Interrupts::None,
+        reset: None,
     }
 }
 
@@ -96,12 +98,19 @@ fn a_function_says_what_it_is() {
     // Eight messages; the lowest bits of a link say nothing.
     let mut some = Page::plain(EDU).chain(&[(0x40, 0x09), (0x60, 3 << 17 | 0x05)]);
     some.0[0x34 / 4] |= 3;
-    let messages = Interrupts::Message(8);
-    assert_eq!(some.read().unwrap().interrupts, messages);
+    let messages = |wide| Interrupts::Message {
+        count: 8,
+        at: 0x60,
+        wide,
+    };
+    assert_eq!(some.read().unwrap().interrupts, messages(false));
+    some.0[0x60 / 4] |= 1 << 23;
+    assert_eq!(some.read().unwrap().interrupts, messages(true));
 
     // A table goes before messages, whichever comes first.
     let table = Interrupts::Table {
         count: 5,
+        at: 0x70,
         table: Place {
             range: 1,
             offset: 0x2000,
@@ -153,6 +162,47 @@ fn what_cannot_be_is_refused() {
     // More messages than there can be.
     let page = Page::plain(EDU).chain(&[(0x40, 6 << 17 | 0x05)]);
     assert_eq!(page.read(), Err(Bad::Interrupts));
+}
+
+#[test]
+fn a_reset_is_there_if_it_says_so() {
+    let express = |can: u32| {
+        let mut page = Page::plain(EDU).chain(&[(0x40, 0x10), (0x80, 3 << 24 | 0x13)]);
+        page.put(0x44, can);
+        page.read().unwrap().reset
+    };
+    let (own, other) = (
+        Reset {
+            at: 0x48,
+            word: 0x8000,
+        },
+        Reset { at: 0x84, word: 1 },
+    );
+    assert_eq!(express(1 << 28), Some(own));
+    assert_eq!(express(!(1 << 28)), Some(other));
+    // Both bits, and nothing that lies beyond the end.
+    for (at, head, reset) in [
+        (0x80, 1 << 24, false),
+        (0x80, 2 << 24, false),
+        (0xf8, 3 << 24, true),
+    ] {
+        let page = Page::plain(EDU).chain(&[(at, head | 0x13)]);
+        assert_eq!(page.read().unwrap().reset.is_some(), reset);
+    }
+    for (at, head) in [
+        (0xfc, 0x13),
+        (0xf8, 0x10),
+        (0xf8, 0x05),
+        (0xf4, 1 << 23 | 0x05),
+        (0xf0, 1 << 24 | 0x05),
+        (0xec, 3 << 23 | 0x05),
+    ] {
+        let page = Page::plain(EDU).chain(&[(at, head)]);
+        // Four bytes lower it fits, but for the express one, of twelve.
+        let lower = Page::plain(EDU).chain(&[(at - 4, head)]);
+        assert!(lower.read().is_ok(), "{at:#x} {head:#x}");
+        assert_eq!(page.read(), Err(Bad::Outside), "{at:#x} {head:#x}");
+    }
 }
 
 #[test]
@@ -248,12 +298,14 @@ fn what_is_in_the_box_is_told() {
     let configs = [config(0, 0, 12), config(0, 1, 12)];
     let devices = [range(0x18, 0), range(0x18, 2), range(0x20, 5)];
     let words = contents::write(
+        1234,
         functions.into_iter(),
         configs.into_iter(),
         devices.into_iter(),
     );
     let read = |words: [u64; WORDS]| Contents::read(move |n| words[n]);
     let it = read(words).unwrap();
+    assert_eq!(it.hz(), 1234);
     assert_eq!(it.functions().collect::<Vec<_>>(), functions);
     // The slots are the box's, one after the other.
     let slots: Vec<u32> = it
@@ -268,24 +320,35 @@ fn what_is_in_the_box_is_told() {
 
     // One word that is none, and they are not believed at all.
     let mut wrong = words;
-    wrong[4] = u64::MAX;
+    wrong[5] = u64::MAX;
     assert!(read(wrong).is_none());
     wrong = words;
     wrong[0] += 1;
+    assert!(read(wrong).is_none());
+    // Without a clock no reset has an end.
+    wrong = words;
+    wrong[4] = 0;
     assert!(read(wrong).is_none());
 
     // As many as there is room for, and one more.
     let many = |n: usize| (0..n).map(|n| function(0, n as u16, n as u16));
     let ranges = |n: usize| (0..n).map(|_| range(0, 0));
     let full = contents::write(
+        1,
         many(MOST_FUNCTIONS),
         [config(0, 0, 12)].into_iter(),
         ranges(MOST_RANGES - 1),
     );
     assert_eq!(read(full).unwrap().functions().count(), MOST_FUNCTIONS);
     let none = || [config(0, 0, 12)].into_iter();
-    assert!(read(contents::write(many(MOST_FUNCTIONS + 1), none(), ranges(0))).is_none());
-    assert!(read(contents::write(many(1), none(), ranges(MOST_RANGES))).is_none());
+    assert!(read(contents::write(
+        1,
+        many(MOST_FUNCTIONS + 1),
+        none(),
+        ranges(0)
+    ))
+    .is_none());
+    assert!(read(contents::write(1, many(1), none(), ranges(MOST_RANGES))).is_none());
 }
 
 #[test]
@@ -302,7 +365,7 @@ fn every_function_is_in_one_frame() {
             })
             .collect();
         let (frame, all) = pieces(&config(1, first, bits), &functions);
-        let all: Vec<Piece> = all.collect();
+        let all: Vec<Bus> = all.collect();
         assert!((12..=20).contains(&frame) && frame <= bits);
         let each = 1u32 << (frame - 12);
         // They lie one behind the other from the range's start on.
@@ -333,219 +396,4 @@ fn every_function_is_in_one_frame() {
             assert!(any, "one that nobody uses is mapped");
         }
     }
-}
-
-// ---- the manager ----------------------------------------------------------
-
-struct Machine(BTreeMap<(u16, u16), Page>);
-
-impl Space for &Machine {
-    fn word(&self, segment: u16, number: u16, at: u16) -> Option<u32> {
-        assert!(at < pci::SPACE && at % 4 == 0);
-        let page = self.0.get(&(segment, number))?;
-        Some(page.0[usize::from(at / 4)])
-    }
-}
-
-const DISK: u32 = 0x1042_1af4;
-
-/// Two of one kind, of which one shares its group with a function that
-/// can't be made out; a disk with two functions in one group; a bridge
-/// alone and one before a device.
-fn machine() -> (Vec<Function>, Machine) {
-    let mut bad = Page::plain(0x0001_8086);
-    bad.put(0x0c, 5 << 16);
-    let mut bridge = Page::plain(0x0002_8086);
-    bridge.put(0x0c, 1 << 16);
-    let mut second = Page::plain(EDU);
-    second.put(0xff0, 0x7777);
-    let disk = Page::plain(DISK).chain(&[(0x40, 1 << 17 | 0x05)]);
-    let all = [
-        (function(0, 0x40, 9), second),
-        (function(0, 0x08, 1), Page::plain(EDU)),
-        (function(0, 0x09, 1), bad),
-        (function(0, 0x10, 2), disk.clone()),
-        (function(0, 0x11, 2), disk),
-        (function(0, 0x18, 3), bridge.clone()),
-        (function(0, 0x20, 4), bridge),
-        (function(0, 0x100, 4), Page::plain(0x9999_1234)),
-    ];
-    let functions = all.iter().map(|(f, _)| *f).collect();
-    let spaces = all
-        .into_iter()
-        .map(|(f, page)| ((f.segment, f.number), page));
-    (functions, Machine(spaces.collect()))
-}
-
-struct Bench {
-    manager: Manager<'static, &'static Machine>,
-}
-
-impl Bench {
-    fn new() -> Bench {
-        let (mut functions, machine) = machine();
-        // One the kernel keeps is not looked at.
-        functions.push(Function {
-            group: None,
-            ..function(0, 0x1ff, 0)
-        });
-        let machine = Box::leak(Box::new(machine));
-        let rows = Box::leak(vec![Found::NONE; ROWS].into_boxed_slice());
-        let there = [range(0x40, 0), range(0x40, 3), range(0x41, 1)];
-        let there = move |of: &Identity| is_one_of(there.into_iter(), of);
-        let manager = Manager::over(&*machine, functions.into_iter(), there, rows).unwrap();
-        Bench { manager }
-    }
-
-    fn ask(&mut self, badge: u64, label: u16, words: &[u64]) -> (u16, Vec<u64>) {
-        let mut all = [0; 6];
-        all[..words.len()].copy_from_slice(words);
-        let answer = self.manager.handle(&Request {
-            badge,
-            label,
-            count: words.len() as u8,
-            words: all,
-        });
-        (answer.label, answer.words().to_vec())
-    }
-
-    fn expect(&mut self, number: u64, ids: u32, which: u64) -> u16 {
-        self.ask(SUPERVISOR, EXPECT, &[number, PCI, ids.into(), which])
-            .0
-    }
-}
-
-fn badge(number: u64, rights: u32) -> u64 {
-    InstanceBadge::new(number, rights).unwrap().raw()
-}
-
-/// The `start`th instance of an entry.
-fn instance(start: u64, entry: u64) -> u64 {
-    start << ENTRY_BITS | entry
-}
-
-const REFUSES: (u16, Vec<u64>) = (REFUSED, Vec::new());
-
-#[test]
-fn a_driver_has_its_own_device_and_no_other() {
-    let mut b = Bench::new();
-    let counts = b.manager.counts();
-    assert_eq!((counts.functions, counts.bad, counts.given), (8, 1, 4));
-    let (one, two) = (instance(1, 3), instance(2, 4));
-    // Before it is said, it has nothing.
-    assert_eq!(b.ask(badge(one, MAY_CLAIM), CLAIM, &[]), REFUSES);
-    // The first of the two is in a group with one that says nonsense, and
-    // the second is the second still.
-    assert_eq!(b.expect(one, EDU, 0), ABSENT);
-    assert_eq!(b.expect(one, EDU, 1), DONE);
-    assert_eq!(b.expect(one, EDU, 2), ABSENT);
-    // On something that is no PCI this one knows nothing.
-    let other = b.ask(SUPERVISOR, EXPECT, &[one, PCI + 1, EDU.into(), 1]);
-    assert_eq!(other.0, ABSENT);
-    let claimed = b.ask(badge(one, MAY_CLAIM), CLAIM, &[]);
-    assert_eq!(claimed, (DONE, vec![EDU.into(), CLASS.into(), 0b1001, 0]));
-    let config = |at: u64| [at];
-    assert_eq!(
-        b.ask(badge(one, MAY_CLAIM), CONFIG, &config(0xff0)),
-        (DONE, vec![0x7777])
-    );
-    for at in [1, 2, 0xffe, 0x1000, 1 << 16, u64::MAX] {
-        assert_eq!(b.ask(badge(one, MAY_CLAIM), CONFIG, &config(at)), REFUSES);
-    }
-    // Neither without the right, nor another, nor the next of the same
-    // entry, nor whoever is nobody.
-    for who in [
-        badge(one, 0),
-        badge(one, !MAY_CLAIM & 0xf_ffff),
-        badge(two, MAY_CLAIM),
-        badge(instance(2, 3), MAY_CLAIM),
-        0,
-    ] {
-        assert_eq!(b.ask(who, CLAIM, &[]), REFUSES);
-        assert_eq!(b.ask(who, CONFIG, &config(0)), REFUSES);
-        assert_eq!(b.ask(who, EXPECT, &[two, PCI, DISK.into(), 0]), REFUSES);
-        assert_eq!(b.ask(who, LEAVE, &[one]), REFUSES);
-    }
-    // A second for the same, one after the other in the same group, and a
-    // bridge.
-    assert_eq!(b.expect(two, EDU, 1), REFUSED);
-    assert_eq!(b.expect(two, DISK, 0), DONE);
-    assert_eq!(b.expect(two, DISK, 0), DONE, "said again");
-    assert_eq!(b.expect(instance(3, 5), DISK, 1), REFUSED);
-    assert_eq!(b.expect(instance(3, 5), 0x0002_8086, 0), ABSENT);
-    // Behind a bridge is a device like any other.
-    assert_eq!(b.expect(instance(3, 5), 0x9999_1234, 0), DONE);
-    // The next of an entry has it once the one before has left.
-    assert_eq!(b.expect(instance(4, 3), EDU, 1), REFUSED);
-    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
-    assert_eq!(b.ask(badge(one, MAY_CLAIM), CLAIM, &[]), REFUSES);
-    assert_eq!(b.expect(instance(4, 3), EDU, 1), DONE);
-    assert_eq!(b.ask(badge(instance(4, 3), MAY_CLAIM), CLAIM, &[]).0, DONE);
-    // Numbers no instance has.
-    assert_eq!(b.expect(3, DISK, 1), REFUSED);
-    assert_eq!(b.expect(1 << 44, DISK, 1), REFUSED);
-}
-
-#[test]
-fn a_function_named_twice_is_no_machine() {
-    let (mut functions, machine) = machine();
-    functions.push(function(0, 0x40, 77));
-    let mut rows = vec![Found::NONE; ROWS];
-    assert!(Manager::over(&machine, functions.into_iter(), |_| false, &mut rows).is_none());
-    // Nor one with more than there are rows.
-    let (functions, _) = self::machine();
-    let mut few = vec![Found::NONE; 7];
-    assert!(Manager::over(&machine, functions.into_iter(), |_| false, &mut few).is_none());
-}
-
-#[test]
-fn a_group_is_one_instances_or_nobodys() {
-    // What each description is, by hand: the group, if anybody can have it.
-    let groups: [((u32, u64), Option<u16>); 7] = [
-        ((EDU, 0), None),
-        ((EDU, 1), Some(9)),
-        ((DISK, 0), Some(2)),
-        ((DISK, 1), Some(2)),
-        ((0x0002_8086, 0), None),
-        ((0x9999_1234, 0), Some(4)),
-        ((0x4242_4242, 0), None),
-    ];
-    let mut random = Random(0x7e57_ab1e_0000_0001);
-    let mut b = Bench::new();
-    // The instance that holds each group, with its description.
-    let mut model: BTreeMap<u16, (u64, usize)> = BTreeMap::new();
-    let mut told = [0u32; 3];
-    for step in 0..200_000u64 {
-        let who = instance(1 + random.below(4), random.below(4));
-        match random.below(5) {
-            0 | 1 => {
-                let n = random.below(7) as usize;
-                let ((ids, which), group) = groups[n];
-                let entry = |number: u64| number & ((1 << ENTRY_BITS) - 1);
-                let busy = model.values().any(|(h, _)| entry(*h) == entry(who));
-                let expected = match group {
-                    None => ABSENT,
-                    Some(group) if model.get(&group) == Some(&(who, n)) => DONE,
-                    Some(group) if busy || model.contains_key(&group) => REFUSED,
-                    Some(group) => {
-                        model.insert(group, (who, n));
-                        DONE
-                    }
-                };
-                assert_eq!(b.expect(who, ids, which), expected, "step {step}");
-                told[usize::from(expected)] += 1;
-            }
-            2 => {
-                model.retain(|_, (holder, _)| *holder != who);
-                assert_eq!(b.ask(SUPERVISOR, LEAVE, &[who]).0, DONE);
-            }
-            _ => {
-                let mine = model.values().find(|(holder, _)| *holder == who);
-                let answer = b.ask(badge(who, MAY_CLAIM), CLAIM, &[]);
-                let ids = mine.map(|(_, n)| u64::from(groups[*n].0 .0));
-                assert_eq!(answer.1.first().copied(), ids, "step {step}");
-            }
-        }
-    }
-    assert!(told.iter().all(|n| *n > 1000), "{told:?}");
 }

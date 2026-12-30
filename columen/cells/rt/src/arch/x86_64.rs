@@ -63,6 +63,15 @@ impl Gate for TrapPage {
     }
 }
 
+/// What this program wrote before is there for others, devices too, before
+/// what it writes after; and nothing after is read before what was read
+/// before. Between a buffer that a device reads and the word that tells
+/// it to, and between the word by which it says that it is done and what
+/// it wrote.
+pub fn order() {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// The processor's count of time, read in its place among the
 /// instructions around it (`LFENCE` before and after, as the kernel
 /// reads it): a reading set beside a deadline says the moment the
@@ -77,6 +86,14 @@ pub fn counter() -> u64 {
         asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
     }
     (u64::from(high) << 32) | u64::from(low)
+}
+
+/// What a device writes, and where, to send the message that is entry `n`
+/// of its group's table (hardware layer's spec, H5-16): the kernel looks
+/// it up, so nothing in it names a processor or a vector.
+#[must_use]
+pub fn message(n: u8) -> (u64, u32) {
+    (0xfee0_0000, n.into())
 }
 
 /// The cell cannot go on: an instruction that is none, which is the
@@ -258,6 +275,52 @@ pub(crate) unsafe fn read_register(address: usize) -> u32 {
     // SAFETY: by the contract. No reference is made, so whoever else
     // writes there changes nothing that is taken to stay.
     unsafe { core::ptr::with_exposed_provenance::<u32>(address).read_volatile() }
+}
+
+/// The two bytes at `address`, read once and as they are now.
+///
+/// # Safety
+/// As [`read_register`], with two bytes.
+pub(crate) unsafe fn read_short_register(address: usize) -> u16 {
+    // SAFETY: by the contract, as in `read_register`.
+    unsafe { core::ptr::with_exposed_provenance::<u16>(address).read_volatile() }
+}
+
+/// The byte at `address`, read once and as it is now.
+///
+/// # Safety
+/// As [`read_register`], with one byte.
+pub(crate) unsafe fn read_byte_register(address: usize) -> u8 {
+    // SAFETY: by the contract, as in `read_register`.
+    unsafe { core::ptr::with_exposed_provenance::<u8>(address).read_volatile() }
+}
+
+/// Write the byte at `address`, once and now.
+///
+/// # Safety
+/// As [`write_register`], with one byte.
+pub(crate) unsafe fn write_byte_register(address: usize, byte: u8) {
+    // SAFETY: by the contract.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(byte) }
+}
+
+/// Write the four bytes at `address`, once and now.
+///
+/// # Safety
+/// `address` is a multiple of four and not nought, and four bytes are
+/// mapped there to be written, of which no reference is made anywhere.
+pub(crate) unsafe fn write_register(address: usize, word: u32) {
+    // SAFETY: by the contract.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(word) }
+}
+
+/// Write the two bytes at `address`, once and now.
+///
+/// # Safety
+/// As [`write_register`], with two bytes.
+pub(crate) unsafe fn write_short_register(address: usize, word: u16) {
+    // SAFETY: by the contract.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u16>(address).write_volatile(word) }
 }
 
 /// The start record at `at`, or nothing if it is none of this

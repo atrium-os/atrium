@@ -15,7 +15,7 @@ use columen_abi::boot::{
 };
 use columen_abi::{buffer as at, Error as Status, MessageInfo, Method, ObjectType, SlotAddr};
 use columen_devices::contents::{
-    Contents, CONTENTS, IOMMU, IRQ, MOST_FUNCTIONS, PAGES_BITS, RANGES,
+    Contents, CONTENTS, FRESH, IOMMU, IRQ, MOST_FUNCTIONS, PAGES_BITS, RANGES,
 };
 use columen_loader::calls::{ABOVE, DONE, OPEN, REFUSED};
 use columen_loader::client::Asker;
@@ -192,7 +192,7 @@ impl Bench {
                 Cap::at(root(IOMMU_AT)),
                 Cap::at(root(IRQ_AT)),
             ),
-            &info,
+            (&info, 4321),
             (INDEX, HAND),
             (&memory, &mut Keeps(small, &kept)),
         )
@@ -245,7 +245,11 @@ impl Bench {
             .mappings
             .push((self.space, 0x7000_0000, columen_abi::Access::Read));
         drop(objects);
-        for (n, slot) in (10..).zip([IOMMU, IRQ, RANGES, RANGES + 1, RANGES + 2]) {
+        for (n, slot) in (10..).zip([IOMMU, IRQ, FRESH, RANGES, RANGES + 1, RANGES + 2]) {
+            // What says that nobody had it, is there once.
+            if slot == FRESH && !self.within(self.inside).contains_key(&FRESH) {
+                continue;
+            }
             let thing = g.cap(inside(slot)).unwrap().object;
             g.hang(place(self.cell, n), thing, 0, false, Some(inside(slot)));
             // And one step further.
@@ -266,7 +270,8 @@ impl Bench {
         assert!(!self.within(CLIENTS).contains_key(&HAND), "a way is left");
         let inside = self.within(self.inside);
         let things = if self.device_box.too_many { 1 } else { 6 };
-        assert_eq!(inside.len(), things);
+        let fresh = usize::from(inside.contains_key(&FRESH));
+        assert_eq!(inside.len(), things + fresh);
         assert!(inside.values().all(|c| c.owner && c.mapped.is_none()));
     }
 
@@ -344,7 +349,7 @@ fn the_box_has_what_its_pages_say() {
     assert_eq!(inside[&IRQ].object, object_of(IRQ_AT));
     let pages = &g.objects.borrow()[&inside[&CONTENTS].object];
     assert!(pages.sealed);
-    assert_eq!(contents.functions().count(), 1);
+    assert_eq!((contents.functions().count(), contents.hz()), (1, 4321));
     b.is_whole();
 }
 
@@ -367,8 +372,12 @@ fn it_goes_to_that_cell_and_comes_back_whole() {
     let mut b = Bench::new();
     // Nothing was given: nothing to take.
     b.device_box.take(&b.k).unwrap();
-    for _ in 0..3 {
+    let is_fresh = |b: &Bench| b.within(b.inside).contains_key(&FRESH);
+    for n in 0..3 {
+        // It is the first that has it, and none after that.
+        assert_eq!(is_fresh(&b), n == 0);
         b.give(CELL, ACCOUNT).unwrap();
+        assert_eq!(is_fresh(&b), n == 0);
         assert!(b.has_it());
         b.uses();
         // Asked again it is given anew, and what was made is gone.

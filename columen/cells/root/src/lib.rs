@@ -275,7 +275,14 @@ impl<'a, G: Gate> Root<'a, G> {
             let window = unsafe { Window::over(k, WINDOW_AT, &mut space, &memory, &mut slots) };
             let mut window = window.ok_or(Error::Kernel(columen_abi::Error::BadArgument))?;
             let of = (own.root, own.iommu, own.irq);
-            DeviceBox::pack(&k, of, boot.info(), (index, hand), (&memory, &mut window))?
+            let hz = boot.clock().and_then(|c| c.rate()).map_or(0, |r| r.hz);
+            DeviceBox::pack(
+                &k,
+                of,
+                (boot.info(), hz),
+                (index, hand),
+                (&memory, &mut window),
+            )?
         };
         Ok(Root {
             k,

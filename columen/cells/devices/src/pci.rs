@@ -20,6 +20,7 @@ const _: () = assert!(MOST == 0xc0 / 4 && MOST_EXTENDED == (4096 - 0x100) / 8);
 const PCI_EXPRESS: u32 = 0x10;
 const MSI: u32 = 0x05;
 const MSI_X: u32 = 0x11;
+const ADVANCED: u32 = 0x13;
 
 /// Why a function is given to nobody.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,6 +36,17 @@ pub enum Bad {
     Circle,
     /// What it says of its message interrupts can't be.
     Interrupts,
+    /// Its registers are not where the kernel found them, or do not go
+    /// back there after a reset.
+    Bases,
+    /// It is not what it was when the manager began.
+    Changed,
+    /// It did what it was told not to, or did not do it.
+    Command,
+    /// It does not come back from a reset.
+    Slow,
+    /// Its registers would come in too many pieces, or could not be made.
+    Pieces,
 }
 
 /// Where in a function's registers something lies.
@@ -51,8 +63,15 @@ pub struct Place {
 pub enum Interrupts {
     /// Not as messages: it has none here.
     None,
-    /// So many messages, set up in its configuration space.
-    Message(u16),
+    /// As messages, set up in its configuration space.
+    Message {
+        /// How many: a power of two.
+        count: u16,
+        /// Where the capability is.
+        at: u16,
+        /// Whether the address in it has eight bytes.
+        wide: bool,
+    },
     /// So many, set up in a table among its registers.
     Table {
         /// How many.
@@ -61,16 +80,82 @@ pub enum Interrupts {
         table: Place,
         /// Where the bits are of those that wait.
         waiting: Place,
+        /// Where the capability is.
+        at: u16,
     },
 }
 
 impl Interrupts {
+    /// Where the table is and where the bits are of those that wait, with
+    /// the bytes of each.
+    fn places(&self) -> [Option<(Place, u32)>; 2] {
+        let Interrupts::Table {
+            count,
+            table,
+            waiting,
+            ..
+        } = *self
+        else {
+            return [None; 2];
+        };
+        let count = u32::from(count);
+        // Sixteen bytes for each, and eight for each 64 begun.
+        let all = (
+            count.saturating_mul(16),
+            count.div_ceil(64).saturating_mul(8),
+        );
+        [Some((table, all.0)), Some((waiting, all.1))]
+    }
+
+    /// Whether no driver may have these bytes of a range, since something
+    /// of the table is in them. Both numbers are multiples of a page.
+    #[must_use]
+    pub fn withholds(&self, range: u8, (from, bytes): (u64, u64)) -> bool {
+        self.places().into_iter().flatten().any(|(place, long)| {
+            let first = u64::from(place.offset);
+            let end = first.saturating_add(long.into());
+            place.range == range && first < from.saturating_add(bytes) && from < end
+        })
+    }
+
+    /// Whether all of the table lies in its ranges. `size` is how large
+    /// one is, or nothing if there is none.
+    pub fn lies_in(&self, size: impl Fn(u8) -> Option<u64>) -> bool {
+        self.places().into_iter().flatten().all(|(place, bytes)| {
+            let end = u64::from(place.offset).saturating_add(bytes.into());
+            size(place.range).is_some_and(|size| end <= size)
+        })
+    }
+
+    /// How many of them whoever may have `most` can use: of messages
+    /// without a table a device sends a power of two.
+    #[must_use]
+    pub fn usable(&self, most: u16) -> u16 {
+        let count = self.count().min(most).min(crate::MOST_MESSAGES);
+        match self {
+            Interrupts::Message { .. } => count.checked_ilog2().map_or(0, |bits| 1 << bits),
+            _ => count,
+        }
+    }
+
+    /// Whether anything of the table is among these bytes of a range.
+    #[must_use]
+    pub fn has_table(&self, range: u8, (from, bytes): (u64, u64)) -> bool {
+        let Interrupts::Table { count, table, .. } = self else {
+            return false;
+        };
+        let long = u64::from(crate::ENTRY).saturating_mul((*count).into());
+        let first = u64::from(table.offset);
+        let ends = first.saturating_add(long);
+        table.range == range && first < from.saturating_add(bytes) && from < ends
+    }
+
     /// How many there are.
     #[must_use]
     pub const fn count(&self) -> u16 {
         match self {
             Interrupts::None => 0,
-            Interrupts::Message(count) | Interrupts::Table { count, .. } => *count,
+            Interrupts::Message { count, .. } | Interrupts::Table { count, .. } => *count,
         }
     }
 }
@@ -86,6 +171,18 @@ pub struct Function {
     pub bridge: bool,
     /// Its interrupts.
     pub interrupts: Interrupts,
+    /// How it is brought back to how it was when the machine began.
+    pub reset: Option<Reset>,
+}
+
+/// A write that resets a function: these four bytes there. What else is
+/// in them is off after a reset, or is only changed by a one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reset {
+    /// Where in its configuration space.
+    pub at: u16,
+    /// What.
+    pub word: u32,
 }
 
 /// Read it. `word` reads the four bytes at a multiple of four below
@@ -104,6 +201,7 @@ pub fn read(word: impl Fn(u16) -> u32) -> Result<Function, Bad> {
         _ => return Err(Bad::Header),
     };
     let mut interrupts = Interrupts::None;
+    let mut reset = None;
     let mut express = false;
     let has_some = word(4) >> 20 & 1 == 1;
     let mut at = if has_some { link(word(0x34), 0) } else { 0 };
@@ -118,14 +216,42 @@ pub fn read(word: impl Fn(u16) -> u32) -> Result<Function, Bad> {
         }
         let head = word(at);
         match head & 0xff {
-            PCI_EXPRESS => express = true,
+            PCI_EXPRESS => {
+                // What it can do is the second word, what it is told the
+                // third.
+                let can = word(inside(at, 4)?);
+                let told = inside(at, 8)?;
+                if can >> 28 & 1 == 1 {
+                    reset = Some(Reset {
+                        at: told,
+                        word: 1 << 15,
+                    });
+                }
+                express = true;
+            }
+            ADVANCED => {
+                let told = inside(at, 4)?;
+                // It can be reset, and says when nothing is under way.
+                if head >> 24 & 3 == 3 && reset.is_none() {
+                    reset = Some(Reset { at: told, word: 1 });
+                }
+            }
             // Whoever has both is asked by the table.
             MSI if interrupts == Interrupts::None => {
                 let bits = head >> 17 & 7;
                 if bits > 5 {
                     return Err(Bad::Interrupts);
                 }
-                interrupts = Interrupts::Message(1 << bits);
+                // An address of eight bytes, and masks, make it longer.
+                let last = 8u16
+                    .saturating_add(if head >> 23 & 1 == 1 { 4 } else { 0 })
+                    .saturating_add(if head >> 24 & 1 == 1 { 8 } else { 0 });
+                inside(at, last)?;
+                interrupts = Interrupts::Message {
+                    count: 1 << bits,
+                    at,
+                    wide: head >> 23 & 1 == 1,
+                };
             }
             // Of two it would not be known which one it goes by.
             MSI_X if matches!(interrupts, Interrupts::Table { .. }) => {
@@ -144,7 +270,15 @@ pub fn read(word: impl Fn(u16) -> u32) -> Result<Function, Bad> {
         class: word(8),
         bridge,
         interrupts,
+        reset,
     })
+}
+
+/// The word `more` bytes into the capability at `at`, if that is in the
+/// same part of the space still.
+fn inside(at: u16, more: u16) -> Result<u16, Bad> {
+    let at = at.checked_add(more).filter(|at| *at < EXTENDED);
+    at.ok_or(Bad::Outside)
 }
 
 /// The link in this byte of a word: its two lowest bits say nothing.
@@ -156,8 +290,7 @@ fn link(word: u32, shift: u32) -> u16 {
 /// The MSI-X capability at `at`.
 fn table(word: &impl Fn(u16) -> u32, at: u16, head: u32) -> Result<Interrupts, Bad> {
     let place = |more: u16| {
-        let at = at.checked_add(more).filter(|at| *at < EXTENDED);
-        let raw = word(at.ok_or(Bad::Outside)?);
+        let raw = word(inside(at, more)?);
         let range = u8::try_from(raw & 7).ok().filter(|range| *range < 6);
         Ok(Place {
             range: range.ok_or(Bad::Interrupts)?,
@@ -169,6 +302,7 @@ fn table(word: &impl Fn(u16) -> u32, at: u16, head: u32) -> Result<Interrupts, B
         count: last.saturating_add(1),
         table: place(4)?,
         waiting: place(8)?,
+        at,
     })
 }
 
