@@ -1035,6 +1035,9 @@ mod test {
     const STORM: u32 = 200_000;
     /// How many calls are made for the storm to begin, at most.
     const STORM_LOOKS: u32 = 1 << 20;
+    /// How many refused writes nobody answers for: more than the
+    /// kernel lets by (`columen_core::MOST_UNANSWERED`).
+    const UNANSWERED: u32 = 5;
     /// How many calls are made while the kernel measures.
     const ASKS: u32 = 512;
 
@@ -1203,6 +1206,115 @@ mod test {
             } else {
                 Err((43, 0))
             }
+        }
+
+        /// A handler for what the IOMMU refuses the group of this
+        /// Device (kernel spec §7.5), and the notification it has.
+        /// Nothing where the kernel has no control of interrupts.
+        fn hears(&mut self, device: u32) -> Result<Option<(u32, u32)>, (u64, u64)> {
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let Some(irq) = self.irq else {
+                return Ok(None);
+            };
+            let bell = self.make(81, self.block, ObjectType::Notification, 0)?;
+            let handler = self.slot()?;
+            let issue = [at(self.block), at(device), 64, 1, 0, at(handler)];
+            self.did(82, irq, Method::IrqControlIssueHandler, &issue)?;
+            self.did(83, handler, Method::IrqHandlerSetNotification, &[at(bell)])?;
+            Ok(Some((bell, handler)))
+        }
+
+        /// The unit has refused the group a write to the page: the
+        /// program waits for the notification, answers, and asks
+        /// what it was.
+        fn told(
+            &self,
+            device: u32,
+            (bell, handler): (u32, u32),
+            number: u16,
+        ) -> Result<(), (u64, u64)> {
+            match self.kernel.wait(bell) {
+                (0, 1) => {}
+                (status, bits) => return Err((84, status << 8 | bits)),
+            }
+            self.did(85, handler, Method::IrqHandlerAck, &[])?;
+            let what = self.kernel.asked(device, Method::DeviceRefused, &[]);
+            let Some(what) = what.1.filter(|_| what.0 == 0) else {
+                return Err((37, what.0));
+            };
+            // An emulated unit may say one transfer more than once.
+            let write = 1 << 48 | u64::from(number) << 32;
+            if !(1..=4).contains(&(what & 0xffff_ffff)) || what & !0xffff_ffff != write {
+                return Err((37, what));
+            }
+            // QEMU's unit writes no address at all (hardware layer
+            // design, quirk Q-40): nought is taken too, and nothing
+            // else that is not the page.
+            match self.kernel.asked(device, Method::DeviceRefusedAddress, &[]) {
+                (0, Some(address)) if address == 0 || address & !0xfff == REACHED_AT => Ok(()),
+                (status, address) => Err((38, address.unwrap_or(status))),
+            }
+        }
+
+        /// The group stands behind nothing and its device goes on
+        /// writing (`sends`: one write, that does not arrive).
+        /// Nobody answers for the first of them: the unit is told to
+        /// say no more, and says no more, until the handler is
+        /// answered for. Then the Device is given back while a write
+        /// is on record and is issued again, with the device as it
+        /// was: the next holder hears of its own time only.
+        fn refusals(
+            &mut self,
+            group: u16,
+            device: u32,
+            (bell, handler): (u32, u32),
+            number: u16,
+            sends: impl Fn(&Self) -> Result<(), (u64, u64)>,
+        ) -> Result<(), (u64, u64)> {
+            let count = |d: &Self| {
+                let word = d.kernel.asked(device, Method::DeviceRefused, &[]).1;
+                word.map(|w| w & 0xffff_ffff)
+            };
+            for _ in 0..UNANSWERED {
+                sends(self)?;
+            }
+            // (An emulated unit may still be saying the last.)
+            for _ in 0..INTERRUPT_LOOKS {
+                let _ = count(self);
+            }
+            sends(self)?;
+            if let Some(more @ 1..) = count(self) {
+                return Err((88, more));
+            }
+            self.did(89, handler, Method::IrqHandlerAck, &[])?;
+            // The bit of the first, which is taken before the next.
+            match self.kernel.wait(bell) {
+                (0, 1) => {}
+                (status, bits) => return Err((90, status << 8 | bits)),
+            }
+            sends(self)?;
+            self.told(device, (bell, handler), number)?;
+
+            sends(self)?;
+            self.did(91, self.root, Method::CNodeDelete, &[u64::from(handler)])?;
+            self.did(92, self.root, Method::CNodeDelete, &[u64::from(device)])?;
+            sends(self)?;
+            self.did(
+                93,
+                self.control,
+                Method::IommuControlIssueDevice,
+                &[u64::from(group), SlotAddr::root(device).raw()],
+            )?;
+            let Some((bell, handler)) = self.hears(device)? else {
+                return Err((94, 0));
+            };
+            if let Some(more @ 1..) = count(self) {
+                return Err((95, more));
+            }
+            sends(self)?;
+            self.told(device, (bell, handler), number)?;
+            self.did(96, self.root, Method::CNodeDelete, &[u64::from(handler)])?;
+            self.did(97, self.root, Method::CNodeDelete, &[u64::from(bell)])
         }
 
         /// A device's interrupt reaches the driver that holds its
@@ -1554,6 +1666,9 @@ mod test {
             self.did(18, theirs, Method::FrameMap, &reach)?;
             self.did(19, domain, Method::DmaDomainAttach, &[at(device)])?;
 
+            // Who hears of what the unit refuses the group.
+            let hears = self.hears(device)?;
+
             // From the page to the device, and back.
             const SENT: u64 = 0x0dd5_eed5_c01d_cafe;
             write(buffer, SENT);
@@ -1585,6 +1700,10 @@ mod test {
             if before != 0 {
                 return Err((35, before));
             }
+            if let (_, Some(refused @ 1..)) = self.kernel.asked(device, Method::DeviceRefused, &[])
+            {
+                return Err((36, refused));
+            }
             // Out of the domain: when the call is back, nothing the
             // device sends arrives.
             self.did(23, theirs, Method::FrameUnmap, &[])?;
@@ -1592,21 +1711,10 @@ mod test {
             if kept != 0x1111 {
                 return Err((25, kept));
             }
-            // And the unit said so in its log (H5-10): an access
-            // refused (code 2), of this device, at that address. An
-            // emulated unit may say one transfer more than once.
-            let (logged, [code, by, at_address]) = self.kernel.events();
-            if logged == 0 || logged > 4 || code != 2 {
-                return Err((36, logged << 8 | code));
-            }
-            if by != u64::from(function.number) {
-                return Err((37, by));
-            }
-            // QEMU's unit writes no address at all (hardware layer
-            // design, quirk Q-40): nought is taken too, and nothing
-            // else that is not the page.
-            if at_address != 0 && at_address & !0xfff != REACHED_AT {
-                return Err((38, at_address));
+            // And whoever hears for the group is told (kernel spec
+            // §7.5): a write, of this device, at that address.
+            if let Some(who) = hears {
+                self.told(device, who, function.number)?;
             }
             // In again: it arrives, so the device still sends.
             self.did(26, theirs, Method::FrameMap, &reach)?;
@@ -1684,6 +1792,15 @@ mod test {
             let kept = back(self, 30, 0x3333)?;
             if kept != 0x3333 {
                 return Err((31, kept));
+            }
+            if let Some(who) = hears {
+                self.told(device, who, function.number)?;
+                let sends = |d: &Driver| match back(d, 86, 0x4444)? {
+                    0x4444 => Ok(()),
+                    kept => Err((87, kept)),
+                };
+                self.refusals(group, device, who, function.number, sends)?;
+                Line::new().text("device-refused told ok").say(self.kernel);
             }
             // As it was: the device may start nothing.
             write16(command, u16::from_le_bytes([was[0] & !0b100, was[1]]));

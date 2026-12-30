@@ -1484,13 +1484,13 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
 #[inline(never)]
 fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::Fault>, bool) {
     let mut since = local.hw.cpu().time();
-    for _ in 0..columen_hal::x86_64::HANDLER_VECTORS {
+    for _ in 0..=columen_hal::x86_64::HANDLER_VECTORS {
         let Some(vector) = local.hw.in_service() else {
             break;
         };
         // On a machine where no device's interrupt is delivered, one
         // that arrives was asked for by nothing.
-        if vector >= shared.booted.kernel.handler_vectors() {
+        if !call::asked_for(&shared.booted.kernel, vector) {
             return (Ok(()), true);
         }
         // (What a call spent on entries before is not this hold's.)
@@ -1499,10 +1499,8 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
             let _ = local.hw.told();
             local.hw.cpu().time()
         };
-        let arrived = shared
-            .booted
-            .kernel
-            .arrive(local.number, vector, &mut local.hw);
+        let k = &mut shared.booted.kernel;
+        let arrived = call::outside(k, &mut local.hw, local.number, vector);
         #[cfg(feature = "test")]
         let answered = local.hw.cpu().time();
         local.hw.handled();
@@ -1519,7 +1517,7 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
         // What it cost is counted for the core and for the handler.
         let counted = shared.booted.kernel.interrupt_cost(
             local.number,
-            Some(vector),
+            arrived.as_ref().ok().copied().flatten(),
             now.saturating_sub(since),
         );
         since = now;
@@ -2208,7 +2206,7 @@ fn user(
     #[cfg(feature = "test")]
     let of_device = matches!(
         entry,
-        Entry::Interrupt(vector) if columen_hal::x86_64::handler_vector(u64::from(vector)).is_some()
+        Entry::Interrupt(vector) if columen_hal::x86_64::outside_vector(u64::from(vector)).is_some()
     );
     let taken = registers::taken(frame, fs, gs);
     let asked_for = |which: columen_abi::x86_64::Register| {
@@ -2453,7 +2451,11 @@ fn user(
     #[cfg(feature = "test")]
     if core::mem::take(&mut local.looks) {
         let mut last = None;
-        let count = local.hw.events(|_, event| last = Some(event));
+        let count = local
+            .hw
+            .events(columen_hal::iommu::MOST_EVENTS, |_, event| {
+                last = Some(event)
+            });
         if local.hw.broken().is_some() {
             return Err("an iommu's log says a fault of the iommu's own");
         }

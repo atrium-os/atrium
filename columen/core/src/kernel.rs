@@ -328,6 +328,13 @@ impl Groups {
             .and_then(Phys::new)
     }
 
+    /// Where the name is of the handler for what the IOMMU refuses
+    /// group `n`: a header's address and, in the word after it, that
+    /// object's birth stamp. Nought for none.
+    pub(crate) fn hears_of(&self, n: u16) -> Option<Phys> {
+        self.told_of(n)?.word(1)
+    }
+
     /// Where the header of group `n` is.
     pub(crate) fn header_of(&self, n: u16) -> Option<Phys> {
         within(u64::from(n), u64::from(self.count))?

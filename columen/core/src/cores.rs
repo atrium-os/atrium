@@ -715,7 +715,8 @@ impl<M: Mem> Kernel<M> {
                     .ok()
                     .flatten()
                     .ok_or(Fault::Corrupt(block))?;
-                if was.group == irq.group || (was.core == irq.core && was.vector == irq.vector) {
+                let vector = was.core == irq.core && was.vector == irq.vector;
+                if was.group == irq.group || (vector && !irq.of_refusals()) {
                     return Ok(true);
                 }
             }
@@ -1949,6 +1950,7 @@ impl<M: Mem> Kernel<M> {
                 // longer takes what arrives at the vector for the
                 // handler's.
                 if u32::from(irq.core) == core
+                    && !irq.of_refusals()
                     && self.vector_names(core, irq.vector)? == Some((e.object, e.born))
                 {
                     self.set_vector(core, irq.vector, None)?;

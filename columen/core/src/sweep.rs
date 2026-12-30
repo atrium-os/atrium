@@ -244,6 +244,9 @@ impl<M: Mem> Kernel<M> {
             });
         }
         self.sweep_cores(boot, &swept)?;
+        for n in 0..self.groups.map_or(0, |g| g.count) {
+            self.sweep_hears(n)?;
+        }
         Ok(swept)
     }
 

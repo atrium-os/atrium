@@ -3147,6 +3147,15 @@ fn devices<G: Gate>(
     said.done("domain-table", domain.map_table(&k, table, 0, 1));
     said.done("device-attached", domain.attach(&k, device));
     said.done("device-detached", remove(&k, || domain.detach(&k, device)));
+    // Nobody drives it, so nothing of it was refused.
+    said.done(
+        "device-refused",
+        device.refused(&k).and_then(|r| match r.count {
+            0 => Ok(()),
+            _ => Err(Error::NotReady),
+        }),
+    );
+    said.done("device-refused-address", device.refused_address(&k));
     let what = Handler {
         memory: block,
         device,
