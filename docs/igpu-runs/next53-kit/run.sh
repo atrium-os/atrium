@@ -45,7 +45,7 @@ while read -r n m t r a <&3; do [ $n -ge ${FROM:-1} ] || continue	# FROM=2: go o
   if [ $w = each ]; then $G run "kenv hw.atrium_rdna2.trail=$t && kldload /boot/atrium/atrium_gpu_amd_rdna2.ko && kldunload atrium_gpu_amd_rdna2" > $R/load.txt 2>&1
     L=$(grep -a -m1 -E '^@s [0-9]+ cpu[0-9]+ load '"$t 0\$" $R/trail.log); [ -n "$L" ] || { say "guest $n: NO TRAIL from the driver at load: stopped before any attach: $(tail -1 $R/load.txt)"; $G down $R; exit 1; }; say "guest $n: trail path ok: $L"; fi
   say "guest $n: the run"; timeout 1200 $G run "DRY=${DRY:-} sh /root/next.sh $m $t $r $a > /root/next.txt 2>&1"; rc=$?
-  $G get /root/next.txt $R/; $G get '/root/out/*' $R/; grep -E "^ARM|^REPORT lost" $R/next.txt | tee -a $D/steps.log; say "guest $n: rc $rc; $(grep '^REPORT.*runs' $R/next.txt)"
+  $G get /root/next.txt $R/; $G get '/root/out/*' $R/; grep -E "^ARM|^REGS|^REPORT lost" $R/next.txt | tee -a $D/steps.log; say "guest $n: rc $rc; $(grep '^REPORT.*runs' $R/next.txt)"
   # And the steps of the run itself: SMU messages, PSP commands and doorbells.
   if [ $w = each ]; then X=$(for s in 'smu>' 'psp>' doorbell; do echo "$s $(grep -a -c "^@s .* $s" $R/trail.log)"; done; [ $a = all ] && echo "reads $(grep -a -c '^@r' $R/trail.log)"); X=$(echo "$X" | tr '\n' ' '); say "guest $n: trail lines: $X"
     [ "${DRY:-}" = 1 ] || ! echo " $X " | grep -q ' 0 ' || { say "guest $n: a kind of trail line is missing: stopped"; $G down $R; exit 1; }; fi

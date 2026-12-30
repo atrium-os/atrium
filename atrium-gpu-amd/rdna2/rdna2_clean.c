@@ -533,6 +533,7 @@ gds_job_run(struct rdna2_softc *sc, struct clean_ib *ib, const char *what)
 			    "landed late" : "did not land late either");
 		}
 	}
+	rdna2_hq_reread(sc, q);		/* only a queue that is live */
 	if (rdna2_trail != 0 && rdna2_slow_live)
 		device_printf(sc->dev, "gds: %s: %d; EOP_RPTR %#x EOP_WPTR %#x "
 		    "found, EOP_RPTR %#x once active; RLC_PG_CNTL %#x\n", what,

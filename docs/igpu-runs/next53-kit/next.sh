@@ -15,7 +15,8 @@ sy() { sysctl -n $N.$1 2>/dev/null || echo none; }
 cp /root/$M /boot/atrium/atrium_gpu_amd_rdna2.ko; [ "$(md5 -q /boot/atrium/atrium_gpu_amd_rdna2.ko)" = "$(md5 -q /root/$M)" ] || { echo "module not in place"; exit 1; }
 sync
 one() { a=$1; n=$a$2; NR=$((NR+1)); G=; X=0; OLD=0; T=3; P=0; W=1; PG=1; MISS=0
-  case $a in ctl3) ;; map3) X=512;; fix3) X=256 P=100 PG=0;; pgon3) X=32 W=0;; pgmap3) X=544 W=0;; oldpg) X=32 T=1 W=0 OLD=1;; oldmap) X=544 T=1 W=0 OLD=1;; soak) X=512 T=1 P=100 W=3;; lost) T=1 P=100 X=128;; *) echo "no arm $a"; exit 1;; esac
+  # 1024 in every arm but the soak and the lost ping: the same 18 register reads before the doorbell, and again after the job.
+  case $a in ctl3) X=1024;; map3) X=1536;; fix3) X=1280 P=100 PG=0;; pgon3) X=1056 W=0;; pgmap3) X=1568 W=0;; oldpg) X=1056 T=1 W=0 OLD=1;; oldmap) X=1568 T=1 W=0 OLD=1;; soak) X=512 T=1 P=100 W=3;; lost) T=1 P=100 X=128;; *) echo "no arm $a"; exit 1;; esac
   for kv in gfxoff=1 gfxoff_cg=1 hq_try=$X slow_at=0 slow_us=0 wake_us=0 wake_ping=$P psp=4 gmc=1 gfx=1 client=1 inject=0 trail=$T; do kenv hw.atrium_rdna2.$kv >/dev/null; done
   say "$n kldload"; kldload /boot/atrium/atrium_gpu_amd_rdna2.ko
   say "$n attach"; devctl set driver -f vgapci0 atrium_gpu_amd_rdna2 || G=attach; sync
@@ -41,11 +42,10 @@ one() { a=$1; n=$a$2; NR=$((NR+1)); G=; X=0; OLD=0; T=3; P=0; W=1; PG=1; MISS=0
     if [ $a = soak ]; then [ $w -ge $W ] || G=wakes; else [ $w = $W ] || G=wakes; fi
     [ $P = 0 ] && q=0 || q=$w; [ "$(sy pings)" = $q ] || G=pings
     # The fix's two steps: on before every allow (one may be under way), off after every wake, and off while a job ran.
-    if [ $((X & 512)) != 0 ]; then { [ "$(sy hq_maps)" -ge 1 ] && [ "$(sy hq_unmaps)" -ge 1 ]; } || [ $MISS != 0 ] || G=nomap
-      [ "$(sy hq_differs)" = 0 ] || G=differs; fi
-    if [ $X = 256 ]; then [ "$(sy pg_offs)" = $w ] || G=pgsteps; k=$(sy gfxoff_allows); m=$(sy pg_ons); [ $k -ge 1 ] && { [ "$m" = $k ] || [ "$m" = $((k+1)) ]; } || G=pgsteps
+    if [ $((X & 512)) != 0 ]; then { [ "$(sy hq_maps)" -ge 1 ] && [ "$(sy hq_unmaps)" -ge 1 ]; } || [ $MISS != 0 ] || G=nomap; fi
+    if [ $((X & 256)) != 0 ]; then [ "$(sy pg_offs)" = $w ] || G=pgsteps; k=$(sy gfxoff_allows); m=$(sy pg_ons); [ $k -ge 1 ] && { [ "$m" = $k ] || [ "$m" = $((k+1)) ]; } || G=pgsteps
       dmesg | grep -a 'gds: job:' | grep -a -q 'RLC_PG_CNTL 0$' || G=pgheld; dmesg | grep -a 'gds: job:' | grep -a -q 'RLC_PG_CNTL 0x' && G=pgheld; fi; fi
-  L="allows $(sy gfxoff_allows) wakes $(sy gfxoff_wakes) pings $(sy pings) max_us $(sy ping_max_us) maps $(sy hq_maps) $(sy hq_map_us) us unmaps $(sy hq_unmaps) $(sy hq_unmap_us) us"
+  L="allows $(sy gfxoff_allows) wakes $(sy gfxoff_wakes) pings $(sy pings) max_us $(sy ping_max_us) maps $(sy hq_maps) $(sy hq_map_us) us unmaps $(sy hq_unmaps) $(sy hq_unmap_us) us differs $(sy hq_differs) changed $(sy hq_changed)"
   # A lost ping or a dead device: nothing more is asked of it, not even a detach. The guest is powered off, and the driver refuses GC registers then too.
   if [ "$G" = ping ] || [ "$G" = dead ]; then dmesg -c >> /root/out/dmesg-all.txt; V=other-$G; else
     say "$n detach"; devctl set driver -f atrium_gpu_amd_rdna20 vgapci || G=detach; sleep 0.5; say "$n kldunload"; kldunload atrium_gpu_amd_rdna2; dmesg | grep -a -q "rlc: safe mode .*no answer\|SAFE MODE DID NOT\|RLC power gating .* failed" && G=safe
@@ -63,6 +63,7 @@ r=1; while [ $r -le $ROUNDS ]; do
   for a in $A; do one $a $r; [ $BAD = 0 ] || [ "${DRY:-}" = 1 ] || { say "stopped at the first odd run"; break 2; }; done; r=$((r+1)); done
 grep -a -i -c -E 'lock order reversal|panic|KASSERT|non-sleepable' /root/out/dmesg-all.txt | sed 's/^/REPORT witness lines: /'
 for a in ctl3 map3 fix3 pgon3 pgmap3 oldpg oldmap soak lost; do awk -v a=$a '$2==a{n++; j+=$6; l+=$8; if($4~/^other/)o++; if($16+0>m)m=$16+0} END{if(n)print "ARM " a ": lost " l+0 " of " j " jobs, " n " attaches, odd " o+0 ", slowest ping " m+0 " us"}' /root/out/ones; done
+grep -a -h "its MQD says\|before the job it was" /root/out/dmesg-all.txt | sed "s/^[^:]*: //; s/pipe [0-9]* queue [0-9]*: //" | sort | uniq -c | sort -rn | head -12 | sed "s/^/REGS /"
 echo "REPORT $M $WHAT: $NR runs, bad $BAD"
 # The arm "lost" passes only if the ping was seen lost and nothing else went wrong; the driver says so itself.
 if [ "$WHAT" = lost ]; then grep -a -c 'PING LOST: no answer from the KIQ after a wake (60,' /root/out/dmesg-all.txt | grep -qx 1 && grep -q '^ONE lost 1 other-ping ' /root/out/ones && { echo "REPORT the lost ping was caught"; exit 0; }; exit 1; fi

@@ -1084,6 +1084,10 @@ rdna2_attach(device_t dev)
 	    "registers of a queue just made that differ from its MQD");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_changed", CTLFLAG_RD, &sc->hq_changed, 0,
+	    "registers of a queue that differ after its GDS job");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "hq_unmap_us", CTLFLAG_RD, &sc->hq_unmap_us, 0,
 	    "the slowest of them");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),

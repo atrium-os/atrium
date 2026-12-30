@@ -363,7 +363,7 @@ struct rdna2_softc {
 	u_int			pg_ons, pg_offs;	/* hq_try 256: done */
 	u_int			hq_maps, hq_map_us;	/* hq_try 512: by the */
 	u_int			hq_unmaps, hq_unmap_us;	/* KIQ; the slowest */
-	u_int			hq_differs;	/* an HQD unlike its MQD */
+	u_int			hq_differs, hq_changed;	/* hq_try 1024 */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's
@@ -379,6 +379,7 @@ struct rdna2_softc {
 	 * 256: RLC power gating on only while nobody holds GFX (set just
 	 * before AllowGfxOff, cleared after the wake); a wake always pings.
 	 * 512: a compute queue's MQD is filled, and the KIQ maps and unmaps it.
+	 * 1024: a queue's HQD is read back once active and after a GDS job.
 	 */
 	int			hq_try;
 	/*
@@ -699,6 +700,7 @@ struct rdna2_hq_range {
 #define RDNA2_HQ_DEAD_N	4
 
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
+#define RDNA2_HQD_CONF		18
 struct rdna2_hq {
 	u_int		pipe, queue, slot;
 	u_int		db;		/* doorbell, dwords into BAR2 */
@@ -781,6 +783,7 @@ struct rdna2_hq {
 	uint32_t	rst_fence_pre, rst_fence_post;
 	uint32_t	eop_was[2];	/* EOP_RPTR, _WPTR found when programmed */
 	uint32_t	eop_made;	/* EOP_RPTR read back once active */
+	uint32_t		conf[RDNA2_HQD_CONF];	/* hq_try 1024 */
 	/*
 	 * Stopped: the last fence that landed by itself. The queue's state is
 	 * read from here and its own dead range, not from the hardware queue:
@@ -815,6 +818,7 @@ int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 	    u_int ms);
 int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_hq_reread(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
 void	rdna2_hq_kill_vmid(struct rdna2_softc *sc, u_int vmid);
 bool	rdna2_hq_killed(struct rdna2_softc *sc, struct rdna2_hq *q,

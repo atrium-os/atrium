@@ -519,38 +519,63 @@ hq_mqd_init(struct rdna2_softc *sc, struct rdna2_hq *q)
 }
 
 /*
- * Does the HQD hold what its MQD says? The queue is selected, active and still
- * empty. Said once per register that differs, and counted.
+ * hq_try 1024, a trial: the HQD's configuration is read back once the queue is
+ * active, before its doorbell (every arm of a test does the same reads there),
+ * and again after a GDS job (rdna2_hq_reread). Only fields the driver sets are
+ * compared, not what the hardware writes. The first reading is compared with
+ * the MQD where there is one (512), the second with the first: did a power gate
+ * bring back something else? The queue is selected; hq_mtx held.
  */
+static const struct { uint32_t reg, mask; } hqd_conf[] = {
+	{ CP_MQD_BASE_ADDR, ~0u }, { CP_MQD_BASE_ADDR_HI, ~0u },
+	{ CP_HQD_VMID, 0xf }, { CP_HQD_PERSISTENT_STATE, 0x3ff00 },
+	{ CP_HQD_QUANTUM, 0x3f11 }, { CP_HQD_PQ_BASE, ~0u },
+	{ CP_HQD_PQ_BASE_HI, ~0u }, { CP_HQD_PQ_RPTR_REPORT_ADDR, ~0u },
+	{ CP_HQD_PQ_RPTR_REPORT_ADDR_HI, ~0u },
+	{ CP_HQD_PQ_WPTR_POLL_ADDR, ~0u }, { CP_HQD_PQ_WPTR_POLL_ADDR_HI, ~0u },
+	{ CP_HQD_PQ_DOORBELL_CONTROL, 0x4ffffffc },
+	{ CP_HQD_PQ_CONTROL, 0xd0003f3f }, { CP_HQD_IB_CONTROL, 0x300000 },
+	{ CP_MQD_CONTROL, 0xf }, { CP_HQD_EOP_BASE_ADDR, ~0u },
+	{ CP_HQD_EOP_BASE_ADDR_HI, ~0u }, { CP_HQD_EOP_CONTROL, 0x3f },
+};
+CTASSERT(nitems(hqd_conf) == RDNA2_HQD_CONF);
+
 static void
-hq_mqd_check(struct rdna2_softc *sc, struct rdna2_hq *q)
+hqd_conf_read(struct rdna2_softc *sc, struct rdna2_hq *q, bool first)
 {
-	static const struct { uint32_t reg, mask; } c[] = {
-		{ CP_MQD_BASE_ADDR, ~0u }, { CP_MQD_BASE_ADDR_HI, ~0u },
-		{ CP_HQD_VMID, ~0u }, { CP_HQD_PERSISTENT_STATE, 0x3ff00 },
-		{ CP_HQD_QUANTUM, 0x3f11 }, { CP_HQD_PQ_BASE, ~0u },
-		{ CP_HQD_PQ_BASE_HI, ~0u },
-		{ CP_HQD_PQ_RPTR_REPORT_ADDR, ~0u },
-		{ CP_HQD_PQ_RPTR_REPORT_ADDR_HI, ~0u },
-		{ CP_HQD_PQ_WPTR_POLL_ADDR, ~0u },
-		{ CP_HQD_PQ_WPTR_POLL_ADDR_HI, ~0u },
-		{ CP_HQD_PQ_DOORBELL_CONTROL, 0x4ffffffc },
-		{ CP_HQD_PQ_CONTROL, ~0u }, { CP_HQD_IB_CONTROL, 0x300000 },
-		{ CP_MQD_CONTROL, ~0u }, { CP_HQD_EOP_BASE_ADDR, ~0u },
-		{ CP_HQD_EOP_BASE_ADDR_HI, ~0u }, { CP_HQD_EOP_CONTROL, 0x3f },
-	};
 	const uint32_t *m = q->page[HQ_MQD];
 
-	for (u_int i = 0; i < nitems(c); i++) {
-		uint32_t is = gc_r(sc, c[i].reg), want = m[CMQD_REG(c[i].reg)];
+	for (u_int i = 0; i < nitems(hqd_conf); i++) {
+		uint32_t is = gc_r(sc, hqd_conf[i].reg), want = first ?
+		    m[CMQD_REG(hqd_conf[i].reg)] : q->conf[i];
 
-		if (((is ^ want) & c[i].mask) == 0)
+		if (first)
+			q->conf[i] = is;
+		if ((first && (sc->hq_try & 512) == 0) ||
+		    ((is ^ want) & hqd_conf[i].mask) == 0)
 			continue;
-		sc->hq_differs++;
+		if (first)
+			sc->hq_differs++;
+		else
+			sc->hq_changed++;
 		device_printf(sc->dev, "hq: pipe %u queue %u: register %#x is "
-		    "%#x, its MQD says %#x\n", q->pipe, q->queue, c[i].reg, is,
-		    want);
+		    "%#x, %s %#x\n", q->pipe, q->queue, hqd_conf[i].reg, is,
+		    first ? "its MQD says" : "before the job it was", want);
 	}
+}
+
+void
+rdna2_hq_reread(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	if ((sc->hq_try & 1024) == 0)
+		return;
+	mtx_lock(&sc->hq_mtx);
+	if (q->live) {
+		grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+		hqd_conf_read(sc, q, false);
+		grbm_select(sc, 0, 0, 0, 0);
+	}
+	mtx_unlock(&sc->hq_mtx);
 }
 
 /* gfx_v10_0_kiq_init_register, the MQD's values inline, ring empty. */
@@ -671,8 +696,8 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	v = gc_r(sc, CP_HQD_ACTIVE);
 	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
-	if ((sc->hq_try & 512) != 0)
-		hq_mqd_check(sc, q);
+	if ((sc->hq_try & 1024) != 0 && (v & 1) != 0)
+		hqd_conf_read(sc, q, true);
 	hq_slow(sc, SLOW_ACTIVE_TO_BELL);
 	if ((v & 1) == 0) {
 		uint32_t dq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST),
@@ -2082,8 +2107,8 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	active = gc_r(sc, CP_HQD_ACTIVE);
 	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
-	if ((active & 1) != 0)
-		hq_mqd_check(sc, q);
+	if ((sc->hq_try & 1024) != 0 && (active & 1) != 0)
+		hqd_conf_read(sc, q, true);
 	grbm_select(sc, 0, 0, 0, 0);
 	if ((active & 1) == 0) {
 		device_printf(sc->dev, "hq: pipe %u queue %u: not active after "
