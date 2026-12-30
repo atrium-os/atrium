@@ -12,6 +12,10 @@
 //! A level with a model named `waver` under a skin, and a clip `wave` for
 //! it, has it sway for as long as the game runs.
 //!
+//! A level with a model named `walker` under a skin has it stand with both
+//! feet on the ground there is, until the ball comes near: then it falls,
+//! and stands again when the course starts again.
+//!
 //! With `--frames` the game runs that many simulation steps, one a frame,
 //! and stops; without, it runs by the wall clock until its input ends.
 //! `--input` is a script of what the player holds, one change a line:
@@ -42,6 +46,7 @@ use std::process::ExitCode;
 use ludus::host::{spawn_worker, WorkerOptions};
 use ludus::play::{Opening, Player, Window};
 use ludus::prelude::*;
+use ludus::{Bend, Part};
 use ludus::Index;
 
 /// The largest index or input script the game will read.
@@ -49,6 +54,41 @@ const MAX_FILE: u64 = 16 << 20;
 /// How hard a held direction pushes the ball each step, in newton seconds,
 /// in a level that has no value `push`.
 const PUSH: f32 = 0.05;
+
+/// The ball fells the walker from this near to its hips, over the ground.
+const FELLS: f32 = 0.8;
+
+/// How the walker stands, and what it falls apart into.
+fn walker_of(rig: &Rig) -> Option<(Stance, Ragdoll)> {
+    let leg = |side: &str| [format!("walker-hip.{side}"), format!("walker-knee.{side}"), format!("walker-ankle.{side}")];
+    let (left, right) = (leg("l"), leg("r"));
+    let legs = [left.each_ref().map(String::as_str), right.each_ref().map(String::as_str)];
+    let stance = Stance::new(rig, "walker-hips", &legs, 0.08, Vec3::X)?;
+    // It faces +x: about z a knee bends back, an elbow forward.
+    let knee = Bend::Hinge { axis: Vec3::Z, from: -2.2, to: 0.0 };
+    let elbow = Bend::Hinge { axis: Vec3::Z, from: 0.0, to: 2.2 };
+    let bone = |joint: &str, end: &str, radius, bend| {
+        Part::bone(rig, &format!("walker-{joint}"), &format!("walker-{end}"), radius, bend)
+    };
+    let tip = |joint: &str, to, radius, bend| Some(Part { joint: rig.joint(&format!("walker-{joint}"))?, to, radius, bend });
+    let mut parts = vec![
+        bone("hips", "chest", 0.12, Bend::Ball(0.5))?,
+        bone("chest", "head", 0.12, Bend::Ball(0.4))?,
+        tip("head", Vec3::Y * 0.15, 0.09, Bend::Ball(0.6))?,
+    ];
+    for side in ["l", "r"] {
+        let (arm, fore) = (format!("arm.{side}"), format!("elbow.{side}"));
+        let [hip, shin, foot] = ["hip", "knee", "ankle"].map(|joint| format!("{joint}.{side}"));
+        parts.extend([
+            bone(&arm, &fore, 0.05, Bend::Ball(1.4))?,
+            tip(&fore, Vec3::NEG_Y * 0.24, 0.04, elbow)?,
+            bone(&hip, &shin, 0.07, Bend::Ball(1.0))?,
+            bone(&shin, &foot, 0.06, knee)?,
+            tip(&foot, Vec3::X * 0.14, 0.04, Bend::Ball(0.5))?,
+        ]);
+    }
+    Some((stance, Ragdoll { parts, density: 1000.0, damping: 0.3 }))
+}
 
 /// The yard's one rule: the held direction pushes the ball.
 fn steer(hard: f32) -> impl FnMut(Res<Input>, ResMut<Physics>, Query<(&Body, &Name)>) {
@@ -442,6 +482,15 @@ fn run() -> Result<(), String> {
         println!("waver 1");
     }
 
+    // The walker, where the level has one, stands from the first step on.
+    let walker = game.named("walker").filter(|e| game.app.world().get::<Rig>(*e).is_some());
+    if let Some(walker) = walker {
+        let made = game.app.world().get::<Rig>(walker).and_then(walker_of);
+        let made = made.ok_or("the level's walker has not the joints it stands and falls by")?;
+        game.app.world_mut().entity_mut(walker).insert(made);
+        println!("walker 1");
+    }
+
     // The level's point lights and spots, and how many cast shadows.
     if !index.lights.is_empty() {
         println!("lights {}", index.lights.len());
@@ -529,6 +578,7 @@ fn run() -> Result<(), String> {
     let goal = game.named("goal").and_then(|goal| game.transform(goal)).map(|t| t.translation);
     let chime = ludus::sound::Clip::struck(660.0, 0.4).ok_or("the chime is not a sound")?;
     let (mut began, mut reached): (Option<u64>, Option<u64>) = (None, None);
+    let mut fallen: Option<u64> = None;
     let (mut action_was, mut restarts) = (false, 0u64);
     let mut best = saves.as_ref().and_then(|saves| saves.read(BEST).ok().flatten()).and_then(|b| best_from(&b));
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
@@ -614,6 +664,13 @@ fn run() -> Result<(), String> {
             if let (Some(ball), Some(start)) = (ball, start) {
                 game.place(ball, start);
                 (began, reached) = (None, None);
+                // The walker stands again, as its skin rests.
+                if let Some(mut walker) = walker.and_then(|walker| game.app.world_mut().get_entity_mut(walker).ok()) {
+                    walker.remove::<Limp>();
+                    if let Some(mut rig) = walker.get_mut::<Rig>() {
+                        rig.joints = (0..rig.joints.len()).filter_map(|at| rig.rest(at)).collect();
+                    }
+                }
                 restarts += 1;
             }
         }
@@ -622,6 +679,9 @@ fn run() -> Result<(), String> {
             began = Some(frame);
         }
         game.frame()?;
+        if let (Some(walker), Some(ball)) = (walker, ball) {
+            fallen = fell(&mut game, walker, ball).then_some(frame).or(fallen);
+        }
         if let (Some(goal), Some(from), None) = (goal, began, reached) {
             let at = ball.and_then(|ball| game.transform(ball)).map(|t| t.translation);
             if at.is_some_and(|at| Vec3::new(at.x - goal.x, 0.0, at.z - goal.z).length() <= GOAL_REACH) {
@@ -660,6 +720,20 @@ fn run() -> Result<(), String> {
         if let Some(t) = game.transform(*entity) {
             println!("at {name} {:.4} {:.4} {:.4}", t.translation.x, t.translation.y, t.translation.z);
         }
+    }
+    // Each of the walker's joints, where it is in the world.
+    if let Some((walker, at)) = walker.and_then(|walker| Some((walker, game.transform(walker)?))) {
+        if let Some(rig) = game.app.world().get::<Rig>(walker) {
+            for (joint, held) in rig.skin().joints.iter().enumerate() {
+                if let Some(place) = rig.place(joint) {
+                    let at = (at.to_matrix() * place).w_axis;
+                    println!("at {} {:.4} {:.4} {:.4}", held.name, at.x, at.y, at.z);
+                }
+            }
+        }
+    }
+    if let Some(step) = fallen {
+        println!("fallen {step}");
     }
     if let Some(view) = game.app.world().get_resource::<View>() {
         println!("view {:.4} {:.4} {:.4}", view.origin.x, view.origin.y, view.origin.z);
@@ -712,7 +786,7 @@ fn run() -> Result<(), String> {
     if crates != 0 {
         println!("rows {}", game.link().rows);
     }
-    if waver.is_some() {
+    if waver.or(walker).is_some() {
         println!("joints {}", game.link().joints);
     }
     if fountain.is_some() {
@@ -736,6 +810,27 @@ fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Let a standing walker fall if the ball is near, taking up half of the
+/// ball's speed: whether it did.
+fn fell(game: &mut Game, walker: Entity, ball: Entity) -> bool {
+    let (Some(ball_at), Some(at), Some(speed)) = (game.transform(ball), game.transform(walker), game.velocity(ball)) else {
+        return false;
+    };
+    let world = game.app.world_mut();
+    let limp = world.resource_scope(|world, mut physics: Mut<Physics>| {
+        let walker = world.get_entity(walker).ok().filter(|walker| !walker.contains::<Limp>())?;
+        let (rig, ragdoll) = (walker.get::<Rig>()?, walker.get::<Ragdoll>()?);
+        let hips = at.transform_point(rig.place(rig.joint("walker-hips")?)?.w_axis.truncate());
+        let near = (hips - ball_at.translation).with_y(0.0).length() < FELLS;
+        near.then(|| ragdoll.fall(&mut physics, rig, &at, speed * 0.5, None)).flatten()
+    });
+    let fell = limp.is_some();
+    if let Some(limp) = limp {
+        world.entity_mut(walker).insert(limp);
+    }
+    fell
 }
 
 fn main() -> ExitCode {
