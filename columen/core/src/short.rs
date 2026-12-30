@@ -605,8 +605,9 @@ impl<M: Mem> Kernel<M> {
         let whom = self.makes_for(caller.head)?;
         self.takes_from(receiver.head, (badge, whom), Some(c.reply))?;
         if lends {
+            // (Its deadline goes where the time does: `lenders_follow`,
+            // when the core counts for the receiver.)
             let s = c.now.time;
-            self.timer_stays(caller.head, c.now.core)?;
             caller.head.set_sched(&mut self.mem, None)?;
             receiver.head.set_sched(&mut self.mem, Some(s))?;
             s.set_sched(&mut self.mem, Some(receiver.head))?;

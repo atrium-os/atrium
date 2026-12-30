@@ -1720,8 +1720,8 @@ what the general path would have made of the same state.* That is tested as it i
   that makes calls as traps fails at one `Odd`, so a change elsewhere that ends such a rule is found, and
   the test image counts them ("the kernel's own"). Two more: that threads are queued by cores, which only a
   test's kernel does not do; and the address space of a caller that another core changed, which the
-  question for its trap page finds as well. The last is the store that says on which core a lender's
-  deadline stays: the deadline is put on this core a few lines later for every lender.
+  question for its trap page finds as well. The last was the store that said on which core a lender's
+  deadline stays: the deadline is put on this core a few lines later for every lender, so it is gone (2026-12-30).
 - That a pair which only calls and answers is stopped at the end of its budget (review finding C-D9-2)
   has a test: `a_pair_that_only_takes_the_short_path_is_stopped_at_the_end_of_its_budget`. The short path sets the
   timer of its own core at every call, for the earliest of the core's deadlines and the end of what
