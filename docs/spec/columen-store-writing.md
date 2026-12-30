@@ -1,0 +1,158 @@
+# Columen: writing files
+
+Status: design, 2026-12-30. For the reviewer; nothing of it is built. It continues [columen-store.md](columen-store.md), where reading is described as built. The format is [tessera-fs.md](tessera-fs.md)'s and isn't changed.
+
+## 1. What is promised
+
+1. **What was answered `Done` is on the disk.** A change of names or of a file's content is answered after a flush of the disk was. There is no "later".
+2. **After a power cut the volume is as it was before a change or as it is after it**, for every change, and never in between. Nothing has to be repaired or replayed at the next start.
+3. **Nobody ever reads half of a new version.** Whoever writes, writes a draft; it becomes the file at once, by `Keep`.
+4. **Whoever has a file open goes on reading what they found**, whatever is written, replaced or deleted meanwhile, until they close it or the store is started again.
+5. A volume written here is one that Atrium's kernel mounts, and `tessera-fsck` finds good.
+
+What is not promised: that `Failed` means that nothing was done. If the disk ends in the middle of the last step, the change is there whole or not at all, and the client has to look (§5).
+
+## 2. The calls
+
+They are in `files` and are the same for every file system. All need the right `MAY_WRITE`, a new bit in the badge beside the place.
+
+| call | words | answer |
+|---|---|---|
+| `Draft` | an open file, or nothing for an empty one | epoch, a draft's number |
+| `Write` | a draft, at which byte, the bytes (to 1,840) | epoch, how many |
+| `WriteFrom` | a draft, at which byte, count, from which byte of the shared memory | epoch, how many |
+| `Cut` | a draft, its new length | epoch |
+| `Keep` | a draft, a directory, a path, how, time, whether it is a program | epoch, what it is |
+| `MakeDirectory` | a directory, a path, time | epoch |
+| `Remove` | a directory, a path | epoch |
+| `Move` | a directory, a path, a directory, a path, how | epoch |
+| `Tend` | | epoch, whether there is more to do |
+
+- **A draft is a file that has no name.** It begins empty or as an open file is, and costs nothing until something is written. Its number is in the client's table beside its open files, and it can be read like one. `Close` throws it away. It is gone when the store ends: then all numbers are `Stale`, as for open files.
+- **`Keep` gives the name that content**, in one step. *How* is one of three: the name must be new (`There` if it isn't); it may be there; or it must be there and still have the content that the draft began with (`Changed` if not), which is what an editor wants to know before it writes over somebody else's work. A file that was there stays the same file: the same inode with its owner, mode and other links. The draft goes on, now as a draft of what was kept, so a program that saves again and again needs one.
+- **`Move`** replaces a file if *how* says so, and never a directory. A directory can't be moved into itself. **`Remove`** takes away a file, a link, or a directory with nothing in it (`NotEmpty`).
+- **A name is changed only in the client's own place**, since its directory 0 and the directories it opened are all in there. What a place is itself can't be removed or moved by its client. Whether a directory that is to be moved holds somebody else's place is looked at too, against the table of places; so is one that is to be removed.
+- **An open directory** is known by its inode, so a name is looked for in what the directory is now. `List` from the beginning takes the directory as it is then, and goes on in the same content for the rest of that listing. If it was removed, it has no names.
+- **Time and "a program"** come from the client and are for showing only, as before. There is no clock cell yet; when there is one the store asks that, and the word goes.
+- More answers: `There`, `Changed`, `NotEmpty`, `NoRoom`, `ReadOnly` (§6).
+
+I looked at the usual way, a write into the file that others see at once, with a call that says when it has to be on the disk. It promises less, and each program then builds §1.3 for itself from a second file, a flush, a rename and another flush; many get it wrong. Tessera never changes a content in place anyway, so a draft is what there is on the disk. What it costs: a database that changes 4 KiB and wants that to be safe writes a piece of 64 KiB, some lists and a commit, about 150 KiB. For those a file of their own kind with a log comes later, if one is needed.
+
+## 3. How it lies on the disk
+
+**A commit** makes one new state out of the last one:
+
+```
+1  contents            a pack in free space of the zone for packs
+2  nodes of the trees   in free blocks of the zone for metadata
+3  flush
+4  the superblock      over the OLDER of the two, with a generation one higher
+5  flush
+```
+
+No step writes to a block that belongs to either of the two states that the two superblocks name. Until 4 has arrived whole the newer superblock is the old one; one that is torn has a wrong checksum and doesn't count. So a power cut at any place leaves the old state or the new one, and there is nothing to replay. The older superblock keeps a whole state behind it until the next commit, for a disk whose newest one can't be read.
+
+**No journal.** The kernel has one because it writes both superblocks in one go and because it gathers changes for seconds and makes single ones safe with redo records. Here every change is a commit. But a volume that comes from a kernel may have something in its journal which its next mount would add, on top of what was written here. **So a volume whose journal isn't empty is only read** (`ReadOnly`, a line in the log): the kernel has to mount it once and close it properly. An empty one stays empty.
+
+**What is written is written by code of ours, in Rust.** I looked at taking the writers of the C core. They hold everything in memory from `malloc`: a whole pack, all free space, a tree's path; they write both superblocks at once; and what decides about loss (order, what may be used again, collecting) isn't in the core but in the kernel's module, between FreeBSD's vnodes and buffers. What is used is `tessera-decode`, the checked Rust code for nodes that the C core calls too: search, insert, remove, split. The C core and `tessera-fsck` stay what they are now, the second opinion in every test.
+
+### Contents
+
+- A file up to 2 KiB is in its manifest. A larger one is a list of pieces of 64 KiB, 128 in each list, with up to four levels of tree manifests above, 128 entries in each: more than a disk has. A file that a kernel wrote keeps its pieces as they are: one that is changed is written again with the same bounds, and what comes behind the end is in pieces of 64 KiB.
+- A draft at rest is what an open file is, the hash of its content and a length. While it is written the store holds one piece and one list of it. They are written out when the writing goes on elsewhere, when another draft of the same client is written, and at `Keep`. Each client that may write has such a buffer of its own (256 KiB and one list), so none can take another's; at most 4 clients may write, which the plan checks.
+- Before a piece is changed in part it is read, and held against its hash as always.
+- **Nothing is looked up to find out whether somebody else has the same content.** Tessera can share pieces between files, but whoever may write could then learn from the space or the time that a content is somewhere on the disk ([tessera-fs.md](tessera-fs.md) §20). What isn't changed in a file stays shared with its last version. Sharing found later, in the background, can come with §4's collector.
+- **One pack is open at a time**, for all drafts, up to 4 MiB in one run of free blocks. Pieces go into it as they come; its index is held in memory and its front written last. When it is full, or at a commit, it is closed and entered in the table of packs. What is in there of drafts that were not kept belongs to nobody after a power cut, and the collector finds it.
+- A pack is never written in several runs here. Where free space is in small runs the packs are smaller, and if there is no run for one piece (69 blocks) the answer is `NoRoom`.
+
+### Directories
+
+A small one stays flat, up to 4 KiB, and becomes the tree of [tessera-fs.md](tessera-fs.md) beyond that, with the kernel's sizes: 32 names in a leaf, 64 children above. A change writes the nodes on the way anew. One in two levels, an old form, keeps it: its one part and its top are written anew, and `NoRoom` is said when a part doesn't fit any more.
+
+### Trees and free space
+
+- The trees are written copy on write, as in the C core: same split, same collapse, no merging. A node that was made for this commit and isn't committed is changed where it is. Changed nodes are held in the table of blocks and written when they are pushed out, or in step 2.
+- Every tree that the superblock names stays: quotas, snapshots and the list of dead extents are carried over untouched. No snapshot is added here; a kernel does that at each of its commits.
+- The index of blobs is kept up to date if there is one.
+- **Free space for packs** is a tree of runs that isn't in the order of the disk (its keys are little-endian and compared as bytes, which can't be changed), so nothing can be looked for in it. The store reads it once, before the first change, and holds the 4,096 longest runs; the others stay in the tree and are not used until a later start.
+- **Free blocks for nodes** are nowhere on the disk: a block is free if no tree reaches it. So before the first change all trees that the superblock and its snapshots name are walked, and each block reached is marked in a map of bits. The map is for 2^18 blocks, 1 GiB of nodes, some millions of files; what is behind that is never used here.
+- **When a block may be used again:** one that a commit gives up is still in the state that the older superblock names, and so is free only after the next commit. That is one more map and one more list of runs, in memory alone. At the start they aren't known: so the first thing written to a volume is its own state once more, with the next generation, over the older superblock. Then both name the same, and whatever isn't reached is free.
+- **There has to be room to delete.** 256 blocks of the zone for packs and 256 of that for nodes are kept back: only `Remove` and the collector may use them.
+
+## 4. What is thrown away, and when
+
+A deleted file's blocks aren't free with the commit that deletes its name. Its pieces may be in other files, in a snapshot, in a draft, or open. The collector decides, and nobody else ever frees a pack:
+
+1. **Begin.** Remember the state of this commit: its trees are kept whole until the collector has ended, whatever is committed meanwhile. Write down the contents of all files that are open and of all drafts.
+2. **Mark.** From these contents, and from all inodes of that state and of every snapshot, with the content, the attributes and the pinned contents of inode 1: which packs hold a blob that is reached.
+3. **Free.** Each pack in *that state's* table of packs that isn't marked leaves the table and its blobs the index, in commits of a few packs. Its blocks can be used one commit later, as in §3.
+
+*Why nothing that is needed is freed.* Every content that somebody has at the end was there at the beginning, or was made after it. If it was made after it, its new blobs are in packs that aren't in the table that is swept. The blobs that it took over are from a content that somebody had, and so back to the beginning by the same step: a draft begins from an open file or from another draft, an open file from a name, and a store never finds a blob by its hash for somebody who doesn't have it already (§3, no look-up). That is why this rule comes with that one.
+
+- **A mark is one bit of 2^20, chosen by a hash of the pack's name and a number that is another one each time.** Two packs can have the same bit; then a dead one is kept until the next time. The error is only ever to keep. So the memory is 128 KiB, however many packs there are.
+- It goes in small steps, one for each `Tend`, with at most 256 reads. The client that calls it is one of the plan with the right to do just that, at the background level, on its own time. In between all others are served. If the zone for nodes has less than an eighth free, the state that is kept is let go and the collector begins again later.
+- If anything is damaged on the way of step 2, nothing is freed: what can't be read could name something.
+- **Not in this step:** a pack with one blob that is still needed keeps all its blocks. Putting such packs together comes after; the kernel's module does it too, so the volume isn't lost for it.
+
+## 5. When the disk fails
+
+Between two flushes nobody knows what has arrived. So:
+
+- **If any write or flush of steps 1 to 3 fails, or was answered by another start of the driver** than the one that answered the first since the last commit, that commit isn't made. Nothing on the disk names what was written. The store goes back to the last state and begins with an empty pack; drafts that had something in the lost pack are `Failed` from then on, and can only be closed. Open files and drafts that didn't are as before.
+- **If step 4 or 5 fails** it isn't known which state is there. The store asks the driver what the disk is, flushes, and only then reads both superblocks. If the new one is there, the change is done, and `Done` is the answer. If not, `Failed`, and the old state goes on.
+- **A flush that failed is not simply tried again.** Disks and what is below them are known to forget what they couldn't write and to say yes to the next flush. After a flush that the *same* start of the driver refused, the store only reads from then on, until it is started again by the supervisor, and says so in the log. (The kernel does the same.)
+- `NoRoom`, `TooMuch` and damage found on the way end a commit before step 3, and it is undone in memory: the trees' roots, the maps of blocks and the lists of runs are what they were. A commit never ends after step 3 for want of time.
+- The driver isn't believed for more than that it wrote what it says. What it gives back is checked as before; what it silently lost is seen when it is read.
+
+## 6. Which volumes are written
+
+Only when a client first wants a change, and only if all of this holds; otherwise `ReadOnly`, with the reason in the log, and reading goes on:
+
+the journal is empty · the disk can be written and can flush · the volume is no backup disk · all trees could be walked, and every root is of its own kind · no run of free space overlaps another or lies outside its zone.
+
+The preparation (§3: walking the trees, the free runs) can take more than one call may: it goes on where it was in the next one, and a call that finds it unfinished answers `Later`, a new answer for which the client's library asks again.
+
+A file or directory in one of Tessera's quota domains isn't changed (`ReadOnly`): its account would be wrong then. Atrium's own volumes have such domains; those that Columen makes don't yet. **A client that may write can fill the disk.** That is accepted for the clients that the plan fixes. Before apps use a store each place has its limit, by these domains, which are made for it.
+
+## 7. Time and memory
+
+Writes count as reads do: at most 1,024 transfers and half a second for a call, 4,096 transfers for a client in a second. The time is looked at up to step 3.
+
+New memory: 4 buffers of 256 KiB and their lists, a buffer of 256 KiB for the manifest that is being made, 64 KiB for the open pack's end, its index, five maps of 32 KiB, 128 KiB of marks, two lists of runs of 64 KiB: about 1.8 MiB, all of it fixed.
+
+A small change writes about ten blocks and waits for two flushes. Each client waits for its own; many changes in one commit, for unpacking an archive, are left until it is measured to be needed: then as a call that keeps several drafts together, not as a promise that is weaker.
+
+## 8. How it is checked
+
+*Every power cut.* A disk in memory with a cache: it notes each write, and a flush makes all before it certain. For each change of a long random series, and for each place in it at which the power can go: all of what was certain, with **any selection** of the writes after that, each whole, missing, or torn between two sectors. Selections are all of them where there are few, and otherwise random from a seed, with "all but one" and "only one" for each. The volume is opened again and has to be the state before or after the change, file for file and byte for byte; after `Done` only the one after. Then it is written to again.
+
+*Two other readers.* After the series, and for a part of the cuts: the C reader gives the same files, and `tessera-fsck` finds nothing. Volumes from Atrium's own tools, and with things in them that we never write (directories in two levels, packs in several runs, pieces of odd sizes, snapshots, attributes, links), are changed here and held against a plain model.
+
+*Never written over:* the disk in memory knows for each write which blocks the two superblocks' states reach, by a walk of its own that doesn't use the store's maps, and stops the test if one of those is written.
+
+*Failing disks:* each transfer in turn is refused, or the driver is another one from there on, or a flush is refused.
+
+*The collector* at every step against changes, open files and drafts at random: at the end each content that somebody has is read whole, and with nobody holding anything, one more round leaves no dead pack but those with the same bit.
+
+*Hostile volumes* as for reading, now with changes: no panic, no transfer outside the volume, never one to a superblock whose state can't be walked.
+
+*Boot.* A writer that makes, changes, moves and deletes for ever while the reader of the last step goes on; the driver and the store are ended in between; Vaahana itself is ended without warning in the middle, several times, and started again on the same disk. Then the script reads the volume with the C reader and `tessera-fsck`, and every change that the writer had said to be done is there.
+
+*Planted faults:* each of the five steps left out or in another order, the wrong superblock written over, a block used one commit too early, each root of the collector left out, its step 3 with the present table instead of that state's, each way back of §5.
+
+## 9. Growing
+
+A volume grows by one commit: `total_sectors` and the zone for packs get longer, and the new run goes into the free space. The zone for nodes stays as long as it was. So nothing in the above may take either length for fixed, and the superblock's are read again with each state. The call itself comes with the cell for partitions, since the partition has to grow first; it needs a right that no client of files has.
+
+## 10. Steps
+
+1. Trees, runs, packs and the commit, with the power cuts of §8; no calls yet.
+2. Drafts and directories; the calls and the service.
+3. The collector.
+4. The program, the plan, the boot.
+
+Each is reviewed; they go to main together or one by one, as Shankar decides.
+
+## 11. Not in this step
+
+Links made here, attributes, snapshots made here, packs put together, sharing of equal pieces, limits for places, sealed volumes, clients that come and go, growing (§9).
