@@ -716,6 +716,8 @@ fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutab
         let mid = r.y() + r.h() / 2.0;
         let row = match entry {
             Entry::Head(said) => {
+                let live = v.game.is_some() && said == crate::properties::VALUES;
+                let said = if live { "Values, live in the running game" } else { said };
                 text(ctx, r.x() + em(8.0), mid + em(2.0), &fit(said, r.w() - em(16.0), type_size::XS), type_size::XS, Weight::Semibold, t.text_tertiary());
                 continue;
             }
@@ -861,7 +863,19 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
         Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, mid - em(12.0)).width(em(28.0)).on_click(plain(q, a)).render(ctx);
         x += em(32.0);
     }
-    let hint = "Drag a handle; Ctrl: no steps. Right drag turns the view.";
+    if let Some(follows) = v.game {
+        ctx.key(8911);
+        let label = if follows { "Leave the game" } else { "Follow the game" };
+        // In a narrow window its words are in its tooltip.
+        if x + em(140.0) <= p.x() + p.w() {
+            Button::secondary(label).active(follows).at(x + em(4.0), mid - em(16.0)).width(em(128.0)).on_click(plain(q, Act::LevelFollow)).render(ctx);
+            x += em(140.0);
+        } else {
+            Button::ghost(label).compact().icon(phosphor::EYE).tooltip(label).active(follows).at(x, mid - em(12.0)).width(em(28.0)).on_click(plain(q, Act::LevelFollow)).render(ctx);
+            x += em(32.0);
+        }
+    }
+    let hint = if v.game == Some(true) { "The running game's things, where they are now." } else { "Drag a handle; Ctrl: no steps. Right drag turns the view." };
     let say = if v.cooking { "Cooking the level\u{2026}" } else { hint };
     text(ctx, x + em(8.0), mid, &fit(say, (p.x() + p.w() - x - em(20.0)).max(0.0), type_size::XS), type_size::XS, Weight::Regular, t.text_tertiary());
     ctx.add(Node::Rect { rect: Rect::new(p.x(), p.y() - 1.0, p.w(), 1.0), fill: t.border_default(), radius: 0.0 });

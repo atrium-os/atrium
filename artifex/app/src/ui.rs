@@ -206,6 +206,8 @@ pub enum Act {
     LevelHome,
     /// Take the tool the handles in the picture are of.
     LevelTool(ludus_edit::Tool),
+    /// Show the running game's things where they are, or stop.
+    LevelFollow,
     /// Undo the last change of `level.toml`, do it again, save it.
     LevelUndo,
     LevelRedo,
@@ -568,7 +570,7 @@ pub fn handle_window_key(
     }
 }
 
-/// What a key asks of the Level view: save, undo and redo, as over the
+/// What a key asks of the Level view: save, undo, redo and Run, as over the
 /// picture. While a row is typed in, undo and redo are its field's.
 fn level_key(ev: &Event, typing: bool) -> Option<Act> {
     let Event::Key { kind, key: Key::Char, modifiers, chars } = ev else { return None };
@@ -577,6 +579,7 @@ fn level_key(ev: &Event, typing: bool) -> Option<Act> {
     }
     match chars.to_lowercase().as_str() {
         "s" => Some(Act::LevelSave),
+        "r" => Some(Act::Run),
         "z" if !typing && modifiers.shift => Some(Act::LevelRedo),
         "z" if !typing => Some(Act::LevelUndo),
         "y" if !typing => Some(Act::LevelRedo),
@@ -1035,7 +1038,10 @@ impl View for ArtifexView {
                 Main::Inspect => crate::views::inspect(ctx, &s, q, area),
                 Main::Plugins => crate::views::plugins(ctx, &s, q, area),
                 Main::Package => crate::views::package(ctx, &s, q, area),
-                Main::Level => crate::views::level(ctx, &s, &self.state, &self.level_field, q, area, modal_scrim),
+                // The picture is a window of its own, and the compositor
+                // takes no press that answers Run where one stands over
+                // any of Artifex's.
+                Main::Level => crate::views::level(ctx, &s, &self.state, &self.level_field, q, area, modal_scrim || s.ask.is_some()),
                 Main::Code => {}
             }
             ctx.pop();
@@ -2180,12 +2186,39 @@ mod tests {
                 drop((state, queue));
             }
         }
+        // With its game running, the picture can show that instead, and the
+        // values are said to be live.
+        s.level.as_mut().unwrap().choose(None);
+        s.level.as_mut().unwrap().panel = vec![crate::properties::Entry::Head(crate::properties::VALUES.into())];
+        let follow = |app: &pergola::App<ArtifexView>| app.tree().iter().find_map(|(_, n)| match n {
+            Node::Text { content, rect, .. } if content == "Follow the game" => Some(*rect),
+            _ => None,
+        });
+        let (app, ..) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        assert!(follow(&app).is_none() && !shows(&app, "Values, live in the running game"));
+        s.level.as_mut().unwrap().game = Some(false);
+        let (mut app, _, _, queue, _) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
+        assert!(shows(&app, "Values, live in the running game"));
+        // Where scripts/ludus-jail-gate.sh presses it.
+        let at = pergola::geom::Point::new(1010.0, 66.0);
+        app.handle_event(Event::PointerDown { at });
+        app.handle_event(Event::PointerUp { at });
+        app.tick();
+        assert!(follow(&app).is_some() && queue.lock().unwrap().iter().any(|act| *act == Act::LevelFollow), "{:?}", follow(&app));
+        s.level.as_mut().unwrap().game = None;
         // The palette, over the view: the picture is away, and back after.
         let (mut app, state, ..) = make_headless(s.clone(), (1280.0, 720.0), pergola::theme::Semantic::LIGHT);
         state.set(State { palette: Some((String::new(), vec![])), ..s.clone() });
         app.tick();
         assert_eq!(app.slot_rect(SLOT), None);
         state.set(s.clone());
+        app.tick();
+        assert!(app.slot_rect(SLOT).is_some());
+        // So is it while Run's question stands.
+        state.set(State { ask: Some(".".into()), panel_open: true, ..s.clone() });
+        app.tick();
+        assert_eq!(app.slot_rect(SLOT), None);
+        state.set(State { panel_open: true, ..s.clone() });
         app.tick();
         assert!(app.slot_rect(SLOT).is_some());
         // What went wrong is in words.
@@ -2256,11 +2289,11 @@ mod tests {
         // The view's own steps by their keys; the field keeps its undo.
         let ctrl = |chars: &str| Event::Key { kind: KeyEventKind::Down, key: Key::Char, modifiers: m(true, false), chars: chars.into() };
         let none = Mutable::with_dirty(0usize, Arc::new(std::sync::atomic::AtomicBool::new(true)));
-        assert!(handle_window_key(&ctrl("s"), &state, &none, &queue) && !handle_window_key(&ctrl("z"), &state, &none, &queue));
+        assert!(handle_window_key(&ctrl("s"), &state, &none, &queue) && handle_window_key(&ctrl("r"), &state, &none, &queue) && !handle_window_key(&ctrl("z"), &state, &none, &queue));
         s.level.as_mut().unwrap().editing = None;
         state.set(s.clone());
         assert!(handle_window_key(&ctrl("z"), &state, &none, &queue) && handle_window_key(&ctrl("y"), &state, &none, &queue));
-        assert_eq!(asked(), [Act::LevelSave, Act::LevelUndo, Act::LevelRedo]);
+        assert_eq!(asked(), [Act::LevelSave, Act::Run, Act::LevelUndo, Act::LevelRedo]);
         s.view = Main::Code;
         state.set(s.clone());
         assert!(!handle_window_key(&ctrl("z"), &state, &none, &queue), "the code's own");

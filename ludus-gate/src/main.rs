@@ -115,6 +115,25 @@ impl Screen {
         fs::write(out.join(format!("geometry-{name}.tsv")), rows)?;
         Ok(())
     }
+    /// Give the keyboard to the widest window or to the narrowest, as the
+    /// window manager does when one is pressed; this display has none.
+    fn focus(&self, which: &str) -> Result<()> {
+        let mut wm = fresco_client::Connection::connect(self.dir.join("wm.sock"))?;
+        wm.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let all = wm.wm_enumerate_all()?.surfaces;
+        let found = match which {
+            "widest" => all.iter().max_by_key(|s| s.rect.w),
+            "narrowest" => all.iter().min_by_key(|s| s.rect.w),
+            _ => return Err("the widest window or the narrowest".into()),
+        };
+        let focus = found.ok_or("no window is shown")?.surface_id;
+        // Naming no window leaves each where it is.
+        wm.wm_declare_layout(&fresco_protocol::WmDeclareLayoutPayload { slots: Vec::new(), focus, focus_cause: fresco_protocol::focus_cause::POINTER })?;
+        // Answered after the layout is taken.
+        wm.wm_enumerate_all()?;
+        println!("LUDUS_GATE the {which} window has the keys: {focus}");
+        Ok(())
+    }
     /// Hold the up arrow, and keep the screen again and again meanwhile. The
     /// key is let go whether or not a picture could be kept.
     fn push(&self, out: &Path, name: &str) -> Result<()> {
@@ -397,15 +416,19 @@ fn value(report: &[String], name: &str) -> Result<Vec<f64>> {
 }
 
 fn main() -> Result<()> {
-    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep|--push DIRECTORY NAME")?;
-    if out == "--keep" || out == "--push" {
+    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep|--push|--focus DIRECTORY NAME")?;
+    if out == "--keep" || out == "--push" || out == "--focus" {
         let mut rest = std::env::args_os().skip(2);
         let (Some(dir), Some(name)) = (rest.next(), rest.next()) else {
-            return Err("usage: ludus-gate-host --keep|--push DIRECTORY NAME".into());
+            return Err("usage: ludus-gate-host --keep|--push|--focus DIRECTORY NAME".into());
         };
         let name = name.to_str().filter(|n| n.bytes().all(|b| b.is_ascii_alphanumeric())).ok_or("bad name")?;
         let screen = Screen::from_env().ok_or("LUDUS_GATE_DISPLAY is not set")?;
-        return if out == "--keep" { screen.keep(Path::new(&dir), name) } else { screen.push(Path::new(&dir), name) };
+        return match out.to_str() {
+            Some("--keep") => screen.keep(Path::new(&dir), name),
+            Some("--focus") => screen.focus(name),
+            _ => screen.push(Path::new(&dir), name),
+        };
     }
     let out = Path::new(&out);
     fs::DirBuilder::new().mode(0o700).create(out)?;

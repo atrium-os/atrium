@@ -1384,6 +1384,7 @@ version = "0.1.0"
 dependencies = [
  "aqueduct",
  "atrium-fdpass",
+ "atrium-inspect",
  "bevy_app",
  "bevy_ecs",
  "bevy_math",

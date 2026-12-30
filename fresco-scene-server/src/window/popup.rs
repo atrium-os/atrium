@@ -158,8 +158,8 @@ impl Compositor {
         self.popup_ok(owner, parent, anchor, side, align, size, 1)?;
         let w = self.windows.get_mut(&id).expect("checked");
         w.popup = Some(Popup { parent, anchor, side, align, want: size, grab, told: None, shown: 1, hosted: None });
-        w.hidden = false;
         w.embed_pending = false;
+        self.set_hidden(id, false);
         if !self.z_order.contains(&id) {
             self.z_order.push(id);
         }
@@ -179,7 +179,7 @@ impl Compositor {
         w.popup = Some(Popup { anchor, side, align, want: size, shown: p.shown.wrapping_add(w.hidden as u32), ..p });
         if w.hidden {
             // Shown again (in a split renderer: asked to be; frescod says).
-            w.hidden = false;
+            self.set_hidden(id, false);
             self.z_order.push(id);
         }
         self.place_slots();
@@ -276,8 +276,8 @@ impl Compositor {
         }
         let w = self.windows.get_mut(&id).expect("checked");
         w.popup = Some(Popup { parent: g.parent, anchor: g.anchor, side: g.side, align: g.align, want: size, grab: true, told: None, shown: 1, hosted: Some(token) });
-        w.hidden = false;
         w.embed_pending = false;
+        self.set_hidden(id, false);
         if !self.z_order.contains(&id) {
             self.z_order.push(id);
         }
@@ -302,8 +302,8 @@ impl Compositor {
     /// A split renderer: frescod dismissed pop-up `id`. It stays off
     /// screen here until the client places it again.
     pub fn popup_dismissed_upstream(&mut self, id: WindowId) {
-        if let Some(w) = self.windows.get_mut(&id).filter(|w| w.popup.is_some()) {
-            w.hidden = true;
+        if self.windows.get(&id).is_some_and(|w| w.popup.is_some()) {
+            self.set_hidden(id, true);
             self.z_order.retain(|&z| z != id);
         }
     }
@@ -490,8 +490,8 @@ impl Compositor {
         for (_, id) in gone {
             // Off screen, as `hide` does (not through it: it dismisses).
             let mut hosted = None;
+            self.set_hidden(id, true);
             if let Some(w) = self.windows.get_mut(&id) {
-                w.hidden = true;
                 if let Some(p) = w.popup.as_mut() {
                     p.told = None;
                     hosted = p.hosted.map(|t| (p.parent, t));

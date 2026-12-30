@@ -18,6 +18,7 @@
 
 pub mod anim;
 pub mod host;
+pub mod live;
 pub mod play;
 pub mod save;
 pub mod sound;
@@ -51,7 +52,7 @@ pub use values::Values;
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Look, Physics, Rig, Row, Simulate, Spray, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Look, Physics, Rig, Row, Simulate, Spray, Values, View};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;

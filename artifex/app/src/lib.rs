@@ -19,6 +19,7 @@ pub mod git;
 pub mod iconedit;
 pub mod inspector;
 pub mod level;
+pub mod live;
 pub mod lsp;
 pub mod package;
 pub mod palette;
