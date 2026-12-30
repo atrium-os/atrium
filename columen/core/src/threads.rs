@@ -151,7 +151,9 @@ impl<M: Mem> Kernel<M> {
     /// since none of the slots ever holds a thread.
     pub(crate) fn detach_thread(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
-        // One of a pair goes: the other is as any.
+        // One of a pair goes: the other is as any. This comes first: a
+        // link that still stood could change over in what follows, and
+        // who is ranked by this one is read for what it is now.
         if kind == ObjectType::SchedContext {
             self.cut(h)?;
         }

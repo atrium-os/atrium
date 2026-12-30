@@ -91,7 +91,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The last capability to a thread or a SchedContext is gone: the two
     /// let go of each other, and the thread's revoke is given up.
     pub(crate) fn detach_thread(&mut self, id: ObjId) -> Result<(), Error> {
-        // One of a pair goes: the other is as any.
+        // One of a pair goes: the other is as any. This comes first: a
+        // link that still stood could change over in what follows, and
+        // who is ranked by this one is read for what it is now.
         if self.obj(id)?.kind == Some(Kind::SchedContext) {
             self.cut(id)?;
         }

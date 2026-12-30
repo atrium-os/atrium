@@ -275,6 +275,36 @@ fn a_thread_that_goes_while_it_waits_lets_go_of_the_pair() {
     assert_eq!(w.on(0), Some(w.time(0)));
 }
 
+/// A pair that is lent, with time in its first again. Taken back by its
+/// first, or with its first deleted, the call of the thread that lent it
+/// ends and nobody has either; with its second deleted the server goes
+/// on with the first.
+#[test]
+fn a_lent_pair_loses_either_of_its_two() {
+    for how in 0..3 {
+        let mut w = W::paired();
+        w.give(2, 5, 1000).unwrap();
+        w.bind(1, 2).unwrap();
+        assert_eq!(w.receives(1), Ok(Progress::Done));
+        w.s.unbind_sched(root(TIMES[2])).unwrap();
+        w.calls(0, 1).unwrap();
+        w.runs(1, 10);
+        assert_eq!(w.on(1), Some(w.time(1)));
+        // The first has time again: the end of the call goes back to it.
+        w.until(120);
+        match how {
+            0 => w.s.unbind_sched(root(TIMES[0])).unwrap(),
+            n => drop(w.s.delete(root(TIMES[n - 1]), BIG).unwrap()),
+        }
+        w.s.check().unwrap();
+        assert_eq!(w.on(0), None);
+        // Only the second went: the server goes on with the first.
+        let goes_on = how == 2;
+        assert_eq!(w.s.wait_of(w.t[0]).is_some(), goes_on);
+        assert_eq!(w.on(1), goes_on.then(|| w.time(0)));
+    }
+}
+
 /// What a link asks of the two, and what is refused of a linked one.
 #[test]
 fn a_link_is_refused_where_it_cannot_be() {
