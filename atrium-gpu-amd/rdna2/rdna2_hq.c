@@ -1006,7 +1006,7 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q, bool ping)
 		wmb();
 		RDNA2_STEP("doorbell", q->db, q->wptr);
 		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0 &&
-		    (!ping || (sc->inject & RDNA2_INJECT_PING_LOST) == 0))
+		    (!ping || (sc->hq_try & 128) == 0))
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
 		if (!ping)

@@ -370,7 +370,8 @@ struct rdna2_softc {
 	 * kenv gfxoff turns on clock gating alone (GFXOFF never allowed). 16: a
 	 * throwaway job (a NOP) on a queue of its own runs before a GDS job.
 	 * 32: all of GFXOFF set up, but the SMU is never sent AllowGfxOff. 64:
-	 * GFXOFF allowed, but RLC power gating (GFX_PG_ENABLE) left off.
+	 * GFXOFF allowed, but RLC power gating (GFX_PG_ENABLE) left off. 128:
+	 * a wake's ping is queued but its doorbell not rung (it is lost).
 	 */
 	int			hq_try;
 	/*
@@ -578,8 +579,6 @@ struct rdna2_softc {
 #define RDNA2_INJECT_SLOT_FAIL	0x8000000
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
-/* A wake's ping (kenv wake_ping) is queued but its doorbell not rung. */
-#define RDNA2_INJECT_PING_LOST	0x10000000
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
