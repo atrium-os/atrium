@@ -168,8 +168,9 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), Refus
 }
 
 /// Append a GFX10.3 indirect compute dispatch onto a **graphics-ring** `Blob`,
-/// tagging `COMPUTE_*` `SET_SH_REG` and `DISPATCH_INDIRECT` packets with
-/// `shader_type = 1` (compute) while keeping `SET_BASE` on the graphics stream.
+/// tagging `COMPUTE_*` `SET_SH_REG`, `SET_BASE(1, indirect_va)`, and
+/// `DISPATCH_INDIRECT` packets with `shader_type = 1` (compute) so the CP
+/// updates the compute indirect base register rather than the graphics one.
 pub fn emit_dispatch_indirect_gfx(b: &mut Blob, d: &IndirectDispatch) -> Result<(), Refused> {
     use regs::compute_dispatch_initiator;
     if d.indirect_va == 0
@@ -192,8 +193,9 @@ pub fn emit_dispatch_indirect_gfx(b: &mut Blob, d: &IndirectDispatch) -> Result<
         d.scratch.is_some(),
     )?;
     b.dw.extend_from_slice(&sh.dw);
-    // SET_BASE(base_index=1, indirect_va) sets the indirect address on the GFX ring.
-    let mut base = Blob::default();
+    // SET_BASE(base_index=1, indirect_va) with shader_type=1 sets the compute
+    // indirect dispatch base on the GFX ring (shader_type=0 only sets draw-indirect).
+    let mut base = Blob::compute();
     base.packet(
         op::SET_BASE,
         &[1, d.indirect_va as u32, (d.indirect_va >> 32) as u32],
@@ -282,12 +284,12 @@ mod tests {
         assert_eq!(bc.dw[n - 2], 0x2);
         assert_eq!(bc.dw[n - 1], 0x8005);
 
-        // GFX ring embedded form: compute SET_SH_REG, non-compute SET_BASE, compute DISPATCH_INDIRECT.
+        // GFX ring embedded form: compute SET_SH_REG, compute SET_BASE, compute DISPATCH_INDIRECT.
         let mut bg = Blob::default();
         emit_dispatch_indirect_gfx(&mut bg, &x).unwrap();
         let ng = bg.dw.len();
         assert_ne!(bg.dw[0] & (1 << 1), 0, "SET_SH_REG must have shader_type=1 on GFX ring");
-        assert_eq!(bg.dw[ng - 7], Blob::default().header(op::SET_BASE, 3));
+        assert_eq!(bg.dw[ng - 7], Blob::compute().header(op::SET_BASE, 3));
         assert_eq!(bg.dw[ng - 6], 1);
         assert_eq!(bg.dw[ng - 5], 0x0000_1000);
         assert_eq!(bg.dw[ng - 4], 0x2);

@@ -1161,8 +1161,9 @@ pub fn emit_visbuf_compute_pm4(spec: &VisBufComputePm4Spec) -> Result<Vec<u32>, 
     }
     blob.dw.extend_from_slice(&comp.dw);
 
-    // 2. Make `VisDispatchArgsBuf` and `VisTileListsBuf` globally visible before indirect launch.
-    blob.cs_partial_flush().acquire_all();
+    // 2. Make `VisDispatchArgsBuf` and `VisTileListsBuf` globally visible before indirect launch,
+    //    and stall PFP on ME so PFP-fetched indirect args cannot race `vis_classify`.
+    blob.cs_partial_flush().acquire_all().pfp_sync_me();
 
     // 3. Indirect compute dispatch for each of the 3 material classes (`plain`, `bare`, `finish`).
     for (k, stage) in spec.shade_classes.iter().enumerate() {
