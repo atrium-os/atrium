@@ -4832,6 +4832,7 @@ impl columen_kernel::call::Enters for Hw {
     fn units_spoke(&mut self) -> columen_core::GroupSet {
         columen_core::GroupSet::default()
     }
+    fn device_begins(&mut self, _: u16) {}
     fn refusals(&mut self, _: u16) -> u64 {
         0
     }

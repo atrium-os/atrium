@@ -11,6 +11,7 @@ use crate::buffer::Buffer;
 use crate::{judged, Error, Gate, Registers};
 use columen_abi::arguments::{self, Word, NO_SLOT};
 use columen_abi::ports::Width;
+use columen_abi::refused;
 use columen_abi::{pair, Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use core::marker::PhantomData;
 
@@ -1053,6 +1054,12 @@ pub struct Refusals {
     pub function: u16,
     /// Whether the last was a write.
     pub write: bool,
+    /// The IOMMU lost some of what it had to say: there may have been
+    /// more, of this group or not.
+    pub lost: bool,
+    /// The group's IOMMU cannot interrupt: ask from time to time, a
+    /// handler may never be signalled.
+    pub silent: bool,
     /// Where the last went, as the device named the address.
     pub address: u64,
 }
@@ -1069,8 +1076,10 @@ impl Cap<Device> {
         let part = |from: u32, most: u64| word.checked_shr(from).unwrap_or(0) & most;
         Ok(Refusals {
             count: u32::try_from(part(0, 0xffff_ffff)).unwrap_or(u32::MAX),
-            function: u16::try_from(part(32, 0xffff)).unwrap_or(u16::MAX),
-            write: part(48, 1) == 1,
+            function: u16::try_from(part(refused::FUNCTION_SHIFT, 0xffff)).unwrap_or(u16::MAX),
+            write: word & refused::WRITE != 0,
+            lost: word & refused::LOST != 0,
+            silent: word & refused::SILENT != 0,
             address: 0,
         })
     }
