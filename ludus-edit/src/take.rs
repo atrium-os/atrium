@@ -130,6 +130,8 @@ impl Folder {
     pub fn write_new(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let mut file = self.at(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
         file.write_all(bytes).map_err(|e| {
+            // By its name: whoever else has the folder may have put another
+            // there meanwhile, which was theirs to lose.
             if let Ok(c) = std::ffi::CString::new(name) {
                 // SAFETY: as in `at`; the file is the one just made.
                 unsafe { libc::unlinkat(self.dir.as_raw_fd(), c.as_ptr(), 0) };

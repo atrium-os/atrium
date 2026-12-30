@@ -130,6 +130,9 @@ pub struct Engine {
     /// The pieces of the level last asked to be shown.
     level_pieces: Vec<ludus_level::Piece>,
     level_asked: u64,
+    /// The files and nodes the last cook was asked for by
+    /// [`Engine::cook_missing`]: for the same ones it asks once.
+    level_missed: Vec<(String, Option<String>)>,
     /// How large what the project has to place is.
     level_sizes: crate::level::Sizes,
     servers: HashMap<&'static str, Server>,
@@ -239,6 +242,7 @@ impl Engine {
             level_surfaces: Default::default(),
             level_pieces: Vec::new(),
             level_asked: 0,
+            level_missed: Vec::new(),
             level_sizes: crate::level::Sizes::new(),
             servers: HashMap::new(),
             no_server: Vec::new(),
@@ -1277,17 +1281,25 @@ impl Engine {
             let at = crate::level::beside(&ludus_level::Level::parse(text)?, at, wide);
             ludus_level::add(text, &ludus_level::New::Piece { name, file, node, at })
         }, s);
+        self.level_missed.clear();
         self.cook_missing(s);
     }
 
     /// Cook the level again if it has a piece like none that was cooked,
-    /// which the picture has nothing to show by.
+    /// which the picture has nothing to show by. A cook that leaves it
+    /// missing is not asked for again by itself.
     fn cook_missing(&mut self, s: &mut State) {
         let Some(v) = s.level.as_mut() else { return };
         let Some(level) = self.list_level(v) else { return };
-        let missing = |p: &ludus_level::Piece| !self.level_pieces.iter().any(|c| c.file == p.file && c.node == p.node);
-        if level.pieces.iter().any(missing) {
-            self.cook_level(s);
+        let cooked = |p: &ludus_level::Piece| self.level_pieces.iter().any(|c| c.file == p.file && c.node == p.node);
+        let missing: Vec<_> = level.pieces.iter().filter(|p| !cooked(p)).map(|p| (p.file.clone(), p.node.clone())).collect();
+        if missing.is_empty() || missing != self.level_missed {
+            self.level_missed.clone_from(&missing);
+            if !missing.is_empty() {
+                self.cook_level(s);
+            }
+        } else if let Some((file, node)) = missing.first() {
+            s.note = Some((format!("{} was not cooked and isn't in the picture", node.as_ref().unwrap_or(file)), true));
         }
     }
 
@@ -4360,6 +4372,17 @@ mod tests {
         e.level_cooked("game", cooked, b"{\"ok\":false,\"error\":\"the level as it stands was not cooked: x\"}\n", &mut s);
         assert!(s.level.as_ref().is_some_and(|v| v.error.as_deref().is_some_and(|e| e.ends_with(": x")) && v.picture == Picture::Shown));
         assert!(tells.try_recv().is_err());
+
+        // Cooked without the piece twice, it is not cooked for ever.
+        e.level_cooked("game", None, b"{\"ok\":true}\n", &mut s);
+        assert!(draft(&e).is_some());
+        e.jobs.clear();
+        s.note = None;
+        e.level_cooked("game", None, b"{\"ok\":true}\n", &mut s);
+        assert!(e.jobs.is_empty() && s.note.as_ref().is_some_and(|n| n.1 && n.0.contains("not cooked")), "{:?}", s.note);
+        let id = tells.try_iter().filter_map(|tell| if let Tell::Show { id, .. } = tell { Some(id) } else { None }).last().unwrap();
+        answer.send(Answer { id, told: Told::Shown(Surfaces::default()) }).unwrap();
+        e.tick(&mut s);
 
         // Several, from the list and in the picture: one step each.
         let also = |name: &str| Act::LevelAlso(name.into());

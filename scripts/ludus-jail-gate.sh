@@ -1743,7 +1743,7 @@ POLICY
         done
         still
         keep levelnew
-        check "both chosen and copied as one, the four are saved" "4 1" "$(pieces "$made") $(said | grep -c 'ladd=Some(("2-new", 2, ' || true)"
+        check "both chosen and copied as one, the four are saved" "cube cube-2 pieces pieces-2 1" "$(sed -n 's/^name = "\(.*\)"$/\1/p' "$made" | sort | tr '\n' ' ')$(said | grep -c 'ladd=Some(("2-new", 2, ' || true)"
         # Back at the first, a copy of it, Run from there: the game begins
         # in that one, which Artifex says by following it.
         click 286 70
