@@ -1094,7 +1094,8 @@ read `RLC_GPM_STAT` with GFXOFF allowed and nothing holding GFX on, gave the
 values below; it is removed.) Attach sends `DisallowGfxOff` before its first GC
 access, and is refused without an answer; detach and a guest's shutdown send it
 too. Not after a clean detach, though: sent 2 ms after detach's mode-2 reset the
-SMU never answered it, nor any message after it, until a power cycle (2026-12-30).
+SMU did not answer it in 30 s, and the next attach still found its mailbox busy
+(2026-12-30).
 So detach sends it only before its reset, and attach skips it when the PSP's last
 ring command was a destroy (`rdna2_psp_ring_gone`), which only a detach with GFX
 held on sends; the next attach found GFX readable after it 120 times of 120. With

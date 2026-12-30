@@ -837,8 +837,8 @@ rdna2_attach(device_t dev)
 	/*
 	 * Before any GC register: an earlier run may have left GFX down. Not
 	 * after a detach: it disallowed GFXOFF, then reset GFX, and the SMU
-	 * never answered DisallowGfxOff sent 2 ms after such a reset, nor
-	 * anything after it (2026-12-30).
+	 * did not answer DisallowGfxOff sent 2 ms after such a reset, and its
+	 * mailbox stayed busy (2026-12-30).
 	 */
 	if (rdna2_psp_ring_gone(sc)) {
 		device_printf(dev, "gfxoff: attach: the last driver detached; "
