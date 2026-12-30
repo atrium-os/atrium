@@ -1964,7 +1964,7 @@ comes at one entry in 64, and by then the core may have come in by itself. Both 
 With all three, three minutes on the machine (29 December 2026, the seventh seed): 719 cells begun and all ended, 18,731 traps told of and 561 of them by chance alone, 2,306 levels given, 750 pairs linked, 5,315 sweeps, all whole.
 
 **Under KVM** (2026-12-30) the same programs do about a hundred times as much in a minute. The third boot found C-SC-21, a deleted thread that a budget went on naming; with that fixed 32 boots had no finding of the kernel's checks. Two of them did not end, because the root task had the lowest level
-and a cell that never waits kept the core from it: the root task is above the cells now (`levels::ROOT`). The kernel that sweeps says of a run of more than 90 s what each core and the root task do. `COLUMEN_FREE_WITHOUT` leaves methods out of the cells' lists, to see what a run is without them.
+and a cell that never waits kept the core from it: the root task is above the cells now (`levels::ROOT`). The kernel that sweeps says of a run of more than 90 s what each core and the root task do. `COLUMEN_FREE_WITHOUT` leaves methods out of the cells' lists, to see what a run is without them. With both changes 19 boots passed, of 19.
 
 **What neither does:** devices and DMA. They come with the device manager.
 
