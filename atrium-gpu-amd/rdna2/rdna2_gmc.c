@@ -445,6 +445,7 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 	rdna2_hdp_flush(sc);
 	if (hub_open(sc, false, &h) && hub_flush(&h, vmid) != 0)
 		err = ETIMEDOUT;
+	RDNA2_STEP("mm hub flushed", vmid, err);
 	if (hub_open(sc, true, &h) && hub_flush(&h, vmid) != 0)
 		err = ETIMEDOUT;
 	if (vmid != 0 && (sc->inject & RDNA2_INJECT_HUB_WEDGE) != 0) {

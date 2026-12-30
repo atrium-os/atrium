@@ -220,6 +220,21 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 		rdna2_trail_wake(true);
 		if (gfx_msg(sc, PPSMC_MSG_DisallowGfxOff) == 0)
 			sc->gfxoff_wakes++;
+		/*
+		 * The SMU's OK can come before GFX is up, and a GC register
+		 * touched then hangs the host (2026-12-30, twice).
+		 */
+		if (rdna2_wake_ping > 0) {
+			u_int us = 0;
+			int err = rdna2_kiq_ping(sc,
+			    MIN(rdna2_wake_ping, 1000), &us);
+
+			RDNA2_STEP("pinged us", us, err);
+			if (err != 0)
+				device_printf(sc->dev, "gfxoff: no answer from "
+				    "the KIQ after a wake (%d, %u us)\n",
+				    err, us);
+		}
 		if (rdna2_wake_us > 0) {	/* a trial: is OK too early? */
 			DELAY(MIN(rdna2_wake_us, 50000));
 			RDNA2_STEP("waited us", rdna2_wake_us, 0);
@@ -288,6 +303,9 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_cg", &sc->gfxoff_cg);
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
+	if (rdna2_wake_ping > 0 && (err = rdna2_hq_kiq_ensure(sc)) != 0)
+		device_printf(sc->dev, "gfxoff: no KIQ to ask after a wake "
+		    "(%d)\n", err);
 	rdna2_gfxoff_rlc(sc, true);
 	device_printf(sc->dev, "gfxoff: RLC power gating on (RLC_PG_CNTL %#x "
 	    "RLC_SRM_CNTL %#x RLC_PG_DELAY_3 %#x); clock gating %s "

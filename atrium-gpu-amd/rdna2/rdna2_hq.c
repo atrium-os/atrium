@@ -666,6 +666,7 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 			memset(*pg, 0, PAGE_SIZE);
 		q->page[i] = *pg;
 	}
+	RDNA2_STEP("pages ready", q->slot, 0);
 	if ((err = rdna2_gart_flush(sc)) != 0)
 		return (err);
 	mtx_lock(&sc->hq_mtx);
@@ -1785,6 +1786,55 @@ kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
 	device_printf(sc->dev, "hq: KIQ fence %u missing (rptr %u of %u)\n",
 	    k->seq, hq_wb(k)[WB_RPTR / 4], k->wptr);
 	return (ETIMEDOUT);
+}
+
+/*
+ * Is the CP running after a GFXOFF wake? A fence through the KIQ says so
+ * without a GC register: the ring, the doorbell and the fence are memory and
+ * the doorbell BAR. Sleeps, at most `ms`. ENXIO: no live KIQ to ask.
+ */
+int
+rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us)
+{
+	const uint32_t nop[2] = { PACKET3(PACKET3_NOP, 0), 0 };
+	struct rdna2_hq *k;
+	sbintime_t t0 = sbinuptime(), end = t0 + ms * SBT_1MS;
+	uint32_t seq;
+	u_int used;
+	int err = 0;
+
+	mtx_lock(&sc->hq_mtx);
+	k = sc->kiq;
+	if (k == NULL || !k->live || !sc->db_on) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ENXIO);
+	}
+	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
+	if (used + nitems(nop) + 8 >= HQ_RING_DW) {
+		mtx_unlock(&sc->hq_mtx);
+		return (ENOSPC);
+	}
+	hq_put(sc, k, nop, nitems(nop), NULL);
+	seq = k->seq;
+	while (!rdna2_hq_done(k, seq)) {
+		if (sbinuptime() >= end) {
+			err = ETIMEDOUT;
+			break;
+		}
+		mtx_unlock(&sc->hq_mtx);
+		if (sbinuptime() - t0 < SBT_1MS)
+			DELAY(5);
+		else
+			pause("rdna2wk", 1);
+		mtx_lock(&sc->hq_mtx);
+		if (sc->kiq != k || !k->live) {	/* a GPU reset took it */
+			err = ENXIO;
+			break;
+		}
+	}
+	mtx_unlock(&sc->hq_mtx);
+	*us = (u_int)(sbttous(sbinuptime() - t0));
+	return (err);
 }
 
 /*

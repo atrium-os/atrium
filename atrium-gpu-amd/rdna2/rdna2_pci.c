@@ -62,6 +62,7 @@ int rdna2_trail;
 static bool trail_window;		/* kenv trail=3 */
 int rdna2_slow_at, rdna2_slow_us;	/* kenv slow_at, slow_us (rdna2_hq.c) */
 bool rdna2_slow_live;			/* the attach is over */
+int rdna2_wake_ping;			/* kenv wake_ping: ms */
 int rdna2_wake_us;			/* kenv wake_us: wait after a GFXOFF wake */
 static int trail_us;			/* kenv trail_us: after each step */
 static volatile u_int trail_lock;
@@ -163,6 +164,7 @@ trail_load(void *arg __unused)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
 	RDNA2_STEP("load", rdna2_trail, trail_us);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.wake_us", &rdna2_wake_us);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.wake_ping", &rdna2_wake_ping);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.slow_at", &rdna2_slow_at);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.slow_us", &rdna2_slow_us);
 	/*

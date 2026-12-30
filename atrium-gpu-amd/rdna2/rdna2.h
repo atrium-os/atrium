@@ -780,6 +780,7 @@ int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
 int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
 int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
+int	rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us);
 void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
 void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -977,6 +978,7 @@ bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
  */
 extern int rdna2_trail;
 extern int rdna2_wake_us;
+extern int rdna2_wake_ping;
 extern int rdna2_slow_at, rdna2_slow_us;
 extern bool rdna2_slow_live;
 void	rdna2_trail_reg(char op, bus_size_t off, uint32_t v);
