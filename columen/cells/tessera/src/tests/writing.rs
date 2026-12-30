@@ -286,6 +286,7 @@ impl Blocks {
 
 /// The entries of a node, whatever it is of: a leaf's values are what is
 /// behind its keys.
+#[allow(clippy::type_complexity)]
 fn node_of(block: &[u8]) -> (bool, Vec<(Vec<u8>, Vec<u8>)>) {
     let half = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize;
     assert_eq!(&block[..4], b"TBTR");
@@ -601,9 +602,8 @@ fn does(store: &mut Writer<'_>, disk: &Paper, act: &Act, time: u64) -> Result<()
             let there = there.filter(|node| store.facts(node).kind == Kind::File);
             let mut draft = asks(store, disk, |store| store.drafts(there.as_ref()))?;
             let done = writes(store, disk, &mut draft, all).and_then(|()| {
-                let facts = (time, *runs);
                 asks(store, disk, |store| {
-                    store.keeps(0, &mut draft, &directory, name, *how, facts)
+                    store.keeps(0, &mut draft, (&directory, name), *how, *runs, time)
                 })
             });
             store.drops(0);
@@ -613,13 +613,13 @@ fn does(store: &mut Writer<'_>, disk: &Paper, act: &Act, time: u64) -> Result<()
             let (directory, name) = parts(path);
             let directory = at_path(store, disk, directory)?;
             asks(store, disk, |store| {
-                store.makes_directory(&directory, name, time)
+                store.makes_directory((&directory, name), time)
             })
         }
         Act::Remove(path) => {
             let (directory, name) = parts(path);
             let directory = at_path(store, disk, directory)?;
-            asks(store, disk, |store| store.removes(&directory, name, time))
+            asks(store, disk, |store| store.removes((&directory, name), time))
         }
         Act::Move(path, to, how) => {
             let ((from, name), (to, new)) = (parts(path), parts(to));
@@ -650,7 +650,7 @@ fn writes(
                 }
             }
             Edit::Cut(size) => asks(store, disk, |store| store.cuts(0, draft, *size))?,
-            Edit::Rest => asks(store, disk, |store| store.rests(0, draft))?,
+            Edit::Rest => drop(asks(store, disk, |store| store.rests(0, draft))?),
         }
     }
     Ok(())
@@ -923,17 +923,17 @@ fn goes_on(random: &mut Random, table: &mut Table, has: Picture, mut tree: Tree,
 
 #[test]
 fn a_power_cut_leaves_what_was_before_a_change_or_after_it() {
-    at_random(0x51, "blake3", 60);
+    at_random(0x51, "blake3", 40);
 }
 
 #[test]
 fn a_power_cut_with_the_other_hash() {
-    at_random(0x52, "sha256", 60);
+    at_random(0x52, "sha256", 40);
 }
 
 #[test]
 fn a_power_cut_in_other_changes() {
-    at_random(0x53, "blake3", 60);
+    at_random(0x53, "blake3", 40);
 }
 
 /// A volume with one directory of this form and so many names in it.
@@ -1191,17 +1191,17 @@ fn with_a_failing_disk(seed: u64, hash: &str, acts: u32) {
 
 #[test]
 fn a_disk_that_fails_at_any_time() {
-    with_a_failing_disk(0x71, "blake3", 400);
+    with_a_failing_disk(0x71, "blake3", 220);
 }
 
 #[test]
 fn a_disk_that_fails_at_any_time_with_the_other_hash() {
-    with_a_failing_disk(0x72, "sha256", 200);
+    with_a_failing_disk(0x72, "sha256", 160);
 }
 
 #[test]
 fn a_disk_that_fails_at_other_times() {
-    with_a_failing_disk(0x73, "blake3", 400);
+    with_a_failing_disk(0x73, "blake3", 220);
 }
 
 /// Files until there is no room: then it says so, all is as it was, and

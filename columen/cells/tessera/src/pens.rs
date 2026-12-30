@@ -12,7 +12,7 @@ use crate::making::What;
 use crate::packs::{blob, Hash, MOST_BLOB, MOST_MANIFEST};
 use crate::volume::{making, Node, Tessera, HOLE};
 use columen_files::blocks::{Disk, BLOCK};
-use columen_files::{damaged, Damage, Facts, Kind, Wrong};
+use columen_files::{damaged, Facts, Kind, Wrong};
 use core::num::NonZeroU64;
 use tessera_decode::codec::MANIFEST_HEADER_SIZE;
 use tessera_decode::le::{u32_at, u64_at};
@@ -69,6 +69,12 @@ impl Draft {
     /// Its content, its size, and whether that is all in its manifest.
     pub(crate) const fn is(&self) -> (Hash, u64, bool) {
         (self.content, self.size, self.leaf)
+    }
+
+    /// It is one of the file that it was kept as.
+    pub(crate) fn kept(&mut self) {
+        self.began = self.content;
+        self.life = None;
     }
 
     fn pieces(&self) -> u64 {
@@ -153,12 +159,8 @@ fn within(number: u64) -> Option<usize> {
     usize::try_from(number % LIST_64).ok()
 }
 
-const fn odd(at: u64) -> Wrong {
-    Wrong::ReadOnly(Damage {
-        what: "a file in pieces that are not made here",
-        at,
-    })
-}
+/// It is in pieces that are not made here.
+const ODD: Wrong = Wrong::Fixed;
 
 impl<D: Disk> Tessera<'_, D> {
     fn pen(&mut self, pen: usize) -> Result<&mut Pen, Wrong> {
@@ -168,8 +170,8 @@ impl<D: Disk> Tessera<'_, D> {
     /// A draft that begins as this file, or with nothing.
     ///
     /// # Errors
-    /// [`Wrong::ReadOnly`] if the file is laid out in a way of its own.
-    pub fn drafts(&mut self, file: Option<&Node>) -> Result<Draft, Wrong> {
+    /// [`Wrong::Fixed`] if the file is laid out in a way of its own.
+    pub(crate) fn begins_draft(&mut self, file: Option<&Node>) -> Result<Draft, Wrong> {
         self.prepares()?;
         let mut draft = Draft {
             content: [0; 32],
@@ -191,7 +193,6 @@ impl<D: Disk> Tessera<'_, D> {
             return Ok(draft);
         }
         draft.content = file.content;
-        let odd = odd(file.number);
         let mut list = file.content;
         let index = self.manifest(&list)?;
         let slot = self.slot(index)?;
@@ -204,20 +205,20 @@ impl<D: Disk> Tessera<'_, D> {
             }
             CHUNK_LIST => {}
             CHUNK_TREE => {
-                let first = manifest.tree_at(0).map_err(|_| odd)?;
-                list = first.first_chunk().copied().ok_or(odd)?;
+                let first = manifest.tree_at(0).map_err(|_| ODD)?;
+                list = first.first_chunk().copied().ok_or(ODD)?;
                 second = manifest.tree_at(1).ok().and_then(|t| u64_at(t, 32));
             }
             _ => return Err(slot.odd()),
         }
         let index = self.manifest(&list)?;
         let manifest = self.slot(index)?.manifest()?;
-        let first = manifest.chunk_at(0).map_err(|_| odd)?;
-        let size = u64::from(u32_at(first, 40).ok_or(odd)?);
+        let first = manifest.chunk_at(0).map_err(|_| ODD)?;
+        let size = u64::from(u32_at(first, 40).ok_or(ODD)?);
         let piece = if draft.size <= size {
             // It has one, which may be shorter than others would be.
             size.checked_next_power_of_two()
-                .ok_or(odd)?
+                .ok_or(ODD)?
                 .max(PIECE.get())
         } else {
             size
@@ -226,8 +227,8 @@ impl<D: Disk> Tessera<'_, D> {
         let good = piece.is_power_of_two()
             && (4096..=most).contains(&piece)
             && second.is_none_or(|second| second == piece.saturating_mul(LIST_64));
-        draft.piece = NonZeroU64::new(piece).ok_or(odd)?;
-        good.then_some(draft).ok_or(odd)
+        draft.piece = NonZeroU64::new(piece).ok_or(ODD)?;
+        good.then_some(draft).ok_or(ODD)
     }
 
     /// Whether all that was written of it is still there.
@@ -373,12 +374,12 @@ impl<D: Disk> Tessera<'_, D> {
             return Ok(Some(draft.content));
         }
         let number = u32::try_from(list).map_err(|_| Wrong::NoRoom)?;
-        let child = manifest.tree_at(number).map_err(|_| odd(list))?;
+        let child = manifest.tree_at(number).map_err(|_| ODD)?;
         let begins = list
             .saturating_mul(LIST_64)
             .saturating_mul(draft.piece.get());
         if u64_at(child, 32) != Some(begins) {
-            return Err(odd(list));
+            return Err(ODD);
         }
         Ok(child.first_chunk().copied())
     }
@@ -389,11 +390,11 @@ impl<D: Disk> Tessera<'_, D> {
         let index = self.manifest(&list.ok_or(Wrong::Failed)?)?;
         let slot = self.slot(index)?;
         let n = u32::try_from(number % LIST_64).map_err(|_| Wrong::Failed)?;
-        let record = slot.manifest()?.chunk_at(n).map_err(|_| odd(number))?;
+        let record = slot.manifest()?.chunk_at(n).map_err(|_| ODD)?;
         let begin = number.saturating_mul(draft.piece.get());
         let have = u32::try_from(have).ok();
         if u64_at(record, 32) != Some(begin) || u32_at(record, 40) != have {
-            return Err(odd(number));
+            return Err(ODD);
         }
         if u32_at(record, 44).unwrap_or(0) & HOLE != 0 {
             return Ok(Piece::Hole);
@@ -454,9 +455,9 @@ impl<D: Disk> Tessera<'_, D> {
                 Piece::Same => {
                     let slot = old.and_then(|old| self.manifests.get(old));
                     let slot = slot.ok_or(Wrong::Failed)?;
-                    let was = slot.manifest()?.chunk_at(n).map_err(|_| odd(number))?;
+                    let was = slot.manifest()?.chunk_at(n).map_err(|_| ODD)?;
                     if u64_at(was, 32) != Some(begin) || u32_at(was, 40) != Some(length) {
-                        return Err(odd(number));
+                        return Err(ODD);
                     }
                     let name = was.first_chunk().copied().ok_or(Wrong::Failed)?;
                     (name, u32_at(was, 44).unwrap_or(0))
@@ -517,9 +518,9 @@ impl<D: Disk> Tessera<'_, D> {
                     // It was the only one until now.
                     draft.content
                 } else {
-                    let child = manifest.tree_at(n).map_err(|_| odd(number))?;
+                    let child = manifest.tree_at(n).map_err(|_| ODD)?;
                     if u64_at(child, 32) != Some(begin) {
-                        return Err(odd(number));
+                        return Err(ODD);
                     }
                     child.first_chunk().copied().ok_or(Wrong::Failed)?
                 }
@@ -544,7 +545,7 @@ impl<D: Disk> Tessera<'_, D> {
     ///
     /// # Errors
     /// [`Wrong`].
-    pub fn writes(
+    pub(crate) fn draws(
         &mut self,
         pen: usize,
         draft: &mut Draft,
@@ -589,7 +590,12 @@ impl<D: Disk> Tessera<'_, D> {
     ///
     /// # Errors
     /// [`Wrong`].
-    pub fn cuts(&mut self, pen: usize, draft: &mut Draft, size: u64) -> Result<(), Wrong> {
+    pub(crate) fn ends_at(
+        &mut self,
+        pen: usize,
+        draft: &mut Draft,
+        size: u64,
+    ) -> Result<(), Wrong> {
         self.takes(pen, draft)?;
         let has = self.pen(pen)?;
         if size >= has.size {
@@ -662,7 +668,7 @@ impl<D: Disk> Tessera<'_, D> {
     ///
     /// # Errors
     /// [`Wrong`]. The pen still has what it had then.
-    pub fn rests(&mut self, pen: usize, draft: &mut Draft) -> Result<(), Wrong> {
+    pub(crate) fn settles(&mut self, pen: usize, draft: &mut Draft) -> Result<(), Wrong> {
         if !self.pen(pen)?.used {
             return Ok(());
         }
@@ -689,19 +695,12 @@ impl<D: Disk> Tessera<'_, D> {
         Ok(())
     }
 
-    /// Whatever this pen has is wanted no more.
-    pub fn drops(&mut self, pen: usize) {
-        if let Some(pen) = self.pens.get_mut(pen) {
-            pen.clears();
-        }
-    }
-
     /// The draft as it is to be kept: whole, and in packs that are there.
     ///
     /// # Errors
     /// [`Wrong`].
     pub(crate) fn ready(&mut self, pen: usize, draft: &mut Draft) -> Result<(), Wrong> {
-        self.rests(pen, draft)?;
+        self.settles(pen, draft)?;
         self.lives(draft)
     }
 }

@@ -7,7 +7,7 @@ use crate::pens::Draft;
 use crate::tree::INODES;
 use crate::volume::{inode_at as at, Node, Tessera};
 use columen_files::blocks::Disk;
-use columen_files::{damaged, Damage, How, Kind, Volume, Wrong};
+use columen_files::{damaged, Facts, How, Kind, Time, Volume, Wrong};
 use tessera_decode::le::{range, u32_at, u64_at};
 
 /// An inode's record.
@@ -36,17 +36,12 @@ fn half(record: &Record, at: usize) -> u32 {
     u32_at(record, at).unwrap_or(0)
 }
 
-const fn fixed(what: &'static str, at: u64) -> Wrong {
-    Wrong::ReadOnly(Damage { what, at })
-}
-
-/// Whether what has this record may be changed here.
-fn may_change(record: &Record, number: u64) -> Result<(), Wrong> {
-    if u64_at(record, at::DOMAIN) != Some(0) {
-        return Err(fixed("a file whose size is counted", number));
-    }
-    if half(record, at::FLAGS) & (FIXED | UNNAMED) != 0 {
-        return Err(fixed("a file that is not to be changed", number));
+/// Whether what has this record may be changed here: not if its size is
+/// counted for somebody's limit, nor if it says itself that it may not.
+fn may_change(record: &Record) -> Result<(), Wrong> {
+    let counted = u64_at(record, at::DOMAIN) != Some(0);
+    if counted || half(record, at::FLAGS) & (FIXED | UNNAMED) != 0 {
+        return Err(Wrong::Fixed);
     }
     Ok(())
 }
@@ -112,7 +107,7 @@ impl<D: Disk> Tessera<'_, D> {
                 directory.number,
             ));
         }
-        may_change(&record, directory.number)?;
+        may_change(&record)?;
         Ok(record)
     }
 
@@ -178,19 +173,19 @@ impl<D: Disk> Tessera<'_, D> {
     ///
     /// # Errors
     /// [`Wrong`].
-    pub fn keeps(
+    pub(crate) fn keeps_draft(
         &mut self,
         pen: usize,
         draft: &mut Draft,
-        directory: &Node,
-        name: &[u8],
+        (directory, name): (&Node, &[u8]),
         how: How,
-        (time, runs): (u64, bool),
-    ) -> Result<Node, Wrong> {
+        runs: bool,
+        time: Time,
+    ) -> Result<Facts, Wrong> {
         self.ready(pen, draft)?;
         let (content, size, leaf) = draft.is();
         let began = draft.began;
-        let number = self.changes(false, |this| {
+        self.changes(false, |this| {
             this.directory(directory)?;
             let mode = |was: u32| if runs { was | 0o111 } else { was & !0o111 };
             let Some(there) = this.named(directory, name)? else {
@@ -201,8 +196,7 @@ impl<D: Disk> Tessera<'_, D> {
                 let (number, mut record) = this.new_record(directory, mode, 1, time)?;
                 changes_content(&mut record, &content, leaf, size, time)?;
                 this.puts_record(number, &record)?;
-                this.puts_name(directory, name, Name::New(number), time)?;
-                return Ok(number);
+                return this.puts_name(directory, name, Name::New(number), time);
             };
             match how {
                 How::New => return Err(Wrong::There),
@@ -212,28 +206,32 @@ impl<D: Disk> Tessera<'_, D> {
             }
             let number = there.number;
             let mut record = this.record(number)?.ok_or(Wrong::Failed)?;
-            may_change(&record, number)?;
+            may_change(&record)?;
             if half(&record, at::LINKS) > 1 {
-                return Err(fixed("a file with more than one name", number));
+                return Err(Wrong::Fixed);
             }
             let mode = mode(half(&record, at::MODE));
             put(&mut record, at::MODE, &mode.to_le_bytes())?;
             changes_content(&mut record, &content, leaf, size, time)?;
-            this.puts_record(number, &record)?;
-            Ok(number)
+            this.puts_record(number, &record)
         })?;
-        self.inode(number)
+        draft.kept();
+        Ok(Facts {
+            kind: Kind::File,
+            size,
+            changed: time,
+            runs,
+        })
     }
 
     /// Make a directory of this name.
     ///
     /// # Errors
     /// [`Wrong`].
-    pub fn makes_directory(
+    pub(crate) fn adds_directory(
         &mut self,
-        directory: &Node,
-        name: &[u8],
-        time: u64,
+        (directory, name): (&Node, &[u8]),
+        time: Time,
     ) -> Result<(), Wrong> {
         let above = u32::try_from(directory.number).map_err(|_| Wrong::Failed)?;
         self.changes(false, |this| {
@@ -253,10 +251,10 @@ impl<D: Disk> Tessera<'_, D> {
     fn loses_name(&mut self, node: &Node, time: u64) -> Result<(), Wrong> {
         let number = node.number;
         let mut record = self.record(number)?.ok_or(Wrong::Failed)?;
-        may_change(&record, number)?;
+        may_change(&record)?;
         if node.facts.kind == Kind::Directory {
             if half(&record, at::FLAGS) & TOP != 0 {
-                return Err(fixed("a volume within the volume", number));
+                return Err(Wrong::Fixed);
             }
             let mut empty = true;
             let mut from = [0, 0];
@@ -286,7 +284,11 @@ impl<D: Disk> Tessera<'_, D> {
     ///
     /// # Errors
     /// [`Wrong`].
-    pub fn removes(&mut self, directory: &Node, name: &[u8], time: u64) -> Result<(), Wrong> {
+    pub(crate) fn takes_away(
+        &mut self,
+        (directory, name): (&Node, &[u8]),
+        time: Time,
+    ) -> Result<(), Wrong> {
         self.changes(true, |this| {
             this.directory(directory)?;
             let node = this.named(directory, name)?.ok_or(Wrong::Nothing)?;
@@ -313,7 +315,7 @@ impl<D: Disk> Tessera<'_, D> {
             number = u64::from(half(&record, at::PARENT));
             if number == 0 {
                 // An old one doesn't say.
-                return Err(fixed("a directory without one above", last));
+                return Err(Wrong::Fixed);
             }
         }
         Err(damaged("directories in a circle", directory.number))
@@ -323,12 +325,12 @@ impl<D: Disk> Tessera<'_, D> {
     ///
     /// # Errors
     /// [`Wrong`].
-    pub fn moves(
+    pub(crate) fn renames_node(
         &mut self,
         (from, name): (&Node, &[u8]),
         (to, new): (&Node, &[u8]),
         how: How,
-        time: u64,
+        time: Time,
     ) -> Result<(), Wrong> {
         let above = u32::try_from(to.number).map_err(|_| Wrong::Failed)?;
         self.changes(false, |this| {
@@ -337,7 +339,7 @@ impl<D: Disk> Tessera<'_, D> {
             let node = this.named(from, name)?.ok_or(Wrong::Nothing)?;
             let there = this.named(to, new)?;
             let mut record = this.record(node.number)?.ok_or(Wrong::Failed)?;
-            may_change(&record, node.number)?;
+            may_change(&record)?;
             let is_directory = node.facts.kind == Kind::Directory;
             if let Some(there) = &there {
                 if how == How::New {
@@ -354,7 +356,7 @@ impl<D: Disk> Tessera<'_, D> {
             }
             if is_directory {
                 if half(&record, at::FLAGS) & TOP != 0 {
-                    return Err(fixed("a volume within the volume", node.number));
+                    return Err(Wrong::Fixed);
                 }
                 if this.is_within(to, node.number)? {
                     return Err(Wrong::NotThat);

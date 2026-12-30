@@ -4,11 +4,11 @@
 use crate::commit::Desk;
 use crate::making::Making;
 use crate::packs::{blob, Hash, Roots};
-use crate::pens::Pen;
+use crate::pens::{Draft, Pen};
 use crate::tree::INODES;
 use columen_files::blocks::{Blocks, Disk};
 use columen_files::calls::END;
-use columen_files::{damaged, Allowed, Facts, Kind, Run, Volume, Wrong};
+use columen_files::{damaged, Allowed, Facts, How, Kind, Run, Time, Volume, Wrong};
 use core::ops::Range;
 use tessera_decode::codec::{superblock, superblock_layout};
 use tessera_decode::le::{range, u16_at, u32_at, u64_at};
@@ -572,6 +572,7 @@ pub(crate) fn child_with(entries: &[u8], count: usize, hash: u64) -> Option<(usi
 
 impl<D: Disk> Volume for Tessera<'_, D> {
     type Node = Node;
+    type Draft = Draft;
 
     fn begins(&mut self, allowed: Allowed) {
         self.blocks.begins(allowed);
@@ -687,6 +688,72 @@ impl<D: Disk> Volume for Tessera<'_, D> {
                 _ => return Err(odd),
             }
         }
+    }
+
+    fn is_same(&self, one: &Node, other: &Node) -> bool {
+        one.number == other.number
+    }
+
+    fn pens(&self) -> usize {
+        self.pens.len()
+    }
+
+    fn drafts(&mut self, file: Option<&Node>) -> Result<Draft, Wrong> {
+        self.begins_draft(file)
+    }
+
+    fn writes(
+        &mut self,
+        pen: usize,
+        draft: &mut Draft,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<usize, Wrong> {
+        self.draws(pen, draft, at, bytes)
+    }
+
+    fn cuts(&mut self, pen: usize, draft: &mut Draft, size: u64) -> Result<(), Wrong> {
+        self.ends_at(pen, draft, size)
+    }
+
+    fn rests(&mut self, pen: usize, draft: &mut Draft) -> Result<Node, Wrong> {
+        self.settles(pen, draft).map(|()| draft.node())
+    }
+
+    fn drops(&mut self, pen: usize) {
+        if let Some(pen) = self.pens.get_mut(pen) {
+            pen.clears();
+        }
+    }
+
+    fn keeps(
+        &mut self,
+        pen: usize,
+        draft: &mut Draft,
+        name: (&Node, &[u8]),
+        how: How,
+        runs: bool,
+        time: Time,
+    ) -> Result<Facts, Wrong> {
+        self.keeps_draft(pen, draft, name, how, runs, time)
+    }
+
+    fn makes_directory(&mut self, name: (&Node, &[u8]), time: Time) -> Result<(), Wrong> {
+        self.adds_directory(name, time)
+    }
+
+    fn removes(&mut self, name: (&Node, &[u8]), time: Time) -> Result<(), Wrong> {
+        self.takes_away(name, time)
+    }
+
+    fn moves(
+        &mut self,
+        name: (&Node, &[u8]),
+        new: (&Node, &[u8]),
+        how: How,
+        time: Time,
+    ) -> Result<(), Wrong> {
+        self.renames_node(name, new, how, time)
     }
 }
 

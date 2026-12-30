@@ -285,7 +285,7 @@ impl<D: Disk> Tessera<'_, D> {
                 (Some((number, _, child)), _) => (number, child),
                 // It becomes the last of the last.
                 (None, Name::New(_)) => {
-                    let last = children.enumerate().last();
+                    let last = children.enumerate().next_back();
                     let last = last.and_then(|(n, child)| Some((n, child_of(child)?.1)));
                     last.ok_or(odd)?
                 }

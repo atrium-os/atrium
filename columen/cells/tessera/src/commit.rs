@@ -643,6 +643,7 @@ impl<D: Disk> Tessera<'_, D> {
     fn gathers(&mut self) -> Result<(), Wrong> {
         let desk = self.desk.as_mut().ok_or(Wrong::Failed)?;
         desk.may()?;
+        let (volume, next_one) = (desk.volume(), desk.generation().saturating_add(1));
         let mut trees = Trees {
             blocks: &mut self.blocks,
             nodes: &mut desk.nodes,
@@ -652,14 +653,7 @@ impl<D: Disk> Tessera<'_, D> {
         let next = &mut desk.next;
         desk.made = None;
         if !desk.making.is_empty() {
-            let volume = u64_at(&desk.superblock, at::GENERATION).unwrap_or(0);
-            let name = desk.superblock.get(at::VOLUME..);
-            let name = name
-                .and_then(|name| name.first_chunk())
-                .ok_or(Wrong::Failed)?;
-            let made = desk
-                .making
-                .ends(trees.blocks, name, volume.saturating_add(1))?;
+            let made = desk.making.ends(trees.blocks, &volume, next_one)?;
             let entry = Pack::entry(&made).ok_or(Wrong::Failed)?;
             trees.puts(PACKS, &mut next.packs, &made.name, &entry)?;
             // If the volume has no index of blobs it gets one, as from
