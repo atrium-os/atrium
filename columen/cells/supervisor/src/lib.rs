@@ -10,7 +10,8 @@
 //! What is heard or kept of an instance that is gone is so never taken
 //! for the next one's.
 //!
-//! **An end goes in one order** (note §5): the loader ends the cell, so
+//! **An end goes in one order** (note §5): its device is taken from it, if
+//! it has one; the loader ends the cell, so
 //! that no thread of it is left; every way it was handed is taken back,
 //! with the copies it handed on; then the scheduler ends its times,
 //! which nobody can ask for anew by then. Only after all of it does the
@@ -19,7 +20,9 @@
 //! **One step at a time.** What there is to do is in the rows, each with
 //! the time it is due at. [`Supervisor::step`] does one bounded thing,
 //! and between two of them the endpoint is looked at. The supervisor
-//! waits for none of the cells it starts.
+//! waits for none of the cells it starts but whoever manages the
+//! devices, which it asks two things ([`devices`]), each with a deadline:
+//! without an answer that one is ended.
 //!
 //! A step whose outcome is not known, or that failed, ends the instance
 //! it was for. An end is made again until it is done: it asks for what
@@ -28,6 +31,7 @@
 
 pub mod calls;
 pub mod client;
+pub mod devices;
 pub mod events;
 pub mod manage;
 pub mod plan;
@@ -48,6 +52,7 @@ use columen_rt::start::service_number;
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
 use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
+use devices::{Above, Description, Devices, Expected};
 use events::{Events, What, Wrong};
 use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
@@ -120,6 +125,8 @@ const _: () = assert!(EARLY < SLOTS_EACH);
 pub struct Own<'a> {
     /// Its root CNode, to be read and written.
     pub root: Cap<CNode>,
+    /// Its way to the root task.
+    pub above: Above,
     /// Its way to the loader.
     pub loader: Loader,
     /// The scheduler's endpoint, without a badge and with the owner's
@@ -134,6 +141,8 @@ pub struct Own<'a> {
     /// that stopped is held until it is ended, and one that manages until
     /// it is its turn.
     pub replies: u32,
+    /// Its way to whoever manages the devices, if the plan has one.
+    pub devices: Option<Devices>,
     /// Where nobody is heard, to answer without a wait.
     pub nobody: &'a Nobody,
     /// The first of [`SLOTS_EACH`] empty slots for each entry.
@@ -156,6 +165,8 @@ enum Part {
     Way(u32),
     /// Its time.
     Time,
+    /// Whoever manages the devices is told which is its.
+    Device,
     /// The loader is told of it.
     Begin,
     /// Its file, from here on.
@@ -168,6 +179,10 @@ enum Part {
     Scheduler,
     /// The names it uses, from this one on.
     Uses(usize),
+    /// Its own address space, for whoever manages the devices.
+    Space,
+    /// The device box, likewise.
+    Box,
     /// It is to be started.
     Start,
     /// It is being started.
@@ -177,6 +192,9 @@ enum Part {
 /// What is next of an end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Left {
+    /// Its device, or the device box: before its memory can be anybody
+    /// else's (docs/spec/columen-devices.md §5).
+    Device,
     /// The cell.
     Cell,
     /// What it was handed, from this way on.
@@ -197,6 +215,8 @@ pub enum Why {
     Failed,
     /// Whoever may manage said so.
     Stopped,
+    /// The device it drives is not there, or can't be given to anybody.
+    Absent,
 }
 
 /// What comes after an end.
@@ -314,6 +334,8 @@ pub struct Row {
     number: u64,
     /// How manieth it is.
     epoch: u64,
+    /// The number of its account, as the loader told it.
+    account: u64,
     reserve: Reserve,
     /// The Reply object that holds its thread.
     held: Option<u32>,
@@ -338,6 +360,7 @@ impl Row {
         due: 0,
         number: 0,
         epoch: 0,
+        account: 0,
         reserve: Reserve::Unsure,
         held: None,
         cut: 0,
@@ -716,6 +739,14 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             }
             Part::Time => {
                 self.time(n, row, entry)?;
+                Part::Device
+            }
+            Part::Device => {
+                if let plan::Devices::Drives(device) = entry.devices {
+                    if let Some(end) = self.expect(row.number, device)? {
+                        return Ok(end);
+                    }
+                }
                 Part::Begin
             }
             Part::Begin => {
@@ -725,7 +756,10 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     stack_bits: entry.stack_bits,
                     account: entry.account,
                 };
-                loader.begin(&k, name, entry.file.len(), &new, self.soon())?;
+                let (account, _) = loader.begin(&k, name, entry.file.len(), &new, self.soon())?;
+                if let Some(row) = self.rows.get_mut(n) {
+                    row.account = account;
+                }
                 Part::File(0)
             }
             Part::File(from) => {
@@ -774,8 +808,23 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     loader.give(&k, name, (Given::Service, number), give, self.soon())?;
                     Part::Uses(i.saturating_add(1))
                 }
+                _ if entry.devices == plan::Devices::Manages => Part::Space,
                 _ => Part::Start,
             },
+            Part::Space => {
+                loader.space(&k, name, self.soon())?;
+                Part::Box
+            }
+            Part::Box => {
+                let what = (name, row.account);
+                match self.own.above.give_box(&k, what, self.soon()) {
+                    // It is at something else. Asked again it gives the
+                    // same.
+                    Err(Error::Kernel(Status::TimedOut)) => return Err(No::Room),
+                    given => given?,
+                }
+                Part::Start
+            }
             Part::Start => {
                 let slot = match entry.time.class {
                     Class::Reserve => EARLY,
@@ -795,6 +844,67 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             },
         };
         Ok(Stage::Starting(next))
+    }
+
+    /// Say which device is the instance `number`'s. If there is none, how
+    /// that ends; nothing if it is said.
+    fn expect(&mut self, number: u64, device: Description) -> Result<Option<Stage>, No> {
+        let down = |why| Ok(Some(Stage::Ending(Left::Device, Then::Down(why))));
+        let (Some(m), Some(devices)) = (self.plan.manager(), self.own.devices) else {
+            return Err(No::Failed);
+        };
+        match self.rows.get(m).map(|row| row.stage) {
+            Some(Stage::Ready) => {}
+            // It is given up, and so is whoever can't do without it.
+            Some(Stage::Down(Why::Done | Why::Failed | Why::Absent)) | None => {
+                return down(Why::Failed);
+            }
+            // It will be there, or whoever stopped it will start it.
+            Some(_) => return Err(No::Room),
+        }
+        match devices.expect(&self.k, number, device, self.soon()) {
+            Ok(Expected::Done) => Ok(None),
+            Ok(Expected::Absent) => down(Why::Absent),
+            Err(_) => {
+                self.silent(m);
+                Err(No::Room)
+            }
+        }
+    }
+
+    /// Whoever manages the devices gave no answer, or one that it had not
+    /// to give: it is ended, which takes all devices back.
+    fn silent(&mut self, m: usize) {
+        let now = (self.own.now)();
+        self.wrong(m, Wrong::Silent, now);
+    }
+
+    /// The first step of an end: whether nothing is left to the instance
+    /// `number` of what the box is for.
+    fn leaves(&mut self, entry: &Entry, number: u64) -> bool {
+        let (k, soon) = (self.k, self.soon());
+        match entry.devices {
+            plan::Devices::None => true,
+            plan::Devices::Manages => self.own.above.take_box(&k, soon).is_ok(),
+            plan::Devices::Drives(_) => {
+                let (Some(m), Some(devices)) = (self.plan.manager(), self.own.devices) else {
+                    return true;
+                };
+                match self.rows.get(m).map(|row| row.stage) {
+                    Some(Stage::Ready) => {
+                        let left = devices.leave(&k, number, soon).is_ok();
+                        if !left {
+                            self.silent(m);
+                        }
+                        left
+                    }
+                    // The box is not back yet.
+                    Some(Stage::Ending(Left::Device, _)) => false,
+                    // It is, and whoever comes next knows of nobody.
+                    _ => true,
+                }
+            }
+        }
     }
 
     /// It runs from now on.
@@ -888,6 +998,13 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let k = self.k;
         let entry = self.plan.entries().get(n).ok_or(No::Failed)?;
         let next = match left {
+            Left::Device => {
+                if !self.leaves(entry, row.number) {
+                    return Err(No::Failed);
+                }
+                // Most have none, and a step is not spent on that.
+                return self.end(n, row, Left::Cell, then);
+            }
             Left::Cell => {
                 let loader = self.own.loader;
                 if loader.end_step(&k, Self::name(n), self.soon())? != 0 {
@@ -954,12 +1071,34 @@ impl<'a, G: Gate> Supervisor<'a, G> {
 
     /// End the instance of entry `n`, and then that.
     fn stop(&mut self, n: usize, then: Then, now: u64) {
+        if self.plan.manager() == Some(n) {
+            self.stop_drivers(now);
+        }
         if let Some(row) = self.rows.get_mut(n) {
-            row.stage = Stage::Ending(Left::Cell, then);
+            row.stage = Stage::Ending(Left::Device, then);
             row.due = now;
             row.cut = 0;
             row.lost = 0;
             row.early = false;
+        }
+    }
+
+    /// Whoever manages the devices stops: every driver loses its own, and
+    /// is started again when there is somebody to ask. That is no failure
+    /// of theirs.
+    fn stop_drivers(&mut self, now: u64) {
+        for n in 0..self.rows.len() {
+            let entry = self.plan.entries().get(n);
+            let drives = entry.is_some_and(|e| matches!(e.devices, plan::Devices::Drives(_)));
+            let has = self.rows.get(n).is_some_and(|row| match row.stage {
+                // It was not told yet which is its.
+                Stage::Starting(Part::Above(_) | Part::Way(_) | Part::Time | Part::Device) => false,
+                Stage::Starting(_) | Stage::Waiting(_) | Stage::Ready => true,
+                Stage::Ending(..) | Stage::Down(_) => false,
+            });
+            if drives && has {
+                self.stop(n, Then::Again(now), now);
+            }
         }
     }
 

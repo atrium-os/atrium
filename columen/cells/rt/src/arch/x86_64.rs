@@ -249,6 +249,17 @@ pub(crate) unsafe fn read_at(address: usize, into: &mut [u8]) {
     into.copy_from_slice(there);
 }
 
+/// The four bytes at `address`, read once and as they are now.
+///
+/// # Safety
+/// `address` is a multiple of four and not nought, and four bytes are
+/// mapped there to be read.
+pub(crate) unsafe fn read_register(address: usize) -> u32 {
+    // SAFETY: by the contract. No reference is made, so whoever else
+    // writes there changes nothing that is taken to stay.
+    unsafe { core::ptr::with_exposed_provenance::<u32>(address).read_volatile() }
+}
+
 /// The start record at `at`, or nothing if it is none of this
 /// version.
 ///

@@ -28,11 +28,11 @@ pub mod client;
 mod tests;
 
 use calls::{
-    AT_WORK, BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, REFUSED, RETIME,
-    START, STATE, STEP,
+    ABOVE, AT_WORK, BEGIN, DONE, END, FAILED, FILE, GIVE, LIMIT, MOST_PART, NOT_ALLOWED, OPEN,
+    REFUSED, RETIME, START, STATE, STEP,
 };
 use columen_abi::{
-    Access, Error as Status, ObjectType, Rights, SlotAddr, Taking, FOREVER, PAGE_SIZE,
+    Access, Error as Status, ObjectType, Rights, SlotAddr, Taking, Transfer, FOREVER, PAGE_SIZE,
 };
 use columen_elf::{self as elf, Use};
 use columen_memory::client::{patiently, No, Opener};
@@ -220,6 +220,19 @@ impl Row {
         matches!(self.stage, Stage::Broken | Stage::Ending)
     }
 
+    /// Whether one more thing can be given to it. Two entries are the
+    /// loader's own: what is empty, and one for the way to the parent,
+    /// which the record begins with.
+    fn has_room(&self) -> bool {
+        self.count < MOST_ENTRIES - 2 && self.next < self.end
+    }
+
+    /// Whether it was given something for this.
+    fn has(&self, what: Given) -> bool {
+        let given = self.given.get(..self.count).unwrap_or(&[]);
+        given.iter().any(|(is, ..)| *is == what)
+    }
+
     /// One more for the start record. Whether there was room.
     fn name(&mut self, entry: Entry) -> Option<()> {
         *self.given.get_mut(self.count)? = entry;
@@ -289,6 +302,8 @@ pub struct Answer {
     pub label: u16,
     words: [u64; 3],
     count: usize,
+    /// The CNode that a copy of goes with it, to be written to.
+    way: Option<Cap<CNode>>,
 }
 
 impl Answer {
@@ -304,6 +319,7 @@ impl Answer {
             label,
             words,
             count,
+            way: None,
         }
     }
 
@@ -311,6 +327,13 @@ impl Answer {
     #[must_use]
     pub fn words(&self) -> &[u64] {
         self.words.get(..self.count).unwrap_or(&[])
+    }
+
+    /// The capability that goes with it, and how.
+    #[must_use]
+    pub fn gives(&self) -> Option<(SlotAddr, Transfer)> {
+        let copy = Transfer::Copy(Rights::WRITE);
+        self.way.map(|way| (way.slot(), copy))
     }
 }
 
@@ -391,6 +414,9 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             let half = count(self.rows.iter().filter(half).count());
             return Answer::of(Ok([theirs, more, half]), 3);
         }
+        if let (OPEN, ABOVE) = (request.label, asker) {
+            return self.open(words);
+        }
         let Some((name, rest)) = words.split_first() else {
             return refused;
         };
@@ -454,6 +480,45 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
             }),
             _ => refused,
         }
+    }
+
+    /// [`OPEN`]. The file is the one that was hashed here and that the cell
+    /// is made of: nobody else ever had a way to that copy.
+    fn open(&mut self, words: &[u64]) -> Answer {
+        let refused = Answer::of(Err(Why::Refused), 0);
+        let [asker, name, account, what, hash @ ..] = words else {
+            return refused;
+        };
+        let theirs = |r: &Row| {
+            let is = (r.asker, r.name, r.account) == (*asker, *name, *account);
+            is && r.stage == Stage::Whole
+        };
+        let what = u32::try_from(*what).ok().and_then(Given::from_raw);
+        let (Some(n), Some(what)) = (self.rows.iter().position(theirs), what) else {
+            return refused;
+        };
+        let mut way = None;
+        let mut answer = self.on(n, 1, |_, at, row| {
+            let is = row.hash.clone().done();
+            let is = is.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
+            if !is.eq(hash.iter().copied()) {
+                return Err(Why::Refused);
+            }
+            way = Some(Cap::at(SlotAddr::root(at.saturating_add(OWN))));
+            let given = row.given.get(..row.count).unwrap_or(&[]);
+            if let Some((_, slot, _)) = given.iter().find(|(is, ..)| *is == what) {
+                return Ok(u64::from(*slot));
+            }
+            if !row.has_room() {
+                return Err(Why::Refused);
+            }
+            let slot = row.next;
+            row.name((what, slot, 0)).ok_or(Why::Refused)?;
+            row.next = row.next.saturating_add(1);
+            Ok(u64::from(slot))
+        });
+        answer.way = way.filter(|_| answer.label == DONE);
+        answer
     }
 
     /// One step of the end of a cell of the asker's that failed, on
@@ -542,11 +607,14 @@ impl<'a, G: Gate, W: Fill + Paper> Loader<'a, G, W> {
         let served: Served = match answer {
             None => ipc::recv(&k, endpoint, reply, FOREVER),
             Some(answer) => {
+                let gives = answer.gives();
                 let message = Message {
                     label: answer.label,
                     words: answer.words(),
-                    caps: &[],
+                    caps: gives.as_slice(),
                 };
+                // Whether a way into a cell arrived is for who asked for
+                // it to know: a copy, it leaves nothing here.
                 ipc::reply_recv(&k, reply, endpoint, &message, FOREVER)?
             }
         };
@@ -797,10 +865,7 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
     ) -> Result<(), Why> {
         let what = u32::try_from(what).ok().and_then(Given::from_raw);
         let what = what.ok_or(Why::Refused)?;
-        // Two entries are the loader's own: what is empty, and one
-        // for the way to the parent, which the record begins with.
-        let room = row.count < MOST_ENTRIES - 2 && row.next < row.end;
-        if !matches!(row.stage, Stage::Filling | Stage::Whole) || !room {
+        if !matches!(row.stage, Stage::Filling | Stage::Whole) || !row.has_room() {
             return Err(Why::Refused);
         }
         let own: Cap<CNode> = Cap::at(SlotAddr::root(at.saturating_add(OWN)));
@@ -813,6 +878,13 @@ impl<G: Gate, W: Fill + Paper> Work<'_, '_, G, W> {
             (Given::Memory, 0) => {
                 let into = SlotAddr::within(at.saturating_add(OWN), row.next);
                 u64::from(self.chunk(row.account, into.ok_or(Error::NoSlot)?)?)
+            }
+            // One of the two maps there, and not both.
+            (Given::Space, 0) if !row.has(Given::Account) && !row.has(Given::Space) => {
+                let making = row.making.as_ref().ok_or(Why::Refused)?;
+                let change = Rights::READ.union(Rights::WRITE);
+                own.copy(&self.k, making.space.cap().slot(), row.next, change)?;
+                0
             }
             _ => return Err(Why::Refused),
         };

@@ -1,0 +1,23 @@
+//! What the device manager is asked by drivers, and what it answers
+//! (docs/spec/columen-devices.md §3). What the supervisor says to it is
+//! in [`columen_supervisor::devices`].
+//!
+//! Who asks, the badge says, and with it which device: a driver names
+//! none.
+
+/// The right to have the device that the supervisor's plan names for the
+/// entry.
+pub const MAY_CLAIM: u32 = 1;
+
+/// What the driver's device is. Answer: its vendor and the vendor's
+/// number for it, its revision and class, a bit for each of its ranges of
+/// registers, and how many interrupts it can send.
+pub const CLAIM: u16 = 1;
+/// Four bytes of its configuration space. Word: from where, a multiple of
+/// four below 4096. There is no call to write there.
+pub const CONFIG: u16 = 2;
+
+/// The answer: done.
+pub const DONE: u16 = columen_supervisor::devices::DONE;
+/// The answer to whoever has no device, and to what is no request.
+pub const REFUSED: u16 = columen_supervisor::devices::REFUSED;

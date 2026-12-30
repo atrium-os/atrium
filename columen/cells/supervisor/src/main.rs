@@ -28,7 +28,7 @@ mod program {
     use crate::system::PLAN;
     #[cfg(feature = "trial")]
     use crate::trial_plan::PLAN;
-    use columen_abi::FOREVER;
+    use columen_abi::{Rights, SlotAddr, FOREVER};
     use columen_loader::client::Asker;
     use columen_rt::arch::x86_64::{counter, stop};
     use columen_rt::cap::{CNode, Cap, Endpoint, Kernel, Reply};
@@ -41,6 +41,7 @@ mod program {
     use columen_rt::start::Started;
     use columen_scheduler::client::Way;
     use columen_supervisor::calls::{MOST_NAMES, NAMES_FROM, SERVES, TO_LOADER, TO_SCHEDULER};
+    use columen_supervisor::devices::{Above, Devices, SUPERVISOR};
     use columen_supervisor::events::Ring;
     use columen_supervisor::plan::MOST_ENTRIES;
     use columen_supervisor::{Own, Row, Supervisor, SLOTS_EACH};
@@ -96,6 +97,24 @@ mod program {
         Some(())
     }
 
+    /// The way to whoever manages the devices, if there is one: from its
+    /// endpoint, with the badge that nobody else has.
+    fn devices<G: columen_rt::Gate>(
+        k: &Kernel<'_, G>,
+        root: Cap<CNode>,
+        names: u32,
+        slots: &mut Slots<WORDS>,
+    ) -> Option<Option<Devices>> {
+        let Some(manager) = THE_PLAN.manager() else {
+            return Some(None);
+        };
+        let from = names.checked_add(u32::try_from(manager).ok()?)?;
+        let (to, way) = slots.take()?;
+        root.mint(k, SlotAddr::root(from), to, Rights::WRITE, SUPERVISOR)
+            .ok()?;
+        Some(Some(Devices(Cap::at(way))))
+    }
+
     /// Nothing if it was not given what it needs; else for ever.
     fn serve(started: &Started) -> Option<()> {
         let k = Kernel::new(&started.gate).with(started.buffer);
@@ -120,7 +139,7 @@ mod program {
         // go, and heard once more as nobody that runs.
         let replies = row_of(&mut slots, entries.checked_add(2)?)?;
         for n in 0..=entries.checked_add(1)? {
-            let at = columen_abi::SlotAddr::root(replies.checked_add(n)?);
+            let at = SlotAddr::root(replies.checked_add(n)?);
             let _: Cap<Reply> = memory.make_at(&k, at, 0).ok()?;
         }
         let nobody = Nobody::make(&k, &memory, &mut slots).ok()?;
@@ -130,7 +149,7 @@ mod program {
             words: &[u64::from(entries)],
             caps: &[],
         };
-        // Its one call to the root task, which never calls it.
+        // The root task never calls it, so it can call that one.
         let answer = ipc::call(&k, parent, &here, FOREVER).ok()?;
         let [starts, hz, ..] = answer.first;
         if answer.label != SERVES || hz == 0 {
@@ -138,6 +157,8 @@ mod program {
         }
         let own = Own {
             root,
+            above: Above(parent),
+            devices: devices(&k, root, to_names, &mut slots)?,
             loader: Asker(Cap::at(service(TO_LOADER)?)),
             scheduler: Way(Cap::at(service(TO_SCHEDULER)?)),
             endpoint: Cap::at(given(Given::Serves)?),

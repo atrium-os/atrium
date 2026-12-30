@@ -75,6 +75,9 @@ pub enum Given {
     /// number: the parts in 100, and above bit 32 the core. A core
     /// that is not named has none out.
     Spoken = 15,
+    /// The device box, to use what is in it
+    /// (docs/spec/columen-devices.md §2): a CNode.
+    DeviceBox = 16,
 }
 
 impl Given {
@@ -97,6 +100,7 @@ impl Given {
             13 => Given::Control,
             14 => Given::Cores,
             15 => Given::Spoken,
+            16 => Given::DeviceBox,
             _ => return None,
         })
     }
@@ -120,6 +124,7 @@ impl Given {
             Given::Control => 13,
             Given::Cores => 14,
             Given::Spoken => 15,
+            Given::DeviceBox => 16,
         }
     }
 }

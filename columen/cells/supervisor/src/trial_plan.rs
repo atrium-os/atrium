@@ -7,7 +7,7 @@
 use columen_abi::Taking;
 use columen_rt::badge::ALL_RIGHTS;
 use columen_scheduler::{Class, Manifest};
-use columen_supervisor::plan::{Entry, Machine, Plan, Serves, Time, Uses};
+use columen_supervisor::plan::{Devices, Entry, Machine, Plan, Serves, Time, Uses};
 use columen_supervisor::trial as cell;
 
 use crate::files::{LOG, TRIAL};
@@ -67,6 +67,7 @@ const APP: Entry = Entry {
     serves: None,
     uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
     again: true,
+    devices: Devices::None,
 };
 
 const fn serves(name: &'static str) -> Option<Serves> {
