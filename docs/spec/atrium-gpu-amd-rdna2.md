@@ -1040,8 +1040,27 @@ fails alike), and resubmitting innocent work.
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the
 tick, so GFXOFF refuses to start without doorbells). Code:
-`rdna2/rdna2_gfxoff.c`. Tried with Shankar's go-ahead (2026-12-24); no
-hang in any run.
+`rdna2/rdna2_gfxoff.c`.
+
+**Leave it off: it can freeze the whole host.** On 2026-12-30 the machine froze
+hard twice with `gfxoff=1`, each time while a compute queue was being programmed
+just after a wake (branch `rdna2-hang-trail`, `docs/igpu-runs/*-hostfreeze*`),
+and the first job after a wake is sometimes lost. The likely reading, not proven,
+is that the SMU can answer `DisallowGfxOff` before GFX is up. A trial fix (a
+fence through the KIQ before the first GC register) is on that branch and has
+never run. The cost of leaving it off is a higher idle power on battery, which
+nobody has been able to measure here.
+
+**RLC power gating is made sure of, not assumed.** It needs no SMU message, and
+the iGPU gets no full power cycle between guests, so an earlier guest or the
+firmware could leave it on. `rdna2_pg_off` clears `GFX_PG_ENABLE` in RLC safe
+mode and reads it back at attach (once the RLC runs), after every GPU reset and
+at detach. If it still reads as on, attach fails and a recovery gives the device
+up. Root reads it with sysctl `pg_cntl`. This matters because gfx1036 is reported
+on Linux to lose GPU writes after some 0.2 ms of idle, which the reporters put
+down to this gating rather than to GFXOFF (ROCm/rocm-systems issue 13469, not
+checked by us). `si_leftover idlejob` looks for that with `gfxoff=0`: kernel jobs
+after idle gaps of 0.1 ms to 1 s. (Compiled, not run yet.)
 
 What it turns on, following amdgpu for GC 10.3.6 / SMU 13.0.5 (MIT):
 - **SMU side** (`smu_v13_0_gfx_off_control`): `AllowGfxOff` (22) and
@@ -1095,10 +1114,12 @@ What was measured (logs:
   below that noise. There is no per-GFX power reading on this chip.
 - **SMUIO's GFXOFF status** (`SMUIO_GFX_MISC_CNTL`, 0x00c5 in yellow
   carp's SMUIO) read a constant 0x17 in both arms: this chip's SMUIO is
-  13.0.10, where the register is elsewhere and Linux has no reader. SMUIO
+  13.0.10, and Linux has no reader for it (whether the register is elsewhere
+  there is not known). SMUIO
   is now in IP discovery (`rs/ipinfo.rs`), and the raw value is printed
   in the power sample; it is not used.
-- **Work across it.** si_client_test 9e (`SI_GFXOFF=1`): a queue used,
+- **Work across it (2026-12-24; later runs lost jobs and froze the host, see
+  above).** si_client_test 9e (`SI_GFXOFF=1`): a queue used,
   idled 2 s three times (GFXOFF allowed each time), runs again, as does
   another VM's queue and a queue made after; GFX woken for each. The full
   test 46/46 ×3, with copy queues 69/69 ×2, frescod's GPU check 8/8,
@@ -1107,8 +1128,9 @@ What was measured (logs:
 
 Why it stays opt-in: no measurable saving on this chip yet, and the
 evidence that the SMU itself (not only the RLC's coarse power gating)
-takes GFX off is indirect. Turn it on by default once a GFX-only power
-reading or the SMUIO status register for 13.0.10 is found.
+takes GFX off is indirect. Since 2026-12-30 the freeze comes first: it is not to
+be turned on, by default or on a machine in use, until that is fixed and shown
+fixed over some hundreds of wakes.
 
 ### Stage 9 plan: 3D graphics for Ludus (2026-12-25)
 

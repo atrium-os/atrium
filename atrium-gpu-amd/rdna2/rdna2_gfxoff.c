@@ -23,6 +23,13 @@
  * reset and detach. Work already queued needs no hold: the SMU leaves
  * GFX up while the CP is busy, and a doorbell wakes it.
  *
+ * With gfxoff=1 the host has frozen hard twice while a compute queue was
+ * programmed just after a wake (2026-12-30; the cause is not proven), and
+ * the first job after a wake is sometimes lost.
+ *
+ * RLC power gating needs no SMU message and outlives a guest, so with
+ * GFXOFF off it is cleared and read back (rdna2_pg_off).
+ *
  * Off unless kenv hw.atrium_rdna2.gfxoff=1, and only with doorbells (the
  * write-pointer polling fallback writes GC registers from the tick).
  */
@@ -237,7 +244,7 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 		gc1_w(sc, RLC_SRM_CNTL, gc1_r(sc, RLC_SRM_CNTL) |
 		    RLC_SRM_CNTL_ENABLE | RLC_SRM_CNTL_AUTO_INCR);
 	pg = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_SMU_HANDSHAKE_OFF;
-	pg = on && (sc->hq_try & 8) == 0 ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
+	pg = on ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
 	    pg & ~RLC_PG_CNTL_GFX_PG_ENABLE;
 	gc1_w(sc, RLC_PG_CNTL, pg);
 	if (on)
@@ -248,6 +255,38 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 	mtx_unlock(&sc->hq_mtx);
 }
 
+uint32_t
+rdna2_pg_cntl(struct rdna2_softc *sc)
+{
+	return (gc1_r(sc, RLC_PG_CNTL));
+}
+
+/*
+ * RLC power gating off, whatever an earlier driver or the firmware left, and
+ * read back. The RLC runs and GFX is held on. EIO: it does not read as off.
+ */
+int
+rdna2_pg_off(struct rdna2_softc *sc, const char *when)
+{
+	uint32_t was, now;
+	int safe;
+
+	mtx_lock(&sc->hq_mtx);
+	safe = rdna2_rlc_safe_mode(sc, true);
+	was = gc1_r(sc, RLC_PG_CNTL);
+	if (was != 0xffffffff)
+		gc1_w(sc, RLC_PG_CNTL, was & ~RLC_PG_CNTL_GFX_PG_ENABLE);
+	now = gc1_r(sc, RLC_PG_CNTL);
+	(void)rdna2_rlc_safe_mode(sc, false);
+	mtx_unlock(&sc->hq_mtx);
+	device_printf(sc->dev, "power gating: %s: RLC_PG_CNTL %#x -> %#x, "
+	    "RLC_CGCG_CGLS_CTRL %#x%s%s\n", when, was, now,
+	    gc1_r(sc, RLC_CGCG_CGLS_CTRL),
+	    safe != 0 ? "; RLC safe mode did not answer" : "",
+	    (now & RLC_PG_CNTL_GFX_PG_ENABLE) != 0 ? "; NOT OFF" : "");
+	return ((now & RLC_PG_CNTL_GFX_PG_ENABLE) != 0 ? EIO : 0);
+}
+
 /* 100 ms after the last hold went: let the SMU power GFX down. */
 static void
 gfx_allow(void *arg, int pending __unused)
@@ -256,8 +295,7 @@ gfx_allow(void *arg, int pending __unused)
 	uint32_t resp;
 
 	sx_xlock(&sc->gfx_sx);
-	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
-	    (sc->hq_try & 8) == 0) {
+	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
 		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)

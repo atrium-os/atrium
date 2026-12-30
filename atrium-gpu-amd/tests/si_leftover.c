@@ -111,6 +111,10 @@
  *          not take; wakejob: (kenv gfxoff 1) counts first jobs that fail
  *          after GFX was off;
  *   wakefirst: (kenv gfxoff 1) the first compute job since an attach;
+ *   idlejob: (kenv gfxoff 0) kernel GDS jobs after idle gaps of 0.1 ms to
+ *          1 s: every fence lands and GDS keeps its word. SI_IDLE_N of each
+ *          gap, 20 if not set; SI_IDLE_BAD=1 expects a wrong word (the
+ *          control: idlejob-kept must fail);
  *   gdsblock: (turns 0, turns_test 0x1000) a GDS that is never zeroed, with
  *          the clients' ranges closed, or open (inject 0x2000);
  *   stopmany: (turns 0) SI_STOPS closes under an endless compute job; counts
@@ -3724,7 +3728,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, idlejob, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -6005,6 +6009,97 @@ gds_reg(void)
 	gate("gdsreg-crossed", r != 0 || !method || !seen ? -1 : crossed);
 }
 
+static double
+us_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return ((t.tv_sec - t0->tv_sec) * 1e6 +
+	    (t.tv_nsec - t0->tv_nsec) / 1e3);
+}
+
+/*
+ * (kenv gfxoff 0) gfx1036 is reported to lose GPU writes after some 0.2 ms of
+ * idle where the RLC may power-gate it. After each gap a kernel job on a new
+ * queue reads the word an earlier job left in GDS, then one writes the next.
+ * Gaps under 1 ms are spun, for a sleep overshoots them.
+ *   idlejob-off     RLC power gating off and GFXOFF never allowed throughout
+ *   idlejob-landed  every job's fence landed, with no GPU reset
+ *   idlejob-kept    every word read back as written
+ */
+static void
+idle_job(void)
+{
+	static const int gap[] = { 100, 200, 300, 400, 600, 1000, 2000, 5000,
+	    10000, 20000, 50000, 100000, 200000, 500000, 1000000 };
+	const int ng = (int)(sizeof(gap) / sizeof(gap[0]));
+	const char *e = getenv("SI_IDLE_N"), *b = getenv("SI_IDLE_BAD");
+	const uint32_t flip = b != NULL && atoi(b) != 0;
+	int n = e != NULL ? atoi(e) : 20, i, g, off, err, done = 0;
+	int lost = 0, wrong = 0, late = 0;
+	long pg0 = dev_sysctl("pg_cntl"), al0 = dev_sysctl("gfxoff_allows");
+	long r0 = dev_sysctl("gpu_resets"), pg1, al1, r1;
+	const char *node = "dev.atrium_gpu_amd_rdna2.0.gds_word";
+	uint32_t want, v;
+	struct timespec t0;
+	double us;
+	size_t len;
+
+	want = arc4random();
+	err = sysctlbyname(node, NULL, NULL, &want, sizeof(want)) != 0 ?
+	    errno : 0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	/* Each round goes over every gap, so a drift does not hit one alone. */
+	for (i = 0; i < n && err == 0 && lost < 5; i++)
+		for (g = 0; g < ng && lost < 5; g++) {
+			if (gap[g] >= 1000)
+				usleep((useconds_t)gap[g]);
+			while ((us = us_since(&t0)) < gap[g])
+				;
+			late += us > gap[g] * 1.5 + 100;
+			v = ~want;
+			len = sizeof(v);
+			if (sysctlbyname(node, &v, &len, NULL, 0) != 0) {
+				lost++;
+				printf("RESULT: idlejob: read after %.0f us, "
+				    "round %d: %d\n", us, i, errno);
+			} else if (v != (want ^ flip)) {
+				if (wrong++ < 5)
+					printf("RESULT: idlejob: after %.0f us "
+					    "read %#x, not %#x\n", us, v, want);
+			}
+			want = arc4random();
+			if (sysctlbyname(node, NULL, NULL, &want,
+			    sizeof(want)) != 0) {
+				lost++;
+				printf("RESULT: idlejob: write after the read, "
+				    "gap %d, round %d: %d\n", gap[g], i, errno);
+				want = 0;	/* what GDS holds is unknown */
+				if (sysctlbyname(node, NULL, NULL, &want,
+				    sizeof(want)) != 0)
+					lost++;
+			}
+			done++;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+		}
+	pg1 = dev_sysctl("pg_cntl");
+	al1 = dev_sysctl("gfxoff_allows");
+	r1 = dev_sysctl("gpu_resets");
+	off = pg0 >= 0 && pg1 >= 0 && ((pg0 | pg1) & 1) == 0 && al0 == 0 &&
+	    al1 == 0;
+	printf("RESULT: idlejob: setup %d; %d of %d gaps, %d lost, %d wrong, "
+	    "%d gaps ran long; RLC_PG_CNTL %#lx -> %#lx; gfxoff_allows %ld -> "
+	    "%ld; gpu_resets +%ld\n", err, done, n * ng, lost, wrong, late, pg0,
+	    pg1, al0, al1, r1 - r0);
+	if (err != 0 || !off || late > done / 10)
+		inconclusive = 1;
+	gate("idlejob-off", off);
+	gate("idlejob-landed", err == 0 && n > 0 && done == n * ng &&
+	    lost == 0 && r0 >= 0 && r1 == r0);
+	gate("idlejob-kept", err != 0 || done == 0 ? -1 : wrong == 0);
+}
+
 /*
  * perfleft: A sets a counter counting (every cycle graphics is busy) and
  * leaves it. Within A it still counts at the next job; B, another account, must
@@ -6396,6 +6491,8 @@ gfx_turn_modes(const char *mode)
 		draw_excl();
 	else if (strcmp(mode, "wakefirst") == 0)
 		wake_first();
+	else if (strcmp(mode, "idlejob") == 0)
+		idle_job();
 	else if (strcmp(mode, "gdsblock") == 0)
 		gds_block();
 	else if (strcmp(mode, "gdsreg") == 0)

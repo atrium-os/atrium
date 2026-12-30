@@ -171,7 +171,6 @@ struct rdna2_softc {
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	u_int			safe_depth;	/* rdna2_rlc_safe_mode; hq_mtx */
-	u_int			safe_gen;	/* times a GPU reset zeroed it */
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
 	struct rdna2_hq		*hq_live[RDNA2_HQ_ALL];
 	/*
@@ -358,16 +357,6 @@ struct rdna2_softc {
 	 */
 	bool			gfxoff_on;
 	int			gfxoff_cg;	/* clock gating with it */
-	/*
-	 * kenv hw.atrium_rdna2.hq_try, a trial at attach: a compute queue's
-	 * first fence is sometimes lost after GFXOFF (next45). Programming an
-	 * HQD: 1 in RLC safe mode (no clock or power gating meanwhile); 2 with
-	 * the end-of-pipe fetcher reset (RESET_FETCHER) before it starts. 4: a
-	 * GDS job runs in RLC safe mode from its queue's start to its fence. 8:
-	 * kenv gfxoff turns on clock gating alone (GFXOFF never allowed). 16: a
-	 * throwaway job (a NOP) on a queue of its own runs before a GDS job.
-	 */
-	int			hq_try;
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
 	 * answered DisallowGfxOff, and from just before AllowGfxOff is sent
@@ -624,6 +613,8 @@ int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
+int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
+uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
 void	rdna2_gfx_refused_say(struct rdna2_softc *sc, bus_size_t off, bool wr);
 uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);

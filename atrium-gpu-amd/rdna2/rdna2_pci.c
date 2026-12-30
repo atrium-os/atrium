@@ -483,6 +483,24 @@ me_cntl_sysctl(SYSCTL_HANDLER_ARGS)
 	return (sysctl_handle_int(oidp, &v, 0, req));
 }
 
+/* RLC_PG_CNTL as it reads now: bit 0 set, the RLC may gate GFX. Root. */
+static int
+pg_cntl_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v;
+	int err;
+
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	rdna2_gfx_get(sc);
+	v = rdna2_pg_cntl(sc);
+	rdna2_gfx_put(sc);
+	return (sysctl_handle_int(oidp, &v, 0, req));
+}
+
 /* The same for a flag, read as SYSCTL_ADD_BOOL gives it. */
 static int
 priv_bool_sysctl(SYSCTL_HANDLER_ARGS)
@@ -687,8 +705,9 @@ rdna2_detach(device_t dev)
 	}
 	/* The reset clears gfx_loaded, so what was up is noted here. */
 	loaded = sc->regs != NULL && sc->gfx_loaded;
-	if (loaded)
-		(void)rdna2_gfxoff_forbid(sc, "detach");
+	if (loaded && rdna2_gfxoff_forbid(sc, "detach") == 0 &&
+	    rdna2_rlc_running(sc))
+		(void)rdna2_pg_off(sc, "detach");
 	if (sc->regs != NULL)
 		rdna2_sdma_stop(sc);
 	if (sc->regs != NULL)
@@ -914,10 +933,6 @@ rdna2_attach(device_t dev)
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_ms", &ms);
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turn_comp_ms", &comp);
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.turns_test", &sc->turn_test);
-		TUNABLE_INT_FETCH("hw.atrium_rdna2.hq_try", &sc->hq_try);
-		if (sc->hq_try != 0)
-			device_printf(dev, "hq_try %#x: TEST BEHAVIOUR\n",
-			    sc->hq_try);
 		sc->turns = on != 0;
 		/* Zero GDS at each handover too. Off until it has run. */
 		on = 0;
@@ -991,6 +1006,11 @@ rdna2_attach(device_t dev)
 	    "me_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    me_cntl_sysctl, "IU",
 	    "CP_ME_CNTL: bit 24 set, the constant engine is halted");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pg_cntl", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    pg_cntl_sysctl, "IU",
+	    "RLC_PG_CNTL: bit 0 set, the RLC may power-gate GFX (root)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "turn_overlap", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
@@ -1209,6 +1229,11 @@ rdna2_attach(device_t dev)
 				/* RLC autoload runs on its own; give it 100 ms. */
 				pause("rdna2rl", hz / 10);
 				rdna2_report_state(sc, "post-autoload");
+				/* An earlier run may have left it on. */
+				if (rdna2_pg_off(sc, "attach") != 0) {
+					rdna2_detach(dev);
+					return (ENXIO);
+				}
 				/*
 				 * kenv hw.atrium_rdna2.gmc: 1 GART + IH (stage
 				 * 3); 2 the CP check, its fault; 3 a fence by

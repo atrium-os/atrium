@@ -458,6 +458,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		pause("rdna2rl", hz / 10);	/* RLC autoload, as at attach */
 		if (!rdna2_rlc_running(sc))
 			err = EIO;
+		else
+			err = rdna2_pg_off(sc, "recovery");
 	}
 	/* Memory first: GFXHUB's GART, then every client VMID. */
 	if (err == 0)

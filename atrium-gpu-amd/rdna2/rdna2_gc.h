@@ -121,7 +121,6 @@
 #define CP_HQD_HQ_STATUS0	0x1fc9
 #define CP_HQD_EOP_RPTR		0x1fd1
 #define EOP_RPTR_INIT_FETCHER	(1u << 31)
-#define EOP_RPTR_RESET_FETCHER	(1u << 28)
 #define CP_HQD_EOP_WPTR		0x1fd2
 #define CP_HQD_EOP_EVENTS	0x1fd3
 #define CP_HQD_EOP_WPTR_MEM	0x1fdd

@@ -71,9 +71,8 @@ hq_wb(const struct rdna2_hq *q)
  * queue programmed right after another queue's reset read back all zero
  * with the select gone to 0 (two clients at once, 2026-12-21).
  *
- * Counted: the first in enters, the last out leaves. hq_mtx held. A GPU reset
- * zeroes the count (rdna2_hq_restore): a caller that drops hq_mtx between its
- * enter and its leave must not leave once safe_gen has moved.
+ * Counted: the first in enters, the last out leaves. hq_mtx held from the enter
+ * to the leave: a GPU reset zeroes the count (rdna2_hq_restore).
  */
 int
 rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on)
@@ -485,11 +484,6 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 */
 	q->eop_was[0] = gc_r(sc, CP_HQD_EOP_RPTR);
 	q->eop_was[1] = gc_r(sc, CP_HQD_EOP_WPTR);
-	if ((sc->hq_try & 2) != 0) {
-		gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_RESET_FETCHER);
-		(void)gc_r(sc, CP_HQD_EOP_RPTR);
-		DELAY(1);
-	}
 	gc_w(sc, CP_HQD_EOP_RPTR, 0);
 	gc_w(sc, CP_HQD_EOP_WPTR, 0);
 	gc_w(sc, CP_HQD_EOP_EVENTS, 0);
@@ -567,12 +561,7 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
 	}
 	for (tries = 1; ; tries++) {
-		if ((sc->hq_try & 1) != 0 &&
-		    rdna2_rlc_safe_mode(sc, true) != 0)
-			device_printf(sc->dev, "hq: no RLC safe mode\n");
 		err = hq_program_once(sc, q);
-		if ((sc->hq_try & 1) != 0)
-			(void)rdna2_rlc_safe_mode(sc, false);
 		if (err != EIO || tries == 3)
 			break;
 		DELAY(1000);
@@ -1096,7 +1085,6 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->db_on = false;
 	sc->wptr_poll_on = false;
 	sc->safe_depth = 0;		/* the RLC started afresh */
-	sc->safe_gen++;
 	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
 	sc->gq_bad = false;
