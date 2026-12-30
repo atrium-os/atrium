@@ -22,13 +22,13 @@ use columen_abi::{
     Transfer, Trap, FAULT_REPORT,
 };
 use columen_core::{
-    Accept, Answered, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach,
-    SlotName, Stop, Trapped,
+    Accept, Answered, Fault, Give, GroupSet, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran,
+    Reach, SlotName, Stop, Trapped,
 };
 use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
 use columen_hal::registers::{self, USER_END};
-use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
+use columen_hal::x86_64::{outside_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR, UNITS};
 use columen_hal::{apic, legacy, syscall};
 
 /// What an entry asks of the hardware of the core it came on, beyond
@@ -61,6 +61,15 @@ pub trait Enters: Hardware {
     fn port_read(&mut self, port: u16, width: Width) -> Option<u32>;
     /// Write them; `false` where one is kept ([`Machine::port_write`]).
     fn port_write(&mut self, port: u16, width: Width, value: u32) -> bool;
+    /// The IOMMUs' own interrupt: the groups that were refused an
+    /// access somebody hears of ([`Machine::units_spoke`]).
+    fn units_spoke(&mut self) -> GroupSet;
+    /// What was noted of a group since this was last asked
+    /// ([`Machine::refusals`]).
+    fn refusals(&mut self, group: u16) -> u64;
+    /// The address that goes with the last answer
+    /// ([`Machine::refused_address`]).
+    fn refused_address(&mut self, group: u16) -> u64;
     /// How many steps one entry gives a message call or a fault's
     /// report before it answers `Preempted`. A machine gives the
     /// kernel's own count; a test's hardware may give fewer, so that
@@ -95,6 +104,46 @@ impl<C: Cpu> Enters for Machine<C> {
     fn port_write(&mut self, port: u16, width: Width, value: u32) -> bool {
         Machine::port_write(self, port, width, value)
     }
+    fn units_spoke(&mut self) -> GroupSet {
+        Machine::units_spoke(self)
+    }
+    fn refusals(&mut self, group: u16) -> u64 {
+        Machine::refusals(self, group)
+    }
+    fn refused_address(&mut self, group: u16) -> u64 {
+        Machine::refused_address(self, group)
+    }
+}
+
+/// Whether something of the machine may interrupt at this vector,
+/// numbered as [`outside_vector`] does: only where devices' interrupts
+/// are delivered at all.
+#[must_use]
+pub fn asked_for<M: Mem>(k: &Kernel<M>, n: u8) -> bool {
+    let all = k.handler_vectors();
+    n < all || n == UNITS && all != 0
+}
+
+/// An interrupt of the machine's came to `core` at a vector that is
+/// [`asked_for`]: a device's, for a handler, or the IOMMUs' own, for
+/// what they refused. The vector of the handler whose the cost of it
+/// is, if it is one's.
+///
+/// # Errors
+/// The kernel found its own memory wrong.
+pub fn outside<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    core: u32,
+    n: u8,
+) -> Result<Option<u8>, Fault> {
+    if n == UNITS {
+        let groups = hw.units_spoke();
+        k.refused(core, &groups, hw, |_, _| {})?;
+        return Ok(None);
+    }
+    k.arrive(core, n, hw)?;
+    Ok(Some(n))
 }
 
 /// Why a thread cannot go on as it is.
@@ -748,6 +797,17 @@ fn invoke_other<M: Mem, H: Enters>(
             *word = Some(k.interrupt_time(on, m.small(0)?)?);
             Ok(Progress::Done)
         }
+        // What the IOMMU refused the group, a word each: the first
+        // begins the count anew, the second is the address that goes
+        // with the last answer.
+        Method::DeviceRefused => {
+            *word = Some(hw.refusals(k.device_group(on)?));
+            Ok(Progress::Done)
+        }
+        Method::DeviceRefusedAddress => {
+            *word = Some(hw.refused_address(k.device_group(on)?));
+            Ok(Progress::Done)
+        }
         // What a Reply object says of its caller, a word each.
         Method::ReplyMeeting => {
             *word = Some(k.reply_meeting(on)?);
@@ -1206,14 +1266,14 @@ pub fn entered<M: Mem, H: Enters>(
         // kernel has no such vectors, and one that arrives was asked
         // for by nothing, as below.
         Entry::Interrupt(vector)
-            if handler_vector(u64::from(vector)).is_some_and(|n| n < k.handler_vectors()) =>
+            if outside_vector(u64::from(vector)).is_some_and(|n| asked_for(k, n)) =>
         {
-            let Some(n) = handler_vector(u64::from(vector)) else {
+            let Some(n) = outside_vector(u64::from(vector)) else {
                 return Ok(Went::Back);
             };
-            k.arrive(core, n, hw)?;
+            let whose = outside(k, hw, core, n)?;
             hw.handled();
-            return interrupted(k, hw, core, began, Some(n));
+            return interrupted(k, hw, core, began, whose);
         }
         // Nothing else is asked of any device. One that
         // arrives all the same is not passed over in silence: the

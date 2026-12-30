@@ -7612,4 +7612,13 @@ Asked for by the cells thread, for the serial console's driver and the device ma
   first frees nobody. The order of drivers takes the emulation away (the USB controller is taken over from the firmware first). **Open:** the measurement of one such read on the board, with the first boot there.
 - **Found while building:** with this change the image's state shared by the cores outgrew its pages by a few bytes of its lock's, which the build's own check did not count: that kernel would have stopped at every boot. It has a page more, and the check counts the lock.
 
-**§7.5, who hears of a refused access,** is reviewed as a design too: the notification goes with the group's Device, not with the DMA domain; an event from before the Device was issued is told to nobody. Not built.
+### Who hears that a device's access was refused (built 2026-12-30)
+
+Asked for by the cells thread, for the device manager. The first note bound a notification to the group's Device. The second, which is built (kernel spec §7.5, core spec §4zb, hal spec §10zo), makes it an interrupt handler with a place of its own; the reviewer accepted it with conditions:
+
+- **No vector of a core's is spent on it.** It has none.
+- **A device still writing when its group is issued again.** The boot test does that: the new handler hears of nothing from before. What the device does afterwards is told, so the device manager stops the device first: said in the spec, to be built with the manager.
+- **Where the wait for the entry is.** There is none: a refusal judged by the old entry is noted for nobody or not told, and neither is wrong. The reads are bounded.
+- **The stamp is looked at before the signal,** and a planted fault shows that the walk finds it missing.
+- **256 events in one hold** of the lock go into the table of longest holds with the first timing under KVM. **Open.**
+- **Found while building:** the unit's own function was not allowed to write memory, so its interrupt never came. Only the boot showed it: no host test has a unit that sends anything.

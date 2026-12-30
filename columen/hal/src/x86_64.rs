@@ -28,7 +28,7 @@
 
 use crate::amdvi;
 use crate::descriptors::Frame;
-use crate::iommu;
+use crate::iommu::{self, Noted};
 use crate::ports::Kept;
 use crate::registers::{self, Registers};
 use columen_abi::ports::Width;
@@ -87,6 +87,25 @@ pub const FIRST_HANDLER_VECTOR: u8 = 0x30;
 /// (`0xf0` and above).
 pub const HANDLER_VECTORS: u8 = columen_core::MOST_VECTORS;
 const _: () = assert!(HANDLER_VECTORS == 128 && FIRST_HANDLER_VECTOR == 0x30);
+
+/// The vector of the IOMMUs' own interrupt, for what they have written
+/// to their logs (kernel spec §7.5): the one after those of the
+/// handlers, so that a core that waits finds it as it finds theirs
+/// ([`Machine::in_service`]), after every one of them.
+pub const UNITS_VECTOR: u8 = FIRST_HANDLER_VECTOR + HANDLER_VECTORS;
+/// Its number, counted as the handlers' are.
+pub const UNITS: u8 = HANDLER_VECTORS;
+const _: () = assert!(UNITS_VECTOR < SERVE_VECTOR && UNITS_VECTOR / 32 == (UNITS_VECTOR - 1) / 32);
+
+/// The number of a vector something of the machine's interrupts at:
+/// a handler's, or [`UNITS`].
+#[must_use]
+pub fn outside_vector(vector: u64) -> Option<u8> {
+    match vector == u64::from(UNITS_VECTOR) {
+        true => Some(UNITS),
+        false => handler_vector(vector),
+    }
+}
 
 /// The kernel proper's number of a vector for devices, if the
 /// processor's vector is one.
@@ -729,7 +748,7 @@ impl<C: Cpu> Machine<C> {
     /// are answered where they are taken.
     #[must_use]
     pub fn in_service(&self) -> Option<u8> {
-        let last = FIRST_HANDLER_VECTOR.saturating_add(HANDLER_VECTORS.saturating_sub(1));
+        let last = FIRST_HANDLER_VECTOR.saturating_add(HANDLER_VECTORS);
         let words = (FIRST_HANDLER_VECTOR / 32)..=(last / 32);
         for word in words.rev() {
             let register = crate::apic::msr::IN_SERVICE.saturating_add(u32::from(word));
@@ -740,7 +759,7 @@ impl<C: Cpu> Machine<C> {
                 let vector = u64::from(word)
                     .saturating_mul(32)
                     .saturating_add(u64::from(bit));
-                if let Some(n) = handler_vector(vector) {
+                if let Some(n) = outside_vector(vector) {
                     return Some(n);
                 }
                 bits &= !1u64.checked_shl(bit).unwrap_or(0);
@@ -831,18 +850,22 @@ impl<C: Cpu> Machine<C> {
     }
 
     /// Look at every unit's log (hardware layer design H5-10): at
-    /// most [`iommu::MOST_EVENTS`] events of each are read, counted
-    /// and handed to `said` with the unit's place. How many were
-    /// read. A fault of a unit's own breaks the machine; a device's
+    /// most `most` events of each are read, counted, noted for the
+    /// group whose access was refused if somebody hears it, and
+    /// handed to `said` with the unit's place. How many were
+    /// read. An interrupt that was refused is counted and noted for
+    /// nobody: the kernel refuses them itself. A fault of a unit's own breaks the machine; a device's
     /// refused access and a log that was full do not.
     ///
     /// The kernel looks whenever it queues a wait on the units, and
     /// a test image when its program asks.
-    pub fn events(&mut self, mut said: impl FnMut(u8, amdvi::Event)) -> u32 {
+    pub fn events(&mut self, most: u32, mut said: impl FnMut(u8, amdvi::Event)) -> u32 {
         let mut read = 0u32;
+        let tables = self.interrupts.map(core::num::NonZeroU64::get);
         for (place, unit) in (0u8..).zip(self.units) {
             let Some(unit) = unit else { continue };
-            match iommu::events(&mut Through(&mut self.cpu), &unit, |e| said(place, e)) {
+            let io = &mut Through(&mut self.cpu);
+            match iommu::events(io, &unit, most, tables, |e| said(place, e)) {
                 Ok(count) => read = read.saturating_add(count),
                 Err(iommu::Refused::Fault(..)) => self.fail(Broken::UnitFault),
                 Err(_) => self.fail(Broken::EventLog),
@@ -1025,31 +1048,18 @@ impl<C: Cpu> Hardware for Machine<C> {
                 }
             }
         };
-        let (at, count) = self.functions.unwrap_or((0, 0));
-        for n in 0..u64::from(count) {
-            let word = n
-                .checked_mul(8)
-                .and_then(|offset| at.checked_add(offset))
-                .map(|at| self.cpu.load_word(at));
-            let Some(function) = word.and_then(iommu::Function::read) else {
-                self.fail(Broken::BadObject);
-                return;
-            };
-            if function.group != group {
-                continue;
+        // Whether the log says what it is refused stays as it is.
+        let base = self.noted_at();
+        let told = base.is_some_and(|b| Noted::read(&Through(&mut self.cpu), b, group).told);
+        let [first, second, third, fourth] = entry;
+        let entry = [first, amdvi::second(second, told), third, fourth];
+        let whole = self.each_function(group, |m, unit, id| {
+            if iommu::set_entry(&mut Through(&mut m.cpu), &unit, id, entry).is_err() {
+                m.fail(Broken::CommandsFull);
             }
-            let Some(unit) = self
-                .units
-                .get(usize::from(function.unit))
-                .copied()
-                .flatten()
-            else {
-                self.fail(Broken::BadObject);
-                return;
-            };
-            if iommu::set_entry(&mut Through(&mut self.cpu), &unit, function.id, entry).is_err() {
-                self.fail(Broken::CommandsFull);
-            }
+        });
+        if !whole {
+            return;
         }
         self.command_all(amdvi::invalidate_domain(number));
     }
@@ -1058,7 +1068,7 @@ impl<C: Cpu> Hardware for Machine<C> {
         // Whenever something is asked of the units their logs are
         // looked at: a unit that says it could not take what the
         // kernel wrote is not asked for more.
-        self.events(|_, _| {});
+        self.events(iommu::MOST_EVENTS, |_, _| {});
         self.asked = self.asked.max(serial);
         for unit in self.units {
             let Some(unit) = unit else { continue };
@@ -1319,7 +1329,141 @@ impl<C: Cpu> Machine<C> {
         }
     }
 
+    /// The functions of a group, and every number one of them is also
+    /// known by: `f` for each, with the unit that is told of it.
+    /// `false`, and the machine broken, for a list that is not as the
+    /// boot made it.
+    fn each_function(&mut self, group: u16, mut f: impl FnMut(&mut Self, Unit, u16)) -> bool {
+        let (at, count) = self.functions.unwrap_or((0, 0));
+        for n in 0..u64::from(count) {
+            let word = n
+                .checked_mul(8)
+                .and_then(|offset| at.checked_add(offset))
+                .map(|at| self.cpu.load_word(at));
+            let Some(function) = word.and_then(iommu::Function::read) else {
+                self.fail(Broken::BadObject);
+                return false;
+            };
+            if function.group != group {
+                continue;
+            }
+            let place = usize::from(function.unit);
+            let Some(unit) = self.units.get(place).copied().flatten() else {
+                self.fail(Broken::BadObject);
+                return false;
+            };
+            f(self, unit, function.id);
+        }
+        true
+    }
+
+    /// Where what the logs say of the groups is noted: after their
+    /// interrupt tables.
+    fn noted_at(&self) -> Option<u64> {
+        self.interrupts?.get().checked_add(iommu::NOTED)
+    }
+
+    /// Whether the log says what the units refuse the group (kernel
+    /// spec §7.5): it does while a handler hears it, and at no other
+    /// time. Before it begins, the logs are read to their end and what
+    /// was noted of the group is forgotten: none of it is of the time
+    /// that begins now. Nothing waits for the units: until they have
+    /// read the entries again they say too little or too much, and
+    /// what is said after a handler went is nobody's.
+    fn listen(&mut self, group: u16, on: bool) {
+        let Some(base) = self.noted_at() else {
+            self.fail(Broken::BadObject);
+            return;
+        };
+        let noted = if on {
+            self.events(iommu::WHOLE_LOG, |_, _| {});
+            Noted {
+                told: true,
+                ..Noted::default()
+            }
+        } else {
+            Noted {
+                told: false,
+                news: false,
+                ..Noted::read(&Through(&mut self.cpu), base, group)
+            }
+        };
+        noted.keep(&mut Through(&mut self.cpu), base, group);
+        self.each_function(group, |m, unit, id| {
+            if iommu::tell(&mut Through(&mut m.cpu), &unit, id, on).is_err() {
+                m.fail(Broken::CommandsFull);
+            }
+        });
+    }
+
+    /// The units' own interrupt came: their marks for it are taken
+    /// away first, so that whatever is logged from here on sends
+    /// another; then the logs are read to the end they have now. The
+    /// groups that were refused something since the last time this was
+    /// asked, and that somebody heard then.
+    pub fn units_spoke(&mut self) -> GroupSet {
+        for unit in self.units.iter().flatten() {
+            let io = &mut Through(&mut self.cpu);
+            if iommu::spoken(io, unit).is_err() {
+                self.broken = self.broken.or(Some(Broken::EventLog));
+            }
+        }
+        self.events(iommu::WHOLE_LOG, |_, _| {});
+        let mut set = GroupSet::default();
+        let Some(base) = self.noted_at() else {
+            return set;
+        };
+        for group in 0..columen_core::MOST_GROUPS {
+            let io = &mut Through(&mut self.cpu);
+            let noted = Noted::read(io, base, group);
+            if !noted.news {
+                continue;
+            }
+            Noted {
+                news: false,
+                ..noted
+            }
+            .keep(io, base, group);
+            if let Some(word) = set.get_mut(usize::from(group / 64)) {
+                *word |= 1u64.checked_shl(u32::from(group % 64)).unwrap_or(0);
+            }
+        }
+        set
+    }
+
+    /// The question of a group's holder (kernel spec §7.5): what was
+    /// noted since it was last asked ([`Noted::answer`]). The logs are
+    /// looked at first.
+    pub fn refusals(&mut self, group: u16) -> u64 {
+        self.events(iommu::MOST_EVENTS, |_, _| {});
+        let Some(base) = self.noted_at() else {
+            return 0;
+        };
+        let io = &mut Through(&mut self.cpu);
+        let noted = Noted::read(io, base, group);
+        Noted {
+            told: noted.told,
+            news: noted.news,
+            answered: noted.address,
+            ..Noted::default()
+        }
+        .keep(io, base, group);
+        noted.answer()
+    }
+
+    /// The address that goes with the last answer.
+    pub fn refused_address(&mut self, group: u16) -> u64 {
+        let base = self.noted_at();
+        base.map_or(0, |b| {
+            Noted::read(&Through(&mut self.cpu), b, group).answered
+        })
+    }
+
     fn entries_set(&mut self, irq: &columen_core::Irq, on: bool) {
+        if irq.of_refusals() {
+            self.listen(irq.group, on);
+            return;
+        }
         let entry = if on {
             let vector = FIRST_HANDLER_VECTOR.checked_add(irq.vector);
             let to = self.cores.get(usize::from(irq.core)).copied();
@@ -1357,20 +1501,13 @@ impl<C: Cpu> Machine<C> {
     }
 
     fn entries_forgotten(&mut self, irq: &columen_core::Irq) {
-        let (at, count) = self.functions.unwrap_or((0, 0));
-        for n in 0..u64::from(count) {
-            let word = n
-                .checked_mul(8)
-                .and_then(|offset| at.checked_add(offset))
-                .map(|at| self.cpu.load_word(at));
-            let Some(function) = word.and_then(iommu::Function::read) else {
-                self.fail(Broken::BadObject);
-                return;
-            };
-            if function.group == irq.group {
-                self.command_all(amdvi::invalidate_interrupts(function.id));
-            }
+        // One for refused accesses is no entry a unit remembers.
+        if irq.of_refusals() {
+            return;
         }
+        self.each_function(irq.group, |m, _, id| {
+            m.command_all(amdvi::invalidate_interrupts(id));
+        });
     }
 }
 
@@ -2298,7 +2435,7 @@ mod tests {
         let did = took(&mut m);
         let on = did
             .iter()
-            .position(|d| *d == Did::Store(UNIT.registers + 0x18, 0x1005))
+            .position(|d| *d == Did::Store(UNIT.registers + 0x18, 0x100d))
             .unwrap();
         assert_eq!(on, did.len() - 1, "something is done after it is on");
         // All of the table, and all of it before.
@@ -2352,7 +2489,7 @@ mod tests {
         assert!(!m
             .cpu()
             .did
-            .contains(&Did::Store(UNIT.registers + 0x18, 0x1005)));
+            .contains(&Did::Store(UNIT.registers + 0x18, 0x100d)));
     }
 
     /// The units' logs are looked at whenever a wait is queued on
@@ -2377,14 +2514,18 @@ mod tests {
             words.insert(unit.registers + 0x2018, at + 16);
         };
         let mut m = machine(0, &[UNIT, second]);
-        assert_eq!(m.events(|_, _| panic!("nothing was logged")), 0);
+        assert_eq!(
+            m.events(iommu::MOST_EVENTS, |_, _| panic!("nothing was logged")),
+            0
+        );
         assert!(took(&mut m).is_empty());
         // The second unit refused a device: said with the unit's
         // place, counted, and the unit told how far it was read.
         log(&mut m, &second, 0, 2, 0xa0);
         let mut said = Vec::new();
         assert_eq!(
-            m.events(|unit, e| said.push((unit, e.kind, e.device, e.address))),
+            m.events(iommu::MOST_EVENTS, |unit, e| said
+                .push((unit, e.kind, e.device, e.address))),
             1
         );
         assert_eq!(said, [(1, amdvi::Kind::Refused, 0xa0, 0x1234_5000)]);
@@ -2408,7 +2549,7 @@ mod tests {
         assert_eq!(m.broken(), None);
         // A log that was full: counted, started again, nothing broken.
         m.cpu_mut().words.insert(UNIT.registers + 0x2020, 1);
-        assert_eq!(m.events(|_, _| {}), 0);
+        assert_eq!(m.events(iommu::MOST_EVENTS, |_, _| {}), 0);
         assert_eq!(m.seen().overflows, 1);
         assert_eq!(m.broken(), None);
         m.cpu_mut().words.insert(UNIT.registers + 0x2020, 0);
@@ -2762,6 +2903,145 @@ mod tests {
         assert!(took(&mut m).is_empty());
     }
 
+    /// Kernel spec §7.5, in this layer: the log is told what the units
+    /// refuse a group while a handler hears it and at no other time;
+    /// what is read is noted for the group whose interrupt table the
+    /// function's entry names, and for nobody else; the units' own
+    /// interrupt finds it once, the holder's question takes the count.
+    #[test]
+    fn what_a_group_is_refused_is_noted_while_somebody_hears_it() {
+        use columen_core::{Irq, NO_VECTOR, REFUSED};
+        const FUNCTIONS: u64 = 0x7500_0000;
+        const QUIET: u64 = 1 << 34;
+        let second = Unit {
+            registers: 0xfeb9_0000,
+            table: 0x7200_0000,
+            commands: 0x7240_0000,
+            answer: 0x7240_1008,
+            events: 0x7240_2000,
+            seen: 0x7240_1100,
+        };
+        let mut m = machine(0, &[UNIT, second]);
+        m.interrupts = core::num::NonZeroU64::new(TABLES);
+        let function = |unit, id, group| iommu::Function { unit, id, group };
+        let list = [
+            function(0, 0xa0, 3),
+            function(1, 0xa0, 3),
+            function(0, 0xa8, 3),
+            function(0, 0xb0, 4),
+        ];
+        m.functions = Some((FUNCTIONS, 4));
+        let entry = |f: &iommu::Function| {
+            let table = if f.unit == 0 {
+                UNIT.table
+            } else {
+                second.table
+            };
+            table + 32 * u64::from(f.id)
+        };
+        for (n, f) in (0u64..).zip(&list) {
+            let table = iommu::interrupt_table(TABLES, f.group).unwrap();
+            let words = &mut m.cpu_mut().words;
+            words.insert(FUNCTIONS + 8 * n, f.word());
+            words.insert(entry(f) + 8, QUIET | (u64::from(f.group) + 1));
+            words.insert(entry(f) + 16, amdvi::looked_up(table).unwrap());
+        }
+        let seconds = |m: &Machine<Recorder>| list.map(|f| m.cpu().load_word(entry(&f) + 8));
+        // An event at the end of a unit's log: a function's number,
+        // and the flags of its access (bit 3 an interrupt, bit 5 a
+        // write).
+        let log = |m: &mut Machine<Recorder>, unit: &Unit, id: u64, flags: u64, address: u64| {
+            let words = &mut m.cpu_mut().words;
+            let at = *words.get(&(unit.registers + 0x2018)).unwrap_or(&0);
+            words.insert(unit.events + at, 2 << 60 | flags << 48 | id);
+            words.insert(unit.events + at + 8, address);
+            words.insert(unit.registers + 0x2018, (at + 16) % 4096);
+        };
+        let hears = Irq {
+            group: 3,
+            index: REFUSED,
+            count: 1,
+            core: 0,
+            vector: NO_VECTOR,
+        };
+        // Nobody hears yet, whatever is in the log.
+        log(&mut m, &UNIT, 0xa0, 0, 0x1000);
+        assert_eq!(m.units_spoke(), [0; 4]);
+        assert_eq!(m.refusals(3), 0);
+        // What is in it when it begins is not told either.
+        log(&mut m, &second, 0xa0, 0, 0x2000);
+        m.irq_set(&hears, true);
+        assert_eq!(seconds(&m), [4, 4, 4, QUIET | 5]);
+        assert_eq!(m.units_spoke(), [0; 4]);
+        assert_eq!(m.refusals(3), 0);
+        // Each unit was told to read each entry of its own again.
+        let again = |id| amdvi::invalidate_entry(id)[0];
+        let did = took(&mut m);
+        let told = |unit: &Unit, id| {
+            let place = unit.commands..unit.commands + 4096;
+            let told =
+                |d: &&Did| matches!(d, Did::Store(at, w) if place.contains(at) && *w == again(id));
+            did.iter().filter(told).count()
+        };
+        assert_eq!(
+            [
+                told(&UNIT, 0xa0),
+                told(&UNIT, 0xa8),
+                told(&second, 0xa0),
+                told(&UNIT, 0xb0),
+                told(&second, 0xa8)
+            ],
+            [1, 1, 1, 0, 0]
+        );
+        // One of the group's by each unit, one of another group's, one
+        // of nobody's, an interrupt: found by a wait on the units, and
+        // the interrupt that comes for it still finds the group, once.
+        log(&mut m, &second, 0xa0, 0, 0x3000);
+        log(&mut m, &UNIT, 0xb0, 0, 0x4000);
+        log(&mut m, &UNIT, 0xc0, 0, 0x5000);
+        log(&mut m, &UNIT, 0xa0, 1 << 3, 0xfee0_0000);
+        m.device_wait(9);
+        took(&mut m);
+        assert_eq!(m.units_spoke(), [1 << 3, 0, 0, 0]);
+        // The mark is taken away before the log is read.
+        let did = took(&mut m);
+        let mark = Did::Store(UNIT.registers + 0x2020, 2);
+        assert_eq!(did.iter().position(|d| *d == mark), Some(0));
+        assert_eq!(m.units_spoke(), [0; 4]);
+        log(&mut m, &UNIT, 0xa8, 1 << 5, 0x6008);
+        assert_eq!(m.refusals(3), 2 | 0xa8 << 32 | 1 << 48);
+        // Another between the two questions changes no answer.
+        log(&mut m, &UNIT, 0xa0, 0, 0x7000);
+        m.device_wait(10);
+        assert_eq!(m.refused_address(3), 0x6008);
+        assert_eq!(m.refusals(3), 1 | 0xa0 << 32);
+        assert_eq!(m.refused_address(3), 0x7000);
+        assert_eq!((m.refusals(3), m.refusals(4)), (0, 0));
+        assert_eq!(m.units_spoke(), [1 << 3, 0, 0, 0]);
+        // The interrupt reads all there is; a question, a part.
+        for _ in 0..100 {
+            log(&mut m, &UNIT, 0xa0, 0, 0x8000);
+        }
+        assert_eq!(m.refusals(3) & 0xffff_ffff, 32);
+        assert_eq!(m.units_spoke(), [1 << 3, 0, 0, 0]);
+        assert_eq!(m.refusals(3) & 0xffff_ffff, 68);
+        // Where the group stands is another matter: a domain, or none.
+        m.device_set(&ArrayMem::<1>::new(Phys::new(0).unwrap(), 0), 3, None);
+        assert_eq!(seconds(&m), [0, 0, 0, QUIET | 5]);
+        // Off: what was logged before the units knew is nobody's.
+        log(&mut m, &UNIT, 0xa0, 0, 0x9000);
+        assert_eq!(m.refusals(3) & 0xffff_ffff, 1);
+        log(&mut m, &UNIT, 0xa0, 0, 0x9000);
+        m.irq_set(&hears, false);
+        m.irq_forget(&hears);
+        assert_eq!(seconds(&m), [QUIET, QUIET, QUIET, QUIET | 5]);
+        assert_eq!(m.units_spoke(), [0; 4]);
+        assert_eq!(m.refusals(3), 0);
+        m.device_set(&ArrayMem::<1>::new(Phys::new(0).unwrap(), 0), 3, None);
+        assert_eq!(seconds(&m), [QUIET, QUIET, QUIET, QUIET | 5]);
+        assert_eq!(m.broken(), None);
+    }
+
     /// Every unit is told to read the interrupt table again under
     /// each number the group's functions speak under, and under no
     /// other group's.
@@ -2819,9 +3099,13 @@ mod tests {
         assert_eq!(in_service(&[]), None);
         assert_eq!(in_service(&[0x30]), Some(0));
         assert_eq!(in_service(&[0xaf]), Some(127));
+        // The IOMMUs' own, after the last of them.
+        assert_eq!(in_service(&[0xb0]), Some(UNITS));
+        assert_eq!(in_service(&[0xb0, 0xaf]), Some(UNITS));
+        assert_eq!(outside_vector(0xb1), None);
         assert_eq!(in_service(&[0x30, 0x41, 0x40]), Some(0x11));
         assert_eq!(in_service(&[0x5f, 0x60, 0x7f, 0x80]), Some(0x50));
-        for other in [0u8, 0x1f, 0x20, 0x27, 0x2f, 0xb0, 0xbf, 0xef, 0xf0, 0xff] {
+        for other in [0u8, 0x1f, 0x20, 0x27, 0x2f, 0xb1, 0xbf, 0xef, 0xf0, 0xff] {
             assert_eq!(in_service(&[other]), None, "{other:#x}");
             assert_eq!(in_service(&[other, 0x33]), Some(3), "{other:#x}");
         }

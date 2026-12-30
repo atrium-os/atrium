@@ -1844,6 +1844,19 @@ With all three, three minutes on the machine (29 December 2026, the seventh seed
 - **Tests.** `no_call_that_makes_a_capability_widens_a_range` tries each call that makes one (the reviewer's request); the walk `a_range_of_ports_is_narrowed_and_reached_alike_in_both` makes about 24,000 calls
   on ranges beside, across and inside one another at the first port, the last and in between.
 
+## 4zb. A handler for what the IOMMU refuses (2026-12-30; kernel spec §7.5)
+
+`core/src/irq.rs`. `IRQControl.IssueHandler` with index `REFUSED` (64, one past the table), a count of one and core 0 makes a handler that has no vector
+(`NO_VECTOR`). Everything else about it is a handler's: the two capabilities of its own, `Ack`, the storm rule, what a revoke does.
+
+- **Its name is kept beside its group's.** Two words more for each group, after the one that says which domain it was told: the handler's address and birth stamp (`hears`).
+  Set when the handler is issued, cleared in the same step that unbinds it. One group, one such handler: the second is `AlreadyBound`.
+- **`Kernel::refused(core, groups)`** is the arrival. The hardware layer has read the logs and says which groups; for each, in one hold of the lock, the handler is looked up by address and
+  stamp and is signalled, counted or switched off as by an interrupt of a device. Whose the refusal is is asked then: a handler that went before that hears nothing, and a group with none is nobody's.
+- **On and off** go by `Hardware::irq_set` as for a table's entries, with the handler's own words. `irq_forget` has nothing to do for one: no unit keeps an entry for it.
+- **The model** has the same place (`irq::REFUSED`) and the step `JoinStep::Refused`, for any set of groups at once. The lockstep walk of interrupts issues such handlers among the others
+  and has the IOMMU speak on any core; after every step the set of groups whose refusals are to be said is the model's. The sweep asks that each name leads to a live handler of that group and that place, and that each such handler is named.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
