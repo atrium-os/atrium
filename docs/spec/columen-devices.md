@@ -68,17 +68,17 @@ A driver that failed too often is given up as any cell is; its device stays deta
 |---|---|---|
 | **edu**, a test device of the emulator | registers, one interrupt, transfers | **first**, in the trial's plan only: every promise of §2 to §5 can be broken on purpose with it |
 | **virtio block** | the same, and queues | **the first real one.** Vaahana has it on PCI, also on the software machine, and the store needs a disk next |
-| serial port | I/O ports. The kernel has no object for them, and writes its own log to the first port | after the kernel thread has given a port object. The way out for the log's lines |
+| serial port | I/O ports: `IoPorts`, on `main` since 2026-12-30 (kernel spec §7.4), narrowed to the port's eight by its badge | after the disk, or before it if somebody has to see the log's lines. Not a PCI device, so no claim: the plan's entry names the ports. A test kernel keeps the first port for itself, so the driver takes the second there |
 | keyboard, screen, network | more of the same | later |
 
-The log's note (§1) had a serial port as the first driver. PC serial ports are I/O ports, and nothing outside the kernel can reach those yet, so the disk goes first.
+The log's note (§1) had a serial port as the first driver. The disk goes first because the store waits for it and because it tries what this note is about; a serial port has neither transfers nor a group.
 
 ## 7. What is asked of the kernel
 
 1. Nothing that steps 1 to 4 wait for.
-2. For the serial driver: an object for a range of I/O ports, and that the kernel lets go of the port it logs to, or a second port.
+2. For the serial driver: an object for a range of I/O ports. **Given** (§6). The root task holds the one for all ports, and puts it in no box: only a narrowed copy leaves it.
 3. A test with a planted fault, that a message does not pass where a table is missing: there is one (`--smoke-open`, C-H5-21, hardware layer's spec §5e), in every run of `scripts/columen-smoke.sh`. It is for AMD's unit only; for Intel's there is nothing yet.
-4. For faults and storms: the IOMMU's log is readable in test kernels only. A notification of the manager's when a group was refused something, and which, would let it end a driver whose device misbehaves. `Ack` already tells a driver of its own storm.
+4. For faults and storms: **built, on the kernel's branch** and not on `main` before a run on a processor. `IssueHandler` with the index `cap::REFUSED` for a group's Device gives a handler that is signalled when the IOMMU refused the group something; `refusals()` says how many since the last question, and the last one's function, direction and address. The manager holds it, not the driver, and ends a driver whose device goes on doing that. What an old driver's device still does is told of under the next one, so the manager asks once after the reset and before the attach, and counts from there.
 
 ## 8. How it is checked
 
