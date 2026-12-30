@@ -23,6 +23,7 @@
 #define SMU_TABLE_OFF			(96u << 20)
 #define SMU_TABLE_SIZE			PAGE_SIZE
 #define PPSMC_MODE2_RESET		2
+#define MODE2_SETTLE_MS			150	/* after a mode-2 reset's answer */
 #define PPSMC_RESULT_OK			1
 #define SMU_WAIT_MS			3000
 
@@ -129,6 +130,12 @@ rdna2_gfx_reset(struct rdna2_softc *sc, const char *why)
 	sx_xunlock(&sc->smu_sx);
 	if (err == 0 && resp != PPSMC_RESULT_OK)
 		err = EIO;
+	/*
+	 * The SMU can answer before the reset is over: no GC register and no
+	 * SMU message until then. Also after an error, when a reset may still
+	 * be on its way.
+	 */
+	pause("rdna2m2", MAX(1, MODE2_SETTLE_MS * hz / 1000));
 	if (sc->ip.gc.nbase >= 2) {
 		cntl = gc1_r(sc, GC103_RLC_CNTL);
 		boot = gc1_r(sc, GC103_RLC_BOOTLOAD_STATUS);

@@ -1080,7 +1080,11 @@ SMU did not answer it in 30 s, and the next attach still found its mailbox busy
 So detach sends it only before its reset, and attach skips it when the PSP's last
 ring command was a destroy (`rdna2_psp_ring_gone`), which only a detach with GFX
 held on sends; the next attach found GFX readable after it 120 times of 120. With
-GFX possibly down, detach leaves the ring, so that attach asks first. While GFX may be down (`gfx_off`), GC register accesses are refused, counted
+GFX possibly down, detach leaves the ring, so that attach asks first.
+`rdna2_gfx_reset` also waits 150 ms after the SMU's answer before any GC register
+or SMU message, for the answer can come before the reset is over. Not tested: a
+host suspend or a long idle between a detach and the next attach, in case the
+SMU's firmware allows GFXOFF again after a mode-2 reset. While GFX may be down (`gfx_off`), GC register accesses are refused, counted
 (`gfx_refused`) and logged, and the first one gives the device up, as does a hold
 the SMU does not answer. A refusal in a log is a bug to find (a path without a
 hold), not the guard working: a path that looks just before GFXOFF is allowed
