@@ -160,6 +160,10 @@ pub const UNIT_STATUS: u64 = 0x2020;
 pub const UNIT_HEAD: u64 = 0x2000;
 pub const UNIT_TAIL: u64 = 0x2008;
 
+/// Where in the configuration space of a unit's own function its
+/// message is.
+pub const UNIT_MESSAGE: u64 = 0x64;
+
 impl Wires {
     pub fn config(&self, at: u64, bytes: &[u8]) {
         let mut m = self.model.borrow_mut();
@@ -182,6 +186,14 @@ impl Wires {
         self.config(at + 0x0a, &class.to_le_bytes());
         self.config(at + 0x0e, &[header, 0]);
         self.config(at + 0x34, &[0, 0]);
+        // An IOMMU's own has its message, off, as the firmware
+        // leaves it.
+        if class == 0x0806 {
+            self.config(at + 6, &[0x10, 0]);
+            self.config(at + 0x34, &[0x64, 0]);
+            self.config(at + UNIT_MESSAGE, &[0x05, 0, 0x80, 0]);
+            self.config(at + UNIT_MESSAGE + 4, &[0; 12]);
+        }
     }
     pub fn get(&self, at: u64, n: u8) -> u64 {
         let stores = self.memory.stores.borrow().len();

@@ -10,7 +10,7 @@ use crate::{Event, Root};
 use columen_abi::{Error as Status, Rights, FOREVER};
 use columen_log::calls::{Severity, EPOCH_AT, MAY_READ, MOST_TEXT};
 use columen_log::client::{Bounds, Reads};
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::badge::InstanceBadge;
 use columen_rt::cap::{Cap, Endpoint, Kernel};
 use columen_rt::ipc::{self, Message};
@@ -24,7 +24,8 @@ use columen_supervisor::client::{Manager, No, State};
 use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
-    ASKS, BREAKS, BROKEN, HOLDS, HOPES, LAST_WORDS, LINES, LOOK, LOUD, NEVER, ROLES, WRITES,
+    ASKS, BREAKS, BROKEN, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES, LOOK, LOOKS,
+    LOUD, NEVER, ROLES, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -36,9 +37,9 @@ const WITNESS: usize = 3;
 /// How often a cell that stops each time is started.
 const STARTS: u64 = 6;
 /// The times there are once everything is settled: the supervisor's, that
-/// of the one that asks, and the reserves of the store, the witness and
-/// the log.
-const TIMES: u64 = 5;
+/// of the one that asks and of the driver, and the reserves of the store,
+/// the witness, the log and the device manager.
+const TIMES: u64 = 7;
 /// How long all of them may take, in nanoseconds.
 const PATIENCE: u64 = 90_000_000_000;
 
@@ -67,7 +68,10 @@ impl Seen {
         let [_, _, loud, ..] = self.of(LOUD);
         let [_, never, ..] = self.of(NEVER);
         let [_, wrote, ..] = self.of(WRITES);
+        let ([_, drives, ..], [_, looked, ..]) = (self.of(DRIVES), self.of(LOOKS));
         last == BROKEN.saturating_add(1)
+            && drives != 0
+            && looked != 0
             && hoped != 0
             && wrote != 0
             && (loud, never) == (STARTS, STARTS)
@@ -119,7 +123,7 @@ fn settled<G: Gate>(
         }
         // Nobody has a reason to call the root task meanwhile. What it
         // hears is that something stopped.
-        if let Ok(event) = root.next(None, after(20_000_000)) {
+        if let Ok(event) = root.pause(after(20_000_000)) {
             if let Event::Stopped(r) = event {
                 let line = Line::new().text("root trial stopped").hex(r.badge);
                 let line = line.hex(r.cause).hex(r.instruction).hex(r.address);
@@ -136,7 +140,7 @@ fn settled<G: Gate>(
 fn free<G: Gate>(root: &mut Root<'_, Noted<G>>, scheduler: &Scheduler) -> Option<u64> {
     // Nobody calls: it is a wait.
     let rested = root.within(200_000_000);
-    let _ = root.next(None, rested);
+    let _ = root.pause(rested);
     let soon = root.within(1_000_000_000);
     let state = scheduler.way.state(&root.k, root.own.core, soon);
     state.ok().map(|state| state.more)
@@ -155,14 +159,14 @@ fn make_it_fault<G: Gate>(root: &mut Root<'_, Noted<G>>) -> Result<bool, Error> 
     thread.resume(&k)?;
     let clock = root.clock.as_ref();
     let soon = clock.and_then(|c| c.after(counter(), 1_000_000_000));
-    let heard = root.next(None, soon.unwrap_or(FOREVER))?;
+    let heard = root.pause(soon.unwrap_or(FOREVER))?;
     Ok(matches!(heard, Event::Stopped(r) if r.badge == SUPERVISOR && r.instruction == 0x10))
 }
 
 /// What must be so once everything is settled, whichever supervisor
 /// started it.
-fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 5]) {
-    let [served, broken, given_up, loud, times] = names;
+fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 6]) {
+    let [served, broken, given_up, loud, times, devices] = names;
     let [_, _, fine, odd, last, _] = seen.of(ASKS);
     // It asks without a pause, and is served by each that comes: the
     // calls that stood in the queue are answered by the next.
@@ -190,6 +194,20 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 5]) {
     // One got a second time and no third, and none is left of it.
     let [_, held, given, more, ..] = seen.of(HOLDS);
     said.check(times, (held, given, more, seen.times) == (1, 1, 0, TIMES));
+    // The driver read of its own device what that is, whoever is no driver
+    // was told no, and the one whose device is not there never ran.
+    let [_, looked, refused, ..] = seen.of(LOOKS);
+    let [_, lacks, ..] = seen.of(LACKS);
+    let good = has_device(seen.of(DRIVES)) && (looked, refused, lacks) == (1, 1, 0);
+    said.check(devices, good);
+}
+
+/// Whether what the driver told is of its device: what it was told that
+/// that is, and what it read itself.
+fn has_device(told: Told) -> bool {
+    let [_, ids, _] = DEVICE.raw();
+    let [_, times, claimed, read, odd, _] = told;
+    times != 0 && (claimed, read, odd) == (ids, ids, 0)
 }
 
 /// Which entry has this name.
@@ -210,7 +228,7 @@ fn comes_to<G: Gate>(
             return Some(state);
         }
         let moment = root.within(100_000_000);
-        let _ = root.next(None, moment);
+        let _ = root.pause(moment);
     }
     None
 }
@@ -318,7 +336,7 @@ fn manages<G: Gate>(
     let down = comes_to(root, (by, asks), |s| s.how == How::Stopped);
     // The witness hears no more of it.
     let told = look(&k, witness, ASKS, until);
-    let _ = root.next(None, root.within(300_000_000));
+    let _ = root.pause(root.within(300_000_000));
     let still = look(&k, witness, ASKS, until) == told && told != [0; 6];
     said.check(
         "who-is-stopped-stays-down",
@@ -327,7 +345,7 @@ fn manages<G: Gate>(
     let start = by.start(&k, asks, until);
     let up = comes_to(root, (by, asks), |s| s.how == How::Runs);
     let served = (0..50u32).any(|_| {
-        let _ = root.next(None, root.within(100_000_000));
+        let _ = root.pause(root.within(100_000_000));
         let [who, _, fine, ..] = look(&k, witness, ASKS, until);
         up.is_some_and(|s| s.number == who) && fine != 0
     });
@@ -351,6 +369,87 @@ fn manages<G: Gate>(
     );
 
     root.own.root.delete(&k, index)?;
+    root.slots.give_back(index);
+    Ok(())
+}
+
+/// What becomes of a driver when it stops, and when whoever manages the
+/// devices does (docs/spec/columen-devices.md §5).
+fn devices<G: Gate>(
+    root: &mut Root<'_, Noted<G>>,
+    said: &mut Said<'_, Noted<G>>,
+    (it, witness): (&Supervisor, Cap<Endpoint>),
+) -> Result<(), Error> {
+    let k = root.k;
+    let (index, at) = root.slots.take().ok_or(Error::NoSlot)?;
+    let own = root.own.root;
+    own.mint(&k, it.endpoint.slot(), index, Rights::WRITE, MANAGER)?;
+    let by = Manager(Cap::at(at));
+    let until = root.within(60_000_000_000);
+    let entry = |name: &[u8]| entry_of(&k, by, name, until).unwrap_or(u64::MAX);
+    let (drives, manages) = (entry(b"drives"), entry(b"devices"));
+    let lacks = by.state(&k, entry(b"lacks"), until);
+    said.check(
+        "a-device-that-is-not-there-is-said",
+        lacks.is_ok_and(|s| (s.how, s.failures) == (How::Absent, 0)),
+    );
+    // An instance of the driver later than that number has its device.
+    let later = |root: &mut Root<'_, Noted<G>>, than: u64| {
+        (0..100u32).any(|_| {
+            let _ = root.pause(root.within(100_000_000));
+            let told = look(&k, witness, DRIVES, until);
+            let [who, ..] = told;
+            who > than && has_device(told)
+        })
+    };
+    // The device was given back, or it could not be given to the next.
+    let first = by.state(&k, drives, until).map_or(u64::MAX, |s| s.number);
+    let ended = (by.stop(&k, drives, until), by.start(&k, drives, until));
+    let again = later(root, first);
+    let same = by.state(&k, manages, until);
+    said.check(
+        "a-device-goes-to-the-next-driver",
+        ended.0 == Ok(()) && ended.1.is_ok() && again && same.is_ok_and(|s| s.epoch == 1),
+    );
+    // Whoever manages comes again: it finds the box whole, and the driver
+    // is started again without a failure of its own.
+    let second = by.state(&k, drives, until).map_or(u64::MAX, |s| s.number);
+    let ended = (by.stop(&k, manages, until), by.start(&k, manages, until));
+    let again = later(root, second);
+    let next = by.state(&k, manages, until);
+    let driver = by.state(&k, drives, until);
+    said.check(
+        "drivers-start-again-with-who-manages",
+        ended.0 == Ok(())
+            && ended.1.is_ok()
+            && again
+            && next.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 2, 0))
+            && driver.is_ok_and(|s| (s.how, s.failures) == (How::Runs, 0)),
+    );
+    // What the supervisor says that it knows of both, to look at.
+    for (n, state) in [(0u64, same), (1, next), (2, driver)] {
+        let line = Line::new().text("root device state").hex(n);
+        match state {
+            Ok(s) => line.hex(s.epoch).hex(s.number).hex(s.failures),
+            Err(_) => line.text("none"),
+        }
+        .say(k.gate);
+    }
+    let mut from = 0;
+    for _ in 0..600u32 {
+        let Ok(event) = by.event(&k, from, until) else {
+            break;
+        };
+        from = event.number.saturating_add(1);
+        let entry = InstanceBadge::from_raw(event.instance).entry();
+        if [Ok(drives), Ok(manages)].contains(&u64::try_from(entry)) {
+            let line = Line::new().text("root device event").hex(event.at);
+            let line = line.hex(event.instance);
+            let what = event.what.raw();
+            what.iter().fold(line, |line, n| line.hex(*n)).say(k.gate);
+        }
+    }
+    own.delete(&k, index)?;
     root.slots.give_back(index);
     Ok(())
 }
@@ -449,7 +548,7 @@ impl Lines {
         // Whoever was at it when it stopped is quiet for 25 seconds.
         for _ in 0..400u32 {
             let moment = root.within(100_000_000);
-            let _ = root.next(None, moment);
+            let _ = root.pause(moment);
             let any = self.all(&k, asks, |_, _| true);
             goes_on = any.is_some_and(|(n, b)| n != 0 && b.oldest == 2 << EPOCH_AT);
             if goes_on {
@@ -540,6 +639,7 @@ pub(crate) fn run<G: Gate>(
             "who-stops-each-time-is-given-up",
             "who-says-too-much-is-ended",
             "its-times-end-with-a-cell",
+            "a-driver-has-its-device",
         ],
     );
 
@@ -556,7 +656,7 @@ pub(crate) fn run<G: Gate>(
     for n in 0..500u64 {
         // They run while this task waits, for another while each time.
         let moment = root.within(1_000_000u64.saturating_add((n % 16).saturating_mul(170_000)));
-        let _ = root.next(None, moment);
+        let _ = root.pause(moment);
         found = (1..=it.entries).any(|cell| {
             let at_work = cells.at_work(&k, cell, root.within(1_000_000_000));
             at_work.is_ok_and(|w| asks != 0 && (w.caller, w.whom) == (asks, asks))
@@ -571,6 +671,7 @@ pub(crate) fn run<G: Gate>(
 
     manages(root, said, (&it, way), &first)?;
     logged(root, said, &it, &first)?;
+    devices(root, said, (&it, way))?;
 
     // It stops itself, and the next one starts everything anew.
     let heard = make_it_fault(root);
@@ -592,6 +693,7 @@ pub(crate) fn run<G: Gate>(
             "given-up-again",
             "ended-again",
             "times-end-again",
+            "device-again",
         ],
     );
     // No number is used twice.
@@ -616,7 +718,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 10 && down == Ok(()) && after == before && before.is_some(),
+        entries == 14 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

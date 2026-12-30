@@ -273,6 +273,8 @@ pub const LAYOUTS: &[Layout] = &[
     // As `AddressSpace.MapTable`: the table; the address; the level.
     row(Method::DmaDomainMapTable, Use, &[Slot(Use), Value, Value]),
     row(Method::PageTableUnmap, Use, &[]),
+    row(Method::DeviceRefused, Use, &[]),
+    row(Method::DeviceRefusedAddress, Use, &[]),
     not_yet(Method::CoreSetOnline),
     not_yet(Method::CoreSetIdleLimit),
     not_yet(Method::CoreSetPerf),

@@ -11,7 +11,7 @@ mod program {
     use columen_abi::FOREVER;
     use columen_log::rings::Row;
     use columen_log::{Log, Request, ALL_RINGS, ENTRIES};
-    use columen_rt::arch::x86_64::{counter, stop};
+    use columen_rt::arch::own::{counter, stop};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Reply};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};

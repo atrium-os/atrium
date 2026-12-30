@@ -193,6 +193,8 @@ struct Bench {
     bytes: Bytes,
     next: u32,
     trap_page: Id,
+    /// What came with the last answer.
+    gave: Option<(SlotAddr, Transfer)>,
 }
 
 fn leak<T>(t: T) -> &'static mut T {
@@ -283,6 +285,7 @@ impl Bench {
             leak([0; ROOM_FOR_PIECE]),
         );
         Bench {
+            gave: None,
             gate,
             shared,
             loader,
@@ -311,6 +314,8 @@ impl Bench {
         if self.gate.fails.get().is_none() && self.gate.failed.get().is_none() {
             assert_eq!(self.loader.landed, 0);
         }
+        self.gave = answer.gives();
+        assert!(self.gave.is_none() || (label, answer.label) == (OPEN, DONE));
         // What failed can only be ended, unless it runs.
         if let (LIMIT | NOT_ALLOWED | FAILED, Some(name)) = (answer.label, words.first()) {
             let row = self.row(badge, *name);
@@ -393,6 +398,23 @@ impl Bench {
     fn row(&self, badge: u64, name: u64) -> &Row {
         let row = |r: &&Row| (r.asker, r.name) == (badge, name) && r.stage != Stage::Free;
         self.loader.rows.iter().find(row).expect("a cell")
+    }
+
+    /// The start record of a cell that runs, its slots, and its space.
+    fn record(&self, badge: u64, name: u64) -> (Vec<u64>, BTreeMap<u32, Capability>, Id) {
+        let making = self.row(badge, name).making.as_ref().unwrap();
+        let at = self.gate.resolve(making.thread.slot().raw()).unwrap();
+        let id = self.gate.cap(at).unwrap().object;
+        let objects = self.gate.objects.borrow();
+        let thread = &objects[&id].thread;
+        let space = thread.space.unwrap();
+        let frame = objects[&space].pages[&columen_place::making::RECORD];
+        let bytes = self.bytes.borrow();
+        let words = bytes[&frame][..1024].chunks(8);
+        let words: Vec<u64> = words
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        (words, self.within(thread.root.unwrap()), space)
     }
 
     /// What is in a CNode, by slot.
@@ -681,6 +703,7 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         (badge, STATE, vec![name, 1]),
         (badge, END, vec![name, 0]),
         (other, STEP, vec![name]),
+        (badge, OPEN, vec![badge, name, 1, 16, 0, 0, 0, 0]),
         (other, FILE, next.clone()),
         (badge, 99, vec![name]),
         (badge, 0, vec![name]),
@@ -729,8 +752,11 @@ fn nonsense(b: &mut Bench, cell: &Cell_, file: &[u8]) {
         asked.push((badge, GIVE, vec![name, memory, 0]));
     }
     // What is not to be given, or not like this.
-    for what in [0, 1, 2, 4, 5, 6, 7, 8, 9, 3 + (1 << 32)] {
+    for what in [0, 1, 2, 4, 5, 6, 7, 8, 16, 3 + (1 << 32)] {
         asked.push((badge, GIVE, vec![name, what, 0]));
+    }
+    if cell.account {
+        asked.push((badge, GIVE, vec![name, Given::Space.raw().into(), 0]));
     }
     let before = everything(b);
     for (badge, label, words) in asked {
@@ -1512,4 +1538,135 @@ fn the_longest_file_is_started() {
     assert!(whole_life(&mut b, &file));
     b.end(1, 5);
     b.nothing_left(&before);
+}
+
+/// The words of an [`OPEN`]: a cell of asker `asker`'s, of this file.
+fn open(asker: u64, name: u64, account: u64, file: &[u8]) -> Vec<u64> {
+    let mut words = vec![asker, name, account, Given::DeviceBox.raw().into()];
+    let hash = Sha256::of(file);
+    words.extend(
+        hash.chunks(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap())),
+    );
+    words
+}
+
+/// Whoever started the loader gets a way into a cell of another asker's:
+/// into that very one, of that very file, all of it, and before it runs.
+#[test]
+fn a_way_into_a_cell_is_for_the_very_file() {
+    let files = [small_file(), large_file()];
+    let mut b = Bench::new(80, 3, &files);
+    let before = b.shared.state.get();
+    let file = &files[0];
+    assert_eq!(b.begin(4, 7, file, 10, 0), DONE);
+    let account = b.row(4, 7).account;
+    let good = open(4, 7, account, file);
+    let refused = |b: &mut Bench, badge, words: &[u64]| {
+        let state = (b.row(4, 7).count, b.row(4, 7).next, everything(b));
+        assert_eq!(b.ask(badge, OPEN, words, &[]).0, REFUSED, "{words:x?}");
+        let row = b.row(4, 7);
+        assert_eq!((row.count, row.next), (state.0, state.1));
+        assert_eq!(everything(b), state.2);
+    };
+    // Not all of the file is there.
+    refused(&mut b, ABOVE, &good);
+    assert_eq!(b.send(4, 7, file), DONE);
+    // Another of the same asker's with another file, and one of another
+    // asker's with the same name.
+    assert_eq!(b.begin(4, 8, &files[1], 10, 0), DONE);
+    assert_eq!(b.send(4, 8, &files[1]), DONE);
+    let others = b.row(4, 8).account;
+    assert_eq!(b.begin(5, 7, &files[1], 10, 0), DONE);
+    assert_eq!(b.send(5, 7, &files[1]), DONE);
+    for badge in [4, 5, 0, u64::MAX] {
+        refused(&mut b, badge, &good);
+    }
+    for (n, word) in [
+        (0, 5),
+        (0, ABOVE),
+        (1, 8),
+        (1, 9),
+        (2, others),
+        (2, 0),
+        (3, 99),
+        (3, good[3] | 1 << 32),
+        (4, good[4] ^ 1),
+        (7, good[7] ^ 1 << 63),
+    ] {
+        let mut words = good.clone();
+        words[n] = word;
+        refused(&mut b, ABOVE, &words);
+    }
+    refused(&mut b, ABOVE, &good[..7]);
+    refused(&mut b, ABOVE, &[&good[..], &[0]].concat());
+    refused(&mut b, ABOVE, &open(4, 8, others, file));
+    let words = open(5, 7, b.row(5, 7).account, file);
+    refused(&mut b, ABOVE, &words);
+
+    // The space, which is not for one with a way to its account.
+    let space = [7, Given::Space.raw().into(), 0];
+    assert_eq!(b.ask(4, GIVE, &space, &[]).0, DONE);
+    assert_eq!(b.ask(4, GIVE, &space, &[]).0, REFUSED);
+    // The same way again to who asks again.
+    let first = b.row(4, 7).next;
+    let mut ways = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(b.ask(ABOVE, OPEN, &good, &[]), (DONE, vec![first.into()]));
+        let (slot, how) = b.gave.unwrap();
+        assert_eq!(how, Transfer::Copy(Rights::WRITE));
+        let at = b.gate.resolve(slot.raw()).unwrap();
+        let cnode = b.gate.cap(at).unwrap().object;
+        ways.push(cnode);
+    }
+    assert_eq!(ways[0], ways[1]);
+    // The root task puts it there itself.
+    let thing = b.gate.fresh(object(ObjectType::CNode, 7, 0, None));
+    b.gate.hang(place(ways[0], first), thing, 77, false, None);
+    assert_eq!(b.row(4, 7).next, first + 1);
+
+    let (time, parent) = (
+        b.thing(ObjectType::SchedContext),
+        b.thing(ObjectType::Endpoint),
+    );
+    assert_eq!(b.run(4, 7, 0, time, parent), DONE);
+    refused(&mut b, ABOVE, &good);
+    let (words, slots, cells) = b.record(4, 7);
+    let record = Record::read(&words).unwrap();
+    assert_eq!(
+        record.given(Given::DeviceBox),
+        Some((SlotAddr::root(first), 0))
+    );
+    let (at, _) = record.given(Given::Space).unwrap();
+    assert_eq!(slots[&at.index()].object, cells);
+    assert!(!slots[&at.index()].owner);
+    for (badge, name) in [(4, 7), (4, 8), (5, 7)] {
+        b.end(badge, name);
+    }
+    b.nothing_left(&before);
+}
+
+#[test]
+fn whoever_has_a_way_to_its_account_has_no_space() {
+    let file = small_file();
+    let mut b = Bench::new(81, 1, core::slice::from_ref(&file));
+    assert_eq!(b.begin(1, 1, &file, 40, 1), DONE);
+    let space = [1, Given::Space.raw().into(), 0];
+    assert_eq!(b.ask(1, GIVE, &space, &[]).0, REFUSED);
+}
+
+/// One more than there is room for is refused to the root task too.
+#[test]
+fn a_full_cell_has_no_way_in() {
+    let file = small_file();
+    let mut b = Bench::new(82, 1, core::slice::from_ref(&file));
+    let bell = b.thing(ObjectType::Notification);
+    assert_eq!(b.begin(1, 1, &file, 40, 0), DONE);
+    assert_eq!(b.send(1, 1, &file), DONE);
+    for _ in 0..MOST_ENTRIES - 2 {
+        let words = [1, u64::from(Given::Service.raw()), 3];
+        assert_eq!(b.ask(1, GIVE, &words, &[bell]).0, DONE);
+    }
+    let words = open(1, 1, b.row(1, 1).account, &file);
+    assert_eq!(b.ask(ABOVE, OPEN, &words, &[]).0, REFUSED);
 }

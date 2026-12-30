@@ -2,6 +2,7 @@
 # manifests and the daemons name: never change one.
 _frescod 65010 Fresco compositor
 _fresco-render 65011 Fresco window renderer
+_gpu-broker 65014 Atrium GPU broker
 _lyra 65016 Lyra audio engine
 _choragus 65017 Choragus audio policy
 _tactus 65018 Tactus input service

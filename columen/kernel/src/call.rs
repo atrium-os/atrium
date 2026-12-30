@@ -19,16 +19,16 @@ use columen_abi::x86_64::OUTSIDE_ERROR;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
 use columen_abi::{
     buffer, fault, pair, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
-    Transfer, Trap, FAULT_REPORT,
+    Transfer, Trap, FAULT_REPORT, REGISTER_WORDS,
 };
 use columen_core::{
-    Accept, Answered, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach,
-    SlotName, Stop, Trapped,
+    Accept, Answered, Fault, Give, GroupSet, Hardware, Header, Kernel, Mem, NotShort, Progress,
+    Ran, Reach, Short, SlotName, Stop, Trapped,
 };
 use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
 use columen_hal::registers::{self, USER_END};
-use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
+use columen_hal::x86_64::{outside_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR, UNITS};
 use columen_hal::{apic, legacy, syscall};
 
 /// What an entry asks of the hardware of the core it came on, beyond
@@ -61,6 +61,17 @@ pub trait Enters: Hardware {
     fn port_read(&mut self, port: u16, width: Width) -> Option<u32>;
     /// Write them; `false` where one is kept ([`Machine::port_write`]).
     fn port_write(&mut self, port: u16, width: Width, value: u32) -> bool;
+    /// The IOMMUs' own interrupt: the groups that were refused an
+    /// access somebody hears of ([`Machine::units_spoke`]).
+    fn units_spoke(&mut self) -> GroupSet;
+    /// The Device of a group was issued ([`Machine::device_begins`]).
+    fn device_begins(&mut self, group: u16);
+    /// What was noted of a group since this was last asked
+    /// ([`Machine::refusals`]).
+    fn refusals(&mut self, group: u16) -> u64;
+    /// The address that goes with the last answer
+    /// ([`Machine::refused_address`]).
+    fn refused_address(&mut self, group: u16) -> u64;
     /// How many steps one entry gives a message call or a fault's
     /// report before it answers `Preempted`. A machine gives the
     /// kernel's own count; a test's hardware may give fewer, so that
@@ -68,6 +79,15 @@ pub trait Enters: Hardware {
     fn steps(&self) -> u32 {
         STEPS
     }
+    /// Whether the usual call and the usual answer are made on the
+    /// short path (core spec §4v). Only a test's hardware says no, to
+    /// see what the general path makes of the same.
+    fn short_paths(&self) -> bool {
+        true
+    }
+    /// A `Call` or a `ReplyRecv` was made on the short path, or was
+    /// not, and why: for a test image to count.
+    fn went_short(&mut self, _: Result<&Short, NotShort>) {}
 }
 
 impl<C: Cpu> Enters for Machine<C> {
@@ -89,13 +109,70 @@ impl<C: Cpu> Enters for Machine<C> {
     fn answered(&self) -> u64 {
         Machine::answered(self)
     }
+    #[cfg(feature = "measure")]
+    fn went_short(&mut self, went: Result<&Short, NotShort>) {
+        self.went(match went {
+            Ok(call) => usize::from(call.answers()),
+            Err(why) => NotShort::ALL
+                .iter()
+                .position(|w| *w == why)
+                .map_or(columen_hal::x86_64::WAYS, |n| n.saturating_add(2)),
+        });
+    }
     fn port_read(&mut self, port: u16, width: Width) -> Option<u32> {
         Machine::port_read(self, port, width)
     }
     fn port_write(&mut self, port: u16, width: Width, value: u32) -> bool {
         Machine::port_write(self, port, width, value)
     }
+    fn units_spoke(&mut self) -> GroupSet {
+        Machine::units_spoke(self)
+    }
+    fn device_begins(&mut self, group: u16) {
+        Machine::device_begins(self, group);
+    }
+    fn refusals(&mut self, group: u16) -> u64 {
+        Machine::refusals(self, group)
+    }
+    fn refused_address(&mut self, group: u16) -> u64 {
+        Machine::refused_address(self, group)
+    }
 }
+
+/// Whether something of the machine may interrupt at this vector,
+/// numbered as [`outside_vector`] does: only where devices' interrupts
+/// are delivered at all.
+#[must_use]
+pub fn asked_for<M: Mem>(k: &Kernel<M>, n: u8) -> bool {
+    let all = k.handler_vectors();
+    n < all || n == UNITS && all != 0
+}
+
+/// An interrupt of the machine's came to `core` at a vector that is
+/// [`asked_for`]: a device's, for a handler, or the IOMMUs' own, for
+/// what they refused. The vector of the handler whose the cost of it
+/// is, if it is one's.
+///
+/// # Errors
+/// The kernel found its own memory wrong.
+pub fn outside<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    core: u32,
+    n: u8,
+) -> Result<Option<u8>, Fault> {
+    if n == UNITS {
+        let groups = hw.units_spoke();
+        k.refused(core, &groups, hw, |_, _| {})?;
+        return Ok(None);
+    }
+    k.arrive(core, n, hw)?;
+    Ok(Some(n))
+}
+
+/// Every way a call or an answer goes has its place.
+#[cfg(feature = "measure")]
+const _: () = assert!(NotShort::COUNT + 2 == columen_hal::x86_64::WAYS);
 
 /// Why a thread cannot go on as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -691,7 +768,9 @@ fn invoke_other<M: Mem, H: Enters>(
             .map(done),
         Method::IommuControlIssueDevice => {
             let group = u16::try_from(m.value(0)?).map_err(|_| Error::BadArgument)?;
-            k.issue_device(on, group, m.slot(k, root, 1)?).map(done)
+            k.issue_device(on, group, m.slot(k, root, 1)?)?;
+            hw.device_begins(group);
+            Ok(done(()))
         }
         // Whether the group's path is as it was at boot is read from
         // the devices inside the call, when nothing else refuses it
@@ -746,6 +825,17 @@ fn invoke_other<M: Mem, H: Enters>(
         }
         Method::SchedControlInterruptTime => {
             *word = Some(k.interrupt_time(on, m.small(0)?)?);
+            Ok(Progress::Done)
+        }
+        // What the IOMMU refused the group, a word each: the first
+        // begins the count anew, the second is the address that goes
+        // with the last answer.
+        Method::DeviceRefused => {
+            *word = Some(hw.refusals(k.device_group(on)?));
+            Ok(Progress::Done)
+        }
+        Method::DeviceRefusedAddress => {
+            *word = Some(hw.refused_address(k.device_group(on)?));
             Ok(Progress::Done)
         }
         // What a Reply object says of its caller, a word each.
@@ -857,18 +947,7 @@ fn taken<M: Mem>(k: &Kernel<M>, thread: Header) -> Result<([SlotAddr; CAPS], usi
         let word = k.buffer_word(thread, at)?.ok_or(Error::NotConfigured)?;
         *slot = SlotAddr::from_raw(word);
     }
-    let mut kinds = Kinds::NONE;
-    for kind in (0..=u8::MAX).filter_map(ObjectType::from_raw) {
-        if taking.kind(kind) {
-            kinds = kinds.with(kind);
-        }
-    }
-    let accept = Accept {
-        moved: taking.given(),
-        owner: taking.owner(),
-        kinds,
-    };
-    Ok((slots, count, accept))
+    Ok((slots, count, Accept::said(taking)))
 }
 
 /// [`given`], with each slot looked up from the thread's root CNode
@@ -1206,14 +1285,14 @@ pub fn entered<M: Mem, H: Enters>(
         // kernel has no such vectors, and one that arrives was asked
         // for by nothing, as below.
         Entry::Interrupt(vector)
-            if handler_vector(u64::from(vector)).is_some_and(|n| n < k.handler_vectors()) =>
+            if outside_vector(u64::from(vector)).is_some_and(|n| asked_for(k, n)) =>
         {
-            let Some(n) = handler_vector(u64::from(vector)) else {
+            let Some(n) = outside_vector(u64::from(vector)) else {
                 return Ok(Went::Back);
             };
-            k.arrive(core, n, hw)?;
+            let whose = outside(k, hw, core, n)?;
             hw.handled();
-            return interrupted(k, hw, core, began, Some(n));
+            return interrupted(k, hw, core, began, whose);
         }
         // Nothing else is asked of any device. One that
         // arrives all the same is not passed over in silence: the
@@ -1234,6 +1313,9 @@ pub fn entered<M: Mem, H: Enters>(
     let Some(registers) = hw.registers_mut().map(|r| *r) else {
         return Ok(Went::Unbuilt("a call with no registers of the caller"));
     };
+    if hw.short_paths() && short(k, hw, core, at, &registers)? {
+        return Ok(Went::Back);
+    }
     let mut judged = Trapped::Call;
     let (mut unknown, mut yields, mut answered, mut late) = (None, false, None, None);
     let mut word = None;
@@ -1273,6 +1355,61 @@ pub fn entered<M: Mem, H: Enters>(
         Ok(Ran::Waiting) => waited(k, hw, core, cores, pending),
         ran => answer(k, hw, core, ran, pending),
     }
+}
+
+/// The usual `Call` and `ReplyRecv`, on the kernel proper's short path
+/// (core spec §4v): `false`, with nothing changed, if this trap is
+/// neither, and the general path makes it. A `true` leaves the core
+/// with the thread that was called or answered.
+// Its frame is its own: the general path is asked after it, not in it.
+#[inline(never)]
+fn short<M: Mem, H: Enters>(
+    k: &mut Kernel<M>,
+    hw: &mut H,
+    core: u32,
+    at: u64,
+    r: &Registers,
+) -> Result<bool, Fault> {
+    let calls = match Trap::from_raw(register(r, TRAP)) {
+        Some(Trap::Call) => true,
+        Some(Trap::ReplyRecv) => false,
+        _ => return Ok(false),
+    };
+    // (A call of the kernel's own has no deadline to say, and says
+    // nought: it goes no further than this.)
+    let usual = MessageInfo::from_raw(register(r, INFO)).filter(|info| {
+        info.caps() == 0
+            && info.words() <= REGISTER_WORDS
+            && register(r, TIMEOUT) != columen_abi::NO_WAIT
+    });
+    let looked = match usual {
+        None => Err(NotShort::Message),
+        Some(info) => {
+            let trap = ((at, CALL_LENGTH), register(r, TIMEOUT));
+            let name = SlotAddr::from_raw(register(r, CAPABILITY));
+            if calls {
+                k.short_call(core, trap, name)
+            } else {
+                k.short_answer(core, trap, (SlotAddr::from_raw(register(r, SECOND)), name))
+            }
+            .map(|c| (c, carried(info, r)))
+        }
+    };
+    hw.went_short(looked.as_ref().map(|(c, _)| c).map_err(|why| *why));
+    let Ok((c, message)) = looked else {
+        return Ok(false);
+    };
+    // The call was made: said where its number was, before the
+    // registers leave the core with the thread. How it ends is said
+    // there when the thread goes on.
+    let status = hw
+        .registers_mut()
+        .and_then(|r| r.general.get_mut(usize::from(TRAP.raw())));
+    if let Some(word) = status {
+        *word = 0;
+    }
+    k.short_go(hw, &c, message)?;
+    Ok(true)
 }
 
 /// Where an interrupt that the kernel has handled leaves the core.

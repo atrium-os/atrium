@@ -5,7 +5,7 @@ use columen_abi::{Access, ObjectType};
 
 use crate::cores::What;
 use crate::handle::{Header, SlotAt};
-use crate::irq::MOST_UNANSWERED;
+use crate::irq::{MOST_UNANSWERED, NO_VECTOR};
 use crate::kernel::Kernel;
 use crate::layout::{core_block as cb, handler, slot, ADDRESS};
 use crate::mem::{Fault, Mem, Phys};
@@ -413,6 +413,25 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// The handler a group names for what the IOMMU refuses it is
+    /// there, and bound to that.
+    pub(crate) fn sweep_hears(&self, n: u16) -> Check {
+        let Some((at, born)) = self.hears(n)? else {
+            return Ok(());
+        };
+        let named = Header::lookup(&self.mem, self.keys, at, born)?;
+        let bound = match named {
+            Some(h) => h.irq(&self.mem)?,
+            None => None,
+        };
+        let place = Phys::new(at).ok_or(Fault::BadAddress(at))?;
+        must(
+            bound.is_some_and(|i| i.of_refusals() && i.group == n),
+            Rule::Core,
+            place,
+        )
+    }
+
     /// A bound handler has its copy of its device's capability, and is
     /// the one its vector names; only one that is bound and has
     /// somebody to tell has arrivals nobody answered.
@@ -425,7 +444,16 @@ impl<M: Mem> Kernel<M> {
             must(
                 h.caps(&self.mem)? != 0
                     && group == Some(i.group)
-                    && self.vector_names(u32::from(i.core), i.vector)? == Some(self.stamped(h)?),
+                    && match i.of_refusals() {
+                        true => {
+                            (i.count, i.core, i.vector) == (1, 0, NO_VECTOR)
+                                && self.hears(i.group)? == Some(self.stamped(h)?)
+                        }
+                        false => {
+                            self.vector_names(u32::from(i.core), i.vector)?
+                                == Some(self.stamped(h)?)
+                        }
+                    },
                 Rule::Core,
                 h.at(),
             )?;

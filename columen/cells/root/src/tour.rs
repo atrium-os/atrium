@@ -23,7 +23,7 @@ use columen_loader::client::{Asker, New, No as NoCell, PART};
 use columen_memory::calls;
 use columen_memory::client::{patiently, Account, No, State};
 use columen_place::Image;
-use columen_rt::arch::x86_64::{counter, held, hold, nought_then};
+use columen_rt::arch::own::{counter, held, hold, nought_then};
 use columen_rt::cap::{
     CNode, Cap, DmaDomain, Endpoint, Faults, Frame, Handler, IoPorts, Kernel, Notification,
     PageTable, Place, Reply, Sched, Space as SpaceKind, Thread, Untyped, OFFERED,
@@ -3147,6 +3147,15 @@ fn devices<G: Gate>(
     said.done("domain-table", domain.map_table(&k, table, 0, 1));
     said.done("device-attached", domain.attach(&k, device));
     said.done("device-detached", remove(&k, || domain.detach(&k, device)));
+    // Nobody drives it, so nothing of it was refused.
+    said.done(
+        "device-refused",
+        device.refused(&k).and_then(|r| match r.count {
+            0 => Ok(()),
+            n => Err(Error::BadAnswer(u64::from(n))),
+        }),
+    );
+    said.done("device-refused-address", device.refused_address(&k));
     let what = Handler {
         memory: block,
         device,

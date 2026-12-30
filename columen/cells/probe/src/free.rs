@@ -18,7 +18,7 @@ mod program {
         Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer, Trap, FOREVER,
         NO_WAIT,
     };
-    use columen_rt::arch::x86_64::{address_of, counter, stop, touch, TrapPage};
+    use columen_rt::arch::own::{address_of, counter, stop, touch, TrapPage};
     use columen_rt::cap::{invoke, Arg, Cap, Kernel, Reply, Sched, Thread, OFFERED};
     use columen_rt::ipc::{self, Heard, Message};
     use columen_rt::record::Given;

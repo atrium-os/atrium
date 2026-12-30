@@ -9,6 +9,7 @@
     clippy::arithmetic_side_effects
 )]
 
+use crate::devices::DeviceBox;
 use crate::grants::Grants;
 use crate::memory::{bytes_for, MANAGER, STACK_BITS};
 use crate::scheduler::Control;
@@ -16,7 +17,7 @@ use crate::starting::{Plan, Time};
 use crate::{Own, Root, KEPT_BITS, MOST_CELLS};
 use columen_abi::{Access, Error as Status, MessageInfo, Method, ObjectType, SlotAddr, Trap};
 use columen_place::{Image, Segment};
-use columen_rt::arch::x86_64::Seed;
+use columen_rt::arch::own::Seed;
 use columen_rt::buffer::{self, Buffer};
 use columen_rt::cap::{Cap, Frame, Kernel};
 use columen_rt::ipc::Nobody;
@@ -190,6 +191,7 @@ fn root(books: &Books, bits: u8) -> Root<'_, Books> {
         seed: Seed::of([0; 4]),
         clock: None,
         unsettled: 0,
+        devices: DeviceBox::nowhere(),
         cells: [None; MOST_CELLS],
     }
 }

@@ -45,6 +45,7 @@ mod pte;
 mod rank;
 mod ready;
 mod second;
+mod short;
 #[cfg(any(test, feature = "checking"))]
 mod sweep;
 mod tables;
@@ -62,7 +63,7 @@ pub use cores::{
 };
 pub use first::{First, REGISTER_WORDS};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
-pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED};
+pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED, NO_VECTOR, REFUSED};
 pub use kernel::{
     Boot, DeviceMemory, GroupSet, Groups, Kernel, MoreMemory, Owned, Progress, Published,
     SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX, ENDPOINT_BITS, IRQ_HANDLER_BITS,
@@ -91,6 +92,7 @@ pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
 /// ([`Kernel::sweep`]). An image for a machine is built without it
 /// and says so by asserting that this is `false`.
 pub const CHECKING: bool = cfg!(any(test, feature = "checking"));
+pub use short::{NotShort, Short};
 #[cfg(any(test, feature = "checking"))]
 pub use sweep::{Broken, Count, Rule, Swept};
 pub use wait::{Accept, Answered, Give, Kinds, Message, Names, MAX_MESSAGE_CAPS, MESSAGE_WORDS};

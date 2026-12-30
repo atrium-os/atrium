@@ -1,6 +1,6 @@
-# Columen's device manager, and the first drivers (design, 2026-12-29; nothing built)
+# Columen's device manager, and the first drivers (design, 2026-12-29; step 1 built, 2026-12-30)
 
-The cell that finds the machine's devices and hands each to one driver. It follows the system spec (§2 the table of cells, §8.6 configuration space) and the hardware layer's spec (§5e). It is the option recommended to Shankar on the card of 2026-12-29; this note is written while the card is open, and no code follows before the answer and a review.
+The cell that finds the machine's devices and hands each to one driver. It follows the system spec (§2 the table of cells, §8.6 configuration space) and the hardware layer's spec (§5e). Shankar chose it on 2026-12-30. What is built is in §11, where it is also said what came out differently from the design above it.
 
 ## 1. What there is
 
@@ -18,14 +18,14 @@ The cell that finds the machine's devices and hands each to one driver. It follo
 | **driver** | for its own group only: the pages of its registers, its interrupt handlers, a way to ask | configuration space, a control, the Device, a domain |
 
 - The device manager is trusted for what the IOMMU gives: who holds `IommuControl` decides what a device reaches. It is small for that reason, parses nothing but configuration space (bytes a device wrote, so each length and each link is bounded), and has no clients but drivers and the supervisor. Its limits are fixed: 256 functions, 48 capabilities in a function's chain (four bytes each) and 480 in the extended one (eight bytes each), which is as many as fit without one lying in another. A machine with more functions, or a function whose chain is longer, points outside its page or runs in a circle, is refused and said, never cut short: of the machine nothing is handed out, of the function's group nothing.
-- **How the box gets there without passing the supervisor.** At each start of the device manager the supervisor names the cell to the root task. The root task asks the loader, which made the cell, whether it runs the device manager's file, by its hash, and has the loader place the copy. Another file is refused, whatever the supervisor says of it. Three conditions (review): the hash is of what the loader mapped and sealed for that instance, not of a file it was shown; the instance is named by its number with its start in it, and one that is no longer that is refused, so the box never goes to whoever has the cell now; and the root task is the parent of every copy. It revokes the last one before it gives the next, and at the supervisor's word when the manager ends, before any driver's memory goes back (§5), and needs neither of the two for that. So a supervisor that has been taken over can start and stop the manager and lie to it about who claims what, but holds no `IommuControl` at any time.
+- **How the box gets there without passing the supervisor.** At each start of the device manager the supervisor names the cell to the root task. The root task asks the loader, which made the cell, for a way into it, and gets one only if the cell is made of the device manager's file, by its hash, and does not run yet; then it places the copy itself (§11). Another file is refused, whatever the supervisor says of it. Three conditions (review): the hash is of what the loader mapped and sealed for that instance, not of a file it was shown; the instance is named by its number with its start in it, and one that is no longer that is refused, so the box never goes to whoever has the cell now; and the root task is the parent of every copy. It revokes the last one before it gives the next, and at the supervisor's word when the manager ends, before any driver's memory goes back (§5), and needs neither of the two for that. So a supervisor that has been taken over can start and stop the manager and lie to it about who claims what, but holds no `IommuControl` at any time.
 - **Neither of the two has both:** the device manager holds Devices and no pages of cells, the memory manager holds domains and no Device. A check of the plan and of the start record says so.
 - It is an ordinary entry of the plan, a passive server, and may stop. The box is untouched by that. Its copies are revoked, with them every Device and handler, so its drivers lose their devices, stop at the next touch and are started again. That is coarse, and right for a first version.
 - **One driver for each group, never two**, since the IOMMU cannot keep two of a group apart.
 
 ## 3. How a driver comes to its device
 
-1. An entry of the plan may name a **device**: vendor and device number, or a class, and which one if there are several. The plan's own check refuses two entries that could match the same one.
+1. An entry of the plan may name a **device**: vendor and device number, and which one if there are several. (By class: not yet.) The plan's own check refuses two entries that could match the same one.
 2. The supervisor gives such an instance a way to the device manager, badged with its number (`InstanceBadge`) and the right to claim, and tells the manager which description belongs to that number. A driver cannot ask for anything else: it does not name a device, it asks for *its* device.
 3. `Claim` answers with what the device is and how many register pages and interrupts there are. `Registers(n)` hands over one page, mapped without cache. `Interrupt(n)` hands over a handler, which the driver binds to its notification. A number not found is `Refused`; a device not there is `Absent`, and the supervisor does not start that entry again.
 4. `Config(offset)` reads one word of the function's configuration space. **There is no call to write it.** What has to be written (decoding on, message interrupts set up, bus mastering) the manager does itself. So the list of refused writes in the system spec's §8.6 is not needed in this version.
@@ -68,17 +68,17 @@ A driver that failed too often is given up as any cell is; its device stays deta
 |---|---|---|
 | **edu**, a test device of the emulator | registers, one interrupt, transfers | **first**, in the trial's plan only: every promise of §2 to §5 can be broken on purpose with it |
 | **virtio block** | the same, and queues | **the first real one.** Vaahana has it on PCI, also on the software machine, and the store needs a disk next |
-| serial port | I/O ports. The kernel has no object for them, and writes its own log to the first port | after the kernel thread has given a port object. The way out for the log's lines |
+| serial port | I/O ports: `IoPorts`, on `main` since 2026-12-30 (kernel spec §7.4), narrowed to the port's eight by its badge | after the disk, or before it if somebody has to see the log's lines. Not a PCI device, so no claim: the plan's entry names the ports. A test kernel keeps the first port for itself, so the driver takes the second there |
 | keyboard, screen, network | more of the same | later |
 
-The log's note (§1) had a serial port as the first driver. PC serial ports are I/O ports, and nothing outside the kernel can reach those yet, so the disk goes first.
+The log's note (§1) had a serial port as the first driver. The disk goes first because the store waits for it and because it tries what this note is about; a serial port has neither transfers nor a group.
 
 ## 7. What is asked of the kernel
 
 1. Nothing that steps 1 to 4 wait for.
-2. For the serial driver: an object for a range of I/O ports, and that the kernel lets go of the port it logs to, or a second port.
+2. For the serial driver: an object for a range of I/O ports. **Given** (§6). The root task holds the one for all ports, and puts it in no box: only a narrowed copy leaves it.
 3. A test with a planted fault, that a message does not pass where a table is missing: there is one (`--smoke-open`, C-H5-21, hardware layer's spec §5e), in every run of `scripts/columen-smoke.sh`. It is for AMD's unit only; for Intel's there is nothing yet.
-4. For faults and storms: the IOMMU's log is readable in test kernels only. A notification of the manager's when a group was refused something, and which, would let it end a driver whose device misbehaves. `Ack` already tells a driver of its own storm.
+4. For faults and storms: **built, on the kernel's branch** and not on `main` before a run on a processor. `IssueHandler` with the index `cap::REFUSED` for a group's Device gives a handler that is signalled when the IOMMU refused the group something; `refusals()` says how many since the last question, and the last one's function, direction and address. The manager holds it, not the driver, and ends a driver whose device goes on doing that. What an old driver's device still does is told of under the next one, so the manager asks once after the reset and before the attach, and counts from there.
 
 ## 8. How it is checked
 
@@ -89,7 +89,11 @@ The log's note (§1) had a serial port as the first driver. PC serial ports are 
 ## 9. Steps
 
 1. The box in the root task with the call that gives it, the manager with enumeration, `Claim` and `Config`.
-2. `Registers`, `Leave` and the reset; the edu driver without interrupts.
+2. `Registers`, `Leave` and the reset; the edu driver without interrupts. From the review of step 1:
+   - An entry of the plan may name a **place on the bus** for a device that is always at the same one, and the disk does. Vendor, device and position alone are the device's own claim: one with the disk's numbers and an earlier place would get the disk's driver (C-DM-2).
+   - At every start the manager turns bus mastering off and resets each function, before any group has a domain. With a planted fault for it.
+   - Every page that the MSI-X table or its waiting bits touch is withheld, both sized by the number of interrupts (up to 32 KiB, and 8 bytes for each 64). One that ends outside its range makes the function's interrupts unusable.
+   - A capability is only written if all of it lies below 0x100, and what was read of a function at boot is read and checked again before each write.
 3. `Interrupt`.
 4. Transfers, with the memory manager's part.
 5. virtio block, with a note of its own.
@@ -105,3 +109,27 @@ Read at 77ff6a8e3. What came of it is in the text above:
 - A device without a reset goes to one entry of the plan only (§5). Limits for the enumeration, and more planted faults (§2, §8).
 
 The root task's call and the loader's answer about a file's hash are new for both, and belong to step 1.
+
+## 11. Step 1 as built (2026-12-30)
+
+`columen/cells/devices` is the manager, `root/src/devices.rs` the box, `supervisor/src/devices.rs` what the supervisor says to both. The manager is in the trial's plan only; the system's plan gets it with the disk driver, since before that nobody would ask it.
+
+**The box** is a CNode of the root task's with 128 slots. Slot 1 has two sealed pages that say what is in the others: the functions with their groups, the pieces of configuration space, the ranges of registers. Then come `IommuControl`, `IrqControl` and at most 96 ranges, each a copy that the root task can revoke. Ranges that belong to no function (`Identity::Platform`) stay outside. The manager's capability to the box only lets it use what is inside: it can put nothing in, take nothing out and revoke nothing. The pages are read strictly: one entry that is none, and nothing of the machine is handed out, since a function left out in silence could be the one that makes its group unfit.
+
+**Giving it.** The loader does not touch the box. It has a call for the root task alone, `OPEN`: named are the asker, the cell, the number of its account (which no two instances share), what is to come, and the hash. The answer is the slot, which the start record names, and a capability to write to the cell's CNode. It is refused unless that very cell has all of that very file and does not run yet. The hash is the one the loader made of the copy that the cell is built from. The root task puts the box in, and deletes that way at once. So the root task is the parent of the copy, as the review asks. The hash is built into the root task; one built without it gives the box to nobody.
+
+**Taking it back.** The capabilities to the box are revoked first, so that nothing new is made, then what hangs below each thing in it. The supervisor asks for it as the first step of the manager's end; the root task does it by itself before it gives the box to the next, and before it starts another supervisor.
+
+**The supervisor** says `EXPECT` to the manager before it begins a driver, and `LEAVE` as the first step of that driver's end, before the loader ends the cell. A driver waits for as long as the manager is on its way, or stopped by somebody who may start it again. If the manager was given up, so is the driver. When the manager stops, each driver is ended with it and started again; that is no failure of theirs. A manager that does not answer within a second is ended, which takes the box back. A device that is not there leaves the entry down, with a reason of its own (`Absent`), and is looked for again when somebody starts it.
+
+**Found on the way: a call to a cell that waits for its own answer.** The supervisor used to give an answer together with its next receive, and did a step in between. With the manager there, that step can be a call to the very cell whose `READY` it had just heard. That one waited for its answer, and the supervisor for that one's, until the second was over. Now each answer is given before the next step. In the first two boots this happened once each.
+
+**What the manager maps.** A frame for each bus that has a function in it, for reading. They are at `0x7000_0000` and up, in its own address space, which the supervisor has the loader give it (`Given::Space`; refused for a cell with a way to its account, whose space is the memory manager's).
+
+**No processor and no machine by name** (Shankar, 2026-12-30). Cells use `columen_rt::arch::own`, which is the module of the processor they are built for; only that module is to be written for another one. A device is described by an enum whose one form is a function of the PCI, and the message says which form it is, so that devices on no bus can be added without a change to what is there. What the manager has of the machine it has from the kernel's tables, never from the firmware's. How a machine that can't be asked what it has is described, is in [forma.md](forma.md): Atrium's own description, made when the system is built, and no device tree read by a system that runs.
+
+**Checked.** On the host: the manager over made-up machines (a group is one instance's or nobody's; what is not a function is not there), the box over the small kernel with a failure at each of its calls, the supervisor with a played manager that fails, is silent or stops at any time. On a boot, five checks with the test device of the software machine: a driver reads the vendor and device number of its own device; so does its next instance; a device that is not there is said to be absent; when the first driver is stopped for good, the next that wants the device has it; and when the manager stops, its drivers start again with the new one. 41 planted faults, 40 found. The last one (the plan forgets that the box and the space take two slots) changes nothing today: the most that a manager can be given is 13 things, and the smallest CNode has room for 14.
+
+**The review** (2026-12-30): nothing High; the box and taking it back are sound. C-DM-1 (Low) is done: on a machine with more devices than there is room for (256 functions, 96 ranges) nothing but the pages goes into the box. The pages say so, the manager writes an error to the log, and every device is one that is not there. The numbers a device says of itself are a claim (C-DM-2, Medium); that and three more points are in step 2 of §9.
+
+**Not there yet:** a system plan with a manager; a boot check that a cell of another file does not get the box (the host tests have it, with another hash and with none).

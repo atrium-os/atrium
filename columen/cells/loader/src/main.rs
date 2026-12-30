@@ -13,7 +13,7 @@ mod program {
     use columen_loader::calls::READY;
     use columen_loader::{Loader, Own, Row, CELLS, ROOM_FOR_PIECE, SLOTS_EACH};
     use columen_memory::client::Opener;
-    use columen_rt::arch::x86_64::{counter, stop};
+    use columen_rt::arch::own::{counter, stop};
     use columen_rt::cap::{Cap, Kernel};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Message};

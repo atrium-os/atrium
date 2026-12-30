@@ -259,6 +259,10 @@ struct Shared {
     /// sum of the kernel proper for them, and the least of one.
     #[cfg(feature = "test")]
     traps: [[u64; 3]; 7],
+    /// How the calls and the answers of messages were made
+    /// ([`WAYS`]).
+    #[cfg(feature = "test")]
+    ways: [u64; columen_hal::x86_64::WAYS],
     /// How often the state was swept, and how long it took.
     #[cfg(feature = "sweep")]
     sweeps: sweep::Sweeps,
@@ -1484,13 +1488,13 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
 #[inline(never)]
 fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::Fault>, bool) {
     let mut since = local.hw.cpu().time();
-    for _ in 0..columen_hal::x86_64::HANDLER_VECTORS {
+    for _ in 0..=columen_hal::x86_64::HANDLER_VECTORS {
         let Some(vector) = local.hw.in_service() else {
             break;
         };
         // On a machine where no device's interrupt is delivered, one
         // that arrives was asked for by nothing.
-        if vector >= shared.booted.kernel.handler_vectors() {
+        if !call::asked_for(&shared.booted.kernel, vector) {
             return (Ok(()), true);
         }
         // (What a call spent on entries before is not this hold's.)
@@ -1499,10 +1503,8 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
             let _ = local.hw.told();
             local.hw.cpu().time()
         };
-        let arrived = shared
-            .booted
-            .kernel
-            .arrive(local.number, vector, &mut local.hw);
+        let k = &mut shared.booted.kernel;
+        let arrived = call::outside(k, &mut local.hw, local.number, vector);
         #[cfg(feature = "test")]
         let answered = local.hw.cpu().time();
         local.hw.handled();
@@ -1519,7 +1521,7 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
         // What it cost is counted for the core and for the handler.
         let counted = shared.booted.kernel.interrupt_cost(
             local.number,
-            Some(vector),
+            arrived.as_ref().ok().copied().flatten(),
             now.saturating_sub(since),
         );
         since = now;
@@ -1547,6 +1549,24 @@ impl Stop for Halt {
         }
     }
 }
+
+/// The ways [`Shared::ways`] counts: a call and an answer by the
+/// short path, and why the general path was asked instead, in the
+/// order of `columen_core::NotShort`. Most of those that are not its
+/// message, or name no endpoint, are calls of the kernel's own.
+#[cfg(feature = "test")]
+const WAYS: [&str; columen_hal::x86_64::WAYS] = [
+    "a call",
+    "an answer",
+    "no: the core",
+    "no: the message",
+    "no: the name",
+    "no: the other thread",
+    "no: the time",
+    "no: one before it",
+    "no: memory taken back",
+    "no: the kernel's own",
+];
 
 /// The kinds of entry [`Shared::kinds`] counts apart: a trap, the
 /// core's timer, another core's asking and the rest, each by whether
@@ -1698,8 +1718,9 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         ports: kept(&facts),
     };
     // The smoke image that shows a device's interrupt arriving where
-    // nothing holds it back: the third word of every entry, which
-    // says the interrupt table is valid and holds none, is nought.
+    // nothing holds it back: every entry's interrupt table is said
+    // not to be valid (bit 0 of the third word). Its address stays, for
+    // the kernel finds a device's group by it.
     // An emulated unit reads an entry each time; a real one would
     // have to be told.
     #[cfg(feature = "smoke-open")]
@@ -1708,12 +1729,13 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         let mut memory = machine.core.memory();
         for unit in units {
             for entry in 0..0x1_0000u64 {
-                memory.store(unit.table + entry * 32 + 16, 0);
+                let at = unit.table + entry * 32 + 16;
+                memory.store(at, memory.load(at) & !1);
             }
         }
         let _ = writeln!(
             serial,
-            "columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass"
+            "columen: SMOKE: no entry of the device tables has a valid interrupt table: device interrupts pass"
         );
     }
     let Some(hw) = Hw::new(machine.core, &setup) else {
@@ -1780,6 +1802,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 kept_asked: 0,
                 #[cfg(feature = "test")]
                 traps: [[0, 0, u64::MAX]; 7],
+                #[cfg(feature = "test")]
+                ways: [0; columen_hal::x86_64::WAYS],
                 #[cfg(feature = "sweep")]
                 sweeps: sweep::Sweeps::NONE,
             }),
@@ -2208,7 +2232,7 @@ fn user(
     #[cfg(feature = "test")]
     let of_device = matches!(
         entry,
-        Entry::Interrupt(vector) if columen_hal::x86_64::handler_vector(u64::from(vector)).is_some()
+        Entry::Interrupt(vector) if columen_hal::x86_64::outside_vector(u64::from(vector)).is_some()
     );
     let taken = registers::taken(frame, fs, gs);
     let asked_for = |which: columen_abi::x86_64::Register| {
@@ -2453,7 +2477,11 @@ fn user(
     #[cfg(feature = "test")]
     if core::mem::take(&mut local.looks) {
         let mut last = None;
-        let count = local.hw.events(|_, event| last = Some(event));
+        let count = local
+            .hw
+            .events(columen_hal::iommu::MOST_EVENTS, |_, event| {
+                last = Some(event)
+            });
         if local.hw.broken().is_some() {
             return Err("an iommu's log says a fault of the iommu's own");
         }
@@ -2498,6 +2526,10 @@ fn user(
                 u32::try_from(local.facts.processors).unwrap_or(u32::MAX),
             );
         }
+    }
+    #[cfg(feature = "test")]
+    for (sum, n) in shared.ways.iter_mut().zip(local.hw.ways()) {
+        *sum = sum.wrapping_add(n);
     }
     #[cfg(feature = "test")]
     let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
@@ -2654,7 +2686,10 @@ fn finish(local: &mut Local) -> ! {
         .ok()
         .map(|shared| shared.booted.kernel.went_back());
     #[cfg(feature = "test")]
-    let kinds = local.lock().ok().map(|shared| (shared.kinds, shared.traps));
+    let kinds = local
+        .lock()
+        .ok()
+        .map(|shared| (shared.kinds, shared.traps, shared.ways));
     // What was run past budgets and is owed by nobody, on all cores,
     // and the most of one such run that is owed.
     #[cfg(feature = "test")]
@@ -2686,7 +2721,7 @@ fn finish(local: &mut Local) -> ! {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
             (0..cores).fold(
-                (0u64, 0u64, 0u64, (0u64, 0u64)),
+                (0u64, 0u64, 0u64, ((0u64, 0u32), 0u64)),
                 |(sum, most, far, late), core| {
                     let k = &shared.booted.kernel;
                     (
@@ -2694,7 +2729,7 @@ fn finish(local: &mut Local) -> ! {
                         most.max(k.early_by(core).unwrap_or(u64::MAX)),
                         far.max(k.early_far(core).unwrap_or(u64::MAX)),
                         (
-                            late.0.max(k.late_by(core).unwrap_or(u64::MAX)),
+                            late.0.max((k.late_by(core).unwrap_or(u64::MAX), core)),
                             late.1.max(k.overrun(core).unwrap_or(u64::MAX)),
                         ),
                     )
@@ -2722,7 +2757,15 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
-        let (kinds, traps) = kinds.unwrap_or(([[0; 5]; 8], [[0; 3]; 7]));
+        let (kinds, traps, ways) =
+            kinds.unwrap_or(([[0; 5]; 8], [[0; 3]; 7], [0; columen_hal::x86_64::WAYS]));
+        for (way, n) in WAYS.iter().zip(ways) {
+            serial.text("columen: TEST short path: ");
+            serial.text(way);
+            serial.text(" ");
+            serial.decimal(n);
+            serial.text("\n");
+        }
         for (name, k) in KINDS.iter().zip(kinds) {
             let each = |sum: u64| sum.checked_div(k[0]).unwrap_or(0);
             serial.text("columen: TEST entries: ");
@@ -2889,8 +2932,10 @@ fn finish(local: &mut Local) -> ! {
             // what a core in the kernel, a core with its interrupts
             // off or a hypervisor adds to a deadline.
             serial.text("columen: TEST the latest end of a wait or a budget came ");
-            serial.decimal(late.0);
-            serial.text(" counts after its count\n");
+            serial.decimal(late.0 .0);
+            serial.text(" counts after its count, on core ");
+            serial.decimal(late.0 .1.into());
+            serial.text("\n");
             serial.text("columen: TEST a budget was run past its end by ");
             serial.decimal(late.1);
             serial.text(" counts at most\n");

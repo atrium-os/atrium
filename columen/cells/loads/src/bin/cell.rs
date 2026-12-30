@@ -11,7 +11,7 @@ fn main() {}
 mod program {
     use columen_abi::FOREVER;
     use columen_loads::{calls, run, Kind, Machine, Room, Span, Thread, MOST_NOTES};
-    use columen_rt::arch::x86_64::{counter, stop};
+    use columen_rt::arch::own::{counter, stop};
     use columen_rt::cap::{Cap, Endpoint, Kernel};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Incoming, Message};

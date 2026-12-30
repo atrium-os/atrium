@@ -5,7 +5,7 @@
 //! does not wait here.
 
 use crate::calls;
-use columen_abi::{Rights, SlotAddr, Taking, Transfer};
+use columen_abi::{ObjectType, Rights, SlotAddr, Taking, Transfer};
 use columen_rt::cap::{Cap, Endpoint, Kernel, Sched};
 use columen_rt::ipc::{self, Message};
 use columen_rt::record::Given;
@@ -65,6 +65,11 @@ pub struct AtWork {
 #[derive(Clone, Copy, Debug)]
 pub struct Asker(pub Cap<Endpoint>);
 
+/// No capability is taken.
+fn nothing() -> Result<Taking, No> {
+    Taking::new(0, false, false, 0).ok_or(No::Call(Error::TooLong))
+}
+
 impl Asker {
     fn ask<G: Gate>(
         self,
@@ -72,11 +77,24 @@ impl Asker {
         message: &Message<'_>,
         deadline: u64,
     ) -> Result<[u64; 6], No> {
-        // No answer of the loader's brings a capability.
+        self.ask_for(k, message, (&[], nothing()?), deadline)
+    }
+
+    /// The same, where the answer brings something.
+    fn ask_for<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        message: &Message<'_>,
+        (into, taking): (&[SlotAddr], Taking),
+        deadline: u64,
+    ) -> Result<[u64; 6], No> {
         let buffer = k.buffer.ok_or(No::Call(Error::NoBuffer))?;
-        let nothing = Taking::new(0, false, false, 0).ok_or(No::Call(Error::TooLong))?;
-        buffer.take_into(&[], nothing).map_err(No::Call)?;
-        let answer = ipc::call(k, self.0, message, deadline).map_err(No::Call)?;
+        buffer.take_into(into, taking).map_err(No::Call)?;
+        let answer = ipc::call(k, self.0, message, deadline);
+        // The slots are full now, or another's to use: no later message
+        // is to name them.
+        buffer.take_into(&[], nothing()?).map_err(No::Call)?;
+        let answer = answer.map_err(No::Call)?;
         match answer.label {
             calls::DONE => Ok(answer.first),
             calls::REFUSED => Err(No::Refused),
@@ -182,6 +200,46 @@ impl Asker {
     pub fn memory<G: Gate>(self, k: &Kernel<'_, G>, cell: u64, deadline: u64) -> Result<(), No> {
         let words = [cell, u64::from(Given::Memory.raw()), 0];
         self.plain(k, calls::GIVE, &words, deadline).map(|_| ())
+    }
+
+    /// Its own address space, to map in: for one with no way to its
+    /// account.
+    ///
+    /// # Errors
+    /// The loader's.
+    pub fn space<G: Gate>(self, k: &Kernel<'_, G>, cell: u64, deadline: u64) -> Result<(), No> {
+        let words = [cell, u64::from(Given::Space.raw()), 0];
+        self.plain(k, calls::GIVE, &words, deadline).map(|_| ())
+    }
+
+    /// [`calls::OPEN`], for whoever started the loader: the CNode of a
+    /// cell of `asker`'s, to be written to, comes into the empty slot
+    /// `into`. In which of its slots `what` is to be put.
+    ///
+    /// # Errors
+    /// The loader's; [`No::Refused`] if it is not that cell any more, if
+    /// it runs, or if its file is another.
+    pub fn open<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        (asker, cell, account): (u64, u64, u64),
+        (what, hash): (Given, &[u8; columen_sha256::LENGTH]),
+        into: SlotAddr,
+        deadline: u64,
+    ) -> Result<u32, No> {
+        let mut words = [asker, cell, account, u64::from(what.raw()), 0, 0, 0, 0];
+        for (word, bytes) in words.iter_mut().skip(4).zip(hash.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*bytes);
+        }
+        let message = Message {
+            label: calls::OPEN,
+            words: &words,
+            caps: &[],
+        };
+        let one = Taking::new(1, false, false, 1 << ObjectType::CNode.raw());
+        let one = one.ok_or(No::Call(Error::TooLong))?;
+        let [slot, ..] = self.ask_for(k, &message, (&[into], one), deadline)?;
+        u32::try_from(slot).map_err(|_| No::Answer(calls::DONE))
     }
 
     /// An endpoint or a notification for [`Given::Serves`] or

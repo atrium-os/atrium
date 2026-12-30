@@ -9,7 +9,7 @@ use crate::Root;
 use columen_abi::{Rights, FOREVER};
 use columen_loader::client::{New, PART};
 use columen_memory::client::Account;
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint};
 use columen_rt::log::Line;
 use columen_rt::{Error, Gate};

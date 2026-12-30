@@ -34,6 +34,14 @@ use crate::state::{
 
 /// How many entries a group's table has.
 pub const ENTRIES: u8 = 64;
+/// One index more, which is no entry of the table: "the unit refused
+/// an access of this group" (kernel spec §7.5). A handler for it is one
+/// like any other, but that nothing arrives for it at a core: the
+/// kernel reads the unit's log and makes the signal itself. So it has
+/// no vector, and its core is given as nought.
+pub const REFUSED: u8 = ENTRIES;
+/// The vector of a handler that has none.
+pub const NO_VECTOR: u8 = u8::MAX;
 /// The most entries one handler spans.
 pub const MOST_SPAN: u8 = 32;
 /// How many arrivals a handler counts while one is unacknowledged
@@ -64,6 +72,12 @@ pub struct Irq {
 }
 
 impl Irq {
+    /// Whether it is for the group's refused accesses.
+    #[must_use]
+    pub fn of_refusals(&self) -> bool {
+        self.index == REFUSED
+    }
+
     /// The index after the last.
     fn end(&self) -> u16 {
         u16::from(self.index).saturating_add(u16::from(self.count))
@@ -236,7 +250,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `BadArgument` for a span that is no power of two up to
     /// [`MOST_SPAN`], an index that is no multiple of it, a span
-    /// beyond the table, or a core this state cannot name;
+    /// beyond the table, or a core this state cannot name; for
+    /// [`REFUSED`], any count but one and any core but nought;
     /// `AlreadyBound` if a handler has one of the entries; `NoVector`
     /// if the core has none left; what `Retype` and a copy refuse
     /// with. A refused call changes nothing.
@@ -264,7 +279,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             None,
         )?;
         next.obj_mut(handler)?.irq = Some(irq);
-        if let Some(turn) = next.vector_turn.get_mut(usize::from(core)) {
+        let turn = next.vector_turn.get_mut(usize::from(core));
+        if let Some(turn) = turn.filter(|_| !irq.of_refusals()) {
             *turn = Self::round(irq.vector, 1, next.vectors);
         }
         *self = next;
@@ -291,11 +307,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.written(control, Kind::IrqControl)?;
         let vcap = self.written(device, Kind::Device)?;
         let group = self.group_of(vcap.obj).ok_or(Error::Internal)?;
-        if !count.is_power_of_two()
-            || count > MOST_SPAN
-            || index.checked_rem(count) != Some(0)
-            || u16::from(index).saturating_add(u16::from(count)) > u16::from(ENTRIES)
-        {
+        let refusals = index == REFUSED;
+        let in_table = count.is_power_of_two()
+            && count <= MOST_SPAN
+            && index.checked_rem(count) == Some(0)
+            && u16::from(index).saturating_add(u16::from(count)) <= u16::from(ENTRIES);
+        if !(in_table || refusals && count == 1 && core == 0) {
             return Err(Error::BadArgument);
         }
         let mut irq = Irq {
@@ -311,7 +328,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         {
             return Err(Error::AlreadyBound);
         }
-        irq.vector = self.free_vector(core)?;
+        irq.vector = if refusals {
+            NO_VECTOR
+        } else {
+            self.free_vector(core)?
+        };
         // The handler gets a copy of the device's capability.
         if self.blocked(vcap.obj)? {
             return Err(Error::RevokeInProgress);
@@ -427,6 +448,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             Some(handler) => self.arrive(handler),
             None => Ok(Fired::Refused),
         }
+    }
+
+    /// The kernel read in the unit's log that an access of a device of
+    /// `group` was refused. Nobody hears of it unless a handler is
+    /// bound for that, with a notification, and not switched off.
+    ///
+    /// # Errors
+    /// `Internal` if the state is inconsistent.
+    pub fn refused(&mut self, group: u16) -> Result<Fired, Error> {
+        self.fire(group, REFUSED)
+    }
+
+    /// Whether the unit is to say what it refuses the group: exactly
+    /// while somebody hears it.
+    #[must_use]
+    pub fn listens(&self, group: u16) -> bool {
+        self.handler_for(group, REFUSED).is_some()
     }
 
     /// An interrupt arrives for `handler`, which the machine's entry
