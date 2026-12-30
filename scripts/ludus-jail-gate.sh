@@ -1314,10 +1314,22 @@ POLICY
             sleep 1
             waited=$((waited + 1))
         done
-        sleep 30
-        ps -axo jid,uid,ucomm >"$output/processes-lamplighter.txt"
         at_screen() { LUDUS_GATE_HOLD=${LUDUS_GATE_HOLD:-1} LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host "$1" "$output/run" "$2" >>"$output/keep-lamplighter.txt" 2>&1 || true; }
-        at_screen --keep lamplightertitle
+        # Until the title page is up the window is black, which is a small
+        # picture (23 KB; with a scene in it 50 KB or more). A slow guest
+        # takes a minute to get there.
+        title_up() {
+            tries=0
+            at_screen --keep "$1"
+            while [ "$(stat -f %z "$output/run/screen-$1.png" 2>/dev/null || echo 0)" -lt 40000 ] && [ "$tries" -lt 30 ]; do
+                sleep 5
+                tries=$((tries + 1))
+                at_screen --keep "$1"
+            done
+        }
+        sleep 15
+        title_up lamplightertitle
+        ps -axo jid,uid,ucomm >"$output/processes-lamplighter.txt"
         at_screen --press enter
         sleep 10
         at_screen --keep lamplighter
@@ -1374,7 +1386,8 @@ POLICY
             sleep 1
             waited=$((waited + 1))
         done
-        sleep 30
+        sleep 15
+        title_up lamplighterneartitle
         at_screen --press enter
         sleep 10
         at_screen --keep lamplighterhome
