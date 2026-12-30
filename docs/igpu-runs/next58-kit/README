@@ -1,7 +1,7 @@
 next58 (2026-12-31): the full test of rdna2-vgq (mod-vgq.ko), next44's 56 checks and next45's 14 with their controls, plus idlejob, slots, and everything again that matters with GFXOFF on.
 It may freeze the host: crash recording on (capture.sh), someone at the machine, both locks. Order: what cannot freeze it first.
 0 quick (GFXOFF off, ~4 min): the KIQ maps all 12 places; jobs after idle gaps, and the control. 1 full (~27): next44 without its GFXOFF runs, 55 checks.
-2 follow (~10): next45 without its GFXOFF runs, and the cost of a handover against main's, 13 checks. 3 lost (~1): a wake's ping lost on purpose must give the device up.
+2 follow (~10): next45 without its GFXOFF runs, and the cost of a handover against main's, 14 checks. 3 lost (~1): a wake's ping lost on purpose must give the device up.
 4 on (~20): GFXOFF on: first jobs after a wake, turns, hangs, kills, resets, a KIQ silent inside a hold (it must recover), killbusy, stopmany, and a soak of 25 x 10 wakes. 14 checks.
 Not kept from next45: main's module with GFXOFF on, the setup that froze the host. Its count became "none may fail".
 Start: box run --who atrium-igpu -q alone --gpu --mem 14 --time 130m -- env LIMIT=7500 bash run.sh. Expected about 75 minutes, 125 at most.

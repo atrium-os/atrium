@@ -12,7 +12,7 @@
 #  - gdsblock: with inject 0x2000 a failed zeroing must stop the second owner; with the ranges closed it must not. Both GPU resets
 #    and up to 3 failed cleans are expected in the first. gdsreg: the closed ranges must hold against a client's own packets.
 #  - drg: a first GDS read that fails is REPORTED (known since next42), with the driver's lines. The draws after it must be exact.
-. /root/lib.sh; GATE_N=13
+. /root/lib.sh; GATE_N=14
 for r in 1 2 3; do
   T=1
   TT=1; cl gin$r 8 turninno $F; TT=0; cl gas$r 0 turnasked $F; cl glo$r 8 turnlost $F; cl gsh$r 0 turnshare $F; cl gco$r 0 turncomporder $F
@@ -53,7 +53,13 @@ A=$(med tt "$TW") B=$(med ttm "$TW") C=$(med ht "$HW") E=$(med htm "$HW")
 for a in ttm tt htm ht; do for r in 1 2 3; do grep -a -E '^RESULT: (turntime two|handtime)' /root/out/$a$r.txt | sed "s/^RESULT:/REPORT handover, $a run $r:/"; done; done
 echo "REPORT handover, middle of 3: turns on $A us a job, main $B; turns off $C us an owner, main $E"
 ck "a handover with turns on costs no more than on main (middle of 3 runs, 15 % for the spread: 91 to 98 us on next44)" '[ "$A" != none ] && [ "$B" != none ] && awk "BEGIN{exit !($A <= 1.15 * $B)}"'
-# Reported against main, with no limit of its own: this is where the KIQ's map and unmap are paid.
+# Turns off is where the KIQ's map and unmap are paid. The reviewer's limits, named before the run: the middle run's median at most main's
+# plus 10 ms (over it is a COST, recorded, not a fault: main is then decided apart), and no single change of 100 ms or more (a fault).
+LW='^RESULT: handtime: .* us median, \([0-9]*\) longest$'
+slow() { cat /root/out/$1[123].txt | sed -n "s/$LW/\\1/p" | sort -n | tail -1; }
+echo "REPORT handover, middle with turns off: $C us against main's $E us, $(awk "BEGIN{print ($C + 0 <= $E + 10000) ? \"within\" : \"COST: OVER\"}") main's plus 10 ms; slowest single change $(slow ht) us, main's $(slow htm) us"
+sl_() { x=$(slow ht); [ -n "$x" ] && [ "$x" -lt 100000 ]; }
+ck "turns off: no single change of owner took 100 ms or more" sl_
 ck "with turns off both ran, 3 of 3 each" 'all3 p1 ht handtime && all3 p1 htm handtime && [ "$C" != none ] && [ "$E" != none ]'
 after() { for f in /root/out/*[123].txt; do n=$(basename $f .txt); case $n in *m[123]) [ "$(v $n gpu_dead)" = 0 ] || { echo "$n: gpu_dead"; return 1; }; continue;; esac; m=$(v $n me_cntl); s=$(v $n switches)
   # gin writes B's job in A's turn on purpose: there the overlap must be counted.
