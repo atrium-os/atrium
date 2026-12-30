@@ -305,7 +305,12 @@ gfx_allow(void *arg, int pending __unused)
 	uint32_t resp;
 
 	sx_xlock(&sc->gfx_sx);
-	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off) {
+	/*
+	 * Not with a reset owed: the wake for it would ask a KIQ that may be what
+	 * hangs. The recovery's own put allows it again.
+	 */
+	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
+	    !rdna2_reset_owed(sc)) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
 		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)
@@ -319,9 +324,9 @@ gfx_allow(void *arg, int pending __unused)
 /*
  * The SMU's OK can come before GFX is up. So the CP is asked, through memory and
  * a doorbell, with GC registers still refused. No answer: GFX is taken as lost,
- * and no GC register is touched again, detach included (rdna2_gfxoff_forbid);
- * a KIQ that was wedged before GFXOFF ends here too, not in a GPU reset.
- * gfx_sx held.
+ * and no GC register is touched again, detach included (rdna2_gfxoff_forbid).
+ * A KIQ that goes silent later, under a hold, is a GPU hang with GFX up: that
+ * is a GPU reset (hq_mark_bad). gfx_sx held.
  */
 static void
 gfx_ping(struct rdna2_softc *sc)
@@ -380,23 +385,6 @@ rdna2_gfx_put(struct rdna2_softc *sc)
 		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task,
 		    MAX(1, GFX_ALLOW_DELAY_MS * hz / 1000));
 	sx_xunlock(&sc->gfx_sx);
-}
-
-/*
- * The KIQ did not answer while GFX was held. With GFXOFF in use GFX may be down,
- * so it is taken as lost, as after a ping: true, and no GC register is touched
- * again. False without GFXOFF, where a GPU reset is the answer.
- */
-bool
-rdna2_gfx_silent(struct rdna2_softc *sc, const char *at)
-{
-	if (!sc->gfxoff_on)
-		return (false);
-	sc->gfx_off = sc->gfx_lost = true;
-	device_printf(sc->dev, "gfxoff: KIQ SILENT at %s: GFX is taken as lost\n",
-	    at);
-	gfx_give_up(sc);
-	return (true);
 }
 
 /* May GC registers be touched now? For reads that must not wake GFX. */

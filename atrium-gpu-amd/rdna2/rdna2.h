@@ -361,6 +361,7 @@ struct rdna2_softc {
 	u_int			hq_maps, hq_map_us;	/* by the KIQ; slowest */
 	u_int			hq_unmaps, hq_unmap_us;
 	bool			kiq_res;	/* the KIQ took SET_RESOURCES */
+	bool			kiq_mute;	/* TURN_TEST_KIQ: its doorbell skipped */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
@@ -620,7 +621,7 @@ int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
-bool	rdna2_gfx_silent(struct rdna2_softc *sc, const char *at);
+bool	rdna2_reset_owed(struct rdna2_softc *sc);
 bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);
 int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
 uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
@@ -834,6 +835,7 @@ void	rdna2_clean_turn_free(struct rdna2_softc *sc);
 #define RDNA2_TURN_TEST_GDS_ONCE 0x2000	/* the first time only */
 #define RDNA2_TURN_TEST_CE_HALT	0x4000	/* the constant engine stays halted */
 #define RDNA2_TURN_TEST_CE_IB	0x8000	/* clients' graphics IBs go to it */
+#define RDNA2_TURN_TEST_KIQ	0x10000	/* one app's unmap: the KIQ is silent */
 int	rdna2_ce_prepare(struct rdna2_softc *sc);
 u_int	rdna2_ce_put(struct rdna2_softc *sc, uint32_t *p);
 int	rdna2_switch_prepare(struct rdna2_softc *sc);

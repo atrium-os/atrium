@@ -1101,7 +1101,8 @@ hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q, bool ping)
 	if (sc->db_on) {
 		wmb();
 		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0 &&
-		    !(ping && (sc->inject & RDNA2_INJECT_PING_LOST) != 0))
+		    !(ping && (sc->inject & RDNA2_INJECT_PING_LOST) != 0) &&
+		    !(q->kiq && sc->kiq_mute))
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
 	} else if (q->gfx) {
@@ -1255,20 +1256,22 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 		q->owes = false;
 	}
 	rdna2_mec_enable(sc);
-	for (i = 0; i < nitems(sc->hq_live); i++) {
-		if ((q = sc->hq_live[i]) == NULL)
+	/* The KIQ first: it maps the others. */
+	for (i = 0; i <= nitems(sc->hq_live); i++) {
+		q = i == 0 ? sc->kiq : sc->hq_live[i - 1];
+		if (q == NULL || !q->live || (i != 0 && q == sc->kiq))
 			continue;
 		if (q->ring != NULL) {
 			/* The ring's slot comes first: it took, or did not. */
 			if (!q->ring->live) {
-				sc->hq_live[i] = NULL;
+				sc->hq_live[q->slot] = NULL;
 				q->live = false;
 			}
 			continue;
 		}
 		if (hq_program(sc, q) != 0) {
 			hq_mark_bad(sc, q, "would not take after the GPU reset", false);
-			sc->hq_live[i] = NULL;
+			sc->hq_live[q->slot] = NULL;
 			q->live = false;
 			err = EIO;
 		}
@@ -1621,7 +1624,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 		device_printf(sc->dev, "hq: pipe %u queue %u: UNMAP_QUEUES "
 		    "failed (%d)%s\n", q->pipe, q->queue, unmap,
 		    unmap == EBUSY ? "; stopped by registers" : "");
-		/* A silent KIQ: GFX may not be up, so no register is touched. */
+		/* A silent KIQ may still unmap it later: only a reset settles it. */
 		if (unmap != EBUSY) {
 			if (!sc->gpu_dead) {
 				hq_mark_bad(sc, q, "was not unmapped", false);
@@ -2058,7 +2061,7 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 		return (ENXIO);
 	err = kiq_set_resources(sc);
 	if (err != 0) {
-		if (err == ETIMEDOUT && !rdna2_gfx_silent(sc, "SET_RESOURCES"))
+		if (err == ETIMEDOUT)
 			hq_mark_bad(sc, q, "the KIQ did not take its resources",
 			    false);
 		return (err);
@@ -2072,7 +2075,7 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 	p[6] = (uint32_t)(wptr >> 32);
 	err = kiq_send(sc, p, nitems(p));
 	if (err != 0) {
-		if (err == ETIMEDOUT && !rdna2_gfx_silent(sc, "a map"))
+		if (err == ETIMEDOUT)
 			hq_mark_bad(sc, q, "the KIQ did not map it", false);
 		return (err);
 	}
@@ -2095,7 +2098,7 @@ hq_map(struct rdna2_softc *sc, struct rdna2_hq *q)
 
 /*
  * PREEMPT_QUEUES (action 0) for an idle compute queue. EBUSY: the KIQ answered
- * but the HQD stays active. Any other error: no register may be trusted.
+ * but the HQD stays active. Any other error: a GPU reset is owed.
  * hq_mtx held.
  */
 static int
@@ -2109,10 +2112,16 @@ hq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q)
 	p[1] = 1u << 29;
 	p[2] = (uint32_t)q->db << 2;
 	p[3] = p[4] = p[5] = 0;
+	if (q->blame != 0 && (sc->turn_test & RDNA2_TURN_TEST_KIQ) != 0) {
+		sc->turn_test &= ~RDNA2_TURN_TEST_KIQ;
+		sc->kiq_mute = true;
+		device_printf(sc->dev, "hq: turns_test: the KIQ is silent for "
+		    "this unmap\n");
+	}
 	err = kiq_send(sc, p, nitems(p));
+	sc->kiq_mute = false;
 	if (err != 0) {
-		/* With GFXOFF in use GFX may be off: no register is read. */
-		if (err == ETIMEDOUT && !rdna2_gfx_silent(sc, "an unmap")) {
+		if (err == ETIMEDOUT) {
 			uint32_t act, deq, st;
 
 			grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);

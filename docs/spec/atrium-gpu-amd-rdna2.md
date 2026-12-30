@@ -1067,10 +1067,11 @@ below about 0.4 %):
 - queues are mapped by the KIQ from a filled MQD (5b);
 - after each wake `gfx_ping` asks the KIQ for a fence, through memory and a
   doorbell, before any GC register is touched (the slowest took 1.0 ms). With no
-  answer in 100 ms, or if the KIQ is silent later while GFXOFF is in use, GFX is
-  taken as lost: no GC register is touched again until the host is power cycled,
-  and a KIQ that was wedged before ends there too, not in a GPU reset. Inject
-  0x80000000 loses the ping. sysctls `pings`, `ping_max_us`.
+  answer in 100 ms GFX is taken as lost: no GC register is touched again until the
+  host is power cycled. Inject 0x80000000 loses the ping. sysctls `pings`,
+  `ping_max_us`. A KIQ that goes silent later, under a hold, is a GPU hang with GFX
+  up, so a GPU reset (`turns_test` 0x10000 makes it silent for one app's unmap), and
+  GFXOFF is not allowed while a reset is owed, or its wake would ask that KIQ.
 
 Which of the two keeps the freeze away was not separated. **Leave GFXOFF off until
 this code itself has had its full run**: here it is compiled, not run.

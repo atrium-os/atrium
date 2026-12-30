@@ -290,6 +290,14 @@ rdna2_charge_copy(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
 	mtx_unlock(&sc->hq_mtx);
 }
 
+/* Is a GPU reset coming? Nothing is consumed, unlike rdna2_recover_needed. */
+bool
+rdna2_reset_owed(struct rdna2_softc *sc)
+{
+	return (sc->recover_req != 0 || sc->hub_wedged || sc->sdma_wedged ||
+	    sc->hq_bad != 0 || sc->gq_bad || sc->recovering);
+}
+
 /* Is a reset owed? *why names the cause. */
 bool
 rdna2_recover_needed(struct rdna2_softc *sc, const char **why)
