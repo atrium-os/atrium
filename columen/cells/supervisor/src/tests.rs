@@ -274,14 +274,18 @@ impl Gate for World {
         };
         if r.trap == Trap::Recv.raw() {
             let reply = there(r.second).unwrap().object;
+            // Somebody speaks at the last moment, just when something else
+            // is due.
+            let now = self.now.get();
+            let last = r.timeout.min(now + 100 * MILLI);
             let Some((who, badge)) = self.says.take() else {
-                let now = self.now.get();
-                self.now.set(now.max(r.timeout.min(now + MILLI)));
+                self.now.set(now.max(last.min(now + MILLI)));
                 r.trap = u64::from(Status::TimedOut.raw());
                 return;
             };
             let before = self.held.borrow_mut().insert(reply, who);
             assert_eq!(before, None, "it cannot receive with that");
+            self.now.set(now.max(last));
             Small::answer(r, None, READY, &[], 0);
             r.capability = badge;
             return;

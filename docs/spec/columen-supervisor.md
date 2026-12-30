@@ -69,7 +69,7 @@ take one client's way to one service back (§5a), which costs it a slot for each
 
 A cell has stopped when its fault comes, when it says that it is done, when it is not ready within 5 s of its start, or when it says anything else (§6). Then:
 
-1. Its instance is marked dead. From here nothing it said counts.
+1. Its instance is marked dead. From here nothing it said counts. If it drove a device, the device manager is told (`LEAVE`) before anything else; if it was the device manager, the root task takes the box back, and every driver ends with it and is started again (columen-devices.md §11).
 2. `End` at the loader until nought is left: its thread, memory and Reply objects go. **A caller whose request was being done is let go** by the end of the Reply object with `PeerGone`; that says that *this instance* is gone and nothing about the name: the call can be made again, and whether the last one was done is not known. (A name that is gone is an `EmptySlot`.) Callers in the queue stay there and are served by the next
    instance, or leave by the deadline that every call to a service has.
    No new instance is given the endpoint before this is done: there is never a second receiver.
@@ -235,3 +235,11 @@ On a boot (§14's cells): one makes the store stop with each call, and has no wa
 - **20 in a second.** The next one is held on a Reply object of its own and done when the second is over; it is one of the things due by time (§6). While one waits, another is refused at once: that is a second thread of the same holder. Refusing costs a receive, so a holder with several threads can still use up the supervisor's time; it could stop every entry as well, so this is no more than the right gives.
 
 51 host tests of the supervisor; its test of anything at any time now also manages. 24 planted faults: 19 found at first, 3 more after checks were added (a stop that hides a failure, a start that keeps what was held against the entry, one Reply object too few); the last two change nothing that can be seen: a start that does not set when it is due (an entry that is down has been due since it went down; the line is gone), and a stop during an end that begins that end anew (every step of an end can be made twice, so it only takes longer). 7 more for what `Start` answers and for stops and starts in the middle: 6 found, the seventh (it names whoever lost any way at all) after a check was added. On a boot: the names and states of the trial's cells, who was cut off, a stop, a start that is served again, and 41 requests without a pause, which take two seconds at least. A boot with a fault planted for each of these five checks fails all five and no other.
+
+## 17. Devices in the plan (2026-12-30)
+
+An entry may drive one device, or manage them all (`Devices`). The plan is refused when it is built if two entries drive the same one, if drivers have nobody who manages or no way there, if two manage, or if the one that does has an account of its own. What the supervisor says to the device manager and to the root task about the box is in columen-devices.md §11.
+
+**Each answer is given before the next step.** Until now the answer to what the supervisor had heard went out with its next receive, and it did a step of its work in between. With the device manager that step may be a call to the very cell that waits for the answer. `serve` now takes turns: one step, one receive, the answer (`ipc::hand_over`).
+
+It calls the device manager on its own time and with a second's patience. One that gives no answer is ended for it, so the supervisor waits for each instance at most once.
