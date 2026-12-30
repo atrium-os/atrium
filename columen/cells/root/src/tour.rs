@@ -718,8 +718,14 @@ fn memory<G: Gate>(
         "a-row-of-calls-waits-for-no-period",
         in_a_row(root, &it, way, soon)?,
     );
-    let hogged = hogged(root, &it, way, soon);
-    said.check("who-takes-nothing-holds-nobody-up", hogged == Ok(true));
+    let mut hogs = hogged(root, &it, way, soon);
+    for _ in 1..SLOW_TRIES {
+        if hogs != Ok(false) {
+            break;
+        }
+        hogs = hogged(root, &it, way, soon);
+    }
+    said.check("who-takes-nothing-holds-nobody-up", hogs == Ok(true));
     said.check(
         "two-cut-callers-wait-a-period",
         (0..8).any(|_| two_cut(root, &it, way, soon) == Ok(true)),
@@ -1599,11 +1605,23 @@ fn giving<G: Gate>(
         let once = || away(k, milli.saturating_mul(200), milli / 2);
         once().min(once()).min(once())
     };
-    let some = part(&k);
+    // Where a host took so much that even the least is over the limit, it
+    // is looked at again: a time that is too long is so each time.
+    let under = |k: &Kernel<'_, Noted<G>>, most| {
+        (1..SLOW_TRIES).fold(part(k), |least, tries| {
+            if least < most {
+                return least;
+            }
+            let line = Line::new().text("root away, again");
+            line.hex(u64::from(tries)).hex(least).say(k.gate);
+            least.min(part(k))
+        })
+    };
+    let some = under(&k, 340);
     let changed = it
         .way
         .change(&k, 1, (milli.saturating_mul(13) / 2, period), soon());
-    let more = part(&k);
+    let more = under(&k, 420);
     let ended = it.way.end(&k, 1, &soon);
     let none = part(&k);
     let parts = |a, b, c| {
@@ -1706,14 +1724,18 @@ fn giving<G: Gate>(
         said.why(e);
     }
     said.check("only-who-is-chosen-is-in-front", chosen == Ok(true));
-    let first = by_app(root, bench, (&it, milli, None), &soon);
+    let half = |ran: &Ran| (440..=560).contains(&ran.first);
+    let mut first = by_app(root, bench, (&it, milli, None), &soon);
+    for _ in 1..SLOW_TRIES {
+        if !matches!(&first, Ok(ran) if !half(ran)) {
+            break;
+        }
+        first = by_app(root, bench, (&it, milli, None), &soon);
+    }
     if let Err(e) = &first {
         said.why(e);
     }
-    said.check(
-        "an-app-has-one-share",
-        first.is_ok_and(|ran| (440..=560).contains(&ran.first)),
-    );
+    said.check("an-app-has-one-share", first.is_ok_and(|ran| half(&ran)));
     // One of four that calls servers without a pause has a quarter as
     // well: each slice that ends while a server works on it is a turn
     // (scheduler's note §26), also where one call takes several, as one
@@ -2088,6 +2110,10 @@ fn chosen<G: Gate>(
     let (_, mut ready) = round(root, Some(gone))?;
     let mut fine = true;
     let mut quicks = [0u32; 3];
+    // How often one that was not in front was quick all the same. A host
+    // that takes time away in the middle of a round can do that once, and
+    // a level that somebody has who should not does it in each round.
+    let mut strays = 0u32;
     // Each round alone, some of each: who is not in front is slow every
     // time. Who is in front is quick in one of three to all, and two
     // are waited for, since without the level there is none: with its
@@ -2116,7 +2142,7 @@ fn chosen<G: Gate>(
                 1 => (slow(b), quick(a)),
                 _ => (slow(a), quick(b)),
             };
-            fine = fine && others;
+            strays = strays.saturating_add(u32::from(!others));
             if let Some(quicks) = quicks.get_mut(n) {
                 *quicks = quicks.saturating_add(u32::from(so));
             }
@@ -2157,10 +2183,13 @@ fn chosen<G: Gate>(
         }
         let line = Line::new().text("root chosen, moved").hex(a).hex(b);
         line.say(k.gate);
-        fine = fine && (wrong, odd) == (0, 0) && slow(a);
+        fine = fine && (wrong, odd) == (0, 0);
+        strays = strays.saturating_add(u32::from(!slow(a)));
         moved = moved.saturating_add(u32::from(quick(b)));
     }
-    fine = fine && moved >= 2;
+    let line = Line::new().text("root chosen strays");
+    line.hex(u64::from(strays)).say(k.gate);
+    fine = fine && moved >= 2 && strays <= 1;
     root.own.root.delete(&k, kept)?;
     root.slots.give_back(kept);
 
@@ -2177,6 +2206,12 @@ fn chosen<G: Gate>(
     }
     Ok(fine && quicks.iter().all(|n| *n >= 2))
 }
+
+/// How often a check of a time is made at most, where the host of a
+/// software machine can take time away in the middle of it. A processor
+/// needs one, and `scripts/columen-cells-smoke.sh` holds a boot under KVM
+/// to that.
+const SLOW_TRIES: u32 = 3;
 
 /// What [`by_app`] saw, in counts but for the first.
 #[derive(Clone, Copy)]

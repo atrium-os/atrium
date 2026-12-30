@@ -109,7 +109,7 @@ knows what to end, also when it did not hear the answer to `Begin`.
   is nought takes back all of it. So a `Step` that was cut short costs the cell: it cannot be gone on
   with, and the asker begins it again. Two threads of one asker do not get in each other's way:
   `End` says `Done` whichever of them ended the cell. For the same reason `End` of a cell that is not there is `Done`.
-- **`Retime` gives a cell that runs another time** in place of what it has, or had: only the loader
+- **`Retime` gives a cell that runs another time** in place of what it has, or had (a first reserve goes beside its time, which whoever gave that ends): only the loader
   holds the cell's thread, and a time that came from a scheduler goes when that is started again
   (columen-scheduler.md §13). It needs nothing from the memory manager, so it ends on the loader's reserve
   if the caller's time is taken in the middle. One thing the loader cannot do: if its capability to the

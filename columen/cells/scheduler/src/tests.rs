@@ -521,7 +521,7 @@ fn the_bounds_follow_the_counter() {
     let b = Bounds::of(3_000_000_000);
     assert_eq!(
         (b.least, b.deadline, b.late),
-        (900_000, 300_000_000, 450_000)
+        (1_140_000, 300_000_000, 570_000)
     );
     assert_eq!((b.shared, b.background), (12_000_000, 6_000_000));
     assert!(b.least <= b.split && b.split < b.shared && b.between < b.look);
@@ -722,22 +722,22 @@ fn a_level_follows_from_the_class_and_the_period() {
     assert_eq!(level(Class::Shared, 5000, 5000), levels::SHARED);
     assert_eq!(level(Class::Background, 2000, 2000), levels::BACKGROUND);
     let mut last = levels::DEADLINE;
-    for period in (450..=100_000).rev() {
-        let level = level(Class::Deadline, 300, period);
+    for period in (570..=100_000).rev() {
+        let level = level(Class::Deadline, 380, period);
         assert!((last..=last + 1).contains(&level), "{period}: {level}");
         last = level;
     }
-    assert!(last <= levels::HIGHEST && last > 40);
+    assert!((40..=levels::HIGHEST).contains(&last));
     const {
         assert!(levels::BACKGROUND < levels::SHARED && levels::SHARED < levels::SERVERS);
         assert!(levels::SERVERS < levels::ROOT && levels::ROOT < levels::DEADLINE);
     }
     // Its period is shorter than what was asked for by what a release
     // can be late.
-    let load = bounds.load(Class::Deadline, (micros(300), micros(1000)));
-    assert_eq!(load.unwrap().period, micros(850));
+    let load = bounds.load(Class::Deadline, (micros(380), micros(1000)));
+    assert_eq!(load.unwrap().period, micros(810));
     assert_eq!(
-        bounds.load(Class::Deadline, (micros(851), micros(1000))),
+        bounds.load(Class::Deadline, (micros(811), micros(1000))),
         None
     );
 }
