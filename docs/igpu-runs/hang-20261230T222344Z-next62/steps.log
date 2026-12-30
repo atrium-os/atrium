@@ -1,0 +1,124 @@
+22:24:44.149 guest 0: quick: start
+22:25:10.783 iGPU at the start of guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+22:25:11.554 guest 0: reboot into the atrium kernel
+22:25:39.839 guest 0: the run
+REPORT queues by the KIQ, run 1: 29 maps, slowest 4860 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 2: 29 maps, slowest 1476 us; 29 unmaps, slowest 31 us
+REPORT queues by the KIQ, run 3: 29 maps, slowest 5046 us; 29 unmaps, slowest 36 us
+VGQ quick: PASS, 5 of 5 checks ran, 0 failed
+22:27:59.397 guest 0: quick: rc 0
+22:27:59.406 guest 0: its results are on disk (41 files)
+22:28:06.573 down; iGPU driver: vfio-pci
+22:28:06.588 iGPU after guest 0: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+22:28:06.602 host healthy after guest 0
+22:28:06.608 guest 1: full: start
+22:28:33.203 iGPU at the start of guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+22:28:34.285 guest 1: reboot into the atrium kernel
+22:29:00.270 guest 1: the run
+REPORT compute stops, this module, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, this module, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 1: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 2: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+REPORT compute stops, main, run 3: RESULT: stopmany: 100 stops, 0 GPU resets, error 0
+VGQ full (next44): PASS, 55 of 55 checks ran, 0 failed
+22:55:19.343 guest 1: full: rc 0
+22:55:19.355 guest 1: its results are on disk (1215 files)
+22:55:26.536 down; iGPU driver: vfio-pci
+22:55:26.550 iGPU after guest 1: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+22:55:26.560 host healthy after guest 1
+22:55:26.566 guest 2: follow: start
+22:55:53.182 iGPU at the start of guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+22:55:53.991 guest 2: reboot into the atrium kernel
+22:56:20.226 guest 2: the run
+REPORT copies, try 1: counts: RESULT: copyspare: setup 0, child 0; 41 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 2: counts: RESULT: copyspare: setup 0, child 0; 41 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT copies, try 3: counts: RESULT: copyspare: setup 0, child 0; 40 and 44 submissions sent; the culprit's copies 5, B's 85, B's next on that queue 0; gpu_resets +1, reset_charges +1, spared_jobs +4, B's mint 0
+REPORT busy apps killed, this module, run 1: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, this module, run 3: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 1: RESULT: killbusy: 40 kills, 1 GPU resets, error 0
+REPORT busy apps killed, main, run 2: RESULT: killbusy: 40 kills, 0 GPU resets, error 0
+REPORT busy apps killed, main, run 3: RESULT: killbusy: 40 kills, 1 GPU resets, error 0
+REPORT handover, middle of 3: turns on 92.9 us a job, main 90.4; turns off 1351 us an owner, main 1366
+REPORT handover, middle with turns off: 1351 us against main's 1366 us, within main's plus 10 ms; slowest single change 1763 us, main's 1679 us
+VGQ follow (next45): PASS, 14 of 14 checks ran, 0 failed
+23:02:12.825 guest 2: follow: rc 0
+23:02:12.837 guest 2: its results are on disk (273 files)
+23:02:19.963 down; iGPU driver: vfio-pci
+23:02:19.978 iGPU after guest 2: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+23:02:19.992 host healthy after guest 2
+23:02:19.997 guest 3: silent: start
+23:02:46.578 iGPU at the start of guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+23:02:47.348 guest 3: reboot into the atrium kernel
+23:03:15.654 guest 3: the run
+REPORT silent KIQ, ko run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ko run 3: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 1: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 2: RESULT: wakefirst: 0, resets 1, dead 0
+REPORT silent KIQ, ki run 3: RESULT: wakefirst: 0, resets 1, dead 0
+VGQ silent: PASS, 3 of 3 checks ran, 0 failed
+23:04:22.293 guest 3: silent: rc 0
+23:04:22.303 guest 3: its results are on disk (42 files)
+23:04:29.473 down; iGPU driver: vfio-pci
+23:04:29.488 iGPU after guest 3: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+23:04:29.502 host healthy after guest 3
+23:04:29.508 guest 4: arms: start
+23:04:56.117 iGPU at the start of guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+23:04:56.932 guest 4: reboot into the atrium kernel
+23:05:23.174 guest 4: the run
+REPORT probe: NOTHING HELPED
+REPORT probe: NOTHING HELPED
+REPORT probe: NOTHING HELPED
+REPORT arm on: gfxjob ran on in 0 of 3
+REPORT arm on: hangclose ran on in 0 of 3
+REPORT arm on run 1: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm on run 1: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm on run 1: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm on run 2: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm on run 2: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm on run 2: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm on run 3: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm on run 3: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm on run 3: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm sf: gfxjob ran on in 0 of 3
+REPORT arm sf: hangclose ran on in 0 of 3
+REPORT arm sf run 1: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm sf run 1: gfxjob: a new queue on its VM: 2 of 2 ran, then done
+REPORT arm sf run 1: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm sf run 2: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm sf run 2: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm sf run 2: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm sf run 3: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm sf run 3: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm sf run 3: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm un: gfxjob ran on in 0 of 3
+REPORT arm un: hangclose ran on in 0 of 3
+REPORT arm un run 1: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm un run 1: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm un run 1: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm un run 2: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm un run 2: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm un run 2: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm un run 3: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm un run 3: gfxjob: a new queue on its VM: 0 of 2 ran, then Input/output error
+REPORT arm un run 3: gfxjob: a new VM and queue: 0 of 2 ran, then Input/output error
+REPORT arm cx: gfxjob ran on in 3 of 3
+REPORT arm cx: hangclose ran on in 3 of 3
+REPORT arm cx run 1: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm cx run 1: gfxjob: a new queue on its VM: 2 of 2 ran, then done
+REPORT arm cx run 1: gfxjob: a new VM and queue: 2 of 2 ran, then done
+REPORT arm cx run 2: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm cx run 2: gfxjob: a new queue on its VM: 2 of 2 ran, then done
+REPORT arm cx run 2: gfxjob: a new VM and queue: 2 of 2 ran, then done
+REPORT arm cx run 3: gfxjob: a queue kept open: 2 of 2 ran, then done
+REPORT arm cx run 3: gfxjob: a new queue on its VM: 2 of 2 ran, then done
+REPORT arm cx run 3: gfxjob: a new VM and queue: 2 of 2 ran, then done
+VGQ arms: PASS, 4 of 4 checks ran, 0 failed
+23:11:42.390 guest 4: arms: rc 0
+23:11:42.399 guest 4: its results are on disk (168 files)
+23:11:49.569 down; iGPU driver: vfio-pci
+23:11:49.585 iGPU after guest 4: D0 driver vfio-pci; last reset lines: vfio-pci 0000:7c:00.0: resetting;vfio-pci 0000:7c:00.0: reset done;
+23:11:49.601 host healthy after guest 4
+23:11:49.605 finished and the host did not freeze; every part passed
