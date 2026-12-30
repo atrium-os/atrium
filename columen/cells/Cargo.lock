@@ -98,6 +98,7 @@ dependencies = [
  "columen-abi",
  "columen-devices",
  "columen-disk",
+ "columen-files",
  "columen-log",
  "columen-memory",
  "columen-rt",

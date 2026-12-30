@@ -177,12 +177,15 @@ impl Disk for &mut Rubble {
         }
         let at = first as usize * SECTOR;
         let bytes = &self.bytes[at..at + count as usize * SECTOR];
-        self.memory.borrow_mut()[..bytes.len()].copy_from_slice(bytes);
+        let mut memory = self.memory.borrow_mut();
+        let room = memory.len().min(bytes.len());
+        memory[..room].copy_from_slice(&bytes[..room]);
         true
     }
     fn copy(&self, at: usize, into: &mut [u8]) -> bool {
         let mut memory = self.memory.borrow_mut();
         let Some(from) = memory.get(at..at + into.len()) else {
+            into.fill(0xee);
             return false;
         };
         into.copy_from_slice(from);
@@ -328,6 +331,21 @@ fn what_failed_is_not_kept() {
     assert_eq!(blocks.bytes(7, &mut vec![0; 9000]), Err(Wrong::Failed));
     assert_eq!(blocks.block(7).unwrap()[..], bytes[7 * BLOCK..][..BLOCK]);
     assert_eq!(blocks.reads(), 3);
+}
+
+#[test]
+fn a_row_that_was_to_have_another_block_is_nobodys() {
+    let mut disk = Rubble::new(40, BLOCK);
+    let mut held = [Held::NONE; 1];
+    for (room, number, there) in [(BLOCK, 0, true), (100, 1, false), (BLOCK, 0, true)] {
+        // One in which there is no room fails to copy.
+        disk.memory = RefCell::new(vec![0; room.max(SECTOR)]);
+        let wanted = disk.bytes[number * BLOCK..][..BLOCK].to_vec();
+        let mut blocks = Blocks::new(&mut disk, &mut held);
+        blocks.begins(MUCH);
+        let has = blocks.block(number as u64).map(|is| is[..] == wanted);
+        assert_eq!(has.ok(), there.then_some(true));
+    }
 }
 
 // The service.

@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut files = file("LOG", "COLUMEN_CELL_LOG", machine)?;
     if env::var_os("CARGO_FEATURE_TRIAL").is_some() {
         files += &file("TRIAL", "COLUMEN_CELL_TRIAL", machine)?;
+        files += &file("STORE", "COLUMEN_CELL_STORE", machine)?;
         files += &file("DISK", "COLUMEN_CELL_DISK", machine)?;
         files += &file("DEVICES", "COLUMEN_CELL_DEVICES", machine)?;
     }

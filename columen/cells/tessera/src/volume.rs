@@ -180,8 +180,6 @@ impl<'m, D: Disk> Tessera<'m, D> {
             (1, OTHER_HASH) => true,
             _ => return Err(bad),
         };
-        // Nought would mean that nobody knows how long the disk is.
-        let sectors = Some(sectors).filter(|n| *n != 0).ok_or(bad)?;
         superblock_layout(bytes, sectors).map_err(|_| bad)?;
         let roots = Roots {
             packs: word(superblock_at::PACKS)?,

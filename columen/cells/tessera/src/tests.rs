@@ -1167,6 +1167,48 @@ fn directories_that_no_writer_makes() {
             odd,
             [Err(odd), Err(odd)],
         ),
+        // One of the lower ones has bytes that would do, and is a file.
+        (
+            manifest(
+                8,
+                1,
+                &under(0, plan.blob(&manifest(1, 0, &entry(one, low)))),
+            ),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+        // One that lies at the hash of another.
+        (
+            node(true, 1, &[hashed(hash(low), one, b"another")]),
+            n(&[b"another"]),
+            None,
+            [Ok(None), Ok(None)],
+        ),
+        // A flat one in a tree.
+        (
+            inner(&[(u64::MAX, plan.blob(&flat(&[entry(one, low)])))]),
+            n(&[]),
+            odd,
+            [Err(odd), Err(odd)],
+        ),
+        // What is before the first bucket is in it.
+        (
+            manifest(8, 1, &under(u64::MAX, plan.blob(&flat(&[entry(one, low)])))),
+            n(&[low]),
+            None,
+            [Ok(a_leaf), Ok(None)],
+        ),
+        // A node says that it goes on to where the one above it does not.
+        (
+            inner(&[
+                (hash(low), plan.blob(&inner(&[(u64::MAX, low_leaf)]))),
+                (u64::MAX, high_leaf),
+            ]),
+            n(&[low, high]),
+            None,
+            [Ok(a_leaf), Ok(a_leaf)],
+        ),
         // Trees of names. Backwards in a leaf:
         (
             leaf(&[high, low]),
@@ -1545,6 +1587,20 @@ fn the_newer_superblock_that_is_whole_counts() {
 }
 
 #[test]
+fn an_inode_says_which_it_is() {
+    let mut plan = Plan::new();
+    let inode = plan.file(0o644, "inline 0 0", b"it");
+    let mut made = Made::new(&mut plan, &[inode], 1);
+    let number = made.block(|b| b.starts_with(b"TBTR") && b[7] == 0 && b[8] == 2);
+    made.change(number, |block| block[64 + 148 + 4] ^= 1);
+    let (mut store, disk) = made.open();
+    let (all, wrong) = look(&mut store, &disk, 9);
+    assert_eq!((all.len(), wrong.len()), (1, 1));
+    let wrong = wrong.into_values().next().unwrap();
+    assert_eq!(what(Err::<(), _>(wrong)), Some("an inode"));
+}
+
+#[test]
 fn a_call_costs_what_it_may_and_no_more() {
     let mut plan = Plan::new();
     let bytes = Random(4).bytes(700_000);
@@ -1586,4 +1642,20 @@ fn a_call_costs_what_it_may_and_no_more() {
         }
     }
     panic!("it was never enough");
+}
+
+#[test]
+fn what_is_on_the_way_to_a_file_is_read_once() {
+    let mut plan = Plan::new();
+    let bytes = Random(8).bytes(200 * 512);
+    // Two lists of a hundred chunks, each too long for the table of blocks.
+    let file = plan.file(0o644, "tree 512 100", &bytes);
+    let mut made = Made::new(&mut plan, &[file], 1);
+    let (mut store, disk) = made.open();
+    let node = find(&mut store, &disk, file);
+    let before = disk.reads.get();
+    assert!(whole(&mut store, &disk, &node).unwrap() == bytes);
+    // The content is in 25 blocks or 26.
+    let reads = disk.reads.get() - before;
+    assert!(reads < 50, "{reads}");
 }
