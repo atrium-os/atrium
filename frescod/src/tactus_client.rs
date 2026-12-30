@@ -812,15 +812,16 @@ mod tests {
     #[test]
     fn gamepads_follow_focus() {
         let comp = Arc::new(Mutex::new(Compositor::new()));
+        // Numbers of its own: the socket tests drop the grants of clients 1, 2, ...
         let (a, b) = {
             let mut g = comp.lock().unwrap();
-            let a = g.create(1, (100, 100));
-            let b = g.create(2, (100, 100));
+            let a = g.create(201, (100, 100));
+            let b = g.create(202, (100, 100));
             g.set_focus_no_raise(Some(a));
             (u32::from(a), u32::from(b))
         };
-        crate::caps::set(1, crate::caps::Caps::GAMEPAD);
-        crate::caps::set(2, crate::caps::Caps::GAMEPAD);
+        crate::caps::set(201, crate::caps::Caps::GAMEPAD);
+        crate::caps::set(202, crate::caps::Caps::GAMEPAD);
         let (tx, rx) = channel();
         let mut seat = Seat::default();
         let ev = |rx: &std::sync::mpsc::Receiver<DisplayEvent>| -> Vec<(u32, u16, u32, i32)> {
