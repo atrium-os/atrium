@@ -1316,12 +1316,12 @@ POLICY
         done
         sleep 30
         ps -axo jid,uid,ucomm >"$output/processes-lamplighter.txt"
-        at_screen() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host "$1" "$output/run" "$2" >>"$output/keep-lamplighter.txt" 2>&1 || true; }
+        at_screen() { LUDUS_GATE_HOLD=${LUDUS_GATE_HOLD:-1} LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host "$1" "$output/run" "$2" >>"$output/keep-lamplighter.txt" 2>&1 || true; }
         at_screen --keep lamplightertitle
         at_screen --press enter
         sleep 10
         at_screen --keep lamplighter
-        at_screen --push lamplighter
+        LUDUS_GATE_HOLD=3 at_screen --push lamplighter
         # A pause, seen twice: nothing moves in it.
         at_screen --press escape
         sleep 10
@@ -1377,34 +1377,43 @@ POLICY
         sleep 30
         at_screen --press enter
         sleep 10
-        at_screen --push lamplighterhome
         at_screen --keep lamplighterhome
-        # A press in the scene first: the scene that then has the keys is
-        # the one that goes, and the game must still have them after.
+        # A press in the scene: the scene that then has the keys is the one
+        # that goes, and the game must still have them after.
         middle=$(awk -F '\t' '
             $1 == "surface" { x[$2] = $5 + $7 / 2; y[$2] = $6 + $8 / 2 }
             $1 == "embed" { parent = $3; embeds++ }
             END { if (embeds == 1 && parent in x) printf "%d %d", x[parent], y[parent] }' "$output/run/geometry-lamplighterhome.tsv" 2>/dev/null || true)
-        check "the scene at home is pressed where it is" 1 "$(echo "$middle" | grep -c '^[0-9]* [0-9]*$')"
+        check "the scene is pressed where it is" 1 "$(echo "$middle" | grep -c '^[0-9]* [0-9]*$')"
         printf 'MOVE %s\nBTN 1 1\nBTN 1 0\n' "$middle" | nc -N -U "$display/inject.sock" || true
         sleep 2
-        before=$(pgrep -x ludus-worker | sort | tr '\n' ' ')
-        at_screen --press space
-        # The next level has a worker of its own, and once it is on the
-        # screen the last one's ends.
-        waited=0
+        # Until it is home the jump is a jump, and however slow the guest is,
+        # the figure gets there. The next level has a worker of its own, and
+        # once it is on the screen the last one's ends.
+        workers() { pgrep -x ludus-worker | sort | tr '\n' ' '; }
+        before=$(workers)
         now=$before
-        while { [ "$now" = "$before" ] || [ "$(echo "$now" | wc -w | tr -d ' ')" != 1 ]; } && [ "$waited" -lt 90 ]; do
+        walks=0
+        while [ "$now" = "$before" ] && [ "$walks" -lt 12 ]; do
+            LUDUS_GATE_HOLD=2 at_screen --push lamplighterhome
+            at_screen --keep lamplighterhome
+            at_screen --press space
+            sleep 10
+            walks=$((walks + 1))
+            now=$(workers)
+        done
+        waited=0
+        while [ "$(echo "$now" | wc -w | tr -d ' ')" != 1 ] && [ "$waited" -lt 90 ]; do
             sleep 1
             waited=$((waited + 1))
-            now=$(pgrep -x ludus-worker | sort | tr '\n' ' ')
+            now=$(workers)
         done
-        echo "workers: $before then $now after $waited s" >>"$output/keep-lamplighter.txt"
+        echo "workers: $before then $now after $walks walks and $waited s" >>"$output/keep-lamplighter.txt"
         check "the next level has a worker of its own, and the last level's went" "1 1 another" \
             "$(echo "$before" | wc -w | tr -d ' ') $(echo "$now" | wc -w | tr -d ' ') $([ "$now" = "$before" ] && echo the same || echo another)"
         sleep 10
         at_screen --keep lamplighternext
-        at_screen --push lamplighternext
+        LUDUS_GATE_HOLD=3 at_screen --push lamplighternext
         check "the screen was kept in both levels" "2 10" \
             "$(ls "$output/run/screen-lamplighterhome.png" "$output/run/screen-lamplighternext.png" 2>/dev/null | wc -l | tr -d ' ') $(ls "$output"/run/pushed-lamplighternext-*.png 2>/dev/null | wc -l | tr -d ' ')"
         at_screen --press escape

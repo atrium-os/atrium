@@ -293,18 +293,22 @@ def menu():
     # PAGE in ludus/src/play.rs: the line that is chosen.
     chosen = (43, 61, 84)
     left = [(x, y) for x, y in inside if x < x0 + w * 0.38]
-    def coat(screen):
-        there = [(x, y) for x, y in inside for r, g, b in (screen[y][x],) if r > 60 and r > 1.7 * g and r > 1.7 * b]
-        return len(there), [sum(at) / max(len(there), 1) for at in zip(*there)]
     def light(screen):
         return sum(sum(screen[y][x]) for x, y in left) / (3 * max(len(left), 1))
-    count, middle = coat(playing)
+    # What the page only dims: the scene there is the played one, darker.
+    right = [(x, y) for x, y in inside if x > x0 + w * 0.75]
+    def grey(screen):
+        return [sum(screen[y][x]) for x, y in right]
+    def alike(one, other):
+        ma, mb = sum(one) / len(one), sum(other) / len(other)
+        va, vb = sum((a - ma) ** 2 for a in one), sum((b - mb) ** 2 for b in other)
+        return sum((a - ma) * (b - mb) for a, b in zip(one, other)) / max((va * vb) ** 0.5, 1)
     bright = light(playing)
     for name, screen in (("title", title), ("pause", pause), ("play", playing)):
         line = sum(near(screen[y][x], chosen) for x, y in inside)
         words = sum(min(screen[y][x]) > 200 for x, y in left)
-        seen, at = coat(screen)
-        print(f"{name}: chosen line {line} pixels, words {words}, left side {light(screen):.0f} bright, coat {seen} at {[round(v) for v in at]}")
+        seen, same = len({screen[y][x] for x, y in right}), alike(grey(screen), grey(playing))
+        print(f"{name}: chosen line {line} pixels, words {words}, left side {light(screen):.0f} bright, right of it {seen} colours, {same:.2f} like the play")
         if name == "play":
             if line > 500:
                 return "the page is still there while the game is played"
@@ -312,7 +316,7 @@ def menu():
             return f"the {name} page is not on the screen"
         elif seen < 60:
             return f"the scene is not under the {name} page"
-        elif name == "title" and max(abs(a - b) for a, b in zip(at, middle)) > 12:
+        elif name == "title" and same < 0.9:
             return "the scene under the title page is not where it is played"
     moved = sum(pause[y][x] != still[y][x] for x, y in inside)
     print(f"{moved} pixels changed in the pause")
