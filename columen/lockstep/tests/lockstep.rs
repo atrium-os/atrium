@@ -4895,7 +4895,7 @@ impl columen_kernel::call::Enters for Heard {
 }
 
 /// How many forms of the short path the walks count.
-const SHORT_FORMS: usize = 16;
+const SHORT_FORMS: usize = 19;
 
 /// How the traps that are a `Call` or a `ReplyRecv` went in this
 /// thread's walks: made on the short path, by the forms it has; or
@@ -4968,7 +4968,19 @@ fn both_paths(kernel: &K, core: u32, registers: columen_hal::registers::Register
                 1 => form.contains("lends: true"),
                 _ => form.contains("lends: true") || form.contains("lent: true"),
             };
+            // What it means for the other cores.
+            let beside = |k: &K, c: u32| (k.wants(c).unwrap(), k.ready_head(c).unwrap());
+            let keeps =
+                (0..CORES as u32).any(|c| c != core && beside(kernel, c) != beside(&one, c));
+            let tells = |t: &Tell| matches!(t, Tell::Cores("retime", _));
+            let elsewhere = form
+                .split("reserve: Some(")
+                .nth(1)
+                .is_some_and(|r| r[..1].parse() != Ok(core));
             let forms: [(&str, bool); SHORT_FORMS] = [
+                ("a reserve on another core", elsewhere),
+                ("another core keeps another deadline", keeps),
+                ("another core told", told.all.iter().any(tells)),
                 ("a call", calls),
                 ("a call that lends", form.contains("lends: true")),
                 ("a call from above", form.contains("below: true")),
@@ -19895,7 +19907,9 @@ fn usual_calls_made_as_traps_go_alike_on_both_paths() {
     }
     println!("short {seen:?}");
     if std::env::var_os("COLUMEN_WORLD").is_none() {
-        assert_eq!(seen.forms.len(), SHORT_FORMS, "a form is not met");
+        // All but one, which the walk after next is for.
+        assert!(!seen.forms.contains_key("another core told"));
+        assert_eq!(seen.forms.len(), SHORT_FORMS - 1, "a form is not met");
         // The last is a kernel whose own state is wrong.
         let (odd, not) = seen.not.split_last().unwrap();
         assert!(not.iter().all(|n| *n > 0) && *odd == 0, "{seen:?}");
@@ -20452,6 +20466,160 @@ fn a_short_answer_tells_the_core_that_keeps_the_next_deadline() {
     );
     assert_eq!(w.kernel.timer_of(1), Ok(Some(until)));
     assert!(w.cored().hw.retime[1], "core 1 was told");
+}
+
+/// The short path beside the general one where what the two threads
+/// have lies on several cores (review finding C-FW-4): they run on
+/// each core, the server's reserve is on each and moves, and a third
+/// thread waits with a deadline on each. The caller's time moves from
+/// core to core. In half the worlds the server has time of its own
+/// instead of the reserve, on a core of its own. The deadlines are nearer and
+/// further than each other by chance, and a core that is told comes to
+/// it or not. `both_paths` compares every word of the kernel after each
+/// trap, those of all cores, and whom it tells.
+#[test]
+fn the_short_path_goes_alike_with_a_reserve_and_deadlines_on_other_cores() {
+    const WORLDS: u64 = 162;
+    const ROUNDS: u64 = 12;
+    let walks = (0..3u64).map(|part| {
+        std::thread::spawn(move || {
+            BY_TRAPS.set(true);
+            for world in (0..WORLDS).filter(|w| w % 3 == part) {
+                walk_apart(world, ROUNDS);
+            }
+            SHORT_SEEN.with_borrow(Clone::clone)
+        })
+    });
+    let mut forms = std::collections::BTreeMap::<&str, u64>::new();
+    for walk in walks.collect::<Vec<_>>() {
+        for (form, n) in walk.join().unwrap().forms {
+            *forms.entry(form).or_default() += n;
+        }
+    }
+    println!("short, apart: {forms:?}");
+    for form in [
+        "a call",
+        "an answer with a reserve",
+        "the other's deadline ended",
+        "a reserve on another core",
+        "another core keeps another deadline",
+        "another core told",
+    ] {
+        assert!(forms.get(form).is_some_and(|n| *n > WORLDS / 4), "{form}");
+    }
+}
+
+/// One world of the walk above. In 27 that follow each other the pair,
+/// the reserve and the third thread begin on every choice of cores.
+fn walk_apart(world: u64, rounds: u64) {
+    let own = world >= 81;
+    let [mut pair, reserve, third] = [world, world / 3, world / 9].map(|n| (n % 3) as usize);
+    let mut rng = Rng((world + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let (mut w, a, b, c, d) = run_world();
+    trap_page(&mut w, a, d, Some(false));
+    w.cored_mut().traps = true;
+    let bell = (0..8)
+        .find(|i| {
+            w.model
+                .slot_view(slot(b, *i))
+                .is_ok_and(|v| v.cap.is_none())
+        })
+        .expect("an empty slot in the root");
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Notification,
+        bits: 0,
+        dsts: vec![slot(b, bell)],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let configure = |time| Op::Configure(S::sched_control_slot(), time, true);
+    let (server, time) = (slot(a, 0), slot(a, 2));
+    for (time, core) in [(time, pair), (slot(a, 3), pair), (slot(c, 4), third)] {
+        w.cored_mut().on = u8::try_from(core).ok();
+        assert_eq!(w.apply(&configure(time)), Ok(true));
+    }
+    w.cored_mut().on = None;
+    w.keep_queues();
+    let [serves, calls, waits] = [server, slot(a, 1), slot(c, 3)].map(|t| object(&w, t));
+    let on = |w: &mut World, core: usize, t: ObjId| {
+        for _ in 0..9 {
+            match w.cored().joined.running(core) {
+                Some(it) if it == t => return true,
+                Some(_) => _ = w.yield_core(core),
+                None if w.take(core) => {}
+                // It runs elsewhere still, or its registers are there.
+                None => (0..CORES).for_each(|c| {
+                    w.serve_halted(c);
+                    if w.cored().joined.running(c) == Some(t) {
+                        w.yield_core(c);
+                    }
+                }),
+            }
+        }
+        false
+    };
+    // Far enough that none comes to be due, near enough to pass each
+    // other.
+    let until = |w: &World, rng: &mut Rng| match rng.below(4) {
+        0 => u64::MAX,
+        _ => w.model.now() + 1000 + rng.below(500) as u64,
+    };
+    let deadline = until(&w, &mut rng);
+    assert!(on(&mut w, third, waits));
+    by(&mut w, third, Op::WaitUntil(here(bell), deadline));
+    assert!(on(&mut w, pair, serves));
+    let deadline = until(&w, &mut rng);
+    let recv = Op::RecvUntil(here(0), here(1), deadline);
+    assert_eq!(by(&mut w, pair, recv), JoinOutcome::Done);
+    assert!(on(&mut w, pair, calls));
+    // The server's own time becomes its reserve.
+    let reserved = [Op::UnbindSched(time), Op::SetReserve(server, Some(time))];
+    for op in reserved.into_iter().filter(|_| !own) {
+        assert_eq!(by(&mut w, pair, op), JoinOutcome::Done);
+    }
+    let (mut keeps, mut home) = (reserve, pair);
+    for round in 0..rounds {
+        assert!(on(&mut w, pair, calls), "world {world}, round {round}");
+        if round == 0 || rng.chance(20) {
+            w.cored_mut().on = u8::try_from(keeps).ok();
+            assert_eq!(by(&mut w, pair, configure(time)), JoinOutcome::Done);
+            w.cored_mut().on = None;
+            (home, keeps) = (keeps, rng.below(CORES));
+        }
+        // The caller's time is put on another core, which goes on with
+        // it.
+        if rng.chance(25) {
+            let to = rng.below(CORES);
+            w.cored_mut().on = u8::try_from(to).ok();
+            assert_eq!(by(&mut w, pair, configure(slot(a, 3))), JoinOutcome::Done);
+            w.cored_mut().on = None;
+            pair = to;
+            assert!(on(&mut w, pair, calls), "world {world}, round {round}");
+        }
+        // The third thread waits anew.
+        if rng.chance(30) {
+            by(&mut w, pair, Op::Signal(slot(b, bell)));
+            if on(&mut w, third, waits) {
+                let deadline = until(&w, &mut rng);
+                by(&mut w, third, Op::WaitUntil(here(bell), deadline));
+            }
+            assert!(on(&mut w, pair, calls), "world {world}, round {round}");
+        }
+        let deadline = until(&w, &mut rng);
+        by(&mut w, pair, Op::CallUntil(here(0), deadline));
+        w.advance(rng.below(3) as u64);
+        let at = if own { home } else { pair };
+        assert!(on(&mut w, at, serves), "world {world}, round {round}");
+        let deadline = until(&w, &mut rng);
+        by(&mut w, at, Op::ReplyRecv(here(1), here(0), deadline, None));
+        w.advance(rng.below(3) as u64);
+        for core in 0..CORES {
+            if core != pair && rng.chance(50) {
+                w.serve(core);
+            }
+        }
+    }
+    w.settle();
 }
 
 /// The short path keeps for whom a server works as the general one does

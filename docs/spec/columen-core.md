@@ -1683,7 +1683,7 @@ what the general path would have made of the same state.* That is tested as it i
   one that never declined for each of the conditions above.
 - In that comparison the clock moves on at each time it is read, so a path that reads it once more or
   at another moment differs; and what the hardware is told is compared in its order.
-  Sixteen forms are counted apart (lent time, time lent on, a listener, a reserve, a deadline
+  Eighteen forms are counted apart (a reserve on another core, a deadline another core keeps, lent time, time lent on, a listener, a reserve, a deadline
   set and one ended, named slots, a revoke given up, budgets, levels), and each must be met.
   One difference is let through: where another core's timer was late before the entry, and
   that core has been asked already, the general path asks it again at every entry and the short
@@ -1695,6 +1695,19 @@ what the general path would have made of the same state.* That is tested as it i
   `a_short_answer_takes_the_deadlines_of_the_lenders_along`,
   `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with`), and at every short call
   the same registers are tried from an address outside the trap page.
+- **Other cores** (review finding C-FW-4). The long walks never came to a call after which another core has
+  to be told. `the_short_path_goes_alike_with_a_reserve_and_deadlines_on_other_cores` is for that: the pair, the
+  server's reserve or its own time, and a third thread that waits, begin on every choice of three cores;
+  the caller's time, the reserve and the deadlines move. Each trap is compared as above, so in every core's
+  timer, queue and count, and in whom the kernel tells.
+  What the short path does to another core is little, and the steps are functions both paths call:
+  it says on which core the server's deadline is (`timer_stays`), ends the other's deadline wherever that is kept
+  (`timer_end`), brings the lenders' deadlines here (`lenders_follow`) and tells the core that keeps the
+  server's next one (`tell_keeper`, by the same question as the general path's look at all cores). It wakes
+  nobody elsewhere: it asks that the time and the registers of the thread it goes on with are not on another core.
+  Each of the six is taken out of the short path alone, and a test notices: this walk the first,
+  the second, the fourth and the question for the time, `a_short_answer_takes_the_deadlines_of_the_lenders_along` the
+  lenders', `a_receiver_whose_registers_are_on_another_core_is_not_gone_on_with` the registers.
 - The first part is given memory that cannot be written (`&self`), so "not this one" has changed
   nothing by its type. That a store in it does not compile is one of the plants.
 - Each condition and each store is taken out in turn (103 plants), and a test must notice. 90 are

@@ -7249,6 +7249,11 @@ it: `ReadRegisters`, `WriteRegisters`, `ReadFaults`, `Consumed`, `InterruptTime`
   same judgment as at the end of the general path. The three walks that set the same calls side by side had servers with a
   reserve and servers with deadlines and passed for days; no walk had the reserve on another core at a short answer. Test:
   `a_short_answer_tells_the_core_that_keeps_the_next_deadline`, which fails without the line; all 400 free worlds agree since.
+  The reviewer accepted it (2026-12-30) with three conditions before the short path goes to main, built: the steps that reach another
+  core are functions that both paths call; a walk with the pair, the reserve, a third thread and the deadlines on every choice
+  of three cores compares the two paths in all cores' timers and queues (`the_short_path_goes_alike_with_a_reserve_and_deadlines_on_other_cores`:
+  of 1,303 answers another core had to be told after 367, where the long walks had 14 answers with a reserve elsewhere and never one that told);
+  and each such step is taken out of the short path alone, which a test notices every time (core spec, §4v).
 - **C-D9, owed:** the measurement under KVM that decides
   whether it stays.
 - **C-SP-1 (Medium, found while answering the reviewer on C-D9), fixed:** the reviewer asked that
