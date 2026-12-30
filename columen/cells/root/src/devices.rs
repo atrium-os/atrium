@@ -34,6 +34,9 @@ pub struct DeviceBox {
     hand: u32,
     /// How many of the box's slots are in use, the kernel's own with them.
     used: u32,
+    /// Whether the machine has more devices than there is room for. There
+    /// is nothing but the pages in the box then, which say so.
+    pub too_many: bool,
     /// Whether somebody may have it.
     out: bool,
     /// The way to the loader, once that is started.
@@ -62,6 +65,7 @@ impl DeviceBox {
             index: 0,
             hand: 0,
             used: 0,
+            too_many: false,
             out: false,
             loader: None,
             file: None,
@@ -91,6 +95,16 @@ impl DeviceBox {
         for (to, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *to = word.to_le_bytes();
         }
+        let with = |used| DeviceBox {
+            root,
+            index,
+            hand,
+            used,
+            too_many: false,
+            out: false,
+            loader: None,
+            file: DEVICES_HASH,
+        };
         let cnode: Cap<CNode> = memory.make_at(k, SlotAddr::root(index), contents::SLOT_BITS)?;
         // The pages come into the first slot there is.
         let slots = Slots::<2>::of_cnode(index, contents::SLOT_BITS);
@@ -101,6 +115,12 @@ impl DeviceBox {
         }
         pages.seal(k)?;
 
+        if !contents::is_all(&words) {
+            return Ok(DeviceBox {
+                too_many: true,
+                ..with(contents::IOMMU)
+            });
+        }
         cnode.copy_owner(k, iommu.slot(), contents::IOMMU, Rights::ALL)?;
         cnode.copy_owner(k, irq.slot(), contents::IRQ, Rights::ALL)?;
         // In the order that the pages have them in.
@@ -113,15 +133,7 @@ impl DeviceBox {
             cnode.copy_owner(k, SlotAddr::root(from), used, Rights::ALL)?;
             used = used.saturating_add(1);
         }
-        Ok(DeviceBox {
-            root,
-            index,
-            hand,
-            used,
-            out: false,
-            loader: None,
-            file: DEVICES_HASH,
-        })
+        Ok(with(used))
     }
 
     /// Put it into the supervisor's cell `cell`, if that has this account

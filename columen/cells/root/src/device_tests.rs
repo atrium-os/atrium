@@ -14,7 +14,9 @@ use columen_abi::boot::{
     Config, Contents as BootContents, Device, Function, Header, Identity, Info,
 };
 use columen_abi::{buffer as at, Error as Status, MessageInfo, Method, ObjectType, SlotAddr};
-use columen_devices::contents::{Contents, CONTENTS, IOMMU, IRQ, PAGES_BITS, RANGES};
+use columen_devices::contents::{
+    Contents, CONTENTS, IOMMU, IRQ, MOST_FUNCTIONS, PAGES_BITS, RANGES,
+};
 use columen_loader::calls::{ABOVE, DONE, OPEN, REFUSED};
 use columen_loader::client::Asker;
 use columen_rt::buffer::{Buffer, WORDS as BUFFER_WORDS};
@@ -55,7 +57,7 @@ fn leak<T>(t: T) -> &'static mut T {
     Box::leak(Box::new(t))
 }
 
-fn words() -> Vec<u64> {
+fn words(functions: usize) -> Vec<u64> {
     let pci = |bar| Identity::Pci {
         segment: 0,
         bus: 0,
@@ -69,6 +71,12 @@ fn words() -> Vec<u64> {
         slot: RANGES_AT[n],
         of,
     };
+    let one = Function {
+        segment: 0,
+        number: 4 << 3,
+        group: Some(2),
+    };
+    let functions = vec![one; functions];
     let contents = BootContents {
         header: Header {
             root_slot_bits: 14,
@@ -95,11 +103,7 @@ fn words() -> Vec<u64> {
         taken: &[],
         objects: &[],
         firmware: &[],
-        functions: &[Function {
-            segment: 0,
-            number: 4 << 3,
-            group: Some(2),
-        }],
+        functions: &functions,
     };
     let mut words = vec![0u64; contents.words().unwrap() as usize];
     contents
@@ -143,6 +147,11 @@ struct Bench {
 
 impl Bench {
     fn new() -> Bench {
+        Bench::with(1)
+    }
+
+    /// A machine with so many functions.
+    fn with(functions: usize) -> Bench {
         let small: &'static Small = leak(Small::new(5));
         small.root.set(CLIENTS);
         let here = |n| place(CLIENTS, n);
@@ -171,7 +180,7 @@ impl Bench {
         let buffer: &'static [AtomicU64; BUFFER_WORDS] =
             leak([const { AtomicU64::new(0) }; BUFFER_WORDS]);
         let k = Kernel::new(small).with(Buffer::over(buffer));
-        let words = words();
+        let words = words(functions);
         let info = Info::read(&words).unwrap();
         let kept = RefCell::default();
         let root = |n| SlotAddr::root(n);
@@ -256,7 +265,8 @@ impl Bench {
         assert_eq!(theirs.keys().copied().collect::<Vec<_>>(), [HERE]);
         assert!(!self.within(CLIENTS).contains_key(&HAND), "a way is left");
         let inside = self.within(self.inside);
-        assert_eq!(inside.len(), 6);
+        let things = if self.device_box.too_many { 1 } else { 6 };
+        assert_eq!(inside.len(), things);
         assert!(inside.values().all(|c| c.owner && c.mapped.is_none()));
     }
 
@@ -335,6 +345,20 @@ fn the_box_has_what_its_pages_say() {
     let pages = &g.objects.borrow()[&inside[&CONTENTS].object];
     assert!(pages.sealed);
     assert_eq!(contents.functions().count(), 1);
+    b.is_whole();
+}
+
+#[test]
+fn of_more_than_there_is_room_for_nothing_is_in_it() {
+    assert!(!Bench::new().device_box.too_many);
+    let mut b = Bench::with(MOST_FUNCTIONS + 1);
+    assert!(b.device_box.too_many);
+    let inside: Vec<u32> = b.within(b.inside).into_keys().collect();
+    assert_eq!(inside, [CONTENTS]);
+    // Whoever manages still gets it, and reads why.
+    b.give(CELL, ACCOUNT).unwrap();
+    assert!(b.has_it());
+    b.device_box.take(&b.k).unwrap();
     b.is_whole();
 }
 

@@ -89,7 +89,11 @@ The log's note (§1) had a serial port as the first driver. The disk goes first 
 ## 9. Steps
 
 1. The box in the root task with the call that gives it, the manager with enumeration, `Claim` and `Config`.
-2. `Registers`, `Leave` and the reset; the edu driver without interrupts.
+2. `Registers`, `Leave` and the reset; the edu driver without interrupts. From the review of step 1:
+   - An entry of the plan may name a **place on the bus** for a device that is always at the same one, and the disk does. Vendor, device and position alone are the device's own claim: one with the disk's numbers and an earlier place would get the disk's driver (C-DM-2).
+   - At every start the manager turns bus mastering off and resets each function, before any group has a domain. With a planted fault for it.
+   - Every page that the MSI-X table or its waiting bits touch is withheld, both sized by the number of interrupts (up to 32 KiB, and 8 bytes for each 64). One that ends outside its range makes the function's interrupts unusable.
+   - A capability is only written if all of it lies below 0x100, and what was read of a function at boot is read and checked again before each write.
 3. `Interrupt`.
 4. Transfers, with the memory manager's part.
 5. virtio block, with a note of its own.
@@ -125,5 +129,7 @@ The root task's call and the loader's answer about a file's hash are new for bot
 **No processor and no machine by name** (Shankar, 2026-12-30). Cells use `columen_rt::arch::own`, which is the module of the processor they are built for; only that module is to be written for another one. A device is described by an enum whose one form is a function of the PCI, and the message says which form it is, so that devices on no bus can be added without a change to what is there. What the manager has of the machine it has from the kernel's tables, never from the firmware's. How a machine that can't be asked what it has is described, is for a note of its own: Atrium's own description, made when the system is built, and no device tree read by a system that runs.
 
 **Checked.** On the host: the manager over made-up machines (a group is one instance's or nobody's; what is not a function is not there), the box over the small kernel with a failure at each of its calls, the supervisor with a played manager that fails, is silent or stops at any time. On a boot, five checks with the test device of the software machine: a driver reads the vendor and device number of its own device; so does its next instance; a device that is not there is said to be absent; when the first driver is stopped for good, the next that wants the device has it; and when the manager stops, its drivers start again with the new one. 41 planted faults, 40 found. The last one (the plan forgets that the box and the space take two slots) changes nothing today: the most that a manager can be given is 13 things, and the smallest CNode has room for 14.
+
+**The review** (2026-12-30): nothing High; the box and taking it back are sound. C-DM-1 (Low) is done: on a machine with more devices than there is room for (256 functions, 96 ranges) nothing but the pages goes into the box. The pages say so, the manager stops, and after its sixth stop the supervisor's log shows it as failed. The numbers a device says of itself are a claim (C-DM-2, Medium); that and three more points are in step 2 of §9.
 
 **Not there yet:** a system plan with a manager; a boot check that a cell of another file does not get the box (the host tests have it, with another hash and with none).
