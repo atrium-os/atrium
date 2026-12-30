@@ -442,6 +442,22 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 }
 
 /* gfx_v10_0_kiq_init_register, the MQD's values inline, ring empty. */
+/*
+ * A trial (kenv slow_at, bits; slow_us): a wait at one place of programming a
+ * queue once the attach is over. Slow register reads there lost the first job.
+ */
+#define SLOW_BEFORE_EOP		1	/* drained; EOP pointers not read yet */
+#define SLOW_BEFORE_INIT	2	/* all programmed but the fetcher */
+#define SLOW_INIT_TO_ACTIVE	4	/* fetcher started, queue not active */
+#define SLOW_ACTIVE_TO_BELL	8	/* active, no work yet */
+
+static void
+hq_slow(struct rdna2_softc *sc, int at)
+{
+	if (rdna2_slow_live && (rdna2_slow_at & at) != 0)
+		DELAY(MIN(MAX(rdna2_slow_us, 0), 20000));
+}
+
 static int
 hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
@@ -485,6 +501,7 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 * before ACTIVE, as kgd_gfx_v10_hqd_load does); without that the
 	 * cleared pointers and the fetcher disagree and no fence lands.
 	 */
+	hq_slow(sc, SLOW_BEFORE_EOP);
 	q->eop_was[0] = gc_r(sc, CP_HQD_EOP_RPTR);
 	q->eop_was[1] = gc_r(sc, CP_HQD_EOP_WPTR);
 	if ((sc->hq_try & 2) != 0) {
@@ -523,10 +540,13 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_VMID, 0);
 	gc_w(sc, CP_HQD_PERSISTENT_STATE, (gc_r(sc, CP_HQD_PERSISTENT_STATE) &
 	    ~0x3ff00u) | (0x53u << 8));
+	hq_slow(sc, SLOW_BEFORE_INIT);
 	gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_INIT_FETCHER);
+	hq_slow(sc, SLOW_INIT_TO_ACTIVE);
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	v = gc_r(sc, CP_HQD_ACTIVE);
 	q->eop_made = gc_r(sc, CP_HQD_EOP_RPTR);
+	hq_slow(sc, SLOW_ACTIVE_TO_BELL);
 	if ((v & 1) == 0) {
 		uint32_t dq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST),
 		    st = gc_r(sc, CP_HQD_HQ_STATUS0), er = gc_r(sc, CP_HQD_ERROR),

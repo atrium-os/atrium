@@ -366,6 +366,7 @@ struct rdna2_softc {
 	 * GDS job runs in RLC safe mode from its queue's start to its fence. 8:
 	 * kenv gfxoff turns on clock gating alone (GFXOFF never allowed). 16: a
 	 * throwaway job (a NOP) on a queue of its own runs before a GDS job.
+	 * 32: all of GFXOFF set up, but the SMU is never sent AllowGfxOff.
 	 */
 	int			hq_try;
 	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */
@@ -975,6 +976,8 @@ bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
  */
 extern int rdna2_trail;
 extern int rdna2_wake_us;
+extern int rdna2_slow_at, rdna2_slow_us;
+extern bool rdna2_slow_live;
 void	rdna2_trail_reg(char op, bus_size_t off, uint32_t v);
 void	rdna2_trail_back(void);
 void	rdna2_trail_wake(bool open);

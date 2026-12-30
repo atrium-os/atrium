@@ -201,7 +201,7 @@ gfx_allow(void *arg, int pending __unused)
 
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_allowed &&
-	    (sc->hq_try & 8) == 0 &&
+	    (sc->hq_try & (8 | 32)) == 0 &&
 	    gfx_msg(sc, PPSMC_MSG_AllowGfxOff) == 0) {
 		sc->gfx_allowed = true;
 		sc->gfxoff_allows++;

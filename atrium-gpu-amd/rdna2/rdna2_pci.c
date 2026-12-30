@@ -60,6 +60,8 @@ rdna2_is_amd_display(device_t dev)
 
 int rdna2_trail;
 static bool trail_window;		/* kenv trail=3 */
+int rdna2_slow_at, rdna2_slow_us;	/* kenv slow_at, slow_us (rdna2_hq.c) */
+bool rdna2_slow_live;			/* the attach is over */
 int rdna2_wake_us;			/* kenv wake_us: wait after a GFXOFF wake */
 static int trail_us;			/* kenv trail_us: after each step */
 static volatile u_int trail_lock;
@@ -161,6 +163,8 @@ trail_load(void *arg __unused)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
 	RDNA2_STEP("load", rdna2_trail, trail_us);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.wake_us", &rdna2_wake_us);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.slow_at", &rdna2_slow_at);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.slow_us", &rdna2_slow_us);
 	/*
 	 * 3: steps, and from a GFXOFF wake to the next doorbell every register
 	 * read and GART entry written.
@@ -880,6 +884,9 @@ rdna2_attach(device_t dev)
 	if (rdna2_trail != 0)
 		device_printf(dev, "trail %d, %d us a step: TEST BEHAVIOUR\n",
 		    trail_window ? 3 : rdna2_trail, trail_us);
+	if (rdna2_slow_at != 0)
+		device_printf(dev, "slow_at %#x, %d us: TEST BEHAVIOUR\n",
+		    rdna2_slow_at, rdna2_slow_us);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE);
@@ -1372,6 +1379,7 @@ rdna2_attach(device_t dev)
 						if (err == 0 && gfxoff)
 							(void)rdna2_gfxoff_start(
 							    sc);
+						rdna2_slow_live = true;
 					}
 					if (err == 0 && gmc >= 2) {
 						err = rdna2_cp_test(sc,

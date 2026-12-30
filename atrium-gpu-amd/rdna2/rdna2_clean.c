@@ -527,11 +527,16 @@ gds_job_run(struct rdna2_softc *sc, struct clean_ib *ib, const char *what)
 		    slot / RDNA2_HQ_PIPES, at, err);
 		if (at[0] == 'w') {
 			rdna2_hq_report(sc, q, "with a GDS job that did not land");
+			rdna2_gmc_report(sc, "after a lost GDS job");
 			device_printf(sc->dev, "gds: that job %s\n",
 			    rdna2_hq_wait(sc, q, seq, 2000) == 0 ?
 			    "landed late" : "did not land late either");
 		}
 	}
+	if (rdna2_trail != 0 && rdna2_slow_live)
+		device_printf(sc->dev, "gds: %s: %d; EOP_RPTR %#x EOP_WPTR %#x "
+		    "found, EOP_RPTR %#x once active\n", what, err,
+		    q->eop_was[0], q->eop_was[1], q->eop_made);
 	rdna2_hq_stop(sc, q);		/* no-op when it was not made */
 	rdna2_hq_free(q);
 	free(q, M_DEVBUF);
