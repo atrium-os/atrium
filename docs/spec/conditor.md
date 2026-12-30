@@ -332,13 +332,11 @@ Secure Boot manifest) an unsigned base installs and then starts no app.
 `scripts/installer-apps-vm-check.sh` installs such an image on an empty disk, starts that disk alone
 and runs Windows apps on it (peregrinus.md §10.20).
 
-Still missing from the image, so an installed system is not a desktop yet:
+Still missing (the desktop itself is there since §5.8 and §5.9):
 
 - The live medium's own FreeBSD: the payload carries one (§5.7), the medium that runs the installer
   does not yet, so the check runs the installer in a test guest.
-- A way to make the first account at the first boot (`atrium-oobe --first-boot` is opened by nothing), and
-  the desktop behind the login screen: Forum, audio, notifications, clipboard, links. The first-party apps
-  stay out (Shankar, 2026-12-28); they come as packages.
+- A correct clock: nothing sets it (High before an install that fetches anything).
 - A refusal by atrium-volumes itself of `plain_app_data = true` on an installed system. Only the image
   build refuses it; root can still set it later.
 - An arm64 run: that image has only been built as a dry run.
@@ -456,7 +454,7 @@ A service whose manifest mounts a folder of `/var/run/atrium` does not start unl
 frescod stopped starting on installed systems when it gained `gpu-broker-compositor`, and only this check showed it.
 
 Checked by `scripts/installer-apps-vm-check.sh`, whose pictures come from the machine's screen, outside the guest
-(`vaahana x86-sys --framebuffer`).
+(`vaahana x86-sys --framebuffer`): 72 of 72 in the cloud and under KVM on girivs-ubuntu, 2026-12-30.
 
 ## 6. First-Boot Encryption, TPM Enrollment & Account OOBE
 
