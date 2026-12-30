@@ -144,7 +144,7 @@ impl Compositor {
     /// Whether window `id` may not be on screen now: the lock's, somebody's
     /// who isn't at the machine, or a notification not known to be the
     /// seated person's.
-    fn kept_out(&self, id: WindowId) -> bool {
+    pub(super) fn kept_out(&self, id: WindowId) -> bool {
         self.locked_out(id)
             || (id != 0 && self.windows.get(&id).is_some_and(|w| self.away(w.owner_uid)))
             || self.notifiers.as_ref().is_some_and(|n| {
@@ -200,12 +200,17 @@ impl Compositor {
         }
         let back: Vec<WindowId> = self.lock_hidden.iter().copied().filter(|&id| self.windows.contains_key(&id) && !self.kept_out(id)).collect();
         let mut shown_now = Vec::new();
+        let mut slot_back = false;
         for id in back {
             self.lock_hidden.retain(|&h| h != id);
             let w = self.windows.get_mut(&id).expect("checked");
-            if w.hidden && w.slot.is_none() {
+            if w.hidden {
                 w.hidden = false;
-                self.z_order.push(id);
+                // A slot goes back above its parent (place_slots).
+                slot_back |= w.slot.is_some();
+                if w.slot.is_none() {
+                    self.z_order.push(id);
+                }
                 if w.effectively_visible() {
                     shown_now.push(id as u32);
                 }
@@ -215,6 +220,10 @@ impl Compositor {
             self.emit(DisplayEvent::WindowVisibilityChanged { window_id, visible: true });
         }
         self.lock_hidden.retain(|id| self.windows.contains_key(id));
+        // Ends: those that came back are no longer in lock_hidden.
+        if slot_back {
+            self.place_slots();
+        }
     }
 
     /// The keyboard while locked: the focused window if the lock allows
@@ -330,6 +339,64 @@ mod tests {
             c.set_seat(seat(p));
             assert!(!on(&c, stray));
         }
+    }
+
+    /// A child bound while its app is kept off screen stays off it, is never
+    /// said to be seen, and comes back with the app, as a pop-up placed
+    /// before does; one dismissed meanwhile doesn't, and none is placed.
+    fn shown_while_kept_out(keep: impl Fn(&mut Compositor), let_back: impl Fn(&mut Compositor)) {
+        use super::super::PopupRefused;
+        use fresco_protocol::{popup_side::BELOW, slot::kind::PLAIN};
+        let mut c = Compositor::new();
+        let l = c.create(9, (100, 100));
+        c.windows.get_mut(&l).unwrap().owner_uid = 500;
+        let app = c.create_for(3, 71, (800, 600));
+        let [child, menu, gone]: [WindowId; 3] = [(); 3].map(|_| c.create_for(3, 71, (100, 100)));
+        for id in [child, menu, gone] {
+            c.hide(id);
+        }
+        let at = Some([10.0, 10.0, 100.0, 80.0]);
+        let place = |c: &mut Compositor, id| c.attach_popup(3, id, app, [10.0, 10.0, 80.0, 20.0], BELOW, 0, (150, 200), false);
+        c.set_focus_no_raise(Some(app));
+        place(&mut c, menu).unwrap();
+        place(&mut c, gone).unwrap();
+        keep(&mut c);
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.event_sink = Some(tx);
+        let seen = || -> Vec<u32> {
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    DisplayEvent::WindowVisibilityChanged { window_id, visible: true } => Some(window_id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let on = |c: &Compositor, id| c.z_order.contains(&id) && !c.windows[&id].hidden;
+        c.bind_slot(child, app, PLAIN, at, 0).unwrap();
+        c.hide(gone);
+        assert_eq!(place(&mut c, gone), Err(PopupRefused::NotActive));
+        assert_eq!(seen(), [0u32; 0]);
+        for id in [app, child, menu, gone] {
+            assert!(!on(&c, id), "window {id}");
+        }
+        let_back(&mut c);
+        let mut back = seen();
+        back.sort_unstable();
+        assert_eq!(back, [app as u32, child as u32, menu as u32]);
+        assert!(on(&c, app) && on(&c, child) && on(&c, menu) && !on(&c, gone));
+        let z = |id| c.z_order.iter().position(|&w| w == id);
+        assert!(z(child) > z(app), "a slot is above its parent again");
+    }
+
+    #[test]
+    fn what_is_shown_under_the_lock_waits_for_its_end() {
+        shown_while_kept_out(|c| c.set_lock(Some(vec![500])), |c| c.set_lock(None));
+    }
+
+    #[test]
+    fn what_an_away_persons_app_shows_waits_for_that_person() {
+        let seat = |p: &str| Some(Seat { person: Some(p.into()), of });
+        shown_while_kept_out(|c| c.set_seat(seat("ben")), |c| c.set_seat(seat("ana")));
     }
 
     /// Windows a (uid 1001, the user's app), b (1001), l (500, the lock

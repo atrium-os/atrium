@@ -1252,6 +1252,31 @@ impl Compositor {
         true
     }
 
+    /// Set whether `id` is off screen, and say so where that changes whether
+    /// it is seen: a renderer draws no window it was told is hidden, so one
+    /// shown without this word stays blank. A window that the lock or the
+    /// seat keeps out is not shown: it waits for them, and comes back with
+    /// the others unless it is hidden meanwhile.
+    fn set_hidden(&mut self, id: WindowId, hidden: bool) {
+        self.lock_hidden.retain(|&w| w != id);
+        if !hidden && self.kept_out(id) {
+            self.lock_hidden.push(id);
+            return self.set_hidden_now(id, true);
+        }
+        self.set_hidden_now(id, hidden);
+    }
+
+    /// [`Self::set_hidden`], whatever the lock and the seat say.
+    fn set_hidden_now(&mut self, id: WindowId, hidden: bool) {
+        let Some(w) = self.windows.get_mut(&id) else { return };
+        let before = w.effectively_visible();
+        w.hidden = hidden;
+        let visible = w.effectively_visible();
+        if before != visible {
+            self.emit(DisplayEvent::WindowVisibilityChanged { window_id: id as u32, visible });
+        }
+    }
+
     /// Destroy returns the focus shift caused by removing `id`, if
     /// any (the destroyed window had focus and a new top now owns
     /// it). Caller emits a FOCUS-blurred for `id` regardless.
@@ -1835,7 +1860,7 @@ impl Compositor {
                 let w = self.windows.get_mut(&child).unwrap();
                 w.slot = Some(Slot { parent, rect, kind, z });
                 w.kept_by = None;
-                w.hidden = false;
+                self.set_hidden(child, false);
                 self.place_slots();
             }
             None if keep_shown => {
@@ -1885,8 +1910,7 @@ impl Compositor {
         if !self.windows.contains_key(&id) { return; }
         // Its pop-ups go with it.
         self.dismiss_popups(|_, at| at == id && at != 0, fresco_protocol::popup_dismiss::PARENT);
-        let Some(w) = self.windows.get_mut(&id) else { return };
-        w.hidden = true;
+        self.set_hidden(id, true);
         self.z_order.retain(|&z| z != id);
         if self.focus == Some(id) {
             self.set_focus_no_raise(None);
@@ -2976,6 +3000,49 @@ mod notification_tests {
         assert!(!causes.is_empty() && causes.iter().all(|c| *c == fresco_protocol::focus_cause::KEYBOARD), "a Tab hand-over is a key, not a click: {causes:?}");
         c.set_focus_no_raise(Some(other));
         assert!(!c.focus_embed(p, 1), "a window without the keys can't hand them on");
+    }
+
+    #[test]
+    fn a_window_is_told_each_time_it_goes_off_screen_and_comes_back() {
+        use fresco_protocol::slot::kind;
+        let mut c = Compositor::new();
+        let parent = c.create(1, (800, 600));
+        let child = c.create(2, (10, 10));
+        let menu = c.create(1, (10, 10));
+        let (tx, rx) = mpsc::channel();
+        c.set_event_sink(tx);
+        let told = || -> Vec<(u32, bool)> {
+            rx.try_iter()
+                .filter_map(|ev| match ev {
+                    DisplayEvent::WindowVisibilityChanged { window_id, visible } => Some((window_id, visible)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // As frescod opens a window that waits to be bound or placed.
+        c.hide(child);
+        c.hide(menu);
+        let (kid, pop) = (child as u32, menu as u32);
+        assert_eq!(told(), [(kid, false), (pop, false)]);
+        // Bound, moved, and its slot gone again.
+        c.bind_slot(child, parent, kind::PLAIN, Some([10.0, 10.0, 100.0, 80.0]), 0).unwrap();
+        assert_eq!(told(), [(kid, true)]);
+        c.bind_slot(child, parent, kind::PLAIN, Some([20.0, 10.0, 100.0, 80.0]), 0).unwrap();
+        assert_eq!(told(), []);
+        c.bind_slot(child, parent, kind::PLAIN, None, 0).unwrap();
+        assert_eq!(told(), [(kid, false)]);
+        // A pop-up shown, dismissed, and shown again.
+        c.set_focus_no_raise(Some(parent));
+        let ask = |c: &mut Compositor| c.attach_popup(1, menu, parent, [10.0, 10.0, 80.0, 20.0], fresco_protocol::popup_side::BELOW, 0, (150, 200), true);
+        ask(&mut c).unwrap();
+        assert_eq!(told(), [(pop, true)]);
+        assert!(c.press_dismisses_popups(parent));
+        assert_eq!(told(), [(pop, false)]);
+        ask(&mut c).unwrap();
+        assert_eq!(told(), [(pop, true)]);
+        // Its parent's end is its own.
+        c.destroy(parent, 1);
+        assert_eq!(told(), [(pop, false)]);
     }
 
     #[test]

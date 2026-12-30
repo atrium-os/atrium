@@ -149,6 +149,8 @@ pub struct Engine {
     /// When the tree was last asked for, and whether it changed since.
     inspect_asked: Option<Instant>,
     inspect_stale: bool,
+    /// The game at the other end of that socket, if it is one.
+    live: Option<crate::live::Live>,
     /// The completion or quick-fix menu open in the active file.
     popup: Option<assist::Popup>,
     /// Completion asked for: file, line, where the word starts, asked by
@@ -242,6 +244,7 @@ impl Engine {
             inspector: None,
             inspect_asked: None,
             inspect_stale: false,
+            live: None,
             popup: None,
             asked: None,
             fixing: None,
@@ -310,7 +313,9 @@ impl Engine {
         }
         // What goes to a file, or opens a panel under the code, shows the code.
         if matches!(a, Act::Open(_) | Act::Tab(_) | Act::Problem(_) | Act::Crash(_) | Act::Frame(_) | Act::Definition | Act::References | Act::Reference(_)
-            | Act::LevelLine(_) | Act::ReplayCrash(_) | Act::Debug | Act::Panel(_) | Act::Task(_) | Act::Run | Act::CycleTab(_)) {
+            | Act::LevelLine(_) | Act::ReplayCrash(_) | Act::Debug | Act::Panel(_) | Act::CycleTab(_))
+            // A level's game is followed in the level's own view, over the panel.
+            || matches!(a, Act::Task(_) | Act::Run) && s.view != Main::Level {
             s.view = Main::Code;
         }
         match a {
@@ -516,6 +521,10 @@ impl Engine {
                     v.tool = tool;
                     self.tell_level(crate::level::Tell::Take(tool));
                 }
+            }
+            Act::LevelFollow => {
+                let on = self.live.as_ref().is_some_and(|live| !live.follows);
+                self.follow_game(on);
             }
             Act::LevelUndo => self.step_level(false, s),
             Act::LevelRedo => self.step_level(true, s),
@@ -1229,6 +1238,9 @@ impl Engine {
                     v.picture = Picture::Shown;
                     self.level_surfaces = (v.project.clone(), surfaces);
                     self.list_level(v);
+                    if v.game == Some(true) {
+                        self.follow_game(true);
+                    }
                 }
                 Told::Failed(e) => v.picture = Picture::Failed(e),
                 Told::Did(did) => {
@@ -1261,6 +1273,9 @@ impl Engine {
             Did::Undo => self.step_level(false, s),
             Did::Redo => self.step_level(true, s),
             Did::Save => self.save_level(s),
+            Did::Run => {
+                self.act(Act::Run, s);
+            }
         }
     }
 
@@ -2219,6 +2234,7 @@ impl Engine {
         match crate::inspector::Client::new(fd) {
             Ok(c) => {
                 self.inspector = Some(c);
+                self.end_live();
                 self.inspect_asked = None;
                 self.inspect_stale = true;
                 s.inspect = Some(crate::inspector::Inspect { app: app.into(), project: project.into(), live: true, ..Default::default() });
@@ -2242,6 +2258,51 @@ impl Engine {
         c.send(&pergola::inspect::Ask::Highlight(v.hover.or(v.chosen)));
     }
 
+    /// Give the running game what `level.toml` has otherwise by now, however
+    /// that was changed: in the panel, by typing or by undoing. A text that
+    /// is no level at the moment changes nothing.
+    fn give_live(&mut self, s: &mut State) {
+        let project = self.live.as_ref().map(|live| live.project.clone());
+        if let Some(v) = s.level.as_mut() {
+            let game = self.live.as_ref().filter(|live| live.project == v.project.trim_matches('/')).map(|live| live.follows);
+            if v.game != game {
+                v.game = game;
+            }
+        }
+        let Some(i) = project.and_then(|project| self.level_doc(&project)) else { return };
+        let Some(buffer) = self.docs.get(i).map(|d| &d.cells.buffer) else { return };
+        let (Some(live), Some(c)) = (&mut self.live, &mut self.inspector) else { return };
+        let version = buffer.read(|b| b.version());
+        if live.read == Some(version) {
+            return;
+        }
+        live.read = Some(version);
+        if let Ok((level, _)) = crate::level::read(&buffer.read(|b| b.to_string())) {
+            for (name, value) in live.give(&level) {
+                c.send(&pergola::inspect::Ask::Value { name, value });
+            }
+        }
+    }
+
+    /// Show the running game's things in the picture, or the level's own.
+    fn follow_game(&mut self, on: bool) {
+        if let Some(live) = &mut self.live {
+            live.follows = on;
+            if let Some(c) = &mut self.inspector {
+                // Asked again, a game tells of everything again.
+                c.send(&pergola::inspect::Ask::Follow(on));
+            }
+        }
+        self.tell_level(crate::level::Tell::Follow(on.then(Vec::new)));
+    }
+
+    /// The game at the other end ended, or another program takes its place.
+    fn end_live(&mut self) {
+        if self.live.take().is_some_and(|live| live.follows) {
+            self.tell_level(crate::level::Tell::Follow(None));
+        }
+    }
+
     fn read_inspector(&mut self, s: &mut State) {
         use pergola::inspect::Tell;
         let Some(c) = &mut self.inspector else { return };
@@ -2251,6 +2312,7 @@ impl Engine {
                 // The app ended (or broke the wire): its last tree stays,
                 // if it had one to show.
                 self.inspector = None;
+                self.end_live();
                 if s.inspect.as_ref().is_some_and(|v| !v.answers) {
                     s.inspect = None;
                     if s.view == Main::Inspect {
@@ -2293,6 +2355,29 @@ impl Engine {
                     want_tree = true;
                 }
                 Tell::Changed => self.inspect_stale = true,
+                Tell::Game { values, things } => {
+                    // It has no tree for the inspector's own view.
+                    v.answers = false;
+                    want_tree = false;
+                    self.live = crate::live::Live::new(&v.project, values, things);
+                    if self.live.is_none() {
+                        s.output.push_str("[The game says it has more than a level can hold; it is not followed]\n");
+                    }
+                }
+                Tell::Kept { name, why } => {
+                    let clip = |s: &str, n: usize| -> String { s.chars().filter(|c| !c.is_control()).take(n).collect() };
+                    s.note = Some((format!("The running game keeps its {}: {}. The next Run takes it", clip(&name, 64), clip(&why, 200)), true));
+                }
+                Tell::Places(places) => {
+                    // The picture may be of another project by now.
+                    let shown = s.level.as_ref().is_some_and(|l| l.game == Some(true));
+                    if let Some(live) = self.live.as_ref().filter(|live| shown && live.follows) {
+                        let places = live.places(&places);
+                        if let Some(link) = &self.level {
+                            let _ = link.tell.send(crate::level::Tell::Follow(Some(places)));
+                        }
+                    }
+                }
             }
         }
         if picked {
@@ -2964,6 +3049,7 @@ impl Engine {
         }
         self.read_debugger(s);
         self.read_inspector(s);
+        self.give_live(s);
         // Background fuzzing: the next target, never while a task runs
         // (they'd fight over the build folder).
         if s.running.is_none() {
@@ -3922,6 +4008,101 @@ mod tests {
     }
 
     #[test]
+    fn a_running_game_is_given_each_changed_value_and_shown_where_it_plays() {
+        use crate::level::{Answer, Link, Tell as Say, Told};
+        use pergola::inspect::{encode, Ask, Decoder, Place, Tell, Value};
+        use std::io::{Read, Write};
+        let (d, mut e, mut s) = setup("live");
+        let p = d.join("proj/game");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("atrium.toml"), "[app]\nid = \"dev.game\"\nname = \"Game\"\nversion = \"0.1.0\"\nentry = \"bin/game\"\n").unwrap();
+        std::fs::write(p.join("level.toml"), "format = 1\n\n[[piece]]\nname = \"ball\"\nfile = \"a.glb\"\n\n[values]\npush = 2\nwind = 1\n").unwrap();
+        e.act(Act::Use("proj".into()), &mut s);
+        e.wait_jobs(&mut s);
+        e.act(Act::Open("game/level.toml".into()), &mut s);
+        e.set_project("game", &mut s);
+        let (tell, tells) = std::sync::mpsc::channel();
+        let (answer, told) = std::sync::mpsc::channel();
+        e.set_level_link(Link { tell, told });
+        e.act(Act::View(Main::Level), &mut s);
+        e.level_cooked("game", b"{\"ok\":true}\n", &mut s);
+        let Ok(Say::Show { id, .. }) = tells.try_recv() else { panic!() };
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().game, None, "none runs");
+
+        let (ours, mut game) = std::os::unix::net::UnixStream::pair().unwrap();
+        game.set_nonblocking(true).unwrap();
+        e.attach_inspector("dev.p.proj.game", "game", ours.into(), &mut s);
+        let mut rx = Decoder::default();
+        // What the game was asked, but for the tree every app is asked for.
+        let mut asked = |game: &mut std::os::unix::net::UnixStream| {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = game.read(&mut buf) {
+                rx.push(&buf[..n]);
+            }
+            std::iter::from_fn(|| rx.next::<Ask>().unwrap()).filter(|ask| *ask != Ask::Tree).collect::<Vec<_>>()
+        };
+        let says = |game: &mut std::os::unix::net::UnixStream, tell: Tell| game.write_all(&encode(&tell).unwrap()).unwrap();
+        says(&mut game, Tell::Hello { pid: 1 });
+        says(&mut game, Tell::Game { values: vec![("push".into(), Value::Number(2.0)), ("wind".into(), Value::Number(1.0))], things: vec!["ball".into()] });
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().game, Some(false));
+        assert!(!crate::ui::strip(&s).iter().any(|v| v.0 == "Inspect"), "a game has no tree to inspect");
+        assert_eq!(asked(&mut game), [], "it runs with what the text says");
+
+        // Given in the panel, undone, and typed in the text: each is sent
+        // by the next tick, and a text that is no level sends nothing.
+        let push = |x| Ask::Value { name: "push".into(), value: Value::Number(x) };
+        e.act(Act::LevelEdit(crate::properties::Key { of: crate::properties::Of::Values, path: vec!["push".into()] }), &mut s);
+        e.act(Act::LevelEnter("3.5".into()), &mut s);
+        e.tick(&mut s);
+        assert_eq!(asked(&mut game), [push(3.5)]);
+        e.tick(&mut s);
+        assert_eq!(asked(&mut game), []);
+        e.act(Act::LevelUndo, &mut s);
+        e.tick(&mut s);
+        assert_eq!(asked(&mut game), [push(2.0)]);
+        let doc = e.docs[e.level_doc("game").unwrap()].cells.buffer.clone();
+        let text = doc.get_cloned().to_string();
+        for (text, want) in [(text.replace("push = 2", "push = "), vec![]), (text.replace("push = 2", "push = 7"), vec![push(7.0)])] {
+            let mut b = doc.get_cloned();
+            let all = 0..b.to_string().chars().count();
+            assert!(b.replace(vec![(all, text)]));
+            doc.set(b);
+            e.tick(&mut s);
+            assert_eq!(asked(&mut game), want);
+        }
+        says(&mut game, Tell::Kept { name: "push".into(), why: "the game started with text".into() });
+        e.tick(&mut s);
+        assert!(s.note.as_ref().is_some_and(|n| n.1 && n.0.contains("push") && n.0.contains("started with text")), "{:?}", s.note);
+
+        // Followed, its things go to the picture; one opened again asks for
+        // all of them again; and the level stands again when it ends.
+        while tells.try_recv().is_ok() {}
+        let ball = Place { thing: 0, at: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 0.0, 1.0], size: [1.0; 3] };
+        says(&mut game, Tell::Places(vec![ball]));
+        e.tick(&mut s);
+        assert!(tells.try_recv().is_err(), "nobody asked for them");
+        e.act(Act::LevelFollow, &mut s);
+        e.tick(&mut s);
+        assert_eq!((asked(&mut game), s.level.as_ref().unwrap().game), (vec![Ask::Follow(true)], Some(true)));
+        assert!(matches!(tells.try_recv(), Ok(Say::Follow(Some(none))) if none.is_empty()));
+        says(&mut game, Tell::Places(vec![ball]));
+        e.tick(&mut s);
+        assert!(matches!(tells.try_recv(), Ok(Say::Follow(Some(all))) if all.len() == 1 && all[0].0 == ("ball".to_string(), 0) && all[0].1.translation.y == 2.0));
+        answer.send(Answer { id, told: Told::Shown(Default::default()) }).unwrap();
+        e.tick(&mut s);
+        assert_eq!(asked(&mut game), [Ask::Follow(true)]);
+        while tells.try_recv().is_ok() {}
+        drop(game);
+        e.tick(&mut s);
+        assert!(matches!(tells.try_recv(), Ok(Say::Follow(None))));
+        e.tick(&mut s);
+        assert_eq!(s.level.as_ref().unwrap().game, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_games_level_is_listed_cooked_and_shown_and_its_thread_heard() {
         use crate::level::{Answer, Link, Picture, Tell, Told};
         use ludus_edit::{Did, Tool};
@@ -4227,7 +4408,10 @@ mod tests {
             argv: vec!["sh".into(), "-c".into(), script.into()],
             cwd: String::new(),
         }];
-        e.act(Act::Task(0), &mut s);
+        // Asked for in the Level view, it is answered there.
+        s.view = Main::Level;
+        e.act(Act::Run, &mut s);
+        assert_eq!((s.view, s.panel, s.panel_open, s.running.is_some()), (Main::Level, Panel::Output, true, true));
         for _ in 0..300 {
             if s.ask.is_some() {
                 break;

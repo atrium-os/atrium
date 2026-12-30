@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 12 * editor + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 16 * editor + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -324,7 +324,11 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/fresco
         rm -f /atrium/sockets/fresco/fresco.sock "$display"/*.sock "$display"/screen*.png
         install -d -o root -g wheel -m 0755 /var/run/atrium/fresco-gamemode
-        (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
+        # Each client has a renderer of its own, as an installed system's
+        # do: numbers a client gives its textures are then its own.
+        (cd "$display" && env FRESCOD_SPLIT=1 FRESCOD_RENDERER=compute \
+            FRESCOD_RENDERER_LAUNCHER=unconfined FRESCOD_RENDERER_BIN="$kit/bin/fresco-renderer" \
+            FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
             FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid FRESCOD_START_TRACE=1 \
@@ -1320,12 +1324,17 @@ POLICY
         printf '#!/bin/sh\nexec "cargo-$1" "$@"\n' >"$tools/cargo"
         chmod 0755 "$tools/cargo"
         cp -R new-game/atrium.toml new-game/level.toml new-game/art "$ws/work/"
+        # Its program as `cargo atrium run` builds it there, a dev build,
+        # and a Run that is all of that but the compiling.
+        install -d "$ws/work/bin"
+        install -m 0755 new-game/dev/new-game "$ws/work/bin/new-game"
+        printf 'run:\n\tcargo atrium level\n\t/atrium/bin/atrium-run .\n' >"$ws/work/Makefile"
         chown -R "$(stat -f %u:%g "$ws/work")" "$ws/work"
         chmod -R g+rwX "$ws/work"
         (umask 077 && printf '%s\tlevel\n' "$ide" >/var/db/atrium/atriumdev/workspace-picks)
         /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
-            timeout 1500 /usr/local/bin/portcullis launch --no-prompt "$ide" </dev/null >"$output/editor.txt" 2>&1 3>&- &
+            timeout 2400 /usr/local/bin/portcullis launch --no-prompt "$ide" </dev/null >"$output/editor.txt" 2>&1 3>&- &
         ide_pid=$!
         # What Artifex last said of itself, and a wait for it to say more:
         # an extended regular expression, and seconds.
@@ -1342,6 +1351,8 @@ POLICY
         # is the screen's.
         click() { printf 'MOVE %s %s\nBTN 1 1\nBTN 1 0\n' "$1" "$2" | nc -N -U "$display/inject.sock"; }
         keep() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" "$1" >>"$output/keep-editor.txt" 2>&1 || true; }
+        # The keyboard to the widest window, Artifex, or to the game's.
+        hands() { LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --focus "$output/run" "$1" >>"$output/keep-editor.txt" 2>&1 || true; }
         # The first mark makes the worker build a shader, which takes seconds
         # where the processor is emulated, and nothing here says that its
         # frame has come. So wait until the screen has stood still a while.
@@ -1444,6 +1455,64 @@ POLICY
         still
         keep levelwrong
         check "the screens were kept" 5 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelset.png "$output"/run/screen-levelup.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
+        # The level right again, and its game Run from here (§9.41): a value
+        # given in the panel is felt in the running game.
+        cp "$work/level.toml" "$level"
+        click 620 66
+        says 'level=Some\(\(5, false, Shown, Some\("ball"\), None,' 180 || true
+        # Escape in the picture chooses nothing: the panel is the level's.
+        click 814 301
+        printf 'KEY 0x29 1 0\nKEY 0x29 0 0\n' | nc -N -U "$display/inject.sock"
+        says 'Shown, None, None, None\)\)$' 60 || true
+        # Artifex's own window has the keys again, and Ctrl+R runs.
+        click 200 700
+        # A press that reaches the compositor late is refused: ask again.
+        tries=0
+        while [ "$tries" -lt 5 ] && ! said | grep -q 'note=Some("Running dev'; do
+            tries=$((tries + 1))
+            ctrl 0x15
+            says 'ask=Some\("[^"]*"\)' 120 || true
+            still
+            click 1120 548
+            says 'note=Some\("(Running|Can.t Run)' 60 || true
+            says 'running=None' 60 || true
+        done
+        says 'lgame=Some\(false\)' 180 || true
+        check "Run in Artifex starts the game, which says it can be followed" "1 1 2" \
+            "$(said | grep -c 'lgame=Some(false)' || true) $(pgrep -x new-game | wc -l | tr -d ' ') $(pgrep -x ludus-worker | wc -l | tr -d ' ')"
+        # Run's output is put away, so that the panel has its height again.
+        click 1258 514
+        still
+        keep levelrun
+        click 1010 66
+        says 'lgame=Some\(true\)' 60 || true
+        still
+        keep levelfollow
+        click 1010 66
+        says 'lgame=Some\(false\)' 60 || true
+        # The value: the last row of the panel, which the wheel brings up.
+        hands widest
+        printf 'MOVE 200 420\nSCROLL 2000\n' | nc -N -U "$display/inject.sock"
+        says '[[|]push:0\.05:' 60 || true
+        down=$(said | sed -n 's/.*[[|]push:0\.05:\([0-9]*\).*/\1/p')
+        click 200 "${down:-0}"
+        says '[[|]push:typing:' 60 || true
+        # -0.05: what pushed the ball away now pulls it near.
+        for key in 0x2d 0x27 0x37 0x27 0x22 0x28; do printf 'KEY %s 1 0\nKEY %s 0 0\n' "$key" "$key"; done | nc -N -U "$display/inject.sock"
+        says '[[|]push:-0\.05:' 60 || true
+        check "a value given in the panel is taken by the running game, and nothing is saved" "1 0 same" \
+            "$(said | grep -c '[[|]push:-0\.05:' || true) $(said | grep -c 'The running game keeps' || true) $(cmp -s "$work/level.toml" "$level" && echo same || changes)"
+        # The game's window has the keys for the push.
+        hands narrowest
+        click 240 40
+        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" live >>"$output/keep-editor.txt" 2>&1 || true
+        LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --push "$output/run" live >>"$output/keep-editor.txt" 2>&1 || true
+        check "the screens were kept with the game running, before and after the change" "3 10" \
+            "$(ls "$output"/run/screen-levelrun.png "$output"/run/screen-levelfollow.png "$output"/run/screen-live.png 2>/dev/null | wc -l | tr -d ' ') $(ls "$output"/run/pushed-live-*.png 2>/dev/null | wc -l | tr -d ' ')"
+        pkill -x new-game || true
+        says 'lgame=None' 60 || true
+        check "with the game gone, Artifex says so and shows the level on" "1 1" \
+            "$(said | grep -c 'lgame=None' || true) $(said | grep -c 'level=Some((5, false, Shown,' || true)"
         pkill -x artifex || true
         waited=0
         while pgrep -x 'ludus-worker|artifex' >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do

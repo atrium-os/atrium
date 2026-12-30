@@ -30,6 +30,15 @@ chosen and after, with the ball dragged up, with it made blue in the panel,
 and, all that undone, with a level that no longer cooks. Of the picture only the marks round the ball and its
 handles may change, and the ball where it is dragged. The last line is `level ok` or
 `level FAIL: why`.
+
+    ludus-screen-verdict.py RUN_DIRECTORY live
+
+judges that project's game Run from Artifex: screen-levelrun.png and
+screen-levelfollow.png, the picture before and after it follows the game,
+where the ball has fallen to the floor; and screen-live.png and
+pushed-live-N.png, the game's own window over a corner, with the up arrow
+held after the push was made to pull: the ball must come nearer, which is
+lower. The last line is `live ok` or `live FAIL: why`.
 """
 import struct
 import sys
@@ -277,8 +286,41 @@ def level():
     return None
 
 
+def live():
+    run = Path(sys.argv[1])
+    before, after = ball(png(run / "screen-levelrun.png"), LEVEL), ball(png(run / "screen-levelfollow.png"), LEVEL)
+    print(f"the picture's ball: {before} in the level, {after} following the game")
+    if min(before[0], after[0]) < 100:
+        return "the ball is not in the picture"
+    # A metre and a half, in a picture that is two thirds as high as the
+    # one a ball was dragged in, or a little less.
+    if not 40 < after[1] - before[1] < 110:
+        return "the picture does not show the ball where the game has it"
+    # Artifex's window has a scene bound too; the game's is the small one.
+    window = (0, 0, 480, 270)
+    count, rest = ball(png(run / "screen-live.png"), window)
+    print(f"the game's ball is {count} pixels, its middle at height {rest}")
+    if count < 40:
+        return "the game's ball is not on the screen"
+    # The first way it goes: near enough, it falls off the edge, and the game
+    # puts it back up at its start.
+    first = 0
+    for path in sorted(run.glob("pushed-live-*.png")):
+        try:
+            seen, middle = ball(png(path), window)
+        except (ValueError, zlib.error, struct.error) as e:
+            print(f"{path.name}: {e}")
+            continue
+        print(f"{path.name}: {seen} pixels at {middle}")
+        if seen >= 40 and first == 0 and abs(middle - rest) >= 4:
+            first = middle - rest
+    if first <= 0:
+        return "the ball did not come nearer while the up arrow was held: the game did not take the value"
+    return None
+
+
 if __name__ == "__main__":
-    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "level": ("level", level)}.get(
+    which, judge = {"launch": ("launch", launched), "newgame": ("newgame", new_game), "level": ("level", level), "live": ("live", live)}.get(
         "".join(sys.argv[2:3]), ("screen", main))
     try:
         why = judge()
