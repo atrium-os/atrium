@@ -349,7 +349,8 @@ A project with a `level.toml` (a Ludus game) also has a **Level** view: its
 pieces and lights listed, and its picture drawn by the system's scene worker
 ([ludus.md](ludus.md) §9.38). Handles in the picture move, turn and size what
 is chosen; a drag is one edit of the open `level.toml` (§9.39). A panel under the
-list changes the rest: body, materials, lights, sky and the game's values (§9.40).
+list changes the rest: body, materials, lights, sky and the game's values (§9.40). Things are copied, removed, renamed
+and set down there, and lights and values added (§9.42).
 While the project's game runs, started by Artifex's Run, a changed value is
 sent to it at once, and Follow the game shows its things where they are (§9.41).
 

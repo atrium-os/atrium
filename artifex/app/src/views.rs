@@ -757,12 +757,29 @@ fn level_said(ctx: &mut Ctx, v: &crate::level::LevelView, state: &pergola::Mutab
                 Segmented::new(state.sibling(*on), options.iter().copied()).at(vx, r.y() + 1.0).width(vw).height(r.h() - 2.0)
                     .on_change(move |to| push(&q, Act::LevelSwitch(key.clone(), to))).render(ctx);
             }
+            Show::Press { label, ask } => {
+                ctx.key(9800 + i as u64);
+                self::row(ctx, Rect::new(vx, r.y() + 1.0, vw, r.h() - 2.0), false, t, q, Act::LevelAsk(*ask));
+                text(ctx, vx + em(8.0), mid, &fit(label, vw - em(14.0), type_size::SM), type_size::SM, Weight::Medium, t.text_primary());
+                ctx.pop();
+            }
         }
     }
     if let Some(c) = v.chosen() {
         ctx.key(8905);
         Button::secondary("Show in level.toml").at(at.x() + em(16.0), at.y() + at.h() - em(42.0)).width(em(170.0))
             .on_click(plain(q, Act::LevelLine(c.name.clone()))).render(ctx);
+        use ludus_edit::Ask;
+        let mut x = at.x() + em(188.0);
+        for (key, label, glyph, act) in [
+            (8912, "Copy", phosphor::COPY, Act::LevelAsk(Ask::Copy)),
+            (8913, "Set down on what is below", phosphor::ARROW_DOWN, Act::LevelAsk(Ask::Down)),
+            (8914, "Remove", phosphor::TRASH_SIMPLE, Act::LevelRemove),
+        ] {
+            ctx.key(key);
+            Button::ghost(label).compact().icon(glyph).tooltip(label).at(x, at.y() + at.h() - em(38.0)).width(em(28.0)).on_click(plain(q, act)).render(ctx);
+            x += em(32.0);
+        }
     }
     let st = state.clone();
     ctx.on_scroll(panel, move |input| {
@@ -875,7 +892,7 @@ pub fn level(ctx: &mut Ctx, s: &State, state: &pergola::Mutable<State>, field: &
             x += em(32.0);
         }
     }
-    let hint = if v.game == Some(true) { "The running game's things, where they are now." } else { "Drag a handle; Ctrl: no steps. Right drag turns the view." };
+    let hint = if v.game == Some(true) { "The running game's things, where they are now." } else { "Drag it or a handle; Ctrl: no steps. Right drag turns the view." };
     let say = if v.cooking { "Cooking the level\u{2026}" } else { hint };
     text(ctx, x + em(8.0), mid, &fit(say, (p.x() + p.w() - x - em(20.0)).max(0.0), type_size::XS), type_size::XS, Weight::Regular, t.text_tertiary());
     ctx.add(Node::Rect { rect: Rect::new(p.x(), p.y() - 1.0, p.w(), 1.0), fill: t.border_default(), radius: 0.0 });

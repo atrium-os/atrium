@@ -3896,9 +3896,9 @@ arrow with the seat's pointer stands three steps higher in the picture; saved,
 one line of the file differs; undone and saved, the file is the same byte for
 byte (jails 42 of 42, guest 13 of 13; in the cloud, on an emulated processor).
 
-**Left out**: a thing dragged by itself instead of its handle; dropping it
-onto what lies below; copying and removing. Lights inside a piece's own
-glTF file follow it only at the next cook. A handle inside a large thing is
+**Left out**: a thing dragged by itself instead of its handle, dropping it
+onto what lies below, copying and removing (all four since: §9.42). Lights inside
+a piece's own glTF file follow it only at the next cook. A handle inside a large thing is
 hidden by it from some sides. Another program's change to an open
 file is noticed when the file is opened, saved, listed or placed in, not at once.
 
@@ -3963,7 +3963,7 @@ changed in the file; undone and saved, the file is the same byte for byte
 (jails 44 of 44, guest 13 of 13; in the cloud, on an emulated processor).
 
 **Left out.** Adding or removing a value, a sun, a first view, a spot's cone
-or a piece: those are typed in the text. A body, a shape, and the numbers of a surface
+or a piece (since: §9.42; a piece of new art is still typed in the text). A body, a shape, and the numbers of a surface
 the title draws with its own stage are in the text at once and in the picture
 after the next cook. Numbers are typed, not dragged, and there is no colour picker.
 
@@ -4026,6 +4026,57 @@ cloud on an emulated processor, not on a real GPU), and `vm-lock-check.sh` passe
 **Left out.** Only values are sent: a changed place, body, light or material is in
 the game after the next Run. Things the game makes itself, and those it takes
 away, are not told of. A joint of a rig is not either; the rigged thing's place is.
+
+### 9.42 The level editor: whole things (as built)
+
+What §9.39 and §9.40 left to be typed can be done in the Level view.
+
+| What | How |
+|---|---|
+| Copy the chosen thing | Ctrl+D, or the button at the foot of the panel. The copy stands beside it, one width along x, where nothing stands yet, and is chosen |
+| Remove it | Delete, or the button |
+| Set it down on what is below | End, or the button |
+| Slide it | *Move* (W), and drag the thing itself instead of an arrow: it keeps its height, and the point that was pressed stays under the pointer |
+| Rename it | its *Name* in the panel |
+| Add a light, a sun, a first view, a value | rows of the level's panel, with nothing chosen. A light starts over what the picture looks at; the first view is the picture's own, with *Make it what is seen* to move it there; a value is typed as `name = value` |
+| Take those away | their switch, or an emptied value |
+
+**In the text** (`ludus-level/src/whole.rs`). `copy` writes the piece's own
+lines once more after it, with the new name and place, so what the person wrote in
+them stays theirs. `remove` takes a table with the comment right above it and
+one of the blank lines about it. `add` writes a light after the last one, a sun or a first view before
+the first thing, a cone into its light, a value after the others. `free_name` finds `ball-2` for `ball`. Like `set`, each reads the text it
+made and refuses if the level differs in anything but the one thing asked for. In
+Artifex each is one step to undo.
+
+**In the picture.** Nothing is cooked. A copy is drawn with the meshes and finishes the
+scene has already (`Game::twin`), and a removed thing is hidden
+(`Game::show_entity`) and comes back with an undo. The arrangement is
+declarative: whatever text the view finds is matched, name by name and then by likeness, to
+what is drawn, so an undo needs no way of its own.
+
+**Setting down.** The thing's underside and the upward surfaces below its middle are
+compared as heights on a grid of 129 by 129 over its footprint, from the cooked
+meshes, not the bodies. So a ball rests on a ramp where they touch, and what
+overhangs is not taken for a floor. With nothing below, it says so and stays.
+
+**Found on the way.** A level without a `[view]` did not open, in the editor or
+in a game: the renderer refuses a scene without a camera. It now opens with a
+default one, and the game may still set its own.
+
+**Checks.** `ludus-level`: copies, removals and additions in every way TOML
+writes them, compared byte for byte. `ludus-edit`: after each copy, removal, rename,
+new light, sun and view the picture is the cooked level's (up to 12 pixels of
+rounding), and undone the first one exactly. Artifex: the keys, rows and buttons
+pressed in a drawn window. In a guest (`cloud-vm.sh test ludus-launch`): the ball
+copied with Ctrl+D and set down with End is seen on the floor and saved as that
+piece's lines once more; removed with Delete and saved, the file is the same
+byte for byte.
+
+**Left out.** Lights inside a piece's glTF file do not follow a copy or a removal
+until the next cook. Placing a new piece from art not yet in the level is typed in
+the text, and drawn after a cook. One thing is chosen at a time. Setting down
+can miss a gap narrower than a grid cell.
 
 ## 10. Where it will not work
 

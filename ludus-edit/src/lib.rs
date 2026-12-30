@@ -1,4 +1,4 @@
-//! A Ludus level under an editor's hands (docs/spec/ludus.md §9.38, §9.39).
+//! A Ludus level under an editor's hands (docs/spec/ludus.md §9.38, §9.39, §9.42).
 //!
 //! [`take`] brings a cooked level out of a workspace, which is not trusted,
 //! into a folder of the editor's own. [`Editor`] shows it through the
