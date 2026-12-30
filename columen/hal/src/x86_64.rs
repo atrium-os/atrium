@@ -316,6 +316,8 @@ pub struct Machine<C> {
     once: Option<core::num::NonZeroU64>,
     least: u64,
     timer: Timer,
+    /// See [`Self::taken_back`].
+    taken_back: u64,
     /// What is added to the processor's count of time to make the
     /// kernel's: nought until the counter has begun again below
     /// what the kernel had counted (kernel design §8.1; review
@@ -379,6 +381,7 @@ impl<C: Cpu> Machine<C> {
             once: setup.once,
             least: setup.least,
             timer: Timer::Off,
+            taken_back: 0,
             offset: 0,
             adjust: None,
             broken: None,
@@ -392,6 +395,15 @@ impl<C: Cpu> Machine<C> {
     #[must_use]
     pub const fn broken(&self) -> Option<Broken> {
         self.broken
+    }
+
+    /// How often an interrupt of this core's timer waited and was gone
+    /// without having been taken: none on a processor, so a host took
+    /// it back. Each time the timer was set again (review finding
+    /// C-B-16).
+    #[must_use]
+    pub const fn taken_back(&self) -> u64 {
+        self.taken_back
     }
 
     /// The processor, for the tests to look at.
@@ -501,7 +513,10 @@ impl<C: Cpu> Machine<C> {
             Timer::Asked(asked) => asked,
             // One that waited and is gone without having been taken: a
             // host took it back. It is set again.
-            Timer::Waits(asked) if !self.timer_bit(crate::apic::msr::REQUESTED) => Some(asked),
+            Timer::Waits(asked) if !self.timer_bit(crate::apic::msr::REQUESTED) => {
+                self.taken_back = self.taken_back.saturating_add(1);
+                Some(asked)
+            }
             Timer::Off | Timer::Set(..) | Timer::Waits(_) => return,
         };
         let Some(asked) = asked else {
@@ -522,6 +537,7 @@ impl<C: Cpu> Machine<C> {
             if self.timer_bit(crate::apic::msr::REQUESTED) {
                 self.timer = Timer::Waits(asked);
             } else {
+                self.taken_back = self.taken_back.saturating_add(1);
                 self.write_timer(Some(soonest));
             }
         }
@@ -1977,14 +1993,17 @@ mod tests {
             m.timer(1, Some(990));
             m.leaves();
             if at_once {
+                assert_eq!(m.taken_back(), 1);
                 assert_eq!(took(&mut m), [set, off, set]);
                 assert_eq!(m.timer, Timer::Set(990, 1_030));
                 continue;
             }
             assert_eq!(took(&mut m), [set, off]);
             assert_eq!(m.timer, Timer::Waits(990));
+            assert_eq!(m.taken_back(), 0);
             m.cpu_mut().words.insert(register, 0);
             m.leaves();
+            assert_eq!(m.taken_back(), 1);
             assert_eq!(took(&mut m), [set]);
             assert_eq!(m.timer, Timer::Set(990, 1_030));
         }
