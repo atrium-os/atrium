@@ -6,6 +6,7 @@
 )]
 extern crate std;
 
+use crate::devices::Description;
 use crate::plan::*;
 use columen_abi::{ObjectType, Taking};
 use columen_rt::badge::ALL_RIGHTS;
@@ -49,6 +50,7 @@ const SERVER: Entry = Entry {
     serves: serves("files"),
     uses: &[],
     again: true,
+    devices: Devices::None,
 };
 const APP: Entry = Entry {
     name: "app",
@@ -374,3 +376,72 @@ fn all_times_have_their_place() {
     let more = Machine { spoken: &[0; 9] };
     assert_eq!(Plan::new(&[SERVER], &more).err(), Some(Wrong::Cores));
 }
+
+#[test]
+fn a_device_has_one_driver_and_one_that_manages() {
+    let device = |which| {
+        let (vendor, device) = (0x1af4, 0x1042);
+        Devices::Drives(Description::Pci {
+            vendor,
+            device,
+            which,
+        })
+    };
+    let manager = Entry {
+        devices: Devices::Manages,
+        ..SERVER
+    };
+    let driver = Entry {
+        account: false,
+        devices: device(0),
+        ..APP
+    };
+    let manager = Entry {
+        account: false,
+        ..manager
+    };
+    let second = Entry {
+        devices: device(1),
+        ..driver
+    };
+    let good = vec![driver, second, manager];
+    let plan = Plan::new(Box::leak(good.clone().into_boxed_slice()), &MACHINE);
+    assert_eq!(plan.unwrap().manager(), Some(2));
+    assert_eq!(GOOD.manager(), None);
+    // The same device twice; nobody who manages; two.
+    let twice = vec![driver, second, driver, manager];
+    assert_eq!(wrong(twice), Some(Wrong::Devices(2)));
+    assert_eq!(wrong(vec![driver, SERVER]), Some(Wrong::Devices(0)));
+    let other = Entry {
+        name: "others",
+        serves: serves("others"),
+        ..manager
+    };
+    let two = vec![driver, manager, other];
+    assert_eq!(wrong(two), Some(Wrong::Devices(2)));
+    // A driver that has no way there, or only to somebody else.
+    for uses in [&[][..], NAMES_ALONE] {
+        let without = Entry { uses, ..driver };
+        let all = vec![manager, NAMES, without];
+        assert_eq!(wrong(all), Some(Wrong::Devices(2)));
+    }
+    // One that manages for nobody, or whose space is another's to map in.
+    for manager in [
+        Entry {
+            serves: None,
+            ..manager
+        },
+        Entry {
+            account: true,
+            ..manager
+        },
+    ] {
+        assert_eq!(wrong(vec![manager]), Some(Wrong::Devices(0)));
+    }
+}
+
+const NAMES_ALONE: &[Uses] = &[Uses {
+    name: "names",
+    number: 1,
+    rights: 0,
+}];

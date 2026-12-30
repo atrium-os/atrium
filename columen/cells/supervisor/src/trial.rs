@@ -3,6 +3,8 @@
 //! of them, the witness, is told how it went by the others and tells
 //! the root task's tour. Never in a system to run.
 
+use crate::devices::Description;
+
 /// A cell knows the witness by this number and, added to it, which of
 /// the cells it is itself.
 pub const WITNESS: u32 = 0x100;
@@ -25,8 +27,27 @@ pub const HOLDS: u32 = 6;
 /// Says more lines to the log than that keeps, tries to read them, and
 /// is done.
 pub const WRITES: u32 = 7;
+/// Asks for its device, reads of it, and stays.
+pub const DRIVES: u32 = 8;
+/// May ask for a device, and none is its: it asks, and is done.
+pub const LOOKS: u32 = 9;
+/// Its device is not in the machine: it is never started.
+pub const LACKS: u32 = 10;
 /// How many there are.
-pub const ROLES: usize = 8;
+pub const ROLES: usize = 11;
+
+/// The device that the driver has: the emulator's device for lessons.
+pub const DEVICE: Description = Description::Pci {
+    vendor: 0x1234,
+    device: 0x11e8,
+    which: 0,
+};
+/// The one that is not there: of nobody's.
+pub const NO_DEVICE: Description = Description::Pci {
+    vendor: 0xfffe,
+    device: 0xfffe,
+    which: 0,
+};
 
 /// How many lines that one says, each as long as a line can be.
 pub const LINES: u64 = 1000;
@@ -49,6 +70,8 @@ pub const TO_NEVER: u32 = 2;
 
 /// See [`TO_STORE`].
 pub const TO_LOG: u32 = 3;
+/// See [`TO_STORE`].
+pub const TO_DEVICES: u32 = 4;
 
 /// To a service. The answer: its epoch.
 pub const ASK: u16 = 1;

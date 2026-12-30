@@ -7,6 +7,16 @@ name = "columen-abi"
 version = "0.0.1"
 
 [[package]]
+name = "columen-devices"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-log",
+ "columen-rt",
+ "columen-supervisor",
+]
+
+[[package]]
 name = "columen-elf"
 version = "0.0.1"
 
@@ -62,6 +72,7 @@ name = "columen-probe"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-devices",
  "columen-log",
  "columen-memory",
  "columen-rt",
@@ -74,6 +85,7 @@ name = "columen-root-task"
 version = "0.0.1"
 dependencies = [
  "columen-abi",
+ "columen-devices",
  "columen-elf",
  "columen-loader",
  "columen-loads",
@@ -82,6 +94,8 @@ dependencies = [
  "columen-place",
  "columen-rt",
  "columen-scheduler",
+ "columen-sha256",
+ "columen-small",
  "columen-supervisor",
 ]
 

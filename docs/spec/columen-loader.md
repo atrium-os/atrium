@@ -74,6 +74,7 @@ knows what to end, also when it did not hear the answer to `Begin`.
 | `End` | a cell | how much is left to take back, nought when it is gone or was not there |
 | `State` | | how many cells the asker has, for how many there is room, and how many of the asker's failed or are being ended |
 | `Retime` | a cell that runs, a time | |
+| `Open` | an asker, a cell of theirs, the number of its account, what is to come (`Given`), a hash; the root task alone | the slot, and a capability to write to the cell's CNode |
 
 - **The file comes in messages**, and the loader writes it into frames that only it can write.
   Nothing of the asker's is ever mapped in the loader: an asker can take a frame back at any
@@ -118,6 +119,13 @@ knows what to end, also when it did not hear the answer to `Begin`.
   it takes back, and a context that is destroyed is unbound, so neither leads there. **Checked on a boot** (`other-time-though-cut-short`): 16 calls
   cut short, the cell never counts as failed, and has its part of the core at the end.
   Thirteen planted faults in this and the step before it, all found by the host tests.
+- **`Open` is a way into a cell that does not run yet,** for what the loader must never hold: the device box
+  (columen-devices.md §11). It is the only call that names a cell of somebody else's, and only the root task's badge (1)
+  may make it. It is refused unless that cell has the whole of the file with that hash, and the number of its account is
+  the one named, so it can't be meant for one cell and reach the next with the same number. Asked again it names the same slot.
+  Whatever the asker gives after that goes to other slots.
+- **`Give` can say `Space`:** the cell gets a capability to its own address space, to map frames that it comes by itself.
+  Refused together with a way to its account, since the memory manager maps in that space and has to know all that is there.
 - **`Refused` means that nothing changed,** but for that step of a cell that had failed. It is the one answer for everything that is not the
   asker's, not the next thing to do, or out of range, and for a `Begin` when there is no room
   for another cell.

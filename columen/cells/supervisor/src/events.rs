@@ -15,6 +15,9 @@ pub enum Wrong {
     Late,
     /// It said what it had not to say then: that label.
     Said(u16),
+    /// The supervisor asked it something, and had no answer or none that
+    /// is one.
+    Silent,
 }
 
 /// What happened to an instance.
@@ -51,10 +54,12 @@ impl What {
             What::Wrong(Wrong::Start) => [3, 1, 0],
             What::Wrong(Wrong::Late) => [3, 2, 0],
             What::Wrong(Wrong::Said(label)) => [3, 3, label.into()],
+            What::Wrong(Wrong::Silent) => [3, 4, 0],
             What::CutOff(server, ways) => [4, server, ways.into()],
             What::Down(Why::Done) => [5, 1, 0],
             What::Down(Why::Failed) => [5, 2, 0],
             What::Down(Why::Stopped) => [5, 3, 0],
+            What::Down(Why::Absent) => [5, 4, 0],
             What::ToStop => [6, 0, 0],
             What::ToStart => [7, 0, 0],
             What::Unknown => [8, 0, 0],
@@ -70,10 +75,12 @@ impl What {
             [3, 1, 0] => What::Wrong(Wrong::Start),
             [3, 2, 0] => What::Wrong(Wrong::Late),
             [3, 3, label] => What::Wrong(Wrong::Said(u16::try_from(label).ok()?)),
+            [3, 4, 0] => What::Wrong(Wrong::Silent),
             [4, server, ways] => What::CutOff(server, u32::try_from(ways).ok()?),
             [5, 1, 0] => What::Down(Why::Done),
             [5, 2, 0] => What::Down(Why::Failed),
             [5, 3, 0] => What::Down(Why::Stopped),
+            [5, 4, 0] => What::Down(Why::Absent),
             [6, 0, 0] => What::ToStop,
             [7, 0, 0] => What::ToStart,
             [8, 0, 0] => What::Unknown,

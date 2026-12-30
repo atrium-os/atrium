@@ -110,6 +110,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
         let mut fe = lock_or_recover(&frontend);
         fe.set_notification_may(Some(Box::new(notify::may)));
         fe.set_chrome_may(Some(Box::new(notify::chrome_may)));
+        fe.set_hud_may(Box::new(notify::hud_may));
         fe.set_display_mode(dw, dh, refresh_mhz);
         fe.set_display_modes(
             vec![WmDisplayMode {
@@ -172,6 +173,11 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
         if let Some(p) = fenestra_sock() {
             b.serve_fenestra(&p, fenestra_uids()?, ev_tx.clone())?;
         }
+    }
+    let gm_sock = crate::game_mode::default_socket_path();
+    let wake = redraw.clone();
+    if let Err(e) = crate::game_mode::serve(&gm_sock, Some(Box::new(move || wake.wake()))) {
+        eprintln!("frescod: game-mode socket {} unavailable ({e}); continuing without KEEP_SCREEN_ON socket", gm_sock.display());
     }
     socket_server::install_embed_client(
         socket_server::Shared {

@@ -1,7 +1,7 @@
 //! A place in a cell's own address space through which it writes a
 //! frame that is for another.
 
-use crate::arch::x86_64::{fill_at, read_at};
+use crate::arch::own::{fill_at, read_at};
 use crate::cap::{Cap, Frame, Kernel};
 use crate::memory::{Space, Untypeds, BUSY_TRIES};
 use crate::sheets::{Paper, Sheets, SHEET, SHEET_BITS};

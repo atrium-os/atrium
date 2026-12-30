@@ -12,7 +12,7 @@ fn main() {}
 mod program {
     use columen_abi::{Error, ObjectType, Rights, SlotAddr, Transfer, FOREVER};
     use columen_memory::client::Account;
-    use columen_rt::arch::x86_64::{counter, held, hold, nought_then, stop, touch};
+    use columen_rt::arch::own::{counter, held, hold, nought_then, stop, touch};
     use columen_rt::cap::{Cap, Endpoint, Kernel, Reply, Sched, Thread, Untyped};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};

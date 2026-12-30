@@ -28,7 +28,7 @@
 #include <sys/types.h>
 #endif
 
-#ifdef __FreeBSD__
+#if defined(_KERNEL) || defined(__FreeBSD__)
 #include <sys/ioccom.h>
 #else
 #include <sys/ioctl.h>

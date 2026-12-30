@@ -13,7 +13,7 @@ use columen_loader::client::New;
 use columen_loads::{
     calls, Kind, Load, Span, AUDIO, AUDIO_BUDGET, AUDIO_PERIOD, IDLE, KEY, TURNS, WEIGHTS,
 };
-use columen_rt::arch::x86_64::counter;
+use columen_rt::arch::own::counter;
 use columen_rt::cap::{Cap, Endpoint, Sched};
 use columen_rt::ipc::{Incoming, Message};
 use columen_rt::log::Line;

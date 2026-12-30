@@ -26,7 +26,9 @@ pub const FILE: u16 = 2;
 /// for ([`columen_rt::record::Given`]), and the number that is to go
 /// with it in the start record. With a capability to an endpoint or a
 /// notification for `Serves` and `Service`; with none for `Memory`,
-/// which is a chunk of the cell's own account, whatever the number.
+/// which is a chunk of the cell's own account, whatever the number, and
+/// for `Space`, its own address space: not for a cell that has a way to
+/// its account, whose space is the memory manager's to map in.
 pub const GIVE: u16 = 3;
 /// Start it. Words: the cell, and whether its time is only a reserve
 /// (1 or 0). With two capabilities: a `SchedContext` that is
@@ -63,6 +65,19 @@ pub const RETIME: u16 = 8;
 /// was for in the first place, by the time it ran on, and 1 if the call
 /// was answered already.
 pub const AT_WORK: u16 = 9;
+
+/// The badge of whoever started the loader, which alone may ask for
+/// [`OPEN`].
+pub const ABOVE: u64 = 1;
+/// A way into a cell of another asker's that does not run yet, to put
+/// something there that no asker is to have in its hands. Words: the
+/// asker, the cell, the number of its account as [`BEGIN`] told it, what
+/// is to be put there ([`columen_rt::record::Given`]), and the hash of its
+/// file in four words, the first byte the lowest. Refused unless that
+/// very cell has all of that very file. Answer: the slot, which the start
+/// record names from now on, and with it a capability to the cell's CNode,
+/// to be written to. The same slot when it is asked for again.
+pub const OPEN: u16 = 10;
 
 /// The most words of a file in one message.
 pub const MOST_PART: usize = columen_rt::buffer::MOST_WORDS + 6 - 2;
