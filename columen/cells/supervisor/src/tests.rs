@@ -482,6 +482,7 @@ fn plan() -> &'static Plan {
         again: true,
         devices: plan::Devices::None,
         stops: false,
+        interrupts: 0,
     };
     let server = Entry {
         time: reserve,

@@ -52,7 +52,7 @@ use columen_rt::start::service_number;
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
 use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
-use devices::{Above, Description, Devices, Expected, HAD_IT, STOPS_IT};
+use devices::{Above, Description, Devices, Expected, HAD_IT, INTERRUPTS, STOPS_IT};
 use events::{Events, What, Wrong};
 use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
@@ -750,7 +750,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             }
             Part::Device => {
                 if let plan::Devices::Drives(device) = entry.devices {
-                    if let Some(end) = self.expect(n, *row, (device, entry.stops))? {
+                    if let Some(end) = self.expect(n, *row, (device, entry))? {
                         return Ok(end);
                     }
                 }
@@ -862,7 +862,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         &mut self,
         n: usize,
         row: Row,
-        (device, stops): (Description, bool),
+        (device, entry): (Description, &plan::Entry),
     ) -> Result<Option<Stage>, No> {
         let down = |why| Ok(Some(Stage::Ending(Left::Device, Then::Down(why))));
         let (Some(m), Some(devices)) = (self.plan.manager(), self.own.devices) else {
@@ -882,14 +882,20 @@ impl<'a, G: Gate> Supervisor<'a, G> {
         let before = self.plan.entries().iter().zip(self.rows.iter()).take(n);
         let mut before =
             before.filter(|(_, row)| !row.told && !matches!(row.stage, Stage::Down(_)));
-        if before.any(|(entry, _)| entry.devices.may_be(device)) {
+        if before.any(|(other, _)| other.devices.may_be(device)) {
             return Err(No::Room);
         }
-        let stops = if stops { STOPS_IT } else { 0 };
+        let stops = if entry.stops { STOPS_IT } else { 0 };
+        let most = u64::from(entry.interrupts) << INTERRUPTS;
         let had = |place: &u64| Some(*place) == row.had;
         // Which it is this can't know before it is told, but it had one.
         let before = if row.had.is_some() { HAD_IT } else { 0 };
-        let answer = devices.expect(&self.k, row.number, (device, before | stops), self.soon());
+        let answer = devices.expect(
+            &self.k,
+            row.number,
+            (device, before | stops | most),
+            self.soon(),
+        );
         if let (Ok(Expected::Done(_) | Expected::Absent), Some(row)) =
             (&answer, self.rows.get_mut(n))
         {

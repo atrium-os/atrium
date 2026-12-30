@@ -152,7 +152,7 @@ The root task's call and the loader's answer about a file's hash are new for bot
 - *Bridges are left alone.* Their bit for bus mastering lets through what is behind them, which step 4 needs.
 - *Where the base addresses belong, the kernel says,* by the ranges in the box. What is read from the function says only which kind each one is, in bits that can't be written. At the first manager they must be there already; a later one may find a function that forgot them, since the manager before it ended in the middle of a reset. A base address among memory that is none of the kernel's ranges makes the function nobody's, for then nobody could put it back. Those for I/O ports are left as they are: nothing ever answers there. So a device can't move its registers to another's.
 - *What a function was at the start, it must be before the reset and after it:* numbers, class, kind of header, interrupts, the place of the reset. If not, it is nobody's from then on.
-- *Never bus mastering,* before step 4, and never the bit for I/O ports. The command is written as two bytes, so the status beside it is not touched.
+- *Never bus mastering,* but for messages (§13), and never the bit for I/O ports. The command is written as two bytes, so the status beside it is not touched.
 - *Which reset counts:* the function's own, by PCI Express or by Advanced Features. Not the one by its power state, and never the bus's, which takes others with it.
 - *Nobody waits in the manager.* Until the function is back the answer to `Expect` is `Later`, and the supervisor asks again. All ones or `0xffff0001` means not yet; after a second that is the end of it. While it is being reset for one entry, nobody else gets it or anything in its group. A new manager waits, a second at most, until every function answers again: one that is away for a reset could not be made out, and would be nobody's for good. How long a second is, the pages in the box say (`hz`); without a clock nothing is handed out.
 
@@ -171,3 +171,40 @@ The root task's call and the loader's answer about a file's hash are new for bot
 **What it costs in trust.** The manager is the only cell that can write to configuration space. The runtime has two more `unsafe` lines, a register written with four bytes and with two.
 
 **Found by the tests on the way.** Two faults of the design, both after a manager that ends in the middle of a reset: the next one took the function for a missing one, and then for one whose registers were elsewhere. The model of the machine on the host has time, resets that forget, and new managers at any moment, and showed both within seconds.
+
+## 13. Step 3 as built: interrupts (2026-12-30)
+
+**The call.** `Interrupt(n)`: a driver's n-th interrupt. The answer brings a copy of its `IRQHandler`, with the rights to name a notification and to answer, and no other. The driver binds a notification of its own to it, and waits for that. Asked again for the same one it is given the same handler.
+
+**How many.** As many as the device can send (`Claim` says it), and no more than the driver's entry in the plan allows (`interrupts`), which the supervisor tells the manager with `Expect`, and never more than 64, which is what the kernel has for a group. All of them come to core 0 in this version, which has 192 vectors, some of them the kernel's own. So a plan with more than 128 in all, or 64 for one, is not built (C-DM-4). A message interrupt without a table comes in powers of two: of an allowance of three the driver has two.
+
+**What the manager makes, and from what.** The `Device` of the group comes from the box's control, at the first `Interrupt`, and each handler when it is asked for: entry `n` of the group's table for the n-th. They are made in a block of memory that belongs to a row for the group. Both are revoked at `Leave`, the block stays: a driver that is started again without end costs the manager nothing. A group is what the kernel says cannot be told apart by the IOMMU, and that takes access control into account: functions below a switch without it are one group.
+
+**Who tells the device.** The manager, as for all that is in configuration space:
+
+| | what is written | when |
+|---|---|---|
+| message interrupts | off; the address, its upper half where there is one, the number of the first entry (nought); then how many and on | at the first `Interrupt` |
+| with a table (MSI-X) | on with everything masked, then the first 64 entries masked one by one; then in entry `n` masked, the address, its upper half, `n`, unmasked; then the mask for everything off | the first half at the first `Interrupt`, entry `n` at its own |
+| pins | the command's bit that turns the pin off, whenever the command is written | always |
+| the command | bus mastering on, since a message is a write to memory | last, at the first `Interrupt` |
+| a function without a reset | messages off | when it is brought to rest at `Expect` |
+
+- *The handler is there before the device is told of it.* If there is none to be had the device is told nothing.
+- *The address and the word of a message* are the processor's business: `arch::own::message(n)` gives them, and is the only thing in this that is to be written for another processor.
+- *The table is in registers that the driver does not get* (§12). The manager maps those pages itself, uncached as every device's are, at the first interrupt that needs them, and keeps them. That is the only thing the manager touches in a device's registers. It is written and never believed: what is read back is read to make the write arrive.
+- *Entries of the table above the 64th* are not touched. If a function without a reset has some that are on, the IOMMU has no such entry for its group.
+
+**Bus mastering is on without a domain.** The group is attached to nothing until step 4, so the IOMMU refuses each of its transfers, and a message is looked up in the group's own table, where only the entries with a handler are on. What a device can do with it is ring its own driver. The rule of §12, never bus mastering, is now: never before the group has its `Device`, and off before that goes.
+
+**`Leave`,** in this order: the command off, read back; the `Device` revoked and deleted, which turns every handler off and is over when the IOMMU has answered; the block revoked; the frames revoked, as before. If one of these can't be done the answer is `Refused`, and the supervisor ends the manager, which takes the box and with it the `Device`.
+
+**A storm** is the kernel's to stop (an entry that is not answered is turned off after a fixed number, hardware layer's spec H5-16) and the driver's to answer. The manager does nothing about it.
+
+**A notification is a hint:** an interrupt of the driver before may arrive late at a new one. A driver looks at its device each time, and the trial's driver does.
+
+**Trust.** Nothing new is `unsafe`: the table is written through `Mapped`, as registers are.
+
+**Checks.** On the host the model of the machine has both capabilities and the table, full of somebody's leftovers, and works out which entries of the group's table each function could ring at any moment: only those with a handler that its driver asked for, never with the pin on, never with bus mastering and no `Device`. It refuses a word written in the wrong order: an entry that is not masked, an address while messages are on, an entry unmasked before its handler is there. On a boot the driver of the test device has it interrupt twice, hears both, finds the device's own word for why, answers, and is refused one more than there are.
+
+**Not there yet:** what the IOMMU refused (kernel spec §7.5) is of use once a device has transfers that are allowed, so it comes with step 4. More cores for interrupts come when a plan needs more than one core's.

@@ -4,8 +4,8 @@
 use super::*;
 use crate::calls::{BOX_DONE, GIVE_BOX, TAKE_BOX};
 use crate::devices::{
-    ABSENT, DONE as LET, EXPECT, HAD_IT, LATER, LEAVE, PCI, REFUSED as REFUSES, STOPS_IT,
-    SUPERVISOR,
+    ABSENT, DONE as LET, EXPECT, HAD_IT, INTERRUPTS, LATER, LEAVE, PCI, REFUSED as REFUSES,
+    STOPS_IT, SUPERVISOR,
 };
 use crate::events::Wrong as Did;
 
@@ -15,6 +15,8 @@ const LOST: usize = 1;
 const NETWORK: usize = 2;
 const MANAGER: usize = 3;
 
+/// What the manager is told of the disk's driver each time.
+const MINE: u64 = STOPS_IT | 2 << INTERRUPTS;
 const THE_DISK: Description = disk(0);
 
 const fn disk(which: u32) -> Description {
@@ -229,6 +231,7 @@ fn with_devices() -> &'static Plan {
     let entries = [
         Entry {
             stops: true,
+            interrupts: 2,
             ..driver("disk", THE_DISK)
         },
         driver("lost", NOT_THERE),
@@ -364,17 +367,14 @@ fn a_device_is_whose_it_was_first() {
     let mut b = bench(78);
     b.all_up();
     let had = |b: &Bench, n| b.world.others.had.borrow()[&b.cell(n).unwrap().number];
-    assert_eq!((had(&b, DISK), had(&b, NETWORK)), (STOPS_IT, 0));
+    assert_eq!((had(&b, DISK), had(&b, NETWORK)), (MINE, 0));
     // Also after another manager: this one outlives them.
     b.fault(MANAGER, None);
     b.all_up();
     b.drives();
     let stops = b.supervisor.plan.entries()[DISK].stops;
     assert!(stops && !b.supervisor.plan.entries()[NETWORK].stops);
-    assert_eq!(
-        (had(&b, DISK), had(&b, NETWORK)),
-        (HAD_IT | STOPS_IT, HAD_IT)
-    );
+    assert_eq!((had(&b, DISK), had(&b, NETWORK)), (HAD_IT | MINE, HAD_IT));
     // What was the second is gone, so that its description leads to the
     // first one, or to one that nobody had.
     for place in [0x100, 0x777] {

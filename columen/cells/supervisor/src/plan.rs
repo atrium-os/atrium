@@ -18,6 +18,11 @@ pub const MOST_USES: usize = 8;
 /// The most cores a plan is made for. On a machine with more it fits
 /// too.
 pub const MOST_CORES: usize = 8;
+/// The most interrupts all drivers together may have: they come to one
+/// core, which has 192 vectors, and of those the kernel needs some itself.
+pub const MOST_INTERRUPTS: u16 = 128;
+/// The most that one may have: what the kernel has for a group.
+const MOST_OF_ONE: u8 = 64;
 /// The number by which a cell knows its way to the scheduler. No name
 /// has it.
 pub const TO_SCHEDULER: u32 = 0;
@@ -126,6 +131,9 @@ pub struct Entry {
     /// its registers. Of a device that has no reset nobody else may have
     /// it a second time.
     pub stops: bool,
+    /// How many interrupts of its device a driver may have: a core has
+    /// only so many for all of them ([`MOST_INTERRUPTS`]).
+    pub interrupts: u8,
 }
 
 /// The machine a plan is made for, at least.
@@ -171,6 +179,9 @@ pub enum Wrong {
     /// driver that has no way to whoever does, or whose device is another
     /// entry's too.
     Devices(usize),
+    /// It may have interrupts and drives nothing, or it is too many of
+    /// them, its own or all up to it.
+    Interrupts(usize),
 }
 
 /// A plan with nothing wrong in it.
@@ -260,6 +271,16 @@ impl Plan {
     /// Look up who manages the devices, and who has which.
     const fn devices(&mut self) -> Result<(), Wrong> {
         let entries = self.entries;
+        let (mut n, mut all) = (0, 0);
+        while n < entries.len() {
+            let most = entries[n].interrupts;
+            all += most as u16;
+            let drives = matches!(entries[n].devices, Devices::Drives(_));
+            if most > MOST_OF_ONE || all > MOST_INTERRUPTS || most != 0 && !drives {
+                return Err(Wrong::Interrupts(n));
+            }
+            n += 1;
+        }
         let mut n = 0;
         while n < entries.len() {
             if let Devices::Manages = entries[n].devices {

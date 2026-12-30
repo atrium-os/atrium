@@ -19,6 +19,11 @@ pub const CONFIG: u16 = 2;
 /// none. Answer: which of its ranges it is of, from which byte of that,
 /// how many bytes as a power of two; and a frame, for the driver to map.
 pub const REGISTERS: u16 = 3;
+/// An interrupt of its device. Word: which, from nought. Answer: a
+/// capability to its handler, to set a notification and to answer it. How
+/// many there are is as many as the device can send ([`CLAIM`]) and as the
+/// plan allows, and of a device without a table for them a power of two.
+pub const INTERRUPT: u16 = 4;
 
 /// The answer: done.
 pub const DONE: u16 = columen_supervisor::devices::DONE;

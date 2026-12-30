@@ -11,13 +11,16 @@ fn main() {}
 mod program {
     use columen_abi::boot::{Config, Function};
     use columen_abi::{Access, Rights, SlotAddr, Transfer, FOREVER};
-    use columen_devices::contents::{Contents, CONTENTS, FRESH, PAGES_BITS};
-    use columen_devices::{pieces, Counts, Found, Manager, Piece, Ranges, Request, Rooms, Space};
-    use columen_devices::{ALL_PIECES, PAGE_BITS, ROWS};
+    use columen_devices::contents::{Contents, CONTENTS, FRESH, IOMMU, IRQ, PAGES_BITS};
+    use columen_devices::{
+        pieces, Bells, Counts, Found, Manager, Piece, Ranges, Request, Rooms, Space,
+    };
+    use columen_devices::{ALL_PIECES, MOST_MESSAGES, PAGE_BITS, ROWS};
     use columen_log::calls::Severity;
     use columen_log::client::Says;
     use columen_rt::arch::own::{counter, stop, TrapPage};
-    use columen_rt::cap::{CNode, Cap, Endpoint, Frame, Kernel, Reply, Untyped};
+    use columen_rt::cap::{CNode, Cap, Device, Endpoint, Frame, Handler, IommuControl};
+    use columen_rt::cap::{IrqControl, Kernel, Reply, Untyped};
     use columen_rt::ipc::{self, yield_now, Heard, Message};
     use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
@@ -27,6 +30,7 @@ mod program {
     use columen_rt::{again, cell_entry};
     use columen_supervisor::calls::{HEARD, READY};
     use columen_supervisor::devices::TO_LOG;
+    use columen_supervisor::plan::MOST_INTERRUPTS;
 
     cell_entry!(main);
 
@@ -37,10 +41,54 @@ mod program {
         stop()
     }
 
-    /// The slots for the frames of registers, as a power of two: the
-    /// pieces, and what lies between them.
-    const FRAMES_BITS: u8 = 9;
-    const _: () = assert!(ALL_PIECES * 2 <= 1 << FRAMES_BITS);
+    /// The slots for what is handed on, as a power of two: the pieces, what
+    /// lies between them, the groups' devices and the handlers.
+    const HANDED_BITS: u8 = 10;
+    const _: () = assert!(ALL_PIECES * 2 + GROUPS * 2 + HANDLERS < 1 << HANDED_BITS);
+
+    /// How many groups can have interrupts at a time, and how many
+    /// interrupts there can be: the plan allows no more ([`Plan`]).
+    ///
+    /// [`Plan`]: columen_supervisor::plan::Plan
+    const GROUPS: usize = 32;
+    const HANDLERS: usize = MOST_INTERRUPTS as usize;
+    /// The memory for a group's handlers, as a power of two.
+    const BELLS_BITS: u8 = 14;
+    const _: () = assert!((MOST_MESSAGES as usize) << 8 <= 1 << BELLS_BITS);
+    /// The core that the interrupts come to: the kernel's first.
+    const CORE: u32 = 0;
+
+    /// A group's interrupts.
+    #[derive(Clone, Copy)]
+    struct Group {
+        /// Which it is.
+        group: u16,
+        /// The memory for its handlers: it stays when they go.
+        block: u32,
+        /// Whether anything may be left of its interrupts: else the row is
+        /// free.
+        used: bool,
+        /// Its device.
+        device: Option<u32>,
+    }
+
+    /// A handler: of which group, which one, and where.
+    #[derive(Clone, Copy)]
+    struct Bell {
+        group: u16,
+        n: u8,
+        slot: u32,
+    }
+
+    /// A page of registers that is the manager's alone.
+    #[derive(Clone, Copy)]
+    struct Kept {
+        frame: u32,
+        at: Mapped,
+    }
+
+    /// Two pages at most for each group with interrupts.
+    const KEPT_ROWS: usize = 2 * GROUPS;
 
     /// The words that account for its CNode's slots, 1024 at most.
     const WORDS: usize = 16;
@@ -48,6 +96,9 @@ mod program {
     static FOUND: Rows<Found, ROWS> = Rows::new();
     static BUSES: Rows<Option<Bus>, ROWS> = Rows::new();
     static FUNCTIONS: Rows<Function, ROWS> = Rows::new();
+    static GROUP: Rows<Option<Group>, GROUPS> = Rows::new();
+    static BELLS: Rows<Option<Bell>, HANDLERS> = Rows::new();
+    static KEPT: Rows<Option<Kept>, KEPT_ROWS> = Rows::new();
     static PIECES: Rows<Piece, ALL_PIECES> = Rows::new();
 
     /// How often in a row its receive may fail before that is its end.
@@ -65,6 +116,9 @@ mod program {
     /// configuration space that has a function in it, and the box.
     struct Machine<'a> {
         buses: &'static [Option<Bus>],
+        groups: &'static mut [Option<Group>],
+        bells: &'static mut [Option<Bell>],
+        kept: &'static mut [Option<Kept>],
         own: Own<'a>,
     }
 
@@ -135,6 +189,119 @@ mod program {
         }
     }
 
+    impl Machine<'_> {
+        /// The row of a group, with its device.
+        fn group(&mut self, group: u16) -> Option<(Cap<Untyped>, Cap<Device>)> {
+            let is = |row: &Option<Group>| row.is_some_and(|row| row.group == group);
+            let free = |row: &Option<Group>| row.is_none_or(|row| !row.used);
+            let n = self.groups.iter().position(is);
+            let row = match n.or_else(|| self.groups.iter().position(free)) {
+                Some(n) => self.groups.get_mut(n)?,
+                None => return None,
+            };
+            let own = &mut self.own;
+            let block = match row {
+                Some(row) => row.block,
+                None => {
+                    let made = own.memory.make(&own.k, &mut own.inside, BELLS_BITS);
+                    let made: Cap<Untyped> = made.ok()?;
+                    made.slot().index()
+                }
+            };
+            let row = row.insert(Group {
+                group,
+                block,
+                used: true,
+                device: row.and_then(|row| row.device),
+            });
+            let slot = if let Some(slot) = row.device {
+                slot
+            } else {
+                let iommu: Cap<IommuControl> = Cap::at(own.in_box(IOMMU)?);
+                let (slot, at) = own.inside.take()?;
+                if iommu.issue_device(&own.k, group, at).is_err() {
+                    own.inside.give_back(slot);
+                    return None;
+                }
+                row.device = Some(slot);
+                slot
+            };
+            Some((Cap::at(own.inside(block)?), Cap::at(own.inside(slot)?)))
+        }
+    }
+
+    impl Bells for Machine<'_> {
+        fn handler(&mut self, group: u16, n: u8) -> Option<u32> {
+            let is = |bell: &&Bell| bell.group == group && bell.n == n;
+            if let Some(bell) = self.bells.iter().flatten().find(is) {
+                return Some(bell.slot);
+            }
+            let room = self.bells.iter().position(Option::is_none)?;
+            let (memory, device) = self.group(group)?;
+            let own = &mut self.own;
+            let irq: Cap<IrqControl> = Cap::at(own.in_box(IRQ)?);
+            let what = Handler {
+                memory,
+                device,
+                first: n.into(),
+                count: 1,
+                core: CORE,
+            };
+            let (slot, at) = own.inside.take()?;
+            let issue = || irq.issue_handler(&own.k, what, at);
+            if again(TRIES, issue, || yield_now(&own.k)).is_err() {
+                own.inside.give_back(slot);
+                return None;
+            }
+            *self.bells.get_mut(room)? = Some(Bell { group, n, slot });
+            Some(slot)
+        }
+
+        fn silence(&mut self, group: u16) -> Option<()> {
+            let is = |row: &&mut Group| row.group == group;
+            let Some(row) = self.groups.iter_mut().flatten().find(is) else {
+                return Some(());
+            };
+            let own = &mut self.own;
+            let k = &own.k;
+            // First the device: with it the unit's table says nothing for
+            // the group any more. A second try finds what the first left.
+            if let Some(slot) = row.device {
+                again(TRIES, || own.frames.revoke(k, slot), || yield_now(k)).ok()?;
+                again(TRIES, || own.frames.delete(k, slot), || yield_now(k)).ok()?;
+                own.inside.give_back(slot);
+                row.device = None;
+            }
+            // Then the handlers, with every copy that a driver has.
+            again(TRIES, || own.frames.revoke(k, row.block), || yield_now(k)).ok()?;
+            for bell in self.bells.iter_mut() {
+                if let Some(bell) = bell.take_if(|bell| bell.group == group) {
+                    own.inside.give_back(bell.slot);
+                }
+            }
+            row.used = false;
+            Some(())
+        }
+
+        fn store(&mut self, frame: u32, at: u32, word: u32) -> Option<()> {
+            let is = |kept: &&Kept| kept.frame == frame;
+            let at = usize::try_from(at).ok()?;
+            let page = if let Some(kept) = self.kept.iter().flatten().find(is) {
+                kept.at
+            } else {
+                let room = self.kept.iter_mut().find(|kept| kept.is_none())?;
+                let own = &mut self.own;
+                let cap = Cap::at(own.inside(frame)?);
+                let page = own.map(cap, PAGE_BITS, Access::Write)?;
+                room.insert(Kept { frame, at: page }).at
+            };
+            page.write32(at, word)?;
+            // What it says is not believed, but the write is there first.
+            let _ = page.read32(at)?;
+            Some(())
+        }
+    }
+
     fn main(started: Started) -> ! {
         let _ = serve(&started);
         // It is not to come to an end: that is a fault of its too.
@@ -169,6 +336,10 @@ mod program {
     }
 
     impl Own<'_> {
+        fn inside(&self, slot: u32) -> Option<SlotAddr> {
+            SlotAddr::within(self.frames.slot().index(), slot)
+        }
+
         fn in_box(&self, slot: u32) -> Option<SlotAddr> {
             SlotAddr::within(self.opened.index(), slot)
         }
@@ -267,11 +438,11 @@ mod program {
         let parent: Cap<Endpoint> = Cap::at(record.given(Given::Parent)?.0);
         let serving = Serving::of_record(record, &mut slots)?;
         // Only in a CNode of its own can it take something back.
-        let frames: Cap<CNode> = memory.make(&k, &mut slots, FRAMES_BITS).ok()?;
+        let frames: Cap<CNode> = memory.make(&k, &mut slots, HANDED_BITS).ok()?;
         let mut own = Own {
             k,
             frames,
-            inside: Slots::of_cnode(frames.slot().index(), FRAMES_BITS)?,
+            inside: Slots::of_cnode(frames.slot().index(), HANDED_BITS)?,
             memory,
             slots,
             space: started.own_space()?,
@@ -283,7 +454,13 @@ mod program {
             opened.map_or((&[], &[]), |(functions, buses, _)| (functions, buses));
         let contents = opened.and_then(|(.., pages)| Contents::read(move |n| word(&pages, n)));
         let devices = || contents.iter().flat_map(Contents::devices);
-        let mut machine = Machine { buses, own };
+        let mut machine = Machine {
+            buses,
+            groups: GROUP.take(None)?,
+            bells: BELLS.take(None)?,
+            kept: KEPT.take(None)?,
+            own,
+        };
         let rooms = Rooms {
             functions: FOUND.take(Found::NONE)?,
             pieces: PIECES.take(Piece::NONE)?,
@@ -328,15 +505,16 @@ mod program {
                 words: m.first,
             };
             let answer = manager.handle(&request, counter());
-            // To map, to read and to write; not to hand on.
+            // To map, to read and to write, or to set and to answer; not to
+            // hand on.
             let rights = Rights::READ.union(Rights::WRITE);
             let inside = |slot| SlotAddr::within(frames.slot().index(), slot);
-            let frame = answer.frame.and_then(inside);
-            let frame = frame.map(|slot| [(slot, Transfer::Copy(rights))]);
+            let brings = answer.brings.and_then(inside);
+            let brings = brings.map(|slot| [(slot, Transfer::Copy(rights))]);
             let answer = Message {
                 label: answer.label,
                 words: answer.words(),
-                caps: frame.as_ref().map_or(&[], |f| f.as_slice()),
+                caps: brings.as_ref().map_or(&[], |b| b.as_slice()),
             };
             served = ipc::reply_recv(&k, reply, serving.endpoint, &answer, FOREVER).ok()?;
         }

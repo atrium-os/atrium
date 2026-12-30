@@ -1,8 +1,8 @@
 //! A driver's side of the calls.
 
-use crate::calls::{CLAIM, CONFIG, DONE, REGISTERS};
+use crate::calls::{CLAIM, CONFIG, DONE, INTERRUPT, REGISTERS};
 use columen_abi::{ObjectType, SlotAddr, Taking};
-use columen_rt::cap::{Cap, Frame, Kernel};
+use columen_rt::cap::{Cap, Frame, IrqHandler, Kernel};
 use columen_rt::ipc::{self, Message};
 use columen_rt::start::Service;
 use columen_rt::{Error, Gate};
@@ -54,16 +54,14 @@ impl Devices {
         k: &Kernel<'_, G>,
         label: u16,
         words: &[u64],
-        into: Option<SlotAddr>,
+        into: Option<(SlotAddr, ObjectType)>,
         now: u64,
     ) -> Result<[u64; 6], No> {
         let buffer = k.buffer.ok_or(No::Call(Error::NoBuffer))?;
-        // Nothing but a frame, and that only if one was asked for.
+        // Nothing but what was asked for.
+        let (slots, kinds) = into.map_or((0, 0), |(_, kind)| (1, 1 << kind.raw()));
+        let into = into.map(|(slot, _)| slot);
         let into = into.as_slice();
-        let (slots, kinds) = match into {
-            [] => (0, 0),
-            _ => (1, 1 << ObjectType::Frame.raw()),
-        };
         let taking = Taking::new(slots, false, false, kinds);
         let taking = taking.ok_or(No::Call(Error::TooLong))?;
         buffer.take_into(into, taking).map_err(No::Call)?;
@@ -116,12 +114,32 @@ impl Devices {
         into: SlotAddr,
         now: u64,
     ) -> Result<Piece, No> {
-        let [range, from, bits, ..] = self.ask(k, REGISTERS, &[n], Some(into), now)?;
+        let [range, from, bits, ..] =
+            self.ask(k, REGISTERS, &[n], Some((into, ObjectType::Frame)), now)?;
         Ok(Piece {
             range,
             from,
             bits: u8::try_from(bits).map_err(|_| No::Refused)?,
             frame: Cap::at(into),
         })
+    }
+
+    /// The `n`th interrupt of it, whose handler comes into the empty slot
+    /// `into`: a notification has to be set before it is any use, and each
+    /// arrival has to be answered.
+    ///
+    /// # Errors
+    /// [`No::Refused`] if it has none, or not so many, or the plan allows
+    /// it fewer.
+    pub fn interrupt<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        n: u8,
+        into: SlotAddr,
+        now: u64,
+    ) -> Result<Cap<IrqHandler>, No> {
+        let kind = (into, ObjectType::IrqHandler);
+        let _ = self.ask(k, INTERRUPT, &[n.into()], Some(kind), now)?;
+        Ok(Cap::at(into))
     }
 }

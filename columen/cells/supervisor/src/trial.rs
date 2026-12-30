@@ -37,6 +37,9 @@ pub const LACKS: u32 = 10;
 /// How many there are.
 pub const ROLES: usize = 11;
 
+/// How many interrupts the driver may have of it.
+pub const INTERRUPTS: u8 = 2;
+
 /// The device that the driver has: the emulator's device for lessons.
 pub const DEVICE: Description = Description::Pci {
     vendor: 0x1234,

@@ -79,6 +79,14 @@ pub fn counter() -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
+/// What a device writes, and where, to send the message that is entry `n`
+/// of its group's table (hardware layer's spec, H5-16): the kernel looks
+/// it up, so nothing in it names a processor or a vector.
+#[must_use]
+pub fn message(n: u8) -> (u64, u32) {
+    (0xfee0_0000, n.into())
+}
+
 /// The cell cannot go on: an instruction that is none, which is the
 /// thread's fault for whoever handles its faults.
 pub fn stop() -> ! {

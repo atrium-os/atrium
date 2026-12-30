@@ -20,15 +20,16 @@ pub mod pci;
 mod tests;
 pub mod writes;
 
-use calls::{CLAIM, CONFIG, DONE, MAY_CLAIM, REFUSED, REGISTERS};
+use calls::{CLAIM, CONFIG, DONE, INTERRUPT, MAY_CLAIM, REFUSED, REGISTERS};
 use columen_abi::boot::{Config, Device, Function, Identity};
+use columen_rt::arch::own::message;
 use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
 use columen_supervisor::devices::{
-    place_of, ABSENT, EXPECT, HAD_IT, LATER, LEAVE, PCI, PCI_AT, STOPS_IT, SUPERVISOR,
+    place_of, ABSENT, EXPECT, HAD_IT, INTERRUPTS, LATER, LEAVE, PCI, PCI_AT, STOPS_IT, SUPERVISOR,
 };
 use contents::MOST_FUNCTIONS;
 use cut::{cuts, Cut};
-use pci::Bad;
+use pci::{Bad, Interrupts};
 use writes::{wanted, At, Bases};
 
 /// The most entries of the supervisor's plan.
@@ -55,6 +56,29 @@ pub trait Ranges {
     /// if some may be left.
     fn take_back(&mut self, frame: u32) -> Option<()>;
 }
+
+/// The objects of the kernel's that a group's interrupts need, and the one
+/// table among a device's registers that the manager writes itself.
+pub trait Bells {
+    /// The handler of entry `n` of the group's table: where it is. Asked
+    /// for again, the same.
+    fn handler(&mut self, group: u16, n: u8) -> Option<u32>;
+    /// Nothing of the group arrives any more, and nothing is left of what
+    /// was made for it. Nothing if that is not sure.
+    fn silence(&mut self, group: u16) -> Option<()>;
+    /// Write four bytes of a frame of registers that no driver gets, and
+    /// see that they arrive.
+    fn store(&mut self, frame: u32, at: u32, word: u32) -> Option<()>;
+}
+
+/// The most interrupts of a function that are ever used: what the kernel
+/// has for a group.
+pub const MOST_MESSAGES: u16 = 64;
+/// The bytes of an entry of a table for interrupts: the address, the word
+/// and whether it is masked.
+const ENTRY: u32 = 16;
+/// How many pages those entries can touch.
+const TABLE_PAGES: usize = 2;
 
 /// The most pieces of registers a function can have.
 pub const MOST_PIECES: usize = 32;
@@ -124,6 +148,11 @@ pub struct Found {
     /// many.
     pieces: Option<(usize, usize)>,
     state: State,
+    /// Of the table for its interrupts, as far as it is used, each page's
+    /// place in its range and its frame.
+    table: [Option<(u64, u32)>; TABLE_PAGES],
+    /// Whether it sends messages.
+    sends: bool,
     /// Whether it had a driver since the machine began, as far as is
     /// known.
     used: bool,
@@ -142,6 +171,8 @@ impl Found {
         ranges: [None; 6],
         pieces: None,
         state: State::Used,
+        table: [None; TABLE_PAGES],
+        sends: false,
         used: true,
     };
 
@@ -158,6 +189,8 @@ struct Holds {
     number: u64,
     /// Where its device is among the functions.
     function: usize,
+    /// How many interrupts it may have.
+    most: u16,
 }
 
 /// What is said to the manager.
@@ -180,8 +213,8 @@ pub struct Answer {
     pub label: u16,
     words: [u64; 5],
     count: usize,
-    /// The slot of the frame that goes with it, as a copy.
-    pub frame: Option<u32>,
+    /// The slot of what goes with it, as a copy.
+    pub brings: Option<u32>,
 }
 
 impl Answer {
@@ -190,7 +223,7 @@ impl Answer {
             label,
             words: [0; 5],
             count: 0,
-            frame: None,
+            brings: None,
         }
     }
 
@@ -233,7 +266,7 @@ pub struct Manager<'a, M> {
     holds: [Option<Holds>; ENTRIES],
 }
 
-impl<'a, M: Space + Ranges> Manager<'a, M> {
+impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
     /// Whether every function that can be handed out says something. After
     /// a manager that ended in the middle of a reset one may be away for a
     /// moment still, and could not be made out: a new one waits for this
@@ -334,6 +367,8 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
                 ranges,
                 pieces: None,
                 state: State::Used,
+                table: [None; TABLE_PAGES],
+                sends: false,
                 used: !first,
             };
             count = count.saturating_add(1);
@@ -388,7 +423,13 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
         let badge = InstanceBadge::from_raw(request.badge);
         let held = self.holds.get(badge.entry()).copied().flatten();
         let held = held.filter(|h| h.number == badge.number() && badge.may(MAY_CLAIM));
-        let Some(it) = held.and_then(|h| self.found.get(h.function)) else {
+        let Some(held) = held else {
+            return Answer::of(REFUSED);
+        };
+        if let (INTERRUPT, [n]) = (request.label, words) {
+            return self.interrupt(held, *n);
+        }
+        let Some(it) = self.found.get(held.function) else {
             return Answer::of(REFUSED);
         };
         let done = match (request.label, words) {
@@ -408,7 +449,7 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
             label: DONE,
             words,
             count,
-            frame: None,
+            brings: None,
         })
     }
 
@@ -432,8 +473,92 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
             label: DONE,
             words: [piece.range.into(), from, bits.into(), 0, 0],
             count: 3,
-            frame: Some(piece.frame),
+            brings: Some(piece.frame),
         }
+    }
+
+    /// The `n`th interrupt of whoever holds this.
+    fn interrupt(&mut self, held: Holds, n: u64) -> Answer {
+        let refused = Answer::of(REFUSED);
+        let Some(found) = self.found.get(held.function).copied() else {
+            return refused;
+        };
+        let Ok(says) = found.says else {
+            return refused;
+        };
+        let count = says.interrupts.usable(held.most);
+        let Some(n) = u8::try_from(n).ok().filter(|n| u16::from(*n) < count) else {
+            return refused;
+        };
+        // What it is for is there before the device is told of it.
+        let Some(handler) = self.machine.handler(found.group, n) else {
+            return refused;
+        };
+        if let Err(bad) = self.tell(held.function, n, count) {
+            self.is_bad(held.function, bad);
+            return refused;
+        }
+        Answer {
+            brings: Some(handler),
+            ..Answer::of(DONE)
+        }
+    }
+
+    /// Have a function send its interrupt `n`, of `count` that it may.
+    fn tell(&mut self, function: usize, n: u8, count: u16) -> Result<(), Bad> {
+        let found = self.found.get(function).copied().ok_or(Bad::Nobody)?;
+        let at = found.at;
+        match found.says?.interrupts {
+            Interrupts::None => return Err(Bad::Interrupts),
+            Interrupts::Message { .. } if found.sends => return Ok(()),
+            Interrupts::Message { at: cap, wide, .. } => {
+                let many = u32::from(count).checked_ilog2().ok_or(Bad::Interrupts)?;
+                at.messages(&mut self.machine, (cap, wide), message(0), many)?;
+            }
+            Interrupts::Table { at: cap, count, .. } => {
+                if !found.sends {
+                    // Whatever is in it is nobody's word.
+                    at.table(&mut self.machine, cap, true)?;
+                    for n in 0..count.min(MOST_MESSAGES) {
+                        self.entry(&found, n, (12, 1))?;
+                    }
+                }
+                let (address, word) = message(n);
+                let [a, b, c, d, e, f, g, h] = address.to_le_bytes();
+                let (low, high) = ([a, b, c, d], [e, f, g, h]);
+                let n = n.into();
+                self.entry(&found, n, (12, 1))?;
+                self.entry(&found, n, (0, u32::from_le_bytes(low)))?;
+                self.entry(&found, n, (4, u32::from_le_bytes(high)))?;
+                self.entry(&found, n, (8, word))?;
+                self.entry(&found, n, (12, 0))?;
+                at.table(&mut self.machine, cap, false)?;
+            }
+        }
+        // A message is a write to memory.
+        at.sends(&mut self.machine)?;
+        if let Some(found) = self.found.get_mut(function) {
+            found.sends = true;
+        }
+        Ok(())
+    }
+
+    /// Write a word of entry `n` of the table for its interrupts.
+    fn entry(&mut self, found: &Found, n: u16, (at, word): (u32, u32)) -> Result<(), Bad> {
+        let Interrupts::Table { table, .. } = found.says?.interrupts else {
+            return Err(Bad::Interrupts);
+        };
+        let from = u32::from(n).saturating_mul(ENTRY).saturating_add(at);
+        let from = u64::from(table.offset).saturating_add(from.into());
+        let page = 1u64 << PAGE_BITS;
+        let in_page = |(start, frame): &(u64, u32)| {
+            let at = from.checked_sub(*start).filter(|at| *at < page)?;
+            Some((*frame, u32::try_from(at).ok()?))
+        };
+        let mut pages = found.table.iter().flatten();
+        let (frame, at) = pages.find_map(in_page).ok_or(Bad::Interrupts)?;
+        let done = self.machine.store(frame, at, word);
+        done.ok_or(Bad::Interrupts)
     }
 
     /// The function that is described so, if there is one that somebody
@@ -471,9 +596,15 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
             label: DONE,
             words: [found.place(), 0, 0, 0, 0],
             count: 1,
-            frame: None,
+            brings: None,
         };
-        let wanted = Holds { number, function };
+        let most = u16::try_from(had >> INTERRUPTS & 0xff).unwrap_or(0);
+        let had = had & (HAD_IT | STOPS_IT);
+        let wanted = Holds {
+            number,
+            function,
+            most,
+        };
         // The answer to the same before this may have been lost.
         if self.holds.contains(&Some(wanted)) {
             return done;
@@ -554,6 +685,8 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
                     return Err(Bad::Changed);
                 }
                 at.off(&mut self.machine)?;
+                // No reset took that from it.
+                at.no_messages(&mut self.machine, says.interrupts)?;
                 at.place(&mut self.machine, &found.bases)?;
                 State::Quiet
             }
@@ -595,6 +728,8 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
         let interrupts = found.says?.interrupts;
         let from = self.made;
         let mut count = 0usize;
+        let mut pages = [None; TABLE_PAGES];
+        let mut left = pages.iter_mut();
         for (n, range) in (0u8..).zip(found.ranges) {
             let Some(range) = range else { continue };
             for cut in cuts(interrupts, n, range.bits) {
@@ -603,6 +738,9 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
                 let frame = self.machine.make((range.slot, range.bits), cut.bits);
                 let frame = frame.ok_or(Bad::Pieces)?;
                 if !cut.free {
+                    if interrupts.has_table(n, (cut.from, 1 << PAGE_BITS)) {
+                        *left.next().ok_or(Bad::Pieces)? = Some((cut.from, frame));
+                    }
                     continue;
                 }
                 count = count.saturating_add(1);
@@ -620,6 +758,7 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
         }
         if let Some(found) = self.found.get_mut(function) {
             found.pieces = Some((from, count));
+            found.table = pages;
         }
         Ok(())
     }
@@ -635,9 +774,15 @@ impl<'a, M: Space + Ranges> Manager<'a, M> {
             let Some(found) = self.found.get(held.function).copied() else {
                 return REFUSED;
             };
-            // What guards everybody is the frames, not that it is off.
+            // What guards everybody is what follows, not that it is off.
             if let Err(bad) = found.at.off(&mut self.machine) {
                 self.is_bad(held.function, bad);
+            }
+            if self.machine.silence(found.group).is_none() {
+                return REFUSED;
+            }
+            if let Some(found) = self.found.get_mut(held.function) {
+                found.sends = false;
             }
             let (from, count) = found.pieces.unwrap_or((0, 0));
             for piece in self.pieces.iter().skip(from).take(count) {

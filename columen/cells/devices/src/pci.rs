@@ -63,8 +63,15 @@ pub struct Place {
 pub enum Interrupts {
     /// Not as messages: it has none here.
     None,
-    /// So many messages, set up in its configuration space.
-    Message(u16),
+    /// As messages, set up in its configuration space.
+    Message {
+        /// How many: a power of two.
+        count: u16,
+        /// Where the capability is.
+        at: u16,
+        /// Whether the address in it has eight bytes.
+        wide: bool,
+    },
     /// So many, set up in a table among its registers.
     Table {
         /// How many.
@@ -73,6 +80,8 @@ pub enum Interrupts {
         table: Place,
         /// Where the bits are of those that wait.
         waiting: Place,
+        /// Where the capability is.
+        at: u16,
     },
 }
 
@@ -84,6 +93,7 @@ impl Interrupts {
             count,
             table,
             waiting,
+            ..
         } = *self
         else {
             return [None; 2];
@@ -117,12 +127,37 @@ impl Interrupts {
         })
     }
 
+    /// How many of them whoever may have `most` can use: of messages
+    /// without a table a device sends a power of two.
+    #[must_use]
+    pub fn usable(&self, most: u16) -> u16 {
+        let count = self.count().min(most).min(crate::MOST_MESSAGES);
+        match self {
+            Interrupts::Message { .. } => count.checked_ilog2().map_or(0, |bits| 1 << bits),
+            _ => count,
+        }
+    }
+
+    /// Whether anything of the table's entries that are used is among
+    /// these bytes of a range.
+    #[must_use]
+    pub fn has_table(&self, range: u8, (from, bytes): (u64, u64)) -> bool {
+        let Interrupts::Table { count, table, .. } = self else {
+            return false;
+        };
+        let long =
+            u64::from(crate::ENTRY).saturating_mul((*count).min(crate::MOST_MESSAGES).into());
+        let first = u64::from(table.offset);
+        let ends = first.saturating_add(long);
+        table.range == range && first < from.saturating_add(bytes) && from < ends
+    }
+
     /// How many there are.
     #[must_use]
     pub const fn count(&self) -> u16 {
         match self {
             Interrupts::None => 0,
-            Interrupts::Message(count) | Interrupts::Table { count, .. } => *count,
+            Interrupts::Message { count, .. } | Interrupts::Table { count, .. } => *count,
         }
     }
 }
@@ -214,7 +249,11 @@ pub fn read(word: impl Fn(u16) -> u32) -> Result<Function, Bad> {
                     .saturating_add(if head >> 23 & 1 == 1 { 4 } else { 0 })
                     .saturating_add(if head >> 24 & 1 == 1 { 8 } else { 0 });
                 inside(at, last)?;
-                interrupts = Interrupts::Message(1 << bits);
+                interrupts = Interrupts::Message {
+                    count: 1 << bits,
+                    at,
+                    wide: head >> 23 & 1 == 1,
+                };
             }
             // Of two it would not be known which one it goes by.
             MSI_X if matches!(interrupts, Interrupts::Table { .. }) => {
@@ -265,6 +304,7 @@ fn table(word: &impl Fn(u16) -> u32, at: u16, head: u32) -> Result<Interrupts, B
         count: last.saturating_add(1),
         table: place(4)?,
         waiting: place(8)?,
+        at,
     })
 }
 

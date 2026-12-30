@@ -98,12 +98,19 @@ fn a_function_says_what_it_is() {
     // Eight messages; the lowest bits of a link say nothing.
     let mut some = Page::plain(EDU).chain(&[(0x40, 0x09), (0x60, 3 << 17 | 0x05)]);
     some.0[0x34 / 4] |= 3;
-    let messages = Interrupts::Message(8);
-    assert_eq!(some.read().unwrap().interrupts, messages);
+    let messages = |wide| Interrupts::Message {
+        count: 8,
+        at: 0x60,
+        wide,
+    };
+    assert_eq!(some.read().unwrap().interrupts, messages(false));
+    some.0[0x60 / 4] |= 1 << 23;
+    assert_eq!(some.read().unwrap().interrupts, messages(true));
 
     // A table goes before messages, whichever comes first.
     let table = Interrupts::Table {
         count: 5,
+        at: 0x70,
         table: Place {
             range: 1,
             offset: 0x2000,

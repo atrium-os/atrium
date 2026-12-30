@@ -3,7 +3,7 @@
 //! say nothing for a while. Every write is held against what may be
 //! written then.
 use super::*;
-use crate::calls::REGISTERS;
+use crate::calls::{INTERRUPT, REGISTERS};
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -20,6 +20,40 @@ const FAR: u16 = 0x100;
 const LARGE: u16 = 0x30;
 const WIDE: u32 = 0x5555_1234;
 const DISKS: [u16; 2] = [0x10, 0x11];
+/// Where the capabilities for messages are, by hand: whether each has a
+/// table, and else whether its address has eight bytes.
+const MESSAGES: [(u16, u16, Kind); 3] = [
+    (FIRST, 0x80, Kind::Table),
+    (FAR, 0x70, Kind::Wide),
+    (DISKS[0], 0x50, Kind::Narrow),
+];
+/// The entries of the table, and where it is in the first range.
+const TABLE: (u32, u64) = (100, 0x3800);
+/// The first slot of a handler.
+const HANDLERS: u32 = 1000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Table,
+    Wide,
+    Narrow,
+}
+
+impl Kind {
+    /// What can be written in the capability's first word.
+    fn on(self) -> u32 {
+        match self {
+            Kind::Table => 3 << 30,
+            _ => 0x71 << 16,
+        }
+    }
+}
+
+/// The capability of a function, if it has one.
+fn messages_of(number: u16) -> Option<(u16, Kind)> {
+    let row = MESSAGES.iter().find(|m| m.0 == number)?;
+    Some((row.1, row.2))
+}
 
 /// A function as it is.
 #[derive(Clone)]
@@ -40,6 +74,12 @@ struct Fun {
     /// many bits can be written.
     stubborn: bool,
     bits: u32,
+    /// A reset leaves its messages on.
+    keeps: bool,
+    /// Its pin may be used.
+    pin: bool,
+    /// Its table for messages, masked in the last word of each.
+    table: Vec<[u32; 4]>,
     /// Its ROM can't be turned off.
     keeps_rom: bool,
 }
@@ -75,8 +115,63 @@ impl Fun {
             dirty: true,
             stubborn: false,
             bits: u32::MAX,
+            keeps: false,
+            pin: true,
+            // Somebody left it so.
+            table: (0..TABLE.0).map(|n| [0xdead_0000, 7, !n, 0]).collect(),
             keeps_rom: false,
         }
+    }
+
+    /// The messages that it could send now: the address and the word of
+    /// each.
+    fn sends(&self, number: u16) -> Vec<(u64, u32)> {
+        let Some((at, kind)) = messages_of(number) else {
+            return Vec::new();
+        };
+        let n = usize::from(at / 4);
+        let page = &self.page.0;
+        let word = |more: usize| page[n + more];
+        let on = match kind {
+            // On, and not all masked.
+            Kind::Table => word(0) >> 30 == 2,
+            _ => word(0) >> 16 & 1 == 1,
+        };
+        if !on || self.command & 4 == 0 {
+            return Vec::new();
+        }
+        let many = 1 << (word(0) >> 20 & 7);
+        match kind {
+            Kind::Table => {
+                let on = self.table.iter().filter(|e| e[3] & 1 == 0);
+                on.map(|e| (u64::from(e[1]) << 32 | u64::from(e[0]), e[2]))
+                    .collect()
+            }
+            Kind::Wide => {
+                let address = u64::from(word(2)) << 32 | u64::from(word(1));
+                (0..many).map(|n| (address, word(3) + n)).collect()
+            }
+            Kind::Narrow => (0..many).map(|n| (word(1).into(), word(2) + n)).collect(),
+        }
+    }
+
+    /// Something in its capability for messages is written.
+    fn tell(&mut self, (at, kind): (u16, Kind), n: u16, word: u32) {
+        let here = usize::from(n / 4);
+        let before = self.page.0[here];
+        if n == at {
+            // Only what can be written there.
+            assert_eq!((before ^ word) & !kind.on(), 0, "{before:#x} {word:#x}");
+            if kind == Kind::Table && word >> 30 == 2 {
+                // Nobody's leftovers are let out.
+                let mut used = self.table.iter().take(64);
+                assert!(used.all(|e| e[3] & 1 == 1 || e[..2] == [0xfee0_0000, 0]));
+            }
+        } else {
+            let on = self.page.0[usize::from(at / 4)] >> 16 & 1 == 1;
+            assert!(kind != Kind::Table && !on, "it is on already");
+        }
+        self.page.0[here] = word;
     }
 }
 
@@ -92,6 +187,36 @@ struct World {
     out: BTreeSet<u32>,
     /// Frames can't be taken back.
     stuck: bool,
+    /// The group of each function.
+    groups: BTreeMap<u16, u16>,
+    /// The handlers there are, by group and entry.
+    bells: BTreeMap<(u16, u8), u32>,
+    /// There is nothing to make one from, and they can't be taken back.
+    dry: bool,
+    loud: bool,
+}
+
+impl World {
+    /// The entries of a group's table that this function could ring:
+    /// whatever else it sends arrives nowhere.
+    fn rings(&self, number: u16) -> Vec<u8> {
+        let sends = self.all[&number].sends(number);
+        let mut all: Vec<u8> = sends
+            .into_iter()
+            // Elsewhere is memory, of which its group has none.
+            .filter(|(address, _)| *address == 0xfee0_0000)
+            .filter_map(|(_, word)| word.try_into().ok())
+            .filter(|n| self.bells.contains_key(&(self.groups[&number], *n)))
+            .collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Whether its group may reach memory: the unit knows it.
+    fn is_guarded(&self, number: u16) -> bool {
+        let group = self.groups[&number];
+        self.bells.keys().any(|(g, _)| *g == group)
+    }
 }
 
 #[derive(Clone)]
@@ -128,8 +253,14 @@ impl Space for Model {
         let now = world.now;
         let out = world.out.iter().any(|f| owner(&world, *f) == number);
         let fun = world.all.get_mut(&number).filter(|_| segment == 0)?;
-        assert_eq!(fun.command, 0, "it is not off");
         assert!(now >= fun.away, "it is away");
+        if let Some((cap, kind)) = messages_of(number) {
+            if (cap..cap + 16).contains(&at) {
+                fun.tell((cap, kind), at, word);
+                return Some(());
+            }
+        }
+        assert_eq!(fun.command, 0, "it is not off");
         match at {
             0x10..0x28 => {
                 let n = usize::from(at - 0x10) / 4;
@@ -146,6 +277,12 @@ impl Space for Model {
                 assert!(!out, "somebody has its registers");
                 (fun.dirty, fun.rom) = (false, 1);
                 fun.bases = fun.forgot();
+                for entry in &mut fun.table {
+                    entry[3] = 1;
+                }
+                if let Some((at, kind)) = messages_of(number).filter(|_| !fun.keeps) {
+                    fun.page.0[usize::from(at / 4)] &= !kind.on();
+                }
                 fun.away = now + fun.long;
             }
         }
@@ -154,13 +291,16 @@ impl Space for Model {
 
     fn write_command(&mut self, segment: u16, number: u16, command: u16) -> Option<()> {
         let mut world = self.0.borrow_mut();
+        let guarded = world.is_guarded(number);
         let fun = world.all.get_mut(&number).filter(|_| segment == 0)?;
         let command = u32::from(command);
+        assert!(command >> 10 == 1, "its pin is not off");
+        fun.pin = false;
+        let command = command & !(1 << 10);
         assert!(
-            [0, 2, fun.command & !4].contains(&command),
+            [0, 2, fun.command & !4].contains(&command) || command == 6 && guarded,
             "{command:#x} is written"
         );
-        assert_eq!(command & 4, 0);
         if command & 2 != 0 && fun.command & 2 == 0 {
             assert_eq!(
                 (fun.but_ports(fun.bases), fun.rom & 1),
@@ -202,6 +342,48 @@ impl Ranges for Model {
     }
 }
 
+impl Bells for Model {
+    fn handler(&mut self, group: u16, n: u8) -> Option<u32> {
+        assert!(n < 64);
+        let mut world = self.0.borrow_mut();
+        if world.dry {
+            return None;
+        }
+        let slot = HANDLERS + u32::from(group) * 64 + u32::from(n);
+        Some(*world.bells.entry((group, n)).or_insert(slot))
+    }
+
+    fn silence(&mut self, group: u16) -> Option<()> {
+        let mut world = self.0.borrow_mut();
+        if world.loud {
+            return None;
+        }
+        world.bells.retain(|(g, _), _| *g != group);
+        Some(())
+    }
+
+    fn store(&mut self, frame: u32, at: u32, word: u32) -> Option<()> {
+        let mut world = self.0.borrow_mut();
+        let world = &mut *world;
+        assert!(!world.out.contains(&frame), "a driver has it");
+        let (range, from, bits) = world.frames[frame as usize];
+        assert_eq!((range, bits), (5, 12));
+        let fun = world.all.get_mut(&FIRST).unwrap();
+        assert!(fun.command & 2 != 0, "nobody answers");
+        let at = (from + u64::from(at) - TABLE.1) as usize;
+        let entry = &mut fun.table[at / 16];
+        let which = at % 16 / 4;
+        assert!(which == 3 || entry[3] & 1 == 1, "it is not masked");
+        entry[which] = word;
+        if which == 3 && word & 1 == 0 {
+            let n = at / 16;
+            assert_eq!(entry[..3], [0xfee0_0000, 0, n as u32]);
+            assert!(world.bells.contains_key(&(9, n as u8)));
+        }
+        Some(())
+    }
+}
+
 fn express(ids: u32, more: &[(u16, u32)]) -> Page {
     let mut all = vec![(0x40, 0x10)];
     all.extend_from_slice(more);
@@ -225,8 +407,11 @@ fn functions() -> (Vec<Function>, World) {
     first.put(0x88, 0x8000);
     first.put(0xff0, 0x7777);
     let mut first = Fun::new(first, [0xfe00_0000, 0x1001, 0x0000_000c, 0x40, 0, 0]);
-    let mut far = Page::plain(NEAR).chain(&[(0x60, 3 << 24 | 0x13)]);
+    let mut far = Page::plain(NEAR).chain(&[(0x60, 3 << 24 | 0x13), (0x70, 0x0086 << 16 | 0x05)]);
     far.put(0x64, 0);
+    far.put(0x74, 0xdead_0000);
+    far.put(0x78, 7);
+    far.put(0x7c, 0x99);
     let mut far = Fun::new(far, [0, 0xfd00_0000, 0, 0, 0, 0]);
     (first.reset, first.long) = (
         Some(Reset {
@@ -236,7 +421,18 @@ fn functions() -> (Vec<Function>, World) {
         20 * MILLI,
     );
     (far.reset, far.long) = (Some(Reset { at: 0x64, word: 1 }), 250 * MILLI);
-    let disk = |base| Fun::new(Page::plain(DISK), [base, 0, 0, 0, 0, 0]);
+    let disk = |base: u32| {
+        let page = Page::plain(DISK);
+        let page = if base == 0 {
+            page
+        } else {
+            let mut page = page.chain(&[(0x50, 0x0004 << 16 | 0x05)]);
+            page.put(0x54, 0xdead_0000);
+            page.put(0x58, 0x77);
+            page
+        };
+        Fun::new(page, [base, 0, 0, 0, 0, 0])
+    };
     let plain = |page| Fun::new(page, [0; 6]);
     let all = [
         (FIRST, 9, first),
@@ -255,9 +451,11 @@ fn functions() -> (Vec<Function>, World) {
     ];
     let functions = all.iter().map(|(n, group, _)| function(0, *n, *group));
     let functions = functions.collect();
+    let groups = all.iter().map(|(n, group, _)| (*n, *group)).collect();
     let all = all.into_iter().map(|(n, _, fun)| (n, fun)).collect();
     let world = World {
         all,
+        groups,
         now: 5000,
         ..World::default()
     };
@@ -333,6 +531,7 @@ impl Bench {
         world.out.clear();
         world.made.clear();
         world.frames.clear();
+        world.bells.clear();
         drop(world);
         self.manager = Bench::manager(&self.functions, &self.model, false);
     }
@@ -353,7 +552,7 @@ impl Bench {
         };
         let now = self.model.0.borrow().now;
         let answer = self.manager.handle(&request, now);
-        if let Some(frame) = answer.frame {
+        if let Some(frame) = answer.brings.filter(|_| label == REGISTERS) {
             self.model.0.borrow_mut().out.insert(frame);
         }
         answer
@@ -556,7 +755,7 @@ fn registers_come_without_what_no_driver_may_have() {
     assert_eq!(all, pages);
     // And each frame is what is said of it.
     for (n, (range, from, bits)) in pages.into_iter().enumerate() {
-        let frame = b.asked(me, REGISTERS, &[n as u64]).frame.unwrap();
+        let frame = b.asked(me, REGISTERS, &[n as u64]).brings.unwrap();
         let slot = if range == 0 { 5 } else { 6 };
         let world = b.model.0.borrow();
         assert_eq!(world.frames[frame as usize], (slot, from, bits as u8));
@@ -586,6 +785,7 @@ fn a_range_is_cut_into_all_its_pages() {
         let count = 1 + random.below(2048) as u16;
         let interrupts = Interrupts::Table {
             count,
+            at: 0x80,
             table,
             waiting,
         };
@@ -606,6 +806,11 @@ fn a_range_is_cut_into_all_its_pages() {
             end += long;
             assert_eq!(cut.free, !may_not(cut.from, end), "{interrupts:?} {cut:?}");
             assert!(cut.free || cut.bits == 12);
+            // What of it the manager writes itself.
+            let first = u64::from(table.offset);
+            let last = first + u64::from(count.min(64)) * 16;
+            let has = table.range == 0 && first < end && cut.from < last;
+            assert_eq!(interrupts.has_table(0, (cut.from, long)), has);
             // No larger one would have been right.
             let larger = cut.from..cut.from + 2 * long;
             let could = cut.free
@@ -837,7 +1042,7 @@ fn a_group_is_one_instances_or_nobodys() {
                 let had = random.below(4);
                 let entry = |number: u64| number & ((1 << ENTRY_BITS) - 1);
                 let busy = model.values().any(|(h, _)| entry(*h) == entry(who));
-                let (label, words) = b.once(who, (PCI, ids, which), had);
+                let (label, words) = b.once(who, (PCI, ids, which), had | 3 << INTERRUPTS);
                 told[usize::from(label)] += 1;
                 let expected = match group {
                     None => ABSENT,
@@ -886,15 +1091,29 @@ fn a_group_is_one_instances_or_nobodys() {
                 let answer = b.ask(badge(who, MAY_CLAIM), CLAIM, &[]);
                 let ids = mine.map(|m| u64::from(m.0 .0));
                 assert_eq!(answer.1.first().copied(), ids, "step {step}");
+                let n = random.below(4);
+                let bell = b.asked(badge(who, MAY_CLAIM), INTERRUPT, &[n]);
+                if let Some((group, function)) = mine.and_then(|m| m.1) {
+                    // Three it may have: a power of two but with a table.
+                    let most = match messages_of(function) {
+                        None => 0,
+                        Some((_, Kind::Table)) => 3,
+                        Some(_) => 2,
+                    };
+                    let slot = HANDLERS + u32::from(group) * 64 + n as u32;
+                    assert_eq!(bell.brings, (n < most).then_some(slot), "step {step}");
+                } else {
+                    assert_eq!(bell.label, REFUSED);
+                }
                 let one = b.asked(badge(who, MAY_CLAIM), REGISTERS, &[random.below(9)]);
-                if let Some(frame) = one.frame {
+                if let Some(frame) = one.brings {
                     let owner = owner(&b.model.0.borrow(), frame);
                     assert_eq!(Some(owner), mine.and_then(|m| m.1).map(|g| g.1));
                 }
             }
         }
         // Nobody has registers of what is not theirs any more, and nothing
-        // reaches memory.
+        // reaches memory but what sends whoever has it its interrupts.
         let world = b.model.0.borrow();
         for frame in &world.out {
             let owner = owner(&world, *frame);
@@ -903,7 +1122,167 @@ fn a_group_is_one_instances_or_nobodys() {
         }
         let bridge = |n: u16| [0x18, 0x20].contains(&n);
         let mut all = world.all.iter();
-        assert!(all.all(|(n, f)| f.command & 4 == 0 || bridge(*n)));
+        assert!(all.all(|(n, f)| {
+            let sends = f.command & 4 != 0;
+            bridge(*n) || !sends || !f.pin && world.is_guarded(*n)
+        }));
+        for (group, _) in world.bells.keys() {
+            assert!(model.contains_key(group), "step {step}");
+        }
     }
     assert!(told.iter().all(|n| *n > 1000), "{told:?}");
+}
+
+/// `most` interrupts, as the supervisor says it.
+fn most(most: u64) -> u64 {
+    most << INTERRUPTS
+}
+
+#[test]
+fn a_driver_hears_the_interrupts_it_asked_for() {
+    let mut b = Bench::new();
+    let one = instance(1, 0);
+    let me = badge(one, MAY_CLAIM);
+    let rings = |b: &Bench, number| b.model.0.borrow().rings(number);
+    assert_eq!(b.expect_as(one, (PCI, EDU, 1), most(3)), DONE);
+    // Until it asks, its device reaches nothing.
+    assert_eq!(b.model.0.borrow().all[&FIRST].command, 2);
+    let slot = |b: &mut Bench, n: u64| b.asked(me, INTERRUPT, &[n]).brings;
+    let bell = |group: u32, n: u32| Some(HANDLERS + group * 64 + n);
+    for (n, all) in [
+        (1, vec![1]),
+        (1, vec![1]),
+        (0, vec![0, 1]),
+        (2, vec![0, 1, 2]),
+    ] {
+        assert_eq!(slot(&mut b, n), bell(9, n as u32));
+        assert_eq!(rings(&b, FIRST), all);
+    }
+    for n in [3, 63, 64, 256, u64::MAX] {
+        assert_eq!(b.ask(me, INTERRUPT, &[n]), REFUSES);
+    }
+    assert_eq!(b.ask(me, INTERRUPT, &[]), REFUSES);
+    assert_eq!(b.ask(badge(one, 0), INTERRUPT, &[0]), REFUSES);
+    assert_eq!(rings(&b, FIRST), [0, 1, 2]);
+    // Of what was in the table nothing is left that is not masked, as far
+    // as the kernel would know it.
+    let sends = b.model.0.borrow().all[&FIRST].sends(FIRST);
+    assert!(sends.iter().all(|(_, word)| *word < 3), "{sends:x?}");
+    // Nothing of it is there after it, and the next one hears only its
+    // own.
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
+    assert!(b.model.0.borrow().bells.is_empty());
+    assert_eq!(b.model.0.borrow().all[&FIRST].command, 0);
+    let one = instance(2, 0);
+    assert_eq!(b.expect_as(one, (PCI, EDU, 1), most(2)), DONE);
+    assert_eq!(rings(&b, FIRST), []);
+    let me = badge(one, MAY_CLAIM);
+    assert_eq!(b.asked(me, INTERRUPT, &[1]).brings, bell(9, 1));
+    assert_eq!(rings(&b, FIRST), [1]);
+    assert_eq!(b.ask(me, INTERRUPT, &[2]), REFUSES);
+}
+
+#[test]
+fn what_was_in_a_table_is_let_out_by_nobody() {
+    // It has no reset, and its table is full of somebody's.
+    let mut b = Bench::with(|world| {
+        let fun = world.all.get_mut(&FIRST).unwrap();
+        fun.page.put(0x44, 0);
+        fun.page.0[0x80 / 4] |= 1 << 31;
+        fun.reset = None;
+    });
+    let one = instance(1, 0);
+    let me = badge(one, MAY_CLAIM);
+    // More than the kernel has for a group nobody gets.
+    let had = HAD_IT | STOPS_IT | most(200);
+    for _ in 0..2 {
+        assert_eq!(b.expect_as(one, (PCI, EDU, 1), had), DONE);
+        assert_eq!(b.model.0.borrow().all[&FIRST].page.0[0x80 / 4] >> 31, 0);
+        for n in [63, 5] {
+            assert_eq!(b.ask(me, INTERRUPT, &[n]).0, DONE);
+        }
+        assert_eq!(b.ask(me, INTERRUPT, &[64]), REFUSES);
+        assert_eq!(b.model.0.borrow().rings(FIRST), [5, 63]);
+        assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
+    }
+}
+
+#[test]
+fn messages_without_a_table_are_a_power_of_two() {
+    let mut b = Bench::new();
+    let one = instance(1, 0);
+    let me = badge(one, MAY_CLAIM);
+    let stops = HAD_IT | STOPS_IT;
+    let far = (PCI, NEAR, 0);
+    let disk = (PCI, DISK, 0);
+    for (of, number, allowed, has) in [
+        // It has eight.
+        (far, FAR, 3, 2),
+        (far, FAR, 1, 1),
+        (far, FAR, 200, 8),
+        (far, FAR, 0, 0),
+        // It has four, and no reset.
+        (disk, DISKS[0], 7, 4),
+        (disk, DISKS[0], 2, 2),
+        (disk, DISKS[0], 0, 0),
+    ] {
+        assert_eq!(b.expect_as(one, of, stops | most(allowed)), DONE);
+        assert_eq!(b.model.0.borrow().all[&number].command, 2);
+        for n in (0..has).rev() {
+            assert_eq!(b.ask(me, INTERRUPT, &[n]).0, DONE);
+            // As many as are told to it have their place.
+            let sends = b.model.0.borrow().all[&number].sends(number);
+            assert_eq!(sends.len() as u64, has);
+        }
+        let all: Vec<u8> = (0..has as u8).collect();
+        assert_eq!(b.model.0.borrow().rings(number), all);
+        assert_eq!(b.ask(me, INTERRUPT, &[has]), REFUSES);
+        assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
+        let world = b.model.0.borrow();
+        assert_eq!((world.all[&number].command, world.bells.len()), (0, 0));
+    }
+    // Nor does it matter whether a reset turns them off.
+    b.change(FAR, |fun| {
+        fun.keeps = true;
+        fun.page.0[0x70 / 4] |= 1 << 16;
+    });
+    assert_eq!(b.expect_as(one, far, most(2)), DONE);
+    assert_eq!(b.ask(me, INTERRUPT, &[1]).0, DONE);
+    assert_eq!(b.model.0.borrow().rings(FAR), [1]);
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
+    // The one without a reset is not on either before its driver asks.
+    assert_eq!(b.expect_as(one, disk, stops | most(4)), DONE);
+    let world = b.model.0.borrow();
+    let head = world.all[&DISKS[0]].page.0[0x50 / 4];
+    assert_eq!(head >> 16 & 1, 0);
+}
+
+#[test]
+fn a_driver_without_its_interrupts_leaves_as_ever() {
+    let mut b = Bench::new();
+    let one = instance(1, 0);
+    let me = badge(one, MAY_CLAIM);
+    let of = (PCI, EDU, 1);
+    assert_eq!(b.expect_as(one, of, most(2)), DONE);
+    // There is no handler: the device is told nothing.
+    b.model.0.borrow_mut().dry = true;
+    assert_eq!(b.ask(me, INTERRUPT, &[0]), REFUSES);
+    assert_eq!(b.model.0.borrow().all[&FIRST].command, 2);
+    b.model.0.borrow_mut().dry = false;
+    assert_eq!(b.ask(me, INTERRUPT, &[0]).0, DONE);
+    // What can't be taken back can't be given to the next.
+    b.model.0.borrow_mut().loud = true;
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, REFUSED);
+    assert_eq!(b.model.0.borrow().all[&FIRST].command, 0);
+    assert_eq!(b.expect(instance(1, 1), EDU, 1), ABSENT);
+    b.model.0.borrow_mut().loud = false;
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
+    // One that can't be made to send is bad, and leaves nothing.
+    assert_eq!(b.expect_as(one, of, most(2)), DONE);
+    b.change(FIRST, |fun| fun.stubborn = true);
+    b.change(FIRST, |fun| fun.command |= 4);
+    assert_eq!(b.ask(me, INTERRUPT, &[0]).0, DONE);
+    assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
+    assert!(b.model.0.borrow().bells.is_empty());
+    assert_eq!(b.expect_as(one, of, most(2)), ABSENT);
 }

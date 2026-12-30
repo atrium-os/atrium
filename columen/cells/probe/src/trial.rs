@@ -14,13 +14,13 @@ mod program {
     use columen_log::calls::{Severity, MOST_TEXT};
     use columen_log::client::{No, Reads, Says};
     use columen_rt::arch::own::{counter, stop};
-    use columen_rt::cap::{Cap, Endpoint, Kernel, Reply};
+    use columen_rt::cap::{Cap, Endpoint, Kernel, Notification, Reply};
     use columen_rt::cell_entry;
     use columen_rt::ipc::{self, Heard, Message};
     use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
     use columen_rt::slots::Slots;
-    use columen_rt::start::{OwnSpace, Service, Serving, Started};
+    use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Started};
     use columen_rt::{Error, Gate};
     use columen_scheduler::client::Way;
     use columen_scheduler::Class;
@@ -213,14 +213,16 @@ mod program {
                 let space = started.own_space()?;
                 let into = slots.take()?.1;
                 let piece = devices.registers(&k, 0, into, counter()).ok()?;
-                let (value, bad) = computes(space, &memory, &mut slots, piece)?;
+                let (value, bad, registers) = computes(space, &memory, &mut slots, piece)?;
                 // It has one piece of registers and no more.
                 let into = slots.take()?.1;
                 let more = devices.registers(&k, 1, into, counter()).err();
                 let all = [beyond.err(), more].map(|e| e == Some(NoDevice::Refused));
+                let ways = (devices, &memory, device.interrupts);
+                let hears = hears(&k, ways, &mut slots, &registers).is_some();
                 // Else the two entries that name it by its place try nothing.
                 let known = PLACES.iter().any(|p| p.raw()[2] == device.place);
-                let odd = u64::from(all != [true; 2] || bad || !known);
+                let odd = u64::from(all != [true; 2] || bad || !known || !hears);
                 tell([device.ids, first.ok()?.into(), odd, value])?;
                 // It has its device until it is ended.
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
@@ -254,7 +256,7 @@ mod program {
         memory: &Untypeds,
         slots: &mut Slots<1>,
         piece: Piece,
-    ) -> Option<(u64, bool)> {
+    ) -> Option<(u64, bool, Mapped)> {
         /// It gives back every bit of what is written there turned round.
         const LIVES: usize = 4;
         /// Computes the product of the numbers up to the one written.
@@ -276,7 +278,46 @@ mod program {
         let product = registers.read32(PRODUCT)?;
         let whole = (piece.range, piece.from) == (0, 0);
         let value = u64::from(before) << 32 | u64::from(product);
-        Some((value, !lives || !whole))
+        Some((value, !lives || !whole, registers))
+    }
+
+    /// Have the device for lessons interrupt, and hear it: twice, since the
+    /// second comes only if the first was answered. And no more interrupts
+    /// than there are for it.
+    fn hears<G: Gate>(
+        k: &Kernel<'_, G>,
+        (devices, memory, has): (Devices, &Untypeds, u64),
+        slots: &mut Slots<1>,
+        registers: &Mapped,
+    ) -> Option<()> {
+        /// Why it interrupts; a write to the next raises one for these
+        /// reasons, and to the last one takes them away.
+        const WHY: usize = 0x24;
+        const RAISE: usize = 0x60;
+        const DOWN: usize = 0x64;
+        let bell: Cap<Notification> = memory.make(k, slots, 0).ok()?;
+        let into = slots.take()?.1;
+        let handler = devices.interrupt(k, 0, into, counter()).ok()?;
+        handler.set_notification(k, bell).ok()?;
+        for why in [0x11, 0x2400] {
+            registers.write32(RAISE, why)?;
+            let mut looks = 0u32;
+            // A notification is a hint: the device says what it is.
+            while registers.read32(WHY)? != why || looks == 0 {
+                let until = counter().saturating_add(devices.0.patience);
+                ipc::wait(k, bell, until).ok()?;
+                looks = looks.checked_add(1).filter(|looks| *looks < 8)?;
+            }
+            registers.write32(DOWN, why)?;
+            if registers.read32(WHY)? != 0 {
+                return None;
+            }
+            handler.ack(k).ok()?;
+        }
+        let beyond = has.min(columen_supervisor::trial::INTERRUPTS.into());
+        let into = slots.take()?.1;
+        let more = devices.interrupt(k, u8::try_from(beyond).ok()?, into, counter());
+        (more.err() == Some(NoDevice::Refused)).then_some(())
     }
 
     /// Serve, or stop with the caller waiting, as each asks.

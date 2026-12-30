@@ -42,6 +42,9 @@ pub const HAD_IT: u64 = 1;
 /// Its driver begins by stopping whatever the device still does, through
 /// its registers.
 pub const STOPS_IT: u64 = 2;
+/// From this bit on: how many interrupts the plan lets it have at most, as
+/// eight bits.
+pub const INTERRUPTS: u32 = 8;
 
 /// A function of the PCI as a word: its segment, and in the lowest two
 /// bytes its bus, device and function.

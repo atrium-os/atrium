@@ -5,7 +5,7 @@
 //! Each write is read back, since a device may do with it what it likes,
 //! and since what is read back has arrived.
 
-use crate::pci::{Bad, Function, Reset};
+use crate::pci::{Bad, Function, Interrupts, Reset};
 use crate::Space;
 
 /// Where the command is; the two bytes above it are the status, in which
@@ -16,6 +16,19 @@ const COMMAND: u16 = 4;
 const PORTS: u32 = 1;
 const REGISTERS: u32 = 1 << 1;
 const MASTER: u32 = 1 << 2;
+/// Its pin is off. An old function may have no such bit, so nobody asks
+/// whether it was taken.
+const NO_PIN: u32 = 1 << 10;
+/// Of a capability for messages, in the upper half of its first word: that
+/// they are on; of one without a table, how many as a power of two; of one
+/// with a table, that every entry is masked, and that they are on.
+const MESSAGES: u32 = 1 << 16;
+const MANY: u32 = 20;
+const ALL_MASKED: u32 = 1 << 30;
+const TABLE: u32 = 1 << 31;
+/// Those that say what is on, of either.
+const TOLD: u32 = 7 << MANY | MESSAGES;
+const TABLE_TOLD: u32 = TABLE | ALL_MASKED;
 /// The first base address, and where the one of its ROM is.
 const BASES: u16 = 0x10;
 const ROM: u16 = 0x30;
@@ -47,7 +60,7 @@ impl At {
 
     fn set(self, space: &mut impl Space, bits: u32) -> Result<(), Bad> {
         // Two bytes: the status is not touched.
-        let short = u16::try_from(bits).map_err(|_| Bad::Command)?;
+        let short = u16::try_from(bits | NO_PIN).map_err(|_| Bad::Command)?;
         let written = space.write_command(self.segment, self.number, short);
         let is = written.is_some() && self.command(space) == bits;
         is.then_some(()).ok_or(Bad::Command)
@@ -88,6 +101,82 @@ impl At {
     /// As [`At::no_master`].
     pub fn answers(self, space: &mut impl Space) -> Result<(), Bad> {
         self.set(space, REGISTERS)
+    }
+
+    /// It answers at its registers and may write to memory, which is how a
+    /// message is sent. Only for one whose group the IOMMU knows.
+    ///
+    /// # Errors
+    /// As [`At::no_master`].
+    pub fn sends(self, space: &mut impl Space) -> Result<(), Bad> {
+        self.set(space, REGISTERS | MASTER)
+    }
+
+    /// It sends no messages.
+    ///
+    /// # Errors
+    /// [`Bad::Interrupts`] if it does not do it.
+    pub fn no_messages(self, space: &mut impl Space, by: Interrupts) -> Result<(), Bad> {
+        match by {
+            Interrupts::None => Ok(()),
+            Interrupts::Message { at, .. } => self.tell(space, at, (TOLD, 0)),
+            Interrupts::Table { at, .. } => self.tell(space, at, (TABLE_TOLD, 0)),
+        }
+    }
+
+    /// Its messages go to this address, with this word in the first one's
+    /// place, and so many as a power of two. Then they are on.
+    ///
+    /// # Errors
+    /// [`Bad::Interrupts`] if it does not do it.
+    pub fn messages(
+        self,
+        space: &mut impl Space,
+        (at, wide): (u16, bool),
+        (address, word): (u64, u32),
+        many: u32,
+    ) -> Result<(), Bad> {
+        self.tell(space, at, (TOLD, 0))?;
+        let [a, b, c, d, e, f, g, h] = address.to_le_bytes();
+        let (low, high) = (
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from_le_bytes([e, f, g, h]),
+        );
+        if wide {
+            self.sure(space, at.saturating_add(4), (low, u32::MAX))?;
+            self.sure(space, at.saturating_add(8), (high, u32::MAX))?;
+            self.sure(space, at.saturating_add(12), (word, 0xffff))?;
+        } else if high == 0 {
+            self.sure(space, at.saturating_add(4), (low, u32::MAX))?;
+            self.sure(space, at.saturating_add(8), (word, 0xffff))?;
+        } else {
+            return Err(Bad::Interrupts);
+        }
+        let many = many.checked_shl(MANY).ok_or(Bad::Interrupts)?;
+        self.tell(space, at, (TOLD, many | MESSAGES))
+    }
+
+    /// It sends what is in its table, or that but all of it masked.
+    ///
+    /// # Errors
+    /// [`Bad::Interrupts`] if it does not do it.
+    pub fn table(self, space: &mut impl Space, at: u16, masked: bool) -> Result<(), Bad> {
+        let mask = if masked { ALL_MASKED } else { 0 };
+        self.tell(space, at, (TABLE_TOLD, TABLE | mask))
+    }
+
+    /// Of a capability's first word, set the bits in `of` to these. The
+    /// others that can be written are left as they are.
+    fn tell(self, space: &mut impl Space, at: u16, (of, bits): (u32, u32)) -> Result<(), Bad> {
+        let word = self.word(space, at) & !of | bits;
+        self.sure(space, at, (word, of))
+    }
+
+    /// Write it, and see that the bits in `of` were taken.
+    fn sure(self, space: &mut impl Space, at: u16, (word, of): (u32, u32)) -> Result<(), Bad> {
+        self.put(space, at, word).ok_or(Bad::Interrupts)?;
+        let is = self.word(space, at) & of == word & of;
+        is.then_some(()).ok_or(Bad::Interrupts)
     }
 
     /// Its base addresses.

@@ -45,6 +45,7 @@ const ENTRIES: &[Entry] = &[
         again: true,
         devices: Devices::None,
         stops: false,
+        interrupts: 0,
     },
 ];
 

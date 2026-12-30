@@ -52,6 +52,7 @@ const SERVER: Entry = Entry {
     again: true,
     devices: Devices::None,
     stops: false,
+    interrupts: 0,
 };
 const APP: Entry = Entry {
     name: "app",
@@ -452,6 +453,19 @@ fn a_device_has_one_driver_and_one_that_manages() {
     ] {
         assert_eq!(wrong(vec![manager]), Some(Wrong::Devices(0)));
     }
+    // Interrupts: as many as there are vectors for, and only for drivers.
+    let has = |of: Entry, interrupts| Entry { interrupts, ..of };
+    let both = |a, b| wrong(vec![has(driver, a), has(second, b), manager]);
+    assert_eq!(both(64, 64), None);
+    assert_eq!(both(65, 0), Some(Wrong::Interrupts(0)));
+    let third = Entry {
+        devices: device(2),
+        ..has(driver, 1)
+    };
+    let all = vec![has(driver, 64), has(second, 64), third, manager];
+    assert_eq!(wrong(all), Some(Wrong::Interrupts(2)));
+    let all = vec![driver, has(manager, 1)];
+    assert_eq!(wrong(all), Some(Wrong::Interrupts(1)));
 }
 
 const NAMES_ALONE: &[Uses] = &[Uses {
