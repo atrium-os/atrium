@@ -151,7 +151,9 @@ impl<M: Mem> Kernel<M> {
     /// since none of the slots ever holds a thread.
     pub(crate) fn detach_thread(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
-        // One of a pair goes: the other is as any.
+        // One of a pair goes: the other is as any. This comes first: a
+        // link that still stood could change over in what follows, and
+        // who is ranked by this one is read for what it is now.
         if kind == ObjectType::SchedContext {
             self.cut(h)?;
         }
@@ -176,10 +178,9 @@ impl<M: Mem> Kernel<M> {
             };
             self.set_cut_for(server, None)?;
         }
-        let other = h.sched(&self.mem, self.keys)?;
         let thread = match kind {
             ObjectType::Thread => Some(h),
-            ObjectType::SchedContext => other,
+            ObjectType::SchedContext => h.sched(&self.mem, self.keys)?,
             _ => return Err(Fault::Corrupt(h.at())),
         };
         if let Some(t) = thread {
@@ -207,6 +208,9 @@ impl<M: Mem> Kernel<M> {
                 }
             }
         }
+        // Read now: the end of a wait may have changed which of a pair
+        // the thread has (review finding C-SC-21).
+        let other = h.sched(&self.mem, self.keys)?;
         if let Some(o) = other {
             // A deadline of the thread's stays on the core its time
             // was on.

@@ -244,6 +244,11 @@ fn run_app(mut cfg: BenchConfig) -> ExitCode {
     let mut native_cfg = AtriumNativeConfig::new(cfg.width, cfg.height, shaders_dir);
     native_cfg.shadow_side = cfg.shadow_side;
     native_cfg.quality_auto = cfg.quality_auto;
+    native_cfg.depth_prepass = match std::env::var("LUDUS_DEPTH_PREPASS").ok().as_deref() {
+        Some("0") | Some("off") | Some("false") => false,
+        Some("1") | Some("on") | Some("true") => true,
+        _ => cfg.depth_prepass,
+    };
     native_cfg.keep_last_frame = cfg.dump_ppm.is_some();
 
     let want_ppm = cfg.dump_ppm.is_some();

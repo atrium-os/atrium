@@ -18986,6 +18986,143 @@ fn a_domain_deleted_after_its_device_left_stays_until_the_iommu_has_answered() {
     }
 }
 
+/// The memory a domain, its tables and its frames were made of is
+/// taken back at once, by whoever holds it, while a device still
+/// stands behind the domain (a manager of drivers that ended half-way).
+/// The device writes at every moment it can, by a walk, by the table
+/// pointer and by the translation the IOMMU remembers: all it reaches
+/// is the frame it was given, which is still held. The revoke is
+/// answered only when the IOMMU has let go, nothing is made of that
+/// memory before, and the device object stays, attached to nothing.
+#[test]
+fn memory_taken_back_under_an_attached_device_waits_for_the_iommu() {
+    for budget in [1, 2, 3, 5, 8, 100] {
+        // A revoke begins with what was made last: the domain's leaf
+        // table, or the frame.
+        for frame_last in [false, true] {
+            memory_taken_back_under_a_device(budget, frame_last);
+        }
+    }
+}
+
+fn memory_taken_back_under_a_device(budget: u32, frame_last: bool) {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (domain, issued) = (slot(third, 2), slot(third, 6));
+    let new = |dst| Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Frame,
+        bits: 0,
+        dsts: vec![dst],
+    };
+    // The device's capability is not in the memory that goes: it is
+    // moved to the slot the first CNode had for an address space.
+    let device = root(2);
+    let deleted = by(&mut w, 0, Op::Delete(device, 100));
+    assert!(matches!(deleted, JoinOutcome::Waiting | JoinOutcome::Done));
+    w.settle();
+    assert_eq!(by(&mut w, 0, Op::Move(issued, device)), JoinOutcome::Done);
+    let leaf_obj = object(&w, slot(fourth, 3));
+    let frame = slot(second, 5);
+    if frame_last {
+        by(&mut w, 0, Op::Delete(frame, 100));
+        w.settle();
+        assert_eq!(by(&mut w, 0, new(frame)), JoinOutcome::Done);
+    }
+    let map = Op::Map(frame, domain, leaf_obj, Access::Write, None);
+    assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    assert!(w.device_touch(frame));
+    let v = object(&w, device);
+    // The domain, all four levels of its tables, and the frame.
+    let gone: Vec<ObjId> = [domain, frame]
+        .into_iter()
+        .chain((0..4).map(|i| slot(fourth, i)))
+        .map(|s| object(&w, s))
+        .collect();
+    let (domain_obj, frame_obj, top_obj) = (gone[0], gone[1], gone[2]);
+    let headers: Vec<Header> = gone.iter().map(|id| w.headers[&id.0]).collect();
+    let frame_at = headers[1].body(w.kernel.mem()).unwrap().raw();
+    let there = |w: &World, id: ObjId| w.model.obj_view(id).unwrap().kind.is_some();
+
+    let (mut rounds, mut kept, mut remembered) = (0, 0, 0);
+    let (mut refused, mut made_anew) = (0, 0);
+    let mut answer = by(&mut w, 1, Op::Revoke(S::BOOT_UNTYPED_SLOT, budget));
+    while answer != JoinOutcome::Done {
+        rounds += 1;
+        assert!(rounds < 500, "the revoke does not end");
+        if answer == JoinOutcome::Preempted {
+            answer = by(&mut w, 1, Op::Revoke(S::BOOT_UNTYPED_SLOT, budget));
+            continue;
+        }
+        assert_eq!(answer, JoinOutcome::Waiting);
+        for core in 0..CORES {
+            w.serve(core);
+        }
+        // Every core has answered and the IOMMU has not.
+        let before: Vec<bool> = gone.iter().map(|id| there(&w, *id)).collect();
+        w.device_touch(frame);
+        w.cached_touch(None, frame);
+        // Whatever the IOMMU remembers is of what still stands.
+        let hw = &w.cored().hw;
+        for held in hw.iotlb.iter().flatten() {
+            assert_eq!(held.entry & 0x000f_ffff_ffff_f000, frame_at);
+            assert!(there(&w, frame_obj), "a device writes to memory let go");
+        }
+        remembered +=
+            u32::from(hw.iotlb.iter().any(Option::is_some) && w.walk_to(frame, true).is_none());
+        if let Some(p) = hw.iowalk {
+            let table = headers.iter().position(|h| h.at().raw() == p.table);
+            assert!(
+                there(&w, gone[table.unwrap()]),
+                "a walk through a table let go"
+            );
+        }
+        if hw.entries[0].is_some() {
+            assert!(there(&w, domain_obj) && there(&w, top_obj));
+            kept += 1;
+        }
+        // Nobody gets the memory meanwhile: the call is refused while
+        // the revoke has more to take, and once it only waits, what
+        // is made is made of memory nobody had.
+        match by(&mut w, 2, new(root(3))) {
+            JoinOutcome::Refused(Error::RevokeInProgress | Error::NoMemory) => refused += 1,
+            JoinOutcome::Done => {
+                let made = w.headers[&object(&w, root(3)).0];
+                let body = made.body(w.kernel.mem()).unwrap();
+                for (h, _) in headers.iter().zip(&before).filter(|(_, there)| **there) {
+                    assert_ne!(made.at(), h.at());
+                    assert_ne!(body, h.body(w.kernel.mem()).unwrap());
+                }
+                made_anew += 1;
+                assert_eq!(by(&mut w, 2, Op::Delete(root(3), 100)), JoinOutcome::Done);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(w.retire(1), Some(JoinOutcome::Waiting));
+        assert_eq!(
+            gone.iter().map(|id| there(&w, *id)).collect::<Vec<_>>(),
+            before
+        );
+        assert!(w.iommu_serve());
+        answer = w.retire(1).unwrap();
+    }
+    let counts = (kept, remembered, refused, made_anew);
+    assert!(
+        kept > 0 && remembered > 0 && refused > 0,
+        "{budget}: {counts:?}"
+    );
+    // The device reaches nothing, by nothing that is remembered ...
+    let hw = &w.cored().hw;
+    assert_eq!(hw.table[0], None);
+    assert_eq!(hw.entries, [None; GROUPS]);
+    assert!(hw.iotlb.iter().all(Option::is_none) && hw.iowalk.is_none());
+    assert!(gone.iter().all(|id| !there(&w, *id)));
+    assert_eq!(object(&w, device), v);
+    assert_eq!(w.model.attached_to(v), None);
+    // ... and only now is the memory made into something again.
+    assert_eq!(by(&mut w, 2, new(root(3))), JoinOutcome::Done);
+    assert!(!w.device_touch(root(3)));
+}
+
 /// Whoever issues a device keeps the capability it was issued and
 /// hands a copy to the driver: the copy is taken back by a revoke, and
 /// the device from its domain by deleting what was kept, with no
@@ -24412,6 +24549,67 @@ fn a_pair_lent_over_two_calls_changes_over_at_that_depth() {
         assert_eq!(pair[0].or(pair[1]), left);
     }
     assert!([Some(one), Some(two)].contains(&w.model.sched_of(client)));
+    w.settle();
+}
+
+/// A server that a pair is lent to is deleted while it waits, on the
+/// second with the first filled since: the end of its wait gives the
+/// pair its first back, neither of the two names the server any more,
+/// and the caller has the pair again when it is answered (review finding C-SC-21, met by cells that do as they like).
+#[test]
+fn a_server_that_goes_while_it_waits_lets_go_of_the_pair() {
+    let (mut w, a, b, _, d) = run_world();
+    let (first, second) = (slot(a, 2), slot(d, 4));
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::SchedContext,
+        bits: 0,
+        dsts: vec![second],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    w.keep_queues();
+    let [client, server] = [slot(a, 0), slot(a, 1)].map(|s| object(&w, s));
+    let (one, two) = (object(&w, first), object(&w, second));
+    let on = |w: &mut World, t: ObjId| {
+        for _ in 0..6 {
+            match w.cored().joined.running(0) {
+                Some(it) if it == t => return,
+                Some(_) => assert!(w.yield_core(0)),
+                None => assert!(w.take(0)),
+            }
+        }
+        panic!("core 0 never came to the thread");
+    };
+    let control = S::sched_control_slot();
+    on(&mut w, server);
+    let wait = Op::RecvUntil(here(0), here(1), u64::MAX);
+    assert_eq!(by(&mut w, 0, wait), JoinOutcome::Done);
+    for op in [
+        Op::UnbindSched(slot(a, 3)),
+        Op::ConfigureBudget(control, first, 5, 100, 0),
+        Op::ConfigureBudget(control, second, 9, 1000, 0),
+        Op::SetSecond(control, first, Some(second)),
+        Op::CallUntil(here(0), u64::MAX),
+    ] {
+        on(&mut w, client);
+        assert_eq!(by(&mut w, 0, op), JoinOutcome::Done);
+    }
+    on(&mut w, server);
+    w.advance(5);
+    assert!(w.expire(0));
+    assert_eq!(w.model.sched_of(server), Some(two));
+    // It waits for an answer that nobody will give, and the first has
+    // a period again.
+    on(&mut w, server);
+    let call = Op::CallUntil(here(0), u64::MAX);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    w.advance(200);
+    w.settle();
+    assert_eq!(w.apply(&Op::Delete(slot(a, 1), 1000)), Ok(true));
+    let lent = |w: &World, s| w.model.lent_of(s).map(|(depth, _)| depth);
+    assert_eq!((lent(&w, one), lent(&w, two)), (Some(1), None));
+    assert_eq!(w.apply(&Op::Reply(slot(b, 1), vec![])), Ok(true));
+    assert_eq!(w.model.sched_of(client), Some(one));
     w.settle();
 }
 

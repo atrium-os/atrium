@@ -16,7 +16,7 @@ use columen_arch_x86_64::entry::Entered;
 use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
-use columen_core::Header;
+use columen_core::{Fault, Header};
 use columen_hal::alike::Likeness;
 use columen_hal::apic;
 use columen_hal::descriptors::{flag, vector, Early, Frame};
@@ -266,6 +266,9 @@ struct Shared {
     /// How often the state was swept, and how long it took.
     #[cfg(feature = "sweep")]
     sweeps: sweep::Sweeps,
+    /// What the cores asked for last.
+    #[cfg(feature = "sweep")]
+    trail: sweep::Trail,
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -1806,6 +1809,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 ways: [0; columen_hal::x86_64::WAYS],
                 #[cfg(feature = "sweep")]
                 sweeps: sweep::Sweeps::NONE,
+                #[cfg(feature = "sweep")]
+                trail: sweep::Trail::NONE,
             }),
         )
     };
@@ -2170,6 +2175,30 @@ fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, thread: Header) -> Result<Fra
     Ok(frame)
 }
 
+/// The kernel found its own memory wrong: say what it found and
+/// where, before the machine stops. A build that sweeps says too what
+/// the cores asked for last and the first rule that is broken.
+#[cold]
+#[inline(never)]
+fn wrong(what: Fault, shared: &mut Shared, serial: &mut Serial<Io>) -> &'static str {
+    let (name, at) = match what {
+        Fault::NoMemory(at) => ("no memory of the kernel's", at.raw()),
+        Fault::BadAddress(at) => ("no address", at),
+        Fault::NotAnObject(at) => ("no object", at.raw()),
+        Fault::Corrupt(at) => ("a value nobody writes", at.raw()),
+    };
+    serial.text("columen: the kernel found ");
+    serial.text(name);
+    serial.text(" at ");
+    serial.hex(at);
+    serial.text("\n");
+    #[cfg(feature = "sweep")]
+    sweep::tell(shared, at, serial);
+    #[cfg(not(feature = "sweep"))]
+    let _ = shared;
+    "the kernel found its own memory wrong"
+}
+
 /// An entry from the program. `Err` with the reason if the machine
 /// has to stop; otherwise `frame` is what the entry code restores.
 fn user(
@@ -2217,7 +2246,9 @@ fn user(
     // The state is whole whenever the lock is free, so this finds what
     // the entry before left.
     #[cfg(feature = "sweep")]
-    if !sweep::entry(&mut shared, cell, serial, || local.hw.cpu().time()) {
+    let hz = local.facts.time.map_or(u64::MAX, |(hz, _)| hz);
+    #[cfg(feature = "sweep")]
+    if !sweep::entry(&mut shared, cell, serial, hz, || local.hw.cpu().time()) {
         return Err(sweep::BROKEN);
     }
     // And what the core has beside it: at every entry, since it is
@@ -2252,6 +2283,24 @@ fn user(
         Entry::Fault { vector, .. } => By::Fault(vector),
         Entry::Interrupt(vector) => By::Interrupt(u64::from(vector)),
     };
+    #[cfg(feature = "sweep")]
+    {
+        use columen_abi::x86_64::{CAPABILITY, INFO, TRAP};
+        let kind = match entry {
+            Entry::Call => 0x100,
+            Entry::Fault { vector, .. } => vector,
+            Entry::Interrupt(vector) => u64::from(vector),
+        };
+        let (cores, asks) = (local.number.into(), [TRAP, CAPABILITY, INFO]);
+        let words = taken.general.get(8..10).unwrap_or(&[]);
+        let word = |n: usize| words.get(n).copied().unwrap_or(0);
+        let thread = shared.booted.kernel.running(local.number);
+        let thread = thread.ok().and_then(|r| r.thread).unwrap_or(0);
+        let [trap, cap, info] = asks.map(asked_for);
+        shared
+            .trail
+            .add([cores, kind, thread, trap, cap, info, word(0), word(1)]);
+    }
     local.hw.arrive(taken);
     #[cfg(feature = "test")]
     {
@@ -2424,7 +2473,7 @@ fn user(
         }
     }
     match went {
-        Err(_) => return Err("the kernel found its own memory wrong"),
+        Err(what) => return Err(wrong(what, &mut shared, serial)),
         Ok(Went::Moved) => return Err(MOVED),
         Ok(Went::Unbuilt(what)) => return Err(what),
         Ok(Went::Waiting(_)) => return Err("a call that waits and was not waited for"),
@@ -2445,7 +2494,7 @@ fn user(
                 let reported = call::faulted(k, &mut local.hw, local.number, why);
                 let first = shared.cell.map(|cell| cell.thread);
                 match reported {
-                    Err(_) => return Err("the kernel found its own memory wrong"),
+                    Err(what) => return Err(wrong(what, &mut shared, serial)),
                     Ok(told) if told.unheard.is_some() && told.unheard == first => {
                         return Err("the first program's fault, and nobody to hear of it");
                     }
@@ -2493,11 +2542,11 @@ fn user(
     // came: answering another core on the way may have stopped the
     // thread. A core that runs nothing never goes back to a program
     // (review finding C-H4-1).
-    let runs = shared
-        .booted
-        .kernel
-        .thread_on(local.number)
-        .map_err(|_| "the kernel found its own memory wrong")?;
+    let runs = shared.booted.kernel.thread_on(local.number);
+    let runs = match runs {
+        Ok(runs) => runs,
+        Err(what) => return Err(wrong(what, &mut shared, serial)),
+    };
     let Some(thread) = runs else {
         gone(local, shared, serial)
     };
@@ -2986,11 +3035,13 @@ fn finish(local: &mut Local) -> ! {
 #[cfg(feature = "sweep")]
 mod sweep {
     use super::{Cell, Io, Serial, Shared};
-    use columen_core::{Broken, Count, Fault, Phys, Swept};
+    use columen_core::{Broken, Count, Fault, Header, Phys, Swept};
     use columen_hal::uart::Log as _;
 
     /// A sweep at each so manyth entry from a program.
     const EACH: u32 = 64;
+    /// Seconds after which a run is one that should have ended.
+    const LONG: u64 = 90;
     pub const BROKEN: &str = "the kernel's state is not whole";
 
     pub struct Sweeps {
@@ -3000,6 +3051,8 @@ mod sweep {
         next: u32,
         /// Counts of the time counter the longest took.
         longest: u64,
+        /// When the first was, until the run was said to go on.
+        began: Option<u64>,
     }
 
     impl Sweeps {
@@ -3008,7 +3061,140 @@ mod sweep {
             made: 0,
             next: 0,
             longest: 0,
+            began: Some(0),
         };
+    }
+
+    /// The last entries from programs, of all cores: the core, the
+    /// vector (0x100 for a call), the thread, and the registers with
+    /// the trap's number, the capability, the message's header and its
+    /// first two words.
+    pub struct Trail {
+        entries: [[u64; 8]; 48],
+        next: usize,
+    }
+
+    impl Trail {
+        pub const NONE: Trail = Trail {
+            entries: [[0; 8]; 48],
+            next: 0,
+        };
+
+        pub fn add(&mut self, entry: [u64; 8]) {
+            if let Some(at) = self.entries.get_mut(self.next) {
+                *at = entry;
+            }
+            self.next = self.next.wrapping_add(1) % self.entries.len();
+        }
+    }
+
+    /// A thread: where it is, what it waits in (1 a call, 2 a receive,
+    /// 3 an answer, 4 a notification), whether it can run and whether
+    /// its time has some left, its level, its deadline, whether it is
+    /// queued, its time and what is left of it.
+    fn thread<M: columen_core::Mem>(
+        k: &columen_core::Kernel<M>,
+        t: Header,
+        serial: &mut Serial<Io>,
+    ) {
+        use columen_core::Waiting;
+        let or = |n: Option<u64>| n.unwrap_or(u64::MAX);
+        let time = k.sched_of(t).ok().flatten();
+        let wait = match k.wait_of(t).ok().flatten() {
+            None => 0,
+            Some(Waiting::Calling(_)) => 1,
+            Some(Waiting::Receiving(..)) => 2,
+            Some(Waiting::Answering(_)) => 3,
+            Some(Waiting::Notified(_)) => 4,
+        };
+        for word in [
+            t.at().raw(),
+            wait,
+            or(k.can_run(t).ok().map(u64::from)),
+            or(k.runs_in_time(t).ok().map(u64::from)),
+            or(k.priority_of(t).ok().map(|(level, _)| level.into())),
+            or(k.deadline_of(t).ok().flatten()),
+            or(k.timer_core(t).ok().map(u64::from)),
+            time.map_or(0, |s| s.at().raw()),
+            or(time.and_then(|s| k.left_of(s).ok().flatten())),
+        ] {
+            serial.text(" ");
+            serial.hex(word);
+        }
+        serial.text("\n");
+    }
+
+    /// What the cores and the first program do now.
+    fn status(shared: &Shared, cell: Cell, now: u64, serial: &mut Serial<Io>) {
+        let k = &shared.booted.kernel;
+        let or = |n: Option<u64>| n.unwrap_or(u64::MAX);
+        serial.text("columen: now ");
+        serial.hex(now);
+        serial.text(" the first program's thread");
+        thread(k, cell.thread, serial);
+        for core in 0..64 {
+            if !matches!(k.has_started(core), Ok(true)) {
+                continue;
+            }
+            serial.text("columen: core");
+            for word in [
+                core.into(),
+                or(k.is_idle(core).ok().map(u64::from)),
+                or(k.is_asked(core).ok().map(u64::from)),
+                or(k.timer_of(core).ok().flatten()),
+                or(k.armed(core).ok().flatten()),
+                or(k.wants(core).ok().flatten()),
+            ] {
+                serial.text(" ");
+                serial.hex(word);
+            }
+            serial.text("\n");
+            if let Ok(Some(t)) = k.thread_on(core) {
+                serial.text("columen: runs");
+                thread(k, t, serial);
+            }
+            let mut at = k.ready_head(core).ok().flatten();
+            for _ in 0..8 {
+                let Some(t) = at else { break };
+                serial.text("columen: ready");
+                thread(k, t, serial);
+                at = k.ready_after(t).ok().flatten();
+            }
+        }
+    }
+
+    /// Say what the cores asked for last, oldest first, what is at the
+    /// place where the kernel found a fault, and the first rule that is
+    /// broken.
+    pub fn tell(shared: &mut Shared, at: u64, serial: &mut Serial<Io>) {
+        use columen_core::Mem as _;
+        let (older, newer) = (shared.trail.next.., ..shared.trail.next);
+        let entries = &shared.trail.entries;
+        for part in [entries.get(older), entries.get(newer)] {
+            for entry in part.unwrap_or(&[]).iter().filter(|e| e[2] != 0) {
+                serial.text("columen: entry");
+                for word in entry {
+                    serial.text(" ");
+                    serial.hex(*word);
+                }
+                serial.text("\n");
+            }
+        }
+        let from = at & !0x3f;
+        for line in 0..6u64 {
+            let start = from.wrapping_add(line * 64);
+            serial.text("columen: at ");
+            serial.hex(start);
+            serial.text(":");
+            for n in 0..8u64 {
+                let place = Phys::new(start.wrapping_add(n * 8));
+                let word = place.and_then(|p| shared.booted.kernel.mem().load(p).ok());
+                serial.text(" ");
+                serial.hex(word.unwrap_or(u64::MAX));
+            }
+            serial.text("\n");
+        }
+        let _ = sweep(shared, Count::All, serial, || 0);
     }
 
     /// Before the work of an entry. Whether the state is whole.
@@ -3016,6 +3202,7 @@ mod sweep {
         shared: &mut Shared,
         cell: Cell,
         serial: &mut Serial<Io>,
+        hz: u64,
         time: impl Fn() -> u64,
     ) -> bool {
         if let Err(broken) = shared.booted.kernel.sweep_runs() {
@@ -3027,6 +3214,17 @@ mod sweep {
             return true;
         }
         damage(shared, cell);
+        // A run that does not come to its end says once what it does.
+        match shared.sweeps.began {
+            Some(0) => shared.sweeps.began = Some(time()),
+            Some(at) if time().wrapping_sub(at).checked_div(hz) >= Some(LONG) => {
+                shared.sweeps.began = None;
+                serial.text("columen: TEST the run goes on; what was asked for last:\n");
+                status(shared, cell, time(), serial);
+                tell(shared, 0, serial);
+            }
+            _ => {}
+        }
         let next = shared.sweeps.next;
         match sweep(shared, Count::One(next), serial, time) {
             Some(swept) => {

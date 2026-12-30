@@ -3281,7 +3281,7 @@ struct ExportMap {
 /// leaves on it. With [`CLIENT_OBJECT_IOCTLS`], and without the two of
 /// [`CLIENT_IOCTLS_NOT_FILTERED_IN`], it is the `gpu-client` system call
 /// class in etc/jaild.policy.toml (a test holds them together).
-pub const CLIENT_DEVICE_IOCTLS: [u64; 15] = [
+pub const CLIENT_DEVICE_IOCTLS: [u64; 18] = [
     iowr(G, 0, std::mem::size_of::<BoAlloc>()),
     iow(G, 1, std::mem::size_of::<BoXfer>()),
     iow(G, 2, std::mem::size_of::<BoXfer>()),
@@ -3297,6 +3297,9 @@ pub const CLIENT_DEVICE_IOCTLS: [u64; 15] = [
     iow(G, 28, std::mem::size_of::<VmUnbind>()),
     iowr(G, 67, std::mem::size_of::<QueryUsage>()),
     iowr(G, 77, std::mem::size_of::<BoImportShare>()),
+    iowr(G, 88, std::mem::size_of::<TelemetryV3>()),
+    iowr(G, 89, std::mem::size_of::<ClockCalibrate>()),
+    iowr(G, 100, std::mem::size_of::<CapsQueryV3>()),
 ];
 
 /// Client ioctls the `gpu-client` class leaves out: interrupt counts

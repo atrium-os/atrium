@@ -456,7 +456,7 @@ fn dispatch(
             (r, Vec::new())
         }
 
-        Request::JailSnapshot => (handle_jail_snapshot(state), Vec::new()),
+        Request::JailSnapshot => (handle_jail_snapshot(state, dry_run), Vec::new()),
 
         Request::SetGameModeRctl(req) => (
             handle_set_gamemode_rctl(req, conn_fd, policy, dry_run, state, leases),
@@ -3182,17 +3182,28 @@ fn reload_baseline_anchor(jail_name: &str, state: &PersistentState, dry_run: boo
     }
 }
 
-fn handle_jail_snapshot(state: &PersistentState) -> Response {
+fn handle_jail_snapshot(state: &PersistentState, dry_run: bool) -> Response {
     let jails = state
         .jails
         .iter()
-        .map(|j| JailSnapshotEntry {
-            jail_name: j.name.clone(),
-            jid: j.jid,
-            jail_gen: j.jail_gen,
-            uid: j.uid,
-            class: j.class.clone(),
-            is_build: j.is_build,
+        .map(|j| {
+            // Exec'd (persist=0) jails are recorded with sentinel jid 0 because
+            // jail_set(2) runs in the pdfork child; resolve the live kernel jid
+            // by name so ServiceSnapshot / InstanceSnapshot consumers see live
+            // jids (> 0) and fail closed (0) for exited jails.
+            let live_jid = if !dry_run && j.jid <= 0 {
+                ffi::jail_id_by_name(&j.name).unwrap_or(0)
+            } else {
+                j.jid
+            };
+            JailSnapshotEntry {
+                jail_name: j.name.clone(),
+                jid: live_jid,
+                jail_gen: j.jail_gen,
+                uid: j.uid,
+                class: j.class.clone(),
+                is_build: j.is_build,
+            }
         })
         .collect();
     Response::JailSnapshot { jails }

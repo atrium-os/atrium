@@ -7,6 +7,8 @@
 #   COLUMEN_FREE_MILLIS    how long the cells run, by the machine's clock
 #                          (60000)
 #   COLUMEN_FREE_SEED      the first boot's number (1)
+#   COLUMEN_FREE_WITHOUT   methods no cell makes from its lists, by name with
+#                          commas between (none)
 #   COLUMEN_ACCEL=kvm      under KVM (default: soft)
 #   VAAHANA_BIN, VAAHANA_UEFI_X86, COLUMEN_CELLS_DIR   as for
 #                          scripts/columen-cells-measure.sh

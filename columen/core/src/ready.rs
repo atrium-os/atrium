@@ -550,7 +550,9 @@ impl<M: Mem> Kernel<M> {
     /// of its level if it can run and no core runs it (at the tail,
     /// or at the front if it goes on with the turn of the core whose
     /// step this is), leaves the queue it is in if it cannot or its
-    /// core is another now, and stays where it is otherwise.
+    /// core is another now, and stays where it is otherwise. It may
+    /// give the thread its reserve, and never changes which of a pair
+    /// is current: who has read that may go on by it.
     pub(crate) fn requeue(&mut self, t: Header) -> Result<(), Fault> {
         if t.kind(&self.mem)? != ObjectType::Thread {
             return Ok(());

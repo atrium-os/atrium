@@ -148,6 +148,7 @@ pub struct BenchConfig {
     pub shaders_dir: Option<PathBuf>,
     pub shadow_side: u32,
     pub quality_auto: bool,
+    pub depth_prepass: bool,
 }
 
 impl Default for BenchConfig {
@@ -169,6 +170,7 @@ impl Default for BenchConfig {
             shaders_dir: None,
             shadow_side: 512,
             quality_auto: false,
+            depth_prepass: true,
         }
     }
 }
@@ -187,6 +189,7 @@ pub fn usage() -> &'static str {
        --shadow-side <N>               Shadow map side 64..=8192 for atrium-native (default: 512)\n\
        --shaders <DIR>                 Ludus SPIR-V shader directory for atrium-native\n\
        --quality auto|fixed            Enable/disable §5 DRS in atrium-native (default: fixed)\n\
+       --depth-prepass on|off          Enable/disable depth pre-pass in atrium-native (default: on)\n\
        --gltf <PATH>                   Optional external glTF/GLB stress scene\n\
        --headless                      Run without a display window (offscreen target / ECS)\n\
        --json <PATH>                   Write JSON benchmark summary to PATH\n\
@@ -300,6 +303,17 @@ where
                     other => {
                         return Err(format!(
                             "invalid --quality {other:?}; expected auto | fixed"
+                        ))
+                    }
+                };
+            }
+            "--depth-prepass" => {
+                cfg.depth_prepass = match next_val("--depth-prepass")?.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid --depth-prepass {other:?}; expected on | off"
                         ))
                     }
                 };
