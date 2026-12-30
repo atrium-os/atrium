@@ -44,7 +44,7 @@ pub use limb::Stance;
 pub use limp::{Bend, Limp, Part, Ragdoll};
 pub use level::{finish_of, Lamps, Level, Textures};
 pub use ludus_scene::index::{self, Index};
-pub use ludus_scene::Scene;
+pub use ludus_scene::{Lamp, Light, Scene};
 /// The mathematics that [`Transform`](prelude::Transform) and [`View`] are in.
 pub use bevy_math;
 /// The most [`Game::pick`]s a game may make between two frames: each waits
@@ -60,6 +60,8 @@ pub use walk::Walker;
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
+    pub use crate::play::Headline;
+    pub use crate::sound::Sounds;
     pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Simulate, Spray, Stance, Values, View, Walker};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
@@ -287,6 +289,8 @@ impl Button {
     pub const UP: Self = Self(3);
     pub const DOWN: Self = Self(4);
     pub const ACTION: Self = Self(5);
+    /// Start again.
+    pub const AGAIN: Self = Self(6);
 }
 
 /// What is held down now, and what the player did over the scene. Whoever
@@ -294,6 +298,7 @@ impl Button {
 #[derive(Resource, Default, Debug)]
 pub struct Input {
     held: BTreeSet<Button>,
+    stick: Vec2,
     pointer: Option<Vec2>,
     /// The pointer's buttons, as Fresco numbers them.
     pressed: BTreeSet<u8>,
@@ -347,6 +352,16 @@ impl Input {
     }
     pub fn held(&self, button: Button) -> bool {
         self.held.contains(&button)
+    }
+    /// Where a pad's stick is: x to the right, y down, no longer than one.
+    pub fn set_stick(&mut self, stick: Vec2) {
+        self.stick = if stick.is_finite() { stick.clamp_length_max(1.0) } else { Vec2::ZERO };
+    }
+    /// The way the player wants to go, by the four directions or a pad's
+    /// stick: x to the right, y down, no longer than one.
+    pub fn way(&self) -> Vec2 {
+        let keys = Vec2::new(self.axis(Button::LEFT, Button::RIGHT), self.axis(Button::UP, Button::DOWN));
+        (keys + self.stick).clamp_length_max(1.0)
     }
     /// -1, 0 or 1: `positive` held against `negative`.
     pub fn axis(&self, negative: Button, positive: Button) -> f32 {
@@ -645,6 +660,8 @@ impl Game {
             app.update();
         }
         app.init_resource::<Input>();
+        app.init_resource::<play::Headline>();
+        app.init_resource::<sound::Sounds>();
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
         app.add_systems(FixedUpdate, (anim::animate, morph::animate).in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, spray.in_set(Simulate::Animate));

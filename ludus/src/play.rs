@@ -9,7 +9,7 @@
 //!     game.app.add_systems(FixedUpdate, (|| {}).in_set(Simulate::Control));
 //!     Ok(())
 //! }
-//! play(&Settings { title: "My game", size: (1280, 720) }, rules).unwrap();
+//! play(&Settings { title: "My game", ..Settings::default() }, rules).unwrap();
 //! ```
 //!
 //! The window is ordinary app graphics from the game's own jail. The scene
@@ -21,12 +21,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use bevy_ecs::prelude::Resource;
+use bevy_math::Vec2;
 use fresco_client::{Connection, Event, JAILED_FRESCO_SOCKET};
 use fresco_protocol::{RectParams, WindowHints};
 use limen::client::Parent;
 use limen::proto::ParentEvent;
+use pergola_gamepad::{Button as PadButton, Change, Pads};
 
 use crate::live::Live;
+use crate::sound::{Mixer, Sounds, System};
 use crate::{system, Button, Clock, Game, Heard, Index, Input, TICK_RATE};
 
 /// Where in a game's bundle its cooked level is: `ludus-cook`'s
@@ -49,7 +53,8 @@ const WAIT: Duration = Duration::from_secs(15);
 
 impl Button {
     /// The button a key is, by its USB HID usage: the arrow keys and
-    /// W A S D for the four directions, and space for the action.
+    /// W A S D for the four directions, space for the action, and R to
+    /// start again.
     pub fn of_key(hid_usage: u16) -> Option<Self> {
         Some(match hid_usage {
             0x50 | 0x04 => Self::LEFT,
@@ -57,6 +62,20 @@ impl Button {
             0x52 | 0x1a => Self::UP,
             0x51 | 0x16 => Self::DOWN,
             0x2c => Self::ACTION,
+            0x15 => Self::AGAIN,
+            _ => return None,
+        })
+    }
+    /// The button a pad's is: its cross for the four directions, its lower
+    /// button for the action, and Start to start again.
+    fn of_pad(button: PadButton) -> Option<Self> {
+        Some(match button {
+            PadButton::DpadLeft => Self::LEFT,
+            PadButton::DpadRight => Self::RIGHT,
+            PadButton::DpadUp => Self::UP,
+            PadButton::DpadDown => Self::DOWN,
+            PadButton::South => Self::ACTION,
+            PadButton::Start => Self::AGAIN,
             _ => return None,
         })
     }
@@ -88,6 +107,8 @@ pub struct Window {
     size: (f32, f32),
     /// The line of text on show.
     shown: Option<String>,
+    /// The pads that are this window's while it has the keys.
+    pads: Pads,
 }
 
 /// What the player did at the window since the last look.
@@ -97,10 +118,24 @@ pub struct Happened {
     pub buttons: Vec<(bool, Button)>,
     /// The keys came to this window (`true`) or left it, if they moved.
     pub focus: Option<bool>,
+    /// Where the stick of the pad that is pushed farthest is.
+    pub stick: Vec2,
     /// The window has another size: [`Window::scene_rect`] is new.
     pub resized: bool,
     /// The window was asked to close, or is gone.
     pub closed: bool,
+}
+
+impl Happened {
+    fn pad(&mut self, pads: &Pads, changes: &[Change]) {
+        for change in changes {
+            if let Change::Button { button, pressed, .. } = *change {
+                self.buttons.extend(Button::of_pad(button).map(|button| (pressed, button)));
+            }
+        }
+        let sticks = pads.iter().map(|pad| Vec2::from(pad.stick(true)));
+        self.stick = sticks.max_by(|a, b| a.length().total_cmp(&b.length())).unwrap_or(Vec2::ZERO);
+    }
 }
 
 impl Window {
@@ -139,7 +174,7 @@ impl Window {
         } else {
             None
         };
-        let mut window = Self { display, id, token, font, size, shown: None };
+        let mut window = Self { display, id, token, font, size, shown: None, pads: Pads::new() };
         window.line(opening.title)?;
         Ok(window)
     }
@@ -209,11 +244,24 @@ impl Window {
     /// events a look; the rest wait for the next.
     pub fn happened(&mut self) -> Result<Happened, String> {
         let mut out = Happened::default();
+        let mut pad = Vec::new();
         for _ in 0..256 {
             match self.display.poll_event().map_err(|e| format!("window: {e}"))? {
                 None => break,
                 Some(Event::Key { window_id, hid_usage, pressed, repeat: false, .. }) if window_id == self.id => {
                     out.buttons.extend(Button::of_key(hid_usage).map(|button| (pressed, button)));
+                }
+                Some(Event::GamepadConnect { window_id, device_id, vendor, product, buttons, axes, name }) if window_id == self.id => {
+                    pad.extend(self.pads.connect(device_id, vendor, product, buttons, axes, &name));
+                }
+                Some(Event::GamepadDisconnect { window_id, device_id }) if window_id == self.id => {
+                    pad.extend(self.pads.disconnect(device_id));
+                }
+                Some(Event::GamepadButton { window_id, device_id, usage, pressed }) if window_id == self.id => {
+                    pad.extend(self.pads.button(device_id, usage, pressed));
+                }
+                Some(Event::GamepadAxis { window_id, device_id, usage, value }) if window_id == self.id => {
+                    pad.extend(self.pads.axis(device_id, usage, value));
                 }
                 Some(Event::FocusChanged { window_id, gained, .. }) if window_id == self.id => out.focus = Some(gained),
                 Some(Event::Resized { window_id, width, height, .. }) if window_id == self.id => {
@@ -228,6 +276,7 @@ impl Window {
                 _ => (),
             }
         }
+        out.pad(&self.pads, &pad);
         if out.resized {
             if let Some(line) = self.shown.take() {
                 self.line(&line)?;
@@ -251,6 +300,7 @@ impl Player {
     /// Put what the player did into `input`, which has already heard the
     /// scene's own events ([`Game::hear`]). How many buttons went down.
     pub fn take(&mut self, input: &mut Input, happened: &Happened) -> usize {
+        input.set_stick(happened.stick);
         let had = self.keys;
         self.keys[0] = happened.focus.unwrap_or(self.keys[0]);
         let mut buttons = happened.buttons.clone();
@@ -284,12 +334,26 @@ impl Player {
     }
 }
 
-/// What the window of a game is called and how large its scene opens, in
-/// points.
+/// What the window of a game is like.
 pub struct Settings<'a> {
     pub title: &'a str,
+    /// How large its scene opens, in points.
     pub size: (u32, u32),
+    /// A line of text above the scene: the game's [`Headline`].
+    pub line: bool,
+    /// The game is heard: its [`Sounds`]. It needs the `audio` capability,
+    /// and plays on in silence where the system has no sound.
+    pub sound: bool,
 }
+impl Default for Settings<'_> {
+    fn default() -> Self {
+        Self { title: "Ludus", size: (1280, 720), line: false, sound: false }
+    }
+}
+
+/// The line of text above the scene, for a game's systems to write.
+#[derive(Resource, Default, Clone, Debug, PartialEq)]
+pub struct Headline(pub String);
 
 /// The game's bundle: the directory above the program's. In its jail that
 /// is the root, which is also the answer when the system cannot name the
@@ -318,7 +382,7 @@ fn index(level: &Path) -> Result<Index, String> {
 pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(), String>) -> Result<(), String> {
     let level = bundle().join(LEVEL);
     let index = index(&level)?;
-    let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, line: false, at: None })?;
+    let mut window = Window::open(&Opening { title: settings.title, scene: settings.size, line: settings.line, at: None })?;
     // limend keeps the scene for as long as this connection lasts.
     let mut limend = Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
     let granted = system::scene(
@@ -341,6 +405,14 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
     // Only in a dev build that an editor's Run started.
     let mut live = Live::from_env(&mut game);
     rules(&mut game)?;
+
+    let mut mixer = None;
+    if settings.sound {
+        match System::open(settings.title) {
+            Ok(system) => mixer = Some(Mixer::new(Box::new(system))),
+            Err(e) => eprintln!("ludus: no sound: {e}"),
+        }
+    }
 
     let mut player = Player::default();
     let pace = Duration::from_secs_f64(1.0 / TICK_RATE);
@@ -365,6 +437,16 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
             live = None;
         }
         game.frame()?;
+        let heard = game.app.world_mut().resource_mut::<Sounds>().take();
+        if let Some(mixer) = &mut mixer {
+            for (clip, gain) in heard {
+                mixer.play(&clip, gain);
+            }
+            mixer.pump();
+        }
+        if settings.line {
+            window.line(&game.app.world().resource::<Headline>().0)?;
+        }
         if let Some(live) = &mut live {
             live.tell(&mut game);
         }
@@ -415,6 +497,33 @@ mod tests {
             player.take(&mut input, &window(&[], (!lost).then_some(false)));
             assert!(!input.held(Button::UP) && input.held(Button::ACTION), "lost: {lost}");
         }
+    }
+
+    #[test]
+    fn a_pads_cross_and_stick_go_the_way_the_keys_do_and_are_let_go_with_it() {
+        let (mut player, mut input, mut pads) = (Player::default(), Input::default(), Pads::new());
+        let mut look = |pads: &Pads, changes: Vec<Change>| {
+            let mut happened = Happened::default();
+            happened.pad(pads, &changes);
+            player.take(&mut input, &happened);
+            (input.way(), input.held(Button::ACTION))
+        };
+        let changes = pads.connect(3, 0x045e, 0x028e, 16, 2, "a pad");
+        assert_eq!(look(&pads, changes), (Vec2::ZERO, false));
+        // The stick all the way to the right, then the lower button.
+        pads.axis(3, 0x0001_0031, 0);
+        let changes = pads.axis(3, 0x0001_0030, 32767);
+        let (way, _) = look(&pads, changes);
+        assert!(way.distance(Vec2::X) < 0.01, "{way}");
+        let changes = pads.button(3, 0x0009_0001, true);
+        assert!(look(&pads, changes).1);
+        // The cross adds to it, and no way is longer than one.
+        let changes = pads.button(3, 0x0001_0090, true);
+        let (way, _) = look(&pads, changes);
+        assert!((way.length() - 1.0).abs() < 1e-4 && way.y < -0.5, "{way}");
+        // Unplugged, or the keys gone elsewhere: nothing is held.
+        let changes = pads.disconnect(3);
+        assert_eq!(look(&pads, changes), (Vec2::ZERO, false));
     }
 
     #[test]
