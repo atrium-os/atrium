@@ -732,6 +732,31 @@ priv_canary_sysctl(SYSCTL_HANDLER_ARGS)
 	return (0);
 }
 
+/*
+ * flush_fail (root): 1, the next flush of a client's VMID times out; 2, it waits
+ * on the KIQ for an ack that never comes, which leaves the KIQ hung.
+ */
+static int
+flush_fail_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	u_int v = 0;
+	int err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (v != 1 && v != 2)
+		return (EINVAL);
+	mtx_lock(&sc->inv_mtx);
+	sc->inject |= v == 1 ? RDNA2_INJECT_HUB_WEDGE :
+	    RDNA2_INJECT_KIQ_FLUSH_LOST;
+	mtx_unlock(&sc->inv_mtx);
+	return (0);
+}
+
 static int
 priv_canary_reg_sysctl(SYSCTL_HANDLER_ARGS)
 {
@@ -1290,8 +1315,14 @@ rdna2_attach(device_t dev)
 	    "write (root may)");
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+<<<<<<< HEAD
 	    "priv_canary_sel", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
 	    0, priv_canary_sel_sysctl, "IU", "which register priv_canary is");
+=======
+	    "flush_fail", CTLTYPE_UINT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
+	    flush_fail_sysctl, "IU", "test: 1, the next client TLB flush times "
+	    "out; 2, on a hung KIQ; a GPU reset follows");
+>>>>>>> 88ddaa733872cee0fb76aea3ef6a4ea7ef4da56d
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "priv_canary_reg", CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc,

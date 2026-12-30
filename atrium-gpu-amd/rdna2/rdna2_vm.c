@@ -124,7 +124,7 @@ rdna2_vm_fini(struct rdna2_softc *sc)
 {
 	u_int v;
 
-	/* The hubs and bus mastering are off. */
+	/* The hubs and bus mastering are off: nothing walks a table now. */
 	for (v = 1; v < 16 && sc->pt_used != NULL; v++)
 		if ((sc->vmids_dead & (1u << v)) != 0)
 			vmid_release(sc, v);

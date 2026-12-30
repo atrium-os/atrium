@@ -5517,6 +5517,144 @@ copy_hang(void)
 	gate("copyhang", ok);
 }
 
+/* The next flush of a client's VMID fails as `how` says (sysctl flush_fail). */
+static int
+flush_fail(uint32_t how)
+{
+	return (sysctlbyname("dev.atrium_gpu_amd_rdna2.0.flush_fail", NULL,
+	    NULL, &how, sizeof(how)) != 0 ? errno : 0);
+}
+
+/* Up to `ms` until sysctl `leaf` reads `want`: 1 if it did. */
+static int
+sysctl_becomes(const char *leaf, long want, long ms)
+{
+	struct timespec t0;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (dev_sysctl(leaf) != want) {
+		if (ms_since(&t0) > ms)
+			return (0);
+		usleep(1000);
+	}
+	return (1);
+}
+
+/* One fill on a copy queue, waited for. 0 or an errno. */
+static int
+copy_once(struct cl *c, uint32_t v)
+{
+	int r = cs_one(c, c->dst_va, v);
+
+	return (r != 0 ? r : cl_wait(c, 5000));
+}
+
+/*
+ * (kenv copy 1, turns 0; root) A copy queue's close, then a VM's, while the TLB
+ * flush of each fails as `how` says. Its window, or its VMID and tables, are
+ * kept until a GPU reset has completed, and given back then; new clients work.
+ */
+static void
+flush_park(uint32_t how, const char *tok)
+{
+	static const char *const leaf[] = { "cq_parked", "vmids_dead" };
+	const uint32_t uid = UID_T + 230;
+	int i, r = 0, back[2] = { 0, 0 }, in[2] = { 0, 0 }, jc = -1, jq = -1, ok;
+	long r0 = dev_sysctl("gpu_resets"), kept[2] = { -1, -1 }, r1;
+	struct atrium_gpu_vm_create v;
+	struct cl c;
+
+	tc_family = ATRIUM_GPU_QUEUE_FAMILY_COPY;
+	for (i = 0; i < 2 && r == 0; i++) {
+		cl_none(&c);
+		memset(&v, 0, sizeof(v));
+		if (i == 0) {
+			if ((r = tc_open(&c, uid)) == 0)
+				r = copy_once(&c, 0x51u);
+		} else if (ioctl(fd, ATRIUM_GPU_IOC_VM_CREATE, &v) != 0)
+			r = errno;
+		if (r == 0 && dev_sysctl(leaf[i]) != 0)
+			r = EALREADY;
+		if (r == 0 && (r = flush_fail(how)) == 0) {
+			if (i == 0) {
+				close(c.q);
+				c.q = -1;
+			} else
+				close((int)v.out_fd);
+			kept[i] = dev_sysctl(leaf[i]);
+			in[i] = dev_sysctl("gpu_resets") == r0 + i;
+			/* Its reset, and only then the thing kept. */
+			back[i] = sysctl_becomes("gpu_resets", r0 + i + 1,
+			    15000) && sysctl_becomes(leaf[i], 0, 5000);
+		}
+		if (i == 0)
+			tc_close(&c);
+	}
+	if (r == 0) {
+		if ((jc = tc_open(&c, uid + 1)) == 0) {
+			jc = copy_once(&c, 0x52u);
+			tc_close(&c);
+		}
+		jq = job_of(uid + 2, ATRIUM_GPU_QUEUE_FAMILY_COMPUTE);
+	}
+	r1 = dev_sysctl("gpu_resets");
+	printf("RESULT: %s: setup %d; window kept %ld (before the reset %d), given "
+	    "back %d; VMIDs kept %#lx (before the reset %d), given back %d; then "
+	    "a copy %d, a job %d; gpu_resets +%ld, gpu_dead %ld\n", tok, r,
+	    kept[0], in[0], back[0], kept[1], in[1], back[1], jc, jq, r1 - r0,
+	    dev_sysctl("gpu_dead"));
+	ok = r == 0 && kept[0] == 1 && kept[1] > 0 &&
+	    (kept[1] & (kept[1] - 1)) == 0 && in[0] && in[1] && back[0] &&
+	    back[1] && jc == 0 && jq == 0 && r1 == r0 + 2 &&
+	    dev_sysctl("gpu_dead") == 0;
+	check(ok, "what a failed TLB flush leaves is kept until a GPU reset, "
+	    "then given back", NULL);
+	gate(tok, ok);
+}
+
+/*
+ * (kenv copy 1, gfxoff 1) A copy queue kept open while GFX goes off and comes
+ * back: a fill after each wake lands and is in memory.
+ */
+static void
+copy_wake(void)
+{
+	const char *e = getenv("SI_WAKES");
+	int n = e != NULL ? atoi(e) : 4, i = 0, k, r, ok;
+	long a, w0 = dev_sysctl("gfxoff_wakes"), r0 = dev_sysctl("gpu_resets");
+	uint32_t v = 0;
+	struct cl c;
+
+	tc_family = ATRIUM_GPU_QUEUE_FAMILY_COPY;
+	if ((r = tc_open(&c, UID_T + 240)) == 0)
+		r = copy_once(&c, 0x60u);
+	for (i = 0; i < n && r == 0; i++) {
+		a = dev_sysctl("gfxoff_allows");
+		for (k = 0; dev_sysctl("gfxoff_allows") == a && k < 50; k++)
+			usleep(100000);
+		if (k == 50) {
+			r = ETIMEDOUT;
+			break;
+		}
+		usleep(1000000);
+		if ((r = copy_once(&c, 0x61u + (uint32_t)i)) == 0 &&
+		    (bo_xfer(c.dev, c.dst, &v, sizeof(v), 0, 0) != 0 ||
+		    v != 0x61u + (uint32_t)i))
+			r = EBADMSG;
+		if (r != 0)
+			break;
+	}
+	tc_close(&c);
+	printf("RESULT: copywake: %d of %d copies after a wake, then %d (last word "
+	    "%#x); wakes +%ld, gpu_resets +%ld, gpu_dead %ld\n", i, n, r, v,
+	    dev_sysctl("gfxoff_wakes") - w0, dev_sysctl("gpu_resets") - r0,
+	    dev_sysctl("gpu_dead"));
+	ok = r == 0 && i == n && dev_sysctl("gfxoff_wakes") - w0 >= n &&
+	    dev_sysctl("gpu_resets") == r0;
+	check(ok, "copies on a queue kept open across GFX wakes land", NULL);
+	gate("copywake", ok);
+}
+
 /*
  * (turns 0) excl's last step many times: an app with 16 passes in flight is
  * killed. How often does its queue not stop? A count, as stopmany.
@@ -6607,6 +6745,12 @@ gfx_turn_modes(const char *mode)
 		copy_spare();
 	else if (strcmp(mode, "copyhang") == 0)
 		copy_hang();
+	else if (strcmp(mode, "flushpark") == 0)
+		flush_park(1, "flushpark");
+	else if (strcmp(mode, "kiqlost") == 0)
+		flush_park(2, "kiqlost");
+	else if (strcmp(mode, "copywake") == 0)
+		copy_wake();
 	else if (strcmp(mode, "killbusy") == 0)
 		kill_busy();
 	else if (strcmp(mode, "wakejob") == 0)
