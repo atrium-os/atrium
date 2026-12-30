@@ -165,3 +165,17 @@ dependencies = [
  "columen-sha256",
  "columen-small",
 ]
+
+[[package]]
+name = "columen-tessera"
+version = "0.0.1"
+dependencies = [
+ "columen-blake3",
+ "columen-files",
+ "columen-sha256",
+ "tessera-decode",
+]
+
+[[package]]
+name = "tessera-decode"
+version = "0.1.0"
