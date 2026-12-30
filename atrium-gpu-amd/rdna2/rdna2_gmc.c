@@ -510,8 +510,13 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 	} else if (kerr == ENXIO && gc) {
 		kerr = hub_flush(&h, vmid);
 		sc->flush_reg++;
-	} else if (!gc)
+	} else if (!gc) {
+		/* No GFXHUB of a kind we know: then no client runs either. */
+		KASSERT(!sc->gfx_offer && !sc->mec_on,
+		    ("rdna2: a flush without GFXHUB while the CP runs"));
+		sc->flush_nohub++;
 		kerr = 0;
+	}
 	if (kerr != 0)
 		err = ETIMEDOUT;
 	if (hub_open(sc, false, &h) && hub_flush(&h, vmid) != 0)

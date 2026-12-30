@@ -428,6 +428,7 @@ struct rdna2_softc {
 	uint64_t		tlb_seq, vmid_tlb[16], wake_tlb;
 	u_int			flush_kiq, flush_reg, flush_ring;	/* counts */
 	u_int			flush_us_max;	/* the slowest through the KIQ */
+	u_int			flush_nohub;	/* GFXHUB not found: MMHUB only */
 	/*
 	 * VMIDs of destroyed VMs whose last flush failed: they and their tables
 	 * stay taken until a GPU reset completes. vm_sx.

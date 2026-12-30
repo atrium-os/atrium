@@ -1050,6 +1050,10 @@ rdna2_attach(device_t dev)
 	    "the slowest TLB flush through the KIQ, us");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "flush_nohub", CTLFLAG_RD, &sc->flush_nohub, 0,
+	    "TLB flushes that found no GFXHUB: must stay 0");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "vmids_dead", CTLFLAG_RD, &sc->vmids_dead, 0,
 	    "VMIDs kept until a GPU reset: their last flush failed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),

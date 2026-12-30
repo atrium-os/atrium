@@ -1104,17 +1104,21 @@ this driver now, with `gfxoff` on or off:
 
   There is none left for compute queues on pipe 0, so no client gets one, with or
   without a doorbell BAR.
-- *Nothing is freed under a failed flush.* Until a GPU reset has completed, a
-  destroyed VM keeps its VMID and tables (`vmids_dead`), a copy queue its window
-  (`cq_parked`), and BO pages wait with those parked for a GL2 flush
-  (`gl2_parked_pages`). The first two are bounded by the VMIDs and the window slots;
-  past `RDNA2_GL2_PARKED_MAX` pages no new BO is given out.
+- *A flush in flight when a reset starts* may time out, since the reset stops the KIQ.
+  That can cost a second reset. It is said on the console and recovers.
+- *SDMA0 does not flush for itself.* Its VMIDs are on the same hub, so the CPU's
+  flushes cover them; engine 1 is kept in case that is not enough after a GFX wake.
+- *Gate exits are not seen.* RLC power gating may cycle without a wake the driver
+  knows of. If a queue that stays open is ever hit, the flush has to go before every
+  graphics job, or before every one that finds its ring idle.
 - *Checks owed*: the graphics fault above 3 of 3 with `gfxoff=1`; `si_privreg` with
   `sel` 1 to 4 (a client's IB can't write a page table base, a flush engine or
   `SH_MEM_BASES`); inject 0x20000000 (a flush the KIQ never finishes) and
-  0x10000000 (no flush on the ring, the negative control); the full set; the
-  handover against main. Counters: `flush_kiq`, `flush_reg`, `flush_ring`,
-  `flush_us_max`.
+  0x10000000 (no flush on the ring, the negative control); after the first of these
+  the KIQ stands in `WAIT_REG_MEM` for good, so the reset must clear it: `gpu_dead`
+  0, and ping, map and unmap work; with `gfxoff=1`, a copy on a copy queue kept open
+  across a GFX wake; the full set; the handover against main. Counters: `flush_kiq`, `flush_reg`, `flush_ring`,
+  `flush_us_max`, `flush_nohub`.
 
 Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
 node and doorbells (the polling fallback writes GC registers from the
