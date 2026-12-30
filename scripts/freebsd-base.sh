@@ -106,11 +106,6 @@ $2" ;;
     [ "${#PT}" -eq 130 ] || die "$KEY is not a P-256 key"
     printf 'kern.kld.require_sig="1"\nkern.klp.boot_keys="%s:%s"\n' "$ID" "$PT" > "$W/root/boot/loader.conf"
 
-    # FreeBSD's logo is its trademark, not ours to start with. And while the kernel
-    # shows a boot picture, the first key press puts the text console back on the
-    # screen, over a desktop that draws without a graphics driver.
-    rm -f "$W/root/boot/images/freebsd-"*
-
     # Nobody logs in as root with no password.
     MP="$W/root/etc/master.passwd"
     awk -F: 'BEGIN { OFS = ":" } !/^#/ && $2 == "" { $2 = "*" } { print }' "$MP" > "$W/mp"

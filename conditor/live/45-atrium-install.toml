@@ -6,7 +6,7 @@ name          = "atrium-install"
 class         = "login"
 path          = "/var/lib/atrium/jails/atrium-install"
 children_max  = 0
-devfs_ruleset = 4                                # devfsrules_jail: no devices, no disks
+devfs_ruleset = 22                               # null, random, fd: no device, no disk
 
 [[mounts]]
 source = "/libexec"

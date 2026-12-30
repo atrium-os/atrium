@@ -131,7 +131,7 @@ that is installed.
   is done at build time instead: the accounts, `_installer` (65067) among them, are compiled into the password
   database, and `scripts/makefs-root-spec.py` gives every file to root whoever builds it.
 - **What runs.** Tactus, frescod with a jailed renderer per client, and `atrium-install` in a jail of its own
-  (`conditor/live/45-atrium-install.toml`), which has the two sockets and nothing else; `conditord` as root outside.
+  (`conditor/live/45-atrium-install.toml`), which has the two sockets, no device and no disk; `conditord` as root outside.
   jaild, the volumes, portcullisd and dispensatord are there because frescod and Tactus need them, as on an installed
   system. No login, no network service, no sshd. `conditor/live/rc.conf` is the whole list.
 - **`atrium-install --installer-only`** leaves out "Try Atrium Live" and the other ways out of the installer, which

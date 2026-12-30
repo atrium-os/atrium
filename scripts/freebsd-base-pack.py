@@ -93,6 +93,10 @@ DROP = [
     "./usr/bin/crontab", "./usr/sbin/authpf*", "./usr/libexec/ulog-helper", "./sbin/mksnap_ffs",
     "./usr/bin/btsockstat", "./usr/bin/chpass", "./usr/bin/chfn", "./usr/bin/chsh", "./usr/bin/ypch*",
     "./usr/bin/lock", "./usr/bin/quota", "./usr/bin/wall", "./usr/bin/write", "./usr/libexec/ssh-keysign",
+    # FreeBSD's logo is its trademark, not ours to start with. And while the kernel
+    # shows a boot picture, the first key press puts the text console back on the
+    # screen, over a desktop that draws without a graphics driver.
+    "./boot/images/freebsd-*",
 ]
 # The programs that may run as root or as another group for whoever starts them.
 SETID = [
