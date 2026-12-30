@@ -41,6 +41,7 @@ while read -r n s t w <&3; do [ $n -ge ${FROM:-0} ] || continue
   if [ $rc = 255 ]; then say "guest $n does not answer: a core of it first"; printf 'pause\ndump %s/guest.core\n' "$R" | timeout 600 socat - UNIX-CONNECT:$R/ctl.sock > $R/ctl.txt 2>&1; ls -la $R/guest.core; else
     $G get /root/next.txt $R/; $G get '/root/out/*' $R/; fi
   grep -a -E '^VGQ|^gate FAIL|^STOP|^REPORT (wakes|queues by|busy apps|compute stops|handover, middle|allows put off|arm|probe|copies|silent)' $R/next.txt | cut -c1-400 | tee -a $D/steps.log; say "guest $n: $s: rc $rc"
+  sync -f $R; say "guest $n: its results are on disk ($(ls $R | wc -l) files)"
   say "$($G down $R)"
   [ $rc = 0 ] || FAILED="$FAILED $s:$rc"
   case $s in lost) [ $rc = 0 ] || { [ "${DRY:-}" = 1 ] || { say "guest $n: a lost ping was not caught: stopped"; power; exit 1; }; };; *)
