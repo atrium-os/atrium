@@ -122,7 +122,9 @@ pub struct Engine {
     level_shown: Option<u64>,
     /// What the last cook that was shown told of the pieces' materials, and
     /// of which project.
-    level_surfaces: (String, ludus_level::Surfaces),
+    level_surfaces: (String, crate::properties::Cooked),
+    /// The pieces of the level last asked to be shown.
+    level_pieces: Vec<ludus_level::Piece>,
     level_asked: u64,
     servers: HashMap<&'static str, Server>,
     /// Servers that failed to start: not tried again this session.
@@ -229,6 +231,7 @@ impl Engine {
             level: None,
             level_shown: None,
             level_surfaces: Default::default(),
+            level_pieces: Vec::new(),
             level_asked: 0,
             servers: HashMap::new(),
             no_server: Vec::new(),
@@ -482,12 +485,7 @@ impl Engine {
             }
             Act::LevelReload => self.cook_level(s),
             Act::LevelChoose(name) => {
-                if let Some(v) = s.level.as_mut() {
-                    v.choose(name);
-                    let name = v.chosen.clone();
-                    self.tell_level(crate::level::Tell::Choose(name));
-                    self.list_level(v);
-                }
+                self.choose_level(name, s);
             }
             Act::LevelEdit(key) => {
                 if let Some(v) = s.level.as_mut() {
@@ -510,8 +508,14 @@ impl Engine {
             }
             Act::LevelSwitch(key, to) => {
                 let row = s.level.as_ref().and_then(|v| v.row(&key).map(|row| (row.clone(), row.switched(&v.panel, to))));
-                if let Some((row, changes)) = row {
-                    self.set_level(&row, &changes, s);
+                if let Some((row, does)) = row {
+                    self.set_level(&row, &does, s);
+                }
+            }
+            Act::LevelAsk(ask) => self.ask_level(ask, s),
+            Act::LevelRemove => {
+                if let Some(name) = s.level.as_ref().and_then(|v| v.chosen.clone()) {
+                    self.did_level(ludus_edit::Did::Remove(name), s);
                 }
             }
             Act::LevelFrame => self.tell_level(crate::level::Tell::Frame),
@@ -1027,15 +1031,71 @@ impl Engine {
         }
     }
 
-    /// Change the keys of a row of the panel, in the same way.
-    fn set_level(&mut self, row: &crate::properties::Row, changes: &crate::properties::Changes, s: &mut State) -> bool {
-        let paths: Vec<Vec<&str>> = changes.iter().map(|(path, _)| path.iter().map(String::as_str).collect()).collect();
-        let changes: Vec<_> = paths.iter().zip(changes).map(|(path, (_, value))| (path.as_slice(), value.clone())).collect();
-        let done = self.edit_level(|text| ludus_level::set(text, row.key.of.text(), &changes), s);
+    /// Do what a row of the panel does, in the same way.
+    fn set_level(&mut self, row: &crate::properties::Row, does: &crate::properties::Does, s: &mut State) -> bool {
+        use crate::properties::Does;
+        if *does == Does::See {
+            self.ask_level(ludus_edit::Ask::View, s);
+            return true;
+        }
+        let done = self.edit_level(|text| does.edits(&row.key.of, text), s);
         if let Err(e) = &done {
             s.note = Some((format!("Can't change {}: {e}", row.label), true));
+            return false;
         }
-        done.is_ok()
+        // What is chosen stays so under its new name.
+        if let (Does::Keys(changes), true) = (does, row.key.path == ["name"]) {
+            if let Some((_, Some(ludus_level::Value::Text(name)))) = changes.first() {
+                self.choose_level(Some(name.clone()), s);
+            }
+        }
+        true
+    }
+
+    /// Choose a thing of the level by name, or nothing.
+    fn choose_level(&mut self, name: Option<String>, s: &mut State) {
+        let Some(v) = s.level.as_mut() else { return };
+        v.choose(name);
+        self.tell_level(crate::level::Tell::Choose(v.chosen.clone()));
+        self.list_level(v);
+    }
+
+    /// Have the picture say where what is asked for goes; with none on show
+    /// it goes where it can be found.
+    fn ask_level(&mut self, ask: ludus_edit::Ask, s: &mut State) {
+        use ludus_edit::{Ask, Did};
+        let Some(v) = s.level.as_mut() else { return };
+        if v.picture == crate::level::Picture::Shown {
+            self.tell_level(crate::level::Tell::Ask(ask));
+            return;
+        }
+        let Some(level) = self.list_level(v) else { return };
+        let chosen = v.chosen.clone().and_then(|name| Some((level.placing(&name)?, name)));
+        let did = match (ask, chosen) {
+            (Ask::Copy, Some((mut to, name))) => {
+                to.at[0] += 1.0;
+                Did::Copy(name, to)
+            }
+            (Ask::Down, Some(_)) => Did::Not("the picture isn't there to say what is below".into()),
+            (Ask::Copy | Ask::Down, None) => return,
+            (Ask::Light, _) => Did::Light([0.0, 3.0, 0.0]),
+            (Ask::View, _) => Did::View { at: [0.0, 6.0, 12.0], look_at: [0.0, 0.5, 0.0], field_of_view: 40.0 },
+        };
+        self.did_level(did, s);
+    }
+
+    /// Put a new thing in the level by `edits`, which take a name for it
+    /// that is free and like `like`, and choose it.
+    fn new_level_thing(&mut self, like: &str, edits: impl FnOnce(&str, &str) -> Result<Vec<ludus_level::Edit>, ludus_level::Error>, s: &mut State) {
+        let mut new = String::new();
+        let done = self.edit_level(|text| {
+            new = ludus_level::free_name(&ludus_level::Level::parse(text)?, like);
+            edits(text, &new)
+        }, s);
+        match done {
+            Ok(()) => self.choose_level(Some(new), s),
+            Err(e) => s.note = Some((format!("Can't add {like}: {e}"), true)),
+        }
     }
 
     /// Take `typed` for the row being typed in; whether it was taken.
@@ -1046,7 +1106,7 @@ impl Engine {
             return true;
         }
         match row.typed(typed) {
-            Ok(changes) => self.set_level(&row, &changes, s),
+            Ok(does) => self.set_level(&row, &does, s),
             Err(e) => {
                 s.note = Some((format!("Can't change {}: {e}", row.label), true));
                 false
@@ -1163,7 +1223,7 @@ impl Engine {
                     self.tell_level(crate::level::Tell::Choose(None));
                 }
                 let told = &self.level_surfaces;
-                let none = ludus_level::Surfaces::default();
+                let none = crate::properties::Cooked::default();
                 let told = if told.0 == v.project { &told.1 } else { &none };
                 v.panel = crate::properties::entries(&level, v.chosen.as_deref(), told);
                 Some(level)
@@ -1208,6 +1268,7 @@ impl Engine {
         self.level_shown = Some(self.level_asked);
         let of = crate::level::Project { work: self.root.clone(), folder: project.to_string() };
         let ahead = now.filter(|now| *now != level);
+        self.level_pieces.clone_from(&level.pieces);
         self.tell_level(crate::level::Tell::Show { id: self.level_asked, of, level: Box::new(level) });
         if let Some(now) = ahead {
             self.tell_level(crate::level::Tell::Arrange(Box::new(now)));
@@ -1236,7 +1297,7 @@ impl Engine {
             match told.told {
                 Told::Shown(surfaces) => {
                     v.picture = Picture::Shown;
-                    self.level_surfaces = (v.project.clone(), surfaces);
+                    self.level_surfaces = (v.project.clone(), crate::properties::Cooked::new(surfaces, self.level_pieces.clone()));
                     self.list_level(v);
                     if v.game == Some(true) {
                         self.follow_game(true);
@@ -1270,6 +1331,28 @@ impl Engine {
             }
             Did::Took(tool) => v.tool = tool,
             Did::Placed(name, to) => self.place_level(&name, &to, s),
+            Did::Copy(name, to) => self.new_level_thing(&name, |text, new| ludus_level::copy(text, &name, new, &to), s),
+            Did::Remove(name) => {
+                if let Err(e) = self.edit_level(|text| ludus_level::remove(text, ludus_level::Of::Named(&name)), s) {
+                    s.note = Some((format!("Can't remove {name}: {e}"), true));
+                }
+            }
+            Did::Light(at) => self.new_level_thing("light", |text, name| ludus_level::add(text, &ludus_level::New::Light { name, at }), s),
+            Did::View { at, look_at, field_of_view } => {
+                use ludus_level::{New, Of, Value};
+                let row = |all: [f32; 3]| Some(Value::Numbers(all.map(crate::properties::decimal).to_vec()));
+                let done = self.edit_level(|text| {
+                    if ludus_level::Level::parse(text)?.view.is_none() {
+                        return ludus_level::add(text, &New::View { at, look_at, field_of_view });
+                    }
+                    let wide = Some(Value::Number(crate::properties::decimal(field_of_view)));
+                    ludus_level::set(text, Of::View, &[(&["at"], row(at)), (&["look_at"], row(look_at)), (&["field_of_view"], wide)])
+                }, s);
+                if let Err(e) = done {
+                    s.note = Some((format!("Can't set the first view: {e}"), true));
+                }
+            }
+            Did::Not(why) => s.note = Some((why, true)),
             Did::Undo => self.step_level(false, s),
             Did::Redo => self.step_level(true, s),
             Did::Save => self.save_level(s),
@@ -4295,6 +4378,72 @@ mod tests {
         answer.send(Answer { id: 4, told: Told::Did(Did::Placed("crate".into(), to)) }).unwrap();
         e.tick(&mut s);
         assert_eq!(now(&e), placed);
+        e.act(Act::LevelChoose(Some("crate".into())), &mut s);
+        while tells.try_recv().is_ok() {}
+        // A copy, as the picture says where: a new thing with a name of its
+        // own, chosen, and its material's row as the first one's.
+        let ask = |s: &mut State, e: &mut Engine, act: Act, did: Did| {
+            e.act(act, s);
+            let asked: Vec<_> = tells.try_iter().collect();
+            answer.send(Answer { id: 4, told: Told::Did(did) }).unwrap();
+            e.tick(s);
+            asked
+        };
+        use ludus_edit::Ask;
+        s.level.as_mut().unwrap().picture = Picture::Shown;
+        assert_eq!(ask(&mut s, &mut e, Act::LevelAsk(Ask::Copy), Did::Copy("crate".into(), Placing { at: [2.0, 0.0, 0.0], ..to })), [Tell::Ask(Ask::Copy)]);
+        let chosen = |s: &State| s.level.as_ref().unwrap().chosen.clone();
+        assert_eq!(chosen(&s).as_deref(), Some("crate-2"));
+        assert!(matches!(tells.try_iter().collect::<Vec<_>>().as_slice(), [Tell::Arrange(level), Tell::Choose(Some(name))] if level.pieces.len() == 2 && name == "crate-2"));
+        // Renamed in the panel it stays chosen; a name that is taken is
+        // refused.
+        let give = |s: &mut State, e: &mut Engine, path: &[&str], typed: &str| {
+            let v = s.level.as_ref().unwrap();
+            let key = v.panel.iter().filter_map(|e| e.row()).find(|row| row.key.path == path).unwrap().key.clone();
+            e.act(Act::LevelEdit(key), s);
+            s.level.as_mut().unwrap().typed = typed.into();
+            e.act(Act::LevelEnter(typed.into()), s);
+        };
+        give(&mut s, &mut e, &["name"], "lamp");
+        assert!(s.note.as_ref().is_some_and(|n| n.1 && n.0.contains("Name")) && chosen(&s).as_deref() == Some("crate-2"), "{:?}", s.note);
+        e.act(Act::LevelLeave, &mut s);
+        give(&mut s, &mut e, &["name"], "chest");
+        assert_eq!(chosen(&s).as_deref(), Some("chest"));
+        while tells.try_recv().is_ok() {}
+        // Removed, nothing is chosen; and every step undone is the text.
+        e.act(Act::LevelRemove, &mut s);
+        assert_eq!((now(&e), chosen(&s)), (placed.clone(), None));
+        e.act(Act::LevelRemove, &mut s);
+        assert_eq!(now(&e), placed);
+        for _ in 0..3 {
+            e.act(Act::LevelUndo, &mut s);
+        }
+        assert_eq!(now(&e), placed);
+        // A light, a view and why not, as the picture answers.
+        while tells.try_recv().is_ok() {}
+        assert_eq!(ask(&mut s, &mut e, Act::LevelAsk(Ask::Light), Did::Light([1.0, 2.0, 0.0])), [Tell::Ask(Ask::Light)]);
+        assert_eq!(chosen(&s).as_deref(), Some("light"));
+        let seen = Did::View { at: [0.0, 1.0, 5.1], look_at: [0.0; 3], field_of_view: 33.3 };
+        while tells.try_recv().is_ok() {}
+        for _ in 0..2 {
+            // One that is there is changed, to the same here.
+            assert_eq!(ask(&mut s, &mut e, Act::LevelAsk(Ask::View), seen.clone()), [Tell::Ask(Ask::View)]);
+            while tells.try_recv().is_ok() {}
+            assert_eq!(now(&e).matches("[view]\nat = [0, 1, 5.1]\nlook_at = [0, 0, 0]\nfield_of_view = 33.3\n").count(), 1, "{}", now(&e));
+        }
+        ask(&mut s, &mut e, Act::LevelAsk(Ask::Down), Did::Not("there is nothing below light".into()));
+        assert_eq!(s.note, Some(("there is nothing below light".into(), true)));
+        for _ in 0..2 {
+            e.act(Act::LevelUndo, &mut s);
+        }
+        assert_eq!(now(&e), placed);
+        // Without a picture a copy goes beside the first all the same.
+        s.level.as_mut().unwrap().picture = Picture::None;
+        e.act(Act::LevelChoose(Some("crate".into())), &mut s);
+        e.act(Act::LevelAsk(Ask::Copy), &mut s);
+        assert!(now(&e).contains("name = \"crate-2\"\nat = [2.25, 0, -2]\n"), "{}", now(&e));
+        e.act(Act::LevelUndo, &mut s);
+        s.level.as_mut().unwrap().picture = Picture::Shown;
         e.act(Act::LevelChoose(Some("crate".into())), &mut s);
         while tells.try_recv().is_ok() {}
         // The tool, taken by either side.

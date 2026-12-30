@@ -24,10 +24,10 @@ which must show the ball further away, which is higher. The last line is
 
     ludus-screen-verdict.py RUN_DIRECTORY level
 
-judges screen-level.png and screen-level{ball,up,set,wrong}.png with
+judges screen-level.png and screen-level{ball,up,set,copy,wrong}.png with
 geometry-level.tsv: the same project's level in Artifex, before its ball was
 chosen and after, with the ball dragged up, with it made blue in the panel,
-and, all that undone, with a level that no longer cooks. Of the picture only the marks round the ball and its
+with a copy of it on the floor beside it, and, all that undone, with a level that no longer cooks. Of the picture only the marks round the ball and its
 handles may change, and the ball where it is dragged. The last line is `level ok` or
 `level FAIL: why`.
 
@@ -244,7 +244,7 @@ def level():
     if window_of_the_scene(run / "geometry-level.tsv") != (0, 0, 1280, 720):
         return "Artifex is not over the whole screen"
     x0, y0, w, h = LEVEL
-    before, after, up, blue, wrong = (png(run / f"screen-{name}.png") for name in ("level", "levelball", "levelup", "levelset", "levelwrong"))
+    before, after, up, blue, copy, wrong = (png(run / f"screen-{name}.png") for name in ("level", "levelball", "levelup", "levelset", "levelcopy", "levelwrong"))
     inside = [(x, y) for y in range(max(y0, 0), min(y0 + h, len(before))) for x in range(max(x0, 0), min(x0 + w, len(before[0])))]
     colours = len({before[y][x] for x, y in inside})
     count, height = ball(before, LEVEL)
@@ -281,6 +281,13 @@ def level():
     print(f"given another colour, {painted} of the ball's {len(was)} pixels are blue; {still} were before")
     if painted < 0.7 * len(was) or still > 0.2 * len(was):
         return "the ball does not have the colour it was given in the panel"
+    # The copy is a metre to the right of where the view looks, which is 63
+    # pixels there, and as wide.
+    there = [(x, y) for x, y in inside if (x - x0 - 529) ** 2 + (y - y0 - 304) ** 2 < 20 ** 2]
+    second, floor = (sum(ball([screen[y][x:x + 1]], (0, 0, 1, 1))[0] for x, y in there) for screen in (copy, before))
+    print(f"where the copy stands, {second} of {len(there)} pixels are the ball's red; {floor} were before")
+    if second < 0.7 * len(there) or floor > 0.1 * len(there):
+        return "the copy of the ball is not on the floor beside it"
     if any(after[y][x] != wrong[y][x] for x, y in inside):
         return "undone, the picture is not as it was, or it changed when the level no longer cooked"
     return None

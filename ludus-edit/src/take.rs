@@ -138,18 +138,46 @@ fn keep(dir: &Path, hash: &[u8; 32], bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&half, &path).map_err(say)
 }
 
+/// A cooked geometry's points, and three numbers of them for each triangle.
+pub(crate) type Mesh = (Vec<Vec3>, Vec<[u32; 3]>);
+
+/// The mesh of a cooked geometry.
+fn mesh(cooked: &[u8]) -> Option<Mesh> {
+    let word = |at: usize| usize::try_from(u32::from_le_bytes(cooked.get(at..at + 4)?.try_into().ok()?)).ok();
+    let points = points(cooked)?;
+    let start = fresco_3d::COOKED_GEOMETRY_HEADER + points.len() * 12;
+    let rest = cooked.get(start..)?.get(..word(16)?.checked_mul(12)?)?.as_chunks::<12>().0;
+    let triangles = rest.iter().map(|t| {
+        let [a, b, c, d, e, f, g, h, i, j, k, l] = *t;
+        [u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]), u32::from_le_bytes([i, j, k, l])]
+    });
+    Some((points, triangles.collect()))
+}
+
 /// The box round a cooked geometry's positions.
 fn shape(cooked: &[u8]) -> Option<Bounds> {
+    Bounds::round(points(cooked)?)
+}
+
+fn points(cooked: &[u8]) -> Option<Vec<Vec3>> {
     let (head, body) = cooked.split_at_checked(fresco_3d::COOKED_GEOMETRY_HEADER)?;
     if !head.starts_with(&fresco_3d::COOKED_GEOMETRY_MAGIC) {
         return None;
     }
     let vertices = usize::try_from(u32::from_le_bytes(head.get(12..16)?.try_into().ok()?)).ok()?;
     let positions = body.get(..vertices.checked_mul(12)?)?.as_chunks::<12>().0;
-    Bounds::round(positions.iter().map(|p| {
+    let points = positions.iter().map(|p| {
         let [a, b, c, d, e, f, g, h, i, j, k, l] = *p;
         Vec3::new(f32::from_le_bytes([a, b, c, d]), f32::from_le_bytes([e, f, g, h]), f32::from_le_bytes([i, j, k, l]))
-    }))
+    });
+    Some(points.collect())
+}
+
+/// The mesh `hash` of the editor's own folder.
+pub(crate) fn mesh_of(own: &Path, hash: &[u8; 32]) -> Result<Mesh, String> {
+    let bytes = Folder::open(own, [])?.read(&name(hash), MAX_ASSETS)?;
+    let whole = Some(bytes).filter(|bytes| aqueduct::cas::verify(bytes, hash));
+    whole.and_then(|bytes| mesh(&bytes)).ok_or_else(|| format!("{}: no mesh", own.join(name(hash)).display()))
 }
 
 /// The editor's own shapes, by their hashes in [`Taken::assets`].

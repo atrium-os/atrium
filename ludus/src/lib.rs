@@ -232,6 +232,13 @@ impl Rig {
     }
 }
 
+/// What an entity out of the picture is drawn as once it is back.
+#[derive(Component)]
+enum Away {
+    Drawn(ludus_scene::Model),
+    Rig(Box<Rig>),
+}
+
 /// Each joint's rows for the pose `joints` gives a skin: the joint's place
 /// in the mesh's space, through its parents, times its inverse bind. A
 /// joint the pose leaves out rests.
@@ -852,6 +859,84 @@ impl Game {
             _ => return Err(ludus_scene::Error::Protocol("dress: nothing drawn")),
         }
         Ok(())
+    }
+
+    /// Take a drawn entity, or one a rig poses, out of the picture, or put
+    /// it back where its `Transform` says. It keeps everything else, its
+    /// body too, and cannot be dressed while it is out. The next frame
+    /// commits it. A row of a batch stays with its batch.
+    pub fn show_entity(&mut self, entity: Entity, shown: bool) -> Result<(), ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let Some(at) = world.get::<Transform>(entity).map(placement) else {
+            return Err(ludus_scene::Error::Protocol("show: it stands nowhere"));
+        };
+        if shown {
+            match world.entity_mut(entity).take::<Away>() {
+                Some(Away::Drawn(model)) => {
+                    let mut link = world.resource_mut::<Link>();
+                    link.staged = true;
+                    link.scene.place(model, at)?;
+                    world.entity_mut(entity).insert(Drawn { model, sent: at });
+                }
+                Some(Away::Rig(mut rig)) => {
+                    let mut link = world.resource_mut::<Link>();
+                    link.staged = true;
+                    link.scene.place_skinned(rig.model, at)?;
+                    rig.placed = at;
+                    world.entity_mut(entity).insert(*rig);
+                }
+                None => (),
+            }
+        } else if let Some(drawn) = world.entity_mut(entity).take::<Drawn>() {
+            let mut link = world.resource_mut::<Link>();
+            link.staged = true;
+            link.scene.remove(drawn.model)?;
+            world.entity_mut(entity).insert(Away::Drawn(drawn.model));
+        } else if let Some(rig) = world.entity_mut(entity).take::<Rig>() {
+            let mut link = world.resource_mut::<Link>();
+            link.staged = true;
+            link.scene.remove_skinned(rig.model)?;
+            world.entity_mut(entity).insert(Away::Rig(Box::new(rig)));
+        }
+        Ok(())
+    }
+
+    /// A second of a drawn entity, or of one a rig poses, at `at`: a new
+    /// entity in the picture with the same mesh, material and pose, whether
+    /// or not the first is in it, and without a name or a body. A rig's
+    /// second has a pose of its own. The next frame commits it.
+    pub fn twin(&mut self, like: Entity, at: Transform) -> Result<Entity, ludus_scene::Error> {
+        let world = self.app.world_mut();
+        let away = world.get::<Away>(like);
+        let model = world.get::<Drawn>(like).map(|drawn| drawn.model).or(match away {
+            Some(Away::Drawn(model)) => Some(*model),
+            _ => None,
+        });
+        let rig = world.get::<Rig>(like).or(match away {
+            Some(Away::Rig(rig)) => Some(rig),
+            _ => None,
+        });
+        let (rig, look, sent) = (rig.cloned(), world.get::<Look>(like).copied(), placement(&at));
+        let mut link = world.resource_mut::<Link>();
+        let entity = match (model, rig) {
+            (Some(model), _) => {
+                let model = link.scene.model(model.geometry(), model.material(), sent)?;
+                link.staged = true;
+                world.spawn((at, Drawn { model, sent })).id()
+            }
+            (_, Some(mut rig)) => {
+                rig.pose = link.scene.pose(&rig.sent)?;
+                rig.model = link.scene.skinned(rig.model.geometry(), rig.model.material(), rig.pose, sent)?;
+                rig.placed = sent;
+                link.staged = true;
+                world.spawn((at, rig)).id()
+            }
+            _ => return Err(ludus_scene::Error::Protocol("twin: nothing drawn")),
+        };
+        if let Some(look) = look {
+            world.entity_mut(entity).insert(look);
+        }
+        Ok(entity)
     }
 
     /// A source of particles at `at`, running from now: a new entity with

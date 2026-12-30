@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 16 * editor + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 6 * newgame + 18 * editor + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1446,6 +1446,38 @@ POLICY
         ctrl 0x16
         until_changes ''
         check "undone and saved, the file is the same again" same "$(cmp -s "$work/level.toml" "$level" && echo same || changes)"
+        # Copied by Ctrl+D, set down by End: a second ball, a metre beside
+        # the first and on the floor. Removed by Delete, the text is the old
+        # one again, comments and all.
+        key() { printf 'KEY %s 1 0\nKEY %s 0 0\n' "$1" "$1" | nc -N -U "$display/inject.sock"; }
+        ctrl 0x07
+        says 'level=Some\(\(6, false, Shown, Some\("ball-2"\), None, Some\("At 1, 2, 0"\)\)\)$' 60 || true
+        key 0x4d
+        says 'Some\("ball-2"\), None, Some\("At 1, 0\.5, 0"\)\)\)$' 60 || true
+        still
+        keep levelcopy
+        ctrl 0x16
+        # The piece's own lines again, with its name and place.
+        awk '{ print }
+            /^\[\[piece\]\]$/ { block = ""; ball = 0; inside = 1 }
+            /^name = "ball"$/ { ball = 1; sub(/ball/, "ball-2") }
+            /^at = / && ball { $0 = "at = [1, 0.5, 0]" }
+            inside && /^$/ { if (ball) printf "%s\n", block; inside = 0 }
+            inside { block = block $0 "\n" }' "$work/level.toml" >"$work/copied.toml"
+        waited=0
+        while ! cmp -s "$work/copied.toml" "$level" && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "a copy of the ball set down on the floor is that piece's lines once more in the file" "same differs" \
+            "$(cmp -s "$work/copied.toml" "$level" && echo same || diff "$work/copied.toml" "$level") $(cmp -s "$work/copied.toml" "$work/level.toml" || echo differs)"
+        key 0x4c
+        says 'level=Some\(\(5, false, Shown, None, None, None\)\)$' 60 || true
+        ctrl 0x16
+        until_changes ''
+        check "with the copy removed and saved, the file is the same again" same "$(cmp -s "$work/level.toml" "$level" && echo same || changes)"
+        click $((348 + 466)) $((88 + 213))
+        says 'Shown, Some\("ball"\), None, Some\("At 0, 2, 0"\)\)\)$' 60 || true
         # A piece whose node the art lacks, and the button Cook again.
         sed 's/node = "ball"/node = "bell"/' "$work/level.toml" >"$level"
         click 620 66
@@ -1454,7 +1486,7 @@ POLICY
             "$(said | sed -n 's/.*level=Some((5, false, \([A-Za-z]*\),.*/\1/p') $(said | grep -c 'art/pieces.gltf has no node' || true)"
         still
         keep levelwrong
-        check "the screens were kept" 5 "$(ls "$output"/run/screen-level.png "$output"/run/screen-levelset.png "$output"/run/screen-levelup.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
+        check "the screens were kept" 6 "$(ls "$output"/run/screen-levelcopy.png "$output"/run/screen-level.png "$output"/run/screen-levelset.png "$output"/run/screen-levelup.png "$output"/run/screen-levelball.png "$output"/run/screen-levelwrong.png 2>/dev/null | wc -l | tr -d ' ')"
         # The level right again, and its game Run from here (§9.41): a value
         # given in the panel is felt in the running game.
         cp "$work/level.toml" "$level"
