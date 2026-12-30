@@ -16,7 +16,7 @@ use columen_arch_x86_64::entry::Entered;
 use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
-use columen_core::Header;
+use columen_core::{Fault, Header};
 use columen_hal::alike::Likeness;
 use columen_hal::apic;
 use columen_hal::descriptors::{flag, vector, Early, Frame};
@@ -266,6 +266,9 @@ struct Shared {
     /// How often the state was swept, and how long it took.
     #[cfg(feature = "sweep")]
     sweeps: sweep::Sweeps,
+    /// What the cores asked for last.
+    #[cfg(feature = "sweep")]
+    trail: sweep::Trail,
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -1806,6 +1809,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 ways: [0; columen_hal::x86_64::WAYS],
                 #[cfg(feature = "sweep")]
                 sweeps: sweep::Sweeps::NONE,
+                #[cfg(feature = "sweep")]
+                trail: sweep::Trail::NONE,
             }),
         )
     };
@@ -2170,6 +2175,30 @@ fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, thread: Header) -> Result<Fra
     Ok(frame)
 }
 
+/// The kernel found its own memory wrong: say what it found and
+/// where, before the machine stops. A build that sweeps says too what
+/// the cores asked for last and the first rule that is broken.
+#[cold]
+#[inline(never)]
+fn wrong(what: Fault, shared: &mut Shared, serial: &mut Serial<Io>) -> &'static str {
+    let (name, at) = match what {
+        Fault::NoMemory(at) => ("no memory of the kernel's", at.raw()),
+        Fault::BadAddress(at) => ("no address", at),
+        Fault::NotAnObject(at) => ("no object", at.raw()),
+        Fault::Corrupt(at) => ("a value nobody writes", at.raw()),
+    };
+    serial.text("columen: the kernel found ");
+    serial.text(name);
+    serial.text(" at ");
+    serial.hex(at);
+    serial.text("\n");
+    #[cfg(feature = "sweep")]
+    sweep::tell(shared, at, serial);
+    #[cfg(not(feature = "sweep"))]
+    let _ = shared;
+    "the kernel found its own memory wrong"
+}
+
 /// An entry from the program. `Err` with the reason if the machine
 /// has to stop; otherwise `frame` is what the entry code restores.
 fn user(
@@ -2252,6 +2281,24 @@ fn user(
         Entry::Fault { vector, .. } => By::Fault(vector),
         Entry::Interrupt(vector) => By::Interrupt(u64::from(vector)),
     };
+    #[cfg(feature = "sweep")]
+    {
+        use columen_abi::x86_64::{CAPABILITY, INFO, TRAP};
+        let kind = match entry {
+            Entry::Call => 0x100,
+            Entry::Fault { vector, .. } => vector,
+            Entry::Interrupt(vector) => u64::from(vector),
+        };
+        let (cores, asks) = (local.number.into(), [TRAP, CAPABILITY, INFO]);
+        let words = taken.general.get(8..10).unwrap_or(&[]);
+        let word = |n: usize| words.get(n).copied().unwrap_or(0);
+        let thread = shared.booted.kernel.running(local.number);
+        let thread = thread.ok().and_then(|r| r.thread).unwrap_or(0);
+        let [trap, cap, info] = asks.map(asked_for);
+        shared
+            .trail
+            .add([cores, kind, thread, trap, cap, info, word(0), word(1)]);
+    }
     local.hw.arrive(taken);
     #[cfg(feature = "test")]
     {
@@ -2424,7 +2471,7 @@ fn user(
         }
     }
     match went {
-        Err(_) => return Err("the kernel found its own memory wrong"),
+        Err(what) => return Err(wrong(what, &mut shared, serial)),
         Ok(Went::Moved) => return Err(MOVED),
         Ok(Went::Unbuilt(what)) => return Err(what),
         Ok(Went::Waiting(_)) => return Err("a call that waits and was not waited for"),
@@ -2445,7 +2492,7 @@ fn user(
                 let reported = call::faulted(k, &mut local.hw, local.number, why);
                 let first = shared.cell.map(|cell| cell.thread);
                 match reported {
-                    Err(_) => return Err("the kernel found its own memory wrong"),
+                    Err(what) => return Err(wrong(what, &mut shared, serial)),
                     Ok(told) if told.unheard.is_some() && told.unheard == first => {
                         return Err("the first program's fault, and nobody to hear of it");
                     }
@@ -2493,11 +2540,11 @@ fn user(
     // came: answering another core on the way may have stopped the
     // thread. A core that runs nothing never goes back to a program
     // (review finding C-H4-1).
-    let runs = shared
-        .booted
-        .kernel
-        .thread_on(local.number)
-        .map_err(|_| "the kernel found its own memory wrong")?;
+    let runs = shared.booted.kernel.thread_on(local.number);
+    let runs = match runs {
+        Ok(runs) => runs,
+        Err(what) => return Err(wrong(what, &mut shared, serial)),
+    };
     let Some(thread) = runs else {
         gone(local, shared, serial)
     };
@@ -3009,6 +3056,63 @@ mod sweep {
             next: 0,
             longest: 0,
         };
+    }
+
+    /// The last entries from programs, of all cores: the core, the
+    /// vector (0x100 for a call), the thread, and the registers with
+    /// the trap's number, the capability, the message's header and its
+    /// first two words.
+    pub struct Trail {
+        entries: [[u64; 8]; 48],
+        next: usize,
+    }
+
+    impl Trail {
+        pub const NONE: Trail = Trail {
+            entries: [[0; 8]; 48],
+            next: 0,
+        };
+
+        pub fn add(&mut self, entry: [u64; 8]) {
+            if let Some(at) = self.entries.get_mut(self.next) {
+                *at = entry;
+            }
+            self.next = self.next.wrapping_add(1) % self.entries.len();
+        }
+    }
+
+    /// Say what the cores asked for last, oldest first, what is at the
+    /// place where the kernel found a fault, and the first rule that is
+    /// broken.
+    pub fn tell(shared: &mut Shared, at: u64, serial: &mut Serial<Io>) {
+        use columen_core::Mem as _;
+        let (older, newer) = (shared.trail.next.., ..shared.trail.next);
+        let entries = &shared.trail.entries;
+        for part in [entries.get(older), entries.get(newer)] {
+            for entry in part.unwrap_or(&[]).iter().filter(|e| e[2] != 0) {
+                serial.text("columen: entry");
+                for word in entry {
+                    serial.text(" ");
+                    serial.hex(*word);
+                }
+                serial.text("\n");
+            }
+        }
+        let from = at & !0x3f;
+        for line in 0..6u64 {
+            let start = from.wrapping_add(line * 64);
+            serial.text("columen: at ");
+            serial.hex(start);
+            serial.text(":");
+            for n in 0..8u64 {
+                let place = Phys::new(start.wrapping_add(n * 8));
+                let word = place.and_then(|p| shared.booted.kernel.mem().load(p).ok());
+                serial.text(" ");
+                serial.hex(word.unwrap_or(u64::MAX));
+            }
+            serial.text("\n");
+        }
+        let _ = sweep(shared, Count::All, serial, || 0);
     }
 
     /// Before the work of an entry. Whether the state is whole.
