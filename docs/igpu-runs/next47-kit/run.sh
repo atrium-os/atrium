@@ -20,6 +20,11 @@ trap 'kill $HR $JR 2>/dev/null; sync' EXIT
 PCI=/sys/bus/pci/devices/0000:7c:00.0
 # Read only, from sysfs and the kernel log; nothing of the iGPU's own registers is read from the host.
 state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PCI/driver)); last reset lines: $(grep -a '7c:00.0' $D/kernel.log | tail -2 | sed 's/.*kernel: //' | tr '\n' ';')"; }
+. $H/health.sh
+# DRY=1: one guest without the iGPU, to try the plumbing; every attach there fails.
+PCI=/sys/bus/pci/devices/0000:7c:00.0
+# Read only, from sysfs and the kernel log; nothing of the iGPU's own registers is read from the host.
+state() { say "iGPU $1: $(cat $PCI/power_state) driver $(basename $(readlink $PCI/driver)); last reset lines: $(grep -a '7c:00.0' $D/kernel.log | tail -2 | sed 's/.*kernel: //' | tr '\n' ';')"; }
 # The host's health since the run began: kernel errors, or a CPU whose thread did not run for 2 s.
 health() { b=$(grep -a -i -E 'hardware error|mce:|AER:|AMD-Vi.*(fault|event|timeout)|IO_PAGE_FAULT|lockup|rcu.*(stall|detected)|BUG:|Oops|hung task|blocked for more|ccp.*(error|fail|timeout)|nvme.*(timeout|reset)' $D/kernel.log | head -3)
   h=$(grep -a -m3 -E 'cpu[0-9]+:([2-9]|[0-9]{2,})[0-9]{3}ms' $D/host.log); [ -z "$b$h" ] || { say "HOST NOT HEALTHY after guest $1: $b $h"; exit 1; }; say "host healthy after guest $1"; }

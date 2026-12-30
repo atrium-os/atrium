@@ -1,4 +1,4 @@
-/* trailer (guest): numbered lines straight to COM1 with outb, as the driver's trail does, until killed. For the crash test: the host's last
+/* trailer (guest): numbered lines straight to COM2 with outb, as the driver's trail does, until killed. For the crash test: the host's last
  * line must be at most one behind the time of the crash. "@t N seconds.micros" */
 #include <sys/types.h>
 #include <machine/cpufunc.h>
@@ -12,6 +12,6 @@ int main(void)
 	for (;; n++) {
 		clock_gettime(CLOCK_REALTIME, &t);
 		snprintf(b, sizeof(b), "@t %lu %ld.%06ld\n", n, (long)t.tv_sec, t.tv_nsec / 1000);
-		for (p = b; *p; p++) outb(0x3f8, *p);
+		for (p = b; *p; p++) outb(0x2f8, *p);
 	}
 }

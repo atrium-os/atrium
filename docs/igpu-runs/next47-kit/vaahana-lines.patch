@@ -1,8 +1,8 @@
 From 9ac9011a7ea2f68a95ff7a862c2b68d7509f72c5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 30 Dec 2026 20:31:25 +0530
-Subject: [PATCH] x86-kvm: COM1 to stdout goes out once per line or '.', before
- outb returns (test build for the iGPU hang trail)
+Subject: [PATCH 1/2] x86-kvm: COM1 to stdout goes out once per line or '.',
+ before outb returns (test build for the iGPU hang trail)
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
@@ -100,6 +100,41 @@ index 6afe446..77d4b3e 100644
      #[test]
      fn loopback_and_scratch() {
          let mut u = Uart::new(Box::new(std::io::sink()));
+-- 
+2.55.0
+
+
+From 4f0b5dc2b9dee538822326d1cbdd6e45a35ccf9b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 20:36:49 +0530
+Subject: [PATCH 2/2] x86-kvm: --serial2 file:PATH, one O_DSYNC write per line
+ (test build for the iGPU hang trail)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/vaahana-x86-kvm/src/kvm.rs | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/crates/vaahana-x86-kvm/src/kvm.rs b/crates/vaahana-x86-kvm/src/kvm.rs
+index 2e1e672..bbcb215 100644
+--- a/crates/vaahana-x86-kvm/src/kvm.rs
++++ b/crates/vaahana-x86-kvm/src/kvm.rs
+@@ -901,6 +901,15 @@ pub fn run(opts: &Options) -> Result<i32> {
+     };
+     let com2_rx: Arc<OnceLock<std::sync::Weak<Machine>>> = Arc::new(OnceLock::new());
+     let com2_out: Box<dyn std::io::Write + Send> = match &opts.serial2 {
++        // file:PATH: output only, one O_DSYNC write per line (LineOut).
++        Some(path) if path.to_string_lossy().starts_with("file:") => {
++            let f = std::os::unix::fs::OpenOptionsExt::custom_flags(
++                std::fs::OpenOptions::new().create(true).append(true),
++                libc::O_DSYNC,
++            )
++            .open(&path.to_string_lossy()[5..])?;
++            Box::new(crate::serial::LineOut::new(f))
++        }
+         Some(path) => {
+             let rx = com2_rx.clone();
+             Box::new(crate::control::SocketLine::listen(
 -- 
 2.55.0
 
