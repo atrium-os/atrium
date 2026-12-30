@@ -173,3 +173,15 @@ Links made here, attributes, snapshots made here, packs put together, sharing of
 - An index of blobs is made where there was none, and the collector completes one that lacks entries.
 - After an unknown state the store goes on by looking again, instead of only reading: it finds out what is there in the same way as after a start. Only a flush that the same start of the driver refused ends the writing.
 - A round is given up by what it costs (half of the free nodes), not at an eighth of the zone, which on a small volume it could never reach and on a large one would be late.
+
+## 13. As checked
+
+- **Host tests** (`columen/cells/tessera/src/tests/writing.rs` and `writing/collecting.rs`, `columen/cells/files/src/tests/writing.rs`): all that §8 says up to the hostile volumes. `TESSERA_FSCK` names the checker, else its part is left out.
+- **Planted faults:** some fifty, each in a copy of its own. Those that were not found at first showed what no test asked: two faults in a row, a piece lost in the middle of a round, a round after an unknown state, contents that only an open file has, attributes, packs of a group. One remains, that only makes the collector ask more often than it needs.
+- **The boot** (`scripts/columen-cells-smoke.sh`): one cell reads as before, one changes for ever (`columen_supervisor::trial::changes`: a file of a new size each round, in place of an older one's name, a directory that comes and goes, a list of the rounds that grows), one tidies up. The disk's driver and the store are ended in between, and the supervisor. Afterwards `columen-cells-volume.py look` reads the volume with the C reader and `tessera-fsck`: every round that was said to be done is there, and all else is as it was made.
+- **Ended without a word:** `scripts/columen-cells-cuts.sh` kills the machine at a random moment of the changes, again and again on one volume, and looks after each.
+- **Atrium's own kernel:** `scripts/columen-cells-atrium.py` boots a FreeBSD guest with `tessera_fs.ko` on a volume as a boot left it. It reads every file, makes, changes, moves and removes some, mounts it once more; then the cells boot on that volume again, and the look afterwards holds both sides' files against what they said.
+
+What it found: the changer of the boot took a round that had been cut off for damage and stopped, and only the count of rounds after each cut shows that.
+
+Owed: what a change costs on a processor; packs that are partly needed are not put together yet (§4).
