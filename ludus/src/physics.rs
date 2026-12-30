@@ -26,7 +26,7 @@ impl Default for Physics {
     }
 }
 
-fn vector(v: Vec3) -> Vector {
+pub(crate) fn vector(v: Vec3) -> Vector {
     Vector::new(v.x, v.y, v.z)
 }
 

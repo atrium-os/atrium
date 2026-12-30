@@ -29,6 +29,7 @@ mod limp;
 mod morph;
 mod physics;
 mod values;
+pub mod walk;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -54,11 +55,12 @@ pub use ludus_scene::Input as Heard;
 pub use morph::{Morph, MorphAnimator};
 pub use physics::{Body, Physics};
 pub use values::Values;
+pub use walk::Walker;
 
 /// What a game needs in scope.
 pub mod prelude {
     pub use crate::anim::{Animator, Clips};
-    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Simulate, Spray, Stance, Values, View};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Limp, Look, Morph, MorphAnimator, Physics, Ragdoll, Rig, Row, Simulate, Spray, Stance, Values, View, Walker};
     pub use ludus_scene::{EmitterParams, BLEND_ADD, BLEND_OVER};
     pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
@@ -646,7 +648,7 @@ impl Game {
         app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Animate, Simulate::Physics, Simulate::Settle).chain());
         app.add_systems(FixedUpdate, (anim::animate, morph::animate).in_set(Simulate::Animate));
         app.add_systems(FixedUpdate, spray.in_set(Simulate::Animate));
-        app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
+        app.add_systems(FixedUpdate, (walk::walk, physics::step).chain().in_set(Simulate::Physics));
         app.add_systems(FixedUpdate, (physics::settle, limp::settle, limb::stand).chain().in_set(Simulate::Settle));
         app.add_systems(PostUpdate, draw.in_set(Draw));
 

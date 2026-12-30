@@ -12,7 +12,7 @@ use ludus_scene::index::Skin;
 
 use crate::limp::Limp;
 use crate::physics::{Body, Physics};
-use crate::{rest, Rig};
+use crate::{rest, Rig, Walker};
 
 /// Where the pose `joints` gives a skin puts joint `at`, in the rig's
 /// space. A joint the pose leaves out rests.
@@ -268,17 +268,24 @@ impl Stance {
 pub(crate) fn stand(
     time: Res<Time<Fixed>>,
     physics: Res<Physics>,
-    mut rigs: Query<(&mut Stance, &mut Rig, &Transform, Option<&Body>), Without<Limp>>,
+    mut rigs: Query<(&mut Stance, &mut Rig, &Transform, Option<&Body>, Option<&Walker>), Without<Limp>>,
 ) {
-    for (mut stance, mut rig, at, body) in &mut rigs {
+    for (mut stance, mut rig, at, body, walker) in &mut rigs {
         let stance = &mut *stance;
+        // In the air the feet hang as they are posed, and find the ground
+        // anew when they are back.
+        if walker.is_some_and(|walker| !walker.grounded()) {
+            stance.held.clear();
+            continue;
+        }
+        let body = walker.map(Walker::body).or(body.copied());
         if rig.joints != stance.made {
             stance.given.clone_from(&rig.joints);
         }
         let share = if stance.quick.is_finite() { 1.0 - (-stance.quick.max(0.0) * time.delta_secs()).exp() } else { 1.0 };
         let given = stance.given.clone();
         // The figure's own body is no ground to stand on.
-        let below = |from, far| physics.ray(from, Vec3::NEG_Y, far, body.copied());
+        let below = |from, far| physics.ray(from, Vec3::NEG_Y, far, body);
         if let Some(made) = stance.stand(rig.skin(), &given, &at.to_matrix(), share, below) {
             stance.made.clone_from(&made);
             if rig.joints != made {
