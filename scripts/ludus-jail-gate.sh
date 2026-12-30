@@ -247,7 +247,7 @@ case ${LUDUS_GATE_NO_KILL_EXPORT:-0} in
 1) [ "$only" != 0 ] && [ "$LUDUS_GATE_ONLY_EXPECT" = fail ] || gate_abort "LUDUS_GATE_NO_KILL_EXPORT is for an arm that expects its tests to fail" ;;
 *) gate_abort "LUDUS_GATE_NO_KILL_EXPORT takes 0 or 1" ;;
 esac
-gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 10 * newgame + 18 * editor + 2 * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
+gate_begin ludus-jails $((11 + 5 * show + 10 * launch + 10 * newgame + 18 * editor + 2 * sound + newgame * sound + 4 * own + own * launch + 20 * igpu + 4 * mode + pile + figure + fixtures + (only != 0)))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -1096,7 +1096,7 @@ POLICY
         install -d -o _lyra -g _choragus -m 0750 /atrium/sockets/lyrad
         install -d -o _choragus -g _choragus -m 0755 /atrium/sockets/audio
         install -d -o _choragus -g _choragus -m 0700 /var/db/choragus-ludus-gate
-        printf '%s audio\n' "$game_c" >"$display/audio-grants"
+        printf '%s audio\n' "$game_c" dev.atriumdev.games.org.atrium.lamplighter >"$display/audio-grants"
         chmod 644 "$display/audio-grants"
         rm -f "$mix" /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock
         install -o _lyra -g _lyra -m 0644 /dev/null "$mix"
@@ -1294,6 +1294,9 @@ POLICY
             cp -R lamplighter "$games/lamplighter"
             chown -R "$(stat -f %u:%g "$games")" "$games/lamplighter"
         fi
+        # It asks for sound. Where no audio service was started its jail
+        # still has the place for one, and the game plays on in silence.
+        [ -d /atrium/sockets/audio ] || install -d -o root -g wheel -m 0755 /atrium/sockets/audio
         person workspace run games lamplighter >"$output/lamplighter-run.txt" 2>&1 || true
         check "Lamplighter is Run from its workspace" 1 "$(grep -c '^dev.atriumdev.games.org.atrium.lamplighter' "$output/lamplighter-run.txt" || true)"
         waited=0
@@ -1304,7 +1307,15 @@ POLICY
         sleep 30
         ps -axo jid,uid,ucomm >"$output/processes-lamplighter.txt"
         LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" lamplighter >"$output/keep-lamplighter.txt" 2>&1 || true
+        [ "$sound" = 0 ] || quiet=$(stat -f %z "$mix")
         LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --push "$output/run" lamplighter >>"$output/keep-lamplighter.txt" 2>&1 || true
+        if [ "$sound" = 1 ]; then
+            # What the device was handed since the key went down that is not
+            # silence.
+            sleep 2
+            heard=$(tail -c "+$((quiet + 1))" "$mix" | tr -d '\000' | wc -c | tr -d ' ')
+            check "its steps reach the sound device" heard "$([ "$heard" -gt 1000 ] && echo heard || echo "$heard bytes")"
+        fi
         check "it and its worker are in jails of their own" ok "$(awk '
             $3 == "ludus-worker" { wj = $1; wu = $2; workers++ }
             $3 == "lamplighter" { gj = $1; gu = $2; games++ }
