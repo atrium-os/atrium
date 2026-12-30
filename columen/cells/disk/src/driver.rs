@@ -56,8 +56,11 @@ impl<R: Registers, S: Shared, M: Machine> Drive for Disk<R, S, M> {
             if self.requests.finish(&|| machine.order(), what, words)? {
                 return Ok(());
             }
-            if !more || !self.device.goes() {
-                return Err(Wrong::Broken);
+            if !self.device.goes() {
+                return Err(Wrong::Lost);
+            }
+            if !more {
+                return Err(Wrong::Late);
             }
         }
     }

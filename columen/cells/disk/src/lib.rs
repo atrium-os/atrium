@@ -47,8 +47,21 @@ pub enum Do {
 pub enum Wrong {
     /// The disk says so. An unknown part of it may be done.
     Failed,
-    /// The disk can't be relied on any more.
+    /// It said what it can't say. As for the next two, it can't be relied
+    /// on any more.
     Broken,
+    /// It did not answer in time.
+    Late,
+    /// It asks for a reset.
+    Lost,
+}
+
+impl Wrong {
+    /// Whether the disk can't be relied on any more.
+    #[must_use]
+    pub const fn is_the_end(self) -> bool {
+        !matches!(self, Wrong::Failed)
+    }
 }
 
 /// A disk, whatever kind it is.

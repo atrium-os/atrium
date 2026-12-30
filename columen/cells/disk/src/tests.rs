@@ -426,7 +426,6 @@ const FLUSHES: u32 = 1 << 9;
 const RIGHT: [u32; 2] = [FLUSHES | 1 << 6 | 1 << 28 | 1 << 1, 3 | 1 << 2];
 
 fn model() -> Model {
-    let nought = || vec![0u8; PAGE];
     Model {
         offers: RIGHT,
         sectors: 1000,
@@ -446,7 +445,10 @@ fn model() -> Model {
         size: 256,
         on: false,
         places: [0; 6],
-        pages: [ORDERS, OUT, ANSWERS, INTO].map(|at| (at, nought())).into(),
+        // Only the answers have to be nought.
+        pages: [(ORDERS, 0xaa), (OUT, 0xaa), (ANSWERS, 0), (INTO, 0xaa)]
+            .map(|(at, byte)| (at, vec![byte; PAGE]))
+            .into(),
         disk: BTreeMap::new(),
         kept: BTreeMap::new(),
         did: 0,
@@ -621,8 +623,8 @@ fn a_device_that_lacks_something_is_left_alone() {
 fn a_device_that_says_what_can_not_be_is_broken() {
     let bytes = 2 * SECTOR as u32;
     let ways = [
-        (Way::Silent, Wrong::Broken),
-        (Way::Lost, Wrong::Broken),
+        (Way::Silent, Wrong::Late),
+        (Way::Lost, Wrong::Lost),
         (Way::Mute, Wrong::Broken),
         (Way::Much, Wrong::Broken),
         (Way::Says(1), Wrong::Failed),
@@ -660,16 +662,15 @@ fn a_device_that_says_what_can_not_be_is_broken() {
             }
         }
     }
-    // It says that it is done, and did not write all: nobody gets what
-    // was read before.
+    // Some count fewer bytes than they wrote.
     for wrote in [0, 1, bytes] {
         let (mut disk, model) = begin(model()).unwrap();
         let mut words = vec![0; 2 * SECTOR_WORDS];
         assert_eq!(disk.does(Do::Read, 7, &mut words), Ok(()));
         model.borrow_mut().way = Way::Wrote(wrote);
         let mut words = vec![0; 2 * SECTOR_WORDS];
-        assert_eq!(disk.does(Do::Read, 7, &mut words), Err(Wrong::Broken));
-        assert_eq!(words, vec![0; 2 * SECTOR_WORDS]);
+        assert_eq!(disk.does(Do::Read, 7, &mut words), Ok(()));
+        assert_eq!(words, sectors(7, 2));
     }
 }
 
@@ -720,9 +721,9 @@ fn whatever_a_device_writes_nothing_worse_comes_of_it() {
             how[match done {
                 Ok(()) => 0,
                 Err(Wrong::Failed) => 1,
-                Err(Wrong::Broken) => 2,
+                Err(_) => 2,
             }] += 1;
-            if done == Err(Wrong::Broken) {
+            if done.is_err_and(Wrong::is_the_end) {
                 break;
             }
         }
@@ -874,7 +875,9 @@ impl Drive for Array {
 
 const EPOCH: u64 = 6;
 
-fn asks(disk: &mut Array, rights: u32, label: u16, words: &[u64]) -> (u16, Vec<u64>, bool) {
+type Answers = (u16, Vec<u64>, Option<Wrong>);
+
+fn asks(disk: &mut Array, rights: u32, label: u16, words: &[u64]) -> Answers {
     // What was there before is not to be told.
     let mut room = [0xdead; ROOM];
     room[..words.len()].copy_from_slice(words);
@@ -897,7 +900,7 @@ fn a_client_gets_whole_sectors_of_the_disk_and_no_others() {
         asked: Vec::new(),
     };
     let mut model = disk.all.clone();
-    let no = (REFUSED, vec![], false);
+    let no = (REFUSED, vec![], None);
     let mut done = 0;
     for _ in 0..100_000 {
         let near = [0, 97, u64::MAX - 3, 1 << 32, 1 << 55][random.below(5) as usize];
@@ -914,7 +917,7 @@ fn a_client_gets_whole_sectors_of_the_disk_and_no_others() {
             if fits && rights & MAY_READ != 0 {
                 let mut must = vec![EPOCH];
                 must.extend_from_slice(&model[place..place + words]);
-                assert_eq!(answer, (DONE, must, false));
+                assert_eq!(answer, (DONE, must, None));
                 done += 1;
             } else {
                 assert_eq!(answer, no);
@@ -932,7 +935,7 @@ fn a_client_gets_whole_sectors_of_the_disk_and_no_others() {
             all.extend((0..long).map(|_| random.next()));
             let answer = asks(&mut disk, rights, WRITE, &all);
             if fits && rights & MAY_WRITE != 0 && long == words {
-                assert_eq!(answer, (DONE, vec![EPOCH], false));
+                assert_eq!(answer, (DONE, vec![EPOCH], None));
                 model[place..place + words].copy_from_slice(&all[2..]);
                 done += 1;
             } else {
@@ -953,13 +956,13 @@ fn a_client_is_told_what_it_may_know() {
         fails: None,
         asked: Vec::new(),
     };
-    let no = (REFUSED, vec![], false);
+    let no = (REFUSED, vec![], None);
     for (rights, label, words, answer) in [
-        (MAY_READ, SIZE, &[][..], (DONE, vec![EPOCH, 10, 0], false)),
-        (MAY_WRITE, SIZE, &[], (DONE, vec![EPOCH, 10, 0], false)),
+        (MAY_READ, SIZE, &[][..], (DONE, vec![EPOCH, 10, 0], None)),
+        (MAY_WRITE, SIZE, &[], (DONE, vec![EPOCH, 10, 0], None)),
         (0, SIZE, &[], no.clone()),
         (MAY_READ, SIZE, &[1], no.clone()),
-        (MAY_WRITE, FLUSH, &[], (DONE, vec![EPOCH], false)),
+        (MAY_WRITE, FLUSH, &[], (DONE, vec![EPOCH], None)),
         (MAY_READ, FLUSH, &[], no.clone()),
         (MAY_WRITE, FLUSH, &[0], no.clone()),
         (3, 0, &[], no.clone()),
@@ -982,7 +985,8 @@ fn a_client_is_told_what_it_may_know() {
     disk.read_only = false;
     // What went wrong is said, with nothing of what was read; and whether
     // it is the end.
-    for (wrong, ends) in [(Wrong::Failed, false), (Wrong::Broken, true)] {
+    for wrong in [Wrong::Failed, Wrong::Broken, Wrong::Late, Wrong::Lost] {
+        let ends = Some(wrong).filter(|wrong| *wrong != Wrong::Failed);
         disk.fails = Some(wrong);
         let failed = (FAILED, vec![EPOCH], ends);
         assert_eq!(asks(&mut disk, 3, READ, &[0, 1]), failed);

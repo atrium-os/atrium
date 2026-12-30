@@ -17,6 +17,7 @@ mod program {
     use columen_disk::pci::{Device, Lacks, Places, Registers};
     use columen_disk::queue::Queue;
     use columen_disk::service::{handle, Request, ROOM};
+    use columen_disk::Wrong;
     use columen_log::calls::Severity;
     use columen_log::client::Says;
     use columen_rt::arch::own::{counter, order, stop, TrapPage};
@@ -260,6 +261,16 @@ mod program {
         }
     }
 
+    /// How it came to the end, likewise.
+    const fn how(wrong: Wrong) -> &'static str {
+        match wrong {
+            Wrong::Failed => "the disk failed",
+            Wrong::Broken => "the disk said what can't be",
+            Wrong::Late => "the disk did not answer in time",
+            Wrong::Lost => "the disk asks for a reset",
+        }
+    }
+
     /// Nothing if it was not given what it needs, or the disk is broken;
     /// else for ever.
     fn serve(started: &Started) -> Option<()> {
@@ -320,10 +331,10 @@ mod program {
                 count: m.words.into(),
             };
             let answer = handle(&mut disk, epoch, request, &mut room);
-            if answer.ends {
+            if let Some(wrong) = answer.ends {
                 // Whoever asked waits still, and the supervisor sees who.
                 let what = (Severity::Error, epoch);
-                says.say(&k, counter, what, "the disk does not answer as it should");
+                says.say(&k, counter, what, how(wrong));
                 return None;
             }
             let answer = Message {

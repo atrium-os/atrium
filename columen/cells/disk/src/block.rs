@@ -159,8 +159,8 @@ impl<S: Shared> Requests<S> {
             FAILED | UNKNOWN if wrote <= self.writes => return Err(Wrong::Failed),
             _ => return Err(Wrong::Broken),
         }
-        // Of what it did not say that it wrote nothing is good.
-        if wrote > self.writes || what == Do::Read && wrote != self.writes {
+        // Some say fewer than they wrote. What it did not write is nought.
+        if wrote > self.writes {
             return Err(Wrong::Broken);
         }
         if what == Do::Read {

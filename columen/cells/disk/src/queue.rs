@@ -38,6 +38,9 @@ pub const TAKES: usize = 0x800;
 /// Where the offers are among the orders: after the most descriptors.
 const OFFERS: usize = 16 * 8;
 
+/// How many words its entries take, two in each.
+const OFFERS_WORDS: usize = 4;
+
 /// A descriptor: another one follows.
 const FOLLOWED: u32 = 1;
 /// A descriptor: the device writes there.
@@ -70,7 +73,7 @@ pub struct Queue {
 
 impl Queue {
     /// With as many entries as a device that can have so many gets. The
-    /// memory has to be nought.
+    /// answers have to be nought: from there on what is done is counted.
     #[must_use]
     pub fn new(most: u16) -> Option<Queue> {
         let size = [MOST, LEAST].into_iter().find(|size| *size <= most)?;
@@ -120,9 +123,12 @@ impl Queue {
                 orders.write(at, of_device(word))?;
             }
         }
-        // Each offer is of the descriptors from the first one on, so that
-        // all entries of this ring stay nought. Its count is above its
-        // flags, of which there are none.
+        // Each offer is of the descriptors from the first one on, and that
+        // is all that is ever in this ring. Its count is above its flags, of
+        // which there are none.
+        for at in (OFFERS..).step_by(4).skip(1).take(OFFERS_WORDS) {
+            orders.write(at, 0)?;
+        }
         order();
         let offered = self.offered.wrapping_add(1);
         orders.write(OFFERS, of_device(u32::from(offered) << 16))?;

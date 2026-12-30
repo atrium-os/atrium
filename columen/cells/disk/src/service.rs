@@ -28,16 +28,16 @@ pub struct Answer {
     pub label: u16,
     /// How many words it has.
     pub count: usize,
-    /// The disk can't be relied on: whoever drives it is to stop, and to
-    /// leave this unanswered, so that whoever asked is known to whoever
-    /// starts it again.
-    pub ends: bool,
+    /// Why the disk can't be relied on, if so: whoever drives it is to
+    /// stop, and to leave this unanswered, so that whoever asked is known
+    /// to whoever starts it again.
+    pub ends: Option<Wrong>,
 }
 
 const NO: Answer = Answer {
     label: REFUSED,
     count: 0,
-    ends: false,
+    ends: None,
 };
 
 /// Do what is asked. The words of the request are the first `count` of
@@ -70,7 +70,7 @@ pub fn handle(
             return Answer {
                 label: DONE,
                 count: is.len(),
-                ends: false,
+                ends: None,
             };
         }
         (READ, [first, count]) if reads => sectors(*first, *count).map(|s| (Do::Read, s)),
@@ -103,6 +103,6 @@ pub fn handle(
     Answer {
         label,
         count,
-        ends: done == Err(Wrong::Broken),
+        ends: done.err().filter(|wrong| wrong.is_the_end()),
     }
 }
