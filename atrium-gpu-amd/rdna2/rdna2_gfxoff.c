@@ -307,10 +307,17 @@ gfx_allow(void *arg, int pending __unused)
 	sx_xlock(&sc->gfx_sx);
 	/*
 	 * Not with a reset owed: the wake for it would ask a KIQ that may be what
-	 * hangs. The recovery's own put allows it again.
+	 * hangs. Asked again until the reset is done, for it may be put off, and
+	 * then no put would come.
 	 */
 	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
-	    !rdna2_reset_owed(sc)) {
+	    !sc->gpu_dead && rdna2_reset_owed(sc)) {
+		if (sc->gfxoff_allow_skips++ % 60 == 0)
+			device_printf(sc->dev, "gfxoff: not allowed, a GPU reset "
+			    "is owed (skip %u)\n", sc->gfxoff_allow_skips);
+		taskqueue_enqueue_timeout(sc->fe_tq, &sc->gfx_allow_task, hz);
+	} else if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
+	    !sc->gpu_dead) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
 		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)

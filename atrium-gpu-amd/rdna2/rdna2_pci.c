@@ -920,6 +920,10 @@ rdna2_attach(device_t dev)
 	    "times GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_allow_skips", CTLFLAG_RD, &sc->gfxoff_allow_skips, 0,
+	    "times it was not, with a GPU reset owed (asked again each second)");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),

@@ -377,6 +377,7 @@ struct rdna2_softc {
 	struct sx		gfx_sx;
 	struct timeout_task	gfx_allow_task;
 	u_int			gfxoff_allows, gfxoff_wakes;
+	u_int			gfxoff_allow_skips;	/* a reset was owed */
 	sbintime_t		reset_at[3];	/* the last three, for the limit */
 	/*
 	 * Who the owed reset is charged to (hq_mark_bad, hq_mtx): every

@@ -115,6 +115,7 @@
  *          1 s: every fence lands and GDS keeps its word. SI_IDLE_N of each
  *          gap, 20 if not set; SI_IDLE_BAD=1 expects a wrong word (the
  *          control: idlejob-kept must fail);
+ *   handtime: (turns 0) what a change of owner costs, SI_HANDS of them;
  *   gdsblock: (turns 0, turns_test 0x1000) a GDS that is never zeroed, with
  *          the clients' ranges closed, or open (inject 0x2000);
  *   stopmany: (turns 0) SI_STOPS closes under an endless compute job; counts
@@ -2674,6 +2675,77 @@ turn_modes(const char *mode)
 	return (1);
 }
 
+static int
+us_cmp(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return (x < y ? -1 : x > y);
+}
+
+/*
+ * (turns 0) What a change of owner costs an app: two accounts in turn make a
+ * queue (the cleaner runs), run one job and close it. Times only; it runs on
+ * main's driver too. SI_HANDS changes, 100 if not set.
+ */
+static void
+hand_time(void)
+{
+	int n = env_int("SI_HANDS", 100), i, d[2], r = 0, waits = 0;
+	struct timespec t0, t1, t2;
+	double *op, *all;
+	struct cl c;
+
+	K = &kinds[2];
+	nwg = 1;
+	if (n < 1)
+		n = 1;
+	op = calloc(n, sizeof(*op));
+	all = calloc(n, sizeof(*all));
+	d[0] = mint_uid(UID_T + 90);
+	d[1] = mint_uid(UID_T + 91);
+	if (op == NULL || all == NULL || d[0] < 0 || d[1] < 0)
+		r = ENXIO;
+	for (i = 0; i < n && r == 0; i++) {
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		while (cl_open(&c, d[i & 1], ATRIUM_GPU_QUEUE_FAMILY_COMPUTE)
+		    != 0) {
+			r = errno;
+			cl_close(&c);
+			if (r != EUSERS || ++waits > 1000)
+				break;
+			r = 0;
+			usleep(100);
+		}
+		if (r != 0)
+			break;
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		r = cl_pass(&c, 1, 0, 1);
+		cl_close(&c);
+		clock_gettime(CLOCK_MONOTONIC, &t2);
+		op[i] = (t1.tv_sec - t0.tv_sec) * 1e6 +
+		    (t1.tv_nsec - t0.tv_nsec) / 1e3;
+		all[i] = (t2.tv_sec - t0.tv_sec) * 1e6 +
+		    (t2.tv_nsec - t0.tv_nsec) / 1e3;
+	}
+	if (r == 0) {
+		qsort(op, n, sizeof(*op), us_cmp);
+		qsort(all, n, sizeof(*all), us_cmp);
+		printf("RESULT: handtime: %d changes of owner, %d waits; opening "
+		    "%.0f us median, %.0f longest; open, job and close %.0f us "
+		    "median, %.0f longest\n", n, waits, op[n / 2], op[n - 1],
+		    all[n / 2], all[n - 1]);
+	} else
+		printf("RESULT: handtime: change %d: error %d\n", i, r);
+	check(r == 0, "handtime ran", NULL);
+	gate("handtime", r == 0);
+	free(op);
+	free(all);
+	for (i = 0; i < 2; i++)
+		if (d[i] >= 0)
+			close(d[i]);
+}
+
 /*
  * Every compute slot there is (SI_SLOTS, 12): each queue runs a job, one more
  * is refused with EBUSY and no GPU reset, and a slot given back is usable
@@ -3728,7 +3800,7 @@ excl_only(const char *mode)
 		check(r == 0 || r == EIO, "excl gq: the cleaner on the graphics "
 		    "ring", "%s", r ? strerror(r) : "made: it fit");
 	} else {
-		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, idlejob, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
+		printf("SKIP: SI_LEFT_ONLY=%s: excl, dummy, dummycp, plant, dummysdma, aperture, ctxend, fail, one, einval, reset, over, hang, blame, ringfail, hangclose, hangother, stuckclose, killcharge, killsib, gfxhang, slots, gq, or turnleak, turnlimit, turncomp, turnfault, turnclose, turnreset, turnhang, turndodge, turnsib, turnalone, turnshare, turncomporder, turnclaim, turnlong, turnoverlap, turnslots, turntime, turnring, turndraw, turnstate, turnce, turnceraw, turnabab, turnlost, turninno, turnasked, copyspare, copyhang, killbusy, wakejob, wakefirst, idlejob, handtime, gdsblock, stopmany, turnfree, turnswhang, turnbase, turndummy, drawexcl, gdsreg, perfleft\n",
 		    mode);
 		return (2);
 	}
@@ -6494,6 +6566,8 @@ gfx_turn_modes(const char *mode)
 		wake_first();
 	else if (strcmp(mode, "idlejob") == 0)
 		idle_job();
+	else if (strcmp(mode, "handtime") == 0)
+		hand_time();
 	else if (strcmp(mode, "gdsblock") == 0)
 		gds_block();
 	else if (strcmp(mode, "gdsreg") == 0)
