@@ -1051,6 +1051,14 @@ Checks on the iGPU (log
 Not done: blaming the client that caused the reset (all unlanded work
 fails alike), and resubmitting innocent work.
 
+**Nothing is freed under a failed TLB flush (2026-12-31).** Until a GPU reset has
+completed, a destroyed VM keeps its VMID and tables (sysctl `vmids_dead`), a copy
+queue its window (`cq_parked`), and BO pages wait with those parked for a GL2 flush
+(`gl2_parked_pages`). The first two are bounded by the VMIDs and the window slots;
+past `RDNA2_GL2_PARKED_MAX` pages no new BO is given out. Before, the tables and the
+window went back at once and the BO pages once their VM was idle, while the hub could
+still hold translations of them. Only root's inject 0x1 is known to make a flush fail.
+
 ### GFXOFF (2026-12-25)
 
 **Unsafe: leave `gfxoff=1` off. It loses graphics work in normal use** (kit next59,

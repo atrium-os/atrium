@@ -1002,6 +1002,14 @@ rdna2_attach(device_t dev)
 	    "times GFX was held on again after GFXOFF was allowed");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "vmids_dead", CTLFLAG_RD, &sc->vmids_dead, 0,
+	    "VMIDs kept until a GPU reset: their last flush failed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "cq_parked", CTLFLAG_RD, &sc->cq_nparked, 0,
+	    "copy queues' windows kept until a GPU reset");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "pings", CTLFLAG_RD, &sc->pings, 0,
 	    "wakes after which the KIQ answered");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
