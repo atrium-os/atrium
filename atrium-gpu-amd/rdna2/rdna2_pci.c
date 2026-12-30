@@ -60,6 +60,7 @@ rdna2_is_amd_display(device_t dev)
 
 int rdna2_trail;
 static bool trail_window;		/* kenv trail=3 */
+int rdna2_wake_us;			/* kenv wake_us: wait after a GFXOFF wake */
 static int trail_us;			/* kenv trail_us: after each step */
 static volatile u_int trail_lock;
 static char trail_op;			/* under trail_lock */
@@ -100,7 +101,13 @@ rdna2_trail_reg(char op, bus_size_t off, uint32_t v)
 {
 	char b[48];
 
+	/* The window's writes are posted: only reads can be what never returns. */
 	trail_enter();
+	if (trail_window && op == 'w') {
+		trail_op = op;		/* the next read is said again */
+		trail_exit();
+		return;
+	}
 	trail_said = op != trail_op || off != trail_off;
 	if (trail_said) {
 		trail_op = op;
@@ -153,7 +160,11 @@ trail_load(void *arg __unused)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail", &rdna2_trail);
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.trail_us", &trail_us);
 	RDNA2_STEP("load", rdna2_trail, trail_us);
-	/* 3: steps, and every register from a GFXOFF wake to the next doorbell. */
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.wake_us", &rdna2_wake_us);
+	/*
+	 * 3: steps, and from a GFXOFF wake to the next doorbell every register
+	 * read and GART entry written.
+	 */
 	if (rdna2_trail == 3) {
 		trail_window = true;
 		rdna2_trail = 1;

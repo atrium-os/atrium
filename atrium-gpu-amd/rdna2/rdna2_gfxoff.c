@@ -221,6 +221,10 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 		rdna2_trail_wake(true);
 		if (gfx_msg(sc, PPSMC_MSG_DisallowGfxOff) == 0)
 			sc->gfxoff_wakes++;
+		if (rdna2_wake_us > 0) {	/* a trial: is OK too early? */
+			DELAY(MIN(rdna2_wake_us, 50000));
+			RDNA2_STEP("waited us", rdna2_wake_us, 0);
+		}
 		sc->gfx_allowed = false;
 	}
 	sx_xunlock(&sc->gfx_sx);
@@ -313,6 +317,9 @@ rdna2_gfxoff_stop(struct rdna2_softc *sc)
 	    NULL) != 0)
 		taskqueue_drain_timeout(sc->fe_tq, &sc->gfx_allow_task);
 	rdna2_gfxoff_rlc(sc, false);
+	/* 0xff was set at attach: is it kept over a GFXOFF? */
+	device_printf(sc->dev, "gfxoff: GRBM_CNTL %#x after %u wakes\n",
+	    gc_r(sc, GRBM_CNTL), sc->gfxoff_wakes);
 	device_printf(sc->dev, "gfxoff: off; GFXOFF was allowed %u times, "
 	    "GFX woken %u times\n", sc->gfxoff_allows, sc->gfxoff_wakes);
 	sc->gfxoff_on = false;

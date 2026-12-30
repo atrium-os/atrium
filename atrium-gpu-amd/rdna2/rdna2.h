@@ -974,6 +974,7 @@ bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
  * The same access again and again is said once. Off (0) it is one test.
  */
 extern int rdna2_trail;
+extern int rdna2_wake_us;
 void	rdna2_trail_reg(char op, bus_size_t off, uint32_t v);
 void	rdna2_trail_back(void);
 void	rdna2_trail_wake(bool open);

@@ -494,6 +494,9 @@ rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa)
 		return (EINVAL);
 	pte = (uint64_t)pa | PTE_VALID | PTE_SYSTEM | PTE_SNOOPED |
 	    PTE_READABLE | PTE_WRITEABLE | PTE_EXECUTABLE | PTE_MTYPE_NV10_UC;
+	if (__predict_false(rdna2_trail > 1))
+		rdna2_trail_step("gart", (uint32_t)((gart - sc->gart_start) >>
+		    PAGE_SHIFT), 0);
 	bus_write_8(sc->vram, GART_TABLE_OFF +
 	    ((gart - sc->gart_start) >> PAGE_SHIFT) * 8, pte);
 	return (0);
