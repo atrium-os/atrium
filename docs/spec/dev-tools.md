@@ -350,6 +350,8 @@ pieces and lights listed, and its picture drawn by the system's scene worker
 ([ludus.md](ludus.md) §9.38). Handles in the picture move, turn and size what
 is chosen; a drag is one edit of the open `level.toml` (§9.39). A panel under the
 list changes the rest: body, materials, lights, sky and the game's values (§9.40).
+While the project's game runs, started by Artifex's Run, a changed value is
+sent to it at once, and Follow the game shows its things where they are (§9.41).
 
 ### 3.6 Debugging in Artifex after the redesign, and inspecting an app's UI (Shankar, 2026-11-25)
 
@@ -462,7 +464,8 @@ A, then B.
   window's scale).
 - The wire (`Ask`, `Tell`, the framing and the app's end of the socket)
   is its own crate, `atrium-inspect`, which Pergola, libatrium and
-  Artifex share.
+  Artifex share. A Ludus game answers on it too, with its level's values and
+  where its things are instead of a tree (ludus.md §9.41).
 - `vm-artifex-check.sh` covers both: stepping as above, then Run on the
   app template's Pergola app: portcullisd puts the socket at fd 3, the app
   answers with its tree, the strip's Inspect shows it, Pick and a press on

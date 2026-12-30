@@ -80,8 +80,12 @@ for mode in direct split; do
      daemon -f -o /tmp/lk/wm.log env PROBE_COLOR=0,1,0 ./atrium-input-probe /tmp/lk/wm.sock 120; sleep 1
      daemon -f -o /tmp/lk/lock.log -u _lkprobe env PROBE_COLOR=0,0,1 /tmp/lk/atrium-input-probe /tmp/lk/fresco.sock 120; sleep 1
      daemon -f -o /tmp/lk/app.log env PROBE_COLOR=1,0,0 ./atrium-input-probe /tmp/lk/fresco.sock 120; sleep 2"
-  shot unlocked
-  r=$(share "$T/unlocked.png" 255,0,0)
+  # The app's first picture is slow on an emulated processor.
+  for i in 1 2 3 4 5 6 7 8; do
+    shot unlocked
+    r=$(share "$T/unlocked.png" 255,0,0)
+    num $r ">" 0.5 && break
+  done
   num $r ">" 0.5 && ok "unlocked: the app is on screen (red $r)" || bad "unlocked: red $r"
   key
   [ "$(keys app)" -ge 1 ] && ok "unlocked: the app gets a key" || bad "unlocked: the app got no key"

@@ -21,7 +21,8 @@ use std::time::Duration;
 use limen::client::Parent;
 use limen::proto::{EmbedId, ParentEvent, WindowToken};
 use ludus::system;
-use ludus_edit::{Did, Editor, Eye, Folder, Tool};
+use ludus::prelude::Transform;
+use ludus_edit::{Did, Editor, Eye, Folder, Tool, Which};
 use ludus_level::{Level, Surfaces};
 use pergola::slot::{SlotBinder, SlotKey};
 
@@ -73,6 +74,8 @@ pub struct LevelView {
     pub chosen: Option<String>,
     /// What the handles in the picture do.
     pub tool: Tool,
+    /// The project's game is running, and whether the picture shows it.
+    pub game: Option<bool>,
     /// The list's first row.
     pub top: usize,
     /// What is said of the chosen thing, or of the level; and the first of
@@ -180,6 +183,9 @@ pub enum Tell {
     /// Put everything where this level has it. It is of the text as it is
     /// now, which may be ahead of the one that was cooked.
     Arrange(Box<Level>),
+    /// Show a running game's things where it has them, from the first on;
+    /// `None` puts everything back where the level has it.
+    Follow(Option<Vec<(Which, Transform)>>),
     /// End the picture; the eye is kept for the next [`Tell::Show`].
     Close,
 }
@@ -358,6 +364,12 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
                     match &mut on {
                         Some(on) if wanted.is_none() => said = said.and(on.editor.arrange(&level)),
                         _ => arranged = Some(level),
+                    }
+                }
+                Tell::Follow(told) => {
+                    // Asked of the game again once a picture is on show.
+                    if let Some(on) = &mut on {
+                        said = said.and(on.editor.follow(told));
                     }
                 }
                 Tell::Close => {

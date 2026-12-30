@@ -26,6 +26,7 @@ use fresco_protocol::{RectParams, WindowHints};
 use limen::client::Parent;
 use limen::proto::ParentEvent;
 
+use crate::live::Live;
 use crate::{system, Button, Clock, Game, Heard, Index, Input, TICK_RATE};
 
 /// Where in a game's bundle its cooked level is: `ludus-cook`'s
@@ -337,6 +338,8 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
     place(&window, &mut limend)?;
     let mut game = Game::open(granted.scene, &index, Clock::Wall).map_err(|e| e.to_string())?;
     game.listen().map_err(|e| e.to_string())?;
+    // Only in a dev build that an editor's Run started.
+    let mut live = Live::from_env(&mut game);
     rules(&mut game)?;
 
     let mut player = Player::default();
@@ -357,7 +360,14 @@ pub fn play(settings: &Settings<'_>, rules: impl FnOnce(&mut Game) -> Result<(),
         }
         game.hear().map_err(|e| e.to_string())?;
         player.take(&mut game.input(), &happened);
+        if let Some(Err(gone)) = live.as_mut().map(|live| live.hear(&mut game)) {
+            eprintln!("ludus: the editor: {gone}; the game plays on without it");
+            live = None;
+        }
         game.frame()?;
+        if let Some(live) = &mut live {
+            live.tell(&mut game);
+        }
         // A frame that came late does not make the next ones hurry.
         due = (due + pace).max(Instant::now());
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
