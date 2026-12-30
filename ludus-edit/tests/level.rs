@@ -190,7 +190,7 @@ fn a_click_chooses_the_piece_under_it_and_its_marks_leave_no_trace() {
     }
     // Clicked again it stays chosen; over the sky, nothing is.
     let floor = seen(&editor, Vec3::new(-2.5, 0.0, 2.0));
-    assert_eq!(editor.act(&[button(1, floor, true, 0)]).unwrap(), []);
+    assert_eq!(editor.act(&[button(1, floor, true, 0), button(1, floor, false, 0)]).unwrap(), []);
     // A point outside the picture says nothing.
     assert_eq!(editor.act(&[button(1, Vec2::new(-5.0, 3.0), true, 0)]).unwrap(), []);
     assert_eq!(editor.chosen(), Some("floor"));
@@ -249,7 +249,7 @@ fn the_eye_turns_slides_and_comes_nearer_and_home_is_the_levels_own_view() {
     editor.act(&[key(0x09)]).unwrap();
     let crate_ = editor.bounds("crate-c").unwrap();
     assert!((seen(&editor, crate_.centre()) - middle).length() < 0.5);
-    assert_eq!(editor.act(&[button(1, middle, true, 0)]).unwrap(), []);
+    assert_eq!(editor.act(&[button(1, middle, true, 0), button(1, middle, false, 0)]).unwrap(), []);
     // Home, by its key.
     editor.act(&[key(0x4a), key(0x29)]).unwrap();
     editor.settle().unwrap();
@@ -538,4 +538,167 @@ fn a_followed_game_is_seen_as_it_plays_and_the_level_stands_again_once_it_is_lef
     assert_eq!(differ(&plain, &settle(&mut editor)), 0);
     editor.quit().unwrap();
     game.quit().unwrap();
+}
+
+/// An editor of `text`, its picture, and what its cook has.
+fn open_text(tag: &str, text: &str) -> (Dir, Editor, Shown) {
+    let dir = Dir::cooked_text(tag, text);
+    let taken = take(&dir.at("cooked"), &dir.at("own")).unwrap();
+    let (scene, shown) = worker(&taken.assets);
+    let editor = Editor::open(scene, &taken, &Level::parse(text).unwrap(), SIZE).unwrap();
+    (dir, editor, shown)
+}
+
+#[test]
+fn what_is_new_or_gone_in_a_level_is_shown_as_its_cook_shows_it_and_undone_is_as_it_was() {
+    use ludus_level::{add, copy, remove, set, New, Of, Value};
+    // Crate-a and crate-b are the same but for their places.
+    let text = furnished();
+    let level = Level::parse(&text).unwrap();
+    let (_dir, mut editor, shown) = open_text("new", &text);
+    let plain = shown.now();
+    let to = |name: &str, at: [f32; 3]| Placing { at, ..level.placing(name).unwrap() };
+    let did = |text: &str, edits: Result<Vec<ludus_level::Edit>, ludus_level::Error>| edited(text, &edits.unwrap()).unwrap();
+    let green = |text: &str, name: &str| did(text, set(text, Of::Named(name), &[(&["materials", "plain", "colour"], Some(Value::Numbers(vec![0.1, 0.9, 0.1])))]));
+    let copied = did(&text, copy(&text, "crate-a", "crate-a-2", &to("crate-a", [1.5, 0.5, 2.0])));
+    let bare = did(&text, remove(&text, Of::Sun));
+    let blind = did(&text, remove(&text, Of::View));
+    let empty = level.pieces.iter().fold(text.clone(), |text, piece| did(&text, remove(&text, Of::Named(&piece.name))));
+    let all = [
+        ("a copy", copied.clone()),
+        ("a turned copy with other colours", green(&did(&text, copy(&text, "crate-c", "x", &to("crate-c", [1.5, 1.5, 2.0]))), "x")),
+        ("the first of two in other colours", green(&copied, "crate-a")),
+        ("one removed", did(&text, remove(&text, Of::Named("crate-b")))),
+        ("one of a kind removed", did(&text, remove(&text, Of::Named("ball")))),
+        ("another name", did(&text, set(&text, Of::Named("ball"), &[(&["name"], Some(Value::Text("sphere".into())))]))),
+        ("a light more", did(&text, add(&text, &New::Light { name: "l", at: [2.0, 2.0, 2.0] }))),
+        ("no light", did(&text, remove(&text, Of::Named("lamp")))),
+        ("no sun", bare.clone()),
+        ("a new sun", did(&bare, add(&bare, &New::Sun))),
+        ("no view", blind.clone()),
+        ("nothing", empty),
+    ];
+    for (what, new) in &all {
+        let said = Level::parse(new).unwrap();
+        editor.arrange(&said).unwrap();
+        editor.settle().unwrap();
+        let now = shown.now();
+        let looks = differ(&plain, &now);
+        // The template's sun is the one a new one is.
+        assert!(if ["another name", "a new sun"].contains(what) { looks == 0 } else { looks > 20 }, "{what}: {looks} pixels changed");
+        let (_dir, other, cooked) = open_text("new-again", new);
+        let off = apart(&now, &cooked.now());
+        assert!(off <= 12, "{what}: {off} pixels are not the cooked level's");
+        other.quit().unwrap();
+        for piece in &said.pieces {
+            assert_eq!(editor.placing(&piece.name), Some(Placing::from(piece)), "{what}");
+        }
+        assert_eq!(level.pieces.iter().filter(|p| editor.placing(&p.name).is_some()).count(), level.pieces.iter().filter(|p| said.placing(&p.name).is_some()).count(), "{what}");
+
+        // From one to the next as well as back to the first.
+        if !what.starts_with("no") {
+            editor.arrange(&level).unwrap();
+            editor.settle().unwrap();
+            assert_eq!(differ(&plain, &shown.now()), 0, "{what}");
+        }
+    }
+    editor.arrange(&level).unwrap();
+    editor.settle().unwrap();
+    assert_eq!(differ(&plain, &shown.now()), 0);
+    // The choice keeps to its thing under a new name, and goes with it.
+    editor.choose(Some("ball")).unwrap();
+    editor.arrange(&Level::parse(&all[5].1).unwrap()).unwrap();
+    assert_eq!((editor.chosen(), editor.bounds("ball")), (Some("sphere"), None));
+    editor.arrange(&Level::parse(&all[4].1).unwrap()).unwrap();
+    assert_eq!(editor.chosen(), None);
+    // A click finds a copy by its own name, and what is away not at all.
+    editor.arrange(&Level::parse(&copied).unwrap()).unwrap();
+    let at = seen(&editor, Vec3::new(1.5, 0.5, 2.0));
+    assert_eq!(editor.act(&[button(1, at, true, 0), button(1, at, false, 0)]).unwrap(), [Did::Chose(Some("crate-a-2".into()))]);
+    editor.arrange(&level).unwrap();
+    let hit = editor.act(&[button(1, at, true, 0), button(1, at, false, 0)]).unwrap();
+    assert_eq!(hit, [Did::Chose(Some("floor".into()))]);
+    // A piece of a file that was never cooked waits for a cook.
+    let other = text.replace("node = \"ball\"", "node = \"cone\"").replace("name = \"ball\"", "name = \"new\"");
+    editor.arrange(&Level::parse(&other).unwrap()).unwrap();
+    assert_eq!((editor.placing("new"), editor.placing("ball")), (None, None));
+    editor.quit().unwrap();
+}
+
+#[test]
+fn a_thing_is_dragged_by_itself_set_down_and_copied_and_new_things_go_where_one_looks() {
+    use ludus_edit::Ask;
+    let text = furnished();
+    let level = Level::parse(&text).unwrap();
+    let (_dir, mut editor, _shown) = open_text("itself", &text);
+    let stands = |name: &str| level.placing(name).unwrap();
+    // The first press chooses and drags nothing, the next one drags it over
+    // the ground.
+    let on = Vec3::new(2.75, 1.25, 0.55);
+    let (from, to) = (seen(&editor, on), seen(&editor, on + Vec3::new(-2.0, 0.0, 1.0)));
+    let drag = |from: Vec2, to: Vec2| [button(1, from, true, 0), Heard::Pointer { x: to.x, y: to.y }, button(1, to, false, 0)];
+    assert_eq!(editor.act(&drag(from, to)).unwrap(), [Did::Chose(Some("crate-b".into()))]);
+    let moved = Placing { at: [1.0, 1.5, 1.0], ..stands("crate-b") };
+    // The point under the pointer is on the crate, wherever on it.
+    let did = editor.act(&drag(from, to)).unwrap();
+    let [Did::Placed(who, at)] = did.as_slice() else { panic!("{did:?}") };
+    assert!(who == "crate-b" && at.at[1] == moved.at[1] && Vec3::from(at.at).distance(moved.at.into()) < 0.4, "{at:?}");
+    assert!(at.at[0] % 0.25 == 0.0 && at.at[2] % 0.25 == 0.0, "{at:?}");
+    // A click on it moves nothing, and with another tool neither does a drag.
+    let at = seen(&editor, editor.bounds("crate-b").unwrap().centre());
+    assert_eq!(editor.act(&[button(1, at, true, 0), Heard::Pointer { x: at.x + 1.0, y: at.y }, button(1, at, false, 0)]).unwrap(), []);
+    editor.take_tool(Tool::Turn).unwrap();
+    assert_eq!(editor.act(&drag(at, at + Vec2::new(0.0, 14.0))).unwrap(), []);
+    editor.take_tool(Tool::Move).unwrap();
+
+    // Set down: on the floor, on another crate, and nowhere.
+    editor.arrange(&level).unwrap();
+    let end = key(0x4d);
+    editor.choose(Some("ball")).unwrap();
+    assert_eq!(editor.act(&[end]).unwrap(), [Did::Placed("ball".into(), Placing { at: [0.0, 0.5, 0.0], ..stands("ball") })]);
+    assert_eq!(editor.placing("ball").unwrap().at, [0.0, 0.5, 0.0]);
+    editor.choose(Some("crate-b")).unwrap();
+    let mut up = level.clone();
+    up.pieces.iter_mut().find(|p| p.name == "crate-b").unwrap().at[1] = 4.0;
+    editor.arrange(&up).unwrap();
+    assert_eq!(editor.act(&[end]).unwrap(), [Did::Placed("crate-b".into(), stands("crate-b"))]);
+    for (name, says) in [("floor", "nothing below"), ("lamp", "nothing to stand on")] {
+        editor.choose(Some(name)).unwrap();
+        assert!(matches!(editor.act(&[end]).unwrap().as_slice(), [Did::Not(why)] if why.contains(says)), "{name}");
+    }
+    // Copied: beside it, clear of it, and not where one stands already.
+    let ctrl_d = Heard::Key { usage: 0x07, pressed: true, repeat: false, modifiers: 1 };
+    editor.arrange(&level).unwrap();
+    editor.choose(Some("crate-a")).unwrap();
+    assert_eq!(editor.act(&[ctrl_d]).unwrap(), [Did::Copy("crate-a".into(), Placing { at: [4.0, 0.5, 0.0], ..stands("crate-a") })]);
+    let mut two = level.clone();
+    let mut second = level.pieces[2].clone();
+    (second.name, second.at) = ("x".into(), [4.0, 0.5, 0.0]);
+    two.pieces.push(second);
+    editor.arrange(&two).unwrap();
+    assert_eq!(editor.ask(Ask::Copy).unwrap(), Some(Did::Copy("crate-a".into(), Placing { at: [5.0, 0.5, 0.0], ..stands("crate-a") })));
+    assert_eq!(editor.act(&[key(0x4c)]).unwrap(), [Did::Remove("crate-a".into())]);
+    editor.choose(Some("lamp")).unwrap();
+    assert_eq!(editor.ask(Ask::Copy).unwrap(), Some(Did::Copy("lamp".into(), Placing { at: [0.0, 1.5, 2.0], ..stands("lamp") })));
+    editor.choose(None).unwrap();
+    assert_eq!(editor.act(&[ctrl_d, key(0x4c), end]).unwrap(), []);
+    // A light over what is looked at; and the view of it, as a level's.
+    editor.choose(Some("crate-c")).unwrap();
+    editor.frame();
+    let at = editor.bounds("crate-c").unwrap().centre();
+    let Some(Did::Light(light)) = editor.ask(Ask::Light).unwrap() else { panic!() };
+    assert!((Vec3::from(light) - at - Vec3::Y * 2.0).abs().max_element() <= 0.126 && light[0] % 0.25 == 0.0, "{light:?}");
+    let was = editor.view();
+    let Some(Did::View { at, look_at, field_of_view }) = editor.ask(Ask::View).unwrap() else { panic!() };
+    let mut viewed = level.clone();
+    let view = viewed.view.as_mut().unwrap();
+    (view.at, view.look_at, view.field_of_view) = (at, look_at, field_of_view);
+    editor.home();
+    editor.arrange(&viewed).unwrap();
+    let now = editor.view();
+    assert!(now.origin.distance(was.origin) < 0.002 && now.rotation.dot(was.rotation).abs() > 0.99999, "{was:?} {now:?}");
+    // While a game is followed it alone moves things.
+    editor.follow(Some(Vec::new())).unwrap();
+    assert!(matches!(editor.ask(Ask::Down).unwrap(), Some(Did::Not(_))));
+    editor.quit().unwrap();
 }

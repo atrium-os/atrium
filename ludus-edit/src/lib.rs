@@ -6,17 +6,19 @@
 //! simulation run: nothing falls while it is looked at. The person looks
 //! round it with the mouse over the picture, and chooses a piece there or
 //! by its name. Handles on the chosen one move, turn and size it; where a
-//! drag leaves it is told, for the level's text, which is the truth of it:
+//! drag leaves it is told, for the level's text, which is the truth of it.
+//! So is what is asked for there: a copy, a removal, a light.
 //! [`Editor::arrange`] shows what a text says of places, lights, finishes, the
-//! sky, the sun and the view, before any cook.
+//! sky, the sun and the view, and of what is new or gone, before any cook.
 
 mod editor;
 mod eye;
 mod hand;
 mod said;
 mod take;
+mod under;
 
-pub use editor::{Did, Editor, Which};
+pub use editor::{Ask, Did, Editor, Which};
 pub use eye::Eye;
 pub use hand::{Tool, SNAP_DEGREES, SNAP_METRES, SNAP_SIZE};
 pub use take::{take, Folder, Bounds, Taken};
