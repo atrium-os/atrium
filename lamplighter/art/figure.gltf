@@ -204,6 +204,7 @@
  "materials": [
   {
    "name": "cloth",
+   "doubleSided": true,
    "pbrMetallicRoughness": {
     "metallicFactor": 0.0,
     "roughnessFactor": 0.9,

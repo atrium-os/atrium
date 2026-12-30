@@ -367,6 +367,7 @@
  "materials": [
   {
    "name": "painted",
+   "doubleSided": true,
    "pbrMetallicRoughness": {
     "metallicFactor": 0.0,
     "roughnessFactor": 0.9,
@@ -377,6 +378,7 @@
   },
   {
    "name": "flame",
+   "doubleSided": true,
    "pbrMetallicRoughness": {
     "metallicFactor": 0.0,
     "roughnessFactor": 1.0,
@@ -395,6 +397,7 @@
   },
   {
    "name": "water",
+   "doubleSided": true,
    "pbrMetallicRoughness": {
     "metallicFactor": 0.0,
     "roughnessFactor": 0.18,

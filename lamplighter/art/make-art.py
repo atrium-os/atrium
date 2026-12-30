@@ -152,7 +152,7 @@ class File:
             pbr["baseColorFactor"] = [*colour, 1]
         else:
             pbr["baseColorTexture"] = {"index": 0}
-        made = {"name": name, "pbrMetallicRoughness": pbr}
+        made = {"name": name, "doubleSided": True, "pbrMetallicRoughness": pbr}
         if glow:
             made["emissiveFactor"] = glow
         self.out["materials"].append(made)

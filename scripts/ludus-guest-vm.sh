@@ -267,7 +267,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         toolchain=$(cd "$root" && rustup show active-toolchain | awk '{ print $1 }')
         (cd "$root/sdk" && nice -n 19 cargo build --locked -j "$jobs" -p cargo-atrium &&
             cd "$stage" && "$root/sdk/target/debug/cargo-atrium" atrium new new-game --template game --sdk-path "$root" &&
-            cd new-game && sed -i.bak 's/size: (1280, 720)/size: (480, 270)/' src/main.rs && ! cmp -s src/main.rs src/main.rs.bak &&
+            cd new-game && sed -i.bak 's/\.\.Settings::default()/size: (480, 270), ..Settings::default()/' src/main.rs && ! cmp -s src/main.rs src/main.rs.bak &&
             LUDUS_COOK="$root/ludus-cook/target/release/ludus-cook" CARGO_BUILD_JOBS="$jobs" RUSTUP_TOOLCHAIN="$toolchain" RUSTFLAGS= nice -n 19 \
                 "$root/sdk/target/debug/cargo-atrium" atrium bundle --arch "${target%%-*}" --sysroot "$S" --out "$stage/new-game-bundle") \
             >"$evidence/build-new-game.log" 2>&1 || { tail -20 "$evidence/build-new-game.log"; gate_abort "the new game project did not build"; }
