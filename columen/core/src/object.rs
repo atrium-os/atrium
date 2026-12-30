@@ -1658,6 +1658,13 @@ pub struct Irq {
 }
 
 impl Irq {
+    /// Whether it is for what the IOMMU refuses the group, and so for
+    /// no entry of its table and no vector (kernel spec §7.5).
+    #[must_use]
+    pub fn of_refusals(&self) -> bool {
+        self.index == crate::irq::REFUSED
+    }
+
     /// The word a handler's header and a record's entry keep it in.
     pub(crate) fn word(&self) -> Option<u64> {
         header::IRQ_BOUND

@@ -37,7 +37,7 @@ fi
 # The boots that ask whether the fences order: four on the software
 # machine, which can be an AMD processor of each kind, one under KVM,
 # which is the processor it runs on.
-if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 282; else gate_begin columen-smoke 276; fi
+if [ "$ACCEL" = soft ]; then gate_begin columen-smoke 283; else gate_begin columen-smoke 277; fi
 . "$ROOT/scripts/lib/vaahana-env.sh"
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
 [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
@@ -515,6 +515,10 @@ check "the device was told to interrupt twice, and the program ran on" 1 \
     "$(has '^COLUMEN-TEST device-interrupt none-arrived ok$')"
 check "each kind of message the device sent reached the IOMMU under the device's number" 1,1,1,1,1,1,1 \
     "$(sent 0xfee00000 0xb1 "$EDU"),$(sent 0xfee00000 0x1b1 "$EDU"),$(sent 0xfee00000 0x2b1 "$EDU"),$(sent 0xfee00000 0x4b1 "$EDU"),$(sent 0xfee00000 0x5b1 "$EDU"),$(sent 0xfee00000 0x7b1 "$EDU"),$(sent 0xfee00010 0xb5 "$EDU")"
+# The unit's own interrupt, at the vector for it, tells the program
+# that holds the group's Device; one nobody answers for goes quiet.
+check "what the IOMMU refused the device was told to the program that listens for its group" 1 \
+    "$(has '^COLUMEN-TEST device-refused told ok$')"
 # The pin's message carries the level bit, and the device raises
 # its pin again whenever its status stands with messages switched
 # off, as a real one does: once at least.

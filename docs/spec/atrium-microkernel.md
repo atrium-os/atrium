@@ -1042,11 +1042,12 @@ Every blocking trap takes a timeout.
 | Reply | `Meeting` (the number of the meeting its caller came by, or 0 if it holds none), `Lost` (how many callers it let go without an answer); both need the read right (§6.2c) |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
 | PageTable | `Unmap` (only when empty) |
+| Device | `Refused` (what the IOMMU refused the group since the last question), `RefusedAddress` (the last one's address); both need the write right (§7.5) |
 | Core | `SetOnline`, `SetIdleLimit`, `SetPerf`, `ReadCounters` |
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 67 methods: 72 operations in all. The list is the `columen-abi` crate
+7 traps and 69 methods: 74 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -1193,6 +1194,8 @@ grow, and wrap.
 | `DMADomain.Detach` | `use` | `slot use` the device |
 | `DMADomain.MapTable` | `use` | `slot use` the table, `value` the address, `value` the level |
 | `PageTable.Unmap` | `use` | none |
+| `Device.Refused` | `use` | none |
+| `Device.RefusedAddress` | `use` | none |
 | `Core.SetOnline` | | not laid out yet |
 | `Core.SetIdleLimit` | | not laid out yet |
 | `Core.SetPerf` | | not laid out yet |
@@ -3171,29 +3174,47 @@ the decoding of I/O off in every function.
 
 **Not here:** the date. Its ports are kept, for the NMI bit beside it; the firmware's word on the date at boot is to come with the boot information.
 
-### 7.5 Who hears that a device's access was refused: a design note (2026-12-30; reviewed, not built)
+### 7.5 Who hears that a device's access was refused (built 2026-12-30)
 
-§7.3 says it is sent to the device manager. Today it is counted, and nobody is told (hardware layer spec, H5-10).
+§7.3 says it is sent to the device manager. This is how (core spec §4zb, hardware layer spec §10zo; the design was agreed with the reviewer).
 
-**What is told.** A notification can be bound to a group's **Device**, as one is to a thread (§6.3a): the Device holds a capability
-of its own to it, made from the one the caller names, and its bits are the badge. (Not to the DMA domain: the memory manager holds domains, the
-device manager holds Devices, and it is the device manager's supervisor who acts; the reviewer's answer.) When the unit refuses an access of a function
-of the group, the notification is signalled once, and the Device is **marked**: nothing is signalled again until its holder has asked.
-A question on the Device answers and clears the mark: how many refused accesses were read since the last question, and of
-the last one the function's number, the address and whether it was a read or a write, and nothing else. Those come from the log, which a device fills
-as it likes: they are said and never followed. An access of a group nobody holds is counted as it is now, and told to nobody.
+**An interrupt handler for it.** The interrupt table of a group has 64 entries. Index 64, with a count of one, is not an entry of
+the table: it is "the unit refused an access of this group". A handler is issued for it like any other, with the IrqControl capability and the
+group's Device, and it has what every handler has: copies of its own of the Device's capability and the notification's, and nothing left when either is revoked;
+one signal until it is acknowledged; what comes meanwhile is counted, and after three the source is switched off until then. (The first design bound
+a notification to the Device. This one needs no new slot, and the rules, the model and the sweep are there already.) It takes none of a
+core's vectors, for nothing arrives at one: the kernel makes the signal itself. Its core is given as nought.
 
-**Whose event it is.** By the requester's number, looked up in the group's own functions. The log is read later than it is written, and a group can have
-changed hands in between: the kernel empties the log before a Device is issued, and an event read before that is told to nobody.
+**The question.** Whoever holds the Device with the write right asks how many refused accesses were read since the last question, and of the
+last one the function's number, the address, and whether it was a read or a write. The answer clears the count. These come from the log, which a device
+fills as it likes: they are said and never followed. The order for a supervisor is: wait, acknowledge, ask. A refusal between the last two
+is one signal more, which finds a count of nought.
 
-**When the kernel looks.** At each wait on a unit, as today; and the unit's own interrupt for its log comes to one core. The interrupt costs what an unanswered arrival costs
-(§7.1): it reads at most 32 events.
+**The source is off unless somebody listens.** AMD's device table entry has a bit that holds back the events of its device (bit 98). The kernel sets it in
+every entry, and clears it for a group while a handler of index 64 is bound, has its notification and is not switched off. So a device nobody watches cannot
+fill the log, a storm costs a few events and one interrupt for each acknowledgement of its own supervisor, and one device does not hide another's refusal.
+The unit is told to read the entry again. Nothing waits for that: what it logs before it has done so is read and counted.
+When the bit is set, what is still logged is for nobody; when it is cleared, a refusal the unit judges by the old entry is one not told.
 
-**A storm.** A device that is refused as fast as it can ask must not take a core, nor hide another device's refusal in a log that is always full.
-AMD's device table entry has two bits for it: bit 97 holds back further I/O page fault events of the device after the first, bit 98 all of them (the names are from
-FreeBSD's driver for the unit; the manual, and what Vaahana's unit does, are to be read before this is built). With the first, a device costs one event for each question of its own
-supervisor: the question has the unit read the entry again. The count is then "at least one", not a number. If the bit does not do this, the kernel holds the interrupt back by itself:
-off after a look that found 32, on again at the next question. Intel's unit has a few registers for refused accesses and drops what does not fit, so there one device can hide
+**Whose event it is.** The group of the function whose number is in the event. Before the kernel clears the bit for a new handler it reads the log to its
+end and forgets what it had noted of that group, so nothing logged for an earlier holder is told to the next.
+
+**What the kernel cannot tell apart** is a device that still works off its earlier holder's orders: its access is refused now, and now is when it is told. So
+the device manager gives a group to somebody else only when the device has been stopped: bus mastering off in every function, then its reset.
+The boot test issues a group whose device is still writing and looks that the new handler hears of nothing from before.
+
+**When the kernel looks.** At each wait on a unit, as today; at the question; and at the unit's own interrupt, which comes to the boot core (by the message
+address in the unit's PCI function, not through its own table). A look reads the log to the end it had when the look began: at most its 256
+events, from ordinary memory, in one hold of the lock.
+
+**A unit that cannot interrupt** (its own function is in no configuration space the firmware names, or does not take the message) is said at boot.
+Its refusals are noted when something else has the logs looked at, and the question finds them; its groups' handlers are signalled only when another unit interrupts. The device
+manager asks from time to time on such a machine.
+
+**An interrupt request that was refused** is in the log too. It is counted as today and told to nobody: the kernel refuses them itself for a handler that is switched
+off.
+
+**Intel's unit** has a few registers for refused accesses and drops what does not fit, so there one device can hide
 another's refusal; it is said here for when that unit is built.
 
 **What the driver's supervisor does with it** is its policy: the kernel does not detach the device. Its next access is refused like the first.

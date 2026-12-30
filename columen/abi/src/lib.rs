@@ -478,6 +478,16 @@ numbered! {
         /// Take an empty page table out of where it is installed.
         PageTableUnmap = 0x0c00, "Unmap";
 
+        /// What the IOMMU refused the device's group since this was
+        /// last asked, and while a handler for it was there to hear
+        /// (kernel spec §7.5): how many accesses in the low half, the
+        /// last one's function above it, and in bit 48 whether it was
+        /// a write. The count begins anew.
+        DeviceRefused = 0x0d00, "Refused";
+        /// The address of the last access that the last answer of
+        /// `Refused` counted.
+        DeviceRefusedAddress = 0x0d01, "RefusedAddress";
+
         /// Bring a core online or take it offline.
         CoreSetOnline = 0x2000, "SetOnline";
         /// Limit how deeply the core may idle.
@@ -646,6 +656,7 @@ impl Method {
             | Method::SchedControlSetSecond
             | Method::SchedControlSetNumber => ObjectType::SchedControl,
             Method::IoPortsRead | Method::IoPortsWrite => ObjectType::IoPorts,
+            Method::DeviceRefused | Method::DeviceRefusedAddress => ObjectType::Device,
         }
     }
 }

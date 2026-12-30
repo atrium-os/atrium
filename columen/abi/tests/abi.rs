@@ -92,15 +92,7 @@ fn a_method_number_holds_its_object_type() {
         .iter()
         .filter(|t| !with_methods.contains(*t))
         .collect();
-    assert_eq!(
-        without,
-        [
-            &ObjectType::Endpoint,
-            &ObjectType::Notification,
-            // A device is named in a DMA domain's methods.
-            &ObjectType::Device
-        ]
-    );
+    assert_eq!(without, [&ObjectType::Endpoint, &ObjectType::Notification,]);
 }
 
 #[test]

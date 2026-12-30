@@ -299,16 +299,20 @@ impl Seen {
     }
 }
 
-/// The most events one look at a unit's log reads: the others wait
-/// for the next look, and for a log that is full the unit says so
-/// and they are lost, which is counted. A device that is refused as
-/// fast as it can ask costs the kernel this much for each look and
+/// The most events a look at a unit's log on the way of a call
+/// reads: the others wait for the next look, and for a log that is
+/// full the unit says so and they are lost, which is counted. A device
+/// that is refused as fast as it can ask costs the call this much and
 /// no more.
 pub const MOST_EVENTS: u32 = 32;
+/// The most the unit's own interrupt reads, and a look that is to
+/// leave nothing behind: all there can be when it begins.
+pub const WHOLE_LOG: u32 = 1 << amdvi::EVENT_ENTRIES_BITS;
 
 /// Read what a unit has written to its log since the last look, at
-/// most [`MOST_EVENTS`] events, and hand each to `said` after it is
-/// counted. How many were read.
+/// most `most` events, and hand each to `said` after it is
+/// counted, and noted for its group where `tables` says the groups'
+/// interrupt tables are. How many were read.
 ///
 /// A log that was full is counted and started again once it has been
 /// read to its end: that is never an error, a device can cause it at
@@ -321,6 +325,8 @@ pub const MOST_EVENTS: u32 = 32;
 pub fn events(
     io: &mut impl Io,
     unit: &Unit,
+    most: u32,
+    tables: Option<u64>,
     mut said: impl FnMut(amdvi::Event),
 ) -> Result<u32, Refused> {
     let inside = amdvi::EVENT_LOG_BYTES.wrapping_sub(amdvi::EVENT_BYTES);
@@ -333,7 +339,7 @@ pub fn events(
     let mut seen = before;
     let mut count = 0u32;
     let mut fault = None;
-    while head != tail && count < MOST_EVENTS {
+    while head != tail && count < most {
         let at = unit.events.wrapping_add(head);
         let event = amdvi::event([io.load(at), io.load(at.wrapping_add(8))]);
         let counted = match event.kind {
@@ -346,6 +352,9 @@ pub fn events(
             }
         };
         *counted = counted.saturating_add(1);
+        if let Some(base) = tables {
+            note(io, unit, base, &event);
+        }
         said(event);
         count = count.saturating_add(1);
         head = amdvi::next_event(head);
@@ -366,6 +375,33 @@ pub fn events(
         Some(fault) => Err(fault),
         None => Ok(count),
     }
+}
+
+/// Note a refused access for its group, whose interrupt table is one
+/// of those at `base` with the places for what is noted after them. A
+/// refused interrupt is noted for nobody.
+fn note(io: &mut impl Io, unit: &Unit, base: u64, event: &amdvi::Event) {
+    if event.kind != amdvi::Kind::Refused || event.interrupt {
+        return;
+    }
+    let group = group_of(io, unit, event.device, base);
+    let Some((group, places)) = group.zip(base.checked_add(NOTED)) else {
+        return;
+    };
+    let was = Noted::read(io, places, group);
+    if was.told {
+        was.with(event).keep(io, places, group);
+    }
+}
+
+/// Take away a unit's mark that it owes an interrupt for its log: the
+/// next event sends another.
+///
+/// # Errors
+/// [`Refused::Register`].
+pub fn spoken(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
+    let mark = amdvi::status::EVENT_INTERRUPT;
+    write(io, unit.registers, amdvi::register::STATUS, mark)
 }
 
 /// Start a log again that was full: the unit stopped writing it
@@ -481,6 +517,142 @@ pub fn set_entry(
     io.store(second, number);
     io.store(at, first);
     command(io, unit, amdvi::invalidate_entry(id))
+}
+
+/// Whether the unit's log is to say what it refuses the device it
+/// knows as `id`: the second word of the device's entry is written
+/// again with that alone changed, and the unit told to read it. What
+/// the unit does before it has read it is as before.
+///
+/// # Errors
+/// [`Refused::Memory`]; else as [`command`].
+pub fn tell(io: &mut impl Io, unit: &Unit, id: u16, told: bool) -> Result<(), Refused> {
+    let at = u64::from(id)
+        .checked_mul(amdvi::ENTRY_BYTES)
+        .and_then(|offset| unit.table.checked_add(offset))
+        .and_then(|at| at.checked_add(8))
+        .ok_or(Refused::Memory)?;
+    let word = amdvi::second(io.load(at), told);
+    io.store(at, word);
+    command(io, unit, amdvi::invalidate_entry(id))
+}
+
+/// The group of the device a unit knows as `id`, by the interrupt
+/// table its entry names, among the tables at `base`: the kernel
+/// wrote that word at boot and never again. `None` for a device of no
+/// group that is given out.
+pub fn group_of(io: &impl Io, unit: &Unit, id: u16, base: u64) -> Option<u16> {
+    let third = u64::from(id)
+        .checked_mul(amdvi::ENTRY_BYTES)
+        .and_then(|offset| unit.table.checked_add(offset))?
+        .checked_add(16)?;
+    let table = amdvi::table_named(io.load(third));
+    let offset = table.checked_sub(base)?;
+    let group = u16::try_from(offset / amdvi::INTERRUPT_TABLE_BYTES).ok()?;
+    (interrupt_table(base, group) == Some(table) && u64::from(group) < Noted::MOST).then_some(group)
+}
+
+/// Where what is noted of the groups is, from where their interrupt
+/// tables are.
+pub const NOTED: u64 = Noted::MOST * amdvi::INTERRUPT_TABLE_BYTES;
+
+/// What the log said of a group and nobody has asked for yet (kernel
+/// spec §7.5): four words in memory the boot leaves for them, one
+/// set for each group.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Noted {
+    /// Somebody hears it: the log says what this group is refused.
+    pub told: bool,
+    /// Something was noted since the kernel last looked.
+    pub news: bool,
+    /// How many refused accesses were noted since the last question.
+    pub count: u32,
+    /// The last one's: the number the unit knows the function by.
+    pub function: u16,
+    /// It was a write.
+    pub write: bool,
+    /// The address the function asked for.
+    pub address: u64,
+    /// The address that goes with the last answer: the holder asks
+    /// for it with a second call, and what is noted in between does
+    /// not change it.
+    pub answered: u64,
+}
+
+impl Noted {
+    /// The most groups there are places for.
+    pub const MOST: u64 = 256;
+    const WORDS: u64 = 4;
+    /// The memory for all of them.
+    pub const BYTES: u64 = Self::MOST * Self::WORDS * 8;
+    const TOLD: u64 = 1 << 63;
+    const NEWS: u64 = 1 << 62;
+    const WRITE: u64 = 1 << 16;
+
+    fn place(base: u64, group: u16) -> Option<u64> {
+        let n = Some(u64::from(group)).filter(|n| *n < Self::MOST)?;
+        base.checked_add(n.checked_mul(Self::WORDS * 8)?)
+    }
+
+    /// What is noted of a group, in the memory at `base`. Nothing for
+    /// a group there is no place for.
+    #[must_use]
+    pub fn read(io: &impl Io, base: u64, group: u16) -> Noted {
+        let Some(at) = Self::place(base, group) else {
+            return Noted::default();
+        };
+        let (first, second) = (io.load(at), io.load(at.wrapping_add(8)));
+        Noted {
+            told: first & Self::TOLD != 0,
+            news: first & Self::NEWS != 0,
+            count: u32::try_from(first & 0xffff_ffff).unwrap_or(0),
+            function: u16::try_from(second & 0xffff).unwrap_or(0),
+            write: second & Self::WRITE != 0,
+            address: io.load(at.wrapping_add(16)),
+            answered: io.load(at.wrapping_add(24)),
+        }
+    }
+
+    /// Keep it.
+    pub fn keep(self, io: &mut impl Io, base: u64, group: u16) {
+        let Some(at) = Self::place(base, group) else {
+            return;
+        };
+        let flag = |on: bool, bit: u64| if on { bit } else { 0 };
+        let first =
+            flag(self.told, Self::TOLD) | flag(self.news, Self::NEWS) | u64::from(self.count);
+        io.store(at, first);
+        let second = u64::from(self.function) | flag(self.write, Self::WRITE);
+        io.store(at.wrapping_add(8), second);
+        io.store(at.wrapping_add(16), self.address);
+        io.store(at.wrapping_add(24), self.answered);
+    }
+
+    /// The answer to the holder's question: how many in the low half,
+    /// the function's number above it, and in bit 48 whether it was a
+    /// write.
+    #[must_use]
+    pub fn answer(self) -> u64 {
+        let write = if self.write { 1 << 48 } else { 0 };
+        u64::from(self.count) | u64::from(self.function) << 32 | write
+    }
+
+    /// One more, if somebody hears it.
+    #[must_use]
+    pub fn with(self, event: &amdvi::Event) -> Noted {
+        if !self.told {
+            return self;
+        }
+        Noted {
+            told: true,
+            news: true,
+            count: self.count.saturating_add(1),
+            function: event.device,
+            write: event.write,
+            address: event.address,
+            answered: self.answered,
+        }
+    }
 }
 
 /// Where the interrupt table of a group is, among the tables at
@@ -738,7 +910,7 @@ mod tests {
         assert_eq!(io.wrote, [('r', amdvi::register::CONTROL, 0)]);
         // One that reads as on afterwards is not believed, whatever
         // else it reads.
-        for sticky in [1, 0x1001, 4] {
+        for sticky in [1, 0x1009, 4] {
             let mut io = Fake {
                 sticky,
                 ..Fake::default()
@@ -764,7 +936,7 @@ mod tests {
     #[test]
     fn a_unit_switched_off_is_waited_for_until_it_has_stopped() {
         let mut io = Fake::default();
-        io.registers.insert(amdvi::register::CONTROL, 0x1005);
+        io.registers.insert(amdvi::register::CONTROL, 0x100d);
         io.winds_down.set(1000);
         assert_eq!(off(&mut io, UNIT.registers), Ok(true));
         assert_eq!(io.winds_down.get(), 0);
@@ -867,7 +1039,7 @@ mod tests {
                 ('r', amdvi::register::COMMAND_TAIL, 0),
                 ('r', amdvi::register::EXCLUSION_BASE, 0),
                 ('r', amdvi::register::EXCLUSION_LIMIT, 0),
-                ('r', amdvi::register::CONTROL, 0x1005),
+                ('r', amdvi::register::CONTROL, 0x100d),
             ]
         );
         // An exclusion range the firmware left in use, for every
@@ -908,10 +1080,10 @@ mod tests {
         // A control register that reads otherwise: with a bit more,
         // or without one that was written.
         let mut io = Fake {
-            sticky: 8,
+            sticky: 0x10,
             ..Fake::default()
         };
-        assert_eq!(start(&mut io, &UNIT), Err(Refused::Control(0x100d)));
+        assert_eq!(start(&mut io, &UNIT), Err(Refused::Control(0x101d)));
         // Memory that is not whole pages: no register is written.
         for odd in [
             Unit {
@@ -1067,7 +1239,7 @@ mod tests {
 
     fn polled(io: &mut Fake) -> (Result<u32, Refused>, Vec<amdvi::Event>) {
         let mut said = Vec::new();
-        let read = events(io, &UNIT, |e| said.push(e));
+        let read = events(io, &UNIT, MOST_EVENTS, None, |e| said.push(e));
         (read, said)
     }
 
@@ -1196,9 +1368,9 @@ mod tests {
             registers,
             [
                 ('r', amdvi::register::EVENT_HEAD, 40 * 16),
-                ('r', amdvi::register::CONTROL, 0x1001),
+                ('r', amdvi::register::CONTROL, 0x1009),
                 ('r', amdvi::register::STATUS, 3),
-                ('r', amdvi::register::CONTROL, 0x1005),
+                ('r', amdvi::register::CONTROL, 0x100d),
             ]
         );
         // A log that goes on being written when it is switched off,
@@ -1209,8 +1381,8 @@ mod tests {
         assert!(matches!(polled(&mut io).0, Err(Refused::StillRuns(_))));
         io.winds_down.set(0);
         io.registers.insert(amdvi::register::STATUS, 1);
-        io.sticky = 8;
-        assert_eq!(polled(&mut io).0, Err(Refused::Control(0x100d)));
+        io.sticky = 0x10;
+        assert_eq!(polled(&mut io).0, Err(Refused::Control(0x101d)));
     }
 
     /// Nothing a device can cause is ever an error: every code a
