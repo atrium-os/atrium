@@ -12,7 +12,8 @@ use columen_rt::{Error, Gate};
 pub const SUPERVISOR: u64 = 1;
 
 /// The instance of this number is to have that device. Words: the number,
-/// and the device as [`Description::raw`] says it.
+/// the device as [`Description::raw`] says it, and [`HAD_IT`] and
+/// [`STOPS_IT`]. Answer: which device that is ([`place_of`]).
 pub const EXPECT: u16 = 0x100;
 /// That instance is to be ended: nothing is left to it. Word: its number.
 /// Done too if it had nothing.
@@ -33,6 +34,21 @@ pub const REFUSED: u16 = 1;
 /// The answer if there is no such device, or none that can be given to
 /// anybody.
 pub const ABSENT: u16 = 2;
+/// The answer if the device is being brought to rest: to be asked again.
+pub const LATER: u16 = 3;
+
+/// The entry had that very device last.
+pub const HAD_IT: u64 = 1;
+/// Its driver begins by stopping whatever the device still does, through
+/// its registers.
+pub const STOPS_IT: u64 = 2;
+
+/// A function of the PCI as a word: its segment, and in the lowest two
+/// bytes its bus, device and function.
+#[must_use]
+pub fn place_of(segment: u16, number: u16) -> u64 {
+    u64::from(segment) << 16 | u64::from(number)
+}
 
 /// Which device an entry of the plan is a driver of.
 ///
@@ -50,35 +66,83 @@ pub enum Description {
         /// nought.
         which: u32,
     },
+    /// The function of the PCI at that place, if it is of this kind: for a
+    /// machine whose devices are always at the same one. What a device
+    /// says it is, it says itself; where it is, it can't choose.
+    PciAt {
+        /// Its vendor.
+        vendor: u16,
+        /// The vendor's number for it.
+        device: u16,
+        /// The segment.
+        segment: u16,
+        /// Its bus, device and function, as eight, five and three bits.
+        number: u16,
+    },
 }
 
 impl Description {
     /// As it is said in a message: which of these it is, and two words.
     #[must_use]
     pub fn raw(self) -> [u64; 3] {
-        let Description::Pci {
-            vendor,
-            device,
-            which,
-        } = self;
-        let ids = u64::from(device) << 16 | u64::from(vendor);
-        [PCI, ids, which.into()]
+        let ids = |vendor: u16, device: u16| u64::from(device) << 16 | u64::from(vendor);
+        match self {
+            Description::Pci {
+                vendor,
+                device,
+                which,
+            } => [PCI, ids(vendor, device), which.into()],
+            Description::PciAt {
+                vendor,
+                device,
+                segment,
+                number,
+            } => [PCI_AT, ids(vendor, device), place_of(segment, number)],
+        }
     }
 
-    /// Whether they are the same.
+    /// Whether both may lead to one device: they have the same numbers.
+    #[must_use]
+    pub const fn may_be(self, other: Description) -> bool {
+        const fn ids(of: Description) -> (u16, u16) {
+            match of {
+                Description::Pci { vendor, device, .. }
+                | Description::PciAt { vendor, device, .. } => (vendor, device),
+            }
+        }
+        let ((vendor, device), (v, d)) = (ids(self), ids(other));
+        vendor == v && device == d
+    }
+
+    /// Whether they are the same. Two that are not may still lead to one
+    /// device, which only the machine can tell.
     #[must_use]
     pub const fn is(self, other: Description) -> bool {
-        let Description::Pci {
-            vendor,
-            device,
-            which,
-        } = self;
-        let Description::Pci {
-            vendor: v,
-            device: d,
-            which: w,
-        } = other;
-        vendor == v && device == d && which == w
+        match (self, other) {
+            (
+                Description::Pci {
+                    vendor,
+                    device,
+                    which,
+                },
+                Description::Pci {
+                    vendor: v,
+                    device: d,
+                    which: w,
+                },
+            ) => vendor == v && device == d && which == w,
+            (
+                Description::PciAt {
+                    segment, number, ..
+                },
+                Description::PciAt {
+                    segment: s,
+                    number: n,
+                    ..
+                },
+            ) => segment == s && number == n,
+            _ => false,
+        }
     }
 }
 
@@ -86,12 +150,16 @@ impl Description {
 /// is its vendor and, above bit 16, the vendor's number for it, as its
 /// configuration space has them.
 pub const PCI: u64 = 1;
+/// The first word of a [`Description::PciAt`]; the last is [`place_of`].
+pub const PCI_AT: u64 = 2;
 
 /// What the manager said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Expected {
-    /// The instance can ask for it.
-    Done,
+    /// The instance can ask for it: it is the one at this place.
+    Done(u64),
+    /// See [`LATER`].
+    Later,
     /// See [`ABSENT`].
     Absent,
 }
@@ -135,14 +203,15 @@ impl Above {
         deadline: u64,
     ) -> Result<(), Error> {
         match ask(k, self.0, (label, words), deadline)? {
-            BOX_DONE => Ok(()),
-            other => Err(Error::BadAnswer(other.into())),
+            (BOX_DONE, _) => Ok(()),
+            (other, _) => Err(Error::BadAnswer(other.into())),
         }
     }
 }
 
 impl Devices {
-    /// This instance is to have that device.
+    /// This instance is to have that device. `had`: [`HAD_IT`] and
+    /// [`STOPS_IT`].
     ///
     /// # Errors
     /// The call's; [`Error::BadAnswer`] with any other answer.
@@ -150,15 +219,16 @@ impl Devices {
         self,
         k: &Kernel<'_, G>,
         number: u64,
-        device: Description,
+        (device, had): (Description, u64),
         deadline: u64,
     ) -> Result<Expected, Error> {
         let [kind, what, which] = device.raw();
-        let words = [number, kind, what, which];
+        let words = [number, kind, what, which, had];
         match ask(k, self.0, (EXPECT, &words), deadline)? {
-            DONE => Ok(Expected::Done),
-            ABSENT => Ok(Expected::Absent),
-            other => Err(Error::BadAnswer(other.into())),
+            (DONE, place) => Ok(Expected::Done(place)),
+            (ABSENT, _) => Ok(Expected::Absent),
+            (LATER, _) => Ok(Expected::Later),
+            (other, _) => Err(Error::BadAnswer(other.into())),
         }
     }
 
@@ -173,24 +243,26 @@ impl Devices {
         deadline: u64,
     ) -> Result<(), Error> {
         match ask(k, self.0, (LEAVE, &[number]), deadline)? {
-            DONE => Ok(()),
-            other => Err(Error::BadAnswer(other.into())),
+            (DONE, _) => Ok(()),
+            (other, _) => Err(Error::BadAnswer(other.into())),
         }
     }
 }
 
-/// A call whose answer is its label.
+/// A call whose answer is its label and a word.
 fn ask<G: Gate>(
     k: &Kernel<'_, G>,
     to: Cap<Endpoint>,
     (label, words): (u16, &[u64]),
     deadline: u64,
-) -> Result<u16, Error> {
+) -> Result<(u16, u64), Error> {
     // No answer brings a capability.
     let buffer = k.buffer.ok_or(Error::NoBuffer)?;
     let nothing = Taking::new(0, false, false, 0).ok_or(Error::TooLong)?;
     buffer.take_into(&[], nothing)?;
     let caps = &[];
     let message = Message { label, words, caps };
-    ipc::call(k, to, &message, deadline).map(|answer| answer.label)
+    let answer = ipc::call(k, to, &message, deadline)?;
+    let [word, ..] = answer.first;
+    Ok((answer.label, word))
 }

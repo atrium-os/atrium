@@ -481,6 +481,7 @@ fn plan() -> &'static Plan {
         uses: uses(&[("namer", 0), ("store", ALL_RIGHTS)]),
         again: true,
         devices: plan::Devices::None,
+        stops: false,
     };
     let server = Entry {
         time: reserve,
@@ -1072,9 +1073,8 @@ impl Bench {
             assert!(!has || due || !(down || cut), "it has {} still", uses.name);
         }
         self.world.others.holds(self, cell, row);
-        // Its address space, and the box is nothing that is kept here.
-        let space = entry.devices == plan::Devices::Manages;
-        let own = [entry.account, entry.memory, space];
+        // The box is nothing that is kept here.
+        let own = [entry.account, entry.memory, entry.has_space()];
         let own = own.into_iter().filter(|has| *has).count();
         assert_eq!(slots.len(), own, "{slots:?}");
 

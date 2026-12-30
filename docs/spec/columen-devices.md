@@ -1,4 +1,4 @@
-# Columen's device manager, and the first drivers (design, 2026-12-29; step 1 built, 2026-12-30)
+# Columen's device manager, and the first drivers (design, 2026-12-29; steps 1 and 2 built, 2026-12-30)
 
 The cell that finds the machine's devices and hands each to one driver. It follows the system spec (§2 the table of cells, §8.6 configuration space) and the hardware layer's spec (§5e). Shankar chose it on 2026-12-30. What is built is in §11, where it is also said what came out differently from the design above it.
 
@@ -133,3 +133,41 @@ The root task's call and the loader's answer about a file's hash are new for bot
 **The review** (2026-12-30): nothing High; the box and taking it back are sound. C-DM-1 (Low) is done: on a machine with more devices than there is room for (256 functions, 96 ranges) nothing but the pages goes into the box. The pages say so, the manager writes an error to the log, and every device is one that is not there. The numbers a device says of itself are a claim (C-DM-2, Medium); that and three more points are in step 2 of §9.
 
 **Not there yet:** a system plan with a manager; a boot check that a cell of another file does not get the box (the host tests have it, with another hash and with none).
+
+## 12. Step 2 as built: registers, quiet devices, and taking them back (2026-12-30)
+
+`devices/src/pci.rs` reads configuration space, `writes.rs` is the only file that writes there, `cut.rs` cuts ranges into pieces, and `lib.rs` decides.
+
+**Registers come in pieces, each a frame of its own.** A frame may be any power of two from 4 KiB to 2 MiB. Each range of a function is cut into the largest such frames that hold no page of the MSI-X table or its waiting bits. A range without either is one frame if it is no larger than 2 MiB. They are made out of the range in order, so what lies between is made too, and kept from everybody. At most 32 pieces for a function and 256 in all; a function that needs more is nobody's. `Registers(n)` gives a driver its n-th piece: which range it is of, from where, how large, and a copy of the frame for reading and writing, without the owner's right. The frames are in a CNode that the manager makes for them: it was given none, and only through one can it take back what it has handed out. The driver maps it in its own address space, which the supervisor has the loader give to each driver without an account (`Given::Space`). A driver with an account comes with step 4, where the memory manager maps what a driver shows it. A range that is less than a page has no piece (C-DM-3; the kernel hands out whole pages, none over another's).
+
+**What is written to configuration space** is this and no more, each write with everything off and read back:
+
+| when | what | why |
+|---|---|---|
+| when a manager starts, to every function but bridges | bus mastering off, the rest of the command as it was | whatever the last manager left reaches no memory; a second lock beside the IOMMU, which refuses all of them from the boot on |
+| at `Expect` | the command off, then the reset, if it has one | its queues and registers are as at the beginning |
+| 100 ms later at the soonest | the six base addresses as they were, the ROM's off; then the command: answers at its registers | a reset forgets them |
+| at `Leave` | the command off, then the frames revoked | the driver's mappings are gone; the reset waits for the next `Expect` |
+
+- *Bridges are left alone.* Their bit for bus mastering lets through what is behind them, which step 4 needs.
+- *Where the base addresses belong, the kernel says,* by the ranges in the box. What is read from the function says only which kind each one is, in bits that can't be written. At the first manager they must be there already; a later one may find a function that forgot them, since the manager before it ended in the middle of a reset. A base address among memory that is none of the kernel's ranges makes the function nobody's, for then nobody could put it back. Those for I/O ports are left as they are: nothing ever answers there. So a device can't move its registers to another's.
+- *What a function was at the start, it must be before the reset and after it:* numbers, class, kind of header, interrupts, the place of the reset. If not, it is nobody's from then on.
+- *Never bus mastering,* before step 4, and never the bit for I/O ports. The command is written as two bytes, so the status beside it is not touched.
+- *Which reset counts:* the function's own, by PCI Express or by Advanced Features. Not the one by its power state, and never the bus's, which takes others with it.
+- *Nobody waits in the manager.* Until the function is back the answer to `Expect` is `Later`, and the supervisor asks again. All ones or `0xffff0001` means not yet; after a second that is the end of it. While it is being reset for one entry, nobody else gets it or anything in its group. A new manager waits, a second at most, until every function answers again: one that is away for a reset could not be made out, and would be nobody's for good. How long a second is, the pages in the box say (`hz`); without a clock nothing is handed out.
+
+**A device is whose it was first.** A device with memory of its own keeps what is in it over a reset. The answer to `Expect` says which function it is, and the supervisor, which outlives the manager, keeps that with the entry for good. An entry that is led to another function than before, or to one that another entry had, stays down (`Absent`). After a restart of the supervisor that record is empty; then only the plan speaks for it, which is fixed and leads to the same function unless one has vanished from the machine. That is what is left of this point.
+
+**A function without a reset.** Its base addresses are written and its ROM turned off all the same. After its first driver nobody can say what it still does. It goes out a second time only to the entry that had it, and only if the plan says that its driver begins by stopping it (`stops`). Whether it had a driver before, a new manager can't know. So the box has one more slot, with a second capability to its pages, until the root task takes the box back for the first time. A manager that can't map it counts every function as used.
+
+**By place** (C-DM-2). `Description::PciAt` is a function by segment, bus, device and function, if it also has the numbers. Where the machine's own disk is, is known only for a machine that is built for it; for others something has to look for it at the start, which is for the disk's note.
+
+**The first in the plan is the first.** Two entries with the same numbers may lead to one device, by its numbers and by its place, or when one of two devices is gone. Which of them has it must not depend on which is quicker. So a driver is told to the manager only when every entry before it with the same numbers has had its answer once, or is down. A plan in which that and the names lead round in a circle is not built. (Found on a boot after the design: the supervisor was busy for longer than the second for which the manager keeps a device for whoever asked, and after its restart another entry was given the device.)
+
+**Two entries that lead to one group** the plan can't see. The second is answered `Absent`, which is no failure of the manager's. In step 1 the manager refused it, and the supervisor would have ended it for that, again and again.
+
+**Changed from the design:** the reset comes when somebody wants the device and not when a manager starts or a driver leaves, so nothing has to wait for it at either; the base addresses are worked out from the kernel's ranges and not only read; bridges keep their bit; the record of who had what is the supervisor's.
+
+**What it costs in trust.** The manager is the only cell that can write to configuration space. The runtime has two more `unsafe` lines, a register written with four bytes and with two.
+
+**Found by the tests on the way.** Two faults of the design, both after a manager that ends in the middle of a reset: the next one took the function for a missing one, and then for one whose registers were elsewhere. The model of the machine on the host has time, resets that forget, and new managers at any moment, and showed both within seconds.

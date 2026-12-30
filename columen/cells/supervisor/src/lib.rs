@@ -52,7 +52,7 @@ use columen_rt::start::service_number;
 use columen_rt::{again, Error, Gate};
 use columen_scheduler::client::{No as NoTime, Way};
 use columen_scheduler::{Asker, Class, Manifest, LAST_NUMBER};
-use devices::{Above, Description, Devices, Expected};
+use devices::{Above, Description, Devices, Expected, HAD_IT, STOPS_IT};
 use events::{Events, What, Wrong};
 use plan::{bit, Entry, Plan, MOST_ENTRIES, MOST_USES, TO_SCHEDULER};
 
@@ -179,7 +179,7 @@ enum Part {
     Scheduler,
     /// The names it uses, from this one on.
     Uses(usize),
-    /// Its own address space, for whoever manages the devices.
+    /// Its own address space, for whoever has to do with devices.
     Space,
     /// The device box, likewise.
     Box,
@@ -336,6 +336,11 @@ pub struct Row {
     epoch: u64,
     /// The number of its account, as the loader told it.
     account: u64,
+    /// Which device it had, if it had one: it gets no other, and nobody
+    /// else gets that.
+    had: Option<u64>,
+    /// Whether it was ever told which device that is, or that there is none.
+    told: bool,
     reserve: Reserve,
     /// The Reply object that holds its thread.
     held: Option<u32>,
@@ -361,6 +366,8 @@ impl Row {
         number: 0,
         epoch: 0,
         account: 0,
+        had: None,
+        told: false,
         reserve: Reserve::Unsure,
         held: None,
         cut: 0,
@@ -743,7 +750,7 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             }
             Part::Device => {
                 if let plan::Devices::Drives(device) = entry.devices {
-                    if let Some(end) = self.expect(row.number, device)? {
+                    if let Some(end) = self.expect(n, *row, (device, entry.stops))? {
                         return Ok(end);
                     }
                 }
@@ -808,12 +815,15 @@ impl<'a, G: Gate> Supervisor<'a, G> {
                     loader.give(&k, name, (Given::Service, number), give, self.soon())?;
                     Part::Uses(i.saturating_add(1))
                 }
-                _ if entry.devices == plan::Devices::Manages => Part::Space,
+                _ if entry.has_space() => Part::Space,
                 _ => Part::Start,
             },
             Part::Space => {
                 loader.space(&k, name, self.soon())?;
-                Part::Box
+                match entry.devices {
+                    plan::Devices::Manages => Part::Box,
+                    _ => Part::Start,
+                }
             }
             Part::Box => {
                 let what = (name, row.account);
@@ -848,7 +858,12 @@ impl<'a, G: Gate> Supervisor<'a, G> {
 
     /// Say which device is the instance `number`'s. If there is none, how
     /// that ends; nothing if it is said.
-    fn expect(&mut self, number: u64, device: Description) -> Result<Option<Stage>, No> {
+    fn expect(
+        &mut self,
+        n: usize,
+        row: Row,
+        (device, stops): (Description, bool),
+    ) -> Result<Option<Stage>, No> {
         let down = |why| Ok(Some(Stage::Ending(Left::Device, Then::Down(why))));
         let (Some(m), Some(devices)) = (self.plan.manager(), self.own.devices) else {
             return Err(No::Failed);
@@ -862,8 +877,39 @@ impl<'a, G: Gate> Supervisor<'a, G> {
             // It will be there, or whoever stopped it will start it.
             Some(_) => return Err(No::Room),
         }
-        match devices.expect(&self.k, number, device, self.soon()) {
-            Ok(Expected::Done) => Ok(None),
+        // One before it in the plan may lead to the same device, and then
+        // it is that one's, whichever is quicker.
+        let before = self.plan.entries().iter().zip(self.rows.iter()).take(n);
+        let mut before =
+            before.filter(|(_, row)| !row.told && !matches!(row.stage, Stage::Down(_)));
+        if before.any(|(entry, _)| entry.devices.may_be(device)) {
+            return Err(No::Room);
+        }
+        let stops = if stops { STOPS_IT } else { 0 };
+        let had = |place: &u64| Some(*place) == row.had;
+        // Which it is this can't know before it is told, but it had one.
+        let before = if row.had.is_some() { HAD_IT } else { 0 };
+        let answer = devices.expect(&self.k, row.number, (device, before | stops), self.soon());
+        if let (Ok(Expected::Done(_) | Expected::Absent), Some(row)) =
+            (&answer, self.rows.get_mut(n))
+        {
+            row.told = true;
+        }
+        match answer {
+            Ok(Expected::Done(place)) if had(&place) => Ok(None),
+            Ok(Expected::Done(place)) => {
+                // It is only for whoever had it first: a reset does not
+                // take everything from a device that was left there.
+                let theirs = self.rows.iter().any(|row| row.had == Some(place));
+                if theirs || row.had.is_some() {
+                    return down(Why::Absent);
+                }
+                if let Some(row) = self.rows.get_mut(n) {
+                    row.had = Some(place);
+                }
+                Ok(None)
+            }
+            Ok(Expected::Later) => Err(No::Room),
             Ok(Expected::Absent) => down(Why::Absent),
             Err(_) => {
                 self.silent(m);

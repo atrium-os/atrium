@@ -10,21 +10,21 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod program {
     use columen_abi::boot::{Config, Function};
-    use columen_abi::{Access, SlotAddr, FOREVER};
-    use columen_devices::contents::{Contents, CONTENTS, PAGES_BITS};
-    use columen_devices::{is_one_of, pieces, Counts, Found, Manager, Request, Space};
-    use columen_devices::{PAGE_BITS, ROWS};
+    use columen_abi::{Access, Rights, SlotAddr, Transfer, FOREVER};
+    use columen_devices::contents::{Contents, CONTENTS, FRESH, PAGES_BITS};
+    use columen_devices::{pieces, Counts, Found, Manager, Piece, Ranges, Request, Rooms, Space};
+    use columen_devices::{ALL_PIECES, PAGE_BITS, ROWS};
     use columen_log::calls::Severity;
     use columen_log::client::Says;
     use columen_rt::arch::own::{counter, stop, TrapPage};
-    use columen_rt::cap::{Cap, Endpoint, Frame, Kernel, Reply, Untyped};
-    use columen_rt::cell_entry;
-    use columen_rt::ipc::{self, Heard, Message};
+    use columen_rt::cap::{CNode, Cap, Endpoint, Frame, Kernel, Reply, Untyped};
+    use columen_rt::ipc::{self, yield_now, Heard, Message};
     use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
     use columen_rt::rows::Rows;
     use columen_rt::slots::Slots;
     use columen_rt::start::{Mapped, OwnSpace, Service, Serving, Started};
+    use columen_rt::{again, cell_entry};
     use columen_supervisor::calls::{HEARD, READY};
     use columen_supervisor::devices::TO_LOG;
 
@@ -37,12 +37,18 @@ mod program {
         stop()
     }
 
+    /// The slots for the frames of registers, as a power of two: the
+    /// pieces, and what lies between them.
+    const FRAMES_BITS: u8 = 9;
+    const _: () = assert!(ALL_PIECES * 2 <= 1 << FRAMES_BITS);
+
     /// The words that account for its CNode's slots, 1024 at most.
     const WORDS: usize = 16;
 
     static FOUND: Rows<Found, ROWS> = Rows::new();
     static BUSES: Rows<Option<Bus>, ROWS> = Rows::new();
     static FUNCTIONS: Rows<Function, ROWS> = Rows::new();
+    static PIECES: Rows<Piece, ALL_PIECES> = Rows::new();
 
     /// How often in a row its receive may fail before that is its end.
     const TRIES: u32 = 10_000;
@@ -55,19 +61,77 @@ mod program {
         at: Mapped,
     }
 
-    /// Every piece that has a function in it.
-    struct Buses(&'static [Option<Bus>]);
+    /// What the manager reaches of the machine: every piece of
+    /// configuration space that has a function in it, and the box.
+    struct Machine<'a> {
+        buses: &'static [Option<Bus>],
+        own: Own<'a>,
+    }
 
-    impl Space for Buses {
-        fn word(&self, segment: u16, number: u16, at: u16) -> Option<u32> {
-            let read = |bus: &Bus| {
+    impl Machine<'_> {
+        /// Do this in the piece that a function's page is in, with where
+        /// `at` in that page is. Beyond the piece's end there is nothing.
+        fn at<T>(
+            &self,
+            (segment, number, at): (u16, u16, u16),
+            mut does: impl FnMut(&Mapped, usize) -> Option<T>,
+        ) -> Option<T> {
+            let mut buses = self.buses.iter().flatten();
+            buses.find_map(|bus| {
                 let n = number.checked_sub(bus.first)?;
                 let here = usize::from(n).checked_shl(PAGE_BITS.into())?;
-                // Beyond its end there is nothing.
-                bus.at.read32(here.checked_add(at.into())?)
-            };
-            let mut buses = self.0.iter().flatten().filter(|b| b.segment == segment);
-            buses.find_map(read)
+                let is = bus.segment == segment;
+                is.then(|| does(&bus.at, here.checked_add(at.into())?))?
+            })
+        }
+    }
+
+    impl Machine<'_> {
+        /// Wait until every function is back from a reset that the manager
+        /// before this one began, and not for longer than that may take.
+        fn wait(&mut self, functions: &[Function], reply: Cap<Reply>, hz: u64) -> Option<()> {
+            /// How often it looks in a second.
+            const LOOKS: u64 = 100;
+            let every = hz.checked_div(LOOKS)?;
+            let own = &mut self.own;
+            let nobody: Cap<Endpoint> = own.memory.make(&own.k, &mut own.slots, 0).ok()?;
+            for _ in 0..LOOKS {
+                if Manager::are_back(self, functions.iter().copied()) {
+                    break;
+                }
+                let _ = ipc::recv(&self.own.k, nobody, reply, counter().saturating_add(every));
+            }
+            Some(())
+        }
+    }
+
+    impl Space for Machine<'_> {
+        fn word(&self, segment: u16, number: u16, at: u16) -> Option<u32> {
+            self.at((segment, number, at), |bus, at| bus.read32(at))
+        }
+
+        fn write(&mut self, segment: u16, number: u16, at: u16, word: u32) -> Option<()> {
+            self.at((segment, number, at), |bus, at| bus.write32(at, word))
+        }
+
+        fn write_command(&mut self, segment: u16, number: u16, command: u16) -> Option<()> {
+            self.at((segment, number, 4), |bus, at| bus.write16(at, command))
+        }
+    }
+
+    impl Ranges for Machine<'_> {
+        fn make(&mut self, (range, size): (u32, u8), bits: u8) -> Option<u32> {
+            let own = &mut self.own;
+            let from: Cap<Untyped> = Cap::at(own.in_box(range)?);
+            let from = Untypeds::of(from, size);
+            let frame: Cap<Frame> = from.make(&own.k, &mut own.inside, bits).ok()?;
+            Some(frame.slot().index())
+        }
+
+        fn take_back(&mut self, frame: u32) -> Option<()> {
+            let own = &self.own;
+            let revoke = || own.frames.revoke(&own.k, frame);
+            again(TRIES, revoke, || yield_now(&own.k)).ok()
         }
     }
 
@@ -77,9 +141,27 @@ mod program {
         stop()
     }
 
+    /// The functions there are, the pieces with their configuration space,
+    /// and the pages that say what else is in the box.
+    type Opened = (&'static [Function], &'static [Option<Bus>], Mapped);
+
+    /// A word of the box's pages: nought beyond them.
+    fn word(pages: &Mapped, n: usize) -> u64 {
+        let half = |more: usize| {
+            let at = n.checked_mul(8)?.checked_add(more)?;
+            pages.read32(at).map(u64::from)
+        };
+        half(4)
+            .zip(half(0))
+            .map_or(0, |(high, low)| high << 32 | low)
+    }
+
     /// What it makes objects from, and where it maps.
     struct Own<'a> {
         k: Kernel<'a, TrapPage>,
+        /// What the frames of registers are in, and its free slots.
+        frames: Cap<CNode>,
+        inside: Slots<WORDS>,
         memory: Untypeds,
         slots: Slots<WORDS>,
         space: OwnSpace<'a>,
@@ -91,9 +173,9 @@ mod program {
             SlotAddr::within(self.opened.index(), slot)
         }
 
-        fn map(&mut self, frame: Cap<Frame>, bits: u8) -> Option<Mapped> {
+        fn map(&mut self, frame: Cap<Frame>, bits: u8, access: Access) -> Option<Mapped> {
             let (memory, slots) = (&self.memory, &mut self.slots);
-            let mapped = self.space.map(memory, slots, frame, bits, Access::Read);
+            let mapped = self.space.map(memory, slots, frame, bits, access);
             mapped.ok()
         }
 
@@ -115,7 +197,7 @@ mod program {
                         *places.next()? = Some(Bus {
                             segment: config.segment,
                             first: piece.first,
-                            at: self.map(frame, bits)?,
+                            at: self.map(frame, bits, Access::Write)?,
                         });
                     }
                 }
@@ -125,15 +207,10 @@ mod program {
 
         /// Look at what is in the box. Nothing if there is more than can
         /// be looked after, or it can't be reached.
-        fn open(&mut self) -> Option<Manager<'static, Buses>> {
+        fn open(&mut self) -> Option<Opened> {
             let pages = Cap::at(self.in_box(CONTENTS)?);
-            let pages = self.map(pages, PAGES_BITS)?;
-            let word = |n: usize| {
-                let at = n.checked_mul(8)?;
-                let (low, high) = (pages.read32(at)?, pages.read32(at.checked_add(4)?)?);
-                Some(u64::from(high) << 32 | u64::from(low))
-            };
-            let contents = Contents::read(|n| word(n).unwrap_or(0))?;
+            let pages = self.map(pages, PAGES_BITS, Access::Read)?;
+            let contents = Contents::read(|n| word(&pages, n))?;
             let nobody = Function {
                 segment: 0,
                 number: 0,
@@ -148,9 +225,15 @@ mod program {
             let functions = functions.get(..count)?;
             let buses = BUSES.take(None)?;
             self.buses(contents.configs(), functions, buses)?;
-            let there = |of: &_| is_one_of(contents.devices(), of);
-            let all = functions.iter().copied();
-            Manager::over(Buses(buses), all, there, FOUND.take(Found::NONE)?)
+            Some((functions, buses, pages))
+        }
+
+        /// Whether the box was with nobody before: then no function had a
+        /// driver since the machine began.
+        fn is_first(&mut self) -> bool {
+            let fresh = self.in_box(FRESH).map(Cap::at);
+            // They stay mapped: a place is all that they take.
+            fresh.is_some_and(|pages| self.map(pages, PAGES_BITS, Access::Read).is_some())
         }
     }
 
@@ -183,21 +266,41 @@ mod program {
         let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
         let parent: Cap<Endpoint> = Cap::at(record.given(Given::Parent)?.0);
         let serving = Serving::of_record(record, &mut slots)?;
+        // Only in a CNode of its own can it take something back.
+        let frames: Cap<CNode> = memory.make(&k, &mut slots, FRAMES_BITS).ok()?;
         let mut own = Own {
             k,
+            frames,
+            inside: Slots::of_cnode(frames.slot().index(), FRAMES_BITS)?,
             memory,
             slots,
             space: started.own_space()?,
             opened: record.given(Given::DeviceBox)?.0,
         };
-        let manager = own.open();
-        let mut says = Says::new(Service::of_record(record, TO_LOG), None);
-        say(&k, &mut says, manager.as_ref().map(Manager::counts));
-        let mut manager = match manager {
-            Some(manager) => manager,
-            // Every device is one that is not there.
-            None => Manager::none(Buses(&[])),
+        let first = own.is_first();
+        let opened = own.open();
+        let (functions, buses): (&[Function], &[Option<Bus>]) =
+            opened.map_or((&[], &[]), |(functions, buses, _)| (functions, buses));
+        let contents = opened.and_then(|(.., pages)| Contents::read(move |n| word(&pages, n)));
+        let devices = || contents.iter().flat_map(Contents::devices);
+        let mut machine = Machine { buses, own };
+        let rooms = Rooms {
+            functions: FOUND.take(Found::NONE)?,
+            pieces: PIECES.take(Piece::NONE)?,
         };
+        let all = functions.iter().copied();
+        let hz = contents.as_ref().map_or(0, Contents::hz);
+        if !first && hz != 0 {
+            machine.wait(functions, reply, hz)?;
+        }
+        // Without one every device is one that is not there.
+        let mut manager = match Manager::over(machine, (hz, first), all, devices, rooms) {
+            Ok(manager) => manager,
+            Err(machine) => Manager::none(machine),
+        };
+        let mut says = Says::new(Service::of_record(record, TO_LOG), None);
+        let counts = opened.is_some().then(|| manager.counts());
+        say(&k, &mut says, counts);
 
         // Its last call: from here on it has time only from who asks.
         let answer = ipc::call(&k, parent, &Message::empty(READY), FOREVER).ok()?;
@@ -218,16 +321,22 @@ mod program {
                 continue;
             };
             failed = 0;
-            let answer = manager.handle(&Request {
+            let request = Request {
                 badge: m.badge,
                 label: m.label,
                 count: m.words,
                 words: m.first,
-            });
+            };
+            let answer = manager.handle(&request, counter());
+            // To map, to read and to write; not to hand on.
+            let rights = Rights::READ.union(Rights::WRITE);
+            let inside = |slot| SlotAddr::within(frames.slot().index(), slot);
+            let frame = answer.frame.and_then(inside);
+            let frame = frame.map(|slot| [(slot, Transfer::Copy(rights))]);
             let answer = Message {
                 label: answer.label,
                 words: answer.words(),
-                caps: &[],
+                caps: frame.as_ref().map_or(&[], |f| f.as_slice()),
             };
             served = ipc::reply_recv(&k, reply, serving.endpoint, &answer, FOREVER).ok()?;
         }

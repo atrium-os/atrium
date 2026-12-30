@@ -31,7 +31,8 @@ pub const WRITES: u32 = 7;
 pub const DRIVES: u32 = 8;
 /// May ask for a device, and none is its: it asks, and is done.
 pub const LOOKS: u32 = 9;
-/// Its device is not in the machine: it is never started.
+/// Its device is not in the machine, or another entry's: it is never
+/// started.
 pub const LACKS: u32 = 10;
 /// How many there are.
 pub const ROLES: usize = 11;
@@ -42,6 +43,23 @@ pub const DEVICE: Description = Description::Pci {
     device: 0x11e8,
     which: 0,
 };
+/// The places it is at in the machines this is tried on: what says so is
+/// the same device to everybody but the plan.
+pub const PLACES: [Description; 2] = [at(0x20), at(0x28)];
+
+const fn at(number: u16) -> Description {
+    Description::PciAt {
+        vendor: 0x1234,
+        device: 0x11e8,
+        segment: 0,
+        number,
+    }
+}
+
+/// What the driver has the device compute: the product of the numbers up
+/// to this one.
+pub const PRODUCT_OF: u32 = 12;
+
 /// The one that is not there: of nobody's.
 pub const NO_DEVICE: Description = Description::Pci {
     vendor: 0xfffe,

@@ -25,7 +25,7 @@ use columen_supervisor::events::{Event as Happened, What, Wrong};
 use columen_supervisor::manage::{How, RATE};
 use columen_supervisor::trial::{
     ASKS, BREAKS, BROKEN, DEVICE, DRIVES, HOLDS, HOPES, LACKS, LAST_WORDS, LINES, LOOK, LOOKS,
-    LOUD, NEVER, ROLES, WRITES,
+    LOUD, NEVER, PRODUCT_OF, ROLES, WRITES,
 };
 use columen_supervisor::Why;
 use columen_supervisor::FIRST_NUMBER;
@@ -203,11 +203,13 @@ fn checks<G: Gate>(said: &mut Said<'_, G>, seen: &Seen, names: [&str; 6]) {
 }
 
 /// Whether what the driver told is of its device: what it was told that
-/// that is, and what it read itself.
+/// that is, what it read itself, and what the device computed for it.
 fn has_device(told: Told) -> bool {
     let [_, ids, _] = DEVICE.raw();
-    let [_, times, claimed, read, odd, _] = told;
-    times != 0 && (claimed, read, odd) == (ids, ids, 0)
+    let [_, times, claimed, read, odd, value] = told;
+    let product = (1..=u64::from(PRODUCT_OF)).fold(1, u64::saturating_mul);
+    let computed = value & u64::from(u32::MAX) == product;
+    times != 0 && (claimed, read, odd) == (ids, ids, 0) && computed
 }
 
 /// Which entry has this name.
@@ -393,13 +395,17 @@ fn devices<G: Gate>(
         "a-device-that-is-not-there-is-said",
         lacks.is_ok_and(|s| (s.how, s.failures) == (How::Absent, 0)),
     );
+    // Every driver writes a word into its device, and tells what was there
+    // before: to each it is as it was to the first one.
+    let [.., was] = look(&k, witness, DRIVES, until);
     // An instance of the driver later than that number has its device.
     let later = |root: &mut Root<'_, Noted<G>>, than: u64| {
         (0..100u32).any(|_| {
             let _ = root.pause(root.within(100_000_000));
             let told = look(&k, witness, DRIVES, until);
             let [who, ..] = told;
-            who > than && has_device(told)
+            let [.., is] = told;
+            who > than && has_device(told) && is == was
         })
     };
     // The device was given back, or it could not be given to the next.
@@ -426,6 +432,21 @@ fn devices<G: Gate>(
             && next.is_ok_and(|s| (s.how, s.epoch, s.failures) == (How::Runs, 2, 0))
             && driver.is_ok_and(|s| (s.how, s.failures) == (How::Runs, 0)),
     );
+    // To whoever manages after that one the device is nobody's, and still
+    // no other entry has it: the supervisor knows whose it was.
+    let third = driver.map_or(u64::MAX, |s| s.number);
+    let mut good = by.stop(&k, drives, until) == Ok(());
+    good &= by.stop(&k, manages, until) == Ok(()) && by.start(&k, manages, until).is_ok();
+    good &= comes_to(root, (by, manages), |s| s.how == How::Runs).is_some();
+    for name in [b"place-a", b"place-b"] {
+        let other = entry(name);
+        let before = by.state(&k, other, until).map_or(u64::MAX, |s| s.number);
+        good &= by.start(&k, other, until).is_ok();
+        let so = |s: &State| s.how == How::Absent && s.number > before;
+        good &= comes_to(root, (by, other), so).is_some();
+    }
+    good &= by.start(&k, drives, until).is_ok() && later(root, third);
+    said.check("a-device-is-no-other-entrys", good);
     // What the supervisor says that it knows of both, to look at.
     for (n, state) in [(0u64, same), (1, next), (2, driver)] {
         let line = Line::new().text("root device state").hex(n);
@@ -718,7 +739,7 @@ pub(crate) fn run<G: Gate>(
     line.hex(count(before)).hex(count(after)).say(k.gate);
     said.check(
         "all-it-started-is-ended",
-        entries == 14 && down == Ok(()) && after == before && before.is_some(),
+        entries == 16 && down == Ok(()) && after == before && before.is_some(),
     );
     Ok(())
 }

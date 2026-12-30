@@ -75,6 +75,7 @@ const APP: Entry = Entry {
     uses: &[TO_STORE, TO_LOG, witness(cell::ASKS)],
     again: true,
     devices: Devices::None,
+    stops: false,
 };
 
 const fn serves(name: &'static str) -> Option<Serves> {
@@ -171,6 +172,18 @@ const ENTRIES: &[Entry] = &[
         name: "lacks",
         uses: &[TO_DEVICES, witness(cell::LACKS)],
         devices: Devices::Drives(cell::NO_DEVICE),
+        ..APP
+    },
+    Entry {
+        name: "place-a",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::PLACES[0]),
+        ..APP
+    },
+    Entry {
+        name: "place-b",
+        uses: &[TO_DEVICES, witness(cell::LACKS)],
+        devices: Devices::Drives(cell::PLACES[1]),
         ..APP
     },
     Entry {

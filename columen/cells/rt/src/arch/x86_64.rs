@@ -260,6 +260,25 @@ pub(crate) unsafe fn read_register(address: usize) -> u32 {
     unsafe { core::ptr::with_exposed_provenance::<u32>(address).read_volatile() }
 }
 
+/// Write the four bytes at `address`, once and now.
+///
+/// # Safety
+/// `address` is a multiple of four and not nought, and four bytes are
+/// mapped there to be written, of which no reference is made anywhere.
+pub(crate) unsafe fn write_register(address: usize, word: u32) {
+    // SAFETY: by the contract.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(word) }
+}
+
+/// Write the two bytes at `address`, once and now.
+///
+/// # Safety
+/// As [`write_register`], with two bytes.
+pub(crate) unsafe fn write_short_register(address: usize, word: u16) {
+    // SAFETY: by the contract.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u16>(address).write_volatile(word) }
+}
+
 /// The start record at `at`, or nothing if it is none of this
 /// version.
 ///

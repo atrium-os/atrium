@@ -9,11 +9,16 @@ pub use columen_supervisor::devices::MAY_CLAIM;
 
 /// What the driver's device is. Answer: its vendor and the vendor's
 /// number for it, its revision and class, a bit for each of its ranges of
-/// registers, and how many interrupts it can send.
+/// registers, how many interrupts it can send, and where it is
+/// ([`columen_supervisor::devices::place_of`]).
 pub const CLAIM: u16 = 1;
 /// Four bytes of its configuration space. Word: from where, a multiple of
 /// four below 4096. There is no call to write there.
 pub const CONFIG: u16 = 2;
+/// A piece of its registers. Word: which, from nought until there is
+/// none. Answer: which of its ranges it is of, from which byte of that,
+/// how many bytes as a power of two; and a frame, for the driver to map.
+pub const REGISTERS: u16 = 3;
 
 /// The answer: done.
 pub const DONE: u16 = columen_supervisor::devices::DONE;

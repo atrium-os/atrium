@@ -3,7 +3,10 @@
 //! played, and hold every call against what they know.
 use super::*;
 use crate::calls::{BOX_DONE, GIVE_BOX, TAKE_BOX};
-use crate::devices::{ABSENT, DONE as LET, EXPECT, LEAVE, PCI, REFUSED as REFUSES, SUPERVISOR};
+use crate::devices::{
+    ABSENT, DONE as LET, EXPECT, HAD_IT, LATER, LEAVE, PCI, REFUSED as REFUSES, STOPS_IT,
+    SUPERVISOR,
+};
 use crate::events::Wrong as Did;
 
 /// The entries of [`with_devices`]. The drivers come first.
@@ -54,6 +57,12 @@ pub struct Others {
     silent: Cell<bool>,
     /// The device that is not there has come.
     came: Cell<bool>,
+    /// How often it says that a device is not ready yet.
+    later: Cell<u32>,
+    /// Every disk is the one at this place.
+    moved: Cell<Option<u64>>,
+    /// What it was told of each entry the last time: whether it had one.
+    had: RefCell<BTreeMap<u64, u64>>,
     /// How often the box was given.
     given: Cell<u32>,
 }
@@ -71,6 +80,9 @@ impl Others {
             waits: Cell::new(None),
             silent: Cell::new(false),
             came: Cell::new(false),
+            later: Cell::new(0),
+            moved: Cell::new(None),
+            had: RefCell::default(),
             given: Cell::new(0),
         }
     }
@@ -107,6 +119,7 @@ impl Others {
         let info = MessageInfo::from_raw(r.info).unwrap();
         let words = &r.words[..info.words().into()];
         assert_eq!(info.caps(), 0);
+        let mut word = 0;
         let label = if to.object == self.above {
             match (info.label(), words) {
                 (GIVE_BOX, &[cell, account]) => {
@@ -130,14 +143,21 @@ impl Others {
             }
             let mut known = self.known.borrow_mut();
             match (info.label(), words) {
-                (EXPECT, &[number, PCI, ids, which]) => {
+                (EXPECT, &[number, PCI, ids, which, had]) => {
                     let device = Description::Pci {
                         vendor: ids as u16,
                         device: (ids >> 16) as u16,
                         which: which as u32,
                     };
                     let has = known.iter().any(|(n, d)| *n != number && *d == device);
-                    if device == NOT_THERE && !self.came.get() {
+                    let there = u64::from(device == NOT_THERE);
+                    let place = 0x100 + which + 0x800 * there;
+                    word = self.moved.get().unwrap_or(place);
+                    self.had.borrow_mut().insert(number, had);
+                    if self.later.get() != 0 {
+                        self.later.set(self.later.get() - 1);
+                        LATER
+                    } else if device == NOT_THERE && !self.came.get() {
                         ABSENT
                     } else if has {
                         REFUSES
@@ -155,7 +175,7 @@ impl Others {
         } else {
             return false;
         };
-        Small::answer(r, None, label, &[], 0);
+        Small::answer(r, None, label, &[word], 0);
         true
     }
 
@@ -207,7 +227,10 @@ fn with_devices() -> &'static Plan {
         ..*app
     };
     let entries = [
-        driver("disk", THE_DISK),
+        Entry {
+            stops: true,
+            ..driver("disk", THE_DISK)
+        },
         driver("lost", NOT_THERE),
         driver("network", THE_NETWORK),
         Entry {
@@ -320,6 +343,83 @@ fn a_drivers_device_is_taken_back_before_it_ends() {
     b.all_up();
     assert_eq!(b.known().len(), 1);
     assert!(same(&b, NETWORK) && same(&b, MANAGER));
+    b.down();
+}
+
+#[test]
+fn a_driver_waits_for_a_device_that_is_not_at_rest() {
+    let mut b = bench(77);
+    b.world.others.later.set(7);
+    let from = b.now();
+    b.all_up();
+    assert_eq!(b.world.others.later.get(), 0);
+    b.drives();
+    assert!(b.now() - from < 1000 * MILLI);
+    assert_eq!(b.supervisor.rows[DISK].failures, Failures::NONE);
+    b.down();
+}
+
+#[test]
+fn a_device_is_whose_it_was_first() {
+    let mut b = bench(78);
+    b.all_up();
+    let had = |b: &Bench, n| b.world.others.had.borrow()[&b.cell(n).unwrap().number];
+    assert_eq!((had(&b, DISK), had(&b, NETWORK)), (STOPS_IT, 0));
+    // Also after another manager: this one outlives them.
+    b.fault(MANAGER, None);
+    b.all_up();
+    b.drives();
+    let stops = b.supervisor.plan.entries()[DISK].stops;
+    assert!(stops && !b.supervisor.plan.entries()[NETWORK].stops);
+    assert_eq!(
+        (had(&b, DISK), had(&b, NETWORK)),
+        (HAD_IT | STOPS_IT, HAD_IT)
+    );
+    // What was the second is gone, so that its description leads to the
+    // first one, or to one that nobody had.
+    for place in [0x100, 0x777] {
+        b.world.others.moved.set(Some(place));
+        b.fault(NETWORK, None);
+        b.settle();
+        for _ in 0..50 {
+            b.step();
+        }
+        assert_eq!(b.stage(NETWORK), Stage::Down(Why::Absent));
+        assert_eq!(b.known().len(), 1, "it is left with the device");
+        b.world.others.moved.set(None);
+        b.managed(START, NETWORK).unwrap();
+        b.all_up();
+        b.drives();
+    }
+    b.down();
+}
+
+#[test]
+fn of_two_that_lead_to_one_device_the_first_in_the_plan_has_it() {
+    for later in [0, 1, 2, 7] {
+        let mut b = bench(83);
+        // Both are one, which is not at rest for a while.
+        b.world.others.moved.set(Some(0x100));
+        b.world.others.later.set(later);
+        b.all_up();
+        assert_eq!(b.world.others.later.get(), 0);
+        assert_eq!(b.stage(DISK), Stage::Ready);
+        assert_eq!(b.stage(NETWORK), Stage::Down(Why::Absent));
+        b.down();
+    }
+    // Whoever is stopped before it has its answer is waited for no longer.
+    let mut b = bench(84);
+    b.world.others.moved.set(Some(0x100));
+    b.world.others.later.set(u32::MAX);
+    b.settle();
+    b.all_ready();
+    b.settle();
+    assert_ne!(b.stage(NETWORK), Stage::Ready);
+    b.managed(STOP, DISK).unwrap();
+    b.world.others.later.set(0);
+    b.all_up();
+    assert_eq!(b.stage(DISK), Stage::Down(Why::Stopped));
+    assert_eq!(b.stage(NETWORK), Stage::Ready);
     b.down();
 }
 

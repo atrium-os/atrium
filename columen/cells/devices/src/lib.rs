@@ -14,16 +14,22 @@
 pub mod calls;
 pub mod client;
 pub mod contents;
+pub mod cut;
 pub mod pci;
 #[cfg(test)]
 mod tests;
+pub mod writes;
 
-use calls::{CLAIM, CONFIG, DONE, MAY_CLAIM, REFUSED};
+use calls::{CLAIM, CONFIG, DONE, MAY_CLAIM, REFUSED, REGISTERS};
 use columen_abi::boot::{Config, Device, Function, Identity};
 use columen_rt::badge::{InstanceBadge, ENTRY_BITS};
-use columen_supervisor::devices::{ABSENT, EXPECT, LEAVE, PCI, SUPERVISOR};
+use columen_supervisor::devices::{
+    place_of, ABSENT, EXPECT, HAD_IT, LATER, LEAVE, PCI, PCI_AT, STOPS_IT, SUPERVISOR,
+};
 use contents::MOST_FUNCTIONS;
+use cut::{cuts, Cut};
 use pci::Bad;
+use writes::{wanted, At, Bases};
 
 /// The most entries of the supervisor's plan.
 pub const ENTRIES: usize = 1 << ENTRY_BITS;
@@ -33,29 +39,116 @@ pub trait Space {
     /// The four bytes at `at`, a multiple of four below [`pci::SPACE`], of
     /// a function: nothing if it has none that can be read.
     fn word(&self, segment: u16, number: u16, at: u16) -> Option<u32>;
+    /// Write four bytes there. Only [`writes`] calls this.
+    fn write(&mut self, segment: u16, number: u16, at: u16, word: u32) -> Option<()>;
+    /// Write the two bytes of the command. Only [`writes`] calls this.
+    fn write_command(&mut self, segment: u16, number: u16, command: u16) -> Option<()>;
+}
+
+/// The ranges of registers, of which the manager makes frames.
+pub trait Ranges {
+    /// Make the next frame of `2^bits` bytes out of the range that is in
+    /// this slot of the box and so large, as a power of two, and say where
+    /// it is. It stays for good.
+    fn make(&mut self, range: (u32, u8), bits: u8) -> Option<u32>;
+    /// Take back every copy of this frame, and whatever maps it. Nothing
+    /// if some may be left.
+    fn take_back(&mut self, frame: u32) -> Option<()>;
+}
+
+/// The most pieces of registers a function can have.
+pub const MOST_PIECES: usize = 32;
+/// And all functions that drivers are given.
+pub const ALL_PIECES: usize = 256;
+
+/// How long a function has after its reset before anything is asked of
+/// it, and how long to be back, in thousandths of a second.
+pub const RESET_MILLIS: u64 = 100;
+/// See [`RESET_MILLIS`].
+pub const BACK_MILLIS: u64 = 1000;
+
+/// How far a function is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    /// Whatever the one before did with it may go on.
+    Used,
+    /// It is being reset for this entry: nothing is asked of it before the
+    /// first time, and at the second it is given up.
+    Resets(usize, u64, u64),
+    /// It is as it was when the machine began, and off.
+    Quiet,
+}
+
+/// A range of a function's registers: where, how large as a power of two,
+/// and the slot in the box it is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Range {
+    base: u64,
+    bits: u8,
+    slot: u32,
+}
+
+/// A piece of a function's registers, which can be handed on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Piece {
+    range: u8,
+    cut: Cut,
+    frame: u32,
+}
+
+impl Piece {
+    /// Room for one.
+    pub const NONE: Piece = Piece {
+        range: 0,
+        cut: Cut {
+            from: 0,
+            bits: 0,
+            free: false,
+        },
+        frame: 0,
+    };
 }
 
 /// A function of the machine's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Found {
-    segment: u16,
-    number: u16,
+    at: At,
     group: u16,
     /// What it says it is, or why nobody can have it.
     says: Result<pci::Function, Bad>,
-    /// A bit for each of its ranges of registers that can be given.
-    ranges: u8,
+    /// Its base addresses, as they are to be.
+    bases: Bases,
+    /// Its ranges of registers that can be given.
+    ranges: [Option<Range>; 6],
+    /// Its pieces among all, once they were made: from which, and how
+    /// many.
+    pieces: Option<(usize, usize)>,
+    state: State,
+    /// Whether it had a driver since the machine began, as far as is
+    /// known.
+    used: bool,
 }
 
 impl Found {
     /// Room for one.
     pub const NONE: Found = Found {
-        segment: 0,
-        number: 0,
+        at: At {
+            segment: 0,
+            number: 0,
+        },
         group: 0,
         says: Err(Bad::Nobody),
-        ranges: 0,
+        bases: [0; 6],
+        ranges: [None; 6],
+        pieces: None,
+        state: State::Used,
+        used: true,
     };
+
+    /// As the supervisor is told it.
+    fn place(&self) -> u64 {
+        place_of(self.at.segment, self.at.number)
+    }
 }
 
 /// An instance that is to have a device.
@@ -85,16 +178,19 @@ pub struct Request {
 pub struct Answer {
     /// Its label.
     pub label: u16,
-    words: [u64; 4],
+    words: [u64; 5],
     count: usize,
+    /// The slot of the frame that goes with it, as a copy.
+    pub frame: Option<u32>,
 }
 
 impl Answer {
     const fn of(label: u16) -> Answer {
         Answer {
             label,
-            words: [0; 4],
+            words: [0; 5],
             count: 0,
+            frame: None,
         }
     }
 
@@ -116,64 +212,143 @@ pub struct Counts {
     pub given: u64,
 }
 
+/// Where a manager keeps its rows.
+#[derive(Debug)]
+pub struct Rooms<'a> {
+    /// Room for [`MOST_FUNCTIONS`].
+    pub functions: &'a mut [Found],
+    /// Room for [`ALL_PIECES`].
+    pub pieces: &'a mut [Piece],
+}
+
 /// The device manager.
-pub struct Manager<'a, S: Space> {
-    space: S,
-    found: &'a [Found],
+pub struct Manager<'a, M> {
+    machine: M,
+    /// How many ticks of its clock a second has.
+    hz: u64,
+    found: &'a mut [Found],
+    pieces: &'a mut [Piece],
+    /// How many of the pieces there are.
+    made: usize,
     holds: [Option<Holds>; ENTRIES],
 }
 
-impl<'a, S: Space> Manager<'a, S> {
-    /// Look at every function that the kernel names. `rows` has room for
-    /// [`MOST_FUNCTIONS`]; of what is beyond nothing would be known, so
-    /// then there is no manager. Neither is there if two functions are the
-    /// same.
-    pub fn over(
-        space: S,
+impl<'a, M: Space + Ranges> Manager<'a, M> {
+    /// Whether every function that can be handed out says something. After
+    /// a manager that ended in the middle of a reset one may be away for a
+    /// moment still, and could not be made out: a new one waits for this
+    /// before it looks, but not beyond [`BACK_MILLIS`].
+    pub fn are_back(machine: &M, functions: impl Iterator<Item = Function>) -> bool {
+        let mut all = functions.filter(|f| f.group.is_some());
+        all.all(|f| {
+            let at = At {
+                segment: f.segment,
+                number: f.number,
+            };
+            at.is_back(machine)
+        })
+    }
+
+    /// Look at every function that the kernel names, and stop those that
+    /// reach memory by themselves.
+    ///
+    /// `first`: no manager was there before this one since the machine
+    /// began.
+    ///
+    /// # Errors
+    /// The machine, if there is no room for all of it, since nothing would
+    /// be known of the rest; or if two functions are the same.
+    pub fn over<D: Iterator<Item = Device>>(
+        mut machine: M,
+        (hz, first): (u64, bool),
         functions: impl Iterator<Item = Function>,
-        ranges: impl Fn(&Identity) -> bool,
-        rows: &'a mut [Found],
-    ) -> Option<Self> {
+        devices: impl Fn() -> D,
+        rooms: Rooms<'a>,
+    ) -> Result<Self, M> {
+        let Rooms {
+            functions: rows,
+            pieces,
+        } = rooms;
+        let count = Self::look(&mut machine, first, functions, devices, rows);
+        let Some(rows) = count.and_then(|count| rows.get_mut(..count)) else {
+            return Err(machine);
+        };
+        // Which of several is by where they are.
+        rows.sort_unstable_by_key(Found::place);
+        Ok(Manager {
+            machine,
+            hz,
+            found: rows,
+            pieces,
+            made: 0,
+            holds: [None; ENTRIES],
+        })
+    }
+
+    /// Fill the rows, and say how many there are.
+    fn look<D: Iterator<Item = Device>>(
+        machine: &mut M,
+        first: bool,
+        functions: impl Iterator<Item = Function>,
+        devices: impl Fn() -> D,
+        rows: &mut [Found],
+    ) -> Option<usize> {
         let mut count = 0usize;
         for function in functions {
             // One in no group is the kernel's own.
             let Some(group) = function.group else {
                 continue;
             };
-            let Function {
-                segment, number, ..
-            } = function;
-            let seen = rows.get(..count)?;
-            if seen
-                .iter()
-                .any(|f| (f.segment, f.number) == (segment, number))
-            {
+            let at = At {
+                segment: function.segment,
+                number: function.number,
+            };
+            if rows.get(..count)?.iter().any(|f| f.at == at) {
                 return None;
             }
+            let mut bases = at.bases(machine);
+            let ranges = ranges(at, devices());
+            let mut says = pci::read(|n| at.word(machine, n));
+            if let Ok(function) = says {
+                says = fits(&function, &ranges).map(|()| function);
+            }
+            if says.is_ok_and(|says| !says.bridge) {
+                let place = |n: u8| {
+                    let range = ranges.get(usize::from(n)).copied().flatten();
+                    range.map(|range| range.base)
+                };
+                match wanted(&bases, place) {
+                    // Nobody reset it before there was a manager.
+                    Some(all) if all == bases || !first => bases = all,
+                    _ => says = Err(Bad::Bases),
+                }
+            }
+            if let Err(bad) = at.no_master(machine) {
+                says = Err(bad);
+            }
             *rows.get_mut(count)? = Found {
-                segment,
-                number,
+                at,
                 group,
-                says: look(&space, segment, number),
-                ranges: bits(segment, number, &ranges)?,
+                says,
+                bases,
+                ranges,
+                pieces: None,
+                state: State::Used,
+                used: !first,
             };
             count = count.saturating_add(1);
         }
-        let rows = rows.get_mut(..count)?;
-        // Which of several is by where they are.
-        rows.sort_unstable_by_key(|f| (f.segment, f.number));
-        Some(Manager {
-            space,
-            found: rows,
-            holds: [None; ENTRIES],
-        })
+        Some(count)
     }
 
     /// One with no devices.
-    pub const fn none(space: S) -> Self {
+    pub fn none(machine: M) -> Self {
         Manager {
-            space,
-            found: &[],
+            machine,
+            hz: 0,
+            found: &mut [],
+            pieces: &mut [],
+            made: 0,
             holds: [None; ENTRIES],
         }
     }
@@ -197,18 +372,18 @@ impl<'a, S: Space> Manager<'a, S> {
         one.says.is_ok_and(|says| !says.bridge) && group.all(|f| f.says.is_ok())
     }
 
-    /// Do what is asked.
-    pub fn handle(&mut self, request: &Request) -> Answer {
+    /// Do what is asked, at `now` by its clock.
+    pub fn handle(&mut self, request: &Request, now: u64) -> Answer {
         let count = usize::from(request.count);
         let words = request.words.get(..count).unwrap_or(&[]);
         if request.badge == SUPERVISOR {
-            return Answer::of(match (request.label, words) {
-                // Of another kind of device this knows none.
-                (EXPECT, [_, kind, ..]) if *kind != PCI => ABSENT,
-                (EXPECT, [number, _, ids, which]) => self.expect(*number, *ids, *which),
-                (LEAVE, [number]) => self.leave(*number),
-                _ => REFUSED,
-            });
+            return match (request.label, words) {
+                (EXPECT, [number, kind, one, two, had]) => {
+                    self.expect(*number, (*kind, *one, *two), *had, now)
+                }
+                (LEAVE, [number]) => Answer::of(self.leave(*number)),
+                _ => Answer::of(REFUSED),
+            };
         }
         let badge = InstanceBadge::from_raw(request.badge);
         let held = self.holds.get(badge.entry()).copied().flatten();
@@ -218,61 +393,259 @@ impl<'a, S: Space> Manager<'a, S> {
         };
         let done = match (request.label, words) {
             (CLAIM, []) => it.says.ok().map(|says| {
-                let ranges = u64::from(it.ranges);
+                let ranges = bits(&it.ranges);
                 let interrupts = u64::from(says.interrupts.count());
-                ([says.ids.into(), says.class.into(), ranges, interrupts], 4)
+                let (ids, class) = (says.ids.into(), says.class.into());
+                ([ids, class, ranges, interrupts, it.place()], 5)
             }),
-            (CONFIG, [at]) => self.config(it, *at).map(|word| ([word.into(), 0, 0, 0], 1)),
+            (CONFIG, [at]) => self
+                .config(it, *at)
+                .map(|word| ([word.into(), 0, 0, 0, 0], 1)),
+            (REGISTERS, [n]) => return self.registers(it, *n),
             _ => None,
         };
         done.map_or(Answer::of(REFUSED), |(words, count)| Answer {
             label: DONE,
             words,
             count,
+            frame: None,
         })
     }
 
     fn config(&self, it: &Found, at: u64) -> Option<u32> {
         let at = u16::try_from(at).ok()?;
         let fits = at < pci::SPACE && at & 3 == 0;
-        fits.then(|| self.space.word(it.segment, it.number, at))?
+        fits.then(|| self.machine.word(it.at.segment, it.at.number, at))?
+    }
+
+    /// The `n`th piece of its registers.
+    fn registers(&self, it: &Found, n: u64) -> Answer {
+        let of = |(from, count): (usize, usize)| {
+            let n = usize::try_from(n).ok().filter(|n| *n < count)?;
+            self.pieces.get(from.checked_add(n)?)
+        };
+        let Some(piece) = it.pieces.and_then(of) else {
+            return Answer::of(REFUSED);
+        };
+        let Cut { from, bits, .. } = piece.cut;
+        Answer {
+            label: DONE,
+            words: [piece.range.into(), from, bits.into(), 0, 0],
+            count: 3,
+            frame: Some(piece.frame),
+        }
+    }
+
+    /// The function that is described so, if there is one that somebody
+    /// can have.
+    fn described(&self, (kind, one, two): (u64, u64, u64)) -> Option<usize> {
+        let is = |f: &Found, ids: u64| f.says.is_ok_and(|says| u64::from(says.ids) == ids);
+        let mut all = self.found.iter().enumerate();
+        let (n, found) = match kind {
+            PCI => {
+                let nth = usize::try_from(two).ok()?;
+                all.filter(|(_, f)| is(f, one)).nth(nth)?
+            }
+            // Whatever says that it is that, there and nowhere else.
+            PCI_AT => all.find(|(_, f)| f.place() == two && is(f, one))?,
+            // Of another kind of device this knows none.
+            _ => return None,
+        };
+        self.can_be_given(found).then_some(n)
     }
 
     /// The instance `number` is to have the device that is described.
-    fn expect(&mut self, number: u64, ids: u64, which: u64) -> u16 {
+    /// `had`: [`HAD_IT`] and [`STOPS_IT`].
+    fn expect(&mut self, number: u64, which: (u64, u64, u64), had: u64, now: u64) -> Answer {
         let Some(badge) = InstanceBadge::new(number, 0).filter(|_| number >> ENTRY_BITS != 0)
         else {
-            return REFUSED;
+            return Answer::of(REFUSED);
         };
-        let same = |f: &&(usize, &Found)| f.1.says.is_ok_and(|says| u64::from(says.ids) == ids);
-        let all = self.found.iter().enumerate();
-        let nth = usize::try_from(which).unwrap_or(usize::MAX);
-        let one = all.filter(|f| same(&f)).nth(nth);
-        let Some((function, found)) = one.filter(|(_, f)| self.can_be_given(f)) else {
-            return ABSENT;
+        let Some(function) = self.described(which) else {
+            return Answer::of(ABSENT);
+        };
+        let Some(found) = self.found.get(function).copied() else {
+            return Answer::of(ABSENT);
+        };
+        let done = Answer {
+            label: DONE,
+            words: [found.place(), 0, 0, 0, 0],
+            count: 1,
+            frame: None,
         };
         let wanted = Holds { number, function };
         // The answer to the same before this may have been lost.
         if self.holds.contains(&Some(wanted)) {
-            return DONE;
+            return done;
+        }
+        // The one before it was never said to be gone.
+        if !matches!(self.holds.get(badge.entry()), Some(None)) {
+            return Answer::of(REFUSED);
         }
         let group = |h: &Holds| self.found.get(h.function).map(|f| f.group);
         let taken = |h: &Holds| group(h) == Some(found.group);
         if self.holds.iter().flatten().any(taken) {
-            return REFUSED;
+            // The plan can't see that two entries mean one group.
+            return Answer::of(ABSENT);
         }
-        match self.holds.get_mut(badge.entry()) {
-            Some(place) if place.is_none() => *place = Some(wanted),
-            // The one before it was never said to be gone.
-            _ => return REFUSED,
+        // Nor is it another's while it is being reset for somebody.
+        let waits = |f: &Found| match f.state {
+            State::Resets(entry, _, until) => entry != badge.entry() && now < until,
+            _ => false,
+        };
+        let mut group = self.found.iter().filter(|f| f.group == found.group);
+        if group.any(waits) {
+            return Answer::of(ABSENT);
         }
-        DONE
+        // What one without a reset still does nobody can say but a driver
+        // that stops it, and it is only that one's.
+        let no_reset = found.says.is_ok_and(|says| says.reset.is_none());
+        if no_reset && found.used && had != HAD_IT | STOPS_IT {
+            return Answer::of(ABSENT);
+        }
+        match self.quiet(function, badge.entry(), now) {
+            Ok(true) => {}
+            Ok(false) => return Answer::of(LATER),
+            Err(bad) => {
+                self.is_bad(function, bad);
+                return Answer::of(ABSENT);
+            }
+        }
+        if let (Some(place), Some(found)) = (
+            self.holds.get_mut(badge.entry()),
+            self.found.get_mut(function),
+        ) {
+            *place = Some(wanted);
+            (found.used, found.state) = (true, State::Used);
+        }
+        done
     }
 
-    /// Nothing is left to the instance `number`.
+    /// Nobody can have it from now on, nor another of its group.
+    fn is_bad(&mut self, function: usize, bad: Bad) {
+        if let Some(found) = self.found.get_mut(function) {
+            // It is off, if it can be told anything at all.
+            let _ = found.at.off(&mut self.machine);
+            found.says = Err(bad);
+        }
+    }
+
+    /// Bring this function to rest, and then let it answer at its
+    /// registers. Not yet if that takes longer.
+    fn quiet(&mut self, function: usize, entry: usize, now: u64) -> Result<bool, Bad> {
+        let found = self.found.get(function).copied().ok_or(Bad::Nobody)?;
+        let (at, says) = (found.at, found.says?);
+        let after = |millis: u64| {
+            let ticks = u128::from(self.hz).saturating_mul(millis.into());
+            let ticks = u64::try_from(ticks.div_ceil(1000)).unwrap_or(u64::MAX);
+            now.saturating_add(ticks)
+        };
+        let next = match (found.state, says.reset) {
+            (State::Used, Some(reset)) => {
+                if !at.is(&self.machine, &says) {
+                    return Err(Bad::Changed);
+                }
+                at.off(&mut self.machine)?;
+                at.reset(&mut self.machine, reset)?;
+                State::Resets(entry, after(RESET_MILLIS), after(BACK_MILLIS))
+            }
+            (State::Used, None) => {
+                if !at.is(&self.machine, &says) {
+                    return Err(Bad::Changed);
+                }
+                at.off(&mut self.machine)?;
+                at.place(&mut self.machine, &found.bases)?;
+                State::Quiet
+            }
+            (State::Resets(_, from, _), _) if now < from => return Ok(false),
+            (State::Resets(_, _, until), _) if !at.is_back(&self.machine) => {
+                return if now < until {
+                    Ok(false)
+                } else {
+                    Err(Bad::Slow)
+                };
+            }
+            (State::Resets(..), _) => {
+                at.off(&mut self.machine)?;
+                at.place(&mut self.machine, &found.bases)?;
+                if !at.is(&self.machine, &says) {
+                    return Err(Bad::Changed);
+                }
+                State::Quiet
+            }
+            (State::Quiet, _) => State::Quiet,
+        };
+        if let Some(found) = self.found.get_mut(function) {
+            found.state = next;
+        }
+        if next != State::Quiet {
+            return Ok(false);
+        }
+        self.cut(function)?;
+        at.answers(&mut self.machine)?;
+        Ok(true)
+    }
+
+    /// Make the pieces of its registers, the first time.
+    fn cut(&mut self, function: usize) -> Result<(), Bad> {
+        let found = self.found.get(function).copied().ok_or(Bad::Nobody)?;
+        if found.pieces.is_some() {
+            return Ok(());
+        }
+        let interrupts = found.says?.interrupts;
+        let from = self.made;
+        let mut count = 0usize;
+        for (n, range) in (0u8..).zip(found.ranges) {
+            let Some(range) = range else { continue };
+            for cut in cuts(interrupts, n, range.bits) {
+                // Those between are made too: they come one after the
+                // other.
+                let frame = self.machine.make((range.slot, range.bits), cut.bits);
+                let frame = frame.ok_or(Bad::Pieces)?;
+                if !cut.free {
+                    continue;
+                }
+                count = count.saturating_add(1);
+                if count > MOST_PIECES {
+                    return Err(Bad::Pieces);
+                }
+                let place = self.pieces.get_mut(self.made).ok_or(Bad::Pieces)?;
+                *place = Piece {
+                    range: n,
+                    cut,
+                    frame,
+                };
+                self.made = self.made.saturating_add(1);
+            }
+        }
+        if let Some(found) = self.found.get_mut(function) {
+            found.pieces = Some((from, count));
+        }
+        Ok(())
+    }
+
+    /// Nothing is left to the instance `number`: refused if that can't be
+    /// brought about.
     fn leave(&mut self, number: u64) -> u16 {
-        for place in &mut self.holds {
-            if place.is_some_and(|h| h.number == number) {
+        for n in 0..ENTRIES {
+            let held = self.holds.get(n).copied().flatten();
+            let Some(held) = held.filter(|h| h.number == number) else {
+                continue;
+            };
+            let Some(found) = self.found.get(held.function).copied() else {
+                return REFUSED;
+            };
+            // What guards everybody is the frames, not that it is off.
+            if let Err(bad) = found.at.off(&mut self.machine) {
+                self.is_bad(held.function, bad);
+            }
+            let (from, count) = found.pieces.unwrap_or((0, 0));
+            for piece in self.pieces.iter().skip(from).take(count) {
+                if self.machine.take_back(piece.frame).is_none() {
+                    return REFUSED;
+                }
+            }
+            if let Some(place) = self.holds.get_mut(n) {
                 *place = None;
             }
         }
@@ -280,38 +653,58 @@ impl<'a, S: Space> Manager<'a, S> {
     }
 }
 
-fn look(space: &impl Space, segment: u16, number: u16) -> Result<pci::Function, Bad> {
-    // One without a space says nothing at all, which reads as nobody.
-    pci::read(|at| space.word(segment, number, at).unwrap_or(u32::MAX))
-}
-
-/// A bit for each range of registers of this function's that is there.
-fn bits(segment: u16, number: u16, there: impl Fn(&Identity) -> bool) -> Option<u8> {
-    let [bus, low] = number.to_be_bytes();
-    let mut bits = 0u8;
-    for bar in 0..6u8 {
-        let of = Identity::Pci {
+/// The ranges of registers of this function, by which base address.
+fn ranges(at: At, devices: impl Iterator<Item = Device>) -> [Option<Range>; 6] {
+    let [on, low] = at.number.to_be_bytes();
+    let mut ranges = [None; 6];
+    for d in devices {
+        let Identity::Pci {
             segment,
             bus,
-            device: low >> 3,
-            function: low & 7,
+            device,
+            function,
             bar,
+        } = d.of
+        else {
+            continue;
         };
-        if there(&of) {
-            bits |= 1u8.checked_shl(bar.into())?;
+        if (segment, bus, device, function) == (at.segment, on, low >> 3, low & 7) {
+            if let Some(range) = ranges.get_mut(usize::from(bar)) {
+                *range = Some(Range {
+                    base: d.base,
+                    bits: d.bits,
+                    slot: d.slot,
+                });
+            }
         }
     }
-    Some(bits)
+    ranges
 }
 
-/// Whether one of these ranges is that.
-pub fn is_one_of(mut devices: impl Iterator<Item = Device>, of: &Identity) -> bool {
-    devices.any(|d| d.of == *of)
+/// Whether what the function needs for its interrupts is among its
+/// registers.
+fn fits(says: &pci::Function, ranges: &[Option<Range>; 6]) -> Result<(), Bad> {
+    let size = |n: u8| {
+        let range = ranges.get(usize::from(n)).copied().flatten()?;
+        1u64.checked_shl(range.bits.into())
+    };
+    let is = says.interrupts.lies_in(size);
+    is.then_some(()).ok_or(Bad::Interrupts)
+}
+
+/// A bit for each range of registers that is there.
+fn bits(ranges: &[Option<Range>; 6]) -> u64 {
+    let there =
+        |(n, range): (u32, &Option<Range>)| range.and_then(|_| 1u64.checked_shl(n)).unwrap_or(0);
+    (0u32..)
+        .zip(ranges)
+        .map(there)
+        .fold(0, |all, bit| all | bit)
 }
 
 /// A frame of configuration space: so many functions in a row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Piece {
+pub struct Bus {
     /// The first of them.
     pub first: u16,
     /// Whether any of them is there.
@@ -330,7 +723,7 @@ const BUS_BITS: u8 = 8;
 pub fn pieces<'f>(
     config: &Config,
     functions: &'f [Function],
-) -> (u8, impl Iterator<Item = Piece> + 'f) {
+) -> (u8, impl Iterator<Item = Bus> + 'f) {
     let bits = config
         .bits
         .clamp(PAGE_BITS, BUS_BITS.saturating_add(PAGE_BITS));
@@ -344,7 +737,7 @@ pub fn pieces<'f>(
             let n = u32::from(f.number).checked_sub(first);
             f.segment == segment && n.is_some_and(|n| n < each)
         };
-        Piece {
+        Bus {
             // A range ends within the segment's functions.
             first: u16::try_from(first).unwrap_or(u16::MAX),
             used: functions.iter().any(inside),

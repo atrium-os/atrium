@@ -51,6 +51,7 @@ const SERVER: Entry = Entry {
     uses: &[],
     again: true,
     devices: Devices::None,
+    stops: false,
 };
 const APP: Entry = Entry {
     name: "app",
@@ -425,6 +426,19 @@ fn a_device_has_one_driver_and_one_that_manages() {
         let all = vec![manager, NAMES, without];
         assert_eq!(wrong(all), Some(Wrong::Devices(2)));
     }
+    // Two that may lead to one device wait for each other in the plan's
+    // order: not if the first can't do without the second.
+    let served = Entry {
+        serves: serves("others"),
+        memory: true,
+        ..second
+    };
+    let asks = Entry {
+        uses: BOTH,
+        ..driver
+    };
+    assert_eq!(wrong(vec![served, asks, manager]), None);
+    assert_eq!(wrong(vec![asks, served, manager]), Some(Wrong::Circle(0)));
     // One that manages for nobody, or whose space is another's to map in.
     for manager in [
         Entry {
@@ -445,3 +459,15 @@ const NAMES_ALONE: &[Uses] = &[Uses {
     number: 1,
     rights: 0,
 }];
+const BOTH: &[Uses] = &[
+    Uses {
+        name: "files",
+        number: 1,
+        rights: 0,
+    },
+    Uses {
+        name: "others",
+        number: 2,
+        rights: 0,
+    },
+];

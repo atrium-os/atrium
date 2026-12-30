@@ -9,8 +9,8 @@ fn main() {}
 
 #[cfg(target_os = "none")]
 mod program {
-    use columen_abi::{Error as Status, FOREVER};
-    use columen_devices::client::{Devices, No as NoDevice};
+    use columen_abi::{Access, Error as Status, FOREVER};
+    use columen_devices::client::{Devices, No as NoDevice, Piece};
     use columen_log::calls::{Severity, MOST_TEXT};
     use columen_log::client::{No, Reads, Says};
     use columen_rt::arch::own::{counter, stop};
@@ -20,7 +20,7 @@ mod program {
     use columen_rt::memory::Untypeds;
     use columen_rt::record::Given;
     use columen_rt::slots::Slots;
-    use columen_rt::start::{Service, Serving, Started};
+    use columen_rt::start::{OwnSpace, Service, Serving, Started};
     use columen_rt::{Error, Gate};
     use columen_scheduler::client::Way;
     use columen_scheduler::Class;
@@ -206,13 +206,23 @@ mod program {
             }
             DRIVES => {
                 let devices = Devices(to(TO_DEVICES)?);
-                let device = devices.claim(&k, counter());
+                let device = devices.claim(&k, counter()).ok()?;
                 let first = devices.config(&k, 0, counter());
                 let beyond = devices.config(&k, 0x1000, counter());
-                let odd = u64::from(beyond != Err(NoDevice::Refused));
-                tell([device.ok()?.ids, first.ok()?.into(), odd, epoch])?;
-                // It has its device until it is ended.
                 let memory: Untypeds = Untypeds::of_record(record, Given::Memory)?;
+                let space = started.own_space()?;
+                let into = slots.take()?.1;
+                let piece = devices.registers(&k, 0, into, counter()).ok()?;
+                let (value, bad) = computes(space, &memory, &mut slots, piece)?;
+                // It has one piece of registers and no more.
+                let into = slots.take()?.1;
+                let more = devices.registers(&k, 1, into, counter()).err();
+                let all = [beyond.err(), more].map(|e| e == Some(NoDevice::Refused));
+                // Else the two entries that name it by its place try nothing.
+                let known = PLACES.iter().any(|p| p.raw()[2] == device.place);
+                let odd = u64::from(all != [true; 2] || bad || !known);
+                tell([device.ids, first.ok()?.into(), odd, value])?;
+                // It has its device until it is ended.
                 let reply: Cap<Reply> = memory.make(&k, &mut slots, 0).ok()?;
                 let nobody: Cap<Endpoint> = memory.make(&k, &mut slots, 0).ok()?;
                 loop {
@@ -233,6 +243,40 @@ mod program {
             _ => {}
         }
         None
+    }
+
+    /// Have the device for lessons compute something. The answer: what it
+    /// computed, and above bit 32 what was in its first register that can
+    /// be written, before this wrote there; and whether something was
+    /// wrong.
+    fn computes(
+        mut space: OwnSpace<'_>,
+        memory: &Untypeds,
+        slots: &mut Slots<1>,
+        piece: Piece,
+    ) -> Option<(u64, bool)> {
+        /// It gives back every bit of what is written there turned round.
+        const LIVES: usize = 4;
+        /// Computes the product of the numbers up to the one written.
+        const PRODUCT: usize = 8;
+        /// The lowest bit is set while it computes.
+        const STATUS: usize = 0x20;
+        const WORD: u32 = 0x5a5a_1234;
+        let mapped = space.map(memory, slots, piece.frame, piece.bits, Access::Write);
+        let registers = mapped.ok()?;
+        let before = registers.read32(LIVES)?;
+        registers.write32(LIVES, WORD)?;
+        let lives = registers.read32(LIVES)? == !WORD && before != !WORD;
+        registers.write32(PRODUCT, PRODUCT_OF)?;
+        for _ in 0..10_000_000u32 {
+            if registers.read32(STATUS)? & 1 == 0 {
+                break;
+            }
+        }
+        let product = registers.read32(PRODUCT)?;
+        let whole = (piece.range, piece.from) == (0, 0);
+        let value = u64::from(before) << 32 | u64::from(product);
+        Some((value, !lives || !whole))
     }
 
     /// Serve, or stop with the caller waiting, as each asks.
