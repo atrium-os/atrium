@@ -116,9 +116,12 @@ emit_write(uint32_t *ring, u_int *w, uint64_t addr, uint32_t v)
 	ring[(*w)++] = v;
 }
 
-/* MEC1 (compute), pipe 0, queue 0: the HQD registers, by GRBM_GFX_CNTL. */
+/*
+ * MEC1 (compute), pipe 3, queue 0: the HQD registers, by GRBM_GFX_CNTL. Not
+ * pipe 0, whose queue 0 is the KIQ: the fault levels leave their queue hung.
+ */
 #define MEC_ME			1
-#define MEC_PIPE		0
+#define MEC_PIPE		3
 #define MEC_QUEUE		0
 #define CP_EOP_GART		0x00102000ull
 #define CP_MQD_GART		0x00103000ull
@@ -504,10 +507,12 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	gc_w(sc, 0x0da0, (gc_r(sc, 0x0da0) & ~0xffu) | 0xff);
 	mec_report(sc, "before");
 
-	/* gfx_v10_0_kiq_setting: tell RLC which queue is the KIQ. */
-	v = rdna2_gfx_rreg(sc, g1 + RLC_CP_SCHEDULERS * 4) & 0xffffff00;
-	rdna2_gfx_wreg(sc, g1 + RLC_CP_SCHEDULERS * 4, v | (MEC_ME << 5) |
-	    (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
+	/* gfx_v10_0_kiq_setting: tell RLC which queue is the KIQ, if none is. */
+	if (sc->kiq == NULL) {
+		v = rdna2_gfx_rreg(sc, g1 + RLC_CP_SCHEDULERS * 4) & 0xffffff00;
+		rdna2_gfx_wreg(sc, g1 + RLC_CP_SCHEDULERS * 4, v |
+		    (MEC_ME << 5) | (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
+	}
 
 	/* gfx_v10_0_kiq_init_register, with the MQD values inline. */
 	mtx_lock(&sc->hq_mtx);
@@ -553,7 +558,8 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 
 	/* gfx_v10_0_set_compute_eop_interrupt_state(1, 0, enable). */
 	if (level >= 3)
-		gc_w(sc, CP_ME1_PIPE0_INT_CNTL, gc_r(sc, CP_ME1_PIPE0_INT_CNTL) |
+		gc_w(sc, CP_ME1_PIPE0_INT_CNTL + MEC_PIPE,
+		    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + MEC_PIPE) |
 		    TIME_STAMP_INT_ENABLE);
 
 	/* gfx_v10_0_cp_compute_enable(true). */

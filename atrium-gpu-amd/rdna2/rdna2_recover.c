@@ -360,6 +360,35 @@ recover_dead(struct rdna2_softc *sc)
 }
 
 /*
+ * Clock and power gating on again, only once the graphics CP has read a
+ * clear-state preamble, as at attach (gfx_v10_0: late_init, after cp_resume).
+ * With gating first a new graphics queue never read its ring (2026-12-30, 12 of
+ * 12). A live graphics queue read it in rdna2_hq_restore. If none did, gating
+ * stays off until the next reset or attach. reset_sx held.
+ */
+static void
+recover_gating(struct rdna2_softc *sc)
+{
+	struct rdna2_hq *owner;
+	bool ready = true;
+
+	sx_assert(&sc->reset_sx, SA_XLOCKED);
+	if (sc->gfx_offer) {
+		mtx_lock(&sc->hq_mtx);
+		owner = sc->gq_owner;
+		ready = owner != NULL && owner->live;
+		mtx_unlock(&sc->hq_mtx);
+		if (owner == NULL)
+			ready = rdna2_gq_test(sc, 1) == 0;
+	}
+	if (ready)
+		rdna2_gfxoff_rlc(sc, true);
+	else
+		device_printf(sc->dev, "recover: no graphics queue ran: clock and "
+		    "power gating stay off\n");
+}
+
+/*
  * Reset GFX under the open clients and bring every engine back. From the
  * service task only. 0: done, the clients' queues run on. EIO: the device
  * is dead (recover_dead).
@@ -483,8 +512,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		err2 = rdna2_hq_restore(sc);
 		rdna2_sdma_restore(sc, sdma_was);
 	}
-	if (err == 0 && sc->gfxoff_on)
-		rdna2_gfxoff_rlc(sc, true);	/* the reset cleared it */
+	if (err == 0 && sc->gfxoff_on)		/* the reset cleared it */
+		recover_gating(sc);
 	/*
 	 * That the reset dropped GL2 is not taken on trust: a flush on the
 	 * KIQ, now running again. Only a recovery that got this far counts
