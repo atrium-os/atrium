@@ -150,7 +150,7 @@ The root task's call and the loader's answer about a file's hash are new for bot
 | at `Leave` | the command off, then the frames revoked | the driver's mappings are gone; the reset waits for the next `Expect` |
 
 - *Bridges are left alone.* Their bit for bus mastering lets through what is behind them, which step 4 needs.
-- *Where the base addresses belong, the kernel says,* by the ranges in the box. What is read from the function says only which kind each one is, in bits that can't be written. At the first manager they must be there already; a later one may find a function that forgot them, since the manager before it ended in the middle of a reset. A base address among memory that is none of the kernel's ranges makes the function nobody's, for then nobody could put it back. Those for I/O ports are left as they are: nothing ever answers there. So a device can't move its registers to another's.
+- *Where the base addresses belong, the kernel says,* by the ranges in the box. What is read from the function says only which kind each one is, in bits that can't be written. At the first manager they must be there already; a later one may find a function that forgot them, since the manager before it ended in the middle of a reset. A base address among memory that is none of the kernel's ranges makes the function nobody's, for then nobody could put it back. Those for I/O ports are left as they are: nothing ever answers there. One that says nought may be none, or one that was given no place, and would answer at the bottom of memory once the function answers at all: it is asked with all ones while the function is off, and if it is there the function is nobody's (C-DM-5). So a device can't move its registers to another's.
 - *What a function was at the start, it must be before the reset and after it:* numbers, class, kind of header, interrupts, the place of the reset. If not, it is nobody's from then on.
 - *Never bus mastering,* but for messages (§13), and never the bit for I/O ports. The command is written as two bytes, so the status beside it is not touched.
 - *Which reset counts:* the function's own, by PCI Express or by Advanced Features. Not the one by its power state, and never the bus's, which takes others with it.
@@ -176,7 +176,7 @@ The root task's call and the loader's answer about a file's hash are new for bot
 
 **The call.** `Interrupt(n)`: a driver's n-th interrupt. The answer brings a copy of its `IRQHandler`, with the rights to name a notification and to answer, and no other. The driver binds a notification of its own to it, and waits for that. Asked again for the same one it is given the same handler.
 
-**How many.** As many as the device can send (`Claim` says it), and no more than the driver's entry in the plan allows (`interrupts`), which the supervisor tells the manager with `Expect`, and never more than 64, which is what the kernel has for a group. All of them come to core 0 in this version, which has 192 vectors, some of them the kernel's own. So a plan with more than 128 in all, or 64 for one, is not built (C-DM-4). A message interrupt without a table comes in powers of two: of an allowance of three the driver has two.
+**How many.** As many as the device can send (`Claim` says it), and no more than the driver's entry in the plan allows (`interrupts`), which the supervisor tells the manager with `Expect`, and never more than 16. All of them come to core 0 in this version, which has 192 vectors, some of them the kernel's own. So a plan with more than 128 in all, or 16 for one, is not built (C-DM-4). The kernel has 64 for a group; 16 is what the manager keeps memory for, as a handler takes 576 bytes. A message interrupt without a table comes in powers of two: of an allowance of three the driver has two.
 
 **What the manager makes, and from what.** The `Device` of the group comes from the box's control, at the first `Interrupt`, and each handler when it is asked for: entry `n` of the group's table for the n-th. They are made in a block of memory that belongs to a row for the group. Both are revoked at `Leave`, the block stays: a driver that is started again without end costs the manager nothing. A group is what the kernel says cannot be told apart by the IOMMU, and that takes access control into account: functions below a switch without it are one group.
 
@@ -185,7 +185,7 @@ The root task's call and the loader's answer about a file's hash are new for bot
 | | what is written | when |
 |---|---|---|
 | message interrupts | off; the address, its upper half where there is one, the number of the first entry (nought); then how many and on | at the first `Interrupt` |
-| with a table (MSI-X) | on with everything masked, then the first 64 entries masked one by one; then in entry `n` masked, the address, its upper half, `n`, unmasked; then the mask for everything off | the first half at the first `Interrupt`, entry `n` at its own |
+| with a table (MSI-X) | on with everything masked, then each of its entries masked, one by one; then in entry `n` masked, the address, its upper half, `n`, unmasked; then the mask for everything off | the first half at the first `Interrupt`, entry `n` at its own |
 | pins | the command's bit that turns the pin off, whenever the command is written | always |
 | the command | bus mastering on, since a message is a write to memory | last, at the first `Interrupt` |
 | a function without a reset | messages off | when it is brought to rest at `Expect` |
@@ -193,7 +193,6 @@ The root task's call and the loader's answer about a file's hash are new for bot
 - *The handler is there before the device is told of it.* If there is none to be had the device is told nothing.
 - *The address and the word of a message* are the processor's business: `arch::own::message(n)` gives them, and is the only thing in this that is to be written for another processor.
 - *The table is in registers that the driver does not get* (§12). The manager maps those pages itself, uncached as every device's are, at the first interrupt that needs them, and keeps them. That is the only thing the manager touches in a device's registers. It is written and never believed: what is read back is read to make the write arrive.
-- *Entries of the table above the 64th* are not touched. If a function without a reset has some that are on, the IOMMU has no such entry for its group.
 
 **Bus mastering is on without a domain.** The group is attached to nothing until step 4, so the IOMMU refuses each of its transfers, and a message is looked up in the group's own table, where only the entries with a handler are on. What a device can do with it is ring its own driver. The rule of §12, never bus mastering, is now: never before the group has its `Device`, and off before that goes.
 
@@ -208,3 +207,5 @@ The root task's call and the loader's answer about a file's hash are new for bot
 **Checks.** On the host the model of the machine has both capabilities and the table, full of somebody's leftovers, and works out which entries of the group's table each function could ring at any moment: only those with a handler that its driver asked for, never with the pin on, never with bus mastering and no `Device`. It refuses a word written in the wrong order: an entry that is not masked, an address while messages are on, an entry unmasked before its handler is there. On a boot the driver of the test device has it interrupt twice, hears both, finds the device's own word for why, answers, and is refused one more than there are.
 
 **Not there yet:** what the IOMMU refused (kernel spec §7.5) is of use once a device has transfers that are allowed, so it comes with step 4. More cores for interrupts come when a plan needs more than one core's.
+
+**The review** (2026-12-30, 073e1bf3d and 917c51cb9): nothing High. C-DM-5 (Medium, in §12), C-DM-6 (every entry of a table is masked, not only those that are used) and C-DM-7 (a message's word has two bytes, more is refused) are done.

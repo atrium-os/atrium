@@ -136,6 +136,10 @@ impl At {
         (address, word): (u64, u32),
         many: u32,
     ) -> Result<(), Bad> {
+        // The two bytes above are for functions that send longer words.
+        if word > 0xffff {
+            return Err(Bad::Interrupts);
+        }
         self.tell(space, at, (TOLD, 0))?;
         let [a, b, c, d, e, f, g, h] = address.to_le_bytes();
         let (low, high) = (
@@ -208,6 +212,28 @@ impl At {
         self.put(space, reset.at, reset.word).ok_or(Bad::Command)
     }
 
+    /// Every base address among memory that says nought is none at all.
+    /// One that was given no place would answer at the bottom of memory.
+    fn has_no_more(self, space: &mut impl Space, bases: &Bases) -> Result<(), Bad> {
+        let mut all = bases.iter().zip((BASES..).step_by(4));
+        while let Some((low, at)) = all.next() {
+            let high = (*low & 7 == 4).then(|| all.next()).flatten();
+            let is_placed = *low & !0xf != 0 || high.is_some_and(|(high, _)| *high != 0);
+            if *low & 1 != 0 || is_placed {
+                continue;
+            }
+            for (base, at) in [Some((low, at)), high].into_iter().flatten() {
+                self.put(space, at, u32::MAX).ok_or(Bad::Bases)?;
+                let is_there = self.word(space, at) & !0xf != 0;
+                self.put(space, at, *base).ok_or(Bad::Bases)?;
+                if is_there {
+                    return Err(Bad::Bases);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Its registers are where they were, and its ROM nowhere. It has to
     /// be off.
     ///
@@ -220,6 +246,7 @@ impl At {
         for (base, at) in bases.iter().zip((BASES..).step_by(4)) {
             self.put(space, at, *base).ok_or(Bad::Bases)?;
         }
+        self.has_no_more(space, bases)?;
         self.put(space, ROM, 0).ok_or(Bad::Bases)?;
         let there = self.bases(space) == *bases && self.word(space, ROM) & 1 == 0;
         there.then_some(()).ok_or(Bad::Bases)

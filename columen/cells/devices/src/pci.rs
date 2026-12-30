@@ -138,15 +138,13 @@ impl Interrupts {
         }
     }
 
-    /// Whether anything of the table's entries that are used is among
-    /// these bytes of a range.
+    /// Whether anything of the table is among these bytes of a range.
     #[must_use]
     pub fn has_table(&self, range: u8, (from, bytes): (u64, u64)) -> bool {
         let Interrupts::Table { count, table, .. } = self else {
             return false;
         };
-        let long =
-            u64::from(crate::ENTRY).saturating_mul((*count).min(crate::MOST_MESSAGES).into());
+        let long = u64::from(crate::ENTRY).saturating_mul((*count).into());
         let first = u64::from(table.offset);
         let ends = first.saturating_add(long);
         table.range == range && first < from.saturating_add(bytes) && from < ends

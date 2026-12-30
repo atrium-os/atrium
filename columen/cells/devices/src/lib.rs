@@ -71,14 +71,15 @@ pub trait Bells {
     fn store(&mut self, frame: u32, at: u32, word: u32) -> Option<()>;
 }
 
-/// The most interrupts of a function that are ever used: what the kernel
-/// has for a group.
-pub const MOST_MESSAGES: u16 = 64;
+/// The most interrupts of a function that are ever used: as many as a plan
+/// can allow one driver.
+pub const MOST_MESSAGES: u16 = 16;
+const _: () = assert!(MOST_MESSAGES == 16 && columen_supervisor::plan::MOST_OF_ONE == 16);
 /// The bytes of an entry of a table for interrupts: the address, the word
 /// and whether it is masked.
 const ENTRY: u32 = 16;
-/// How many pages those entries can touch.
-const TABLE_PAGES: usize = 2;
+/// How many pages the largest table, of 2048, can touch.
+const TABLE_PAGES: usize = 9;
 
 /// The most pieces of registers a function can have.
 pub const MOST_PIECES: usize = 32;
@@ -504,7 +505,8 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
         }
     }
 
-    /// Have a function send its interrupt `n`, of `count` that it may.
+    /// Have a function send its interrupt `n`, of `count` that it may and
+    /// can: [`Interrupts::usable`] never says more than its capability.
     fn tell(&mut self, function: usize, n: u8, count: u16) -> Result<(), Bad> {
         let found = self.found.get(function).copied().ok_or(Bad::Nobody)?;
         let at = found.at;
@@ -519,7 +521,7 @@ impl<'a, M: Space + Ranges + Bells> Manager<'a, M> {
                 if !found.sends {
                     // Whatever is in it is nobody's word.
                     at.table(&mut self.machine, cap, true)?;
-                    for n in 0..count.min(MOST_MESSAGES) {
+                    for n in 0..count {
                         self.entry(&found, n, (12, 1))?;
                     }
                 }

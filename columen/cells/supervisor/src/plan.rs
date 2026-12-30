@@ -21,8 +21,9 @@ pub const MOST_CORES: usize = 8;
 /// The most interrupts all drivers together may have: they come to one
 /// core, which has 192 vectors, and of those the kernel needs some itself.
 pub const MOST_INTERRUPTS: u16 = 128;
-/// The most that one may have: what the kernel has for a group.
-const MOST_OF_ONE: u8 = 64;
+/// The most that one may have: so many handlers the device manager has room
+/// for. The kernel has 64 entries for a group.
+pub const MOST_OF_ONE: u8 = 16;
 /// The number by which a cell knows its way to the scheduler. No name
 /// has it.
 pub const TO_SCHEDULER: u32 = 0;

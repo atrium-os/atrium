@@ -80,6 +80,8 @@ struct Fun {
     pin: bool,
     /// Its table for messages, masked in the last word of each.
     table: Vec<[u32; 4]>,
+    /// Of those that were given no place, what each says to all ones.
+    unplaced: [u32; 6],
     /// Its ROM can't be turned off.
     keeps_rom: bool,
 }
@@ -119,6 +121,7 @@ impl Fun {
             pin: true,
             // Somebody left it so.
             table: (0..TABLE.0).map(|n| [0xdead_0000, 7, !n, 0]).collect(),
+            unplaced: [0; 6],
             keeps_rom: false,
         }
     }
@@ -164,7 +167,7 @@ impl Fun {
             assert_eq!((before ^ word) & !kind.on(), 0, "{before:#x} {word:#x}");
             if kind == Kind::Table && word >> 30 == 2 {
                 // Nobody's leftovers are let out.
-                let mut used = self.table.iter().take(64);
+                let mut used = self.table.iter();
                 assert!(used.all(|e| e[3] & 1 == 1 || e[..2] == [0xfee0_0000, 0]));
             }
         } else {
@@ -265,8 +268,17 @@ impl Space for Model {
             0x10..0x28 => {
                 let n = usize::from(at - 0x10) / 4;
                 let ports = fun.forgot()[n] & 1 != 0;
-                assert!(word == fun.firmware[n] || ports, "it is put somewhere else");
-                fun.bases[n] = if n == 0 { word & fun.bits } else { word };
+                // Whether there is one at all is asked with all ones.
+                let asks = word == u32::MAX && fun.firmware[n] & !0xf == 0;
+                assert!(
+                    word == fun.firmware[n] || ports || asks,
+                    "it is put somewhere else"
+                );
+                fun.bases[n] = match n {
+                    _ if asks => fun.unplaced[n],
+                    0 => word & fun.bits,
+                    _ => word,
+                };
             }
             0x30 => {
                 assert_eq!(word, 0);
@@ -344,7 +356,7 @@ impl Ranges for Model {
 
 impl Bells for Model {
     fn handler(&mut self, group: u16, n: u8) -> Option<u32> {
-        assert!(n < 64);
+        assert!(n < 16);
         let mut world = self.0.borrow_mut();
         if world.dry {
             return None;
@@ -808,7 +820,7 @@ fn a_range_is_cut_into_all_its_pages() {
             assert!(cut.free || cut.bits == 12);
             // What of it the manager writes itself.
             let first = u64::from(table.offset);
-            let last = first + u64::from(count.min(64)) * 16;
+            let last = first + u64::from(count) * 16;
             let has = table.range == 0 && first < end && cut.from < last;
             assert_eq!(interrupts.has_table(0, (cut.from, long)), has);
             // No larger one would have been right.
@@ -1158,7 +1170,7 @@ fn a_driver_hears_the_interrupts_it_asked_for() {
         assert_eq!(slot(&mut b, n), bell(9, n as u32));
         assert_eq!(rings(&b, FIRST), all);
     }
-    for n in [3, 63, 64, 256, u64::MAX] {
+    for n in [3, 15, 16, 64, 256, u64::MAX] {
         assert_eq!(b.ask(me, INTERRUPT, &[n]), REFUSES);
     }
     assert_eq!(b.ask(me, INTERRUPT, &[]), REFUSES);
@@ -1193,16 +1205,16 @@ fn what_was_in_a_table_is_let_out_by_nobody() {
     });
     let one = instance(1, 0);
     let me = badge(one, MAY_CLAIM);
-    // More than the kernel has for a group nobody gets.
+    // More than there is room for nobody gets.
     let had = HAD_IT | STOPS_IT | most(200);
     for _ in 0..2 {
         assert_eq!(b.expect_as(one, (PCI, EDU, 1), had), DONE);
         assert_eq!(b.model.0.borrow().all[&FIRST].page.0[0x80 / 4] >> 31, 0);
-        for n in [63, 5] {
+        for n in [15, 5] {
             assert_eq!(b.ask(me, INTERRUPT, &[n]).0, DONE);
         }
-        assert_eq!(b.ask(me, INTERRUPT, &[64]), REFUSES);
-        assert_eq!(b.model.0.borrow().rings(FIRST), [5, 63]);
+        assert_eq!(b.ask(me, INTERRUPT, &[16]), REFUSES);
+        assert_eq!(b.model.0.borrow().rings(FIRST), [5, 15]);
         assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
     }
 }
@@ -1285,4 +1297,34 @@ fn a_driver_without_its_interrupts_leaves_as_ever() {
     assert_eq!(b.ask(SUPERVISOR, LEAVE, &[one]).0, DONE);
     assert!(b.model.0.borrow().bells.is_empty());
     assert_eq!(b.expect_as(one, of, most(2)), ABSENT);
+}
+
+#[test]
+fn registers_without_a_place_are_nobodys_to_turn_on() {
+    let one = instance(1, 0);
+    let is = |number, n: usize, says, of| {
+        let mut b = Bench::with(|world| {
+            world.all.get_mut(&number).unwrap().unplaced[n] = says;
+        });
+        let is = b.expect_as(one, of, 0);
+        let world = b.model.0.borrow();
+        assert!(is == DONE || world.all[&number].command & 2 == 0);
+        is
+    };
+    let (first, disk) = ((PCI, EDU, 1), (PCI, DISK, 0));
+    for (number, of) in [(FIRST, first), (DISKS[0], disk)] {
+        assert_eq!(is(number, 5, 0, of), DONE);
+        // One of 4 KiB, and one of 16 bytes.
+        for says in [0xffff_f000, 0xffff_fff0] {
+            assert_eq!(is(number, 5, says, of), ABSENT);
+        }
+    }
+    // One of eight bytes, which needs more than 4 GiB.
+    let mut b = Bench::with(|world| {
+        let disk = world.all.get_mut(&DISKS[0]).unwrap();
+        (disk.bases[2], disk.firmware[2]) = (4, 4);
+        disk.unplaced[2] = 4;
+        disk.unplaced[3] = 0xffff_fffe;
+    });
+    assert_eq!(b.expect_as(one, disk, 0), ABSENT);
 }

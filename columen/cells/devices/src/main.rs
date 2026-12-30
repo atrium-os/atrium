@@ -54,7 +54,9 @@ mod program {
     const HANDLERS: usize = MOST_INTERRUPTS as usize;
     /// The memory for a group's handlers, as a power of two.
     const BELLS_BITS: u8 = 14;
-    const _: () = assert!((MOST_MESSAGES as usize) << 8 <= 1 << BELLS_BITS);
+    /// What a handler takes of it, its header with it.
+    const HANDLER: usize = 512 + 64;
+    const _: () = assert!(MOST_MESSAGES as usize * HANDLER <= 1 << BELLS_BITS);
     /// The core that the interrupts come to: the kernel's first.
     const CORE: u32 = 0;
 
@@ -87,8 +89,9 @@ mod program {
         at: Mapped,
     }
 
-    /// Two pages at most for each group with interrupts.
-    const KEPT_ROWS: usize = 2 * GROUPS;
+    /// The pages with tables for interrupts, of all devices together: most
+    /// have one, and nine is the most.
+    const KEPT_ROWS: usize = 4 * GROUPS;
 
     /// The words that account for its CNode's slots, 1024 at most.
     const WORDS: usize = 16;

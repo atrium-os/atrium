@@ -456,14 +456,22 @@ fn a_device_has_one_driver_and_one_that_manages() {
     // Interrupts: as many as there are vectors for, and only for drivers.
     let has = |of: Entry, interrupts| Entry { interrupts, ..of };
     let both = |a, b| wrong(vec![has(driver, a), has(second, b), manager]);
-    assert_eq!(both(64, 64), None);
-    assert_eq!(both(65, 0), Some(Wrong::Interrupts(0)));
-    let third = Entry {
-        devices: device(2),
+    assert_eq!(both(16, 16), None);
+    assert_eq!(both(17, 0), Some(Wrong::Interrupts(0)));
+    let mut all: Vec<Entry> = (0..8)
+        .map(|n| Entry {
+            devices: device(n),
+            ..has(driver, 16)
+        })
+        .collect();
+    let ninth = Entry {
+        devices: device(8),
         ..has(driver, 1)
     };
-    let all = vec![has(driver, 64), has(second, 64), third, manager];
-    assert_eq!(wrong(all), Some(Wrong::Interrupts(2)));
+    all.push(manager);
+    assert_eq!(wrong(all.clone()), None);
+    all.insert(8, ninth);
+    assert_eq!(wrong(all), Some(Wrong::Interrupts(8)));
     let all = vec![driver, has(manager, 1)];
     assert_eq!(wrong(all), Some(Wrong::Interrupts(1)));
 }
