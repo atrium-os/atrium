@@ -2536,7 +2536,7 @@ turn_overlap(void)
 
 /*
  * The slots with turns on: 16, less the kernel's, the cleaner's and the one
- * kept for the client node. So two apps get 13 between them and then EBUSY, the
+ * kept for the client node. So two apps get 10 between them and then EBUSY, the
  * node still gets its queue and runs a job on it, and there is no GPU reset.
  * Graphics queues: 16 virtual ones, one kept for the node, so 15.
  */
@@ -2544,7 +2544,7 @@ static void
 turn_slots(void)
 {
 	long r0 = dev_sysctl("gpu_resets"), r1;
-	const int all = tc_family == ATRIUM_GPU_QUEUE_FAMILY_GFX ? 15 : 13;
+	const int all = tc_family == ATRIUM_GPU_QUEUE_FAMILY_GFX ? 15 : 10;
 	int i, k, n = 0, r, e = 0, jobs = 0, node, more, ok;
 	struct cl a[2], s[20], c, d;
 
@@ -2675,7 +2675,7 @@ turn_modes(const char *mode)
 }
 
 /*
- * Every compute slot there is (SI_SLOTS, 15): each queue runs a job, one more
+ * Every compute slot there is (SI_SLOTS, 12): each queue runs a job, one more
  * is refused with EBUSY and no GPU reset, and a slot given back is usable
  * again. Before the fix the 16th cost a reset charged to no one.
  */
@@ -3014,7 +3014,7 @@ gds_hang(void)
 static void
 slots(void)
 {
-	const int want = env_int("SI_SLOTS", 15);
+	const int want = env_int("SI_SLOTS", 12);
 	long r0 = dev_sysctl("gpu_resets"), r1;
 	int i, n, e = 0, jobs = 0, again = -1, ok;
 	struct cl s[20];

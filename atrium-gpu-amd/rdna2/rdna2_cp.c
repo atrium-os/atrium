@@ -690,7 +690,7 @@ vmt_clear_out(u_int k)
 
 /*
  * Stage 5b (level 6, after the level-5 control): two queues of their own
- * (rdna2_hq.c), queue A on pipe 0 and queue B on pipe 1. B runs VM B's
+ * (rdna2_hq.c), queue A on pipe 2 and queue B on pipe 1. B runs VM B's
  * faulting IB and A runs VM A's clean one at the same time: A's fence
  * lands, B's does not, and GCVM names VMID 2. Then B alone is reset; after
  * that B runs VM B's clean IB and A runs on, with no fault and no whole-GPU
@@ -708,7 +708,7 @@ rdna2_hq_test(struct rdna2_softc *sc)
 
 	if (vmt[0].vm.vmid == 0 || vmt[1].vm.vmid == 0)
 		return (ENXIO);
-	if ((err = rdna2_hq_create(sc, qa, 0, 1)) != 0 ||
+	if ((err = rdna2_hq_create(sc, qa, 2, 0)) != 0 ||
 	    (err = rdna2_hq_create(sc, qb, 1, 0)) != 0) {
 		device_printf(sc->dev, "hq: queue create: %d\n", err);
 		return (err);

@@ -922,6 +922,30 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
 	    "times GFX was held on again after GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "pings", CTLFLAG_RD, &sc->pings, 0,
+	    "wakes after which the KIQ answered");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "ping_max_us", CTLFLAG_RD, &sc->ping_max_us, 0,
+	    "the slowest of those answers, us");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_maps", CTLFLAG_RD, &sc->hq_maps, 0,
+	    "compute queues mapped by the KIQ");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_map_us", CTLFLAG_RD, &sc->hq_map_us, 0,
+	    "the slowest map, us");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_unmaps", CTLFLAG_RD, &sc->hq_unmaps, 0,
+	    "compute queues unmapped by the KIQ");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "hq_unmap_us", CTLFLAG_RD, &sc->hq_unmap_us, 0,
+	    "the slowest unmap, us");
 	{
 		int share = 0;
 

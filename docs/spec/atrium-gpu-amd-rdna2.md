@@ -372,8 +372,21 @@ Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
 
 `rdna2/rdna2_hq.c`, with GC offsets and PM4 encodings in the leaf header
 `rdna2/rdna2_gc.h`. A queue is one HQD on MEC1, at any pipe and queue
-except pipe 0 queue 0 (the stage 3-4 check's, and the KIQ slot). It is
-programmed as `gfx_v10_0_kiq_init_register` does and runs in VMID 0. Its
+except the KIQ's pipe 0 (below). It runs in VMID 0. Since 2026-12-31 it is set
+up as amdgpu does it: `hq_mqd_init` fills its MQD (`gfx_v10_0_compute_mqd_init`)
+and the KIQ maps it (`MAP_QUEUES`, after one `SET_RESOURCES` a KIQ) and unmaps it
+when idle (`UNMAP_QUEUES`, preempt). A queue with work on it, the KIQ itself, and
+every queue where there is no doorbell BAR still go by registers
+(`gfx_v10_0_kiq_init_register`). A queue programmed by registers has an MQD the CP
+knows nothing of, and RLC power gating then loses its first job: 14 of 14, against
+0 of 14 with the KIQ mapping it (igpu-20261230T192947Z-next56, on
+`rdna2-hang-trail`). Which part of the setup saves the job was not separated.
+
+The KIQ (MEC1 pipe 0 queue 0) never comes back from unmapping a queue of its own
+pipe, while the 12 on pipes 1 to 3 went (igpu-20261230T192301Z-next55). So
+`rdna2_hq_slot_ok` keeps compute queues off pipe 0. amdgpu puts its KIQ on MEC2; ours
+fetched nothing there, and why is not known. sysctls `hq_maps`, `hq_map_us`,
+`hq_unmaps` and `hq_unmap_us` count them and give the slowest. Its
 ring, EOP buffer, MQD and writeback page are system pages in a per-queue
 GART window (`0x20_0000` + slot × 64 KiB). The MEC polled each queue's
 64-bit write pointer from its writeback page; since 2026-12-21 a submit
@@ -391,7 +404,8 @@ queue selected, `CP_HQD_DEQUEUE_REQUEST` = 2 (reset waves) and
 the HQD programmed again, empty. Its owed fences are retired as void;
 the client front-end (5c) fails the work behind them.
 
-`gmc=6` checks it after the level-5 control. Queue A (pipe 0, queue 1)
+`gmc=6` checks it after the level-5 control. Queue A (pipe 2, queue 0; pipe 0,
+queue 1 in the run below)
 runs VM A's clean IB while queue B (pipe 1, queue 0) runs VM B's IB that
 stores to a hole. A's fence lands with 64 of 64 threads right. B's fence
 does not land within 200 ms, and GCVM names VMID 2 at `0x70_0000_0000`.
@@ -433,8 +447,9 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
   has none, or with the VM, which outlives every queue and binding.
 - **Queues** (`fe/queue.rs`): `QUEUE_CREATE` on a VM fd takes a free MEC1
   slot (5b; slot k is pipe k mod 4, queue k / 4) and gives a queue fd.
-  There are 15: gfx10.3's MEC1 has 4 pipes of 4 queues, and slot 0 is the
-  KIQ's. The driver took it for 8 a pipe until 2026-12-27, so a 16th queue
+  There are 12: gfx10.3's MEC1 has 4 pipes of 4 queues, and pipe 0 is the
+  KIQ's (15 until 2026-12-31, when only slot 0 was; 5b). With `turns` on two are
+  kept, so clients get 10. The driver took it for 8 a pipe until 2026-12-27, so a 16th queue
   failed and cost a GPU reset charged to no one; now it gets `EBUSY`. The
   number comes from a table by GC version (`rdna2_hq_queues`). At attach each
   slot must take a queue (`rdna2_hq_slots_check`), or the client node is not
@@ -1042,14 +1057,23 @@ node and doorbells (the polling fallback writes GC registers from the
 tick, so GFXOFF refuses to start without doorbells). Code:
 `rdna2/rdna2_gfxoff.c`.
 
-**Leave it off: it can freeze the whole host.** On 2026-12-30 the machine froze
-hard twice with `gfxoff=1`, each time while a compute queue was being programmed
-just after a wake (branch `rdna2-hang-trail`, `docs/igpu-runs/*-hostfreeze*`),
-and the first job after a wake is sometimes lost. The likely reading, not proven,
-is that the SMU can answer `DisallowGfxOff` before GFX is up. A trial fix (a
-fence through the KIQ before the first GC register) is on that branch and has
-never run. The cost of leaving it off is a higher idle power on battery, which
-nobody has been able to measure here.
+**It froze the whole host twice.** On 2026-12-30 the machine froze hard with
+`gfxoff=1`, each time while a compute queue was being programmed by registers just
+after a wake, at the 5th and the 7th wake (branch `rdna2-hang-trail`,
+`docs/igpu-runs/*-hostfreeze*`). What froze it was never seen. Two things changed
+since, and together they passed 750 wakes with no freeze and no lost job
+(igpu-20261230T194037Z-next57, that branch's trial code; 0 in 750 bounds the rate
+below about 0.4 %):
+- queues are mapped by the KIQ from a filled MQD (5b);
+- after each wake `gfx_ping` asks the KIQ for a fence, through memory and a
+  doorbell, before any GC register is touched (the slowest took 1.0 ms). With no
+  answer in 100 ms, or if the KIQ is silent later while GFXOFF is in use, GFX is
+  taken as lost: no GC register is touched again until the host is power cycled,
+  and a KIQ that was wedged before ends there too, not in a GPU reset. Inject
+  0x80000000 loses the ping. sysctls `pings`, `ping_max_us`.
+
+Which of the two keeps the freeze away was not separated. **Leave GFXOFF off until
+this code itself has had its full run**: here it is compiled, not run.
 
 **RLC power gating is made sure of, not assumed.** It needs no SMU message, and
 the iGPU gets no full power cycle between guests, so an earlier guest or the

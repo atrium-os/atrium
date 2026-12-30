@@ -356,6 +356,11 @@ struct rdna2_softc {
 	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
 	 */
 	bool			gfxoff_on;
+	bool			gfx_lost;	/* no answer after a wake: no GC again */
+	u_int			pings, ping_max_us;	/* wakes the KIQ answered */
+	u_int			hq_maps, hq_map_us;	/* by the KIQ; slowest */
+	u_int			hq_unmaps, hq_unmap_us;
+	bool			kiq_res;	/* the KIQ took SET_RESOURCES */
 	int			gfxoff_cg;	/* clock gating with it */
 	/*
 	 * The SMU may have GFX powered down: true from attach until it has
@@ -563,6 +568,8 @@ struct rdna2_softc {
 /* A wave kill marks no work of the VM's other queues (the old way: it reads
  * done): the control for si_leftover killsib. */
 #define RDNA2_INJECT_NO_SIBLINGS 0x40000000
+/* A wake's ping is queued but its doorbell not rung: it is lost (gfx_ping). */
+#define RDNA2_INJECT_PING_LOST	0x80000000u
 /*
  * sysctl gq_close: how the last close of a graphics queue that had to kill
  * waves went (rdna2_hq_stop). 0: none yet.
@@ -613,6 +620,7 @@ int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
 int	rdna2_gfxoff_forbid(struct rdna2_softc *sc, const char *when);
+bool	rdna2_gfx_silent(struct rdna2_softc *sc, const char *at);
 bool	rdna2_psp_ring_gone(struct rdna2_softc *sc);
 int	rdna2_pg_off(struct rdna2_softc *sc, const char *when);
 uint32_t	rdna2_pg_cntl(struct rdna2_softc *sc);
@@ -780,6 +788,7 @@ int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
 int	rdna2_gl2_flush_once(struct rdna2_softc *sc, bool in_recovery);
 int	rdna2_hq_kiq_ensure(struct rdna2_softc *sc);
+int	rdna2_kiq_ping(struct rdna2_softc *sc, u_int ms, u_int *us);
 void	rdna2_fe_gl2_unpark(struct rdna2_softc *sc, bool flushed);
 void	rdna2_pkt_acquire_all(uint32_t *p);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -851,6 +860,7 @@ int	rdna2_fe_handover(struct rdna2_softc *sc);
 bool	rdna2_fe_clean_limited(struct rdna2_softc *sc);		/* hq_mtx */
 bool	rdna2_hq_busy(const struct rdna2_hq *q);		/* hq_mtx */
 bool	rdna2_hq_skip(struct rdna2_softc *sc, struct rdna2_hq *q, u_int n);
+bool	rdna2_hq_slot_ok(const struct rdna2_softc *sc, u_int slot);
 u_int	rdna2_hq_queues(const struct rdna2_softc *sc);
 int	rdna2_hq_slots_check(struct rdna2_softc *sc);
 int	rdna2_hq_submit_own(struct rdna2_softc *sc, struct rdna2_hq *q,
