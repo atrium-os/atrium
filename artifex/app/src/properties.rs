@@ -1,8 +1,9 @@
-//! The Level view's panel (docs/spec/ludus.md §9.40): what `level.toml` and
+//! The Level view's panel (docs/spec/ludus.md §9.40, §9.42): what `level.toml` and
 //! the pieces' own files say of the thing that is chosen, or of the level,
 //! a row each, and what a person types there as a change of that key.
 
-use ludus_level::{Body, Change, Level, Scale, Shape, Surfaces, Value};
+use ludus_edit::Ask;
+use ludus_level::{Body, Change, Edit, Level, New, Piece, Scale, Shape, Surface, Surfaces, Value};
 
 /// Whose key it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,8 @@ pub enum Show {
     Typed { value: String, takes: Takes, tint: Option<[u8; 3]> },
     /// One of a few.
     Switch { options: &'static [&'static str], on: usize },
+    /// A button that asks the picture.
+    Press { label: &'static str, ask: Ask },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +83,70 @@ const BODIES: &[&str] = &["File's", "None", "Fixed", "Moves"];
 const SHAPES: &[&str] = &["Box", "Ball"];
 const FLAG: &[&str] = &["No", "Yes"];
 
-/// Changes that make sense together, as [`ludus_level::set`] takes them.
-pub type Changes = Vec<(Vec<String>, Option<Value>)>;
+/// A game's own switch can go; what a level always says cannot.
+const VALUE_FLAG: &[&str] = &["No", "Yes", "Remove"];
+const LAMPS: &[&str] = &["Every way", "In a cone"];
+const SUN: &[&str] = &["None", "Shines"];
+const VIEW: &[&str] = &["Whole level", "Its own"];
+/// The row where a value the level lacks is typed.
+const NEW_VALUE: &str = "name = value";
+
+/// What a row does to the text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Does {
+    /// Changes that make sense together, as [`ludus_level::set`] takes them.
+    Keys(Vec<(Vec<String>, Option<Value>)>),
+    /// The table the row is of, put in the text or taken out: a light's
+    /// cone, the sun.
+    Table(bool),
+    /// The first view goes; that it be what is seen is the picture's to
+    /// answer.
+    NoView,
+    See,
+    New(String, Value),
+}
+
+impl Does {
+    /// The edits of the level's `text` for a row of `of`.
+    pub fn edits(&self, of: &Of, text: &str) -> Result<Vec<Edit>, ludus_level::Error> {
+        match (self, of) {
+            (Does::Keys(changes), _) => {
+                let paths: Vec<Vec<&str>> = changes.iter().map(|(path, _)| path.iter().map(String::as_str).collect()).collect();
+                let changes: Vec<_> = paths.iter().zip(changes).map(|(path, (_, value))| (path.as_slice(), value.clone())).collect();
+                ludus_level::set(text, of.text(), &changes)
+            }
+            (Does::Table(true), Of::Named(name)) => ludus_level::add(text, &New::Spot(name)),
+            (Does::Table(false), Of::Named(_)) => ludus_level::set(text, of.text(), &[(&["spot"], None)]),
+            (Does::Table(true), _) => ludus_level::add(text, &New::Sun),
+            (Does::Table(false), _) => ludus_level::remove(text, ludus_level::Of::Sun),
+            (Does::NoView, _) => ludus_level::remove(text, ludus_level::Of::View),
+            (Does::New(name, value), _) => ludus_level::add(text, &New::Value(name, value.clone())),
+            (Does::See, _) => Ok(Vec::new()),
+        }
+    }
+}
+
+/// What the last cook told of materials, and of which pieces.
+#[derive(Debug, Default)]
+pub struct Cooked {
+    surfaces: Surfaces,
+    pieces: Vec<Piece>,
+}
+
+impl Cooked {
+    pub fn new(surfaces: Surfaces, pieces: Vec<Piece>) -> Self {
+        Self { surfaces, pieces }
+    }
+
+    /// The materials of `piece`, which may be new or have another name
+    /// since: a piece of the same file and node has the same.
+    fn of<'a>(&'a self, piece: &'a Piece) -> impl Iterator<Item = &'a Surface> {
+        let mut same = self.pieces.iter().filter(|other| (&other.file, &other.node) == (&piece.file, &piece.node));
+        let first = same.clone().next();
+        let name = same.find(|other| other.name == piece.name).or(first).map(|other| &other.name);
+        self.surfaces.all.iter().filter(move |s| Some(&s.piece) == name)
+    }
+}
 
 /// The shortest text that reads back as this number.
 fn number(x: f32) -> String {
@@ -92,6 +157,11 @@ fn list<T: std::fmt::Display>(all: impl IntoIterator<Item = T>) -> String {
 }
 fn numbers(all: &[f32]) -> String {
     all.iter().map(|x| number(*x)).collect::<Vec<_>>().join(", ")
+}
+
+/// A number as its shortest text has it, for the level's text.
+pub fn decimal(x: f32) -> f64 {
+    x.to_string().parse().unwrap_or_else(|_| x.into())
 }
 
 /// Linear numbers as the screen has them, the largest at most full.
@@ -172,7 +242,7 @@ pub const VALUES: &str = "Values the game reads";
 
 /// The panel for `chosen`, or for the level where nothing of that name is
 /// chosen.
-pub fn entries(level: &Level, chosen: Option<&str>, surfaces: &Surfaces) -> Vec<Entry> {
+pub fn entries(level: &Level, chosen: Option<&str>, cooked: &Cooked) -> Vec<Entry> {
     let of = |of| Rows { of, all: Vec::new() };
     if let Some(p) = level.pieces.iter().find(|p| Some(p.name.as_str()) == chosen) {
         let mut r = of(Of::Named(p.name.clone()));
@@ -180,6 +250,7 @@ pub fn entries(level: &Level, chosen: Option<&str>, surfaces: &Surfaces) -> Vec<
             Some(node) => format!("{node} in {}", p.file),
             None => format!("All of {}", p.file),
         });
+        r.typed("Name", &["name"], true, p.name.clone(), Takes::Text);
         r.three("Place, m", &["at"], p.at != [0.0; 3], p.at);
         r.three("Turn, \u{b0}", &["turn"], p.turn != [0.0; 3], p.turn);
         let scale = match p.scale {
@@ -201,7 +272,7 @@ pub fn entries(level: &Level, chosen: Option<&str>, surfaces: &Surfaces) -> Vec<
             }
         }
         let mut told: Vec<&str> = Vec::new();
-        for s in surfaces.of(&p.name) {
+        for s in cooked.of(p) {
             if !told.contains(&s.material.as_str()) {
                 told.push(&s.material);
                 r.material(&s.material, p.materials.get(&s.material), Some(&s.file));
@@ -215,9 +286,11 @@ pub fn entries(level: &Level, chosen: Option<&str>, surfaces: &Surfaces) -> Vec<
     if let Some(l) = level.lights.iter().find(|l| Some(l.name.as_str()) == chosen) {
         let mut r = of(Of::Named(l.name.clone()));
         r.head(if l.spot.is_some() { "Spot light" } else { "Lamp" });
+        r.typed("Name", &["name"], true, l.name.clone(), Takes::Text);
         r.three("Place, m", &["at"], true, l.at);
         r.colour("Power, W", &["power"], true, l.power);
         r.one("Reach, m", &["range"], true, l.range);
+        r.row("Shines", &["spot"], true, Show::Switch { options: LAMPS, on: usize::from(l.spot.is_some()) });
         if let Some(spot) = &l.spot {
             r.three("Towards", &["spot", "towards"], true, spot.towards);
             r.typed("Cone, \u{b0}", &["spot", "cone"], true, numbers(&spot.cone), Takes::Numbers(2, 2));
@@ -228,48 +301,53 @@ pub fn entries(level: &Level, chosen: Option<&str>, surfaces: &Surfaces) -> Vec<
     let mut r = of(Of::Level);
     r.head("The level");
     r.colour("Sky", &["sky"], true, level.sky);
+    r.row("Lights", &["light"], true, Show::Press { label: "Add a light", ask: Ask::Light });
+    r.row("Sun", &["sun"], true, Show::Switch { options: SUN, on: usize::from(level.sun.is_some()) });
     if let Some(sun) = &level.sun {
         r.of = Of::Sun;
-        r.head("Sun");
         r.three("Stands to", &["from"], true, sun.from);
         r.colour("Light, W/m\u{b2}", &["irradiance"], true, sun.irradiance);
     }
+    r.of = Of::Level;
+    r.row("First view", &["view"], true, Show::Switch { options: VIEW, on: usize::from(level.view.is_some()) });
     if let Some(view) = &level.view {
         r.of = Of::View;
-        r.head("First view");
+        r.row("Is", &["view"], true, Show::Press { label: "Make it what is seen", ask: Ask::View });
         r.three("From, m", &["at"], true, view.at);
         r.three("Looks at", &["look_at"], true, view.look_at);
         r.one("Height, \u{b0}", &["field_of_view"], true, view.field_of_view);
         r.one("Width / height", &["aspect"], true, view.aspect);
     }
-    if !level.values.is_empty() {
-        r.of = Of::Values;
-        r.head(VALUES);
-    }
+    r.of = Of::Values;
+    r.head(VALUES);
     for (name, value) in &level.values {
         let path = [name.as_str()];
         match value {
             Value::Number(x) => r.typed(name, &path, true, (x + 0.0).to_string(), Takes::Number),
             Value::Numbers(all) => r.typed(name, &path, true, list(all.iter().map(|x| x + 0.0)), Takes::Numbers(2, 4)),
             Value::Text(x) => r.typed(name, &path, true, x.clone(), Takes::Text),
-            Value::Flag(on) => r.flag(name, &path, *on),
+            Value::Flag(on) => r.row(name, &path, true, Show::Switch { options: VALUE_FLAG, on: usize::from(*on) }),
         }
     }
+    r.typed(NEW_VALUE, &[], true, String::new(), Takes::Text);
     r.all
 }
 
 impl Row {
     /// What was typed in this row, as a change of its key. Nothing typed
-    /// takes the key away, so that what holds without it holds again; a
-    /// value of the game's stays.
-    pub fn typed(&self, typed: &str) -> Result<Changes, String> {
+    /// takes the key away, so that what holds without it holds again, and a
+    /// value of the game's goes.
+    pub fn typed(&self, typed: &str) -> Result<Does, String> {
         let Show::Typed { takes, .. } = &self.show else { return Err("this one is switched".into()) };
-        let is = |value| Ok(vec![(self.key.path.clone(), value)]);
+        if self.key.path.is_empty() {
+            return new_value(typed);
+        }
+        let is = |value| Ok(Does::Keys(vec![(self.key.path.clone(), value)]));
+        if typed.trim().is_empty() && self.key.path != ["name"] {
+            return is(None);
+        }
         if *takes == Takes::Text {
             return is(Some(Value::Text(typed.into())));
-        }
-        if typed.trim().is_empty() && self.key.of != Of::Values {
-            return is(None);
         }
         let parts = typed.split(|c: char| c == ',' || c.is_whitespace()).filter(|part| !part.is_empty());
         let all = parts
@@ -288,15 +366,16 @@ impl Row {
     }
 
     /// This row, one of the panel's `all`, switched to its option `to`.
-    pub fn switched(&self, all: &[Entry], to: usize) -> Changes {
+    pub fn switched(&self, all: &[Entry], to: usize) -> Does {
         let text = |s: &str| Some(Value::Text(s.into()));
         let shapes = ["box", "ball"];
         let key: Vec<&str> = self.key.path.iter().map(String::as_str).collect();
-        if !matches!(self.key.of, Of::Named(_)) || !matches!(key.as_slice(), ["body"] | ["shape"]) {
-            return vec![(self.key.path.clone(), Some(Value::Flag(to == 1)))];
-        }
-        if key == ["shape"] {
-            return vec![(self.key.path.clone(), text(shapes[usize::from(to == 1)]))];
+        match (&self.key.of, key.as_slice()) {
+            (Of::Named(_), ["spot"]) | (Of::Level, ["sun"]) => return Does::Table(to == 1),
+            (Of::Level, ["view"]) => return if to == 1 { Does::See } else { Does::NoView },
+            (Of::Named(_), ["shape"]) => return Does::Keys(vec![(self.key.path.clone(), text(shapes[usize::from(to == 1)]))]),
+            (Of::Named(_), ["body"]) => (),
+            _ => return Does::Keys(vec![(self.key.path.clone(), (to < 2).then_some(Value::Flag(to == 1)))]),
         }
         // A body is a body and a shape together; a new one is a box.
         let body = match to {
@@ -308,11 +387,37 @@ impl Row {
         let had = all.iter().filter_map(Entry::row).find(|row| row.key.path == ["shape"]);
         let shape = had.map_or(0, |row| match row.show {
             Show::Switch { on, .. } => usize::from(on == 1),
-            Show::Typed { .. } => 0,
+            _ => 0,
         });
         let shape = if to >= 2 { text(shapes[shape]) } else { None };
-        vec![(vec!["body".into()], body), (vec!["shape".into()], shape)]
+        Does::Keys(vec![(vec!["body".into()], body), (vec!["shape".into()], shape)])
     }
+}
+
+/// `name = value`, as a person types it: a number, two to four of them, yes
+/// or no, or else text.
+fn new_value(typed: &str) -> Result<Does, String> {
+    let (name, value) = typed.split_once('=').ok_or("write its name, = and what it is")?;
+    let (name, value) = (name.trim(), value.trim());
+    if name.is_empty() || value.is_empty() {
+        return Err("write its name, = and what it is".into());
+    }
+    let quoted = value.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+    let bare = value.trim_start_matches('[').trim_end_matches(']');
+    let numbers: Option<Vec<f64>> = bare
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().ok().filter(|x: &f64| x.is_finite()))
+        .collect();
+    let value = match (quoted, value, numbers.as_deref()) {
+        (Some(text), ..) => Value::Text(text.into()),
+        (_, "yes" | "Yes" | "true", _) => Value::Flag(true),
+        (_, "no" | "No" | "false", _) => Value::Flag(false),
+        (_, _, Some([x])) => Value::Number(*x),
+        (_, _, Some(all @ [_, _, ..])) if all.len() <= 4 => Value::Numbers(all.to_vec()),
+        _ => Value::Text(value.into()),
+    };
+    Ok(Does::New(name.into(), value))
 }
 
 #[cfg(test)]
@@ -325,11 +430,12 @@ mod tests {
         [[light]]\nname = \"lamp\"\nat = [0, 3, 0]\npower = [200, 100, 0]\nrange = 5\nspot = { towards = [0, -1, 0], cone = [20, 40] }\n\
         [values]\npush = 12.5\nnight = false\ntitle = \"Yard\"\nstart = [1, 2.5]\n";
 
-    fn told() -> Surfaces {
+    fn told() -> Cooked {
         let file = Change { colour: Some([0.5, 0.0, 0.0]), metallic: Some(0.0), roughness: Some(1.0), emissive: Some([0.0; 3]), ..Change::default() };
         let one = Surface { piece: "crate".into(), material: "red".into(), at: 0, file };
         let own = Change { colour: Some([1.0; 3]), own: Some(vec![1.0, 2.0]), ..Change::default() };
-        Surfaces { all: vec![one.clone(), Surface { at: 1, ..one.clone() }, Surface { material: "wave".into(), file: own, ..one }] }
+        let all = vec![one.clone(), Surface { at: 1, ..one.clone() }, Surface { material: "wave".into(), file: own, ..one }];
+        Cooked::new(Surfaces { all }, Level::parse(TEXT).unwrap().pieces)
     }
 
     fn shown(all: &[Entry]) -> Vec<String> {
@@ -338,6 +444,7 @@ mod tests {
                 Entry::Head(text) => format!("# {text}"),
                 Entry::Row(Row { label, says, show: Show::Typed { value, .. }, .. }) => format!("{label}: {value}{}", if *says { "" } else { " (file)" }),
                 Entry::Row(Row { label, show: Show::Switch { options, on }, .. }) => format!("{label}: {}", options[*on]),
+                Entry::Row(Row { label, show: Show::Press { label: press, .. }, .. }) => format!("{label}: [{press}]"),
             })
             .collect()
     }
@@ -346,18 +453,18 @@ mod tests {
     fn the_panel_shows_what_the_level_says_and_what_its_files_do() {
         let level = Level::parse(TEXT).unwrap();
         assert_eq!(shown(&entries(&level, Some("crate"), &told())), [
-            "# box in a.glb", "Place, m: 0.1, 0, -2.5", "Turn, \u{b0}: 0, 0, 0 (file)", "Size: 1 (file)", "Body: File's",
+            "# box in a.glb", "Name: crate", "Place, m: 0.1, 0, -2.5", "Turn, \u{b0}: 0, 0, 0 (file)", "Size: 1 (file)", "Body: File's",
             "# Material red", "Colour: 0.5, 0, 0 (file)", "Metallic: 0 (file)", "Roughness: 0.4", "Glow: 0, 0, 0 (file)",
             "# Material wave", "Colour: 1, 1, 1 (file)", "Own numbers: 1, 2 (file)",
             "# Material gone", "Metallic: 1", "# The rest is known once the level is cooked",
         ]);
-        assert_eq!(shown(&entries(&level, Some("all"), &told())), ["# All of a.glb", "Place, m: 0, 0, 0 (file)", "Turn, \u{b0}: 0, 0, 0 (file)", "Size: 1, 2, 1"]);
+        assert_eq!(shown(&entries(&level, Some("all"), &told())), ["# All of a.glb", "Name: all", "Place, m: 0, 0, 0 (file)", "Turn, \u{b0}: 0, 0, 0 (file)", "Size: 1, 2, 1"]);
         assert_eq!(shown(&entries(&level, Some("lamp"), &told())), [
-            "# Spot light", "Place, m: 0, 3, 0", "Power, W: 200, 100, 0", "Reach, m: 5", "Towards: 0, -1, 0", "Cone, \u{b0}: 20, 40", "Shadows: No",
+            "# Spot light", "Name: lamp", "Place, m: 0, 3, 0", "Power, W: 200, 100, 0", "Reach, m: 5", "Shines: In a cone", "Towards: 0, -1, 0", "Cone, \u{b0}: 20, 40", "Shadows: No",
         ]);
         assert_eq!(shown(&entries(&level, None, &told())), [
-            "# The level", "Sky: 0.25, 0.3, 0.4", "# Sun", "Stands to: 1, 2, 3", "Light, W/m\u{b2}: 3, 3, 3",
-            "# Values the game reads", "night: No", "push: 12.5", "start: 1, 2.5", "title: Yard",
+            "# The level", "Sky: 0.25, 0.3, 0.4", "Lights: [Add a light]", "Sun: Shines", "Stands to: 1, 2, 3", "Light, W/m\u{b2}: 3, 3, 3", "First view: Whole level",
+            "# Values the game reads", "night: No", "push: 12.5", "start: 1, 2.5", "title: Yard", "name = value: ",
         ]);
         assert_eq!((tint([0.0, 0.5, 1.0]), tint([200.0, 100.0, 0.0])), ([0, 188, 255], [255, 188, 0]));
     }
@@ -366,13 +473,11 @@ mod tests {
     fn given(text: &str, chosen: Option<&str>, label: &str, typed: Result<&str, usize>) -> Result<String, String> {
         let all = entries(&Level::parse(text).unwrap(), chosen, &told());
         let row = all.iter().filter_map(Entry::row).find(|row| row.label == label).unwrap();
-        let changes = match typed {
+        let does = match typed {
             Ok(typed) => row.typed(typed)?,
             Err(to) => row.switched(&all, to),
         };
-        let keys: Vec<Vec<&str>> = changes.iter().map(|(path, _)| path.iter().map(String::as_str).collect()).collect();
-        let changes: Vec<_> = keys.iter().zip(&changes).map(|(path, (_, value))| (path.as_slice(), value.clone())).collect();
-        let edits = ludus_level::set(text, row.key.of.text(), &changes).map_err(|e| e.to_string())?;
+        let edits = does.edits(&row.key.of, text).map_err(|e| e.to_string())?;
         let mut text = text.to_owned();
         for edit in edits.into_iter().rev() {
             text.replace_range(edit.range, &edit.text);
@@ -397,6 +502,18 @@ mod tests {
             (None, "night", Err(1), "false", "true"),
             (None, "title", Ok("The \u{fc}ard "), "\"Yard\"", "\"The \u{fc}ard \""),
             (None, "start", Ok("1, 2.5, 3"), "[1, 2.5]", "[1, 2.5, 3]"),
+            // A value goes with what is typed there, and a switch by itself.
+            (None, "push", Ok(""), "push = 12.5\n", ""),
+            (None, "title", Ok(" "), "title = \"Yard\"\n", ""),
+            (None, "night", Err(2), "night = false\n", ""),
+            (None, "name = value", Ok("jump=2"), "[1, 2.5]\n", "[1, 2.5]\njump = 2\n"),
+            (None, "name = value", Ok("to = [1, 2 3]"), "[1, 2.5]\n", "[1, 2.5]\nto = [1, 2, 3]\n"),
+            (None, "name = value", Ok("on = yes"), "[1, 2.5]\n", "[1, 2.5]\non = true\n"),
+            (None, "name = value", Ok("say = Well done"), "[1, 2.5]\n", "[1, 2.5]\nsay = \"Well done\"\n"),
+            (None, "name = value", Ok("code = \"12\""), "[1, 2.5]\n", "[1, 2.5]\ncode = \"12\"\n"),
+            (piece, "Name", Ok("box"), "\"crate\"", "\"box\""),
+            (light, "Shines", Err(0), "spot = { towards = [0, -1, 0], cone = [20, 40] }\n", ""),
+            (None, "Sun", Err(0), "[sun]\nfrom = [1, 2, 3]\nirradiance = [3, 3, 3]\n", ""),
         ] {
             assert_eq!(TEXT.matches(was).count(), 1, "{was}");
             assert_eq!(given(TEXT, chosen, label, typed), Ok(TEXT.replace(was, is)), "{label}");
@@ -409,9 +526,27 @@ mod tests {
         for (chosen, label, typed) in [
             (piece, "Place, m", "1, 2"), (piece, "Place, m", "1, 2, x"), (piece, "Place, m", "1, 2, inf"), (piece, "Size", "1, 2"), (piece, "Size", "0"),
             (piece, "Roughness", "7"), (piece, "Roughness", "0.1 0.2"), (light, "Reach, m", ""), (light, "Cone, \u{b0}", "50, 40"),
-            (None, "push", ""), (None, "start", "1"), (None, "start", "1 2 3 4 5"),
+            (None, "push", "x"), (piece, "Name", ""), (piece, "Name", "lamp"), (None, "name = value", "push = 1"), (None, "name = value", "push"), (None, "name = value", " = 1"), (None, "start", "1"), (None, "start", "1 2 3 4 5"),
         ] {
             assert!(given(TEXT, chosen, label, Ok(typed)).is_err(), "{label}: {typed}");
         }
+        // There and back.
+        let dark = given(TEXT, None, "Sun", Err(0)).unwrap();
+        assert!(Level::parse(&given(&dark, None, "Sun", Err(1)).unwrap()).unwrap().sun.is_some());
+        let lamp = given(TEXT, light, "Shines", Err(0)).unwrap();
+        assert!(Level::parse(&given(&lamp, light, "Shines", Err(1)).unwrap()).unwrap().lights[0].spot.is_some());
+        let viewed = format!("{TEXT}[view]\nat = [0, 1, 2]\nlook_at = [0, 0, 0]\n");
+        assert_eq!(given(&viewed, None, "First view", Err(0)), Ok(TEXT.into()));
+        let all = entries(&Level::parse(TEXT).unwrap(), None, &told());
+        let row = all.iter().filter_map(Entry::row).find(|row| row.label == "First view").unwrap();
+        assert_eq!(row.switched(&all, 1), Does::See);
+    }
+
+    #[test]
+    fn a_copy_and_a_renamed_piece_have_the_materials_of_their_node() {
+        let text = TEXT.replace("\"crate\"", "\"chest\"") + "[[piece]]\nname = \"chest-2\"\nfile = \"a.glb\"\nnode = \"box\"\n[[piece]]\nname = \"crate\"\nfile = \"b.glb\"\n";
+        let level = Level::parse(&text).unwrap();
+        let has = |name: &str| shown(&entries(&level, Some(name), &told())).contains(&"# Material wave".to_owned());
+        assert_eq!((has("chest"), has("chest-2"), has("all"), has("crate")), (true, true, false, false));
     }
 }

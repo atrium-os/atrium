@@ -214,6 +214,10 @@ pub enum Act {
     LevelSave,
     /// Cook the level again.
     LevelReload,
+    /// Ask the picture for a copy of what is chosen, a light, a view.
+    LevelAsk(ludus_edit::Ask),
+    /// Take what is chosen out of the level.
+    LevelRemove,
     /// Show the line of `level.toml` that names this.
     LevelLine(String),
     /// Type in this row of the panel.
@@ -570,16 +574,27 @@ pub fn handle_window_key(
     }
 }
 
-/// What a key asks of the Level view: save, undo, redo and Run, as over the
-/// picture. While a row is typed in, undo and redo are its field's.
+/// What a key asks of the Level view, as over the picture. While a row is
+/// typed in, all but save and Run are its field's.
 fn level_key(ev: &Event, typing: bool) -> Option<Act> {
-    let Event::Key { kind, key: Key::Char, modifiers, chars } = ev else { return None };
-    if !kind.pressed() || !modifiers.ctrl && !modifiers.meta {
+    let Event::Key { kind, key, modifiers, chars } = ev else { return None };
+    if !kind.pressed() {
         return None;
     }
+    // Held down, a key undoes on and on, and does all else once.
+    let again = *kind == KeyEventKind::Repeat;
+    match key {
+        Key::Char if modifiers.ctrl || modifiers.meta => (),
+        _ if again => return None,
+        Key::Delete if !typing => return Some(Act::LevelRemove),
+        Key::End if !typing => return Some(Act::LevelAsk(ludus_edit::Ask::Down)),
+        _ => return None,
+    }
     match chars.to_lowercase().as_str() {
+        "s" | "r" | "d" if again => None,
         "s" => Some(Act::LevelSave),
         "r" => Some(Act::Run),
+        "d" if !typing => Some(Act::LevelAsk(ludus_edit::Ask::Copy)),
         "z" if !typing && modifiers.shift => Some(Act::LevelRedo),
         "z" if !typing => Some(Act::LevelUndo),
         "y" if !typing => Some(Act::LevelRedo),
@@ -1797,6 +1812,18 @@ mod tests {
     }
 
     #[test]
+    fn a_key_held_down_over_a_level_undoes_on_and_on_and_does_all_else_once() {
+        let press = |kind, key, chars: &str| {
+            let modifiers = Modifiers { ctrl: !chars.is_empty(), ..Modifiers::default() };
+            level_key(&Event::Key { kind, key, modifiers, chars: chars.into() }, false).is_some()
+        };
+        for (key, chars) in [(Key::Delete, ""), (Key::End, ""), (Key::Char, "d"), (Key::Char, "s"), (Key::Char, "z")] {
+            assert!(press(KeyEventKind::Down, key, chars), "{chars}");
+            assert_eq!(press(KeyEventKind::Repeat, key, chars), chars == "z", "{chars}");
+        }
+    }
+
+    #[test]
     fn shortcuts() {
         assert_eq!(shortcut(Key::Char, m(true, false), "s"), Some(Act::Save));
         assert_eq!(shortcut(Key::Char, m(true, false), "S"), Some(Act::Save));
@@ -2240,7 +2267,7 @@ mod tests {
         let surfaces = ludus_level::Surfaces { all: vec![ludus_level::Surface { piece: ball.clone(), material: "paint".into(), at: 0, file }] };
         let mut v = LevelView { project: "game".into(), picture: Picture::Shown, things, ..Default::default() };
         v.choose(Some(ball));
-        v.panel = crate::properties::entries(&level, v.chosen.as_deref(), &surfaces);
+        v.panel = crate::properties::entries(&level, v.chosen.as_deref(), &crate::properties::Cooked::new(surfaces, level.pieces.clone()));
         let mut s = sample_state();
         (s.view, s.panel_open, s.level) = (Main::Level, false, Some(v));
         let size = (1280.0, 720.0);
@@ -2294,6 +2321,32 @@ mod tests {
         state.set(s.clone());
         assert!(handle_window_key(&ctrl("z"), &state, &none, &queue) && handle_window_key(&ctrl("y"), &state, &none, &queue));
         assert_eq!(asked(), [Act::LevelSave, Act::Run, Act::LevelUndo, Act::LevelRedo]);
+        use ludus_edit::Ask;
+        for (event, act) in [(ctrl("d"), Act::LevelAsk(Ask::Copy)), (key(Key::Delete, ""), Act::LevelRemove), (key(Key::End, ""), Act::LevelAsk(Ask::Down))] {
+            assert!(handle_window_key(&event, &state, &none, &queue));
+            assert_eq!(asked(), [act]);
+        }
+        // And by their buttons at the panel's foot.
+        app.tick();
+        let (foot, _) = crate::views::level_panel(s.level.as_ref().unwrap(), area);
+        for (i, act) in [Act::LevelAsk(Ask::Copy), Act::LevelAsk(Ask::Down), Act::LevelRemove].into_iter().enumerate() {
+            press(&mut app, foot.x() + 188.0 + 32.0 * i as f32 + 14.0, foot.y() + foot.h() - 26.0);
+            assert_eq!(asked(), [act]);
+        }
+        // Typed in, they are the field's.
+        s.level.as_mut().unwrap().editing = Some(at.key.clone());
+        state.set(s.clone());
+        assert!(!handle_window_key(&key(Key::Delete, ""), &state, &none, &queue) && !handle_window_key(&ctrl("d"), &state, &none, &queue));
+        s.level.as_mut().unwrap().editing = None;
+        // Of the level, a light is added by its row's button.
+        let mut bare = s.clone();
+        let v = bare.level.as_mut().unwrap();
+        v.choose(None);
+        v.panel = crate::properties::entries(&level, None, &Default::default());
+        let (_, r) = place(v, "Lights");
+        let (mut other, _, _, queue, _) = make_headless(bare, size, pergola::theme::Semantic::LIGHT);
+        press(&mut other, r.x() + r.w() - 40.0, r.y() + r.h() / 2.0);
+        assert_eq!(queue.lock().unwrap().drain(..).collect::<Vec<_>>(), [Act::LevelAsk(Ask::Light)]);
         s.view = Main::Code;
         state.set(s.clone());
         assert!(!handle_window_key(&ctrl("z"), &state, &none, &queue), "the code's own");

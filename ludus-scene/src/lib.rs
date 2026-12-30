@@ -203,6 +203,12 @@ pub struct Skinned {
 }
 
 impl Skinned {
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+    pub fn material(&self) -> Material {
+        self.material
+    }
     /// Whether a pick found this model.
     pub fn hit_by(&self, hit: &Hit) -> bool {
         hit.node == self.node

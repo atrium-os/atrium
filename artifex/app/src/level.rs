@@ -1,4 +1,4 @@
-//! The Level view (docs/spec/ludus.md §9.38, §9.39): a game project's `level.toml`
+//! The Level view (docs/spec/ludus.md §9.38, §9.39, §9.42): a game project's `level.toml`
 //! as a list and as a picture. The workspace's own `cargo atrium level`
 //! cooks it; a thread here takes the cooked level into a folder of
 //! Artifex's own ([`ludus_edit::take`]) and has the system's scene worker
@@ -22,7 +22,7 @@ use limen::client::Parent;
 use limen::proto::{EmbedId, ParentEvent, WindowToken};
 use ludus::system;
 use ludus::prelude::Transform;
-use ludus_edit::{Did, Editor, Eye, Folder, Tool, Which};
+use ludus_edit::{Ask, Did, Editor, Eye, Folder, Tool, Which};
 use ludus_level::{Level, Surfaces};
 use pergola::slot::{SlotBinder, SlotKey};
 
@@ -186,6 +186,8 @@ pub enum Tell {
     /// Show a running game's things where it has them, from the first on;
     /// `None` puts everything back where the level has it.
     Follow(Option<Vec<(Which, Transform)>>),
+    /// Ask for something that depends on what is on show.
+    Ask(Ask),
     /// End the picture; the eye is kept for the next [`Tell::Show`].
     Close,
 }
@@ -325,6 +327,7 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
             }
         };
         let mut said = Ok(());
+        let mut asked = Vec::new();
         while let Some(tell) = next {
             match tell {
                 Tell::Show { id, of, level } => {
@@ -372,6 +375,11 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
                         said = said.and(on.editor.follow(told));
                     }
                 }
+                Tell::Ask(ask) => {
+                    if let Some(on) = &mut on {
+                        said = said.and_then(|()| on.editor.ask(ask)).map(|did| asked.extend(did));
+                    }
+                }
                 Tell::Close => {
                     wanted = None;
                     leave(&mut on, &mut seen);
@@ -406,7 +414,7 @@ fn run(window: WindowToken, own: &Path, tells: &Receiver<Tell>, answer: &Sender<
         };
         match did {
             Ok(did) => {
-                for did in did {
+                for did in asked.into_iter().chain(did) {
                     match &did {
                         Did::Chose(name) => chosen.clone_from(name),
                         Did::Took(took) => tool = *took,

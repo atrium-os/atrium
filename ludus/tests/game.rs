@@ -1440,3 +1440,115 @@ fn a_levels_finish_is_the_finish_set_by_hand_and_no_plain_material() {
     assert!(touched > 300, "the finish changes only {touched} pixels");
     assert_eq!(wrong, 0, "{wrong} pixels differ from the finish set by hand");
 }
+
+#[test]
+fn an_entity_out_of_the_picture_is_not_drawn_and_a_second_is_the_same_somewhere_else() {
+    let store = Store::new("twin");
+    let (positions, triangles, skin) = arm();
+    let arm = store.put(&cook_skinned_geometry(&positions, &triangles, None, None, Some(&skin)).unwrap());
+    let cube = store.put(&cube());
+    let bend = |game: &mut Game, entity| {
+        game.app.world_mut().get_mut::<Rig>(entity).unwrap().joints[1].rotation = Quat::from_rotation_z(0.7);
+    };
+    let there = Transform { translation: Vec3::new(0.5, -0.4, 0.0), rotation: Quat::from_rotation_y(0.3), scale: Vec3::splat(0.8) };
+    // For the arm and for a plain model: the level's own picture with the
+    // thing at `there`, and one where a second of it is there and the first
+    // is out.
+    for (name, index) in [("arm", arm_level(arm, true)), ("marker", level(cube))] {
+        let play = |act: &dyn Fn(&mut Game, Entity)| {
+            let (scene, seen) = coloured(&store);
+            let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+            let entity = game.named(name).unwrap();
+            if name == "arm" {
+                bend(&mut game, entity);
+            }
+            game.show().unwrap();
+            act(&mut game, entity);
+            game.show().unwrap();
+            game.quit().unwrap();
+            seen.recv_timeout(Duration::from_secs(60)).unwrap()
+        };
+        let plain = play(&|_, _| ());
+        let moved = play(&|game, entity| *game.app.world_mut().get_mut::<Transform>(entity).unwrap() = there);
+        let out = play(&|game, entity| game.show_entity(entity, false).unwrap());
+        assert!(moved != plain && out != plain && out != moved, "{name}");
+        // Out and in again, and asked for twice, it is as it was.
+        let back = play(&|game, entity| {
+            for shown in [true, false, false, true, true] {
+                game.show_entity(entity, shown).unwrap();
+                game.show().unwrap();
+            }
+        });
+        assert!(back == plain, "{name} did not come back as it was");
+        // Moved while it is out, it comes back there.
+        let elsewhere = play(&|game, entity| {
+            game.show_entity(entity, false).unwrap();
+            *game.app.world_mut().get_mut::<Transform>(entity).unwrap() = there;
+            game.show().unwrap();
+            game.show_entity(entity, true).unwrap();
+        });
+        assert!(elsewhere == moved, "{name} came back somewhere else");
+        // Of one that is out, and of one that is in and goes after.
+        for first in [true, false] {
+            let second = play(&|game, entity| {
+                if first {
+                    game.show_entity(entity, false).unwrap();
+                }
+                let second = game.twin(entity, there).unwrap();
+                assert!(second != entity && game.app.world().get::<Name>(second).is_none());
+                game.show_entity(entity, false).unwrap();
+            });
+            assert!(second == moved, "{name}: a second is not the first moved");
+        }
+        // A pick finds the second, and not what is out.
+        let (scene, _seen) = coloured(&store);
+        let mut game = Game::open(scene, &index, Clock::Stepped).unwrap();
+        let entity = game.named(name).unwrap();
+        let second = game.twin(entity, there).unwrap();
+        game.show_entity(entity, false).unwrap();
+        game.settle().unwrap();
+        let mut found = std::collections::HashSet::new();
+        for y in (0..180u16).step_by(12) {
+            for x in (0..320u16).step_by(24) {
+                found.extend(game.pick(Vec2::new(f32::from(x), f32::from(y))).unwrap().map(|(entity, _)| entity));
+            }
+            *game.app.world_mut().get_mut::<Transform>(second).unwrap() = Transform { translation: there.translation + Vec3::Y * 1e-3 * f32::from(y), ..there };
+            game.show().unwrap();
+        }
+        assert!(found.contains(&second) && !found.contains(&entity), "{name}");
+        game.quit().unwrap();
+    }
+    // Nothing drawn has no second.
+    let (scene, _seen) = coloured(&store);
+    let mut game = Game::open(scene, &level(cube), Clock::Stepped).unwrap();
+    let bare = game.app.world_mut().spawn(Transform::IDENTITY).id();
+    assert!(game.twin(bare, there).is_err());
+    game.quit().unwrap();
+}
+
+#[test]
+fn a_level_without_a_view_opens_and_is_seen_as_the_game_then_says() {
+    let store = Store::new("viewless");
+    let whole = level(store.put(&cube()));
+    let camera = whole.camera.unwrap();
+    let play = |index: &Index, view: Option<View>| {
+        let (scene, seen) = coloured(&store);
+        let mut game = Game::open(scene, index, Clock::Stepped).unwrap();
+        assert_eq!(game.app.world().get_resource::<View>().is_some(), index.camera.is_some());
+        if let Some(view) = view {
+            game.app.insert_resource(view);
+        }
+        game.show().unwrap();
+        game.quit().unwrap();
+        seen.recv_timeout(Duration::from_secs(60)).unwrap()
+    };
+    let bare = Index { camera: None, ..whole.clone() };
+    let view = View {
+        origin: Vec3::from(camera.origin),
+        rotation: Quat::from_array(camera.rotation),
+        field_of_view: camera.field_of_view,
+        aspect: camera.aspect,
+    };
+    assert!(play(&bare, Some(view)) == play(&whole, None));
+    play(&bare, None);
+}

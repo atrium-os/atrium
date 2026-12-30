@@ -257,6 +257,7 @@ fn main() {
                             _ if v.editing.as_ref() == Some(&r.key) => "typing".to_string(),
                             artifex::properties::Show::Typed { value, .. } => value.clone(),
                             artifex::properties::Show::Switch { options, on } => options.get(*on).unwrap_or(&"").to_string(),
+                            artifex::properties::Show::Press { label, .. } => label.to_string(),
                         };
                         format!("{}:{said}:{:.0}", r.key.path.join("."), at.y() + at.h() / 2.0)
                     }).collect::<Vec<_>>().join("|")
@@ -266,7 +267,7 @@ fn main() {
                 s.level.as_ref().map(|v| (v.things.len(), v.cooking, &v.picture, &v.chosen, &v.error,
                     v.panel.iter().filter_map(|e| e.row()).find(|r| r.key.path == ["at"] && v.chosen.is_some()).and_then(|r| match &r.show {
                         artifex::properties::Show::Typed { value, .. } => Some(format!("At {value}")),
-                        artifex::properties::Show::Switch { .. } => None,
+                        _ => None,
                     }))));
             if line != traced {
                 eprintln!("artifex: {line}");
