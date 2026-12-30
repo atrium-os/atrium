@@ -2070,42 +2070,54 @@ impl Device for NativeDevice {
             return Err(Error::Invalid("total texture bytes exceed cap"));
         }
 
-        let mut packed = Vec::with_capacity(
-            usize::try_from(total_bytes).map_err(|_| Error::Invalid("texture too large"))?,
-        );
-        for &(_, _, data) in levels {
-            packed.extend_from_slice(data);
-        }
-
         let id = self.next_texture_id;
         let next_id = id
             .checked_add(1)
             .ok_or(Error::Invalid("texture id overflow"))?;
 
         let max_chunk = self.max_frame_bytes.saturating_sub(256).max(1);
-        let first_len = packed.len().min(max_chunk);
-        self.send_expect_ok(
-            &Request::CreateTexture {
-                id,
-                plain,
-                levels: dims,
-                data: packed[..first_len].to_vec(),
-            },
-            "CreateTexture",
-        )?;
-
-        let mut offset = first_len;
-        while offset < packed.len() {
-            let end = (offset + max_chunk).min(packed.len());
+        if levels.len() == 1 && levels[0].2.len() <= max_chunk {
             self.send_expect_ok(
-                &Request::UploadTextureChunk {
+                &Request::CreateTexture {
                     id,
-                    offset: offset as u64,
-                    data: packed[offset..end].to_vec(),
+                    plain,
+                    levels: dims,
+                    data: levels[0].2.to_vec(),
                 },
-                "UploadTextureChunk",
+                "CreateTexture",
             )?;
-            offset = end;
+        } else {
+            let mut packed = Vec::with_capacity(
+                usize::try_from(total_bytes).map_err(|_| Error::Invalid("texture too large"))?,
+            );
+            for &(_, _, data) in levels {
+                packed.extend_from_slice(data);
+            }
+
+            let first_len = packed.len().min(max_chunk);
+            self.send_expect_ok(
+                &Request::CreateTexture {
+                    id,
+                    plain,
+                    levels: dims,
+                    data: packed[..first_len].to_vec(),
+                },
+                "CreateTexture",
+            )?;
+
+            let mut offset = first_len;
+            while offset < packed.len() {
+                let end = (offset + max_chunk).min(packed.len());
+                self.send_expect_ok(
+                    &Request::UploadTextureChunk {
+                        id,
+                        offset: offset as u64,
+                        data: packed[offset..end].to_vec(),
+                    },
+                    "UploadTextureChunk",
+                )?;
+                offset = end;
+            }
         }
 
         self.next_texture_id = next_id;

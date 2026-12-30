@@ -54,6 +54,10 @@ const EXEC_SLAB_BYTES: u64 = 1024 * 1024;
 const EXEC_ALIGN_BYTES: usize = 256;
 const EXEC_PREFETCH_GUARD_BYTES: usize = 4096;
 const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
+const MAX_COMBINED_IB_DWORDS: usize = 262_144; // 1 MiB, well below 20-bit hardware IB count (1M dwords)
+const MAX_RECYCLED_TEX_BOS: usize = 4;
+const MAX_RECYCLED_TEX_BO_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RECYCLED_TEX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const UPLOAD_RING_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_VIS_DRAWS: usize = 4096;
 const VIS_META_BYTES: usize = 256;
@@ -288,6 +292,7 @@ pub struct GpuBackend {
     surface: Option<GpuSurface>,
     buffers: HashMap<u32, GpuBuffer>,
     textures: HashMap<u32, GpuTexture>,
+    recycled_tex_bos: Vec<(u64, MappedAlloc)>,
     groups: HashMap<u32, [Option<u32>; TEXTURE_GROUP_LEN]>,
     shadows: HashMap<u32, GpuDepthTarget>,
     pipelines: HashMap<u32, GpuPipeline>,
@@ -320,6 +325,7 @@ pub struct GpuBackend {
     adapter_name: String,
     use_htile: bool,
     next_fence: u64,
+    eop_barrier_seq: u32,
     device_lost: bool,
     readback: ReadbackMode,
     read_as: Option<ReadbackMode>,
@@ -342,6 +348,7 @@ impl Drop for GpuBackend {
         self.surface = None;
         self.buffers.clear();
         self.textures.clear();
+        self.recycled_tex_bos.clear();
         self.groups.clear();
         self.shadows.clear();
         self.pipelines.clear();
@@ -534,6 +541,7 @@ impl GpuBackend {
             surface: None,
             buffers: HashMap::new(),
             textures: HashMap::new(),
+            recycled_tex_bos: Vec::new(),
             groups: HashMap::new(),
             shadows: HashMap::new(),
             pipelines: HashMap::new(),
@@ -560,6 +568,7 @@ impl GpuBackend {
             adapter_name,
             use_htile,
             next_fence: 0,
+            eop_barrier_seq: 0,
             device_lost: false,
             readback: ReadbackMode::Check,
             read_as: None,
@@ -586,6 +595,7 @@ impl GpuBackend {
         self.surface = None;
         self.buffers.clear();
         self.textures.clear();
+        self.recycled_tex_bos.clear();
         self.groups.clear();
         self.shadows.clear();
         self.pipelines.clear();
@@ -785,9 +795,10 @@ impl GpuBackend {
             .as_mut()
             .ok_or_else(|| BackendError::runtime("cmd_bo missing"))?;
         let dst = cmd.mapped.as_mut_slice();
-        for (i, &w) in dwords.iter().enumerate() {
-            dst[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        for (chunk, &w) in dst[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(dwords) {
+            *chunk = w.to_le_bytes();
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         self.next_fence = self.next_fence.wrapping_add(1).max(1);
         let fence_val = self.next_fence;
@@ -884,6 +895,85 @@ impl GpuBackend {
                 as u64;
             push_sample(&mut self.gpu_parts[part_idx], us);
         }
+    }
+
+    fn append_eop_barrier(&mut self, dst: &mut Vec<u32>) -> BackendResult<()> {
+        // Monotonic non-zero sequence value on ts_bo slot 9 (zero-initialized
+        // on open; never reset across sessions so EQUAL polling cannot spuriously
+        // match a prior barrier's value even across wrap-around).
+        self.eop_barrier_seq = self.eop_barrier_seq.wrapping_add(1);
+        if self.eop_barrier_seq == 0 {
+            self.eop_barrier_seq = 1;
+        }
+        let seq = self.eop_barrier_seq;
+        let scratch_va = self.ts_slot_va(9)?;
+        let mut barrier = atrium_rdna4_cmd::Blob::default();
+        barrier
+            .eop_flush_and_wait(scratch_va, seq)
+            .map_err(BackendError::runtime)?;
+        barrier.pad(8);
+        dst.extend_from_slice(&barrier.dw);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_show_subpass(
+        &mut self,
+        pass: &PassDesc,
+        show_draw: &DrawDesc,
+        kept: Kept,
+        w: u32,
+        h: u32,
+        shown_va: u64,
+        shown_pitch: u32,
+    ) -> BackendResult<(Vec<u32>, u64)> {
+        let copy_start = Instant::now();
+        let pid = show_draw
+            .pipeline
+            .ok_or_else(|| BackendError::invalid("show draw missing pipeline"))?;
+        let mut show_cache = SubpassEncodeCache::default();
+        let encoded = self.encode_draw(
+            pass,
+            show_draw,
+            pid,
+            SubpassKind::Show,
+            kept,
+            &mut show_cache,
+        )?;
+        let timestamps = if self.timing_enabled {
+            Some((self.ts_slot_va(6)?, self.ts_slot_va(7)?))
+        } else {
+            None
+        };
+        let show_att = ColorAttachment {
+            va: shown_va,
+            width: w,
+            height: h,
+            pitch_bytes: shown_pitch,
+            format: ColorFormat::Rgba8Unorm,
+            sample_count: 1,
+            tiled_64kb: false,
+            dcc: false,
+            mip_level: 0,
+            mip_levels: 1,
+            layer: 0,
+            layers: 1,
+        };
+        let show_dw = emit_subpass_pm4(&SubpassPm4Spec {
+            target: self.target,
+            rings_va: self.rings_va,
+            width: w,
+            height: h,
+            viewport: None,
+            color_attachments: vec![show_att],
+            depth_stencil: None,
+            depth_htile: None,
+            pre_clears: Vec::new(),
+            timestamps,
+            draws: vec![encoded],
+        })
+        .map_err(BackendError::runtime)?;
+        Ok((show_dw, copy_start.elapsed().as_micros() as u64))
     }
 
     fn realize_pipeline(&mut self, pid: u32, kept: Kept) -> BackendResult<()> {
@@ -2414,34 +2504,39 @@ impl Backend for GpuBackend {
                 .checked_add(lvl_bytes)
                 .ok_or_else(|| BackendError::invalid("texture total size overflow"))?;
         }
+        if data.len() > packed_total {
+            return Err(BackendError::invalid("initial texture data exceeds total"));
+        }
         let layout =
             compute_linear_mip_layout(width, height, 4, levels.len() as u32, self.target.is_gfx10())
                 .map_err(BackendError::runtime)?;
-        let vm = self.vm()?;
-        let mut alloc = MappedAlloc::alloc_readonly(
-            vm,
-            layout.total_bytes.next_multiple_of(4096),
-            BO_VRAM | BO_CPU_ACCESS,
-        )?;
-        let mut packed_staging = vec![0u8; packed_total];
-        if !data.is_empty() {
-            packed_staging
-                .get_mut(..data.len())
-                .ok_or_else(|| BackendError::invalid("initial texture data exceeds total"))?
-                .copy_from_slice(data);
-        }
+        let want_bytes = layout
+            .total_bytes
+            .checked_next_multiple_of(4096)
+            .ok_or_else(|| BackendError::invalid("texture aligned size overflow"))?;
+        let mut alloc = if let Some(idx) = self
+            .recycled_tex_bos
+            .iter()
+            .position(|(sz, _)| *sz == want_bytes)
+        {
+            self.recycled_tex_bos.swap_remove(idx).1
+        } else {
+            let vm = self.vm()?;
+            MappedAlloc::alloc_readonly(vm, want_bytes, BO_VRAM | BO_CPU_ACCESS)?
+        };
         let written = data.len();
-        if written == packed_total {
-            scatter_rgba8_mips(
-                &packed_staging,
-                levels,
-                &layout,
-                alloc.mapped.as_mut_slice(),
-            )
-            .map_err(BackendError::runtime)?;
-            packed_staging.clear();
-            packed_staging.shrink_to_fit();
-        }
+        let packed_staging = if written == packed_total {
+            scatter_rgba8_mips(data, levels, &layout, alloc.mapped.as_mut_slice())
+                .map_err(BackendError::runtime)?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            Vec::new()
+        } else {
+            let mut staging = vec![0u8; packed_total];
+            if !data.is_empty() {
+                staging[..data.len()].copy_from_slice(data);
+            }
+            staging
+        };
         self.textures.insert(
             id,
             GpuTexture {
@@ -2482,6 +2577,7 @@ impl Backend for GpuBackend {
                 tex.alloc.mapped.as_mut_slice(),
             )
             .map_err(BackendError::runtime)?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             tex.packed_staging.clear();
             tex.packed_staging.shrink_to_fit();
         }
@@ -2501,7 +2597,19 @@ impl Backend for GpuBackend {
         if self.groups.remove(&id).is_some() {
             return Ok(());
         }
-        self.textures.remove(&id);
+        if let Some(tex) = self.textures.remove(&id) {
+            let sz = tex.alloc.size();
+            if !self.device_lost
+                && tex.levels.len() == 1
+                && sz <= MAX_RECYCLED_TEX_BO_BYTES
+                && self.recycled_tex_bos.len() < MAX_RECYCLED_TEX_BOS
+            {
+                let cur_total: u64 = self.recycled_tex_bos.iter().map(|(b, _)| *b).sum();
+                if cur_total.saturating_add(sz) <= MAX_RECYCLED_TEX_TOTAL_BYTES {
+                    self.recycled_tex_bos.push((sz, tex.alloc));
+                }
+            }
+        }
         self.groups.retain(|_, members| !members.contains(&Some(id)));
         Ok(())
     }
@@ -2678,6 +2786,7 @@ impl Backend for GpuBackend {
             )
         };
 
+        let mut ran_show_combined = false;
         if self.visbuf_enabled {
             self.render_scene_visbuf(
                 pass,
@@ -2699,7 +2808,7 @@ impl Backend for GpuBackend {
         } else {
             // 1. Optional reverse-Z depth pre-pass.
             let ran_prepass = !pass.depth_prepass.is_empty();
-            if ran_prepass {
+            let pre_dw = if ran_prepass {
                 let mut pre_draws = Vec::with_capacity(pass.depth_prepass.len());
                 let mut pre_cache = SubpassEncodeCache::default();
                 for draw in &pass.depth_prepass {
@@ -2738,13 +2847,16 @@ impl Backend for GpuBackend {
                     draws: pre_draws,
                 })
                 .map_err(BackendError::runtime)?;
-                self.submit_ib(&dw)?;
-                self.record_gpu_pass_us(1, 2, 3);
-            }
+                Some(dw)
+            } else {
+                None
+            };
 
             // 2. Scene colour pass.
             // Pre-clear RGBA32F COLOUR on the GPU: DmaFill for all-zero, or write at
             // most a 4 KiB CPU pixel seed and expand across the surface via CP DMA doubling.
+            // Safe to seed before submitting `pre_dw` because depth_prepass has no color
+            // attachments and never reads or writes `s.colour`.
             let mut pre_clears = Vec::new();
             if kept != Kept::Shown {
                 if pass.clear == [0.0; 4] {
@@ -2863,62 +2975,78 @@ impl Backend for GpuBackend {
                 draws: scene_draws,
             })
             .map_err(BackendError::runtime)?;
-            self.submit_ib(&scene_dw)?;
-            self.record_gpu_pass_us(2, 4, 5);
-        }
 
-        // 3. Optional show presentation pass (`COLOUR` -> `SHOWN`).
-        if let Some(show_draw) = &pass.show {
-            let copy_start = Instant::now();
-            let pid = show_draw
-                .pipeline
-                .ok_or_else(|| BackendError::invalid("show draw missing pipeline"))?;
-            let mut show_cache = SubpassEncodeCache::default();
-            let encoded = self.encode_draw(
-                pass,
-                show_draw,
-                pid,
-                SubpassKind::Show,
-                kept,
-                &mut show_cache,
-            )?;
-            let timestamps = if self.timing_enabled {
-                Some((self.ts_slot_va(6)?, self.ts_slot_va(7)?))
+            // 3. Encode optional show pass upfront so prepass + scene + show execute
+            // in one combined GPU submission separated by EOP flush-and-wait barriers.
+            let show_encoded = if let Some(show_draw) = &pass.show {
+                Some(self.encode_show_subpass(pass, show_draw, kept, w, h, shown_va, shown_pitch)?)
             } else {
                 None
             };
-            let show_att = ColorAttachment {
-                va: shown_va,
-                width: w,
-                height: h,
-                pitch_bytes: shown_pitch,
-                format: ColorFormat::Rgba8Unorm,
-                sample_count: 1,
-                tiled_64kb: false,
-                dcc: false,
-                mip_level: 0,
-                mip_levels: 1,
-                layer: 0,
-                layers: 1,
-            };
-            let show_dw = emit_subpass_pm4(&SubpassPm4Spec {
-                target: self.target,
-                rings_va: self.rings_va,
-                width: w,
-                height: h,
-                viewport: None,
-                color_attachments: vec![show_att],
-                depth_stencil: None,
-                depth_htile: None,
-                pre_clears: Vec::new(),
-                timestamps,
-                draws: vec![encoded],
-            })
-            .map_err(BackendError::runtime)?;
-            self.submit_ib(&show_dw)?;
-            if self.timing_enabled {
-                push_sample(&mut self.cpu_parts[2], copy_start.elapsed().as_micros() as u64);
-                self.record_gpu_pass_us(3, 6, 7);
+
+            const EOP_BARRIER_PADDED_DWORDS: usize =
+                atrium_rdna4_cmd::Blob::EOP_FLUSH_AND_WAIT_DWORDS.next_multiple_of(8);
+            let barrier_count =
+                usize::from(pre_dw.is_some()) + usize::from(show_encoded.is_some());
+            let total_dw = pre_dw.as_ref().map_or(0, Vec::len)
+                + scene_dw.len()
+                + show_encoded.as_ref().map_or(0, |(dw, _)| dw.len())
+                + barrier_count * EOP_BARRIER_PADDED_DWORDS;
+            let mut show_submit_us: u64 = 0;
+            if total_dw <= MAX_COMBINED_IB_DWORDS {
+                let mut combined = Vec::with_capacity(total_dw);
+                if let Some(ref dw) = pre_dw {
+                    combined.extend_from_slice(dw);
+                    self.append_eop_barrier(&mut combined)?;
+                }
+                combined.extend_from_slice(&scene_dw);
+                if let Some((ref dw, _)) = show_encoded {
+                    self.append_eop_barrier(&mut combined)?;
+                    combined.extend_from_slice(dw);
+                }
+                self.submit_ib(&combined)?;
+            } else {
+                if let Some(ref dw) = pre_dw {
+                    self.submit_ib(dw)?;
+                }
+                self.submit_ib(&scene_dw)?;
+                if let Some((ref dw, _)) = show_encoded {
+                    let submit_start = Instant::now();
+                    self.submit_ib(dw)?;
+                    show_submit_us = submit_start.elapsed().as_micros() as u64;
+                }
+            }
+
+            if pre_dw.is_some() {
+                self.record_gpu_pass_us(1, 2, 3);
+            }
+            self.record_gpu_pass_us(2, 4, 5);
+            if let Some((_, encode_us)) = show_encoded {
+                ran_show_combined = true;
+                if self.timing_enabled {
+                    push_sample(
+                        &mut self.cpu_parts[2],
+                        encode_us.saturating_add(show_submit_us),
+                    );
+                    self.record_gpu_pass_us(3, 6, 7);
+                }
+            }
+        }
+
+        // 3. Optional show presentation pass (`COLOUR` -> `SHOWN`) for VisBuf mode
+        // (forward mode already executed `show` in the combined IB above).
+        if let Some(show_draw) = &pass.show {
+            if !ran_show_combined {
+                let (show_dw, encode_us) =
+                    self.encode_show_subpass(pass, show_draw, kept, w, h, shown_va, shown_pitch)?;
+                let submit_start = Instant::now();
+                self.submit_ib(&show_dw)?;
+                if self.timing_enabled {
+                    let total_us =
+                        encode_us.saturating_add(submit_start.elapsed().as_micros() as u64);
+                    push_sample(&mut self.cpu_parts[2], total_us);
+                    self.record_gpu_pass_us(3, 6, 7);
+                }
             }
         } else {
             if (rw < w || rh < h) && (kept == Kept::All || kept == Kept::Shown) {
