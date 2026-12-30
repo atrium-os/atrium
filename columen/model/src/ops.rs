@@ -1,5 +1,6 @@
 //! The capability operations of kernel spec §4.2, as far as this model goes.
 
+use crate::ports::narrower;
 use crate::state::{
     Budget, Cap, Error, Halt, Kind, Obj, ObjId, Progress, Rights, Slot, SlotRef, State, MAX_DEPTH,
     MAX_RETYPE, MIN_UNTYPED_BITS,
@@ -126,6 +127,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let badge = match badge {
             None => cap.badge,
             Some(0) => return Err(Error::BadArgument),
+            Some(b) if cap.kind == Kind::IoPorts => {
+                if !narrower(cap.badge, b) {
+                    return Err(Error::BadArgument);
+                }
+                b
+            }
             Some(_) if !cap.kind.badgeable() || cap.badge != 0 => return Err(Error::NotBadgeable),
             Some(b) => b,
         };

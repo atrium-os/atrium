@@ -13,7 +13,7 @@ What is there: a kernel, the root task, memory manager, loader, scheduler and su
 | candidate | what it gives | what it waits for | place |
 |---|---|---|---|
 | **log**: keeps the last lines of every cell | every later service and driver can say what went wrong. Today a cell on an ordinary kernel can't say anything at all (`SAY` is in test kernels only), and of a cell that stopped nobody can read why | nothing | **first** |
-| **serial console driver** | the first driver, and the way for the log's lines to leave the machine | x86 serial ports are I/O ports, for which the kernel has no object. A PCI or memory-mapped one needs the device manager | second, with the device manager |
+| **serial console driver** | the first driver, and the way for the log's lines to leave the machine | x86 serial ports are I/O ports: the kernel hands them out by the range (kernel spec §7.4). A PCI or memory-mapped one needs the device manager | second, with the device manager |
 | **store** (Tessera) in memory only | files: the plan's programs need not be built into the supervisor; what most services stand on | a way to share memory between cells, state that survives a restart, the principal table, and the rest of Tessera's decoders in Rust. Without a disk nothing it keeps lasts | the first big one, after the driver of a disk |
 | **block driver** (virtio) | the disk | the device manager; DMA behind an IOMMU for a virtio device | before the store |
 | **verifier** | takes the right to make code runnable from the loader | worth it once programs come from files; today the loader has a fixed list of hashes | with the store |

@@ -10,6 +10,7 @@
 use crate::buffer::Buffer;
 use crate::{judged, Error, Gate, Registers};
 use columen_abi::arguments::{self, Word, NO_SLOT};
+use columen_abi::ports::Width;
 use columen_abi::{pair, Access, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use core::marker::PhantomData;
 
@@ -162,6 +163,8 @@ kinds! {
     IommuControl = IommuControl;
     /// The right to issue interrupt handlers.
     IrqControl = IrqControl;
+    /// The I/O ports: a range of them.
+    IoPorts = IoPorts;
     /// The right to hand out processor time.
     SchedControl = SchedControl;
 }
@@ -1039,6 +1042,42 @@ impl Cap<DmaDomain> {
     }
 }
 
+impl Cap<IoPorts> {
+    /// `IoPorts.Read`: what `width` bytes at `port` read as.
+    ///
+    /// # Errors
+    /// The kernel's: `BadArgument` for a port outside the range, and
+    /// for one the kernel keeps.
+    pub fn read<G: Gate>(self, k: &Kernel<'_, G>, port: u16, width: Width) -> Result<u32, Error> {
+        let words = [Arg::Value(port.into()), Arg::Value(width.raw().into())];
+        let word = k.word(self.slot, Method::IoPortsRead, &words)?;
+        Ok(u32::try_from(word).unwrap_or(u32::MAX))
+    }
+
+    /// `IoPorts.Write`: `width` bytes of `value` at `port`.
+    ///
+    /// # Errors
+    /// As [`Self::read`], and `BadArgument` for a value that has more
+    /// bytes.
+    pub fn write<G: Gate>(
+        self,
+        k: &Kernel<'_, G>,
+        port: u16,
+        width: Width,
+        value: u32,
+    ) -> Result<(), Error> {
+        k.done(
+            self.slot,
+            Method::IoPortsWrite,
+            &[
+                Arg::Value(port.into()),
+                Arg::Value(width.raw().into()),
+                Arg::Value(value.into()),
+            ],
+        )
+    }
+}
+
 /// What `IrqControl.IssueHandler` is told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handler {
@@ -1156,4 +1195,6 @@ pub const OFFERED: &[Method] = &[
     Method::SchedControlSetPriority,
     Method::SchedControlSetSecond,
     Method::SchedControlSetNumber,
+    Method::IoPortsRead,
+    Method::IoPortsWrite,
 ];

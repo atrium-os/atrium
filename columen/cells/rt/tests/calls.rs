@@ -12,6 +12,7 @@
 )]
 
 use columen_abi::arguments::{self, NO_SLOT};
+use columen_abi::ports::Width;
 use columen_abi::{
     Access, Error as Refusal, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer,
     Trap, ANSWER_LOST, CAPS_KEPT, FAULT_REPORT, FOREVER, NOTIFIED, REPLIED,
@@ -370,6 +371,11 @@ fn every_wrapper_writes_what_the_table_says() {
         Method::IrqControlIssueHandler,
         &[s(2).raw(), s(3).raw(), 4, 5, 1, s(8).raw()],
     );
+    let p: Cap<cap::IoPorts> = Cap::at(on);
+    p.read(&k, 0x3ff, Width::One).unwrap();
+    check(&gate, Method::IoPortsRead, &[0x3ff, 1]);
+    p.write(&k, 0x3fc, Width::Four, 0xffff_fffe).unwrap();
+    check(&gate, Method::IoPortsWrite, &[0x3fc, 4, 0xffff_fffe]);
     let h: Cap<cap::IrqHandler> = Cap::at(on);
     h.set_notification(&k, Cap::at(s(2))).unwrap();
     check(&gate, Method::IrqHandlerSetNotification, &[s(2).raw()]);

@@ -9,6 +9,7 @@ use crate::handle::{CapWord, GrantFor, Header, SlotAt};
 use crate::kernel::{has, Kernel, MAX_DEPTH, PAGE_BITS};
 use crate::layout::{handler, header, slot, thread, SLOT_WORDS};
 use crate::mem::{Fault, Mem};
+use crate::ports;
 use crate::pte::{Format, USED};
 
 impl<M: Mem> Kernel<M> {
@@ -89,8 +90,8 @@ impl<M: Mem> Kernel<M> {
             Rule::Stamp,
             s.at(),
         )?;
-        let badged = matches!(cap.kind, ObjectType::Endpoint | ObjectType::Notification);
-        must(badged || s.badge(&self.mem)? == 0, Rule::Derived, s.at())?;
+        let badge = s.badge(&self.mem)?;
+        must(ports::badge_stands(cap.kind, badge), Rule::Derived, s.at())?;
         // One of a destruction's own capabilities, or none.
         let root = cap.object.is_dying(&self.mem)?
             && cap.object.zombie_slot(&self.mem, self.keys)? == Some(s);
@@ -198,7 +199,7 @@ impl<M: Mem> Kernel<M> {
             && c.kind == a.kind
             && c.device == a.device
             && has(a.rights, c.rights)
-            && (badge == 0 || badge == child.badge(&self.mem)?);
+            && ports::badge_follows(a.kind, badge, child.badge(&self.mem)?);
         let carved = a.kind == ObjectType::Untyped
             && if c.device.is_some() {
                 c.object == a.object

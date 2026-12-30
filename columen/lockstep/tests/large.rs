@@ -131,6 +131,7 @@ impl World {
                 cores: None,
                 kernel_half: None,
                 irq_control: None,
+                io_ports: None,
                 published: None,
                 groups: None,
                 owned: &[],

@@ -4,6 +4,7 @@
 //! when an operation was preempted. Tests run it after each call; checking
 //! builds of the kernel will run the same predicates on the real state.
 
+use crate::ports::{narrower, range};
 use crate::state::{
     Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, HEADER_BITS, MAX_DEPTH, MAX_FRAME_BITS,
     MAX_TABLE_LEVELS, PARK,
@@ -352,7 +353,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if target.kind != Some(cap.kind) {
                 return Err(Violation::BadCap(r));
             }
-            if !cap.kind.badgeable() && cap.badge != 0 {
+            let bad_range = cap.kind == Kind::IoPorts && range(cap.badge).is_none();
+            if (!cap.kind.badgeable() && cap.badge != 0) || bad_range {
                 return Err(Violation::BadCap(r));
             }
             if (s.prev.is_none() && s.prev_is_parent)
@@ -451,7 +453,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // §3.3), which marks the untyped object adrift.
                 let narrowed = cap.obj == pc.obj
                     && cap.rights.subset_of(pc.rights)
-                    && (pc.badge == 0 || pc.badge == cap.badge);
+                    && match cap.kind {
+                        Kind::IoPorts => narrower(pc.badge, cap.badge),
+                        _ => pc.badge == 0 || pc.badge == cap.badge,
+                    };
                 let direct = self.made_past_adrift(target.parent, pc.obj);
                 let doomed = s.zombie && self.made_from(cap.obj, pc.obj);
                 let carved = cap.obj != pc.obj && pc.kind == Kind::Untyped && (direct || doomed);

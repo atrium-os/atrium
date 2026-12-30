@@ -22,6 +22,7 @@ use columen_hal::handover::Handover;
 use columen_hal::ioapic;
 use columen_hal::memory::{Free, CONVENTIONAL};
 use columen_hal::paging::{self, HUGE};
+use columen_hal::ports::Kept;
 use columen_hal::ram::Words;
 use columen_hal::syscall;
 use columen_kernel::others::{self, Arrived, Expect, Left};
@@ -2103,6 +2104,7 @@ mod first_cell {
                 What::ExecGrant | What::Ticket => ObjectType::ExecGrant,
                 What::IommuControl => ObjectType::IommuControl,
                 What::IrqControl => ObjectType::IrqControl,
+                What::IoPorts => ObjectType::IoPorts,
                 What::PageTable => ObjectType::PageTable,
                 What::Image
                 | What::Stack
@@ -2181,6 +2183,7 @@ mod first_cell {
             What::ExecGrant,
             What::IommuControl,
             What::IrqControl,
+            What::IoPorts,
             What::Info,
             What::Rate,
             What::TrapPage,
@@ -3095,6 +3098,106 @@ mod first_cell {
         assert_eq!(entry_of(&w, number), behind);
     }
 
+    /// The I/O ports by the traps (kernel spec §7.4): a driver's range
+    /// is minted from the owner's capability, every access is made
+    /// where all its bytes are in the range and the kernel keeps none
+    /// of them, and none is after the owner's revoke.
+    #[test]
+    fn a_driver_reaches_the_ports_of_its_range_and_no_others() {
+        use columen_abi::ports::{Ports, Width};
+        use columen_abi::x86_64::WORDS;
+        use columen_abi::Rights;
+        let mut w = runs();
+        let every = w.b.told.io_ports;
+        let [owner, driver, reads, other] = w.free(4)[..] else {
+            panic!()
+        };
+        let table = columen_core::ROOT_CNODE_INDEX;
+        let all = u64::from(Rights::ALL.raw());
+        let range = |first, count| Ports::new(first, count).unwrap().raw();
+        let copy = [root(every), owner.into(), all];
+        assert_eq!(w.call(table, Method::CNodeCopyOwner, &copy), 0);
+        let mint = |w: &mut Runs, from, to: u32, rights: u64, ports| {
+            let words = [root(from), to.into(), rights, ports];
+            w.call(table, Method::CNodeMint, &words)
+        };
+        assert_eq!(mint(&mut w, owner, driver, all, range(0x3f8, 8)), 0);
+        let only = Rights::READ.raw().into();
+        assert_eq!(mint(&mut w, driver, reads, only, range(0x3f8, 2)), 0);
+        let bad = error(Error::BadArgument);
+        for wide in [range(0x3f7, 8), range(0x3f8, 9), Ports::ALL.raw(), 0, 5] {
+            assert_eq!(mint(&mut w, driver, other, all, wide), bad);
+        }
+        let read = |w: &mut Runs, slot, port: u64, width: u64| {
+            let info = MessageInfo::new(Method::IoPortsRead.raw(), 2, 0).unwrap();
+            let set = [
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, SlotAddr::root(slot).raw()),
+                (HEADER, info.raw()),
+                (WORDS[0], port),
+                (WORDS[1], width),
+            ];
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            let r = r.unwrap();
+            [TRAP, WORDS[0]].map(|which| r.general[usize::from(which.raw())])
+        };
+        let made = |w: &mut Runs| std::mem::take(&mut w.hw.cpu_mut().ports);
+        // One access each, of the width asked for.
+        assert_eq!(read(&mut w, driver, 0x3f8, 1), [0, 0xf8]);
+        assert_eq!(read(&mut w, driver, 0x3fc, 4), [0, 0x03fc_03fc]);
+        assert_eq!(read(&mut w, reads, 0x3f8, 2), [0, 0x03f8]);
+        let write =
+            |w: &mut Runs, slot, words: [u64; 3]| w.call(slot, Method::IoPortsWrite, &words);
+        assert_eq!(write(&mut w, driver, [0x3ff, 1, 0xa5]), 0);
+        assert_eq!(write(&mut w, driver, [0x3fc, 4, 0xffff_ffff]), 0);
+        assert_eq!(
+            made(&mut w),
+            [
+                (0x3f8, Width::One, None),
+                (0x3fc, Width::Four, None),
+                (0x3f8, Width::Two, None),
+                (0x3ff, Width::One, Some(0xa5)),
+                (0x3fc, Width::Four, Some(u32::MAX)),
+            ]
+        );
+        // Refused, with nothing done: a port or a byte outside the
+        // range, no such width, no such port, a value too large, and
+        // a write through what may only read.
+        for (slot, port, width) in [
+            (driver, 0x3f7, 1),
+            (driver, 0x400, 1),
+            (driver, 0x3fd, 4),
+            (driver, 0x3f8, 0),
+            (driver, 0x3f8, 3),
+            (driver, 0x3f8, 8),
+            (driver, 0x1_03f8, 1),
+            (driver, 0x3f8, 0x101),
+            (reads, 0x3f9, 2),
+            (owner, 0xffff, 2),
+        ] {
+            assert_eq!(read(&mut w, slot, port, width), [bad, port]);
+            assert_ne!(write(&mut w, slot, [port, width, 0]), 0);
+        }
+        assert_eq!(write(&mut w, driver, [0x3f8, 1, 0x100]), bad);
+        assert_eq!(write(&mut w, driver, [0x3f8, 2, 0x1_0000]), bad);
+        let denied = error(Error::NoRights);
+        assert_eq!(write(&mut w, reads, [0x3f8, 1, 0]), denied);
+        assert_eq!(w.hw.kept_asked(), 0);
+        // One the kernel keeps, asked for through every port: the
+        // same answer, and it is counted.
+        assert_eq!(read(&mut w, owner, 0xcf5, 4), [bad, 0xcf5]);
+        assert_eq!(write(&mut w, owner, [0xcf9, 1, 6]), bad);
+        assert_eq!(w.hw.kept_asked(), 2);
+        assert_eq!(made(&mut w), []);
+        // And after the owner's revoke there is nothing to ask with.
+        assert_eq!(w.call(table, Method::CNodeRevoke, &[owner.into()]), 0);
+        let empty = error(Error::EmptySlot);
+        assert_eq!(read(&mut w, driver, 0x3f8, 1), [empty, 0x3f8]);
+        assert_eq!(read(&mut w, reads, 0x3f8, 1), [empty, 0x3f8]);
+        assert_eq!(read(&mut w, owner, 0x3f8, 1), [0, 0xf8]);
+    }
+
     /// A call that waits for the unit reads what the unit has answered
     /// each time it is looked at, and returns only then (review
     /// finding C-H5-18: without that reading the call never returns,
@@ -3683,6 +3786,7 @@ mod first_cell {
                 fills: 0,
                 refuses: false,
                 wires: None,
+                ports: Vec::new(),
             },
             &Setup {
                 core: 1,
@@ -3698,6 +3802,7 @@ mod first_cell {
                 interrupts: None,
                 once: None,
                 least: 0,
+                ports: Kept::ALWAYS,
             },
         )
         .unwrap()
@@ -6720,6 +6825,7 @@ mod first_cell {
                 fills: 0,
                 refuses: false,
                 wires: None,
+                ports: Vec::new(),
             },
             &Setup {
                 core: 1,
@@ -6735,6 +6841,7 @@ mod first_cell {
                 interrupts: None,
                 once: None,
                 least: 0,
+                ports: Kept::ALWAYS,
             },
         )
         .unwrap();
@@ -7122,6 +7229,7 @@ mod first_cell {
                 fills: 0,
                 refuses: false,
                 wires: None,
+                ports: Vec::new(),
             },
             &Setup {
                 core: 1,
@@ -7137,6 +7245,7 @@ mod first_cell {
                 interrupts: None,
                 once: None,
                 least: 0,
+                ports: Kept::ALWAYS,
             },
         )
         .unwrap();
@@ -7287,6 +7396,7 @@ mod first_cell {
                 fills: 0,
                 refuses: false,
                 wires: None,
+                ports: Vec::new(),
             },
             &Setup {
                 core: 1,
@@ -7302,6 +7412,7 @@ mod first_cell {
                 interrupts: None,
                 once: None,
                 least: 0,
+                ports: Kept::ALWAYS,
             },
         )
         .unwrap();
@@ -8404,6 +8515,24 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         assert!(log.contains(&format!(
             "columen: the time counter counts {measured} times a second, measured against the power management timer"
         )));
+    }
+    // The ports the same table names are the kernel's to keep.
+    {
+        use columen_abi::ports::Width;
+        let mut m = machine(&map, 2);
+        let mut table = fixed_table(0x608, None);
+        // Where sleep is entered, two ports.
+        table[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+        table[89] = 2;
+        table[9] = 0;
+        let sum = table.iter().fold(0u8, |a, x| a.wrapping_add(*x));
+        table[9] = 0u8.wrapping_sub(sum);
+        firmware_with(&m.memory, 2, true, &[table]);
+        let kept = run(&mut m).0.unwrap().facts.ports;
+        for (port, is) in [(0x603, false), (0x604, true), (0x605, true), (0x606, false)] {
+            assert_eq!(kept.touches(port, Width::One), is, "{port:#x}");
+        }
+        assert!(kept.touches(0xcf9, Width::One));
     }
     // The processor says: that, and no look at any clock.
     let (time, told, looks, log) =
@@ -9727,16 +9856,21 @@ fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_p
     for index in t.free_slots.0..t.free_slots.1 {
         assert!(slot_of(index).is_none(), "{index}");
     }
-    // The slot at the empty ones' end is the IrqControl's (this
+    // The slot at the empty ones' end is the I/O ports' (this
     // machine says no rate of its time counter, so there is no rate
-    // page before it), and the one after it the last range's.
+    // page after it), then the IrqControl's, then the last range's.
     assert_eq!(t.rate, None);
-    assert_eq!(t.free_slots.1, t.controls[3]);
+    assert_eq!(t.free_slots.1, t.io_ports);
+    assert_eq!(t.io_ports + 1, t.controls[3]);
+    assert_eq!(
+        slot_of(t.io_ports).unwrap().kind,
+        columen_abi::ObjectType::IoPorts
+    );
     assert_eq!(
         slot_of(t.controls[3]).unwrap().kind,
         columen_abi::ObjectType::IrqControl
     );
-    assert!(slots.contains(&(t.free_slots.1 + 1)));
+    assert!(slots.contains(&(t.free_slots.1 + 2)));
 }
 
 /// An IVHD block with more device entries after its own.
