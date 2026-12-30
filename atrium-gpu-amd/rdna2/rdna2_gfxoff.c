@@ -241,7 +241,7 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 		gc1_w(sc, RLC_SRM_CNTL, gc1_r(sc, RLC_SRM_CNTL) |
 		    RLC_SRM_CNTL_ENABLE | RLC_SRM_CNTL_AUTO_INCR);
 	pg = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_SMU_HANDSHAKE_OFF;
-	pg = on && (sc->hq_try & (8 | 64)) == 0 ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
+	pg = on && (sc->hq_try & (8 | 64 | 256)) == 0 ? pg | RLC_PG_CNTL_GFX_PG_ENABLE :
 	    pg & ~RLC_PG_CNTL_GFX_PG_ENABLE;
 	gc1_w(sc, RLC_PG_CNTL, pg);
 	if (on)
@@ -250,6 +250,37 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 		gfx_cg(sc, false);
 	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
+}
+
+/*
+ * hq_try 256: RLC power gating only while nobody holds GFX. The RLC may gate
+ * GFX in any 200 us gap, also between a queue's registers being written and
+ * its first job, and the job is lost. gfx_sx held; GFX is up.
+ */
+static int
+gfx_pg(struct rdna2_softc *sc, bool on)
+{
+	uint32_t v, now;
+	int err;
+
+	mtx_lock(&sc->hq_mtx);
+	err = rdna2_rlc_safe_mode(sc, true);
+	v = gc1_r(sc, RLC_PG_CNTL) & ~RLC_PG_CNTL_GFX_PG_ENABLE;
+	if (on)
+		v |= RLC_PG_CNTL_GFX_PG_ENABLE;
+	if (err == 0) {
+		gc1_w(sc, RLC_PG_CNTL, v);
+		now = gc1_r(sc, RLC_PG_CNTL);
+		if (((now ^ v) & RLC_PG_CNTL_GFX_PG_ENABLE) != 0)
+			err = EIO;
+	}
+	(void)rdna2_rlc_safe_mode(sc, false);
+	mtx_unlock(&sc->hq_mtx);
+	RDNA2_STEP("gfx pg", on, err);
+	if (err != 0)
+		device_printf(sc->dev, "gfxoff: RLC power gating %s failed "
+		    "(%d)\n", on ? "on" : "off", err);
+	return (err);
 }
 
 uint32_t
@@ -296,7 +327,8 @@ gfx_allow(void *arg, int pending __unused)
 
 	sx_xlock(&sc->gfx_sx);
 	if (sc->gfxoff_on && sc->gfx_holds == 0 && !sc->gfx_off &&
-	    (sc->hq_try & (8 | 32)) == 0) {
+	    (sc->hq_try & (8 | 32)) == 0 &&
+	    ((sc->hq_try & 256) == 0 || gfx_pg(sc, true) == 0)) {
 		/* Before it is sent; a failed one may still have been taken. */
 		sc->gfx_off = true;
 		if (gfx_msg(sc, PPSMC_MSG_AllowGfxOff, &resp) == 0)
@@ -356,6 +388,11 @@ rdna2_gfx_get(struct rdna2_softc *sc)
 			if (rdna2_wake_us > 0) {	/* a trial */
 				DELAY(MIN(rdna2_wake_us, 50000));
 				RDNA2_STEP("waited us", rdna2_wake_us, 0);
+			}
+			if ((sc->hq_try & 256) != 0 && !sc->gfx_off &&
+			    gfx_pg(sc, false) != 0) {
+				sc->gfx_off = sc->gfx_lost = true;
+				gfx_give_up(sc);
 			}
 		}
 	} else if (sc->gfx_holds == 1 && (sc->hq_try & 32) != 0)

@@ -372,6 +372,8 @@ struct rdna2_softc {
 	 * 32: all of GFXOFF set up, but the SMU is never sent AllowGfxOff. 64:
 	 * GFXOFF allowed, but RLC power gating (GFX_PG_ENABLE) left off. 128:
 	 * a wake's ping is queued but its doorbell not rung (it is lost).
+	 * 256: RLC power gating on only while nobody holds GFX (set just
+	 * before AllowGfxOff, cleared after the wake).
 	 */
 	int			hq_try;
 	/*
