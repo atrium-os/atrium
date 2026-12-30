@@ -83,7 +83,7 @@ No new `unsafe`: `Mapped` is what is used for device registers and buffers alrea
 
 *What it brings:* the boot measures both ways, a read of three sectors in the message, and of 3, 8 and 128 sectors in the region.
 
-*Under KVM* (2026-12-30, 63d6e9100, Ryzen 9 9900X at 4.4 thousand million counts a second, the kernel with its tests, Vaahana's disk; middle of 101): a read costs 142 µs for 3 sectors and 141 µs for 8 in the region, and 141 µs for one sector in the message. Of that, 62 to 79 µs is what a call costs that never gets to the device. So up to 4 KiB the size costs nothing that can be seen. What 128 sectors cost, and three by message, is not known: the kernel cut the line it was in, which is in two since.
+*Under KVM* (2026-12-30, 63d6e9100, Ryzen 9 9900X at 4.4 thousand million counts a second, the kernel with its tests, Vaahana's disk; middle of 101): a read costs 142 µs for 3 sectors and 141 µs for 8 in the region, and 141 µs for one sector in the message. Of that, 62 to 79 µs is what a call costs that never gets to the device. In three more boots the same day (ad716ca14) 128 sectors in the region, 64 KiB, cost 143 to 144 µs, and three by message 141 to 170. So the size costs nothing that can be seen, up to the most one call takes, while the same 64 KiB by message are 43 calls of that price. The disk is Vaahana's, with the file in the host's memory: a real one adds its own time.
 
 ## 9. Not in this step
 
