@@ -879,7 +879,7 @@ rdna2_attach(device_t dev)
 	RDNA2_STEP("attach", 0, 0);
 	if (rdna2_trail != 0)
 		device_printf(dev, "trail %d, %d us a step: TEST BEHAVIOUR\n",
-		    rdna2_trail, trail_us);
+		    trail_window ? 3 : rdna2_trail, trail_us);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE);
